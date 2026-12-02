@@ -1,43 +1,62 @@
-# Contributing
+# Contributing to z-ui
 
-Thanks for helping. z-ui is built from scratch on purpose: the point is to
-understand every layer. Keep that in mind when proposing dependencies (the
-answer is usually no; tree-sitter is the one exception).
+Thanks for helping. z-ui is a young project built from scratch on purpose: the point is to understand every layer,
+from the Wayland socket to the font rasterizer. The most useful contributions right now are stories from the
+[milestones](https://github.com/forinda/z-ui/milestones), bug reports with a small reproduction, and feedback on the
+design in [docs/design.md](docs/design.md).
 
-## Workflow
+## Before you start
 
-1. Pick an open **story** issue (sub-issue of an **epic**), or open one.
-2. Comment that you're taking it.
-3. Branch: `<issue-number>-short-name`, e.g. `12-wayland-registry`.
-4. Open a PR that says `Closes #<issue>`. Keep PRs to one story.
+- **Bugs:** open an issue with what you did, what you expected, what happened, and your OS, compositor and Zig version.
+- **Features and design changes:** open an issue first. Some things are fixed on purpose (no third-party dependencies
+  except tree-sitter, zui never imports editor code, everything drawn by us), and it's better to talk before you write
+  code.
+- **Security problems:** don't open an issue; follow [SECURITY.md](SECURITY.md).
+- **Conduct:** everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md), which also says how to report a
+  problem privately.
 
-## Labels
+## Setup
 
-- `epic` — large area of work; stories hang under it as sub-issues
-- `story` — one deliverable piece of an epic
-- `area:*` — platform, render, font, text, core, widgets, editor, docs, build, a11y
-- `bug`, `good first issue`, `help wanted`
+You need [Zig 0.17](https://ziglang.org/download/). Nothing else: no system libraries, no package manager.
 
-## Code
+```sh
+zig build test   # all tests
+zig build run    # run swala, the editor
+zig fmt src build.zig
+```
 
-- Zig 0.17. Run `zig fmt` before committing.
-- `zig build test` must pass on your platform.
-- Public declarations get `///` doc comments; each file gets a `//!` header
-  saying what it does. These become the API docs.
-- Prefer plain functions and concrete types. Interfaces only at backend seams
-  (platform, renderer).
-- Non-trivial logic ships with a test next to it (`test "..." {}`).
-- No new third-party dependencies without an issue discussing it first.
+| Path | What |
+|---|---|
+| `src/ui/` | zui, the framework. Never imports `src/editor/` |
+| `src/ui/platform/wayland/` | Wayland client from scratch: `wire.zig` (wire format), `Connection.zig` (socket, fd passing) |
+| `src/editor/` | swala, the editor built on zui; moves to its own repo once ready |
+| `docs/` | `design.md` (decisions, why, background and references), `roadmap.md` (epics and milestones) |
 
-## Commit messages
+[AGENTS.md](AGENTS.md) has the full layout and the rules the code follows. They apply to people as much as to AI tools.
 
-Conventional style: `feat(font): parse cmap format 4`, `fix(wayland): ...`,
-`docs: ...`.
+## Making a change
+
+1. Pick a **story** issue (a sub-issue of an **epic**, assigned to a **milestone**) and comment that you're taking it.
+2. Branch from `main`: `<issue-number>-short-name`, e.g. `8-wayland-window`.
+3. **Write the test first.** Add a failing test that shows the bug or the new behavior, watch it fail, then make it
+   pass. Bug fixes always start with a test that reproduces the bug. Tests live next to the code (`test "..." {}`).
+4. Run `zig fmt` and `zig build test`. Both must be clean. Platform code you can't unit test (a window opening, a key
+   press) gets checked by hand on a real system: say which in the PR.
+5. Commit with [Conventional Commits](https://www.conventionalcommits.org) and a scope: `feat(wayland):`,
+   `fix(font):`, `docs:`, `test:`, `build:`, `chore:`.
+6. Open a pull request that says `Closes #<issue>`, what changed, why, and how you tested it. One story per PR.
+
+## Pull request checklist
+
+- [ ] Tests added or updated, and `zig build test` passes
+- [ ] `zig fmt --check src build.zig` is clean
+- [ ] Public declarations have `///` doc comments; new files have a `//!` header and the MPL header
+- [ ] Docs updated if a design decision changed (`docs/design.md`, README)
 
 ## License
 
-By contributing you agree your contributions are licensed under
-[MPL-2.0](LICENSE). New source files start with:
+By contributing, you agree that your contributions are licensed under the [Mozilla Public License 2.0](LICENSE).
+New source files start with:
 
 ```zig
 // This Source Code Form is subject to the terms of the Mozilla Public
