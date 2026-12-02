@@ -22,7 +22,7 @@ You need [Zig 0.17](https://ziglang.org/download/). Nothing else: no system libr
 ```sh
 zig build test   # all tests
 zig build run    # run swala, the editor
-zig fmt src build.zig
+zig fmt src tools build.zig
 ```
 
 | Path | What |
@@ -50,7 +50,7 @@ zig fmt src build.zig
 ## Pull request checklist
 
 - [ ] Tests added or updated, and `zig build test` passes
-- [ ] `zig fmt --check src build.zig` is clean
+- [ ] `zig fmt --check src tools build.zig` is clean
 - [ ] Public declarations have `///` doc comments; new files have a `//!` header and the MPL header
 - [ ] Docs updated if a design decision changed (`docs/design.md`, README)
 

@@ -17,10 +17,10 @@ Zig 0.17 only. No other tools or system libraries.
 ```sh
 zig build test                 # all tests (zui + swala)
 zig build run                  # run swala
-zig fmt src build.zig          # format; CI checks with --check
+zig fmt src tools build.zig    # format; CI checks with --check
 ```
 
-Run `zig fmt --check src build.zig` and `zig build test` before calling work done.
+Run `zig fmt --check src tools build.zig` and `zig build test` before calling work done.
 
 ## Layout
 

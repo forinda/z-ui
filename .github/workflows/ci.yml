@@ -26,6 +26,6 @@ jobs:
           version: 0.17.0
       - name: Format
         if: matrix.os == 'ubuntu-latest'
-        run: zig fmt --check src build.zig
+        run: zig fmt --check src tools build.zig
       - name: Test
         run: zig build test --summary all
