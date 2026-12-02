@@ -92,6 +92,27 @@ to retrofit:
   network), per-user coloured cursors/selections, ghost text, inline diff
   decorations, presence avatars. All fall out of decorations + layers.
 
+## Debugging and agent access
+
+AI agents (and people) must be able to see and drive a running zui app
+for debugging: read what is on screen, what each widget is, and send
+input. We own every pixel and the widget tree, so no screen scraping:
+
+- **Semantic tree.** Every frame, UI core records each widget's role,
+  label, state and bounds. One tree feeds screen readers (E12), the
+  inspector, the debug server and tests.
+- **Input as data.** Platform backends turn OS events into one `Event`
+  type. Injected events (debug server, tests) take exactly the same path.
+- **Headless backend.** A platform backend with no compositor: renders
+  into memory, takes injected events. CI and agents run the real UI.
+- **Debug server** (opt-in, `-Ddebug-server`, never in release builds by
+  default): JSON-RPC 2.0 on a Unix socket, exposed as MCP tools:
+  `screenshot` (PNG of the framebuffer), `tree` (semantic tree as JSON),
+  `click`, `type`, `key`, `scroll`, `wait_idle`. Binds to a socket only
+  the user can open; no network listener.
+- **OS accessibility** (E12) exports the same tree to AT-SPI, UIA and
+  NSAccessibility, so generic desktop agents see it too.
+
 ## Left to the builder
 Module/file layout inside `src/`, exact API names, test layout, story order
 within an epic. Roadmap: [`roadmap.md`](roadmap.md).

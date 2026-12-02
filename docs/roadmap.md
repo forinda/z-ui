@@ -120,5 +120,6 @@ Story ↔ milestone assignment lives on GitHub (milestone pages).
 - E12 Accessibility (AT-SPI, UIA, NSAccessibility) `area:a11y`
 - E13 WebAssembly target `area:platform`
 - E15 AI editing and agent harness `area:editor`
+- E17 Debugging and agent access (semantic tree, headless backend, debug server / MCP) `area:debug`, stories scheduled in M2–M3
 - E16 Real-time collaboration `area:editor`
 - E14 Packaging and releases (AppImage, .zip/MSIX, .app/.dmg) `area:build`
