@@ -1,0 +1,10 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! zui: the UI framework. Must never import editor code; it will be
+//! extracted into its own package once stable.
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

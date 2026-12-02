@@ -1,7 +1,25 @@
 # Roadmap
 
-Epics become GitHub issues labelled `epic`; stories become sub-issues
-labelled `story` + an area label. Order is the suggested build order.
+Work is planned in **milestones** (vertical slices of the editor) and
+**epics** (layers). Epics are GitHub issues labelled `epic`; stories are
+sub-issues labelled `story` + an area label. Each story belongs to one
+epic and one milestone. `area:editor` is editor code; every other area is
+`zui` framework code.
+
+## Milestones
+
+| Milestone | Done when |
+|-----------|-----------|
+| M1 Show a file | Wayland window renders a text file with our font engine and software renderer. Read-only, no scroll |
+| M2 Scroll and cursor | Smooth scrolling through a large file, gutter, click to place caret |
+| M3 Edit and save | Typing, selection, undo/redo, clipboard, IME, save. Usable plain-text editor |
+| M4 Syntax highlighting | tree-sitter highlighting, themes, ligatures, system fonts, wrapping |
+| M5 Workbench | File tree sidebar, tabs, splits, command palette, menus, decorations |
+| M6 Cross-platform | Same editor on Windows and macOS |
+
+Story ↔ milestone assignment lives on GitHub (milestone pages).
+
+# Epics
 
 ## E0 — Project foundation `area:build`
 - CI: `zig build test` on Linux, Windows, macOS (GitHub Actions)
