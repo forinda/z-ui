@@ -30,8 +30,7 @@ zig fmt src build.zig
 | `src/ui/` | zui, the framework. Never imports `src/editor/` |
 | `src/ui/platform/wayland/` | Wayland client from scratch: `wire.zig` (wire format), `Connection.zig` (socket, fd passing) |
 | `src/editor/` | swala, the editor built on zui; moves to its own repo once ready |
-| `docs/` | `design.md` (decisions and why), `roadmap.md` (epics and milestones) |
-| `research/` | background research behind the design |
+| `docs/` | `design.md` (decisions, why, background and references), `roadmap.md` (epics and milestones) |
 
 [AGENTS.md](AGENTS.md) has the full layout and the rules the code follows. They apply to people as much as to AI tools.
 

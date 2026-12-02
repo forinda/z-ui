@@ -1,6 +1,6 @@
 # z-ui design
 
-Status: draft, 2026-12-02. Research behind it: [`research/`](../research/README.md).
+Status: draft, 2026-12-02. Background and references: [end of this document](#background-and-references).
 
 ## Intent
 
@@ -95,3 +95,52 @@ to retrofit:
 ## Left to the builder
 Module/file layout inside `src/`, exact API names, test layout, story order
 within an epic. Roadmap: [`roadmap.md`](roadmap.md).
+
+## Background and references
+
+Refined from local research notes (2026-12-02). What each layer learns from, and where to read more.
+
+**Prior art**
+- Zed / GPUI: describe primitives (quads, glyph sprites, shadows) as data, batch them, few shaders; flexbox layout;
+  8 ms frame budget. <https://zed.dev/blog/videogame>
+- Ghostty: Zig core library + thin native shells (AppKit, GTK); dedicated renderer thread; its `src/font/` is the
+  best Zig reference for a font stack. <https://ghostty.org/docs/about>
+- DVUI: most active Zig immediate-mode GUI; IDs from `@src()`, persistent per-widget state. Read before designing
+  the widget API. <https://github.com/david-vanderson/dvui>
+- Clay: flexbox-like layout in one C header, outputs flat render commands: the layout → draw list seam we want.
+  <https://github.com/nicbarker/clay>
+- Capy (native OS widgets): rejected direction; can't give one consistent look.
+- Flow Control: Zig editor with hybrid rope/piece-table buffer and tree-sitter. <https://git.flow-control.dev/neurocyte/flow>
+
+**Platform (Wayland first)**
+- Wire format and protocol: <https://wayland.freedesktop.org/docs/html/ch04.html>, protocol XML in
+  wayland and wayland-protocols repos (xdg-shell, text-input-v3, fractional-scale-v1, cursor-shape-v1).
+- Must provide: window, DPI, idle-at-0%-CPU event loop, keyboard + IME, pointer + precise scroll, clipboard,
+  cursors, drag and drop, multiple windows.
+
+**Rendering**
+- Software first: one coverage rasterizer shared by shapes and glyphs; present via `wl_shm` / GDI DIB / CGImage.
+- GPU later behind the same draw list; UI needs only 2–3 shaders (coloured quad, rounded-rect SDF, glyph atlas).
+
+**Text**
+- Pipeline: UTF-8 → segmentation (UAX #29, #14) → font selection/fallback → shaping (cmap, kern/GPOS, GSUB) →
+  rasterization → glyph cache → quads.
+- Specs: OpenType <https://learn.microsoft.com/typography/opentype/spec/>, TrueType outlines (Apple TrueType
+  Reference Manual), Unicode annexes <https://www.unicode.org/reports/tr29/>, <https://www.unicode.org/reports/tr14/>.
+- References to read (not depend on): stb_truetype (rasterizer), kb_text_shape (shaping), HarfBuzz (behaviour).
+- Editor needs cluster ↔ x mapping for carets, subpixel x offsets, inline IME preedit.
+
+**UI model and layout**
+- Hybrid: immediate-style API, state kept by stable ID, per-frame arena. Flexbox subset: row/column, gap, padding,
+  fixed/fit/grow/min/max, align, scroll, floating layers.
+
+**Editor core (swala)**
+- Rope with line summaries and snapshots (Zed SumTree idea); tree-sitter parses from the rope through its read
+  callback. <https://tree-sitter.github.io/tree-sitter/>
+
+**Later**
+- Accessibility: talk to AT-SPI (Linux), UI Automation (Windows), NSAccessibility (macOS); AccessKit as the
+  reference design. Widgets carry role/label/state from the start.
+- Docs: `zig build docs` via `getEmittedDocs()` + `addInstallDirectory`, hosted on GitHub Pages.
+- WebAssembly: keep the draw list as the seam; a small JS host renders it with WebGL2/Canvas.
+- Shipping: Zig cross-compiles; macOS needs SDK frameworks (build on macOS CI). AppImage, zip/MSIX, .app/.dmg.

@@ -32,8 +32,7 @@ Run `zig fmt --check src build.zig` and `zig build test` before calling work don
 | `src/ui/platform/wayland/Connection.zig` | socket path, connect, `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
 | `src/editor/` | swala; leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
-| `research/` | research notes behind the design (committed) |
-| `.scratch/` | local notes and throwaway experiments (gitignored, never commit) |
+| `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
 Planned layers (see design.md): platform → software renderer + draw list → font engine → text layout → UI core →
 widgets. Each lives under `src/ui/<layer>/`.
