@@ -1,0 +1,647 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A top-level Wayland window: finds the compositor's globals, creates a
+//! wl_surface with the xdg_toplevel role and runs the configure handshake.
+//!
+//! Pixels reach the compositor through shared memory (wl_shm): a memfd
+//! holding two buffers, so we draw into one while the compositor may still
+//! read the other. `frame` hands out a free buffer, `present` attaches and
+//! commits it. Wayland shows a surface only once a buffer is committed.
+//!
+//! Protocols: wayland.xml (wl_display, wl_registry, wl_compositor,
+//! wl_surface, wl_shm, wl_shm_pool, wl_buffer), xdg-shell.xml
+//! (xdg_wm_base, xdg_surface, xdg_toplevel).
+
+const std = @import("std");
+const Connection = @import("Connection.zig");
+const wire = @import("wire.zig");
+const linux = std.os.linux;
+
+const Window = @This();
+
+/// Highest versions we speak. We bind min(ours, advertised).
+pub const compositor_version = 6;
+pub const wm_base_version = 6;
+pub const shm_version = 1;
+
+// ponytail: opcodes written by hand for the handful of messages we use.
+// Generate them from the protocol XML once the list gets long.
+const display_id = 1;
+const op = struct {
+    const display_sync = 0;
+    const display_get_registry = 1;
+    const display_error = 0; // event
+    const registry_bind = 0;
+    const registry_global = 0; // event
+    const callback_done = 0; // event
+    const compositor_create_surface = 0;
+    const surface_destroy = 0;
+    const surface_attach = 1;
+    const surface_damage = 2;
+    const surface_frame = 3;
+    const surface_commit = 6;
+    const surface_damage_buffer = 9; // since wl_compositor v4
+    const shm_create_pool = 0;
+    const shm_pool_create_buffer = 0;
+    const shm_pool_destroy = 1;
+    const buffer_destroy = 0;
+    const buffer_release = 0; // event
+    const wm_base_destroy = 0;
+    const wm_base_get_xdg_surface = 2;
+    const wm_base_pong = 3;
+    const wm_base_ping = 0; // event
+    const xdg_surface_destroy = 0;
+    const xdg_surface_get_toplevel = 1;
+    const xdg_surface_ack_configure = 4;
+    const xdg_surface_configure = 0; // event
+    const toplevel_destroy = 0;
+    const toplevel_set_title = 2;
+    const toplevel_configure = 0; // event
+    const toplevel_close = 1; // event
+};
+
+conn: Connection,
+registry: u32,
+compositor: u32 = 0,
+/// Bound wl_compositor version; damage_buffer needs 4.
+compositor_bound: u32 = 0,
+wm_base: u32 = 0,
+shm: u32 = 0,
+surface: u32 = 0,
+xdg_surface: u32 = 0,
+toplevel: u32 = 0,
+
+/// Window size in pixels, from the last configure. A configure of 0 means
+/// "you choose" and keeps the current size (default for the first).
+width: i32 = 0,
+height: i32 = 0,
+/// Size from xdg_toplevel.configure, applied at xdg_surface.configure.
+pending_width: i32 = 0,
+pending_height: i32 = 0,
+
+pool: Pool = .{},
+buffers: [2]Buffer = .{ .{}, .{} },
+/// Set once the compositor sent xdg_surface.configure and we acked it.
+configured: bool = false,
+/// The user asked to close the window (xdg_toplevel.close).
+should_close: bool = false,
+
+/// Id of the wl_callback of an in-flight roundtrip, 0 if none.
+sync_callback: u32 = 0,
+/// Id of the pending frame callback, 0 if none. The compositor fires it
+/// when it is a good time to draw the next frame (vsync, and never while
+/// the window is hidden).
+frame_callback: u32 = 0,
+
+pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory };
+
+/// Shared memory holding both buffers at the current window size.
+pub const Pool = struct {
+    id: u32 = 0,
+    mem: []align(std.heap.page_size_min) u8 = &.{},
+    width: i32 = 0,
+    height: i32 = 0,
+};
+
+pub const Buffer = struct {
+    id: u32 = 0,
+    /// Byte offset of this buffer in the pool.
+    offset: usize = 0,
+    /// Attached and committed; the compositor may read it until release.
+    busy: bool = false,
+};
+
+/// A buffer to draw the next frame into. Pixels are ARGB8888: one u32
+/// per pixel, 0xAARRGGBB, premultiplied alpha, rows `stride` pixels apart.
+pub const Frame = struct {
+    pixels: []u32,
+    width: i32,
+    height: i32,
+    stride: usize,
+    /// Index into `Window.buffers`.
+    buffer: u1,
+};
+
+pub const default_width = 800;
+pub const default_height = 600;
+
+/// Creates a top-level window on `conn`, which it takes ownership of
+/// (closed by `close`, or here on error). Returns after the first
+/// configure has been acked, so `width`/`height` are known.
+pub fn open(conn: Connection, title: []const u8) Error!Window {
+    var w: Window = .{ .conn = conn, .registry = 0 };
+    errdefer w.conn.close();
+    const c = &w.conn;
+
+    // Globals: the registry announces them, the roundtrip waits until it
+    // has announced all of them (global events are handled in `handle`).
+    var globals: Globals = .{};
+    w.registry = c.newId();
+    try c.request(display_id, op.display_get_registry, .{w.registry});
+    try w.roundtrip(&globals);
+    const comp = globals.compositor orelse return error.MissingGlobal;
+    const wm = globals.wm_base orelse return error.MissingGlobal;
+    const shm = globals.shm orelse return error.MissingGlobal;
+
+    w.compositor = try w.bind(comp, "wl_compositor", compositor_version);
+    w.compositor_bound = @min(comp.version, compositor_version);
+    w.wm_base = try w.bind(wm, "xdg_wm_base", wm_base_version);
+    w.shm = try w.bind(shm, "wl_shm", shm_version);
+
+    // A wl_surface becomes a window by getting the xdg_toplevel role.
+    w.surface = c.newId();
+    try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
+    w.xdg_surface = c.newId();
+    try c.request(w.wm_base, op.wm_base_get_xdg_surface, .{ w.xdg_surface, w.surface });
+    w.toplevel = c.newId();
+    try c.request(w.xdg_surface, op.xdg_surface_get_toplevel, .{w.toplevel});
+    try c.request(w.toplevel, op.toplevel_set_title, .{title});
+    // Committing without a buffer asks the compositor for a configure.
+    try c.request(w.surface, op.surface_commit, .{});
+
+    while (!w.configured) try w.dispatchWith(&globals);
+    if (w.width == 0) w.width = default_width;
+    if (w.height == 0) w.height = default_height;
+    return w;
+}
+
+/// Destroys the window's objects and closes the connection.
+pub fn close(w: *Window) void {
+    const c = &w.conn;
+    w.destroyPool();
+    // Best effort: the compositor may already be gone.
+    if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
+    if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
+    if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
+    if (w.wm_base != 0) c.request(w.wm_base, op.wm_base_destroy, .{}) catch {};
+    c.close();
+}
+
+/// Returns a free buffer at the current window size to draw into.
+/// Blocks (dispatching events) while the compositor holds both buffers.
+/// Contents are whatever was drawn into that buffer last time.
+pub fn frame(w: *Window) Error!Frame {
+    if (w.pool.width != w.width or w.pool.height != w.height) try w.createPool();
+    while (true) {
+        for (&w.buffers, 0..) |*b, i| {
+            if (b.busy) continue;
+            const stride: usize = @intCast(w.width);
+            const len = stride * @as(usize, @intCast(w.height));
+            const words: [*]u32 = @ptrCast(@alignCast(w.pool.mem.ptr + b.offset));
+            return .{ .pixels = words[0..len], .width = w.width, .height = w.height, .stride = stride, .buffer = @intCast(i) };
+        }
+        try w.dispatch();
+    }
+}
+
+/// True when the compositor is ready for a new frame: the frame callback
+/// of the last `present` has fired. Drawing earlier wastes work on frames
+/// nobody sees.
+pub fn canDraw(w: *const Window) bool {
+    return w.frame_callback == 0;
+}
+
+/// Waits up to `timeout_ms` (null = forever) for compositor events and
+/// handles them. Returns false on timeout. Sleeps in poll(2), so an idle
+/// app uses no CPU; pass the time until the next timer (caret blink,
+/// animation) as the timeout.
+// ponytail: only the Wayland socket is polled. Add an eventfd here when
+// other threads need to wake the loop (E5 redraw-request story).
+pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
+    var fds = [_]linux.pollfd{.{ .fd = w.conn.fd, .events = linux.POLL.IN }};
+    while (true) {
+        const rc = linux.poll(&fds, fds.len, timeout_ms orelse -1);
+        switch (linux.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+    }
+    if (fds[0].revents == 0) return false;
+    try w.dispatch();
+    return true;
+}
+
+/// Shows `f` in the window: attach its buffer, damage all of it, ask for
+/// a frame callback, commit. The buffer stays busy until the compositor
+/// releases it; `canDraw` is false until the frame callback fires.
+pub fn present(w: *Window, f: Frame) Error!void {
+    const b = &w.buffers[f.buffer];
+    const c = &w.conn;
+    if (w.frame_callback == 0) {
+        w.frame_callback = c.newId();
+        try c.request(w.surface, op.surface_frame, .{w.frame_callback});
+    }
+    try c.request(w.surface, op.surface_attach, .{ b.id, @as(i32, 0), @as(i32, 0) });
+    // ponytail: damages the whole buffer. Pass dirty rects once the
+    // renderer tracks them (E2 dirty-rectangle story).
+    if (w.compositor_bound >= 4) {
+        try c.request(w.surface, op.surface_damage_buffer, .{ @as(i32, 0), @as(i32, 0), f.width, f.height });
+    } else {
+        try c.request(w.surface, op.surface_damage, .{ @as(i32, 0), @as(i32, 0), f.width, f.height });
+    }
+    try c.request(w.surface, op.surface_commit, .{});
+    b.busy = true;
+}
+
+/// (Re)creates the shared memory pool and both buffers at the window size.
+fn createPool(w: *Window) Error!void {
+    w.destroyPool();
+    const stride = @as(usize, @intCast(w.width)) * 4;
+    const buffer_size = stride * @as(usize, @intCast(w.height));
+    const size = buffer_size * w.buffers.len;
+
+    // An anonymous in-memory file both sides can map.
+    const fd: linux.fd_t = @intCast(try sys(linux.memfd_create("z-ui-shm", linux.MFD.CLOEXEC)));
+    defer _ = linux.close(fd); // the compositor gets its own copy over the socket
+    _ = try sys(linux.ftruncate(fd, @intCast(size)));
+    const addr = try sys(linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0));
+    w.pool = .{
+        .id = w.conn.newId(),
+        .mem = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(addr))[0..size],
+        .width = w.width,
+        .height = w.height,
+    };
+    try w.conn.request(w.shm, op.shm_create_pool, .{ w.pool.id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(size)) });
+    for (&w.buffers, 0..) |*b, i| {
+        b.* = .{ .id = w.conn.newId(), .offset = buffer_size * i };
+        try w.conn.request(w.pool.id, op.shm_pool_create_buffer, .{
+            b.id, @as(i32, @intCast(b.offset)), w.width, w.height,
+            @as(i32, @intCast(stride)), @as(u32, 0), // format 0 = argb8888, always supported
+        });
+    }
+}
+
+fn destroyPool(w: *Window) void {
+    if (w.pool.id == 0) return;
+    // Destroying buffers the compositor still holds is allowed: it keeps
+    // its own mapping of the memory until it is done.
+    for (&w.buffers) |*b| {
+        w.conn.request(b.id, op.buffer_destroy, .{}) catch {};
+        b.* = .{};
+    }
+    w.conn.request(w.pool.id, op.shm_pool_destroy, .{}) catch {};
+    _ = linux.munmap(w.pool.mem.ptr, w.pool.mem.len);
+    w.pool = .{};
+}
+
+/// Raw syscall result to value; failures here mean we are out of memory.
+fn sys(rc: usize) error{OutOfMemory}!usize {
+    if (linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
+    return rc;
+}
+
+/// Blocks until the compositor sends something, then handles every
+/// complete message received.
+pub fn dispatch(w: *Window) Error!void {
+    var globals: Globals = .{};
+    try w.dispatchWith(&globals);
+}
+
+/// Registry names of the globals we need, filled in by global events.
+const Globals = struct {
+    compositor: ?Global = null,
+    wm_base: ?Global = null,
+    shm: ?Global = null,
+};
+
+const Global = struct { name: u32, version: u32 };
+
+fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u32 {
+    const id = w.conn.newId();
+    try w.conn.request(w.registry, op.registry_bind, .{ g.name, interface, @min(g.version, max_version), id });
+    return id;
+}
+
+/// Sends wl_display.sync and handles events until its callback fires:
+/// everything the compositor sent before that is then processed.
+fn roundtrip(w: *Window, globals: *Globals) Error!void {
+    w.sync_callback = w.conn.newId();
+    try w.conn.request(display_id, op.display_sync, .{w.sync_callback});
+    while (w.sync_callback != 0) try w.dispatchWith(globals);
+}
+
+fn dispatchWith(w: *Window, globals: *Globals) Error!void {
+    try w.conn.receive();
+    while (w.conn.nextMessage()) |m| try w.handle(m, globals);
+}
+
+fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
+    var r = wire.Reader.init(m.bytes);
+    const obj = m.header.object;
+    const opcode = m.header.opcode;
+
+    if (obj == display_id and opcode == op.display_error) {
+        const object = try r.uint();
+        const code = try r.uint();
+        const msg = (try r.string()) orelse "";
+        // warn, not err: the caller gets error.ProtocolError and decides.
+        std.log.scoped(.wayland).warn("protocol error on object {d}, code {d}: {s}", .{ object, code, msg });
+        return error.ProtocolError;
+    } else if (obj == w.registry and opcode == op.registry_global) {
+        const name = try r.uint();
+        const interface = (try r.string()) orelse return;
+        const version = try r.uint();
+        const g: Global = .{ .name = name, .version = version };
+        if (std.mem.eql(u8, interface, "wl_compositor")) globals.compositor = g;
+        if (std.mem.eql(u8, interface, "xdg_wm_base")) globals.wm_base = g;
+        if (std.mem.eql(u8, interface, "wl_shm")) globals.shm = g;
+    } else if (obj == w.sync_callback and opcode == op.callback_done) {
+        w.sync_callback = 0;
+    } else if (obj == w.frame_callback and opcode == op.callback_done) {
+        w.frame_callback = 0;
+    } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
+        // Unanswered pings make the compositor mark us "not responding".
+        try w.conn.request(w.wm_base, op.wm_base_pong, .{try r.uint()});
+    } else if (obj == w.toplevel and opcode == op.toplevel_configure) {
+        // Applied when the matching xdg_surface.configure arrives.
+        w.pending_width = try r.int();
+        w.pending_height = try r.int();
+    } else if (obj == w.toplevel and opcode == op.toplevel_close) {
+        w.should_close = true;
+    } else if (obj == w.xdg_surface and opcode == op.xdg_surface_configure) {
+        if (w.pending_width > 0) w.width = w.pending_width;
+        if (w.pending_height > 0) w.height = w.pending_height;
+        try w.conn.request(w.xdg_surface, op.xdg_surface_ack_configure, .{try r.uint()});
+        w.configured = true;
+    } else if (opcode == op.buffer_release) {
+        for (&w.buffers) |*b| {
+            if (b.id == obj and obj != 0) b.busy = false;
+        }
+    }
+    // Everything else (wl_display.delete_id, surface enter/leave, ...) is
+    // not needed yet and ignored.
+}
+
+const testing = std.testing;
+
+/// Test helper: a scripted compositor on the other end of a socket pair,
+/// running on its own thread. It answers like a real compositor (only
+/// after the client's request), learns object ids from the requests that
+/// create them, and records every request it receives.
+const Fake = struct {
+    server: Connection,
+    client: Connection,
+    thread: std.Thread = undefined,
+    with_wm_base: bool = true,
+    error_on_registry: bool = false,
+    log: [64][64]u8 = undefined,
+    log_len: usize = 0,
+    // Ids learned from the client's requests.
+    surface: u32 = 0,
+    xdg_surface: u32 = 0,
+    toplevel: u32 = 0,
+    /// The shm pool's fd, kept open so a test can read the client's pixels.
+    pool_fd: linux.fd_t = -1,
+    pool_size: usize = 0,
+    configure_sent: bool = false,
+
+    fn init(f: *Fake) !void {
+        var sp: [2]linux.fd_t = undefined;
+        try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+        f.client = .fromFd(sp[0]);
+        f.server = .fromFd(sp[1]);
+        f.thread = try std.Thread.spawn(.{}, run, .{f});
+    }
+
+    /// Waits for the client to disconnect, then closes the server end.
+    fn join(f: *Fake) void {
+        f.thread.join();
+        f.server.close();
+    }
+
+    fn closePool(f: *Fake) void {
+        if (f.pool_fd >= 0) _ = linux.close(f.pool_fd);
+    }
+
+    fn run(f: *Fake) void {
+        f.serve() catch {};
+    }
+
+    fn serve(f: *Fake) !void {
+        while (true) {
+            const m = while (true) {
+                if (f.server.nextMessage()) |m| break m;
+                try f.server.receive(); // ends with error.Disconnected
+            };
+            const n = @min(m.bytes.len, 64);
+            @memcpy(f.log[f.log_len][0..n], m.bytes[0..n]);
+            f.log_len += 1;
+            var r = wire.Reader.init(m.bytes);
+            const obj = m.header.object;
+            const opcode = m.header.opcode;
+            if (obj == 1 and opcode == 1) { // get_registry
+                const registry = try r.uint();
+                if (f.error_on_registry) {
+                    try f.server.request(1, 0, .{ registry, @as(u32, 1), "bad thing" });
+                    continue;
+                }
+                try f.server.request(registry, 0, .{ @as(u32, 1), "wl_compositor", 7 });
+                try f.server.request(registry, 0, .{ @as(u32, 2), "wl_seat", 9 });
+                if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
+                try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
+            } else if (obj == 1 and opcode == 0) { // sync
+                try f.server.request(try r.uint(), 0, .{@as(u32, 0)});
+            } else if (opcode == 0 and f.surface == 0 and m.header.size == 12 and obj == 4) { // compositor.create_surface
+                f.surface = try r.uint();
+            } else if (opcode == 2 and obj == 5) { // wm_base.get_xdg_surface
+                f.xdg_surface = try r.uint();
+            } else if (opcode == 1 and obj == f.xdg_surface) { // get_toplevel
+                f.toplevel = try r.uint();
+            } else if (opcode == 0 and obj == 6) { // wl_shm.create_pool(id, fd, size)
+                _ = try r.uint();
+                f.pool_size = @intCast(try r.int());
+                f.pool_fd = f.server.takeFd().?;
+            } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
+                f.configure_sent = true;
+                try f.server.request(f.toplevel, 0, .{ @as(i32, 64), @as(i32, 32), "" }); // toplevel.configure
+                try f.server.request(f.xdg_surface, 0, .{@as(u32, 42)}); // xdg_surface.configure
+            }
+        }
+    }
+
+    /// Reader over the i-th recorded request, checking its target.
+    fn logged(f: *Fake, i: usize, object: u32, opcode: u16) !wire.Reader {
+        try testing.expect(i < f.log_len);
+        const bytes: []const u8 = &f.log[i];
+        const word = std.mem.readInt(u32, bytes[4..8], .native);
+        try testing.expectEqual(object, std.mem.readInt(u32, bytes[0..4], .native));
+        try testing.expectEqual(opcode, @as(u16, @truncate(word)));
+        return wire.Reader.init(bytes[0..@min(word >> 16, 64)]);
+    }
+
+    /// Index of the first recorded request to (object, opcode) at or after `from`.
+    fn find(f: *Fake, from: usize, object: u32, opcode: u16) ?usize {
+        for (from..f.log_len) |i| {
+            const word = std.mem.readInt(u32, f.log[i][4..8], .native);
+            if (std.mem.readInt(u32, f.log[i][0..4], .native) == object and @as(u16, @truncate(word)) == opcode) return i;
+        }
+        return null;
+    }
+};
+
+test "open binds globals, assigns roles and acks the first configure" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(f.client, "hello");
+    try testing.expectEqual(64, w.width);
+    try testing.expectEqual(32, w.height);
+    w.close();
+    f.join();
+
+    // Client ids: registry 2, sync callback 3, wl_compositor 4,
+    // xdg_wm_base 5, wl_shm 6, wl_surface 7, xdg_surface 8, xdg_toplevel 9.
+    _ = try f.logged(0, 1, 1); // wl_display.get_registry
+    _ = try f.logged(1, 1, 0); // wl_display.sync
+    var r = try f.logged(2, 2, 0); // wl_registry.bind compositor
+    try testing.expectEqual(1, try r.uint());
+    try testing.expectEqualStrings("wl_compositor", (try r.string()).?);
+    try testing.expectEqual(Window.compositor_version, try r.uint());
+    try testing.expectEqual(4, try r.uint());
+    r = try f.logged(3, 2, 0); // wl_registry.bind xdg_wm_base
+    try testing.expectEqual(3, try r.uint());
+    try testing.expectEqualStrings("xdg_wm_base", (try r.string()).?);
+    r = try f.logged(4, 2, 0); // wl_registry.bind wl_shm
+    try testing.expectEqual(4, try r.uint());
+    try testing.expectEqualStrings("wl_shm", (try r.string()).?);
+    _ = try f.logged(5, 4, 0); // wl_compositor.create_surface
+    _ = try f.logged(6, 5, 2); // xdg_wm_base.get_xdg_surface
+    _ = try f.logged(7, 8, 1); // xdg_surface.get_toplevel
+    r = try f.logged(8, 9, 2); // xdg_toplevel.set_title
+    try testing.expectEqualStrings("hello", (try r.string()).?);
+    _ = try f.logged(9, 7, 6); // wl_surface.commit (no buffer: asks for configure)
+    r = try f.logged(10, 8, 4); // xdg_surface.ack_configure
+    try testing.expectEqual(42, try r.uint());
+}
+
+test "ping is answered with pong" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    try f.server.request(5, 0, .{@as(u32, 99)}); // xdg_wm_base.ping
+    try w.dispatch();
+    w.close();
+    f.join();
+    var r = try f.logged(11, 5, 3); // xdg_wm_base.pong, right after ack_configure
+    try testing.expectEqual(99, try r.uint());
+}
+
+test "toplevel close sets should_close" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    try testing.expect(!w.should_close);
+    try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
+    try w.dispatch();
+    try testing.expect(w.should_close);
+    w.close();
+    f.join();
+}
+
+test "missing xdg_wm_base is an error" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .with_wm_base = false };
+    try f.init();
+    try testing.expectError(error.MissingGlobal, Window.open(f.client, "t"));
+    f.join();
+}
+
+test "wl_display.error becomes ProtocolError" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .error_on_registry = true };
+    try f.init();
+    try testing.expectError(error.ProtocolError, Window.open(f.client, "t"));
+    f.join();
+}
+
+test "present shares the frame's pixels and commits them" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(f.client, "t");
+    const fr = try w.frame();
+    try testing.expectEqual(64, fr.width);
+    try testing.expectEqual(32, fr.height);
+    @memset(fr.pixels, 0xff112233);
+    fr.pixels[fr.stride + 1] = 0xffabcdef; // pixel (1, 1)
+    try w.present(fr);
+    const buffer_id = w.buffers[fr.buffer].id;
+    const first_buffer_id = w.buffers[0].id;
+    const offset = w.buffers[fr.buffer].offset;
+    const pool_id = w.pool.id;
+    w.close();
+    f.join();
+
+    // Pool + buffer created, then attach, damage, commit on the surface.
+    const pool_at = f.find(0, 6, 0).?; // wl_shm.create_pool
+    var r = try f.logged(f.find(pool_at, pool_id, 0).?, pool_id, 0); // wl_shm_pool.create_buffer
+    try testing.expectEqual(first_buffer_id, try r.uint());
+    const attach = f.find(0, f.surface, 1).?;
+    r = try f.logged(attach, f.surface, 1);
+    try testing.expectEqual(buffer_id, try r.uint());
+    _ = try f.logged(attach + 1, f.surface, 9); // damage_buffer
+    _ = try f.logged(attach + 2, f.surface, 6); // commit
+
+    // The compositor sees our pixels through the shared memory.
+    const rc = linux.mmap(null, f.pool_size, .{ .READ = true }, .{ .TYPE = .SHARED }, f.pool_fd, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(rc));
+    const mem: [*]const u8 = @ptrFromInt(rc);
+    defer _ = linux.munmap(mem, f.pool_size);
+    const px: [*]align(1) const u32 = @ptrCast(mem + offset);
+    try testing.expectEqual(0xff112233, px[0]);
+    try testing.expectEqual(0xffabcdef, px[64 + 1]);
+}
+
+test "frames alternate buffers and reuse one once released" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    defer {
+        w.close();
+        f.join();
+        f.closePool();
+    }
+    const a = try w.frame();
+    try w.present(a);
+    const b = try w.frame();
+    try testing.expect(b.buffer != a.buffer); // a is still held by the compositor
+    try w.present(b);
+    try f.server.request(w.buffers[a.buffer].id, 0, .{}); // wl_buffer.release
+    const c = try w.frame(); // waits for the release
+    try testing.expectEqual(a.buffer, c.buffer);
+}
+
+test "present asks for a frame callback; canDraw waits for it" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    try testing.expect(w.canDraw());
+    const fr = try w.frame();
+    try w.present(fr);
+    try testing.expect(!w.canDraw());
+    const callback = w.frame_callback;
+    try f.server.request(callback, 0, .{@as(u32, 16)}); // wl_callback.done(time)
+    try testing.expect(try w.wait(1000));
+    try testing.expect(w.canDraw());
+    w.close();
+    f.join();
+    f.closePool();
+
+    // wl_surface.frame(callback) comes before the commit it applies to.
+    const at = f.find(0, f.surface, 3).?;
+    var r = try f.logged(at, f.surface, 3);
+    try testing.expectEqual(callback, try r.uint());
+    try testing.expect(f.find(at, f.surface, 6) != null);
+}
+
+test "wait times out when the compositor is quiet" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    try testing.expect(!try w.wait(10));
+    try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
+    try testing.expect(try w.wait(1000));
+    try testing.expect(w.should_close);
+    w.close();
+    f.join();
+}

@@ -12,4 +12,5 @@ test {
 test {
     _ = @import("platform/wayland/wire.zig");
     _ = @import("platform/wayland/Connection.zig");
+    _ = @import("platform/wayland/Window.zig");
 }
