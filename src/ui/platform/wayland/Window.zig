@@ -17,6 +17,7 @@
 const std = @import("std");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
+const linux = std.os.linux;
 
 const Window = @This();
 
@@ -39,6 +40,7 @@ const op = struct {
     const surface_destroy = 0;
     const surface_attach = 1;
     const surface_damage = 2;
+    const surface_frame = 3;
     const surface_commit = 6;
     const surface_damage_buffer = 9; // since wl_compositor v4
     const shm_create_pool = 0;
@@ -88,6 +90,10 @@ should_close: bool = false,
 
 /// Id of the wl_callback of an in-flight roundtrip, 0 if none.
 sync_callback: u32 = 0,
+/// Id of the pending frame callback, 0 if none. The compositor fires it
+/// when it is a good time to draw the next frame (vsync, and never while
+/// the window is hidden).
+frame_callback: u32 = 0,
 
 pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory };
 
@@ -190,11 +196,44 @@ pub fn frame(w: *Window) Error!Frame {
     }
 }
 
-/// Shows `f` in the window: attach its buffer, damage all of it, commit.
-/// The buffer stays busy until the compositor releases it.
+/// True when the compositor is ready for a new frame: the frame callback
+/// of the last `present` has fired. Drawing earlier wastes work on frames
+/// nobody sees.
+pub fn canDraw(w: *const Window) bool {
+    return w.frame_callback == 0;
+}
+
+/// Waits up to `timeout_ms` (null = forever) for compositor events and
+/// handles them. Returns false on timeout. Sleeps in poll(2), so an idle
+/// app uses no CPU; pass the time until the next timer (caret blink,
+/// animation) as the timeout.
+// ponytail: only the Wayland socket is polled. Add an eventfd here when
+// other threads need to wake the loop (E5 redraw-request story).
+pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
+    var fds = [_]linux.pollfd{.{ .fd = w.conn.fd, .events = linux.POLL.IN }};
+    while (true) {
+        const rc = linux.poll(&fds, fds.len, timeout_ms orelse -1);
+        switch (linux.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+    }
+    if (fds[0].revents == 0) return false;
+    try w.dispatch();
+    return true;
+}
+
+/// Shows `f` in the window: attach its buffer, damage all of it, ask for
+/// a frame callback, commit. The buffer stays busy until the compositor
+/// releases it; `canDraw` is false until the frame callback fires.
 pub fn present(w: *Window, f: Frame) Error!void {
     const b = &w.buffers[f.buffer];
     const c = &w.conn;
+    if (w.frame_callback == 0) {
+        w.frame_callback = c.newId();
+        try c.request(w.surface, op.surface_frame, .{w.frame_callback});
+    }
     try c.request(w.surface, op.surface_attach, .{ b.id, @as(i32, 0), @as(i32, 0) });
     // ponytail: damages the whole buffer. Pass dirty rects once the
     // renderer tracks them (E2 dirty-rectangle story).
@@ -244,13 +283,13 @@ fn destroyPool(w: *Window) void {
         b.* = .{};
     }
     w.conn.request(w.pool.id, op.shm_pool_destroy, .{}) catch {};
-    _ = std.os.linux.munmap(w.pool.mem.ptr, w.pool.mem.len);
+    _ = linux.munmap(w.pool.mem.ptr, w.pool.mem.len);
     w.pool = .{};
 }
 
 /// Raw syscall result to value; failures here mean we are out of memory.
 fn sys(rc: usize) error{OutOfMemory}!usize {
-    if (std.os.linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
+    if (linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
     return rc;
 }
 
@@ -311,6 +350,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wl_shm")) globals.shm = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
+    } else if (obj == w.frame_callback and opcode == op.callback_done) {
+        w.frame_callback = 0;
     } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
         // Unanswered pings make the compositor mark us "not responding".
         try w.conn.request(w.wm_base, op.wm_base_pong, .{try r.uint()});
@@ -335,7 +376,6 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
 }
 
 const testing = std.testing;
-const linux = std.os.linux;
 
 /// Test helper: a scripted compositor on the other end of a socket pair,
 /// running on its own thread. It answers like a real compositor (only
@@ -569,4 +609,39 @@ test "frames alternate buffers and reuse one once released" {
     try f.server.request(w.buffers[a.buffer].id, 0, .{}); // wl_buffer.release
     const c = try w.frame(); // waits for the release
     try testing.expectEqual(a.buffer, c.buffer);
+}
+
+test "present asks for a frame callback; canDraw waits for it" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    try testing.expect(w.canDraw());
+    const fr = try w.frame();
+    try w.present(fr);
+    try testing.expect(!w.canDraw());
+    const callback = w.frame_callback;
+    try f.server.request(callback, 0, .{@as(u32, 16)}); // wl_callback.done(time)
+    try testing.expect(try w.wait(1000));
+    try testing.expect(w.canDraw());
+    w.close();
+    f.join();
+    f.closePool();
+
+    // wl_surface.frame(callback) comes before the commit it applies to.
+    const at = f.find(0, f.surface, 3).?;
+    var r = try f.logged(at, f.surface, 3);
+    try testing.expectEqual(callback, try r.uint());
+    try testing.expect(f.find(at, f.surface, 6) != null);
+}
+
+test "wait times out when the compositor is quiet" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    try testing.expect(!try w.wait(10));
+    try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
+    try testing.expect(try w.wait(1000));
+    try testing.expect(w.should_close);
+    w.close();
+    f.join();
 }
