@@ -22,4 +22,6 @@ test {
     _ = @import("font/Font.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");
+    _ = @import("text/utf8.zig");
+    _ = @import("text/grapheme.zig");
 }
