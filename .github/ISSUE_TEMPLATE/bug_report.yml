@@ -1,0 +1,57 @@
+name: Bug report
+description: Something in zui or swala doesn't work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Security problems go through private reporting instead (see SECURITY.md), not here.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, and what went wrong. Include the full error or panic trace if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The smallest steps, Zig snippet, or input file (font, text file) that shows the problem.
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it go wrong?
+      options:
+        - Platform (window, input, clipboard, IME)
+        - Rendering (wrong pixels)
+        - Fonts and text
+        - Layout and widgets
+        - swala (the editor)
+        - Build
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Commit, Zig version, OS, and compositor or window system.
+      placeholder: "main@abc1234, Zig 0.17.0, Ubuntu 26.04, GNOME 50 (Wayland)"
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and this isn't a duplicate.
+          required: true

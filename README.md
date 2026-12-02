@@ -48,6 +48,9 @@ zig build docs   # API docs into zig-out/docs (once E0 lands)
 - [Roadmap](docs/roadmap.md)
 - [Research](research/README.md)
 - [Contributing](CONTRIBUTING.md)
+- [Agent and code rules](AGENTS.md)
+- [Security policy](SECURITY.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
 
 ## License
 
