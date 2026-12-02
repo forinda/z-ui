@@ -19,6 +19,8 @@ test {
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
     _ = @import("render/Rasterizer.zig");
+    _ = @import("render/DrawList.zig");
+    _ = @import("render/software.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");
