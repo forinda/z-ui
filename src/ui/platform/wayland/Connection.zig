@@ -1,0 +1,259 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A client connection to a Wayland compositor: a Unix stream socket
+//! carrying wire-format messages, with file descriptors passed alongside
+//! as SCM_RIGHTS ancillary data.
+//!
+//! Linux only (raw syscalls via std.os.linux).
+
+const std = @import("std");
+const linux = std.os.linux;
+const wire = @import("wire.zig");
+
+const Connection = @This();
+
+/// libwayland's limit on fds per message; we accept the same per recvmsg.
+const max_fds = 28;
+
+fd: linux.fd_t,
+/// Next client-side object id. 1 is always wl_display.
+// ponytail: ids are never reused; u32 space lasts years at 60 fps. Add a
+// free list fed by wl_display.delete_id if that ever matters.
+next_id: u32 = 2,
+
+/// Received bytes not yet consumed: in[in_start..in_end].
+in: [wire.max_message_size * 4]u8 = undefined,
+in_start: usize = 0,
+in_end: usize = 0,
+
+/// Received fds not yet taken, FIFO: fds[fd_start..fd_end].
+fds: [max_fds * 4]linux.fd_t = undefined,
+fd_start: usize = 0,
+fd_end: usize = 0,
+
+pub const Error = error{ Disconnected, WouldBlock, Unexpected };
+
+/// A complete message borrowed from the receive buffer. Valid until the
+/// next `receive`.
+pub const Message = struct {
+    header: wire.Header,
+    bytes: []const u8,
+};
+
+/// Resolves the compositor socket path the same way libwayland does:
+/// absolute WAYLAND_DISPLAY is used as is, otherwise it is relative to
+/// XDG_RUNTIME_DIR; WAYLAND_DISPLAY defaults to "wayland-0".
+pub fn socketPath(buf: []u8, runtime_dir: ?[]const u8, display: ?[]const u8) error{ NoRuntimeDir, NameTooLong }![]const u8 {
+    const name = display orelse "wayland-0";
+    if (std.fs.path.isAbsolute(name)) {
+        if (name.len > buf.len) return error.NameTooLong;
+        @memcpy(buf[0..name.len], name);
+        return buf[0..name.len];
+    }
+    const dir = runtime_dir orelse return error.NoRuntimeDir;
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch error.NameTooLong;
+}
+
+/// Connects to the compositor socket at `path`.
+pub fn connect(path: []const u8) (Error || error{NameTooLong})!Connection {
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    if (path.len >= addr.path.len) return error.NameTooLong;
+    @memcpy(addr.path[0..path.len], path);
+
+    const fd: linux.fd_t = @intCast(try check(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0)));
+    errdefer _ = linux.close(fd);
+    _ = try check(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)));
+    return fromFd(fd);
+}
+
+/// Wraps an already connected socket (e.g. from WAYLAND_SOCKET or a test).
+pub fn fromFd(fd: linux.fd_t) Connection {
+    return .{ .fd = fd };
+}
+
+/// Closes the socket and any received fds nobody took.
+pub fn close(c: *Connection) void {
+    while (c.takeFd()) |fd| _ = linux.close(fd);
+    _ = linux.close(c.fd);
+}
+
+/// Allocates a new client-side object id for a new_id argument.
+pub fn newId(c: *Connection) u32 {
+    defer c.next_id += 1;
+    return c.next_id;
+}
+
+/// Sends one encoded message, with `fds` attached to its first byte.
+// ponytail: one sendmsg per message; batch into an out buffer if syscall
+// count ever shows up in a profile.
+pub fn send(c: *Connection, msg: []const u8, fds: []const linux.fd_t) Error!void {
+    std.debug.assert(fds.len <= max_fds);
+    var control: [cmsgSpace(max_fds)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+    var sent: usize = 0;
+    var first = true;
+    while (sent < msg.len) {
+        var iov = [_]std.posix.iovec_const{.{ .base = msg[sent..].ptr, .len = msg.len - sent }};
+        var hdr: linux.msghdr_const = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = 1,
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        if (first and fds.len > 0) {
+            const cmsg: *linux.cmsghdr = @ptrCast(&control);
+            cmsg.* = .{ .len = cmsgLen(fds.len), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
+            @memcpy(cmsgData(&control)[0..fds.len], fds);
+            hdr.control = &control;
+            hdr.controllen = cmsgSpace(fds.len);
+        }
+        sent += try check(linux.sendmsg(c.fd, &hdr, linux.MSG.NOSIGNAL));
+        first = false;
+    }
+}
+
+/// Reads whatever the socket has into the receive buffer (blocking until
+/// at least one byte arrives). Received fds are queued for `takeFd`.
+pub fn receive(c: *Connection) Error!void {
+    // Move unconsumed bytes to the front so there is room to read.
+    const pending = c.in_end - c.in_start;
+    std.mem.copyForwards(u8, c.in[0..pending], c.in[c.in_start..c.in_end]);
+    c.in_start = 0;
+    c.in_end = pending;
+    const fd_pending = c.fd_end - c.fd_start;
+    std.mem.copyForwards(linux.fd_t, c.fds[0..fd_pending], c.fds[c.fd_start..c.fd_end]);
+    c.fd_start = 0;
+    c.fd_end = fd_pending;
+
+    var control: [cmsgSpace(max_fds)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+    var iov = [_]std.posix.iovec{.{ .base = c.in[c.in_end..].ptr, .len = c.in.len - c.in_end }};
+    var hdr: linux.msghdr = .{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = 1,
+        .control = &control,
+        .controllen = control.len,
+        .flags = 0,
+    };
+    const n = try check(linux.recvmsg(c.fd, &hdr, linux.MSG.CMSG_CLOEXEC));
+    if (n == 0) return error.Disconnected;
+    c.in_end += n;
+
+    // Collect SCM_RIGHTS fds from every control message.
+    var off: usize = 0;
+    while (off + @sizeOf(linux.cmsghdr) <= hdr.controllen) {
+        const cmsg: *const linux.cmsghdr = @ptrCast(@alignCast(&control[off]));
+        if (cmsg.len < @sizeOf(linux.cmsghdr)) break;
+        if (cmsg.level == linux.SOL.SOCKET and cmsg.type == linux.SCM.RIGHTS) {
+            const count = (cmsg.len - cmsgLen(0)) / @sizeOf(linux.fd_t);
+            const data: [*]align(1) const linux.fd_t = @ptrCast(&control[off + cmsgLen(0)]);
+            for (data[0..count]) |fd| {
+                if (c.fd_end == c.fds.len) return error.Unexpected; // compositor flooded us with fds
+                c.fds[c.fd_end] = fd;
+                c.fd_end += 1;
+            }
+        }
+        off += std.mem.alignForward(usize, cmsg.len, linux.cmsg_align);
+    }
+}
+
+/// Returns the next complete message in the receive buffer, or null if
+/// more bytes are needed (call `receive`).
+pub fn nextMessage(c: *Connection) ?Message {
+    const bytes = c.in[c.in_start..c.in_end];
+    const header = wire.Header.parse(bytes) orelse return null;
+    c.in_start += header.size;
+    return .{ .header = header, .bytes = bytes[0..header.size] };
+}
+
+/// Takes the oldest received fd. Events with fd arguments consume them in
+/// order, so call this while decoding such an event.
+pub fn takeFd(c: *Connection) ?linux.fd_t {
+    if (c.fd_start == c.fd_end) return null;
+    defer c.fd_start += 1;
+    return c.fds[c.fd_start];
+}
+
+fn cmsgLen(n_fds: usize) usize {
+    return std.mem.alignForward(usize, @sizeOf(linux.cmsghdr), linux.cmsg_align) + n_fds * @sizeOf(linux.fd_t);
+}
+
+fn cmsgSpace(n_fds: usize) usize {
+    return std.mem.alignForward(usize, cmsgLen(n_fds), linux.cmsg_align);
+}
+
+fn cmsgData(control: []u8) [*]align(1) linux.fd_t {
+    return @ptrCast(&control[cmsgLen(0)]);
+}
+
+/// Turns a raw syscall return into a value or an error, retrying nothing.
+fn check(rc: usize) Error!usize {
+    return switch (linux.errno(rc)) {
+        .SUCCESS => rc,
+        .AGAIN => error.WouldBlock,
+        .PIPE, .CONNRESET, .CONNREFUSED, .NOENT => error.Disconnected,
+        else => |e| {
+            std.log.scoped(.wayland).err("syscall failed: {s}", .{@tagName(e)});
+            return error.Unexpected;
+        },
+    };
+}
+
+test "socketPath joins XDG_RUNTIME_DIR and WAYLAND_DISPLAY" {
+    var buf: [108]u8 = undefined;
+    try std.testing.expectEqualStrings("/run/user/1000/wayland-1", try socketPath(&buf, "/run/user/1000", "wayland-1"));
+    try std.testing.expectEqualStrings("/run/user/1000/wayland-0", try socketPath(&buf, "/run/user/1000", null));
+    try std.testing.expectEqualStrings("/tmp/wl", try socketPath(&buf, null, "/tmp/wl"));
+    try std.testing.expectError(error.NoRuntimeDir, socketPath(&buf, null, "wayland-0"));
+}
+
+test "new ids count up from 2 (1 is wl_display)" {
+    var c = Connection.fromFd(-1);
+    try std.testing.expectEqual(2, c.newId());
+    try std.testing.expectEqual(3, c.newId());
+}
+
+test "message and fd round trip over a socket pair" {
+    var sp: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+    var a = Connection.fromFd(sp[0]);
+    defer a.close();
+    var b = Connection.fromFd(sp[1]);
+    defer b.close();
+
+    var pipe: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    defer _ = linux.close(pipe[0]);
+    defer _ = linux.close(pipe[1]);
+
+    var buf: [64]u8 = undefined;
+    var w = wire.Writer.begin(&buf, 5, 2);
+    w.string("hello");
+    try a.send(w.finish(), &.{pipe[1]});
+    var w2 = wire.Writer.begin(&buf, 6, 0);
+    try a.send(w2.finish(), &.{});
+
+    try b.receive();
+    const ev = b.nextMessage().?;
+    try std.testing.expectEqual(5, ev.header.object);
+    try std.testing.expectEqual(2, ev.header.opcode);
+    var r = wire.Reader.init(ev.bytes);
+    try std.testing.expectEqualStrings("hello", (try r.string()).?);
+    const fd = b.takeFd().?;
+    defer _ = linux.close(fd);
+    try std.testing.expect(fd != pipe[1]); // a new descriptor for the same pipe
+    try std.testing.expectEqual(null, b.takeFd());
+    // Linux ends a read at the boundary of a write that carried fds, so the
+    // second message may need another receive. Real event loops do the same.
+    const second = b.nextMessage() orelse blk: {
+        try b.receive();
+        break :blk b.nextMessage().?;
+    };
+    try std.testing.expectEqual(6, second.header.object);
+    try std.testing.expectEqual(null, b.nextMessage());
+}
