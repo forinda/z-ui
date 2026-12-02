@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! zui: the UI framework. Must never import editor code; it will be
-//! extracted into its own package once stable.
+//! zui: the UI framework. Must never import editor code: swala moves to
+//! its own repo once ready and zui stays here as a standalone package.
 
 test {
     @import("std").testing.refAllDecls(@This());

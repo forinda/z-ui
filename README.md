@@ -7,7 +7,7 @@ the ground up, driven by **swala**, a code editor built on top of it.
 > [milestones](../../milestones) and [issues](../../issues) (epics and stories).
 
 The framework (`zui`, `src/ui/`) and swala (`src/editor/`) live
-together until the framework is stable, then `zui` moves to its own repo.
+together for now. Once swala is ready it moves to its own repo; zui stays here.
 
 ## Why
 

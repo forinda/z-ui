@@ -11,8 +11,9 @@ editor without Electron's weight.
 **Editor-first.** The editor, **swala**, is the product that drives the framework: every
 milestone ends in something usable in the editor. The framework (`zui`,
 `src/ui/`) lives in the same repo as a separate Zig module that never imports
-editor code (`src/editor/`). Once stable it is extracted to its own repo
-(`git subtree split`) and consumed as a Zig package. Same path Zed (GPUI) and
+editor code (`src/editor/`). Once swala is ready it moves to its own repo
+(`git subtree split` of `src/editor/`) and depends on zui as a Zig package;
+zui stays in this repo. Same app-drives-framework path Zed (GPUI) and
 Ghostty (libghostty) took.
 
 Why from scratch: the author wants to understand how every layer works and
