@@ -8,3 +8,8 @@
 test {
     @import("std").testing.refAllDecls(@This());
 }
+
+test {
+    _ = @import("platform/wayland/wire.zig");
+    _ = @import("platform/wayland/Connection.zig");
+}
