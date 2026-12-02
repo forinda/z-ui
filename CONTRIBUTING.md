@@ -22,7 +22,7 @@ You need [Zig 0.17](https://ziglang.org/download/). Nothing else: no system libr
 ```sh
 zig build test   # all tests
 zig build run    # run swala, the editor
-zig fmt src build.zig
+zig fmt src tools build.zig
 ```
 
 | Path | What |
