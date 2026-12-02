@@ -15,4 +15,8 @@ test {
     _ = @import("platform/wayland/Window.zig");
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
+    _ = @import("render/Rasterizer.zig");
+    _ = @import("font/Font.zig");
+    _ = @import("font/rasterize.zig");
+    _ = @import("font/GlyphCache.zig");
 }

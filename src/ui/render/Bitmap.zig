@@ -48,6 +48,17 @@ pub fn blend(b: *Bitmap, x: i32, y: i32, c: Color, coverage: u8) void {
     p.* = over(p.*, c, mul(c.a, coverage));
 }
 
+/// Draws a width × height coverage mask (a glyph) in color `c` with its
+/// top-left at (x, y). Parts outside the bitmap are clipped.
+pub fn blendMask(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color) void {
+    for (0..height) |my| {
+        for (0..width) |mx| {
+            const cov = mask[my * width + mx];
+            if (cov != 0) b.blend(x + @as(i32, @intCast(mx)), y + @as(i32, @intCast(my)), c, cov);
+        }
+    }
+}
+
 /// Source-over: `c` with effective alpha `alpha` on top of premultiplied `dst`.
 fn over(dst: u32, c: Color, alpha: u8) u32 {
     if (alpha == 0) return dst;
@@ -142,4 +153,13 @@ test "out of bounds blends are ignored" {
     b.blend(-1, 0, Color.hex(0xffffff), 255);
     b.blend(0, 1, Color.hex(0xffffff), 255);
     try std.testing.expectEqual(0xff000000, b.get(0, 0));
+}
+
+test "blendMask draws a coverage mask in a color" {
+    var px = [_]u32{ 0xff000000, 0xff000000, 0xff000000 };
+    var b: Bitmap = .{ .pixels = &px, .width = 3, .height = 1, .stride = 3 };
+    b.blendMask(1, 0, 2, 1, &.{ 255, 128 }, Color.hex(0xffffff));
+    try std.testing.expectEqualSlices(u32, &.{ 0xff000000, 0xffffffff, 0xffbcbcbc }, &px);
+    b.blendMask(2, 0, 2, 1, &.{ 0, 255 }, Color.hex(0xff0000)); // clipped on the right
+    try std.testing.expectEqual(0xffbcbcbc, px[2]);
 }

@@ -1,0 +1,654 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! An OpenType / TrueType font file: table directory, global metrics,
+//! character-to-glyph mapping (cmap) and horizontal advances (hmtx).
+//!
+//! Fonts are untrusted input. Every read is bounds-checked; malformed data
+//! is error.InvalidFont at parse time or glyph 0 (.notdef) at lookup time,
+//! never an out-of-bounds read. All numbers in the file are big-endian.
+//!
+//! Outlines (glyf/loca) come out as path commands in font units, y up:
+//! moveTo, lineTo, quadTo, close, on any sink that has those methods.
+//!
+//! Spec: https://learn.microsoft.com/typography/opentype/spec/otff
+//! (table directory), .../head, .../hhea, .../maxp, .../cmap, .../hmtx,
+//! .../glyf, .../loca
+
+const std = @import("std");
+
+const Font = @This();
+
+/// The whole font file. Borrowed: must outlive the Font.
+data: []const u8,
+/// Design units per em; glyph coordinates are in these units.
+units_per_em: u16,
+num_glyphs: u16,
+/// Typographic line metrics (hhea), in design units. Descender is negative.
+ascender: i16,
+descender: i16,
+line_gap: i16,
+/// loca offsets are u32 (true) or u16 / 2 (false).
+long_loca: bool,
+
+num_h_metrics: u16,
+hmtx: []const u8,
+cmap: Cmap,
+/// Tables later stages read; null when absent.
+tables: Tables,
+
+pub const Tables = struct {
+    glyf: ?[]const u8 = null,
+    loca: ?[]const u8 = null,
+    cff: ?[]const u8 = null,
+    kern: ?[]const u8 = null,
+    gpos: ?[]const u8 = null,
+    gsub: ?[]const u8 = null,
+};
+
+/// The chosen Unicode cmap subtable, already validated to fit its table.
+const Cmap = union(enum) {
+    none,
+    format4: []const u8,
+    format12: []const u8,
+};
+
+pub const HMetric = struct { advance: u16, lsb: i16 };
+
+/// A point in font units, y up.
+pub const Point = struct { x: f32, y: f32 };
+
+/// Glyph bounding box in font units, as stored in the glyf header.
+pub const Box = struct { x_min: i16, y_min: i16, x_max: i16, y_max: i16 };
+
+/// Composite glyphs nest at most this deep...
+const max_depth = 8;
+/// ...and expand to at most this many components, so a malicious font
+/// cannot loop or explode.
+const max_components = 1024;
+
+pub const Error = error{ InvalidFont, Unsupported };
+
+/// Parses the font in `data` (an .otf or .ttf file). Borrows `data`.
+pub fn parse(data: []const u8) Error!Font {
+    const version = be(u32, data, 0) orelse return error.InvalidFont;
+    switch (version) {
+        0x00010000, tagValue("true"), tagValue("OTTO") => {},
+        // ponytail: collections (.ttc) unsupported; pick face 0 from the
+        // ttcf header's offset table when system fonts need it.
+        tagValue("ttcf") => return error.Unsupported,
+        else => return error.InvalidFont,
+    }
+    const num_tables = be(u16, data, 4) orelse return error.InvalidFont;
+    if (12 + @as(usize, num_tables) * 16 > data.len) return error.InvalidFont;
+
+    // Every record must point inside the file, whether we use it or not.
+    for (0..num_tables) |i| {
+        const off = be(u32, data, 12 + i * 16 + 8).?;
+        const len = be(u32, data, 12 + i * 16 + 12).?;
+        if (@as(u64, off) + len > data.len) return error.InvalidFont;
+    }
+    const dir = data[12..][0 .. @as(usize, num_tables) * 16];
+
+    const head = findTable(data, dir, "head") orelse return error.InvalidFont;
+    const hhea = findTable(data, dir, "hhea") orelse return error.InvalidFont;
+    const maxp = findTable(data, dir, "maxp") orelse return error.InvalidFont;
+    const hmtx = findTable(data, dir, "hmtx") orelse return error.InvalidFont;
+
+    const units_per_em = be(u16, head, 18) orelse return error.InvalidFont;
+    if (units_per_em < 16 or units_per_em > 16384) return error.InvalidFont;
+    const loca_format = be(i16, head, 50) orelse return error.InvalidFont;
+    const num_glyphs = be(u16, maxp, 4) orelse return error.InvalidFont;
+    const num_h_metrics = be(u16, hhea, 34) orelse return error.InvalidFont;
+    if (num_glyphs > 0 and (num_h_metrics == 0 or num_h_metrics > num_glyphs)) return error.InvalidFont;
+    const hmtx_len = 4 * @as(usize, num_h_metrics) + 2 * @as(usize, num_glyphs - num_h_metrics);
+    if (hmtx.len < hmtx_len) return error.InvalidFont;
+
+    return .{
+        .data = data,
+        .units_per_em = units_per_em,
+        .num_glyphs = num_glyphs,
+        .ascender = be(i16, hhea, 4) orelse return error.InvalidFont,
+        .descender = be(i16, hhea, 6) orelse return error.InvalidFont,
+        .line_gap = be(i16, hhea, 8) orelse return error.InvalidFont,
+        .long_loca = loca_format == 1,
+        .num_h_metrics = num_h_metrics,
+        .hmtx = hmtx,
+        .cmap = if (findTable(data, dir, "cmap")) |c| pickCmap(c) else .none,
+        .tables = .{
+            .glyf = findTable(data, dir, "glyf"),
+            .loca = findTable(data, dir, "loca"),
+            .cff = findTable(data, dir, "CFF "),
+            .kern = findTable(data, dir, "kern"),
+            .gpos = findTable(data, dir, "GPOS"),
+            .gsub = findTable(data, dir, "GSUB"),
+        },
+    };
+}
+
+/// Glyph for a Unicode code point; 0 (.notdef) when the font has none.
+pub fn glyphIndex(f: *const Font, cp: u21) u16 {
+    const g: u32 = switch (f.cmap) {
+        .none => 0,
+        .format4 => |t| format4Lookup(t, cp),
+        .format12 => |t| format12Lookup(t, cp),
+    };
+    return if (g < f.num_glyphs) @intCast(g) else 0;
+}
+
+/// Advance width and left side bearing of a glyph, in design units.
+/// Glyphs past the last long metric share its advance (monospace fonts
+/// store a single one).
+pub fn hMetric(f: *const Font, glyph: u16) HMetric {
+    if (glyph >= f.num_glyphs) return .{ .advance = 0, .lsb = 0 };
+    const nh = f.num_h_metrics;
+    if (glyph < nh) return .{ .advance = be(u16, f.hmtx, 4 * @as(usize, glyph)).?, .lsb = be(i16, f.hmtx, 4 * @as(usize, glyph) + 2).? };
+    return .{
+        .advance = be(u16, f.hmtx, 4 * @as(usize, nh - 1)).?,
+        .lsb = be(i16, f.hmtx, 4 * @as(usize, nh) + 2 * @as(usize, glyph - nh)).?,
+    };
+}
+
+/// The glyph's bounding box, or null for empty glyphs (space) and
+/// glyphs without TrueType outlines.
+pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
+    const d = f.glyphData(glyph) orelse return null;
+    return .{
+        .x_min = be(i16, d, 2) orelse return null,
+        .y_min = be(i16, d, 4) orelse return null,
+        .x_max = be(i16, d, 6) orelse return null,
+        .y_max = be(i16, d, 8) orelse return null,
+    };
+}
+
+/// Emits the glyph's outline to `sink`: closed contours of `moveTo(p)`,
+/// `lineTo(p)`, `quadTo(control, p)`, `close()` in font units, y up.
+/// `close` means "line back to the contour's start". Empty glyphs emit
+/// nothing. `gpa` holds one glyph's points while decoding.
+pub fn outline(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype) (Error || error{OutOfMemory})!void {
+    var budget: u32 = max_components;
+    try f.outlineAt(gpa, glyph, sink, .{}, 0, &budget);
+}
+
+/// Affine map applied to a component: x' = xx*x + yx*y + dx,
+/// y' = xy*x + yy*y + dy.
+const Transform = struct {
+    xx: f32 = 1,
+    xy: f32 = 0,
+    yx: f32 = 0,
+    yy: f32 = 1,
+    dx: f32 = 0,
+    dy: f32 = 0,
+
+    fn apply(t: Transform, x: f32, y: f32) Point {
+        return .{ .x = t.xx * x + t.yx * y + t.dx, .y = t.xy * x + t.yy * y + t.dy };
+    }
+
+    /// `outer` after `t`.
+    fn then(t: Transform, outer: Transform) Transform {
+        const o = outer.apply(t.dx, t.dy);
+        return .{
+            .xx = outer.xx * t.xx + outer.yx * t.xy,
+            .xy = outer.xy * t.xx + outer.yy * t.xy,
+            .yx = outer.xx * t.yx + outer.yx * t.yy,
+            .yy = outer.xy * t.yx + outer.yy * t.yy,
+            .dx = o.x,
+            .dy = o.y,
+        };
+    }
+};
+
+fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, tr: Transform, depth: u32, budget: *u32) (Error || error{OutOfMemory})!void {
+    const d = f.glyphData(glyph) orelse return;
+    const contours = be(i16, d, 0) orelse return error.InvalidFont;
+    if (contours >= 0) return simpleOutline(gpa, d, @intCast(contours), sink, tr);
+
+    // Composite: a list of other glyphs, each with an offset and maybe a
+    // scale or 2x2 matrix.
+    if (depth >= max_depth) return error.InvalidFont;
+    var off: usize = 10;
+    while (true) {
+        const flags = be(u16, d, off) orelse return error.InvalidFont;
+        const child = be(u16, d, off + 2) orelse return error.InvalidFont;
+        off += 4;
+        var c: Transform = .{};
+        const words = flags & 0x0001 != 0;
+        const xy_values = flags & 0x0002 != 0;
+        const a1: f32 = if (words) @floatFromInt(be(i16, d, off) orelse return error.InvalidFont) else @floatFromInt(be(i8, d, off) orelse return error.InvalidFont);
+        const a2: f32 = if (words) @floatFromInt(be(i16, d, off + 2) orelse return error.InvalidFont) else @floatFromInt(be(i8, d, off + 1) orelse return error.InvalidFont);
+        off += if (words) 4 else 2;
+        // ponytail: point-matching placement (args are point indices, not
+        // offsets) is rare; such components are placed at the origin.
+        if (xy_values) {
+            c.dx = a1;
+            c.dy = a2;
+        }
+        if (flags & 0x0008 != 0) { // one scale
+            c.xx = try f2dot14(d, off);
+            c.yy = c.xx;
+            off += 2;
+        } else if (flags & 0x0040 != 0) { // x and y scale
+            c.xx = try f2dot14(d, off);
+            c.yy = try f2dot14(d, off + 2);
+            off += 4;
+        } else if (flags & 0x0080 != 0) { // 2x2
+            c.xx = try f2dot14(d, off);
+            c.xy = try f2dot14(d, off + 2);
+            c.yx = try f2dot14(d, off + 4);
+            c.yy = try f2dot14(d, off + 6);
+            off += 8;
+        }
+        if (budget.* == 0) return error.InvalidFont;
+        budget.* -= 1;
+        try f.outlineAt(gpa, child, sink, c.then(tr), depth + 1, budget);
+        if (flags & 0x0020 == 0) break; // no more components
+    }
+}
+
+const GlyphPoint = struct { x: f32, y: f32, on: bool };
+
+fn simpleOutline(gpa: std.mem.Allocator, d: []const u8, contours: usize, sink: anytype, tr: Transform) (Error || error{OutOfMemory})!void {
+    if (contours == 0) return;
+    const ends_at = 10;
+    const n_points = @as(usize, be(u16, d, ends_at + 2 * (contours - 1)) orelse return error.InvalidFont) + 1;
+    const ins_len = be(u16, d, ends_at + 2 * contours) orelse return error.InvalidFont;
+    const flags_at = ends_at + 2 * contours + 2 + @as(usize, ins_len);
+
+    // Pass 1: walk the flags to find where the x and y arrays start.
+    var x_len: usize = 0;
+    var off = flags_at;
+    var i: usize = 0;
+    while (i < n_points) {
+        const flag = be(u8, d, off) orelse return error.InvalidFont;
+        off += 1;
+        var repeat: usize = 1;
+        if (flag & 0x08 != 0) {
+            repeat += be(u8, d, off) orelse return error.InvalidFont;
+            off += 1;
+        }
+        const x_size: usize = if (flag & 0x02 != 0) 1 else if (flag & 0x10 != 0) 0 else 2;
+        x_len += x_size * repeat;
+        i += repeat;
+    }
+    if (i != n_points) return error.InvalidFont; // a repeat ran past the last point
+
+    // Pass 2: decode points. Coordinates are deltas from the previous one.
+    const pts = try gpa.alloc(GlyphPoint, n_points);
+    defer gpa.free(pts);
+    var f_off = flags_at;
+    var x_off = off;
+    var y_off = off + x_len;
+    var x: i32 = 0;
+    var y: i32 = 0;
+    i = 0;
+    while (i < n_points) {
+        const flag = be(u8, d, f_off).?;
+        f_off += 1;
+        var repeat: usize = 1;
+        if (flag & 0x08 != 0) {
+            repeat += be(u8, d, f_off).?;
+            f_off += 1;
+        }
+        for (0..repeat) |_| {
+            x += try coordDelta(d, &x_off, flag, 0x02, 0x10);
+            y += try coordDelta(d, &y_off, flag, 0x04, 0x20);
+            pts[i] = .{ .x = @floatFromInt(x), .y = @floatFromInt(y), .on = flag & 0x01 != 0 };
+            i += 1;
+        }
+    }
+
+    var start: usize = 0;
+    for (0..contours) |c| {
+        const end = @as(usize, be(u16, d, ends_at + 2 * c).?);
+        if (end < start or end >= n_points) return error.InvalidFont; // ends must increase
+        emitContour(pts[start .. end + 1], sink, tr);
+        start = end + 1;
+    }
+}
+
+/// One coordinate delta: a byte with the sign in the flag, a repeat of
+/// the previous value, or a signed word.
+fn coordDelta(d: []const u8, off: *usize, flag: u8, short_bit: u8, same_bit: u8) Error!i32 {
+    if (flag & short_bit != 0) {
+        const v: i32 = be(u8, d, off.*) orelse return error.InvalidFont;
+        off.* += 1;
+        return if (flag & same_bit != 0) v else -v;
+    }
+    if (flag & same_bit != 0) return 0;
+    const v = be(i16, d, off.*) orelse return error.InvalidFont;
+    off.* += 2;
+    return v;
+}
+
+/// TrueType contours are on-curve points joined by lines, with off-curve
+/// control points making quadratic curves. Two off-curve points in a row
+/// imply an on-curve point halfway between them.
+fn emitContour(pts: []const GlyphPoint, sink: anytype, tr: Transform) void {
+    // Start at the first on-curve point; if there is none, at the
+    // midpoint between the last and first points.
+    const first_on = for (pts, 0..) |p, k| {
+        if (p.on) break k;
+    } else null;
+    const start: GlyphPoint = if (first_on) |k| pts[k] else midpoint(pts[pts.len - 1], pts[0]);
+    const skip: usize = if (first_on) |k| k + 1 else 0;
+    sink.moveTo(tr.apply(start.x, start.y));
+
+    var ctrl: ?GlyphPoint = null;
+    const count = if (first_on != null) pts.len - 1 else pts.len;
+    for (0..count) |j| {
+        const q = pts[(skip + j) % pts.len];
+        if (q.on) {
+            if (ctrl) |c| sink.quadTo(tr.apply(c.x, c.y), tr.apply(q.x, q.y)) else sink.lineTo(tr.apply(q.x, q.y));
+            ctrl = null;
+        } else {
+            if (ctrl) |c| {
+                const m = midpoint(c, q);
+                sink.quadTo(tr.apply(c.x, c.y), tr.apply(m.x, m.y));
+            }
+            ctrl = q;
+        }
+    }
+    if (ctrl) |c| sink.quadTo(tr.apply(c.x, c.y), tr.apply(start.x, start.y));
+    sink.close();
+}
+
+fn midpoint(a: GlyphPoint, b: GlyphPoint) GlyphPoint {
+    return .{ .x = (a.x + b.x) / 2, .y = (a.y + b.y) / 2, .on = true };
+}
+
+fn f2dot14(d: []const u8, off: usize) Error!f32 {
+    const v = be(i16, d, off) orelse return error.InvalidFont;
+    return @as(f32, @floatFromInt(v)) / 16384.0;
+}
+
+/// The glyf bytes of a glyph, or null if it is empty or out of range.
+fn glyphData(f: *const Font, glyph: u16) ?[]const u8 {
+    if (glyph >= f.num_glyphs) return null;
+    const loca = f.tables.loca orelse return null;
+    const glyf = f.tables.glyf orelse return null;
+    const start: usize, const end: usize = if (f.long_loca)
+        .{ be(u32, loca, 4 * @as(usize, glyph)) orelse return null, be(u32, loca, 4 * @as(usize, glyph) + 4) orelse return null }
+    else
+        .{ 2 * @as(usize, be(u16, loca, 2 * @as(usize, glyph)) orelse return null), 2 * @as(usize, be(u16, loca, 2 * @as(usize, glyph) + 2) orelse return null) };
+    if (start >= end or end > glyf.len) return null;
+    return glyf[start..end];
+}
+
+/// Picks the best Unicode subtable: format 12 (all planes) over format 4
+/// (BMP only). Subtables that don't fit their table are skipped.
+fn pickCmap(cmap: []const u8) Cmap {
+    const n = be(u16, cmap, 2) orelse return .none;
+    var best: Cmap = .none;
+    for (0..n) |i| {
+        const rec = 4 + i * 8;
+        const platform = be(u16, cmap, rec) orelse return best;
+        const encoding = be(u16, cmap, rec + 2) orelse return best;
+        const off = be(u32, cmap, rec + 4) orelse return best;
+        const unicode = platform == 0 or (platform == 3 and (encoding == 1 or encoding == 10));
+        if (!unicode or off >= cmap.len) continue;
+        const sub = cmap[off..];
+        switch (be(u16, sub, 0) orelse continue) {
+            4 => {
+                const len = be(u16, sub, 2) orelse continue;
+                const seg_x2 = be(u16, sub, 6) orelse continue;
+                if (len > sub.len or seg_x2 % 2 != 0 or 16 + 4 * @as(usize, seg_x2) > len) continue;
+                if (best == .none) best = .{ .format4 = sub[0..len] };
+            },
+            12 => {
+                const len = be(u32, sub, 4) orelse continue;
+                const groups = be(u32, sub, 12) orelse continue;
+                if (len > sub.len or 16 + @as(u64, groups) * 12 > len) continue;
+                best = .{ .format12 = sub[0..len] };
+            },
+            else => {},
+        }
+    }
+    return best;
+}
+
+/// Format 4: segments of consecutive code points, binary searched by end.
+fn format4Lookup(t: []const u8, cp: u21) u32 {
+    if (cp > 0xffff) return 0;
+    const seg_count = be(u16, t, 6).? / 2;
+    const ends = 14;
+    const starts = ends + 2 * @as(usize, seg_count) + 2; // skip reservedPad
+    const deltas = starts + 2 * @as(usize, seg_count);
+    const range_offsets = deltas + 2 * @as(usize, seg_count);
+
+    // First segment whose end >= cp.
+    var lo: usize = 0;
+    var hi: usize = seg_count;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (be(u16, t, ends + 2 * mid).? < cp) lo = mid + 1 else hi = mid;
+    }
+    if (lo == seg_count) return 0;
+    const start = be(u16, t, starts + 2 * lo).?;
+    if (cp < start) return 0;
+    const delta = be(u16, t, deltas + 2 * lo).?;
+    const ro_pos = range_offsets + 2 * lo;
+    const ro = be(u16, t, ro_pos).?;
+    if (ro == 0) return (cp +% delta) & 0xffff;
+    // idRangeOffset is relative to its own position in the table.
+    const g = be(u16, t, ro_pos + ro + 2 * (cp - start)) orelse return 0;
+    return if (g == 0) 0 else (g +% delta) & 0xffff;
+}
+
+/// Format 12: sorted groups of (start, end, first glyph).
+fn format12Lookup(t: []const u8, cp: u21) u32 {
+    const n = be(u32, t, 12).?;
+    var lo: usize = 0;
+    var hi: usize = n;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        const g = 16 + 12 * mid;
+        const first = be(u32, t, g).?;
+        const last = be(u32, t, g + 4).?;
+        if (cp < first) {
+            hi = mid;
+        } else if (cp > last) {
+            lo = mid + 1;
+        } else {
+            return be(u32, t, g + 8).? + (cp - first);
+        }
+    }
+    return 0;
+}
+
+fn findTable(data: []const u8, dir: []const u8, comptime name: *const [4]u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i + 16 <= dir.len) : (i += 16) {
+        if (!std.mem.eql(u8, dir[i..][0..4], name)) continue;
+        const off = be(u32, dir, i + 8).?;
+        const len = be(u32, dir, i + 12).?;
+        return data[off..][0..len]; // bounds checked in parse
+    }
+    return null;
+}
+
+fn tagValue(comptime s: *const [4]u8) u32 {
+    return std.mem.readInt(u32, s, .big);
+}
+
+/// Big-endian read at `off`, or null if it would run past the end.
+fn be(comptime T: type, bytes: []const u8, off: usize) ?T {
+    if (off > bytes.len or bytes.len - off < @sizeOf(T)) return null;
+    return std.mem.readInt(T, bytes[off..][0..@sizeOf(T)], .big);
+}
+
+const testing = std.testing;
+
+const TestFont = @import("test_font.zig").TestFont;
+
+test "parses global metrics" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqual(1000, f.units_per_em);
+    try testing.expectEqual(8, f.num_glyphs);
+    try testing.expectEqual(800, f.ascender);
+    try testing.expectEqual(-200, f.descender);
+    try testing.expectEqual(90, f.line_gap);
+    try testing.expect(f.long_loca);
+}
+
+test "cmap format 4 maps by delta and through glyphIdArray" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqual(1, f.glyphIndex('A'));
+    try testing.expectEqual(3, f.glyphIndex('C'));
+    try testing.expectEqual(7, f.glyphIndex(0x3b1));
+    try testing.expectEqual(5, f.glyphIndex(0x3b2));
+    try testing.expectEqual(0, f.glyphIndex('D')); // unmapped: .notdef
+    try testing.expectEqual(0, f.glyphIndex(0x1f600)); // beyond the BMP
+}
+
+test "cmap format 12 maps beyond the BMP" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(true));
+    try testing.expectEqual(3, f.glyphIndex(0x1f600));
+    try testing.expectEqual(4, f.glyphIndex(0x1f601));
+    try testing.expectEqual(0, f.glyphIndex(0x1f602));
+}
+
+test "hmtx advances repeat the last long metric" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqual(Font.HMetric{ .advance = 500, .lsb = 10 }, f.hMetric(0));
+    try testing.expectEqual(Font.HMetric{ .advance = 600, .lsb = 20 }, f.hMetric(1));
+    try testing.expectEqual(Font.HMetric{ .advance = 600, .lsb = 35 }, f.hMetric(7));
+    try testing.expectEqual(Font.HMetric{ .advance = 0, .lsb = 0 }, f.hMetric(8)); // out of range
+}
+
+test "rejects what is not a font" {
+    try testing.expectError(error.InvalidFont, Font.parse("hello, world"));
+    var ttc = "ttcf".* ++ @as([8]u8, @splat(0));
+    try testing.expectError(error.Unsupported, Font.parse(&ttc));
+}
+
+test "every truncation is rejected or safe, never a crash" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const data = try t.build(false);
+    for (0..data.len) |n| {
+        const f = Font.parse(data[0..n]) catch continue;
+        // If it parsed, lookups must stay in bounds.
+        _ = f.glyphIndex('A');
+        _ = f.glyphIndex(0x3b1);
+        _ = f.hMetric(7);
+    }
+}
+
+test "corrupt offsets are rejected" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const data = try t.build(false);
+    // Point the first table record (cmap) past the end of the file.
+    std.mem.writeInt(u32, data[12 + 8 ..][0..4], @intCast(data.len + 100), .big);
+    try testing.expectError(error.InvalidFont, Font.parse(data));
+}
+
+/// Test helper: records path commands as text, e.g. "M0,0 L10,0 Z".
+const PathText = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn put(p: *PathText, comptime fmt: []const u8, args: anytype) void {
+        const out = std.fmt.bufPrint(p.buf[p.len..], fmt, args) catch unreachable;
+        p.len += out.len;
+    }
+    pub fn moveTo(p: *PathText, a: Point) void {
+        p.put("M{d},{d} ", .{ a.x, a.y });
+    }
+    pub fn lineTo(p: *PathText, a: Point) void {
+        p.put("L{d},{d} ", .{ a.x, a.y });
+    }
+    pub fn quadTo(p: *PathText, c: Point, a: Point) void {
+        p.put("Q{d},{d},{d},{d} ", .{ c.x, c.y, a.x, a.y });
+    }
+    pub fn close(p: *PathText) void {
+        p.put("Z ", .{});
+    }
+    fn text(p: *const PathText) []const u8 {
+        return std.mem.trimEnd(u8, p.buf[0..p.len], " ");
+    }
+};
+
+fn outlineText(f: *const Font, glyph: u16) ![]const u8 {
+    const S = struct {
+        var path: PathText = .{};
+    };
+    S.path = .{};
+    try f.outline(testing.allocator, glyph, &S.path);
+    return S.path.text();
+}
+
+test "simple glyph outline" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqualStrings("M0,0 L100,0 L100,100 L0,100 Z", try outlineText(&f, 1));
+    try testing.expectEqual(Box{ .x_min = 0, .y_min = 0, .x_max = 100, .y_max = 100 }, f.glyphBox(1).?);
+}
+
+test "off-curve points become quadratic curves" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqualStrings("M0,0 L300,0 Q150,400,0,0 Z", try outlineText(&f, 2));
+}
+
+test "contours starting off-curve, with implied on-curve midpoints" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    // Points: (0,100) off, (0,0) on, (100,0) off, (100,100) off.
+    // Starts at the first on-curve point; (100,0)-(100,100) imply (100,50);
+    // (100,100)-(0,100) imply (50,100); (0,100) curves back to the start.
+    try testing.expectEqualStrings("M0,0 Q100,0,100,50 Q100,100,50,100 Q0,100,0,0 Z", try outlineText(&f, 6));
+}
+
+test "composite glyphs place their components" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqualStrings(
+        "M100,50 L200,50 L200,150 L100,150 Z M0,0 L50,0 L50,50 L0,50 Z",
+        try outlineText(&f, 3),
+    );
+}
+
+test "self-referencing composites stop with an error" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    var path: PathText = .{};
+    try testing.expectError(error.InvalidFont, f.outline(testing.allocator, 4, &path));
+}
+
+test "empty glyphs have no outline and no box" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqualStrings("", try outlineText(&f, 5));
+    try testing.expectEqual(null, f.glyphBox(5));
+    try testing.expectEqualStrings("", try outlineText(&f, 99)); // out of range
+}
+
+test "outlines of every truncated font are safe" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const data = try t.build(false);
+    for (0..data.len) |n| {
+        const f = Font.parse(data[0..n]) catch continue;
+        for (0..8) |g| {
+            var path: PathText = .{};
+            f.outline(testing.allocator, @intCast(g), &path) catch {};
+            _ = f.glyphBox(@intCast(g));
+        }
+    }
+}
