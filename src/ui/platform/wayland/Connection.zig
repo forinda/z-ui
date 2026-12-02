@@ -116,6 +116,33 @@ pub fn send(c: *Connection, msg: []const u8, fds: []const linux.fd_t) Error!void
     }
 }
 
+/// Encodes and sends one request. `args` is a tuple in protocol order:
+/// `u32` (uint, object, new_id), `i32` (int), `wire.Fixed`, or a string
+/// (`[]const u8` or literal). Non-negative integer literals encode as uint.
+/// An untyped new_id (wl_registry.bind) is just its three parts:
+/// interface string, version, id.
+pub fn request(c: *Connection, object: u32, opcode: u16, args: anytype) Error!void {
+    var buf: [wire.max_message_size]u8 = undefined;
+    var w = wire.Writer.begin(&buf, object, opcode);
+    inline for (args) |arg| {
+        const T = @TypeOf(arg);
+        switch (T) {
+            u32, comptime_int => w.uint(arg),
+            i32 => w.int(arg),
+            wire.Fixed => w.fixed(arg),
+            []const u8, []u8 => w.string(arg),
+            else => if (comptime isStringLiteral(T)) w.string(arg) else @compileError("unsupported argument type " ++ @typeName(T)),
+        }
+    }
+    try c.send(w.finish(), &.{});
+}
+
+fn isStringLiteral(comptime T: type) bool {
+    const info = @typeInfo(T);
+    return info == .pointer and info.pointer.size == .one and
+        @typeInfo(info.pointer.child) == .array and @typeInfo(info.pointer.child).array.child == u8;
+}
+
 /// Reads whatever the socket has into the receive buffer (blocking until
 /// at least one byte arrives). Received fds are queued for `takeFd`.
 pub fn receive(c: *Connection) Error!void {
@@ -256,4 +283,29 @@ test "message and fd round trip over a socket pair" {
     };
     try std.testing.expectEqual(6, second.header.object);
     try std.testing.expectEqual(null, b.nextMessage());
+}
+
+test "request encodes a tuple of arguments" {
+    var sp: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+    var a = Connection.fromFd(sp[0]);
+    defer a.close();
+    var b = Connection.fromFd(sp[1]);
+    defer b.close();
+
+    // wl_registry.bind(name, interface, version, id): untyped new_id
+    try a.request(2, 0, .{ @as(u32, 7), "wl_compositor", 6, @as(u32, 3) });
+    try a.request(9, 2, .{ @as(i32, -1), wire.Fixed.fromInt(1) });
+
+    try b.receive();
+    var r = wire.Reader.init(b.nextMessage().?.bytes);
+    try std.testing.expectEqual(7, try r.uint());
+    try std.testing.expectEqualStrings("wl_compositor", (try r.string()).?);
+    try std.testing.expectEqual(6, try r.uint());
+    try std.testing.expectEqual(3, try r.uint());
+    const m2 = b.nextMessage().?;
+    try std.testing.expectEqual(9, m2.header.object);
+    r = wire.Reader.init(m2.bytes);
+    try std.testing.expectEqual(-1, try r.int());
+    try std.testing.expectEqual(1.0, (try r.fixed()).toFloat());
 }

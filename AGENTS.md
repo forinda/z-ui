@@ -29,7 +29,8 @@ Run `zig fmt --check src build.zig` and `zig build test` before calling work don
 | `build.zig` | module `zui` (`src/ui/root.zig`, exported to package consumers) and executable `swala` (`src/editor/main.zig`) |
 | `src/ui/root.zig` | zui's public surface; its `test {}` block pulls in every file's tests |
 | `src/ui/platform/wayland/wire.zig` | wire format: `Writer` (encode), `Reader` (decode), `Header`, `Fixed` |
-| `src/ui/platform/wayland/Connection.zig` | socket path, connect, `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
+| `src/ui/platform/wayland/Connection.zig` | socket path, connect, `request` (tuple args), `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
+| `src/ui/platform/wayland/Window.zig` | registry + globals, `wl_surface` with `xdg_toplevel` role, configure/ack, ping/pong, close; tests use a threaded fake compositor |
 | `src/editor/` | swala; leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
