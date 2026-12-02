@@ -1,0 +1,183 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Rasterized glyphs, kept so each one is drawn once instead of every
+//! frame.
+//!
+//! A glyph is cached per (font, glyph, size, subpixel position). Pen
+//! positions are quantized to quarter pixels: four variants per glyph and
+//! size keep text spacing smooth without rasterizing every fraction.
+
+const std = @import("std");
+const Font = @import("Font.zig");
+const Rasterizer = @import("../render/Rasterizer.zig");
+const raster = @import("rasterize.zig");
+
+const GlyphCache = @This();
+
+/// Index of a font added with `addFont`.
+pub const FontId = u16;
+
+gpa: std.mem.Allocator,
+/// Fonts by id. Each still borrows its file data from the caller.
+fonts: std.ArrayList(Font) = .empty,
+map: std.AutoHashMapUnmanaged(Key, ?raster.GlyphBitmap) = .empty,
+/// Scratch canvas shared by all rasterizations.
+rasterizer: ?Rasterizer = null,
+/// Bytes of coverage held, and the most we hold before clearing.
+bytes: usize = 0,
+budget: usize,
+hits: u64 = 0,
+misses: u64 = 0,
+
+const Key = struct {
+    font: FontId,
+    glyph: u16,
+    /// Size in 1/64 px.
+    size: u32,
+    /// Subpixel x offset in quarter pixels, 0..3.
+    quarter: u2,
+};
+
+/// A cached mask and the pixel column its left edge goes at.
+pub const Placed = struct {
+    /// Valid until the next `get` (which may evict).
+    mask: *const raster.GlyphBitmap,
+    x: i32,
+};
+
+pub fn init(gpa: std.mem.Allocator, budget_bytes: usize) GlyphCache {
+    return .{ .gpa = gpa, .budget = budget_bytes };
+}
+
+pub fn deinit(c: *GlyphCache) void {
+    c.clear();
+    c.map.deinit(c.gpa);
+    c.fonts.deinit(c.gpa);
+    if (c.rasterizer) |*r| r.deinit(c.gpa);
+}
+
+pub fn addFont(c: *GlyphCache, font: Font) error{OutOfMemory}!FontId {
+    try c.fonts.append(c.gpa, font);
+    return @intCast(c.fonts.items.len - 1);
+}
+
+/// Number of cached glyphs (including ones without ink).
+pub fn count(c: *const GlyphCache) usize {
+    return c.map.count();
+}
+
+/// The glyph's mask at `size_px` for a pen at `pen_x` pixels, or null for
+/// glyphs without ink. Rasterizes on first use.
+pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) raster.Error!?Placed {
+    // Quarter-pixel subpixel position; .9 rounds up onto the next pixel.
+    const quarters: i64 = @intFromFloat(@round(pen_x * 4));
+    const whole: i32 = @intCast(@divFloor(quarters, 4));
+    const quarter: u2 = @intCast(@mod(quarters, 4));
+    const key: Key = .{ .font = font, .glyph = glyph, .size = @intFromFloat(@round(size_px * 64)), .quarter = quarter };
+
+    if (c.map.getPtr(key)) |entry| {
+        c.hits += 1;
+        return if (entry.*) |*g| .{ .mask = g, .x = whole + g.left } else null;
+    }
+    c.misses += 1;
+
+    if (c.rasterizer == null) c.rasterizer = try Rasterizer.init(c.gpa, 1, 1);
+    var bitmap = try raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, size_px, @as(f32, @floatFromInt(quarter)) / 4);
+    errdefer if (bitmap) |*b| b.deinit(c.gpa);
+    const size = if (bitmap) |b| b.coverage.len else 0;
+    // ponytail: clears everything when full; a re-fill costs one frame of
+    // rasterizing. Switch to LRU eviction if profiles show thrashing.
+    if (c.bytes + size > c.budget) c.clear();
+    const entry = try c.map.getOrPut(c.gpa, key);
+    entry.value_ptr.* = bitmap;
+    c.bytes += size;
+    return if (entry.value_ptr.*) |*g| .{ .mask = g, .x = whole + g.left } else null;
+}
+
+/// Drops every cached glyph (fonts stay).
+pub fn clear(c: *GlyphCache) void {
+    var it = c.map.valueIterator();
+    while (it.next()) |v| if (v.*) |*g| g.deinit(c.gpa);
+    c.map.clearRetainingCapacity();
+    c.bytes = 0;
+}
+
+const testing = std.testing;
+const TestFont = @import("test_font.zig").TestFont;
+
+fn testCache(t: *TestFont, budget: usize) !struct { GlyphCache, FontId } {
+    var c = GlyphCache.init(testing.allocator, budget);
+    const id = try c.addFont(try Font.parse(try t.build(false)));
+    return .{ c, id };
+}
+
+test "a repeated request is a hit" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    const a = (try c.get(id, 1, 10, 3.0)).?;
+    try testing.expectEqual(3, a.x);
+    try testing.expectEqualSlices(u8, &.{255}, a.mask.coverage);
+    _ = try c.get(id, 1, 10, 3.0);
+    try testing.expectEqual(1, c.misses);
+    try testing.expectEqual(1, c.hits);
+}
+
+test "pen positions in the same quarter pixel share an entry" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    _ = try c.get(id, 1, 10, 1.49);
+    _ = try c.get(id, 1, 10, 1.51); // both round to 1.5
+    try testing.expectEqual(1, c.misses);
+    _ = try c.get(id, 1, 10, 1.25);
+    try testing.expectEqual(2, c.misses);
+}
+
+test "a pen just below the next pixel rounds onto it" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    const a = (try c.get(id, 1, 10, 2.9)).?; // quarter 4 = next pixel, offset 0
+    try testing.expectEqual(3, a.x);
+    try testing.expectEqualSlices(u8, &.{255}, a.mask.coverage);
+}
+
+test "glyphs without ink are cached as null" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    try testing.expectEqual(null, try c.get(id, 5, 10, 0));
+    try testing.expectEqual(null, try c.get(id, 5, 10, 0));
+    try testing.expectEqual(1, c.hits);
+}
+
+test "sizes and fonts are separate entries" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    const id2 = try c.addFont(c.fonts.items[id]);
+    _ = try c.get(id, 1, 10, 0);
+    _ = try c.get(id, 1, 20, 0);
+    _ = try c.get(id2, 1, 10, 0);
+    try testing.expectEqual(3, c.misses);
+}
+
+test "going over budget clears the cache and keeps working" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 64); // tiny budget
+    defer c.deinit();
+    _ = try c.get(id, 2, 50, 0); // a few hundred bytes: over budget
+    const a = (try c.get(id, 1, 10, 0)).?;
+    try testing.expectEqualSlices(u8, &.{255}, a.mask.coverage);
+    try testing.expect(c.bytes <= 64);
+    try testing.expectEqual(1, c.count());
+}

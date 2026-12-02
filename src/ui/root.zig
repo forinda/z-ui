@@ -18,4 +18,5 @@ test {
     _ = @import("render/Rasterizer.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/rasterize.zig");
+    _ = @import("font/GlyphCache.zig");
 }
