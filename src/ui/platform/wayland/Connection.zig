@@ -116,13 +116,19 @@ pub fn send(c: *Connection, msg: []const u8, fds: []const linux.fd_t) Error!void
     }
 }
 
+/// A file descriptor argument. It takes no bytes in the message; it is
+/// sent alongside as SCM_RIGHTS ancillary data.
+pub const Fd = struct { fd: linux.fd_t };
+
 /// Encodes and sends one request. `args` is a tuple in protocol order:
-/// `u32` (uint, object, new_id), `i32` (int), `wire.Fixed`, or a string
-/// (`[]const u8` or literal). Non-negative integer literals encode as uint.
-/// An untyped new_id (wl_registry.bind) is just its three parts:
-/// interface string, version, id.
+/// `u32` (uint, object, new_id), `i32` (int), `wire.Fixed`, a string
+/// (`[]const u8` or literal), or `Fd`. Non-negative integer literals
+/// encode as uint. An untyped new_id (wl_registry.bind) is just its three
+/// parts: interface string, version, id.
 pub fn request(c: *Connection, object: u32, opcode: u16, args: anytype) Error!void {
     var buf: [wire.max_message_size]u8 = undefined;
+    var fds: [max_fds]linux.fd_t = undefined;
+    var n_fds: usize = 0;
     var w = wire.Writer.begin(&buf, object, opcode);
     inline for (args) |arg| {
         const T = @TypeOf(arg);
@@ -130,11 +136,15 @@ pub fn request(c: *Connection, object: u32, opcode: u16, args: anytype) Error!vo
             u32, comptime_int => w.uint(arg),
             i32 => w.int(arg),
             wire.Fixed => w.fixed(arg),
+            Fd => {
+                fds[n_fds] = arg.fd;
+                n_fds += 1;
+            },
             []const u8, []u8 => w.string(arg),
             else => if (comptime isStringLiteral(T)) w.string(arg) else @compileError("unsupported argument type " ++ @typeName(T)),
         }
     }
-    try c.send(w.finish(), &.{});
+    try c.send(w.finish(), fds[0..n_fds]);
 }
 
 fn isStringLiteral(comptime T: type) bool {
@@ -308,4 +318,25 @@ test "request encodes a tuple of arguments" {
     r = wire.Reader.init(m2.bytes);
     try std.testing.expectEqual(-1, try r.int());
     try std.testing.expectEqual(1.0, (try r.fixed()).toFloat());
+}
+
+test "request sends Fd arguments out of band" {
+    var sp: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+    var a = Connection.fromFd(sp[0]);
+    defer a.close();
+    var b = Connection.fromFd(sp[1]);
+    defer b.close();
+    var pipe: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    defer _ = linux.close(pipe[0]);
+    defer _ = linux.close(pipe[1]);
+
+    // wl_shm.create_pool(id, fd, size): the fd takes no bytes on the wire
+    try a.request(6, 0, .{ @as(u32, 10), Fd{ .fd = pipe[1] }, @as(i32, 4096) });
+    try b.receive();
+    const m = b.nextMessage().?;
+    try std.testing.expectEqual(16, m.header.size);
+    const fd = b.takeFd().?;
+    _ = linux.close(fd);
 }
