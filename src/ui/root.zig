@@ -5,6 +5,18 @@
 //! zui: the UI framework. Must never import editor code: swala moves to
 //! its own repo once ready and zui stays here as a standalone package.
 
+pub const Ui = @import("core/Ui.zig");
+pub const DrawList = @import("render/DrawList.zig");
+pub const Color = @import("render/color.zig").Color;
+pub const Font = @import("font/Font.zig");
+/// Text measurement and placing text into a draw list.
+pub const text = @import("text/measure.zig");
+/// Linux windowing. Win32 and Cocoa backends join in M6.
+pub const wayland = struct {
+    pub const Connection = @import("platform/wayland/Connection.zig");
+    pub const Window = @import("platform/wayland/Window.zig");
+};
+
 test {
     @import("std").testing.refAllDecls(@This());
 }
