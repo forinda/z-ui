@@ -68,6 +68,30 @@ app code
 Seams (the only interfaces): `Platform` backend, `Renderer` backend.
 Everything else is concrete code.
 
+## Future: AI agents and collaboration (not built yet, designed for now)
+
+swala will support AI editing / agent harnesses and real-time collaboration
+(JetBrains Code With Me / VS Code Live Share style, but simpler to join).
+Neither is built early, but these foundations are cheap now and expensive
+to retrofit:
+
+- **Edits are operations, not mutations.** Every buffer change is an
+  operation with an author (local user, remote peer, agent) and a replica
+  id + Lamport clock, so the buffer can become a CRDT without a rewrite.
+  Undo is per author.
+- **Anchors.** Positions that survive concurrent edits. Needed for remote
+  cursors, AI inline diffs, diagnostics, decorations.
+- **Headless editor core.** Buffer, selections, commands run without UI, so
+  agents, tests and remote peers drive the same model the view renders.
+- **Everything is a named command** with structured arguments. Keybindings,
+  palette, agents and remote peers all invoke the same commands. Exposed
+  later over JSON-RPC (agent protocols such as MCP/ACP, collaboration server).
+- **Proposed edits.** An edit set can be shown as a pending diff
+  (accept/reject) before applying: used by agents and review.
+- **zui requirements:** thread-safe redraw wake (streaming responses,
+  network), per-user coloured cursors/selections, ghost text, inline diff
+  decorations, presence avatars. All fall out of decorations + layers.
+
 ## Left to the builder
 Module/file layout inside `src/`, exact API names, test layout, story order
 within an epic. Roadmap: [`roadmap.md`](roadmap.md).
