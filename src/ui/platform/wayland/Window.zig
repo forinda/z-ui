@@ -10,9 +10,15 @@
 //! read the other. `frame` hands out a free buffer, `present` attaches and
 //! commits it. Wayland shows a surface only once a buffer is committed.
 //!
+//! HiDPI: `width`/`height` are logical (surface coordinates); frames are
+//! drawn in pixels at `scale`. With wp_fractional_scale_v1 + wp_viewporter
+//! the buffer is logical × scale (e.g. 1.5) and the viewport maps it back
+//! to the logical size; otherwise an integer wl_surface buffer scale.
+//!
 //! Protocols: wayland.xml (wl_display, wl_registry, wl_compositor,
 //! wl_surface, wl_shm, wl_shm_pool, wl_buffer), xdg-shell.xml
-//! (xdg_wm_base, xdg_surface, xdg_toplevel).
+//! (xdg_wm_base, xdg_surface, xdg_toplevel), fractional-scale-v1.xml,
+//! viewporter.xml.
 
 const std = @import("std");
 const Connection = @import("Connection.zig");
@@ -41,6 +47,16 @@ const op = struct {
     const surface_attach = 1;
     const surface_damage = 2;
     const surface_frame = 3;
+    const surface_set_buffer_scale = 8;
+    const surface_preferred_buffer_scale = 2; // event, wl_compositor v6
+    const fractional_manager_destroy = 0;
+    const fractional_manager_get_fractional_scale = 1;
+    const fractional_destroy = 0;
+    const fractional_preferred_scale = 0; // event
+    const viewporter_destroy = 0;
+    const viewporter_get_viewport = 1;
+    const viewport_destroy = 0;
+    const viewport_set_destination = 2;
     const surface_commit = 6;
     const surface_damage_buffer = 9; // since wl_compositor v4
     const shm_create_pool = 0;
@@ -69,6 +85,10 @@ compositor: u32 = 0,
 compositor_bound: u32 = 0,
 wm_base: u32 = 0,
 shm: u32 = 0,
+fractional_manager: u32 = 0,
+viewporter: u32 = 0,
+fractional: u32 = 0,
+viewport: u32 = 0,
 surface: u32 = 0,
 xdg_surface: u32 = 0,
 toplevel: u32 = 0,
@@ -80,6 +100,14 @@ height: i32 = 0,
 /// Size from xdg_toplevel.configure, applied at xdg_surface.configure.
 pending_width: i32 = 0,
 pending_height: i32 = 0,
+
+/// Preferred scale in 120ths (120 = 1.0, 180 = 1.5), from
+/// wp_fractional_scale_v1 or 120 × wl_surface.preferred_buffer_scale.
+scale120: u32 = 120,
+/// What the surface was last committed with, to send changes only.
+committed_scale120: u32 = 120,
+committed_width: i32 = 0,
+committed_height: i32 = 0,
 
 pool: Pool = .{},
 buffers: [2]Buffer = .{ .{}, .{} },
@@ -117,8 +145,11 @@ pub const Buffer = struct {
 /// per pixel, 0xAARRGGBB, premultiplied alpha, rows `stride` pixels apart.
 pub const Frame = struct {
     pixels: []u32,
+    /// Size in pixels: the logical window size times `scale`.
     width: i32,
     height: i32,
+    /// Pixels per logical unit. Draw logical coordinates multiplied by it.
+    scale: f32,
     stride: usize,
     /// Index into `Window.buffers`.
     buffer: u1,
@@ -149,10 +180,21 @@ pub fn open(conn: Connection, title: []const u8) Error!Window {
     w.compositor_bound = @min(comp.version, compositor_version);
     w.wm_base = try w.bind(wm, "xdg_wm_base", wm_base_version);
     w.shm = try w.bind(shm, "wl_shm", shm_version);
+    // Fractional scaling needs both; without them we fall back to integer.
+    if (globals.fractional_manager != null and globals.viewporter != null) {
+        w.fractional_manager = try w.bind(globals.fractional_manager.?, "wp_fractional_scale_manager_v1", 1);
+        w.viewporter = try w.bind(globals.viewporter.?, "wp_viewporter", 1);
+    }
 
     // A wl_surface becomes a window by getting the xdg_toplevel role.
     w.surface = c.newId();
     try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
+    if (w.fractional_manager != 0) {
+        w.fractional = c.newId();
+        try c.request(w.fractional_manager, op.fractional_manager_get_fractional_scale, .{ w.fractional, w.surface });
+        w.viewport = c.newId();
+        try c.request(w.viewporter, op.viewporter_get_viewport, .{ w.viewport, w.surface });
+    }
     w.xdg_surface = c.newId();
     try c.request(w.wm_base, op.wm_base_get_xdg_surface, .{ w.xdg_surface, w.surface });
     w.toplevel = c.newId();
@@ -172,6 +214,10 @@ pub fn close(w: *Window) void {
     const c = &w.conn;
     w.destroyPool();
     // Best effort: the compositor may already be gone.
+    if (w.viewport != 0) c.request(w.viewport, op.viewport_destroy, .{}) catch {};
+    if (w.fractional != 0) c.request(w.fractional, op.fractional_destroy, .{}) catch {};
+    if (w.viewporter != 0) c.request(w.viewporter, op.viewporter_destroy, .{}) catch {};
+    if (w.fractional_manager != 0) c.request(w.fractional_manager, op.fractional_manager_destroy, .{}) catch {};
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
     if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
@@ -183,17 +229,32 @@ pub fn close(w: *Window) void {
 /// Blocks (dispatching events) while the compositor holds both buffers.
 /// Contents are whatever was drawn into that buffer last time.
 pub fn frame(w: *Window) Error!Frame {
-    if (w.pool.width != w.width or w.pool.height != w.height) try w.createPool();
+    const pw = w.pixelSize(w.width);
+    const ph = w.pixelSize(w.height);
+    if (w.pool.width != pw or w.pool.height != ph) try w.createPool(pw, ph);
     while (true) {
         for (&w.buffers, 0..) |*b, i| {
             if (b.busy) continue;
-            const stride: usize = @intCast(w.width);
-            const len = stride * @as(usize, @intCast(w.height));
+            const stride: usize = @intCast(pw);
+            const len = stride * @as(usize, @intCast(ph));
             const words: [*]u32 = @ptrCast(@alignCast(w.pool.mem.ptr + b.offset));
-            return .{ .pixels = words[0..len], .width = w.width, .height = w.height, .stride = stride, .buffer = @intCast(i) };
+            return .{
+                .pixels = words[0..len],
+                .width = pw,
+                .height = ph,
+                .scale = @as(f32, @floatFromInt(w.scale120)) / 120.0,
+                .stride = stride,
+                .buffer = @intCast(i),
+            };
         }
         try w.dispatch();
     }
+}
+
+/// Logical length to pixels at the current scale, rounded half away from
+/// zero as fractional-scale-v1 specifies.
+fn pixelSize(w: *const Window, logical: i32) i32 {
+    return @intCast((@as(u32, @intCast(logical)) * w.scale120 + 60) / 120);
 }
 
 /// True when the compositor is ready for a new frame: the frame callback
@@ -234,6 +295,17 @@ pub fn present(w: *Window, f: Frame) Error!void {
         w.frame_callback = c.newId();
         try c.request(w.surface, op.surface_frame, .{w.frame_callback});
     }
+    // Scale state is double-buffered: it applies with this commit.
+    if (w.viewport != 0) {
+        if (w.committed_width != w.width or w.committed_height != w.height) {
+            try c.request(w.viewport, op.viewport_set_destination, .{ w.width, w.height });
+        }
+    } else if (w.committed_scale120 != w.scale120) {
+        try c.request(w.surface, op.surface_set_buffer_scale, .{@as(i32, @intCast(w.scale120 / 120))});
+    }
+    w.committed_scale120 = w.scale120;
+    w.committed_width = w.width;
+    w.committed_height = w.height;
     try c.request(w.surface, op.surface_attach, .{ b.id, @as(i32, 0), @as(i32, 0) });
     // ponytail: damages the whole buffer. Pass dirty rects once the
     // renderer tracks them (E2 dirty-rectangle story).
@@ -247,10 +319,10 @@ pub fn present(w: *Window, f: Frame) Error!void {
 }
 
 /// (Re)creates the shared memory pool and both buffers at the window size.
-fn createPool(w: *Window) Error!void {
+fn createPool(w: *Window, width: i32, height: i32) Error!void {
     w.destroyPool();
-    const stride = @as(usize, @intCast(w.width)) * 4;
-    const buffer_size = stride * @as(usize, @intCast(w.height));
+    const stride = @as(usize, @intCast(width)) * 4;
+    const buffer_size = stride * @as(usize, @intCast(height));
     const size = buffer_size * w.buffers.len;
 
     // An anonymous in-memory file both sides can map.
@@ -261,14 +333,14 @@ fn createPool(w: *Window) Error!void {
     w.pool = .{
         .id = w.conn.newId(),
         .mem = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(addr))[0..size],
-        .width = w.width,
-        .height = w.height,
+        .width = width,
+        .height = height,
     };
     try w.conn.request(w.shm, op.shm_create_pool, .{ w.pool.id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(size)) });
     for (&w.buffers, 0..) |*b, i| {
         b.* = .{ .id = w.conn.newId(), .offset = buffer_size * i };
         try w.conn.request(w.pool.id, op.shm_pool_create_buffer, .{
-            b.id, @as(i32, @intCast(b.offset)), w.width, w.height,
+            b.id, @as(i32, @intCast(b.offset)), width, height,
             @as(i32, @intCast(stride)), @as(u32, 0), // format 0 = argb8888, always supported
         });
     }
@@ -305,6 +377,8 @@ const Globals = struct {
     compositor: ?Global = null,
     wm_base: ?Global = null,
     shm: ?Global = null,
+    fractional_manager: ?Global = null,
+    viewporter: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -348,8 +422,15 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wl_compositor")) globals.compositor = g;
         if (std.mem.eql(u8, interface, "xdg_wm_base")) globals.wm_base = g;
         if (std.mem.eql(u8, interface, "wl_shm")) globals.shm = g;
+        if (std.mem.eql(u8, interface, "wp_fractional_scale_manager_v1")) globals.fractional_manager = g;
+        if (std.mem.eql(u8, interface, "wp_viewporter")) globals.viewporter = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
+    } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
+        w.scale120 = try r.uint();
+    } else if (obj == w.surface and opcode == op.surface_preferred_buffer_scale) {
+        // Integer fallback; fractional scale wins when available.
+        if (w.fractional == 0) w.scale120 = @as(u32, @intCast(@max(1, try r.int()))) * 120;
     } else if (obj == w.frame_callback and opcode == op.callback_done) {
         w.frame_callback = 0;
     } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
@@ -387,9 +468,20 @@ const Fake = struct {
     thread: std.Thread = undefined,
     with_wm_base: bool = true,
     error_on_registry: bool = false,
+    /// Advertise wp_fractional_scale_manager_v1 + wp_viewporter and send
+    /// this preferred scale (120ths) once asked. 0 = not advertised.
+    fractional_scale: u32 = 0,
+    /// Send wl_surface.preferred_buffer_scale with this value. 0 = don't.
+    buffer_scale: i32 = 0,
     log: [64][64]u8 = undefined,
     log_len: usize = 0,
     // Ids learned from the client's requests.
+    compositor: u32 = 0,
+    wm_base: u32 = 0,
+    shm: u32 = 0,
+    fractional_manager: u32 = 0,
+    viewporter: u32 = 0,
+    viewport: u32 = 0,
     surface: u32 = 0,
     xdg_surface: u32 = 0,
     toplevel: u32 = 0,
@@ -442,17 +534,37 @@ const Fake = struct {
                 try f.server.request(registry, 0, .{ @as(u32, 2), "wl_seat", 9 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
+                if (f.fractional_scale != 0) {
+                    try f.server.request(registry, 0, .{ @as(u32, 5), "wp_fractional_scale_manager_v1", 1 });
+                    try f.server.request(registry, 0, .{ @as(u32, 6), "wp_viewporter", 1 });
+                }
             } else if (obj == 1 and opcode == 0) { // sync
                 try f.server.request(try r.uint(), 0, .{@as(u32, 0)});
-            } else if (opcode == 0 and f.surface == 0 and m.header.size == 12 and obj == 4) { // compositor.create_surface
+            } else if (obj == 2 and opcode == 0) { // registry.bind(name, interface, version, id)
+                _ = try r.uint();
+                const interface = (try r.string()).?;
+                _ = try r.uint();
+                const id = try r.uint();
+                if (std.mem.eql(u8, interface, "wl_compositor")) f.compositor = id;
+                if (std.mem.eql(u8, interface, "xdg_wm_base")) f.wm_base = id;
+                if (std.mem.eql(u8, interface, "wl_shm")) f.shm = id;
+                if (std.mem.eql(u8, interface, "wp_fractional_scale_manager_v1")) f.fractional_manager = id;
+                if (std.mem.eql(u8, interface, "wp_viewporter")) f.viewporter = id;
+            } else if (obj == f.compositor and opcode == 0) { // create_surface
                 f.surface = try r.uint();
-            } else if (opcode == 2 and obj == 5) { // wm_base.get_xdg_surface
+                if (f.buffer_scale != 0) try f.server.request(f.surface, 2, .{f.buffer_scale}); // preferred_buffer_scale
+            } else if (obj == f.fractional_manager and opcode == 1) { // get_fractional_scale(id, surface)
+                try f.server.request(try r.uint(), 0, .{f.fractional_scale}); // preferred_scale
+            } else if (obj == f.viewporter and opcode == 1) { // get_viewport(id, surface)
+                f.viewport = try r.uint();
+            } else if (opcode == 2 and obj == f.wm_base) { // get_xdg_surface
                 f.xdg_surface = try r.uint();
             } else if (opcode == 1 and obj == f.xdg_surface) { // get_toplevel
                 f.toplevel = try r.uint();
-            } else if (opcode == 0 and obj == 6) { // wl_shm.create_pool(id, fd, size)
+            } else if (opcode == 0 and obj == f.shm) { // wl_shm.create_pool(id, fd, size)
                 _ = try r.uint();
                 f.pool_size = @intCast(try r.int());
+                if (f.pool_fd >= 0) _ = linux.close(f.pool_fd); // keep only the latest pool
                 f.pool_fd = f.server.takeFd().?;
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
                 f.configure_sent = true;
@@ -642,6 +754,62 @@ test "wait times out when the compositor is quiet" {
     try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
     try testing.expect(try w.wait(1000));
     try testing.expect(w.should_close);
+    w.close();
+    f.join();
+}
+
+test "fractional scale draws a larger buffer and maps it back with a viewport" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .fractional_scale = 180 }; // 1.5x
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(f.client, "t");
+    try testing.expectEqual(64, w.width); // logical size is unchanged
+    const fr = try w.frame();
+    try testing.expectEqual(96, fr.width);
+    try testing.expectEqual(48, fr.height);
+    try testing.expectEqual(1.5, fr.scale);
+    try w.present(fr);
+    w.close();
+    f.join();
+
+    // set_destination(logical size) on the viewport before the commit.
+    const at = f.find(0, f.viewport, 2).?;
+    var r = try f.logged(at, f.viewport, 2);
+    try testing.expectEqual(64, try r.int());
+    try testing.expectEqual(32, try r.int());
+    try testing.expect(f.find(at, f.surface, 6) != null);
+}
+
+test "integer buffer scale doubles the buffer and sets buffer scale" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .buffer_scale = 2 };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(f.client, "t");
+    const fr = try w.frame();
+    try testing.expectEqual(128, fr.width);
+    try testing.expectEqual(64, fr.height);
+    try testing.expectEqual(2.0, fr.scale);
+    try w.present(fr);
+    w.close();
+    f.join();
+    const at = f.find(0, f.surface, 8).?; // set_buffer_scale
+    var r = try f.logged(at, f.surface, 8);
+    try testing.expectEqual(2, try r.int());
+}
+
+test "a new configure size resizes the next frame" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(f.client, "t");
+    try w.present(try w.frame());
+    try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
+    try f.server.request(f.xdg_surface, 0, .{@as(u32, 43)}); // xdg_surface.configure
+    while (w.width != 100) _ = try w.wait(1000);
+    const fr = try w.frame();
+    try testing.expectEqual(100, fr.width);
+    try testing.expectEqual(50, fr.height);
+    try testing.expectEqual(100 * 50, fr.pixels.len);
     w.close();
     f.join();
 }
