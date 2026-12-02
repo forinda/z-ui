@@ -27,4 +27,5 @@ test {
     _ = @import("text/utf8.zig");
     _ = @import("text/grapheme.zig");
     _ = @import("text/measure.zig");
+    _ = @import("core/Ui.zig");
 }
