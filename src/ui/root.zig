@@ -26,4 +26,5 @@ test {
     _ = @import("font/GlyphCache.zig");
     _ = @import("text/utf8.zig");
     _ = @import("text/grapheme.zig");
+    _ = @import("text/measure.zig");
 }
