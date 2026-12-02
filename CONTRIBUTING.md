@@ -29,6 +29,7 @@ zig fmt src build.zig
 |---|---|
 | `src/ui/` | zui, the framework. Never imports `src/editor/` |
 | `src/ui/platform/wayland/` | Wayland client from scratch: `wire.zig` (wire format), `Connection.zig` (socket, fd passing), `Window.zig` (toplevel window) |
+| `src/ui/render/` | software renderer: `color.zig` (colors, sRGB), `Bitmap.zig` (pixel buffer, blending) |
 | `src/editor/` | swala, the editor built on zui; moves to its own repo once ready |
 | `docs/` | `design.md` (decisions, why, background and references), `roadmap.md` (epics and milestones) |
 

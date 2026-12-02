@@ -1,0 +1,96 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Colors and the sRGB transfer function.
+//!
+//! Colors are given in sRGB, the encoding screens and color pickers use,
+//! with straight (not premultiplied) alpha. Blending happens in linear
+//! light: sRGB values are decoded to linear intensity, mixed, and encoded
+//! again. Mixing encoded values directly makes edges and text look too
+//! dark (50% white over black would come out at 128 instead of 188).
+//!
+//! Spec: IEC 61966-2-1 (sRGB), https://en.wikipedia.org/wiki/SRGB#Transfer_function_(%22gamma%22)
+
+const std = @import("std");
+
+/// A color in sRGB with straight (not premultiplied) alpha.
+pub const Color = struct {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8 = 255,
+
+    pub const transparent: Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+
+    /// Opaque color from 0xRRGGBB, the way CSS and themes write it.
+    pub fn hex(rgb: u24) Color {
+        return .{ .r = @truncate(rgb >> 16), .g = @truncate(rgb >> 8), .b = @truncate(rgb) };
+    }
+
+    /// Color with alpha from 0xRRGGBBAA.
+    pub fn hexa(rgba: u32) Color {
+        return .{ .r = @truncate(rgba >> 24), .g = @truncate(rgba >> 16), .b = @truncate(rgba >> 8), .a = @truncate(rgba) };
+    }
+};
+
+/// Linear light is stored as 0..linear_max (16 bits). Eight bits are not
+/// enough: dark sRGB values are closer together than 1/255 in linear.
+pub const Linear = u16;
+pub const linear_max: Linear = std.math.maxInt(Linear);
+
+/// sRGB-encoded 0..255 to linear light.
+pub fn decode(v: u8) Linear {
+    return decode_table[v];
+}
+
+/// Linear light to sRGB-encoded 0..255 (nearest).
+pub fn encode(l: Linear) u8 {
+    return encode_table[l >> encode_shift];
+}
+
+// ponytail: 4096-entry encode table indexed by the top 12 bits. Exact for
+// every 8-bit round trip (tested); switch to a full 64K table if gradients
+// in very dark tones ever band.
+const encode_shift = 4;
+
+const decode_table: [256]Linear = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var t: [256]Linear = undefined;
+    for (&t, 0..) |*e, i| {
+        const v = @as(f64, @floatFromInt(i)) / 255.0;
+        const l = if (v <= 0.04045) v / 12.92 else std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
+        e.* = @intFromFloat(@round(l * linear_max));
+    }
+    break :blk t;
+};
+
+const encode_table: [1 << (16 - encode_shift)]u8 = blk: {
+    @setEvalBranchQuota(20_000_000);
+    var t: [1 << (16 - encode_shift)]u8 = undefined;
+    for (&t, 0..) |*e, i| {
+        // Middle of the range of linear values that share this index.
+        const l = (@as(f64, @floatFromInt(i)) + 0.5) * (1 << encode_shift) / linear_max;
+        const v = if (l <= 0.0031308) l * 12.92 else 1.055 * std.math.pow(f64, l, 1.0 / 2.4) - 0.055;
+        e.* = @intFromFloat(@round(@min(v, 1.0) * 255.0));
+    }
+    break :blk t;
+};
+
+test "hex parses 0xRRGGBB as opaque and 0xRRGGBBAA with alpha" {
+    try std.testing.expectEqual(Color{ .r = 0x1e, .g = 0x2f, .b = 0x3a, .a = 255 }, Color.hex(0x1e2f3a));
+    try std.testing.expectEqual(Color{ .r = 0x1e, .g = 0x2f, .b = 0x3a, .a = 0x80 }, Color.hexa(0x1e2f3a80));
+}
+
+test "sRGB decode and encode round trip every value" {
+    for (0..256) |i| {
+        const v: u8 = @intCast(i);
+        try std.testing.expectEqual(v, encode(decode(v)));
+    }
+}
+
+test "transfer function anchors" {
+    try std.testing.expectEqual(0, decode(0));
+    try std.testing.expectEqual(linear_max, decode(255));
+    try std.testing.expectEqual(14146, decode(128)); // sRGB 128 is 21.6% linear light
+}

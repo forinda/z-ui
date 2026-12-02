@@ -13,4 +13,6 @@ test {
     _ = @import("platform/wayland/wire.zig");
     _ = @import("platform/wayland/Connection.zig");
     _ = @import("platform/wayland/Window.zig");
+    _ = @import("render/color.zig");
+    _ = @import("render/Bitmap.zig");
 }
