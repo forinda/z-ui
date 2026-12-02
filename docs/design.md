@@ -1,0 +1,65 @@
+# z-ui design
+
+Status: draft, 2026-12-02. Research behind it: [`research/`](../research/README.md).
+
+## Intent
+
+A lean, composable, cross-platform desktop UI framework written in Zig,
+built from the ground up. First real consumer: a fast, VS Code–class text
+editor without Electron's weight.
+
+Why from scratch: the author wants to understand how every layer works and
+binds together, and to be able to build and maintain it alone. Learning and
+control beat time-to-market.
+
+## Goals
+- Runs natively on Linux (Wayland), Windows, macOS from one codebase.
+- Small, readable code: each layer understandable in an afternoon.
+- Composable widgets: a widget is a plain function; bigger widgets call smaller ones.
+- Fast enough for an editor: idle at ~0% CPU, smooth scroll, instant input.
+- Documented: autodoc API reference + "how it works" notes per layer.
+
+## Non-goals (for now)
+- Native OS look (we draw everything ourselves).
+- Complex-script shaping (Arabic, Indic), colour emoji, bidi.
+- GPU rendering (later epic), WebAssembly (later epic), mobile.
+
+## Anti-goals
+- Pulling in C/Rust libraries to skip understanding. Exception: tree-sitter.
+- Framework-shaped bloat: retained object trees, callbacks everywhere, vtables
+  except at OS/renderer seams.
+
+## Constraints
+- Zig 0.17. Only OS-provided interfaces are used: Wayland wire protocol over a
+  Unix socket (no libwayland), Win32/GDI, Cocoa via the Objective-C runtime.
+- Only third-party C dependency allowed: tree-sitter (editor, later).
+- License: MPL-2.0 (file-level copyleft, notices must be kept, commercial use allowed).
+
+## Approaches considered
+
+| Area | Options | Picked | Why |
+|------|---------|--------|-----|
+| Platform | SDL3 + C libs / pure Zig per OS | **Pure Zig per OS** | Understanding and control |
+| Text | Own font engine / OS text APIs | **Own font engine** | Same look everywhere; Linux has no pure OS option |
+| Pixels | Software first / OpenGL first / Vulkan first | **Software first** | Shares the coverage rasterizer with fonts; ~200 lines to first pixels; GPU later behind the same draw list |
+| UI model | Retained / immediate / hybrid | **Hybrid** | Immediate-style API, state kept by stable ID, per-frame arena |
+
+## Architecture
+
+```
+app code
+  └─ widgets        (plain functions)
+      └─ ui core    (frame, IDs, state store, input routing, focus, layout, theme)
+          ├─ text   (UTF-8, segmentation, line layout, hit testing)
+          │   └─ font (TrueType/OpenType parse, rasterize, shape, glyph cache)
+          └─ draw list (rects, rounded rects, glyphs, images, clips)
+              └─ renderer: software (now) | GPU (later)
+                  └─ platform: wayland | win32 | cocoa  (window, input, IME, clipboard, present)
+```
+
+Seams (the only interfaces): `Platform` backend, `Renderer` backend.
+Everything else is concrete code.
+
+## Left to the builder
+Module/file layout inside `src/`, exact API names, test layout, story order
+within an epic. Roadmap: [`roadmap.md`](roadmap.md).
