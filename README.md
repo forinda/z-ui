@@ -1,12 +1,12 @@
 # z-ui
 
 A lean, composable, cross-platform desktop UI framework in Zig — built from
-the ground up, driven by a code editor built on top of it.
+the ground up, driven by **swala**, a code editor built on top of it.
 
 > Status: early design. Nothing usable yet. Progress is tracked in
 > [milestones](../../milestones) and [issues](../../issues) (epics and stories).
 
-The framework (`zui`, `src/ui/`) and the editor (`src/editor/`) live
+The framework (`zui`, `src/ui/`) and swala (`src/editor/`) live
 together until the framework is stable, then `zui` moves to its own repo.
 
 ## Why
@@ -29,7 +29,7 @@ Everything is written in Zig and talks directly to the OS:
 docs/       design and roadmap
 research/   background research (prior art, platforms, text, layout)
 src/ui/     zui framework (never imports editor code)
-src/editor/ the editor app
+src/editor/ swala, the editor app
 ```
 
 ## Build
@@ -38,7 +38,7 @@ Requires Zig 0.17.
 
 ```sh
 zig build test   # run tests
-zig build run    # run the editor
+zig build run    # run swala
 zig build docs   # API docs into zig-out/docs (once E0 lands)
 ```
 

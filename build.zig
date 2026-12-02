@@ -11,9 +11,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // The editor app, built on zui.
+    // swala: the editor app, built on zui.
     const editor = b.addExecutable(.{
-        .name = "z-ui-editor",
+        .name = "swala",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/editor/main.zig"),
             .target = target,
@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(editor);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
-    b.step("run", "Run the editor").dependOn(&run.step);
+    b.step("run", "Run swala").dependOn(&run.step);
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = zui })).step);

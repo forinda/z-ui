@@ -8,7 +8,7 @@ A lean, composable, cross-platform desktop UI framework written in Zig,
 built from the ground up. First real consumer: a fast, VS Code–class text
 editor without Electron's weight.
 
-**Editor-first.** The editor is the product that drives the framework: every
+**Editor-first.** The editor, **swala**, is the product that drives the framework: every
 milestone ends in something usable in the editor. The framework (`zui`,
 `src/ui/`) lives in the same repo as a separate Zig module that never imports
 editor code (`src/editor/`). Once stable it is extracted to its own repo
