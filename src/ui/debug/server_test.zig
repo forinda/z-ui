@@ -412,3 +412,19 @@ test "a client whose unread replies pile up past the limit is dropped" {
     try s.run();
     for (s.server.clients) |c| try testing.expectEqual(null, c);
 }
+
+test "a client done sending, its reply waiting for room, leaves nothing pending: the loop sleeps" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    s.w.close();
+    s.w = try .open(testing.allocator, 600, 600, 1); // a screenshot far bigger than the socket's buffer
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\"}");
+    _ = linux.shutdown(s.client, linux.SHUT.WR); // as `nc -N` or `echo … |` do
+    try s.run();
+    try testing.expect(!s.server.pending(&s.w, 0)); // nothing to do until the client reads
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try drain(&s, &out, 1);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"png\"") != null);
+}

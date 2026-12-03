@@ -216,7 +216,9 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, queued: 
 pub fn pending(s: *const Server, window: anytype, queued: usize) bool {
     for (s.clients, 0..) |slot, i| if (slot) |c| {
         if (s.isWaiting(i)) continue;
-        if (c.eof) return true;
+        // Closed and all answered: to let go of. Replies still waiting
+        // for room wait for epoll (EPOLLOUT), not a busy loop.
+        if (c.eof and c.unsent() == 0) return true;
         if (std.mem.indexOfScalar(u8, c.buf.items, '\n') != null and roomFor(window, queued)) return true;
     };
     return false;
