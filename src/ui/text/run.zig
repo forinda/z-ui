@@ -78,6 +78,26 @@ pub fn draw(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y:
     }
 }
 
+/// `draw`, but only the glyphs whose box (pen to pen + advance) reaches
+/// into `left`..`right`, and the zero-advance marks on them: text
+/// scrolled past a view's edges costs no draw commands.
+pub fn drawSpan(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color, left: f32, right: f32) error{OutOfMemory}!void {
+    // A zero-advance glyph (a combining mark) sits at its base's end and
+    // inks over the base: it is drawn exactly when its base is.
+    var base_drawn = false;
+    for (run.glyphs) |g| {
+        const at = x + g.x;
+        if (g.advance == 0) {
+            if (!base_drawn) continue;
+        } else {
+            if (at >= right) break; // glyphs go left to right
+            base_drawn = at + g.advance > left;
+            if (!base_drawn) continue;
+        }
+        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at, .y = y, .color = color } });
+    }
+}
+
 /// Runs kept across frames, keyed by text, size and faces.
 pub const Cache = struct {
     gpa: std.mem.Allocator,
@@ -193,6 +213,23 @@ test "a run places each code point's glyph and remembers its byte" {
     const empty = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "", 10);
     try testing.expectEqual(0, empty.glyphs.len);
     try testing.expectEqual(0, empty.width);
+}
+
+test "drawSpan draws only the glyphs that reach into the span" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "A\u{e9}B", 10);
+    defer testing.allocator.free(run.glyphs);
+    // At pen 100: A covers 100..106, é 106..111, B 111..117.
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    for ([_][2]f32{ .{ 105, 112 }, .{ 107, 110 }, .{ 106, 111 }, .{ 0, 100 }, .{ 117, 200 }, .{ 0, 1000 } }, [_][]const u16{ &.{ 1, 0, 2 }, &.{0}, &.{0}, &.{}, &.{}, &.{ 1, 0, 2 } }) |span, want| {
+        list.commands.clearRetainingCapacity();
+        try drawSpan(&list, testing.allocator, &run, 100, 20, Color.hex(0xffffff), span[0], span[1]);
+        try testing.expectEqual(want.len, list.commands.items.len);
+        for (list.commands.items, want) |c, glyph| try testing.expectEqual(glyph, c.glyph.glyph);
+    }
 }
 
 test "drawing a run gives the same commands as drawing the text" {
