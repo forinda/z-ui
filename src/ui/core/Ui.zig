@@ -25,7 +25,8 @@ const GlyphCache = @import("../font/GlyphCache.zig");
 // ponytail: Wayland only; becomes the platform seam when Win32 and Cocoa
 // arrive (M6).
 const Window = @import("../platform/wayland/Window.zig");
-const Event = @import("../platform/event.zig").Event;
+const event = @import("../platform/event.zig");
+const Event = event.Event;
 
 const Ui = @This();
 
@@ -35,8 +36,8 @@ arena: std.heap.ArenaAllocator,
 glyphs: GlyphCache,
 /// Scratch canvas for shapes, created on first render.
 rasterizer: ?Rasterizer = null,
-/// Events for the next frame (`addEvent`).
-pending: std.ArrayList(Event) = .empty,
+/// Events for the next frame (`addEvent`): bounded, motion merged.
+pending: event.Queue = .{},
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -69,12 +70,11 @@ pub fn deinit(ui: *Ui) void {
     ui.arena.deinit();
     ui.glyphs.deinit();
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
-    ui.pending.deinit(ui.gpa);
 }
 
 /// Hands `e` to the next frame (`Frame.events`).
-pub fn addEvent(ui: *Ui, e: Event) error{OutOfMemory}!void {
-    try ui.pending.append(ui.gpa, e);
+pub fn addEvent(ui: *Ui, e: Event) void {
+    ui.pending.push(e);
 }
 
 /// Draws a built frame into `target`.
@@ -89,13 +89,25 @@ pub fn render(ui: *Ui, f: *const Frame, target: *Bitmap) software.Error!void {
 pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: anytype) !void {
     const log = std.log.scoped(.core);
     var dirty = true;
-    while (!window.should_close) {
+    while (true) {
         // Every event gets a frame for now (resize included); widgets
         // will say whether an event changed anything once they exist.
+        var closing = false;
         while (window.nextEvent()) |e| {
-            log.debug("event {any}", .{e});
-            try ui.addEvent(e);
+            log.debug("event {f}", .{e});
+            ui.addEvent(e);
             dirty = true;
+            if (e == .close) closing = true;
+        }
+        if (closing) {
+            // The app sees `close` in one last frame, built but not shown
+            // (the window may be hidden and never get a frame callback).
+            // ponytail: the app can't keep the window open yet ("save
+            // changes?"); add a way to veto when swala needs it.
+            const size = window.reported_size;
+            var f = try ui.begin(@floatFromInt(size.width), @floatFromInt(size.height), size.scale);
+            try build(ctx, &f);
+            return;
         }
         if (dirty and window.canDraw()) {
             const hits = ui.glyphs.hits;
@@ -104,7 +116,7 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
             // is off (~100 ns); gate on the log level if that ever shows.
             const px = try window.frame();
             const t0: std.Io.Timestamp = .now(io, .awake);
-            var f = ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
+            var f = try ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
             try build(ctx, &f);
             const t1: std.Io.Timestamp = .now(io, .awake);
             var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
@@ -131,27 +143,39 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 
 /// Starts a frame `width` × `height` pixels at `scale`, discarding the
 /// previous frame's memory but keeping its capacity.
-pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) Frame {
+pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Frame {
     _ = ui.arena.reset(.retain_capacity);
     const arena = ui.arena.allocator();
-    // The frame keeps its own copy; pending starts over for the next one.
-    // On OOM the events are kept for the frame after.
-    const events = arena.dupe(Event, ui.pending.items) catch &.{};
-    if (events.len == ui.pending.items.len) ui.pending.clearRetainingCapacity();
+    // The frame gets the pending events; pending starts over.
+    const events = try arena.alloc(Event, ui.pending.len);
+    for (events) |*e| e.* = ui.pending.pop().?;
     return .{ .arena = arena, .width = width, .height = height, .scale = scale, .events = events };
 }
 
 const testing = std.testing;
 
+test "pending events merge motion and stay bounded" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.addEvent(.{ .pointer_motion = .{ .x = 1, .y = 1 } });
+    ui.addEvent(.{ .pointer_motion = .{ .x = 3, .y = 4 } });
+    for (0..1000) |_| ui.addEvent(.close);
+    const f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(@import("../platform/event.zig").Queue.capacity, f.events.len);
+    try testing.expectEqual(Event.close, f.events[0]);
+}
+
 test "events reach the next frame, once" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
-    try ui.addEvent(.close);
-    try ui.addEvent(.{ .pointer_motion = .{ .x = 1, .y = 2 } });
-    const f = ui.begin(10, 10, 1);
+    ui.addEvent(.close);
+    ui.addEvent(.{ .pointer_motion = .{ .x = 1, .y = 2 } });
+    ui.addEvent(.{ .pointer_motion = .{ .x = 3, .y = 4 } });
+    const f = try ui.begin(10, 10, 1);
     try testing.expectEqual(2, f.events.len);
     try testing.expectEqual(Event.close, f.events[0]);
-    try testing.expectEqual(0, ui.begin(10, 10, 1).events.len);
+    try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, f.events[1].pointer_motion);
+    try testing.expectEqual(0, (try ui.begin(10, 10, 1)).events.len);
 }
 
 test "steady-state frames allocate nothing" {
@@ -160,7 +184,7 @@ test "steady-state frames allocate nothing" {
     defer ui.deinit();
     var after_warmup: usize = 0;
     for (0..50) |i| {
-        var f = ui.begin(800, 600, 1);
+        var f = try ui.begin(800, 600, 1);
         for (0..1000) |_| try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = 0, .g = 0, .b = 0 } } });
         _ = try f.arena.alloc(u8, 3000); // widget scratch
         if (i == 2) after_warmup = counting.allocations;
@@ -171,9 +195,9 @@ test "steady-state frames allocate nothing" {
 test "a frame carries its size and starts empty" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
-    var f = ui.begin(800, 600, 1.5);
+    var f = try ui.begin(800, 600, 1.5);
     try f.add(.pop_clip);
-    f = ui.begin(800, 600, 1.5);
+    f = try ui.begin(800, 600, 1.5);
     try testing.expectEqual(0, f.list.commands.items.len);
     try testing.expectEqual(1.5, f.scale);
     try testing.expectEqual(800, f.width);
@@ -182,7 +206,7 @@ test "a frame carries its size and starts empty" {
 test "render draws a built frame into a bitmap" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
-    var f = ui.begin(4, 2, 1);
+    var f = try ui.begin(4, 2, 1);
     try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .color = Color.hex(0x000000) } });
     try f.add(.{ .rect = .{ .rect = .{ .x = 1, .y = 0, .w = 2, .h = 1 }, .color = Color.hex(0xffffff), .radius = 0 } });
     var px: [8]u32 = @splat(0x12345678);

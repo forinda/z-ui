@@ -133,8 +133,6 @@ pool: Pool = .{},
 buffers: [2]Buffer = .{ .{}, .{} },
 /// Set once the compositor sent xdg_surface.configure and we acked it.
 configured: bool = false,
-/// The user asked to close the window (xdg_toplevel.close).
-should_close: bool = false,
 // ponytail: the first seat only; multi-seat setups are rare on desktops.
 seat: u32 = 0,
 /// Bound wl_seat version (wl_pointer has the same).
@@ -190,6 +188,19 @@ pub const Frame = struct {
     /// Index into `Window.buffers`.
     buffer: u1,
 };
+
+/// Largest buffer side in pixels: sizes and scales from the compositor
+/// are clamped so two ARGB buffers of this size still fit the i32 pool
+/// size wl_shm takes.
+pub const max_pixels = 16383;
+comptime {
+    std.debug.assert(2 * max_pixels * max_pixels * 4 <= std.math.maxInt(i32));
+}
+
+/// Scales outside 1/4x to 8x (in 120ths) are clamped.
+fn clampScale(scale120: u64) u32 {
+    return @intCast(std.math.clamp(scale120, 30, 960));
+}
 
 pub const default_width = 800;
 pub const default_height = 600;
@@ -296,7 +307,7 @@ pub fn frame(w: *Window) Error!Frame {
 /// Logical length to pixels at the current scale, rounded half away from
 /// zero as fractional-scale-v1 specifies.
 fn pixelSize(w: *const Window, logical: i32) i32 {
-    return @intCast((@as(u32, @intCast(logical)) * w.scale120 + 60) / 120);
+    return @intCast(@min(max_pixels, (@as(u64, @intCast(logical)) * w.scale120 + 60) / 120));
 }
 
 /// Queues `e` as if the compositor had sent it: tests and the debug
@@ -565,11 +576,11 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
-        w.scale120 = try r.uint();
+        w.scale120 = clampScale(try r.uint());
         w.noteSize();
     } else if (obj == w.surface and opcode == op.surface_preferred_buffer_scale) {
         // Integer fallback; fractional scale wins when available.
-        if (w.fractional == 0) w.scale120 = @as(u32, @intCast(@max(1, try r.int()))) * 120;
+        if (w.fractional == 0) w.scale120 = clampScale(@as(u64, @intCast(@max(1, try r.int()))) * 120);
         w.noteSize();
     } else if (obj == w.frame_callback and opcode == op.callback_done) {
         w.frame_callback = 0;
@@ -581,11 +592,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.pending_width = try r.int();
         w.pending_height = try r.int();
     } else if (obj == w.toplevel and opcode == op.toplevel_close) {
-        w.should_close = true;
         w.events.push(.close);
     } else if (obj == w.xdg_surface and opcode == op.xdg_surface_configure) {
-        if (w.pending_width > 0) w.width = w.pending_width;
-        if (w.pending_height > 0) w.height = w.pending_height;
+        if (w.pending_width > 0) w.width = @min(w.pending_width, max_pixels);
+        if (w.pending_height > 0) w.height = @min(w.pending_height, max_pixels);
         // 0 means "you choose": keep the size we have, the default at first.
         if (w.width == 0) w.width = default_width;
         if (w.height == 0) w.height = default_height;
@@ -807,14 +817,14 @@ test "ping is answered with pong" {
     try testing.expectEqual(99, try r.uint());
 }
 
-test "toplevel close sets should_close" {
+test "toplevel close is an event; the window stays open" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     var w = try Window.open(f.client, "t");
-    try testing.expect(!w.should_close);
+    try testing.expect(w.nextEvent().? == .resize);
     try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
     try w.dispatch();
-    try testing.expect(w.should_close);
+    try testing.expectEqual(Event.close, w.nextEvent().?);
     w.close();
     f.join();
 }
@@ -920,7 +930,8 @@ test "wait times out when the compositor is quiet" {
     try testing.expect(!try w.wait(10));
     try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
     try testing.expect(try w.wait(1000));
-    try testing.expect(w.should_close);
+    try testing.expect(w.nextEvent().? == .resize);
+    try testing.expectEqual(Event.close, w.nextEvent().?);
     w.close();
     f.join();
 }
@@ -991,7 +1002,7 @@ test "the first configure, a resize and close arrive as events" {
     try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
     try f.server.request(f.xdg_surface, 0, .{@as(u32, 43)}); // xdg_surface.configure
     try f.server.request(f.toplevel, 1, .{}); // xdg_toplevel.close
-    while (!w.should_close) _ = try w.wait(1000);
+    while (w.events.len < 2) _ = try w.wait(1000);
     try testing.expectEqual(Event.Size{ .width = 100, .height = 50, .scale = 1 }, w.nextEvent().?.resize);
     try testing.expectEqual(Event.close, w.nextEvent().?);
     try testing.expectEqual(null, w.nextEvent());
@@ -1016,7 +1027,7 @@ test "injected events queue with the compositor's, in order" {
     var w = try Window.open(f.client, "t");
     w.inject(.{ .key = .{ .code = 30, .pressed = true } });
     try f.server.request(f.toplevel, 1, .{}); // xdg_toplevel.close
-    while (!w.should_close) _ = try w.wait(1000);
+    while (w.events.len < 3) _ = try w.wait(1000);
     try testing.expect(w.nextEvent().? == .resize);
     try testing.expectEqual(30, w.nextEvent().?.key.code);
     try testing.expectEqual(Event.close, w.nextEvent().?);
@@ -1120,4 +1131,20 @@ test "no pointer capability, no pointer" {
     try testing.expectEqual(0, w.pointer);
     w.close();
     f.join();
+}
+
+test "absurd sizes and scales from the compositor are clamped" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .configure_size = .{ 1 << 30, 1 << 30 }, .fractional_scale = 0xffff_ffff };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    try testing.expectEqual(Event.Size{ .width = max_pixels, .height = max_pixels, .scale = 8 }, w.nextEvent().?.resize);
+    w.close();
+    f.join();
+
+    var g: Fake = .{ .server = undefined, .client = undefined, .buffer_scale = std.math.maxInt(i32) };
+    try g.init();
+    var v = try Window.open(g.client, "t");
+    try testing.expectEqual(Event.Size{ .width = 64 * 8, .height = 32 * 8, .scale = 8 }, v.nextEvent().?.resize);
+    v.close();
+    g.join();
 }
