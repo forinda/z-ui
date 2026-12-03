@@ -67,6 +67,9 @@ pub const Frame = struct {
     /// Where it was before them; follow `events` from here (with
     /// `trackPointer`) to know where each event happened.
     pointer_before: ?Event.Point = null,
+    /// The scale `pointer_before` is in (differs from `scale` when this
+    /// frame's events include a scale change).
+    scale_before: f32 = 1,
     /// Set by the app: the mouse cursor while the pointer is over the
     /// window, applied after the frame is built (not for the last frame,
     /// the one with `close`).
@@ -169,6 +172,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // The frame gets the pending events; pending starts over.
     const events = try arena.alloc(Event, ui.pending.len);
     const before = ui.pointer;
+    if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
+    const scale_before = ui.scale;
     for (events) |*e| {
         e.* = ui.pending.pop().?;
         trackPointer(&ui.pointer, &ui.scale, e.*);
@@ -181,6 +186,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .events = events,
         .pointer = ui.pointer,
         .pointer_before = before,
+        .scale_before = scale_before,
     };
 }
 
@@ -214,6 +220,17 @@ test "the pointer is rescaled when the scale changes" {
     ui.addEvent(.{ .resize = .{ .width = 200, .height = 200, .scale = 2 } });
     const f = try ui.begin(200, 200, 2);
     try testing.expectEqual(Event.Point{ .x = 10, .y = 20 }, f.pointer_before.?);
+    try testing.expectEqual(Event.Point{ .x = 20, .y = 40 }, f.pointer.?);
+}
+
+test "the first frame's scale counts when no resize said it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.addEvent(.{ .pointer_enter = .{ .x = 10, .y = 20 } });
+    _ = try ui.begin(100, 100, 1);
+    ui.addEvent(.{ .resize = .{ .width = 200, .height = 200, .scale = 2 } });
+    const f = try ui.begin(200, 200, 2);
+    try testing.expectEqual(1, f.scale_before);
     try testing.expectEqual(Event.Point{ .x = 20, .y = 40 }, f.pointer.?);
 }
 

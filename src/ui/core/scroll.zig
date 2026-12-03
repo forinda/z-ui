@@ -49,20 +49,31 @@ pub const Scroll = struct {
     /// their own distance.
     pub fn update(s: *Scroll, f: *const Ui.Frame, b: Bounds) void {
         var pointer = f.pointer_before;
-        var scale: f32 = 0; // a scale change mid-frame: positions not rescaled here
+        var scale = f.scale_before;
+        s.clamp(b);
         for (f.events) |e| {
             Ui.trackPointer(&pointer, &scale, e);
             const d = switch (e) {
                 .scroll => |d| d,
                 else => continue,
             };
-            const p = pointer orelse continue;
+            var p = pointer orelse continue;
+            // Before a scale change in this frame, positions are in the
+            // old scale; `b` is in the frame's.
+            if (scale != f.scale and scale != 0) {
+                p.x *= f.scale / scale;
+                p.y *= f.scale / scale;
+            }
             if (!contains(b.hit, p)) continue;
             // Wheels report notches; use them so a notch is the same
             // distance everywhere. Smooth sources report pixels.
             s.x += if (d.steps_x != 0) d.steps_x * b.step else d.x;
             s.y += if (d.steps_y != 0) d.steps_y * b.step else d.y;
+            s.clamp(b); // each scroll from where the last one left off
         }
+    }
+
+    fn clamp(s: *Scroll, b: Bounds) void {
         s.x = std.math.clamp(s.x, 0, @max(0, b.content_w - b.view.w));
         s.y = std.math.clamp(s.y, 0, @max(0, b.content_h - b.view.h));
     }
@@ -150,6 +161,28 @@ test "each scroll is hit-tested where the pointer was at that moment" {
         .{ .pointer_motion = inside },
         wheel(1),
     }, null), bounds(100, 500));
+    try testing.expectEqual(80, s.y);
+}
+
+test "each scroll is clamped before the next" {
+    var s: Scroll = .{};
+    // At the top, up then down: down still moves, as in separate frames.
+    s.update(&frame(&.{ wheel(-1), wheel(1) }, inside), bounds(100, 500));
+    try testing.expectEqual(40, s.y);
+}
+
+test "a scale change mid-frame keeps scrolls where they happened" {
+    var s: Scroll = .{};
+    var f = frame(&.{
+        wheel(1), // at (20, 20) in scale 1: (40, 40) in the frame's scale 2
+        .{ .resize = .{ .width = 400, .height = 400, .scale = 2 } },
+        wheel(1), // the pointer, rescaled: (40, 40)
+    }, inside);
+    f.scale = 2;
+    f.scale_before = 1;
+    var b = bounds(100, 500);
+    b.hit = .{ .x = 30, .y = 30, .w = 100, .h = 100 }; // in scale 2 pixels
+    s.update(&f, b);
     try testing.expectEqual(80, s.y);
 }
 
