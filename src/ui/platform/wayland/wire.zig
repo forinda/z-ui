@@ -50,8 +50,12 @@ pub const Header = struct {
     pub const len = 8;
 
     /// Parses the header at the start of `bytes`. Returns null unless the
-    /// whole message (as given by its size field) is present.
-    pub fn parse(bytes: []const u8) ?Header {
+    /// whole message (as given by its size field) is present, and
+    /// `error.Malformed` for a size no valid message has: smaller than the
+    /// header, not a whole number of words, or over `max_message_size`.
+    /// Rejecting those up front means a receiver always makes progress and
+    /// a message always fits its receive buffer.
+    pub fn parse(bytes: []const u8) error{Malformed}!?Header {
         if (bytes.len < len) return null;
         const word = readWord(bytes[4..8]);
         const h: Header = .{
@@ -59,6 +63,7 @@ pub const Header = struct {
             .opcode = @truncate(word),
             .size = @intCast(word >> 16),
         };
+        if (h.size < len or h.size % 4 != 0 or h.size > max_message_size) return error.Malformed;
         if (bytes.len < h.size) return null;
         return h;
     }
@@ -132,7 +137,8 @@ pub const Reader = struct {
     pub const Error = error{Truncated};
 
     pub fn init(msg: []const u8) Reader {
-        return .{ .msg = msg, .pos = Header.len };
+        // A slice shorter than a header has no arguments; every read is Truncated.
+        return .{ .msg = msg, .pos = @min(Header.len, msg.len) };
     }
 
     pub fn uint(r: *Reader) Error!u32 {
@@ -208,7 +214,7 @@ test "decode round trip" {
     w.array(&.{ 1, 2, 3 });
     const msg = w.finish();
 
-    const h = Header.parse(msg).?;
+    const h = (try Header.parse(msg)).?;
     try std.testing.expectEqual(Header{ .object = 7, .opcode = 3, .size = @intCast(msg.len) }, h);
     var r = Reader.init(msg);
     try std.testing.expectEqual(-5, try r.int());
@@ -219,13 +225,27 @@ test "decode round trip" {
 }
 
 test "header of incomplete message is null" {
-    try std.testing.expectEqual(null, Header.parse(&.{ 1, 0, 0 }));
+    try std.testing.expectEqual(null, try Header.parse(&.{ 1, 0, 0 }));
     // header says 12 bytes, only 8 present
     const partial = [_]u32{ 1, (12 << 16) | 0 };
-    try std.testing.expectEqual(null, Header.parse(std.mem.sliceAsBytes(&partial)));
+    try std.testing.expectEqual(null, try Header.parse(std.mem.sliceAsBytes(&partial)));
 }
 
 /// Test helper: view an encoded message (from an align(4) buffer) as words.
 fn words(msg: []const u8) []const u32 {
     return std.mem.bytesAsSlice(u32, @as([]align(4) const u8, @alignCast(msg)));
+}
+
+test "header sizes below 8, not a multiple of 4, or above the maximum are malformed" {
+    for ([_]u32{ 0, 4, 10, max_message_size + 4 }) |size| {
+        var msg: [max_message_size + 8]u8 = @splat(0);
+        writeWord(msg[0..4], 1);
+        writeWord(msg[4..8], size << 16);
+        try std.testing.expectError(error.Malformed, Header.parse(&msg));
+    }
+}
+
+test "a reader on less than a header reports Truncated" {
+    var r = Reader.init(&.{ 1, 2, 3 });
+    try std.testing.expectError(error.Truncated, r.uint());
 }

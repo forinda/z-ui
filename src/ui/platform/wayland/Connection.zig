@@ -33,7 +33,7 @@ fds: [max_fds * 4]linux.fd_t = undefined,
 fd_start: usize = 0,
 fd_end: usize = 0,
 
-pub const Error = error{ Disconnected, WouldBlock, Unexpected };
+pub const Error = error{ Disconnected, WouldBlock, Unexpected, Malformed };
 
 /// A complete message borrowed from the receive buffer. Valid until the
 /// next `receive`.
@@ -200,10 +200,12 @@ pub fn receive(c: *Connection) Error!void {
 }
 
 /// Returns the next complete message in the receive buffer, or null if
-/// more bytes are needed (call `receive`).
-pub fn nextMessage(c: *Connection) ?Message {
+/// more bytes are needed (call `receive`). `error.Malformed` if the
+/// compositor sent a size no valid message has; the connection is then
+/// unusable, since message boundaries are lost.
+pub fn nextMessage(c: *Connection) error{Malformed}!?Message {
     const bytes = c.in[c.in_start..c.in_end];
-    const header = wire.Header.parse(bytes) orelse return null;
+    const header = try wire.Header.parse(bytes) orelse return null;
     c.in_start += header.size;
     return .{ .header = header, .bytes = bytes[0..header.size] };
 }
@@ -276,7 +278,7 @@ test "message and fd round trip over a socket pair" {
     try a.send(w2.finish(), &.{});
 
     try b.receive();
-    const ev = b.nextMessage().?;
+    const ev = (try b.nextMessage()).?;
     try std.testing.expectEqual(5, ev.header.object);
     try std.testing.expectEqual(2, ev.header.opcode);
     var r = wire.Reader.init(ev.bytes);
@@ -287,12 +289,12 @@ test "message and fd round trip over a socket pair" {
     try std.testing.expectEqual(null, b.takeFd());
     // Linux ends a read at the boundary of a write that carried fds, so the
     // second message may need another receive. Real event loops do the same.
-    const second = b.nextMessage() orelse blk: {
+    const second = (try b.nextMessage()) orelse blk: {
         try b.receive();
-        break :blk b.nextMessage().?;
+        break :blk (try b.nextMessage()).?;
     };
     try std.testing.expectEqual(6, second.header.object);
-    try std.testing.expectEqual(null, b.nextMessage());
+    try std.testing.expectEqual(null, try b.nextMessage());
 }
 
 test "request encodes a tuple of arguments" {
@@ -308,12 +310,12 @@ test "request encodes a tuple of arguments" {
     try a.request(9, 2, .{ @as(i32, -1), wire.Fixed.fromInt(1) });
 
     try b.receive();
-    var r = wire.Reader.init(b.nextMessage().?.bytes);
+    var r = wire.Reader.init((try b.nextMessage()).?.bytes);
     try std.testing.expectEqual(7, try r.uint());
     try std.testing.expectEqualStrings("wl_compositor", (try r.string()).?);
     try std.testing.expectEqual(6, try r.uint());
     try std.testing.expectEqual(3, try r.uint());
-    const m2 = b.nextMessage().?;
+    const m2 = (try b.nextMessage()).?;
     try std.testing.expectEqual(9, m2.header.object);
     r = wire.Reader.init(m2.bytes);
     try std.testing.expectEqual(-1, try r.int());
@@ -335,8 +337,21 @@ test "request sends Fd arguments out of band" {
     // wl_shm.create_pool(id, fd, size): the fd takes no bytes on the wire
     try a.request(6, 0, .{ @as(u32, 10), Fd{ .fd = pipe[1] }, @as(i32, 4096) });
     try b.receive();
-    const m = b.nextMessage().?;
+    const m = (try b.nextMessage()).?;
     try std.testing.expectEqual(16, m.header.size);
     const fd = b.takeFd().?;
     _ = linux.close(fd);
+}
+
+test "a message claiming size 0 is malformed, not an endless loop" {
+    var sp: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+    var a = Connection.fromFd(sp[0]);
+    defer a.close();
+    var b = Connection.fromFd(sp[1]);
+    defer b.close();
+    const words = [_]u32{ 7, 0 }; // object 7, opcode 0, size 0
+    try a.send(std.mem.sliceAsBytes(&words), &.{});
+    try b.receive();
+    try std.testing.expectError(error.Malformed, b.nextMessage());
 }

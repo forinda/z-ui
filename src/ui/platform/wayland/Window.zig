@@ -93,7 +93,8 @@ surface: u32 = 0,
 xdg_surface: u32 = 0,
 toplevel: u32 = 0,
 
-/// Window size in pixels, from the last configure. A configure of 0 means
+/// Window size in logical pixels (surface coordinates), from the last
+/// configure; `Frame` has the buffer size in physical pixels. A configure of 0 means
 /// "you choose" and keeps the current size (default for the first).
 width: i32 = 0,
 height: i32 = 0,
@@ -399,7 +400,7 @@ fn roundtrip(w: *Window, globals: *Globals) Error!void {
 
 fn dispatchWith(w: *Window, globals: *Globals) Error!void {
     try w.conn.receive();
-    while (w.conn.nextMessage()) |m| try w.handle(m, globals);
+    while (try w.conn.nextMessage()) |m| try w.handle(m, globals);
 }
 
 fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
@@ -515,7 +516,7 @@ const Fake = struct {
     fn serve(f: *Fake) !void {
         while (true) {
             const m = while (true) {
-                if (f.server.nextMessage()) |m| break m;
+                if (try f.server.nextMessage()) |m| break m;
                 try f.server.receive(); // ends with error.Disconnected
             };
             const n = @min(m.bytes.len, 64);
