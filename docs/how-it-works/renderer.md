@@ -277,7 +277,8 @@ itself; it asks the `GlyphCache` ([`font/GlyphCache.zig`](../../src/ui/font/Glyp
 - `GlyphCache.get(font, glyph, size, pen_x)` rounds the pen x to quarter pixels. The whole part places the mask; the
   quarter (0..3) is part of the cache key, so each glyph and size has at most four rasterized variants. Spacing stays
   smooth without rasterizing every fraction.
-- On a miss it rasterizes the glyph outline with the same `Rasterizer` (via `font/rasterize.zig`) into a coverage mask
+- On a miss it rasterizes the glyph outline with a `Rasterizer` of its own (`c.rasterizer`, the same type the shapes
+  use, via `font/rasterize.zig`) into a coverage mask
   (`GlyphBitmap`: `width`, `height`, `left`, `top`, `coverage`) and keeps it.
 - It returns the mask and the pixel column of its left edge, or null for glyphs with no ink (a space).
 

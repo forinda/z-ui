@@ -108,7 +108,7 @@ The conformance test embeds Unicode's own
 [GraphemeBreakTest.txt](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt)
 (`src/ui/text/testdata/`, version 17.0.0). Each line lists code points with `÷` (break) or `×` (no break) between
 them. The test encodes the code points to UTF-8, records the byte offsets where `÷` says clusters end, runs the
-iterator, and compares the offsets. It fails if fewer than 700 lines were checked, so an empty or truncated data file
+iterator, and compares the offsets. It fails unless more than 700 lines were checked, so an empty or truncated data file
 cannot pass silently.
 
 ### Generated tables
@@ -243,12 +243,12 @@ right, each a family name, a `.ttf`/`.ttc` path or a generic name. `zui.fonts.di
 
 - `wantsCatalog(setting)` says whether any entry is a family name. Only then does swala scan system font directories
   (`linuxDirs`, `scan`), unless `SWALA_FONT_DISCOVERY=off`.
-- `resolve` maps each entry to a `Source`, skips unknown ones, and appends the bundled mono font last if it is not
-  already there.
+- `resolve` maps each entry to a `Source`, skips unknown ones, and appends the bundled mono font at the end unless an
+  entry (such as `monospace`) already put it in the list.
 - `load` reads and parses each source, skipping files that are missing, malformed or have no TrueType outlines.
 
 Each loaded font is added to `ui.glyphs`, and the resulting `Face` list is the fallback chain passed to every
-`zui.text` call. Because the bundled font is always last, the list is never empty.
+`zui.text` call. Because the bundled font is always somewhere in it, the list is never empty.
 
 ### Building a frame
 

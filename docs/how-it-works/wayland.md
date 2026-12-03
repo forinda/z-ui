@@ -312,5 +312,3 @@ Other limits that are visible in the code but not marked:
 - No input yet: `wl_seat` is advertised by compositors but not bound, so there is no keyboard or pointer.
 - One window per connection.
 - Any `memfd_create`/`ftruncate`/`mmap` failure is reported as `error.OutOfMemory` (`sys`).
-- Known bug: message sizes below the 8-byte header, not a multiple of 4, or bigger than the receive buffer are not
-  rejected yet ([#126](https://github.com/forinda/z-ui/issues/126)).

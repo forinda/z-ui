@@ -43,10 +43,10 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/font/discovery.zig` | system font scan (XDG dirs, partial reads), catalog, font setting → fallback list (`resolve`), `load` |
 | `src/ui/font/bundled.zig`, `bundled/` | embedded JetBrains Mono + Inter (OFL 1.1, licenses beside them) |
 | `src/ui/font/test_font.zig` | test-only: builds TrueType fonts and `.ttc` collections in memory |
-| `src/ui/text/utf8.zig`, `grapheme.zig` | never-failing UTF-8 decode; grapheme clusters (UAX #29, Unicode 17), tables in `grapheme_tables.zig` |
+| `src/ui/text/utf8.zig`, `grapheme.zig` | never-failing UTF-8 decode; grapheme clusters (UAX #29, Unicode 17), tables in `grapheme_tables.zig`, checked against `testdata/GraphemeBreakTest.txt` |
 | `src/ui/text/measure.zig` | line metrics, text width, text → glyph commands with per-code-point font fallback (`Face` list) |
 | `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list), render, frame loop (`run`) |
-| `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the UCD (data in `.scratch/ucd/`) |
+| `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `src/editor/` | swala; leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |

@@ -12,4 +12,4 @@ One note per layer, written to be read next to the code. Bottom up:
    and the frame loop, and swala as the worked example.
 
 Decisions and their reasons are in [design.md](../design.md); what comes next is in [roadmap.md](../roadmap.md).
-Each note ends with the layer's deliberate limits (`ponytail:` comments in the code).
+Each note lists the layer's deliberate limits (`ponytail:` comments in the code).

@@ -90,7 +90,8 @@ pub fn main(init: std.process.Init) !void {
 
     // $SWALA_FONT: fonts tried left to right per character, as family
     // names, .ttf/.ttc paths or `monospace`; the bundled mono font is
-    // always last. SWALA_FONT_DISCOVERY=off skips scanning system fonts.
+    // always in the list (last unless the setting names it earlier).
+    // SWALA_FONT_DISCOVERY=off skips scanning system fonts.
     // ponytail: environment variables until swala has a settings file.
     const d = zui.fonts.discovery;
     const setting = env.get("SWALA_FONT") orelse "monospace";

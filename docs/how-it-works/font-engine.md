@@ -222,10 +222,6 @@ prefix must either fail to parse or parse and then answer lookups without readin
 rejected" points a table record past the end of the file. `names.zig` has its own truncation test and skips name
 records that point outside the table.
 
-Known gaps, tracked in [#127](https://github.com/forinda/z-ui/issues/127): a font with no glyphs but some horizontal
-metrics, and a cmap format 12 group whose start glyph id is near the top of the u32 range, can still trip an integer
-overflow check.
-
 ## From font units to pixels
 
 Glyph coordinates are in font units, `unitsPerEm` to the em. At a size of `size_px` pixels per em, the scale is
@@ -320,7 +316,8 @@ Each entry is trimmed of spaces, tabs and quotes, and is one of:
   Regular, Book, Normal or Roman, else the family's first face. Faces without TrueType outlines are skipped.
 
 Unknown families are dropped. With no catalog (discovery off) only paths and generics resolve. The caller's `last`
-source is appended unless the list already has it, so there is always a bundled font at the end. `wantsCatalog` says
+source is appended unless the list already has it, so a bundled font is always in the list (last, unless the setting
+placed it earlier, as in `monospace, ~/x.ttf`). `wantsCatalog` says
 whether a setting names any family; if not, swala skips the scan.
 
 `discovery.load` reads each source: bundled fonts from memory, files with `readFileAlloc` (up to 64 MiB, `~/`
