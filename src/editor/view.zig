@@ -973,6 +973,23 @@ test "Ctrl+C copies the selection, Ctrl+X cuts it, Ctrl+V pastes" {
     try std.testing.expectEqualStrings("hello", h.w.clipboard().?);
 }
 
+test "a click at the text's right edge, under the overlay scrollbar's track, places the caret" {
+    var h: Harness = undefined;
+    var text: [40 * 6]u8 = undefined;
+    for (0..40) |i| @memcpy(text[i * 6 ..][0..6], "abcde\n"); // 40 lines: a vertical bar
+    try h.init(&text);
+    defer h.deinit();
+    const p = h.at(2, 0);
+    const top = h.view.geometry.line0_y;
+    const edge: f32 = @floatFromInt(h.w.reported_size.width - 3);
+    h.w.inject(.{ .pointer_motion = .{ .x = edge, .y = p.y } });
+    h.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = edge, .y = p.y } });
+    h.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = edge, .y = p.y } });
+    try h.frame();
+    try std.testing.expectEqual(.{ 2 * 6 + 5, 2 * 6 + 5 }, h.range(0)); // the end of line 2
+    try std.testing.expectEqual(top, h.view.geometry.line0_y); // not scrolled
+}
+
 test "Ctrl+S saves the document; the title shows when it is modified" {
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

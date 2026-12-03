@@ -164,6 +164,8 @@ swala's window (`view.zig`) draws an `Editor` and edits through it, as the local
   view keeps each drawn row's start), column from x (`lines.byteAtColumn`, the nearest place between grapheme
   clusters). Columns count clusters, as selections do, so clicks, carets and arrow keys agree.
 - After a command, the view scrolls the first caret into view, with a column and the scrollbar's room to spare.
+- The scrollbars lie over the text with no track drawn: only a thumb takes presses, so a click at the text's right or
+  bottom edge places the caret.
 - Each visible line draws the part of each selection on it (one more column past its end for the line break), then
   its text, then its carets: bars 2 logical pixels wide, only while the window is focused (`Frame.focused`, the
   compositor's `activated`).
