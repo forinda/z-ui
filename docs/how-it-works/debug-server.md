@@ -64,3 +64,30 @@ Malformed JSON, wrong params and unknown methods get JSON-RPC errors (-32700, -3
 closes the connection, as does sending more than 1 MiB ahead; at most 4 clients connect at once; a client that doesn't
 read its replies within 2 s is dropped. A client that closes its end still gets the replies to what it sent
 (`echo ... | socat` works). Linux only for now.
+
+## For agents: MCP
+
+`zui-mcp` (`src/ui/debug/mcp.zig`, `mcp_main.zig`) is an [MCP](https://modelcontextprotocol.io/specification) server
+on stdio that exposes the methods above as tools. An agent starts it with the app's socket; each tool call becomes a
+debug request of the same name, its arguments the params. Screenshots come back as image content, the rest as the
+debug server's JSON in text; a debug server error, or no app listening, is a tool result with `isError`.
+
+```sh
+zig build                                   # builds zig-out/bin/zui-mcp
+zig build run -Ddebug-server -- notes.txt   # logs: debug server listening on /run/user/1000/swala-12345.sock
+```
+
+Then point the agent at it. Claude Code:
+
+```sh
+claude mcp add swala -- /path/to/z-ui/zig-out/bin/zui-mcp /run/user/1000/swala-12345.sock
+```
+
+Or any client's JSON config:
+
+```json
+{ "mcpServers": { "swala": { "command": "/path/to/z-ui/zig-out/bin/zui-mcp", "args": ["/run/user/1000/swala-12345.sock"] } } }
+```
+
+`$ZUI_DEBUG_SOCKET` stands in for the argument. Each call opens its own connection, so the adapter can be started
+before the app and outlives restarts (with the new socket path). A call waits at most 30 s for its reply.

@@ -130,4 +130,5 @@ test {
     _ = @import("hash_map.zig");
     _ = @import("render/damage.zig");
     _ = @import("debug/server_test.zig");
+    _ = @import("debug/mcp_test.zig");
 }

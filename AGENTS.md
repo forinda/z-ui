@@ -66,6 +66,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/core/layout.zig` | `Layout`: flexbox subset (row/column, padding, gap, fixed/fit/grow with min/max, main/cross align); nodes in an arena, `solve` (Clay's passes, no recursion), `rect` rounded to whole pixels |
 | `src/ui/core/semantics.zig` | semantic tree: `Role` (WAI-ARIA), `State`, `Node` (label, value, bounds, parent, depth), `Tree`; `write` dumps one node per line; built via `Frame.describe`/`beginNode`/`endNode`, kept in `Ui.semantics` |
 | `src/ui/debug/Server.zig`, `server_test.zig` | debug server: JSON-RPC 2.0 over a Unix socket (0600), `screenshot`/`tree`/`click`/`type`/`key`/`scroll`/`wait_idle`; polled by `Ui.run` (`Ui.debug`), wakes the window via `watch_fd`; swala with `-Ddebug-server` |
+| `src/ui/debug/mcp.zig`, `mcp_main.zig`, `mcp_test.zig` | `zui-mcp`: MCP server on stdio exposing the debug server's methods as tools (`initialize`, `tools/list`, `tools/call` forwarded over the socket by `Socket`) |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `tools/gen_keysyms.zig` | regenerates `platform/keysym_table.zig` from X11's `keysymdef.h` (`/usr/include/X11/keysymdef.h`) |
 | `tools/gen_case.zig` | regenerates `text/case_tables.zig` from the UCD's `UnicodeData.txt` (e.g. in `.scratch/ucd/`) |
