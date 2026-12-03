@@ -248,17 +248,19 @@ l.solve(.{ .x = 0, .y = 0, .w = f.width, .h = f.height });
 
 A node lays out its children in a `row` (side by side) or a `column`, with `padding` inside its edges and a `gap`
 between children. On each axis its size is `fixed`, `fit` (its children, gaps and padding; a leaf is just its padding)
-or `grow` (its fit size plus whatever its parent has left), between a `min` and a `max`.
+or `grow` (its fit size plus whatever its parent has left), between a `min` and a `max`. Without a `min`, a node
+shrinks no further than its children can (CSS's `min-width: auto`), so its background stays under them: a box around
+two fixed buttons keeps their width. Setting `min` lets it shrink below that, and its children overflow.
 
 `solve` works one axis at a time, in two passes, then places everything:
 
 1. **Fit, children up.** Along a row a node's content is its children's widths plus the gaps; across it, the widest
-   child. Padding is added and the result clamped.
+   child. Padding is added and the result clamped. The same walk works out each node's minimum from its children's.
 2. **Grow and shrink, parents down.** Along the direction, space left over goes to the growing children, smallest
    first, so they even out (water filling): with 240 to share between children at 150 and 0, the second grows to 90
    and the first stays. When the children don't fit, the ones that aren't `fixed` give space back, largest first,
-   down to their min; what still doesn't fit overflows at the end. Across the direction, a growing child takes the
-   whole inside of its parent and a `fit` child too big for it shrinks.
+   down to their minimum; what still doesn't fit overflows at the end. Across the direction, a growing child takes
+   the whole inside of its parent and a `fit` child too big for it shrinks, again no further than its minimum.
 3. **Place, parents down.** Children follow one another from the padding, offset by `main_align` (start, center, end)
    in the free space; across, each is aligned on its own (`cross_align`). With no free space they start at the
    start, so overflow stays reachable by scrolling.

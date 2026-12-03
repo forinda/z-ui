@@ -46,8 +46,10 @@ pub const Size = struct {
     kind: Kind = .fit,
     /// The size of a `fixed` node.
     value: f32 = 0,
-    /// Bounds for `fit` and `grow` nodes.
-    min: f32 = 0,
+    /// Bounds for `fit` and `grow` nodes. With no `min`, a node shrinks
+    /// no further than its children can (CSS's `min-width: auto`): its
+    /// background stays under them. Set one to let it shrink further.
+    min: ?f32 = null,
     max: f32 = std.math.inf(f32),
 
     pub const Kind = enum {
@@ -117,16 +119,20 @@ pub const Layout = struct {
         children: u32 = 0,
         /// Width and height, then x and y, as solved.
         size: [2]f32 = .{ 0, 0 },
+        /// The smallest it may shrink to (`Size.min`, or its content's).
+        least: [2]f32 = .{ 0, 0 },
         pos: [2]f32 = .{ 0, 0 },
     };
 
+    /// An empty layout whose nodes live in `arena`.
     pub fn init(arena: std.mem.Allocator) Layout {
         return .{ .arena = arena };
     }
 
-    /// Adds a node as the last child of `parent`, or as a root when
-    /// `parent` is `none`.
+    /// Adds a node as the last child of `parent` (a node of this layout),
+    /// or as a root when `parent` is `none`.
     pub fn node(l: *Layout, parent: Node, style: Style) error{OutOfMemory}!Node {
+        std.debug.assert(parent == .none or @backingInt(parent) < l.nodes.items.len);
         const n: Node = @fromBackingInt(@intCast(l.nodes.items.len));
         try l.nodes.append(l.arena, .{ .style = style, .parent = parent });
         if (parent != .none) {
@@ -163,15 +169,24 @@ pub const Layout = struct {
             const s = sizeOf(d.style, a);
             if (s.kind == .fixed) {
                 d.size[a] = s.value;
+                d.least[a] = s.value;
                 continue;
             }
-            const content = if (mainAxis(d.style) == a) l.used(d, a) else blk: {
-                var most: f32 = 0;
+            const pad = padSum(d.style.padding, a);
+            var content: f32 = 0;
+            var least: f32 = 0;
+            if (mainAxis(d.style) == a) {
+                content = l.used(d, a);
+                least = content - l.sum(d, a, .size) + l.sum(d, a, .least);
+            } else {
                 var c = d.first_child;
-                while (c != .none) : (c = l.get(c).next_sibling) most = @max(most, l.get(c).size[a]);
-                break :blk most;
-            };
-            d.size[a] = clamp(content + padSum(d.style.padding, a), s);
+                while (c != .none) : (c = l.get(c).next_sibling) {
+                    content = @max(content, l.get(c).size[a]);
+                    least = @max(least, l.get(c).least[a]);
+                }
+            }
+            d.size[a] = clamp(content + pad, s);
+            d.least[a] = s.min orelse @min(least + pad, s.max);
         }
     }
 
@@ -193,9 +208,9 @@ pub const Layout = struct {
                 const cd = l.get(c);
                 const s = sizeOf(cd.style, a);
                 if (s.kind == .grow) {
-                    cd.size[a] = clamp(inner, s);
+                    cd.size[a] = @max(cd.least[a], clamp(inner, s));
                 } else if (s.kind == .fit and cd.size[a] > inner) {
-                    cd.size[a] = @max(s.min, inner);
+                    cd.size[a] = @max(cd.least[a], inner);
                 }
             }
         }
@@ -239,7 +254,8 @@ pub const Layout = struct {
     }
 
     /// Takes `over` back from the children of `d` that aren't fixed,
-    /// largest first, down to their min; what can't be taken overflows.
+    /// largest first, down to their `least`; what can't be taken
+    /// overflows.
     fn squeeze(l: *Layout, d: *const Data, a: usize, over_: f32) void {
         var over = over_;
         var rounds: usize = 0;
@@ -259,7 +275,7 @@ pub const Layout = struct {
                 if (!shrinkable(cd, a)) continue;
                 if (cd.size[a] >= largest - epsilon) {
                     count += 1;
-                    room = @min(room, cd.size[a] - sizeOf(cd.style, a).min);
+                    room = @min(room, cd.size[a] - cd.least[a]);
                 } else next = @max(next, cd.size[a]);
             }
             if (count == 0) break;
@@ -298,26 +314,33 @@ pub const Layout = struct {
         }
     }
 
+    /// The sum of the sizes (or least sizes) of the children of `d` on
+    /// axis `a`.
+    fn sum(l: *const Layout, d: *const Data, a: usize, comptime field: enum { size, least }) f32 {
+        var total: f32 = 0;
+        var c = d.first_child;
+        while (c != .none) : (c = l.get(c).next_sibling) total += @field(l.get(c), @tagName(field))[a];
+        return total;
+    }
+
     /// The children of `d` along axis `a`, one after another: their sizes
     /// and the gaps between them.
     fn used(l: *const Layout, d: *const Data, a: usize) f32 {
         if (d.children == 0) return 0;
-        var sum = d.style.gap * @as(f32, @floatFromInt(d.children - 1));
-        var c = d.first_child;
-        while (c != .none) : (c = l.get(c).next_sibling) sum += l.get(c).size[a];
-        return sum;
+        return d.style.gap * @as(f32, @floatFromInt(d.children - 1)) + l.sum(d, a, .size);
     }
 
     /// Where `n` is, after `solve`. Edges are rounded to whole pixels, so
     /// neighbours stay flush.
     pub fn rect(l: *const Layout, n: Node) Rect {
-        const d = l.nodes.items[@backingInt(n)];
+        const d = l.get(n).*;
         const x0 = @round(d.pos[0]);
         const y0 = @round(d.pos[1]);
         return .{ .x = x0, .y = y0, .w = @round(d.pos[0] + d.size[0]) - x0, .h = @round(d.pos[1] + d.size[1]) - y0 };
     }
 
     fn get(l: *const Layout, n: Node) *Data {
+        std.debug.assert(@backingInt(n) < l.nodes.items.len); // a node of another layout, or none
         return &l.nodes.items[@backingInt(n)];
     }
 };
@@ -333,9 +356,9 @@ fn mainAxis(style: Style) usize {
     return if (style.dir == .row) 0 else 1;
 }
 
-/// `v` within `s`'s min and max; min wins when they cross.
+/// `v` within `s`'s min (0 if unset) and max; min wins when they cross.
 fn clamp(v: f32, s: Size) f32 {
-    return @max(s.min, @min(v, s.max));
+    return @max(s.min orelse 0, @min(v, s.max));
 }
 
 fn padStart(p: Padding, a: usize) f32 {
@@ -362,7 +385,7 @@ fn growable(d: *const Layout.Data, a: usize) bool {
 
 fn shrinkable(d: *const Layout.Data, a: usize) bool {
     const s = sizeOf(d.style, a);
-    return s.kind != .fixed and d.size[a] > s.min + epsilon;
+    return s.kind != .fixed and d.size[a] > d.least[a] + epsilon;
 }
 
 const testing = std.testing;
@@ -512,17 +535,76 @@ test "children that can't shrink enough overflow" {
     try expectRect(&l, b, 40, 0, 30, 0);
 }
 
-test "a child wider than its parent shrinks across too, unless fixed" {
+test "a child wider than its parent shrinks across too, down to its content's minimum" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var l: Layout = .init(arena.allocator());
     const root = try l.node(.none, .{ .dir = .column, .width = .fixed(50), .height = .fixed(100) });
-    const fits = try l.node(root, .{});
-    _ = try l.node(fits, .{ .width = .fixed(80), .height = .fixed(10) });
+    const squeezable = try l.node(root, .{ .padding = .xy(2, 0) });
+    const inside = try l.node(squeezable, .{ .width = .{ .min = 20 }, .height = .fixed(5) });
+    _ = try l.node(inside, .{ .width = .fixed(80) });
+    const rigid = try l.node(root, .{});
+    _ = try l.node(rigid, .{ .width = .fixed(80), .height = .fixed(10) });
     const fixed = try l.node(root, .{ .width = .fixed(80), .height = .fixed(10) });
     l.solve(screen);
-    try expectRect(&l, fits, 0, 0, 50, 10);
-    try expectRect(&l, fixed, 0, 10, 80, 10);
+    try expectRect(&l, squeezable, 0, 0, 50, 5);
+    try expectRect(&l, inside, 2, 0, 46, 5);
+    // A box never gets smaller than what its children can't give up: its
+    // background stays under them.
+    try expectRect(&l, rigid, 0, 5, 80, 10);
+    try expectRect(&l, fixed, 0, 15, 80, 10);
+}
+
+test "along the direction a box shrinks no further than its children can" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const root = try l.node(.none, .{ .width = .fixed(100), .height = .fixed(10) });
+    const toolbar = try l.node(root, .{ .gap = 5, .padding = .xy(5, 0) });
+    _ = try l.node(toolbar, .{ .width = .fixed(30) });
+    _ = try l.node(toolbar, .{ .width = .fixed(30) });
+    const text = try l.node(root, .{ .width = .{ .min = 10 } });
+    _ = try l.node(text, .{ .width = .fixed(90) });
+    l.solve(screen);
+    // 165 into 100: `toolbar` can't give anything (its children are
+    // fixed); `text` may go down to its min, 10, and gives 65.
+    try expectRect(&l, toolbar, 0, 0, 75, 0);
+    try expectRect(&l, text, 75, 0, 25, 0);
+}
+
+test "edge cases: min over max, padding over size, fit around grow, one child, solving twice" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const root = try l.node(.none, .{ .width = .fixed(100), .height = .fixed(20), .gap = 3 });
+    const crossed = try l.node(root, .{ .width = .{ .kind = .grow, .min = 30, .max = 10 } });
+    const padded = try l.node(root, .{ .width = .fixed(10), .padding = .xy(20, 0) });
+    const inner = try l.node(padded, .{ .width = .grow, .height = .fixed(4) });
+    const wrap = try l.node(root, .{ .height = .fixed(20) });
+    const only = try l.node(wrap, .{ .width = .grow, .height = .grow });
+    for (0..2) |_| {
+        l.solve(screen);
+        try expectRect(&l, crossed, 0, 0, 30, 0); // min wins
+        try expectRect(&l, padded, 33, 0, 10, 4);
+        try expectRect(&l, inner, 53, 0, 0, 4); // nothing inside: 0 wide, after the padding
+        try expectRect(&l, wrap, 46, 0, 0, 20); // fit: grow children add nothing along
+        try expectRect(&l, only, 46, 0, 0, 20); // ...and fill across
+    }
+}
+
+test "rounding with gaps keeps the gaps" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const root = try l.node(.none, .{ .width = .fixed(101), .height = .fixed(10), .gap = 4 });
+    const a = try l.node(root, .{ .width = .grow });
+    const b = try l.node(root, .{ .width = .grow });
+    const c = try l.node(root, .{ .width = .grow });
+    l.solve(screen);
+    // 93 / 3 = 31 each, exactly; then 101 - 8 = 93 shared in thirds.
+    try expectRect(&l, a, 0, 0, 31, 0);
+    try expectRect(&l, b, 35, 0, 31, 0);
+    try expectRect(&l, c, 70, 0, 31, 0);
 }
 
 test "a growing root fills the bounds; roots are laid out apart" {
