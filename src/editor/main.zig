@@ -69,6 +69,7 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(faces);
     for (faces, loaded.fonts.items) |*face, *font| face.* = .{ .font = font, .id = try ui.glyphs.addFont(font.*) };
     var view = try View.init(gpa, faces, &doc.editor);
+    defer view.deinit();
     view.document = &doc;
 
     var socket_buf: [108]u8 = undefined;
@@ -89,4 +90,5 @@ test {
     _ = @import("selection.zig");
     _ = @import("Editor.zig");
     _ = @import("Document.zig");
+    _ = @import("keymap.zig");
 }

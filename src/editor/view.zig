@@ -14,6 +14,7 @@ const Rope = @import("rope.zig").Rope;
 const Editor = @import("Editor.zig");
 const Buffer = Editor.Buffer;
 const Document = @import("Document.zig");
+const Keymap = @import("keymap.zig").Keymap;
 const log = std.log.scoped(.swala);
 
 pub const theme = struct {
@@ -42,6 +43,8 @@ pub const View = struct {
     /// title names it (with `●` when modified).
     document: ?*Document = null,
     lines: lines.Lines,
+    /// What keys do: `Keymap.default` to start with.
+    keymap: Keymap,
     /// Columns of the widest line, for the horizontal scroll range: of
     /// the whole text when it is small enough to measure, otherwise of
     /// the lines shown so far (the range grows as wider lines show).
@@ -89,7 +92,11 @@ pub const View = struct {
     pub fn init(gpa: std.mem.Allocator, faces: []const zui.text.Face, editor: *Editor) !View {
         const text = &editor.buffer.text;
         const widest = if (text.len() <= measured) try lines.widest(gpa, text) else 0;
-        return .{ .faces = faces, .editor = editor, .lines = .init(text), .widest = widest };
+        return .{ .faces = faces, .editor = editor, .lines = .init(text), .keymap = try .default(gpa), .widest = widest };
+    }
+
+    pub fn deinit(v: *View) void {
+        v.keymap.deinit();
     }
 
     pub fn build(v: *View, f: *zui.Ui.Frame) !void {
@@ -110,17 +117,33 @@ pub const View = struct {
         // Modifiers as they were when the left button went down, in event
         // order (Alt can be released in the same frame as the click).
         var press_mods = v.mods;
+        // A key the keymap took (an action, or part of a chord) types
+        // nothing: its text event, right after it, is dropped.
+        var took = false;
         for (f.events) |e| switch (e) {
             .key => |k| {
                 v.trackMods(k);
-                if (k.pressed and k.key == .s and k.mods.ctrl) {
-                    if (!k.repeat) v.save(); // holding Ctrl+S saves once
-                } else if (k.pressed) if (keyCommand(k)) |cmd| {
-                    try v.run(cmd);
-                    moved = true;
+                took = false;
+                if (k.pressed) switch (v.keymap.press(k)) {
+                    .action => |a| {
+                        took = true;
+                        switch (a) {
+                            .command => |cmd| {
+                                try v.run(cmd);
+                                moved = true;
+                            },
+                            .save => if (!k.repeat) v.save(), // holding Ctrl+S saves once
+                        }
+                    },
+                    .pending => took = true,
+                    .none => {},
                 };
             },
             .text => |t| {
+                if (took) {
+                    took = false;
+                    continue;
+                }
                 try v.run(.{ .insert = .{ .text = t.slice() } });
                 moved = true;
             },
@@ -428,30 +451,6 @@ fn colIn(line: []const u8, whole: bool, start: usize, off: usize, visible_column
     return @min(col, visible_columns + 1);
 }
 
-/// The command a key press runs, or null.
-// ponytail: a fixed table; #66 makes bindings configurable.
-fn keyCommand(k: zui.Event.Key) ?Editor.Command {
-    const m = k.mods;
-    const extend = m.shift;
-    return switch (k.key) {
-        .left => .{ .move = .{ .motion = if (m.ctrl) .word_left else .left, .extend = extend } },
-        .right => .{ .move = .{ .motion = if (m.ctrl) .word_right else .right, .extend = extend } },
-        .up => if (m.ctrl and m.alt) .{ .add_cursor = .{ .up = true } } else .{ .move = .{ .motion = .up, .extend = extend } },
-        .down => if (m.ctrl and m.alt) .{ .add_cursor = .{} } else .{ .move = .{ .motion = .down, .extend = extend } },
-        .home => .{ .move = .{ .motion = if (m.ctrl) .doc_start else .line_start, .extend = extend } },
-        .end => .{ .move = .{ .motion = if (m.ctrl) .doc_end else .line_end, .extend = extend } },
-        .backspace => .{ .delete = .{} },
-        .delete => .{ .delete = .{ .forward = true } },
-        .enter => .{ .insert = .{ .text = "\n" } },
-        .tab => if (m.ctrl or m.alt) null else .{ .insert = .{ .text = "\t" } },
-        .escape => .{ .collapse = .{} },
-        .a => if (m.ctrl) .{ .select_all = .{} } else null,
-        .z => if (m.ctrl) (if (m.shift) .{ .redo = .{} } else .{ .undo = .{} }) else null,
-        .y => if (m.ctrl) .{ .redo = .{} } else null,
-        else => null,
-    };
-}
-
 fn isAscii(text: []const u8) bool {
     for (text) |c| if (c >= 0x80) return false;
     return true;
@@ -465,6 +464,7 @@ test "tabs stop at whole columns, whatever the fractional start" {
     var editor = try Editor.init(std.testing.allocator, "");
     defer editor.deinit();
     var view = try View.init(std.testing.allocator, &faces, &editor);
+    defer view.deinit();
     const digit = zui.text.width(&faces, "0", 14);
     // Sweep many fractional starts: float tab stops misplace a tab only
     // at a few of them (#48 review: 23 in 20 000).
@@ -487,6 +487,7 @@ test "only the visible columns of a long line are drawn" {
     var editor = try Editor.init(std.testing.allocator, "");
     defer editor.deinit();
     var view = try View.init(std.testing.allocator, &faces, &editor);
+    defer view.deinit();
     const digit = zui.text.width(&faces, "0", 14);
     var line: [10_000]u8 = undefined;
     for (&line, 0..) |*c, i| c.* = '0' + @as(u8, @intCast(i % 10));
@@ -503,7 +504,7 @@ test "only the visible columns of a long line are drawn" {
 fn testView(ui: *zui.Ui, font: *const zui.Font, faces: *[1]zui.text.Face) !View {
     faces.* = .{.{ .font = font, .id = try ui.glyphs.addFont(font.*) }};
     // Only drawLine is used: no editor, no lines.
-    return .{ .faces = faces, .editor = undefined, .lines = undefined, .widest = 0 };
+    return .{ .faces = faces, .editor = undefined, .lines = undefined, .keymap = undefined, .widest = 0 };
 }
 
 /// x of every glyph drawLine emits.
@@ -612,6 +613,7 @@ test "swala runs headless: draws a file, and a scroll moves it" {
     var editor = try Editor.init(gpa, "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMM" ++ newlines);
     defer editor.deinit();
     var view = try View.init(gpa, &faces, &editor);
+    defer view.deinit();
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
     try ui.run(std.testing.io, &w, &view, View.build);
@@ -648,6 +650,7 @@ test "swala describes itself: window, line numbers, and which lines the text sho
     var editor = try Editor.init(gpa, "fn main() {}" ++ newlines);
     defer editor.deinit();
     var view = try View.init(gpa, &faces, &editor);
+    defer view.deinit();
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
     try ui.run(std.testing.io, &w, &view, View.build);
@@ -683,6 +686,7 @@ test "before a big file's lines are counted, swala scrolls by estimate and shows
     defer editor.deinit();
     @import("rope.zig").forgetCounts(&editor.buffer.text);
     var view = try View.init(gpa, &faces, &editor);
+    defer view.deinit();
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
     try ui.run(std.testing.io, &w, &view, View.build);
@@ -726,6 +730,7 @@ const Harness = struct {
 
     fn deinit(h: *Harness) void {
         h.w.close();
+        h.view.deinit();
         h.editor.deinit();
         h.ui.deinit();
     }
@@ -919,6 +924,7 @@ test "Ctrl+S saves the document; the title shows when it is modified" {
     defer ui.deinit();
     const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
     var view = try View.init(gpa, &faces, &doc.editor);
+    defer view.deinit();
     view.document = &doc;
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
@@ -934,4 +940,19 @@ test "Ctrl+S saves the document; the title shows when it is modified" {
     try std.testing.expectEqualStrings("a.txt - swala", w.title());
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("!hi", try tmp.dir.readFile(std.testing.io, "a.txt", &buf));
+}
+
+test "keys go through the keymap: a chord runs, and its keys type nothing" {
+    var h: Harness = undefined;
+    try h.init("abc");
+    defer h.deinit();
+    try h.view.keymap.bind("ctrl+k x", .{ .command = .{ .move = .{ .motion = .doc_end } } });
+    h.w.inject(.{ .key = .{ .key = .k, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    h.w.inject(.{ .key = .{ .key = .x, .code = 0, .pressed = true } });
+    h.w.inject(.{ .text = .init("x") });
+    try h.frame();
+    const t = try h.contents();
+    defer std.testing.allocator.free(t);
+    try std.testing.expectEqualStrings("abc", t);
+    try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
 }

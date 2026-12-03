@@ -156,9 +156,8 @@ made with.
 
 swala's window (`view.zig`) draws an `Editor` and edits through it, as the local author:
 
-- Key presses go through a fixed table (`keyCommand`; #66 makes it configurable): arrows (Ctrl: by word, Shift:
-  extend), Home/End (Ctrl: document), Backspace, Delete, Enter, Tab, Escape (one cursor), Ctrl+A, Ctrl+Z,
-  Ctrl+Shift+Z or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor). Typed text is `insert`.
+- Key presses go through the view's `Keymap` (below). Typed text is `insert`, unless the keymap took the key that
+  typed it.
 - A press on the text places the caret (Shift extends the first selection, Alt adds a cursor); holding it and moving
   selects. The modifiers are the ones held when the button went down, followed through key events in order.
 - Clicks are placed by the last frame's geometry: line from y (the line drawn there: before lines are counted, the
@@ -187,6 +186,23 @@ changes nothing. Offsets an outsider passes are clamped to the text.
 
 Each author's selections are made on first use (one cursor at the start). An agent typing at its cursors moves the
 user's cursor only as any edit does, through anchors, and undo stays per author.
+
+## Key bindings
+
+`keymap.zig` binds key strokes to actions. An action is an `Editor.Command` or something swala does around the editor
+(`save`). Bindings are written as text: a stroke is modifiers then a key, `ctrl+shift+z` (key names as `zui.Key` has
+them, case and `_` ignored: `PageDown`), and a chord is strokes separated by spaces, `ctrl+k ctrl+c` (up to 4).
+Modifiers must match exactly; Caps Lock and Num Lock don't count. `bind` replaces what the keys were bound to,
+`unbind` removes it.
+
+`Keymap.press(key)` follows a chord: a stroke that completes a binding gives its action; one that (with the strokes
+before) starts a longer binding gives `pending` and waits, longest first (with `ctrl+k` and `ctrl+k ctrl+c` both
+bound, Ctrl+K waits); anything else ends the chord and gives `none`. Modifier keys pressed alone don't end a chord.
+The view drops the text event of a key the keymap took, so a chord's second stroke (`ctrl+k x`) doesn't type `x`.
+
+`Keymap.default` holds swala's keys: arrows (Ctrl: by word, Shift: extend), Home/End (Ctrl: document), Backspace,
+Delete, Enter, Tab, Escape (one cursor), Ctrl+A, Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor),
+Ctrl+S (save). There is no settings file to change them from yet.
 
 ## Documents and saving
 
