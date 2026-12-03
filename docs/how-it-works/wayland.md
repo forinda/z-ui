@@ -134,7 +134,8 @@ one.
 
 ### Object ids
 
-`newId` hands out client ids counting up from 2 (1 is `wl_display`). Ids are never reused.
+`newId` hands out client ids counting up from 2 (1 is `wl_display`). Ids are never reused; at `max_client_id`
+(0xFEFFFFFF, below the server's range from 0xFF000000) it returns `error.OutOfIds`.
 
 ## Opening a window (`Window.zig` `open`)
 
@@ -167,8 +168,10 @@ with no buffer attached. That empty commit asks the compositor for a first confi
 Configure comes in two events:
 
 1. `xdg_toplevel.configure(width, height, states)`: the suggested size. `handle` stores it in `pending_width` and
-   `pending_height`. 0 means "you choose".
-2. `xdg_surface.configure(serial)`: the end of the batch. `handle` applies the pending size (only values > 0), sends
+   `pending_height`. 0 means "you choose". `states` is an array of `u32` values (maximized, fullscreen, resizing,
+   activated, …); `handle` notes whether `activated` (4) is among them.
+2. `xdg_surface.configure(serial)`: the end of the batch. `handle` applies the pending size (only values > 0) and
+   `activated` (the window has focus), sends
    `xdg_surface.ack_configure(serial)`, and sets `configured`.
 
 `open` dispatches until `configured` is true, then falls back to 800 × 600 for any dimension still 0. The same
@@ -271,7 +274,9 @@ Two ways to learn and apply the scale:
   logical size (when it changed), so the compositor maps the larger buffer back onto the logical area.
 - **Integer fallback.** `wl_surface.preferred_buffer_scale` (a `wl_surface` event since version 6) sets `scale120`
   to 120 × the integer, but only when there is no fractional object. `present` then sends
-  `wl_surface.set_buffer_scale` when the scale changed.
+  `wl_surface.set_buffer_scale` when the scale changed. A compositor below version 6 has neither; `open` logs (info)
+  that the window draws at scale 1, and the event is ignored if it comes anyway, since `set_buffer_scale` (v3) may
+  not exist to answer it.
 
 `pixelSize` converts: `(logical × scale120 + 60) / 120`, which rounds half up, as fractional-scale-v1 asks. At 1.5,
 a 64 × 32 window draws a 96 × 48 buffer. The `committed_*` fields remember what was last committed so scale requests
@@ -331,8 +336,9 @@ CI has no compositor, so `Window.zig`'s tests run a scripted one. `Fake` creates
 - records the first 64 bytes of each in `log`;
 - learns the ids the client picks from the creating requests (`create_surface`, `get_xdg_surface`, `bind`, ...);
 - answers like a compositor would, and only after the matching request: globals after `get_registry`, `done` after
-  `sync`, `preferred_scale` after `get_fractional_scale`, and a configure pair (64 × 32, serial 42) after the first
-  commit;
+  `sync`, `preferred_scale` after `get_fractional_scale`, and a configure pair (64 × 32, no states, serial 42) after the
+  first commit; `configure` sends more, with `states` as a real array (`Connection.Array`: a string literal would
+  encode as a string, NUL included);
 - keeps the shm pool fd it receives so a test can `mmap` it and check the client's pixels.
 
 Options switch behavior: `with_wm_base = false` (missing global), `error_on_registry` (sends `wl_display.error`),
@@ -368,4 +374,5 @@ Other limits that are visible in the code but not marked:
 - Linux only: raw syscalls from `std.os.linux`.
 - One seat, one pointer, one keyboard. No touch, tablet or input method (IME comes with `text-input-v3`).
 - One window per connection.
-- Any `memfd_create`/`ftruncate`/`mmap` failure is reported as `error.OutOfMemory` (`sys`).
+- `memfd_create`/`ftruncate`/`mmap` failures (`sys`): ENOMEM is `error.OutOfMemory`, anything else (EMFILE, …)
+  `error.SystemResources`.

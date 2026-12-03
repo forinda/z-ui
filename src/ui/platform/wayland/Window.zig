@@ -22,6 +22,8 @@
 //! key handling in `keyboard.zig`), cursor-shape-v1.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const log = std.log.scoped(.wayland);
 const trace = @import("trace.zig");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
@@ -110,6 +112,8 @@ const op = struct {
     const toplevel_set_title = 2;
     const toplevel_configure = 0; // event
     const toplevel_close = 1; // event
+    /// xdg_toplevel.state values (in configure's `states` array).
+    const state_activated = 4;
 };
 
 conn: Connection,
@@ -135,6 +139,10 @@ height: i32 = 0,
 /// Size from xdg_toplevel.configure, applied at xdg_surface.configure.
 pending_width: i32 = 0,
 pending_height: i32 = 0,
+pending_activated: bool = false,
+/// The compositor says the window is active (has focus): its last
+/// configure listed xdg_toplevel's `activated` state.
+activated: bool = false,
 
 /// Preferred scale in 120ths (120 = 1.0, 180 = 1.5), from
 /// wp_fractional_scale_v1 or 120 × wl_surface.preferred_buffer_scale.
@@ -195,7 +203,9 @@ sync_callback: u32 = 0,
 /// the window is hidden).
 frame_callback: u32 = 0,
 
-pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory };
+/// `SystemResources`: the system refused a resource other than memory
+/// for the buffer pool (a file descriptor limit, say).
+pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory, SystemResources };
 
 /// Shared memory holding both buffers at the current window size.
 pub const Pool = struct {
@@ -255,7 +265,7 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     // Globals: the registry announces them, the roundtrip waits until it
     // has announced all of them (global events are handled in `handle`).
     var globals: Globals = .{};
-    w.registry = c.newObject(.wl_registry);
+    w.registry = try c.newObject(.wl_registry);
     try c.request(display_id, op.display_get_registry, .{w.registry});
     try w.roundtrip(&globals);
     const comp = globals.compositor orelse return error.MissingGlobal;
@@ -282,18 +292,22 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
         w.cursor_shape_bound = @min(g.version, 2);
     }
 
+    if (w.fractional_manager == 0 and w.compositor_bound < 6) {
+        log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
+    }
+
     // A wl_surface becomes a window by getting the xdg_toplevel role.
-    w.surface = c.newObject(.wl_surface);
+    w.surface = try c.newObject(.wl_surface);
     try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
     if (w.fractional_manager != 0) {
-        w.fractional = c.newObject(.wp_fractional_scale_v1);
+        w.fractional = try c.newObject(.wp_fractional_scale_v1);
         try c.request(w.fractional_manager, op.fractional_manager_get_fractional_scale, .{ w.fractional, w.surface });
-        w.viewport = c.newObject(.wp_viewport);
+        w.viewport = try c.newObject(.wp_viewport);
         try c.request(w.viewporter, op.viewporter_get_viewport, .{ w.viewport, w.surface });
     }
-    w.xdg_surface = c.newObject(.xdg_surface);
+    w.xdg_surface = try c.newObject(.xdg_surface);
     try c.request(w.wm_base, op.wm_base_get_xdg_surface, .{ w.xdg_surface, w.surface });
-    w.toplevel = c.newObject(.xdg_toplevel);
+    w.toplevel = try c.newObject(.xdg_toplevel);
     try c.request(w.xdg_surface, op.xdg_surface_get_toplevel, .{w.toplevel});
     try c.request(w.toplevel, op.toplevel_set_title, .{title});
     // Committing without a buffer asks the compositor for a configure.
@@ -392,7 +406,7 @@ pub fn nextEvent(w: *Window) ?Event {
 /// Gets the seat's keyboard when it has one, drops it when it goes.
 fn seatKeyboard(w: *Window, has: bool) Error!void {
     if (has and w.keyboard == 0) {
-        w.keyboard = w.conn.newObject(.wl_keyboard);
+        w.keyboard = try w.conn.newObject(.wl_keyboard);
         try w.conn.request(w.seat, op.seat_get_keyboard, .{w.keyboard});
     } else if (!has and w.keyboard != 0) {
         if (w.seat_bound >= 3) try w.conn.request(w.keyboard, op.keyboard_release, .{});
@@ -634,7 +648,7 @@ pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
         if (w.committed_width != w.width or w.committed_height != w.height) {
             try c.request(w.viewport, op.viewport_set_destination, .{ w.width, w.height });
         }
-    } else if (w.committed_scale120 != w.scale120) {
+    } else if (w.committed_scale120 != w.scale120 and w.compositor_bound >= 3) {
         try c.request(w.surface, op.surface_set_buffer_scale, .{@as(i32, @intCast(w.scale120 / 120))});
     }
     w.committed_scale120 = w.scale120;
@@ -675,7 +689,7 @@ pub fn requestFrame(w: *Window) Error!void {
 /// Asks for a frame callback with the next commit, unless one is pending.
 fn askFrame(w: *Window) Error!void {
     if (w.frame_callback != 0) return;
-    w.frame_callback = w.conn.newObject(.wl_callback);
+    w.frame_callback = try w.conn.newObject(.wl_callback);
     try w.conn.request(w.surface, op.surface_frame, .{w.frame_callback});
 }
 
@@ -686,20 +700,22 @@ fn createPool(w: *Window, width: i32, height: i32) Error!void {
     const buffer_size = stride * @as(usize, @intCast(height));
     const size = buffer_size * w.buffers.len;
 
+    // The id first: nothing to undo if ids have run out.
+    const pool_id = try w.conn.newObject(.wl_shm_pool);
     // An anonymous in-memory file both sides can map.
     const fd: linux.fd_t = @intCast(try sys(linux.memfd_create("z-ui-shm", linux.MFD.CLOEXEC)));
     defer _ = linux.close(fd); // the compositor gets its own copy over the socket
     _ = try sys(linux.ftruncate(fd, @intCast(size)));
     const addr = try sys(linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0));
     w.pool = .{
-        .id = w.conn.newObject(.wl_shm_pool),
+        .id = pool_id,
         .mem = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(addr))[0..size],
         .width = width,
         .height = height,
     };
     try w.conn.request(w.shm, op.shm_create_pool, .{ w.pool.id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(size)) });
     for (&w.buffers, 0..) |*b, i| {
-        b.* = .{ .id = w.conn.newObject(.wl_buffer), .offset = buffer_size * i };
+        b.* = .{ .id = try w.conn.newObject(.wl_buffer), .offset = buffer_size * i };
         try w.conn.request(w.pool.id, op.shm_pool_create_buffer, .{
             b.id, @as(i32, @intCast(b.offset)), width, height,
             @as(i32, @intCast(stride)), @as(u32, 0), // format 0 = argb8888, always supported
@@ -720,10 +736,14 @@ fn destroyPool(w: *Window) void {
     w.pool = .{};
 }
 
-/// Raw syscall result to value; failures here mean we are out of memory.
-fn sys(rc: usize) error{OutOfMemory}!usize {
-    if (linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
-    return rc;
+/// Raw syscall result (memfd_create, ftruncate, mmap) to value: ENOMEM
+/// is out of memory, any other failure (EMFILE...) a system resource.
+fn sys(rc: usize) error{ OutOfMemory, SystemResources }!usize {
+    return switch (linux.errno(rc)) {
+        .SUCCESS => rc,
+        .NOMEM => error.OutOfMemory,
+        else => error.SystemResources,
+    };
 }
 
 /// Blocks until the compositor sends something, then handles every
@@ -747,7 +767,7 @@ const Globals = struct {
 const Global = struct { name: u32, version: u32 };
 
 fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u32 {
-    const id = if (std.meta.stringToEnum(trace.Interface, interface)) |i| w.conn.newObject(i) else w.conn.newId();
+    const id = if (std.meta.stringToEnum(trace.Interface, interface)) |i| try w.conn.newObject(i) else try w.conn.newId();
     try w.conn.request(w.registry, op.registry_bind, .{ g.name, interface, @min(g.version, max_version), id });
     return id;
 }
@@ -755,7 +775,7 @@ fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u3
 /// Sends wl_display.sync and handles events until its callback fires:
 /// everything the compositor sent before that is then processed.
 fn roundtrip(w: *Window, globals: *Globals) Error!void {
-    w.sync_callback = w.conn.newObject(.wl_callback);
+    w.sync_callback = try w.conn.newObject(.wl_callback);
     try w.conn.request(display_id, op.display_sync, .{w.sync_callback});
     while (w.sync_callback != 0) try w.dispatchWith(globals);
 }
@@ -795,8 +815,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.scale120 = clampScale(try r.uint());
         w.noteSize();
     } else if (obj == w.surface and opcode == op.surface_preferred_buffer_scale) {
-        // Integer fallback; fractional scale wins when available.
-        if (w.fractional == 0) w.scale120 = clampScale(@as(u64, @intCast(@max(1, try r.int()))) * 120);
+        // Integer fallback; fractional scale wins when available. The
+        // event is v6; from an older wl_compositor, and with no
+        // set_buffer_scale (v3) to answer it, it is ignored.
+        if (w.fractional == 0 and w.compositor_bound >= 6) w.scale120 = clampScale(@as(u64, @intCast(@max(1, try r.int()))) * 120);
         w.noteSize();
     } else if (obj == w.frame_callback and opcode == op.callback_done) {
         w.frame_callback = 0;
@@ -807,9 +829,17 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         // Applied when the matching xdg_surface.configure arrives.
         w.pending_width = try r.int();
         w.pending_height = try r.int();
+        // states: an array of u32 (native order); a stray tail is ignored.
+        const states = try r.array();
+        w.pending_activated = false;
+        var i: usize = 0;
+        while (i + 4 <= states.len) : (i += 4) {
+            if (std.mem.readInt(u32, states[i..][0..4], builtin.cpu.arch.endian()) == op.state_activated) w.pending_activated = true;
+        }
     } else if (obj == w.toplevel and opcode == op.toplevel_close) {
         w.events.push(.close);
     } else if (obj == w.xdg_surface and opcode == op.xdg_surface_configure) {
+        w.activated = w.pending_activated;
         if (w.pending_width > 0) w.width = @min(w.pending_width, max_pixels);
         if (w.pending_height > 0) w.height = @min(w.pending_height, max_pixels);
         // 0 means "you choose": keep the size we have, the default at first.
@@ -824,10 +854,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         try w.seatKeyboard(caps & 2 != 0);
         const has_pointer = caps & 1 != 0;
         if (has_pointer and w.pointer == 0) {
-            w.pointer = w.conn.newObject(.wl_pointer);
+            w.pointer = try w.conn.newObject(.wl_pointer);
             try w.conn.request(w.seat, op.seat_get_pointer, .{w.pointer});
             if (w.cursor_shape_manager != 0) {
-                w.cursor_device = w.conn.newObject(.wp_cursor_shape_device_v1);
+                w.cursor_device = try w.conn.newObject(.wp_cursor_shape_device_v1);
                 try w.conn.request(w.cursor_shape_manager, op.cursor_shape_manager_get_pointer, .{ w.cursor_device, w.pointer });
             }
         } else if (!has_pointer and w.pointer != 0) {
@@ -884,6 +914,8 @@ const Fake = struct {
     seat: u32 = 0,
     /// Advertise wp_cursor_shape_manager_v1 at this version. 0 = don't.
     cursor_shape: u32 = 0,
+    /// The wl_compositor version advertised.
+    compositor_version: u32 = 7,
     log: [64][64]u8 = undefined,
     log_len: usize = 0,
     // Ids learned from the client's requests.
@@ -942,7 +974,7 @@ const Fake = struct {
                     try f.server.request(1, 0, .{ registry, @as(u32, 1), "bad thing" });
                     continue;
                 }
-                try f.server.request(registry, 0, .{ @as(u32, 1), "wl_compositor", 7 });
+                try f.server.request(registry, 0, .{ @as(u32, 1), "wl_compositor", f.compositor_version });
                 try f.server.request(registry, 0, .{ @as(u32, 2), "wl_output", 4 }); // ignored
                 if (f.seat_caps != 0) try f.server.request(registry, 0, .{ @as(u32, 7), "wl_seat", 9 });
                 if (f.cursor_shape != 0) try f.server.request(registry, 0, .{ @as(u32, 8), "wp_cursor_shape_manager_v1", f.cursor_shape });
@@ -986,10 +1018,15 @@ const Fake = struct {
                 f.pool_fd = f.server.takeFd().?;
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
                 f.configure_sent = true;
-                try f.server.request(f.toplevel, 0, .{ f.configure_size[0], f.configure_size[1], "" }); // toplevel.configure
-                try f.server.request(f.xdg_surface, 0, .{@as(u32, 42)}); // xdg_surface.configure
+                try f.configure(f.configure_size[0], f.configure_size[1], &.{}, 42);
             }
         }
+    }
+
+    /// Sends xdg_toplevel.configure (size, states) and xdg_surface.configure (serial).
+    fn configure(f: *Fake, width: i32, height: i32, states: []const u32, serial: u32) !void {
+        try f.server.request(f.toplevel, 0, .{ width, height, Connection.Array{ .bytes = std.mem.sliceAsBytes(states) } });
+        try f.server.request(f.xdg_surface, 0, .{serial});
     }
 
     /// Reader over the i-th recorded request, checking its target.
@@ -1216,14 +1253,36 @@ test "integer buffer scale doubles the buffer and sets buffer scale" {
     try testing.expectEqual(2, try r.int());
 }
 
+test "an old compositor gets no buffer scale it can't take" {
+    // v2 has no set_buffer_scale (v3) nor preferred_buffer_scale (v6); a
+    // preferred_buffer_scale sent anyway is ignored.
+    var f: Fake = .{ .server = undefined, .client = undefined, .buffer_scale = 2, .compositor_version = 2 };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    const fr = try w.frame();
+    try testing.expectEqual(64, fr.width);
+    try testing.expectEqual(1.0, fr.scale);
+    try w.present(fr, null);
+    w.close();
+    f.join();
+    try testing.expectEqual(null, f.find(0, f.surface, 8)); // no set_buffer_scale
+    try testing.expect(f.find(0, f.surface, 2) != null); // wl_surface.damage (v4 damage_buffer neither)
+}
+
+test "syscall failures: ENOMEM is out of memory, others are system resources" {
+    try testing.expectEqual(5, try sys(5));
+    try testing.expectError(error.OutOfMemory, sys(@bitCast(@as(isize, -@as(isize, @backingInt(linux.E.NOMEM))))));
+    try testing.expectError(error.SystemResources, sys(@bitCast(@as(isize, -@as(isize, @backingInt(linux.E.MFILE))))));
+}
+
 test "a new configure size resizes the next frame" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
     var w = try Window.open(testing.allocator, f.client, "t");
     try w.present(try w.frame(), null);
-    try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
-    try f.server.request(f.xdg_surface, 0, .{@as(u32, 43)}); // xdg_surface.configure
+    try f.configure(100, 50, &.{}, 43);
     while (w.width != 100) _ = try w.wait(1000);
     const fr = try w.frame();
     try testing.expectEqual(100, fr.width);
@@ -1240,13 +1299,27 @@ test "the first configure, a resize and close arrive as events" {
     var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expectEqual(Event.Size{ .width = 64, .height = 32, .scale = 1 }, w.nextEvent().?.resize);
     try testing.expectEqual(null, w.nextEvent());
-    try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
-    try f.server.request(f.xdg_surface, 0, .{@as(u32, 43)}); // xdg_surface.configure
+    try f.configure(100, 50, &.{}, 43);
     try f.server.request(f.toplevel, 1, .{}); // xdg_toplevel.close
     while (w.events.len < 2) _ = try w.wait(1000);
     try testing.expectEqual(Event.Size{ .width = 100, .height = 50, .scale = 1 }, w.nextEvent().?.resize);
     try testing.expectEqual(Event.close, w.nextEvent().?);
     try testing.expectEqual(null, w.nextEvent());
+    w.close();
+    f.join();
+}
+
+test "configure states: activated while the compositor says so" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expect(!w.activated); // the first configure has no states
+    try f.configure(100, 50, &.{ 1, 4 }, 43); // maximized, activated
+    while (w.events.len < 2) _ = try w.wait(1000);
+    try testing.expect(w.activated);
+    try f.configure(100, 50, &.{}, 44);
+    while (w.activated) _ = try w.wait(1000);
     w.close();
     f.join();
 }

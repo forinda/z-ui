@@ -21,7 +21,8 @@ const max_fds = 28;
 
 fd: linux.fd_t,
 /// Next client-side object id. 1 is always wl_display.
-// ponytail: ids are never reused; u32 space lasts years at 60 fps. Add a
+// ponytail: ids are never reused; the client range lasts over two years
+// at one frame callback per frame at 60 fps, then `newId` fails. Add a
 // free list fed by wl_display.delete_id if that ever matters.
 next_id: u32 = 2,
 /// Interface of each live object, for the debug wire trace.
@@ -37,7 +38,10 @@ fds: [max_fds * 4]linux.fd_t = undefined,
 fd_start: usize = 0,
 fd_end: usize = 0,
 
-pub const Error = error{ Disconnected, WouldBlock, Unexpected, Malformed };
+pub const Error = error{ Disconnected, WouldBlock, Unexpected, Malformed, OutOfIds };
+
+/// The highest client object id; 0xFF000000 and up are the server's.
+pub const max_client_id: u32 = 0xFEFF_FFFF;
 
 /// A complete message borrowed from the receive buffer. Valid until the
 /// next `receive`.
@@ -83,16 +87,18 @@ pub fn close(c: *Connection) void {
     _ = linux.close(c.fd);
 }
 
-/// Allocates a new client-side object id for a new_id argument.
-pub fn newId(c: *Connection) u32 {
+/// Allocates a new client-side object id for a new_id argument;
+/// `OutOfIds` once the client range is used up.
+pub fn newId(c: *Connection) error{OutOfIds}!u32 {
+    if (c.next_id > max_client_id) return error.OutOfIds;
     defer c.next_id += 1;
     return c.next_id;
 }
 
 /// `newId` for an object of interface `i`, remembered so the debug wire
 /// trace can name it.
-pub fn newObject(c: *Connection, i: trace.Interface) u32 {
-    const id = c.newId();
+pub fn newObject(c: *Connection, i: trace.Interface) error{OutOfIds}!u32 {
+    const id = try c.newId();
     c.objects.put(id, i);
     return id;
 }
@@ -132,9 +138,13 @@ pub fn send(c: *Connection, msg: []const u8, fds: []const linux.fd_t) Error!void
 /// sent alongside as SCM_RIGHTS ancillary data.
 pub const Fd = struct { fd: linux.fd_t };
 
+/// An array argument: length-prefixed bytes, padded to 4. A string
+/// literal would encode as a string (with a NUL), so arrays say so.
+pub const Array = struct { bytes: []const u8 };
+
 /// Encodes and sends one request. `args` is a tuple in protocol order:
 /// `u32` (uint, object, new_id), `i32` (int), `wire.Fixed`, a string
-/// (`[]const u8` or literal), or `Fd`. Non-negative integer literals
+/// (`[]const u8` or literal), `Array`, or `Fd`. Non-negative integer literals
 /// encode as uint. An untyped new_id (wl_registry.bind) is just its three
 /// parts: interface string, version, id.
 pub fn request(c: *Connection, object: u32, opcode: u16, args: anytype) Error!void {
@@ -148,6 +158,7 @@ pub fn request(c: *Connection, object: u32, opcode: u16, args: anytype) Error!vo
             u32, comptime_int => w.uint(arg),
             i32 => w.int(arg),
             wire.Fixed => w.fixed(arg),
+            Array => w.array(arg.bytes),
             Fd => {
                 fds[n_fds] = arg.fd;
                 n_fds += 1;
@@ -372,4 +383,35 @@ test "a message claiming size 0 is malformed, not an endless loop" {
     try a.send(std.mem.sliceAsBytes(&words), &.{});
     try b.receive();
     try std.testing.expectError(error.Malformed, b.nextMessage());
+}
+
+test "request encodes arrays, empty or not" {
+    var sp: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+    var a = Connection.fromFd(sp[0]);
+    defer a.close();
+    var b = Connection.fromFd(sp[1]);
+    defer b.close();
+
+    // xdg_toplevel.configure(width, height, states)
+    try a.request(4, 0, .{ @as(i32, 10), @as(i32, 20), Array{ .bytes = &.{} } });
+    try a.request(4, 0, .{ @as(i32, 10), @as(i32, 20), Array{ .bytes = &.{ 1, 2, 3, 4, 5 } } });
+
+    try b.receive();
+    for ([_][]const u8{ &.{}, &.{ 1, 2, 3, 4, 5 } }) |want| {
+        const m = (try b.nextMessage()).?;
+        var r = wire.Reader.init(m.bytes);
+        try std.testing.expectEqual(10, try r.int());
+        try std.testing.expectEqual(20, try r.int());
+        try std.testing.expectEqualSlices(u8, want, try r.array());
+        try std.testing.expect(r.pos == m.bytes.len); // nothing after
+    }
+}
+
+test "client ids stop below the server's range" {
+    var c = Connection.fromFd(-1);
+    c.next_id = max_client_id;
+    try std.testing.expectEqual(0xFEFF_FFFF, try c.newId());
+    try std.testing.expectError(error.OutOfIds, c.newId());
+    try std.testing.expectError(error.OutOfIds, c.newId());
 }
