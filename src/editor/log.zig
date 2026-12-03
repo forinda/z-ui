@@ -17,7 +17,8 @@
 //! - `SWALA_LOG_FILE`: write here instead of stderr (replaced each run).
 //!
 //! Each line: seconds since start, level, scope, message:
-//! `   0.012345 warn(font): /nope.ttf: FileNotFound`.
+//! `   0.012345 warning(font): /nope.ttf: FileNotFound`. Messages logged
+//! without a scope (`std.log.warn`) belong to the scope `default`.
 //!
 //! All messages are compiled in (`std_options.log_level = .debug`); a
 //! message that is filtered out costs one level check.
@@ -133,17 +134,20 @@ const max_line = 1024;
 /// main. Problems (bad entries, unopenable file) are logged as warnings
 /// and logging carries on with what could be read.
 pub fn init(io: std.Io, env: *const std.process.Environ.Map) void {
-    const parsed = parse(env.get("SWALA_LOG") orelse "", default_level);
-    state.filter = parsed.filter;
     state.io = io;
     state.start = .now(io, .awake);
+    const app = std.log.scoped(.swala);
     if (env.get("SWALA_LOG_FILE")) |path| {
         state.file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| blk: {
-            std.log.scoped(.swala).warn("SWALA_LOG_FILE {s}: {s}; logging to stderr", .{ path, @errorName(err) });
+            app.warn("SWALA_LOG_FILE {s}: {s}; logging to stderr", .{ path, @errorName(err) });
             break :blk null;
         };
     }
-    for (parsed.bad[0..parsed.bad_len]) |entry| std.log.scoped(.swala).warn("SWALA_LOG: ignoring \"{s}\"", .{entry});
+    // Warn under the default filter, before installing the parsed one, so
+    // a setting can't silence the warning about its own typo.
+    const parsed = parse(env.get("SWALA_LOG") orelse "", default_level);
+    for (parsed.bad[0..parsed.bad_len]) |entry| app.warn("SWALA_LOG: ignoring \"{s}\"", .{entry});
+    state.filter = parsed.filter;
 }
 
 /// Closes the log file, if any.
@@ -166,13 +170,17 @@ pub fn logFn(comptime level: Level, comptime scope: @EnumLiteral(), comptime for
     };
     const line = w.buffered();
 
-    const prev = io.swapCancelProtection(.blocked);
-    defer _ = io.swapCancelProtection(prev);
+    // The stderr lock also serializes writes to the log file, so lines
+    // from different threads never interleave.
+    const stderr = std.debug.lockStderr(&.{});
+    defer std.debug.unlockStderr();
+    // Like std.log.defaultLog: a cancel must not cut a line short.
+    const out_io = if (state.file != null) io else std.Options.debug_io;
+    const prev = out_io.swapCancelProtection(.blocked);
+    defer _ = out_io.swapCancelProtection(prev);
     if (state.file) |f| {
         f.writeStreamingAll(io, line) catch {};
     } else {
-        const stderr = std.debug.lockStderr(&.{});
-        defer std.debug.unlockStderr();
         stderr.terminal().writer.writeAll(line) catch {};
     }
 }
