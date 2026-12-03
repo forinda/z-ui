@@ -24,6 +24,8 @@ const std = @import("std");
 const trace = @import("trace.zig");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
+const event = @import("../event.zig");
+const Event = event.Event;
 const linux = std.os.linux;
 
 const Window = @This();
@@ -117,6 +119,10 @@ buffers: [2]Buffer = .{ .{}, .{} },
 configured: bool = false,
 /// The user asked to close the window (xdg_toplevel.close).
 should_close: bool = false,
+/// Input and window events not handled yet (`nextEvent`).
+events: event.Queue = .{},
+/// Size of the last resize event queued.
+reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 0 },
 
 /// Id of the wl_callback of an in-flight roundtrip, 0 if none.
 sync_callback: u32 = 0,
@@ -206,8 +212,6 @@ pub fn open(conn: Connection, title: []const u8) Error!Window {
     try c.request(w.surface, op.surface_commit, .{});
 
     while (!w.configured) try w.dispatchWith(&globals);
-    if (w.width == 0) w.width = default_width;
-    if (w.height == 0) w.height = default_height;
     return w;
 }
 
@@ -257,6 +261,31 @@ pub fn frame(w: *Window) Error!Frame {
 /// zero as fractional-scale-v1 specifies.
 fn pixelSize(w: *const Window, logical: i32) i32 {
     return @intCast((@as(u32, @intCast(logical)) * w.scale120 + 60) / 120);
+}
+
+/// Queues `e` as if the compositor had sent it: tests and the debug
+/// server drive the UI this way, through the same path as real input.
+pub fn inject(w: *Window, e: Event) void {
+    w.events.push(e);
+}
+
+/// Takes the oldest event that hasn't been handled yet.
+pub fn nextEvent(w: *Window) ?Event {
+    return w.events.pop();
+}
+
+/// Queues a resize event when the pixel size or scale changed since the
+/// last one. Nothing before the first configure: the size isn't known.
+fn noteSize(w: *Window) void {
+    if (!w.configured) return;
+    const size: Event.Size = .{
+        .width = w.pixelSize(w.width),
+        .height = w.pixelSize(w.height),
+        .scale = @as(f32, @floatFromInt(w.scale120)) / 120.0,
+    };
+    if (std.meta.eql(size, w.reported_size)) return;
+    w.reported_size = size;
+    w.events.push(.{ .resize = size });
 }
 
 /// True when the compositor is ready for a new frame: the frame callback
@@ -430,9 +459,11 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.sync_callback = 0;
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
         w.scale120 = try r.uint();
+        w.noteSize();
     } else if (obj == w.surface and opcode == op.surface_preferred_buffer_scale) {
         // Integer fallback; fractional scale wins when available.
         if (w.fractional == 0) w.scale120 = @as(u32, @intCast(@max(1, try r.int()))) * 120;
+        w.noteSize();
     } else if (obj == w.frame_callback and opcode == op.callback_done) {
         w.frame_callback = 0;
     } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
@@ -444,11 +475,16 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.pending_height = try r.int();
     } else if (obj == w.toplevel and opcode == op.toplevel_close) {
         w.should_close = true;
+        w.events.push(.close);
     } else if (obj == w.xdg_surface and opcode == op.xdg_surface_configure) {
         if (w.pending_width > 0) w.width = w.pending_width;
         if (w.pending_height > 0) w.height = w.pending_height;
+        // 0 means "you choose": keep the size we have, the default at first.
+        if (w.width == 0) w.width = default_width;
+        if (w.height == 0) w.height = default_height;
         try w.conn.request(w.xdg_surface, op.xdg_surface_ack_configure, .{try r.uint()});
         w.configured = true;
+        w.noteSize();
     } else if (opcode == op.buffer_release) {
         for (&w.buffers) |*b| {
             if (b.id == obj and obj != 0) b.busy = false;
@@ -475,6 +511,8 @@ const Fake = struct {
     fractional_scale: u32 = 0,
     /// Send wl_surface.preferred_buffer_scale with this value. 0 = don't.
     buffer_scale: i32 = 0,
+    /// Size in the first configure; 0 lets the client choose.
+    configure_size: [2]i32 = .{ 64, 32 },
     log: [64][64]u8 = undefined,
     log_len: usize = 0,
     // Ids learned from the client's requests.
@@ -570,7 +608,7 @@ const Fake = struct {
                 f.pool_fd = f.server.takeFd().?;
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
                 f.configure_sent = true;
-                try f.server.request(f.toplevel, 0, .{ @as(i32, 64), @as(i32, 32), "" }); // toplevel.configure
+                try f.server.request(f.toplevel, 0, .{ f.configure_size[0], f.configure_size[1], "" }); // toplevel.configure
                 try f.server.request(f.xdg_surface, 0, .{@as(u32, 42)}); // xdg_surface.configure
             }
         }
@@ -812,6 +850,59 @@ test "a new configure size resizes the next frame" {
     try testing.expectEqual(100, fr.width);
     try testing.expectEqual(50, fr.height);
     try testing.expectEqual(100 * 50, fr.pixels.len);
+    w.close();
+    f.join();
+}
+
+test "the first configure, a resize and close arrive as events" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(f.client, "t");
+    try testing.expectEqual(Event.Size{ .width = 64, .height = 32, .scale = 1 }, w.nextEvent().?.resize);
+    try testing.expectEqual(null, w.nextEvent());
+    try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
+    try f.server.request(f.xdg_surface, 0, .{@as(u32, 43)}); // xdg_surface.configure
+    try f.server.request(f.toplevel, 1, .{}); // xdg_toplevel.close
+    while (!w.should_close) _ = try w.wait(1000);
+    try testing.expectEqual(Event.Size{ .width = 100, .height = 50, .scale = 1 }, w.nextEvent().?.resize);
+    try testing.expectEqual(Event.close, w.nextEvent().?);
+    try testing.expectEqual(null, w.nextEvent());
+    w.close();
+    f.join();
+}
+
+test "a fractional scale reports the size in pixels" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .fractional_scale = 180 };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(f.client, "t");
+    try testing.expectEqual(Event.Size{ .width = 96, .height = 48, .scale = 1.5 }, w.nextEvent().?.resize);
+    try testing.expectEqual(null, w.nextEvent());
+    w.close();
+    f.join();
+}
+
+test "injected events queue with the compositor's, in order" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    w.inject(.{ .key = .{ .code = 30, .pressed = true } });
+    try f.server.request(f.toplevel, 1, .{}); // xdg_toplevel.close
+    while (!w.should_close) _ = try w.wait(1000);
+    try testing.expect(w.nextEvent().? == .resize);
+    try testing.expectEqual(30, w.nextEvent().?.key.code);
+    try testing.expectEqual(Event.close, w.nextEvent().?);
+    w.close();
+    f.join();
+}
+
+test "a 0x0 configure gets the default size, reported once" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .configure_size = .{ 0, 0 } };
+    try f.init();
+    var w = try Window.open(f.client, "t");
+    try testing.expectEqual(Event.Size{ .width = default_width, .height = default_height, .scale = 1 }, w.nextEvent().?.resize);
+    try testing.expectEqual(null, w.nextEvent());
     w.close();
     f.join();
 }

@@ -8,9 +8,10 @@
 //! begins. After the first few frames, building a UI allocates nothing
 //! from the system.
 //!
-//! The loop (`run`): wait for events; when something changed (size,
-//! scale, or the app asked for another frame) build the frame, render it,
-//! present it. Otherwise sleep, so an idle app uses no CPU.
+//! The loop (`run`): wait for events; when one arrived (input, resize,
+//! scale) or the app asked for another frame, build the frame (its
+//! `events` say what happened), render it, present it. Otherwise sleep,
+//! so an idle app uses no CPU.
 //!
 //! Design: docs/design.md (UI model: hybrid, per-frame arena).
 
@@ -24,6 +25,7 @@ const GlyphCache = @import("../font/GlyphCache.zig");
 // ponytail: Wayland only; becomes the platform seam when Win32 and Cocoa
 // arrive (M6).
 const Window = @import("../platform/wayland/Window.zig");
+const Event = @import("../platform/event.zig").Event;
 
 const Ui = @This();
 
@@ -33,6 +35,8 @@ arena: std.heap.ArenaAllocator,
 glyphs: GlyphCache,
 /// Scratch canvas for shapes, created on first render.
 rasterizer: ?Rasterizer = null,
+/// Events for the next frame (`addEvent`).
+pending: std.ArrayList(Event) = .empty,
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -49,6 +53,8 @@ pub const Frame = struct {
     scale: f32,
     /// Set by the app to get another frame after this one (animation).
     redraw: bool = false,
+    /// What happened since the last frame, oldest first.
+    events: []const Event = &.{},
 
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
@@ -63,6 +69,12 @@ pub fn deinit(ui: *Ui) void {
     ui.arena.deinit();
     ui.glyphs.deinit();
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
+    ui.pending.deinit(ui.gpa);
+}
+
+/// Hands `e` to the next frame (`Frame.events`).
+pub fn addEvent(ui: *Ui, e: Event) error{OutOfMemory}!void {
+    try ui.pending.append(ui.gpa, e);
 }
 
 /// Draws a built frame into `target`.
@@ -77,11 +89,13 @@ pub fn render(ui: *Ui, f: *const Frame, target: *Bitmap) software.Error!void {
 pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: anytype) !void {
     const log = std.log.scoped(.core);
     var dirty = true;
-    var last_w: i32 = 0;
-    var last_h: i32 = 0;
-    var last_scale: u32 = 0;
     while (!window.should_close) {
-        if (window.width != last_w or window.height != last_h or window.scale120 != last_scale) dirty = true;
+        // Every event gets a frame for now (resize included); widgets
+        // will say whether an event changed anything once they exist.
+        while (window.nextEvent()) |e| {
+            try ui.addEvent(e);
+            dirty = true;
+        }
         if (dirty and window.canDraw()) {
             const hits = ui.glyphs.hits;
             const misses = ui.glyphs.misses;
@@ -103,13 +117,10 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
                 f.list.commands.items.len, ui.glyphs.hits - hits, ui.glyphs.misses - misses,
             });
             dirty = f.redraw;
-            last_w = window.width;
-            last_h = window.height;
-            last_scale = window.scale120;
         }
-        // Blocks until the compositor has something: a resize, a close,
-        // or the frame callback that makes canDraw true again.
-        _ = try window.wait(null);
+        // Blocks until the compositor has something: input, a resize, a
+        // close, or the frame callback that makes canDraw true again.
+        if (window.events.len == 0) _ = try window.wait(null);
     }
 }
 
@@ -121,10 +132,26 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 /// previous frame's memory but keeping its capacity.
 pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) Frame {
     _ = ui.arena.reset(.retain_capacity);
-    return .{ .arena = ui.arena.allocator(), .width = width, .height = height, .scale = scale };
+    const arena = ui.arena.allocator();
+    // The frame keeps its own copy; pending starts over for the next one.
+    // On OOM the events are kept for the frame after.
+    const events = arena.dupe(Event, ui.pending.items) catch &.{};
+    if (events.len == ui.pending.items.len) ui.pending.clearRetainingCapacity();
+    return .{ .arena = arena, .width = width, .height = height, .scale = scale, .events = events };
 }
 
 const testing = std.testing;
+
+test "events reach the next frame, once" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try ui.addEvent(.close);
+    try ui.addEvent(.{ .pointer_motion = .{ .x = 1, .y = 2 } });
+    const f = ui.begin(10, 10, 1);
+    try testing.expectEqual(2, f.events.len);
+    try testing.expectEqual(Event.close, f.events[0]);
+    try testing.expectEqual(0, ui.begin(10, 10, 1).events.len);
+}
 
 test "steady-state frames allocate nothing" {
     var counting = std.testing.FailingAllocator.init(testing.allocator, .{});

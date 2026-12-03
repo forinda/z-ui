@@ -30,7 +30,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/root.zig` | zui's public surface; its `test {}` block pulls in every file's tests |
 | `src/ui/platform/wayland/wire.zig` | wire format: `Writer` (encode), `Reader` (decode), `Header`, `Fixed` |
 | `src/ui/platform/wayland/Connection.zig` | socket path, connect, `request` (tuple args), `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
-| `src/ui/platform/wayland/Window.zig` | registry + globals, `wl_surface` with `xdg_toplevel` role, configure/ack, ping/pong, close; `frame`/`present` via a double-buffered `wl_shm` memfd pool (ARGB8888), frame callbacks + `wait` (poll), HiDPI (fractional scale + viewport, integer fallback; `width`/`height` logical, `Frame` in pixels); tests use a threaded fake compositor |
+| `src/ui/platform/wayland/Window.zig` | registry + globals, `wl_surface` with `xdg_toplevel` role, configure/ack, ping/pong, close; events (`nextEvent`, `inject`); `frame`/`present` via a double-buffered `wl_shm` memfd pool (ARGB8888), frame callbacks + `wait` (poll), HiDPI (fractional scale + viewport, integer fallback; `width`/`height` logical, `Frame` in pixels); tests use a threaded fake compositor |
 | `src/ui/render/color.zig` | `Color` (straight sRGB `u8`, `hex`/`hexa`), sRGB ⇄ linear tables (`decode`, `encode`) |
 | `src/ui/render/Bitmap.zig` | CPU pixel buffer (premultiplied ARGB8888, same layout as `Window.Frame`): `clear`, `blend` (source-over in linear light), `fillRect`, `blendMask`, `view` (clipping) |
 | `src/ui/render/Rasterizer.zig` | signed-area coverage rasterizer: paths (lines, quadratics) → per-pixel coverage |
@@ -45,7 +45,8 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/font/test_font.zig` | test-only: builds TrueType fonts and `.ttc` collections in memory |
 | `src/ui/text/utf8.zig`, `grapheme.zig` | never-failing UTF-8 decode; grapheme clusters (UAX #29, Unicode 17), tables in `grapheme_tables.zig`, checked against `testdata/GraphemeBreakTest.txt` |
 | `src/ui/text/measure.zig` | line metrics, text width, text → glyph commands with per-code-point font fallback (`Face` list) |
-| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list), render, frame loop (`run`) |
+| `src/ui/platform/event.zig` | `Event` (pointer, scroll, key, text, resize, close; pixels) every backend produces, and the window's `Queue`; injected events use the same queue |
+| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`), render, frame loop (`run`) |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines); leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
