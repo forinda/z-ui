@@ -22,6 +22,7 @@
 //! key handling in `keyboard.zig`), cursor-shape-v1.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const trace = @import("trace.zig");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
@@ -110,6 +111,8 @@ const op = struct {
     const toplevel_set_title = 2;
     const toplevel_configure = 0; // event
     const toplevel_close = 1; // event
+    /// xdg_toplevel.state values (in configure's `states` array).
+    const state_activated = 4;
 };
 
 conn: Connection,
@@ -135,6 +138,10 @@ height: i32 = 0,
 /// Size from xdg_toplevel.configure, applied at xdg_surface.configure.
 pending_width: i32 = 0,
 pending_height: i32 = 0,
+pending_activated: bool = false,
+/// The compositor says the window is active (has focus): its last
+/// configure listed xdg_toplevel's `activated` state.
+activated: bool = false,
 
 /// Preferred scale in 120ths (120 = 1.0, 180 = 1.5), from
 /// wp_fractional_scale_v1 or 120 × wl_surface.preferred_buffer_scale.
@@ -807,9 +814,17 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         // Applied when the matching xdg_surface.configure arrives.
         w.pending_width = try r.int();
         w.pending_height = try r.int();
+        // states: an array of u32 (native order); a stray tail is ignored.
+        const states = try r.array();
+        w.pending_activated = false;
+        var i: usize = 0;
+        while (i + 4 <= states.len) : (i += 4) {
+            if (std.mem.readInt(u32, states[i..][0..4], builtin.cpu.arch.endian()) == op.state_activated) w.pending_activated = true;
+        }
     } else if (obj == w.toplevel and opcode == op.toplevel_close) {
         w.events.push(.close);
     } else if (obj == w.xdg_surface and opcode == op.xdg_surface_configure) {
+        w.activated = w.pending_activated;
         if (w.pending_width > 0) w.width = @min(w.pending_width, max_pixels);
         if (w.pending_height > 0) w.height = @min(w.pending_height, max_pixels);
         // 0 means "you choose": keep the size we have, the default at first.
@@ -986,10 +1001,15 @@ const Fake = struct {
                 f.pool_fd = f.server.takeFd().?;
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
                 f.configure_sent = true;
-                try f.server.request(f.toplevel, 0, .{ f.configure_size[0], f.configure_size[1], "" }); // toplevel.configure
-                try f.server.request(f.xdg_surface, 0, .{@as(u32, 42)}); // xdg_surface.configure
+                try f.configure(f.configure_size[0], f.configure_size[1], &.{}, 42);
             }
         }
+    }
+
+    /// Sends xdg_toplevel.configure (size, states) and xdg_surface.configure (serial).
+    fn configure(f: *Fake, width: i32, height: i32, states: []const u32, serial: u32) !void {
+        try f.server.request(f.toplevel, 0, .{ width, height, Connection.Array{ .bytes = std.mem.sliceAsBytes(states) } });
+        try f.server.request(f.xdg_surface, 0, .{serial});
     }
 
     /// Reader over the i-th recorded request, checking its target.
@@ -1222,8 +1242,7 @@ test "a new configure size resizes the next frame" {
     defer f.closePool();
     var w = try Window.open(testing.allocator, f.client, "t");
     try w.present(try w.frame(), null);
-    try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
-    try f.server.request(f.xdg_surface, 0, .{@as(u32, 43)}); // xdg_surface.configure
+    try f.configure(100, 50, &.{}, 43);
     while (w.width != 100) _ = try w.wait(1000);
     const fr = try w.frame();
     try testing.expectEqual(100, fr.width);
@@ -1240,13 +1259,27 @@ test "the first configure, a resize and close arrive as events" {
     var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expectEqual(Event.Size{ .width = 64, .height = 32, .scale = 1 }, w.nextEvent().?.resize);
     try testing.expectEqual(null, w.nextEvent());
-    try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
-    try f.server.request(f.xdg_surface, 0, .{@as(u32, 43)}); // xdg_surface.configure
+    try f.configure(100, 50, &.{}, 43);
     try f.server.request(f.toplevel, 1, .{}); // xdg_toplevel.close
     while (w.events.len < 2) _ = try w.wait(1000);
     try testing.expectEqual(Event.Size{ .width = 100, .height = 50, .scale = 1 }, w.nextEvent().?.resize);
     try testing.expectEqual(Event.close, w.nextEvent().?);
     try testing.expectEqual(null, w.nextEvent());
+    w.close();
+    f.join();
+}
+
+test "configure states: activated while the compositor says so" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expect(!w.activated); // the first configure has no states
+    try f.configure(100, 50, &.{ 1, 4 }, 43); // maximized, activated
+    while (w.events.len < 2) _ = try w.wait(1000);
+    try testing.expect(w.activated);
+    try f.configure(100, 50, &.{}, 44);
+    while (w.activated) _ = try w.wait(1000);
     w.close();
     f.join();
 }

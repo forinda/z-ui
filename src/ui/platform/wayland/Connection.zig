@@ -132,9 +132,13 @@ pub fn send(c: *Connection, msg: []const u8, fds: []const linux.fd_t) Error!void
 /// sent alongside as SCM_RIGHTS ancillary data.
 pub const Fd = struct { fd: linux.fd_t };
 
+/// An array argument: length-prefixed bytes, padded to 4. A string
+/// literal would encode as a string (with a NUL), so arrays say so.
+pub const Array = struct { bytes: []const u8 };
+
 /// Encodes and sends one request. `args` is a tuple in protocol order:
 /// `u32` (uint, object, new_id), `i32` (int), `wire.Fixed`, a string
-/// (`[]const u8` or literal), or `Fd`. Non-negative integer literals
+/// (`[]const u8` or literal), `Array`, or `Fd`. Non-negative integer literals
 /// encode as uint. An untyped new_id (wl_registry.bind) is just its three
 /// parts: interface string, version, id.
 pub fn request(c: *Connection, object: u32, opcode: u16, args: anytype) Error!void {
@@ -148,6 +152,7 @@ pub fn request(c: *Connection, object: u32, opcode: u16, args: anytype) Error!vo
             u32, comptime_int => w.uint(arg),
             i32 => w.int(arg),
             wire.Fixed => w.fixed(arg),
+            Array => w.array(arg.bytes),
             Fd => {
                 fds[n_fds] = arg.fd;
                 n_fds += 1;
@@ -372,4 +377,27 @@ test "a message claiming size 0 is malformed, not an endless loop" {
     try a.send(std.mem.sliceAsBytes(&words), &.{});
     try b.receive();
     try std.testing.expectError(error.Malformed, b.nextMessage());
+}
+
+test "request encodes arrays, empty or not" {
+    var sp: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+    var a = Connection.fromFd(sp[0]);
+    defer a.close();
+    var b = Connection.fromFd(sp[1]);
+    defer b.close();
+
+    // xdg_toplevel.configure(width, height, states)
+    try a.request(4, 0, .{ @as(i32, 10), @as(i32, 20), Array{ .bytes = &.{} } });
+    try a.request(4, 0, .{ @as(i32, 10), @as(i32, 20), Array{ .bytes = &.{ 1, 2, 3, 4, 5 } } });
+
+    try b.receive();
+    for ([_][]const u8{ &.{}, &.{ 1, 2, 3, 4, 5 } }) |want| {
+        const m = (try b.nextMessage()).?;
+        var r = wire.Reader.init(m.bytes);
+        try std.testing.expectEqual(10, try r.int());
+        try std.testing.expectEqual(20, try r.int());
+        try std.testing.expectEqualSlices(u8, want, try r.array());
+        try std.testing.expect(r.pos == m.bytes.len); // nothing after
+    }
 }

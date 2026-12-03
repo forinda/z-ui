@@ -167,8 +167,10 @@ with no buffer attached. That empty commit asks the compositor for a first confi
 Configure comes in two events:
 
 1. `xdg_toplevel.configure(width, height, states)`: the suggested size. `handle` stores it in `pending_width` and
-   `pending_height`. 0 means "you choose".
-2. `xdg_surface.configure(serial)`: the end of the batch. `handle` applies the pending size (only values > 0), sends
+   `pending_height`. 0 means "you choose". `states` is an array of `u32` values (maximized, fullscreen, resizing,
+   activated, …); `handle` notes whether `activated` (4) is among them.
+2. `xdg_surface.configure(serial)`: the end of the batch. `handle` applies the pending size (only values > 0) and
+   `activated` (the window has focus), sends
    `xdg_surface.ack_configure(serial)`, and sets `configured`.
 
 `open` dispatches until `configured` is true, then falls back to 800 × 600 for any dimension still 0. The same
@@ -331,8 +333,9 @@ CI has no compositor, so `Window.zig`'s tests run a scripted one. `Fake` creates
 - records the first 64 bytes of each in `log`;
 - learns the ids the client picks from the creating requests (`create_surface`, `get_xdg_surface`, `bind`, ...);
 - answers like a compositor would, and only after the matching request: globals after `get_registry`, `done` after
-  `sync`, `preferred_scale` after `get_fractional_scale`, and a configure pair (64 × 32, serial 42) after the first
-  commit;
+  `sync`, `preferred_scale` after `get_fractional_scale`, and a configure pair (64 × 32, no states, serial 42) after the
+  first commit; `configure` sends more, with `states` as a real array (`Connection.Array`: a string literal would
+  encode as a string, NUL included);
 - keeps the shm pool fd it receives so a test can `mmap` it and check the client's pixels.
 
 Options switch behavior: `with_wm_base = false` (missing global), `error_on_registry` (sends `wl_display.error`),
