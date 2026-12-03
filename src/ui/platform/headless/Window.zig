@@ -41,6 +41,8 @@ events: event.Queue = .{},
 reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 0 },
 /// The cursor the UI asked for last.
 cursor: Cursor = .default,
+/// Whether the window is focused (as Wayland's `activated`); tests set it.
+activated: bool = true,
 /// New pixels since the last `present` (a resize): the next frame must
 /// paint all of them, even if it draws the same as the last.
 fresh: bool = false,

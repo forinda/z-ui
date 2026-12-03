@@ -36,7 +36,7 @@ pub const Selection = struct {
 };
 
 /// Where a move goes.
-pub const Motion = enum { left, right, up, down, line_start, line_end, doc_start, doc_end };
+pub const Motion = enum { left, right, word_left, word_right, up, down, line_start, line_end, doc_start, doc_end };
 
 pub const Error = Buffer.Error;
 
@@ -94,6 +94,8 @@ pub const Selections = struct {
             else switch (motion) {
                 .left => try left(b, at),
                 .right => try right(b, at),
+                .word_left => wordLeft(b, at),
+                .word_right => wordRight(b, at),
                 .up, .down => blk: {
                     const col = sel.goal orelse try column(b, at);
                     goal = col;
@@ -123,6 +125,17 @@ pub const Selections = struct {
         const col = edge.goal orelse try column(b, at);
         var sel = try cursor(b, try atColumn(b, line, col));
         sel.goal = col;
+        s.list.append(b.gpa, sel) catch |err| {
+            drop(b, sel);
+            return err;
+        };
+        s.normalize(b);
+    }
+
+    /// Adds a cursor at `at` (clamped to the text); one that meets
+    /// another merges with it.
+    pub fn addCursorAt(s: *Selections, b: *Buffer, at: usize) error{OutOfMemory}!void {
+        const sel = try cursor(b, @min(at, b.len()));
         s.list.append(b.gpa, sel) catch |err| {
             drop(b, sel);
             return err;
@@ -295,6 +308,31 @@ fn right(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
     var it: zui.grapheme.Iterator = .{ .bytes = text };
     while (it.next()) |_| if (it.i > at - start) return start + it.i;
     return end;
+}
+
+/// Whether `c` is part of a word: ASCII letters, digits and '_', and
+/// every byte of a non-ASCII character.
+// ponytail: a simplification of UAX #29 word boundaries: non-ASCII
+// punctuation and spaces count as word characters, and CJK runs are one
+// word.
+fn isWord(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
+}
+
+/// End of the next word after `at`: past what isn't word, then the word.
+fn wordRight(b: *const Buffer, at: usize) usize {
+    var i = at;
+    while (i < b.len() and !isWord(b.text.byteAt(i))) i += 1;
+    while (i < b.len() and isWord(b.text.byteAt(i))) i += 1;
+    return i;
+}
+
+/// Start of the word before `at`: back past what isn't word, then the word.
+fn wordLeft(b: *const Buffer, at: usize) usize {
+    var i = at;
+    while (i > 0 and !isWord(b.text.byteAt(i - 1))) i -= 1;
+    while (i > 0 and isWord(b.text.byteAt(i - 1))) i -= 1;
+    return i;
 }
 
 /// The column `at` is in: graphemes and tabs before it on its line.
@@ -518,4 +556,34 @@ fn liveAnchors(b: *const Buffer) usize {
     var n: usize = 0;
     for (b.anchors.items) |a| n += @intFromBool(a != null);
     return n;
+}
+
+test "word motions skip to the end of the next word and the start of the previous" {
+    var b = try Buffer.init(testing.allocator, 0, "foo bar.baz\nqux");
+    defer b.deinit();
+    var s = try Selections.init(&b, 0);
+    defer s.deinit(&b);
+    for ([_]usize{ 3, 7, 11, 15, 15 }) |want| {
+        try s.move(&b, .word_right, false);
+        try testing.expectEqual(want, s.caret(&b, 0));
+    }
+    for ([_]usize{ 12, 8, 4, 0, 0 }) |want| {
+        try s.move(&b, .word_left, false);
+        try testing.expectEqual(want, s.caret(&b, 0));
+    }
+    try s.move(&b, .word_right, true);
+    try expectView(&b, &s, "[foo] bar.baz\nqux");
+}
+
+test "a cursor added at an offset joins the others, merged if it meets one" {
+    var b = try Buffer.init(testing.allocator, 0, "abcdef");
+    defer b.deinit();
+    var s = try Selections.init(&b, 1);
+    defer s.deinit(&b);
+    try s.addCursorAt(&b, 4);
+    try expectView(&b, &s, "a|bcd|ef");
+    try s.addCursorAt(&b, 1);
+    try expectView(&b, &s, "a|bcd|ef");
+    try s.addCursorAt(&b, 99); // clamped
+    try expectView(&b, &s, "a|bcd|ef|");
 }

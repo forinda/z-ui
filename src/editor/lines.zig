@@ -137,6 +137,21 @@ pub fn columns(line: []const u8) usize {
     return n;
 }
 
+/// The byte in `line` nearest column `col`, between characters (where a
+/// click at that column puts the caret).
+pub fn byteAtColumn(line: []const u8, col: usize) usize {
+    var it: utf8.Iterator = .{ .bytes = line };
+    var n: usize = 0;
+    while (true) {
+        const at = it.i;
+        const cp = it.next() orelse return line.len;
+        const next = if (cp == '\t') (n / tab_width + 1) * tab_width else n + 1;
+        // Before this character if col is nearer its start than its end.
+        if (2 * col <= n + next) return at;
+        n = next;
+    }
+}
+
 const testing = std.testing;
 
 /// Line i of `l`, as drawn: copied up to `cap` bytes.
@@ -261,4 +276,14 @@ test "malformed UTF-8 counts like the decoder draws it" {
     try testing.expectEqual(7, columns("\x80\x80\x80\x80abc")); // each lone byte is a U+FFFD
     try testing.expectEqual(2, columns("\xc0\xaf")); // overlong: two
     try testing.expectEqual(3, columns("\xed\xa0\x80")); // surrogate: three
+}
+
+test "a column maps back to the nearest place between characters" {
+    try testing.expectEqual(0, byteAtColumn("abc", 0));
+    try testing.expectEqual(2, byteAtColumn("abc", 2));
+    try testing.expectEqual(3, byteAtColumn("abc", 9)); // past the end
+    try testing.expectEqual(3, byteAtColumn("héllo", 2)); // é is 2 bytes
+    // A tab spans columns 1..4: nearer its start, or past it.
+    try testing.expectEqual(1, byteAtColumn("a\tb", 2));
+    try testing.expectEqual(2, byteAtColumn("a\tb", 3));
 }

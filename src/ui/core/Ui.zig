@@ -74,6 +74,9 @@ pub const Frame = struct {
     scale: f32,
     /// Set by the app to get another frame after this one (animation).
     redraw: bool = false,
+    /// Whether the window is the focused one (activated, on Wayland):
+    /// carets and selection colors show it.
+    focused: bool = true,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
     /// Where the pointer is (pixels), or null when it isn't over the
@@ -233,6 +236,7 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const log = std.log.scoped(.core);
     var dirty = true;
+    var focused = isFocused(window);
     while (true) {
         // Every event gets a frame for now (resize included); widgets
         // will say whether an event changed anything once they exist.
@@ -243,6 +247,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             dirty = true;
             if (e == .close) closing = true;
         }
+        // Focus comes with a configure, not an event: a change redraws.
+        if (isFocused(window) != focused) {
+            focused = !focused;
+            dirty = true;
+        }
         if (closing) {
             // The app sees `close` in one last frame, built but not shown
             // (the window may be hidden and never get a frame callback).
@@ -250,6 +259,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // changes?"); add a way to veto when swala needs it.
             const size = window.reported_size;
             var f = try ui.begin(@floatFromInt(size.width), @floatFromInt(size.height), size.scale);
+            f.focused = focused;
             try build(ctx, &f);
             ui.semantics = f.semantics.nodes.items;
             return;
@@ -262,6 +272,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const px = try window.frame();
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
+            f.focused = focused;
             try build(ctx, &f);
             std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
             std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
@@ -296,6 +307,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // close, or the frame callback that makes canDraw true again.
         if (window.events.len == 0) _ = try window.wait(null);
     }
+}
+
+/// Whether `window` is focused: its `activated`, for backends that have
+/// one; otherwise always.
+fn isFocused(window: anytype) bool {
+    const W = @TypeOf(window.*);
+    return if (@hasField(W, "activated")) window.activated else true;
 }
 
 fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
@@ -638,4 +656,26 @@ test "an animation on a headless window draws one frame per frame_ms of time giv
     w.advance(32);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(9, app.frames); // at 80 (after the pause), 96 and 112
+}
+
+test "frames say whether the window is focused, and a change of focus redraws" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        seen: std.ArrayList(bool) = .empty,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.events) |e| if (e == .close) return;
+            try app.seen.append(testing.allocator, f.focused);
+        }
+    };
+    var app: App = .{};
+    defer app.seen.deinit(testing.allocator);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    w.activated = false;
+    w.advance(16);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualSlices(bool, &.{ true, false }, app.seen.items);
 }

@@ -126,6 +126,9 @@ non-empty. Another author's edit moves the anchors without the selections knowin
 
 Moves (`move(motion, extend)`):
 
+- `word_left`/`word_right` go to the start of the word before or the end of the word after: back or forward past what
+  isn't a word, then past the word. Word characters are ASCII letters, digits, `_`, and every non-ASCII byte (a
+  simplification of UAX #29).
 - `left`/`right` step over one grapheme cluster (`zui.grapheme`, UAX #29) within the line's text; at a line's edge
   they go to the neighbouring line's end or start, so `\r\n` is one step. Without `extend`, a selection collapses to
   its start (left) or end (right) instead.
@@ -141,10 +144,31 @@ Editing works on every selection at once, as one `Buffer.edit`:
   cursors merges into the previous typing step; replacing a selection starts a new step.
 - `delete(forward)` removes each selection, or for a cursor the grapheme before (Backspace) or after (Delete) it.
   Cursors that reach the same text make one edit.
-- `addCursor(up)` adds a cursor above the first or below the last caret, at its column; `collapse` keeps the first.
+- `addCursor(up)` adds a cursor above the first or below the last caret, at its column; `addCursorAt(at)` adds one at an
+  offset (Alt+click); `collapse` keeps the first.
 
-Limits (`ponytail:` in `selection.zig`): no word motions or clicks yet, and undo doesn't put back the selections an
-edit was made with.
+Limits (`ponytail:` in `selection.zig`): words are simplified, and undo doesn't put back the selections an edit was
+made with.
+
+## The view
+
+swala's window (`view.zig`) draws an `Editor` and edits through it, as the local author:
+
+- Key presses go through a fixed table (`keyCommand`; #66 makes it configurable): arrows (Ctrl: by word, Shift:
+  extend), Home/End (Ctrl: document), Backspace, Delete, Enter, Tab, Escape (one cursor), Ctrl+A, Ctrl+Z,
+  Ctrl+Shift+Z or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor). Typed text is `insert`.
+- A press on the text places the caret (Shift extends the first selection, Alt adds a cursor); holding it and moving
+  selects. The modifiers are the ones held when the button went down, followed through key events in order.
+- Clicks are placed by the last frame's geometry: line from y, column from x (`lines.byteAtColumn`, nearest place
+  between characters).
+- After a command, the view scrolls the first caret into view, with a column and the scrollbar's room to spare.
+- Each visible line draws the part of each selection on it (one more column past its end for the line break), then
+  its text, then its carets: bars 2 logical pixels wide, only while the window is focused (`Frame.focused`, the
+  compositor's `activated`).
+- The document's description adds the caret's line and column: `lines 1-7 of 100; line 3, column 5`.
+
+Carets and clicks use columns times the width of "0", as the text is laid out: right for monospace ASCII, off for
+wide characters (text layout, E4, will measure).
 
 ## Commands
 
