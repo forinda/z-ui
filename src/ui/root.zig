@@ -35,6 +35,9 @@ pub const Sense = @import("core/input.zig").Sense;
 pub const Interaction = @import("core/input.zig").Interaction;
 /// Rows and columns of boxes: build nodes, `solve`, draw at `rect`.
 pub const layout = @import("core/layout.zig");
+/// The semantic tree: what each widget is, says, how it is and where;
+/// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
+pub const semantics = @import("core/semantics.zig");
 pub const DrawList = @import("render/DrawList.zig");
 pub const Color = @import("render/color.zig").Color;
 /// CPU pixel buffer, premultiplied ARGB8888 (`pack` turns a `Color` into
@@ -115,5 +118,6 @@ test {
     _ = @import("text/hit.zig");
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
+    _ = @import("core/semantics.zig");
     _ = @import("render/damage.zig");
 }

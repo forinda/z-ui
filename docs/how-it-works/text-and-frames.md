@@ -281,6 +281,27 @@ const px = w.bitmap().get(10, 10);
 swala's test "swala runs headless" does this: the whole editor, a file, a scroll, no compositor. No time passes in a
 headless window, so key repeat and animations stop at the first wait (`ponytail:` in the file).
 
+### What the UI means: the semantic tree
+
+The draw list says how the UI looks; nothing in it says that a rectangle with text on it is a button. So while
+building, widgets also say what they are: `f.describe(.{ .id, .role, .label, .value, .bounds })` adds a node (`core/semantics.zig`),
+and `f.beginNode(...)` / `f.endNode()` put the nodes described between them under it. Roles are WAI-ARIA's (`window`,
+`group`, `button`, `document`, `scrollbar`, ...), the names every platform accessibility API maps from. State comes
+from input routing by the widget's id: hovered, pressed (held), focused; `disabled` from the widget.
+
+Nodes are stored flat in build order, each with its parent's index and depth, in the frame arena like the draw list.
+After `run` builds a frame, `ui.semantics` is its tree, until the next frame begins. `semantics.write` prints it one
+node per line, for tests and agents; labels and values are quoted and escaped, so a file name can't break a line:
+
+```
+window "swala" @0,0 300x120
+  group "line numbers" @0,0 40x120
+  document "text" = "lines 18-24 of 100" [hovered] @40,0 260x120
+```
+
+swala describes those three; with the headless window, a test reads which lines the editor shows without looking at a
+pixel. Screen readers (E12), the inspector and the debug server will read the same tree.
+
 `Ui.render` draws a built frame into a `Bitmap` with the software renderer, using the `GlyphCache` in `ui.glyphs` (16
 MiB budget) and a scratch `Rasterizer` created on first use.
 
