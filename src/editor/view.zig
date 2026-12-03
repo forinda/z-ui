@@ -88,18 +88,22 @@ pub const View = struct {
     /// The next slot `remember` overwrites once `marks` is full.
     marks_next: usize = 0,
     marks_ops: usize = 0,
-    /// Bytes walked over to reach columns last frame (tests check it
-    /// stays small).
+    /// Bytes walked over to reach columns, all told (tests check a step
+    /// adds little).
     walked: usize = 0,
 
     const max_rows = 512;
-    const max_marks = 64;
+    /// A view mark and a caret (or click) mark for every row shown.
+    const max_marks = 2 * max_rows;
     /// Lines shorter than this are walked from their start: no mark.
     const mark_after = 4096;
 
     /// Column `col` of the line starting at `start` begins `at` bytes in,
-    /// at a cluster boundary.
-    const Mark = struct { start: usize, col: usize, at: usize };
+    /// at a cluster boundary. A line keeps one of each kind: where the
+    /// view's left edge is, and where the caret or a click was, so one
+    /// doesn't push out the other.
+    const Mark = struct { start: usize, col: usize, at: usize, kind: Kind = .view };
+    const Kind = enum { view, point };
 
     pub const Geometry = struct {
         /// x of column 0 and y of line 0's top, scrolled (pixels).
@@ -313,7 +317,6 @@ pub const View = struct {
         const visible_columns: usize = if (digit > 0) @intFromFloat(std.math.clamp(@ceil((right - text_x) / digit), 0, 1 << 24)) else 0;
         // Lines are read from a column at or before the view's left edge.
         const first_column: usize = if (digit > 0) @intFromFloat(std.math.clamp(@floor((text_view.x - text_x) / digit), 0, 1 << 24)) else 0;
-        v.walked = 0;
         const caret_w = @max(1, @round(2 * s));
         var at: ?usize = if (range.end > range.first) v.lines.start(range.first) else null;
         v.rows_first = range.first;
@@ -327,7 +330,7 @@ pub const View = struct {
             const next = v.lines.next(start);
             const line_top = @round(text_view.y + pad - scroll.y) + @as(f32, @floatFromInt(i)) * line_h;
             const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
-            const from_mark = v.walkTo(start, first_column, std.math.maxInt(usize));
+            const from_mark = v.walkTo(start, first_column, std.math.maxInt(usize), .view);
             const s0 = start + from_mark.at; // where `line` starts: column from_mark.col
             const line = try v.lines.text(f.arena, s0, visible_columns -| from_mark.col);
             v.widest = @max(v.widest, lines.columnsFrom(from_mark.col, line));
@@ -356,6 +359,8 @@ pub const View = struct {
                 const head = sel.caret(b, k);
                 // A caret where a cut row ends is drawn on the next row.
                 if (head < start or head > end or (head == end and !row_end.breaks and next != null)) continue;
+                // Left of what was read: left of the view, not drawn.
+                if (head < part.start and part.col > 0) continue;
                 const c = part.colOf(head);
                 const at_caret: zui.DrawList.Rect = .{ .x = @round(text_x + @as(f32, @floatFromInt(c)) * digit), .y = line_top, .w = caret_w, .h = line_h };
                 if (k == 0) {
@@ -450,7 +455,7 @@ pub const View = struct {
         const start = if (line >= v.rows_first and line - v.rows_first < v.rows_len) v.rows[line - v.rows_first] else v.lines.start(line);
         // From the last boundary a column before: the click may be nearer
         // the next cluster's start.
-        const m = v.walkTo(start, col -| 1, std.math.maxInt(usize));
+        const m = v.walkTo(start, col -| 1, std.math.maxInt(usize), .point);
         const text = try v.lines.text(arena, start + m.at, col + 2 - m.col);
         return start + m.at + lines.byteAtColumnFrom(m.col, text, col);
     }
@@ -464,15 +469,16 @@ pub const View = struct {
             v.marks_next = 0;
             v.marks_ops = ops;
         }
+        var best: Mark = .{ .start = start, .col = 0, .at = 0 };
         for (v.marks[0..v.marks_len]) |m| {
-            if (m.start == start and m.col <= col and m.at <= at) return m;
+            if (m.start == start and m.col <= col and m.at <= at and m.at > best.at) best = m;
         }
-        return .{ .start = start, .col = 0, .at = 0 };
+        return best;
     }
 
     fn remember(v: *View, m: Mark) void {
         if (m.at < mark_after) return;
-        for (v.marks[0..v.marks_len]) |*k| if (k.start == m.start) {
+        for (v.marks[0..v.marks_len]) |*k| if (k.start == m.start and k.kind == m.kind) {
             k.* = m;
             return;
         };
@@ -492,9 +498,10 @@ pub const View = struct {
     // up to it (seconds); later frames start from the mark it leaves.
     // Columns in pixels are f32, exact to 16M; past that the view can't
     // reach (#207).
-    fn walkTo(v: *View, start: usize, col: usize, at: usize) Mark {
+    fn walkTo(v: *View, start: usize, col: usize, at: usize, kind: Kind) Mark {
         const b = &v.editor.buffer;
         var m = v.markFor(start, col, at);
+        m.kind = kind;
         var c: lines.Clusters = .init(&b.text, start + m.at, start +| at);
         while (true) {
             const before = c.pos;
@@ -523,7 +530,7 @@ pub const View = struct {
     fn columnOf(v: *View, arena: std.mem.Allocator, at: usize) !usize {
         _ = arena;
         const start = v.editor.buffer.text.lineStartAt(at);
-        return v.walkTo(start, std.math.maxInt(usize), at - start).col;
+        return v.walkTo(start, std.math.maxInt(usize), at - start, .point).col;
     }
 
     /// Scrolls so the first caret shows, with a column and the scrollbar's
@@ -1234,10 +1241,55 @@ test "a caret far into a long line is drawn and clicked from the columns in view
     const cols = lines.columns(text.items[0..line_len]);
     try std.testing.expect(std.mem.endsWith(u8, h.ui.semantics[2].value, try std.fmt.bufPrint(&want, "line 1, column {d}", .{cols + 1})));
     // A frame reads from a column near the view, not the line's start.
-    try std.testing.expect(h.view.walked < 64 << 10);
+    var before = h.view.walked;
+    try h.frame();
+    try std.testing.expect(h.view.walked - before < 64 << 10);
+    // Steps and clicks near the caret, with the view where it is: a
+    // keystroke costs what it reads near the view, not the line.
+    before = h.view.walked;
+    h.key(.left, .{});
+    try h.frame();
+    h.key(.left, .{});
+    try h.frame();
+    try std.testing.expect(h.view.walked - before < 64 << 10);
     // A click on the 'f' of the last piece lands on it.
     const f_at = line_len - 3;
+    before = h.view.walked;
     h.click(h.at(0, lines.columns(text.items[0..f_at])));
     try h.frame();
     try std.testing.expectEqual(.{ f_at, f_at }, h.range(0));
+    try std.testing.expect(h.view.walked - before < 64 << 10);
+}
+
+test "many long lines scrolled far right each keep their mark" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (0..100) |_| {
+        try text.appendNTimes(gpa, 'x', 20_000);
+        try text.append(gpa, '\n');
+    }
+    var h: Harness = undefined;
+    try h.init(text.items);
+    defer h.deinit();
+    h.w.close();
+    h.w = try .open(gpa, 300, 2000, 1); // 100 rows show
+    h.key(.end, .{});
+    try h.frame();
+    const before = h.view.walked;
+    try h.frame();
+    try h.frame();
+    try std.testing.expect(h.view.walked - before < 64 << 10);
+}
+
+test "a caret scrolled out of view to the left isn't drawn at the edge" {
+    var long: [5000]u8 = undefined;
+    @memset(&long, 'x');
+    var h: Harness = undefined;
+    try h.init(&long);
+    defer h.deinit();
+    h.w.inject(.{ .pointer_enter = .{ .x = 150, .y = 60 } });
+    h.w.inject(.{ .scroll = .{ .x = 20 * h.view.geometry.column_w, .y = 0, .source = .finger } });
+    try h.frame();
+    try std.testing.expect(!h.shows(theme.caret));
 }

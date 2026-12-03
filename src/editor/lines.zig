@@ -60,7 +60,8 @@ pub const Lines = struct {
         if (l.rope.lineStart(i)) |at| return at;
         const at = @min(std.math.mul(usize, i, l.per_line) catch l.rope.len(), l.rope.len());
         if (at == 0 or l.rope.byteAt(at - 1) == '\n') return at;
-        return l.rope.nextLineStartBefore(at, at +| scan_budget) orelse l.boundary(at);
+        // `+ 1`: a newline right at the budget still ends the line.
+        return l.rope.nextLineStartBefore(at, at +| scan_budget +| 1) orelse l.boundary(at);
     }
 
     /// Start of the row after the one starting at `at`: the next line,
@@ -71,7 +72,7 @@ pub const Lines = struct {
         // Counted: newline-free blocks are skipped by their counts.
         if (l.known()) return l.rope.nextLineStart(at);
         const limit = at +| scan_budget;
-        if (l.rope.nextLineStartBefore(at, limit)) |n| return n;
+        if (l.rope.nextLineStartBefore(at, limit +| 1)) |n| return n;
         if (limit >= l.rope.len()) return null;
         return l.boundary(limit);
     }
@@ -540,4 +541,16 @@ test "a row cut by the budget ends where the next starts, with no line break" {
     const n = l.next(1).?;
     try testing.expectEqual(Lines.RowEnd{ .at = n, .breaks = false }, l.rowEnd(n));
     try testing.expectEqual(Lines.RowEnd{ .at = r.len(), .breaks = false }, l.rowEnd(null));
+}
+
+test "a newline right at the scan budget ends the row: no empty row after it" {
+    const text = try testing.allocator.alloc(u8, scan_budget + 2);
+    defer testing.allocator.free(text);
+    @memset(text, 'x');
+    text[scan_budget] = '\n';
+    var r = try Rope.init(testing.allocator, text);
+    defer r.deinit();
+    rope.forgetCounts(&r);
+    const l: Lines = .init(&r);
+    try testing.expectEqual(scan_budget + 1, l.next(0).?);
 }
