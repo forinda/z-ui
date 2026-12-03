@@ -251,12 +251,12 @@ radius). Blurring pixels would take a buffer and two passes; instead `drawShadow
 coverage directly, with [Evan Wallace's method](https://madebyevan.com/shaders/fast-rounded-rectangle-shadows/):
 
 - Across x the blur is exact. One row of a rect, blurred, is the difference of two error functions at its ends
-  (`shadowRow`); within a corner's rows the ends are pulled in along the corner's circle.
+  (`shadowRow`); within a corner's rows each end is pulled in along its own corner's circle (`inset`), so corners of
+  any size, even one as big as the box, keep their shape.
 - Down y it is summed: four rows spread over the 3 sigma around the pixel, each weighted by the Gaussian
   (`shadowAt`). Past 3 sigma the Gaussian holds 0.3% of its weight, so the shadow stops there.
 
-`erf` is the Abramowitz and Stegun approximation (error under 5·10⁻⁴). Each pixel takes its corner's radius by the
-quadrant it is in. With no blur the shadow is just its rounded rect, drawn by the rasterizer. Tests: `"a shadow is
+`erf` is the Abramowitz and Stegun approximation 7.1.27 (error under 5·10⁻⁴). With no blur the shadow is just its rounded rect, drawn by the rasterizer. Tests: `"a shadow is
 solid inside, fades across its edge, and is gone past three sigma"`, `"rounded shadows fade at the corners"`, and the
 golden `software_shadows_corners`.
 
@@ -355,8 +355,8 @@ Each of these is marked `ponytail:` in the code, naming the limit and the upgrad
 - **Clips** (`software.render`): rounded to whole pixels. Anti-aliased clip edges would need a coverage mask per clip.
 - **Borders** (`software.render`): the whole rect area is rasterized, about 1.5 ms for a window-sized border; split
   into edge and corner strips if that shows up in profiles.
-- **Shadows** (`software.drawShadow`): one corner radius per pixel, by quadrant, and four samples down y. Close for
-  blurry shapes; sample more if large blurs show bands.
+- **Shadows** (`software.drawShadow`): four samples down y. Close for blurry shapes; sample more if large blurs show
+  bands.
 - **Glyph cache** (`GlyphCache.get`): clears everything when the byte budget is full; switch to LRU if profiles show
   thrashing.
 - **PNG reader** (`png.decode`): reads only what `encode` writes (8-bit RGBA, no interlace, filter 0, stored blocks).
