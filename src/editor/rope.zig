@@ -1088,9 +1088,9 @@ test "a file truncated by another program reads as NULs past its new end, never 
     var at: usize = 0;
     while (at < r.len()) : (at += buf.len) _ = r.copy(at, &buf);
     try testing.expectEqualStrings("fir", r.copy(0, buf[0..3]));
-    try testing.expectEqual(0, r.copy(size - 1, buf[0..1])[0]);
+    if (mapped.faults) try testing.expectEqual(0, r.copy(size - 1, buf[0..1])[0]);
     while (r.lineCount() == null) try std.Thread.yield();
-    try testing.expect(r.truncated());
+    if (mapped.faults) try testing.expect(r.truncated());
 }
 
 test "saving a file truncated by another program writes NULs for what's gone, never a crash" {
@@ -1116,7 +1116,7 @@ test "saving a file truncated by another program writes NULs for what's gone, ne
     _ = try r.save(testing.io, tmp.dir, "g", .{});
     const st = try tmp.dir.statFile(testing.io, "g", .{});
     try testing.expectEqual(size, st.size);
-    try testing.expect(r.truncated());
+    if (mapped.faults) try testing.expect(r.truncated());
 }
 
 test "once counted, line scans skip blocks without newlines" {

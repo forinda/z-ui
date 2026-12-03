@@ -49,7 +49,8 @@ leaf's end, never read past it). Truncated, a read past its new end would fault 
 file rotated while open is enough. `mapped.zig` registers every mapping and installs a SIGBUS handler; a fault inside
 one of ours maps a page of zeros over the faulting page (`MAP_FIXED`) and returns, so the read continues and sees NULs.
 The mapping is marked truncated (`Rope.truncated`), the title says "(shrank on disk)", and saving refuses (the size
-changed, #192). A fault anywhere else goes to the handler that was there before.
+changed, #192). A fault anywhere else goes to the handler that was there before. That is Linux: macOS doesn't fault
+there, reads go on seeing the old bytes or zeros, and nothing tells (`mapped.faults`).
 
 Once counted, finding a line's start or end skips 1 MiB blocks without a newline by their counts, so a gigabyte line
 is crossed in about a thousand steps.

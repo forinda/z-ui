@@ -220,7 +220,8 @@ const testing = std.testing;
 var title_buf: [256]u8 = undefined;
 
 test "a file truncated by another program says so in the title" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // read whole there
+    // Only where reading past the new end faults (mapped.faults).
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const big = try testing.allocator.alloc(u8, 64 << 10);
