@@ -157,6 +157,8 @@ fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, heig
     const y1 = @min(clip.y1, toPixel(@ceil(rect.y + rect.h - 0.5)));
     const sx = w / rect.w;
     const sy = h / rect.h;
+    // A rect so thin the scale overflows covers no pixel center anyway.
+    if (!std.math.isFinite(sx) or !std.math.isFinite(sy)) return;
     var y = y0;
     while (y < y1) : (y += 1) {
         // Where the pixel center falls in the image, in image pixels.
@@ -175,7 +177,9 @@ fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, heig
 
 /// The image pixel at position `p` (in pixels) of a row or column of `n`.
 fn index(p: f32, n: usize) usize {
-    return @intFromFloat(std.math.clamp(@floor(p), 0, @as(f32, @floatFromInt(n - 1))));
+    // Clamped again as an integer: past 2^24, n - 1 as f32 can round up.
+    const i: usize = @intFromFloat(std.math.clamp(@floor(p), 0, @as(f32, @floatFromInt(n - 1))));
+    return @min(i, n - 1);
 }
 
 /// The four pixels around (`u`, `v`), pixel centers at whole numbers,
@@ -187,10 +191,10 @@ fn bilinear(pixels: []const u32, width: usize, height: usize, u: f32, v: f32) u3
     const tv = v - fv;
     const last_x: f32 = @floatFromInt(width - 1);
     const last_y: f32 = @floatFromInt(height - 1);
-    const xa: usize = @intFromFloat(std.math.clamp(fu, 0, last_x));
-    const xb: usize = @intFromFloat(std.math.clamp(fu + 1, 0, last_x));
-    const ya: usize = @intFromFloat(std.math.clamp(fv, 0, last_y));
-    const yb: usize = @intFromFloat(std.math.clamp(fv + 1, 0, last_y));
+    const xa: usize = @min(width - 1, @as(usize, @intFromFloat(std.math.clamp(fu, 0, last_x))));
+    const xb: usize = @min(width - 1, @as(usize, @intFromFloat(std.math.clamp(fu + 1, 0, last_x))));
+    const ya: usize = @min(height - 1, @as(usize, @intFromFloat(std.math.clamp(fv, 0, last_y))));
+    const yb: usize = @min(height - 1, @as(usize, @intFromFloat(std.math.clamp(fv + 1, 0, last_y))));
     const p = [4]u32{ pixels[ya * width + xa], pixels[ya * width + xb], pixels[yb * width + xa], pixels[yb * width + xb] };
     const wt = [4]f32{ (1 - tu) * (1 - tv), tu * (1 - tv), (1 - tu) * tv, tu * tv };
     var out: u32 = 0;
