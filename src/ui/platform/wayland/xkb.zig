@@ -32,7 +32,10 @@
 //! ponytail: not read: actions (latches, locks done by the compositor
 //! anyway); preserved modifiers other than Lock (zui matches shortcuts on
 //! the key's name and all modifiers held, so it never removes consumed
-//! ones to begin with); group wrapping options other than wrap. Enough for the layouts xkeyboard-config ships.
+//! ones to begin with); group wrapping options other than wrap;
+//! preserve[] for modifiers no map[] entry names (xkbcomp adds a level 1
+//! entry; keymaps xkbcommon writes always have the entry). Enough for the
+//! layouts xkeyboard-config ships.
 
 const std = @import("std");
 const key = @import("../key.zig");
@@ -851,12 +854,23 @@ fn automaticType(syms: []const key.Sym) []const u8 {
 /// xkbcommon's implicit types ask (xkb_keysym_is_lower / is_upper), not
 /// whether one is the other's case: [i, İ] and [ა, A] both count.
 fn casePair(small: key.Sym, capital: key.Sym) bool {
-    return case.isSmall(small.cp) and case.isCapital(capital.cp);
+    return isLower(small.cp) and case.isCapital(capital.cp);
 }
 
 const case = @import("../../text/case.zig");
-/// The capital of a small letter; anything else unchanged.
-const upper = case.upper;
+
+/// A keysym's capital, as xkbcommon gives it: Unicode's simple uppercase
+/// mapping, except ß, which xkbcommon capitalizes to ẞ (Unicode keeps
+/// ß → SS for full case mapping only).
+fn upper(c: u21) u21 {
+    return if (c == 0xdf) 0x1e9e else case.upper(c);
+}
+
+/// Whether xkbcommon counts `c` as a small letter: it has a capital, ß
+/// included, and isn't a title case letter (ǅ has both cases).
+fn isLower(c: u21) bool {
+    return upper(c) != c and !case.isCapital(c);
+}
 
 const testing = std.testing;
 const sample = @embedFile("testdata/us_ru.xkb");
@@ -1098,4 +1112,16 @@ test "Caps Lock matches xkbcommon on real keymaps (Turkish i and ı, German ß a
     const altgr = 1 << 7; // LevelThree is Mod5
     try testing.expectEqual(0xb5, cp(&de, 58, altgr, 0));
     try testing.expectEqual(0x39c, cp(&de, 58, altgr | lock, 0));
+    // ß: xkbcommon capitalizes it to ẞ (UnicodeData has no simple
+    // capital for it). Turkish AltGr+S, a level Caps Lock is preserved on:
+    var tr = try Keymap.parse(testing.allocator, @embedFile("testdata/tr.xkb"));
+    defer tr.deinit();
+    try testing.expectEqual(0xdf, cp(&tr, 39, altgr, 0));
+    try testing.expectEqual(0x1e9e, cp(&tr, 39, altgr | lock, 0));
+    // French [s, S, ß, ẞ] has no type: ß small and ẞ capital make it
+    // FOUR_LEVEL_ALPHABETIC, so Shift undoes Caps Lock on AltGr too.
+    var fr = try Keymap.parse(testing.allocator, @embedFile("testdata/fr.xkb"));
+    defer fr.deinit();
+    try testing.expectEqual(0x1e9e, cp(&fr, 39, altgr | lock, 0));
+    try testing.expectEqual(0xdf, cp(&fr, 39, shift | altgr | lock, 0));
 }
