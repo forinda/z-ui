@@ -178,7 +178,11 @@ handling runs for every later configure, so a resize simply changes `width`/`hei
 
 - `xdg_wm_base.ping(serial)` must be answered with `pong(serial)`, or the compositor marks the app as not
   responding. `handle` answers right away.
-- `xdg_toplevel.close` sets `should_close`. The window does not close itself; the app's loop checks the flag.
+- `xdg_toplevel.close` queues a `close` event. The window does not close itself; the app's loop decides.
+- Input and window changes become `Event`s (`src/ui/platform/event.zig`) in the window's queue: `resize` (in pixels,
+  after configure or a scale change), `close`, and pointer events. `nextEvent` takes them; `inject` adds events as if
+  the compositor had sent them, so tests and the debug server use the same path. Sizes and scales from the compositor
+  are clamped (`max_pixels`, 1/4x to 8x) so absurd values can't overflow.
 - `wl_display.error(object, code, message)` is logged and returned as `error.ProtocolError`. After a protocol error
   the compositor disconnects the client.
 
@@ -234,13 +238,14 @@ Because the thread sleeps in `poll`, an idle app uses no CPU.
 `Ui.run` ties it together:
 
 ```text
-while (!window.should_close) {
-    if (size or scale changed) dirty = true;
+while (true) {
+    move the window's events to the next frame; any event -> dirty = true;
+    if (a close event came) { build one last frame (not shown) so the app sees it; return; }
     if (dirty and window.canDraw()) {
-        frame -> build -> render -> present;
+        frame -> build (f.events) -> render -> present;
         dirty = f.redraw;   // the app asks for another frame (animation)
     }
-    _ = try window.wait(null);   // resize, close, or the frame callback
+    if (no events queued) _ = try window.wait(null);   // input, resize, close, or the frame callback
 }
 ```
 

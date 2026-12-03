@@ -40,6 +40,8 @@ pub const Interface = enum {
     wp_viewport,
     wp_fractional_scale_manager_v1,
     wp_fractional_scale_v1,
+    wl_seat,
+    wl_pointer,
 };
 
 /// One request or event: its name and argument signature.
@@ -80,6 +82,8 @@ pub fn requests(i: Interface) []const Message {
         .wp_viewport => comptime &.{ m("destroy", ""), m("set_source", "ffff"), m("set_destination", "ii") },
         .wp_fractional_scale_manager_v1 => comptime &.{ m("destroy", ""), m("get_fractional_scale", "no") },
         .wp_fractional_scale_v1 => comptime &.{m("destroy", "")},
+        .wl_seat => comptime &.{ m("get_pointer", "n"), m("get_keyboard", "n"), m("get_touch", "n"), m("release", "") },
+        .wl_pointer => comptime &.{ m("set_cursor", "uoii"), m("release", "") },
     };
 }
 
@@ -98,6 +102,13 @@ pub fn events(i: Interface) []const Message {
         .xdg_toplevel => comptime &.{ m("configure", "iia"), m("close", ""), m("configure_bounds", "ii"), m("wm_capabilities", "a") },
         .wp_viewporter, .wp_viewport, .wp_fractional_scale_manager_v1 => comptime &.{},
         .wp_fractional_scale_v1 => comptime &.{m("preferred_scale", "u")},
+        .wl_seat => comptime &.{ m("capabilities", "u"), m("name", "s") },
+        .wl_pointer => comptime &.{
+            m("enter", "uoff"),       m("leave", "uo"),                   m("motion", "uff"),
+            m("button", "uuuu"),      m("axis", "uuf"),                   m("frame", ""),
+            m("axis_source", "u"),    m("axis_stop", "uu"),               m("axis_discrete", "ui"),
+            m("axis_value120", "ui"), m("axis_relative_direction", "uu"),
+        },
     };
 }
 
@@ -280,6 +291,25 @@ test "events decode, including arrays, fixed and null objects" {
     w.uint(2);
     w.string("bad");
     try expectTrace(&objects, .event, w.finish(), "wl_display@1.error(null, 2, \"bad\")");
+}
+
+test "seat and pointer events decode" {
+    var objects: Objects = .{};
+    objects.put(20, .wl_pointer);
+    objects.put(21, .wl_seat);
+    var buf: [64]u8 = undefined;
+    var w = wire.Writer.begin(&buf, 20, 2); // wl_pointer.motion(time, x, y)
+    w.uint(5);
+    w.fixed(.fromFloat(1.5));
+    w.fixed(.fromFloat(-2));
+    try expectTrace(&objects, .event, w.finish(), "wl_pointer@20.motion(5, 1.5, -2)");
+    w = wire.Writer.begin(&buf, 20, 9); // wl_pointer.axis_value120(axis, value120)
+    w.uint(0);
+    w.int(-120);
+    try expectTrace(&objects, .event, w.finish(), "wl_pointer@20.axis_value120(0, -120)");
+    w = wire.Writer.begin(&buf, 21, 0); // wl_seat.get_pointer(id)
+    w.uint(20);
+    try expectTrace(&objects, .request, w.finish(), "wl_seat@21.get_pointer(new id wl_pointer@20)");
 }
 
 test "unknown objects and opcodes, and malformed arguments, still print" {
