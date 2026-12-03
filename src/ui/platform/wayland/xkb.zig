@@ -115,18 +115,29 @@ pub const Keymap = struct {
         return 0;
     }
 
-    /// The named key `keycode` is: its first-level keysym in `group`, or
-    /// in the first group when that one names no key (a Cyrillic layout's
-    /// Ctrl+C is still `c`).
-    // ponytail: AZERTY's digit row has symbols on level 1 (`&` on the 1
-    // key), so those keys are `unknown` and Ctrl+1 never matches; name
-    // them by their level-2 digit if apps need it.
+    /// The named key `keycode` is, in `group`, or in the first group when
+    /// that one names no key (a Cyrillic layout's Ctrl+C is still `c`).
+    /// Within a group: a digit on any level names the key unless level 1
+    /// is a letter or digit (AZERTY's digit row types `&`, `é`, `'` on level
+    /// 1 and digits with Shift, so Ctrl+1 still matches); otherwise level 1,
+    /// or the first level that names a key.
     pub fn keyOf(km: *const Keymap, keycode: u32, group: u32) key.Key {
         if (keycode > max_keycode) return .unknown;
         const k = &km.keys[keycode];
         if (k.groups == 0) return .unknown;
-        const named = key.fromKeysym(k.syms[group % k.groups][0].keysym);
-        return if (named != .unknown) named else key.fromKeysym(k.syms[0][0].keysym);
+        const named = keyInGroup(k, group % k.groups);
+        return if (named != .unknown) named else keyInGroup(k, 0);
+    }
+
+    fn keyInGroup(k: *const KeyDef, g: usize) key.Key {
+        const syms = k.syms[g][0..k.widths[g]];
+        if (syms.len == 0) return .unknown;
+        const first = key.fromKeysym(syms[0].keysym);
+        if (isAlnum(first)) return first;
+        for (syms[1..]) |s| if (isDigit(key.fromKeysym(s.keysym))) return key.fromKeysym(s.keysym);
+        if (first != .unknown) return first;
+        for (syms[1..]) |s| if (key.fromKeysym(s.keysym) != .unknown) return key.fromKeysym(s.keysym);
+        return .unknown;
     }
 
     /// The modifiers set in real modifier bits `mods`.
@@ -141,6 +152,14 @@ pub const Keymap = struct {
         };
     }
 };
+
+fn isDigit(k: key.Key) bool {
+    return @backingInt(k) >= @backingInt(key.Key.@"0") and @backingInt(k) <= @backingInt(key.Key.@"9");
+}
+
+fn isAlnum(k: key.Key) bool {
+    return isDigit(k) or (@backingInt(k) >= @backingInt(key.Key.a) and @backingInt(k) <= @backingInt(key.Key.z));
+}
 
 // Real modifiers: wl_keyboard.modifiers bits.
 const shift = 1 << 0;
@@ -876,4 +895,20 @@ test "Caps Lock capitalizes letters on keys whose type ignores it" {
     // Shift+Caps gives the small letter again.
     try testing.expectEqual(0x17d, cp(&km, 40, lock, 0));
     try testing.expectEqual(0x17e, cp(&km, 40, lock | shift, 0));
+}
+
+test "AZERTY's digit row is named by its digits, so Ctrl+1 matches" {
+    var km = try Keymap.parse(testing.allocator, @embedFile("testdata/fr_azerty.xkb"));
+    defer km.deinit();
+    try testing.expectEqual(.@"1", km.keyOf(10, 0)); // & 1
+    try testing.expectEqual(.@"2", km.keyOf(11, 0)); // é 2: nothing on level 1
+    try testing.expectEqual(.@"4", km.keyOf(13, 0)); // ' 4: a digit beats punctuation
+    try testing.expectEqual(.@"6", km.keyOf(15, 0)); // - 6
+    try testing.expectEqual(.a, km.keyOf(24, 0)); // where US has q
+    try testing.expectEqual('&', cp(&km, 10, 0, 0)); // what it types doesn't change
+    // US keys keep their names: digits are on level 1 there.
+    var us = try Keymap.parse(testing.allocator, sample);
+    defer us.deinit();
+    try testing.expectEqual(.@"1", us.keyOf(10, 0));
+    try testing.expectEqual(.@"2", us.keyOf(11, 0)); // 2 @ ² ½
 }

@@ -300,7 +300,9 @@ Then come `enter`/`leave` (focus), `modifiers` (the real modifiers down, latched
 
 1. `key`: the key named by its first level (`z` is the key that types "z" in this layout, so shortcuts follow the
    layout; in a Cyrillic layout it falls back to the first group's name, so Ctrl+С is still Ctrl+C), its raw code,
-   and the modifiers.
+   and the modifiers. A key with a digit on another level is named by that digit unless its first level is a letter
+   or digit: AZERTY's digit row types `&`, `é`, `'` and digits with Shift, and is still `1`, `2`, `4`
+   (`testdata/fr_azerty.xkb`).
 2. `text`: what the key types at the current level, unless Ctrl or Alt is held (a shortcut) or it's a control
    character (Enter, Tab and Backspace are keys, not text).
 
