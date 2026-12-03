@@ -374,7 +374,7 @@ const Parser = struct {
                     } else if (std.mem.eql(u8, w, "xkb_compat")) {
                         try p.block(compatStatement);
                     } else {
-                        try p.block(virtualOnly); // xkb_compat, geometry: skipped
+                        try p.block(virtualOnly); // geometry and the like: skipped
                     }
                 },
                 else => return error.InvalidKeymap,
@@ -428,8 +428,7 @@ const Parser = struct {
         if (std.mem.eql(u8, t.word, "interpret.repeat")) {
             _ = try p.next();
             try p.expect('=');
-            const v = try p.next();
-            p.interp_repeat = if (v == .word) parseBool(v.word) else null;
+            p.interp_repeat = try p.boolValue();
             return p.skipStatement();
         }
         if (!std.mem.eql(u8, t.word, "interpret")) return p.virtualOnly();
@@ -452,13 +451,21 @@ const Parser = struct {
             if (b == .word and std.mem.eql(u8, b.word, "repeat")) {
                 _ = try p.next();
                 try p.expect('=');
-                const v = try p.next();
-                repeat = if (v == .word) parseBool(v.word) else null;
+                repeat = try p.boolValue();
             }
             try p.skipStatement();
         }
         try p.optional(';');
         if (keysym) |k| try p.interps.append(p.gpa, .{ .keysym = k, .repeat = repeat });
+    }
+
+    /// The boolean after `=`; null when there is none (the `;` or `}`
+    /// that follows is left for the statement) or it isn't one.
+    fn boolValue(p: *Parser) Error!?bool {
+        const v = try p.peek();
+        if (v != .word) return null;
+        _ = try p.next();
+        return parseBool(v.word);
     }
 
     fn keycodeStatement(p: *Parser) Error!void {
@@ -623,8 +630,8 @@ const Parser = struct {
             if (t == .word and std.mem.eql(u8, t.word, "repeat")) {
                 _ = try p.next();
                 try p.expect('=');
-                const v = try p.next();
-                if (code) |c| p.keys[c].repeat = if (v == .word) parseBool(v.word) else null;
+                const v = try p.boolValue();
+                if (code) |c| p.keys[c].repeat = v;
                 continue;
             }
             if (t == .word and (std.mem.eql(u8, t.word, "type") or std.mem.eql(u8, t.word, "symbols"))) {
@@ -1028,4 +1035,21 @@ test "several keysyms on one level: the first names it" {
     try testing.expectEqual('w', cp(&km, 25, 0, 0));
     try testing.expectEqual('W', cp(&km, 25, shift, 0));
     try testing.expectEqual(.w, km.keyOf(25, 0));
+}
+
+test "repeat= with no value reads as unknown, not the token after it" {
+    const text = @embedFile("testdata/repeat.xkb");
+    // The key's body ends right after it: the `}` must still end it.
+    const no_value = try std.mem.replaceOwned(u8, testing.allocator, text, "repeat= No, [               q,               Q ] };", "[ q, Q ], repeat= };");
+    defer testing.allocator.free(no_value);
+    var km = try Keymap.parse(testing.allocator, no_value);
+    defer km.deinit();
+    try testing.expectEqual(null, km.repeats(24));
+    try testing.expectEqual('q', cp(&km, 24, 0, 0)); // the symbols after it still read
+    const in_compat = try std.mem.replaceOwned(u8, testing.allocator, text, "repeat= True;\n\t\taction= LockMods(modifiers=Lock);", "action= LockMods(modifiers=Lock); repeat=");
+    defer testing.allocator.free(in_compat);
+    var km2 = try Keymap.parse(testing.allocator, in_compat);
+    defer km2.deinit();
+    try testing.expectEqual(null, km2.repeats(66)); // Caps_Lock: no value given
+    try testing.expectEqual(false, km2.repeats(77)); // the next interpretation still reads
 }
