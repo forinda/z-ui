@@ -28,13 +28,15 @@
 //! leaves the '\r' out of the line).
 // ponytail: a mapped file changed by another program while open shows
 // through: rewritten in place, lines come out wrong (never read past a
-// leaf); truncated, reads past its new end fault (SIGBUS). Saving checks
-// size and mtime first (#192). Windows reads the file into memory instead of mapping it.
+// leaf); truncated, bytes past its new end read as NULs (`mapped.zig`
+// catches the faults; `truncated` tells). Saving checks size and mtime
+// first (#192). Windows reads the file into memory instead of mapping it.
 // ponytail: scanning for a line's start or end is linear in the line's
 // length; a 1 GB line takes as long as reading it.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const mapped = @import("mapped.zig");
 
 /// Bytes per newline-count block of a backing.
 pub const block_size = 1 << 20;
@@ -49,7 +51,7 @@ const Backing = struct {
     bytes: []const u8,
     /// Owned bytes, or the mapping to unmap.
     owned: ?[]u8 = null,
-    mapping: ?[]align(std.heap.page_size_min) const u8 = null,
+    mapping: ?mapped.Mapping = null,
     /// Newlines in each block.
     counts: []u32,
     /// Newlines before each block; one more entry: all of them. Filled in
@@ -106,7 +108,7 @@ const Backing = struct {
             t.join();
         }
         if (b.owned) |o| gpa.free(o);
-        if (builtin.os.tag != .windows) if (b.mapping) |m| std.posix.munmap(m);
+        if (builtin.os.tag != .windows) if (b.mapping) |m| m.unmap(); // none there
         gpa.free(b.counts);
         gpa.free(b.before);
         gpa.destroy(b);
@@ -211,9 +213,12 @@ pub const Rope = struct {
         const size = std.math.cast(usize, stat.size) orelse return error.FileTooBig;
         if (size == 0) return .{ .gpa = gpa, .root = null };
         if (builtin.os.tag == .windows) return readWhole(gpa, io, file, size);
-        const mapping = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
-        const b = Backing.create(gpa, mapping) catch |err| {
-            std.posix.munmap(mapping);
+        const mapping = mapped.map(file.handle, size) catch |err| switch (err) {
+            error.TooManyMappings => return readWhole(gpa, io, file, size),
+            else => |e| return e,
+        };
+        const b = Backing.create(gpa, mapping.bytes) catch |err| {
+            mapping.unmap();
             return err;
         };
         b.mapping = mapping;
@@ -233,6 +238,29 @@ pub const Rope = struct {
         var reader = file.reader(io, &.{});
         reader.interface.readSliceAll(text) catch return error.ReadFailed;
         return init(gpa, text);
+    }
+
+    /// Whether a file this rope maps was found truncated by another
+    /// program: bytes past its new end read as NULs.
+    pub fn truncated(r: *const Rope) bool {
+        var stack: [96]*const Node = undefined; // AVL height bound for any size
+        var top: usize = 0;
+        if (r.root) |n| {
+            stack[0] = n;
+            top = 1;
+        }
+        while (top > 0) {
+            top -= 1;
+            const n = stack[top];
+            if (n.isLeaf()) {
+                if (n.backing.?.mapping) |m| if (m.truncated()) return true;
+                continue;
+            }
+            stack[top] = n.left.?;
+            stack[top + 1] = n.right.?;
+            top += 2;
+        }
+        return false;
     }
 
     pub fn deinit(r: *Rope) void {
@@ -948,4 +976,35 @@ test "save keeps the permissions it is given" {
     _ = try r.save(testing.io, tmp.dir, "f", .{ .permissions = before.permissions });
     const after = try tmp.dir.statFile(testing.io, "f", .{});
     try testing.expectEqual(0o640, after.permissions.toMode() & 0o777);
+}
+
+test "a file truncated by another program reads as NULs past its new end, never a crash" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // read whole there
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const size = 3 * block_size;
+    {
+        const f = try tmp.dir.createFile(testing.io, "f", .{});
+        defer f.close(testing.io);
+        try f.setLength(testing.io, size);
+        try f.writePositionalAll(testing.io, "first\n", 0);
+    }
+    const file = try tmp.dir.openFile(testing.io, "f", .{});
+    var r = try Rope.fromFile(testing.allocator, testing.io, file, .background);
+    defer r.deinit();
+    file.close(testing.io);
+    try testing.expect(!r.truncated());
+    {
+        const f = try tmp.dir.openFile(testing.io, "f", .{ .mode = .read_write });
+        defer f.close(testing.io);
+        try f.setLength(testing.io, 3); // "fir"
+    }
+    // Every byte, foreground; and the background count finishes.
+    var buf: [4096]u8 = undefined;
+    var at: usize = 0;
+    while (at < r.len()) : (at += buf.len) _ = r.copy(at, &buf);
+    try testing.expectEqualStrings("fir", r.copy(0, buf[0..3]));
+    try testing.expectEqual(0, r.copy(size - 1, buf[0..1])[0]);
+    while (r.lineCount() == null) try std.Thread.yield();
+    try testing.expect(r.truncated());
 }

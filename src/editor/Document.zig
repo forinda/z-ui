@@ -103,7 +103,10 @@ pub fn save(d: *Document) SaveError!void {
 /// The window title: the file's name, after `●` when modified.
 pub fn title(d: *Document, buf: []u8) error{NoSpaceLeft}![]const u8 {
     const dot = if (d.modified()) "● " else "";
-    return std.fmt.bufPrint(buf, "{s}{s} - swala", .{ dot, std.fs.path.basename(d.path) });
+    // Another program cut the file short: what was past its end shows as
+    // NULs (rope.zig, mapped.zig), and saving refuses (changed on disk).
+    const shrank = if (d.editor.buffer.text.truncated()) " (shrank on disk)" else "";
+    return std.fmt.bufPrint(buf, "{s}{s}{s} - swala", .{ dot, std.fs.path.basename(d.path), shrank });
 }
 
 test "saving writes exactly the buffer; modified follows edits and undo" {
@@ -184,3 +187,19 @@ test "a file renamed over the original, same size and time, is still a change on
 
 const testing = std.testing;
 var title_buf: [256]u8 = undefined;
+
+test "a file truncated by another program says so in the title" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // read whole there
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = try testing.allocator.alloc(u8, 64 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "log.txt", .data = big });
+    var d = try Document.open(testing.allocator, testing.io, tmp.dir, "log.txt");
+    defer d.deinit();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "log.txt", .data = "" }); // truncated in place
+    var buf: [64]u8 = undefined;
+    _ = d.editor.buffer.text.copy(60 << 10, &buf); // drawn: past the new end
+    try testing.expectEqualStrings("log.txt (shrank on disk) - swala", try d.title(&title_buf));
+}

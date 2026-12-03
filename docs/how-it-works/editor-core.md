@@ -44,10 +44,15 @@ over the original. A
 crash midway leaves the old file whole, and a mapping of the old file stays valid: the renamed-over file lives on while
 mapped.
 
-Limits (`ponytail:` in `rope.zig`): another program changing a mapped file shows through. Rewritten in place, lines
-come out wrong (searches stop at the leaf's end, never read past it); truncated, reads past its new end fault
-(SIGBUS). Saving will check size and mtime first (#192). Scanning for a line's start or end is linear in the line's
-length.
+Another program changing a mapped file shows through. Rewritten in place, lines come out wrong (searches stop at the
+leaf's end, never read past it). Truncated, a read past its new end would fault (SIGBUS) and kill the editor: a log
+file rotated while open is enough. `mapped.zig` registers every mapping and installs a SIGBUS handler; a fault inside
+one of ours maps a page of zeros over the faulting page (`MAP_FIXED`) and returns, so the read continues and sees NULs.
+The mapping is marked truncated (`Rope.truncated`), the title says "(shrank on disk)", and saving refuses (the size
+changed, #192). A fault anywhere else goes to the handler that was there before.
+
+Limits (`ponytail:` in `rope.zig`, `mapped.zig`): scanning for a line's start or end is linear in the line's length;
+at most 64 files are mapped at once (more are read into memory).
 
 ### Drawing a big file
 
