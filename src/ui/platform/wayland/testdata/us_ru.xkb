@@ -1,0 +1,128 @@
+xkb_keymap {
+xkb_keycodes "evdev+aliases(qwerty)" {
+	minimum = 8;
+	maximum = 708;
+	<ESC>                = 9;
+	<AE01>               = 10;
+	<AE02>               = 11;
+	<TAB>                = 23;
+	<AD01>               = 24;
+	<AC01>               = 38;
+	<LFSH>               = 50;
+	<AB01>               = 52;
+	<RTSH>               = 62;
+	<LALT>               = 64;
+	<CAPS>               = 66;
+	<NMLK>               = 77;
+	<KP7>                = 79;
+	<LCTL>               = 37;
+	<RALT>               = 108;
+	<LWIN>               = 133;
+	indicator 1 = "Caps Lock";
+	indicator 2 = "Num Lock";
+	alias <LatQ>         = <AD01>;
+};
+
+xkb_types "complete" {
+	virtual_modifiers NumLock,Alt,LevelThree,LAlt,RAlt,RControl,LControl,ScrollLock,LevelFive,AltGr,Meta,Super,Hyper;
+
+	type "ONE_LEVEL" {
+		modifiers= none;
+		level_name[1]= "Any";
+	};
+	type "TWO_LEVEL" {
+		modifiers= Shift;
+		map[Shift]= 2;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+	};
+	type "ALPHABETIC" {
+		modifiers= Shift+Lock;
+		map[Shift]= 2;
+		map[Lock]= 2;
+		level_name[1]= "Base";
+		level_name[2]= "Caps";
+	};
+	type "KEYPAD" {
+		modifiers= Shift+NumLock;
+		map[None]= 1;
+		map[Shift]= 2;
+		map[NumLock]= 2;
+		map[Shift+NumLock]= 1;
+		level_name[1]= "Base";
+		level_name[2]= "Number";
+	};
+	type "FOUR_LEVEL" {
+		modifiers= Shift+LevelThree;
+		map[None]= 1;
+		map[Shift]= 2;
+		map[LevelThree]= 3;
+		map[Shift+LevelThree]= 4;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+		level_name[3]= "Alt Base";
+		level_name[4]= "Shift Alt";
+	};
+};
+
+xkb_compat "complete" {
+	virtual_modifiers NumLock,Alt,LevelThree,LAlt,RAlt,RControl,LControl,ScrollLock,LevelFive,AltGr,Meta,Super,Hyper;
+
+	interpret.useModMapMods= AnyLevel;
+	interpret.repeat= False;
+	interpret ISO_Level3_Shift+AnyOf(all) {
+		virtualModifier= LevelThree;
+		useModMapMods=level1;
+		action= SetMods(modifiers=LevelThree,clearLocks);
+	};
+	interpret Num_Lock+AnyOf(all) {
+		virtualModifier= NumLock;
+		action= LockMods(modifiers=NumLock);
+	};
+	indicator "Caps Lock" {
+		whichModState= locked;
+		modifiers= Lock;
+	};
+};
+
+xkb_symbols "pc+us+ru:2+inet(evdev)" {
+	name[Group1]="English (US)";
+	name[Group2]="Russian";
+
+	key <ESC>                {	[          Escape ] };
+	key <AE01>               {	[               1,          exclam ],	[               1,          exclam ] };
+	key <AE02>               {
+		type= "FOUR_LEVEL",
+		symbols[Group1]= [               2,              at,     twosuperior,         onehalf ]
+	};
+	key <TAB>                {	[             Tab,    ISO_Left_Tab ] };
+	key <AD01>               {	[               q,               Q ],	[ Cyrillic_shorti, Cyrillic_SHORTI ] };
+	key <AC01>               {
+		type[Group1]= "ALPHABETIC",
+		type[Group2]= "ALPHABETIC",
+		symbols[Group1]= [               a,               A ],
+		symbols[Group2]= [     Cyrillic_ef,     Cyrillic_EF ]
+	};
+	key <LFSH>               {	[         Shift_L ] };
+	key <AB01>               {	[               z,               Z ],	[ Cyrillic_ya, Cyrillic_YA ] };
+	key <RTSH>               {	[         Shift_R ] };
+	key <LALT>               {	[           Alt_L,          Meta_L ] };
+	key <CAPS>               {	[       Caps_Lock ] };
+	key <NMLK>               {	[        Num_Lock ] };
+	key <KP7>                {	[         KP_Home,            KP_7 ] };
+	key <LCTL>               {	[       Control_L ] };
+	key <RALT>               {
+		type= "ONE_LEVEL",
+		symbols[Group1]= [ ISO_Level3_Shift ]
+	};
+	key <LWIN>               {	[         Super_L ] };
+	modifier_map Shift { <LFSH>, <RTSH> };
+	modifier_map Lock { <CAPS> };
+	modifier_map Control { <LCTL> };
+	modifier_map Mod1 { <LALT>, Meta_L };
+	modifier_map Mod2 { <NMLK> };
+	modifier_map Mod4 { <LWIN> };
+	modifier_map Mod5 { <RALT> };
+};
+
+};

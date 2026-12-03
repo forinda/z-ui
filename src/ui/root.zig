@@ -65,6 +65,8 @@ test {
     _ = @import("core/id.zig");
     _ = @import("core/store.zig");
     _ = @import("core/input.zig");
+    _ = @import("platform/key.zig");
+    _ = @import("platform/wayland/xkb.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("platform/wayland/Connection.zig");
