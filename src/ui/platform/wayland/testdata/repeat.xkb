@@ -1,0 +1,85 @@
+xkb_keymap {
+xkb_keycodes "evdev" {
+	minimum = 8;
+	maximum = 255;
+	<AE01>               = 10;
+	<AD01>               = 24;
+	<AD02>               = 25;
+	<LFSH>               = 50;
+	<CAPS>               = 66;
+	<NMLK>               = 77;
+};
+
+xkb_types "complete" {
+	virtual_modifiers NumLock,Alt,LevelThree,LAlt,RAlt,RControl,LControl,ScrollLock,LevelFive,AltGr,Meta,Super,Hyper;
+
+	type "ONE_LEVEL" {
+		modifiers= none;
+		level_name[1]= "Any";
+	};
+	type "TWO_LEVEL" {
+		modifiers= Shift;
+		map[Shift]= 2;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+	};
+	type "ALPHABETIC" {
+		modifiers= Shift+Lock;
+		map[Shift]= 2;
+		map[Lock]= 2;
+		level_name[1]= "Base";
+		level_name[2]= "Caps";
+	};
+	type "KEYPAD" {
+		modifiers= Shift+NumLock;
+		map[None]= 1;
+		map[Shift]= 2;
+		map[NumLock]= 2;
+		map[Shift+NumLock]= 1;
+		level_name[1]= "Base";
+		level_name[2]= "Number";
+	};
+	type "FOUR_LEVEL" {
+		modifiers= Shift+LevelThree;
+		map[None]= 1;
+		map[Shift]= 2;
+		map[LevelThree]= 3;
+		map[Shift+LevelThree]= 4;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+		level_name[3]= "Alt Base";
+		level_name[4]= "Shift Alt";
+	};
+};
+
+xkb_compat "complete" {
+	virtual_modifiers NumLock;
+
+	interpret.useModMapMods= AnyLevel;
+	interpret.repeat= False;
+	interpret Num_Lock+AnyOf(all) {
+		virtualModifier= NumLock;
+		action= LockMods(modifiers=NumLock);
+	};
+	interpret Caps_Lock+AnyOfOrNone(all) {
+		repeat= True;
+		action= LockMods(modifiers=Lock);
+	};
+	interpret Any+AnyOf(all) {
+		action= SetMods(modifiers=modMapMods,clearLocks);
+	};
+};
+
+xkb_symbols "repeat" {
+	key <AE01>               {	[               1,          exclam ] };
+	key <AD01>               {	repeat= No, [               q,               Q ] };
+	key <AD02>               {	[ { w, x },               W ] };
+	key <LFSH>               {	repeat= Yes, symbols[Group1]= [         Shift_L ] };
+	key <CAPS>               {	[       Caps_Lock ] };
+	key <NMLK>               {	[        Num_Lock ] };
+	modifier_map Shift { <LFSH> };
+	modifier_map Lock { <CAPS> };
+	modifier_map Mod2 { <NMLK> };
+};
+
+};

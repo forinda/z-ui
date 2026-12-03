@@ -22,9 +22,13 @@
 //! The keymap comes from the compositor: parsing is bounds-checked and
 //! returns an error for text it can't read, never reads out of bounds.
 //!
+//! - `repeat=` in key blocks and xkb_compat interpretations: which keys
+//!   repeat when held (`repeats`).
+//!
 //! ponytail: not read: actions (latches, locks done by the compositor
-//! anyway), xkb_compat beyond the standard virtual modifiers, preserve[],
-//! multiple keysyms per level (taken as none), group wrapping options
+//! anyway); `preserve[]` (which modifiers a level leaves for shortcuts:
+//! zui matches shortcuts on the key's name and all modifiers held, so it
+//! never removes consumed ones to begin with); group wrapping options
 //! other than wrap. Enough for the layouts xkeyboard-config ships.
 
 const std = @import("std");
@@ -56,6 +60,9 @@ pub const Keymap = struct {
         groups: u8 = 0,
         widths: [max_groups]u8 = @splat(0),
         syms: [max_groups][max_levels]key.Sym = @splat(@splat(.{})),
+        /// Repeats when held: from `repeat=`, or its interpretation; null
+        /// when the keymap doesn't say.
+        repeat: ?bool = null,
         /// Index into `types`; `shift_only` when the keymap lacks the type.
         types: [max_groups]u16 = @splat(shift_only),
     };
@@ -138,6 +145,14 @@ pub const Keymap = struct {
         if (first != .unknown) return first;
         for (syms[1..]) |s| if (key.fromKeysym(s.keysym) != .unknown) return key.fromKeysym(s.keysym);
         return .unknown;
+    }
+
+    /// Whether `keycode` repeats when held, as the keymap says: the key's
+    /// own `repeat=`, else that of the xkb_compat interpretation of its
+    /// first keysym; null when neither says.
+    pub fn repeats(km: *const Keymap, keycode: u32) ?bool {
+        if (keycode > max_keycode) return null;
+        return km.keys[keycode].repeat;
     }
 
     /// The modifiers set in real modifier bits `mods`.
@@ -240,7 +255,12 @@ const Parser = struct {
     vmods: std.ArrayList([]const u8) = .empty,
     types: std.ArrayList(RawType) = .empty,
     modmap: std.ArrayList(ModMapEntry) = .empty,
+    /// xkb_compat interpretations naming a keysym, with the repeat they
+    /// set (`interpret.repeat=` applies to those after it).
+    interps: std.ArrayList(Interp) = .empty,
+    interp_repeat: ?bool = null,
 
+    const Interp = struct { keysym: u32, repeat: ?bool };
     const RawType = struct { name: []const u8, mods: ModSet = 0, maps: std.ArrayList(RawMap) = .empty };
     const RawMap = struct { set: ModSet, level: u8 };
     const ModMapEntry = struct { real: u3, keycode: ?u32 = null, keysym: u32 = 0 };
@@ -253,6 +273,7 @@ const Parser = struct {
         for (p.types.items) |*t| t.maps.deinit(p.gpa);
         p.types.deinit(p.gpa);
         p.modmap.deinit(p.gpa);
+        p.interps.deinit(p.gpa);
     }
 
     fn next(p: *Parser) Error!Tok {
@@ -350,6 +371,8 @@ const Parser = struct {
                         try p.block(typeStatement);
                     } else if (std.mem.eql(u8, w, "xkb_symbols")) {
                         try p.block(symbolStatement);
+                    } else if (std.mem.eql(u8, w, "xkb_compat")) {
+                        try p.block(compatStatement);
                     } else {
                         try p.block(virtualOnly); // xkb_compat, geometry: skipped
                     }
@@ -391,6 +414,51 @@ const Parser = struct {
             }
         }
         try p.skipStatement();
+    }
+
+    /// `interpret.repeat= False;` and `interpret Keysym+... { repeat= True; ... };`;
+    /// the rest of xkb_compat is skipped.
+    // ponytail: interpretations are matched by keysym only (not `Any`, nor
+    // their modifier conditions), and only for `repeat`; virtual modifiers
+    // come from `virtual_keysyms` instead of their `virtualModifier=`,
+    // which gives the same result for the layouts xkeyboard-config ships.
+    fn compatStatement(p: *Parser) Error!void {
+        const t = try p.peek();
+        if (t != .word) return p.virtualOnly();
+        if (std.mem.eql(u8, t.word, "interpret.repeat")) {
+            _ = try p.next();
+            try p.expect('=');
+            const v = try p.next();
+            p.interp_repeat = if (v == .word) parseBool(v.word) else null;
+            return p.skipStatement();
+        }
+        if (!std.mem.eql(u8, t.word, "interpret")) return p.virtualOnly();
+        _ = try p.next();
+        const name = try p.next();
+        const keysym: ?u32 = if (name == .word) if (key.keysym(name.word)) |sym| sym.keysym else null else null;
+        while (true) { // past `+AnyOf(all)` to the body
+            const n = try p.next();
+            if (isPunct(n, '{')) break;
+            if (n == .eof or isPunct(n, ';') or isPunct(n, '}')) return error.InvalidKeymap;
+        }
+        var repeat = p.interp_repeat;
+        while (true) {
+            const b = try p.peek();
+            if (b == .eof) return error.InvalidKeymap;
+            if (isPunct(b, '}')) {
+                _ = try p.next();
+                break;
+            }
+            if (b == .word and std.mem.eql(u8, b.word, "repeat")) {
+                _ = try p.next();
+                try p.expect('=');
+                const v = try p.next();
+                repeat = if (v == .word) parseBool(v.word) else null;
+            }
+            try p.skipStatement();
+        }
+        try p.optional(';');
+        if (keysym) |k| try p.interps.append(p.gpa, .{ .keysym = k, .repeat = repeat });
     }
 
     fn keycodeStatement(p: *Parser) Error!void {
@@ -552,6 +620,13 @@ const Parser = struct {
                 next_group += 1;
                 continue;
             }
+            if (t == .word and std.mem.eql(u8, t.word, "repeat")) {
+                _ = try p.next();
+                try p.expect('=');
+                const v = try p.next();
+                if (code) |c| p.keys[c].repeat = if (v == .word) parseBool(v.word) else null;
+                continue;
+            }
             if (t == .word and (std.mem.eql(u8, t.word, "type") or std.mem.eql(u8, t.word, "symbols"))) {
                 const is_type = t.word[0] == 't';
                 _ = try p.next();
@@ -600,13 +675,20 @@ const Parser = struct {
                 .punct => |c| switch (c) {
                     ']' => break,
                     ',' => continue,
-                    '{' => { // several keysyms on one level: not supported
+                    '{' => { // several keysyms on one level: the first one
+                        // ponytail: xkbcommon types all of them; a Sym holds
+                        // one keysym and code point, so the rest are dropped.
                         var depth: usize = 1;
+                        var first = true;
                         while (depth > 0) {
                             const in = try p.next();
                             if (in == .eof) return error.InvalidKeymap;
                             if (isPunct(in, '{')) depth += 1;
                             if (isPunct(in, '}')) depth -= 1;
+                            if (in == .word and first) {
+                                sym = key.keysym(in.word) orelse .{};
+                                first = false;
+                            }
                         }
                     },
                     else => return error.InvalidKeymap,
@@ -668,6 +750,15 @@ const Parser = struct {
             t.* = .{ .mask = real.of(raw.mods, masks), .maps = maps.items };
         }
 
+        // A key without its own repeat= takes its first keysym's
+        // interpretation's.
+        for (p.keys) |*k| if (k.repeat == null and k.groups > 0 and k.widths[0] > 0) {
+            for (p.interps.items) |in| if (in.keysym == k.syms[0][0].keysym) {
+                k.repeat = in.repeat;
+                break;
+            };
+        };
+
         for (p.keys, p.explicit) |*k, names| {
             for (0..k.groups) |g| {
                 const name = names[g] orelse automaticType(k.syms[g][0..k.widths[g]]);
@@ -686,6 +777,13 @@ const Parser = struct {
         return km;
     }
 };
+
+/// XKB's booleans: True/Yes/On and False/No/Off (any case), 1 and 0.
+fn parseBool(word: []const u8) ?bool {
+    for ([_][]const u8{ "true", "yes", "on", "1" }) |w| if (std.ascii.eqlIgnoreCase(word, w)) return true;
+    for ([_][]const u8{ "false", "no", "off", "0" }) |w| if (std.ascii.eqlIgnoreCase(word, w)) return false;
+    return null;
+}
 
 /// "2" or "Level2": 1-based, at most `max_levels`.
 fn parseLevel(word: []const u8) ?u8 {
@@ -911,4 +1009,23 @@ test "AZERTY's digit row is named by its digits, so Ctrl+1 matches" {
     defer us.deinit();
     try testing.expectEqual(.@"1", us.keyOf(10, 0));
     try testing.expectEqual(.@"2", us.keyOf(11, 0)); // 2 @ ² ½
+}
+
+test "whether a key repeats: its own repeat=, else its interpretation's, else unknown" {
+    var km = try Keymap.parse(testing.allocator, @embedFile("testdata/repeat.xkb"));
+    defer km.deinit();
+    try testing.expectEqual(false, km.repeats(24)); // q: repeat= No
+    try testing.expectEqual(true, km.repeats(50)); // Shift_L: repeat= Yes
+    try testing.expectEqual(false, km.repeats(77)); // Num_Lock: interpret, default False
+    try testing.expectEqual(true, km.repeats(66)); // Caps_Lock: interpret, repeat= True
+    try testing.expectEqual(null, km.repeats(10)); // 1: nothing says (Any isn't matched)
+    try testing.expectEqual(null, km.repeats(999));
+}
+
+test "several keysyms on one level: the first names it" {
+    var km = try Keymap.parse(testing.allocator, @embedFile("testdata/repeat.xkb"));
+    defer km.deinit();
+    try testing.expectEqual('w', cp(&km, 25, 0, 0));
+    try testing.expectEqual('W', cp(&km, 25, shift, 0));
+    try testing.expectEqual(.w, km.keyOf(25, 0));
 }
