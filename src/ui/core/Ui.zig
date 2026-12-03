@@ -57,7 +57,13 @@ pub const Frame = struct {
     redraw: bool = false,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
-    /// Set by the app: the mouse cursor while the pointer is over the window.
+    /// Set by the app: the mouse cursor while the pointer is over the
+    /// window, applied after the frame is built (not for the last frame,
+    /// the one with `close`).
+    // ponytail: on enter the window shows the previous frame's cursor
+    // until the next frame is built; with hover-dependent cursors that is
+    // one frame of the old shape. Pick the cursor from the enter position
+    // then.
     cursor: Cursor = .default,
 
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {

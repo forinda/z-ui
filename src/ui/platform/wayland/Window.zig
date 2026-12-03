@@ -152,6 +152,8 @@ cursor_device: u32 = 0,
 cursor: Cursor = .default,
 /// Serial of the latest pointer enter; set_shape must quote it.
 enter_serial: u32 = 0,
+/// Shape value last sent since that enter; 0 = none yet.
+cursor_sent: u32 = 0,
 /// Pointer position in logical units (scaled when an event is queued,
 /// so a scale change between motion and a click is honored).
 pointer_x: f32 = 0,
@@ -339,7 +341,6 @@ fn pixelSize(w: *const Window, logical: i32) i32 {
 // ponytail: no fallback without cursor-shape-v1 (themed XCursor files
 // drawn onto a cursor surface); the compositor's cursor stays.
 pub fn setCursor(w: *Window, c: Cursor) Error!void {
-    if (c == w.cursor) return;
     w.cursor = c;
     try w.applyCursor();
 }
@@ -350,7 +351,9 @@ fn applyCursor(w: *Window) Error!void {
     if (w.cursor_device == 0 or !w.pointer_inside) return;
     const v2_shapes = @backingInt(Cursor.dnd_ask);
     const shape: Cursor = if (@backingInt(w.cursor) >= v2_shapes and w.cursor_shape_bound < 2) .default else w.cursor;
+    if (@backingInt(shape) == w.cursor_sent) return;
     try w.conn.request(w.cursor_device, op.cursor_shape_device_set_shape, .{ w.enter_serial, @backingInt(shape) });
+    w.cursor_sent = @backingInt(shape);
 }
 
 /// Queues `e` as if the compositor had sent it: tests and the debug
@@ -381,6 +384,7 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             w.events.push(if (opcode == op.pointer_enter) .{ .pointer_enter = at } else .{ .pointer_motion = at });
             if (opcode == op.pointer_enter) {
                 w.pointer_inside = true;
+                w.cursor_sent = 0;
                 try w.applyCursor(); // each enter needs the shape again
             }
         },
@@ -765,6 +769,7 @@ const Fake = struct {
                 if (try f.server.nextMessage()) |m| break m;
                 try f.server.receive(); // ends with error.Disconnected
             };
+            if (f.log_len == f.log.len) return error.TestLogFull;
             const n = @min(m.bytes.len, 64);
             @memcpy(f.log[f.log_len][0..n], m.bytes[0..n]);
             f.log_len += 1;
@@ -1313,8 +1318,41 @@ test "shapes newer than the manager fall back to default" {
     w.close();
     f.join();
     const first = f.find(0, device, 1).?; // default, on enter
-    const second = f.find(first + 1, device, 1) orelse first;
-    try testing.expectEqual(@backingInt(Cursor.default), try loggedShape(&f, second, device, 5));
+    try testing.expectEqual(@backingInt(Cursor.default), try loggedShape(&f, first, device, 5));
+    try testing.expectEqual(null, f.find(first + 1, device, 1)); // dnd_ask is default here: nothing new
+}
+
+test "every enter sets the shape again, with its own serial" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .cursor_shape = 2 };
+    var w = try openWithPointer(&f);
+    const device = w.cursor_device;
+    try w.setCursor(.text);
+    try f.server.request(w.pointer, 0, .{ @as(u32, 77), w.surface, fx(1), fx(1) }); // enter
+    try f.server.request(w.pointer, 1, .{ @as(u32, 78), w.surface }); // leave
+    try f.server.request(w.pointer, 0, .{ @as(u32, 79), w.surface, fx(2), fx(2) }); // enter again
+    try expectEvents(&w, &.{ .{ .pointer_enter = .{ .x = 1, .y = 1 } }, .pointer_leave, .{ .pointer_enter = .{ .x = 2, .y = 2 } } });
+    w.close();
+    f.join();
+    const first = f.find(0, device, 1).?;
+    try testing.expectEqual(@backingInt(Cursor.text), try loggedShape(&f, first, device, 77));
+    const second = f.find(first + 1, device, 1).?;
+    try testing.expectEqual(@backingInt(Cursor.text), try loggedShape(&f, second, device, 79));
+}
+
+test "losing the pointer destroys its shape device first" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .cursor_shape = 2 };
+    var w = try openWithPointer(&f);
+    const device = w.cursor_device;
+    const pointer = w.pointer;
+    try f.server.request(w.seat, 0, .{@as(u32, 0)}); // capabilities: no pointer
+    var tries: usize = 0;
+    while (w.pointer != 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expectEqual(0, w.cursor_device);
+    w.close();
+    f.join();
+    const destroyed = f.find(0, device, 0).?; // wp_cursor_shape_device_v1.destroy
+    const released = f.find(0, pointer, 1).?; // wl_pointer.release
+    try testing.expect(destroyed < released);
 }
 
 test "without cursor-shape-v1 setting a cursor is a no-op" {

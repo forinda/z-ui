@@ -6,7 +6,7 @@
 //! (https://drafts.csswg.org/css-ui/#cursor). Every platform backend maps
 //! them to its own: Wayland's cursor-shape-v1 uses the same names and
 //! numbers (https://wayland.app/protocols/cursor-shape-v1), so there the
-//! value is sent as is.
+//! value is sent as is (v2 shapes become `default` on a v1 compositor).
 
 /// A cursor shape. The values are cursor-shape-v1's.
 pub const Cursor = enum(u32) {
