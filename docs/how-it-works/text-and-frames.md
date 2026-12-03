@@ -297,9 +297,11 @@ node per line, for tests and agents; labels and values are quoted and escaped, s
 window "swala" @0,0 300x120
   group "line numbers" @0,0 40x120
   document "text" = "lines 18-24 of 100" [hovered] @40,0 260x120
+    scrollbar "vertical" = "16%" @290,0 10x120
 ```
 
-swala describes those three; with the headless window, a test reads which lines the editor shows without looking at a
+zui's own widgets describe themselves: `Scroll.bars` adds a `scrollbar` node per bar it draws, its value how far
+along the view is, its state from its own input (held while dragged). swala describes the rest; with the headless window, a test reads which lines the editor shows without looking at a
 pixel. Screen readers (E12), the inspector and the debug server will read the same tree.
 
 `Ui.render` draws a built frame into a `Bitmap` with the software renderer, using the `GlyphCache` in `ui.glyphs` (16

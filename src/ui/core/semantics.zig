@@ -17,10 +17,9 @@
 //!
 //! Roles follow WAI-ARIA's (https://www.w3.org/TR/wai-aria-1.2/#role_definitions),
 //! the vocabulary every platform accessibility API maps from.
-// ponytail: zui's own widgets (scrollbars) don't describe themselves
-// yet, and nothing reads the tree but tests; the debug server and
-// platform accessibility (E12) will, and widgets (E6) describe as they
-// come.
+// ponytail: nothing reads the tree but tests yet; the debug server and
+// platform accessibility (E12) will. zui's widgets describe themselves
+// (scrollbars do); each new one (E6) must too.
 
 const std = @import("std");
 const Id = @import("id.zig").Id;

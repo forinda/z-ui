@@ -133,16 +133,22 @@ pub const Scroll = struct {
         return if (along == .x) .{ .start = r.x, .len = r.w } else .{ .start = r.y, .len = r.h };
     }
 
-    /// Draws the scrollbars over the view and registers them for input
-    /// (dragged in the next frame's `update`). Call after drawing the
-    /// content, so the bars are on top.
+    /// Draws the scrollbars over the view, registers them for input
+    /// (dragged in the next frame's `update`) and describes them in the
+    /// semantic tree (role `scrollbar`, value: how far along, in percent).
+    /// Call after drawing the content, so the bars are on top.
     pub fn bars(s: *const Scroll, f: *Ui.Frame, id: Id, b: Bounds, style: BarStyle) error{OutOfMemory}!void {
         const r = s.barRects(b);
-        if (r.vertical) |bar| try drawBar(f, barId(id, 0), bar, style);
-        if (r.horizontal) |bar| try drawBar(f, barId(id, 1), bar, style);
+        if (r.vertical) |bar| try drawBar(f, barId(id, 0), bar, style, "vertical", s.y / (b.content_h - b.view.h));
+        if (r.horizontal) |bar| try drawBar(f, barId(id, 1), bar, style, "horizontal", s.x / (b.content_w - b.view.w));
     }
 
-    fn drawBar(f: *Ui.Frame, id: Id, bar: Bar, style: BarStyle) error{OutOfMemory}!void {
+    /// `along`: the offset as a fraction of how far it can go (the content
+    /// overflows when a bar shows, so the division is by more than 0).
+    fn drawBar(f: *Ui.Frame, id: Id, bar: Bar, style: BarStyle, label: []const u8, along: f32) error{OutOfMemory}!void {
+        var buf: [8]u8 = undefined;
+        const percent = std.fmt.bufPrint(&buf, "{d:.0}%", .{100 * std.math.clamp(along, 0, 1)}) catch unreachable;
+        try f.describe(.{ .id = id, .role = .scrollbar, .label = label, .value = percent, .bounds = bar.track });
         const i = try f.interact(id, bar.track, .{ .click = true });
         // Lit while held, or with the pointer on the thumb itself.
         const on_thumb = if (f.pointer) |p| p.x >= bar.thumb.x and p.x < bar.thumb.x + bar.thumb.w and p.y >= bar.thumb.y and p.y < bar.thumb.y + bar.thumb.h else false;
@@ -460,4 +466,28 @@ test "the thumb lights up under the pointer, not anywhere on the track" {
     _ = f;
     const g = try frameWithBars(&ui, &s, barBounds(100, 200), &.{}); // hovered: on the track, below the thumb
     try testing.expectEqual(test_style.thumb, g.list.commands.items[1].rect.color);
+}
+
+test "scrollbars describe themselves: which axis, where it is, and whether it's held" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var s: Scroll = .{};
+    const b = barBounds(400, 200); // both bars
+    _ = try frameWithBars(&ui, &s, b, &.{.{ .pointer_enter = .{ .x = 105, .y = 15 } }});
+    s.y = 75; // half of the 150 px it can scroll
+    var f = try frameWithBars(&ui, &s, b, &.{.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 105, .y = 15 } }});
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(2, n.len);
+    try testing.expectEqual(.scrollbar, n[0].role);
+    try testing.expectEqualStrings("vertical", n[0].label);
+    try testing.expect(n[0].state.pressed);
+    try testing.expectEqual(s.barRects(b).vertical.?.track, n[0].bounds);
+    try testing.expectEqualStrings("horizontal", n[1].label);
+    try testing.expectEqualStrings("0%", n[1].value);
+    try testing.expect(!n[1].state.pressed);
+    // The drag moved the view; the value says where it is now.
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d:.0}%", .{100 * s.y / 150}), n[0].value);
+    f = try frameWithBars(&ui, &s, barBounds(100, 50), &.{}); // fits: no bars, no nodes
+    try testing.expectEqual(0, f.semantics.nodes.items.len);
 }

@@ -105,8 +105,8 @@ const View = struct {
             std.fmt.bufPrint(&shown_buf, "lines {d}-{d} of {d}", .{ range.first + 1, range.end, count }) catch unreachable
         else
             "no lines";
-        try f.describe(.{ .id = text_id, .role = .document, .label = "text", .value = shown, .bounds = text_view });
-        f.endNode();
+        // The document holds its scrollbars (`scroll.bars` describes them).
+        try f.beginNode(.{ .id = text_id, .role = .document, .label = "text", .value = shown, .bounds = text_view });
         const top = @round(pad + m.ascent - scroll.y);
         const text_x = text_view.x + digit - scroll.x;
         for (range.first..range.end) |i| {
@@ -123,6 +123,8 @@ const View = struct {
         }
         try scroll.end(f);
         try scroll.bars(f, text_id, bounds, theme.scrollbar);
+        f.endNode(); // document
+        f.endNode(); // window
     }
 
     /// Draws the part of `line` (starting at `x`) that falls between
@@ -392,13 +394,16 @@ test "swala describes itself: window, line numbers, and which lines the text sho
     try ui.run(std.testing.io, &w, &view, View.build);
 
     const n = ui.semantics;
-    try std.testing.expectEqual(3, n.len);
+    try std.testing.expectEqual(4, n.len);
     try std.testing.expectEqual(.window, n[0].role);
     try std.testing.expectEqual(.group, n[1].role);
     try std.testing.expectEqualStrings("line numbers", n[1].label);
     try std.testing.expectEqual(.document, n[2].role);
     try std.testing.expectEqualStrings("lines 1-7 of 100", n[2].value);
     try std.testing.expectEqual(0, n[2].parent.?);
+    try std.testing.expectEqual(.scrollbar, n[3].role);
+    try std.testing.expectEqualStrings("vertical", n[3].label);
+    try std.testing.expectEqual(2, n[3].parent.?);
 
     w.inject(.{ .pointer_enter = .{ .x = 150, .y = 60 } });
     w.inject(.{ .scroll = .{ .x = 0, .y = 340 } });
