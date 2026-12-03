@@ -413,6 +413,13 @@ pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
     return w.clipboard.paste(&w.conn, gpa);
 }
 
+/// Says which environment variables pick the Compose file
+/// (`XCOMPOSEFILE`, `HOME`, `LC_ALL`, `LC_CTYPE`, `LANG`); the strings
+/// must outlive the window. Without it, the en_US one is read.
+pub fn setComposeEnv(w: *Window, env: @import("compose.zig").Env) void {
+    w.keys.compose_env = env;
+}
+
 /// Says where the app's caret is (pixels), for input methods, or null
 /// when nothing takes text.
 pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {

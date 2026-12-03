@@ -77,6 +77,13 @@ pub fn main(init: std.process.Init) !void {
     var title_buf: [256]u8 = undefined;
     const title = std.fmt.bufPrint(&title_buf, "{s} - swala", .{std.fs.path.basename(path)}) catch "swala";
     var window = try zui.wayland.Window.open(gpa, try zui.wayland.Connection.connect(socket), title);
+    window.setComposeEnv(.{
+        .xcomposefile = env.get("XCOMPOSEFILE"),
+        .home = env.get("HOME"),
+        .lc_all = env.get("LC_ALL"),
+        .lc_ctype = env.get("LC_CTYPE"),
+        .lang = env.get("LANG"),
+    });
     defer window.close();
     try ui.run(io, &window, &view, View.build);
 }
