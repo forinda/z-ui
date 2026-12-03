@@ -102,8 +102,8 @@ const View = struct {
             const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
             var buf: [20]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
-            const label_x = gutter_view.x + gutter_view.w - digit - zui.text.width(v.faces, label, size);
-            _ = try zui.text.draw(&f.list, f.arena, v.faces, label, label_x, baseline, size, theme.line_number);
+            const r = try f.textRun(v.faces, label, size);
+            try zui.run.draw(&f.list, f.arena, r, gutter_view.x + gutter_view.w - digit - r.width, baseline, theme.line_number);
         }
         try scroll.begin(f, text_view);
         for (range.first..range.end) |i| {
@@ -140,11 +140,11 @@ const View = struct {
                 const to = @min(seg.len, (last + 1) -| column);
                 if (from < to) {
                     const pen = x + @as(f32, @floatFromInt(column + from)) * column_w;
-                    _ = try zui.text.draw(&f.list, f.arena, v.faces, seg[from..to], pen, baseline, size, theme.text);
+                    try zui.run.draw(&f.list, f.arena, try f.textRun(v.faces, seg[from..to], size), pen, baseline, theme.text);
                 }
             } else {
                 const pen = x + @as(f32, @floatFromInt(column)) * column_w;
-                _ = try zui.text.draw(&f.list, f.arena, v.faces, seg, pen, baseline, size, theme.text);
+                try zui.run.draw(&f.list, f.arena, try f.textRun(v.faces, seg, size), pen, baseline, theme.text);
             }
             if (tab == rest.len) break;
             column = ((column + width) / lines.tab_width + 1) * lines.tab_width;

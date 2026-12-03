@@ -184,6 +184,19 @@ The text layer stops there. The software renderer (`src/ui/render/software.zig`)
 it asks the `GlyphCache` for the rasterized glyph by font id, glyph, size and x (quantized to a quarter pixel) and
 blends its coverage mask at the baseline.
 
+## Shaped runs: `run.zig`
+
+`measure.draw` looks every code point up again each time: decode it, find the first face that has it, read its
+advance. An editor draws mostly the same lines frame after frame, so `run.shape` does that once and keeps the result,
+a `Run`: for each glyph its font id, glyph id, x from the run's start, advance, and the byte of the text it came from;
+plus the run's width. `run.draw` turns a run into glyph commands at a pen position. The byte offsets are what hit
+testing reads (x to a place in the text, carets, selections).
+
+`run.Cache` keeps runs keyed by text, size and the faces' ids. It copies the text, so the key is the cache's own and a
+caller can reuse its buffer. Like widget state, a run that a frame didn't ask for is dropped when the next frame
+begins (`beginFrame`, called by `Ui.begin`). `Frame.textRun(faces, text, size)` gets a run from the frame's cache;
+it stays valid until the next frame.
+
 ## A frame: `Ui.zig`
 
 zui is immediate mode: every frame, the app describes its whole UI again into a fresh draw list. There are no widget

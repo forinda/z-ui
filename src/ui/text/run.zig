@@ -1,0 +1,240 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Shaped runs: a string laid out once, at a size, in a list of faces:
+//! each glyph's face, id, position and the byte of the text it came from.
+//! Drawing a run, measuring it, and hit testing (x ↔ byte, carets,
+//! selections) all read the same glyphs instead of looking every code
+//! point up again.
+//!
+//! `Cache` keeps runs across frames: an editor draws mostly the same lines
+//! frame after frame. A run not asked for during a frame is dropped when
+//! the next frame begins, like widget state (core/store.zig).
+//!
+//! Shaping here is per code point, as in measure.zig: one glyph per code
+//! point, advances from hmtx.
+// ponytail: no kerning, ligatures or complex scripts (kern/GPOS/GSUB);
+// shaping proper fills the same `Run` later (E3 shaping story).
+
+const std = @import("std");
+const DrawList = @import("../render/DrawList.zig");
+const Color = @import("../render/color.zig").Color;
+const measure = @import("measure.zig");
+const utf8 = @import("utf8.zig");
+const Face = measure.Face;
+
+/// One glyph of a run.
+pub const Glyph = struct {
+    /// GlyphCache font id (`Face.id`) and glyph in that font.
+    font: u16,
+    glyph: u16,
+    /// Pen position from the run's start, and how far the pen moves.
+    x: f32,
+    advance: f32,
+    /// Byte offset in the text of the code point it shows.
+    byte: u32,
+};
+
+/// A laid-out string.
+pub const Run = struct {
+    glyphs: []const Glyph,
+    /// Pen position after the last glyph.
+    width: f32,
+    size: f32,
+    /// Length of the text in bytes.
+    len: u32,
+};
+
+/// Lays `text` out at `size`, each code point in the first face that has
+/// it. The glyphs are allocated with `gpa` (free `run.glyphs`).
+pub fn shape(gpa: std.mem.Allocator, faces: []const Face, text: []const u8, size: f32) error{OutOfMemory}!Run {
+    var glyphs: std.ArrayList(Glyph) = .empty;
+    errdefer glyphs.deinit(gpa);
+    var pen: f32 = 0;
+    var at: usize = 0;
+    while (at < text.len) {
+        const d = utf8.decode(text[at..]);
+        const f, const g = measure.pick(faces, d.cp);
+        const adv = measure.advance(f.font, g, size);
+        try glyphs.append(gpa, .{ .font = f.id, .glyph = g, .x = pen, .advance = adv, .byte = @intCast(at) });
+        pen += adv;
+        at += d.len;
+    }
+    return .{ .glyphs = try glyphs.toOwnedSlice(gpa), .width = pen, .size = size, .len = @intCast(text.len) };
+}
+
+/// Appends `run`'s glyph commands, pen starting at `x` on baseline `y`.
+pub fn draw(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color) error{OutOfMemory}!void {
+    try list.commands.ensureUnusedCapacity(gpa, run.glyphs.len);
+    for (run.glyphs) |g| {
+        list.commands.appendAssumeCapacity(.{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = x + g.x, .y = y, .color = color } });
+    }
+}
+
+/// Runs kept across frames, keyed by text, size and faces.
+pub const Cache = struct {
+    gpa: std.mem.Allocator,
+    map: std.HashMapUnmanaged(Key, *Entry, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// Shaped runs (cache misses), for tests and the debug log.
+    misses: u64 = 0,
+
+    const Key = struct { text: []const u8, size: u32, faces: u64 };
+    const Entry = struct { text: []u8, run: Run, used: bool };
+
+    const KeyContext = struct {
+        pub fn hash(_: KeyContext, k: Key) u64 {
+            var h = std.hash.Wyhash.init(k.faces);
+            h.update(std.mem.asBytes(&k.size));
+            h.update(k.text);
+            return h.final();
+        }
+        pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+            return a.size == b.size and a.faces == b.faces and std.mem.eql(u8, a.text, b.text);
+        }
+    };
+
+    pub fn init(gpa: std.mem.Allocator) Cache {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(c: *Cache) void {
+        var it = c.map.valueIterator();
+        while (it.next()) |e| c.free(e.*);
+        c.map.deinit(c.gpa);
+    }
+
+    fn free(c: *Cache, e: *Entry) void {
+        c.gpa.free(e.run.glyphs);
+        c.gpa.free(e.text);
+        c.gpa.destroy(e);
+    }
+
+    /// The run for `text` at `size` in `faces`, shaped on first use. Valid
+    /// until the next `beginFrame`; the cache keeps its own copy of the
+    /// text.
+    pub fn get(c: *Cache, faces: []const Face, text: []const u8, size: f32) error{OutOfMemory}!*const Run {
+        var ids = std.hash.Wyhash.init(0);
+        for (faces) |f| ids.update(std.mem.asBytes(&f.id));
+        const key: Key = .{ .text = text, .size = @bitCast(size), .faces = ids.final() };
+        const slot = try c.map.getOrPut(c.gpa, key);
+        if (slot.found_existing) {
+            slot.value_ptr.*.used = true;
+            return &slot.value_ptr.*.run;
+        }
+        // Until filled in, the new slot must not stay in the map.
+        errdefer _ = c.map.remove(key);
+        const e = try c.gpa.create(Entry);
+        errdefer c.gpa.destroy(e);
+        const copy = try c.gpa.dupe(u8, text);
+        errdefer c.gpa.free(copy);
+        e.* = .{ .text = copy, .run = try shape(c.gpa, faces, text, size), .used = true };
+        // The key points at the cache's copy, not the caller's text.
+        slot.key_ptr.text = copy;
+        slot.value_ptr.* = e;
+        c.misses += 1;
+        return &e.run;
+    }
+
+    /// Starts a frame: drops the runs the last frame didn't ask for.
+    // ponytail: removals leave tombstones in the hash map, as in the
+    // widget state store (#155); rebuild the map when they pile up.
+    pub fn beginFrame(c: *Cache) void {
+        var it = c.map.iterator();
+        while (it.next()) |kv| {
+            const e = kv.value_ptr.*;
+            if (e.used) {
+                e.used = false;
+                continue;
+            }
+            c.map.removeByPtr(kv.key_ptr);
+            c.free(e);
+        }
+    }
+
+    /// How many runs are kept.
+    pub fn count(c: *const Cache) usize {
+        return c.map.count();
+    }
+};
+
+const testing = std.testing;
+const Font = @import("../font/Font.zig");
+const TestFont = @import("../font/test_font.zig").TestFont;
+
+// Test font: units per em 1000; 'A' 'B' 'C' are glyphs 1-3 advancing 600,
+// anything else is .notdef advancing 500.
+
+test "a run places each code point's glyph and remembers its byte" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "A\u{e9}B", 10);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(17, run.width);
+    try testing.expectEqual(4, run.len);
+    try testing.expectEqual(10, run.size);
+    try testing.expectEqual(3, run.glyphs.len);
+    for (run.glyphs, [_]f32{ 0, 6, 11 }, [_]u32{ 0, 1, 3 }, [_]u16{ 1, 0, 2 }) |g, x, byte, glyph| {
+        try testing.expectEqual(x, g.x);
+        try testing.expectEqual(byte, g.byte);
+        try testing.expectEqual(glyph, g.glyph);
+        try testing.expectEqual(3, g.font);
+    }
+    const empty = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "", 10);
+    try testing.expectEqual(0, empty.glyphs.len);
+    try testing.expectEqual(0, empty.width);
+}
+
+test "drawing a run gives the same commands as drawing the text" {
+    var t1: TestFont = .{};
+    defer t1.deinit();
+    var t2: TestFont = .{};
+    defer t2.deinit();
+    const primary = try Font.parse(try t1.build(false));
+    const emoji = try Font.parse(try t2.build(true));
+    const faces = [_]Face{ .{ .font = &primary, .id = 4 }, .{ .font = &emoji, .id = 9 } };
+    const text = "A\u{1F600}z\xffB";
+    var direct: DrawList = .{};
+    defer direct.deinit(testing.allocator);
+    const end = try measure.draw(&direct, testing.allocator, &faces, text, 2.5, 30, 10, Color.hex(0xffffff));
+    const run = try shape(testing.allocator, &faces, text, 10);
+    defer testing.allocator.free(run.glyphs);
+    var shaped: DrawList = .{};
+    defer shaped.deinit(testing.allocator);
+    try draw(&shaped, testing.allocator, &run, 2.5, 30, Color.hex(0xffffff));
+    try testing.expectEqualSlices(DrawList.Command, direct.commands.items, shaped.commands.items);
+    try testing.expectEqual(end - 2.5, run.width);
+    try testing.expectEqual(measure.width(&faces, text, 10), run.width);
+}
+
+test "the cache shapes once per text, size and faces, and drops what a frame didn't use" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    const other = [_]Face{.{ .font = &f, .id = 1 }};
+    var c: Cache = .init(testing.allocator);
+    defer c.deinit();
+
+    var buf = "ABC".*;
+    const a = try c.get(&faces, &buf, 10);
+    try testing.expectEqual(a, try c.get(&faces, "ABC", 10)); // same bytes, other memory
+    try testing.expectEqual(1, c.misses);
+    buf[0] = 'C'; // the caller's text changes; the cached run doesn't
+    try testing.expectEqual(1, a.glyphs[0].glyph);
+    try testing.expect(a != try c.get(&faces, "ABC", 12)); // another size
+    try testing.expect(a != try c.get(&other, "ABC", 10)); // other faces
+    _ = try c.get(&faces, "AB", 10);
+    try testing.expectEqual(4, c.count());
+
+    c.beginFrame(); // all four were used: kept
+    try testing.expectEqual(4, c.count());
+    _ = try c.get(&faces, "ABC", 10);
+    c.beginFrame(); // only "ABC" at 10 was asked for
+    try testing.expectEqual(1, c.count());
+    try testing.expectEqual(4, c.misses);
+    c.beginFrame();
+    c.beginFrame(); // nothing asked for
+    try testing.expectEqual(0, c.count());
+}

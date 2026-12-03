@@ -71,7 +71,7 @@ pub fn draw(list: *DrawList, gpa: std.mem.Allocator, faces: []const Face, text: 
 /// .notdef when none does. `faces` must not be empty.
 // ponytail: walks the list per code point; cache (cp → face) per run if
 // long fallback lists show in profiles.
-fn pick(faces: []const Face, cp: u21) struct { Face, u16 } {
+pub fn pick(faces: []const Face, cp: u21) struct { Face, u16 } {
     for (faces) |f| {
         const g = f.font.glyphIndex(cp);
         if (g != 0) return .{ f, g };
@@ -79,7 +79,8 @@ fn pick(faces: []const Face, cp: u21) struct { Face, u16 } {
     return .{ faces[0], 0 };
 }
 
-fn advance(font: *const Font, glyph: u16, size: f32) f32 {
+/// How far `glyph` moves the pen at `size`, in pixels.
+pub fn advance(font: *const Font, glyph: u16, size: f32) f32 {
     return @as(f32, @floatFromInt(font.hMetric(glyph).advance)) * scale(font, size);
 }
 

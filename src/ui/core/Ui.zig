@@ -23,6 +23,8 @@ const Color = @import("../render/color.zig").Color;
 const software = @import("../render/software.zig");
 const Damage = @import("../render/damage.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
+const text_run = @import("../text/run.zig");
+const Face = @import("../text/measure.zig").Face;
 // ponytail: Wayland only; becomes the platform seam when Win32 and Cocoa
 // arrive (M6).
 const Window = @import("../platform/wayland/Window.zig");
@@ -39,6 +41,8 @@ gpa: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
 /// Rasterized glyphs; add fonts here and use the ids in glyph commands.
 glyphs: GlyphCache,
+/// Shaped text runs kept across frames (`Frame.textRun`).
+runs: text_run.Cache,
 /// Scratch canvas for shapes, created on first render.
 rasterizer: ?Rasterizer = null,
 /// Events for the next frame (`addEvent`): bounded, motion merged.
@@ -94,6 +98,9 @@ pub const Frame = struct {
     /// Where input routing lives; null only in frames built by hand
     /// (tests), which can't use `interact`.
     input: ?*routing.Input = null,
+    /// Where shaped runs are kept; null only in frames built by hand
+    /// (tests), where `textRun` asserts.
+    runs: ?*text_run.Cache = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
     /// the topmost scroll region under the pointer; none for others.
     /// Same length as `events`, or empty in frames built by hand.
@@ -139,6 +146,13 @@ pub const Frame = struct {
         return f.input.?.interaction(widget);
     }
 
+    /// `text` at `size` in `faces`, laid out: shaped once and kept while
+    /// frames keep asking for it. Valid until the next frame. Draw it
+    /// with `zui.run.draw`.
+    pub fn textRun(f: *Frame, faces: []const Face, text: []const u8, size: f32) error{OutOfMemory}!*const text_run.Run {
+        return f.runs.?.get(faces, text, size);
+    }
+
     /// The state of type `T` for widget `widget`, kept across frames as
     /// long as it is asked for every frame (see `Store.get`).
     pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {
@@ -147,12 +161,13 @@ pub const Frame = struct {
 };
 
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .store = .init(gpa), .input = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa) };
 }
 
 pub fn deinit(ui: *Ui) void {
     ui.arena.deinit();
     ui.glyphs.deinit();
+    ui.runs.deinit();
     ui.store.deinit();
     ui.input.deinit();
     ui.damage.deinit(ui.gpa);
@@ -266,6 +281,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // Only a frame that will be built counts (state unused for a frame
     // is dropped).
     ui.store.beginFrame();
+    ui.runs.beginFrame();
     return .{
         .arena = arena,
         .width = width,
@@ -277,6 +293,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .scale_before = scale_before,
         .store = &ui.store,
         .input = &ui.input,
+        .runs = &ui.runs,
         .targets = targets,
     };
 }
