@@ -454,16 +454,22 @@ fn moveThrough(e: *Edit, later: Op) bool {
     return false;
 }
 
-/// Where a position goes through `op`.
-/// Where offset `pos` of the text as it was when the log held `since`
-/// ops is now: moved through every op after those, as an anchor with
-/// `bias` would be.
-pub fn follow(b: *const Buffer, pos: usize, since: usize, bias: Bias) usize {
+/// Where the line starting at `pos`, in the text as it was when the log
+/// held `since` ops, starts now. Text inserted right at it joins
+/// the line (as `.left`), except what comes up to a line break in it,
+/// which is a line of its own before.
+pub fn followLineStart(b: *const Buffer, pos: usize, since: usize) usize {
     var at = pos;
-    for (b.log.items[@min(since, b.log.items.len)..]) |op| at = transform(at, bias, op);
+    for (b.log.items[@min(since, b.log.items.len)..]) |op| {
+        at = transform(at, .left, op);
+        if (op.removed.len == 0 and at == op.at) {
+            if (std.mem.lastIndexOfScalar(u8, op.inserted, '\n')) |nl| at += nl + 1;
+        }
+    }
     return at;
 }
 
+/// Where a position goes through `op`.
 fn transform(pos: usize, bias: Bias, op: Op) usize {
     const end = op.at + op.removed.len;
     const insertion = op.removed.len == 0;

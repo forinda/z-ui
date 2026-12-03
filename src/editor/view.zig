@@ -457,9 +457,10 @@ pub const View = struct {
         const line: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, p.y) - g.line0_y) / g.line_h), 0, count - 1));
         const col: usize = @intFromFloat(std.math.clamp(@round((@as(f64, p.x) - g.text_x) / g.column_w), 0, 1 << 24));
         // Rows drawn last frame, moved through edits made since (earlier
-        // this frame); text typed at a row's start is on that row (left).
+        // this frame); text typed at a row's start is on that row, after
+        // any line break in it.
         const start = if (line >= v.rows_first and line - v.rows_first < v.rows_len)
-            v.editor.buffer.follow(v.rows[line - v.rows_first], v.rows_ops, .left)
+            v.editor.buffer.followLineStart(v.rows[line - v.rows_first], v.rows_ops)
         else
             v.lines.start(line);
         // From the last boundary a column before: the click may be nearer
@@ -1317,4 +1318,10 @@ test "a click after an edit in the same frame lands where it was aimed" {
     h.click(h.at(1, 0));
     try h.frame();
     try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
+    // Enter at a row's start, then a click after its "b" as drawn: the
+    // row moved down a line, past the new line break.
+    h.w.inject(.{ .text = .init("\n") }); // "Xa\n\nYb\nc"
+    h.click(h.at(1, 2));
+    try h.frame();
+    try std.testing.expectEqual(.{ 6, 6 }, h.range(0));
 }
