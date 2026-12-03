@@ -238,6 +238,8 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = @import("log.zig");
     _ = @import("lines.zig");
+    _ = @import("rope.zig");
+    _ = @import("Buffer.zig");
 }
 
 test "tabs stop at whole columns, whatever the fractional start" {

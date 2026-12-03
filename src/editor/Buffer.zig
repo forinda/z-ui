@@ -1,0 +1,453 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A text buffer: a rope plus the log of every change made to it.
+//!
+//! Changes are operations, not mutations (design.md, "AI agents and
+//! collaboration"). `edit` takes a set of replacements, one per cursor,
+//! from one author, and records each as an `Op`: who made it, an id
+//! (replica + Lamport clock) that orders it among every replica's ops,
+//! and the text it removed and inserted, which is all undo needs.
+//!
+//! Anchors are positions that move with the text: insert before one and
+//! it moves right, delete around it and it lands where the deletion was.
+//! Selections, diagnostics and an agent's proposed edits hold anchors, not
+//! offsets.
+//!
+//! Undo is per author: `undo(author)` reverts that author's last edit,
+//! even if others edited since, as long as they didn't touch the same
+//! text. The inverse is moved through the later ops the way anchors are.
+// ponytail: one replica. Anchors are offsets moved by each local op, and
+// ops apply in arrival order. Collaboration (E16) makes the buffer a CRDT:
+// anchors become (op id, offset in its insertion) and remote ops are
+// merged by id; the op ids and clocks are already here for it.
+// ponytail: the log keeps every op's text for the buffer's life; trim it
+// (or move it to disk) when long sessions make it matter.
+
+const Buffer = @This();
+const std = @import("std");
+const rope = @import("rope.zig");
+pub const Rope = rope.Rope;
+
+/// Who made a change: the local user, an agent, a remote peer. The editor
+/// hands out the numbers; undo is kept per author.
+pub const Author = u32;
+/// The local user.
+pub const local: Author = 0;
+
+/// Orders ops across replicas: by clock, then by replica.
+pub const OpId = struct { replica: u16, clock: u64 };
+
+/// One change: `removed` at `at` became `inserted`. Offsets are in the
+/// text as it was just before this op.
+pub const Op = struct {
+    id: OpId,
+    author: Author,
+    /// The undo group (one `edit` call) the op belongs to.
+    group: u32,
+    at: usize,
+    removed: []const u8,
+    inserted: []const u8,
+};
+
+/// Replace `from`..`to` (offsets in the text before the edit) with `text`.
+pub const Edit = struct { from: usize, to: usize, text: []const u8 };
+
+/// Which way an anchor goes when text is inserted exactly at it: a left
+/// anchor stays before the new text, a right one moves past it.
+pub const Bias = enum { left, right };
+
+/// A position that follows the text through edits (`offset`).
+pub const Anchor = enum(u32) { _ };
+
+const AnchorState = struct { offset: usize, bias: Bias };
+
+const Group = struct {
+    author: Author,
+    /// Its ops: log[first..][0..count].
+    first: usize,
+    count: usize,
+    /// The group this one reverts (an undo or redo), if any.
+    inverts: ?u32 = null,
+};
+
+const History = struct {
+    undo: std.ArrayList(u32) = .empty,
+    redo: std.ArrayList(u32) = .empty,
+};
+
+gpa: std.mem.Allocator,
+text: Rope,
+/// This buffer's replica id.
+replica: u16,
+/// Lamport clock: above every op id this buffer has seen.
+clock: u64 = 0,
+log: std.ArrayList(Op) = .empty,
+groups: std.ArrayList(Group) = .empty,
+history: std.AutoHashMapUnmanaged(Author, History) = .empty,
+anchors: std.ArrayList(?AnchorState) = .empty,
+/// Removed anchors' slots, for reuse.
+free_anchors: std.ArrayList(u32) = .empty,
+
+pub const Error = error{ OutOfMemory, InvalidEdit };
+
+pub fn init(gpa: std.mem.Allocator, replica: u16, text: []const u8) error{OutOfMemory}!Buffer {
+    return .{ .gpa = gpa, .text = try Rope.init(gpa, text), .replica = replica };
+}
+
+pub fn deinit(b: *Buffer) void {
+    b.text.deinit(b.gpa);
+    for (b.log.items) |op| {
+        b.gpa.free(op.removed);
+        b.gpa.free(op.inserted);
+    }
+    b.log.deinit(b.gpa);
+    b.groups.deinit(b.gpa);
+    var it = b.history.valueIterator();
+    while (it.next()) |h| {
+        h.undo.deinit(b.gpa);
+        h.redo.deinit(b.gpa);
+    }
+    b.history.deinit(b.gpa);
+    b.anchors.deinit(b.gpa);
+    b.free_anchors.deinit(b.gpa);
+    b.* = undefined;
+}
+
+/// Length in bytes.
+pub fn len(b: *const Buffer) usize {
+    return b.text.len();
+}
+
+/// The text as it is now, shared: valid however the buffer changes after.
+pub fn snapshot(b: *const Buffer) error{OutOfMemory}!Rope {
+    return b.text.clone(b.gpa);
+}
+
+/// Notes an op id seen from elsewhere (a remote peer), so this buffer's
+/// next ops order after it (Lamport's rule).
+pub fn witness(b: *Buffer, clock: u64) void {
+    b.clock = @max(b.clock, clock);
+}
+
+/// Applies `edits` as one change by `author`: one undo step. Edits are in
+/// the text's current offsets, sorted, and don't overlap (they may
+/// touch); otherwise `error.InvalidEdit` and nothing changes. Clears the
+/// author's redo.
+pub fn edit(b: *Buffer, author: Author, edits: []const Edit) Error!void {
+    try b.validate(edits);
+    if (edits.len == 0) return;
+    const g = try b.apply(author, edits, null);
+    const h = try b.historyOf(author);
+    try h.undo.append(b.gpa, g);
+    h.redo.clearRetainingCapacity();
+}
+
+/// Reverts `author`'s last change. Returns false when there is none, and
+/// `error.Conflict` when someone else changed that text since: the
+/// change is dropped from the author's history then, and the next undo
+/// goes further back.
+pub fn undo(b: *Buffer, author: Author) (Error || error{Conflict})!bool {
+    const h = try b.historyOf(author);
+    const g = h.undo.pop() orelse return false;
+    const inverse = try b.invert(g) orelse return error.Conflict;
+    defer b.gpa.free(inverse);
+    const done = try b.apply(author, inverse, g);
+    try h.redo.append(b.gpa, done);
+    return true;
+}
+
+/// Applies again what `author`'s last undo reverted; false when there is
+/// nothing to redo, `error.Conflict` as for `undo`.
+pub fn redo(b: *Buffer, author: Author) (Error || error{Conflict})!bool {
+    const h = try b.historyOf(author);
+    const g = h.redo.pop() orelse return false;
+    const inverse = try b.invert(g) orelse return error.Conflict;
+    defer b.gpa.free(inverse);
+    const done = try b.apply(author, inverse, g);
+    try h.undo.append(b.gpa, done);
+    return true;
+}
+
+/// An anchor at offset `at` (clamped to the text).
+pub fn addAnchor(b: *Buffer, at: usize, bias: Bias) error{OutOfMemory}!Anchor {
+    const state: AnchorState = .{ .offset = @min(at, b.len()), .bias = bias };
+    if (b.free_anchors.pop()) |i| {
+        b.anchors.items[i] = state;
+        return @fromBackingInt(@intCast(i));
+    }
+    try b.anchors.append(b.gpa, state);
+    return @fromBackingInt(@intCast(b.anchors.items.len - 1));
+}
+
+pub fn removeAnchor(b: *Buffer, a: Anchor) void {
+    const i = @backingInt(a);
+    std.debug.assert(b.anchors.items[i] != null);
+    b.anchors.items[i] = null;
+    b.free_anchors.append(b.gpa, i) catch {}; // the slot is lost, nothing else
+}
+
+/// Where anchor `a` is now.
+pub fn offset(b: *const Buffer, a: Anchor) usize {
+    return b.anchors.items[@backingInt(a)].?.offset;
+}
+
+/// Moves anchor `a` to `to` (clamped), keeping its bias.
+pub fn moveAnchor(b: *Buffer, a: Anchor, to: usize) void {
+    b.anchors.items[@backingInt(a)].?.offset = @min(to, b.len());
+}
+
+fn validate(b: *const Buffer, edits: []const Edit) error{InvalidEdit}!void {
+    var end: usize = 0;
+    for (edits) |e| {
+        if (e.from > e.to or e.from < end or e.to > b.len()) return error.InvalidEdit;
+        end = e.to;
+    }
+}
+
+/// Applies sorted, non-overlapping `edits` (current offsets) as a new
+/// group; returns its index.
+fn apply(b: *Buffer, author: Author, edits: []const Edit, inverts: ?u32) error{OutOfMemory}!u32 {
+    const g: u32 = @intCast(b.groups.items.len);
+    try b.groups.ensureUnusedCapacity(b.gpa, 1);
+    try b.log.ensureUnusedCapacity(b.gpa, edits.len);
+    const first = b.log.items.len;
+    // Last to first, so each edit's offsets are still those it was given.
+    var i = edits.len;
+    while (i > 0) {
+        i -= 1;
+        const e = edits[i];
+        const removed = try b.text.dupe(b.gpa, e.from, e.to);
+        errdefer b.gpa.free(removed);
+        const inserted = try b.gpa.dupe(u8, e.text);
+        errdefer b.gpa.free(inserted);
+        var next = try b.text.replace(b.gpa, e.from, e.to, e.text);
+        b.text.deinit(b.gpa);
+        b.text = next;
+        _ = &next;
+        b.clock += 1;
+        const op: Op = .{ .id = .{ .replica = b.replica, .clock = b.clock }, .author = author, .group = g, .at = e.from, .removed = removed, .inserted = inserted };
+        b.log.appendAssumeCapacity(op);
+        for (b.anchors.items) |*slot| if (slot.*) |*a| {
+            a.offset = transform(a.offset, a.bias, op);
+        };
+    }
+    b.groups.appendAssumeCapacity(.{ .author = author, .first = first, .count = b.log.items.len - first, .inverts = inverts });
+    return g;
+}
+
+/// The edits that revert group `g` now, in current offsets; null when an
+/// op after it touched its text.
+fn invert(b: *Buffer, g: u32) error{OutOfMemory}!?[]Edit {
+    const group = b.groups.items[g];
+    const ops = b.log.items[group.first..][0..group.count];
+    const out = try b.gpa.alloc(Edit, ops.len);
+    errdefer b.gpa.free(out);
+    // A group's ops went last to first: each later one sits before the
+    // earlier ones and shifts them. So in the text right after the group,
+    // op k's insertion starts at its `at` plus what the ops after it in
+    // the group added. Ops come out in ascending order, reversed.
+    for (ops, 0..) |op, k| {
+        var at = op.at;
+        for (ops[k + 1 ..]) |later| at = at + later.inserted.len - later.removed.len;
+        out[ops.len - 1 - k] = .{ .from = at, .to = at + op.inserted.len, .text = op.removed };
+    }
+    // Then through every group since, except those an adjacent later one
+    // reverted (an edit and its undo, an undo and its redo): together they
+    // change nothing. Matched like brackets.
+    var since: std.ArrayList(u32) = .empty;
+    defer since.deinit(b.gpa);
+    for (g + 1..b.groups.items.len) |i| {
+        const h: u32 = @intCast(i);
+        const top = if (since.items.len > 0) since.items[since.items.len - 1] else null;
+        if (top != null and b.groups.items[h].inverts == top) {
+            _ = since.pop();
+        } else try since.append(b.gpa, h);
+    }
+    for (since.items) |h| for (b.log.items[b.groups.items[h].first..][0..b.groups.items[h].count]) |later| {
+        for (out) |*e| {
+            const end = later.at + later.removed.len;
+            if (e.to <= later.at and !(e.to == later.at and e.from == e.to and later.removed.len == 0)) continue;
+            if (e.from >= end) {
+                e.from = e.from + later.inserted.len - later.removed.len;
+                e.to = e.to + later.inserted.len - later.removed.len;
+                continue;
+            }
+            b.gpa.free(out);
+            return null;
+        }
+    };
+    return out;
+}
+
+/// Where a position goes through `op`.
+fn transform(pos: usize, bias: Bias, op: Op) usize {
+    const end = op.at + op.removed.len;
+    const insertion = op.removed.len == 0;
+    // Before the replaced text (its start included, unless nothing was
+    // removed): stays. After it (its end included): moves with what follows.
+    if (pos < op.at or (pos == op.at and !insertion)) return pos;
+    if (pos > end or (pos == end and !insertion)) return pos + op.inserted.len - op.removed.len;
+    // Inside the removed text, or where text was only inserted: the bias
+    // picks the start or past the new text.
+    return switch (bias) {
+        .left => op.at,
+        .right => op.at + op.inserted.len,
+    };
+}
+
+fn historyOf(b: *Buffer, author: Author) error{OutOfMemory}!*History {
+    const entry = try b.history.getOrPut(b.gpa, author);
+    if (!entry.found_existing) entry.value_ptr.* = .{};
+    return entry.value_ptr;
+}
+
+const testing = std.testing;
+
+fn expectText(b: *const Buffer, want: []const u8) !void {
+    const got = try b.text.dupe(testing.allocator, 0, b.len());
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "an edit is recorded as ops with author, id and the text it changed" {
+    var b = try Buffer.init(testing.allocator, 7, "one two three");
+    defer b.deinit();
+    // Two cursors: replace "one" and "three" in one step.
+    try b.edit(local, &.{ .{ .from = 0, .to = 3, .text = "1" }, .{ .from = 8, .to = 13, .text = "3" } });
+    try expectText(&b, "1 two 3");
+    try testing.expectEqual(2, b.log.items.len);
+    const ops = b.log.items;
+    // Applied last to first: "three" first, clock 1, then "one", clock 2.
+    try testing.expectEqualStrings("three", ops[0].removed);
+    try testing.expectEqual(OpId{ .replica = 7, .clock = 1 }, ops[0].id);
+    try testing.expectEqualStrings("one", ops[1].removed);
+    try testing.expectEqual(OpId{ .replica = 7, .clock = 2 }, ops[1].id);
+    try testing.expectEqual(ops[0].group, ops[1].group);
+    b.witness(40);
+    try b.edit(5, &.{.{ .from = 0, .to = 0, .text = ">" }});
+    try testing.expectEqual(41, b.log.items[2].id.clock);
+    try testing.expectEqual(5, b.log.items[2].author);
+}
+
+test "edits out of order, overlapping or out of range change nothing" {
+    var b = try Buffer.init(testing.allocator, 0, "abcdef");
+    defer b.deinit();
+    for ([_][]const Edit{
+        &.{ .{ .from = 4, .to = 5, .text = "" }, .{ .from = 0, .to = 1, .text = "" } },
+        &.{ .{ .from = 0, .to = 3, .text = "" }, .{ .from = 2, .to = 4, .text = "" } },
+        &.{.{ .from = 3, .to = 9, .text = "" }},
+        &.{.{ .from = 3, .to = 2, .text = "" }},
+    }) |edits| try testing.expectError(error.InvalidEdit, b.edit(local, edits));
+    try expectText(&b, "abcdef");
+    try testing.expectEqual(0, b.log.items.len);
+    // Touching is fine: two cursors next to each other.
+    try b.edit(local, &.{ .{ .from = 1, .to = 2, .text = "B" }, .{ .from = 2, .to = 3, .text = "C" } });
+    try expectText(&b, "aBCdef");
+}
+
+test "anchors follow the text; bias decides at an insertion" {
+    var b = try Buffer.init(testing.allocator, 0, "hello world");
+    defer b.deinit();
+    const before = try b.addAnchor(6, .left); // before "world"
+    const after = try b.addAnchor(6, .right);
+    const end = try b.addAnchor(11, .left);
+    const inside = try b.addAnchor(8, .right); // in "world"
+    try b.edit(local, &.{.{ .from = 6, .to = 6, .text = "big " }});
+    try testing.expectEqual(6, b.offset(before));
+    try testing.expectEqual(10, b.offset(after));
+    try testing.expectEqual(15, b.offset(end));
+    try testing.expectEqual(12, b.offset(inside));
+    try b.edit(local, &.{.{ .from = 10, .to = 15, .text = "ZIG" }}); // world → ZIG
+    try testing.expectEqual(13, b.offset(inside)); // right: past the new text
+    try testing.expectEqual(13, b.offset(end));
+    try testing.expectEqual(10, b.offset(after));
+    b.removeAnchor(before);
+    const again = try b.addAnchor(99, .left);
+    try testing.expectEqual(@backingInt(before), @backingInt(again)); // slot reused
+    try testing.expectEqual(b.len(), b.offset(again));
+}
+
+test "undo and redo a multi-cursor edit" {
+    var b = try Buffer.init(testing.allocator, 0, "a b c");
+    defer b.deinit();
+    try b.edit(local, &.{ .{ .from = 0, .to = 1, .text = "xx" }, .{ .from = 2, .to = 3, .text = "" }, .{ .from = 4, .to = 5, .text = "yyy" } });
+    try expectText(&b, "xx  yyy");
+    try testing.expect(try b.undo(local));
+    try expectText(&b, "a b c");
+    try testing.expect(try b.redo(local));
+    try expectText(&b, "xx  yyy");
+    try testing.expect(try b.undo(local));
+    try testing.expect(!try b.undo(local));
+    try expectText(&b, "a b c");
+    // A new edit drops what could be redone.
+    try b.edit(local, &.{.{ .from = 0, .to = 0, .text = "!" }});
+    try testing.expect(!try b.redo(local));
+}
+
+test "undo is per author and goes through others' edits elsewhere" {
+    var b = try Buffer.init(testing.allocator, 0, "fn main() {}");
+    defer b.deinit();
+    const agent: Author = 1;
+    try b.edit(local, &.{.{ .from = 3, .to = 7, .text = "start" }}); // fn start() {}
+    try b.edit(agent, &.{.{ .from = 0, .to = 0, .text = "pub " }}); // pub fn start() {}
+    try b.edit(agent, &.{.{ .from = 17, .to = 17, .text = "\n" }});
+    try testing.expect(try b.undo(local)); // the user's rename, moved past "pub "
+    try expectText(&b, "pub fn main() {}\n");
+    try testing.expect(try b.undo(agent));
+    try expectText(&b, "pub fn main() {}");
+    try testing.expect(try b.redo(local));
+    try expectText(&b, "pub fn start() {}");
+}
+
+test "undo refuses when someone else changed that text since" {
+    var b = try Buffer.init(testing.allocator, 0, "let x = 1;");
+    defer b.deinit();
+    try b.edit(local, &.{.{ .from = 8, .to = 9, .text = "42" }}); // let x = 42;
+    try b.edit(1, &.{.{ .from = 9, .to = 10, .text = "0" }}); // let x = 40;
+    try testing.expectError(error.Conflict, b.undo(local));
+    try expectText(&b, "let x = 40;");
+    try testing.expect(!try b.undo(local)); // dropped
+    try testing.expect(try b.undo(1));
+    try expectText(&b, "let x = 42;");
+}
+
+test "a snapshot keeps the text it was taken at" {
+    var b = try Buffer.init(testing.allocator, 0, "v1");
+    defer b.deinit();
+    var snap = try b.snapshot();
+    defer snap.deinit(testing.allocator);
+    try b.edit(local, &.{.{ .from = 1, .to = 2, .text = "2" }});
+    try testing.expectEqual('1', snap.byteAt(1));
+    try testing.expectEqual('2', b.text.byteAt(1));
+}
+
+test "random multi-cursor edits all undo back to the start and redo to the end" {
+    var prng = std.Random.DefaultPrng.init(0xb0f);
+    const rand = prng.random();
+    var b = try Buffer.init(testing.allocator, 0, "the quick brown fox\njumps over\nthe lazy dog\n");
+    defer b.deinit();
+    const start = try b.text.dupe(testing.allocator, 0, b.len());
+    defer testing.allocator.free(start);
+    var edits: [4]Edit = undefined;
+    for (0..200) |_| {
+        // 1 to 4 sorted, non-overlapping edits.
+        const want = 1 + rand.uintLessThan(usize, edits.len);
+        var n: usize = 0;
+        var at: usize = 0;
+        while (n < want and at <= b.len()) : (n += 1) {
+            const from = at + rand.uintAtMost(usize, @min(5, b.len() - at));
+            const to = from + rand.uintAtMost(usize, @min(3, b.len() - from));
+            edits[n] = .{ .from = from, .to = to, .text = ([_][]const u8{ "", "x", "yz", "\n" })[rand.uintLessThan(usize, 4)] };
+            at = to + 1;
+        }
+        try b.edit(local, edits[0..n]);
+    }
+    const end = try b.text.dupe(testing.allocator, 0, b.len());
+    defer testing.allocator.free(end);
+    while (try b.undo(local)) {}
+    try expectText(&b, start);
+    while (try b.redo(local)) {}
+    try expectText(&b, end);
+}
