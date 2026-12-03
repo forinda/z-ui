@@ -74,15 +74,27 @@ pub const Parsed = struct {
 /// for messages logged without a scope.
 pub const scopes = [_][]const u8{ "wayland", "font", "text", "render", "core", "swala", "default" };
 
-/// Whether `a` and `b` (relative to `dir`) name the same existing file.
-// ponytail: compares resolved paths, so two hard links to one file look
-// different; compare inode and device once std.Io.File.Stat has a device.
-pub fn sameFile(io: std.Io, dir: std.Io.Dir, a: []const u8, b: []const u8) bool {
-    var buf_a: [std.fs.max_path_bytes]u8 = undefined;
-    var buf_b: [std.fs.max_path_bytes]u8 = undefined;
-    const len_a = dir.realPathFile(io, a, &buf_a) catch return false;
-    const len_b = dir.realPathFile(io, b, &buf_b) catch return false;
-    return std.mem.eql(u8, buf_a[0..len_a], buf_b[0..len_b]);
+/// Opens `path` (relative to `dir`) as the log file, emptied, unless it
+/// is the file being edited (`edited`): then null, and nothing is touched.
+/// The check compares file identity, not paths, so hard links and
+/// symlinks to the edited file are caught too.
+pub fn openLog(io: std.Io, dir: std.Io.Dir, path: []const u8, edited: ?[]const u8) !?std.Io.File {
+    const file = try dir.createFile(io, path, .{ .truncate = false });
+    errdefer file.close(io);
+    if (edited) |e| {
+        if (dir.statFile(io, e, .{})) |a| {
+            const b = try file.stat(io);
+            // ponytail: std's Stat has no device id, so size and mtime
+            // stand in for it; files on two disks would need all three to
+            // match to be mistaken (and then swala just logs to stderr).
+            if (a.inode == b.inode and a.size == b.size and a.mtime.nanoseconds == b.mtime.nanoseconds) {
+                file.close(io);
+                return null;
+            }
+        } else |_| {} // the edited file can't be read: nothing to protect
+    }
+    try file.setLength(io, 0);
+    return file;
 }
 
 /// Parses a `SWALA_LOG` value. Never fails: bad entries are skipped and
@@ -159,13 +171,12 @@ pub fn init(io: std.Io, env: *const std.process.Environ.Map, edited: ?[]const u8
     state.io = io;
     state.start = .now(io, .awake);
     const app = std.log.scoped(.swala);
-    if (env.get("SWALA_LOG_FILE")) |path| open: {
-        if (edited) |e| if (sameFile(io, .cwd(), path, e)) {
-            app.warn("SWALA_LOG_FILE {s} is the file being edited; logging to stderr", .{path});
-            break :open;
-        };
-        state.file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| blk: {
+    if (env.get("SWALA_LOG_FILE")) |path| {
+        state.file = openLog(io, .cwd(), path, edited) catch |err| blk: {
             app.warn("SWALA_LOG_FILE {s}: {s}; logging to stderr", .{ path, @errorName(err) });
+            break :blk null;
+        } orelse blk: {
+            app.warn("SWALA_LOG_FILE {s} is the file being edited; logging to stderr", .{path});
             break :blk null;
         };
     }
@@ -261,16 +272,35 @@ test "unknown scope names are reported, known ones kept" {
     try testing.expect(p.filter.enabled(.warn, "default"));
 }
 
-test "sameFile sees through path spellings, not across files" {
+fn expectContents(dir: std.Io.Dir, path: []const u8, want: []const u8) !void {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(want, try dir.readFile(testing.io, path, &buf));
+}
+
+test "openLog never empties the edited file, by any name" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
-    try tmp.dir.createDirPath(io, "a");
-    try tmp.dir.writeFile(io, .{ .sub_path = "a/x.txt", .data = "x" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "y.txt", .data = "y" });
-    try testing.expect(sameFile(io, tmp.dir, "a/x.txt", "a/../a/./x.txt"));
-    try testing.expect(!sameFile(io, tmp.dir, "a/x.txt", "y.txt"));
-    try testing.expect(!sameFile(io, tmp.dir, "a/x.txt", "missing.log"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "keep" });
+    try testing.expectEqual(null, try openLog(io, tmp.dir, "./notes.txt", "notes.txt"));
+    try expectContents(tmp.dir, "notes.txt", "keep");
+    tmp.dir.hardLink("notes.txt", tmp.dir, "link.txt", io, .{}) catch return error.SkipZigTest;
+    try testing.expectEqual(null, try openLog(io, tmp.dir, "link.txt", "notes.txt"));
+    try expectContents(tmp.dir, "notes.txt", "keep");
+}
+
+test "openLog empties any other file, and creates a missing one" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "keep" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "old.log", .data = "last run" });
+    const f = (try openLog(io, tmp.dir, "old.log", "notes.txt")).?;
+    f.close(io);
+    try expectContents(tmp.dir, "old.log", "");
+    const g = (try openLog(io, tmp.dir, "new.log", null)).?;
+    g.close(io);
+    try expectContents(tmp.dir, "new.log", "");
 }
 
 test "an empty setting keeps the default" {
