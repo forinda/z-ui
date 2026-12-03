@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const utf8 = @import("zui").utf8;
+const grapheme = @import("zui").grapheme;
 const rope = @import("rope.zig");
 const Rope = rope.Rope;
 
@@ -61,14 +62,43 @@ pub const Lines = struct {
         return l.rope.nextLineStart(at);
     }
 
-    /// The line starting at `at`, without its ending, copied into `buf`:
-    /// cut at `buf.len` bytes when longer, so only what shows is read.
-    pub fn text(l: *const Lines, at: usize, buf: []u8) []const u8 {
-        const got = l.rope.copy(at, buf);
-        const end = std.mem.indexOfScalar(u8, got, '\n') orelse return got;
-        return if (end > 0 and got[end - 1] == '\r') got[0 .. end - 1] else got[0..end];
+    /// The line starting at `at`, without its ending, copied into
+    /// `arena`: read to its end, or (for a long line) until it holds
+    /// `width` + 2 grapheme clusters, enough to fill a view that many
+    /// columns wide (a cluster takes at least a column, combining marks
+    /// none). So a short line costs its length, a long one what shows.
+    // ponytail: zero-width clusters (U+200B alone) count as a column, so
+    // a line full of them can stop short of the view's edge.
+    pub fn text(l: *const Lines, arena: std.mem.Allocator, at: usize, width: usize) error{OutOfMemory}![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var pos = at;
+        var check: usize = 4 * (width + 2); // no fewer bytes can hold the clusters
+        while (pos < l.rope.len()) {
+            const bytes, const leaf_start = l.rope.leafAt(pos);
+            const rest = bytes[pos - leaf_start ..];
+            const piece = rest[0..@min(rest.len, 4096)];
+            if (std.mem.indexOfScalar(u8, piece, '\n')) |nl| {
+                try out.appendSlice(arena, piece[0..nl]);
+                if (out.items.len > 0 and out.items[out.items.len - 1] == '\r') out.items.len -= 1;
+                return out.items;
+            }
+            try out.appendSlice(arena, piece);
+            pos += piece.len;
+            if (out.items.len >= check) {
+                if (clusters(out.items) >= width + 2) return out.items;
+                check = 2 * out.items.len;
+            }
+        }
+        return out.items;
     }
 };
+
+fn clusters(bytes: []const u8) usize {
+    var it: grapheme.Iterator = .{ .bytes = bytes };
+    var n: usize = 0;
+    while (it.next()) |_| n += 1;
+    return n;
+}
 
 /// Columns of the widest line of `r`, read whole (only for texts that fit
 /// in memory twice).
@@ -111,14 +141,15 @@ const testing = std.testing;
 
 /// Line i of `l`, as drawn: copied up to `cap` bytes.
 fn testLine(l: *const Lines, i: usize, buf: []u8) []const u8 {
-    return l.text(l.start(i), buf);
+    var fba: std.heap.FixedBufferAllocator = .init(buf);
+    return l.text(fba.allocator(), l.start(i), 64) catch unreachable;
 }
 
 test "lines are found by index, without their line endings" {
     var r = try Rope.init(testing.allocator, "ab\r\n\ncd\nlast");
     defer r.deinit();
     const l: Lines = .init(&r);
-    var buf: [64]u8 = undefined;
+    var buf: [256]u8 = undefined;
     try testing.expect(l.known());
     try testing.expectEqual(4, l.count());
     try testing.expectEqualStrings("ab", testLine(&l, 0, &buf));
@@ -129,14 +160,29 @@ test "lines are found by index, without their line endings" {
     try testing.expectEqual(null, l.next(8));
 }
 
-test "a line is read only as far as the buffer: a huge line costs what shows" {
-    var r = try Rope.init(testing.allocator, "abcdefgh\nz");
+test "a line is read to its end, or until enough characters for the view" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var long: [20_000]u8 = undefined;
+    @memset(&long, 'x');
+    var r = try Rope.init(testing.allocator, "short\n" ++ long ++ "\nz");
     defer r.deinit();
     const l: Lines = .init(&r);
-    var buf: [3]u8 = undefined;
-    try testing.expectEqualStrings("abc", l.text(0, &buf));
-    var buf2: [9]u8 = undefined;
-    try testing.expectEqualStrings("abcdefgh", l.text(0, &buf2)); // cut at the newline
+    // A short line costs its own length, however wide the view.
+    try testing.expectEqualStrings("short", try l.text(a, 0, 5000));
+    // A long one is read only as far as the view reaches.
+    const cut = try l.text(a, 6, 10);
+    try testing.expect(cut.len >= 12 and cut.len < 8192);
+    // Combining marks take no cell: enough is read to fill the view.
+    var marked: std.ArrayList(u8) = .empty;
+    defer marked.deinit(testing.allocator);
+    for (0..100) |_| try marked.appendSlice(testing.allocator, "e\u{301}\u{302}\u{303}");
+    var m = try Rope.init(testing.allocator, marked.items);
+    defer m.deinit();
+    const lm: Lines = .init(&m);
+    const got = try lm.text(a, 0, 80);
+    try testing.expect(got.len >= 82 * 7 or got.len == marked.items.len);
 }
 
 test "widest line in columns, \\r ignored" {
@@ -149,7 +195,7 @@ test "a trailing newline makes one more, empty line; empty text is one line" {
     var r = try Rope.init(testing.allocator, "a\n");
     defer r.deinit();
     const l: Lines = .init(&r);
-    var buf: [8]u8 = undefined;
+    var buf: [256]u8 = undefined;
     try testing.expectEqual(2, l.count());
     try testing.expectEqualStrings("", testLine(&l, 1, &buf));
     var e = try Rope.init(testing.allocator, "");

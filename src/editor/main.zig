@@ -133,17 +133,15 @@ const View = struct {
             try zui.run.draw(&f.list, f.arena, r, gutter_view.x + gutter_view.w - digit - r.width, baseline, theme.line_number);
         };
         try scroll.begin(f, text_view);
-        // Each line is read up to the last visible column: a column is at
-        // least one code point of at most 4 bytes (a tab, one byte, is at
-        // least one column), so 4 bytes a column always reach it.
+        // Each line is read to its end or up to the last visible column
+        // (`Lines.text`), so short lines cost their length.
         const right = text_view.x + text_view.w;
         const visible_columns: usize = if (digit > 0) @intFromFloat(std.math.clamp(@ceil((right - text_x) / digit), 0, 1 << 24)) else 0;
-        const cap = 4 * (visible_columns + 2);
         var at: ?usize = if (range.end > range.first) v.lines.start(range.first) else null;
         for (range.first..range.end) |i| {
             const start = at orelse break;
             const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
-            const line = v.lines.text(start, try f.arena.alloc(u8, cap));
+            const line = try v.lines.text(f.arena, start, visible_columns);
             v.widest = @max(v.widest, lines.columns(line));
             try v.drawLine(f, line, text_x, baseline, size, digit, text_view.x, right);
             at = v.lines.next(start);

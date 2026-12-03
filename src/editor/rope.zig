@@ -26,9 +26,10 @@
 //!
 //! Lines end at '\n'; "\r\n" counts as one line ending (`lineEndAt`
 //! leaves the '\r' out of the line).
-// ponytail: a mapped file truncated by another program while open makes
-// reads past its new end fault (SIGBUS); saving checks size and mtime
-// first (#192). Windows reads the file into memory instead of mapping it.
+// ponytail: a mapped file changed by another program while open shows
+// through: rewritten in place, lines come out wrong (never read past a
+// leaf); truncated, reads past its new end fault (SIGBUS). Saving checks
+// size and mtime first (#192). Windows reads the file into memory instead of mapping it.
 // ponytail: scanning for a line's start or end is linear in the line's
 // length; a 1 GB line takes as long as reading it.
 
@@ -126,9 +127,11 @@ const Backing = struct {
         return n;
     }
 
-    /// Offset (in `bytes`) just after the k-th newline (1-based) at or
-    /// after `start`; the caller knows there are at least k.
-    fn afterNewline(b: *const Backing, start: usize, k: u64) usize {
+    /// Offset (in `bytes`) just after the k-th newline (1-based) in
+    /// [start, end); null if there are fewer (the file was rewritten in
+    /// place since it was counted: the mapping shows other programs'
+    /// writes).
+    fn afterNewline(b: *const Backing, start: usize, end: usize, k: u64) ?usize {
         var left = k;
         var at = start;
         // Skip whole blocks by their counts.
@@ -144,12 +147,13 @@ const Backing = struct {
                 at = (blk + 1) * block_size;
             }
         }
-        while (true) : (at += 1) {
+        while (at < end) : (at += 1) {
             if (b.bytes[at] == '\n') {
                 left -= 1;
                 if (left == 0) return at + 1;
             }
         }
+        return null;
     }
 };
 
@@ -354,7 +358,8 @@ pub const Rope = struct {
                 n = n.right.?;
             }
         }
-        return base + n.backing.?.afterNewline(n.start, k) - n.start;
+        const after = n.backing.?.afterNewline(n.start, n.start + n.bytes, k) orelse return r.len();
+        return base + after - n.start;
     }
 
     /// Offset where `line`'s text ends (before "\n" or "\r\n"); null until
@@ -405,7 +410,7 @@ pub const Rope = struct {
         return .{ .gpa = gpa, .root = try join(gpa, left, tail) };
     }
 
-    pub const SaveError = std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error ||
+    pub const SaveError = std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error || std.Io.File.SyncError ||
         std.Io.File.Atomic.ReplaceError;
 
     /// Writes the text to `sub_path` in `dir`: into a new temp file beside
@@ -424,6 +429,10 @@ pub const Rope = struct {
             try file.file.writeStreamingAll(io, bytes[at - start ..]);
             at = start + bytes.len;
         }
+        // On disk before the rename: otherwise a power loss right after
+        // can leave the new name on an empty file (XFS, ext4 without
+        // auto_da_alloc).
+        try file.file.sync(io);
         try file.replace(io);
     }
 };
@@ -885,4 +894,20 @@ test "a multi-GB file opens with memory for its block counts only" {
     var r2 = try r.replace(counting.allocator(), size - 4, size, "LINE");
     defer r2.deinit();
     try testing.expect(counting.allocated_bytes < 64 << 10);
+}
+
+test "a file rewritten in place after counting gives wrong lines, never a read past the leaf" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try testFile(&tmp, "a\nb\nc\nd\n");
+    var r = try Rope.fromFile(testing.allocator, testing.io, file, .now);
+    defer r.deinit();
+    file.close(testing.io);
+    try testing.expectEqual(5, r.lineCount()); // cached
+    // Another program overwrites it in place: the mapping shows it.
+    const w = try tmp.dir.openFile(testing.io, "f", .{ .mode = .read_write });
+    defer w.close(testing.io);
+    try w.writePositionalAll(testing.io, "abcdefgh", 0);
+    try testing.expect(r.lineStart(3).? <= r.len());
 }

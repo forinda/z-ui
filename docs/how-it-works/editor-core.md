@@ -37,12 +37,14 @@ once known, is cached in it.
 
 Lines end at `\n`. `\r\n` is one ending: `lineEndAt` stops before the `\r`, so a line's text never includes it.
 
-**Saving** (`save`) writes leaf by leaf into a new temp file beside the original, then renames it over the original. A
+**Saving** (`save`) writes leaf by leaf into a new temp file beside the original, syncs it to disk, then renames it
+over the original. A
 crash midway leaves the old file whole, and a mapping of the old file stays valid: the renamed-over file lives on while
 mapped.
 
-Limits (`ponytail:` in `rope.zig`): another program truncating a mapped file makes reads past its new end fault
-(SIGBUS); saving will check size and mtime first (#192). Scanning for a line's start or end is linear in the line's
+Limits (`ponytail:` in `rope.zig`): another program changing a mapped file shows through. Rewritten in place, lines
+come out wrong (searches stop at the leaf's end, never read past it); truncated, reads past its new end fault
+(SIGBUS). Saving will check size and mtime first (#192). Scanning for a line's start or end is linear in the line's
 length.
 
 ### Drawing a big file
@@ -50,8 +52,8 @@ length.
 swala's view (`lines.zig`) asks the rope for lines by number once they're counted. Until then it estimates: bytes per
 line from the file's first 64 KiB give a line count (for the scroll range) and, for line i, the first line start at or
 after byte `i × bytes per line`. The gutter shows no numbers until they're known, and the document's description says
-"counting lines". Each visible line is read only up to the last visible column (4 bytes a column always reaches it),
-so a 1 GB line costs what shows. The widest line (the horizontal scroll range) is measured whole for files up to
+"counting lines". Each visible line is read leaf by leaf to its end, or until it holds as many grapheme clusters as
+the view has columns (plus two), so a short line costs its length and a 1 GB line what shows. The widest line (the horizontal scroll range) is measured whole for files up to
 64 MiB; for bigger ones it is the widest line shown so far.
 
 ## Operations
