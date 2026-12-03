@@ -10,6 +10,7 @@
 const std = @import("std");
 const zui = @import("zui");
 const log = @import("log.zig");
+const lines = @import("lines.zig");
 
 /// Every message is compiled in; `log.logFn` filters at run time.
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = log.logFn };
@@ -23,13 +24,12 @@ const theme = struct {
 
 /// Text size in logical pixels.
 const font_size = 14;
-const tab_width = 4;
 
 const View = struct {
     /// Fallback chain, primary first; line metrics come from the primary.
     faces: []const zui.text.Face,
     source: []const u8,
-    lines: usize,
+    lines: lines.Lines,
     /// Columns of the widest line, for the horizontal scroll range.
     // ponytail: columns × the width of "0" is right for monospace text;
     // wide characters from fallback fonts (CJK, emoji) are wider, so the
@@ -38,8 +38,13 @@ const View = struct {
     widest: usize,
     scroll: zui.Scroll = .{},
 
-    fn init(faces: []const zui.text.Face, source: []const u8) View {
-        return .{ .faces = faces, .source = source, .lines = std.mem.count(u8, source, "\n") + 1, .widest = widest(source) };
+    fn init(gpa: std.mem.Allocator, faces: []const zui.text.Face, source: []const u8) !View {
+        const index = try lines.Lines.init(gpa, source);
+        return .{ .faces = faces, .source = source, .lines = index, .widest = index.widest(source) };
+    }
+
+    fn deinit(v: *View, gpa: std.mem.Allocator) void {
+        v.lines.deinit(gpa);
     }
 
     fn build(v: *View, f: *zui.Ui.Frame) !void {
@@ -49,7 +54,8 @@ const View = struct {
         const m = zui.text.lineMetrics(v.faces[0].font, size);
         const line_h = @ceil(m.height);
         const digit = zui.text.width(v.faces, "0", size);
-        const digits: f32 = @floatFromInt(std.fmt.count("{d}", .{v.lines}));
+        const count = v.lines.count();
+        const digits: f32 = @floatFromInt(std.fmt.count("{d}", .{count}));
         const gutter_w = @round((digits + 2) * digit);
         const pad = @round(4 * s);
 
@@ -57,7 +63,7 @@ const View = struct {
         // follows it vertically only.
         const text_view: zui.DrawList.Rect = .{ .x = gutter_w, .y = 0, .w = @max(0, f.width - gutter_w), .h = f.height };
         const content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit;
-        const content_h = @as(f32, @floatFromInt(v.lines)) * line_h + 2 * pad;
+        const content_h = @as(f32, @floatFromInt(count)) * line_h + 2 * pad;
         // The gutter scrolls the text too, as in every editor.
         v.scroll.update(f, .{
             .hit = .{ .x = 0, .y = 0, .w = f.width, .h = f.height },
@@ -70,78 +76,67 @@ const View = struct {
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = theme.background } });
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = gutter_w, .h = f.height }, .color = theme.gutter } });
 
-        // ponytail: walks the source from the top every frame and skips
-        // lines above the viewport; a line index (#64) jumps straight to
-        // the first visible line.
+        // Only the visible lines: line i spans pad + i * line_h, scrolled.
+        const range = lines.visible(v.scroll.y, f.height, pad, line_h, count);
         const top = @round(pad + m.ascent - v.scroll.y);
-        for ([_]bool{ false, true }) |text_pass| {
-            if (text_pass) try v.scroll.begin(f, text_view);
-            var baseline = top;
-            var it = std.mem.splitScalar(u8, v.source, '\n');
-            var number: usize = 1;
-            while (it.next()) |line| : ({
-                number += 1;
-                baseline += line_h;
-            }) {
-                if (baseline + line_h < 0) continue; // above the viewport
-                if (baseline - m.ascent > f.height) break;
-                if (text_pass) {
-                    try v.drawLine(f, std.mem.trimEnd(u8, line, "\r"), gutter_w + digit - v.scroll.x, baseline, size, digit);
-                } else {
-                    var buf: [20]u8 = undefined;
-                    const label = std.fmt.bufPrint(&buf, "{d}", .{number}) catch unreachable;
-                    const label_x = gutter_w - digit - zui.text.width(v.faces, label, size);
-                    _ = try zui.text.draw(&f.list, f.arena, v.faces, label, label_x, baseline, size, theme.line_number);
-                }
-            }
-            if (text_pass) try v.scroll.end(f);
+        const text_x = gutter_w + digit - v.scroll.x;
+        for (range.first..range.end) |i| {
+            const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
+            var buf: [20]u8 = undefined;
+            const label = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
+            const label_x = gutter_w - digit - zui.text.width(v.faces, label, size);
+            _ = try zui.text.draw(&f.list, f.arena, v.faces, label, label_x, baseline, size, theme.line_number);
         }
+        try v.scroll.begin(f, text_view);
+        for (range.first..range.end) |i| {
+            const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
+            try v.drawLine(f, v.lines.line(v.source, i), text_x, baseline, size, digit, text_view.x, text_view.x + text_view.w);
+        }
+        try v.scroll.end(f);
     }
 
-    /// Draws one line, expanding tabs to the next multiple of tab_width
-    /// columns.
-    fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, x: f32, baseline: f32, size: f32, column_w: f32) !void {
-        // Tab stops are counted in whole columns, like `columns`: from
-        // pixels, a fractional `x` (touchpad scrolling) could land a pen
-        // just short of a stop and make a tab 0 wide.
-        // ponytail: a tab-free line is laid out whole even when scrolled
-        // far sideways (the clip hides the rest); skip off-screen columns
-        // if minified files make that slow.
+    /// Draws the part of `line` (starting at `x`) that falls between
+    /// `left` and `right`, expanding tabs to the next multiple of
+    /// `lines.tab_width` columns.
+    fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, x: f32, baseline: f32, size: f32, column_w: f32, left: f32, right: f32) !void {
+        if (!(column_w > 0)) return; // a font without digit widths: nothing to place
+        const most: f64 = @floatFromInt(line.len * lines.tab_width + 1);
+        const first: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, left) - x) / column_w), 0, most));
+        const last: usize = @intFromFloat(std.math.clamp(@ceil((@as(f64, right) - x) / column_w), 0, most));
+        // Segments between tabs start at whole columns (tab stops), never
+        // at pixels: a fractional `x` (touchpad scrolling) could otherwise
+        // make a tab 0 wide. Only ASCII segments are cut to the visible
+        // columns, where a column is exactly one glyph.
+        // ponytail: other segments (combining marks, wide CJK, malformed
+        // bytes) are laid out whole, since their glyphs and columns
+        // differ; text layout (E4) will measure them and cut them too.
         var column: usize = 0;
         var rest = line;
-        while (rest.len > 0) {
+        while (column <= last) {
             const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse rest.len;
-            const pen = x + @as(f32, @floatFromInt(column)) * column_w;
-            _ = try zui.text.draw(&f.list, f.arena, v.faces, rest[0..tab], pen, baseline, size, theme.text);
-            column += columns(rest[0..tab]);
+            const seg = rest[0..tab];
+            const width = if (isAscii(seg)) seg.len else lines.columns(seg);
+            if (isAscii(seg)) {
+                const from = @min(seg.len, first -| column);
+                const to = @min(seg.len, (last + 1) -| column);
+                if (from < to) {
+                    const pen = x + @as(f32, @floatFromInt(column + from)) * column_w;
+                    _ = try zui.text.draw(&f.list, f.arena, v.faces, seg[from..to], pen, baseline, size, theme.text);
+                }
+            } else {
+                const pen = x + @as(f32, @floatFromInt(column)) * column_w;
+                _ = try zui.text.draw(&f.list, f.arena, v.faces, seg, pen, baseline, size, theme.text);
+            }
             if (tab == rest.len) break;
-            column = (column / tab_width + 1) * tab_width;
+            column = ((column + width) / lines.tab_width + 1) * lines.tab_width;
             rest = rest[tab + 1 ..];
-            if (x + @as(f32, @floatFromInt(column)) * column_w > f.width) break;
         }
     }
 };
 
-/// Width of `line` in columns: one per code point, tabs to the next
-/// multiple of `tab_width`.
-fn columns(line: []const u8) usize {
-    var n: usize = 0;
-    for (line) |c| {
-        if (c == '\t') {
-            n = (n / tab_width + 1) * tab_width;
-        } else if (c & 0xc0 != 0x80) { // not a UTF-8 continuation byte
-            n += 1;
-        }
-    }
-    return n;
-}
-
-/// Columns of the widest line in `source`.
-fn widest(source: []const u8) usize {
-    var most: usize = 0;
-    var it = std.mem.splitScalar(u8, source, '\n');
-    while (it.next()) |line| most = @max(most, columns(std.mem.trimEnd(u8, line, "\r")));
-    return most;
+fn isAscii(text: []const u8) bool {
+    for (text) |c| if (c >= 0x80) return false;
+    return true;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -193,7 +188,8 @@ pub fn main(init: std.process.Init) !void {
     const faces = try gpa.alloc(zui.text.Face, loaded.fonts.items.len);
     defer gpa.free(faces);
     for (faces, loaded.fonts.items) |*face, *font| face.* = .{ .font = font, .id = try ui.glyphs.addFont(font.*) };
-    var view: View = .init(faces, source);
+    var view = try View.init(gpa, faces, source);
+    defer view.deinit(gpa);
 
     var socket_buf: [108]u8 = undefined;
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
@@ -206,18 +202,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("log.zig");
-}
-
-test "columns count code points and expand tabs to the next stop" {
-    try std.testing.expectEqual(0, columns(""));
-    try std.testing.expectEqual(5, columns("héllo"));
-    try std.testing.expectEqual(4, columns("\t"));
-    try std.testing.expectEqual(5, columns("ab\tc")); // tab to column 4, then c
-    try std.testing.expectEqual(8, columns("abcd\t")); // at a stop: a full tab
-}
-
-test "widest line in columns, \\r ignored" {
-    try std.testing.expectEqual(6, widest("ab\n\tcd\r\nxyz"));
+    _ = @import("lines.zig");
 }
 
 test "tabs stop at whole columns, whatever the fractional start" {
@@ -225,17 +210,104 @@ test "tabs stop at whole columns, whatever the fractional start" {
     var ui = zui.Ui.init(std.testing.allocator);
     defer ui.deinit();
     const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
-    var view: View = .init(&faces, "");
+    var view = try View.init(std.testing.allocator, &faces, "");
+    defer view.deinit(std.testing.allocator);
     const digit = zui.text.width(&faces, "0", 14);
     // Sweep many fractional starts: float tab stops misplace a tab only
     // at a few of them (#48 review: 23 in 20 000).
     var x: f32 = 31.3;
     while (x < 31.3 + 20_000 * 0.0137) : (x += 0.0137) {
         var f = try ui.begin(800, 100, 1);
-        try view.drawLine(&f, "abcd\tz", x, 20, 14, digit);
+        try view.drawLine(&f, "abcd\tz", x, 20, 14, digit, 0, 800);
         const glyphs = f.list.commands.items;
         try std.testing.expectEqual(5, glyphs.len);
         // z sits at column 8: a full tab after "abcd", never 0 wide.
         try std.testing.expectApproxEqAbs(x + 8 * digit, glyphs[4].glyph.x, 0.001);
     }
+}
+
+test "only the visible columns of a long line are drawn" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    var view = try View.init(std.testing.allocator, &faces, "");
+    defer view.deinit(std.testing.allocator);
+    const digit = zui.text.width(&faces, "0", 14);
+    var line: [10_000]u8 = undefined;
+    for (&line, 0..) |*c, i| c.* = '0' + @as(u8, @intCast(i % 10));
+    // Scrolled 5000 columns right; the viewport spans x 100..300.
+    const x = 100 - 5000 * digit;
+    var f = try ui.begin(800, 100, 1);
+    try view.drawLine(&f, &line, x, 20, 14, digit, 100, 300);
+    const glyphs = f.list.commands.items;
+    const visible_columns: usize = @intFromFloat(@ceil(200 / digit));
+    try std.testing.expect(glyphs.len >= visible_columns and glyphs.len <= visible_columns + 2);
+    try std.testing.expectApproxEqAbs(x + 5000 * digit, glyphs[0].glyph.x, 0.001);
+}
+
+fn testView(ui: *zui.Ui, font: *const zui.Font, faces: *[1]zui.text.Face) !View {
+    faces.* = .{.{ .font = font, .id = try ui.glyphs.addFont(font.*) }};
+    return View.init(std.testing.allocator, faces, "");
+}
+
+/// x of every glyph drawLine emits.
+fn glyphXs(f: *const zui.Ui.Frame, out: []f32) []f32 {
+    var n: usize = 0;
+    for (f.list.commands.items) |c| {
+        out[n] = c.glyph.x;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+test "non-ASCII segments are drawn whole: combining marks aren't columns" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    var view = try testView(&ui, &font, &faces);
+    defer view.deinit(std.testing.allocator);
+    const digit = zui.text.width(&faces, "0", 14);
+    const e = "e\u{301}"; // e + combining acute: 2 code points, 1 wide
+    const line = e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e; // 10 wide, 20 code points
+    var f = try ui.begin(800, 100, 1);
+    try view.drawLine(&f, line, 0, 20, 14, digit, 0, 10.5 * digit);
+    try std.testing.expectEqual(20, f.list.commands.items.len);
+}
+
+test "scrolling sideways moves text, never reflows it" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    var view = try testView(&ui, &font, &faces);
+    defer view.deinit(std.testing.allocator);
+    const digit = zui.text.width(&faces, "0", 14);
+    // ASCII cut inside a segment before a tab; malformed bytes and a
+    // combining mark in another segment.
+    const line = "abcdefgh\tz\x80\x80e\u{301}\tend";
+    var all: [64]f32 = undefined;
+    var f = try ui.begin(800, 100, 1);
+    try view.drawLine(&f, line, 0, 20, 14, digit, 0, 800);
+    const unscrolled = glyphXs(&f, &all);
+    var some: [64]f32 = undefined;
+    var g = try ui.begin(800, 100, 1);
+    try view.drawLine(&g, line, 0, 20, 14, digit, 6.5 * digit, 800); // inside column 6
+    const scrolled = glyphXs(&g, &some);
+    // Every glyph still drawn sits where it did unscrolled.
+    try std.testing.expectEqual(unscrolled.len - 6, scrolled.len); // "abcdef" cut
+    for (scrolled, unscrolled[6..]) |a, b| try std.testing.expectApproxEqAbs(b, a, 0.001);
+}
+
+test "a font without a digit width draws nothing and doesn't crash" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    var view = try testView(&ui, &font, &faces);
+    defer view.deinit(std.testing.allocator);
+    var f = try ui.begin(800, 100, 1);
+    try view.drawLine(&f, "abc", -50, 20, 14, 0, 0, 800);
+    try std.testing.expectEqual(0, f.list.commands.items.len);
 }

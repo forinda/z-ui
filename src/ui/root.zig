@@ -38,6 +38,8 @@ pub const fonts = struct {
 };
 /// Text measurement and placing text into a draw list.
 pub const text = @import("text/measure.zig");
+/// Never-failing UTF-8 decoding, the way text is drawn.
+pub const utf8 = @import("text/utf8.zig");
 /// Linux windowing. Win32 and Cocoa backends join in M6.
 pub const wayland = struct {
     pub const Connection = @import("platform/wayland/Connection.zig");
