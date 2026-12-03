@@ -241,6 +241,7 @@ test {
     _ = @import("rope.zig");
     _ = @import("Buffer.zig");
     _ = @import("selection.zig");
+    _ = @import("Editor.zig");
 }
 
 test "tabs stop at whole columns, whatever the fractional start" {

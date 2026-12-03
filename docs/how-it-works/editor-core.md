@@ -9,6 +9,7 @@ and uses nothing from zui but its pure text functions.
 | `src/editor/rope.zig` | `Rope`: immutable text in shared chunks; lines; `replace` returns a new rope |
 | `src/editor/Buffer.zig` | `Buffer`: a rope plus the log of operations; anchors; undo/redo per author |
 | `src/editor/selection.zig` | `Selections`: cursors and selections (many at once) as anchors; moves, typing, deleting |
+| `src/editor/Editor.zig` | `Editor`: buffer, each author's selections, and `Command`s run by name |
 
 ## The rope
 
@@ -74,7 +75,8 @@ The inverse must use offsets of the text as it is now, not as it was:
 Typing is one undo step per run, not per key: `editWith(…, .{ .merge = true })` joins the author's last group when
 that was typing too and nothing happened since (no other group in the log, no undo). Only insertions join, and
 only where they don't land inside text the step inserted (`landsInside`): undoing the step would otherwise have to
-take out text with new text in its middle. Because a
+take out text with new text in its middle. `endTyping(author)` ends a run; `Editor.run` calls it for every command but `insert`, so typing, moving the
+caret and typing again are two steps. Because a
 merged group's ops go forward (each after the last) while a multi-cursor group's go backward, `invert` moves each op
 through every op after it in the group, then through the groups since, with the same rules. Insertions that end up
 at the same offset keep their order: the group's later op is earlier in the text.
@@ -114,3 +116,18 @@ Editing works on every selection at once, as one `Buffer.edit`:
 
 Limits (`ponytail:` in `selection.zig`): no word motions or clicks yet, and undo doesn't put back the selections an
 edit was made with.
+
+## Commands
+
+`Editor` is the core as the rest of swala (and anything outside it) sees it: a `Buffer`, a `Selections` per author,
+and `run(author, command)`. Nothing edits but through a command, so keys (once bound, #66), the palette, tests,
+agents and remote peers all do the same thing the same way.
+
+`Command` is a tagged union: the tag is the command's name, its payload the arguments (`move: { motion, extend }`,
+`insert: { text }`, `delete: { forward }`, `add_cursor`, `collapse`, `select: { tail, head }`, `select_all`, `undo`,
+`redo`). `runJson` takes the same as JSON, `{"insert": {"text": "x"}}`, parsed by `std.json` straight into the union:
+an unknown name or field, a missing or mistyped argument, or two commands in one object is `error.InvalidCommand` and
+changes nothing. Offsets an outsider passes are clamped to the text.
+
+Each author's selections are made on first use (one cursor at the start). An agent typing at its cursors moves the
+user's cursor only as any edit does, through anchors, and undo stays per author.
