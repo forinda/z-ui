@@ -66,8 +66,10 @@ const View = struct {
         // The text scrolls both ways inside its viewport; the gutter
         // follows it vertically only.
         const text_view: zui.DrawList.Rect = .{ .x = gutter_w, .y = 0, .w = @max(0, f.width - gutter_w), .h = f.height };
-        const content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit;
-        const content_h = @as(f32, @floatFromInt(count)) * line_h + 2 * pad;
+        // Room for the scrollbars after the last column and line.
+        const bar = @round(10 * s);
+        const content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit + bar;
+        const content_h = @as(f32, @floatFromInt(count)) * line_h + 2 * pad + bar;
         // The gutter scrolls the text too, as in every editor.
         // The scroll offset is the text view's state, kept by zui.
         const text_id = f.id(@src(), 0);
@@ -78,7 +80,7 @@ const View = struct {
             .content_w = content_w,
             .content_h = content_h,
             .step = 3 * line_h,
-            .bar = @round(10 * s),
+            .bar = bar,
         };
         try scroll.update(f, text_id, bounds);
 

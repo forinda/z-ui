@@ -7,8 +7,10 @@
 //!
 //! `Scroll` is the state, kept from frame to frame in the widget store:
 //!
-//!     const s = try f.state(Scroll, f.id(@src(), 0));
-//!     try s.update(f, id, .{ .hit = viewport, .view = viewport, .content_w = w, .content_h = h, .step = 3 * line_h });
+//!     const id = f.id(@src(), 0);
+//!     const s = try f.state(Scroll, id);
+//!     const bounds: Scroll.Bounds = .{ .hit = viewport, .view = viewport, .content_w = w, .content_h = h, .step = 3 * line_h, .bar = 10 };
+//!     try s.update(f, id, bounds);
 //!     try s.begin(f, viewport); // clip to the viewport
 //!     // draw content at (viewport.x - s.x + cx, viewport.y - s.y + cy)
 //!     try s.end(f);
@@ -31,7 +33,7 @@ const Color = @import("../render/color.zig").Color;
 pub const Scroll = struct {
     x: f32 = 0,
     y: f32 = 0,
-    /// Where a held thumb was grabbed, from its start (pixels).
+    /// Where a held thumb was grabbed, as a fraction of its length.
     grab_x: f32 = 0,
     grab_y: f32 = 0,
 
@@ -46,7 +48,9 @@ pub const Scroll = struct {
         content_h: f32,
         /// Pixels per wheel notch.
         step: f32,
-        /// Scrollbar thickness in pixels; 0 for no scrollbars.
+        /// Scrollbar thickness in pixels; 0 for no scrollbars. Bars lie
+        /// over the content's right and bottom edges: leave that much room
+        /// at the content's end so its last row and column can be seen.
         bar: f32 = 0,
     };
 
@@ -93,10 +97,10 @@ pub const Scroll = struct {
     }
 
     /// The offset that puts the thumb at `thumb_start` (pixels along the
-    /// track), within the content.
-    fn offsetAt(track: Span, thumb_len: f32, view: f32, content: f32, thumb_start: f32) f32 {
+    /// track), within the content; null when the thumb can't move.
+    fn offsetAt(track: Span, thumb_len: f32, view: f32, content: f32, thumb_start: f32) ?f32 {
         const room = track.len - thumb_len;
-        if (!(room > 0)) return 0;
+        if (!(room > 0)) return null; // the thumb fills the track: nowhere to move
         return std.math.clamp((thumb_start - track.start) / room, 0, 1) * (content - view);
     }
 
@@ -104,18 +108,29 @@ pub const Scroll = struct {
         return .of(id, @src(), axis);
     }
 
-    /// Follows the pointer while a thumb is held: grabbed where it was
-    /// pressed, or by its middle when the track was pressed (a jump).
-    fn drag(f: *const Ui.Frame, id: Id, track: Span, th: Span, view: f32, content: f32, grab: *f32, comptime along: enum { x, y }) ?f32 {
+    /// Follows the pointer while a thumb is held. The grab is decided
+    /// against `seen`, the thumb as last drawn (before this frame's
+    /// wheel), and kept as a fraction of the thumb, so the pointer stays
+    /// on the same part of it if the content changes size mid-drag: where
+    /// it was pressed, or the middle when the track was pressed (a jump).
+    fn drag(f: *const Ui.Frame, id: Id, track: Span, seen: Span, now_len: f32, view: f32, content: f32, grab: *f32, comptime along: enum { x, y }) ?f32 {
         const i = f.interaction(id);
         if (!i.active) return null;
         const p = f.pointer orelse return null;
         const pos = if (along == .x) p.x else p.y;
         if (i.pressed) {
             const at = if (along == .x) i.pressed_at.x else i.pressed_at.y;
-            grab.* = if (at >= th.start and at < th.start + th.len) at - th.start else th.len / 2;
+            const on_thumb = at >= seen.start and at < seen.start + seen.len;
+            grab.* = if (on_thumb and seen.len > 0) (at - seen.start) / seen.len else 0.5;
+            // Grabbed and not moved yet: nothing moves (even if a wheel
+            // in this frame moved the thumb from under the pointer).
+            if (on_thumb and pos == at) return null;
         }
-        return offsetAt(track, th.len, view, content, pos - grab.*);
+        return offsetAt(track, now_len, view, content, pos - grab.* * now_len);
+    }
+
+    fn span(r: Rect, comptime along: enum { x, y }) Span {
+        return if (along == .x) .{ .start = r.x, .len = r.w } else .{ .start = r.y, .len = r.h };
     }
 
     /// Draws the scrollbars over the view and registers them for input
@@ -129,9 +144,12 @@ pub const Scroll = struct {
 
     fn drawBar(f: *Ui.Frame, id: Id, bar: Bar, style: BarStyle) error{OutOfMemory}!void {
         const i = try f.interact(id, bar.track, .{ .click = true });
+        // Lit while held, or with the pointer on the thumb itself.
+        const on_thumb = if (f.pointer) |p| p.x >= bar.thumb.x and p.x < bar.thumb.x + bar.thumb.w and p.y >= bar.thumb.y and p.y < bar.thumb.y + bar.thumb.h else false;
+        const hot = i.active or (i.hovered and on_thumb);
         const radius = @min(bar.thumb.w, bar.thumb.h) / 2;
-        try f.add(.{ .rect = .{ .rect = bar.track, .color = style.track } });
-        try f.add(.{ .rect = .{ .rect = bar.thumb, .color = if (i.hovered or i.active) style.thumb_hot else style.thumb, .radius = radius } });
+        if (style.track.a != 0) try f.add(.{ .rect = .{ .rect = bar.track, .color = style.track } });
+        try f.add(.{ .rect = .{ .rect = bar.thumb, .color = if (hot) style.thumb_hot else style.thumb, .radius = radius } });
     }
 
     /// Registers the view as `id`'s scroll region (`b.hit`), applies
@@ -139,10 +157,12 @@ pub const Scroll = struct {
     /// scroll region registered after it, as of last frame), then clamps the offset to
     /// the content (also after content or viewport size changes). Wheel
     /// notches move `b.step` pixels each; touchpads and other smooth
-    /// sources move by their own distance.
+    /// sources move by their own distance. A held scrollbar thumb
+    /// (`bars`) then follows the pointer, over any wheel scrolling.
     pub fn update(s: *Scroll, f: *Ui.Frame, id: Id, b: Bounds) error{OutOfMemory}!void {
         _ = try f.interact(id, b.hit, .{ .scroll = true });
         s.clamp(b);
+        const seen = s.barRects(b); // the bars as last drawn, for presses
         for (f.events, f.targets) |e, target| {
             if (target != id or e != .scroll) continue;
             const d = e.scroll;
@@ -152,15 +172,16 @@ pub const Scroll = struct {
             s.y += if (d.steps_y != 0) d.steps_y * b.step else d.y;
             s.clamp(b); // each scroll from where the last one left off
         }
-        // Held scrollbar thumbs (bars registered last frame by `bars`).
+        // Held scrollbar thumbs (bars registered last frame by `bars`)
+        // follow the pointer, over any wheel scrolling in this frame.
         const r = s.barRects(b);
         if (r.vertical) |bar| {
-            const track: Span = .{ .start = bar.track.y, .len = bar.track.h };
-            if (drag(f, barId(id, 0), track, .{ .start = bar.thumb.y, .len = bar.thumb.h }, b.view.h, b.content_h, &s.grab_y, .y)) |y| s.y = y;
+            const thumb_seen = if (seen.vertical) |v| span(v.thumb, .y) else span(bar.thumb, .y);
+            if (drag(f, barId(id, 0), span(bar.track, .y), thumb_seen, bar.thumb.h, b.view.h, b.content_h, &s.grab_y, .y)) |y| s.y = y;
         }
         if (r.horizontal) |bar| {
-            const track: Span = .{ .start = bar.track.x, .len = bar.track.w };
-            if (drag(f, barId(id, 1), track, .{ .start = bar.thumb.x, .len = bar.thumb.w }, b.view.w, b.content_w, &s.grab_x, .x)) |x| s.x = x;
+            const thumb_seen = if (seen.horizontal) |h| span(h.thumb, .x) else span(bar.thumb, .x);
+            if (drag(f, barId(id, 1), span(bar.track, .x), thumb_seen, bar.thumb.w, b.view.w, b.content_w, &s.grab_x, .x)) |x| s.x = x;
         }
     }
 
@@ -390,4 +411,53 @@ test "a scroll view without an id ignores other events" {
     var s: Scroll = .{};
     try s.update(&f, .none, bounds(100, 500)); // must not read a scroll out of pointer_enter
     try testing.expectEqual(0, s.y);
+}
+
+test "a thumb that fills its track can't move the view" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var s: Scroll = .{ .y = 300 };
+    var b = barBounds(100, 550);
+    b.view.h = 15; // shorter than the 20 px minimum thumb
+    _ = try frameWithBars(&ui, &s, b, &.{.{ .pointer_enter = .{ .x = 105, .y = 15 } }});
+    _ = try frameWithBars(&ui, &s, b, &.{.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 105, .y = 15 } }});
+    _ = try frameWithBars(&ui, &s, b, &.{.{ .pointer_motion = .{ .x = 105, .y = 12 } }}); // dragged
+    try testing.expectEqual(300, s.y);
+}
+
+test "a press is judged against the thumb the user saw, before this frame's wheel" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var s: Scroll = .{};
+    const b = barBounds(100, 550); // thumb at 10..30
+    _ = try frameWithBars(&ui, &s, b, &.{.{ .pointer_enter = .{ .x = 105, .y = 11 } }});
+    // The wheel moves the thumb to 12.4..32.4; the press at 11 was on it.
+    _ = try frameWithBars(&ui, &s, b, &.{ wheel(1), .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 105, .y = 11 } } });
+    try testing.expectEqual(40, s.y); // held where it was: no jump
+}
+
+test "the horizontal thumb drags too, and letting go of the window ends a drag" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var s: Scroll = .{};
+    // View 100 wide at x 10; content 400: thumb 25 of a 100 px track.
+    const b = barBounds(400, 50);
+    _ = try frameWithBars(&ui, &s, b, &.{.{ .pointer_enter = .{ .x = 15, .y = 55 } }});
+    _ = try frameWithBars(&ui, &s, b, &.{
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 15, .y = 55 } },
+        .{ .pointer_motion = .{ .x = 40, .y = 55 } },
+    });
+    try testing.expectEqual(100, s.x); // 25 of 75 px of travel: a third of 300
+    _ = try frameWithBars(&ui, &s, b, &.{ .pointer_leave, .{ .pointer_enter = .{ .x = 80, .y = 55 } } });
+    try testing.expectEqual(100, s.x);
+}
+
+test "the thumb lights up under the pointer, not anywhere on the track" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var s: Scroll = .{};
+    const f = try frameWithBars(&ui, &s, barBounds(100, 200), &.{.{ .pointer_enter = .{ .x = 105, .y = 50 } }});
+    _ = f;
+    const g = try frameWithBars(&ui, &s, barBounds(100, 200), &.{}); // hovered: on the track, below the thumb
+    try testing.expectEqual(test_style.thumb, g.list.commands.items[1].rect.color);
 }
