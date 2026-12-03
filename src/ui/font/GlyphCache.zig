@@ -14,6 +14,7 @@ const Font = @import("Font.zig");
 const Rasterizer = @import("../render/Rasterizer.zig");
 const raster = @import("rasterize.zig");
 
+const log = std.log.scoped(.font);
 const GlyphCache = @This();
 
 /// Index of a font added with `addFont`.
@@ -89,7 +90,11 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     const size = if (bitmap) |b| b.coverage.len else 0;
     // ponytail: clears everything when full; a re-fill costs one frame of
     // rasterizing. Switch to LRU eviction if profiles show thrashing.
-    if (c.bytes + size > c.budget) c.clear();
+    log.debug("rasterized glyph {d} of font {d} at {d:.2} px ({d} bytes)", .{ glyph, font, size_px, size });
+    if (c.bytes + size > c.budget) {
+        log.debug("over budget ({d} + {d} of {d} bytes): clearing {d} glyphs", .{ c.bytes, size, c.budget, c.map.count() });
+        c.clear();
+    }
     const entry = try c.map.getOrPut(c.gpa, key);
     entry.value_ptr.* = bitmap;
     c.bytes += size;

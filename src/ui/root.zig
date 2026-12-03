@@ -4,6 +4,20 @@
 
 //! zui: the UI framework. Must never import editor code: swala moves to
 //! its own repo once ready and zui stays here as a standalone package.
+//!
+//! Logging: zui logs through `std.log` with one scope per layer
+//! (`wayland`, `font`, `text`, `render`, `core`) and never picks levels
+//! or output. Debug logs are chatty (`wayland` traces every message,
+//! `font` every glyph rasterized, `core` every frame), and std's default
+//! level in Debug builds is `debug`, so an app should set levels, e.g.:
+//!
+//!     pub const std_options: std.Options = .{ .log_scope_levels = &.{
+//!         .{ .scope = .wayland, .level = .info },
+//!         .{ .scope = .font, .level = .info },
+//!         .{ .scope = .core, .level = .info },
+//!     } };
+//!
+//! or filter at run time in its own `logFn`, as swala does.
 
 pub const Ui = @import("core/Ui.zig");
 pub const DrawList = @import("render/DrawList.zig");
@@ -33,6 +47,7 @@ test {
 
 test {
     _ = @import("platform/wayland/wire.zig");
+    _ = @import("platform/wayland/trace.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("platform/wayland/Connection.zig");
