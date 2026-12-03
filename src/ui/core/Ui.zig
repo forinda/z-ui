@@ -27,6 +27,7 @@ const GlyphCache = @import("../font/GlyphCache.zig");
 const Window = @import("../platform/wayland/Window.zig");
 const event = @import("../platform/event.zig");
 const Event = event.Event;
+const Cursor = @import("../platform/cursor.zig").Cursor;
 
 const Ui = @This();
 
@@ -56,6 +57,8 @@ pub const Frame = struct {
     redraw: bool = false,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
+    /// Set by the app: the mouse cursor while the pointer is over the window.
+    cursor: Cursor = .default,
 
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
@@ -118,6 +121,7 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
             try build(ctx, &f);
+            try window.setCursor(f.cursor);
             const t1: std.Io.Timestamp = .now(io, .awake);
             var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
             try ui.render(&f, &b);

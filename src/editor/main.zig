@@ -31,6 +31,7 @@ const View = struct {
     source: []const u8,
 
     fn build(v: *const View, f: *zui.Ui.Frame) !void {
+        f.cursor = .text; // the whole window is text, for now
         const s = f.scale;
         const size = font_size * s;
         const m = zui.text.lineMetrics(v.faces[0].font, size);

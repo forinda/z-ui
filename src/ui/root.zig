@@ -21,6 +21,7 @@
 
 pub const Ui = @import("core/Ui.zig");
 pub const Event = @import("platform/event.zig").Event;
+pub const Cursor = @import("platform/cursor.zig").Cursor;
 pub const DrawList = @import("render/DrawList.zig");
 pub const Color = @import("render/color.zig").Color;
 pub const Font = @import("font/Font.zig");
@@ -50,6 +51,7 @@ test {
     _ = @import("platform/wayland/wire.zig");
     _ = @import("platform/wayland/trace.zig");
     _ = @import("platform/event.zig");
+    _ = @import("platform/cursor.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("platform/wayland/Connection.zig");
