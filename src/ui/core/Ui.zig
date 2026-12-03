@@ -13,7 +13,7 @@
 //! `events` say what happened), render it, present it. Otherwise sleep,
 //! so an idle app uses no CPU.
 //!
-//! Design: docs/design.md (UI model: hybrid, per-frame arena).
+//! Design: https://forinda.github.io/z-ui-website/design (UI model: hybrid, per-frame arena).
 
 const std = @import("std");
 const DrawList = @import("../render/DrawList.zig");

@@ -1,54 +1,36 @@
+<img src="https://raw.githubusercontent.com/forinda/z-ui-website/main/public/logo.svg" alt="" width="72" height="72">
+
 # z-ui
 
-A lean, composable, cross-platform desktop UI framework in Zig — built from
-the ground up, driven by **swala**, a code editor built on top of it.
+A lean desktop UI framework written from scratch in Zig: no browser engine, no C libraries. It talks to the OS
+directly, draws its own pixels and reads its own fonts. **swala**, a code editor built on it, drives the work.
 
-> Status: early design. Nothing usable yet. Progress is tracked in
-> [milestones](../../milestones) and [issues](../../issues) (epics and stories).
-
-The framework (`zui`, `src/ui/`) and swala (`src/editor/`) live
-together for now. Once swala is ready it moves to its own repo; zui stays here.
+> **Pre-alpha.** Nothing is stable yet. Today swala opens, scrolls, edits and saves files on Linux (Wayland); Windows
+> and macOS come later. [Where z-ui stands](https://forinda.github.io/z-ui-website/design/features).
 
 ## Why
 
-Editors like VS Code are great but heavy (Electron). z-ui aims to be the
-foundation for fast, compact desktop apps — first target: a code editor —
-without a browser engine underneath.
+Apps like VS Code are great but heavy: a browser runs underneath. z-ui aims to be the base for fast, compact desktop
+apps, with everything from the window to the glyphs in one small codebase you can read:
 
-Everything is written in Zig and talks directly to the OS:
-
-- **Platform:** Wayland wire protocol (no libwayland), Win32, Cocoa via the
-  Objective-C runtime
-- **Rendering:** software rasterizer first, GPU backends later
-- **Text:** own font engine (TrueType/OpenType parsing, rasterization, kerning, ligatures)
+- **Platform:** the Wayland wire protocol (no libwayland); Win32 and Cocoa to come
+- **Rendering:** a software rasterizer first, GPU backends later
+- **Text:** its own font engine (TrueType/OpenType) and text layout
 - **UI:** immediate-style API, state kept by stable ID, flexbox-like layout
 
-## Layout
+## Try it
 
-```
-docs/       design (with background research) and roadmap
-src/ui/     zui framework (never imports editor code)
-src/editor/ swala, the editor app
-```
-
-## Build
-
-Requires Zig 0.17.
+Requires Zig 0.17, nothing else.
 
 ```sh
-zig build test   # run tests
 zig build run    # run swala
-zig build docs   # API docs into zig-out/docs (once E0 lands)
+zig build test   # run the tests
 ```
 
-## Docs
+## Learn more
 
-- [Design](docs/design.md)
-- [Roadmap](docs/roadmap.md)
-- [Contributing](CONTRIBUTING.md)
-- [Agent and code rules](AGENTS.md)
-- [Security policy](SECURITY.md)
-- [Code of Conduct](CODE_OF_CONDUCT.md)
+Docs, design notes and how each layer works: **[forinda.github.io/z-ui-website](https://forinda.github.io/z-ui-website/)**.
+Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

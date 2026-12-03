@@ -5,7 +5,7 @@
 //! The editor core, with no window: a buffer, each author's selections,
 //! and the commands that change them. Everything that edits goes through
 //! `run`: keys (once bound, #66), the command palette, tests, agents and
-//! remote peers drive the same model the view draws (design.md, "AI
+//! remote peers drive the same model the view draws (the Design page, "AI
 //! agents and collaboration").
 //!
 //! A command is a name with structured arguments: a `Command` value, or

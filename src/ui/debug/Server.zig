@@ -24,7 +24,7 @@
 //!   left, no frame to draw).
 //!
 //! Input goes into the window's event queue, as real input does: the app
-//! can't tell them apart (docs/design.md, "Input as data"). A request
+//! can't tell them apart (the Design page, "Input as data"). A request
 //! waits while the queue lacks room for it, so none is dropped.
 //!
 //! A client's requests run in order: after a `screenshot` or `wait_idle`,

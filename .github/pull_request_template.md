@@ -11,4 +11,6 @@
 - [ ] Tests added or updated, and `zig build test` passes
 - [ ] `zig fmt --check src tools build.zig` is clean
 - [ ] Public declarations have `///` doc comments; new files have a `//!` header and the MPL header
-- [ ] Docs updated if a design decision changed (`docs/design.md`, README)
+- [ ] Docs updated on the website if behavior or a design decision changed
+
+Docs PR (forinda/z-ui-website): <!-- link, or "none needed" -->

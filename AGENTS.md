@@ -7,7 +7,9 @@ Guidance for AI agents (and humans) working in this repo.
 z-ui is a desktop UI framework (zui) written in Zig from the ground up, plus swala, the code editor that drives it.
 Everything talks directly to the OS: the Wayland wire protocol over a Unix socket (no libwayland), Win32, Cocoa via
 the Objective-C runtime. Pixels come from our own software renderer; text from our own font engine.
-Design: [docs/design.md](docs/design.md). Plan: [docs/roadmap.md](docs/roadmap.md) and the GitHub milestones.
+Docs live on the website, https://forinda.github.io/z-ui-website/ (repo [forinda/z-ui-website](https://github.com/forinda/z-ui-website)):
+[Design](https://forinda.github.io/z-ui-website/design). Plan: [Roadmap](https://forinda.github.io/z-ui-website/design/roadmap) and the GitHub milestones; [Features](https://forinda.github.io/z-ui-website/design/features) says
+what is built.
 Status: pre-alpha, nothing stable.
 
 ## Commands
@@ -17,7 +19,7 @@ Zig 0.17 only. No other tools or system libraries.
 ```sh
 zig build test                 # all tests (zui + swala)
 zig build run                  # run swala
-zig build run -Ddebug-server   # swala with the debug server (docs/how-it-works/debug-server.md)
+zig build run -Ddebug-server   # swala with the debug server (https://forinda.github.io/z-ui-website/how-it-works/debug-server)
 zig fmt src tools build.zig    # format; CI checks with --check
 ```
 
@@ -71,10 +73,10 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `tools/gen_keysyms.zig` | regenerates `platform/keysym_table.zig` from X11's `keysymdef.h` (`/usr/include/X11/keysymdef.h`) |
 | `tools/gen_case.zig` | regenerates `text/case_tables.zig` from the UCD's `UnicodeData.txt` (e.g. in `.scratch/ucd/`) |
 | `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines; `lines.zig`: lines of the rope by number or estimate, visible lines and columns for drawing only what shows; `rope.zig`: immutable balanced tree over owned or mapped (`mmap`) text, newlines counted in the background, snapshots, `save` via temp file + rename; `mapped.zig`: file mappings that survive other programs truncating the file (SIGBUS handler maps zeros over the fault); `Buffer.zig`: edits as operations (author, replica, Lamport clock), anchors, undo/redo per author; `selection.zig`: cursors and selections, multi-cursor, moves by grapheme and column, typing as one undo step; `Editor.zig`: headless core, per-author selections, named `Command`s, JSON for agents; `Document.zig`: an Editor over a file, save (refuses files changed on disk), modified state via `Buffer.mark`; `keymap.zig`: key strokes and chords bound to actions (commands, save), `Keymap.default`; `view.zig`: the window's view of the Editor: lines, carets, selections, keys and clicks as commands); leaves for its own repo once ready |
-| `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer, plus swala's editor core), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
+| `docs/` | `README.md` (points to the website, where the docs live), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
-Planned layers (see design.md): platform → software renderer + draw list → font engine → text layout → UI core →
+Planned layers (see the [Design](https://forinda.github.io/z-ui-website/design) page): platform → software renderer + draw list → font engine → text layout → UI core →
 widgets. Each lives under `src/ui/<layer>/`.
 
 ## Rules
@@ -90,10 +92,13 @@ widgets. Each lives under `src/ui/<layer>/`.
   renderer touches pixels or GPU APIs.
 - **Untrusted input is parsed defensively.** Font files, files opened in swala, clipboard and drag-and-drop data, and
   compositor messages are bounds-checked: malformed input returns an error, never reads out of bounds or panics.
-- **Editor foundations for AI and collaboration** (design.md): buffer edits are operations with an author and replica
+- **Editor foundations for AI and collaboration** (Design page): buffer edits are operations with an author and replica
   id, positions are anchors, every action is a named command, the editor core runs headless.
 - **Tests first.** Write the failing test, watch it fail, then implement. Bug fixes start with a reproducing test.
   Platform behavior that can't run in CI is verified by hand on a real system and said so in the PR.
+- **Docs change with the code.** The docs live in [forinda/z-ui-website](https://github.com/forinda/z-ui-website)
+  ([Writing docs](https://forinda.github.io/z-ui-website/guide/writing-docs)). A change to behavior, a design decision or what is built (the Features
+  page) comes with a website pull request; the two link each other.
 - **Explain as you go.** This codebase is also for learning: every file starts with a `//!` header saying what it does
   and linking the spec it follows (Wayland protocol, OpenType, Unicode annexes). Public declarations get `///` docs.
 - **Logging.** zui logs through `std.log.scoped(.<layer>)` (`wayland`, `font`, `text`, `render`, `core`) and picks
