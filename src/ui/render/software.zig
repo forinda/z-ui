@@ -70,13 +70,7 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
             roundedRect(&shape, c.rect, c.radius, false);
             const in: DrawList.Rect = .{ .x = c.rect.x + c.width, .y = c.rect.y + c.width, .w = c.rect.w - 2 * c.width, .h = c.rect.h - 2 * c.width };
             // The inner outline runs the other way, cutting a hole.
-            const r_in: DrawList.Radii = .{
-                .top_left = @max(0, c.radius.top_left - c.width),
-                .top_right = @max(0, c.radius.top_right - c.width),
-                .bottom_right = @max(0, c.radius.bottom_right - c.width),
-                .bottom_left = @max(0, c.radius.bottom_left - c.width),
-            };
-            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, r_in, true);
+            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, innerRadii(c.rect, c.radius, c.width), true);
             shape.fill(c.color);
         },
         .line => |c| {
@@ -213,13 +207,22 @@ fn roundedRect(s: *Shape, rc: DrawList.Rect, radius: DrawList.Radii, reverse: bo
 }
 
 /// Radii no smaller than 0, scaled down together so the two on each side
-/// fit along it (CSS backgrounds 3, "Overlapping Curves").
+/// fit along it (CSS backgrounds 3, "Overlapping Curves"). Infinite radii
+/// make a pill; NaN ones are square.
 fn fitRadii(rc: DrawList.Rect, radius: DrawList.Radii) DrawList.Radii {
+    // An infinite radius would turn the scaling below into inf * 0 =
+    // NaN: cap it at a finite one so big that it still takes the whole
+    // side, and finite neighbours shrink to nothing next to it.
+    const clamp = struct {
+        fn f(v: f32) f32 {
+            return if (v > 0) @min(v, 1e30) else 0; // NaN fails `>`
+        }
+    }.f;
     var r: DrawList.Radii = .{
-        .top_left = @max(0, radius.top_left),
-        .top_right = @max(0, radius.top_right),
-        .bottom_right = @max(0, radius.bottom_right),
-        .bottom_left = @max(0, radius.bottom_left),
+        .top_left = clamp(radius.top_left),
+        .top_right = clamp(radius.top_right),
+        .bottom_right = clamp(radius.bottom_right),
+        .bottom_left = clamp(radius.bottom_left),
     };
     var f: f32 = 1;
     for ([_][2]f32{
@@ -235,6 +238,18 @@ fn fitRadii(rc: DrawList.Rect, radius: DrawList.Radii) DrawList.Radii {
     r.bottom_right *= f;
     r.bottom_left *= f;
     return r;
+}
+
+/// A border's inner corner radii: the outer ones as fitted to `rc`, less
+/// the border's `width`.
+fn innerRadii(rc: DrawList.Rect, radius: DrawList.Radii, width: f32) DrawList.Radii {
+    const r = fitRadii(rc, radius);
+    return .{
+        .top_left = @max(0, r.top_left - width),
+        .top_right = @max(0, r.top_right - width),
+        .bottom_right = @max(0, r.bottom_right - width),
+        .bottom_left = @max(0, r.bottom_left - width),
+    };
 }
 
 /// Circular arc as two quadratic curves (off by at most 0.32% of the radius).
@@ -463,4 +478,17 @@ test "radii too big for their sides shrink together, keeping their ratio" {
     const fit = try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .{ .top_left = 6, .top_right = 2 } } }});
     try testing.expectEqualSlices(u32, &fit, &big);
     try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .all(4) } }})), &(try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .all(40) } }})));
+}
+
+test "infinite and NaN radii stay finite: a pill, and square corners" {
+    const sq: DrawList.Rect = .{ .x = 0, .y = 0, .w = 6, .h = 4 };
+    const pill = fitRadii(sq, .all(std.math.inf(f32)));
+    try testing.expectEqual(DrawList.Radii.all(2), pill);
+    try testing.expectEqual(DrawList.Radii{}, fitRadii(sq, .all(std.math.nan(f32))));
+}
+
+test "a border's inner corners follow its fitted outer ones" {
+    // 12 + 4 along 8 px fit to 6 + 2; 1 px in, 5 + 1 (as CSS).
+    const r = innerRadii(.{ .x = 0, .y = 0, .w = 8, .h = 8 }, .{ .top_left = 12, .top_right = 4 }, 1);
+    try testing.expectEqual(DrawList.Radii{ .top_left = 5, .top_right = 1 }, r);
 }
