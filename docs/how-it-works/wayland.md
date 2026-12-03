@@ -304,6 +304,13 @@ Then come `enter`/`leave` (focus), `modifiers` (the real modifiers down, latched
 2. `text`: what the key types at the current level, unless Ctrl or Alt is held (a shortcut) or it's a control
    character (Enter, Tab and Backspace are keys, not text).
 
+Dead keys (`dead_keys.zig`): on German, French, Spanish or US-International layouts a key like `^` or `´` types
+nothing and waits for the next key that types. A letter that takes the accent types the accented letter (`´` then
+`e` is é, with Shift É); space, or the dead key again, types the accent alone; a letter that doesn't take it types
+both (´q), so nothing typed is lost. Shift in between keeps the dead key waiting; a shortcut, a key that types
+nothing (an arrow) or losing focus drops it. The letters are Unicode's canonical compositions of A-Z and a-z with
+each dead key's combining mark. Test keymap: `testdata/us_intl.xkb`.
+
 Wayland leaves key repeat to the client: `repeat_info` gives the rate and delay, and `wait` polls with a timeout
 that ends at the next repeat, then queues it.
 
@@ -348,7 +355,7 @@ Each is marked in the code with a `ponytail:` comment naming the upgrade path.
 | `Window.zig` `wait` | Only the Wayland socket is polled | Add an eventfd so other threads can wake the loop |
 | `xkb.zig` | No actions, `preserve[]`, or several keysyms per level; virtual modifiers resolved by keysym | Read `xkb_compat` if a layout needs it |
 | `keyboard.zig` | Modifier keys don't repeat, by keysym; XKB's per-key `repeat=` is not read | Read it from the keymap |
-| `keyboard.zig` | Dead keys and Compose type nothing (no ê from ^ then e) | A Compose table, or `text-input-v3`, which composes for us |
+| `dead_keys.zig` | Dead keys accent ASCII letters only; the Compose key (Multi_key) does nothing | The locale's Compose file, or `text-input-v3`, which composes for us |
 | `xkb.zig` `upper` | Case pairs (alphabetic keys, Caps Lock) for Latin, Greek and Cyrillic only | Unicode case data |
 | `Ui.zig` | Imports the Wayland `Window` directly | Becomes the platform seam when Win32 and Cocoa arrive (M6) |
 
