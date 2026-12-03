@@ -92,7 +92,7 @@ pub const Frame = struct {
     /// (tests), which can't use `interact`.
     input: ?*routing.Input = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
-    /// the innermost scroll region under the pointer; none for others.
+    /// the topmost scroll region under the pointer; none for others.
     /// Same length as `events`, or empty in frames built by hand.
     targets: []const Id = &.{},
     /// IDs of the widgets being built, innermost last (`pushId`).
@@ -227,6 +227,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const arena = ui.arena.allocator();
     // The frame gets the pending events; pending starts over.
     const events = try arena.alloc(Event, ui.pending.len);
+    const targets = try arena.alloc(Id, ui.pending.len); // before anything changes
     const before = ui.pointer;
     if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
     const scale_before = ui.scale;
@@ -234,7 +235,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         e.* = ui.pending.pop().?;
         trackPointer(&ui.pointer, &ui.scale, e.*);
     }
-    const targets = try ui.input.beginFrame(arena, events, before, scale_before, scale);
+    ui.input.beginFrame(targets, events, before, scale_before, scale);
     // Only a frame that will be built counts (state unused for a frame
     // is dropped).
     ui.store.beginFrame();
@@ -349,6 +350,11 @@ test "steady-state frames allocate nothing" {
         var f = try ui.begin(800, 600, 1);
         for (0..1000) |_| try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = 0, .g = 0, .b = 0 } } });
         _ = try f.arena.alloc(u8, 3000); // widget scratch
+        for (0..100) |k| { // interactive widgets with state
+            const w = f.id(@src(), k);
+            _ = try f.interact(w, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .{ .click = true });
+            _ = try f.state(u32, w);
+        }
         if (i == 2) after_warmup = counting.allocations;
     }
     try testing.expectEqual(after_warmup, counting.allocations);

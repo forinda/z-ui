@@ -17,9 +17,16 @@
 //! - `active`: the widget held by the left button, from press to release
 //!   (dragging);
 //! - `focused`: the widget keyboard input goes to, set by clicking a
-//!   focusable widget (cleared by clicking elsewhere) and moved by Tab
-//!   and Shift+Tab in registration order;
-//! - for each scroll event, the innermost scroll region under the pointer.
+//!   focusable widget (kept by clicking a widget that isn't, cleared by
+//!   clicking where there is none) and moved by Tab and Shift+Tab in
+//!   registration order, unless the focused widget keeps Tab;
+//! - for each scroll event, the topmost scroll region under the pointer.
+//!
+//! Lookups that need a sense (scroll, focus) pass through regions without
+//! it: a wheel over a button in a scroll view scrolls the view.
+//! ponytail: that also passes through an overlay (a popup over a scroll
+//! view scrolls the view beneath); give regions their parent scope and
+//! pass through to ancestors only, once overlays exist.
 
 const std = @import("std");
 const Ui = @import("Ui.zig");
@@ -32,6 +39,9 @@ pub const Sense = struct {
     click: bool = false,
     scroll: bool = false,
     focus: bool = false,
+    /// Keeps Tab while focused (a text editor indents with it) instead of
+    /// letting it move focus.
+    tab: bool = false,
 };
 
 /// An interactive widget's area, in pixels.
@@ -50,7 +60,8 @@ pub const Interaction = struct {
 };
 
 // ponytail: key codes are evdev's until keyboard input (#12) names keys
-// and tracks modifiers.
+// and tracks modifiers; Shift released while the window is unfocused
+// stays held until pressed again (no keyboard leave yet).
 const key_tab = 15;
 const key_left_shift = 42;
 const key_right_shift = 54;
@@ -83,11 +94,11 @@ pub const Input = struct {
 
     /// Starts a frame at `scale`: routes `events` (which start with the
     /// pointer at `pointer_before`, in `scale_before`) to last frame's
-    /// regions. Returns, for each event, the widget it goes to (scroll
-    /// events: the innermost scroll region under the pointer; others:
-    /// none), allocated in `arena`.
-    pub fn beginFrame(in: *Input, arena: std.mem.Allocator, events: []const Event, pointer_before: ?Event.Point, scale_before: f32, scale: f32) error{OutOfMemory}![]Id {
-        const targets = try arena.alloc(Id, events.len); // first: nothing changed if it fails
+    /// regions, and fills `targets` (one per event) with the widget each
+    /// goes to: for a scroll, the topmost scroll region under the
+    /// pointer; none for others.
+    pub fn beginFrame(in: *Input, targets: []Id, events: []const Event, pointer_before: ?Event.Point, scale_before: f32, scale: f32) void {
+        std.debug.assert(targets.len == events.len);
         std.mem.swap(std.ArrayList(Region), &in.regions, &in.next);
         in.next.clearRetainingCapacity();
         in.regions_scale = in.next_scale;
@@ -109,16 +120,23 @@ pub const Input = struct {
                     if (b.pressed) {
                         in.active = in.topmost(at, .click);
                         in.pressed = in.active;
-                        in.focused = in.topmost(at, .focus);
+                        // A focusable widget takes focus, nothing at all
+                        // clears it, a widget that isn't (a toolbar
+                        // button) leaves it.
+                        const focus = in.topmost(at, .focus);
+                        if (focus != .none or in.topmost(at, null) == .none) in.focused = focus;
                     } else {
                         if (in.active != .none and in.topmost(at, .click) == in.active) in.clicked = in.active;
                         in.active = .none;
                     }
                 },
                 .scroll => target.* = in.topmost(at, .scroll),
+                // The compositor ended the press elsewhere (a grab broke):
+                // no release follows, so let go here.
+                .pointer_leave => in.active = .none,
                 .key => |k| switch (k.code) {
                     key_left_shift, key_right_shift => in.shift = k.pressed,
-                    key_tab => if (k.pressed) in.cycleFocus(),
+                    key_tab => if (k.pressed and !in.keepsTab()) in.cycleFocus(),
                     else => {},
                 },
                 else => {},
@@ -126,7 +144,11 @@ pub const Input = struct {
         }
         in.hovered = in.topmost(in.inRegions(pointer, pointer_scale), null);
         if (in.active != .none and in.hovered != in.active) in.hovered = .none;
-        return targets;
+    }
+
+    fn keepsTab(in: *const Input) bool {
+        for (in.regions.items) |r| if (r.id == in.focused and r.sense.tab) return true;
+        return false;
     }
 
     /// Registers a region for routing the next frame's events.
@@ -170,9 +192,7 @@ pub const Input = struct {
             i -= 1;
             const r = in.regions.items[i];
             const senses = if (sense) |which| switch (which) {
-                .click => r.sense.click,
-                .scroll => r.sense.scroll,
-                .focus => r.sense.focus,
+                inline else => |field| @field(r.sense, @tagName(field)),
             } else true;
             if (senses and contains(r.rect, q)) return r.id;
         }
@@ -230,7 +250,8 @@ fn focusable(n: u64, x: f32) Region {
 /// One frame: routes `events` to the last frame's regions, then registers
 /// `regions` for the next.
 fn step(in: *Input, arena: std.mem.Allocator, regions: []const Region, events: []const Event, pointer: ?Event.Point) ![]Id {
-    const targets = try in.beginFrame(arena, events, pointer, 1, 1);
+    const targets = try arena.alloc(Id, events.len);
+    in.beginFrame(targets, events, pointer, 1, 1);
     for (regions) |r| try in.add(r);
     return targets;
 }
@@ -358,12 +379,85 @@ test "a scale change mid-frame keeps routing where the pointer was" {
     defer arena.deinit();
     var in: Input = .init(testing.allocator);
     defer in.deinit();
-    _ = try in.beginFrame(arena.allocator(), &.{}, null, 1, 1);
+    in.beginFrame(&.{}, &.{}, null, 1, 1);
     try in.add(inner); // registered at scale 1
-    const targets = try in.beginFrame(arena.allocator(), &.{
+    var targets: [3]Id = undefined;
+    in.beginFrame(&targets, &.{
         wheel,
         .{ .resize = .{ .width = 200, .height = 200, .scale = 2 } },
         wheel, // the pointer is now (30, 30) at scale 2: still (15, 15) in inner's
     }, .{ .x = 15, .y = 15 }, 1, 2);
-    try testing.expectEqualSlices(Id, &.{ inner.id, .none, inner.id }, targets);
+    try testing.expectEqualSlices(Id, &.{ inner.id, .none, inner.id }, &targets);
+}
+
+test "a pointer that leaves mid-press lets go, without a click" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const regions = [_]Region{ outer, button };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(55, 55), .pointer_leave, .{ .pointer_enter = .{ .x = 5, .y = 5 } } }, null);
+    try testing.expectEqual(Id.none, in.active);
+    try testing.expectEqual(Id.none, in.clicked);
+    try testing.expect(in.interaction(outer.id).hovered);
+}
+
+test "a release outside the window lets go, without a click" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const regions = [_]Region{button};
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(55, 55), release(-20, 300) }, null);
+    try testing.expectEqual(Id.none, in.active);
+    try testing.expectEqual(Id.none, in.clicked);
+}
+
+test "only the left button presses, clicks and focuses" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const regions = [_]Region{focusable(11, 0)};
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{
+        .{ .pointer_button = .{ .button = .right, .pressed = true, .x = 5, .y = 5 } },
+        .{ .pointer_button = .{ .button = .right, .pressed = false, .x = 5, .y = 5 } },
+    }, null);
+    try testing.expectEqual(Interaction{ .hovered = true }, in.interaction(testId(11)));
+}
+
+test "pressing a click-only widget keeps focus; pressing nothing clears it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const regions = [_]Region{ focusable(11, 0), button };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(5, 5), release(5, 5) }, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(55, 55), release(55, 55) }, null); // a toolbar button
+    try testing.expectEqual(testId(11), in.focused);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(90, 90), release(90, 90) }, null);
+    try testing.expectEqual(Id.none, in.focused);
+}
+
+test "Tab with one focusable widget stays, with none does nothing; a widget can keep Tab" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    _ = try step(&in, arena.allocator(), &.{button}, &.{}, null);
+    _ = try step(&in, arena.allocator(), &.{focusable(11, 0)}, &.{key(key_tab, true)}, null);
+    try testing.expectEqual(Id.none, in.focused);
+    _ = try step(&in, arena.allocator(), &.{focusable(11, 0)}, &.{ key(key_tab, true), key(key_tab, true) }, null);
+    try testing.expectEqual(testId(11), in.focused);
+    // A text editor indents with Tab: focused, it keeps the key.
+    var editor = focusable(12, 20);
+    editor.sense.tab = true;
+    const regions = [_]Region{ focusable(11, 0), editor };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(25, 5), release(25, 5), key(key_tab, true) }, null);
+    try testing.expectEqual(testId(12), in.focused);
 }

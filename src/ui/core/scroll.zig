@@ -13,8 +13,9 @@
 //!     // draw content at (viewport.x - s.x + cx, viewport.y - s.y + cy)
 //!     try s.end(f);
 //!
-//! Scroll events reach only the innermost scroll view under the pointer
-//! (input routing, `input.zig`), so nested views scroll independently.
+//! Scroll events reach only the topmost scroll view under the pointer
+//! (input routing, `input.zig`), so nested views, registered after
+//! their parents, scroll independently.
 
 const std = @import("std");
 const Ui = @import("Ui.zig");
@@ -44,7 +45,7 @@ pub const Scroll = struct {
 
     /// Registers the view as `id`'s scroll region (`b.hit`), applies
     /// the scroll events routed to it (those over `b.hit` and over no
-    /// scroll view inside it, as of last frame), then clamps the offset to
+    /// scroll region registered after it, as of last frame), then clamps the offset to
     /// the content (also after content or viewport size changes). Wheel
     /// notches move `b.step` pixels each; touchpads and other smooth
     /// sources move by their own distance.
@@ -52,7 +53,7 @@ pub const Scroll = struct {
         _ = try f.interact(id, b.hit, .{ .scroll = true });
         s.clamp(b);
         for (f.events, f.targets) |e, target| {
-            if (target != id) continue;
+            if (target != id or e != .scroll) continue;
             const d = e.scroll;
             // Wheels report notches; use them so a notch is the same
             // distance everywhere. Smooth sources report pixels.
@@ -190,4 +191,14 @@ test "begin and end clip the content to the viewport" {
     try s.end(&f);
     try testing.expectEqual(view, f.list.commands.items[0].push_clip);
     try testing.expect(f.list.commands.items[1] == .pop_clip);
+}
+
+test "a scroll view without an id ignores other events" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.addEvent(.{ .pointer_enter = inside });
+    var f = try ui.begin(200, 200, 1);
+    var s: Scroll = .{};
+    try s.update(&f, .none, bounds(100, 500)); // must not read a scroll out of pointer_enter
+    try testing.expectEqual(0, s.y);
 }
