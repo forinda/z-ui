@@ -120,6 +120,8 @@ pub const View = struct {
         line0_y: f64 = 0,
         column_w: f32 = 0,
         line_h: f32 = 0,
+        /// The scale these pixels are in.
+        scale: f32 = 1,
     };
 
     /// Texts up to this size are measured whole for `widest`.
@@ -162,6 +164,9 @@ pub const View = struct {
         // placed with last frame's geometry: what was drawn under the
         // pointer, even if a wheel in this frame scrolled since.
         const click_id = f.id(@src(), 0);
+        // The scale event coordinates are in: last frame's, until a
+        // resize in this frame changes it.
+        var pointer_scale = v.geometry.scale;
         for (f.events, 0..) |e, ei| {
             const drop_text = took;
             took = false;
@@ -201,6 +206,7 @@ pub const View = struct {
                     v.preedit = p;
                     moved = true; // composing shows the caret
                 },
+                .resize => |r| pointer_scale = r.scale,
                 .keyboard_leave => {
                     v.mods = .{};
                     v.preedit = .{};
@@ -209,7 +215,9 @@ pub const View = struct {
                 .pointer_button => |p| if (p.pressed and p.button == .left) {
                     press_mods = v.mods;
                     if (ei < f.targets.len and f.targets[ei] == click_id) {
-                        try v.press(f.arena, .{ .x = p.x, .y = p.y }, press_mods);
+                        // Into last frame's pixels, where the text was drawn.
+                        const k = if (pointer_scale > 0) v.geometry.scale / pointer_scale else 1;
+                        try v.press(f.arena, .{ .x = p.x * k, .y = p.y * k }, press_mods);
                         moved = true;
                     }
                 },
@@ -261,6 +269,7 @@ pub const View = struct {
             .line0_y = text_view.y + pad - scroll.y,
             .column_w = digit,
             .line_h = line_h,
+            .scale = s,
         };
 
         // Clicks on the text, registered before the scrollbars (which stay
@@ -1401,6 +1410,17 @@ test "a wheel then a click in one frame lands on the line drawn under the pointe
     h.w.inject(.{ .pointer_enter = p });
     h.w.inject(.{ .scroll = .{ .x = 0, .y = 1, .steps_y = 1, .source = .wheel } });
     h.click(p);
+    try h.frame();
+    try std.testing.expectEqual(.{ 2, 2 }, h.range(0));
+}
+
+test "a click after a scale change in the same frame lands on the line drawn under it" {
+    var h: Harness = undefined;
+    try h.init("a\nb\nc\nd\ne\nf\ng\nh");
+    defer h.deinit();
+    const p = h.at(1, 0); // line 1, as drawn at scale 1
+    try h.w.resize(600, 240, 2);
+    h.click(.{ .x = 2 * p.x, .y = 2 * p.y }); // the same spot, in the new scale's pixels
     try h.frame();
     try std.testing.expectEqual(.{ 2, 2 }, h.range(0));
 }
