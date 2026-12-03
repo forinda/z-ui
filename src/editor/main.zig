@@ -63,9 +63,16 @@ const View = struct {
         const gutter_w = @round((digits + 2) * digit);
         const pad = @round(4 * s);
 
-        // The text scrolls both ways inside its viewport; the gutter
-        // follows it vertically only.
-        const text_view: zui.DrawList.Rect = .{ .x = gutter_w, .y = 0, .w = @max(0, f.width - gutter_w), .h = f.height };
+        // A row: the gutter, then the text in the rest. The text scrolls
+        // both ways inside its viewport; the gutter follows it vertically
+        // only.
+        var l: zui.layout.Layout = .init(f.arena);
+        const window = try l.node(.none, .{ .width = .grow, .height = .grow });
+        const gutter = try l.node(window, .{ .width = .fixed(gutter_w), .height = .grow });
+        const text = try l.node(window, .{ .width = .grow, .height = .grow });
+        l.solve(.{ .x = 0, .y = 0, .w = f.width, .h = f.height });
+        const gutter_view = l.rect(gutter);
+        const text_view = l.rect(text);
         // Room for the scrollbars after the last column and line.
         const bar = @round(10 * s);
         const content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit + bar;
@@ -75,7 +82,7 @@ const View = struct {
         const text_id = f.id(@src(), 0);
         const scroll = try f.state(zui.Scroll, text_id);
         const bounds: zui.Scroll.Bounds = .{
-            .hit = .{ .x = 0, .y = 0, .w = f.width, .h = f.height },
+            .hit = l.rect(window),
             .view = text_view,
             .content_w = content_w,
             .content_h = content_h,
@@ -84,18 +91,18 @@ const View = struct {
         };
         try scroll.update(f, text_id, bounds);
 
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = theme.background } });
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = gutter_w, .h = f.height }, .color = theme.gutter } });
+        try f.add(.{ .rect = .{ .rect = l.rect(window), .color = theme.background } });
+        try f.add(.{ .rect = .{ .rect = gutter_view, .color = theme.gutter } });
 
         // Only the visible lines: line i spans pad + i * line_h, scrolled.
         const range = lines.visible(scroll.y, f.height, pad, line_h, count);
         const top = @round(pad + m.ascent - scroll.y);
-        const text_x = gutter_w + digit - scroll.x;
+        const text_x = text_view.x + digit - scroll.x;
         for (range.first..range.end) |i| {
             const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
             var buf: [20]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
-            const label_x = gutter_w - digit - zui.text.width(v.faces, label, size);
+            const label_x = gutter_view.x + gutter_view.w - digit - zui.text.width(v.faces, label, size);
             _ = try zui.text.draw(&f.list, f.arena, v.faces, label, label_x, baseline, size, theme.line_number);
         }
         try scroll.begin(f, text_view);

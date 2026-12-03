@@ -33,6 +33,8 @@ pub const Id = @import("core/id.zig").Id;
 pub const Sense = @import("core/input.zig").Sense;
 /// How a widget is being interacted with this frame (`Ui.Frame.interact`).
 pub const Interaction = @import("core/input.zig").Interaction;
+/// Rows and columns of boxes: build nodes, `solve`, draw at `rect`.
+pub const layout = @import("core/layout.zig");
 pub const DrawList = @import("render/DrawList.zig");
 pub const Color = @import("render/color.zig").Color;
 pub const Font = @import("font/Font.zig");
@@ -94,4 +96,5 @@ test {
     _ = @import("text/grapheme.zig");
     _ = @import("text/measure.zig");
     _ = @import("core/Ui.zig");
+    _ = @import("core/layout.zig");
 }

@@ -9,7 +9,7 @@ One note per layer, written to be read next to the code. Bottom up:
 3. [Font engine](font-engine.md): TrueType/OpenType tables, cmap, glyf outlines, glyph rasterizing and cache, system
    font discovery and fallback.
 4. [Text and frames](text-and-frames.md): UTF-8, grapheme clusters, measuring and drawing text, the per-frame arena
-   and the frame loop, and swala as the worked example.
+   and the frame loop, layout (rows and columns), and swala as the worked example.
 
 Decisions and their reasons are in [design.md](../design.md); what comes next is in [roadmap.md](../roadmap.md).
 Each note lists the layer's deliberate limits (`ponytail:` comments in the code).
