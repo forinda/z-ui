@@ -359,3 +359,72 @@ test "input past what the app's queue holds waits on a hidden window too" {
     try testing.expectEqual(150, s.app.keys);
     try testing.expectEqual(0, s.ui.pending.dropped);
 }
+
+fn msNow() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
+
+/// Reads what has come on `fd` into `out` until `want` lines are in,
+/// letting the server write more between reads (`poll`).
+fn drain(s: *Setup, out: *std.ArrayList(u8), want: usize) !void {
+    var buf: [64 << 10]u8 = undefined;
+    for (0..5000) |_| {
+        if (std.mem.count(u8, out.items, "\n") >= want) return;
+        _ = try s.server.poll(&s.w, &.{}, 0);
+        var pfd = [_]linux.pollfd{.{ .fd = s.client, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&pfd, 1, 1) == 0) continue;
+        const n = linux.read(s.client, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) return error.NoReply;
+        try out.appendSlice(testing.allocator, buf[0..n]);
+    }
+    return error.NoReply;
+}
+
+test "a client slow to read its replies holds nothing up; they come whole as it reads" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    s.w.close();
+    s.w = try .open(testing.allocator, 600, 600, 1); // a screenshot far bigger than the socket's buffer
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wait_idle\"}");
+    const start = msNow();
+    try s.run(); // nobody reads yet
+    try testing.expect(msNow() - start < 500);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try drain(&s, &out, 2);
+    var lines = std.mem.splitScalar(u8, out.items, '\n');
+    try testing.expect(std.mem.indexOf(u8, lines.next().?, "\"png\"") != null);
+    try testing.expect(std.mem.indexOf(u8, lines.next().?, "\"id\":2") != null);
+}
+
+test "a client whose unread replies pile up past the limit is dropped" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    s.server.max_queued = 1 << 20;
+    s.w.close();
+    s.w = try .open(testing.allocator, 600, 600, 1); // ~2 MB a screenshot
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\"}");
+    try s.run();
+    for (s.server.clients) |c| try testing.expectEqual(null, c);
+}
+
+test "a client done sending, its reply waiting for room, leaves nothing pending: the loop sleeps" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    s.w.close();
+    s.w = try .open(testing.allocator, 600, 600, 1); // a screenshot far bigger than the socket's buffer
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\"}");
+    _ = linux.shutdown(s.client, linux.SHUT.WR); // as `nc -N` or `echo … |` do
+    try s.run();
+    try testing.expect(!s.server.pending(&s.w, 0)); // nothing to do until the client reads
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try drain(&s, &out, 1);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"png\"") != null);
+}

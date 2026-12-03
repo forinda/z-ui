@@ -102,7 +102,7 @@ pub const Input = struct {
     /// pointer at `pointer_before`, in `scale_before`) to last frame's
     /// regions, and fills `targets` (one per event) with the widget each
     /// goes to: for a scroll, the topmost scroll region under the
-    /// pointer; none for others.
+    /// pointer; for a left press, the widget pressed; none for others.
     pub fn beginFrame(in: *Input, targets: []Id, events: []const Event, pointer_before: ?Event.Point, scale_before: f32, scale: f32) void {
         std.debug.assert(targets.len == events.len);
         std.mem.swap(std.ArrayList(Region), &in.regions, &in.next);
@@ -126,6 +126,7 @@ pub const Input = struct {
                     if (b.pressed) {
                         in.active = in.topmost(at, .click);
                         in.pressed = in.active;
+                        target.* = in.active;
                         // The frame's scale (the pointer may be in an
                         // older one before a resize in this frame).
                         const factor = if (pointer_scale != 0) scale / pointer_scale else 1;
@@ -521,6 +522,6 @@ test "scroll and focus pass down through nested regions that lack them" {
     const regions = [_]Region{ list, row, field, label };
     _ = try step(&in, arena.allocator(), &regions, &.{}, null);
     const targets = try step(&in, arena.allocator(), &regions, &.{ wheel, press(60, 10), release(60, 10) }, .{ .x = 60, .y = 10 });
-    try testing.expectEqualSlices(Id, &.{ list.id, .none, .none }, targets);
+    try testing.expectEqualSlices(Id, &.{ list.id, field.id, .none }, targets); // the press: the field, under its label
     try testing.expectEqual(field.id, in.focused); // pressed on its label
 }
