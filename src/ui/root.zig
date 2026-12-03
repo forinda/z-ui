@@ -94,6 +94,7 @@ test {
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/cursor.zig");
+    _ = @import("core/wake.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");

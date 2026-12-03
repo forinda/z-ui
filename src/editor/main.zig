@@ -32,7 +32,17 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
     const path = std.mem.span(args[1]);
-    var doc = Document.open(gpa, io, std.Io.Dir.cwd(), path) catch |e| {
+    // Made before the document: its line counter wakes the frame loop
+    // when done (the document goes first, its counter joined).
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const wake: @import("rope.zig").Rope.Done = .{ .ctx = &ui, .call = struct {
+        fn call(ctx: *anyopaque) void {
+            const u: *zui.Ui = @ptrCast(@alignCast(ctx));
+            u.wake();
+        }
+    }.call };
+    var doc = Document.openCounted(gpa, io, std.Io.Dir.cwd(), path, wake) catch |e| {
         std.debug.print("swala: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         std.process.exit(1);
     };
@@ -64,8 +74,6 @@ pub fn main(init: std.process.Init) !void {
     var loaded = try d.load(gpa, io, sources.items, env.get("HOME"));
     defer loaded.deinit();
 
-    var ui = zui.Ui.init(gpa);
-    defer ui.deinit();
     // $SWALA_THEME: dark (the default) or light.
     // ponytail: an environment variable until swala has settings, and
     // until zui follows the desktop's choice (see core/theme.zig).

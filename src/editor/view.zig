@@ -224,12 +224,9 @@ pub const View = struct {
         if (v.document) |d| f.title = try d.title(try f.arena.alloc(u8, d.path.len + 32));
 
         // Until a big file's lines are counted, the count and line starts
-        // are estimates; frames keep coming so the numbers show once
-        // known.
-        // ponytail: a frame per refresh while counting (tens of seconds
-        // for tens of GB); a wakeup from the counting thread would do.
+        // are estimates; the counting thread wakes the loop when done
+        // (Document.openCounted), and the next frame shows the numbers.
         const known = v.lines.known();
-        if (!known) f.redraw = true;
         const count = v.lines.count();
         const digits: f32 = @floatFromInt(std.fmt.count("{d}", .{count}));
         const gutter_w = @round((digits + 2) * digit);

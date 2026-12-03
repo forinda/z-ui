@@ -60,6 +60,8 @@ const Backing = struct {
     counted: std.atomic.Value(bool) = .init(false),
     /// The background counter, joined before the backing goes.
     thread: ?std.Thread = null,
+    /// Called by the counter once done (`Counting.background`).
+    done: ?Rope.Done = null,
     cancel: std.atomic.Value(bool) = .init(false),
 
     fn blockCount(len: usize) usize {
@@ -98,6 +100,7 @@ const Backing = struct {
         b.before[0] = 0;
         for (b.counts, 0..) |c, i| b.before[i + 1] = b.before[i] + c;
         b.counted.store(true, .release);
+        if (b.done) |d| d.call(d.ctx);
     }
 
     fn release(b: *Backing, gpa: std.mem.Allocator) void {
@@ -229,14 +232,19 @@ pub const Rope = struct {
         return .{ .gpa = gpa, .root = try leaf(gpa, b, 0, text.len) };
     }
 
-    pub const Counting = enum {
-        /// On a background thread: the rope is usable at once.
-        background,
+    pub const Counting = union(enum) {
+        /// On a background thread: the rope is usable at once. `Done`,
+        /// if any, is called from that thread once the count is in (not
+        /// when cancelled): swala wakes its frame loop with it.
+        background: ?Done,
         /// Before returning (tests, small files).
         now,
         /// Not at all: as if the count never finished (tests).
         never,
     };
+
+    /// A call from the counting thread: `call(ctx)`.
+    pub const Done = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque) void };
 
     pub const FileError = error{ OutOfMemory, FileTooBig, ReadFailed } || std.Io.File.StatError ||
         std.posix.MMapError || std.Thread.SpawnError;
@@ -261,7 +269,10 @@ pub const Rope = struct {
         switch (counting) {
             .now => b.count(),
             .never => {},
-            .background => b.thread = try std.Thread.spawn(.{}, Backing.count, .{b}),
+            .background => |done| {
+                b.done = done;
+                b.thread = try std.Thread.spawn(.{}, Backing.count, .{b});
+            },
         }
         return .{ .gpa = gpa, .root = try leaf(gpa, b, 0, size) };
     }
@@ -955,7 +966,7 @@ test "lines counted in the background: unknown, then known; local moves work bef
     const text = "first\nsecond\r\nthird";
     const file = try testFile(&tmp, text);
     defer file.close(testing.io);
-    var r = try Rope.fromFile(testing.allocator, testing.io, file, .background);
+    var r = try Rope.fromFile(testing.allocator, testing.io, file, .{ .background = null });
     defer r.deinit();
     // Whether counted yet or not, the local queries answer.
     try testing.expectEqual(6, r.lineStartAt(9));
@@ -966,6 +977,28 @@ test "lines counted in the background: unknown, then known; local moves work bef
     try testing.expect(r.linesKnown());
     try testing.expectEqual(3, r.lineCount());
     try testing.expectEqual(2, r.lineOf(15));
+}
+
+test "the background count says when it's done (to wake the frame loop), once, with the count published" {
+    if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try testFile(&tmp, "a\nb\nc");
+    defer file.close(testing.io);
+    const Seen = struct {
+        calls: std.atomic.Value(u32) = .init(0),
+        fn done(ctx: *anyopaque) void {
+            const seen: *@This() = @ptrCast(@alignCast(ctx));
+            _ = seen.calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    var seen: Seen = .{};
+    var r = try Rope.fromFile(testing.allocator, testing.io, file, .{ .background = .{ .ctx = &seen, .call = Seen.done } });
+    defer r.deinit();
+    r.root.?.backing.?.thread.?.join();
+    r.root.?.backing.?.thread = null;
+    try testing.expectEqual(1, seen.calls.load(.acquire));
+    try testing.expect(r.linesKnown());
 }
 
 test "lines unknown until counted" {
@@ -1015,7 +1048,7 @@ test "a multi-GB file opens with memory for its block counts only" {
     }
     var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
     const file = try tmp.dir.openFile(testing.io, "big", .{});
-    var r = try Rope.fromFile(counting.allocator(), testing.io, file, .background);
+    var r = try Rope.fromFile(counting.allocator(), testing.io, file, .{ .background = null });
     defer r.deinit(); // stops the count if still running
     file.close(testing.io);
     try testing.expectEqual(size, r.len());
@@ -1074,7 +1107,7 @@ test "a file truncated by another program reads as NULs past its new end, never 
         try f.writePositionalAll(testing.io, "first\n", 0);
     }
     const file = try tmp.dir.openFile(testing.io, "f", .{});
-    var r = try Rope.fromFile(testing.allocator, testing.io, file, .background);
+    var r = try Rope.fromFile(testing.allocator, testing.io, file, .{ .background = null });
     defer r.deinit();
     file.close(testing.io);
     try testing.expect(!r.truncated());

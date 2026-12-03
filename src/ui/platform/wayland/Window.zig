@@ -166,6 +166,9 @@ seat: u32 = 0,
 /// Another fd `wait` watches (the debug server's): readable, it ends the
 /// wait. -1 for none.
 watch_fd: linux.fd_t = -1,
+/// The frame loop's wake fd (`Ui.wake`, core/wake.zig): readable when
+/// another thread asked for a frame; ends the wait. -1 for none.
+wake_fd: linux.fd_t = -1,
 /// Copy and paste (`setClipboard`, `readClipboard`).
 clipboard: Clipboard,
 /// Input methods (`setTextInput`; text and preedit events).
@@ -670,13 +673,13 @@ pub fn canDraw(w: *const Window) bool {
 /// handles them. Returns false on timeout. Sleeps in poll(2), so an idle
 /// app uses no CPU; pass the time until the next timer (caret blink,
 /// animation) as the timeout.
-// ponytail: only the Wayland socket is polled. Add an eventfd here when
-// other threads need to wake the loop (E5 redraw-request story).
+/// Also wakes for `watch_fd` and `wake_fd`.
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
-    var fds: [2 + 1 + data_device.max_writes]linux.pollfd = undefined;
+    var fds: [3 + 1 + data_device.max_writes]linux.pollfd = undefined;
     fds[0] = .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 };
     fds[1] = .{ .fd = w.watch_fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
-    fds[2..].* = w.clipboard.pollFds(); // pastes being read and written
+    fds[2] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
+    fds[3..].* = w.clipboard.pollFds(); // pastes being read and written
     // A held key's next repeat, or a paste's source given up on, cuts
     // the wait short.
     var timeout: i32 = timeout_ms orelse -1;
@@ -698,8 +701,8 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     const readable = fds[0].revents != 0;
     if (readable) try w.dispatch();
     const repeated = w.keys.tick(&w.events, now());
-    const pasted = w.clipboard.pump(fds[2..], now(), &w.events);
-    return readable or repeated or pasted or fds[1].revents != 0;
+    const pasted = w.clipboard.pump(fds[3..], now(), &w.events);
+    return readable or repeated or pasted or fds[1].revents != 0 or fds[2].revents != 0;
 }
 
 /// Part of a buffer, in pixels.
@@ -2233,6 +2236,22 @@ test "wait wakes when the watched fd is readable (a debug request)" {
     defer _ = linux.close(p[0]);
     defer _ = linux.close(p[1]);
     w.watch_fd = p[0];
+    try testing.expect(!try w.wait(0)); // nothing yet
+    _ = linux.write(p[1], "x", 1);
+    try testing.expect(try w.wait(1000));
+    w.close();
+    f.join();
+}
+
+test "wait wakes when the wake fd is readable (another thread asked for a frame)" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    defer _ = linux.close(p[0]);
+    defer _ = linux.close(p[1]);
+    w.wake_fd = p[0];
     try testing.expect(!try w.wait(0)); // nothing yet
     _ = linux.write(p[1], "x", 1);
     try testing.expect(try w.wait(1000));
