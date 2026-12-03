@@ -608,10 +608,12 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
             else => return error.Unexpected,
         }
     }
+    // Compositor events first: a release already waiting cancels a repeat
+    // that came due while the app was busy.
+    const readable = fds[0].revents != 0;
+    if (readable) try w.dispatch();
     const repeated = w.keys.tick(&w.events, now());
-    if (fds[0].revents == 0) return repeated;
-    try w.dispatch();
-    return true;
+    return readable or repeated;
 }
 
 /// Shows `f` in the window: attach its buffer, damage all of it, ask for
@@ -1631,6 +1633,28 @@ test "a keymap for a dropped keyboard doesn't steal the next one's fd" {
         .{ .key = .{ .key = .a, .code = 30, .pressed = true } },
         .{ .text = .init("a") },
     });
+    w.close();
+    f.join();
+}
+
+test "a release already waiting cancels a repeat that came due meanwhile" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try openWithKeyboard(&f);
+    const k = w.keyboard;
+    try sendKeymap(&f, k, 1, test_keymap, test_keymap.len);
+    try f.server.request(k, 5, .{ @as(i32, 100), @as(i32, 20) }); // first repeat 20 ms after
+    try f.server.request(k, 3, .{ @as(u32, 2), @as(u32, 100), @as(u32, 30), @as(u32, 1) }); // a down
+    var tries: usize = 0;
+    while (w.keys.repeating == null and tries < 50) : (tries += 1) _ = try w.wait(20);
+    while (w.nextEvent()) |_| {}
+    // The release is in the socket before the repeat is due; the app is
+    // busy past the deadline, then waits.
+    try f.server.request(k, 3, .{ @as(u32, 3), @as(u32, 101), @as(u32, 30), @as(u32, 0) }); // a up
+    std.Io.sleep(testing.io, .fromMilliseconds(60), .awake) catch {};
+    _ = try w.wait(0);
+    try testing.expectEqual(Event{ .key = .{ .key = .a, .code = 30, .pressed = false } }, w.nextEvent().?);
+    try testing.expectEqual(null, w.nextEvent());
     w.close();
     f.join();
 }

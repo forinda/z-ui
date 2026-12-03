@@ -48,6 +48,17 @@ pub fn main(init: std.process.Init) !void {
         }
         try entries.append(gpa, .{ .name = name, .keysym = keysym, .cp = cp });
     }
+    // Aliases (`Ooblique` for `Oslash`) often lack the `U+` comment: give
+    // them the code point of another name for the same keysym, or the one a
+    // Unicode keysym encodes. Keysyms that type nothing keep 0.
+    for (entries.items) |*e| {
+        if (e.cp != 0) continue;
+        for (entries.items) |other| if (other.keysym == e.keysym and other.cp != 0) {
+            e.cp = other.cp;
+            break;
+        };
+        if (e.cp == 0 and e.keysym >= 0x1000100 and e.keysym <= 0x110ffff) e.cp = @intCast(e.keysym - 0x1000000);
+    }
     std.mem.sort(Entry, entries.items, {}, struct {
         fn lt(_: void, a: Entry, b: Entry) bool {
             return std.mem.order(u8, a.name, b.name) == .lt;

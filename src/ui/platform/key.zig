@@ -87,8 +87,9 @@ pub const Mods = packed struct(u8) {
     _: u2 = 0,
 };
 
-/// What a keysym name stands for: its value and Unicode code point (0 for
-/// keys that type nothing, like Return or Shift_L).
+/// What a keysym name stands for: its value and Unicode code point. Keys
+/// that type nothing (Shift_L) have 0; Return, Tab, BackSpace, Escape and
+/// Delete have their control characters, which text events leave out.
 pub const Sym = struct { keysym: u32 = 0, cp: u21 = 0 };
 
 /// Resolves a keysym name as XKB keymaps write it: a name from X11's list
@@ -227,4 +228,10 @@ test "keysyms name keys: letters either case, digits, specials" {
     try testing.expectEqual(Key.kp_7, fromKeysym(keysym("KP_Home").?.keysym)); // the key, without NumLock
     try testing.expectEqual(Key.bracket_left, fromKeysym(keysym("bracketleft").?.keysym));
     try testing.expectEqual(Key.unknown, fromKeysym(keysym("Cyrillic_a").?.keysym));
+}
+
+test "aliases without a code point in the header get their twin's" {
+    try testing.expectEqual(0xd8, keysym("Ooblique").?.cp); // = Oslash, Ø
+    try testing.expectEqual(0xd8, keysym("0xd8").?.cp);
+    try testing.expectEqual(0x39b, keysym("Greek_LAMBDA").?.cp); // = Greek_LAMDA
 }

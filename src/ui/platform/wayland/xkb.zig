@@ -32,9 +32,12 @@ const key = @import("../key.zig");
 
 /// Highest keycode kept; evdev codes go up to ~0x2ff (+ 8).
 pub const max_keycode = 0x400;
+/// Groups (layouts) kept per key; XKB allows 4.
 pub const max_groups = 4;
+/// Levels kept per group; XKB's EIGHT_LEVEL types use 8.
 pub const max_levels = 8;
 
+/// What `Keymap.parse` fails with.
 pub const Error = error{ OutOfMemory, InvalidKeymap };
 
 /// A parsed keymap: keysyms per keycode, group and level.
@@ -63,6 +66,8 @@ pub const Keymap = struct {
     const Type = struct { mask: u8, maps: []const Map };
     const Map = struct { mask: u8, level: u8 };
 
+    /// Parses XKB keymap text. Malformed text is `error.InvalidKeymap`,
+    /// never a crash; free the result with `deinit`.
     pub fn parse(gpa: std.mem.Allocator, text: []const u8) Error!Keymap {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
@@ -73,9 +78,14 @@ pub const Keymap = struct {
         p.explicit = try gpa.alloc([max_groups]?[]const u8, max_keycode + 1);
         @memset(p.explicit, @splat(null));
         try p.keymap();
-        return p.finish(arena);
+        var km = try p.finish();
+        // Only now: `p.arena` points at the local `arena`, so a copy taken
+        // before `finish` would miss buffers it allocates.
+        km.arena = arena;
+        return km;
     }
 
+    /// Frees everything the keymap holds.
     pub fn deinit(km: *Keymap) void {
         km.arena.deinit();
     }
@@ -596,7 +606,7 @@ const Parser = struct {
     }
 
     /// Resolves virtual modifiers and key types into the keymap.
-    fn finish(p: *Parser, arena: std.heap.ArenaAllocator) Error!Keymap {
+    fn finish(p: *Parser) Error!Keymap {
         // Each virtual modifier is the real modifiers its keys are mapped to.
         var vmask: [max_vmods]u8 = @splat(0);
         for (p.vmods.items, 0..) |name, v| {
@@ -648,7 +658,7 @@ const Parser = struct {
             }
         }
 
-        var km: Keymap = .{ .arena = arena, .keys = p.keys, .types = types, .alt = 0, .super = 0, .num_lock = 0 };
+        var km: Keymap = .{ .arena = undefined, .keys = p.keys, .types = types, .alt = 0, .super = 0, .num_lock = 0 };
         for (p.vmods.items, masks) |name, mask| {
             if (std.mem.eql(u8, name, "Alt")) km.alt = mask;
             if (std.mem.eql(u8, name, "Super")) km.super = mask;
