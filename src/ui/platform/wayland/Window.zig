@@ -154,6 +154,8 @@ seat: u32 = 0,
 seat_bound: u32 = 0,
 pointer: u32 = 0,
 keyboard: u32 = 0,
+/// The keyboard released last, whose events may still arrive.
+dropped_keyboard: u32 = 0,
 /// Keymap, modifiers, focus and repeat of the keyboard.
 keys: Keyboard,
 /// Whether the window has keyboard focus (enter, no leave since).
@@ -385,8 +387,6 @@ pub fn nextEvent(w: *Window) ?Event {
     return w.events.pop();
 }
 
-/// Turns a wl_pointer event into `Event`s. Coordinates arrive in
-/// surface-local logical units and leave in pixels.
 /// Gets the seat's keyboard when it has one, drops it when it goes.
 fn seatKeyboard(w: *Window, has: bool) Error!void {
     if (has and w.keyboard == 0) {
@@ -394,6 +394,7 @@ fn seatKeyboard(w: *Window, has: bool) Error!void {
         try w.conn.request(w.seat, op.seat_get_keyboard, .{w.keyboard});
     } else if (!has and w.keyboard != 0) {
         if (w.seat_bound >= 3) try w.conn.request(w.keyboard, op.keyboard_release, .{});
+        w.dropped_keyboard = w.keyboard;
         w.keyboard = 0;
         if (w.keyboard_focus) w.keys.leave(&w.events);
         w.keyboard_focus = false;
@@ -451,14 +452,22 @@ fn readKeymap(w: *Window, fd: linux.fd_t, size: u32) void {
         std.log.scoped(.wayland).warn("keymap of {d} bytes ignored", .{size});
         return;
     }
-    const addr = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+    // Map no more than the file holds: pages past its end fault (SIGBUS)
+    // when read, and the size is the compositor's word.
+    const end = linux.lseek(fd, 0, linux.SEEK.END);
+    if (linux.errno(end) != .SUCCESS or end == 0) {
+        std.log.scoped(.wayland).warn("keymap fd has no size", .{});
+        return;
+    }
+    const len: usize = @intCast(@min(size, end));
+    const addr = linux.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
     if (linux.errno(addr) != .SUCCESS) {
         std.log.scoped(.wayland).warn("keymap not mapped: {t}", .{linux.errno(addr)});
         return;
     }
     const bytes: [*]const u8 = @ptrFromInt(addr);
-    defer _ = linux.munmap(bytes, size);
-    w.keys.setKeymap(bytes[0..size]);
+    defer _ = linux.munmap(bytes, len);
+    w.keys.setKeymap(bytes[0..len]);
 }
 
 const keyboard_max_keymap = @import("keyboard.zig").max_keymap_size;
@@ -470,6 +479,8 @@ fn now() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
 }
 
+/// Turns a wl_pointer event into `Event`s. Coordinates arrive in
+/// surface-local logical units and leave in pixels.
 fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
     const scale = @as(f32, @floatFromInt(w.scale120)) / 120.0;
     switch (opcode) {
@@ -802,6 +813,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         try w.handlePointer(opcode, &r);
     } else if (obj == w.keyboard and obj != 0) {
         try w.handleKeyboard(opcode, &r);
+    } else if (obj == w.dropped_keyboard and obj != 0 and opcode == op.keyboard_keymap) {
+        // Sent before the compositor saw the release: its fd must still
+        // be taken, or the next keymap would get it.
+        if (w.conn.takeFd()) |fd| _ = linux.close(fd);
     } else if (opcode == op.buffer_release) {
         for (&w.buffers) |*b| {
             if (b.id == obj and obj != 0) b.busy = false;
@@ -1584,6 +1599,38 @@ test "losing the keyboard leaves" {
     try f.server.request(w.pointer, 5, .{});
     try expectEvents(&w, &.{ .keyboard_enter, .keyboard_leave, .pointer_leave });
     try testing.expectEqual(0, w.keyboard);
+    w.close();
+    f.join();
+}
+
+test "a keymap file shorter than its claimed size is read only as far as it goes" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try openWithKeyboard(&f);
+    const page: [4096]u8 = @splat('x'); // no NUL: reading on would run off the file
+    try sendKeymap(&f, w.keyboard, 1, &page, 8192);
+    try f.server.request(w.keyboard, 2, .{ @as(u32, 6), w.surface }); // leave, as a marker
+    try expectEvents(&w, &.{.keyboard_leave});
+    w.close();
+    f.join();
+}
+
+test "a keymap for a dropped keyboard doesn't steal the next one's fd" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try openWithKeyboard(&f);
+    const old = w.keyboard;
+    try f.server.request(f.seat, 0, .{@as(u32, 1)}); // keyboard gone
+    try sendKeymap(&f, old, 1, "garbage", 7); // already in flight for the old one
+    try f.server.request(f.seat, 0, .{@as(u32, 3)}); // keyboard back
+    var tries: usize = 0;
+    while ((w.keyboard == 0 or w.keyboard == old) and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try sendKeymap(&f, w.keyboard, 1, test_keymap, test_keymap.len);
+    try f.server.request(w.keyboard, 3, .{ @as(u32, 2), @as(u32, 100), @as(u32, 30), @as(u32, 1) });
+    try expectEvents(&w, &.{
+        .{ .key = .{ .key = .a, .code = 30, .pressed = true } },
+        .{ .text = .init("a") },
+    });
     w.close();
     f.join();
 }

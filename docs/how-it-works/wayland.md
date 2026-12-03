@@ -341,6 +341,8 @@ Each is marked in the code with a `ponytail:` comment naming the upgrade path.
 | `Window.zig` `present` | Damages the whole buffer every frame | Pass dirty rectangles once the renderer tracks them |
 | `xkb.zig` | No actions, `preserve[]`, or several keysyms per level; virtual modifiers resolved by keysym | Read `xkb_compat` if a layout needs it |
 | `keyboard.zig` | Modifier keys don't repeat, by keysym; XKB's per-key `repeat=` is not read | Read it from the keymap |
+| `keyboard.zig` | Dead keys and Compose type nothing (no ê from ^ then e) | A Compose table, or `text-input-v3`, which composes for us |
+| `xkb.zig` `upper` | Case pairs (alphabetic keys, Caps Lock) for Latin, Greek and Cyrillic only | Unicode case data |
 | `Ui.zig` | Imports the Wayland `Window` directly | Becomes the platform seam when Win32 and Cocoa arrive (M6) |
 
 Other limits that are visible in the code but not marked:

@@ -89,7 +89,12 @@ pub const Keymap = struct {
         const g = group % k.groups; // groups past the key's wrap around
         const l = km.level(k.types[g], mods);
         if (l >= k.widths[g]) return .{};
-        return k.syms[g][l];
+        var sym = k.syms[g][l];
+        // Caps Lock the key's type doesn't use still capitalizes letters
+        // (xkbcommon's "caps transformation").
+        const type_mask = if (k.types[g] == Keymap.shift_only) shift else km.types[k.types[g]].mask;
+        if (mods & lock != 0 and type_mask & lock == 0) sym.cp = upper(sym.cp);
+        return sym;
     }
 
     fn level(km: *const Keymap, type_index: u16, mods: u8) usize {
@@ -103,6 +108,9 @@ pub const Keymap = struct {
     /// The named key `keycode` is: its first-level keysym in `group`, or
     /// in the first group when that one names no key (a Cyrillic layout's
     /// Ctrl+C is still `c`).
+    // ponytail: AZERTY's digit row has symbols on level 1 (`&` on the 1
+    // key), so those keys are `unknown` and Ctrl+1 never matches; name
+    // them by their level-2 digit if apps need it.
     pub fn keyOf(km: *const Keymap, keycode: u32, group: u32) key.Key {
         if (keycode > max_keycode) return .unknown;
         const k = &km.keys[keycode];
@@ -606,10 +614,11 @@ const Parser = struct {
             }
         }
         const real = struct {
-            fn of(set: ModSet, masks: []const u8) ?u8 {
+            /// The real modifiers a set stands for (an unbound virtual
+            /// modifier adds none).
+            fn of(set: ModSet, masks: []const u8) u8 {
                 var m: u8 = @truncate(set);
                 for (masks, 0..) |mask, v| if (set & (@as(ModSet, 1) << @intCast(8 + v)) != 0) {
-                    if (mask == 0) return null; // unbound: the entry can't happen
                     m |= mask;
                 };
                 return m;
@@ -620,10 +629,14 @@ const Parser = struct {
         const types = try p.arena.alloc(Keymap.Type, p.types.items.len);
         for (p.types.items, types) |raw, *t| {
             var maps: std.ArrayList(Keymap.Map) = .empty;
-            for (raw.maps.items) |m| if (real.of(m.set, masks)) |mask| {
+            for (raw.maps.items) |m| {
+                const mask = real.of(m.set, masks);
+                // An entry naming only unbound modifiers can't happen (as
+                // xkbcommon's entry_is_active): it isn't map[None].
+                if (m.set != 0 and mask == 0) continue;
                 if (m.level >= 1) try maps.append(p.arena, .{ .mask = mask, .level = m.level - 1 });
-            };
-            t.* = .{ .mask = real.of(raw.mods, masks) orelse @truncate(raw.mods), .maps = maps.items };
+            }
+            t.* = .{ .mask = real.of(raw.mods, masks), .maps = maps.items };
         }
 
         for (p.keys, p.explicit) |*k, names| {
@@ -676,19 +689,31 @@ fn automaticType(syms: []const key.Sym) []const u8 {
     };
 }
 
-/// Whether `upper` is the capital of `lower`.
-// ponytail: Latin, Latin-1, Latin Extended-A, Greek and Cyrillic only;
-// other scripts' letter keys get TWO_LEVEL (Caps Lock does nothing).
-fn casePair(lower: key.Sym, upper: key.Sym) bool {
-    const l = lower.cp;
-    const u = upper.cp;
-    if (l == 0 or u == 0 or l == u) return false;
-    return switch (l) {
-        'a'...'z', 0xe0...0xfe => l != 0xf7 and u == l - 0x20, // not ÷
-        0x3b1...0x3c9, 0x430...0x44f => u == l - 0x20, // Greek, Cyrillic
-        0x450...0x45f => u == l - 0x50,
-        0x100...0x17f => u == l - 1 and l % 2 == 1, // Latin Extended-A, mostly
-        else => false,
+/// Whether `capital` is the capital of `small`.
+fn casePair(small: key.Sym, capital: key.Sym) bool {
+    return small.cp != 0 and small.cp != capital.cp and upper(small.cp) == capital.cp;
+}
+
+/// The capital of a small letter; anything else unchanged.
+// ponytail: Latin, Latin-1, Latin Extended-A, Greek, Cyrillic and
+// Cyrillic Supplement only; other scripts' letters stay as they are
+// (their keys get TWO_LEVEL, and Caps Lock leaves them). Full Unicode
+// case data would cover the rest.
+fn upper(c: u21) u21 {
+    return switch (c) {
+        'a'...'z', 0xe0...0xf6, 0xf8...0xfe => c - 0x20, // not ÷
+        0xff => 0x178, // ÿ
+        0x131 => 'I', // dotless ı
+        // Latin Extended-A: pairs, capital first, but the run from Ĺ
+        // and the one from Ź start on odd code points.
+        0x101...0x130, 0x132...0x137, 0x14b...0x177 => if (c % 2 == 1) c - 1 else c,
+        0x13a...0x148, 0x17a...0x17e => if (c % 2 == 0) c - 1 else c,
+        0x3c2 => 0x3a3, // final ς
+        0x3b1...0x3c1, 0x3c3...0x3c9, 0x430...0x44f => c - 0x20, // Greek, Cyrillic
+        0x450...0x45f => c - 0x50,
+        0x461...0x481, 0x48b...0x4bf, 0x4d1...0x4ff => if (c % 2 == 1) c - 1 else c, // ґ ...
+        0x4c2...0x4ce => if (c % 2 == 0) c - 1 else c,
+        else => c,
     };
 }
 
@@ -804,4 +829,41 @@ test "malformed keymaps are errors, never crashes" {
     var km = try Keymap.parse(testing.allocator, "xkb_keymap { xkb_keycodes { <BIG> = 99999999999; <A> = 38; }; xkb_symbols { key <BIG> { [ a ] }; key <A> { [ b ] }; }; };");
     defer km.deinit();
     try testing.expectEqual('b', cp(&km, 38, 0, 0));
+}
+
+const levels_keymap =
+    \\xkb_keymap { xkb_keycodes { <A> = 38; <B> = 39; <C> = 40; <RALT> = 108; };
+    \\xkb_types { virtual_modifiers LevelThree,LevelFive;
+    \\  type "TWO_LEVEL" { modifiers= Shift; map[Shift]= 2; };
+    \\  type "ALPHABETIC" { modifiers= Shift+Lock; map[Shift]= 2; map[Lock]= 2; };
+    \\  type "EIGHT_LEVEL" { modifiers= Shift+LevelThree+LevelFive; map[Shift]= 2; map[LevelThree]= 3;
+    \\    map[Shift+LevelThree]= 4; map[LevelFive]= 5; map[Shift+LevelFive]= 6; };
+    \\};
+    \\xkb_symbols {
+    \\  key <A> { type= "EIGHT_LEVEL", [ a, A, adiaeresis, Adiaeresis, x, X ] };
+    \\  key <B> { type= "TWO_LEVEL", [ lstroke, Lstroke ] };
+    \\  key <C> { [ zcaron, Zcaron ] };
+    \\  key <RALT> { [ ISO_Level3_Shift ] };
+    \\  modifier_map Mod5 { <RALT> };
+    \\}; };
+;
+
+test "an unbound virtual modifier doesn't disable the bound ones" {
+    var km = try Keymap.parse(testing.allocator, levels_keymap);
+    defer km.deinit();
+    try testing.expectEqual('a', cp(&km, 38, 0, 0)); // map[LevelFive] can't happen: not level 5
+    try testing.expectEqual(0xe4, cp(&km, 38, mod5, 0)); // ä: LevelThree still works
+    try testing.expectEqual(0xc4, cp(&km, 38, mod5 | shift, 0)); // Ä
+}
+
+test "Caps Lock capitalizes letters on keys whose type ignores it" {
+    var km = try Keymap.parse(testing.allocator, levels_keymap);
+    defer km.deinit();
+    try testing.expectEqual(0x141, cp(&km, 39, lock, 0)); // ł → Ł, as xkbcommon does
+    try testing.expectEqual(0x141, cp(&km, 39, lock | shift, 0));
+    try testing.expectEqual(0xc4, cp(&km, 38, lock | mod5, 0)); // ä → Ä
+    // ž/Ž (odd capital, even small) is a letter pair: alphabetic, so
+    // Shift+Caps gives the small letter again.
+    try testing.expectEqual(0x17d, cp(&km, 40, lock, 0));
+    try testing.expectEqual(0x17e, cp(&km, 40, lock | shift, 0));
 }

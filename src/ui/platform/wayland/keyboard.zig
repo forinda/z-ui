@@ -25,7 +25,7 @@ const Event = event.Event;
 
 const log = std.log.scoped(.wayland);
 
-/// Largest keymap accepted; real ones are ~100 KiB.
+/// Largest keymap accepted; real ones are ~40 KiB.
 pub const max_keymap_size = 4 << 20;
 
 pub const Keyboard = struct {
@@ -53,13 +53,17 @@ pub const Keyboard = struct {
     /// Takes a new keymap (its text; a trailing NUL is ignored). One that
     /// can't be read leaves no keymap: keys arrive unnamed, without text.
     pub fn setKeymap(kb: *Keyboard, text: []const u8) void {
-        if (kb.keymap) |*km| km.deinit();
-        kb.keymap = null;
         const end = std.mem.indexOfScalar(u8, text, 0) orelse text.len;
-        kb.keymap = xkb.Keymap.parse(kb.gpa, text[0..end]) catch |err| {
-            log.warn("keymap not read ({t}): keys come without names or text", .{err});
+        const parsed = xkb.Keymap.parse(kb.gpa, text[0..end]) catch |err| {
+            if (kb.keymap != null) {
+                log.warn("new keymap not read ({t}): keeping the last one", .{err});
+            } else {
+                log.warn("keymap not read ({t}): keys come without names or text", .{err});
+            }
             return;
         };
+        if (kb.keymap) |*km| km.deinit();
+        kb.keymap = parsed;
     }
 
     pub fn modifiers(kb: *Keyboard, depressed: u32, latched: u32, locked: u32, group: u32) void {
@@ -68,7 +72,7 @@ pub const Keyboard = struct {
     }
 
     pub fn repeatInfo(kb: *Keyboard, rate: i32, delay: i32) void {
-        kb.rate = @max(0, rate);
+        kb.rate = std.math.clamp(rate, 0, 1000); // at most one a millisecond
         kb.delay = @max(0, delay);
     }
 
@@ -107,7 +111,7 @@ pub const Keyboard = struct {
         if (kb.rate <= 0 or now < kb.next_repeat) return false;
         kb.emit(q, code, true, true);
         // One repeat however late: no burst after a slow frame.
-        kb.next_repeat = now + @divTrunc(1000, kb.rate);
+        kb.next_repeat = now + @max(1, @divTrunc(1000, kb.rate));
         return true;
     }
 
@@ -120,9 +124,13 @@ pub const Keyboard = struct {
         };
         const mods = km.modsOf(kb.mods);
         q.push(.{ .key = .{ .key = km.keyOf(keycode, kb.group), .code = code, .mods = mods, .pressed = pressed, .repeat = repeat } });
-        if (!pressed or mods.ctrl or mods.alt) return;
+        if (!pressed or mods.ctrl or mods.alt or mods.super) return; // shortcuts
         const cp = km.symbol(keycode, kb.mods, kb.group).cp;
-        if (cp < 0x20 or cp == 0x7f) return; // nothing, or a control character
+        // Nothing, or a control character (C0, DEL, C1).
+        // ponytail: dead keys (dead_acute...) and Compose sequences type
+        // nothing: combining them needs a Compose table, or
+        // text-input-v3 (IME), which does it for us.
+        if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return;
         var buf: [4]u8 = undefined;
         const n = std.unicode.utf8Encode(cp, &buf) catch return; // surrogates
         q.push(.{ .text = .init(buf[0..n]) });
@@ -273,4 +281,26 @@ test "without a keymap keys come unnamed, with standard modifier bits" {
     kb.key(&q, code_a, true, 0);
     try expectKey(&q, .unknown, code_a, .{ .ctrl = true, .shift = true }, true, false);
     try testing.expectEqual(null, q.pop());
+}
+
+test "a repeat rate above 1000 can't make a busy loop" {
+    var kb = keyboard();
+    defer kb.deinit();
+    var q: event.Queue = .{};
+    kb.repeatInfo(5000, 0);
+    kb.key(&q, code_a, true, 0);
+    try testing.expect(kb.tick(&q, 0));
+    try testing.expect(kb.timeout(0).? >= 1);
+}
+
+test "Super shortcuts type nothing; a bad keymap update keeps the old one" {
+    var kb = keyboard();
+    defer kb.deinit();
+    var q: event.Queue = .{};
+    kb.modifiers(64, 0, 0, 0); // Mod4: Super
+    kb.key(&q, code_a, true, 0);
+    try expectKey(&q, .a, code_a, .{ .super = true }, true, false);
+    try testing.expectEqual(null, q.pop());
+    kb.setKeymap("garbage");
+    try testing.expect(kb.keymap != null);
 }
