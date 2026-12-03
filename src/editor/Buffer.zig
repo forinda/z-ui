@@ -175,6 +175,15 @@ pub fn editWith(b: *Buffer, author: Author, edits: []const Edit, options: EditOp
     h.redo.clearRetainingCapacity();
 }
 
+/// Ends `author`'s run of typing: their next typing starts a new undo
+/// step. Callers end it on anything else the author does (moving the
+/// caret, say).
+pub fn endTyping(b: *Buffer, author: Author) void {
+    const h = b.history.getPtr(author) orelse return;
+    const g = h.undo.getLastOrNull() orelse return;
+    b.groups.items[g].open = false;
+}
+
 /// Whether an edit starts strictly inside text group `g` inserted (as it
 /// is now): typing there must stay its own undo step, or undoing the
 /// group would have to remove text with new text in the middle of it.
