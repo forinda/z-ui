@@ -474,9 +474,23 @@ pub const View = struct {
             v.lines.start(line);
         // From the last boundary a column before: the click may be nearer
         // the next cluster's start.
+        _ = arena;
         const m = v.walkTo(start, col -| 1, std.math.maxInt(usize), .point);
-        const text = try v.lines.text(arena, start + m.at, col + 2 - m.col);
-        return start + m.at + lines.byteAtColumnFrom(m.col, text, col);
+        // Cluster by cluster from there (not `Lines.text`, whose byte
+        // budget can cut a cluster): before the one whose middle is past
+        // `col`.
+        const b = &v.editor.buffer;
+        var c: lines.Clusters = .init(&b.text, start + m.at, b.len());
+        var n = m.col;
+        var at = start + m.at;
+        while (c.next()) |cluster| {
+            if (cluster[0] == '\n' or std.mem.eql(u8, cluster, "\r\n")) break;
+            const next = lines.advance(n, cluster);
+            if (2 * col <= n + next) break;
+            n = next;
+            at = c.pos;
+        }
+        return at;
     }
 
     /// The mark of the line starting at `start` usable to reach column
@@ -1333,4 +1347,19 @@ test "a click after an edit in the same frame lands where it was aimed" {
     h.click(h.at(1, 2));
     try h.frame();
     try std.testing.expectEqual(.{ 6, 6 }, h.range(0));
+}
+
+test "a click on a cluster longer than the read budget lands on its edge" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.append(gpa, 'e');
+    for (0..3000) |_| try text.appendSlice(gpa, "\u{301}");
+    try text.append(gpa, 'x');
+    var h: Harness = undefined;
+    try h.init(text.items);
+    defer h.deinit();
+    h.click(h.at(0, 1));
+    try h.frame();
+    try std.testing.expectEqual(.{ 6001, 6001 }, h.range(0));
 }

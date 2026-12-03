@@ -152,6 +152,19 @@ pub const Lines = struct {
     }
 };
 
+/// Bytes of `bytes`' last UTF-8 sequence, if it is cut short (0 when
+/// whole or malformed).
+fn partialTail(bytes: []const u8) usize {
+    var back: usize = 1;
+    while (back <= @min(3, bytes.len)) : (back += 1) {
+        const b = bytes[bytes.len - back];
+        if (b & 0xc0 == 0x80) continue;
+        const need = std.unicode.utf8ByteSequenceLength(b) catch return 0;
+        return if (need > back) back else 0;
+    }
+    return 0;
+}
+
 /// Bytes still missing from the last UTF-8 sequence of `bytes` (0 when
 /// it is whole, or malformed: then the decoder draws it as it is).
 fn missing(bytes: []const u8) usize {
@@ -231,6 +244,9 @@ pub const Clusters = struct {
         {
             c.have_at = c.pos;
             c.have = c.rope.copy(c.pos, c.buf[0..@min(window, c.end - c.pos)]);
+            // More text after the window: end it between characters, so
+            // a cut character isn't taken for a malformed one.
+            if (c.have_at + c.have.len < c.end) c.have.len -= partialTail(c.have);
         }
         var it: grapheme.Iterator = .{ .bytes = c.have, .i = c.pos - c.have_at };
         const g = it.next().?;
@@ -278,13 +294,8 @@ pub fn advance(n: usize, g: []const u8) usize {
 /// The byte in `line` nearest column `col`, between grapheme clusters
 /// (where a click at that column puts the caret).
 pub fn byteAtColumn(line: []const u8, col: usize) usize {
-    return byteAtColumnFrom(0, line, col);
-}
-
-/// `byteAtColumn` for `text` starting at column `col0` of its line.
-pub fn byteAtColumnFrom(col0: usize, line: []const u8, col: usize) usize {
     var it: grapheme.Iterator = .{ .bytes = line };
-    var n: usize = col0;
+    var n: usize = 0;
     var at: usize = 0;
     while (it.next()) |g| {
         const next = advance(n, g);
@@ -558,4 +569,18 @@ test "a newline right at the scan budget ends the row: no empty row after it" {
 test "visible lines past 16M pixels are exact: line 100,000,001 is not line 100,000,000" {
     const r = visible(1_700_000_017, 100, 0, 17, 200_000_000);
     try testing.expectEqual(100_000_001, r.first);
+}
+
+test "cluster windows end between characters, never inside one" {
+    const gpa = testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    // U+0D4E (prepend, 3 bytes) over and over: a 16 KiB window ends
+    // inside one.
+    for (0..5462) |_| try text.appendSlice(gpa, "\u{D4E}");
+    try text.append(gpa, 'x');
+    var r = try Rope.init(gpa, text.items);
+    defer r.deinit();
+    var c: Clusters = .init(&r, 0, r.len());
+    while (c.next()) |_| try testing.expect(c.pos == r.len() or r.byteAt(c.pos) & 0xc0 != 0x80);
 }

@@ -301,6 +301,9 @@ fn left(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
         // No line start in the window: start at a character boundary.
         while (i < before.len - 1 and before[i] & 0xc0 == 0x80) i += 1;
     }
+    // Regional indicators pair from the start of their run: one more
+    // before the window than the window shows pairs differently.
+    if (isRegional(before[i..]) and regionalBefore(b, from + i) % 2 == 1) i += 4;
     var it: zui.grapheme.Iterator = .{ .bytes = before, .i = i };
     var last = i;
     while (it.next()) |_| {
@@ -308,6 +311,23 @@ fn left(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
         last = it.i;
     }
     return from + last;
+}
+
+/// Whether `bytes` starts with a regional indicator (U+1F1E6..U+1F1FF,
+/// F0 9F 87 A6..BF).
+fn isRegional(bytes: []const u8) bool {
+    return bytes.len >= 4 and bytes[0] == 0xf0 and bytes[1] == 0x9f and bytes[2] == 0x87 and bytes[3] >= 0xa6 and bytes[3] <= 0xbf;
+}
+
+/// Regional indicators right before `at`.
+// ponytail: counts the whole run, a step per flag: a line of a million
+// flags takes a moment per step left.
+fn regionalBefore(b: *const Buffer, at: usize) usize {
+    var n: usize = 0;
+    var pos = at;
+    var buf: [4]u8 = undefined;
+    while (pos >= 4 and isRegional(b.text.copy(pos - 4, &buf))) : (pos -= 4) n += 1;
+    return n;
 }
 
 /// One grapheme right of `at`; from a line's end, the next line's start.
@@ -625,4 +645,18 @@ test "moving on a long line copies nothing of it" {
     try testing.expectEqual(end, s.caret(&b, 0));
     try s.move(&b, .left, false);
     try testing.expectEqual(end - 1, s.caret(&b, 0)); // c
+}
+
+test "left over a long run of flags keeps their pairs" {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    for (0..1025) |_| try text.appendSlice(testing.allocator, "\u{1F1E6}"); // 1025 regional indicators
+    var b = try Buffer.init(testing.allocator, 0, text.items);
+    defer b.deinit();
+    var s = try Selections.init(&b, 4100);
+    defer s.deinit(&b);
+    try s.move(&b, .left, false); // the last one is alone: one back
+    try testing.expectEqual(4096, s.caret(&b, 0));
+    try s.move(&b, .left, false); // then a pair
+    try testing.expectEqual(4088, s.caret(&b, 0));
 }
