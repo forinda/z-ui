@@ -24,13 +24,21 @@
 //!   left, no frame to draw).
 //!
 //! Input goes into the window's event queue, as real input does: the app
-//! can't tell them apart (docs/design.md, "Input as data").
+//! can't tell them apart (docs/design.md, "Input as data"). A request
+//! waits while the queue lacks room for it, so none is dropped.
+//!
+//! A client's requests run in order: after a `screenshot` or `wait_idle`,
+//! its next lines wait until that is answered. Notifications (no `id`)
+//! run without a reply.
 //!
 //! Everything a client sends is untrusted: malformed JSON, wrong params
 //! and unknown methods get JSON-RPC errors; a line longer than
-//! `max_line` closes the connection.
+//! `max_line`, or more than `max_buffered` sent ahead, closes the
+//! connection.
 // ponytail: Linux only (Unix socket, epoll). Replies are written with a
-// 2 s send timeout; a client that doesn't read is dropped.
+// 2 s send timeout that restarts while the client reads: one reading a
+// big screenshot a byte at a time stalls the UI (write from the loop
+// when the socket is writable instead).
 
 const Server = @This();
 const std = @import("std");
@@ -53,15 +61,29 @@ epoll: linux.fd_t,
 clients: [max_clients]?Client = @splat(null),
 /// Requests waiting for a frame (`screenshot`) or for idle (`wait_idle`).
 waiting: std.ArrayList(Waiting) = .empty,
+/// The listener is out of epoll: no fds were left to accept with (it
+/// would wake the loop forever). Back in when a client goes.
+paused: bool = false,
 
 /// Longest request line.
 pub const max_line = 64 << 10;
+/// Longest text a `type` request types (it must fit the event queue).
+pub const max_text = 4096;
+/// Most a client may send ahead of what has been handled.
+const max_buffered = 1 << 20;
 const max_clients = 4;
+/// Most events one request injects: `type` with `max_text` bytes, a text
+/// event per 27 bytes or more (30, cut on a UTF-8 boundary). A request
+/// runs only when the queue has this much room.
+const max_events = 160;
 
 const Client = struct {
     fd: linux.fd_t,
-    /// What came in after the last complete line.
+    /// What came in and isn't handled yet.
     buf: std.ArrayList(u8) = .empty,
+    /// The client closed its end: what it sent is still handled and
+    /// answered, then it goes.
+    eof: bool = false,
 };
 
 const Waiting = struct {
@@ -73,17 +95,19 @@ const Waiting = struct {
 
 pub const ListenError = error{ NameTooLong, SystemResources, AddressInUse, AccessDenied, OutOfMemory, Unexpected };
 
-/// Listens at `path` (a Unix socket file; one there already is replaced).
+/// Listens at `path`, a new Unix socket file. A socket already there that
+/// nobody listens on (left by a crash) is replaced; anything else there
+/// (a file, a live server) is `AddressInUse`.
 pub fn listen(gpa: std.mem.Allocator, path: []const u8) ListenError!Server {
     var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
     if (path.len >= addr.path.len) return error.NameTooLong;
     @memcpy(addr.path[0..path.len], path);
     const owned = try gpa.dupeSentinel(u8, path, 0);
     errdefer gpa.free(owned);
+    try removeStale(owned, &addr);
 
     const fd: linux.fd_t = @intCast(try check(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0)));
     errdefer _ = linux.close(fd);
-    _ = linux.unlink(owned); // a socket left by a crash
     _ = try check(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)));
     errdefer _ = linux.unlink(owned);
     // XDG_RUNTIME_DIR is the user's already; the socket is too.
@@ -93,6 +117,24 @@ pub fn listen(gpa: std.mem.Allocator, path: []const u8) ListenError!Server {
     errdefer _ = linux.close(ep);
     try watch(ep, fd);
     return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep };
+}
+
+/// Removes the socket at `path` if no one listens on it.
+fn removeStale(path: [:0]const u8, addr: *const linux.sockaddr.un) ListenError!void {
+    var st: linux.Statx = undefined;
+    switch (linux.errno(linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st))) {
+        .NOENT => return,
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.AccessDenied,
+        .NAMETOOLONG => return error.NameTooLong,
+        else => return error.Unexpected,
+    }
+    if (st.mode & linux.S.IFMT != linux.S.IFSOCK) return error.AddressInUse;
+    const probe: linux.fd_t = @intCast(try check(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0)));
+    defer _ = linux.close(probe);
+    // A live server takes the connection; a stale socket refuses it.
+    if (linux.errno(linux.connect(probe, addr, @sizeOf(linux.sockaddr.un))) != .CONNREFUSED) return error.AddressInUse;
+    _ = linux.unlink(path);
 }
 
 /// Closes every connection and removes the socket.
@@ -113,25 +155,62 @@ pub fn deinit(s: *Server) void {
 pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node) error{OutOfMemory}!bool {
     s.accept();
     var redraw = false;
-    for (&s.clients, 0..) |*slot, i| {
+    clients: for (&s.clients, 0..) |*slot, i| {
         if (slot.* == null) continue;
-        if (!try s.read(slot)) continue;
-        const c = &slot.*.?;
-        // Every complete line is a request.
-        while (std.mem.indexOfScalar(u8, c.buf.items, '\n')) |end| {
-            if (try s.handle(i, window, nodes, c.buf.items[0..end])) redraw = true;
-            if (slot.* == null) break; // dropped while replying
-            c.buf.replaceRangeAssumeCapacity(0, end + 1, &.{});
+        if (!slot.*.?.eof and !try s.read(slot)) continue;
+        // Every complete line is a request; one waiting holds the rest
+        // back, as does a queue without room for another's input.
+        var done: usize = 0;
+        while (!s.isWaiting(i) and roomFor(window)) {
+            const c = &slot.*.?;
+            const end = std.mem.indexOfScalarPos(u8, c.buf.items, done, '\n') orelse break;
+            const line = std.mem.trim(u8, c.buf.items[done..end], " \t\r");
+            done = end + 1;
+            if (line.len == 0) continue;
+            if (try s.handle(i, window, nodes, line)) redraw = true;
+            if (slot.* == null) continue :clients; // dropped while replying
         }
-        if (slot.* != null and c.buf.items.len > max_line) {
+        const c = &slot.*.?;
+        c.buf.replaceRangeAssumeCapacity(0, done, &.{});
+        const tail = c.buf.items.len - (if (std.mem.lastIndexOfScalar(u8, c.buf.items, '\n')) |n| n + 1 else 0);
+        if (tail > max_line) {
             log.info("debug server: a line over {d} bytes; closing that connection", .{max_line});
             s.drop(slot);
+        } else if (c.eof and !s.isWaiting(i) and std.mem.indexOfScalar(u8, c.buf.items, '\n') == null) {
+            s.drop(slot); // all answered
         }
     }
     for (s.waiting.items) |w| if (w.what == .screenshot) {
         redraw = true;
     };
     return redraw;
+}
+
+/// Whether requests are ready to handle without waiting for the socket:
+/// lines held back while the queue was full or a request waited, or a
+/// closed client to let go. `poll` again before blocking.
+pub fn pending(s: *const Server) bool {
+    for (s.clients, 0..) |slot, i| if (slot) |c| {
+        if (s.isWaiting(i)) continue;
+        if (c.eof or std.mem.indexOfScalar(u8, c.buf.items, '\n') != null) return true;
+    };
+    return false;
+}
+
+/// Whether a `screenshot` or `wait_idle` waits: a window that can't draw
+/// (hidden) builds a frame off screen for them.
+pub fn wantsFrame(s: *const Server) bool {
+    return s.waiting.items.len > 0;
+}
+
+fn isWaiting(s: *const Server, client: usize) bool {
+    for (s.waiting.items) |w| if (w.client == client) return true;
+    return false;
+}
+
+fn roomFor(window: anytype) bool {
+    const Queue = @TypeOf(window.events);
+    return Queue.capacity - window.events.len >= max_events;
 }
 
 /// Answers the `screenshot`s waiting: `draw` renders the frame just built
@@ -149,14 +228,9 @@ pub fn frame(s: *Server, width: i32, height: i32, ctx: anytype, comptime draw: f
         break :blk null;
     };
     defer if (result) |p| s.gpa.free(p);
-    var i: usize = 0;
-    while (i < s.waiting.items.len) {
-        const w = s.waiting.items[i];
-        if (w.what != .screenshot) {
-            i += 1;
-            continue;
-        }
-        _ = s.waiting.orderedRemove(i);
+    var shots = try s.take(.screenshot);
+    defer shots.deinit(s.gpa);
+    for (shots.items) |w| {
         defer s.gpa.free(w.id);
         if (result) |p| {
             const b64 = try s.gpa.alloc(u8, std.base64.standard.Encoder.calcSize(p.len));
@@ -171,23 +245,45 @@ const Shot = struct { png: []const u8, width: i32, height: i32 };
 
 /// Answers the `wait_idle`s waiting: the app has nothing left to do.
 pub fn idle(s: *Server) error{OutOfMemory}!void {
-    var i: usize = 0;
-    while (i < s.waiting.items.len) {
-        const w = s.waiting.items[i];
-        if (w.what != .idle) {
-            i += 1;
-            continue;
-        }
-        _ = s.waiting.orderedRemove(i);
+    var idles = try s.take(.idle);
+    defer idles.deinit(s.gpa);
+    for (idles.items) |w| {
         defer s.gpa.free(w.id);
         try s.replyResult(w.client, w.id, true);
     }
 }
 
+/// Takes the waiting requests of one kind out of `waiting` (replying may
+/// drop a client, which changes `waiting`).
+fn take(s: *Server, what: @FieldType(Waiting, "what")) error{OutOfMemory}!std.ArrayList(Waiting) {
+    var out: std.ArrayList(Waiting) = .empty;
+    errdefer out.deinit(s.gpa);
+    var i: usize = 0;
+    while (i < s.waiting.items.len) {
+        if (s.waiting.items[i].what == what) {
+            try out.append(s.gpa, s.waiting.items[i]);
+            _ = s.waiting.orderedRemove(i);
+        } else i += 1;
+    }
+    return out;
+}
+
 fn accept(s: *Server) void {
     while (true) {
         const rc = linux.accept4(s.listener, null, null, linux.SOCK.CLOEXEC);
-        if (linux.errno(rc) != .SUCCESS) return; // EAGAIN: no more
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            .MFILE, .NFILE, .NOBUFS, .NOMEM => {
+                // The connection stays queued and the listener readable:
+                // stop watching it until a client goes.
+                log.warn("debug server: out of fds; not accepting until a client closes", .{});
+                _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_DEL, s.listener, null);
+                s.paused = true;
+                return;
+            },
+            else => return, // EAGAIN: no more
+        }
         const fd: linux.fd_t = @intCast(rc);
         const slot = for (&s.clients) |*c| {
             if (c.* == null) break c;
@@ -198,7 +294,10 @@ fn accept(s: *Server) void {
         };
         // Replies block a while for a slow reader, then give up.
         const timeout: linux.timeval = .{ .sec = 2, .usec = 0 };
-        _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval));
+        if (linux.errno(linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval))) != .SUCCESS) {
+            _ = linux.close(fd); // without it, a reply could block forever
+            continue;
+        }
         watch(s.epoll, fd) catch {
             _ = linux.close(fd);
             continue;
@@ -207,21 +306,25 @@ fn accept(s: *Server) void {
     }
 }
 
-/// Reads what is waiting on a client; false when it is gone.
+/// Reads all that is waiting on a client (epoll is level-triggered: what
+/// is left wakes the loop again); false when it is gone.
 fn read(s: *Server, slot: *?Client) error{OutOfMemory}!bool {
     const c = &slot.*.?;
     var buf: [16 << 10]u8 = undefined;
-    while (c.buf.items.len <= max_line) {
+    while (true) {
+        if (c.buf.items.len > max_buffered) {
+            log.info("debug server: a client sent over {d} bytes ahead; closing it", .{max_buffered});
+            s.drop(slot);
+            return false;
+        }
         const rc = linux.recvfrom(c.fd, &buf, buf.len, linux.MSG.DONTWAIT, null, null);
         switch (linux.errno(rc)) {
             .SUCCESS => {
-                if (rc == 0) { // closed
+                if (rc == 0) { // closed: what it sent is still answered
                     // A last request without a newline still counts.
-                    if (c.buf.items.len > 0) try c.buf.append(s.gpa, '\n');
-                    if (c.buf.items.len == 0) {
-                        s.drop(slot);
-                        return false;
-                    }
+                    if (c.buf.items.len > 0 and c.buf.items[c.buf.items.len - 1] != '\n') try c.buf.append(s.gpa, '\n');
+                    c.eof = true;
+                    _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_DEL, c.fd, null); // readable for good now
                     return true;
                 }
                 try c.buf.appendSlice(s.gpa, buf[0..rc]);
@@ -234,7 +337,6 @@ fn read(s: *Server, slot: *?Client) error{OutOfMemory}!bool {
             },
         }
     }
-    return true;
 }
 
 fn drop(s: *Server, slot: *?Client) void {
@@ -250,6 +352,12 @@ fn drop(s: *Server, slot: *?Client) void {
         } else i += 1;
     }
     slot.* = null;
+    if (s.paused) {
+        s.paused = false;
+        watch(s.epoll, s.listener) catch {
+            s.paused = true;
+        };
+    }
 }
 
 /// Handles one request line; true when it injected input.
@@ -265,8 +373,15 @@ fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.N
         try s.replyError(client, "null", -32600, "invalid request");
         return false;
     }
-    const id_value = req.object.get("id") orelse std.json.Value.null;
-    const id = try std.json.Stringify.valueAlloc(arena, id_value, .{});
+    // An id is a string, a number or null (never nested: it is echoed);
+    // none makes a notification, which gets no reply.
+    const id: ?[]const u8 = if (req.object.get("id")) |v| switch (v) {
+        .null, .integer, .float, .number_string, .string => std.json.Stringify.valueAlloc(arena, v, .{}) catch return error.OutOfMemory,
+        else => {
+            try s.replyError(client, "null", -32600, "invalid request");
+            return false;
+        },
+    } else null;
     const method = req.object.get("method") orelse std.json.Value.null;
     if (method != .string) {
         try s.replyError(client, id, -32600, "invalid request");
@@ -280,7 +395,8 @@ fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.N
         return false;
     }
     if (std.mem.eql(u8, m, "screenshot") or std.mem.eql(u8, m, "wait_idle")) {
-        const owned = try s.gpa.dupe(u8, id);
+        const notified = id orelse return false; // nobody to answer
+        const owned = try s.gpa.dupe(u8, notified);
         errdefer s.gpa.free(owned);
         try s.waiting.append(s.gpa, .{ .client = client, .id = owned, .what = if (m[0] == 's') .screenshot else .idle });
         return m[0] == 's';
@@ -294,7 +410,7 @@ fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.N
         window.inject(.{ .pointer_button = .{ .button = button, .pressed = false, .x = x, .y = y } });
     } else if (std.mem.eql(u8, m, "type")) {
         const text = string(params, "text") orelse return s.invalid(client, id);
-        if (!std.unicode.utf8ValidateSlice(text)) return s.invalid(client, id);
+        if (text.len > max_text or !std.unicode.utf8ValidateSlice(text)) return s.invalid(client, id);
         var rest = text;
         while (rest.len > 0) {
             const t: Event.Text = .init(rest);
@@ -318,8 +434,10 @@ fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.N
     } else if (std.mem.eql(u8, m, "scroll")) {
         const x = number(params, "x") orelse return s.invalid(client, id);
         const y = number(params, "y") orelse return s.invalid(client, id);
+        const dx = if (has(params, "dx")) number(params, "dx") orelse return s.invalid(client, id) else 0;
+        const dy = if (has(params, "dy")) number(params, "dy") orelse return s.invalid(client, id) else 0;
         window.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
-        window.inject(.{ .scroll = .{ .x = number(params, "dx") orelse 0, .y = number(params, "dy") orelse 0, .source = .continuous } });
+        window.inject(.{ .scroll = .{ .x = dx, .y = dy, .source = .continuous } });
     } else {
         try s.replyError(client, id, -32601, "method not found");
         return false;
@@ -328,7 +446,7 @@ fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.N
     return true;
 }
 
-fn invalid(s: *Server, client: usize, id: []const u8) error{OutOfMemory}!bool {
+fn invalid(s: *Server, client: usize, id: ?[]const u8) error{OutOfMemory}!bool {
     try s.replyError(client, id, -32602, "invalid params");
     return false;
 }
@@ -342,6 +460,10 @@ fn number(params: ?std.json.ObjectMap, name: []const u8) ?f32 {
     };
     if (!std.math.isFinite(f) or @abs(f) > 1e7) return null;
     return @floatCast(f);
+}
+
+fn has(params: ?std.json.ObjectMap, name: []const u8) bool {
+    return if (params) |p| p.get(name) != null else false;
 }
 
 fn string(params: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
@@ -377,20 +499,23 @@ const Tree = struct {
     }
 };
 
-fn replyResult(s: *Server, client: usize, id: []const u8, result: anytype) error{OutOfMemory}!void {
+/// Replies to request `id`; a notification (null) gets none.
+fn replyResult(s: *Server, client: usize, id: ?[]const u8, result: anytype) error{OutOfMemory}!void {
+    const id_text = id orelse return;
     var out: std.Io.Writer.Allocating = .init(s.gpa);
     defer out.deinit();
     const w = &out.writer;
-    w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":", .{id}) catch return error.OutOfMemory;
+    w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":", .{id_text}) catch return error.OutOfMemory;
     std.json.Stringify.value(result, .{}, w) catch return error.OutOfMemory;
     w.writeAll("}\n") catch return error.OutOfMemory;
     s.send(client, out.written());
 }
 
-fn replyError(s: *Server, client: usize, id: []const u8, code: i32, message: []const u8) error{OutOfMemory}!void {
+fn replyError(s: *Server, client: usize, id: ?[]const u8, code: i32, message: []const u8) error{OutOfMemory}!void {
+    const id_text = id orelse return;
     var out: std.Io.Writer.Allocating = .init(s.gpa);
     defer out.deinit();
-    out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}\n", .{ id, code, message }) catch return error.OutOfMemory;
+    out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}\n", .{ id_text, code, message }) catch return error.OutOfMemory;
     s.send(client, out.written());
 }
 

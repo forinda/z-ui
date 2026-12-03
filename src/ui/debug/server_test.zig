@@ -191,3 +191,136 @@ test "malformed requests get JSON-RPC errors; a line too long closes the connect
     _ = linux.poll(&pfd, 1, 1000);
     try testing.expectEqual(0, linux.read(s.client, &c, 1)); // closed
 }
+
+test "deeply nested JSON is refused, not a crash" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var line: std.ArrayList(u8) = .empty;
+    try line.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"tree\",\"id\":");
+    try line.appendNTimes(arena, '[', 300);
+    try line.appendNTimes(arena, ']', 300);
+    try line.append(arena, '}');
+    s.send(line.items);
+    try s.run();
+    try testing.expectEqual(-32600, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
+test "a request and the end of input together: one reply, waiting requests still answered" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try s.run(); // shown: no frame callback until the clock moves
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"key\",\"params\":{\"key\":\"enter\",\"mods\":[\"ctrl\"]}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wait_idle\"}");
+    _ = linux.shutdown(s.client, linux.SHUT.WR);
+    try s.run();
+    try testing.expectEqual(1, (try s.reply(arena)).object.get("id").?.integer);
+    try testing.expectEqual(2, (try s.reply(arena)).object.get("id").?.integer);
+    try testing.expectError(error.NoReply, s.reply(arena)); // then closed, nothing else
+}
+
+test "requests run in order: lines after a waiting request wait for it" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"wait_idle\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tree\"}");
+    try s.run();
+    try testing.expectEqual(1, (try s.reply(arena)).object.get("id").?.integer);
+    try testing.expectEqual(2, (try s.reply(arena)).object.get("id").?.integer);
+}
+
+test "notifications are handled without a reply" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{\"jsonrpc\":\"2.0\",\"method\":\"key\",\"params\":{\"key\":\"enter\",\"mods\":[\"ctrl\"]}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"method\":\"fly\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tree\"}");
+    try s.run();
+    try testing.expectEqual(3, (try s.reply(arena)).object.get("id").?.integer);
+    try testing.expectEqual(1, s.app.keys);
+}
+
+test "input past the event queue's room waits its turn; long text is refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var all: std.ArrayList(u8) = .empty;
+    for (0..150) |i| try all.print(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"key\",\"params\":{{\"key\":\"enter\",\"mods\":[\"ctrl\"]}}}}\n", .{i});
+    _ = linux.write(s.client, all.items.ptr, all.items.len); // 300 events in one write
+    for (0..10) |_| try s.run();
+    try testing.expectEqual(150, s.app.keys);
+    try testing.expectEqual(0, s.w.events.dropped);
+    for (0..150) |_| _ = try s.reply(arena);
+
+    const long = try arena.alloc(u8, Server.max_text + 1);
+    @memset(long, 'a');
+    s.send(try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"type\",\"params\":{{\"text\":\"{s}\"}}}}", .{long}));
+    try s.run();
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
+test "screenshot and wait_idle are answered while the window can't draw (hidden)" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try s.run(); // shown: no frame callback until the clock moves
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"key\",\"params\":{\"key\":\"enter\",\"mods\":[\"ctrl\"]}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"screenshot\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"wait_idle\"}");
+    s.w.frame_due = s.w.clock + 1_000_000; // hidden: no frame callback comes
+    try testing.expect(!s.w.canDraw());
+    try s.ui.run(testing.io, &s.w, &s.app, App.build); // the clock doesn't move
+    try testing.expectEqual(1, (try s.reply(arena)).object.get("id").?.integer);
+    try testing.expect((try s.reply(arena)).object.get("result").?.object.get("png") != null);
+    try testing.expectEqual(3, (try s.reply(arena)).object.get("id").?.integer);
+    try testing.expectEqual(1, s.app.keys);
+}
+
+test "bad scroll amounts are refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"scroll\",\"params\":{\"x\":1,\"y\":1,\"dy\":\"down\"}}");
+    try s.run();
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+}
+
+test "listen replaces only a stale socket: not a file, not a live server" {
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/zui-debug-test-{d}-file", .{linux.getpid()}, 0);
+    const fd: linux.fd_t = @intCast(linux.open(path, .{ .CREAT = true, .ACCMODE = .WRONLY, .CLOEXEC = true }, 0o600));
+    _ = linux.close(fd);
+    defer _ = linux.unlink(path);
+    try testing.expectError(error.AddressInUse, Server.listen(testing.allocator, path));
+    var st: linux.Statx = undefined;
+    try testing.expectEqual(0, linux.statx(linux.AT.FDCWD, path, 0, .{ .MODE = true }, &st)); // still there
+
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    try testing.expectError(error.AddressInUse, Server.listen(testing.allocator, s.path));
+}
