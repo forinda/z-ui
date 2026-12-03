@@ -20,6 +20,11 @@ const theme = struct {
     const gutter = zui.Color.hex(0x181825);
     const line_number = zui.Color.hex(0x6c7086);
     const text = zui.Color.hex(0xcdd6f4);
+    const scrollbar: zui.Scroll.BarStyle = .{
+        .track = .hexa(0x00000000),
+        .thumb = .hexa(0x6c708660),
+        .thumb_hot = .hexa(0x9399b2a0),
+    };
 };
 
 /// Text size in logical pixels.
@@ -67,13 +72,15 @@ const View = struct {
         // The scroll offset is the text view's state, kept by zui.
         const text_id = f.id(@src(), 0);
         const scroll = try f.state(zui.Scroll, text_id);
-        try scroll.update(f, text_id, .{
+        const bounds: zui.Scroll.Bounds = .{
             .hit = .{ .x = 0, .y = 0, .w = f.width, .h = f.height },
             .view = text_view,
             .content_w = content_w,
             .content_h = content_h,
             .step = 3 * line_h,
-        });
+            .bar = @round(10 * s),
+        };
+        try scroll.update(f, text_id, bounds);
 
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = theme.background } });
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = gutter_w, .h = f.height }, .color = theme.gutter } });
@@ -95,6 +102,7 @@ const View = struct {
             try v.drawLine(f, v.lines.line(v.source, i), text_x, baseline, size, digit, text_view.x, text_view.x + text_view.w);
         }
         try scroll.end(f);
+        try scroll.bars(f, text_id, bounds, theme.scrollbar);
     }
 
     /// Draws the part of `line` (starting at `x`) that falls between

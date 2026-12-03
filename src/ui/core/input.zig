@@ -52,6 +52,8 @@ pub const Interaction = struct {
     hovered: bool = false,
     /// The left button went down on it this frame.
     pressed: bool = false,
+    /// Where it went down (pixels, the frame's scale), when `pressed`.
+    pressed_at: Event.Point = .{ .x = 0, .y = 0 },
     /// The left button is held on it (pressed on it, not yet released).
     active: bool = false,
     /// The left button came up over it after going down on it.
@@ -80,6 +82,8 @@ pub const Input = struct {
     pressed: Id = .none,
     active: Id = .none,
     clicked: Id = .none,
+    /// Where `pressed` went down, in the frame's scale.
+    pressed_at: Event.Point = .{ .x = 0, .y = 0 },
     focused: Id = .none,
     shift: bool = false,
 
@@ -120,6 +124,10 @@ pub const Input = struct {
                     if (b.pressed) {
                         in.active = in.topmost(at, .click);
                         in.pressed = in.active;
+                        // The frame's scale (the pointer may be in an
+                        // older one before a resize in this frame).
+                        const factor = if (pointer_scale != 0) scale / pointer_scale else 1;
+                        in.pressed_at = .{ .x = b.x * factor, .y = b.y * factor };
                         // A focusable widget takes focus, nothing at all
                         // clears it, a widget that isn't (a toolbar
                         // button) leaves it.
@@ -162,6 +170,7 @@ pub const Input = struct {
         return .{
             .hovered = in.hovered == id,
             .pressed = in.pressed == id,
+            .pressed_at = if (in.pressed == id) in.pressed_at else .{ .x = 0, .y = 0 },
             .active = in.active == id,
             .clicked = in.clicked == id,
             .focused = in.focused == id,
@@ -295,7 +304,7 @@ test "a click is a press and a release on the same widget" {
     const regions = [_]Region{ outer, button };
     _ = try step(&in, arena.allocator(), &regions, &.{}, null);
     _ = try step(&in, arena.allocator(), &regions, &.{press(55, 55)}, null);
-    try testing.expectEqual(Interaction{ .hovered = true, .pressed = true, .active = true }, in.interaction(button.id));
+    try testing.expectEqual(Interaction{ .hovered = true, .pressed = true, .pressed_at = .{ .x = 55, .y = 55 }, .active = true }, in.interaction(button.id));
     _ = try step(&in, arena.allocator(), &regions, &.{release(55, 55)}, .{ .x = 55, .y = 55 });
     try testing.expectEqual(Interaction{ .hovered = true, .clicked = true }, in.interaction(button.id));
     // Down and up in one frame: both.
@@ -314,7 +323,7 @@ test "while a widget is held, it keeps the pointer and nothing else is hovered" 
     const regions = [_]Region{ outer, button };
     _ = try step(&in, arena.allocator(), &regions, &.{}, null);
     _ = try step(&in, arena.allocator(), &regions, &.{ press(55, 55), .{ .pointer_motion = .{ .x = 5, .y = 5 } } }, null);
-    try testing.expectEqual(Interaction{ .pressed = true, .active = true }, in.interaction(button.id));
+    try testing.expectEqual(Interaction{ .pressed = true, .pressed_at = .{ .x = 55, .y = 55 }, .active = true }, in.interaction(button.id));
     try testing.expect(!in.interaction(outer.id).hovered);
     _ = try step(&in, arena.allocator(), &regions, &.{}, .{ .x = 5, .y = 5 });
     try testing.expect(in.interaction(button.id).active); // still held

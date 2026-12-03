@@ -130,6 +130,12 @@ pub const Frame = struct {
         return in.interaction(widget);
     }
 
+    /// How `widget` is being interacted with this frame, without
+    /// registering it (`interact` does both).
+    pub fn interaction(f: *const Frame, widget: Id) routing.Interaction {
+        return f.input.?.interaction(widget);
+    }
+
     /// The state of type `T` for widget `widget`, kept across frames as
     /// long as it is asked for every frame (see `Store.get`).
     pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {
