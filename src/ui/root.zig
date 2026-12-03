@@ -97,4 +97,5 @@ test {
     _ = @import("text/measure.zig");
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
+    _ = @import("render/damage.zig");
 }

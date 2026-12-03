@@ -27,8 +27,10 @@ The commands are a tagged union, `Command`:
 
 - `rect`: filled rectangle, its corners rounded by `radius` (a `Radii`: each corner on its own, or `.all(r)`).
 - `border`: an outline `width` pixels wide, drawn inside `rect`.
+- `shadow`: a blurred, optionally rounded rect (CSS `box-shadow`: `blur`, `spread`); draw it before its box.
 - `line`: a straight line of a given `width`.
-- `image`: premultiplied pixels copied unscaled at integer `(x, y)`. The slice is borrowed and must outlive rendering.
+- `image`: premultiplied pixels scaled into `rect` (`linear` or `nearest` filter). The slice is borrowed and must
+  outlive rendering.
 - `glyph`: one glyph of a font, with the pen at `x` on the baseline `y`.
 - `push_clip` / `pop_clip`: restrict later commands to a rectangle.
 
@@ -243,6 +245,22 @@ Inside the inner contour the windings `+1` and `−1` cancel and the sum is 0, s
 between the contours the sum is 1. Test `"border leaves the inside alone"`. If the inset leaves no area, only the
 outer contour is drawn, which fills the whole rect.
 
+### Shadows
+
+A `shadow` is a rounded rect, grown by `spread`, blurred with a Gaussian of sigma `blur / 2` (what CSS means by a blur
+radius). Blurring pixels would take a buffer and two passes; instead `drawShadow` works out each pixel's blurred
+coverage directly, with [Evan Wallace's method](https://madebyevan.com/shaders/fast-rounded-rectangle-shadows/):
+
+- Across x the blur is exact. One row of a rect, blurred, is the difference of two error functions at its ends
+  (`shadowRow`); within a corner's rows each end is pulled in along its own corner's circle (`inset`), so corners of
+  any size, even one as big as the box, keep their shape.
+- Down y it is summed: four rows spread over the 3 sigma around the pixel, each weighted by the Gaussian
+  (`shadowAt`). Past 3 sigma the Gaussian holds 0.3% of its weight, so the shadow stops there.
+
+`erf` is the Abramowitz and Stegun approximation 7.1.27 (error under 5·10⁻⁴). With no blur the shadow is just its rounded rect, drawn by the rasterizer. Tests: `"a shadow is
+solid inside, fades across its edge, and is gone past three sigma"`, `"rounded shadows fade at the corners"`, and the
+golden `software_shadows_corners`.
+
 ### Lines
 
 A `line` is a thin rectangle. `render` computes the unit vector perpendicular to the line, scaled to half the width
@@ -252,8 +270,19 @@ to 6).
 
 ### Images
 
-`image` blends each source pixel with `blendPremultiplied` into the clipped view. Fully transparent pixels are skipped,
-opaque ones copied.
+`image` blends pixels with `blendPremultiplied` into the clipped view. Fully transparent pixels are skipped, opaque ones
+copied.
+
+When `rect` is whole pixels and the image's own size, each image pixel is copied to one target pixel. Otherwise
+`drawScaled` visits the target pixels whose centers are inside `rect` and asks where that center falls in the image
+(`(x + 0.5 − rect.x) · width / rect.w`):
+
+- `nearest` takes the image pixel there: each pixel of a 2× pixel-art icon becomes a 2 × 2 block.
+- `linear` (bilinear) blends the four image pixels around it by distance, with pixel centers at whole numbers and the
+  edges repeated. A black-white pair stretched to four pixels gives 0, 25%, 75% and 100% white.
+
+Filtering mixes the stored values (premultiplied sRGB), the way most toolkits do; mixing in linear light would be
+truer to the eye.
 
 ## Clipping: views and the clip stack
 
@@ -272,6 +301,28 @@ saved clips (`max_clips = 64`):
 
 Since the view's origin is the clip's top-left, every command subtracts `clip.x0` and `clip.y0` from its target
 coordinates before drawing (`fillAligned`, `Shape.fill`, images, glyphs). Test `"clips nest and pop"`.
+
+## Dirty rectangles: `damage.zig`
+
+Most frames change little: a caret blinks, a scrollbar lights up under the pointer. `damage.diff` compares the new
+draw list with the last one, position by position. Where the command differs, or the clip it draws under does, both
+the old command's pixels and the new one's are damaged. `bounds` says how far each command reaches: its rect rounded
+outward, a line's ends padded by half its width, a shadow's rect plus spread plus 3 sigma, and a glyph's own outline box
+(from its `glyf` header, scaled, plus a pixel for anti-aliasing): combining marks reach well left of their pen. Test
+`"no command changes a pixel outside its damage bounds"` renders every kind of command, and glyphs from the bundled
+fonts that reach far, and checks nothing outside `bounds` changed. Images are compared by a hash of their pixels, so
+one rebuilt in the same memory with new contents still counts as changed. The result is one rectangle around all of
+it, clipped to the screen, or null when nothing changed.
+
+`renderArea` then draws the whole list clipped to that rectangle, so pixels outside keep what the buffer held, and
+the window reports only that rectangle to the compositor.
+
+The window has two buffers, and the one drawn now last showed the frame before the previous one. `damage.Tracker`
+keeps, for each buffer, what changed while the other was on screen (`owed`), and the buffer being drawn repaints that
+too. A new size (new buffers, empty) repaints everything in both, and so does a forced frame: the window says
+(`needsCommit`) when it has state only a present sends, like an acked configure or a new scale at the same pixel size.
+Test: `"each buffer repaints what changed since it
+was last drawn"`.
 
 ## Glyphs and the glyph cache
 
@@ -338,6 +389,13 @@ Each of these is marked `ponytail:` in the code, naming the limit and the upgrad
 - **Clips** (`software.render`): rounded to whole pixels. Anti-aliased clip edges would need a coverage mask per clip.
 - **Borders** (`software.render`): the whole rect area is rasterized, about 1.5 ms for a window-sized border; split
   into edge and corner strips if that shows up in profiles.
+- **Damage** (`damage.diff`): one rectangle around all changes, and commands are matched by position, so a command
+  inserted early damages everything after it. Keep a few rectangles, or match by widget, if far-apart changes repaint
+  too much.
+- **Image scaling** (`software.drawScaled`): filters premultiplied sRGB values, not linear light, and shrinking by
+  more than 2× skips image pixels (aliasing). Mipmaps when large images are drawn small.
+- **Shadows** (`software.drawShadow`): four samples down y. Close for blurry shapes; sample more if large blurs show
+  bands.
 - **Glyph cache** (`GlyphCache.get`): clears everything when the byte budget is full; switch to LRU if profiles show
   thrashing.
 - **PNG reader** (`png.decode`): reads only what `encode` writes (8-bit RGBA, no interlace, filter 0, stored blocks).
