@@ -82,8 +82,8 @@ A gigabyte line must not cost its length per frame or per key:
 
 Pixels are f32 when drawn, exact only up to 16M: at 17 px a line, a million lines. So zui's `Scroll` keeps its offset
 and content size in f64, and swala computes each row's y from line 0's (far above the view) in f64, converting only
-the result, a position within the view, to f32. Horizontal positions stay f32: columns past 16M can't be shown or
-clicked.
+the result, a position within the view, to f32. Horizontal positions stay f32: scrolled past 16M pixels, text is
+drawn and hit a few pixels off.
 
 ## Operations
 

@@ -113,7 +113,9 @@ pub const View = struct {
         /// f64: line 0 is far above the view in a file of millions of
         /// lines, and f32 is exact only to 16M; a row's y relative to the
         /// view is small again.
-        // ponytail: x stays f32: columns past 16M can't be shown.
+        // ponytail: x stays f32: scrolled past 16M pixels (some 2M
+        // columns), text is drawn and hit a few pixels off; x relative to
+        // the view, as for y, would fix it.
         text_x: f32 = 0,
         line0_y: f64 = 0,
         column_w: f32 = 0,
