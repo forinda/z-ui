@@ -9,12 +9,16 @@
 //! runs on either.
 //!
 //! There is one buffer, and it keeps what was drawn: each frame repaints
-//! only what changed (render/damage.zig), as on screen. Once its input runs
-//! out, `wait` closes the window: `Ui.run` on a headless window builds the
-//! frames its injected events call for, then returns.
-// ponytail: no time passes, so key repeat, caret blink and animations
-// (frames that ask for a redraw) stop at the first wait; a clock to step
-// comes with timers.
+//! only what changed (render/damage.zig), as on screen.
+//!
+//! Time passes only when the caller says: `advance(ms)` lets the clock run
+//! that far. `wait` jumps to the next thing due within that budget (a held
+//! key's next repeat, the next frame callback `frame_ms` after a present)
+//! and makes it happen. When nothing more is due before the budget ends,
+//! the clock moves to its end and `wait` closes the window: `Ui.run` on a
+//! headless window builds the frames that the injected events and the
+//! time given call for, then returns. Runs are deterministic: the same
+//! input and steps give the same frames.
 
 const std = @import("std");
 const event = @import("../event.zig");
@@ -40,6 +44,23 @@ cursor: Cursor = .default,
 /// New pixels since the last `present` (a resize): the next frame must
 /// paint all of them, even if it draws the same as the last.
 fresh: bool = false,
+/// Milliseconds since `open`, and how far `wait` may take it.
+clock: i64 = 0,
+until: i64 = 0,
+/// Frame pacing: after a present, the next frame may be drawn this much
+/// later (a 60 Hz display).
+frame_ms: i64 = 16,
+/// When the frame callback of the last present fires; null when none is
+/// pending (`canDraw`).
+frame_due: ?i64 = null,
+/// Held key repeats: per second (0: none), and the wait before the first
+/// (ms), as a compositor's repeat_info gives them.
+repeat_rate: i32 = 25,
+repeat_delay: i32 = 600,
+/// The key held (`pressKey`), its text, and when it repeats next.
+held: ?Event.Key = null,
+held_text: Event.Text = .init(""),
+next_repeat: i64 = 0,
 /// Frames presented, and the area the last one changed (null: all).
 presented: u64 = 0,
 damage: ?Area = null,
@@ -106,10 +127,46 @@ pub fn nextEvent(w: *Window) ?Event {
     return w.events.pop();
 }
 
-/// Always ready: nothing paces a window nobody sees.
+/// Lets the clock run `ms` further (on top of what `wait` hasn't used).
+pub fn advance(w: *Window, ms: i64) void {
+    // Half the range: clock + any interval below can't saturate, and a
+    // saturated clock would make the same moment due again and again.
+    w.until = @min(w.until +| @max(0, ms), std.math.maxInt(i64) / 2);
+}
+
+/// Presses `k` (and types `text`, if not empty) and holds it: after
+/// `repeat_delay` it repeats `repeat_rate` times a second, with its text,
+/// until `releaseKey`.
+pub fn pressKey(w: *Window, k: Event.Key, text: []const u8) void {
+    var down = k;
+    down.pressed = true;
+    down.repeat = false;
+    w.held = down;
+    w.held_text = .init(text);
+    w.next_repeat = w.clock + std.math.clamp(w.repeat_delay, 0, 60_000);
+    w.pressed();
+}
+
+/// Queues the held key (and its text) as pressed, `repeat` set from the
+/// second time on.
+fn pressed(w: *Window) void {
+    const k = w.held orelse return;
+    w.events.push(.{ .key = k });
+    if (w.held_text.len > 0) w.events.push(.{ .text = w.held_text });
+}
+
+/// Releases the held key.
+pub fn releaseKey(w: *Window) void {
+    var up = w.held orelse return;
+    up.pressed = false;
+    up.repeat = false;
+    w.events.push(.{ .key = up });
+    w.held = null;
+}
+
+/// False while the last present's frame callback is pending.
 pub fn canDraw(w: *const Window) bool {
-    _ = w;
-    return true;
+    return w.frame_due == null;
 }
 
 /// The buffer to draw into, holding the last frame.
@@ -120,6 +177,7 @@ pub fn frame(w: *Window) Error!Frame {
 /// Records the frame as shown.
 pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
     _ = f; // drawn in place: the frame's pixels are the window's
+    w.askFrame();
     w.presented += 1;
     w.fresh = false;
     w.damage = damage;
@@ -135,16 +193,49 @@ pub fn needsCommit(w: *const Window) bool {
     return w.fresh;
 }
 
-/// Nothing to wait for.
+/// Waits for the next frame without showing anything new.
 pub fn requestFrame(w: *Window) Error!void {
-    _ = w;
+    w.askFrame();
 }
 
-/// No more input will come: queues `close`, so the app's loop ends.
-/// Returns true (an event arrived).
+fn askFrame(w: *Window) void {
+    // At least 1 ms: a callback due now would let `wait` fire forever
+    // without the clock moving.
+    if (w.frame_due == null) w.frame_due = w.clock + std.math.clamp(w.frame_ms, 1, 1000);
+}
+
+/// Moves the clock to the next thing due within the time given
+/// (`advance`), at most `timeout_ms` on, and makes it happen: a key
+/// repeat, a frame callback. With nothing due in time, the clock moves to
+/// the end of what was given and the window closes: no more input will
+/// come. Returns true when an event or a frame callback arrived.
+// ponytail: the time between two runs is idle, so a pending frame
+// callback fires when the budget ends (a real compositor fires it while
+// the app sleeps).
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
-    _ = timeout_ms;
-    if (w.events.len == 0) w.events.push(.close);
+    if (w.events.len > 0) return true;
+    const limit = if (timeout_ms) |t| @min(w.until, w.clock +| @max(0, t)) else w.until;
+    var due: ?i64 = w.frame_due;
+    if (w.held != null and w.repeat_rate > 0) {
+        due = if (due) |d| @min(d, w.next_repeat) else w.next_repeat;
+    }
+    if (due) |d| if (d <= limit) {
+        w.clock = @max(w.clock, d);
+        if (w.frame_due) |f| if (f <= w.clock) {
+            w.frame_due = null;
+        };
+        if (w.held != null and w.repeat_rate > 0 and w.next_repeat <= w.clock) {
+            w.held.?.repeat = true;
+            w.pressed();
+            // One repeat however late, as on Wayland.
+            w.next_repeat = w.clock + @max(1, @divTrunc(1000, w.repeat_rate));
+        }
+        return true;
+    };
+    w.clock = @max(w.clock, limit);
+    if (timeout_ms != null and limit < w.until) return false; // timed out
+    w.frame_due = null;
+    w.events.push(.close);
     return true;
 }
 
@@ -192,4 +283,80 @@ test "waiting with no input left closes the window" {
     _ = w.nextEvent();
     try testing.expect(try w.wait(null));
     try testing.expectEqual(Event.close, w.nextEvent().?);
+}
+
+test "time passes only when given: a held key repeats after the delay, at the rate" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    _ = w.nextEvent();
+    w.repeat_rate = 25; // every 40 ms
+    w.repeat_delay = 600;
+    const a: Event.Key = .{ .key = .unknown, .code = 30, .pressed = true };
+    w.pressKey(a, "a");
+    try testing.expectEqual(Event{ .key = a }, w.nextEvent().?);
+    try testing.expectEqualStrings("a", w.nextEvent().?.text.slice());
+    try testing.expect(try w.wait(null)); // no time given: closes at once
+    try testing.expectEqual(Event.close, w.nextEvent().?);
+    try testing.expectEqual(0, w.clock);
+
+    w.advance(700);
+    var repeats: usize = 0;
+    while (true) {
+        _ = try w.wait(null);
+        const e = w.nextEvent().?;
+        if (e == .close) break;
+        if (e == .key) {
+            try testing.expect(e.key.repeat and e.key.pressed);
+            repeats += 1;
+        }
+    }
+    try testing.expectEqual(3, repeats); // at 600, 640 and 680
+    try testing.expectEqual(700, w.clock);
+
+    w.releaseKey();
+    try testing.expectEqual(Event{ .key = .{ .code = 30, .pressed = false } }, w.nextEvent().?);
+    w.advance(1000);
+    _ = try w.wait(null);
+    try testing.expectEqual(Event.close, w.nextEvent().?); // released: no more repeats
+}
+
+test "a present makes the next frame wait for its callback, frame_ms later" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    _ = w.nextEvent();
+    try w.present(try w.frame(), null);
+    try testing.expect(!w.canDraw());
+    w.advance(20);
+    try testing.expect(try w.wait(null));
+    try testing.expect(w.canDraw());
+    try testing.expectEqual(16, w.clock);
+    try testing.expectEqual(null, w.nextEvent()); // a callback isn't an event
+    try w.requestFrame();
+    try testing.expect(!w.canDraw());
+    _ = try w.wait(null); // due at 32, past the budget: close at 20
+    try testing.expectEqual(Event.close, w.nextEvent().?);
+    try testing.expectEqual(20, w.clock);
+    try testing.expect(w.canDraw()); // idle time: the callback came while paused
+}
+
+test "odd settings can't stop the clock: zero frame time, endless budgets" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    _ = w.nextEvent();
+    w.frame_ms = 0;
+    w.advance(std.math.maxInt(i64));
+    w.advance(std.math.maxInt(i64));
+    try w.present(try w.frame(), null);
+    _ = try w.wait(null);
+    try testing.expect(w.clock > 0); // the callback came later, not now
+    w.repeat_rate = std.math.maxInt(i32);
+    w.repeat_delay = -5;
+    w.pressKey(.{ .code = 1, .pressed = true }, "");
+    _ = w.nextEvent();
+    const before = w.clock;
+    for (0..2) |_| { // as Ui.run does: wait, then take what arrived
+        _ = try w.wait(null);
+        while (w.nextEvent()) |_| {}
+    }
+    try testing.expect(w.clock > before);
 }

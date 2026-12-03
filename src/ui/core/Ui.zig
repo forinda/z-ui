@@ -613,3 +613,29 @@ test "run keeps the last built frame's semantic tree" {
     try testing.expectEqualStrings("hello", ui.semantics[0].label);
     try testing.expectEqual(8, ui.semantics[0].bounds.w);
 }
+
+test "an animation on a headless window draws one frame per frame_ms of time given" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.events) |e| if (e == .close) return;
+            app.frames += 1;
+            f.redraw = true; // animating: a new frame every refresh
+            const x: f32 = @floatFromInt(app.frames % 4);
+            try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    w.advance(80);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(6, app.frames); // at 0, 16, 32, 48, 64 and 80
+    try testing.expectEqual(80, w.clock);
+    w.advance(32);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(9, app.frames); // at 80 (after the pause), 96 and 112
+}
