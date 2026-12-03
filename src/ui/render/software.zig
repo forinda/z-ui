@@ -12,6 +12,7 @@
 const std = @import("std");
 const Bitmap = @import("Bitmap.zig");
 const Rasterizer = @import("Rasterizer.zig");
+const damage = @import("damage.zig");
 const DrawList = @import("DrawList.zig");
 const Color = @import("color.zig").Color;
 const GlyphCache = @import("../font/GlyphCache.zig");
@@ -26,10 +27,23 @@ const max_clips = 64;
 /// Draws `cmds` onto `target`. `r` is scratch for shapes; glyph commands
 /// look their font ids up in `glyphs`. Every push_clip needs a pop_clip.
 pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
+    try renderArea(gpa, cmds, target, .{ .x0 = 0, .y0 = 0, .x1 = target.width, .y1 = target.height }, r, glyphs);
+}
+
+/// Like `render`, but changes only the pixels in `area` (the damage
+/// from `damage.diff`): everything draws clipped to it.
+pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
     var stack: [max_clips]Clip = undefined;
     var depth: usize = 0;
-    var clip: Clip = .{ .x0 = 0, .y0 = 0, .x1 = target.width, .y1 = target.height };
-    var view = target.*;
+    var clip: Clip = .{
+        .x0 = std.math.clamp(area.x0, 0, target.width),
+        .y0 = std.math.clamp(area.y0, 0, target.height),
+        .x1 = std.math.clamp(area.x1, 0, target.width),
+        .y1 = std.math.clamp(area.y1, 0, target.height),
+    };
+    clip.x1 = @max(clip.x0, clip.x1);
+    clip.y1 = @max(clip.y0, clip.y1);
+    var view = target.view(clip.x0, clip.y0, clip.x1, clip.y1);
     for (cmds) |cmd| switch (cmd) {
         .push_clip => |rc| {
             if (depth == max_clips) return error.UnbalancedClip;
@@ -728,4 +742,30 @@ test "images shrink, and draw only the pixels whose centers they cover" {
     // Empty images draw nothing.
     const none = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .width = 0, .height = 0, .pixels = &.{} } }});
     try testing.expectEqual(black, at(none, 0, 0));
+}
+
+test "rendering an area leaves the pixels outside it alone" {
+    var px: [W * W]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const all: DrawList.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    try renderArea(testing.allocator, &.{
+        .{ .push_clip = .{ .x = 0, .y = 0, .w = 6, .h = 8 } },
+        .{ .rect = .{ .rect = all, .color = white } },
+        .pop_clip,
+    }, &b, .{ .x0 = 2, .y0 = 1, .x1 = 8, .y1 = 3 }, &r, &cache);
+    try testing.expectEqualStrings(
+        "........\n" ++
+            "..####..\n" ++
+            "..####..\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n",
+        &rows(px),
+    );
 }

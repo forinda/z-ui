@@ -62,6 +62,8 @@ pub const Command = union(enum) {
     /// Premultiplied ARGB pixels (Bitmap layout), `width` × `height`,
     /// scaled to fill `rect`: it draws the pixels whose centers `rect`
     /// covers. Borrowed: must stay alive until the list is rendered.
+    /// Change pixels by passing a new slice: damage tracking compares the
+    /// slice, not its contents.
     image: struct { rect: Rect, width: usize, height: usize, pixels: []const u32, filter: Filter = .linear },
     /// One glyph, pen at x on the baseline y. Font ids come from the
     /// renderer's GlyphCache.
