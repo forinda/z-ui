@@ -22,11 +22,11 @@
 //!   registration order, unless the focused widget keeps Tab;
 //! - for each scroll event, the topmost scroll region under the pointer.
 //!
-//! Lookups that need a sense (scroll, focus) pass through regions without
-//! it: a wheel over a button in a scroll view scrolls the view.
-//! ponytail: that also passes through an overlay (a popup over a scroll
-//! view scrolls the view beneath); give regions their parent scope and
-//! pass through to ancestors only, once overlays exist.
+//! Lookups that need a sense (click, scroll, focus) pass down through
+//! regions without it: a wheel over a button in a scroll view scrolls the
+//! view. A region with `block` stops them: a popup over a scroll view
+//! keeps the wheel from the view beneath, a panel over a text field keeps
+//! a press from focusing it.
 
 const std = @import("std");
 const Ui = @import("Ui.zig");
@@ -43,10 +43,19 @@ pub const Sense = struct {
     /// Keeps Tab while focused (a text editor indents with it) instead of
     /// letting it move focus.
     tab: bool = false,
+    /// Hides what's beneath from clicks, scrolls and focus, even those it
+    /// doesn't take itself: for overlays (popups, menus, dialogs).
+    /// Without it, a region passes what it doesn't sense to the regions
+    /// beneath (a wheel over a button in a scroll view scrolls the view).
+    block: bool = false,
 };
 
 /// An interactive widget's area, in pixels.
-pub const Region = struct { id: Id, rect: Rect, sense: Sense };
+pub const Region = struct {
+    id: Id,
+    rect: Rect,
+    sense: Sense,
+};
 
 /// How one widget is being interacted with this frame.
 pub const Interaction = struct {
@@ -186,17 +195,20 @@ pub const Input = struct {
         return q;
     }
 
-    /// The topmost region at `p` that senses `sense` (any, for null).
+    /// The topmost region at `p` that senses `sense` (any, for null),
+    /// passing down through regions without it until one that blocks.
     fn topmost(in: *const Input, p: ?Event.Point, sense: ?std.meta.FieldEnum(Sense)) Id {
         const q = p orelse return .none;
         var i = in.regions.items.len;
         while (i > 0) {
             i -= 1;
             const r = in.regions.items[i];
+            if (!contains(r.rect, q)) continue;
             const senses = if (sense) |which| switch (which) {
                 inline else => |field| @field(r.sense, @tagName(field)),
             } else true;
-            if (senses and contains(r.rect, q)) return r.id;
+            if (senses) return r.id;
+            if (r.sense.block) return .none;
         }
         return .none;
     }
@@ -468,4 +480,47 @@ test "Tab with one focusable widget stays, with none does nothing; a widget can 
     _ = try step(&in, arena.allocator(), &regions, &.{}, null);
     _ = try step(&in, arena.allocator(), &regions, &.{ press(25, 5), release(25, 5), plain_tab }, null);
     try testing.expectEqual(testId(12), in.focused);
+}
+
+test "an overlay stops scrolls and focus from reaching what's beneath it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    // A popup over the scroll view and over a text field, built after
+    // them; a button inside the popup, built after it.
+    const field = focusable(11, 70);
+    const popup: Region = .{ .id = testId(20), .rect = .{ .x = 40, .y = 0, .w = 50, .h = 50 }, .sense = .{ .click = true, .block = true } };
+    const in_popup: Region = .{ .id = testId(21), .rect = .{ .x = 45, .y = 5, .w = 10, .h = 10 }, .sense = .{ .click = true } };
+    const regions = [_]Region{ outer, field, popup, in_popup };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    const targets = try step(&in, arena.allocator(), &regions, &.{
+        wheel, // at (60, 20): over the popup, not the view beneath
+        .{ .pointer_motion = .{ .x = 50, .y = 10 } },
+        wheel, // over the popup's button: passes down to the popup, which blocks
+        .{ .pointer_motion = .{ .x = 20, .y = 70 } },
+        wheel, // beside the popup: the view
+    }, .{ .x = 60, .y = 20 });
+    try testing.expectEqualSlices(Id, &.{ .none, .none, .none, .none, outer.id }, targets);
+    // Pressing the popup over the field doesn't focus the field.
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(75, 5), release(75, 5) }, null);
+    try testing.expectEqual(Id.none, in.focused);
+}
+
+test "scroll and focus pass down through nested regions that lack them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    // A text field in a row in a list: the field takes focus, the list
+    // scrolls; the row senses only clicks.
+    const list: Region = .{ .id = testId(30), .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .sense = .{ .scroll = true } };
+    const row: Region = .{ .id = testId(31), .rect = .{ .x = 0, .y = 0, .w = 100, .h = 20 }, .sense = .{ .click = true } };
+    const field: Region = .{ .id = testId(32), .rect = .{ .x = 50, .y = 0, .w = 40, .h = 20 }, .sense = .{ .click = true, .focus = true } };
+    const label: Region = .{ .id = testId(33), .rect = .{ .x = 55, .y = 5, .w = 10, .h = 10 }, .sense = .{} };
+    const regions = [_]Region{ list, row, field, label };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    const targets = try step(&in, arena.allocator(), &regions, &.{ wheel, press(60, 10), release(60, 10) }, .{ .x = 60, .y = 10 });
+    try testing.expectEqualSlices(Id, &.{ list.id, .none, .none }, targets);
+    try testing.expectEqual(field.id, in.focused); // pressed on its label
 }

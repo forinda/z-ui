@@ -491,3 +491,26 @@ test "scrollbars describe themselves: which axis, where it is, and whether it's 
     f = try frameWithBars(&ui, &s, barBounds(100, 50), &.{}); // fits: no bars, no nodes
     try testing.expectEqual(0, f.semantics.nodes.items.len);
 }
+
+test "a wheel over a button drawn in the view scrolls the view, scopes or not" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var s: Scroll = .{};
+    const b = bounds(100, 500);
+    const btn: Rect = .{ .x = 20, .y = 20, .w = 20, .h = 20 };
+    for (0..2) |_| {
+        var f = try ui.begin(200, 200, 1);
+        try s.update(&f, testId(1), b);
+        _ = try f.interact(testId(2), btn, .{ .click = true }); // no pushId
+        try f.pushId(testId(9)); // a keyed row: a scope, not a region
+        _ = try f.interact(testId(3), .{ .x = 50, .y = 20, .w = 20, .h = 20 }, .{ .click = true });
+        f.popId();
+        ui.addEvent(.{ .pointer_enter = .{ .x = 25, .y = 25 } });
+    }
+    ui.addEvent(.{ .scroll = .{ .x = 0, .y = 0, .steps_y = 1, .source = .wheel } });
+    ui.addEvent(.{ .pointer_motion = .{ .x = 55, .y = 25 } });
+    ui.addEvent(.{ .scroll = .{ .x = 0, .y = 0, .steps_y = 1, .source = .wheel } });
+    var f = try ui.begin(200, 200, 1);
+    try s.update(&f, testId(1), b);
+    try testing.expectEqual(2 * b.step, s.y);
+}
