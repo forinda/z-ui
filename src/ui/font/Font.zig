@@ -47,6 +47,7 @@ pub const Tables = struct {
     kern: ?[]const u8 = null,
     gpos: ?[]const u8 = null,
     gsub: ?[]const u8 = null,
+    gdef: ?[]const u8 = null,
     /// Family and style names; read with `names.zig`.
     name: ?[]const u8 = null,
 };
@@ -147,6 +148,7 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
             .kern = findTable(data, dir, "kern"),
             .gpos = findTable(data, dir, "GPOS"),
             .gsub = findTable(data, dir, "GSUB"),
+            .gdef = findTable(data, dir, "GDEF"),
             .name = findTable(data, dir, "name"),
         },
     };

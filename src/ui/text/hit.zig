@@ -10,6 +10,9 @@
 //! https://www.unicode.org/reports/tr29/): a caret never goes between an
 //! "e" and its combining accent, or inside an emoji sequence. A cluster
 //! spans from its first glyph's x to the next cluster's (or the run's end).
+//! A ligature (one glyph for several characters, see font/gsub.zig)
+//! has its width split evenly between the clusters it covers, so carets
+//! go between the characters it joins.
 // ponytail: left to right only; bidirectional text (UAX #9) makes one
 // byte two caret positions and a selection several spans.
 
@@ -25,7 +28,7 @@ pub fn caretX(run: *const Run, text: []const u8, at: usize) f32 {
     var it: grapheme.Iterator = .{ .bytes = text };
     var start: usize = 0;
     while (it.next()) |_| {
-        if (at < it.i) return xOf(run, start);
+        if (at < it.i) return xOf(run, text, start);
         start = it.i;
     }
     return run.width;
@@ -38,7 +41,7 @@ pub fn hit(run: *const Run, text: []const u8, x: f32) usize {
     var start: usize = 0;
     var x0: f32 = 0;
     while (it.next()) |_| {
-        const x1 = xOf(run, it.i);
+        const x1 = xOf(run, text, it.i);
         if (x < (x0 + x1) / 2) return start;
         start = it.i;
         x0 = x1;
@@ -54,17 +57,36 @@ pub fn selection(run: *const Run, text: []const u8, a: usize, b: usize) Span {
     return .{ .x0 = caretX(run, text, @min(a, b)), .x1 = caretX(run, text, @max(a, b)) };
 }
 
-/// The x of the first glyph at or after byte `byte`; the run's width when
-/// none is. Glyphs are in byte order, so a binary search finds it.
-fn xOf(run: *const Run, byte: usize) f32 {
-    const Ctx = struct {
-        fn before(b: usize, g: Glyph) std.math.Order {
-            return std.math.order(b, g.byte);
-        }
-    };
+/// The x of a caret before `byte`: the first glyph at it. Inside a
+/// ligature (a glyph covering several characters), the ligature's width
+/// split evenly between the grapheme clusters it covers. The run's width
+/// past the last glyph. Glyphs are in byte order, so a binary search
+/// finds them.
+fn xOf(run: *const Run, text: []const u8, byte: usize) f32 {
     const i = std.sort.lowerBound(Glyph, run.glyphs, byte, Ctx.before);
-    return if (i < run.glyphs.len) run.glyphs[i].x else run.width;
+    const x1 = if (i < run.glyphs.len) run.glyphs[i].x else run.width;
+    if (i == 0 or (i < run.glyphs.len and run.glyphs[i].byte == byte)) return x1;
+    // `byte` falls inside the cluster of glyph i - 1, from `start` up to
+    // the next glyph's byte (or the text's end).
+    const start: usize = run.glyphs[i - 1].byte;
+    const end: usize = if (i < run.glyphs.len) run.glyphs[i].byte else @min(run.len, text.len);
+    if (byte >= end or start >= end) return x1;
+    const x0 = run.glyphs[std.sort.lowerBound(Glyph, run.glyphs, start, Ctx.before)].x;
+    var it: grapheme.Iterator = .{ .bytes = text[start..end] };
+    var before: f32 = 0;
+    var total: f32 = 0;
+    while (it.next()) |_| {
+        total += 1;
+        if (start + it.i <= byte) before += 1;
+    }
+    return x0 + (x1 - x0) * before / total;
 }
+
+const Ctx = struct {
+    fn before(b: usize, g: Glyph) std.math.Order {
+        return std.math.order(b, g.byte);
+    }
+};
 
 const testing = std.testing;
 const Font = @import("../font/Font.zig");
@@ -125,4 +147,20 @@ test "empty and malformed text" {
     defer testing.allocator.free(bad.glyphs);
     try testing.expectEqual(11, caretX(&bad, "A\xff\xfeB", 2));
     try testing.expectEqual(3, hit(&bad, "A\xff\xfeB", 15));
+}
+
+test "a ligature covering several characters: carets inside it split its width" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    // Inter draws "->" as one glyph.
+    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "->x", 20);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    const w = run.glyphs[0].advance;
+    try testing.expectEqual(0, caretX(&run, "->x", 0));
+    try testing.expectEqual(w / 2, caretX(&run, "->x", 1));
+    try testing.expectEqual(w, caretX(&run, "->x", 2));
+    try testing.expectEqual(1, hit(&run, "->x", w / 2 + 0.1));
+    try testing.expectEqual(0, hit(&run, "->x", w / 4 - 0.1));
+    try testing.expectEqual(2, hit(&run, "->x", w * 3 / 4 + 0.1));
+    try testing.expectEqual(Span{ .x0 = w / 2, .x1 = w }, selection(&run, "->x", 1, 2));
 }

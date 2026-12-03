@@ -12,18 +12,22 @@
 //! frame after frame. A run not asked for during a frame is dropped when
 //! the next frame begins, like widget state (core/store.zig).
 //!
-//! Shaping here is per code point, as in measure.zig: one glyph per code
-//! point, advances from hmtx, kerned with the next glyph: a glyph's
-//! `advance` includes its kerning, so the next glyph starts where its box
-//! ends (carets and hit testing need no more).
-// ponytail: no ligatures or complex scripts (GSUB); shaping proper fills
-// the same `Run` later (E3 shaping story).
+//! Shaping: each code point's glyph from the first face that has it, then
+//! each face's stretch of glyphs through its substitutions (GSUB:
+//! ligatures, contextual alternates; see font/gsub.zig), then advances
+//! from hmtx, kerned with the next glyph: a glyph's `advance` includes
+//! its kerning, so the next glyph starts where its box ends. A ligature
+//! keeps the byte of its first character; hit.zig splits its width
+//! between the characters it covers.
+// ponytail: no complex scripts (reordering, positioning marks: GPOS mark
+// attachment); shaping proper fills the same `Run` later (E3).
 
 const std = @import("std");
 const DrawList = @import("../render/DrawList.zig");
 const Color = @import("../render/color.zig").Color;
 const measure = @import("measure.zig");
 const utf8 = @import("utf8.zig");
+const gsub = @import("../font/gsub.zig");
 const Face = measure.Face;
 const compact = @import("../hash_map.zig").compact;
 
@@ -59,23 +63,38 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
     const text = all[0..@min(all.len, std.math.maxInt(u32))];
     var glyphs: std.ArrayList(Glyph) = .empty;
     errdefer glyphs.deinit(gpa);
+    var stretch: std.ArrayList(gsub.Item) = .empty;
+    defer stretch.deinit(gpa);
     var pen: f32 = 0;
     var prev: Face = undefined; // the last glyph's face
     var at: usize = 0;
     while (at < text.len) {
+        // A stretch of code points whose glyphs come from one face.
         const d = utf8.decode(text[at..]);
         const f, const g = measure.pick(faces, d.cp);
-        if (glyphs.items.len > 0) {
-            const last = &glyphs.items[glyphs.items.len - 1];
-            const k = measure.kern(prev, last.glyph, f, g, size);
-            last.advance += k;
-            pen += k;
-        }
-        prev = f;
-        const adv = measure.advance(f.font, g, size);
-        try glyphs.append(gpa, .{ .font = f.id, .glyph = g, .x = pen, .advance = adv, .byte = @intCast(at) });
-        pen += adv;
+        stretch.clearRetainingCapacity();
+        try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at) });
         at += d.len;
+        while (at < text.len) {
+            const e = utf8.decode(text[at..]);
+            const f2, const g2 = measure.pick(faces, e.cp);
+            if (f2.id != f.id) break;
+            try stretch.append(gpa, .{ .glyph = g2, .byte = @intCast(at) });
+            at += e.len;
+        }
+        try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures });
+        for (stretch.items) |item| {
+            if (glyphs.items.len > 0) {
+                const last = &glyphs.items[glyphs.items.len - 1];
+                const k = measure.kern(prev, last.glyph, f, item.glyph, size);
+                last.advance += k;
+                pen += k;
+            }
+            prev = f;
+            const adv = measure.advance(f.font, item.glyph, size);
+            try glyphs.append(gpa, .{ .font = f.id, .glyph = item.glyph, .x = pen, .advance = adv, .byte = item.byte });
+            pen += adv;
+        }
     }
     return .{ .glyphs = try glyphs.toOwnedSlice(gpa), .width = pen, .size = size, .len = @intCast(text.len) };
 }
@@ -153,7 +172,10 @@ pub const Cache = struct {
     /// text.
     pub fn get(c: *Cache, faces: []const Face, text: []const u8, size: f32) error{OutOfMemory}!*const Run {
         var ids = std.hash.Wyhash.init(0);
-        for (faces) |f| ids.update(std.mem.asBytes(&f.id));
+        for (faces) |f| {
+            ids.update(std.mem.asBytes(&f.id));
+            ids.update(&.{@intFromBool(f.ligatures)});
+        }
         const key: Key = .{ .text = text, .size = @bitCast(size), .faces = ids.final() };
         const slot = try c.map.getOrPut(c.gpa, key);
         if (slot.found_existing) {
@@ -325,4 +347,43 @@ test "a kerned pair: the first glyph's advance takes the kerning, so carets and 
     try testing.expectEqual(measure.advance(&sans, run.glyphs[0].glyph, 20) + k, run.glyphs[0].advance);
     try testing.expectEqual(run.glyphs[0].advance, run.glyphs[1].x);
     try testing.expectEqual(measure.width(&faces, "AV", 20), run.width);
+}
+
+test "code ligatures: JetBrains Mono's arrow keeps a glyph per character; off when the face says so" {
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const run = try shape(testing.allocator, &.{.{ .font = &mono, .id = 0 }}, "a->b", 20);
+    defer testing.allocator.free(run.glyphs);
+    // Glyphs from hb-shape on the bundled font: a, spacer, arrow, b.
+    try testing.expectEqual(4, run.glyphs.len);
+    for (run.glyphs, [_]u16{ 189, 1742, 881, 214 }, [_]u32{ 0, 1, 2, 3 }) |g, want, byte| {
+        try testing.expectEqual(want, g.glyph);
+        try testing.expectEqual(byte, g.byte);
+        try testing.expectEqual(12, g.advance); // monospaced, ligature or not
+    }
+    const plain = try shape(testing.allocator, &.{.{ .font = &mono, .id = 0, .ligatures = false }}, "->", 20);
+    defer testing.allocator.free(plain.glyphs);
+    try testing.expectEqual(mono.glyphIndex('-'), plain.glyphs[0].glyph);
+    try testing.expectEqual(mono.glyphIndex('>'), plain.glyphs[1].glyph);
+}
+
+test "the cache keeps runs with and without ligatures apart" {
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    var cache: Cache = .init(testing.allocator);
+    defer cache.deinit();
+    const on = try cache.get(&.{.{ .font = &mono, .id = 0 }}, "->", 20);
+    const off = try cache.get(&.{.{ .font = &mono, .id = 0, .ligatures = false }}, "->", 20);
+    try testing.expect(on.glyphs[1].glyph != off.glyphs[1].glyph);
+}
+
+test "substitution happens within each face's stretch of text" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const test_face = try Font.parse(try t.build(false));
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    // 'A' comes from the test font, the arrow from JetBrains Mono.
+    const run = try shape(testing.allocator, &.{ .{ .font = &test_face, .id = 1 }, .{ .font = &mono, .id = 2 } }, "A->", 20);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(1, run.glyphs[0].font);
+    try testing.expectEqual(1742, run.glyphs[1].glyph);
+    try testing.expectEqual(881, run.glyphs[2].glyph);
 }

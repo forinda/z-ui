@@ -29,6 +29,11 @@
 
 const std = @import("std");
 const Font = @import("Font.zig");
+const otl = @import("otl.zig");
+const coverageIndex = otl.coverageIndex;
+const classOf = otl.classOf;
+const sub = otl.sub;
+const be = otl.be;
 
 /// The x advance change between `left` and `right` side by side in `f`,
 /// in font units: negative pulls `right` closer.
@@ -146,64 +151,6 @@ fn xAdvance(bytes: []const u8, at: usize, format: u16) ?i32 {
     return if (be(i16, bytes, at + 2 * @as(usize, @popCount(format & 0x3)))) |v| v else null;
 }
 
-/// `glyph`'s index in a coverage table, null when not covered.
-fn coverageIndex(table: []const u8, glyph: u16) ?u16 {
-    const format = be(u16, table, 0) orelse return null;
-    const n = be(u16, table, 2) orelse return null;
-    var lo: usize = 0;
-    var hi: usize = n;
-    switch (format) {
-        1 => while (lo < hi) { // sorted glyphs
-            const mid = (lo + hi) / 2;
-            const g = be(u16, table, 4 + 2 * mid) orelse return null;
-            if (g == glyph) return @intCast(mid);
-            if (g < glyph) lo = mid + 1 else hi = mid;
-        },
-        2 => while (lo < hi) { // sorted ranges: start, end, first index
-            const mid = (lo + hi) / 2;
-            const at = 4 + 6 * mid;
-            const first = be(u16, table, at) orelse return null;
-            const last = be(u16, table, at + 2) orelse return null;
-            if (glyph < first) {
-                hi = mid;
-            } else if (glyph > last) {
-                lo = mid + 1;
-            } else return std.math.add(u16, be(u16, table, at + 4) orelse return null, glyph - first) catch null;
-        },
-        else => {},
-    }
-    return null;
-}
-
-/// `glyph`'s class in a class definition table; 0 when not listed.
-fn classOf(table: []const u8, glyph: u16) u16 {
-    switch (be(u16, table, 0) orelse return 0) {
-        1 => { // a run of classes from a start glyph
-            const first = be(u16, table, 2) orelse return 0;
-            const n = be(u16, table, 4) orelse return 0;
-            if (glyph < first or glyph - first >= n) return 0;
-            return be(u16, table, 6 + 2 * @as(usize, glyph - first)) orelse 0;
-        },
-        2 => { // sorted ranges: start, end, class
-            var lo: usize = 0;
-            var hi: usize = be(u16, table, 2) orelse return 0;
-            while (lo < hi) {
-                const mid = (lo + hi) / 2;
-                const at = 4 + 6 * mid;
-                const first = be(u16, table, at) orelse return 0;
-                const last = be(u16, table, at + 2) orelse return 0;
-                if (glyph < first) {
-                    hi = mid;
-                } else if (glyph > last) {
-                    lo = mid + 1;
-                } else return be(u16, table, at + 4) orelse 0;
-            }
-            return 0;
-        },
-        else => return 0,
-    }
-}
-
 /// `kern` table kerning (version 0, format 0, horizontal subtables).
 fn kernTable(table: []const u8, left: u16, right: u16) i32 {
     if (be(u16, table, 0) != 0) return 0; // Apple's version 1 is a u32 1.0
@@ -238,18 +185,6 @@ fn kernTable(table: []const u8, left: u16, right: u16) i32 {
         at += if (horizontal and coverage >> 8 == 0) @max(len, 14 + 6 * @as(usize, n)) else len;
     }
     return total;
-}
-
-/// `bytes[off..]`, null when `off` is past the end.
-fn sub(bytes: []const u8, base: usize, off: usize) ?[]const u8 {
-    const at = std.math.add(usize, base, off) catch return null;
-    if (at > bytes.len) return null;
-    return bytes[at..];
-}
-
-fn be(comptime T: type, bytes: []const u8, off: usize) ?T {
-    if (off > bytes.len or bytes.len - off < @sizeOf(T)) return null;
-    return std.mem.readInt(T, bytes[off..][0..@sizeOf(T)], .big);
 }
 
 const testing = std.testing;
