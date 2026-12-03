@@ -117,7 +117,6 @@ pool: Pool = .{},
 buffers: [2]Buffer = .{ .{}, .{} },
 /// Set once the compositor sent xdg_surface.configure and we acked it.
 configured: bool = false,
-/// The user asked to close the window (xdg_toplevel.close).
 /// Input and window events not handled yet (`nextEvent`).
 events: event.Queue = .{},
 /// Size of the last resize event queued.
