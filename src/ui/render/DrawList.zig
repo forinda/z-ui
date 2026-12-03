@@ -22,7 +22,7 @@ pub const Command = union(enum) {
     rect: struct { rect: Rect, color: Color, radius: f32 = 0 },
     /// Outline `width` pixels wide drawn inside `rect`.
     border: struct { rect: Rect, color: Color, width: f32, radius: f32 = 0 },
-    /// Straight line with square ends.
+    /// Straight line with flat (butt) ends at `from` and `to`.
     line: struct { from: Point, to: Point, width: f32, color: Color },
     /// Premultiplied ARGB pixels (Bitmap layout), unscaled, top-left at
     /// (x, y). Borrowed: must stay alive until the list is rendered.

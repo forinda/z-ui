@@ -32,9 +32,23 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/platform/wayland/Connection.zig` | socket path, connect, `request` (tuple args), `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
 | `src/ui/platform/wayland/Window.zig` | registry + globals, `wl_surface` with `xdg_toplevel` role, configure/ack, ping/pong, close; `frame`/`present` via a double-buffered `wl_shm` memfd pool (ARGB8888), frame callbacks + `wait` (poll), HiDPI (fractional scale + viewport, integer fallback; `width`/`height` logical, `Frame` in pixels); tests use a threaded fake compositor |
 | `src/ui/render/color.zig` | `Color` (straight sRGB `u8`, `hex`/`hexa`), sRGB ⇄ linear tables (`decode`, `encode`) |
-| `src/ui/render/Bitmap.zig` | CPU pixel buffer (premultiplied ARGB8888, same layout as `Window.Frame`): `clear`, `blend` (source-over in linear light) |
+| `src/ui/render/Bitmap.zig` | CPU pixel buffer (premultiplied ARGB8888, same layout as `Window.Frame`): `clear`, `blend` (source-over in linear light), `fillRect`, `blendMask`, `view` (clipping) |
+| `src/ui/render/Rasterizer.zig` | signed-area coverage rasterizer: paths (lines, quadratics) → per-pixel coverage |
+| `src/ui/render/DrawList.zig` | flat list of draw commands (`rect`, `border`, `line`, `image`, `glyph`, `push_clip`/`pop_clip`) in pixels; the boundary between widgets and renderers |
+| `src/ui/render/software.zig` | CPU renderer: `render` draws a draw list into a `Bitmap` (shapes via the rasterizer, glyphs via `GlyphCache`, clip stack) |
+| `src/ui/render/png.zig`, `golden.zig` | PNG writer/reader (stored deflate, RGBA8); test-only `golden.expectMatches` against `render/testdata/golden/*.png` |
+| `src/ui/font/Font.zig` | OpenType/TrueType parsing: table directory, `.ttc` faces, head/hhea/maxp/hmtx, cmap 4/12, glyf/loca outlines (simple + composite), `post` fixed pitch |
+| `src/ui/font/names.zig` | family/style names from the `name` table |
+| `src/ui/font/rasterize.zig`, `GlyphCache.zig` | glyph outline → coverage mask; cache keyed by (font, glyph, size in 1/64 px, quarter-pixel x), cleared when over budget |
+| `src/ui/font/discovery.zig` | system font scan (XDG dirs, partial reads), catalog, font setting → fallback list (`resolve`), `load` |
+| `src/ui/font/bundled.zig`, `bundled/` | embedded JetBrains Mono + Inter (OFL 1.1, licenses beside them) |
+| `src/ui/font/test_font.zig` | test-only: builds TrueType fonts and `.ttc` collections in memory |
+| `src/ui/text/utf8.zig`, `grapheme.zig` | never-failing UTF-8 decode; grapheme clusters (UAX #29, Unicode 17), tables in `grapheme_tables.zig`, checked against `testdata/GraphemeBreakTest.txt` |
+| `src/ui/text/measure.zig` | line metrics, text width, text → glyph commands with per-code-point font fallback (`Face` list) |
+| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list), render, frame loop (`run`) |
+| `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `src/editor/` | swala; leaves for its own repo once ready |
-| `docs/` | `design.md`, `roadmap.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
+| `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
 Planned layers (see design.md): platform → software renderer + draw list → font engine → text layout → UI core →

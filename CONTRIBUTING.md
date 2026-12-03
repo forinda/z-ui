@@ -29,9 +29,13 @@ zig fmt src tools build.zig
 |---|---|
 | `src/ui/` | zui, the framework. Never imports `src/editor/` |
 | `src/ui/platform/wayland/` | Wayland client from scratch: `wire.zig` (wire format), `Connection.zig` (socket, fd passing), `Window.zig` (toplevel window) |
-| `src/ui/render/` | software renderer: `color.zig` (colors, sRGB), `Bitmap.zig` (pixel buffer, blending) |
+| `src/ui/render/` | software renderer: colors and sRGB, pixel buffer and blending, coverage rasterizer, draw list, PNG and golden-image tests |
+| `src/ui/font/` | font engine: OpenType parsing, glyph rasterizing and cache, system font discovery, bundled fonts |
+| `src/ui/text/` | UTF-8, grapheme clusters (UAX #29), measuring and drawing text |
+| `src/ui/core/` | frame loop: per-frame arena, draw list, render, present |
+| `tools/` | generators for Unicode tables |
 | `src/editor/` | swala, the editor built on zui; moves to its own repo once ready |
-| `docs/` | `design.md` (decisions, why, background and references), `roadmap.md` (epics and milestones) |
+| `docs/` | `design.md` (decisions, why, background and references), `roadmap.md` (epics and milestones), `how-it-works/` (one note per layer) |
 
 [AGENTS.md](AGENTS.md) has the full layout and the rules the code follows. They apply to people as much as to AI tools.
 
