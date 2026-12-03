@@ -33,6 +33,8 @@ test {
     _ = @import("render/Rasterizer.zig");
     _ = @import("render/DrawList.zig");
     _ = @import("render/software.zig");
+    _ = @import("render/png.zig");
+    _ = @import("render/golden.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");

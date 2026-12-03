@@ -3,3 +3,4 @@ zig-out/
 .scratch/
 docs/superpowers/
 .superpowers/
+*.actual.png
