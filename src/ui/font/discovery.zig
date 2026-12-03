@@ -23,6 +23,7 @@
 const std = @import("std");
 const Font = @import("Font.zig");
 const names = @import("names.zig");
+const log = std.log.scoped(.font);
 
 /// One face of one font file.
 pub const Entry = struct {
@@ -102,8 +103,13 @@ fn fontsIn(arena: std.mem.Allocator, dir: []const u8) error{OutOfMemory}![]const
 pub fn scan(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8) error{OutOfMemory}!Catalog {
     var cat: Catalog = .{ .arena = .init(gpa) };
     errdefer cat.deinit();
+    const start: std.Io.Timestamp = .now(io, .awake);
     for (dirs) |root| {
-        var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch continue;
+        var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| {
+            log.debug("skip {s}: {s}", .{ root, @errorName(err) });
+            continue;
+        };
+        log.debug("scanning {s}", .{root});
         defer dir.close(io);
         var walker = try dir.walk(gpa);
         defer walker.deinit();
@@ -115,6 +121,8 @@ pub fn scan(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8) error{
             try addFile(&cat, gpa, io, file, root, entry.path);
         }
     }
+    const ns = start.durationTo(.now(io, .awake)).toNanoseconds();
+    log.debug("found {d} faces in {d} dirs in {d} ms", .{ cat.entries.items.len, dirs.len, @divTrunc(ns, std.time.ns_per_ms) });
     return cat;
 }
 
@@ -276,7 +284,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, sources: []const Source, home: ?
     var l: Loaded = .{ .gpa = gpa };
     errdefer l.deinit();
     for (sources) |src| switch (src) {
-        .bundled_mono, .bundled_sans => try l.fonts.append(gpa, Font.parse(if (src == .bundled_mono) bundled.mono else bundled.sans) catch unreachable),
+        .bundled_mono, .bundled_sans => {
+            log.debug("font {d}: {t}", .{ l.fonts.items.len, src });
+            try l.fonts.append(gpa, Font.parse(if (src == .bundled_mono) bundled.mono else bundled.sans) catch unreachable);
+        },
         .file => |f| {
             var path_buf: [std.fs.max_path_bytes]u8 = undefined;
             const path = if (std.mem.startsWith(u8, f.path, "~/") and home != null)
@@ -286,20 +297,22 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, sources: []const Source, home: ?
             const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_font_file)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    std.log.warn("font {s}: {s}", .{ path, @errorName(err) });
+                    log.warn("{s}: {s}", .{ path, @errorName(err) });
                     continue;
                 },
             };
             const font = Font.parseFace(data, f.face) catch |err| {
-                std.log.warn("font {s}: {s}", .{ path, @errorName(err) });
+                log.warn("{s}: {s}", .{ path, @errorName(err) });
                 gpa.free(data);
                 continue;
             };
             if (!font.hasOutlines()) {
-                std.log.warn("font {s}: no TrueType outlines (CFF fonts are not supported yet)", .{path});
+                log.warn("{s}: no TrueType outlines (CFF fonts are not supported yet)", .{path});
                 gpa.free(data);
                 continue;
             }
+            var name_buf: [128]u8 = undefined;
+            log.debug("font {d}: {s} face {d} ({s})", .{ l.fonts.items.len, path, f.face, if (font.tables.name) |n| names.family(n, &name_buf) orelse "?" else "?" });
             l.files.append(gpa, data) catch |err| {
                 gpa.free(data);
                 return err;

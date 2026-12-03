@@ -47,7 +47,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/text/measure.zig` | line metrics, text width, text → glyph commands with per-code-point font fallback (`Face` list) |
 | `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list), render, frame loop (`run`) |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
-| `src/editor/` | swala; leaves for its own repo once ready |
+| `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines); leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
@@ -73,6 +73,9 @@ widgets. Each lives under `src/ui/<layer>/`.
   Platform behavior that can't run in CI is verified by hand on a real system and said so in the PR.
 - **Explain as you go.** This codebase is also for learning: every file starts with a `//!` header saying what it does
   and linking the spec it follows (Wayland protocol, OpenType, Unicode annexes). Public declarations get `///` docs.
+- **Logging.** zui logs through `std.log.scoped(.<layer>)` (`wayland`, `font`, `text`, `render`, `core`) and picks
+  each message's severity; the app picks which levels are shown and where they go (swala: `SWALA_LOG`,
+  `SWALA_LOG_FILE`, see `src/editor/log.zig`).
 - **Keep it small.** Deliberate shortcuts get a `ponytail:` comment naming the limit and the upgrade path.
 - **Code style:** file layout, naming, doc comments, errors and tests follow
   [CONTRIBUTING.md § Code style](CONTRIBUTING.md#code-style).
