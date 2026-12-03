@@ -39,6 +39,10 @@ glyphs: GlyphCache,
 rasterizer: ?Rasterizer = null,
 /// Events for the next frame (`addEvent`): bounded, motion merged.
 pending: event.Queue = .{},
+/// Pointer position as of the last frame's events (`Frame.pointer`).
+pointer: ?Event.Point = null,
+/// Window scale from the last resize event; 0 before the first.
+scale: f32 = 0,
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -57,6 +61,15 @@ pub const Frame = struct {
     redraw: bool = false,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
+    /// Where the pointer is (pixels), or null when it isn't over the
+    /// window, after this frame's events.
+    pointer: ?Event.Point = null,
+    /// Where it was before them; follow `events` from here (with
+    /// `trackPointer`) to know where each event happened.
+    pointer_before: ?Event.Point = null,
+    /// The scale `pointer_before` is in (differs from `scale` when this
+    /// frame's events include a scale change).
+    scale_before: f32 = 1,
     /// Set by the app: the mouse cursor while the pointer is over the
     /// window, applied after the frame is built (not for the last frame,
     /// the one with `close`).
@@ -158,11 +171,87 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const arena = ui.arena.allocator();
     // The frame gets the pending events; pending starts over.
     const events = try arena.alloc(Event, ui.pending.len);
-    for (events) |*e| e.* = ui.pending.pop().?;
-    return .{ .arena = arena, .width = width, .height = height, .scale = scale, .events = events };
+    const before = ui.pointer;
+    if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
+    const scale_before = ui.scale;
+    for (events) |*e| {
+        e.* = ui.pending.pop().?;
+        trackPointer(&ui.pointer, &ui.scale, e.*);
+    }
+    return .{
+        .arena = arena,
+        .width = width,
+        .height = height,
+        .scale = scale,
+        .events = events,
+        .pointer = ui.pointer,
+        .pointer_before = before,
+        .scale_before = scale_before,
+    };
+}
+
+/// Follows the pointer through one event: where it is (pixels), or null
+/// when it isn't over the window. `scale` is the scale of `pointer`
+/// (0 = unknown); a resize to another scale rescales the position.
+pub fn trackPointer(pointer: *?Event.Point, scale: *f32, e: Event) void {
+    switch (e) {
+        .pointer_enter, .pointer_motion => |p| pointer.* = p,
+        .pointer_button => |b| pointer.* = .{ .x = b.x, .y = b.y },
+        .pointer_leave => pointer.* = null,
+        .resize => |r| {
+            if (pointer.*) |*p| if (scale.* != 0 and r.scale != scale.*) {
+                p.x *= r.scale / scale.*;
+                p.y *= r.scale / scale.*;
+            };
+            scale.* = r.scale;
+        },
+        else => {},
+    }
 }
 
 const testing = std.testing;
+
+test "the pointer is rescaled when the scale changes" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.addEvent(.{ .resize = .{ .width = 100, .height = 100, .scale = 1 } });
+    ui.addEvent(.{ .pointer_enter = .{ .x = 10, .y = 20 } });
+    _ = try ui.begin(100, 100, 1);
+    ui.addEvent(.{ .resize = .{ .width = 200, .height = 200, .scale = 2 } });
+    const f = try ui.begin(200, 200, 2);
+    try testing.expectEqual(Event.Point{ .x = 10, .y = 20 }, f.pointer_before.?);
+    try testing.expectEqual(Event.Point{ .x = 20, .y = 40 }, f.pointer.?);
+}
+
+test "the first frame's scale counts when no resize said it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.addEvent(.{ .pointer_enter = .{ .x = 10, .y = 20 } });
+    _ = try ui.begin(100, 100, 1);
+    ui.addEvent(.{ .resize = .{ .width = 200, .height = 200, .scale = 2 } });
+    const f = try ui.begin(200, 200, 2);
+    try testing.expectEqual(1, f.scale_before);
+    try testing.expectEqual(Event.Point{ .x = 20, .y = 40 }, f.pointer.?);
+}
+
+test "a click moves the pointer" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 5, .y = 6 } });
+    try testing.expectEqual(Event.Point{ .x = 5, .y = 6 }, (try ui.begin(10, 10, 1)).pointer.?);
+}
+
+test "the pointer position carries over frames until it leaves" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try testing.expectEqual(null, (try ui.begin(10, 10, 1)).pointer);
+    ui.addEvent(.{ .pointer_enter = .{ .x = 1, .y = 2 } });
+    ui.addEvent(.{ .pointer_motion = .{ .x = 3, .y = 4 } });
+    try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, (try ui.begin(10, 10, 1)).pointer.?);
+    try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, (try ui.begin(10, 10, 1)).pointer.?);
+    ui.addEvent(.pointer_leave);
+    try testing.expectEqual(null, (try ui.begin(10, 10, 1)).pointer);
+}
 
 test "pending events merge motion and stay bounded" {
     var ui = Ui.init(testing.allocator);
