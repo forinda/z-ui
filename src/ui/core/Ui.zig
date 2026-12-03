@@ -39,6 +39,8 @@ glyphs: GlyphCache,
 rasterizer: ?Rasterizer = null,
 /// Events for the next frame (`addEvent`): bounded, motion merged.
 pending: event.Queue = .{},
+/// Pointer position as of the last frame's events (`Frame.pointer`).
+pointer: ?Event.Point = null,
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -57,6 +59,9 @@ pub const Frame = struct {
     redraw: bool = false,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
+    /// Where the pointer is (pixels), or null when it isn't over the
+    /// window. Updated from this frame's events.
+    pointer: ?Event.Point = null,
     /// Set by the app: the mouse cursor while the pointer is over the
     /// window, applied after the frame is built (not for the last frame,
     /// the one with `close`).
@@ -158,11 +163,31 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const arena = ui.arena.allocator();
     // The frame gets the pending events; pending starts over.
     const events = try arena.alloc(Event, ui.pending.len);
-    for (events) |*e| e.* = ui.pending.pop().?;
-    return .{ .arena = arena, .width = width, .height = height, .scale = scale, .events = events };
+    for (events) |*e| {
+        e.* = ui.pending.pop().?;
+        switch (e.*) {
+            .pointer_enter, .pointer_motion => |p| ui.pointer = p,
+            .pointer_button => |b| ui.pointer = .{ .x = b.x, .y = b.y },
+            .pointer_leave => ui.pointer = null,
+            else => {},
+        }
+    }
+    return .{ .arena = arena, .width = width, .height = height, .scale = scale, .events = events, .pointer = ui.pointer };
 }
 
 const testing = std.testing;
+
+test "the pointer position carries over frames until it leaves" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try testing.expectEqual(null, (try ui.begin(10, 10, 1)).pointer);
+    ui.addEvent(.{ .pointer_enter = .{ .x = 1, .y = 2 } });
+    ui.addEvent(.{ .pointer_motion = .{ .x = 3, .y = 4 } });
+    try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, (try ui.begin(10, 10, 1)).pointer.?);
+    try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, (try ui.begin(10, 10, 1)).pointer.?);
+    ui.addEvent(.pointer_leave);
+    try testing.expectEqual(null, (try ui.begin(10, 10, 1)).pointer);
+}
 
 test "pending events merge motion and stay bounded" {
     var ui = Ui.init(testing.allocator);

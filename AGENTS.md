@@ -47,7 +47,8 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/text/measure.zig` | line metrics, text width, text → glyph commands with per-code-point font fallback (`Face` list) |
 | `src/ui/platform/event.zig` | `Event` (pointer, scroll, key, text, resize, close; pixels) every backend produces, and the window's `Queue`; injected events use the same queue |
 | `src/ui/platform/cursor.zig` | `Cursor`: mouse cursor shapes, CSS names (cursor-shape-v1 values) |
-| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `cursor`), render, frame loop (`run`) |
+| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `pointer`, `cursor`), render, frame loop (`run`) |
+| `src/ui/core/scroll.zig` | `Scroll`: scroll offset kept by the app, moved by scroll events over a viewport, clamped; `begin`/`end` clip |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines); leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
