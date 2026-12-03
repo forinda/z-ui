@@ -14,7 +14,9 @@
 //!   rerun to accept it.
 //!
 //! Comparison is exact. The renderer is integer and strict-IEEE float
-//! arithmetic, so the same commands give the same bytes on every system.
+//! arithmetic, plus `@sin`/`@cos` for arcs. IEEE does not pin those down
+//! to the last bit, but they have matched on Linux, Windows and macOS in
+//! CI; if a platform ever differs, goldens there need a tolerance.
 
 const std = @import("std");
 const Bitmap = @import("Bitmap.zig");

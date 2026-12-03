@@ -205,7 +205,7 @@ fn roundedRect(s: *Shape, rc: DrawList.Rect, radius: f32, reverse: bool) void {
     s.close();
 }
 
-/// Circular arc as two quadratic curves (error under 0.03% of the radius).
+/// Circular arc as two quadratic curves (off by at most 0.32% of the radius).
 fn arc(s: *Shape, cx: f32, cy: f32, rad: f32, a0: f32, a1: f32, first: bool) void {
     const deg = std.math.pi / 180.0;
     const p0: DrawList.Point = .{ .x = cx + rad * @cos(a0 * deg), .y = cy + rad * @sin(a0 * deg) };
