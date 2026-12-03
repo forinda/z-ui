@@ -152,7 +152,8 @@ pub const Layout = struct {
             l.fit(a);
             for (l.nodes.items) |*d| {
                 const s = sizeOf(d.style, a);
-                if (d.parent == .none and s.kind == .grow) d.size[a] = clamp(room[a], s);
+                // Like any growing child: no smaller than its content's minimum.
+                if (d.parent == .none and s.kind == .grow) d.size[a] = @max(d.least[a], clamp(room[a], s));
             }
             l.grow(a);
         }
@@ -641,4 +642,17 @@ test "edges are whole pixels and neighbours stay flush" {
 test "an empty layout solves" {
     var l: Layout = .init(testing.allocator);
     l.solve(screen);
+}
+
+test "a growing root shrinks no further than its children can, unless its min allows" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const root = try l.node(.none, .{ .width = .grow, .height = .grow });
+    _ = try l.node(root, .{ .width = .fixed(100), .height = .fixed(10) });
+    const loose = try l.node(.none, .{ .width = .{ .kind = .grow, .min = 0 }, .height = .grow });
+    _ = try l.node(loose, .{ .width = .fixed(100), .height = .fixed(10) });
+    l.solve(.{ .x = 0, .y = 0, .w = 50, .h = 40 });
+    try expectRect(&l, root, 0, 0, 100, 40);
+    try expectRect(&l, loose, 0, 0, 50, 40); // min 0: it may, and its child overflows
 }

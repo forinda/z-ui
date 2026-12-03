@@ -310,8 +310,9 @@ the old command's pixels and the new one's are damaged. `bounds` says how far ea
 outward, a line's ends padded by half its width, a shadow's rect plus spread plus 3 sigma, and a glyph's own outline box
 (from its `glyf` header, scaled, plus a pixel for anti-aliasing): combining marks reach well left of their pen. Test
 `"no command changes a pixel outside its damage bounds"` renders every kind of command, and glyphs from the bundled
-fonts that reach far, and checks nothing outside `bounds` changed. Images are compared by a hash of their pixels, so
-one rebuilt in the same memory with new contents still counts as changed. The result is one rectangle around all of
+fonts that reach far, and checks nothing outside `bounds` changed. Images are compared by a hash of their pixels.
+`Tracker` keeps each frame's hashes, so an image rebuilt in the same memory with new contents still counts as changed;
+a direct `diff` call hashes both lists when called, so its caller must keep the old pixels until then. The result is one rectangle around all of
 it, clipped to the screen, or null when nothing changed.
 
 `renderArea` then draws the whole list clipped to that rectangle, so pixels outside keep what the buffer held, and

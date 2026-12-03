@@ -9,8 +9,10 @@
 //! that area is reported to the compositor (wl_surface.damage_buffer,
 //! https://wayland.app/protocols/wayland#wl_surface:request:damage_buffer).
 //!
-//! Images are compared by their pixels (a hash), so an image rebuilt in
-//! the same memory with new contents is still seen to change.
+//! Images are compared by their pixels (a hash). `Tracker` keeps each
+//! frame's hashes, so an image rebuilt in the same memory with new
+//! contents is still seen to change; a direct `diff` hashes both lists
+//! when called, so its caller keeps the old pixels until then.
 //!
 //! `Tracker` adds double buffering: the buffer drawn now last showed the
 //! frame before the previous one, so it also repaints what changed while
@@ -219,10 +221,12 @@ pub const Tracker = struct {
             t.owed = .{ whole, whole };
             change = whole;
         } else change = diffWith(t.prev.items, t.sums.items, cmds, whole, opts.fonts);
+        // Room for both first: out of memory, the last frame stays known.
+        try t.prev.ensureTotalCapacity(gpa, cmds.len);
+        try t.sums.ensureTotalCapacity(gpa, cmds.len);
         t.prev.clearRetainingCapacity();
         t.sums.clearRetainingCapacity();
-        try t.prev.appendSlice(gpa, cmds);
-        try t.sums.ensureTotalCapacity(gpa, cmds.len);
+        t.prev.appendSliceAssumeCapacity(cmds);
         for (cmds) |c| t.sums.appendAssumeCapacity(sum(c));
         const c = change orelse return null;
         const area = Area.join(t.owed[buffer], c);
@@ -328,4 +332,18 @@ test "a forced frame repaints and shows everything" {
     try testing.expectEqual(test_screen, (try t.next(testing.allocator, &list, 0, 100, 80, .{ .force = true })).?);
     // That frame committed the state; nothing changed since: nothing to do.
     try testing.expectEqual(null, try t.next(testing.allocator, &list, 1, 100, 80, .{}));
+}
+
+test "running out of memory leaves the tracker as it was" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 3 });
+    const gpa = failing.allocator();
+    var t: Tracker = .{};
+    defer t.deinit(gpa);
+    const a = [_]Command{rect(0, 0, 100, 80)};
+    const b: [20]Command = @splat(rect(1, 1, 2, 2)); // more than the first lists' capacity
+    _ = try t.next(gpa, &a, 0, 100, 80, .{}); // allocations 0 and 1
+    // Room for `b`'s commands (allocation 2), then not for its hashes.
+    try testing.expectError(error.OutOfMemory, t.next(gpa, &b, 1, 100, 80, .{}));
+    // Still knows the frame before: `a` again changes nothing.
+    try testing.expectEqual(null, try t.next(gpa, &a, 1, 100, 80, .{}));
 }
