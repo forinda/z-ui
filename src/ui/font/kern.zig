@@ -23,7 +23,9 @@
 // feature's lookups apply); only the first glyph's XAdvance is used
 // (placements, the second glyph's value record and device tables are not);
 // lookup flags don't skip marks between the pair; Apple's kern version 1
-// is not read. Enough for Latin, Greek and Cyrillic text fonts.
+// is not read; past 256 lookup indices named by kern features, the rest
+// are dropped (a real font names a handful). Enough for Latin, Greek and
+// Cyrillic text fonts.
 
 const std = @import("std");
 const Font = @import("Font.zig");
@@ -36,16 +38,17 @@ pub fn pair(f: *const Font, left: u16, right: u16) i32 {
     return 0;
 }
 
-/// Lookups a font's `kern` features name, at most this many: a real font
-/// has a handful.
-const max_lookups = 64;
+/// Lookups a font's `kern` features name, counting each feature's list
+/// (repeats included), at most this many: a real font has a handful.
+const max_lookups = 256;
 
 /// GPOS kerning, null when the table has no `kern` feature.
 fn gpos(table: []const u8, left: u16, right: u16) ?i32 {
     const features = sub(table, 0, be(u16, table, 6) orelse return null) orelse return null;
     const lookups = sub(table, 0, be(u16, table, 8) orelse return null) orelse return null;
     // The lookups of every `kern` feature, each once, in lookup order.
-    var wanted: u64 = 0; // bit i: lookup i
+    var wanted: [max_lookups]u16 = undefined;
+    var count: usize = 0;
     var found = false;
     const feature_count = be(u16, features, 0) orelse return null;
     for (0..feature_count) |i| {
@@ -57,14 +60,17 @@ fn gpos(table: []const u8, left: u16, right: u16) ?i32 {
         const n = be(u16, feature, 2) orelse continue;
         for (0..n) |j| {
             const index = be(u16, feature, 4 + 2 * j) orelse break;
-            if (index < max_lookups) wanted |= @as(u64, 1) << @intCast(index);
+            if (count == max_lookups) break;
+            wanted[count] = index;
+            count += 1;
         }
     }
     if (!found) return null;
+    std.mem.sort(u16, wanted[0..count], {}, std.sort.asc(u16));
     var total: i32 = 0;
-    while (wanted != 0) : (wanted &= wanted - 1) {
-        const index: usize = @ctz(wanted);
-        const lookup = sub(lookups, 0, be(u16, lookups, 2 + 2 * index) orelse continue) orelse continue;
+    for (wanted[0..count], 0..) |index, i| {
+        if (i > 0 and wanted[i - 1] == index) continue; // named twice: once
+        const lookup = sub(lookups, 0, be(u16, lookups, 2 + 2 * @as(usize, index)) orelse continue) orelse continue;
         if (index >= (be(u16, lookups, 0) orelse 0)) continue;
         total += lookupPair(lookup, left, right);
     }
@@ -348,6 +354,30 @@ test "GPOS: the kern feature's pair lookups add up, formats 1 and 2, through ext
     try testing.expectEqual(-10, gpos(t, 1, 4)); // format 2 only
     try testing.expectEqual(0, gpos(t, 2, 1)); // not covered
     try testing.expectEqual(0, gpos(t, 1, 1)); // a pair whose advance isn't changed
+}
+
+test "GPOS: a kern lookup far down the lookup list counts" {
+    // Fonts with many lookups (Noto's complex scripts) kern with lookup
+    // 84, 120...: lookups 0..99 here are empty, the kern feature names 100.
+    var b: Bytes = .{};
+    defer b.deinit();
+    try b.u16s(&.{ 1, 0, 10, 12, 0 }); // lookup list patched
+    try b.u16s(&.{0}); // ScriptList: empty
+    try b.u16s(&.{1}); // FeatureList: kern
+    try b.buf.appendSlice(testing.allocator, "kern");
+    try b.u16s(&.{ 8, 0, 1, 100 }); // feature right after the record: lookup 100
+    const ll = b.at();
+    b.patch(8, ll);
+    try b.u16s(&.{101});
+    const first = b.at();
+    for (0..101) |_| try b.u16s(&.{0});
+    const empty = b.at() - ll;
+    try b.u16s(&.{ 1, 0, 0 }); // single adjustment, no subtables
+    for (0..100) |i| b.patch(first + 2 * i, empty);
+    b.patch(first + 200, b.at() - ll);
+    try b.u16s(&.{ 2, 0, 1, 8 });
+    try pairFormat1(&b, &.{ -50, -30 });
+    try testing.expectEqual(-50, gpos(b.buf.items, 1, 2));
 }
 
 test "GPOS without a kern feature leaves it to the kern table" {
