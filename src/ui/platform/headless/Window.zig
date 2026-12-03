@@ -54,6 +54,9 @@ text_area: ?Event.Area = null,
 text_areas_set: u32 = 0,
 /// The clipboard's text, set by `setClipboard`; null when empty.
 clip: ?[]u8 = null,
+/// Whether pastes wait (`holdPaste`), as another app's text being read
+/// would: `readClipboard` gives null until `releasePaste`.
+paste_held: bool = false,
 /// New pixels since the last `present` (a resize): the next frame must
 /// paint all of them, even if it draws the same as the last.
 fresh: bool = false,
@@ -224,8 +227,22 @@ pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
 }
 
 /// The clipboard's text, in a new allocation; null when empty.
+/// While pastes are held, null.
 pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    if (w.paste_held) return null;
     return if (w.clip) |c| try gpa.dupe(u8, c) else null;
+}
+
+/// Makes pastes wait, as reading another app's text does on Wayland.
+pub fn holdPaste(w: *Window) void {
+    w.paste_held = true;
+}
+
+/// Lets pastes through and says so with a `paste` event, as a read of
+/// another app's text finishing does.
+pub fn releasePaste(w: *Window) void {
+    w.paste_held = false;
+    w.inject(.paste);
 }
 
 /// The clipboard's text, as a test sees it.
