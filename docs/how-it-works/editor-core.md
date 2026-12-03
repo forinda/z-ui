@@ -80,7 +80,10 @@ A gigabyte line must not cost its length per frame or per key:
 - Caret steps (`selection.zig`): right reads the next cluster from the caret, left a 4 KiB window before it; up and
   down walk to the column. Nothing copies the line.
 
-Horizontal positions are f32 pixels: columns past 16M can't be shown or clicked (#207).
+Pixels are f32 when drawn, exact only up to 16M: at 17 px a line, a million lines. So zui's `Scroll` keeps its offset
+and content size in f64, and swala computes each row's y from line 0's (far above the view) in f64, converting only
+the result, a position within the view, to f32. Horizontal positions stay f32: scrolled past 16M pixels, text is
+drawn and hit a few pixels off.
 
 ## Operations
 
@@ -251,7 +254,10 @@ when last saved.
 - **Saving** (Ctrl+S in swala). If the file's size, mtime or inode changed since it was read, someone else wrote it
   (or renamed another file over it): the save refuses (`error.ChangedOnDisk`) rather than overwrite their work. Otherwise `Rope.save` writes a temp file
   beside it with the old file's permissions, syncs it, and renames it over the old one; any failure leaves the old
-  file whole and the text modified. Errors are logged.
+  file whole and the text modified. Writing a big file takes a while, so the file is checked again just before the
+  rename (`prepareSave`, `finishSave`). Errors are logged.
 - **Title.** The window title is `● name - swala` while modified (`Frame.title`; zui sends it only when it changes).
 
-Limits (`ponytail:` in `Document.zig`): the file must exist; a file changed on disk can't be reloaded or merged yet.
+Limits (`ponytail:` in `Document.zig`): the file must exist; a file changed on disk can't be reloaded or merged yet;
+a change between the last check and the rename is still overwritten (rename can't compare and swap; the window is a
+stat and a rename long).

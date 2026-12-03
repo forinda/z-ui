@@ -80,6 +80,9 @@ pub const View = struct {
     rows: [max_rows]usize = undefined,
     rows_first: usize = 0,
     rows_len: usize = 0,
+    /// The buffer's log length when `rows` were found: edits since (made
+    /// earlier in the frame a click comes in) move them.
+    rows_ops: usize = 0,
     /// Places reached on long lines, so the next frame (or caret column)
     /// walks on from near where the view is, not from the line's start.
     /// Dropped when the text changes.
@@ -106,9 +109,15 @@ pub const View = struct {
     const Kind = enum { view, point };
 
     pub const Geometry = struct {
-        /// x of column 0 and y of line 0's top, scrolled (pixels).
+        /// x of column 0 and y of line 0's top, scrolled (pixels). y is
+        /// f64: line 0 is far above the view in a file of millions of
+        /// lines, and f32 is exact only to 16M; a row's y relative to the
+        /// view is small again.
+        // ponytail: x stays f32: scrolled past 16M pixels (some 2M
+        // columns), text is drawn and hit a few pixels off; x relative to
+        // the view, as for y, would fix it.
         text_x: f32 = 0,
-        line0_y: f32 = 0,
+        line0_y: f64 = 0,
         column_w: f32 = 0,
         line_h: f32 = 0,
     };
@@ -224,7 +233,7 @@ pub const View = struct {
         const text_view = l.rect(text);
         // Room for the scrollbars after the last column and line.
         const bar = @round(10 * s);
-        const content_h = @as(f32, @floatFromInt(count)) * line_h + 2 * pad + bar;
+        const content_h = @as(f64, @floatFromInt(count)) * line_h + 2 * pad + bar;
         // The gutter scrolls the text too, as in every editor.
         // The scroll offset is the text view's state, kept by zui.
         const text_id = f.id(@src(), 0);
@@ -232,14 +241,14 @@ pub const View = struct {
         var bounds: zui.Scroll.Bounds = .{
             .hit = l.rect(window),
             .view = text_view,
-            .content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit + bar,
+            .content_w = @as(f64, @floatFromInt(v.widest + 2)) * digit + bar,
             .content_h = content_h,
             .step = 3 * line_h,
             .bar = bar,
         };
         try scroll.update(f, text_id, bounds);
         v.geometry = .{
-            .text_x = text_view.x + digit - scroll.x,
+            .text_x = @floatCast(text_view.x + digit - scroll.x),
             .line0_y = text_view.y + pad - scroll.y,
             .column_w = digit,
             .line_h = line_h,
@@ -271,7 +280,7 @@ pub const View = struct {
 
         if (moved) {
             try v.reveal(f.arena, scroll, &bounds, pad);
-            v.geometry.text_x = text_view.x + digit - scroll.x;
+            v.geometry.text_x = @floatCast(text_view.x + digit - scroll.x);
             v.geometry.line0_y = text_view.y + pad - scroll.y;
         }
 
@@ -300,11 +309,14 @@ pub const View = struct {
         // Its state (hovered) is the text's click region's, on top of the
         // scroll region.
         try f.beginNode(.{ .id = click_id, .role = .document, .label = "text", .value = shown, .bounds = text_view });
+        // Baseline and top of line 0, f64 (far above in a big file); row
+        // positions are made from them in f64, then drawn as f32.
         const top = @round(pad + m.ascent - scroll.y);
+        const line0 = @round(text_view.y + pad - scroll.y);
         const text_x = v.geometry.text_x;
         // Numbers only once known: an estimated line number is wrong.
         if (known) for (range.first..range.end) |i| {
-            const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
+            const baseline: f32 = @floatCast(top + @as(f64, @floatFromInt(i)) * line_h);
             var buf: [20]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
             const r = try f.textRun(v.faces, label, size);
@@ -321,6 +333,7 @@ pub const View = struct {
         var at: ?usize = if (range.end > range.first) v.lines.start(range.first) else null;
         v.rows_first = range.first;
         v.rows_len = 0;
+        v.rows_ops = b.log.items.len;
         for (range.first..range.end) |i| {
             const start = at orelse break;
             if (v.rows_len < max_rows) {
@@ -328,8 +341,8 @@ pub const View = struct {
                 v.rows_len += 1;
             }
             const next = v.lines.next(start);
-            const line_top = @round(text_view.y + pad - scroll.y) + @as(f32, @floatFromInt(i)) * line_h;
-            const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
+            const line_top: f32 = @floatCast(line0 + @as(f64, @floatFromInt(i)) * line_h);
+            const baseline: f32 = @floatCast(top + @as(f64, @floatFromInt(i)) * line_h);
             const from_mark = v.walkTo(start, first_column, std.math.maxInt(usize), .view);
             const s0 = start + from_mark.at; // where `line` starts: column from_mark.col
             const line = try v.lines.text(f.arena, s0, visible_columns -| from_mark.col);
@@ -452,7 +465,13 @@ pub const View = struct {
         const count: f64 = @floatFromInt(v.lines.count());
         const line: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, p.y) - g.line0_y) / g.line_h), 0, count - 1));
         const col: usize = @intFromFloat(std.math.clamp(@round((@as(f64, p.x) - g.text_x) / g.column_w), 0, 1 << 24));
-        const start = if (line >= v.rows_first and line - v.rows_first < v.rows_len) v.rows[line - v.rows_first] else v.lines.start(line);
+        // Rows drawn last frame, moved through edits made since (earlier
+        // this frame); text typed at a row's start is on that row, after
+        // any line break in it.
+        const start = if (line >= v.rows_first and line - v.rows_first < v.rows_len)
+            v.editor.buffer.followLineStart(v.rows[line - v.rows_first], v.rows_ops)
+        else
+            v.lines.start(line);
         // From the last boundary a column before: the click may be nearer
         // the next cluster's start.
         const m = v.walkTo(start, col -| 1, std.math.maxInt(usize), .point);
@@ -541,16 +560,16 @@ pub const View = struct {
         const col = try v.columnOf(arena, caret);
         v.widest = @max(v.widest, col);
         const g = v.geometry;
-        bounds.content_w = @max(bounds.content_w, @as(f32, @floatFromInt(v.widest + 2)) * g.column_w + bounds.bar);
+        bounds.content_w = @max(bounds.content_w, @as(f64, @floatFromInt(v.widest + 2)) * g.column_w + bounds.bar);
         const view = bounds.view;
         // ponytail: vertically only once lines are counted (the caret's
         // line number is needed).
         if (b.text.lineOf(caret)) |line| {
-            const y = pad + @as(f32, @floatFromInt(line)) * g.line_h;
+            const y = pad + @as(f64, @floatFromInt(line)) * g.line_h;
             if (y < scroll.y) scroll.y = y - pad;
             if (y + g.line_h > scroll.y + view.h - bounds.bar) scroll.y = y + g.line_h + pad + bounds.bar - view.h;
         }
-        const x = @as(f32, @floatFromInt(col + 1)) * g.column_w;
+        const x = @as(f64, @floatFromInt(col + 1)) * g.column_w;
         if (x < scroll.x + g.column_w) scroll.x = x - g.column_w;
         if (x + g.column_w > scroll.x + view.w - bounds.bar) scroll.x = x + g.column_w + bounds.bar - view.w;
         scroll.x = std.math.clamp(scroll.x, 0, @max(0, bounds.content_w - view.w));
@@ -924,7 +943,7 @@ const Harness = struct {
         const g = h.view.geometry;
         return .{
             .x = g.text_x + @as(f32, @floatFromInt(col)) * g.column_w,
-            .y = g.line0_y + (@as(f32, @floatFromInt(line)) + 0.5) * g.line_h,
+            .y = @floatCast(g.line0_y + (@as(f64, @floatFromInt(line)) + 0.5) * g.line_h),
         };
     }
 
@@ -1292,4 +1311,26 @@ test "a caret scrolled out of view to the left isn't drawn at the edge" {
     h.w.inject(.{ .scroll = .{ .x = 20 * h.view.geometry.column_w, .y = 0, .source = .finger } });
     try h.frame();
     try std.testing.expect(!h.shows(theme.caret));
+}
+
+test "a click after an edit in the same frame lands where it was aimed" {
+    var h: Harness = undefined;
+    try h.init("a\nb\nc");
+    defer h.deinit();
+    h.w.inject(.{ .text = .init("X") }); // caret at 0: "Xa\nb\nc"
+    h.click(h.at(1, 0)); // the start of "b", as drawn before the edit
+    try h.frame();
+    try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
+    // Typed at a row's start, then that row's start clicked: the new text
+    // is on the row, the caret before it.
+    h.w.inject(.{ .text = .init("Y") }); // "Xa\nYb\nc"
+    h.click(h.at(1, 0));
+    try h.frame();
+    try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
+    // Enter at a row's start, then a click after its "b" as drawn: the
+    // row moved down a line, past the new line break.
+    h.w.inject(.{ .text = .init("\n") }); // "Xa\n\nYb\nc"
+    h.click(h.at(1, 2));
+    try h.frame();
+    try std.testing.expectEqual(.{ 6, 6 }, h.range(0));
 }

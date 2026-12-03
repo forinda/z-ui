@@ -245,12 +245,12 @@ pub const Range = struct { first: usize, end: usize };
 /// Lines [first, end) that intersect a viewport `view_h` pixels tall
 /// scrolled down by `scroll_y`, when line i spans
 /// [top + i * line_h, top + (i + 1) * line_h).
-pub fn visible(scroll_y: f32, view_h: f32, top: f32, line_h: f32, count: usize) Range {
+pub fn visible(scroll_y: f64, view_h: f32, top: f32, line_h: f32, count: usize) Range {
     if (count == 0 or !(view_h > 0) or !(line_h > 0)) return .{ .first = 0, .end = 0 };
     // f64, then clamped as integers: f32 can't hold every count above 2^24.
     const n: f64 = @floatFromInt(count);
-    const first: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, scroll_y) - top) / line_h), 0, n));
-    const end: usize = @intFromFloat(std.math.clamp(@ceil((@as(f64, scroll_y) + view_h - top) / line_h), 0, n));
+    const first: usize = @intFromFloat(std.math.clamp(@floor((scroll_y - top) / line_h), 0, n));
+    const end: usize = @intFromFloat(std.math.clamp(@ceil((scroll_y + view_h - top) / line_h), 0, n));
     return .{ .first = @min(first, count), .end = @min(@max(end, first), count) };
 }
 
@@ -553,4 +553,9 @@ test "a newline right at the scan budget ends the row: no empty row after it" {
     rope.forgetCounts(&r);
     const l: Lines = .init(&r);
     try testing.expectEqual(scan_budget + 1, l.next(0).?);
+}
+
+test "visible lines past 16M pixels are exact: line 100,000,001 is not line 100,000,000" {
+    const r = visible(1_700_000_017, 100, 0, 17, 200_000_000);
+    try testing.expectEqual(100_000_001, r.first);
 }
