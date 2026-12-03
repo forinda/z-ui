@@ -141,6 +141,8 @@ pending_height: i32 = 0,
 scale120: u32 = 120,
 /// What the surface was last committed with, to send changes only.
 committed_scale120: u32 = 120,
+/// A configure was acked and no commit has followed yet.
+configure_uncommitted: bool = false,
 committed_width: i32 = 0,
 committed_height: i32 = 0,
 
@@ -616,16 +618,17 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     return readable or repeated;
 }
 
-/// Shows `f` in the window: attach its buffer, damage all of it, ask for
-/// a frame callback, commit. The buffer stays busy until the compositor
+/// Part of a buffer, in pixels.
+pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
+
+/// Shows `f` in the window: attach its buffer, report `damage` (what
+/// changed since the frame shown before; null for all of it), ask for a
+/// frame callback, commit. The buffer stays busy until the compositor
 /// releases it; `canDraw` is false until the frame callback fires.
-pub fn present(w: *Window, f: Frame) Error!void {
+pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
     const b = &w.buffers[f.buffer];
     const c = &w.conn;
-    if (w.frame_callback == 0) {
-        w.frame_callback = c.newObject(.wl_callback);
-        try c.request(w.surface, op.surface_frame, .{w.frame_callback});
-    }
+    try w.askFrame();
     // Scale state is double-buffered: it applies with this commit.
     if (w.viewport != 0) {
         if (w.committed_width != w.width or w.committed_height != w.height) {
@@ -638,15 +641,42 @@ pub fn present(w: *Window, f: Frame) Error!void {
     w.committed_width = w.width;
     w.committed_height = w.height;
     try c.request(w.surface, op.surface_attach, .{ b.id, @as(i32, 0), @as(i32, 0) });
-    // ponytail: damages the whole buffer. Pass dirty rects once the
-    // renderer tracks them (E2 dirty-rectangle story).
     if (w.compositor_bound >= 4) {
-        try c.request(w.surface, op.surface_damage_buffer, .{ @as(i32, 0), @as(i32, 0), f.width, f.height });
+        const d = damage orelse Area{ .x = 0, .y = 0, .width = f.width, .height = f.height };
+        try c.request(w.surface, op.surface_damage_buffer, .{ d.x, d.y, d.width, d.height });
     } else {
+        // wl_surface.damage is in logical units; just damage everything.
         try c.request(w.surface, op.surface_damage, .{ @as(i32, 0), @as(i32, 0), f.width, f.height });
     }
     try c.request(w.surface, op.surface_commit, .{});
+    w.configure_uncommitted = false;
     b.busy = true;
+}
+
+/// Whether the window has state only a `present` sends: a configure
+/// acked but not committed yet, or a scale or size the compositor hasn't
+/// been told. Then the next frame should be presented even when it draws
+/// the same.
+pub fn needsCommit(w: *const Window) bool {
+    return w.configure_uncommitted or w.committed_scale120 != w.scale120 or
+        w.committed_width != w.width or w.committed_height != w.height;
+}
+
+/// Waits for the next frame without showing anything new: asks for a
+/// frame callback and commits. For frames that changed nothing, so an
+/// animating app is still paced by the display. `canDraw` is false until
+/// the callback fires.
+pub fn requestFrame(w: *Window) Error!void {
+    if (w.frame_callback != 0) return;
+    try w.askFrame();
+    try w.conn.request(w.surface, op.surface_commit, .{});
+}
+
+/// Asks for a frame callback with the next commit, unless one is pending.
+fn askFrame(w: *Window) Error!void {
+    if (w.frame_callback != 0) return;
+    w.frame_callback = w.conn.newObject(.wl_callback);
+    try w.conn.request(w.surface, op.surface_frame, .{w.frame_callback});
 }
 
 /// (Re)creates the shared memory pool and both buffers at the window size.
@@ -786,6 +816,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (w.width == 0) w.width = default_width;
         if (w.height == 0) w.height = default_height;
         try w.conn.request(w.xdg_surface, op.xdg_surface_ack_configure, .{try r.uint()});
+        w.configure_uncommitted = true;
         w.configured = true;
         w.noteSize();
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
@@ -1063,7 +1094,7 @@ test "present shares the frame's pixels and commits them" {
     try testing.expectEqual(32, fr.height);
     @memset(fr.pixels, 0xff112233);
     fr.pixels[fr.stride + 1] = 0xffabcdef; // pixel (1, 1)
-    try w.present(fr);
+    try w.present(fr, null);
     const buffer_id = w.buffers[fr.buffer].id;
     const first_buffer_id = w.buffers[0].id;
     const offset = w.buffers[fr.buffer].offset;
@@ -1101,10 +1132,10 @@ test "frames alternate buffers and reuse one once released" {
         f.closePool();
     }
     const a = try w.frame();
-    try w.present(a);
+    try w.present(a, null);
     const b = try w.frame();
     try testing.expect(b.buffer != a.buffer); // a is still held by the compositor
-    try w.present(b);
+    try w.present(b, null);
     try f.server.request(w.buffers[a.buffer].id, 0, .{}); // wl_buffer.release
     const c = try w.frame(); // waits for the release
     try testing.expectEqual(a.buffer, c.buffer);
@@ -1116,7 +1147,7 @@ test "present asks for a frame callback; canDraw waits for it" {
     var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expect(w.canDraw());
     const fr = try w.frame();
-    try w.present(fr);
+    try w.present(fr, null);
     try testing.expect(!w.canDraw());
     const callback = w.frame_callback;
     try f.server.request(callback, 0, .{@as(u32, 16)}); // wl_callback.done(time)
@@ -1156,7 +1187,7 @@ test "fractional scale draws a larger buffer and maps it back with a viewport" {
     try testing.expectEqual(96, fr.width);
     try testing.expectEqual(48, fr.height);
     try testing.expectEqual(1.5, fr.scale);
-    try w.present(fr);
+    try w.present(fr, null);
     w.close();
     f.join();
 
@@ -1177,7 +1208,7 @@ test "integer buffer scale doubles the buffer and sets buffer scale" {
     try testing.expectEqual(128, fr.width);
     try testing.expectEqual(64, fr.height);
     try testing.expectEqual(2.0, fr.scale);
-    try w.present(fr);
+    try w.present(fr, null);
     w.close();
     f.join();
     const at = f.find(0, f.surface, 8).?; // set_buffer_scale
@@ -1190,7 +1221,7 @@ test "a new configure size resizes the next frame" {
     try f.init();
     defer f.closePool();
     var w = try Window.open(testing.allocator, f.client, "t");
-    try w.present(try w.frame());
+    try w.present(try w.frame(), null);
     try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
     try f.server.request(f.xdg_surface, 0, .{@as(u32, 43)}); // xdg_surface.configure
     while (w.width != 100) _ = try w.wait(1000);
@@ -1655,6 +1686,57 @@ test "a release already waiting cancels a repeat that came due meanwhile" {
     _ = try w.wait(0);
     try testing.expectEqual(Event{ .key = .{ .key = .a, .code = 30, .pressed = false } }, w.nextEvent().?);
     try testing.expectEqual(null, w.nextEvent());
+    w.close();
+    f.join();
+}
+
+test "present reports only the damaged area" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try w.present(try w.frame(), .{ .x = 3, .y = 4, .width = 10, .height = 5 });
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(0, f.surface, 9).?, f.surface, 9); // damage_buffer
+    try testing.expectEqual(3, try r.int());
+    try testing.expectEqual(4, try r.int());
+    try testing.expectEqual(10, try r.int());
+    try testing.expectEqual(5, try r.int());
+}
+
+test "requestFrame waits for the next frame without showing a buffer" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try w.requestFrame();
+    try testing.expect(!w.canDraw());
+    try w.requestFrame(); // already waiting: nothing more
+    const callback = w.frame_callback;
+    try f.server.request(callback, 0, .{@as(u32, 16)});
+    try testing.expect(try w.wait(1000));
+    try testing.expect(w.canDraw());
+    w.close();
+    f.join();
+    const frame_req = f.find(0, f.surface, 3).?; // wl_surface.frame
+    _ = try f.logged(frame_req + 1, f.surface, 6); // commit
+    try testing.expectEqual(null, f.find(0, f.surface, 1)); // no attach
+    try testing.expectEqual(null, f.find(frame_req + 1, f.surface, 3)); // one frame request
+}
+
+test "state waits for a commit after a configure, until present" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expect(w.needsCommit()); // the first configure, acked, nothing shown yet
+    try w.present(try w.frame(), null);
+    try testing.expect(!w.needsCommit());
+    w.scale120 = 240; // as a preferred-scale event would
+    try testing.expect(w.needsCommit());
+    try w.present(try w.frame(), null);
+    try testing.expect(!w.needsCommit());
     w.close();
     f.join();
 }

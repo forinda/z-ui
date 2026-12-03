@@ -12,6 +12,7 @@
 const std = @import("std");
 const Bitmap = @import("Bitmap.zig");
 const Rasterizer = @import("Rasterizer.zig");
+const damage = @import("damage.zig");
 const DrawList = @import("DrawList.zig");
 const Color = @import("color.zig").Color;
 const GlyphCache = @import("../font/GlyphCache.zig");
@@ -26,10 +27,23 @@ const max_clips = 64;
 /// Draws `cmds` onto `target`. `r` is scratch for shapes; glyph commands
 /// look their font ids up in `glyphs`. Every push_clip needs a pop_clip.
 pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
+    try renderArea(gpa, cmds, target, .{ .x0 = 0, .y0 = 0, .x1 = target.width, .y1 = target.height }, r, glyphs);
+}
+
+/// Like `render`, but changes only the pixels in `area` (the damage
+/// from `damage.diff`): everything draws clipped to it.
+pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
     var stack: [max_clips]Clip = undefined;
     var depth: usize = 0;
-    var clip: Clip = .{ .x0 = 0, .y0 = 0, .x1 = target.width, .y1 = target.height };
-    var view = target.*;
+    var clip: Clip = .{
+        .x0 = std.math.clamp(area.x0, 0, target.width),
+        .y0 = std.math.clamp(area.y0, 0, target.height),
+        .x1 = std.math.clamp(area.x1, 0, target.width),
+        .y1 = std.math.clamp(area.y1, 0, target.height),
+    };
+    clip.x1 = @max(clip.x0, clip.x1);
+    clip.y1 = @max(clip.y0, clip.y1);
+    var view = target.view(clip.x0, clip.y0, clip.x1, clip.y1);
     for (cmds) |cmd| switch (cmd) {
         .push_clip => |rc| {
             if (depth == max_clips) return error.UnbalancedClip;
@@ -117,12 +131,20 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
             shape.fill(c.color);
         },
         .image => |c| {
+            if (c.width == 0 or c.height == 0) continue;
             std.debug.assert(c.pixels.len >= c.width * c.height);
-            for (0..c.height) |iy| for (0..c.width) |ix| {
-                const x = c.x + @as(i32, @intCast(ix)) - clip.x0;
-                const y = c.y + @as(i32, @intCast(iy)) - clip.y0;
-                view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
-            };
+            const w: f32 = @floatFromInt(c.width);
+            const h: f32 = @floatFromInt(c.height);
+            if (isWhole(c.rect) and c.rect.w == w and c.rect.h == h) {
+                // Unscaled at whole pixels: a copy.
+                const left = toPixel(c.rect.x);
+                const top = toPixel(c.rect.y);
+                for (0..c.height) |iy| for (0..c.width) |ix| {
+                    const x = left + @as(i32, @intCast(ix)) - clip.x0;
+                    const y = top + @as(i32, @intCast(iy)) - clip.y0;
+                    view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
+                };
+            } else drawScaled(&view, clip, c.rect, c.width, c.height, c.pixels, c.filter);
         },
         .glyph => |c| {
             const p = try glyphs.get(c.font, c.glyph, c.size, c.x) orelse continue;
@@ -131,6 +153,72 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
         },
     };
     if (depth != 0) return error.UnbalancedClip;
+}
+
+/// Draws an image scaled into `rect`: each target pixel whose center is
+/// inside samples the image at the matching point.
+// ponytail: filters the stored (sRGB, premultiplied) values, not linear
+// light, and shrinking by more than 2× skips pixels (aliasing); add
+// mipmaps if large images get drawn small.
+fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, height: usize, pixels: []const u32, filter: DrawList.Filter) void {
+    if (!(rect.w > 0 and rect.h > 0)) return;
+    const w: f32 = @floatFromInt(width);
+    const h: f32 = @floatFromInt(height);
+    // Pixel x's center is x + 0.5: inside when rect.x <= x + 0.5 < right.
+    const x0 = @max(clip.x0, toPixel(@ceil(rect.x - 0.5)));
+    const y0 = @max(clip.y0, toPixel(@ceil(rect.y - 0.5)));
+    const x1 = @min(clip.x1, toPixel(@ceil(rect.x + rect.w - 0.5)));
+    const y1 = @min(clip.y1, toPixel(@ceil(rect.y + rect.h - 0.5)));
+    const sx = w / rect.w;
+    const sy = h / rect.h;
+    // A rect so thin the scale overflows covers no pixel center anyway.
+    if (!std.math.isFinite(sx) or !std.math.isFinite(sy)) return;
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        // Where the pixel center falls in the image, in image pixels.
+        const v = (@as(f32, @floatFromInt(y)) + 0.5 - rect.y) * sy;
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            const u = (@as(f32, @floatFromInt(x)) + 0.5 - rect.x) * sx;
+            const px = switch (filter) {
+                .nearest => pixels[index(v, height) * width + index(u, width)],
+                .linear => bilinear(pixels, width, height, u - 0.5, v - 0.5),
+            };
+            view.blendPremultiplied(x - clip.x0, y - clip.y0, px);
+        }
+    }
+}
+
+/// The image pixel at position `p` (in pixels) of a row or column of `n`.
+fn index(p: f32, n: usize) usize {
+    // Clamped again as an integer: past 2^24, n - 1 as f32 can round up.
+    const i: usize = @intFromFloat(std.math.clamp(@floor(p), 0, @as(f32, @floatFromInt(n - 1))));
+    return @min(i, n - 1);
+}
+
+/// The four pixels around (`u`, `v`), pixel centers at whole numbers,
+/// weighted by how close each is; edges repeat.
+fn bilinear(pixels: []const u32, width: usize, height: usize, u: f32, v: f32) u32 {
+    const fu = @floor(u);
+    const fv = @floor(v);
+    const tu = u - fu;
+    const tv = v - fv;
+    const last_x: f32 = @floatFromInt(width - 1);
+    const last_y: f32 = @floatFromInt(height - 1);
+    const xa: usize = @min(width - 1, @as(usize, @intFromFloat(std.math.clamp(fu, 0, last_x))));
+    const xb: usize = @min(width - 1, @as(usize, @intFromFloat(std.math.clamp(fu + 1, 0, last_x))));
+    const ya: usize = @min(height - 1, @as(usize, @intFromFloat(std.math.clamp(fv, 0, last_y))));
+    const yb: usize = @min(height - 1, @as(usize, @intFromFloat(std.math.clamp(fv + 1, 0, last_y))));
+    const p = [4]u32{ pixels[ya * width + xa], pixels[ya * width + xb], pixels[yb * width + xa], pixels[yb * width + xb] };
+    const wt = [4]f32{ (1 - tu) * (1 - tv), tu * (1 - tv), (1 - tu) * tv, tu * tv };
+    var out: u32 = 0;
+    for (0..4) |ch| {
+        const shift: u5 = @intCast(ch * 8);
+        var sum: f32 = 0;
+        for (p, wt) |px, k| sum += @as(f32, @floatFromInt((px >> shift) & 0xff)) * k;
+        out |= @as(u32, @intFromFloat(std.math.clamp(@round(sum), 0, 255))) << shift;
+    }
+    return out;
 }
 
 /// Draws a blurred rounded rect: the rect's coverage convolved with a
@@ -515,7 +603,7 @@ test "image draws premultiplied pixels and skips transparent ones" {
     const img = [_]u32{ 0xffffffff, 0x00000000, 0xffffffff, 0xffffffff };
     const px = try draw(&.{
         .{ .push_clip = .{ .x = 0, .y = 0, .w = 8, .h = 2 } },
-        .{ .image = .{ .x = 6, .y = 1, .width = 2, .height = 2, .pixels = &img } },
+        .{ .image = .{ .rect = .{ .x = 6, .y = 1, .w = 2, .h = 2 }, .width = 2, .height = 2, .pixels = &img } },
         .pop_clip,
     });
     try testing.expectEqualStrings(
@@ -556,7 +644,7 @@ test "golden: one of every command" {
         .{ .push_clip = .{ .x = 26, .y = 18, .w = 8, .h = 8 } },
         .{ .rect = .{ .rect = .{ .x = 22, .y = 14, .w = 16, .h = 16 }, .color = Color.hex(0xfab387), .radius = .all(8) } },
         .pop_clip,
-        .{ .image = .{ .x = 36, .y = 18, .width = 2, .height = 2, .pixels = &checker } },
+        .{ .image = .{ .rect = .{ .x = 36, .y = 18, .w = 2, .h = 2 }, .width = 2, .height = 2, .pixels = &checker } },
         .{ .glyph = .{ .font = 0, .glyph = 2, .size = 20, .x = 38.3, .y = 30, .color = Color.hex(0xffffff) } },
         .{ .glyph = .{ .font = 0, .glyph = 6, .size = 40, .x = 41.6, .y = 30, .color = Color.hex(0xcba6f7) } },
     });
@@ -641,6 +729,76 @@ test "golden: shadows and per-corner radii" {
     try golden.expectMatches(b, "software_shadows_corners");
 }
 
+const gray_ramp = [_]u32{ 0xff000000, 0xffffffff }; // black, white
+
+/// The green channel of pixel (x, y) in an 8-wide test bitmap.
+fn green(px: [W * W]u32, x: usize, y: usize) u8 {
+    return @truncate(at(px, x, y) >> 8);
+}
+
+test "images scale: nearest repeats pixels, linear blends between them" {
+    const big = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .width = 2, .height = 1, .pixels = &gray_ramp, .filter = .nearest } }});
+    try testing.expectEqualStrings(
+        "..##....\n" ++
+            "..##....\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n",
+        &rows(big),
+    );
+    // Sample points 0, 0.25, 0.75 and 1 of the way from black to white
+    // (edges clamp), in the pixels' own (sRGB, premultiplied) values.
+    const smooth = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 1 }, .width = 2, .height = 1, .pixels = &gray_ramp } }});
+    try testing.expectEqual(0x00, green(smooth, 0, 0));
+    try testing.expectEqual(0x40, green(smooth, 1, 0));
+    try testing.expectEqual(0xbf, green(smooth, 2, 0));
+    try testing.expectEqual(0xff, green(smooth, 3, 0));
+}
+
+test "images shrink, and draw only the pixels whose centers they cover" {
+    const four = [_]u32{ 0xffffffff, 0xff000000, 0xff000000, 0xffffffff };
+    // 4 × 1 into 2 × 1: each pixel samples between its two sources.
+    const half = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .width = 4, .height = 1, .pixels = &four } }});
+    try testing.expectEqual(0x80, green(half, 0, 0));
+    try testing.expectEqual(0x80, green(half, 1, 0));
+    // A rect from 1.6 to 4.4 covers the centers of pixels 2 and 3 only.
+    const white_px = [_]u32{0xffffffff};
+    const frac = try draw(&.{.{ .image = .{ .rect = .{ .x = 1.6, .y = 0, .w = 2.8, .h = 1 }, .width = 1, .height = 1, .pixels = &white_px } }});
+    try testing.expectEqualStrings("..##....", rows(frac)[0..8]);
+    // Empty images draw nothing.
+    const none = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .width = 0, .height = 0, .pixels = &.{} } }});
+    try testing.expectEqual(black, at(none, 0, 0));
+}
+
+test "rendering an area leaves the pixels outside it alone" {
+    var px: [W * W]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const all: DrawList.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    try renderArea(testing.allocator, &.{
+        .{ .push_clip = .{ .x = 0, .y = 0, .w = 6, .h = 8 } },
+        .{ .rect = .{ .rect = all, .color = white } },
+        .pop_clip,
+    }, &b, .{ .x0 = 2, .y0 = 1, .x1 = 8, .y1 = 3 }, &r, &cache);
+    try testing.expectEqualStrings(
+        "........\n" ++
+            "..####..\n" ++
+            "..####..\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n",
+        &rows(px),
+    );
+}
+
 test "infinite and NaN radii stay finite: a pill, and square corners" {
     const sq: DrawList.Rect = .{ .x = 0, .y = 0, .w = 6, .h = 4 };
     const pill = fitRadii(sq, .all(std.math.inf(f32)));
@@ -672,4 +830,54 @@ test "a shadow follows corners bigger than half its box, each on its own" {
     try testing.expect(level(px, 50, 50) > 0xe0);
     try testing.expect(level(px, 13, 50) > 0xe0);
     try testing.expect(level(px, 40, 30) > 0xe0); // inside the disc
+}
+
+test "no command changes a pixel outside its damage bounds" {
+    var cache = GlyphCache.init(testing.allocator, 4 << 20);
+    defer cache.deinit();
+    const bundled = @import("../font/bundled.zig");
+    const mono = try cache.addFont(try Font.parse(bundled.mono));
+    const sans = try cache.addFont(try Font.parse(bundled.sans));
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const img = [_]u32{ 0xffffffff, 0xff808080, 0xff404040, 0xffffffff };
+
+    var cmds: std.ArrayList(DrawList.Command) = .empty;
+    defer cmds.deinit(testing.allocator);
+    const wht = Color.hex(0xffffff);
+    try cmds.appendSlice(testing.allocator, &.{
+        .{ .rect = .{ .rect = .{ .x = 10.3, .y = 20.7, .w = 30.2, .h = 9.1 }, .color = wht, .radius = .all(3) } },
+        .{ .border = .{ .rect = .{ .x = 10.5, .y = 20.5, .w = 30, .h = 30 }, .color = wht, .width = 2.5, .radius = .{ .top_left = 9 } } },
+        .{ .line = .{ .from = .{ .x = 12.2, .y = 90.6 }, .to = .{ .x = 70.4, .y = 31.1 }, .width = 3.3, .color = wht } },
+        .{ .shadow = .{ .rect = .{ .x = 40, .y = 40, .w = 30, .h = 20 }, .color = wht, .blur = 9, .spread = -3, .radius = .all(6) } },
+        .{ .shadow = .{ .rect = .{ .x = 40.5, .y = 40.5, .w = 30, .h = 20 }, .color = wht, .blur = 0, .spread = 2.5 } },
+        .{ .image = .{ .rect = .{ .x = 30.4, .y = 50.6, .w = 17.3, .h = 9.2 }, .width = 2, .height = 2, .pixels = &img } },
+    });
+    // Glyphs that reach far from their pen: combining marks to the left
+    // (U+0336 in JetBrains Mono, U+0488 in Inter), tall and deep ones.
+    for ([_]struct { font: u16, cp: u21 }{
+        .{ .font = mono, .cp = 0x336 }, .{ .font = mono, .cp = 0x30f }, .{ .font = mono, .cp = 'g' },
+        .{ .font = mono, .cp = 0xc5 },  .{ .font = mono, .cp = 'W' },   .{ .font = sans, .cp = 0x488 },
+        .{ .font = sans, .cp = 0x489 }, .{ .font = sans, .cp = 'j' },   .{ .font = sans, .cp = 0x1ec4 },
+    }) |g| for ([_]f32{ 14, 31.3 }) |size| {
+        const id = cache.fonts.items[g.font].glyphIndex(g.cp);
+        try testing.expect(id != 0);
+        try cmds.append(testing.allocator, .{ .glyph = .{ .font = g.font, .glyph = id, .size = size, .x = 60.37, .y = 70.2, .color = wht } });
+    };
+
+    for (cmds.items) |cmd| {
+        var px: [128 * 128]u32 = @splat(black);
+        var b: Bitmap = .{ .pixels = &px, .width = 128, .height = 128, .stride = 128 };
+        try render(testing.allocator, &.{cmd}, &b, &r, &cache);
+        const area = damage.bounds(cmd, cache.fonts.items).?;
+        for (0..128) |y| for (0..128) |x| {
+            const ix: i32 = @intCast(x);
+            const iy: i32 = @intCast(y);
+            const inside = ix >= area.x0 and ix < area.x1 and iy >= area.y0 and iy < area.y1;
+            if (!inside and px[y * 128 + x] != black) {
+                std.debug.print("{t} drew at ({d}, {d}) outside {any}\n", .{ cmd, x, y, area });
+                return error.TestUnexpectedResult;
+            }
+        };
+    }
 }

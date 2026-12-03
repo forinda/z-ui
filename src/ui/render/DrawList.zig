@@ -17,6 +17,14 @@ const DrawList = @This();
 pub const Point = struct { x: f32, y: f32 };
 pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
 
+/// How a scaled image picks its colors.
+pub const Filter = enum {
+    /// Blends the four nearest pixels (bilinear): smooth photos and icons.
+    linear,
+    /// Takes the nearest pixel: sharp pixel art.
+    nearest,
+};
+
 /// Corner radii in pixels, each corner on its own (a tab rounds only its
 /// top two). Radii too big for their side shrink together, keeping their
 /// ratio, as in CSS (https://www.w3.org/TR/css-backgrounds-3/#corner-overlap).
@@ -51,9 +59,10 @@ pub const Command = union(enum) {
     shadow: struct { rect: Rect, color: Color, blur: f32, spread: f32 = 0, radius: Radii = .{} },
     /// Straight line with flat (butt) ends at `from` and `to`.
     line: struct { from: Point, to: Point, width: f32, color: Color },
-    /// Premultiplied ARGB pixels (Bitmap layout), unscaled, top-left at
-    /// (x, y). Borrowed: must stay alive until the list is rendered.
-    image: struct { x: i32, y: i32, width: usize, height: usize, pixels: []const u32 },
+    /// Premultiplied ARGB pixels (Bitmap layout), `width` × `height`,
+    /// scaled to fill `rect`: it draws the pixels whose centers `rect`
+    /// covers. Borrowed: must stay alive until the list is rendered.
+    image: struct { rect: Rect, width: usize, height: usize, pixels: []const u32, filter: Filter = .linear },
     /// One glyph, pen at x on the baseline y. Font ids come from the
     /// renderer's GlyphCache.
     glyph: struct { font: u16, glyph: u16, size: f32, x: f32, y: f32, color: Color },
