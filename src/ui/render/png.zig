@@ -47,17 +47,34 @@ const max_pixels = 1 << 26;
 /// Most bytes one DEFLATE stored block holds.
 const max_stored = 65535;
 
-/// Encodes `b` as a PNG file. Caller owns the returned bytes.
+/// Size of the file `encode` writes for a w × h image.
+fn encodedLen(w: usize, h: usize) usize {
+    return signature.len + (12 + 13) + (12 + zlibLen(h * (1 + 4 * w))) + 12;
+}
+
+/// zlib header, one 5-byte header per stored block, data, Adler-32.
+fn zlibLen(raw_len: usize) usize {
+    return 2 + (raw_len + max_stored - 1) / max_stored * 5 + raw_len + 4;
+}
+
+/// Largest file `encode` writes (and `decode` reads): a 1-pixel-wide
+/// image has the most filter bytes per pixel.
+pub const max_encoded_len = encodedLen(1, max_pixels);
+
+/// Encodes `b` as a PNG file. Caller owns the returned bytes. PNG has no
+/// empty images, and images over `max_pixels` would not decode, so both
+/// are refused.
 pub fn encode(gpa: std.mem.Allocator, b: Bitmap) Error![]u8 {
+    if (b.width <= 0 or b.height <= 0) return error.Unsupported;
     const w: usize = @intCast(b.width);
     const h: usize = @intCast(b.height);
+    if (w * h > max_pixels) return error.TooLarge;
     const raw_len = h * (1 + 4 * w);
-    const blocks = @max(1, (raw_len + max_stored - 1) / max_stored);
-    const zlib_len = 2 + blocks * 5 + raw_len + 4;
+    const zlib_len = zlibLen(raw_len);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, signature.len + (12 + 13) + (12 + zlib_len) + 12);
+    try out.ensureTotalCapacity(gpa, encodedLen(w, h));
     out.appendSliceAssumeCapacity(signature);
 
     var ihdr: [13]u8 = undefined;
@@ -104,11 +121,6 @@ pub fn encode(gpa: std.mem.Allocator, b: Bitmap) Error![]u8 {
             if (x == w) break;
             n = 0;
         }
-    }
-    if (raw_len == 0) {
-        out.appendAssumeCapacity(1);
-        appendU16le(&out, 0);
-        appendU16le(&out, 0xffff);
     }
     appendU32(&out, adler.adler);
     appendU32(&out, std.hash.Crc32.hash(out.items[idat_start + 4 ..]));
@@ -342,4 +354,21 @@ test "compressed or non-RGBA files are unsupported" {
     png[8 + 8 + 9] = 2;
     std.mem.writeInt(u32, png[29..33], std.hash.Crc32.hash(png[12..29]), .big);
     try testing.expectError(error.Unsupported, decode(testing.allocator, png));
+}
+
+test "empty bitmaps cannot be encoded" {
+    var px: [1]u32 = .{0};
+    try testing.expectError(error.Unsupported, encode(testing.allocator, .{ .pixels = &px, .width = 0, .height = 1, .stride = 1 }));
+    try testing.expectError(error.Unsupported, encode(testing.allocator, .{ .pixels = &px, .width = 1, .height = 0, .stride = 1 }));
+}
+
+test "encode refuses images decode would refuse" {
+    // Checked before any pixel is read, so no pixels are needed.
+    const b: Bitmap = .{ .pixels = &.{}, .width = 1 << 12, .height = (max_pixels >> 12) + 1, .stride = 1 << 12 };
+    try testing.expectError(error.TooLarge, encode(testing.allocator, b));
+}
+
+test "the largest encodable file fits max_encoded_len" {
+    try testing.expect(encodedLen(1, max_pixels) <= max_encoded_len);
+    try testing.expect(encodedLen(max_pixels, 1) <= max_encoded_len);
 }
