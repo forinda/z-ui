@@ -30,7 +30,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/root.zig` | zui's public surface; its `test {}` block pulls in every file's tests |
 | `src/ui/platform/wayland/wire.zig` | wire format: `Writer` (encode), `Reader` (decode), `Header`, `Fixed` |
 | `src/ui/platform/wayland/Connection.zig` | socket path, connect, `request` (tuple args), `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
-| `src/ui/platform/wayland/Window.zig` | registry + globals, `wl_surface` with `xdg_toplevel` role, configure/ack, ping/pong, close; events (`nextEvent`, `inject`); `frame`/`present` via a double-buffered `wl_shm` memfd pool (ARGB8888), frame callbacks + `wait` (poll), HiDPI (fractional scale + viewport, integer fallback; `width`/`height` logical, `Frame` in pixels); tests use a threaded fake compositor |
+| `src/ui/platform/wayland/Window.zig` | registry + globals, `wl_surface` with `xdg_toplevel` role, configure/ack, ping/pong, close; events (`nextEvent`, `inject`); seat + pointer (motion, buttons, scroll gathered per `wl_pointer.frame`); `frame`/`present` via a double-buffered `wl_shm` memfd pool (ARGB8888), frame callbacks + `wait` (poll), HiDPI (fractional scale + viewport, integer fallback; `width`/`height` logical, `Frame` in pixels); tests use a threaded fake compositor |
 | `src/ui/render/color.zig` | `Color` (straight sRGB `u8`, `hex`/`hexa`), sRGB ⇄ linear tables (`decode`, `encode`) |
 | `src/ui/render/Bitmap.zig` | CPU pixel buffer (premultiplied ARGB8888, same layout as `Window.Frame`): `clear`, `blend` (source-over in linear light), `fillRect`, `blendMask`, `view` (clipping) |
 | `src/ui/render/Rasterizer.zig` | signed-area coverage rasterizer: paths (lines, quadratics) → per-pixel coverage |

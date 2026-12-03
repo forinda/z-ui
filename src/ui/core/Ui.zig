@@ -94,6 +94,7 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
         // will say whether an event changed anything once they exist.
         var closing = false;
         while (window.nextEvent()) |e| {
+            log.debug("event {f}", .{e});
             ui.addEvent(e);
             dirty = true;
             if (e == .close) closing = true;
