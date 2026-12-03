@@ -29,10 +29,12 @@ const Color = @import("../render/color.zig").Color;
 
 /// How far the content is scrolled: the content point shown at the
 /// viewport's top-left corner, in pixels. Within the content after
-/// `update`.
+/// `update`. Offsets and content sizes are f64: an f32 is exact only to
+/// 16M pixels, a million lines; content positions relative to the
+/// viewport (`x - s.x`) are small and drawn as f32.
 pub const Scroll = struct {
-    x: f32 = 0,
-    y: f32 = 0,
+    x: f64 = 0,
+    y: f64 = 0,
     /// Where a held thumb was grabbed, as a fraction of its length.
     grab_x: f32 = 0,
     grab_y: f32 = 0,
@@ -44,8 +46,8 @@ pub const Scroll = struct {
         hit: Rect,
         /// The visible part of the content.
         view: Rect,
-        content_w: f32,
-        content_h: f32,
+        content_w: f64,
+        content_h: f64,
         /// Pixels per wheel notch.
         step: f32,
         /// Scrollbar thickness in pixels; 0 for no scrollbars. Bars lie
@@ -90,18 +92,21 @@ pub const Scroll = struct {
 
     /// The thumb along a track: as long as the visible part (at least two
     /// bars, at most the track), placed by the offset.
-    fn thumb(start: f32, len: f32, view: f32, content: f32, offset: f32, bar: f32) Span {
-        const l = @min(len, @max(2 * bar, len * view / content));
+    fn thumb(start: f32, len: f32, view: f32, content: f64, offset: f64, bar: f32) Span {
+        const l: f32 = @floatCast(@min(len, @max(2 * bar, len * view / content)));
         const most = content - view; // > 0: the content overflows
-        return .{ .start = start + (len - l) * std.math.clamp(offset / most, 0, 1), .len = l };
+        const along: f32 = @floatCast(std.math.clamp(offset / most, 0, 1));
+        return .{ .start = start + (len - l) * along, .len = l };
     }
 
     /// The offset that puts the thumb at `thumb_start` (pixels along the
     /// track), within the content; null when the thumb can't move.
-    fn offsetAt(track: Span, thumb_len: f32, view: f32, content: f32, thumb_start: f32) ?f32 {
+    fn offsetAt(track: Span, thumb_len: f32, view: f32, content: f64, thumb_start: f32) ?f64 {
         const room = track.len - thumb_len;
         if (!(room > 0)) return null; // the thumb fills the track: nowhere to move
-        return std.math.clamp((thumb_start - track.start) / room, 0, 1) * (content - view);
+        // Multiplied first, in f64: whole pixels stay whole.
+        const moved = std.math.clamp(@as(f64, thumb_start) - track.start, 0, room);
+        return moved * (content - view) / room;
     }
 
     fn barId(id: Id, axis: u64) Id {
@@ -113,7 +118,7 @@ pub const Scroll = struct {
     /// wheel), and kept as a fraction of the thumb, so the pointer stays
     /// on the same part of it if the content changes size mid-drag: where
     /// it was pressed, or the middle when the track was pressed (a jump).
-    fn drag(f: *const Ui.Frame, id: Id, track: Span, seen: Span, now_len: f32, view: f32, content: f32, grab: *f32, comptime along: enum { x, y }) ?f32 {
+    fn drag(f: *const Ui.Frame, id: Id, track: Span, seen: Span, now_len: f32, view: f32, content: f64, grab: *f32, comptime along: enum { x, y }) ?f64 {
         const i = f.interaction(id);
         if (!i.active) return null;
         const p = f.pointer orelse return null;
@@ -140,8 +145,8 @@ pub const Scroll = struct {
     /// Call after drawing the content, so the bars are on top.
     pub fn bars(s: *const Scroll, f: *Ui.Frame, id: Id, b: Bounds, style: BarStyle) error{OutOfMemory}!void {
         const r = s.barRects(b);
-        if (r.vertical) |bar| try drawBar(f, barId(id, 0), bar, style, "vertical", s.y / (b.content_h - b.view.h));
-        if (r.horizontal) |bar| try drawBar(f, barId(id, 1), bar, style, "horizontal", s.x / (b.content_w - b.view.w));
+        if (r.vertical) |bar| try drawBar(f, barId(id, 0), bar, style, "vertical", @floatCast(s.y / (b.content_h - b.view.h)));
+        if (r.horizontal) |bar| try drawBar(f, barId(id, 1), bar, style, "horizontal", @floatCast(s.x / (b.content_w - b.view.w)));
     }
 
     /// `along`: the offset as a fraction of how far it can go (the content
@@ -551,4 +556,14 @@ test "overlay bars (no track drawn) take presses on the thumb only; the rest goe
         .{ .pointer_motion = .{ .x = 105, .y = 30 } },
     });
     try testing.expectEqual(250, s.y);
+}
+
+test "content billions of pixels tall still scrolls a notch at a time" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    // 100 million lines of 17 px.
+    var s: Scroll = .{ .y = 1_700_000_000 };
+    try frame(&ui, &s, bounds(100, 2e9), &.{.{ .pointer_enter = inside }});
+    try frame(&ui, &s, bounds(100, 2e9), &.{wheel(1)});
+    try testing.expectEqual(1_700_000_040, s.y);
 }
