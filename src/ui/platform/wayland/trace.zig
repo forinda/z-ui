@@ -42,6 +42,8 @@ pub const Interface = enum {
     wp_fractional_scale_v1,
     wl_seat,
     wl_pointer,
+    wp_cursor_shape_manager_v1,
+    wp_cursor_shape_device_v1,
 };
 
 /// One request or event: its name and argument signature.
@@ -84,6 +86,8 @@ pub fn requests(i: Interface) []const Message {
         .wp_fractional_scale_v1 => comptime &.{m("destroy", "")},
         .wl_seat => comptime &.{ m("get_pointer", "n"), m("get_keyboard", "n"), m("get_touch", "n"), m("release", "") },
         .wl_pointer => comptime &.{ m("set_cursor", "uoii"), m("release", "") },
+        .wp_cursor_shape_manager_v1 => comptime &.{ m("destroy", ""), m("get_pointer", "no"), m("get_tablet_tool_v2", "no") },
+        .wp_cursor_shape_device_v1 => comptime &.{ m("destroy", ""), m("set_shape", "uu") },
     };
 }
 
@@ -103,6 +107,7 @@ pub fn events(i: Interface) []const Message {
         .wp_viewporter, .wp_viewport, .wp_fractional_scale_manager_v1 => comptime &.{},
         .wp_fractional_scale_v1 => comptime &.{m("preferred_scale", "u")},
         .wl_seat => comptime &.{ m("capabilities", "u"), m("name", "s") },
+        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1 => &.{},
         .wl_pointer => comptime &.{
             m("enter", "uoff"),       m("leave", "uo"),                   m("motion", "uff"),
             m("button", "uuuu"),      m("axis", "uuf"),                   m("frame", ""),

@@ -26,6 +26,7 @@ const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
 const event = @import("../event.zig");
 const Event = event.Event;
+const Cursor = @import("../cursor.zig").Cursor;
 const linux = std.os.linux;
 
 const Window = @This();
@@ -42,6 +43,10 @@ pub const seat_version = 8;
 // Generate them from the protocol XML once the list gets long.
 const display_id = 1;
 const op = struct {
+    const cursor_shape_manager_destroy = 0;
+    const cursor_shape_manager_get_pointer = 1;
+    const cursor_shape_device_destroy = 0;
+    const cursor_shape_device_set_shape = 1;
     const seat_get_pointer = 0;
     const seat_release = 3; // since v5
     const seat_capabilities = 0; // event
@@ -138,6 +143,17 @@ seat: u32 = 0,
 /// Bound wl_seat version (wl_pointer has the same).
 seat_bound: u32 = 0,
 pointer: u32 = 0,
+cursor_shape_manager: u32 = 0,
+/// Bound wp_cursor_shape_manager_v1 version (2 adds dnd_ask, all_resize).
+cursor_shape_bound: u32 = 0,
+/// wp_cursor_shape_device_v1 of the pointer.
+cursor_device: u32 = 0,
+/// The cursor the app wants (`setCursor`).
+cursor: Cursor = .default,
+/// Serial of the latest pointer enter; set_shape must quote it.
+enter_serial: u32 = 0,
+/// Shape value last sent since that enter; 0 = none yet.
+cursor_sent: u32 = 0,
 /// Pointer position in logical units (scaled when an event is queued,
 /// so a scale change between motion and a click is honored).
 pointer_x: f32 = 0,
@@ -241,6 +257,10 @@ pub fn open(conn: Connection, title: []const u8) Error!Window {
         w.seat = try w.bind(g, "wl_seat", seat_version);
         w.seat_bound = @min(g.version, seat_version);
     }
+    if (globals.cursor_shape_manager) |g| {
+        w.cursor_shape_manager = try w.bind(g, "wp_cursor_shape_manager_v1", 2);
+        w.cursor_shape_bound = @min(g.version, 2);
+    }
 
     // A wl_surface becomes a window by getting the xdg_toplevel role.
     w.surface = c.newObject(.wl_surface);
@@ -268,6 +288,8 @@ pub fn close(w: *Window) void {
     const c = &w.conn;
     w.destroyPool();
     // Best effort: the compositor may already be gone.
+    if (w.cursor_device != 0) c.request(w.cursor_device, op.cursor_shape_device_destroy, .{}) catch {};
+    if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
     if (w.seat != 0 and w.seat_bound >= 5) c.request(w.seat, op.seat_release, .{}) catch {};
     if (w.viewport != 0) c.request(w.viewport, op.viewport_destroy, .{}) catch {};
@@ -313,6 +335,27 @@ fn pixelSize(w: *const Window, logical: i32) i32 {
     return @intCast(@min(max_pixels, (@as(u64, @intCast(logical)) * w.scale120 + 60) / 120));
 }
 
+/// Shows `c` while the pointer is over the window (now, if it is, and on
+/// every enter after). Without cursor-shape-v1 the compositor keeps
+/// whatever cursor it had.
+// ponytail: no fallback without cursor-shape-v1 (themed XCursor files
+// drawn onto a cursor surface); the compositor's cursor stays.
+pub fn setCursor(w: *Window, c: Cursor) Error!void {
+    w.cursor = c;
+    try w.applyCursor();
+}
+
+/// Sends the wanted cursor, if the pointer is inside and the compositor
+/// takes shapes. Shapes newer than the bound version become `default`.
+fn applyCursor(w: *Window) Error!void {
+    if (w.cursor_device == 0 or !w.pointer_inside) return;
+    const v2_shapes = @backingInt(Cursor.dnd_ask);
+    const shape: Cursor = if (@backingInt(w.cursor) >= v2_shapes and w.cursor_shape_bound < 2) .default else w.cursor;
+    if (@backingInt(shape) == w.cursor_sent) return;
+    try w.conn.request(w.cursor_device, op.cursor_shape_device_set_shape, .{ w.enter_serial, @backingInt(shape) });
+    w.cursor_sent = @backingInt(shape);
+}
+
 /// Queues `e` as if the compositor had sent it: tests and the debug
 /// server drive the UI this way, through the same path as real input.
 pub fn inject(w: *Window, e: Event) void {
@@ -326,19 +369,24 @@ pub fn nextEvent(w: *Window) ?Event {
 
 /// Turns a wl_pointer event into `Event`s. Coordinates arrive in
 /// surface-local logical units and leave in pixels.
-// ponytail: no cursor is set on enter, so the compositor shows whatever it
-// had; the cursor story (cursor-shape-v1) sets one.
 fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
     const scale = @as(f32, @floatFromInt(w.scale120)) / 120.0;
     switch (opcode) {
         op.pointer_enter, op.pointer_motion => {
-            _ = try r.uint(); // serial or time
-            if (opcode == op.pointer_enter) _ = try r.uint(); // surface: we have one
+            const serial_or_time = try r.uint();
+            if (opcode == op.pointer_enter) {
+                w.enter_serial = serial_or_time;
+                _ = try r.uint(); // surface: we have one
+            }
             w.pointer_x = @floatCast((try r.fixed()).toFloat());
             w.pointer_y = @floatCast((try r.fixed()).toFloat());
             const at: Event.Point = .{ .x = w.pointer_x * scale, .y = w.pointer_y * scale };
-            if (opcode == op.pointer_enter) w.pointer_inside = true;
             w.events.push(if (opcode == op.pointer_enter) .{ .pointer_enter = at } else .{ .pointer_motion = at });
+            if (opcode == op.pointer_enter) {
+                w.pointer_inside = true;
+                w.cursor_sent = 0;
+                try w.applyCursor(); // each enter needs the shape again
+            }
         },
         op.pointer_leave => {
             w.pointer_inside = false;
@@ -542,6 +590,7 @@ const Globals = struct {
     fractional_manager: ?Global = null,
     viewporter: ?Global = null,
     seat: ?Global = null,
+    cursor_shape_manager: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -588,6 +637,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wp_fractional_scale_manager_v1")) globals.fractional_manager = g;
         if (std.mem.eql(u8, interface, "wp_viewporter")) globals.viewporter = g;
         if (std.mem.eql(u8, interface, "wl_seat") and globals.seat == null) globals.seat = g;
+        if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1")) globals.cursor_shape_manager = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
@@ -622,7 +672,13 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (has_pointer and w.pointer == 0) {
             w.pointer = w.conn.newObject(.wl_pointer);
             try w.conn.request(w.seat, op.seat_get_pointer, .{w.pointer});
+            if (w.cursor_shape_manager != 0) {
+                w.cursor_device = w.conn.newObject(.wp_cursor_shape_device_v1);
+                try w.conn.request(w.cursor_shape_manager, op.cursor_shape_manager_get_pointer, .{ w.cursor_device, w.pointer });
+            }
         } else if (!has_pointer and w.pointer != 0) {
+            if (w.cursor_device != 0) try w.conn.request(w.cursor_device, op.cursor_shape_device_destroy, .{});
+            w.cursor_device = 0;
             if (w.seat_bound >= 3) try w.conn.request(w.pointer, op.pointer_release, .{});
             w.pointer = 0;
             // The compositor needn't send leave first; the app still
@@ -666,6 +722,8 @@ const Fake = struct {
     /// binds it (1 pointer, 2 keyboard). 0 = no seat.
     seat_caps: u32 = 0,
     seat: u32 = 0,
+    /// Advertise wp_cursor_shape_manager_v1 at this version. 0 = don't.
+    cursor_shape: u32 = 0,
     log: [64][64]u8 = undefined,
     log_len: usize = 0,
     // Ids learned from the client's requests.
@@ -711,6 +769,7 @@ const Fake = struct {
                 if (try f.server.nextMessage()) |m| break m;
                 try f.server.receive(); // ends with error.Disconnected
             };
+            if (f.log_len == f.log.len) return error.TestLogFull;
             const n = @min(m.bytes.len, 64);
             @memcpy(f.log[f.log_len][0..n], m.bytes[0..n]);
             f.log_len += 1;
@@ -726,6 +785,7 @@ const Fake = struct {
                 try f.server.request(registry, 0, .{ @as(u32, 1), "wl_compositor", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 2), "wl_output", 4 }); // ignored
                 if (f.seat_caps != 0) try f.server.request(registry, 0, .{ @as(u32, 7), "wl_seat", 9 });
+                if (f.cursor_shape != 0) try f.server.request(registry, 0, .{ @as(u32, 8), "wp_cursor_shape_manager_v1", f.cursor_shape });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
                 if (f.fractional_scale != 0) {
@@ -1214,6 +1274,94 @@ test "unknown scroll axes are ignored" {
     try f.server.request(w.pointer, 5, .{});
     try f.server.request(w.pointer, 1, .{ @as(u32, 3), w.surface }); // leave, as a marker
     try expectEvents(&w, &.{.pointer_leave});
+    w.close();
+    f.join();
+}
+
+/// Test helper: the shape of the set_shape request at log index `i`,
+/// checking its serial.
+fn loggedShape(f: *Fake, i: usize, device: u32, serial: u32) !u32 {
+    var r = try f.logged(i, device, 1); // wp_cursor_shape_device_v1.set_shape
+    try testing.expectEqual(serial, try r.uint());
+    return r.uint();
+}
+
+test "the cursor shape is set on enter, and when it changes while inside" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .cursor_shape = 2 };
+    var w = try openWithPointer(&f);
+    const device = w.cursor_device;
+    try testing.expect(device != 0);
+    try w.setCursor(.text); // outside: nothing sent yet
+    try f.server.request(w.pointer, 0, .{ @as(u32, 77), w.surface, fx(1), fx(1) }); // enter, serial 77
+    try expectEvents(&w, &.{.{ .pointer_enter = .{ .x = 1, .y = 1 } }});
+    try w.setCursor(.pointer);
+    try w.setCursor(.pointer); // unchanged: nothing sent
+    try w.setCursor(.all_resize); // v2 shape on a v2 manager
+    w.close();
+    f.join();
+    const first = f.find(0, device, 1).?;
+    try testing.expectEqual(@backingInt(Cursor.text), try loggedShape(&f, first, device, 77));
+    const second = f.find(first + 1, device, 1).?;
+    try testing.expectEqual(@backingInt(Cursor.pointer), try loggedShape(&f, second, device, 77));
+    const third = f.find(second + 1, device, 1).?;
+    try testing.expectEqual(@backingInt(Cursor.all_resize), try loggedShape(&f, third, device, 77));
+    try testing.expectEqual(null, f.find(third + 1, device, 1));
+}
+
+test "shapes newer than the manager fall back to default" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .cursor_shape = 1 };
+    var w = try openWithPointer(&f);
+    const device = w.cursor_device;
+    try f.server.request(w.pointer, 0, .{ @as(u32, 5), w.surface, fx(1), fx(1) }); // enter
+    try expectEvents(&w, &.{.{ .pointer_enter = .{ .x = 1, .y = 1 } }});
+    try w.setCursor(.dnd_ask);
+    w.close();
+    f.join();
+    const first = f.find(0, device, 1).?; // default, on enter
+    try testing.expectEqual(@backingInt(Cursor.default), try loggedShape(&f, first, device, 5));
+    try testing.expectEqual(null, f.find(first + 1, device, 1)); // dnd_ask is default here: nothing new
+}
+
+test "every enter sets the shape again, with its own serial" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .cursor_shape = 2 };
+    var w = try openWithPointer(&f);
+    const device = w.cursor_device;
+    try w.setCursor(.text);
+    try f.server.request(w.pointer, 0, .{ @as(u32, 77), w.surface, fx(1), fx(1) }); // enter
+    try f.server.request(w.pointer, 1, .{ @as(u32, 78), w.surface }); // leave
+    try f.server.request(w.pointer, 0, .{ @as(u32, 79), w.surface, fx(2), fx(2) }); // enter again
+    try expectEvents(&w, &.{ .{ .pointer_enter = .{ .x = 1, .y = 1 } }, .pointer_leave, .{ .pointer_enter = .{ .x = 2, .y = 2 } } });
+    w.close();
+    f.join();
+    const first = f.find(0, device, 1).?;
+    try testing.expectEqual(@backingInt(Cursor.text), try loggedShape(&f, first, device, 77));
+    const second = f.find(first + 1, device, 1).?;
+    try testing.expectEqual(@backingInt(Cursor.text), try loggedShape(&f, second, device, 79));
+}
+
+test "losing the pointer destroys its shape device first" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .cursor_shape = 2 };
+    var w = try openWithPointer(&f);
+    const device = w.cursor_device;
+    const pointer = w.pointer;
+    try f.server.request(w.seat, 0, .{@as(u32, 0)}); // capabilities: no pointer
+    var tries: usize = 0;
+    while (w.pointer != 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expectEqual(0, w.cursor_device);
+    w.close();
+    f.join();
+    const destroyed = f.find(0, device, 0).?; // wp_cursor_shape_device_v1.destroy
+    const released = f.find(0, pointer, 1).?; // wl_pointer.release
+    try testing.expect(destroyed < released);
+}
+
+test "without cursor-shape-v1 setting a cursor is a no-op" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    var w = try openWithPointer(&f);
+    try testing.expectEqual(0, w.cursor_device);
+    try f.server.request(w.pointer, 0, .{ @as(u32, 5), w.surface, fx(1), fx(1) }); // enter
+    try expectEvents(&w, &.{.{ .pointer_enter = .{ .x = 1, .y = 1 } }});
+    try w.setCursor(.text);
     w.close();
     f.join();
 }
