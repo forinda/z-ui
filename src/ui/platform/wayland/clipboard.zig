@@ -29,7 +29,8 @@
 //! and odd MIME types are ignored, and pasted text is cut at `max_paste`.
 // ponytail: drag and drop isn't taken: offers announced for a drag are
 // destroyed on enter. Each paste in progress holds its own copy of the
-// text (at most `max_writes` at once; more are refused).
+// text (at most `max_writes` at once; more are refused, and a paster that
+// takes nothing for `write_timeout_ms` is given up on).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -81,6 +82,8 @@ const Write = struct {
     fd: linux.fd_t = -1,
     text: []u8 = &.{},
     done: usize = 0,
+    /// When the paster is given up on, unless it takes more (ms).
+    deadline: i64 = 0,
 };
 
 /// Another client's selection, being read or read.
@@ -123,6 +126,9 @@ pub const Clipboard = struct {
     dead_next: usize = 0,
     writes: [max_writes]Write = @splat(.{}),
     read: Read = .{},
+    /// How long a paster may take nothing before its write is given up
+    /// on (ms): one that never reads would hold its slot for good.
+    write_timeout_ms: i64 = 10_000,
 
     const max_offers = 8;
     /// Lowest id a server-created object (an offer) can have.
@@ -203,17 +209,27 @@ pub const Clipboard = struct {
         return fds;
     }
 
-    /// Milliseconds until a read in progress is given up on, if one is.
+    /// Milliseconds until a read or a write in progress is given up on,
+    /// if one is.
     pub fn timeout(cb: *const Clipboard, now: i64) ?i64 {
-        if (cb.read.fd < 0) return null;
-        return @max(0, cb.read.deadline - now);
+        var due: ?i64 = if (cb.read.fd >= 0) cb.read.deadline else null;
+        for (cb.writes) |w| if (w.fd >= 0) {
+            due = if (due) |d| @min(d, w.deadline) else w.deadline;
+        };
+        return if (due) |d| @max(0, d - now) else null;
     }
 
     /// Goes on with reads and writes that `fds` (from `pollFds`, polled)
-    /// say are ready, and gives up on a read past its deadline. A read
-    /// finished queues a `paste` event; true then.
+    /// say are ready, and gives up on reads and writes past their
+    /// deadlines. A read finished queues a `paste` event; true then.
     pub fn pump(cb: *Clipboard, fds: []const linux.pollfd, now: i64, events: *Queue) bool {
-        for (&cb.writes, fds[1..]) |*w, f| if (w.fd >= 0 and f.fd == w.fd and f.revents != 0) cb.writeSome(w);
+        for (&cb.writes, fds[1..]) |*w, f| {
+            if (w.fd >= 0 and f.fd == w.fd and f.revents != 0) cb.writeSome(w, now);
+            if (w.fd >= 0 and now >= w.deadline) {
+                log.info("clipboard: a paster took nothing for {d} ms; giving up on it", .{cb.write_timeout_ms});
+                cb.endWrite(w);
+            }
+        }
         if (cb.read.fd >= 0 and fds[0].fd == cb.read.fd and fds[0].revents != 0) cb.readSome(now);
         if (cb.read.fd >= 0 and now >= cb.read.deadline) {
             log.warn("clipboard: the source sent nothing for {d} ms; pasting what came", .{paste_timeout_ms});
@@ -289,19 +305,23 @@ pub const Clipboard = struct {
             _ = linux.close(fd);
             return;
         };
-        w.* = .{ .fd = fd, .text = owned };
-        cb.writeSome(w);
+        const now = monotonicMs();
+        w.* = .{ .fd = fd, .text = owned, .deadline = now + cb.write_timeout_ms };
+        cb.writeSome(w, now);
     }
 
     /// Writes what the paster's pipe takes; ends the write when all is
     /// written, or the paster went away (EPIPE).
     // ponytail: relies on SIGPIPE being ignored, as std.Io.Threaded does;
     // an app that keeps it dies when a paster closes early.
-    fn writeSome(cb: *Clipboard, w: *Write) void {
+    fn writeSome(cb: *Clipboard, w: *Write, now: i64) void {
         while (w.done < w.text.len) {
             const n = linux.write(w.fd, w.text[w.done..].ptr, w.text.len - w.done);
             switch (linux.errno(n)) {
-                .SUCCESS => w.done += n,
+                .SUCCESS => {
+                    w.done += n;
+                    w.deadline = now + cb.write_timeout_ms;
+                },
                 .INTR => {},
                 .AGAIN => return,
                 else => |e| {
@@ -437,3 +457,10 @@ pub const Clipboard = struct {
         cb.text = null;
     }
 };
+
+/// The monotonic clock, in ms (as the window's).
+fn monotonicMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}

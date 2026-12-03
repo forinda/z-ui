@@ -1006,7 +1006,11 @@ const Fake = struct {
     data_device_id: u32 = 0,
     /// The client's latest wl_data_source.
     source: u32 = 0,
-    log: [64][64]u8 = undefined,
+    /// A paster's fd to send the latest source when the client destroys
+    /// it, as a compositor that sent `send` before it saw the destroy:
+    /// the event arrives after the destroy, before the sync behind it.
+    late_send_fd: linux.fd_t = -1,
+    log: [256][64]u8 = undefined,
     log_len: usize = 0,
     // Ids learned from the client's requests.
     compositor: u32 = 0,
@@ -1112,6 +1116,10 @@ const Fake = struct {
                 f.pool_fd = f.server.takeFd().?;
             } else if (obj == f.text_input_manager and opcode == 1) { // get_text_input(id, seat)
                 f.text_input_id = try r.uint();
+            } else if (obj == f.source and opcode == 1 and f.late_send_fd >= 0) { // wl_data_source.destroy
+                try f.server.request(obj, 1, .{ "text/plain", Connection.Fd{ .fd = f.late_send_fd } }); // send
+                _ = linux.close(f.late_send_fd);
+                f.late_send_fd = -1;
             } else if (obj == f.data_device_manager and opcode == 0) { // create_data_source(id)
                 f.source = try r.uint();
             } else if (obj == f.data_device_manager and opcode == 1) { // get_data_device(id, seat)
@@ -2046,18 +2054,16 @@ test "a send for a source already replaced gets its fd closed, not the next one'
     var globals: Globals = .{};
     _ = try w.setClipboard("first");
     try w.roundtrip(&globals);
-    const old = f.source;
-    try testing.expect(try w.setClipboard("second"));
-    try w.roundtrip(&globals);
     var p1: [2]linux.fd_t = undefined;
     var p2: [2]linux.fd_t = undefined;
     try testing.expectEqual(0, linux.pipe2(&p1, .{ .CLOEXEC = true, .NONBLOCK = true }));
     try testing.expectEqual(0, linux.pipe2(&p2, .{ .CLOEXEC = true, .NONBLOCK = true }));
     defer _ = linux.close(p1[0]);
     defer _ = linux.close(p2[0]);
-    try f.server.request(old, 1, .{ "text/plain", Connection.Fd{ .fd = p1[1] } }); // sent before it saw the destroy
+    f.late_send_fd = p1[1]; // sent for "first" before the compositor saw it destroyed
+    try testing.expect(try w.setClipboard("second"));
+    try w.roundtrip(&globals);
     try f.server.request(f.source, 1, .{ "text/plain", Connection.Fd{ .fd = p2[1] } });
-    _ = linux.close(p1[1]);
     _ = linux.close(p2[1]);
     try w.roundtrip(&globals);
     var buf: [16]u8 = undefined;
@@ -2088,6 +2094,8 @@ test "copying before any input keeps the text in the window: no selection withou
     try f.server.request(offer, 0, .{"text/plain;charset=utf-8"});
     try f.server.request(f.data_device_id, 5, .{offer});
     try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator)); // read in the background
+    try waitFor(&w, .paste);
     const got = (try w.readClipboard(testing.allocator)).?;
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("from elsewhere", got);
@@ -2269,18 +2277,18 @@ test "late sends for any number of replaced sources get their fds closed" {
     var globals: Globals = .{};
     _ = try w.setClipboard("first");
     try w.roundtrip(&globals);
-    const old = f.source;
-    for (0..8) |_| _ = try w.setClipboard("later");
-    try w.roundtrip(&globals);
     var p1: [2]linux.fd_t = undefined;
     var p2: [2]linux.fd_t = undefined;
     try testing.expectEqual(0, linux.pipe2(&p1, .{ .CLOEXEC = true, .NONBLOCK = true }));
     try testing.expectEqual(0, linux.pipe2(&p2, .{ .CLOEXEC = true, .NONBLOCK = true }));
     defer _ = linux.close(p1[0]);
     defer _ = linux.close(p2[0]);
-    try f.server.request(old, 1, .{ "text/plain", Connection.Fd{ .fd = p1[1] } }); // sent before it saw the destroy
+    f.late_send_fd = p1[1]; // sent for "first" before the compositor saw it destroyed
+    // Eight more copies before any event is read: the destroyed sources
+    // pile up behind syncs not yet answered.
+    for (0..8) |_| _ = try w.setClipboard("later");
+    try w.roundtrip(&globals);
     try f.server.request(f.source, 1, .{ "text/plain", Connection.Fd{ .fd = p2[1] } });
-    _ = linux.close(p1[1]);
     _ = linux.close(p2[1]);
     try w.roundtrip(&globals);
     for (0..100) |_| _ = try w.wait(1); // writes finish
@@ -2288,6 +2296,34 @@ test "late sends for any number of replaced sources get their fds closed" {
     try testing.expectEqual(0, linux.read(p1[0], &buf, buf.len)); // closed, empty
     const n = linux.read(p2[0], &buf, buf.len);
     try testing.expectEqualStrings("later", buf[0..n]);
+    w.close();
+    f.join();
+}
+
+test "a paster that stops reading is given up on, its slot freed" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    var globals: Globals = .{};
+    w.clipboard.write_timeout_ms = 50;
+    const text = try testing.allocator.alloc(u8, 1 << 20); // more than the pipe takes
+    defer testing.allocator.free(text);
+    @memset(text, 'x');
+    try testing.expect(try w.setClipboard(text));
+    try w.roundtrip(&globals);
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    defer _ = linux.close(p[0]);
+    try f.server.request(f.source, 1, .{ "text/plain", Connection.Fd{ .fd = p[1] } }); // send
+    _ = linux.close(p[1]);
+    try w.roundtrip(&globals);
+    for (0..30) |_| _ = try w.wait(10); // nobody reads
+    for (w.clipboard.writes) |wr| try testing.expectEqual(-1, wr.fd);
+    var buf: [64 << 10]u8 = undefined;
+    while (true) { // what fit in the pipe, then the end: we closed it
+        const n = linux.read(p[0], &buf, buf.len);
+        try testing.expectEqual(.SUCCESS, linux.errno(n));
+        if (n == 0) break;
+    }
     w.close();
     f.join();
 }

@@ -63,6 +63,8 @@ pub const View = struct {
     preedit: zui.Event.Preedit = .{},
     /// A paste is waiting for another app's text (read in the background):
     /// it goes in at the caret when the `paste` event says it is there.
+    // ponytail: also set when there was nothing to paste at all; a
+    // later paste event (only Ctrl+V starts reads) then pastes.
     paste_wanted: bool = false,
     /// Where the selection being dragged started, while the left button
     /// is held on the text.
@@ -211,12 +213,12 @@ pub const View = struct {
                     v.preedit = p;
                     moved = true; // composing shows the caret
                 },
-                .paste => if (v.paste_wanted) {
+                // Only text coming back answers the Ctrl+V: a paste event
+                // for a read the selection changed under starts another.
+                .paste => if (v.paste_wanted) if (try f.paste()) |text| {
                     v.paste_wanted = false;
-                    if (try f.paste()) |text| {
-                        try v.run(.{ .insert = .{ .text = text } });
-                        moved = true;
-                    }
+                    try v.run(.{ .insert = .{ .text = text } });
+                    moved = true;
                 },
                 .resize => |r| pointer_scale = r.scale,
                 .keyboard_leave => {
@@ -1458,6 +1460,24 @@ test "Ctrl+V while another app's text is read pastes it once it is in" {
     h.w.inject(.paste);
     try h.frame();
     got = try h.contents();
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("abXY", got);
+}
+
+test "a paste event for an earlier read doesn't use up a Ctrl+V still waiting" {
+    var h: Harness = undefined;
+    try h.init("ab");
+    defer h.deinit();
+    _ = try h.w.setClipboard("XY");
+    h.w.holdPaste();
+    h.key(.end, .{});
+    h.key(.v, .{ .ctrl = true });
+    try h.frame();
+    h.w.inject(.paste); // a read the selection changed under: its text is gone
+    try h.frame();
+    h.w.releasePaste();
+    try h.frame();
+    const got = try h.contents();
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("abXY", got);
 }
