@@ -14,7 +14,8 @@
 //! (UAX #29: "é" written as e + accent is one step, as is "\r\n") and,
 //! up and down, keep a goal column (tabs expanded, as swala draws them).
 //! Typing, deleting, undo and redo act on every selection at once, as one
-//! undo step.
+//! undo step. Other authors' edits move the anchors without asking, so
+//! each edit starts by merging selections that came together.
 // ponytail: no word motions, no select-by-click (the view comes with
 // #90's follow-ups); undo doesn't restore the selections it was made
 // with, they stay where the anchors went.
@@ -69,7 +70,9 @@ pub const Selections = struct {
 
     /// Replaces every selection with one, from `tail` to `head`.
     pub fn set(s: *Selections, b: *Buffer, tail: usize, head: usize) error{OutOfMemory}!void {
-        const sel: Selection = .{ .tail = try b.addAnchor(tail, .right), .head = try b.addAnchor(head, .right) };
+        const t = try b.addAnchor(tail, .right);
+        errdefer b.removeAnchor(t);
+        const sel: Selection = .{ .tail = t, .head = try b.addAnchor(head, .right) };
         for (s.list.items) |old| drop(b, old);
         s.list.clearRetainingCapacity();
         s.list.appendAssumeCapacity(sel);
@@ -110,6 +113,7 @@ pub const Selections = struct {
     /// Adds a cursor on the line above (`up`) or below the topmost or
     /// bottommost caret, at its column.
     pub fn addCursor(s: *Selections, b: *Buffer, up: bool) error{OutOfMemory}!void {
+        s.normalize(b);
         const edge = if (up) s.list.items[0] else s.list.items[s.list.items.len - 1];
         const at = b.offset(edge.head);
         const line = b.text.lineOf(at);
@@ -132,6 +136,7 @@ pub const Selections = struct {
     /// carets end after it. Typing goes into one undo step with the
     /// typing before it, unless something replaced a selection.
     pub fn insert(s: *Selections, b: *Buffer, author: Buffer.Author, text: []const u8) Error!void {
+        s.normalize(b); // others' edits may have brought selections together
         const edits = try b.gpa.alloc(Buffer.Edit, s.list.items.len);
         defer b.gpa.free(edits);
         var merge = true;
@@ -147,6 +152,7 @@ pub const Selections = struct {
     /// Backspace (`forward` false) or Delete: removes each selection, or
     /// for a cursor the grapheme before or after it.
     pub fn delete(s: *Selections, b: *Buffer, author: Buffer.Author, forward: bool) Error!void {
+        s.normalize(b);
         var edits: std.ArrayList(Buffer.Edit) = .empty;
         defer edits.deinit(b.gpa);
         for (0..s.list.items.len) |i| {
@@ -442,4 +448,15 @@ test "selections follow another author's edit" {
     try s.move(&b, .right, true);
     try b.edit(1, &.{.{ .from = 0, .to = 0, .text = "pub " }});
     try expectView(&b, &s, "pub let [a] = 1;");
+}
+
+test "cursors another author's edit brought together type once" {
+    var b = try Buffer.init(testing.allocator, 0, "a\nb\nc\n");
+    defer b.deinit();
+    var s = try Selections.init(&b, 0);
+    defer s.deinit(&b);
+    try s.addCursor(&b, false); // at 0 and 2
+    try b.edit(1, &.{.{ .from = 0, .to = 4, .text = "" }}); // both now at 0
+    try s.insert(&b, Buffer.local, "x");
+    try expectView(&b, &s, "x|c\n");
 }

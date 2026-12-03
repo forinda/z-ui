@@ -160,7 +160,8 @@ pub fn editWith(b: *Buffer, author: Author, edits: []const Edit, options: EditOp
         if (e.from != e.to) break false;
     } else true;
     const joins = options.merge and inserts and last != null and b.groups.items[last.?].open and
-        h.undo.items.len > 0 and h.undo.items[h.undo.items.len - 1] == last.?;
+        h.undo.items.len > 0 and h.undo.items[h.undo.items.len - 1] == last.? and
+        !try b.landsInside(last.?, edits);
     const g = try b.apply(author, edits, null);
     if (joins) {
         // The new ops follow the last group's in the log: extend it.
@@ -172,6 +173,18 @@ pub fn editWith(b: *Buffer, author: Author, edits: []const Edit, options: EditOp
         h.undo.appendAssumeCapacity(g);
     }
     h.redo.clearRetainingCapacity();
+}
+
+/// Whether an edit starts strictly inside text group `g` inserted (as it
+/// is now): typing there must stay its own undo step, or undoing the
+/// group would have to remove text with new text in the middle of it.
+fn landsInside(b: *Buffer, g: u32, edits: []const Edit) error{OutOfMemory}!bool {
+    const inverse = try b.invert(g) orelse return true;
+    defer b.gpa.free(inverse);
+    for (edits) |e| for (inverse) |r| {
+        if (r.from < e.from and e.from < r.to) return true;
+    };
+    return false;
 }
 
 /// Reverts `author`'s last change. Returns false when there is none, and
@@ -602,4 +615,17 @@ test "typing merges into one undo step until something else happens" {
     try b.editWith(local, &.{.{ .from = 5, .to = 5, .text = "?" }}, .{ .merge = true });
     try testing.expect(try b.undo(local));
     try expectText(&b, ">abc!");
+}
+
+test "typing inside the text just typed starts a new undo step" {
+    var b = try Buffer.init(testing.allocator, 0, "");
+    defer b.deinit();
+    try b.editWith(local, &.{.{ .from = 0, .to = 0, .text = "hello" }}, .{ .merge = true });
+    try b.editWith(local, &.{.{ .from = 3, .to = 3, .text = "X" }}, .{ .merge = true });
+    try b.editWith(local, &.{.{ .from = 6, .to = 6, .text = "!" }}, .{ .merge = true }); // after it: joins X
+    try expectText(&b, "helXlo!");
+    try testing.expect(try b.undo(local));
+    try expectText(&b, "hello");
+    try testing.expect(try b.undo(local));
+    try expectText(&b, "");
 }

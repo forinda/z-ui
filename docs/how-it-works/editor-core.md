@@ -72,7 +72,9 @@ The inverse must use offsets of the text as it is now, not as it was:
    brackets. Without this, undoing twice in a row would conflict with the first undo.
 
 Typing is one undo step per run, not per key: `editWith(…, .{ .merge = true })` joins the author's last group when
-that was typing too and nothing happened since (no other group in the log, no undo). Only insertions join. Because a
+that was typing too and nothing happened since (no other group in the log, no undo). Only insertions join, and
+only where they don't land inside text the step inserted (`landsInside`): undoing the step would otherwise have to
+take out text with new text in its middle. Because a
 merged group's ops go forward (each after the last) while a multi-cursor group's go backward, `invert` moves each op
 through every op after it in the group, then through the groups since, with the same rules. Insertions that end up
 at the same offset keep their order: the group's later op is earlier in the text.
@@ -89,7 +91,8 @@ every op's text for the buffer's life.
 A `Selection` is two anchors, `tail` (where it started) and `head` (the caret), both right-biased: typing at a cursor
 pushes it along. Empty, it is a cursor. Since they are anchors, every edit, anyone's, moves them; `normalize` then
 sorts the list and merges selections that overlap or cursors that meet, so the list stays sorted, disjoint and
-non-empty.
+non-empty. Another author's edit moves the anchors without the selections knowing, so `insert`, `delete` and
+`addCursor` normalize first: two cursors that an edit brought together type once.
 
 Moves (`move(motion, extend)`):
 
