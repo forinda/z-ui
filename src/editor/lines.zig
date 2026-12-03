@@ -23,6 +23,10 @@ pub const tab_width = 4;
 /// Bytes at the start of a text sampled for the bytes-per-line estimate.
 const sample = 64 << 10;
 
+/// Most bytes read looking for a line's end before lines are counted:
+/// past it, a row starts provisionally where the search stopped.
+pub const scan_budget = 256 << 10;
+
 /// Lines of a rope. Lines end at '\n'; a trailing "\r" is not part of the
 /// line.
 pub const Lines = struct {
@@ -49,17 +53,35 @@ pub const Lines = struct {
 
     /// Where line `i` starts, or (until counted) the first line start at
     /// or after the byte the estimate puts it at: scrolling down never
-    /// shows an earlier line. `len` past the last line.
+    /// shows an earlier line. With no line start within `scan_budget`
+    /// (the estimate landed in a long line), the row starts there,
+    /// provisionally. `len` past the last line.
     pub fn start(l: *const Lines, i: usize) usize {
         if (l.rope.lineStart(i)) |at| return at;
         const at = @min(std.math.mul(usize, i, l.per_line) catch l.rope.len(), l.rope.len());
         if (at == 0 or l.rope.byteAt(at - 1) == '\n') return at;
-        return l.rope.nextLineStart(at) orelse l.rope.len();
+        return l.rope.nextLineStartBefore(at, at +| scan_budget) orelse l.boundary(at);
     }
 
-    /// Start of the line after the one starting at `at`; null on the last.
+    /// Start of the row after the one starting at `at`: the next line,
+    /// or (until counted, past `scan_budget` without a newline) where
+    /// the search stopped, so a gigabyte line costs a budget per row, not
+    /// its length. Null on the last.
     pub fn next(l: *const Lines, at: usize) ?usize {
-        return l.rope.nextLineStart(at);
+        // Counted: newline-free blocks are skipped by their counts.
+        if (l.known()) return l.rope.nextLineStart(at);
+        const limit = at +| scan_budget;
+        if (l.rope.nextLineStartBefore(at, limit)) |n| return n;
+        if (limit >= l.rope.len()) return null;
+        return l.boundary(limit);
+    }
+
+    /// `at`, moved forward to the start of a UTF-8 sequence (at most 3
+    /// bytes): a provisional row never starts inside a character.
+    fn boundary(l: *const Lines, at: usize) usize {
+        var i = at;
+        while (i < l.rope.len() and i < at + 3 and l.rope.byteAt(i) & 0xc0 == 0x80) i += 1;
+        return i;
     }
 
     /// The line starting at `at`, without its ending, copied into
@@ -73,10 +95,15 @@ pub const Lines = struct {
         var out: std.ArrayList(u8) = .empty;
         var pos = at;
         var check: usize = 4 * (width + 2); // no fewer bytes can hold the clusters
+        const budget = bytesFor(width);
         while (pos < l.rope.len()) {
+            if (out.items.len >= budget) {
+                try l.finishScalar(arena, &out, pos);
+                return out.items;
+            }
             const bytes, const leaf_start = l.rope.leafAt(pos);
             const rest = bytes[pos - leaf_start ..];
-            const piece = rest[0..@min(rest.len, 4096)];
+            const piece = rest[0..@min(rest.len, 4096, budget - out.items.len)];
             if (std.mem.indexOfScalar(u8, piece, '\n')) |nl| {
                 try out.appendSlice(arena, piece[0..nl]);
                 if (out.items.len > 0 and out.items[out.items.len - 1] == '\r') out.items.len -= 1;
@@ -124,6 +151,14 @@ fn missing(bytes: []const u8) usize {
         return need -| back;
     }
     return 0;
+}
+
+/// Most bytes `text` reads for a view `width` columns wide: 64 a
+/// column, plenty for text heavy with combining marks. One cluster of
+/// more (a letter with a million accents) is cut there, drawn as far as
+/// it was read.
+pub fn bytesFor(width: usize) usize {
+    return 64 *| (width +| 2) +| 4096;
 }
 
 fn clusters(bytes: []const u8) usize {
@@ -382,4 +417,47 @@ test "malformed bytes at the cut stay as the decoder draws them" {
         const lb: Lines = .init(&rb);
         try testing.expectEqual(4096, (try lb.text(arena, 0, 1022)).len);
     }
+}
+
+test "until counted, finding a line's start or the next row reads a bounded span" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // files read whole there
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const size = 64 << 20; // one line of 64 MiB, then a short one
+    {
+        const f = try tmp.dir.createFile(testing.io, "f", .{});
+        defer f.close(testing.io);
+        try f.setLength(testing.io, size);
+        try f.writePositionalAll(testing.io, "a\nb\n", 0); // short lines first: a small estimate
+        try f.writePositionalAll(testing.io, "\nlast", size - 5);
+    }
+    const file = try tmp.dir.openFile(testing.io, "f", .{});
+    var r = try Rope.fromFile(testing.allocator, testing.io, file, .never);
+    defer r.deinit();
+    file.close(testing.io);
+    const l: Lines = .init(&r);
+    try testing.expect(!l.known());
+    // The estimate for line 1000 lands deep in the long line: no newline
+    // within the budget, so the row starts there (provisionally).
+    const s = l.start(1000);
+    try testing.expect(s < size - 5);
+    // The next row is at most a budget further, never the line's end
+    // tens of megabytes away.
+    const n = l.next(s).?;
+    try testing.expect(n > s and n - s <= scan_budget + 4);
+}
+
+test "one cluster of a million combining marks is read up to a byte budget" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var text: std.ArrayList(u8) = .empty;
+    try text.append(arena, 'e');
+    for (0..1 << 20) |_| try text.appendSlice(arena, "\u{301}");
+    var r = try Rope.init(testing.allocator, text.items);
+    defer r.deinit();
+    const l: Lines = .init(&r);
+    const got = try l.text(arena, 0, 80);
+    try testing.expect(got.len <= bytesFor(80) + 4);
+    try testing.expect(std.unicode.utf8ValidateSlice(got));
 }
