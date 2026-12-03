@@ -80,13 +80,44 @@ pub const View = struct {
     rows: [max_rows]usize = undefined,
     rows_first: usize = 0,
     rows_len: usize = 0,
+    /// The buffer's log length when `rows` were found: edits since (made
+    /// earlier in the frame a click comes in) move them.
+    rows_ops: usize = 0,
+    /// Places reached on long lines, so the next frame (or caret column)
+    /// walks on from near where the view is, not from the line's start.
+    /// Dropped when the text changes.
+    marks: [max_marks]Mark = undefined,
+    marks_len: usize = 0,
+    /// The next slot `remember` overwrites once `marks` is full.
+    marks_next: usize = 0,
+    marks_ops: usize = 0,
+    /// Bytes walked over to reach columns, all told (tests check a step
+    /// adds little).
+    walked: usize = 0,
 
     const max_rows = 512;
+    /// A view mark and a caret (or click) mark for every row shown.
+    const max_marks = 2 * max_rows;
+    /// Lines shorter than this are walked from their start: no mark.
+    const mark_after = 4096;
+
+    /// Column `col` of the line starting at `start` begins `at` bytes in,
+    /// at a cluster boundary. A line keeps one of each kind: where the
+    /// view's left edge is, and where the caret or a click was, so one
+    /// doesn't push out the other.
+    const Mark = struct { start: usize, col: usize, at: usize, kind: Kind = .view };
+    const Kind = enum { view, point };
 
     pub const Geometry = struct {
-        /// x of column 0 and y of line 0's top, scrolled (pixels).
+        /// x of column 0 and y of line 0's top, scrolled (pixels). y is
+        /// f64: line 0 is far above the view in a file of millions of
+        /// lines, and f32 is exact only to 16M; a row's y relative to the
+        /// view is small again.
+        // ponytail: x stays f32: scrolled past 16M pixels (some 2M
+        // columns), text is drawn and hit a few pixels off; x relative to
+        // the view, as for y, would fix it.
         text_x: f32 = 0,
-        line0_y: f32 = 0,
+        line0_y: f64 = 0,
         column_w: f32 = 0,
         line_h: f32 = 0,
     };
@@ -202,7 +233,7 @@ pub const View = struct {
         const text_view = l.rect(text);
         // Room for the scrollbars after the last column and line.
         const bar = @round(10 * s);
-        const content_h = @as(f32, @floatFromInt(count)) * line_h + 2 * pad + bar;
+        const content_h = @as(f64, @floatFromInt(count)) * line_h + 2 * pad + bar;
         // The gutter scrolls the text too, as in every editor.
         // The scroll offset is the text view's state, kept by zui.
         const text_id = f.id(@src(), 0);
@@ -210,14 +241,14 @@ pub const View = struct {
         var bounds: zui.Scroll.Bounds = .{
             .hit = l.rect(window),
             .view = text_view,
-            .content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit + bar,
+            .content_w = @as(f64, @floatFromInt(v.widest + 2)) * digit + bar,
             .content_h = content_h,
             .step = 3 * line_h,
             .bar = bar,
         };
         try scroll.update(f, text_id, bounds);
         v.geometry = .{
-            .text_x = text_view.x + digit - scroll.x,
+            .text_x = @floatCast(text_view.x + digit - scroll.x),
             .line0_y = text_view.y + pad - scroll.y,
             .column_w = digit,
             .line_h = line_h,
@@ -249,7 +280,7 @@ pub const View = struct {
 
         if (moved) {
             try v.reveal(f.arena, scroll, &bounds, pad);
-            v.geometry.text_x = text_view.x + digit - scroll.x;
+            v.geometry.text_x = @floatCast(text_view.x + digit - scroll.x);
             v.geometry.line0_y = text_view.y + pad - scroll.y;
         }
 
@@ -278,11 +309,14 @@ pub const View = struct {
         // Its state (hovered) is the text's click region's, on top of the
         // scroll region.
         try f.beginNode(.{ .id = click_id, .role = .document, .label = "text", .value = shown, .bounds = text_view });
+        // Baseline and top of line 0, f64 (far above in a big file); row
+        // positions are made from them in f64, then drawn as f32.
         const top = @round(pad + m.ascent - scroll.y);
+        const line0 = @round(text_view.y + pad - scroll.y);
         const text_x = v.geometry.text_x;
         // Numbers only once known: an estimated line number is wrong.
         if (known) for (range.first..range.end) |i| {
-            const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
+            const baseline: f32 = @floatCast(top + @as(f64, @floatFromInt(i)) * line_h);
             var buf: [20]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
             const r = try f.textRun(v.faces, label, size);
@@ -293,10 +327,13 @@ pub const View = struct {
         // (`Lines.text`), so short lines cost their length.
         const right = text_view.x + text_view.w;
         const visible_columns: usize = if (digit > 0) @intFromFloat(std.math.clamp(@ceil((right - text_x) / digit), 0, 1 << 24)) else 0;
+        // Lines are read from a column at or before the view's left edge.
+        const first_column: usize = if (digit > 0) @intFromFloat(std.math.clamp(@floor((text_view.x - text_x) / digit), 0, 1 << 24)) else 0;
         const caret_w = @max(1, @round(2 * s));
         var at: ?usize = if (range.end > range.first) v.lines.start(range.first) else null;
         v.rows_first = range.first;
         v.rows_len = 0;
+        v.rows_ops = b.log.items.len;
         for (range.first..range.end) |i| {
             const start = at orelse break;
             if (v.rows_len < max_rows) {
@@ -304,33 +341,40 @@ pub const View = struct {
                 v.rows_len += 1;
             }
             const next = v.lines.next(start);
-            const line_top = @round(text_view.y + pad - scroll.y) + @as(f32, @floatFromInt(i)) * line_h;
-            const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
-            const line = try v.lines.text(f.arena, start, visible_columns);
-            v.widest = @max(v.widest, lines.columns(line));
+            const line_top: f32 = @floatCast(line0 + @as(f64, @floatFromInt(i)) * line_h);
+            const baseline: f32 = @floatCast(top + @as(f64, @floatFromInt(i)) * line_h);
+            const from_mark = v.walkTo(start, first_column, std.math.maxInt(usize), .view);
+            const s0 = start + from_mark.at; // where `line` starts: column from_mark.col
+            const line = try v.lines.text(f.arena, s0, visible_columns -| from_mark.col);
+            v.widest = @max(v.widest, lines.columnsFrom(from_mark.col, line));
             // The part of each selection on this line; past its end, one
             // more column for the line break.
             // ponytail: every selection is checked for every visible line;
             // thousands of cursors want a search for the first visible one.
-            const end = if (next) |n| n - 1 else b.len();
+            const row_end = v.lines.rowEnd(next);
+            const end = row_end.at;
             // Whether `text` read the whole line (up to a "\r\n" too).
-            const whole = start + line.len == end or (start + line.len + 1 == end and b.text.byteAt(end - 1) == '\r');
+            const whole = s0 + line.len == end or (s0 + line.len + 1 == end and b.text.byteAt(end - 1) == '\r');
+            const part: Part = .{ .line = line, .whole = whole, .start = s0, .col = from_mark.col, .last = visible_columns };
             for (0..sel.list.items.len) |k| {
                 const from, const to = sel.range(b, k);
                 if (from == to or to < start or from > end) continue;
-                const c0 = if (from <= start) 0 else colIn(line, whole, start, from, visible_columns);
-                const c1 = if (to > end) colIn(line, whole, start, end, visible_columns) + 1 else colIn(line, whole, start, to, visible_columns);
+                const c0 = if (from <= start) 0 else part.colOf(from);
+                const c1 = if (to > end) part.colOf(end) + @intFromBool(row_end.breaks) else part.colOf(to);
                 if (c1 <= c0) continue; // both past the right edge
                 try f.add(.{ .rect = .{
                     .rect = .{ .x = text_x + @as(f32, @floatFromInt(c0)) * digit, .y = line_top, .w = @as(f32, @floatFromInt(c1 - c0)) * digit, .h = line_h },
                     .color = if (f.focused) theme.selection else theme.selection_unfocused,
                 } });
             }
-            try v.drawLine(f, line, text_x, baseline, size, digit, text_view.x, right);
+            try v.drawLine(f, line, from_mark.col, text_x, baseline, size, digit, text_view.x, right);
             if (f.focused) for (0..sel.list.items.len) |k| {
                 const head = sel.caret(b, k);
-                if (head < start or head > end) continue;
-                const c = colIn(line, whole, start, head, visible_columns);
+                // A caret where a cut row ends is drawn on the next row.
+                if (head < start or head > end or (head == end and !row_end.breaks and next != null)) continue;
+                // Left of what was read: left of the view, not drawn.
+                if (head < part.start and part.col > 0) continue;
+                const c = part.colOf(head);
                 const at_caret: zui.DrawList.Rect = .{ .x = @round(text_x + @as(f32, @floatFromInt(c)) * digit), .y = line_top, .w = caret_w, .h = line_h };
                 if (k == 0) {
                     // Input methods open their candidates by the first caret.
@@ -415,14 +459,95 @@ pub const View = struct {
     }
 
     /// The byte offset nearest pixel `p` (by last frame's geometry).
-    fn offsetAt(v: *const View, arena: std.mem.Allocator, p: zui.Event.Point) !usize {
+    fn offsetAt(v: *View, arena: std.mem.Allocator, p: zui.Event.Point) !usize {
         const g = v.geometry;
         if (!(g.line_h > 0) or !(g.column_w > 0)) return 0;
         const count: f64 = @floatFromInt(v.lines.count());
         const line: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, p.y) - g.line0_y) / g.line_h), 0, count - 1));
         const col: usize = @intFromFloat(std.math.clamp(@round((@as(f64, p.x) - g.text_x) / g.column_w), 0, 1 << 24));
-        const start = if (line >= v.rows_first and line - v.rows_first < v.rows_len) v.rows[line - v.rows_first] else v.lines.start(line);
-        return start + lines.byteAtColumn(try v.lines.text(arena, start, col), col);
+        // Rows drawn last frame, moved through edits made since (earlier
+        // this frame); text typed at a row's start is on that row, after
+        // any line break in it.
+        const start = if (line >= v.rows_first and line - v.rows_first < v.rows_len)
+            v.editor.buffer.followLineStart(v.rows[line - v.rows_first], v.rows_ops)
+        else
+            v.lines.start(line);
+        // From the last boundary a column before: the click may be nearer
+        // the next cluster's start.
+        _ = arena;
+        const m = v.walkTo(start, col -| 1, std.math.maxInt(usize), .point);
+        // Cluster by cluster from there (not `Lines.text`, whose byte
+        // budget can cut a cluster): before the one whose middle is past
+        // `col`.
+        const b = &v.editor.buffer;
+        var c: lines.Clusters = .init(&b.text, start + m.at, b.len());
+        var n = m.col;
+        var at = start + m.at;
+        while (c.next()) |cluster| {
+            if (cluster[0] == '\n' or std.mem.eql(u8, cluster, "\r\n")) break;
+            const next = lines.advance(n, cluster);
+            if (2 * col <= n + next) break;
+            n = next;
+            at = c.pos;
+        }
+        return at;
+    }
+
+    /// The mark of the line starting at `start` usable to reach column
+    /// `col` or byte `at` (in from the start), or the line's start.
+    fn markFor(v: *View, start: usize, col: usize, at: usize) Mark {
+        const ops = v.editor.buffer.log.items.len;
+        if (ops != v.marks_ops) {
+            v.marks_len = 0;
+            v.marks_next = 0;
+            v.marks_ops = ops;
+        }
+        var best: Mark = .{ .start = start, .col = 0, .at = 0 };
+        for (v.marks[0..v.marks_len]) |m| {
+            if (m.start == start and m.col <= col and m.at <= at and m.at > best.at) best = m;
+        }
+        return best;
+    }
+
+    fn remember(v: *View, m: Mark) void {
+        if (m.at < mark_after) return;
+        for (v.marks[0..v.marks_len]) |*k| if (k.start == m.start and k.kind == m.kind) {
+            k.* = m;
+            return;
+        };
+        if (v.marks_len < max_marks) {
+            v.marks[v.marks_len] = m;
+            v.marks_len += 1;
+        } else {
+            v.marks[v.marks_next] = m;
+            v.marks_next = (v.marks_next + 1) % max_marks;
+        }
+    }
+
+    /// The last cluster boundary on the line starting at `start` at or
+    /// before column `col`, or before byte `start + at`, whichever comes
+    /// first; walked from a mark near it, nothing copied.
+    // ponytail: the first walk to a place far into a gigabyte line reads
+    // up to it (seconds); later frames start from the mark it leaves.
+    // Columns in pixels are f32, exact to 16M; past that the view can't
+    // reach (#207).
+    fn walkTo(v: *View, start: usize, col: usize, at: usize, kind: Kind) Mark {
+        const b = &v.editor.buffer;
+        var m = v.markFor(start, col, at);
+        m.kind = kind;
+        var c: lines.Clusters = .init(&b.text, start + m.at, start +| at);
+        while (true) {
+            const before = c.pos;
+            const g = c.next() orelse break;
+            if (g[0] == '\n' or std.mem.eql(u8, g, "\r\n")) break;
+            const n = lines.advance(m.col, g);
+            if (n > col) break;
+            v.walked += c.pos - before;
+            m.col = n;
+            m.at = c.pos - start;
+        }
+        v.remember(m);
+        return m;
     }
 
     /// `columnOf(at)` for the first caret, cached.
@@ -434,13 +559,11 @@ pub const View = struct {
         return column;
     }
 
-    /// The column offset `at` is at on its line.
-    // ponytail: reads the line from its start to `at`: a caret far into
-    // a gigabyte line costs that much.
-    fn columnOf(v: *const View, arena: std.mem.Allocator, at: usize) !usize {
+    /// The column offset `at` is at on its line (walked from a mark).
+    fn columnOf(v: *View, arena: std.mem.Allocator, at: usize) !usize {
+        _ = arena;
         const start = v.editor.buffer.text.lineStartAt(at);
-        const prefix = try v.editor.buffer.text.dupe(arena, start, at);
-        return lines.columns(prefix);
+        return v.walkTo(start, std.math.maxInt(usize), at - start, .point).col;
     }
 
     /// Scrolls so the first caret shows, with a column and the scrollbar's
@@ -451,25 +574,27 @@ pub const View = struct {
         const col = try v.columnOf(arena, caret);
         v.widest = @max(v.widest, col);
         const g = v.geometry;
-        bounds.content_w = @max(bounds.content_w, @as(f32, @floatFromInt(v.widest + 2)) * g.column_w + bounds.bar);
+        bounds.content_w = @max(bounds.content_w, @as(f64, @floatFromInt(v.widest + 2)) * g.column_w + bounds.bar);
         const view = bounds.view;
         // ponytail: vertically only once lines are counted (the caret's
         // line number is needed).
         if (b.text.lineOf(caret)) |line| {
-            const y = pad + @as(f32, @floatFromInt(line)) * g.line_h;
+            const y = pad + @as(f64, @floatFromInt(line)) * g.line_h;
             if (y < scroll.y) scroll.y = y - pad;
             if (y + g.line_h > scroll.y + view.h - bounds.bar) scroll.y = y + g.line_h + pad + bounds.bar - view.h;
         }
-        const x = @as(f32, @floatFromInt(col + 1)) * g.column_w;
+        const x = @as(f64, @floatFromInt(col + 1)) * g.column_w;
         if (x < scroll.x + g.column_w) scroll.x = x - g.column_w;
         if (x + g.column_w > scroll.x + view.w - bounds.bar) scroll.x = x + g.column_w + bounds.bar - view.w;
         scroll.x = std.math.clamp(scroll.x, 0, @max(0, bounds.content_w - view.w));
         scroll.y = std.math.clamp(scroll.y, 0, @max(0, bounds.content_h - view.h));
     }
 
-    fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, x: f32, baseline: f32, size: f32, column_w: f32, left: f32, right: f32) !void {
+    /// Draws `line`, which starts at column `col0` of a line whose
+    /// column 0 is at `x`.
+    fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, col0: usize, x: f32, baseline: f32, size: f32, column_w: f32, left: f32, right: f32) !void {
         if (!(column_w > 0)) return; // a font without digit widths: nothing to place
-        const most: f64 = @floatFromInt(line.len * lines.tab_width + 1);
+        const most: f64 = @floatFromInt(col0 + line.len * lines.tab_width + 1);
         const first: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, left) - x) / column_w), 0, most));
         const last: usize = @intFromFloat(std.math.clamp(@ceil((@as(f64, right) - x) / column_w), 0, most));
         // Segments between tabs start at whole columns (tab stops), never
@@ -479,7 +604,7 @@ pub const View = struct {
         // (combining marks, wide CJK, malformed bytes) are shaped whole,
         // since their glyphs and columns differ, and drawn only where
         // their glyphs reach into the view.
-        var column: usize = 0;
+        var column: usize = col0;
         var rest = line;
         while (column <= last) {
             const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse rest.len;
@@ -503,16 +628,27 @@ pub const View = struct {
     }
 };
 
-/// The column of offset `off` on the line starting at `start`, whose
-/// text (`line`) may be cut short (`whole` false): past what was read is
-/// past the view's right edge, and every column past the edge is the one
-/// just past it.
-fn colIn(line: []const u8, whole: bool, start: usize, off: usize, visible_columns: usize) usize {
-    const in = off - start;
-    const col = if (in <= line.len) lines.columns(line[0..in]) else if (whole) lines.columns(line) else visible_columns + 1;
-    // Past the right edge is all the same: one column past it.
-    return @min(col, visible_columns + 1);
-}
+/// The part of a line read for drawing: `line`, from offset `start`
+/// (column `col`), maybe cut short (`whole` false) past column `last`.
+const Part = struct {
+    line: []const u8,
+    whole: bool,
+    start: usize,
+    col: usize,
+    last: usize,
+
+    /// The column of offset `off` on the line: before what was read is
+    /// left of the view (its first column), past it right of the view,
+    /// and every column past the right edge is the one just past it.
+    fn colOf(p: Part, off: usize) usize {
+        if (off <= p.start) return p.col;
+        const in = off - p.start;
+        const col = if (in <= p.line.len)
+            lines.columnsFrom(p.col, p.line[0..in])
+        else if (p.whole) lines.columnsFrom(p.col, p.line) else p.last + 1;
+        return @min(col, p.last + 1);
+    }
+};
 
 fn isAscii(text: []const u8) bool {
     for (text) |c| if (c >= 0x80) return false;
@@ -534,7 +670,7 @@ test "tabs stop at whole columns, whatever the fractional start" {
     var x: f32 = 31.3;
     while (x < 31.3 + 20_000 * 0.0137) : (x += 0.0137) {
         var f = try ui.begin(800, 100, 1);
-        try view.drawLine(&f, "abcd\tz", x, 20, 14, digit, 0, 800);
+        try view.drawLine(&f, "abcd\tz", 0, x, 20, 14, digit, 0, 800);
         const glyphs = f.list.commands.items;
         try std.testing.expectEqual(5, glyphs.len);
         // z sits at column 8: a full tab after "abcd", never 0 wide.
@@ -557,7 +693,7 @@ test "only the visible columns of a long line are drawn" {
     // Scrolled 5000 columns right; the viewport spans x 100..300.
     const x = 100 - 5000 * digit;
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, &line, x, 20, 14, digit, 100, 300);
+    try view.drawLine(&f, &line, 0, x, 20, 14, digit, 100, 300);
     const glyphs = f.list.commands.items;
     const visible_columns: usize = @intFromFloat(@ceil(200 / digit));
     try std.testing.expect(glyphs.len >= visible_columns and glyphs.len <= visible_columns + 2);
@@ -590,7 +726,7 @@ test "non-ASCII segments are drawn whole: combining marks aren't columns" {
     const e = "e\u{301}"; // e + combining acute: 2 code points, 1 wide
     const line = e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e; // 10 wide, 20 code points
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, line, 0, 20, 14, digit, 0, 10.5 * digit);
+    try view.drawLine(&f, line, 0, 0, 20, 14, digit, 0, 10.5 * digit);
     try std.testing.expectEqual(20, f.list.commands.items.len);
 }
 
@@ -607,7 +743,7 @@ test "a long non-ASCII line draws only what the view shows" {
     // Scrolled 2000 columns right; the viewport spans x 100..300.
     const x = 100 - 2000 * digit;
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, line, x, 20, 14, digit, 100, 300);
+    try view.drawLine(&f, line, 0, x, 20, 14, digit, 100, 300);
     const visible_columns: usize = @intFromFloat(@ceil(200 / digit));
     const glyphs = f.list.commands.items;
     try std.testing.expect(glyphs.len >= visible_columns and glyphs.len <= visible_columns + 2);
@@ -626,7 +762,7 @@ test "the last visible letter keeps its combining mark" {
     // (zero advance, pen at the e's end) is drawn either way.
     for ([_]f32{ 1.5, 2 }) |cols| {
         var f = try ui.begin(800, 100, 1);
-        try view.drawLine(&f, "e\u{301}e\u{301}e\u{301}", 0, 20, 14, digit, 0, cols * digit);
+        try view.drawLine(&f, "e\u{301}e\u{301}e\u{301}", 0, 0, 20, 14, digit, 0, cols * digit);
         try std.testing.expectEqual(4, f.list.commands.items.len);
     }
 }
@@ -643,11 +779,11 @@ test "scrolling sideways moves text, never reflows it" {
     const line = "abcdefgh\tz\x80\x80e\u{301}\tend";
     var all: [64]f32 = undefined;
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, line, 0, 20, 14, digit, 0, 800);
+    try view.drawLine(&f, line, 0, 0, 20, 14, digit, 0, 800);
     const unscrolled = glyphXs(&f, &all);
     var some: [64]f32 = undefined;
     var g = try ui.begin(800, 100, 1);
-    try view.drawLine(&g, line, 0, 20, 14, digit, 6.5 * digit, 800); // inside column 6
+    try view.drawLine(&g, line, 0, 0, 20, 14, digit, 6.5 * digit, 800); // inside column 6
     const scrolled = glyphXs(&g, &some);
     // Every glyph still drawn sits where it did unscrolled.
     try std.testing.expectEqual(unscrolled.len - 6, scrolled.len); // "abcdef" cut
@@ -661,7 +797,7 @@ test "a font without a digit width draws nothing and doesn't crash" {
     var faces: [1]zui.text.Face = undefined;
     var view = try testView(&ui, &font, &faces);
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, "abc", -50, 20, 14, 0, 0, 800);
+    try view.drawLine(&f, "abc", 0, -50, 20, 14, 0, 0, 800);
     try std.testing.expectEqual(0, f.list.commands.items.len);
 }
 
@@ -821,7 +957,7 @@ const Harness = struct {
         const g = h.view.geometry;
         return .{
             .x = g.text_x + @as(f32, @floatFromInt(col)) * g.column_w,
-            .y = g.line0_y + (@as(f32, @floatFromInt(line)) + 0.5) * g.line_h,
+            .y = @floatCast(g.line0_y + (@as(f64, @floatFromInt(line)) + 0.5) * g.line_h),
         };
     }
 
@@ -1118,4 +1254,112 @@ test "keys go through the keymap: a chord runs, and its keys type nothing" {
     defer std.testing.allocator.free(t);
     try std.testing.expectEqualStrings("abc", t);
     try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
+}
+
+test "a caret far into a long line is drawn and clicked from the columns in view, tab stops kept" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    // 9 bytes a piece: tabs land on different stops piece by piece.
+    for (0..1 << 17) |_| try text.appendSlice(gpa, "abc\tdefgh");
+    const line_len = text.items.len;
+    try text.appendSlice(gpa, "\nz");
+    var h: Harness = undefined;
+    try h.init(text.items);
+    defer h.deinit();
+    h.key(.end, .{});
+    try h.frame();
+    try h.frame();
+    var want: [64]u8 = undefined;
+    const cols = lines.columns(text.items[0..line_len]);
+    try std.testing.expect(std.mem.endsWith(u8, h.ui.semantics[2].value, try std.fmt.bufPrint(&want, "line 1, column {d}", .{cols + 1})));
+    // A frame reads from a column near the view, not the line's start.
+    var before = h.view.walked;
+    try h.frame();
+    try std.testing.expect(h.view.walked - before < 64 << 10);
+    // Steps and clicks near the caret, with the view where it is: a
+    // keystroke costs what it reads near the view, not the line.
+    before = h.view.walked;
+    h.key(.left, .{});
+    try h.frame();
+    h.key(.left, .{});
+    try h.frame();
+    try std.testing.expect(h.view.walked - before < 64 << 10);
+    // A click on the 'f' of the last piece lands on it.
+    const f_at = line_len - 3;
+    before = h.view.walked;
+    h.click(h.at(0, lines.columns(text.items[0..f_at])));
+    try h.frame();
+    try std.testing.expectEqual(.{ f_at, f_at }, h.range(0));
+    try std.testing.expect(h.view.walked - before < 64 << 10);
+}
+
+test "many long lines scrolled far right each keep their mark" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (0..100) |_| {
+        try text.appendNTimes(gpa, 'x', 20_000);
+        try text.append(gpa, '\n');
+    }
+    var h: Harness = undefined;
+    try h.init(text.items);
+    defer h.deinit();
+    h.w.close();
+    h.w = try .open(gpa, 300, 2000, 1); // 100 rows show
+    h.key(.end, .{});
+    try h.frame();
+    const before = h.view.walked;
+    try h.frame();
+    try h.frame();
+    try std.testing.expect(h.view.walked - before < 64 << 10);
+}
+
+test "a caret scrolled out of view to the left isn't drawn at the edge" {
+    var long: [5000]u8 = undefined;
+    @memset(&long, 'x');
+    var h: Harness = undefined;
+    try h.init(&long);
+    defer h.deinit();
+    h.w.inject(.{ .pointer_enter = .{ .x = 150, .y = 60 } });
+    h.w.inject(.{ .scroll = .{ .x = 20 * h.view.geometry.column_w, .y = 0, .source = .finger } });
+    try h.frame();
+    try std.testing.expect(!h.shows(theme.caret));
+}
+
+test "a click after an edit in the same frame lands where it was aimed" {
+    var h: Harness = undefined;
+    try h.init("a\nb\nc");
+    defer h.deinit();
+    h.w.inject(.{ .text = .init("X") }); // caret at 0: "Xa\nb\nc"
+    h.click(h.at(1, 0)); // the start of "b", as drawn before the edit
+    try h.frame();
+    try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
+    // Typed at a row's start, then that row's start clicked: the new text
+    // is on the row, the caret before it.
+    h.w.inject(.{ .text = .init("Y") }); // "Xa\nYb\nc"
+    h.click(h.at(1, 0));
+    try h.frame();
+    try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
+    // Enter at a row's start, then a click after its "b" as drawn: the
+    // row moved down a line, past the new line break.
+    h.w.inject(.{ .text = .init("\n") }); // "Xa\n\nYb\nc"
+    h.click(h.at(1, 2));
+    try h.frame();
+    try std.testing.expectEqual(.{ 6, 6 }, h.range(0));
+}
+
+test "a click on a cluster longer than the read budget lands on its edge" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.append(gpa, 'e');
+    for (0..3000) |_| try text.appendSlice(gpa, "\u{301}");
+    try text.append(gpa, 'x');
+    var h: Harness = undefined;
+    try h.init(text.items);
+    defer h.deinit();
+    h.click(h.at(0, 1));
+    try h.frame();
+    try std.testing.expectEqual(.{ 6001, 6001 }, h.range(0));
 }

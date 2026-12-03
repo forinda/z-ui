@@ -106,6 +106,7 @@ test {
     _ = @import("lines.zig");
     _ = @import("view.zig");
     _ = @import("rope.zig");
+    if (@import("builtin").os.tag != .windows) _ = @import("mapped.zig"); // POSIX signals
     _ = @import("Buffer.zig");
     _ = @import("selection.zig");
     _ = @import("Editor.zig");
