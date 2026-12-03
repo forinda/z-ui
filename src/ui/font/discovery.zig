@@ -23,6 +23,7 @@
 const std = @import("std");
 const Font = @import("Font.zig");
 const names = @import("names.zig");
+const log = std.log.scoped(.font);
 
 /// One face of one font file.
 pub const Entry = struct {
@@ -286,17 +287,17 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, sources: []const Source, home: ?
             const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_font_file)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    std.log.warn("font {s}: {s}", .{ path, @errorName(err) });
+                    log.warn("{s}: {s}", .{ path, @errorName(err) });
                     continue;
                 },
             };
             const font = Font.parseFace(data, f.face) catch |err| {
-                std.log.warn("font {s}: {s}", .{ path, @errorName(err) });
+                log.warn("{s}: {s}", .{ path, @errorName(err) });
                 gpa.free(data);
                 continue;
             };
             if (!font.hasOutlines()) {
-                std.log.warn("font {s}: no TrueType outlines (CFF fonts are not supported yet)", .{path});
+                log.warn("{s}: no TrueType outlines (CFF fonts are not supported yet)", .{path});
                 gpa.free(data);
                 continue;
             }

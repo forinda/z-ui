@@ -9,6 +9,10 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const log = @import("log.zig");
+
+/// Every message is compiled in; `log.logFn` filters at run time.
+pub const std_options: std.Options = .{ .log_level = .debug, .logFn = log.logFn };
 
 const theme = struct {
     const background = zui.Color.hex(0x1e1e2e);
@@ -76,6 +80,8 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const env = init.environ_map;
+    log.init(io, env);
+    defer log.deinit();
     const args = init.minimal.args.vector;
     if (args.len != 2) {
         std.debug.print("usage: swala <file>\n", .{});
@@ -128,4 +134,8 @@ pub fn main(init: std.process.Init) !void {
     var window = try zui.wayland.Window.open(try zui.wayland.Connection.connect(socket), title);
     defer window.close();
     try ui.run(&window, &view, View.build);
+}
+
+test {
+    _ = @import("log.zig");
 }
