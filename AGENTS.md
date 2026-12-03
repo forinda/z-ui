@@ -47,6 +47,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/text/utf8.zig`, `grapheme.zig` | never-failing UTF-8 decode; grapheme clusters (UAX #29, Unicode 17), tables in `grapheme_tables.zig`, checked against `testdata/GraphemeBreakTest.txt` |
 | `src/ui/text/measure.zig` | line metrics, text width, text → glyph commands with per-code-point font fallback (`Face` list) |
 | `src/ui/text/run.zig` | shaped runs: `shape` (glyphs with font, x, advance, source byte), `draw`; `Cache` keyed by text/size/faces, dropped when a frame doesn't use them (`Frame.textRun`) |
+| `src/ui/text/hit.zig` | hit testing on a run: `caretX` (byte → x), `hit` (x → nearest caret byte), `selection` (span between carets); places at grapheme cluster boundaries |
 | `src/ui/platform/event.zig` | `Event` (pointer, scroll, key, text, resize, close; pixels) every backend produces, and the window's `Queue`; injected events use the same queue |
 | `src/ui/platform/cursor.zig` | `Cursor`: mouse cursor shapes, CSS names (cursor-shape-v1 values) |
 | `src/ui/platform/key.zig`, `keysym_table.zig` | `Key` (named keys), `Mods`; keysym names → value and code point (table generated from X11's keysymdef.h), keysym → `Key` |
