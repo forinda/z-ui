@@ -85,6 +85,17 @@ pub const Event = union(enum) {
     };
 
     pub const Size = struct { width: i32, height: i32, scale: f32 };
+
+    /// Prints the event for logs: its name, then its fields.
+    pub fn format(e: Event, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (e) {
+            .text => |t| try w.print("text \"{s}\"", .{t.slice()}),
+            inline else => |v, tag| if (@TypeOf(v) == void)
+                try w.writeAll(@tagName(tag))
+            else
+                try w.print("{s} {any}", .{ @tagName(tag), v }),
+        }
+    }
 };
 
 /// Events waiting to be handled, oldest first. Fixed size: a window that
@@ -98,8 +109,8 @@ pub const Queue = struct {
 
     pub const capacity = 256;
 
-    /// Adds `e` at the end. Motion right after motion replaces it: only
-    /// the latest position matters.
+    /// Adds `e` at the end. Motion right after motion (with nothing
+    /// queued between them) replaces it: only the latest position matters.
     pub fn push(q: *Queue, e: Event) void {
         if (e == .pointer_motion and q.len > 0) {
             const last = &q.items[(q.head + q.len - 1) % capacity];
@@ -164,4 +175,11 @@ test "text is cut on a UTF-8 boundary" {
     const t = Event.Text.init("a€€€€€€€€€€"); // 1 + 10 × 3 bytes
     try testing.expectEqualStrings("a€€€€€€€€€", t.slice());
     try testing.expectEqualStrings("hi", Event.Text.init("hi").slice());
+}
+
+test "events print readably, text as text" {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}|{f}|{f}", .{ @as(Event, .close), Event{ .text = .init("hé") }, Event{ .pointer_motion = .{ .x = 1, .y = 2.5 } } });
+    try testing.expectEqualStrings("close|text \"hé\"|pointer_motion .{ .x = 1, .y = 2.5 }", w.buffered());
 }
