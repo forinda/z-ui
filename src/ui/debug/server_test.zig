@@ -1,0 +1,193 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Tests of the debug server (`Server.zig`) over a real socket, with the
+//! headless window: requests are written before `Ui.run`, which answers
+//! them; the replies are read after.
+
+const std = @import("std");
+const linux = std.os.linux;
+const testing = std.testing;
+const Server = @import("Server.zig");
+const Ui = @import("../core/Ui.zig");
+const Headless = @import("../platform/headless/Window.zig");
+const png = @import("../render/png.zig");
+
+/// An app with one button-like region at (0, 0, 10, 10) counting clicks.
+const App = struct {
+    clicks: u32 = 0,
+    typed: [64]u8 = undefined,
+    typed_len: usize = 0,
+    keys: u32 = 0,
+    scrolls: u32 = 0,
+
+    fn build(app: *App, f: *Ui.Frame) !void {
+        const id = f.id(@src(), 0);
+        try f.describe(.{ .id = id, .role = .button, .label = "OK", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
+        if ((try f.interact(id, .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .click = true })).clicked) app.clicks += 1;
+        for (f.events) |e| switch (e) {
+            .text => |t| {
+                @memcpy(app.typed[app.typed_len..][0..t.len], t.slice());
+                app.typed_len += t.len;
+            },
+            .key => |k| if (k.pressed and k.key == .enter and k.mods.ctrl) {
+                app.keys += 1;
+            },
+            .scroll => app.scrolls += 1,
+            else => {},
+        };
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .color = .hex(0xff0000) } });
+    }
+};
+
+const Setup = struct {
+    path_buf: [64]u8 = undefined,
+    path: [:0]const u8 = "",
+    server: Server = undefined,
+    client: linux.fd_t = -1,
+    ui: Ui = undefined,
+    w: Headless = undefined,
+    app: App = .{},
+
+    var counter: u32 = 0;
+
+    fn init(s: *Setup) !void {
+        counter += 1;
+        s.path = try std.fmt.bufPrintSentinel(&s.path_buf, "/tmp/zui-debug-test-{d}-{d}.sock", .{ linux.getpid(), counter }, 0);
+        s.server = try Server.listen(testing.allocator, s.path);
+        s.ui = Ui.init(testing.allocator);
+        s.ui.debug = &s.server;
+        s.w = try .open(testing.allocator, 4, 4, 1);
+        s.client = try connect(s.path);
+    }
+
+    fn deinit(s: *Setup) void {
+        _ = linux.close(s.client);
+        s.w.close();
+        s.ui.deinit();
+        s.server.deinit();
+    }
+
+    fn send(s: *Setup, line: []const u8) void {
+        _ = linux.write(s.client, line.ptr, line.len);
+        _ = linux.write(s.client, "\n", 1);
+    }
+
+    fn run(s: *Setup) !void {
+        s.w.advance(100);
+        try s.ui.run(testing.io, &s.w, &s.app, App.build);
+    }
+
+    /// The next reply line, parsed (in `arena`).
+    fn reply(s: *Setup, arena: std.mem.Allocator) !std.json.Value {
+        var line: std.ArrayList(u8) = .empty;
+        while (true) {
+            var pfd = [_]linux.pollfd{.{ .fd = s.client, .events = linux.POLL.IN, .revents = 0 }};
+            if (linux.poll(&pfd, 1, 1000) == 0) return error.NoReply;
+            var c: [1]u8 = undefined;
+            if (linux.read(s.client, &c, 1) != 1) return error.NoReply;
+            if (c[0] == '\n') break;
+            try line.append(arena, c[0]);
+        }
+        return std.json.parseFromSliceLeaky(std.json.Value, arena, line.items, .{});
+    }
+};
+
+fn connect(path: []const u8) !linux.fd_t {
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[0..path.len], path);
+    const fd: linux.fd_t = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    if (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.ConnectFailed;
+    return fd;
+}
+
+test "the socket is the user's alone, and goes away with the server" {
+    var s: Setup = .{};
+    try s.init();
+    var st: linux.Statx = undefined;
+    try testing.expectEqual(0, linux.statx(linux.AT.FDCWD, s.path, 0, .{ .MODE = true }, &st));
+    try testing.expectEqual(0o600, st.mode & 0o777);
+    s.deinit();
+    try testing.expect(linux.errno(linux.statx(linux.AT.FDCWD, s.path, 0, .{ .MODE = true }, &st)) == .NOENT);
+}
+
+test "click, type, key and scroll reach the app as input; tree describes it" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try s.run(); // a first frame: clicks go to what it showed
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"click\",\"params\":{\"x\":5,\"y\":5}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"type\",\"params\":{\"text\":\"héllo, a long text past one event's thirty bytes\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"key\",\"params\":{\"key\":\"enter\",\"mods\":[\"ctrl\"]}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":\"four\",\"method\":\"scroll\",\"params\":{\"x\":2,\"y\":2,\"dy\":30}}");
+    try s.run();
+    for ([_]std.json.Value{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 }, .{ .string = "four" } }) |id| {
+        const r = try s.reply(arena);
+        try testing.expectEqualDeep(id, r.object.get("id").?);
+        try testing.expect(r.object.get("result") != null);
+    }
+    try testing.expectEqual(1, s.app.clicks);
+    try testing.expectEqualStrings("héllo, a long text past one event's thirty bytes", s.app.typed[0..s.app.typed_len]);
+    try testing.expectEqual(1, s.app.keys);
+    try testing.expectEqual(1, s.app.scrolls);
+
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tree\"}");
+    try s.run();
+    const tree = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqualStrings("button", tree[0].object.get("role").?.string);
+    try testing.expectEqualStrings("OK", tree[0].object.get("label").?.string);
+    try testing.expectEqual(10, tree[0].object.get("bounds").?.object.get("w").?.integer);
+}
+
+test "screenshot is a PNG of the frame; wait_idle answers once nothing is left to do" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wait_idle\"}");
+    try s.run();
+    const shot = try s.reply(arena);
+    const b64 = shot.object.get("result").?.object.get("png").?.string;
+    const bytes = try arena.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(b64));
+    try std.base64.standard.Decoder.decode(bytes, b64);
+    var image = try png.decode(testing.allocator, bytes);
+    defer image.deinit(testing.allocator);
+    try testing.expectEqual(4, image.width);
+    try testing.expectEqual(2, (try s.reply(arena)).object.get("id").?.integer);
+}
+
+test "malformed requests get JSON-RPC errors; a line too long closes the connection" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{not json");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"fly\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"click\",\"params\":{\"x\":\"left\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"key\",\"params\":{\"key\":\"nosuchkey\"}}");
+    s.send("[1,2]");
+    try s.run();
+    const codes = [_]i64{ -32700, -32601, -32602, -32602, -32600 };
+    for (codes) |code| {
+        const r = try s.reply(arena);
+        try testing.expectEqual(code, r.object.get("error").?.object.get("code").?.integer);
+    }
+    const huge = try arena.alloc(u8, Server.max_line + 10);
+    @memset(huge, 'x');
+    _ = linux.write(s.client, huge.ptr, huge.len);
+    try s.run();
+    var c: [1]u8 = undefined;
+    var pfd = [_]linux.pollfd{.{ .fd = s.client, .events = linux.POLL.IN, .revents = 0 }};
+    _ = linux.poll(&pfd, 1, 1000);
+    try testing.expectEqual(0, linux.read(s.client, &c, 1)); // closed
+}

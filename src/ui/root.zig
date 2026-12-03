@@ -73,6 +73,10 @@ pub const headless = struct {
     pub const Window = @import("platform/headless/Window.zig");
 };
 
+/// The debug server: JSON-RPC over a Unix socket for tests and agents
+/// (set `Ui.debug`).
+pub const DebugServer = @import("debug/Server.zig");
+
 pub const wayland = struct {
     pub const Connection = @import("platform/wayland/Connection.zig");
     pub const Window = @import("platform/wayland/Window.zig");
@@ -125,4 +129,5 @@ test {
     _ = @import("core/semantics.zig");
     _ = @import("hash_map.zig");
     _ = @import("render/damage.zig");
+    _ = @import("debug/server_test.zig");
 }

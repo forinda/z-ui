@@ -11,6 +11,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Opt-in: swala starts zui's debug server (a Unix socket for tests and
+    // agents; see src/ui/debug/Server.zig). Never on by default.
+    const options = b.addOptions();
+    options.addOption(bool, "debug_server", b.option(bool, "debug-server", "swala listens for debug requests (screenshot, tree, input) on a Unix socket") orelse false);
+
     // swala: the editor app, built on zui.
     const editor = b.addExecutable(.{
         .name = "swala",
@@ -21,6 +26,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "zui", .module = zui }},
         }),
     });
+    editor.root_module.addOptions("build_options", options);
     b.installArtifact(editor);
 
     const run = b.addRunArtifact(editor);

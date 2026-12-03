@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const build_options = @import("build_options");
 const log = @import("log.zig");
 const View = @import("view.zig").View;
 const Document = @import("Document.zig");
@@ -86,6 +87,17 @@ pub fn main(init: std.process.Init) !void {
         .lang = env.get("LANG"),
     });
     defer window.close();
+    // Built with -Ddebug-server: tests and agents drive swala over a socket.
+    var debug: zui.DebugServer = undefined;
+    if (build_options.debug_server) {
+        var debug_path: [108]u8 = undefined;
+        const dir = env.get("XDG_RUNTIME_DIR") orelse return error.NoRuntimeDir;
+        const p = try std.fmt.bufPrint(&debug_path, "{s}/swala-{d}.sock", .{ dir, std.os.linux.getpid() });
+        debug = try zui.DebugServer.listen(gpa, p);
+        ui.debug = &debug;
+        std.log.info("debug server listening on {s}", .{p});
+    }
+    defer if (build_options.debug_server) debug.deinit();
     try ui.run(io, &window, &view, View.build);
 }
 

@@ -1,0 +1,430 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The debug server: lets a test, a script or an agent drive a running
+//! app. JSON-RPC 2.0 (https://www.jsonrpc.org/specification) over a Unix
+//! socket, one request or reply per line. Only the user can open the
+//! socket (mode 0600); there is no network listener. Apps start it only
+//! when asked (swala: `-Ddebug-server`), and set `Ui.debug`.
+//!
+//! Methods (positions in pixels, as events have them):
+//!
+//! - `screenshot` → `{"png": base64, "width", "height"}`: the next frame,
+//!   drawn whole.
+//! - `tree` → the semantic tree: `[{role, label, value, state, bounds,
+//!   parent, depth}]`, as `Frame.describe` built it last frame.
+//! - `click {x, y, button?}`: pointer moves there, presses, releases.
+//! - `type {text}`: text events, as a keyboard or input method sends.
+//! - `key {key, mods?}`: a key press and release (`zui.Key` names;
+//!   `mods` of "ctrl", "shift", "alt", "super"). No text comes with it.
+//! - `scroll {x, y, dx?, dy?}`: pointer moves there, then a scroll by
+//!   (dx, dy) pixels.
+//! - `wait_idle`: answers once the app has handled everything (no events
+//!   left, no frame to draw).
+//!
+//! Input goes into the window's event queue, as real input does: the app
+//! can't tell them apart (docs/design.md, "Input as data").
+//!
+//! Everything a client sends is untrusted: malformed JSON, wrong params
+//! and unknown methods get JSON-RPC errors; a line longer than
+//! `max_line` closes the connection.
+// ponytail: Linux only (Unix socket, epoll). Replies are written with a
+// 2 s send timeout; a client that doesn't read is dropped.
+
+const Server = @This();
+const std = @import("std");
+const linux = std.os.linux;
+const Event = @import("../platform/event.zig").Event;
+const keys = @import("../platform/key.zig");
+const Bitmap = @import("../render/Bitmap.zig");
+const png = @import("../render/png.zig");
+const semantics = @import("../core/semantics.zig");
+
+const log = std.log.scoped(.core);
+
+gpa: std.mem.Allocator,
+/// The listening socket, and its path (removed on `deinit`).
+listener: linux.fd_t,
+path: [:0]u8,
+/// Readable when the listener or a client is: windows that wait on fds
+/// watch it (`Window.watch_fd`), so a request wakes the frame loop.
+epoll: linux.fd_t,
+clients: [max_clients]?Client = @splat(null),
+/// Requests waiting for a frame (`screenshot`) or for idle (`wait_idle`).
+waiting: std.ArrayList(Waiting) = .empty,
+
+/// Longest request line.
+pub const max_line = 64 << 10;
+const max_clients = 4;
+
+const Client = struct {
+    fd: linux.fd_t,
+    /// What came in after the last complete line.
+    buf: std.ArrayList(u8) = .empty,
+};
+
+const Waiting = struct {
+    client: usize,
+    /// The request's id, as JSON text.
+    id: []u8,
+    what: enum { screenshot, idle },
+};
+
+pub const ListenError = error{ NameTooLong, SystemResources, AddressInUse, AccessDenied, OutOfMemory, Unexpected };
+
+/// Listens at `path` (a Unix socket file; one there already is replaced).
+pub fn listen(gpa: std.mem.Allocator, path: []const u8) ListenError!Server {
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    if (path.len >= addr.path.len) return error.NameTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    const owned = try gpa.dupeSentinel(u8, path, 0);
+    errdefer gpa.free(owned);
+
+    const fd: linux.fd_t = @intCast(try check(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0)));
+    errdefer _ = linux.close(fd);
+    _ = linux.unlink(owned); // a socket left by a crash
+    _ = try check(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)));
+    errdefer _ = linux.unlink(owned);
+    // XDG_RUNTIME_DIR is the user's already; the socket is too.
+    _ = try check(linux.fchmodat(linux.AT.FDCWD, owned, 0o600));
+    _ = try check(linux.listen(fd, 4));
+    const ep: linux.fd_t = @intCast(try check(linux.epoll_create1(linux.EPOLL.CLOEXEC)));
+    errdefer _ = linux.close(ep);
+    try watch(ep, fd);
+    return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep };
+}
+
+/// Closes every connection and removes the socket.
+pub fn deinit(s: *Server) void {
+    for (&s.clients) |*c| if (c.*) |_| s.drop(c);
+    for (s.waiting.items) |w| s.gpa.free(w.id);
+    s.waiting.deinit(s.gpa);
+    _ = linux.close(s.epoll);
+    _ = linux.close(s.listener);
+    _ = linux.unlink(s.path);
+    s.gpa.free(s.path);
+    s.* = undefined;
+}
+
+/// Accepts connections and handles the requests that came in: input goes
+/// into `window` (`inject`), `tree` reads `nodes`. True when something
+/// asks for a frame (input injected, a screenshot wanted).
+pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node) error{OutOfMemory}!bool {
+    s.accept();
+    var redraw = false;
+    for (&s.clients, 0..) |*slot, i| {
+        if (slot.* == null) continue;
+        if (!try s.read(slot)) continue;
+        const c = &slot.*.?;
+        // Every complete line is a request.
+        while (std.mem.indexOfScalar(u8, c.buf.items, '\n')) |end| {
+            if (try s.handle(i, window, nodes, c.buf.items[0..end])) redraw = true;
+            if (slot.* == null) break; // dropped while replying
+            c.buf.replaceRangeAssumeCapacity(0, end + 1, &.{});
+        }
+        if (slot.* != null and c.buf.items.len > max_line) {
+            log.info("debug server: a line over {d} bytes; closing that connection", .{max_line});
+            s.drop(slot);
+        }
+    }
+    for (s.waiting.items) |w| if (w.what == .screenshot) {
+        redraw = true;
+    };
+    return redraw;
+}
+
+/// Answers the `screenshot`s waiting: `draw` renders the frame just built
+/// into the bitmap it is given.
+pub fn frame(s: *Server, width: i32, height: i32, ctx: anytype, comptime draw: fn (@TypeOf(ctx), *Bitmap) anyerror!void) error{OutOfMemory}!void {
+    var any = false;
+    for (s.waiting.items) |w| any = any or w.what == .screenshot;
+    if (!any) return;
+    const pixels = try s.gpa.alloc(u32, @intCast(@as(i64, width) * height));
+    defer s.gpa.free(pixels);
+    var b: Bitmap = .{ .pixels = pixels, .width = width, .height = height, .stride = @intCast(width) };
+    b.clear(.hex(0x000000));
+    const result: ?[]u8 = if (draw(ctx, &b)) png.encode(s.gpa, b) catch null else |err| blk: {
+        log.warn("debug server: screenshot not drawn ({t})", .{err});
+        break :blk null;
+    };
+    defer if (result) |p| s.gpa.free(p);
+    var i: usize = 0;
+    while (i < s.waiting.items.len) {
+        const w = s.waiting.items[i];
+        if (w.what != .screenshot) {
+            i += 1;
+            continue;
+        }
+        _ = s.waiting.orderedRemove(i);
+        defer s.gpa.free(w.id);
+        if (result) |p| {
+            const b64 = try s.gpa.alloc(u8, std.base64.standard.Encoder.calcSize(p.len));
+            defer s.gpa.free(b64);
+            _ = std.base64.standard.Encoder.encode(b64, p);
+            try s.replyResult(w.client, w.id, Shot{ .png = b64, .width = width, .height = height });
+        } else try s.replyError(w.client, w.id, -32603, "screenshot failed");
+    }
+}
+
+const Shot = struct { png: []const u8, width: i32, height: i32 };
+
+/// Answers the `wait_idle`s waiting: the app has nothing left to do.
+pub fn idle(s: *Server) error{OutOfMemory}!void {
+    var i: usize = 0;
+    while (i < s.waiting.items.len) {
+        const w = s.waiting.items[i];
+        if (w.what != .idle) {
+            i += 1;
+            continue;
+        }
+        _ = s.waiting.orderedRemove(i);
+        defer s.gpa.free(w.id);
+        try s.replyResult(w.client, w.id, true);
+    }
+}
+
+fn accept(s: *Server) void {
+    while (true) {
+        const rc = linux.accept4(s.listener, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) return; // EAGAIN: no more
+        const fd: linux.fd_t = @intCast(rc);
+        const slot = for (&s.clients) |*c| {
+            if (c.* == null) break c;
+        } else {
+            log.info("debug server: {d} clients already; refusing another", .{max_clients});
+            _ = linux.close(fd);
+            continue;
+        };
+        // Replies block a while for a slow reader, then give up.
+        const timeout: linux.timeval = .{ .sec = 2, .usec = 0 };
+        _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval));
+        watch(s.epoll, fd) catch {
+            _ = linux.close(fd);
+            continue;
+        };
+        slot.* = .{ .fd = fd };
+    }
+}
+
+/// Reads what is waiting on a client; false when it is gone.
+fn read(s: *Server, slot: *?Client) error{OutOfMemory}!bool {
+    const c = &slot.*.?;
+    var buf: [16 << 10]u8 = undefined;
+    while (c.buf.items.len <= max_line) {
+        const rc = linux.recvfrom(c.fd, &buf, buf.len, linux.MSG.DONTWAIT, null, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) { // closed
+                    // A last request without a newline still counts.
+                    if (c.buf.items.len > 0) try c.buf.append(s.gpa, '\n');
+                    if (c.buf.items.len == 0) {
+                        s.drop(slot);
+                        return false;
+                    }
+                    return true;
+                }
+                try c.buf.appendSlice(s.gpa, buf[0..rc]);
+            },
+            .INTR => {},
+            .AGAIN => return true,
+            else => {
+                s.drop(slot);
+                return false;
+            },
+        }
+    }
+    return true;
+}
+
+fn drop(s: *Server, slot: *?Client) void {
+    const c = &slot.*.?;
+    _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_DEL, c.fd, null);
+    _ = linux.close(c.fd);
+    c.buf.deinit(s.gpa);
+    const index = (@intFromPtr(slot) - @intFromPtr(&s.clients)) / @sizeOf(?Client);
+    var i: usize = 0;
+    while (i < s.waiting.items.len) {
+        if (s.waiting.items[i].client == index) {
+            s.gpa.free(s.waiting.orderedRemove(i).id);
+        } else i += 1;
+    }
+    slot.* = null;
+}
+
+/// Handles one request line; true when it injected input.
+fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.Node, line: []const u8) error{OutOfMemory}!bool {
+    var arena_state = std.heap.ArenaAllocator.init(s.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const req = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch {
+        try s.replyError(client, "null", -32700, "parse error");
+        return false;
+    };
+    if (req != .object) {
+        try s.replyError(client, "null", -32600, "invalid request");
+        return false;
+    }
+    const id_value = req.object.get("id") orelse std.json.Value.null;
+    const id = try std.json.Stringify.valueAlloc(arena, id_value, .{});
+    const method = req.object.get("method") orelse std.json.Value.null;
+    if (method != .string) {
+        try s.replyError(client, id, -32600, "invalid request");
+        return false;
+    }
+    const params: ?std.json.ObjectMap = if (req.object.get("params")) |p| (if (p == .object) p.object else null) else null;
+    const m = method.string;
+
+    if (std.mem.eql(u8, m, "tree")) {
+        try s.replyResult(client, id, Tree{ .nodes = nodes });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "screenshot") or std.mem.eql(u8, m, "wait_idle")) {
+        const owned = try s.gpa.dupe(u8, id);
+        errdefer s.gpa.free(owned);
+        try s.waiting.append(s.gpa, .{ .client = client, .id = owned, .what = if (m[0] == 's') .screenshot else .idle });
+        return m[0] == 's';
+    }
+    if (std.mem.eql(u8, m, "click")) {
+        const x = number(params, "x") orelse return s.invalid(client, id);
+        const y = number(params, "y") orelse return s.invalid(client, id);
+        const button: Event.MouseButton = if (string(params, "button")) |b| std.meta.stringToEnum(Event.MouseButton, b) orelse return s.invalid(client, id) else .left;
+        window.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
+        window.inject(.{ .pointer_button = .{ .button = button, .pressed = true, .x = x, .y = y } });
+        window.inject(.{ .pointer_button = .{ .button = button, .pressed = false, .x = x, .y = y } });
+    } else if (std.mem.eql(u8, m, "type")) {
+        const text = string(params, "text") orelse return s.invalid(client, id);
+        if (!std.unicode.utf8ValidateSlice(text)) return s.invalid(client, id);
+        var rest = text;
+        while (rest.len > 0) {
+            const t: Event.Text = .init(rest);
+            if (t.len == 0) break;
+            window.inject(.{ .text = t });
+            rest = rest[t.len..];
+        }
+    } else if (std.mem.eql(u8, m, "key")) {
+        const name = string(params, "key") orelse return s.invalid(client, id);
+        const k = std.meta.stringToEnum(keys.Key, name) orelse return s.invalid(client, id);
+        var mods: keys.Mods = .{};
+        if (params) |p| if (p.get("mods")) |list| {
+            if (list != .array) return s.invalid(client, id);
+            for (list.array.items) |v| {
+                if (v != .string) return s.invalid(client, id);
+                if (std.mem.eql(u8, v.string, "ctrl")) mods.ctrl = true else if (std.mem.eql(u8, v.string, "shift")) mods.shift = true else if (std.mem.eql(u8, v.string, "alt")) mods.alt = true else if (std.mem.eql(u8, v.string, "super")) mods.super = true else return s.invalid(client, id);
+            }
+        };
+        window.inject(.{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = true } });
+        window.inject(.{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = false } });
+    } else if (std.mem.eql(u8, m, "scroll")) {
+        const x = number(params, "x") orelse return s.invalid(client, id);
+        const y = number(params, "y") orelse return s.invalid(client, id);
+        window.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
+        window.inject(.{ .scroll = .{ .x = number(params, "dx") orelse 0, .y = number(params, "dy") orelse 0, .source = .continuous } });
+    } else {
+        try s.replyError(client, id, -32601, "method not found");
+        return false;
+    }
+    try s.replyResult(client, id, true);
+    return true;
+}
+
+fn invalid(s: *Server, client: usize, id: []const u8) error{OutOfMemory}!bool {
+    try s.replyError(client, id, -32602, "invalid params");
+    return false;
+}
+
+fn number(params: ?std.json.ObjectMap, name: []const u8) ?f32 {
+    const v = (params orelse return null).get(name) orelse return null;
+    const f: f64 = switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => return null,
+    };
+    if (!std.math.isFinite(f) or @abs(f) > 1e7) return null;
+    return @floatCast(f);
+}
+
+fn string(params: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const v = (params orelse return null).get(name) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+/// The semantic tree as JSON.
+const Tree = struct {
+    nodes: []const semantics.Node,
+
+    pub fn jsonStringify(t: Tree, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginArray();
+        for (t.nodes) |n| {
+            try w.beginObject();
+            try w.objectField("role");
+            try w.write(@tagName(n.role));
+            try w.objectField("label");
+            try w.write(n.label);
+            try w.objectField("value");
+            try w.write(n.value);
+            try w.objectField("state");
+            try w.write(n.state);
+            try w.objectField("bounds");
+            try w.write(n.bounds);
+            try w.objectField("parent");
+            try w.write(n.parent);
+            try w.objectField("depth");
+            try w.write(n.depth);
+            try w.endObject();
+        }
+        try w.endArray();
+    }
+};
+
+fn replyResult(s: *Server, client: usize, id: []const u8, result: anytype) error{OutOfMemory}!void {
+    var out: std.Io.Writer.Allocating = .init(s.gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":", .{id}) catch return error.OutOfMemory;
+    std.json.Stringify.value(result, .{}, w) catch return error.OutOfMemory;
+    w.writeAll("}\n") catch return error.OutOfMemory;
+    s.send(client, out.written());
+}
+
+fn replyError(s: *Server, client: usize, id: []const u8, code: i32, message: []const u8) error{OutOfMemory}!void {
+    var out: std.Io.Writer.Allocating = .init(s.gpa);
+    defer out.deinit();
+    out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}\n", .{ id, code, message }) catch return error.OutOfMemory;
+    s.send(client, out.written());
+}
+
+/// Writes a reply; a client that won't take it is dropped.
+fn send(s: *Server, client: usize, bytes: []const u8) void {
+    const slot = &s.clients[client];
+    const c = slot.* orelse return;
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const rc = linux.sendto(c.fd, bytes[done..].ptr, bytes.len - done, linux.MSG.NOSIGNAL, null, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => done += rc,
+            .INTR => {},
+            else => |e| {
+                log.info("debug server: client not reading ({t}); closing it", .{e});
+                s.drop(slot);
+                return;
+            },
+        }
+    }
+}
+
+fn watch(ep: linux.fd_t, fd: linux.fd_t) ListenError!void {
+    var ev: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .fd = fd } };
+    _ = try check(linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, fd, &ev));
+}
+
+fn check(rc: usize) ListenError!usize {
+    return switch (linux.errno(rc)) {
+        .SUCCESS => rc,
+        .ADDRINUSE => error.AddressInUse,
+        .ACCES, .PERM => error.AccessDenied,
+        .NOMEM, .NOBUFS, .MFILE, .NFILE => error.SystemResources,
+        .NAMETOOLONG => error.NameTooLong,
+        else => error.Unexpected,
+    };
+}
