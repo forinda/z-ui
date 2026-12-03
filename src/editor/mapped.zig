@@ -20,6 +20,8 @@
 // ponytail: at most `max_mappings` at once; more are refused
 // (`error.TooManyMappings`: the caller reads the file instead). Linux and
 // macOS (POSIX signals); Windows reads files whole.
+// ponytail: a SIGBUS from a read error (failing disk, NFS) in a mapping
+// is zeros too, reported as truncated.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -96,25 +98,43 @@ fn onBus(sig: posix.SIG, info: *const posix.siginfo_t, ctx: ?*anyopaque) callcon
         .macos, .ios, .freebsd => @intFromPtr(info.addr),
         else => 0,
     };
-    for (&slots) |*s| {
+    // A signal sent (kill, sigqueue: code <= 0) faulted nowhere.
+    const sent = info.code <= 0;
+    if (!sent) for (&slots) |*s| {
         const start = s.start.load(.acquire);
         if (start == 0 or addr < start or addr - start >= s.len.load(.acquire)) continue;
         const page = std.mem.alignBackward(usize, addr, std.heap.pageSize());
-        const zeros: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(page);
-        _ = posix.mmap(zeros, std.heap.pageSize(), .{ .READ = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true }, -1, 0) catch break;
+        if (!zeroPage(page)) break;
         s.truncated.store(true, .release);
         return; // the faulting read runs again, on zeros
-    }
+    };
     // Not ours: whoever handled SIGBUS before does.
     if (previous.flags & posix.SA.SIGINFO != 0) {
         if (previous.handler.sigaction) |h| return h(sig, info, ctx);
     } else if (previous.handler.handler) |h| {
         if (h != posix.SIG.DFL and h != posix.SIG.IGN) return h(sig);
     }
+    if (previous.handler.handler == posix.SIG.IGN) return;
     // The default: put it back and return; the read faults again and the
-    // process ends as it would have.
+    // process ends as it would have (a sent signal is raised again).
     const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.BUS, &dfl, null);
+    if (sent) posix.raise(sig) catch {};
+}
+
+/// Maps a page of zeros over the page at `page`. The raw syscall: no
+/// error mapping, panics or logging inside a signal handler, and errno
+/// left as the interrupted code had it.
+fn zeroPage(page: usize) bool {
+    const prot: posix.PROT = .{ .READ = true };
+    const flags: posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true };
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.mmap(@ptrFromInt(page), std.heap.pageSize(), prot, flags, -1, 0);
+        return std.os.linux.errno(rc) == .SUCCESS;
+    }
+    const saved = std.c._errno().*;
+    defer std.c._errno().* = saved;
+    return std.c.mmap(@ptrFromInt(page), std.heap.pageSize(), prot, flags, -1, 0) != std.c.MAP_FAILED;
 }
 
 const testing = std.testing;

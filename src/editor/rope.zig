@@ -464,11 +464,15 @@ pub const Rope = struct {
     pub fn save(r: *const Rope, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, options: SaveOptions) SaveError!std.Io.File.Stat {
         var file = try dir.createFileAtomic(io, sub_path, .{ .replace = true });
         defer file.deinit(io);
+        // Through a buffer, not straight from the mapping: a page another
+        // program truncated away faults in our own read (mapped.zig turns
+        // it into zeros), where in write(2) it would be EFAULT.
+        var buf: [64 << 10]u8 = undefined;
         var at: usize = 0;
         while (at < r.len()) {
-            const bytes, const start = r.leafAt(at);
-            try file.file.writeStreamingAll(io, bytes[at - start ..]);
-            at = start + bytes.len;
+            const part = r.copy(at, &buf);
+            try file.file.writeStreamingAll(io, part);
+            at += part.len;
         }
         // On disk before the rename: otherwise a power loss right after
         // can leave the new name on an empty file (XFS, ext4 without
@@ -1006,5 +1010,31 @@ test "a file truncated by another program reads as NULs past its new end, never 
     try testing.expectEqualStrings("fir", r.copy(0, buf[0..3]));
     try testing.expectEqual(0, r.copy(size - 1, buf[0..1])[0]);
     while (r.lineCount() == null) try std.Thread.yield();
+    try testing.expect(r.truncated());
+}
+
+test "saving a file truncated by another program writes NULs for what's gone, never a crash" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // read whole there
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const size = 3 * block_size;
+    {
+        const f = try tmp.dir.createFile(testing.io, "f", .{});
+        defer f.close(testing.io);
+        try f.setLength(testing.io, size);
+        try f.writePositionalAll(testing.io, "abc", 0);
+    }
+    const file = try tmp.dir.openFile(testing.io, "f", .{});
+    var r = try Rope.fromFile(testing.allocator, testing.io, file, .now);
+    defer r.deinit();
+    file.close(testing.io);
+    {
+        const f = try tmp.dir.openFile(testing.io, "f", .{ .mode = .read_write });
+        defer f.close(testing.io);
+        try f.setLength(testing.io, 3);
+    }
+    _ = try r.save(testing.io, tmp.dir, "g", .{});
+    const st = try tmp.dir.statFile(testing.io, "g", .{});
+    try testing.expectEqual(size, st.size);
     try testing.expect(r.truncated());
 }
