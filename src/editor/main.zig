@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const build_options = @import("build_options");
 const log = @import("log.zig");
 const View = @import("view.zig").View;
 const Document = @import("Document.zig");
@@ -69,6 +70,7 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(faces);
     for (faces, loaded.fonts.items) |*face, *font| face.* = .{ .font = font, .id = try ui.glyphs.addFont(font.*) };
     var view = try View.init(gpa, faces, &doc.editor);
+    defer view.deinit();
     view.document = &doc;
 
     var socket_buf: [108]u8 = undefined;
@@ -76,7 +78,26 @@ pub fn main(init: std.process.Init) !void {
     var title_buf: [256]u8 = undefined;
     const title = std.fmt.bufPrint(&title_buf, "{s} - swala", .{std.fs.path.basename(path)}) catch "swala";
     var window = try zui.wayland.Window.open(gpa, try zui.wayland.Connection.connect(socket), title);
+    window.setComposeEnv(.{
+        .xcomposefile = env.get("XCOMPOSEFILE"),
+        .xdg_config_home = env.get("XDG_CONFIG_HOME"),
+        .home = env.get("HOME"),
+        .lc_all = env.get("LC_ALL"),
+        .lc_ctype = env.get("LC_CTYPE"),
+        .lang = env.get("LANG"),
+    });
     defer window.close();
+    // Built with -Ddebug-server: tests and agents drive swala over a socket.
+    var debug: zui.DebugServer = undefined;
+    if (build_options.debug_server) {
+        var debug_path: [108]u8 = undefined;
+        const dir = env.get("XDG_RUNTIME_DIR") orelse return error.NoRuntimeDir;
+        const p = try std.fmt.bufPrint(&debug_path, "{s}/swala-{d}.sock", .{ dir, std.os.linux.getpid() });
+        debug = try zui.DebugServer.listen(gpa, p);
+        ui.debug = &debug;
+        std.log.info("debug server listening on {s}", .{p});
+    }
+    defer if (build_options.debug_server) debug.deinit();
     try ui.run(io, &window, &view, View.build);
 }
 
@@ -89,4 +110,5 @@ test {
     _ = @import("selection.zig");
     _ = @import("Editor.zig");
     _ = @import("Document.zig");
+    _ = @import("keymap.zig");
 }

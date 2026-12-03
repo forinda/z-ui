@@ -156,15 +156,18 @@ made with.
 
 swala's window (`view.zig`) draws an `Editor` and edits through it, as the local author:
 
-- Key presses go through a fixed table (`keyCommand`; #66 makes it configurable): arrows (Ctrl: by word, Shift:
-  extend), Home/End (Ctrl: document), Backspace, Delete, Enter, Tab, Escape (one cursor), Ctrl+A, Ctrl+Z,
-  Ctrl+Shift+Z or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor). Typed text is `insert`.
+- Key presses go through the view's `Keymap` (below). Typed text is `insert`, unless the keymap took the key that
+  typed it.
 - A press on the text places the caret (Shift extends the first selection, Alt adds a cursor); holding it and moving
   selects. The modifiers are the ones held when the button went down, followed through key events in order.
 - Clicks are placed by the last frame's geometry: line from y (the line drawn there: before lines are counted, the
   view keeps each drawn row's start), column from x (`lines.byteAtColumn`, the nearest place between grapheme
   clusters). Columns count clusters, as selections do, so clicks, carets and arrow keys agree.
 - After a command, the view scrolls the first caret into view, with a column and the scrollbar's room to spare.
+- The first caret is the frame's `text_area`: input methods open their candidates beside it. What they compose (the
+  preedit) is drawn there, underlined, over the text after it; it types nothing until committed.
+- The scrollbars lie over the text with no track drawn: only a thumb takes presses, so a click at the text's right or
+  bottom edge places the caret.
 - Each visible line draws the part of each selection on it (one more column past its end for the line break), then
   its text, then its carets: bars 2 logical pixels wide, only while the window is focused (`Frame.focused`, the
   compositor's `activated`).
@@ -187,6 +190,28 @@ changes nothing. Offsets an outsider passes are clamped to the text.
 
 Each author's selections are made on first use (one cursor at the start). An agent typing at its cursors moves the
 user's cursor only as any edit does, through anchors, and undo stays per author.
+
+## Key bindings
+
+`keymap.zig` binds key strokes to actions. An action is an `Editor.Command` or something swala does around the editor
+(`save`, `copy`, `cut`, `paste`). Bindings are written as text: a stroke is modifiers then a key, `ctrl+shift+z` (key names as `zui.Key` has
+them, case and `_` ignored: `PageDown`), and a chord is strokes separated by spaces, `ctrl+k ctrl+c` (up to 4).
+Modifiers must match exactly; Caps Lock and Num Lock don't count. `bind` replaces what the keys were bound to,
+`unbind` removes it.
+
+`Keymap.press(key)` follows a chord: a stroke that completes a binding gives its action; one that (with the strokes
+before) starts a longer binding gives `pending` and waits, longest first (with `ctrl+k` and `ctrl+k ctrl+c` both
+bound, Ctrl+K waits, so `ctrl+k` alone never runs, as in other editors). A stroke that breaks a chord counts on its
+own (Ctrl+K then Ctrl+Z undoes). Modifier and lock keys pressed alone don't end a chord, nor does the held first
+stroke repeating; repeats of a chord's last key are taken too, so holding `x` in `ctrl+k x` types nothing. Losing
+focus forgets the chord (`reset`). The view drops the text event of a key the keymap took, so a chord's second stroke
+doesn't type. Modifiers, locks and `unknown` can't be bound.
+
+`Keymap.default` holds swala's keys: arrows (Ctrl: by word, Shift: extend), Home/End (Ctrl: document), Backspace,
+Delete (Ctrl too, by character for now), Enter, Tab (Shift too), Escape (one cursor), Ctrl+A, Ctrl+Z, Ctrl+Shift+Z
+or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor), Ctrl+S (save), Ctrl+C or Ctrl+Insert (copy), Ctrl+X or Shift+Delete (cut),
+Ctrl+V or Shift+Insert (paste). Copying takes each non-empty selection's text, one per line; cutting then deletes it.
+There is no settings file to change them from yet.
 
 ## Documents and saving
 

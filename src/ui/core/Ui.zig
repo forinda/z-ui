@@ -27,6 +27,7 @@ const text_run = @import("../text/run.zig");
 const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
 const Event = event.Event;
+const DebugServer = @import("../debug/Server.zig");
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const routing = @import("input.zig");
@@ -60,6 +61,11 @@ damage: Damage.Tracker = .{},
 semantics: []const Semantics.Node = &.{},
 /// The title last sent to the window (`Frame.title`).
 title: std.ArrayList(u8) = .empty,
+/// The debug server, when the app started one: `run` handles its
+/// requests (see `debug/Server.zig`).
+debug: ?*DebugServer = null,
+/// The text area last sent to the window (`Frame.text_area`).
+text_area: ?Event.Area = null,
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -79,6 +85,13 @@ pub const Frame = struct {
     /// Set by the app: the window's title; null keeps it. Sent to the
     /// window only when it changes.
     title: ?[]const u8 = null,
+    /// Set by the app: where text is being typed (the caret), in pixels,
+    /// for input methods; null when nothing takes text. Sent to the
+    /// window only when it changes.
+    text_area: ?Event.Area = null,
+    /// The window's clipboard (`copy`, `paste`); null in frames built by
+    /// hand, where copying does nothing and nothing pastes.
+    clipboard: ?Clipboard = null,
     /// Whether the window is the focused one (activated, on Wayland):
     /// carets and selection colors show it.
     focused: bool = true,
@@ -121,6 +134,19 @@ pub const Frame = struct {
 
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
+    }
+
+    /// Puts `text` on the clipboard. A platform failure is logged, not
+    /// returned: copying is never worth stopping the app for.
+    pub fn copy(f: *Frame, text: []const u8) error{OutOfMemory}!void {
+        if (f.clipboard) |c| try c.set(c.window, text);
+    }
+
+    /// The clipboard's text (in the frame's arena), or null when it has
+    /// none. Blocks while another app writes it.
+    pub fn paste(f: *Frame) error{OutOfMemory}!?[]const u8 {
+        const c = f.clipboard orelse return null;
+        return c.read(c.window, f.arena);
     }
 
     /// The ID of the widget created at `src` (pass `@src()`) with `key`
@@ -242,8 +268,18 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const log = std.log.scoped(.core);
     var dirty = true;
+    // A frame was built off screen (for the debug server) since the last
+    // input: it has seen everything, so the app is idle.
+    var built_hidden = false;
     var focused = isFocused(window);
+    if (ui.debug) |d| if (@hasField(@TypeOf(window.*), "watch_fd")) {
+        window.watch_fd = d.epoll; // a request wakes the loop
+    };
     while (true) {
+        if (ui.debug) |d| if (try d.poll(window, ui.semantics)) {
+            dirty = true;
+            built_hidden = false;
+        };
         // Every event gets a frame for now (resize included); widgets
         // will say whether an event changed anything once they exist.
         var closing = false;
@@ -251,6 +287,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             log.debug("event {f}", .{e});
             ui.addEvent(e);
             dirty = true;
+            built_hidden = false;
             if (e == .close) closing = true;
         }
         // Focus comes with a configure, not an event: a change redraws.
@@ -266,6 +303,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const size = window.reported_size;
             var f = try ui.begin(@floatFromInt(size.width), @floatFromInt(size.height), size.scale);
             f.focused = focused;
+            f.clipboard = .of(window);
             try build(ctx, &f);
             ui.semantics = f.semantics.nodes.items;
             return;
@@ -279,6 +317,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
             f.focused = focused;
+            f.clipboard = .of(window);
             try build(ctx, &f);
             std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
             std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
@@ -289,6 +328,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 ui.title.clearRetainingCapacity();
                 try ui.title.appendSlice(ui.gpa, t);
             };
+            if (@hasDecl(@TypeOf(window.*), "setTextInput") and !std.meta.eql(f.text_area, ui.text_area)) {
+                try window.setTextInput(f.text_area);
+                ui.text_area = f.text_area;
+            }
+            if (ui.debug) |d| try d.frame(px.width, px.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
             const t1: std.Io.Timestamp = .now(io, .awake);
             // Only what changed is drawn and shown; a frame that changed
             // nothing just waits for the next one.
@@ -313,12 +357,74 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 ui.glyphs.hits - hits, ui.glyphs.misses - misses,
             });
             dirty = f.redraw;
-        }
+        } else if (dirty) if (ui.debug) |d| if (d.wantsFrame() and !built_hidden) {
+            // Compositors send no frame callbacks to hidden windows
+            // (minimized, another workspace): a screenshot or wait_idle
+            // would wait forever. Build the frame off screen for them; the
+            // window shows its own once it can draw (`dirty` stays).
+            const size = window.reported_size;
+            var f = try ui.begin(@floatFromInt(size.width), @floatFromInt(size.height), size.scale);
+            f.focused = focused;
+            f.clipboard = .of(window);
+            try build(ctx, &f);
+            ui.semantics = f.semantics.nodes.items;
+            try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
+            built_hidden = true;
+        };
         // Blocks until the compositor has something: input, a resize, a
         // close, or the frame callback that makes canDraw true again.
-        if (window.events.len == 0) _ = try window.wait(null);
+        if (window.events.len == 0) {
+            var busy = false;
+            if (ui.debug) |d| {
+                if (!dirty or built_hidden) try d.idle();
+                busy = d.pending(); // requests held back: handle them first
+            }
+            if (!busy) _ = try window.wait(null);
+        }
     }
 }
+
+/// A window's clipboard, for frames: the window and its methods
+/// (`setClipboard`, `readClipboard`) with platform errors logged.
+pub const Clipboard = struct {
+    window: *anyopaque,
+    set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!void,
+    read: *const fn (*anyopaque, std.mem.Allocator) error{OutOfMemory}!?[]u8,
+
+    /// The clipboard of `window`, or null when its backend has none.
+    fn of(window: anytype) ?Clipboard {
+        const W = @TypeOf(window.*);
+        if (!@hasDecl(W, "setClipboard")) return null;
+        const S = struct {
+            fn set(ptr: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+                const w: *W = @ptrCast(@alignCast(ptr));
+                w.setClipboard(text) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    std.log.scoped(.core).warn("copy failed: {t}", .{err});
+                };
+            }
+            fn read(ptr: *anyopaque, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+                const w: *W = @ptrCast(@alignCast(ptr));
+                return w.readClipboard(gpa) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    std.log.scoped(.core).warn("paste failed: {t}", .{err});
+                    return null;
+                };
+            }
+        };
+        return .{ .window = window, .set = S.set, .read = S.read };
+    }
+};
+
+/// A built frame, for the debug server's screenshots.
+const Shot = struct {
+    ui: *Ui,
+    f: *const Frame,
+
+    fn draw(s: Shot, b: *Bitmap) anyerror!void {
+        try s.ui.render(s.f, b);
+    }
+};
 
 /// Whether `window` is focused: its `activated`, for backends that have
 /// one; otherwise always.
@@ -715,4 +821,58 @@ test "a frame's title becomes the window's, sent only when it changes" {
     w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqualStrings("● a.txt - swala", w.title());
+}
+
+test "a frame copies to the window's clipboard and pastes from it" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        pasted: [32]u8 = undefined,
+        pasted_len: ?usize = null,
+        frames: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            const got = try f.paste();
+            if (app.frames == 0) try testing.expectEqual(null, got); // empty at first
+            app.frames += 1;
+            app.pasted_len = if (got) |g| g.len else null;
+            if (got) |g| @memcpy(app.pasted[0..g.len], g);
+            try f.copy("copied");
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("copied", w.clipboard().?);
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("copied", app.pasted[0..app.pasted_len.?]);
+}
+
+test "a frame's text area goes to the window, only when it changes" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        area: ?Event.Area,
+        fn build(app: *@This(), f: *Frame) !void {
+            f.text_area = app.area;
+        }
+    };
+    var app: App = .{ .area = .{ .x = 1, .y = 2, .w = 1, .h = 9 } };
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(app.area, w.text_area);
+    try testing.expectEqual(1, w.text_areas_set);
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, w.text_areas_set);
+    app.area = null;
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(null, w.text_area);
 }
