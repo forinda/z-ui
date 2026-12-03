@@ -25,11 +25,17 @@
 //! - `repeat=` in key blocks and xkb_compat interpretations: which keys
 //!   repeat when held (`repeats`).
 //!
+//! - `preserve[]`: modifiers a level leaves unconsumed. Only Lock's is
+//!   used: Caps Lock a level preserves still capitalizes it (AltGr+M's µ
+//!   on German gives Μ), as xkbcommon does.
+//!
 //! ponytail: not read: actions (latches, locks done by the compositor
-//! anyway); `preserve[]` (which modifiers a level leaves for shortcuts:
-//! zui matches shortcuts on the key's name and all modifiers held, so it
-//! never removes consumed ones to begin with); group wrapping options
-//! other than wrap. Enough for the layouts xkeyboard-config ships.
+//! anyway); preserved modifiers other than Lock (zui matches shortcuts on
+//! the key's name and all modifiers held, so it never removes consumed
+//! ones to begin with); group wrapping options other than wrap;
+//! preserve[] for modifiers no map[] entry names (xkbcomp adds a level 1
+//! entry; keymaps xkbcommon writes always have the entry). Enough for the
+//! layouts xkeyboard-config ships.
 
 const std = @import("std");
 const key = @import("../key.zig");
@@ -71,7 +77,7 @@ pub const Keymap = struct {
     /// A key type: the real modifiers it looks at, and the level each
     /// combination of them picks (level 1, index 0, for the rest).
     const Type = struct { mask: u8, maps: []const Map };
-    const Map = struct { mask: u8, level: u8 };
+    const Map = struct { mask: u8, level: u8, preserve: u8 = 0 };
 
     /// Parses XKB keymap text. Malformed text is `error.InvalidKeymap`,
     /// never a crash; free the result with `deinit`.
@@ -105,21 +111,23 @@ pub const Keymap = struct {
         if (k.groups == 0) return .{};
         const g = group % k.groups; // groups past the key's wrap around
         const l = km.level(k.types[g], mods);
-        if (l >= k.widths[g]) return .{};
-        var sym = k.syms[g][l];
-        // Caps Lock the key's type doesn't use still capitalizes letters
-        // (xkbcommon's "caps transformation").
-        const type_mask = if (k.types[g] == Keymap.shift_only) shift else km.types[k.types[g]].mask;
-        if (mods & lock != 0 and type_mask & lock == 0) sym.cp = upper(sym.cp);
+        if (l.level >= k.widths[g]) return .{};
+        var sym = k.syms[g][l.level];
+        // Caps Lock the level doesn't consume (its type ignores Lock, or
+        // the entry preserves it) still capitalizes letters (xkbcommon's
+        // "caps transformation").
+        if (mods & lock != 0 and l.consumed & lock == 0) sym.cp = upper(sym.cp);
         return sym;
     }
 
-    fn level(km: *const Keymap, type_index: u16, mods: u8) usize {
-        if (type_index == shift_only) return if (mods & shift != 0) 1 else 0;
+    /// The level `mods` pick in a type, and the modifiers that pick used
+    /// up: the type's, less what the matched entry preserves.
+    fn level(km: *const Keymap, type_index: u16, mods: u8) struct { level: usize, consumed: u8 } {
+        if (type_index == shift_only) return .{ .level = if (mods & shift != 0) 1 else 0, .consumed = shift };
         const t = km.types[type_index];
         const active = mods & t.mask;
-        for (t.maps) |m| if (m.mask == active) return m.level;
-        return 0;
+        for (t.maps) |m| if (m.mask == active) return .{ .level = m.level, .consumed = t.mask & ~m.preserve };
+        return .{ .level = 0, .consumed = t.mask };
     }
 
     /// The named key `keycode` is, in `group`, or in the first group when
@@ -261,7 +269,8 @@ const Parser = struct {
     interp_repeat: ?bool = null,
 
     const Interp = struct { keysym: u32, repeat: ?bool };
-    const RawType = struct { name: []const u8, mods: ModSet = 0, maps: std.ArrayList(RawMap) = .empty };
+    const RawType = struct { name: []const u8, mods: ModSet = 0, maps: std.ArrayList(RawMap) = .empty, preserves: std.ArrayList(RawPreserve) = .empty };
+    const RawPreserve = struct { set: ModSet, keep: ModSet };
     const RawMap = struct { set: ModSet, level: u8 };
     const ModMapEntry = struct { real: u3, keycode: ?u32 = null, keysym: u32 = 0 };
 
@@ -270,7 +279,10 @@ const Parser = struct {
         p.codes.deinit(p.gpa);
         p.aliases.deinit(p.gpa);
         p.vmods.deinit(p.gpa);
-        for (p.types.items) |*t| t.maps.deinit(p.gpa);
+        for (p.types.items) |*t| {
+            t.maps.deinit(p.gpa);
+            t.preserves.deinit(p.gpa);
+        }
         p.types.deinit(p.gpa);
         p.modmap.deinit(p.gpa);
         p.interps.deinit(p.gpa);
@@ -504,6 +516,7 @@ const Parser = struct {
         try p.expect('{');
         var raw: RawType = .{ .name = name.string };
         errdefer raw.maps.deinit(p.gpa);
+        errdefer raw.preserves.deinit(p.gpa);
         while (true) {
             const s = try p.peek();
             if (s == .eof) return error.InvalidKeymap;
@@ -523,6 +536,15 @@ const Parser = struct {
                 if (l == .word) if (parseLevel(l.word)) |lv| {
                     if (raw.maps.items.len < 64) try raw.maps.append(p.gpa, .{ .set = set, .level = lv });
                 };
+                try p.skipStatement();
+            } else if (s == .word and std.mem.eql(u8, s.word, "preserve")) {
+                _ = try p.next();
+                try p.expect('[');
+                const set = try p.modSet();
+                try p.expect(']');
+                try p.expect('=');
+                const keep = try p.modSet();
+                if (raw.preserves.items.len < 64) try raw.preserves.append(p.gpa, .{ .set = set, .keep = keep });
                 try p.skipStatement();
             } else try p.skipStatement();
         }
@@ -752,7 +774,12 @@ const Parser = struct {
                 // An entry naming only unbound modifiers can't happen (as
                 // xkbcommon's entry_is_active): it isn't map[None].
                 if (m.set != 0 and mask == 0) continue;
-                if (m.level >= 1) try maps.append(p.arena, .{ .mask = mask, .level = m.level - 1 });
+                // preserve[] for the same modifiers as the entry.
+                var keep: u8 = 0;
+                for (raw.preserves.items) |pr| if (pr.set == m.set) {
+                    keep = real.of(pr.keep, masks);
+                };
+                if (m.level >= 1) try maps.append(p.arena, .{ .mask = mask, .level = m.level - 1, .preserve = keep });
             }
             t.* = .{ .mask = real.of(raw.mods, masks), .maps = maps.items };
         }
@@ -807,8 +834,8 @@ fn parseGroup(word: []const u8) ?usize {
 }
 
 /// The type a key without one gets, from its keysyms (as xkbcomp does):
-/// a small and a capital letter make it alphabetic, keypad keysyms a
-/// keypad key.
+/// a small letter then a capital make it alphabetic (any capital: the
+/// Georgian layout's [ა, A] is), keypad keysyms a keypad key.
 fn automaticType(syms: []const key.Sym) []const u8 {
     const keypad = for (syms) |s| {
         if (s.keysym >= 0xff80 and s.keysym <= 0xffbd) break true;
@@ -823,13 +850,27 @@ fn automaticType(syms: []const key.Sym) []const u8 {
     };
 }
 
-/// Whether `capital` is the capital of `small`.
+/// Whether `small` is a small letter and `capital` a capital, as
+/// xkbcommon's implicit types ask (xkb_keysym_is_lower / is_upper), not
+/// whether one is the other's case: [i, İ] and [ა, A] both count.
 fn casePair(small: key.Sym, capital: key.Sym) bool {
-    return small.cp != 0 and small.cp != capital.cp and upper(small.cp) == capital.cp;
+    return isLower(small.cp) and case.isCapital(capital.cp);
 }
 
-/// The capital of a small letter; anything else unchanged.
-const upper = @import("../../text/case.zig").upper;
+const case = @import("../../text/case.zig");
+
+/// A keysym's capital, as xkbcommon gives it: Unicode's simple uppercase
+/// mapping, except ß, which xkbcommon capitalizes to ẞ (Unicode keeps
+/// ß → SS for full case mapping only).
+fn upper(c: u21) u21 {
+    return if (c == 0xdf) 0x1e9e else case.upper(c);
+}
+
+/// Whether xkbcommon counts `c` as a small letter: it has a capital, ß
+/// included, and isn't a title case letter (ǅ has both cases).
+fn isLower(c: u21) bool {
+    return upper(c) != c and !case.isCapital(c);
+}
 
 const testing = std.testing;
 const sample = @embedFile("testdata/us_ru.xkb");
@@ -1044,4 +1085,43 @@ test "Caps Lock capitalizes letters of any script with case (Armenian)" {
     try testing.expectEqual(0x561, cp(&km, 26, 0, 0)); // ա
     try testing.expectEqual(0x531, cp(&km, 26, lock, 0)); // Ա: the key is ALPHABETIC
     try testing.expectEqual(0x561, cp(&km, 26, shift | lock, 0));
+}
+
+test "Caps Lock matches xkbcommon on real keymaps (Turkish i and ı, German ß and µ, Georgian)" {
+    // testdata/{tr,de,ge}.xkb: keymaps as xkbcommon 1.13 compiles and
+    // sends them (xkb_keymap_get_as_string, xkeyboard-config); expected
+    // code points from xkb_state_key_get_one_sym on the same keymaps.
+    const Case = struct { file: []const u8, keycode: u32, plain: u21, caps: u21, caps_shift: u21 };
+    const cases = [_]Case{
+        .{ .file = @embedFile("testdata/tr.xkb"), .keycode = 48, .plain = 'i', .caps = 0x130, .caps_shift = 'i' }, // İ
+        .{ .file = @embedFile("testdata/tr.xkb"), .keycode = 31, .plain = 0x131, .caps = 'I', .caps_shift = 0x131 },
+        .{ .file = @embedFile("testdata/de.xkb"), .keycode = 20, .plain = 0xdf, .caps = 0x1e9e, .caps_shift = '?' }, // ẞ
+        .{ .file = @embedFile("testdata/ge.xkb"), .keycode = 38, .plain = 0x10d0, .caps = 'A', .caps_shift = 0x10d0 },
+    };
+    for (cases) |c| {
+        var km = try Keymap.parse(testing.allocator, c.file);
+        defer km.deinit();
+        try testing.expectEqual(c.plain, cp(&km, c.keycode, 0, 0));
+        try testing.expectEqual(c.caps, cp(&km, c.keycode, lock, 0));
+        try testing.expectEqual(c.caps_shift, cp(&km, c.keycode, shift | lock, 0));
+    } // Caps Lock on a level its type doesn't capitalize: AltGr+M's µ
+    // becomes Greek Μ, as xkbcommon's caps transformation (keysym upper
+    // case, from the same Unicode data) does.
+    var de = try Keymap.parse(testing.allocator, @embedFile("testdata/de.xkb"));
+    defer de.deinit();
+    const altgr = 1 << 7; // LevelThree is Mod5
+    try testing.expectEqual(0xb5, cp(&de, 58, altgr, 0));
+    try testing.expectEqual(0x39c, cp(&de, 58, altgr | lock, 0));
+    // ß: xkbcommon capitalizes it to ẞ (UnicodeData has no simple
+    // capital for it). Turkish AltGr+S, a level Caps Lock is preserved on:
+    var tr = try Keymap.parse(testing.allocator, @embedFile("testdata/tr.xkb"));
+    defer tr.deinit();
+    try testing.expectEqual(0xdf, cp(&tr, 39, altgr, 0));
+    try testing.expectEqual(0x1e9e, cp(&tr, 39, altgr | lock, 0));
+    // French [s, S, ß, ẞ] has no type: ß small and ẞ capital make it
+    // FOUR_LEVEL_ALPHABETIC, so Shift undoes Caps Lock on AltGr too.
+    var fr = try Keymap.parse(testing.allocator, @embedFile("testdata/fr.xkb"));
+    defer fr.deinit();
+    try testing.expectEqual(0x1e9e, cp(&fr, 39, altgr | lock, 0));
+    try testing.expectEqual(0xdf, cp(&fr, 39, shift | altgr | lock, 0));
 }
