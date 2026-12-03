@@ -60,6 +60,8 @@ damage: Damage.Tracker = .{},
 semantics: []const Semantics.Node = &.{},
 /// The title last sent to the window (`Frame.title`).
 title: std.ArrayList(u8) = .empty,
+/// The text area last sent to the window (`Frame.text_area`).
+text_area: ?Event.Area = null,
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -79,6 +81,10 @@ pub const Frame = struct {
     /// Set by the app: the window's title; null keeps it. Sent to the
     /// window only when it changes.
     title: ?[]const u8 = null,
+    /// Set by the app: where text is being typed (the caret), in pixels,
+    /// for input methods; null when nothing takes text. Sent to the
+    /// window only when it changes.
+    text_area: ?Event.Area = null,
     /// The window's clipboard (`copy`, `paste`); null in frames built by
     /// hand, where copying does nothing and nothing pastes.
     clipboard: ?Clipboard = null,
@@ -307,6 +313,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 ui.title.clearRetainingCapacity();
                 try ui.title.appendSlice(ui.gpa, t);
             };
+            if (@hasDecl(@TypeOf(window.*), "setTextInput") and !std.meta.eql(f.text_area, ui.text_area)) {
+                try window.setTextInput(f.text_area);
+                ui.text_area = f.text_area;
+            }
             const t1: std.Io.Timestamp = .now(io, .awake);
             // Only what changed is drawn and shown; a frame that changed
             // nothing just waits for the next one.
@@ -793,4 +803,30 @@ test "a frame copies to the window's clipboard and pastes from it" {
     w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqualStrings("copied", app.pasted[0..app.pasted_len.?]);
+}
+
+test "a frame's text area goes to the window, only when it changes" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        area: ?Event.Area,
+        fn build(app: *@This(), f: *Frame) !void {
+            f.text_area = app.area;
+        }
+    };
+    var app: App = .{ .area = .{ .x = 1, .y = 2, .w = 1, .h = 9 } };
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(app.area, w.text_area);
+    try testing.expectEqual(1, w.text_areas_set);
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, w.text_areas_set);
+    app.area = null;
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(null, w.text_area);
 }

@@ -29,6 +29,7 @@ const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
 const data_device = @import("clipboard.zig");
 const Clipboard = data_device.Clipboard;
+const TextInput = @import("text_input.zig").TextInput;
 const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
@@ -164,6 +165,8 @@ configured: bool = false,
 seat: u32 = 0,
 /// Copy and paste (`setClipboard`, `readClipboard`).
 clipboard: Clipboard,
+/// Input methods (`setTextInput`; text and preedit events).
+text_input: TextInput = .{},
 /// Serial of the latest key or button press: setting the selection needs
 /// one, to show the user asked for it.
 input_serial: u32 = 0,
@@ -302,6 +305,10 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
         const manager = try w.bind(g, "wl_data_device_manager", data_device.version);
         try w.clipboard.start(c, manager, @min(g.version, data_device.version), w.seat);
     };
+    if (globals.text_input_manager) |g| if (w.seat != 0) {
+        const manager = try w.bind(g, "zwp_text_input_manager_v3", 1);
+        try w.text_input.start(c, manager, w.seat);
+    };
 
     if (w.fractional_manager == 0 and w.compositor_bound < 6) {
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
@@ -334,6 +341,7 @@ pub fn close(w: *Window) void {
     w.destroyPool();
     // Best effort: the compositor may already be gone.
     w.clipboard.deinit(c);
+    w.text_input.deinit(c, w.keys.gpa);
     if (w.cursor_device != 0) c.request(w.cursor_device, op.cursor_shape_device_destroy, .{}) catch {};
     if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
@@ -403,6 +411,12 @@ pub fn setClipboard(w: *Window, text: []const u8) Error!void {
 /// Blocks while another client writes it (up to 2 s at a time).
 pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
     return w.clipboard.paste(&w.conn, gpa);
+}
+
+/// Says where the app's caret is (pixels), for input methods, or null
+/// when nothing takes text.
+pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
+    try w.text_input.set(&w.conn, area, @as(f32, @floatFromInt(w.scale120)) / 120.0);
 }
 
 /// Sets the window's title (xdg_toplevel.set_title), cut to
@@ -802,6 +816,7 @@ const Globals = struct {
     seat: ?Global = null,
     cursor_shape_manager: ?Global = null,
     data_device_manager: ?Global = null,
+    text_input_manager: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -850,6 +865,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wl_seat") and globals.seat == null) globals.seat = g;
         if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1")) globals.cursor_shape_manager = g;
         if (std.mem.eql(u8, interface, "wl_data_device_manager")) globals.data_device_manager = g;
+        if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) globals.text_input_manager = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
@@ -892,6 +908,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.noteSize();
     } else if (try w.clipboard.handle(&w.conn, obj, opcode, &r)) {
         // a clipboard object's event: handled
+    } else if (try w.text_input.handle(&w.conn, w.keys.gpa, obj, opcode, &r, &w.events)) {
+        // the input method's: handled
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
         const caps = try r.uint();
         try w.seatKeyboard(caps & 2 != 0);
@@ -961,6 +979,10 @@ const Fake = struct {
     compositor_version: u32 = 7,
     /// Advertise wl_data_device_manager (v3).
     data_device: bool = false,
+    /// Advertise zwp_text_input_manager_v3.
+    text_input: bool = false,
+    text_input_manager: u32 = 0,
+    text_input_id: u32 = 0,
     /// What a paste from another client gives (wl_data_offer.receive).
     paste_text: []const u8 = "",
     data_device_manager: u32 = 0,
@@ -1030,6 +1052,7 @@ const Fake = struct {
                 if (f.seat_caps != 0) try f.server.request(registry, 0, .{ @as(u32, 7), "wl_seat", 9 });
                 if (f.cursor_shape != 0) try f.server.request(registry, 0, .{ @as(u32, 8), "wp_cursor_shape_manager_v1", f.cursor_shape });
                 if (f.data_device) try f.server.request(registry, 0, .{ @as(u32, 9), "wl_data_device_manager", 3 });
+                if (f.text_input) try f.server.request(registry, 0, .{ @as(u32, 10), "zwp_text_input_manager_v3", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
                 if (f.fractional_scale != 0) {
@@ -1049,6 +1072,7 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "wp_fractional_scale_manager_v1")) f.fractional_manager = id;
                 if (std.mem.eql(u8, interface, "wp_viewporter")) f.viewporter = id;
                 if (std.mem.eql(u8, interface, "wl_data_device_manager")) f.data_device_manager = id;
+                if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) f.text_input_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
                     if (f.seat_caps != 0) try f.server.request(id, 0, .{f.seat_caps}); // capabilities
@@ -1069,6 +1093,8 @@ const Fake = struct {
                 f.pool_size = @intCast(try r.int());
                 if (f.pool_fd >= 0) _ = linux.close(f.pool_fd); // keep only the latest pool
                 f.pool_fd = f.server.takeFd().?;
+            } else if (obj == f.text_input_manager and opcode == 1) { // get_text_input(id, seat)
+                f.text_input_id = try r.uint();
             } else if (obj == f.data_device_manager and opcode == 0) { // create_data_source(id)
                 f.source = try r.uint();
             } else if (obj == f.data_device_manager and opcode == 1) { // get_data_device(id, seat)
@@ -2033,6 +2059,94 @@ test "copying before any input keeps the text in the window: no selection withou
     const own = (try w.readClipboard(testing.allocator)).?;
     defer testing.allocator.free(own);
     try testing.expectEqualStrings("early", own);
+    w.close();
+    f.join();
+}
+
+/// A window with a keyboard and text input, its surface entered by the
+/// input method.
+fn imeWindow(f: *Fake) !Window {
+    f.* = .{ .server = undefined, .client = undefined, .seat_caps = 2, .text_input = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    errdefer w.close();
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try testing.expect(f.text_input_id != 0);
+    try f.server.request(f.text_input_id, 0, .{w.surface}); // enter
+    try w.roundtrip(&globals);
+    return w;
+}
+
+fn nextOf(w: *Window, comptime tag: std.meta.Tag(Event)) ?@FieldType(Event, @tagName(tag)) {
+    while (w.nextEvent()) |e| if (e == tag) return @field(e, @tagName(tag));
+    return null;
+}
+
+test "text input is enabled where the app types, at its caret, in logical coordinates" {
+    var f: Fake = undefined;
+    var w = try imeWindow(&f);
+    var globals: Globals = .{};
+    try w.setTextInput(null);
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, f.find(0, f.text_input_id, 1)); // not wanted: not enabled
+    try w.setTextInput(.{ .x = 20, .y = 40, .w = 2, .h = 16 });
+    try w.roundtrip(&globals);
+    const enable = f.find(0, f.text_input_id, 1).?;
+    var r = try f.logged(f.find(enable, f.text_input_id, 6).?, f.text_input_id, 6); // set_cursor_rectangle
+    try testing.expectEqual(20, try r.int());
+    try testing.expectEqual(40, try r.int());
+    try testing.expect(f.find(enable, f.text_input_id, 7) != null); // commit
+    try w.setTextInput(null);
+    try w.roundtrip(&globals);
+    try testing.expect(f.find(enable, f.text_input_id, 2) != null); // disable
+    w.close();
+    f.join();
+}
+
+test "an input method's preedit and committed text arrive as events on done" {
+    var f: Fake = undefined;
+    var w = try imeWindow(&f);
+    var globals: Globals = .{};
+    try w.setTextInput(.{ .x = 0, .y = 0, .w = 1, .h = 10 });
+    try w.roundtrip(&globals);
+    const ti = f.text_input_id;
+    try f.server.request(ti, 2, .{ "にほ", @as(i32, 6), @as(i32, 6) }); // preedit_string
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, nextOf(&w, .preedit)); // nothing before done
+    try f.server.request(ti, 5, .{@as(u32, 1)}); // done
+    try w.roundtrip(&globals);
+    const p = nextOf(&w, .preedit).?;
+    try testing.expectEqualStrings("にほ", p.slice());
+    try testing.expectEqual(6, p.cursor.?);
+
+    try f.server.request(ti, 3, .{"日本語の文章を入力するとこうなります"}); // commit_string, 54 bytes
+    try f.server.request(ti, 5, .{@as(u32, 1)}); // done, preedit not sent: cleared
+    try w.roundtrip(&globals);
+    try testing.expectEqual(0, nextOf(&w, .preedit).?.len); // the preedit goes first
+    try testing.expectEqualStrings("日本語の文章を入力す", nextOf(&w, .text).?.slice());
+    try testing.expectEqualStrings("るとこうなります", nextOf(&w, .text).?.slice());
+
+    // Malformed: a caret outside the text is hidden, a null string clears.
+    try f.server.request(ti, 2, .{ "x", @as(i32, -5), @as(i32, 99) });
+    try f.server.request(ti, 5, .{@as(u32, 1)});
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, nextOf(&w, .preedit).?.cursor);
+    w.close();
+    f.join();
+}
+
+test "leaving and entering again re-enables text input" {
+    var f: Fake = undefined;
+    var w = try imeWindow(&f);
+    var globals: Globals = .{};
+    try w.setTextInput(.{ .x = 0, .y = 0, .w = 1, .h = 10 });
+    try w.roundtrip(&globals);
+    const first = f.find(0, f.text_input_id, 1).?;
+    try f.server.request(f.text_input_id, 1, .{w.surface}); // leave
+    try f.server.request(f.text_input_id, 0, .{w.surface}); // enter
+    try w.roundtrip(&globals);
+    try testing.expect(f.find(first + 1, f.text_input_id, 1) != null); // enabled again
     w.close();
     f.join();
 }

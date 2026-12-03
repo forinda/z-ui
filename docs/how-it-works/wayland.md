@@ -345,6 +345,23 @@ Offer ids, MIME strings and fds come from the compositor: an unknown id, a missi
 ignored. Drag and drop offers (`enter`) are destroyed unread. In zui, `Frame.copy`/`Frame.paste` reach the window's
 clipboard through `Ui.Clipboard` (a pointer and two functions: the platform seam).
 
+## Input methods: text-input-v3 (`text_input.zig`)
+
+Scripts like Chinese or Japanese are typed through an input method: several keys compose one or more characters,
+picked from a candidate window. On Wayland the compositor relays between the app and the input method through
+`zwp_text_input_v3`, one per seat.
+
+- While our surface has text focus (`enter` to `leave`) and the app has a caret (`Frame.text_area`, sent with
+  `setTextInput`), we `enable`, send the caret's rectangle in logical coordinates (`set_cursor_rectangle`: the
+  candidate window opens beside it) and `commit`. No caret: `disable`, `commit`.
+- The input method answers in batches ended by `done`: `preedit_string` (text being composed, with a caret) and
+  `commit_string` (text to type). On `done` we queue a `preedit` event (empty when the batch has none: composition
+  over) and then the committed text as `text` events, split at 30 bytes on UTF-8 boundaries.
+- Keys the input method consumes never arrive as `wl_keyboard.key`; the others do, as before.
+
+Preedit carets outside the text or inside a character are hidden; a commit is capped at 4 KiB. Surrounding text isn't
+sent and `delete_surrounding_text` is ignored (a `ponytail:`).
+
 ## Testing without a compositor: the fake
 
 CI has no compositor, so `Window.zig`'s tests run a scripted one. `Fake` creates a `socketpair`, gives one end

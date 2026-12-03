@@ -48,6 +48,10 @@ activated: bool = true,
 title_buf: [256]u8 = undefined,
 title_len: usize = 0,
 titles_set: u32 = 0,
+/// Where the app said text is typed (`setTextInput`), and how often it
+/// said so.
+text_area: ?Event.Area = null,
+text_areas_set: u32 = 0,
 /// The clipboard's text, set by `setClipboard`; null when empty.
 clip: ?[]u8 = null,
 /// New pixels since the last `present` (a resize): the next frame must
@@ -203,6 +207,12 @@ pub fn setTitle(w: *Window, t: []const u8) Error!void {
 /// The title set last.
 pub fn title(w: *const Window) []const u8 {
     return w.title_buf[0..w.title_len];
+}
+
+/// Records where text is typed; input method events are injected.
+pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
+    w.text_area = area;
+    w.text_areas_set += 1;
 }
 
 /// Puts `text` on the clipboard (kept in memory).
