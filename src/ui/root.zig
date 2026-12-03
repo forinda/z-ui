@@ -35,8 +35,14 @@ pub const Sense = @import("core/input.zig").Sense;
 pub const Interaction = @import("core/input.zig").Interaction;
 /// Rows and columns of boxes: build nodes, `solve`, draw at `rect`.
 pub const layout = @import("core/layout.zig");
+/// The semantic tree: what each widget is, says, how it is and where;
+/// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
+pub const semantics = @import("core/semantics.zig");
 pub const DrawList = @import("render/DrawList.zig");
 pub const Color = @import("render/color.zig").Color;
+/// CPU pixel buffer, premultiplied ARGB8888 (`pack` turns a `Color` into
+/// a pixel); what a headless window's frames are drawn into.
+pub const Bitmap = @import("render/Bitmap.zig");
 pub const Font = @import("font/Font.zig");
 /// Bundled fonts, system font discovery and font names.
 pub const fonts = struct {
@@ -59,6 +65,12 @@ pub const hit = @import("text/hit.zig");
 /// Never-failing UTF-8 decoding, the way text is drawn.
 pub const utf8 = @import("text/utf8.zig");
 /// Linux windowing. Win32 and Cocoa backends join in M6.
+/// A window with no screen: frames drawn into memory, input injected.
+/// For tests and agents; `Ui.run` takes it like a real window.
+pub const headless = struct {
+    pub const Window = @import("platform/headless/Window.zig");
+};
+
 pub const wayland = struct {
     pub const Connection = @import("platform/wayland/Connection.zig");
     pub const Window = @import("platform/wayland/Window.zig");
@@ -72,6 +84,7 @@ test {
     _ = @import("platform/wayland/wire.zig");
     _ = @import("platform/wayland/trace.zig");
     _ = @import("platform/event.zig");
+    _ = @import("platform/headless/Window.zig");
     _ = @import("platform/cursor.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");
@@ -105,5 +118,6 @@ test {
     _ = @import("text/hit.zig");
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
+    _ = @import("core/semantics.zig");
     _ = @import("render/damage.zig");
 }

@@ -1,0 +1,200 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The semantic tree: what each widget is (role), says (label, value),
+//! how it is (state: hovered, pressed, focused, disabled) and where
+//! (bounds, pixels), rebuilt every frame next to the draw list. The draw
+//! list says how the UI looks; this says what it means. Accessibility
+//! (screen readers, E12), the inspector, the debug server and tests read
+//! it instead of guessing from pixels.
+//!
+//! Widgets add nodes while they build (`Frame.describe`, or
+//! `beginNode`/`endNode` around their children). Nodes are stored flat in
+//! build order, a parent before its children, each with its parent's
+//! index and its depth. `write` prints one node per line, indented by
+//! depth, for tests and agents.
+//!
+//! Roles follow WAI-ARIA's (https://www.w3.org/TR/wai-aria-1.2/#role_definitions),
+//! the vocabulary every platform accessibility API maps from.
+// ponytail: zui's own widgets (scrollbars) don't describe themselves
+// yet, and nothing reads the tree but tests; the debug server and
+// platform accessibility (E12) will, and widgets (E6) describe as they
+// come.
+
+const std = @import("std");
+const Id = @import("id.zig").Id;
+const Rect = @import("../render/DrawList.zig").Rect;
+
+/// What a widget is.
+pub const Role = enum {
+    window,
+    /// Widgets that belong together, with no meaning of their own.
+    group,
+    /// Text that isn't edited.
+    label,
+    button,
+    checkbox,
+    /// A one-line text field.
+    text_input,
+    /// A text area to read or edit (swala's editor).
+    document,
+    scroll_view,
+    scrollbar,
+    list,
+    list_item,
+    image,
+};
+
+/// How a widget is, this frame.
+pub const State = struct {
+    hovered: bool = false,
+    /// Held down by the pointer.
+    pressed: bool = false,
+    focused: bool = false,
+    disabled: bool = false,
+};
+
+/// One widget in the tree.
+pub const Node = struct {
+    /// The widget's ID; `.none` for nodes that only describe.
+    id: Id,
+    role: Role,
+    /// What it's called: a button's text, a window's title.
+    label: []const u8,
+    /// What it holds now: a field's text, a scrollbar's position.
+    value: []const u8,
+    state: State,
+    bounds: Rect,
+    /// Index of the parent node; null for roots.
+    parent: ?u32,
+    /// 0 for roots.
+    depth: u16,
+};
+
+/// What a widget says about itself (`Frame.describe`). Its state comes
+/// from input routing by `id`; `disabled` from the widget.
+pub const Description = struct {
+    id: Id = .none,
+    role: Role,
+    label: []const u8 = "",
+    value: []const u8 = "",
+    bounds: Rect,
+    disabled: bool = false,
+};
+
+/// A frame's nodes, being built.
+pub const Tree = struct {
+    nodes: std.ArrayList(Node) = .empty,
+    /// Nodes whose children are being added, innermost last.
+    open: std.ArrayList(u32) = .empty,
+
+    /// Adds a node under the innermost open one; `label` and `value` are
+    /// copied into `arena`. Returns its index.
+    pub fn add(t: *Tree, arena: std.mem.Allocator, d: Description, state: State) error{OutOfMemory}!u32 {
+        const parent: ?u32 = if (t.open.items.len > 0) t.open.items[t.open.items.len - 1] else null;
+        const depth: u16 = if (parent) |p| t.nodes.items[p].depth +| 1 else 0;
+        try t.nodes.append(arena, .{
+            .id = d.id,
+            .role = d.role,
+            .label = try arena.dupe(u8, d.label),
+            .value = try arena.dupe(u8, d.value),
+            .state = state,
+            .bounds = d.bounds,
+            .parent = parent,
+            .depth = depth,
+        });
+        return @intCast(t.nodes.items.len - 1);
+    }
+
+    /// Makes node `index` the parent of the nodes added until `close`.
+    pub fn openNode(t: *Tree, arena: std.mem.Allocator, index: u32) error{OutOfMemory}!void {
+        std.debug.assert(index < t.nodes.items.len);
+        try t.open.append(arena, index);
+    }
+
+    pub fn close(t: *Tree) void {
+        std.debug.assert(t.open.items.len > 0); // a close without open
+        _ = t.open.pop();
+    }
+};
+
+/// Prints `nodes` one per line, two spaces of indent per depth level:
+/// role, label and value (quoted and escaped, so any text stays on one
+/// line; valid UTF-8 stays readable, other bytes become \xNN), state,
+/// bounds.
+///
+///     window "swala" @0,0 300x120
+///       document "build.zig" = "line 1 of 40" [hovered] @40,0 260x120
+pub fn write(nodes: []const Node, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (nodes) |n| {
+        try w.splatByteAll(' ', 2 * @as(usize, n.depth));
+        try w.print("{t} \"{f}\"", .{ n.role, std.zig.fmtString(n.label) });
+        if (n.value.len > 0) try w.print(" = \"{f}\"", .{std.zig.fmtString(n.value)});
+        if (n.state.hovered or n.state.pressed or n.state.focused or n.state.disabled) {
+            var sep: []const u8 = " [";
+            inline for (@typeInfo(State).@"struct".field_names) |name| {
+                if (@field(n.state, name)) {
+                    try w.print("{s}{s}", .{ sep, name });
+                    sep = " ";
+                }
+            }
+            try w.writeByte(']');
+        }
+        const b = n.bounds;
+        try w.print(" @{d},{d} {d}x{d}\n", .{ b.x, b.y, b.w, b.h });
+    }
+}
+
+const testing = std.testing;
+
+fn r(x: f32, y: f32, width: f32, height: f32) Rect {
+    return .{ .x = x, .y = y, .w = width, .h = height };
+}
+
+test "nodes nest under the open ones and print as an indented outline" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: Tree = .{};
+    try t.openNode(a, try t.add(a, .{ .role = .window, .label = "app", .bounds = r(0, 0, 100, 50) }, .{}));
+    try t.openNode(a, try t.add(a, .{ .role = .group, .bounds = r(0, 0, 100, 20) }, .{}));
+    _ = try t.add(a, .{ .role = .button, .label = "OK", .bounds = r(2, 2, 30, 16) }, .{ .hovered = true, .pressed = true });
+    _ = try t.add(a, .{ .role = .button, .label = "Cancel", .bounds = r(40, 2, 50.5, 16), .disabled = true }, .{ .disabled = true });
+    t.close();
+    _ = try t.add(a, .{ .role = .text_input, .label = "name", .value = "Zoë\n\"x\"\xff", .bounds = r(0, 20, 100, 20) }, .{ .focused = true });
+    t.close();
+    _ = try t.add(a, .{ .role = .window, .label = "popup", .bounds = r(5, 5, 10, 10) }, .{});
+    try testing.expectEqual(0, t.open.items.len);
+
+    const n = t.nodes.items;
+    try testing.expectEqual(6, n.len);
+    for (n, [_]?u32{ null, 0, 1, 1, 0, null }, [_]u16{ 0, 1, 2, 2, 1, 0 }) |node, parent, depth| {
+        try testing.expectEqual(parent, node.parent);
+        try testing.expectEqual(depth, node.depth);
+    }
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(n, &out.writer);
+    try testing.expectEqualStrings(
+        \\window "app" @0,0 100x50
+        \\  group "" @0,0 100x20
+        \\    button "OK" [hovered pressed] @2,2 30x16
+        \\    button "Cancel" [disabled] @40,2 50.5x16
+        \\  text_input "name" = "Zoë\n\"x\"\xff" [focused] @0,20 100x20
+        \\window "popup" @5,5 10x10
+        \\
+    , out.written());
+}
+
+test "labels are copied: the caller's buffer can change after" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t: Tree = .{};
+    var buf = "Save".*;
+    _ = try t.add(arena.allocator(), .{ .role = .button, .label = &buf, .value = &buf, .bounds = r(0, 0, 1, 1) }, .{});
+    buf[0] = 'X';
+    try testing.expectEqualStrings("Save", t.nodes.items[0].label);
+    try testing.expectEqualStrings("Save", t.nodes.items[0].value);
+}

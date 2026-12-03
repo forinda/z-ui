@@ -25,14 +25,12 @@ const Damage = @import("../render/damage.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
 const text_run = @import("../text/run.zig");
 const Face = @import("../text/measure.zig").Face;
-// ponytail: Wayland only; becomes the platform seam when Win32 and Cocoa
-// arrive (M6).
-const Window = @import("../platform/wayland/Window.zig");
 const event = @import("../platform/event.zig");
 const Event = event.Event;
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const routing = @import("input.zig");
+const Semantics = @import("semantics.zig");
 const Cursor = @import("../platform/cursor.zig").Cursor;
 
 const Ui = @This();
@@ -57,6 +55,9 @@ store: Store,
 input: routing.Input,
 /// What changed since the frames in the window's two buffers.
 damage: Damage.Tracker = .{},
+/// The semantic tree of the last frame `run` built: what each widget is,
+/// says, how it is and where. Valid until the next `begin`.
+semantics: []const Semantics.Node = &.{},
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -107,6 +108,8 @@ pub const Frame = struct {
     targets: []const Id = &.{},
     /// IDs of the widgets being built, innermost last (`pushId`).
     scopes: std.ArrayList(Id) = .empty,
+    /// What the widgets built so far are (`describe`, `beginNode`).
+    semantics: Semantics.Tree = .{},
 
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
@@ -118,6 +121,34 @@ pub const Frame = struct {
     pub fn id(f: *const Frame, comptime src: std.builtin.SourceLocation, key: u64) Id {
         const scope = if (f.scopes.items.len > 0) f.scopes.items[f.scopes.items.len - 1] else Id.none;
         return .of(scope, src, key);
+    }
+
+    /// Adds a widget to the frame's semantic tree, under the innermost
+    /// `beginNode`. Its state (hovered, pressed, focused) comes from input
+    /// routing for `d.id`.
+    pub fn describe(f: *Frame, d: Semantics.Description) error{OutOfMemory}!void {
+        _ = try f.addNode(d);
+    }
+
+    fn addNode(f: *Frame, d: Semantics.Description) error{OutOfMemory}!u32 {
+        var how: Semantics.State = .{ .disabled = d.disabled };
+        if (f.input) |in| if (d.id != .none) {
+            const i = in.interaction(d.id);
+            how.hovered = i.hovered;
+            how.pressed = i.active;
+            how.focused = i.focused;
+        };
+        return f.semantics.add(f.arena, d, how);
+    }
+
+    /// Like `describe`, and the nodes described until `endNode` are its
+    /// children.
+    pub fn beginNode(f: *Frame, d: Semantics.Description) error{OutOfMemory}!void {
+        try f.semantics.openNode(f.arena, try f.addNode(d));
+    }
+
+    pub fn endNode(f: *Frame) void {
+        f.semantics.close();
     }
 
     /// Makes `parent` the scope of the IDs created until `popId`, so the
@@ -193,7 +224,13 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// Runs the frame loop on `window` until the user closes it, calling
 /// `build(ctx, *Frame)` whenever a new frame is needed. `io` times each
 /// frame for the `core` debug log.
-pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: anytype) !void {
+///
+/// `window` is a pointer to a platform window: Wayland's
+/// (platform/wayland/Window.zig) or a headless one
+/// (platform/headless/Window.zig). This is the platform seam: any type
+/// with their methods (`nextEvent`, `frame`, `present`, `wait`, ...)
+/// works, checked at compile time.
+pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const log = std.log.scoped(.core);
     var dirty = true;
     while (true) {
@@ -214,6 +251,7 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
             const size = window.reported_size;
             var f = try ui.begin(@floatFromInt(size.width), @floatFromInt(size.height), size.scale);
             try build(ctx, &f);
+            ui.semantics = f.semantics.nodes.items;
             return;
         }
         if (dirty and window.canDraw()) {
@@ -226,6 +264,8 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
             var f = try ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
             try build(ctx, &f);
             std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
+            std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
+            ui.semantics = f.semantics.nodes.items;
             try window.setCursor(f.cursor);
             const t1: std.Io.Timestamp = .now(io, .awake);
             // Only what changed is drawn and shown; a frame that changed
@@ -265,6 +305,7 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 /// Starts a frame `width` × `height` pixels at `scale`, discarding the
 /// previous frame's memory but keeping its capacity.
 pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Frame {
+    ui.semantics = &.{}; // in the arena, about to be reset
     _ = ui.arena.reset(.retain_capacity);
     const arena = ui.arena.allocator();
     // The frame gets the pending events; pending starts over.
@@ -471,4 +512,104 @@ test "interact routes events to the widget's region from the last frame" {
     const i = try f.interact(widgetId(&f, 0), rect, .{ .click = true, .scroll = true });
     try testing.expect(i.hovered and i.pressed and i.active);
     try testing.expectEqualSlices(Id, &.{ .none, widgetId(&f, 0), .none }, f.targets);
+}
+
+test "run drives a headless window: injected clicks change what's drawn, then it closes" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        clicks: u32 = 0,
+        frames: u32 = 0,
+        closed: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.events) |e| switch (e) {
+                .pointer_button => |b| if (b.pressed) {
+                    app.clicks += 1;
+                },
+                .close => app.closed = true,
+                else => {},
+            };
+            f.cursor = .pointer;
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            // One white column per click so far.
+            const n: f32 = @floatFromInt(app.clicks);
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    const click: Event.Button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 };
+    w.inject(.{ .pointer_button = click });
+    w.inject(.{ .pointer_button = click });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(app.closed);
+    try testing.expectEqual(2, app.clicks);
+    try testing.expectEqual(2, app.frames); // the events' frame, then the closing one
+    try testing.expectEqual(1, w.presented); // the closing frame isn't shown
+    try testing.expectEqual(.pointer, w.cursor);
+    const b = w.bitmap();
+    try testing.expectEqual(0xffffffff, b.get(1, 3));
+    try testing.expectEqual(0xff000000, b.get(2, 0));
+}
+
+test "a headless resize to the same pixel size repaints everything" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 4 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(0xffffffff, w.bitmap().get(1, 1));
+    try w.resize(8, 4, 2); // new scale, same pixels: the same draw list
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(0xffffffff, w.bitmap().get(1, 1));
+}
+
+test "described widgets get their state from input routing, nested under open nodes" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .click = true });
+    ui.addEvent(.{ .pointer_enter = .{ .x = 15, .y = 15 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 15, .y = 15 } });
+    f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .click = true });
+    try f.beginNode(.{ .role = .window, .label = "app", .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 } });
+    try f.describe(.{ .id = widgetId(&f, 0), .role = .button, .label = "OK", .bounds = rect });
+    try f.describe(.{ .id = widgetId(&f, 1), .role = .button, .label = "No", .bounds = rect, .disabled = true });
+    f.endNode();
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(3, n.len);
+    try testing.expectEqual(Semantics.State{ .hovered = true, .pressed = true }, n[1].state);
+    try testing.expectEqual(Semantics.State{ .disabled = true }, n[2].state);
+    try testing.expectEqual(0, n[2].parent.?);
+}
+
+test "run keeps the last built frame's semantic tree" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            try f.describe(.{ .role = .window, .label = "hello", .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height } });
+        }
+    };
+    var app: App = .{};
+    try testing.expectEqual(0, ui.semantics.len);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, ui.semantics.len);
+    try testing.expectEqualStrings("hello", ui.semantics[0].label);
+    try testing.expectEqual(8, ui.semantics[0].bounds.w);
 }

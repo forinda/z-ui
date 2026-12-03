@@ -96,6 +96,17 @@ const View = struct {
 
         // Only the visible lines: line i spans pad + i * line_h, scrolled.
         const range = lines.visible(scroll.y, f.height, pad, line_h, count);
+
+        // What it is, for tests, agents and (later) screen readers.
+        try f.beginNode(.{ .role = .window, .label = "swala", .bounds = l.rect(window) });
+        try f.describe(.{ .role = .group, .label = "line numbers", .bounds = gutter_view });
+        var shown_buf: [64]u8 = undefined;
+        const shown = if (range.end > range.first)
+            std.fmt.bufPrint(&shown_buf, "lines {d}-{d} of {d}", .{ range.first + 1, range.end, count }) catch unreachable
+        else
+            "no lines";
+        try f.describe(.{ .id = text_id, .role = .document, .label = "text", .value = shown, .bounds = text_view });
+        f.endNode();
         const top = @round(pad + m.ascent - scroll.y);
         const text_x = text_view.x + digit - scroll.x;
         for (range.first..range.end) |i| {
@@ -329,4 +340,70 @@ test "a font without a digit width draws nothing and doesn't crash" {
     var f = try ui.begin(800, 100, 1);
     try view.drawLine(&f, "abc", -50, 20, 14, 0, 0, 800);
     try std.testing.expectEqual(0, f.list.commands.items.len);
+}
+
+test "swala runs headless: draws a file, and a scroll moves it" {
+    const gpa = std.testing.allocator;
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    // A full first line, then many empty ones to scroll through.
+    const newlines: [200]u8 = @splat('\n');
+    var view = try View.init(gpa, &faces, "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMM" ++ newlines);
+    defer view.deinit(gpa);
+    var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+    defer w.close();
+    try ui.run(std.testing.io, &w, &view, View.build);
+
+    const bg = zui.Bitmap.pack(theme.background);
+    const gutter = zui.Bitmap.pack(theme.gutter);
+    try std.testing.expectEqual(gutter, w.bitmap().get(1, 60));
+    try std.testing.expect(inkInTopRows(w.bitmap(), bg));
+
+    w.inject(.{ .pointer_enter = .{ .x = 150, .y = 60 } });
+    w.inject(.{ .scroll = .{ .x = 0, .y = 500 } });
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expect(!inkInTopRows(w.bitmap(), bg));
+}
+
+/// Whether anything but the background shows in the text area's top
+/// 20 rows (the first line's glyphs), right of the gutter.
+fn inkInTopRows(b: zui.Bitmap, bg: u32) bool {
+    var y: i32 = 0;
+    while (y < 20) : (y += 1) {
+        var x: i32 = 100;
+        while (x < 250) : (x += 1) if (b.get(x, y) != bg) return true;
+    }
+    return false;
+}
+
+test "swala describes itself: window, line numbers, and which lines the text shows" {
+    const gpa = std.testing.allocator;
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    const newlines: [99]u8 = @splat('\n');
+    var view = try View.init(gpa, &faces, "fn main() {}" ++ newlines);
+    defer view.deinit(gpa);
+    var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+    defer w.close();
+    try ui.run(std.testing.io, &w, &view, View.build);
+
+    const n = ui.semantics;
+    try std.testing.expectEqual(3, n.len);
+    try std.testing.expectEqual(.window, n[0].role);
+    try std.testing.expectEqual(.group, n[1].role);
+    try std.testing.expectEqualStrings("line numbers", n[1].label);
+    try std.testing.expectEqual(.document, n[2].role);
+    try std.testing.expectEqualStrings("lines 1-7 of 100", n[2].value);
+    try std.testing.expectEqual(0, n[2].parent.?);
+
+    w.inject(.{ .pointer_enter = .{ .x = 150, .y = 60 } });
+    w.inject(.{ .scroll = .{ .x = 0, .y = 340 } });
+    try ui.run(std.testing.io, &w, &view, View.build);
+    // Lines are 19 px (JetBrains Mono at 14 px), after 4 px of padding.
+    try std.testing.expectEqualStrings("lines 18-24 of 100", ui.semantics[2].value);
+    try std.testing.expect(ui.semantics[2].state.hovered);
 }

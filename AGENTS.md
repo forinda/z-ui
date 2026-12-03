@@ -31,6 +31,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/platform/wayland/wire.zig` | wire format: `Writer` (encode), `Reader` (decode), `Header`, `Fixed` |
 | `src/ui/platform/wayland/Connection.zig` | socket path, connect, `request` (tuple args), `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
 | `src/ui/platform/wayland/Window.zig` | registry + globals, `wl_surface` with `xdg_toplevel` role, configure/ack, ping/pong, close; events (`nextEvent`, `inject`); seat + pointer + keyboard (`wl_keyboard`, repeat deadline in `wait`) (motion, buttons, scroll gathered per `wl_pointer.frame`); cursor shapes (cursor-shape-v1, `setCursor`); `frame`/`present` (damage area), `requestFrame` via a double-buffered `wl_shm` memfd pool (ARGB8888), frame callbacks + `wait` (poll), HiDPI (fractional scale + viewport, integer fallback; `width`/`height` logical, `Frame` in pixels); tests use a threaded fake compositor |
+| `src/ui/platform/headless/Window.zig` | window with no screen: frames drawn into memory it keeps (`bitmap`), input from `inject`, `wait` closes when input runs out; same methods `Ui.run` uses (the platform seam: `run` takes `window: anytype`) |
 | `src/ui/render/color.zig` | `Color` (straight sRGB `u8`, `hex`/`hexa`), sRGB ⇄ linear tables (`decode`, `encode`) |
 | `src/ui/render/Bitmap.zig` | CPU pixel buffer (premultiplied ARGB8888, same layout as `Window.Frame`): `clear`, `blend` (source-over in linear light), `fillRect`, `blendMask`, `view` (clipping) |
 | `src/ui/render/Rasterizer.zig` | signed-area coverage rasterizer: paths (lines, quadratics) → per-pixel coverage |
@@ -52,11 +53,12 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/platform/cursor.zig` | `Cursor`: mouse cursor shapes, CSS names (cursor-shape-v1 values) |
 | `src/ui/platform/key.zig`, `keysym_table.zig` | `Key` (named keys), `Mods`; keysym names → value and code point (table generated from X11's keysymdef.h), keysym → `Key` |
 | `src/ui/platform/wayland/xkb.zig`, `keyboard.zig` | minimal XKB keymap text parser (keycodes, types, symbols per group/level, modifier_map); `Keyboard`: wl_keyboard events → key and text events, modifiers, focus, key repeat |
-| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `pointer`, `cursor`, widget `id`/`pushId`/`state`/`interact`, `targets`, `textRun`), render, frame loop (`run`) |
+| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `pointer`, `cursor`, widget `id`/`pushId`/`state`/`interact`, `targets`, `textRun`, `describe`/`beginNode`), render, frame loop (`run`) |
 | `src/ui/core/scroll.zig` | `Scroll`: scroll offset (widget state), moved by the scroll events routed to its viewport, clamped; `begin`/`end` clip; scrollbars (`bars`: drag the thumb, press the track to jump) |
 | `src/ui/core/id.zig`, `store.zig` | `Id`: stable widget IDs from `@src()`, a key and the parent scope; `Store`: per-widget state across frames, dropped when a frame doesn't build the widget |
 | `src/ui/core/input.zig` | `Input`: routes events to last frame's widget regions (topmost first): hover, press/click, active (held), focus (click, Tab/Shift+Tab), scroll targets |
 | `src/ui/core/layout.zig` | `Layout`: flexbox subset (row/column, padding, gap, fixed/fit/grow with min/max, main/cross align); nodes in an arena, `solve` (Clay's passes, no recursion), `rect` rounded to whole pixels |
+| `src/ui/core/semantics.zig` | semantic tree: `Role` (WAI-ARIA), `State`, `Node` (label, value, bounds, parent, depth), `Tree`; `write` dumps one node per line; built via `Frame.describe`/`beginNode`/`endNode`, kept in `Ui.semantics` |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `tools/gen_keysyms.zig` | regenerates `platform/keysym_table.zig` from X11's `keysymdef.h` (`/usr/include/X11/keysymdef.h`) |
 | `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines; `lines.zig`: line index, visible lines and columns for drawing only what shows); leaves for its own repo once ready |
