@@ -1992,3 +1992,47 @@ test "a selection with no text, a cancelled source, and nonsense are no paste, n
     w.close();
     f.join();
 }
+
+test "a send for a source already replaced gets its fd closed, not the next one's" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    var globals: Globals = .{};
+    try w.setClipboard("first");
+    try w.roundtrip(&globals);
+    const old = f.source;
+    try w.setClipboard("second");
+    try w.roundtrip(&globals);
+    var p1: [2]linux.fd_t = undefined;
+    var p2: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p1, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    try testing.expectEqual(0, linux.pipe2(&p2, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    defer _ = linux.close(p1[0]);
+    defer _ = linux.close(p2[0]);
+    try f.server.request(old, 1, .{ "text/plain", Connection.Fd{ .fd = p1[1] } }); // sent before it saw the destroy
+    try f.server.request(f.source, 1, .{ "text/plain", Connection.Fd{ .fd = p2[1] } });
+    _ = linux.close(p1[1]);
+    _ = linux.close(p2[1]);
+    try w.roundtrip(&globals);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqual(0, linux.read(p1[0], &buf, buf.len)); // closed, empty
+    const n = linux.read(p2[0], &buf, buf.len);
+    try testing.expectEqualStrings("second", buf[0..n]);
+    w.close();
+    f.join();
+}
+
+test "copying before any input keeps the text in the window: no selection without a serial" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 2, .data_device = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try w.setClipboard("early");
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, f.find(0, f.data_device_id, 1)); // no set_selection
+    const own = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(own);
+    try testing.expectEqualStrings("early", own);
+    w.close();
+    f.join();
+}

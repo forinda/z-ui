@@ -96,7 +96,7 @@ pub fn requests(i: Interface) []const Message {
         .wp_cursor_shape_device_v1 => comptime &.{ m("destroy", ""), m("set_shape", "uu") },
         .wl_data_device_manager => comptime &.{ m("create_data_source", "n"), m("get_data_device", "no") },
         .wl_data_source => comptime &.{ m("offer", "s"), m("destroy", ""), m("set_actions", "u") },
-        .wl_data_device => comptime &.{ m("start_drag", "oooo"), m("set_selection", "ou"), m("release", "") },
+        .wl_data_device => comptime &.{ m("start_drag", "ooou"), m("set_selection", "ou"), m("release", "") },
         .wl_data_offer => comptime &.{ m("accept", "us"), m("receive", "sh"), m("destroy", ""), m("finish", ""), m("set_actions", "uu") },
     };
 }

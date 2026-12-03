@@ -76,8 +76,16 @@ pub const Clipboard = struct {
     offers_len: usize = 0,
     /// The offer that is the selection, 0 for none (or our own).
     selection: u32 = 0,
+    /// Sources we destroyed: a `send` the compositor sent before it saw
+    /// the destroy still carries an fd, which must be taken and closed
+    /// (else the next fd-carrying event gets it). Client ids are never
+    /// reused, so the last few are enough.
+    dead: [4]u32 = @splat(0),
+    dead_next: usize = 0,
 
     const max_offers = 8;
+    /// Lowest id a server-created object (an offer) can have.
+    const server_ids = 0xff00_0000;
 
     pub fn init(gpa: std.mem.Allocator) Clipboard {
         return .{ .gpa = gpa };
@@ -100,12 +108,19 @@ pub const Clipboard = struct {
     }
 
     /// Makes `text` the selection, as of the input event with `serial`.
-    /// Without a data device it is kept for pastes within this window.
+    /// Without a data device, or before any input (serial 0, which
+    /// compositors reject), it is kept for pastes within this window.
+    // ponytail: a selection the compositor rejects for a stale serial
+    // sends nothing back; we then keep pasting our own text.
     pub fn copy(cb: *Clipboard, c: *Connection, text: []const u8, serial: u32) Error!void {
         const owned = try cb.gpa.dupe(u8, text);
         cb.dropSource(c);
         cb.text = owned;
         if (cb.manager == 0) return;
+        if (serial == 0) {
+            log.info("clipboard: copied before any input; other apps don't see it", .{});
+            return;
+        }
         cb.source = try c.newObject(.wl_data_source);
         try c.request(cb.manager, op.manager_create_data_source, .{cb.source});
         for (text_types) |t| try c.request(cb.source, op.source_offer, .{t});
@@ -156,11 +171,19 @@ pub const Clipboard = struct {
             }
             return true;
         }
+        if (std.mem.indexOfScalar(u32, &cb.dead, obj) != null) {
+            if (opcode == op.source_send) if (c.takeFd()) |fd| {
+                _ = linux.close(fd);
+            };
+            return true;
+        }
         if (obj == cb.source) {
             switch (opcode) {
                 op.source_send => {
                     _ = try r.string(); // mime: all ours are the same text
-                    const fd = c.takeFd() orelse return true; // malformed: no fd
+                    // ponytail: fds aren't tied to their message; a send
+                    // without one (malformed) takes the next event's.
+                    const fd = c.takeFd() orelse return true;
                     defer _ = linux.close(fd);
                     if (cb.text) |t| writeAll(fd, t);
                 },
@@ -182,7 +205,7 @@ pub const Clipboard = struct {
     }
 
     fn announce(cb: *Clipboard, c: *Connection, id: u32) Error!void {
-        if (id == 0) return;
+        if (id < server_ids) return; // not an id the server may create
         // Full: the oldest that isn't the selection goes.
         if (cb.offers_len == max_offers) {
             for (cb.offers[0..cb.offers_len]) |o| if (o.id != cb.selection) {
@@ -214,7 +237,11 @@ pub const Clipboard = struct {
     }
 
     fn dropSource(cb: *Clipboard, c: *Connection) void {
-        if (cb.source != 0) c.request(cb.source, op.source_destroy, .{}) catch {};
+        if (cb.source != 0) {
+            c.request(cb.source, op.source_destroy, .{}) catch {};
+            cb.dead[cb.dead_next] = cb.source;
+            cb.dead_next = (cb.dead_next + 1) % cb.dead.len;
+        }
         cb.source = 0;
         if (cb.text) |t| cb.gpa.free(t);
         cb.text = null;
