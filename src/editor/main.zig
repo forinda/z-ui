@@ -31,8 +31,10 @@ const View = struct {
     source: []const u8,
     lines: usize,
     /// Columns of the widest line, for the horizontal scroll range.
-    // ponytail: columns × the width of "0" is exact for monospace text,
-    // the only kind swala draws; text layout (E4) will measure lines.
+    // ponytail: columns × the width of "0" is right for monospace text;
+    // wide characters from fallback fonts (CJK, emoji) are wider, so the
+    // end of such lines can be out of reach. Text layout (E4) will
+    // measure lines.
     widest: usize,
     scroll: zui.Scroll = .{},
 
@@ -56,7 +58,14 @@ const View = struct {
         const text_view: zui.DrawList.Rect = .{ .x = gutter_w, .y = 0, .w = @max(0, f.width - gutter_w), .h = f.height };
         const content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit;
         const content_h = @as(f32, @floatFromInt(v.lines)) * line_h + 2 * pad;
-        v.scroll.update(f.events, f.pointer, text_view, content_w, content_h, 3 * line_h);
+        // The gutter scrolls the text too, as in every editor.
+        v.scroll.update(f, .{
+            .hit = .{ .x = 0, .y = 0, .w = f.width, .h = f.height },
+            .view = text_view,
+            .content_w = content_w,
+            .content_h = content_h,
+            .step = 3 * line_h,
+        });
 
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = theme.background } });
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = gutter_w, .h = f.height }, .color = theme.gutter } });
@@ -92,16 +101,23 @@ const View = struct {
     /// Draws one line, expanding tabs to the next multiple of tab_width
     /// columns.
     fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, x: f32, baseline: f32, size: f32, column_w: f32) !void {
-        var pen = x;
+        // Tab stops are counted in whole columns, like `columns`: from
+        // pixels, a fractional `x` (touchpad scrolling) could land a pen
+        // just short of a stop and make a tab 0 wide.
+        // ponytail: a tab-free line is laid out whole even when scrolled
+        // far sideways (the clip hides the rest); skip off-screen columns
+        // if minified files make that slow.
+        var column: usize = 0;
         var rest = line;
         while (rest.len > 0) {
             const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse rest.len;
-            pen = try zui.text.draw(&f.list, f.arena, v.faces, rest[0..tab], pen, baseline, size, theme.text);
+            const pen = x + @as(f32, @floatFromInt(column)) * column_w;
+            _ = try zui.text.draw(&f.list, f.arena, v.faces, rest[0..tab], pen, baseline, size, theme.text);
+            column += columns(rest[0..tab]);
             if (tab == rest.len) break;
-            const stop = tab_width * column_w;
-            pen = x + (@floor((pen - x) / stop) + 1) * stop;
+            column = (column / tab_width + 1) * tab_width;
             rest = rest[tab + 1 ..];
-            if (pen > f.width) break;
+            if (x + @as(f32, @floatFromInt(column)) * column_w > f.width) break;
         }
     }
 };
@@ -202,4 +218,24 @@ test "columns count code points and expand tabs to the next stop" {
 
 test "widest line in columns, \\r ignored" {
     try std.testing.expectEqual(6, widest("ab\n\tcd\r\nxyz"));
+}
+
+test "tabs stop at whole columns, whatever the fractional start" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    var view: View = .init(&faces, "");
+    const digit = zui.text.width(&faces, "0", 14);
+    // Sweep many fractional starts: float tab stops misplace a tab only
+    // at a few of them (#48 review: 23 in 20 000).
+    var x: f32 = 31.3;
+    while (x < 31.3 + 20_000 * 0.0137) : (x += 0.0137) {
+        var f = try ui.begin(800, 100, 1);
+        try view.drawLine(&f, "abcd\tz", x, 20, 14, digit);
+        const glyphs = f.list.commands.items;
+        try std.testing.expectEqual(5, glyphs.len);
+        // z sits at column 8: a full tab after "abcd", never 0 wide.
+        try std.testing.expectApproxEqAbs(x + 8 * digit, glyphs[4].glyph.x, 0.001);
+    }
 }

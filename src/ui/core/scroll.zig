@@ -7,7 +7,7 @@
 //!
 //! `Scroll` is the state, kept by the app from frame to frame:
 //!
-//!     s.update(f.events, f.pointer, viewport, content_w, content_h, 3 * line_h);
+//!     s.update(f, .{ .hit = viewport, .view = viewport, .content_w = w, .content_h = h, .step = 3 * line_h });
 //!     try s.begin(f, viewport); // clip to the viewport
 //!     // draw content at (viewport.x - s.x + cx, viewport.y - s.y + cy)
 //!     try s.end(f);
@@ -22,28 +22,49 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const Event = @import("../platform/event.zig").Event;
 
 /// How far the content is scrolled: the content point shown at the
-/// viewport's top-left corner, in pixels. Always within the content.
+/// viewport's top-left corner, in pixels. Within the content after
+/// `update`.
 pub const Scroll = struct {
     x: f32 = 0,
     y: f32 = 0,
 
-    /// Applies the scroll events in `events` that happen while `pointer`
-    /// is over `viewport`, then clamps the offset to the content (which
-    /// also handles content or viewport size changes). Wheel notches move
-    /// `step` pixels each; touchpads and other smooth sources move by
+    /// Where a scroll view is and how big its content is.
+    pub const Bounds = struct {
+        /// Scroll events count while the pointer is over this (often the
+        /// viewport, sometimes more: an editor's gutter scrolls its text).
+        hit: Rect,
+        /// The visible part of the content.
+        view: Rect,
+        content_w: f32,
+        content_h: f32,
+        /// Pixels per wheel notch.
+        step: f32,
+    };
+
+    /// Applies `f`'s scroll events that happen while the pointer is over
+    /// `b.hit` (following the pointer through the events, so a scroll
+    /// counts where it happened), then clamps the offset to the content
+    /// (also after content or viewport size changes). Wheel notches move
+    /// `b.step` pixels each; touchpads and other smooth sources move by
     /// their own distance.
-    pub fn update(s: *Scroll, events: []const Event, pointer: ?Event.Point, viewport: Rect, content_w: f32, content_h: f32, step: f32) void {
-        if (pointer) |p| if (contains(viewport, p)) for (events) |e| switch (e) {
-            .scroll => |d| {
-                // Wheels report notches; use them so a notch is the same
-                // distance everywhere. Smooth sources report pixels.
-                s.x += if (d.steps_x != 0) d.steps_x * step else d.x;
-                s.y += if (d.steps_y != 0) d.steps_y * step else d.y;
-            },
-            else => {},
-        };
-        s.x = std.math.clamp(s.x, 0, @max(0, content_w - viewport.w));
-        s.y = std.math.clamp(s.y, 0, @max(0, content_h - viewport.h));
+    pub fn update(s: *Scroll, f: *const Ui.Frame, b: Bounds) void {
+        var pointer = f.pointer_before;
+        var scale: f32 = 0; // a scale change mid-frame: positions not rescaled here
+        for (f.events) |e| {
+            Ui.trackPointer(&pointer, &scale, e);
+            const d = switch (e) {
+                .scroll => |d| d,
+                else => continue,
+            };
+            const p = pointer orelse continue;
+            if (!contains(b.hit, p)) continue;
+            // Wheels report notches; use them so a notch is the same
+            // distance everywhere. Smooth sources report pixels.
+            s.x += if (d.steps_x != 0) d.steps_x * b.step else d.x;
+            s.y += if (d.steps_y != 0) d.steps_y * b.step else d.y;
+        }
+        s.x = std.math.clamp(s.x, 0, @max(0, b.content_w - b.view.w));
+        s.y = std.math.clamp(s.y, 0, @max(0, b.content_h - b.view.h));
     }
 
     fn contains(r: Rect, p: Event.Point) bool {
@@ -71,35 +92,65 @@ fn wheel(steps_y: f32) Event {
     return .{ .scroll = .{ .x = 0, .y = steps_y * 15, .steps_y = steps_y, .source = .wheel } };
 }
 
+fn frame(events: []const Event, pointer: ?Event.Point) Ui.Frame {
+    return .{ .arena = testing.allocator, .width = 200, .height = 200, .scale = 1, .events = events, .pointer_before = pointer };
+}
+
+fn bounds(content_w: f32, content_h: f32) Scroll.Bounds {
+    return .{ .hit = view, .view = view, .content_w = content_w, .content_h = content_h, .step = 40 };
+}
+
 test "wheel notches move by the step, touchpads by their distance" {
     var s: Scroll = .{};
-    s.update(&.{ wheel(1), wheel(1) }, inside, view, 100, 500, 40);
+    s.update(&frame(&.{ wheel(1), wheel(1) }, inside), bounds(100, 500));
     try testing.expectEqual(80, s.y);
-    s.update(&.{.{ .scroll = .{ .x = 0, .y = -12.5, .source = .finger } }}, inside, view, 100, 500, 40);
+    s.update(&frame(&.{.{ .scroll = .{ .x = 0, .y = -12.5, .source = .finger } }}, inside), bounds(100, 500));
     try testing.expectEqual(67.5, s.y);
-    s.update(&.{.{ .scroll = .{ .x = 7, .y = 0, .source = .finger } }}, inside, view, 300, 500, 40);
+    s.update(&frame(&.{.{ .scroll = .{ .x = 7, .y = 0, .source = .finger } }}, inside), bounds(300, 500));
     try testing.expectEqual(7, s.x);
 }
 
 test "the offset stays within the content" {
     var s: Scroll = .{};
-    s.update(&.{wheel(-3)}, inside, view, 100, 500, 40);
+    s.update(&frame(&.{wheel(-3)}, inside), bounds(100, 500));
     try testing.expectEqual(0, s.y);
-    s.update(&.{wheel(100)}, inside, view, 100, 500, 40);
+    s.update(&frame(&.{wheel(100)}, inside), bounds(100, 500));
     try testing.expectEqual(450, s.y); // content 500 - viewport 50
     // Content shrank (or the viewport grew): pulled back without events.
-    s.update(&.{}, inside, view, 100, 200, 40);
+    s.update(&frame(&.{}, inside), bounds(100, 200));
     try testing.expectEqual(150, s.y);
-    s.update(&.{}, inside, view, 100, 20, 40); // fits: no scrolling
+    s.update(&frame(&.{}, inside), bounds(100, 20)); // fits: no scrolling
     try testing.expectEqual(0, s.y);
 }
 
-test "scrolling needs the pointer over the viewport" {
+test "scrolling needs the pointer over the hit area" {
     var s: Scroll = .{};
-    s.update(&.{wheel(1)}, null, view, 100, 500, 40);
-    s.update(&.{wheel(1)}, .{ .x = 200, .y = 20 }, view, 100, 500, 40);
-    s.update(&.{wheel(1)}, .{ .x = 10, .y = 60 }, view, 100, 500, 40); // bottom edge is outside
+    s.update(&frame(&.{wheel(1)}, null), bounds(100, 500));
+    s.update(&frame(&.{wheel(1)}, .{ .x = 200, .y = 20 }), bounds(100, 500));
+    s.update(&frame(&.{wheel(1)}, .{ .x = 10, .y = 60 }), bounds(100, 500)); // bottom edge is outside
     try testing.expectEqual(0, s.y);
+    // A hit area wider than the view (an editor gutter) scrolls the view,
+    // even one with no width left.
+    var b = bounds(100, 500);
+    b.hit = .{ .x = 0, .y = 0, .w = 200, .h = 200 };
+    b.view.w = 0;
+    s.update(&frame(&.{wheel(1)}, .{ .x = 5, .y = 5 }), b);
+    try testing.expectEqual(40, s.y);
+}
+
+test "each scroll is hit-tested where the pointer was at that moment" {
+    var s: Scroll = .{};
+    // Scroll inside, then leave, in one frame: the scroll counts.
+    s.update(&frame(&.{ wheel(1), .pointer_leave }, inside), bounds(100, 500));
+    try testing.expectEqual(40, s.y);
+    // Enter outside, scroll, move inside, scroll: only the second counts.
+    s.update(&frame(&.{
+        .{ .pointer_enter = .{ .x = 150, .y = 20 } },
+        wheel(1),
+        .{ .pointer_motion = inside },
+        wheel(1),
+    }, null), bounds(100, 500));
+    try testing.expectEqual(80, s.y);
 }
 
 test "begin and end clip the content to the viewport" {
