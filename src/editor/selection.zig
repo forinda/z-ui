@@ -315,6 +315,8 @@ fn right(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
 // ponytail: a simplification of UAX #29 word boundaries: non-ASCII
 // punctuation and spaces count as word characters, and CJK runs are one
 // word.
+// ponytail: word moves read one byte at a time from the rope (a tree
+// walk each); a word or a gap of many megabytes takes seconds.
 fn isWord(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
 }

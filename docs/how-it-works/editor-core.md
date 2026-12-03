@@ -159,8 +159,9 @@ swala's window (`view.zig`) draws an `Editor` and edits through it, as the local
   Ctrl+Shift+Z or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor). Typed text is `insert`.
 - A press on the text places the caret (Shift extends the first selection, Alt adds a cursor); holding it and moving
   selects. The modifiers are the ones held when the button went down, followed through key events in order.
-- Clicks are placed by the last frame's geometry: line from y, column from x (`lines.byteAtColumn`, nearest place
-  between characters).
+- Clicks are placed by the last frame's geometry: line from y (the line drawn there: before lines are counted, the
+  view keeps each drawn row's start), column from x (`lines.byteAtColumn`, the nearest place between grapheme
+  clusters). Columns count clusters, as selections do, so clicks, carets and arrow keys agree.
 - After a command, the view scrolls the first caret into view, with a column and the scrollbar's room to spare.
 - Each visible line draws the part of each selection on it (one more column past its end for the line break), then
   its text, then its carets: bars 2 logical pixels wide, only while the window is focused (`Frame.focused`, the

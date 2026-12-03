@@ -51,10 +51,25 @@ pub const View = struct {
     mods: zui.Mods = .{},
     /// Where the selection being dragged started, while the left button
     /// is held on the text.
+    // ponytail: an offset, not an anchor: an edit during a drag (another
+    // author's) shifts what it points at.
     drag_from: ?usize = null,
+    /// The first caret's column, kept until the caret or the text changes
+    /// (finding it reads the line up to the caret).
+    caret_column: ?struct { at: usize, ops: usize, column: usize } = null,
     /// Where text was last drawn: clicks of the next frame are placed
     /// with it (and tests aim with it).
     geometry: Geometry = .{},
+    /// Where each line drawn last frame starts, from line `rows_first`:
+    /// before lines are counted, line starts are estimates, so clicks
+    /// must find the line drawn under them here, not estimate again.
+    // ponytail: up to `max_rows` rows (a 4K screen at 14 px has ~110);
+    // rows below fall back to estimates.
+    rows: [max_rows]usize = undefined,
+    rows_first: usize = 0,
+    rows_len: usize = 0,
+
+    const max_rows = 512;
 
     pub const Geometry = struct {
         /// x of column 0 and y of line 0's top, scrolled (pixels).
@@ -166,7 +181,7 @@ pub const View = struct {
                 try v.run(.{ .add_cursor_at = .{ .at = at } });
                 v.drag_from = null;
             } else {
-                const tail = if (press_mods.shift) sel.range(&v.editor.buffer, 0)[0] else at;
+                const tail = if (press_mods.shift) v.editor.buffer.offset(sel.list.items[0].tail) else at;
                 try v.run(.{ .select = .{ .tail = tail, .head = at } });
                 v.drag_from = tail;
             }
@@ -201,7 +216,7 @@ pub const View = struct {
             "no lines"
         else if (known)
             std.fmt.bufPrint(&shown_buf, "lines {d}-{d} of {d}; line {d}, column {d}", .{
-                range.first + 1, range.end, count, b.text.lineOf(caret).? + 1, try v.columnOf(f.arena, caret) + 1,
+                range.first + 1, range.end, count, b.text.lineOf(caret).? + 1, try v.caretColumn(f.arena, caret) + 1,
             }) catch unreachable
         else
             "counting lines";
@@ -226,24 +241,32 @@ pub const View = struct {
         const visible_columns: usize = if (digit > 0) @intFromFloat(std.math.clamp(@ceil((right - text_x) / digit), 0, 1 << 24)) else 0;
         const caret_w = @max(1, @round(2 * s));
         var at: ?usize = if (range.end > range.first) v.lines.start(range.first) else null;
+        v.rows_first = range.first;
+        v.rows_len = 0;
         for (range.first..range.end) |i| {
             const start = at orelse break;
+            if (v.rows_len < max_rows) {
+                v.rows[v.rows_len] = start;
+                v.rows_len += 1;
+            }
             const next = v.lines.next(start);
             const line_top = @round(text_view.y + pad - scroll.y) + @as(f32, @floatFromInt(i)) * line_h;
             const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
             const line = try v.lines.text(f.arena, start, visible_columns);
-            const whole = line.len + 2 < 4 * (visible_columns + 2); // not cut short by `text`
             v.widest = @max(v.widest, lines.columns(line));
             // The part of each selection on this line; past its end, one
             // more column for the line break.
             // ponytail: every selection is checked for every visible line;
             // thousands of cursors want a search for the first visible one.
             const end = if (next) |n| n - 1 else b.len();
+            // Whether `text` read the whole line (up to a "\r\n" too).
+            const whole = start + line.len == end or (start + line.len + 1 == end and b.text.byteAt(end - 1) == '\r');
             for (0..sel.list.items.len) |k| {
                 const from, const to = sel.range(b, k);
                 if (from == to or to < start or from > end) continue;
                 const c0 = if (from <= start) 0 else colIn(line, whole, start, from, visible_columns);
                 const c1 = if (to > end) colIn(line, whole, start, end, visible_columns) + 1 else colIn(line, whole, start, to, visible_columns);
+                if (c1 <= c0) continue; // both past the right edge
                 try f.add(.{ .rect = .{
                     .rect = .{ .x = text_x + @as(f32, @floatFromInt(c0)) * digit, .y = line_top, .w = @as(f32, @floatFromInt(c1 - c0)) * digit, .h = line_h },
                     .color = if (f.focused) theme.selection else theme.selection_unfocused,
@@ -293,8 +316,17 @@ pub const View = struct {
         const count: f64 = @floatFromInt(v.lines.count());
         const line: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, p.y) - g.line0_y) / g.line_h), 0, count - 1));
         const col: usize = @intFromFloat(std.math.clamp(@round((@as(f64, p.x) - g.text_x) / g.column_w), 0, 1 << 24));
-        const start = v.lines.start(line);
+        const start = if (line >= v.rows_first and line - v.rows_first < v.rows_len) v.rows[line - v.rows_first] else v.lines.start(line);
         return start + lines.byteAtColumn(try v.lines.text(arena, start, col), col);
+    }
+
+    /// `columnOf(at)` for the first caret, cached.
+    fn caretColumn(v: *View, arena: std.mem.Allocator, at: usize) !usize {
+        const ops = v.editor.buffer.log.items.len;
+        if (v.caret_column) |c| if (c.at == at and c.ops == ops) return c.column;
+        const column = try v.columnOf(arena, at);
+        v.caret_column = .{ .at = at, .ops = ops, .column = column };
+        return column;
     }
 
     /// The column offset `at` is at on its line.
@@ -368,11 +400,13 @@ pub const View = struct {
 
 /// The column of offset `off` on the line starting at `start`, whose
 /// text (`line`) may be cut short (`whole` false): past what was read is
-/// past the view's right edge.
+/// past the view's right edge, and every column past the edge is the one
+/// just past it.
 fn colIn(line: []const u8, whole: bool, start: usize, off: usize, visible_columns: usize) usize {
     const in = off - start;
-    if (in <= line.len) return lines.columns(line[0..in]);
-    return if (whole) lines.columns(line) else visible_columns + 1;
+    const col = if (in <= line.len) lines.columns(line[0..in]) else if (whole) lines.columns(line) else visible_columns + 1;
+    // Past the right edge is all the same: one column past it.
+    return @min(col, visible_columns + 1);
 }
 
 /// The command a key press runs, or null.
@@ -810,4 +844,46 @@ test "typing past the bottom scrolls the caret into view" {
     try h.frame();
     try std.testing.expect(std.mem.startsWith(u8, h.ui.semantics[2].value, "lines 2"));
     try std.testing.expect(std.mem.endsWith(u8, h.ui.semantics[2].value, "line 31, column 1"));
+}
+
+test "a selection on a long line read only in part draws without overflowing" {
+    var long: [10_000]u8 = undefined;
+    @memset(&long, 'a');
+    var h: Harness = undefined;
+    try h.init(long ++ "\nb");
+    defer h.deinit();
+    try h.editor.run(Buffer.local, .{ .select = .{ .tail = 200, .head = 10_002 } });
+    h.w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try h.frame();
+}
+
+test "Shift+click keeps a backward selection's tail" {
+    var h: Harness = undefined;
+    try h.init("hello world");
+    defer h.deinit();
+    h.key(.end, .{});
+    for (0..5) |_| h.key(.left, .{ .shift = true });
+    try h.frame();
+    h.w.inject(.{ .key = .{ .key = .shift_left, .code = 0, .pressed = true } });
+    h.click(h.at(0, 2));
+    h.w.inject(.{ .key = .{ .key = .shift_left, .code = 0, .pressed = false } });
+    try h.frame();
+    try std.testing.expectEqual(.{ 2, 11 }, h.range(0));
+}
+
+test "before lines are counted, a click lands on the line drawn under it" {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    try text.appendNTimes(std.testing.allocator, 'M', 100);
+    for (0..200) |_| try text.appendSlice(std.testing.allocator, "\nx");
+    var h: Harness = undefined;
+    try h.init(text.items);
+    defer h.deinit();
+    @import("rope.zig").forgetCounts(&h.editor.buffer.text);
+    h.w.advance(16);
+    try h.frame();
+    h.click(h.at(3, 0));
+    h.w.advance(16);
+    try h.frame();
+    try std.testing.expectEqual(.{ 105, 105 }, h.range(0)); // line 3: "M"×100, "\nx", "\nx", "\n" → 105
 }
