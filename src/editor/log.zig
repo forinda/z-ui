@@ -70,6 +70,21 @@ pub const Parsed = struct {
     }
 };
 
+/// Scopes `SWALA_LOG` may name: zui's layers, swala's own, and `default`
+/// for messages logged without a scope.
+pub const scopes = [_][]const u8{ "wayland", "font", "text", "render", "core", "swala", "default" };
+
+/// Whether `a` and `b` (relative to `dir`) name the same existing file.
+// ponytail: compares resolved paths, so two hard links to one file look
+// different; compare inode and device once std.Io.File.Stat has a device.
+pub fn sameFile(io: std.Io, dir: std.Io.Dir, a: []const u8, b: []const u8) bool {
+    var buf_a: [std.fs.max_path_bytes]u8 = undefined;
+    var buf_b: [std.fs.max_path_bytes]u8 = undefined;
+    const len_a = dir.realPathFile(io, a, &buf_a) catch return false;
+    const len_b = dir.realPathFile(io, b, &buf_b) catch return false;
+    return std.mem.eql(u8, buf_a[0..len_a], buf_b[0..len_b]);
+}
+
 /// Parses a `SWALA_LOG` value. Never fails: bad entries are skipped and
 /// listed in `bad`.
 pub fn parse(setting: []const u8, default: Level) Parsed {
@@ -87,7 +102,7 @@ pub fn parse(setting: []const u8, default: Level) Parsed {
         };
         if (colon == null) {
             p.filter.default = level;
-        } else if (name.len == 0 or p.filter.len == max_scopes) {
+        } else if (!known(name) or p.filter.len == max_scopes) {
             p.addBad(entry);
         } else {
             p.filter.scopes[p.filter.len] = .{ .name = name, .level = level };
@@ -95,6 +110,11 @@ pub fn parse(setting: []const u8, default: Level) Parsed {
         }
     }
     return p;
+}
+
+fn known(name: []const u8) bool {
+    for (scopes) |s| if (std.mem.eql(u8, s, name)) return true;
+    return false;
 }
 
 /// A level name; `off` is a level of null. Null (outer) if unknown.
@@ -132,12 +152,18 @@ const max_line = 1024;
 
 /// Sets up logging from `SWALA_LOG` and `SWALA_LOG_FILE`. Call first in
 /// main. Problems (bad entries, unopenable file) are logged as warnings
-/// and logging carries on with what could be read.
-pub fn init(io: std.Io, env: *const std.process.Environ.Map) void {
+/// and logging carries on with what could be read. A `SWALA_LOG_FILE`
+/// that is the file being edited (`edited`) is never replaced: logs go to
+/// stderr instead.
+pub fn init(io: std.Io, env: *const std.process.Environ.Map, edited: ?[]const u8) void {
     state.io = io;
     state.start = .now(io, .awake);
     const app = std.log.scoped(.swala);
-    if (env.get("SWALA_LOG_FILE")) |path| {
+    if (env.get("SWALA_LOG_FILE")) |path| open: {
+        if (edited) |e| if (sameFile(io, .cwd(), path, e)) {
+            app.warn("SWALA_LOG_FILE {s} is the file being edited; logging to stderr", .{path});
+            break :open;
+        };
         state.file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| blk: {
             app.warn("SWALA_LOG_FILE {s}: {s}; logging to stderr", .{ path, @errorName(err) });
             break :blk null;
@@ -225,6 +251,26 @@ test "bad entries are skipped and reported, the rest still applies" {
     try testing.expectEqualStrings("chatty", p.bad[3]);
     try testing.expect(p.filter.enabled(.debug, "core"));
     try testing.expect(!p.filter.enabled(.info, "font"));
+}
+
+test "unknown scope names are reported, known ones kept" {
+    const p = parse("off,fonnt:debug,swala:info,default:warn", .warn);
+    try testing.expectEqual(1, p.bad_len);
+    try testing.expectEqualStrings("fonnt:debug", p.bad[0]);
+    try testing.expect(p.filter.enabled(.info, "swala"));
+    try testing.expect(p.filter.enabled(.warn, "default"));
+}
+
+test "sameFile sees through path spellings, not across files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/x.txt", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "y.txt", .data = "y" });
+    try testing.expect(sameFile(io, tmp.dir, "a/x.txt", "a/../a/./x.txt"));
+    try testing.expect(!sameFile(io, tmp.dir, "a/x.txt", "y.txt"));
+    try testing.expect(!sameFile(io, tmp.dir, "a/x.txt", "missing.log"));
 }
 
 test "an empty setting keeps the default" {

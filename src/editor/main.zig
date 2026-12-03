@@ -80,9 +80,9 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const env = init.environ_map;
-    log.init(io, env);
-    defer log.deinit();
     const args = init.minimal.args.vector;
+    log.init(io, env, if (args.len == 2) std.mem.span(args[1]) else null);
+    defer log.deinit();
     if (args.len != 2) {
         std.debug.print("usage: swala <file>\n", .{});
         std.process.exit(2);

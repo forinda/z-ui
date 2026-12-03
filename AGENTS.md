@@ -73,8 +73,9 @@ widgets. Each lives under `src/ui/<layer>/`.
   Platform behavior that can't run in CI is verified by hand on a real system and said so in the PR.
 - **Explain as you go.** This codebase is also for learning: every file starts with a `//!` header saying what it does
   and linking the spec it follows (Wayland protocol, OpenType, Unicode annexes). Public declarations get `///` docs.
-- **Logging.** zui logs through `std.log.scoped(.<layer>)` (`wayland`, `font`, `text`, `render`, `core`) and never
-  chooses levels or output; the app does (swala: `SWALA_LOG`, `SWALA_LOG_FILE`, see `src/editor/log.zig`).
+- **Logging.** zui logs through `std.log.scoped(.<layer>)` (`wayland`, `font`, `text`, `render`, `core`) and picks
+  each message's severity; the app picks which levels are shown and where they go (swala: `SWALA_LOG`,
+  `SWALA_LOG_FILE`, see `src/editor/log.zig`).
 - **Keep it small.** Deliberate shortcuts get a `ponytail:` comment naming the limit and the upgrade path.
 - **Code style:** file layout, naming, doc comments, errors and tests follow
   [CONTRIBUTING.md § Code style](CONTRIBUTING.md#code-style).
