@@ -124,7 +124,9 @@ pub const Frame = struct {
     /// (tests), where `textRun` asserts.
     runs: ?*text_run.Cache = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
-    /// the topmost scroll region under the pointer; none for others.
+    /// the topmost scroll region under the pointer; for a left press,
+    /// the widget pressed (so an app can take presses in order with keys
+    /// and text); none for others.
     /// Same length as `events`, or empty in frames built by hand.
     targets: []const Id = &.{},
     /// IDs of the widgets being built, innermost last (`pushId`).
@@ -656,7 +658,9 @@ test "interact routes events to the widget's region from the last frame" {
     f = try ui.begin(100, 100, 1);
     const i = try f.interact(widgetId(&f, 0), rect, .{ .click = true, .scroll = true });
     try testing.expect(i.hovered and i.pressed and i.active);
-    try testing.expectEqualSlices(Id, &.{ .none, widgetId(&f, 0), .none }, f.targets);
+    // The press goes to the widget pressed, so the app can take it in
+    // order with the other events.
+    try testing.expectEqualSlices(Id, &.{ .none, widgetId(&f, 0), widgetId(&f, 0) }, f.targets);
 }
 
 test "run drives a headless window: injected clicks change what's drawn, then it closes" {

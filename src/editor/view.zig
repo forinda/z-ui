@@ -157,7 +157,12 @@ pub const View = struct {
         // nothing: its text event, right after it, is dropped. Text with
         // no key right before it (an input method's) always types.
         var took = false;
-        for (f.events) |e| {
+        // The text's click region. A press on it is taken here, in order
+        // with keys and text (a click then typing types at the click), and
+        // placed with last frame's geometry: what was drawn under the
+        // pointer, even if a wheel in this frame scrolled since.
+        const click_id = f.id(@src(), 0);
+        for (f.events, 0..) |e, ei| {
             const drop_text = took;
             took = false;
             switch (e) {
@@ -203,6 +208,10 @@ pub const View = struct {
                 },
                 .pointer_button => |p| if (p.pressed and p.button == .left) {
                     press_mods = v.mods;
+                    if (ei < f.targets.len and f.targets[ei] == click_id) {
+                        try v.press(f.arena, .{ .x = p.x, .y = p.y }, press_mods);
+                        moved = true;
+                    }
                 },
                 else => {},
             }
@@ -257,26 +266,14 @@ pub const View = struct {
         // Clicks on the text, registered before the scrollbars (which stay
         // on top). A press places the caret (Shift: extends, Alt: adds a
         // cursor); holding it and moving selects.
-        const click_id = f.id(@src(), 0);
         const click = try f.interact(click_id, text_view, .{ .click = true });
-        if (click.pressed) {
-            const at = try v.offsetAt(f.arena, click.pressed_at);
-            const sel = try v.editor.selectionsOf(Buffer.local);
-            if (press_mods.alt) {
-                try v.run(.{ .add_cursor_at = .{ .at = at } });
-                v.drag_from = null;
-            } else {
-                const tail = if (press_mods.shift) v.editor.buffer.offset(sel.list.items[0].tail) else at;
-                try v.run(.{ .select = .{ .tail = tail, .head = at } });
-                v.drag_from = tail;
-            }
-            moved = true;
-        } else if (click.active) {
+        // A press was taken with the events above; a held one drags.
+        if (click.active and !click.pressed) {
             if (v.drag_from) |from| if (f.pointer) |p| {
                 try v.run(.{ .select = .{ .tail = from, .head = try v.offsetAt(f.arena, p) } });
                 moved = true;
             };
-        } else v.drag_from = null;
+        } else if (!click.active) v.drag_from = null;
 
         if (moved) {
             try v.reveal(f.arena, scroll, &bounds, pad);
@@ -455,6 +452,21 @@ pub const View = struct {
             .control_left, .control_right => v.mods.ctrl = k.pressed,
             .alt_left, .alt_right => v.mods.alt = k.pressed,
             else => {},
+        }
+    }
+
+    /// A press on the text at `p`: places the caret (Shift: extends, Alt:
+    /// adds a cursor) and starts a drag.
+    fn press(v: *View, arena: std.mem.Allocator, p: zui.Event.Point, mods: zui.Mods) !void {
+        const at = try v.offsetAt(arena, p);
+        const sel = try v.editor.selectionsOf(Buffer.local);
+        if (mods.alt) {
+            try v.run(.{ .add_cursor_at = .{ .at = at } });
+            v.drag_from = null;
+        } else {
+            const tail = if (mods.shift) v.editor.buffer.offset(sel.list.items[0].tail) else at;
+            try v.run(.{ .select = .{ .tail = tail, .head = at } });
+            v.drag_from = tail;
         }
     }
 
@@ -1362,4 +1374,33 @@ test "a click on a cluster longer than the read budget lands on its edge" {
     h.click(h.at(0, 1));
     try h.frame();
     try std.testing.expectEqual(.{ 6001, 6001 }, h.range(0));
+}
+
+test "a click then typing in one frame types at the click" {
+    var h: Harness = undefined;
+    try h.init("a\nb\nc");
+    defer h.deinit();
+    h.click(h.at(1, 0)); // before "b"
+    h.w.inject(.{ .text = .init("Z") });
+    try h.frame();
+    const text = try h.contents();
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("a\nZb\nc", text);
+}
+
+test "a wheel then a click in one frame lands on the line drawn under the pointer" {
+    var text: [60]u8 = undefined;
+    for (0..30) |i| {
+        text[2 * i] = 'a' + @as(u8, @intCast(i % 26));
+        text[2 * i + 1] = '\n';
+    }
+    var h: Harness = undefined;
+    try h.init(&text);
+    defer h.deinit();
+    const p = h.at(1, 0); // line 1, as drawn
+    h.w.inject(.{ .pointer_enter = p });
+    h.w.inject(.{ .scroll = .{ .x = 0, .y = 1, .steps_y = 1, .source = .wheel } });
+    h.click(p);
+    try h.frame();
+    try std.testing.expectEqual(.{ 2, 2 }, h.range(0));
 }
