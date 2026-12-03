@@ -34,6 +34,20 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run swala").dependOn(&run.step);
 
+    // zui-mcp: the debug server as MCP tools, for agents (stdio). Linux
+    // only, as the debug server is.
+    if (target.result.os.tag == .linux) {
+        const mcp = b.addExecutable(.{
+            .name = "zui-mcp",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/ui/debug/mcp_main.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        b.installArtifact(mcp);
+    }
+
     const test_step = b.step("test", "Run tests");
     for ([_]*std.Build.Module{ zui, editor.root_module }) |m| {
         const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));
