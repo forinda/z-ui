@@ -5,12 +5,15 @@
 //! swala: the editor application, built on zui.
 //!
 //! For now: `swala <file>` shows the file read-only, with line numbers,
-//! in a window; the wheel or touchpad scrolls it.
+//! in a window; the wheel or touchpad scrolls it. The file is mapped, not
+//! read (`rope.Rope.fromFile`), so any size opens at once; line numbers
+//! show once its lines are counted in the background.
 
 const std = @import("std");
 const zui = @import("zui");
 const log = @import("log.zig");
 const lines = @import("lines.zig");
+const Rope = @import("rope.zig").Rope;
 
 /// Every message is compiled in; `log.logFn` filters at run time.
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = log.logFn };
@@ -33,22 +36,22 @@ const font_size = 14;
 const View = struct {
     /// Fallback chain, primary first; line metrics come from the primary.
     faces: []const zui.text.Face,
-    source: []const u8,
     lines: lines.Lines,
-    /// Columns of the widest line, for the horizontal scroll range.
+    /// Columns of the widest line, for the horizontal scroll range: of
+    /// the whole text when it is small enough to measure, otherwise of
+    /// the lines shown so far (the range grows as wider lines show).
     // ponytail: columns × the width of "0" is right for monospace text;
     // wide characters from fallback fonts (CJK, emoji) are wider, so the
     // end of such lines can be out of reach. Text layout (E4) will
     // measure lines.
     widest: usize,
 
-    fn init(gpa: std.mem.Allocator, faces: []const zui.text.Face, source: []const u8) !View {
-        const index = try lines.Lines.init(gpa, source);
-        return .{ .faces = faces, .source = source, .lines = index, .widest = index.widest(source) };
-    }
+    /// Texts up to this size are measured whole for `widest`.
+    const measured = 64 << 20;
 
-    fn deinit(v: *View, gpa: std.mem.Allocator) void {
-        v.lines.deinit(gpa);
+    fn init(gpa: std.mem.Allocator, faces: []const zui.text.Face, text: *const Rope) !View {
+        const widest = if (text.len() <= measured) try lines.widest(gpa, text) else 0;
+        return .{ .faces = faces, .lines = .init(text), .widest = widest };
     }
 
     fn build(v: *View, f: *zui.Ui.Frame) !void {
@@ -61,6 +64,13 @@ const View = struct {
         const m = zui.text.lineMetrics(v.faces[0].font, size);
         const line_h = @ceil(m.height);
         const digit = zui.text.width(v.faces, "0", size);
+        // Until a big file's lines are counted, the count and line starts
+        // are estimates; frames keep coming so the numbers show once
+        // known.
+        // ponytail: a frame per refresh while counting (tens of seconds
+        // for tens of GB); a wakeup from the counting thread would do.
+        const known = v.lines.known();
+        if (!known) f.redraw = true;
         const count = v.lines.count();
         const digits: f32 = @floatFromInt(std.fmt.count("{d}", .{count}));
         const gutter_w = @round((digits + 2) * digit);
@@ -104,25 +114,39 @@ const View = struct {
         try f.beginNode(.{ .role = .window, .label = "swala", .bounds = l.rect(window) });
         try f.describe(.{ .role = .group, .label = "line numbers", .bounds = gutter_view });
         var shown_buf: [64]u8 = undefined;
-        const shown = if (range.end > range.first)
+        const shown = if (range.end <= range.first)
+            "no lines"
+        else if (known)
             std.fmt.bufPrint(&shown_buf, "lines {d}-{d} of {d}", .{ range.first + 1, range.end, count }) catch unreachable
         else
-            "no lines";
+            "counting lines";
         // The document holds its scrollbars (`scroll.bars` describes them).
         try f.beginNode(.{ .id = text_id, .role = .document, .label = "text", .value = shown, .bounds = text_view });
         const top = @round(pad + m.ascent - scroll.y);
         const text_x = text_view.x + digit - scroll.x;
-        for (range.first..range.end) |i| {
+        // Numbers only once known: an estimated line number is wrong.
+        if (known) for (range.first..range.end) |i| {
             const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
             var buf: [20]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
             const r = try f.textRun(v.faces, label, size);
             try zui.run.draw(&f.list, f.arena, r, gutter_view.x + gutter_view.w - digit - r.width, baseline, theme.line_number);
-        }
+        };
         try scroll.begin(f, text_view);
+        // Each line is read up to the last visible column: a column is at
+        // least one code point of at most 4 bytes (a tab, one byte, is at
+        // least one column), so 4 bytes a column always reach it.
+        const right = text_view.x + text_view.w;
+        const visible_columns: usize = if (digit > 0) @intFromFloat(std.math.clamp(@ceil((right - text_x) / digit), 0, 1 << 24)) else 0;
+        const cap = 4 * (visible_columns + 2);
+        var at: ?usize = if (range.end > range.first) v.lines.start(range.first) else null;
         for (range.first..range.end) |i| {
+            const start = at orelse break;
             const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
-            try v.drawLine(f, v.lines.line(v.source, i), text_x, baseline, size, digit, text_view.x, text_view.x + text_view.w);
+            const line = v.lines.text(start, try f.arena.alloc(u8, cap));
+            v.widest = @max(v.widest, lines.columns(line));
+            try v.drawLine(f, line, text_x, baseline, size, digit, text_view.x, right);
+            at = v.lines.next(start);
         }
         try scroll.end(f);
         try scroll.bars(f, text_id, bounds, theme.scrollbar);
@@ -186,11 +210,11 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
     const path = std.mem.span(args[1]);
-    const source = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch |e| {
+    var text = openFile(gpa, io, path) catch |e| {
         std.debug.print("swala: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         std.process.exit(1);
     };
-    defer gpa.free(source);
+    defer text.deinit();
 
     // $SWALA_FONT: fonts tried left to right per character, as family
     // names, .ttf/.ttc paths or `monospace`; the bundled mono font is
@@ -223,8 +247,7 @@ pub fn main(init: std.process.Init) !void {
     const faces = try gpa.alloc(zui.text.Face, loaded.fonts.items.len);
     defer gpa.free(faces);
     for (faces, loaded.fonts.items) |*face, *font| face.* = .{ .font = font, .id = try ui.glyphs.addFont(font.*) };
-    var view = try View.init(gpa, faces, source);
-    defer view.deinit(gpa);
+    var view = try View.init(gpa, faces, &text);
 
     var socket_buf: [108]u8 = undefined;
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
@@ -233,6 +256,13 @@ pub fn main(init: std.process.Init) !void {
     var window = try zui.wayland.Window.open(gpa, try zui.wayland.Connection.connect(socket), title);
     defer window.close();
     try ui.run(io, &window, &view, View.build);
+}
+
+/// The file at `path`, mapped; its lines are counted in the background.
+fn openFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Rope {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    return Rope.fromFile(gpa, io, file, .background);
 }
 
 test {
@@ -249,8 +279,9 @@ test "tabs stop at whole columns, whatever the fractional start" {
     var ui = zui.Ui.init(std.testing.allocator);
     defer ui.deinit();
     const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
-    var view = try View.init(std.testing.allocator, &faces, "");
-    defer view.deinit(std.testing.allocator);
+    var text = try Rope.init(std.testing.allocator, "");
+    defer text.deinit();
+    var view = try View.init(std.testing.allocator, &faces, &text);
     const digit = zui.text.width(&faces, "0", 14);
     // Sweep many fractional starts: float tab stops misplace a tab only
     // at a few of them (#48 review: 23 in 20 000).
@@ -270,8 +301,9 @@ test "only the visible columns of a long line are drawn" {
     var ui = zui.Ui.init(std.testing.allocator);
     defer ui.deinit();
     const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
-    var view = try View.init(std.testing.allocator, &faces, "");
-    defer view.deinit(std.testing.allocator);
+    var text = try Rope.init(std.testing.allocator, "");
+    defer text.deinit();
+    var view = try View.init(std.testing.allocator, &faces, &text);
     const digit = zui.text.width(&faces, "0", 14);
     var line: [10_000]u8 = undefined;
     for (&line, 0..) |*c, i| c.* = '0' + @as(u8, @intCast(i % 10));
@@ -285,9 +317,12 @@ test "only the visible columns of a long line are drawn" {
     try std.testing.expectApproxEqAbs(x + 5000 * digit, glyphs[0].glyph.x, 0.001);
 }
 
+/// An empty text: owns nothing, needs no deinit.
+const no_text: Rope = .{ .gpa = std.testing.allocator, .root = null };
+
 fn testView(ui: *zui.Ui, font: *const zui.Font, faces: *[1]zui.text.Face) !View {
     faces.* = .{.{ .font = font, .id = try ui.glyphs.addFont(font.*) }};
-    return View.init(std.testing.allocator, faces, "");
+    return View.init(std.testing.allocator, faces, &no_text);
 }
 
 /// x of every glyph drawLine emits.
@@ -306,7 +341,6 @@ test "non-ASCII segments are drawn whole: combining marks aren't columns" {
     defer ui.deinit();
     var faces: [1]zui.text.Face = undefined;
     var view = try testView(&ui, &font, &faces);
-    defer view.deinit(std.testing.allocator);
     const digit = zui.text.width(&faces, "0", 14);
     const e = "e\u{301}"; // e + combining acute: 2 code points, 1 wide
     const line = e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e; // 10 wide, 20 code points
@@ -321,7 +355,6 @@ test "a long non-ASCII line draws only what the view shows" {
     defer ui.deinit();
     var faces: [1]zui.text.Face = undefined;
     var view = try testView(&ui, &font, &faces);
-    defer view.deinit(std.testing.allocator);
     const digit = zui.text.width(&faces, "0", 14);
     var buf: [10_000]u8 = undefined; // é ×5000: one column, two bytes each
     for (0..5000) |i| buf[2 * i ..][0..2].* = "\u{e9}".*;
@@ -343,7 +376,6 @@ test "the last visible letter keeps its combining mark" {
     defer ui.deinit();
     var faces: [1]zui.text.Face = undefined;
     var view = try testView(&ui, &font, &faces);
-    defer view.deinit(std.testing.allocator);
     const digit = zui.text.width(&faces, "0", 14);
     // The right edge cuts the second e, then falls on its end: its accent
     // (zero advance, pen at the e's end) is drawn either way.
@@ -360,7 +392,6 @@ test "scrolling sideways moves text, never reflows it" {
     defer ui.deinit();
     var faces: [1]zui.text.Face = undefined;
     var view = try testView(&ui, &font, &faces);
-    defer view.deinit(std.testing.allocator);
     const digit = zui.text.width(&faces, "0", 14);
     // ASCII cut inside a segment before a tab; malformed bytes and a
     // combining mark in another segment.
@@ -384,7 +415,6 @@ test "a font without a digit width draws nothing and doesn't crash" {
     defer ui.deinit();
     var faces: [1]zui.text.Face = undefined;
     var view = try testView(&ui, &font, &faces);
-    defer view.deinit(std.testing.allocator);
     var f = try ui.begin(800, 100, 1);
     try view.drawLine(&f, "abc", -50, 20, 14, 0, 0, 800);
     try std.testing.expectEqual(0, f.list.commands.items.len);
@@ -398,8 +428,9 @@ test "swala runs headless: draws a file, and a scroll moves it" {
     const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
     // A full first line, then many empty ones to scroll through.
     const newlines: [200]u8 = @splat('\n');
-    var view = try View.init(gpa, &faces, "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMM" ++ newlines);
-    defer view.deinit(gpa);
+    var text = try Rope.init(gpa, "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMM" ++ newlines);
+    defer text.deinit();
+    var view = try View.init(gpa, &faces, &text);
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
     try ui.run(std.testing.io, &w, &view, View.build);
@@ -433,8 +464,9 @@ test "swala describes itself: window, line numbers, and which lines the text sho
     defer ui.deinit();
     const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
     const newlines: [99]u8 = @splat('\n');
-    var view = try View.init(gpa, &faces, "fn main() {}" ++ newlines);
-    defer view.deinit(gpa);
+    var text = try Rope.init(gpa, "fn main() {}" ++ newlines);
+    defer text.deinit();
+    var view = try View.init(gpa, &faces, &text);
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
     try ui.run(std.testing.io, &w, &view, View.build);
@@ -457,4 +489,36 @@ test "swala describes itself: window, line numbers, and which lines the text sho
     // Lines are 19 px (JetBrains Mono at 14 px), after 4 px of padding.
     try std.testing.expectEqualStrings("lines 18-24 of 100", ui.semantics[2].value);
     try std.testing.expect(ui.semantics[2].state.hovered);
+}
+
+test "before a big file's lines are counted, swala scrolls by estimate and shows no line numbers" {
+    const gpa = std.testing.allocator;
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    const newlines: [200]u8 = @splat('\n');
+    var text = try Rope.init(gpa, "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMM" ++ newlines);
+    defer text.deinit();
+    @import("rope.zig").forgetCounts(&text);
+    var view = try View.init(gpa, &faces, &text);
+    var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+    defer w.close();
+    try ui.run(std.testing.io, &w, &view, View.build);
+
+    try std.testing.expectEqualStrings("counting lines", ui.semantics[2].value);
+    const bg = zui.Bitmap.pack(theme.background);
+    try std.testing.expect(inkInTopRows(w.bitmap(), bg));
+    // No numbers in the gutter: an estimated number would be wrong.
+    const gutter = zui.Bitmap.pack(theme.gutter);
+    var y: i32 = 0;
+    while (y < 120) : (y += 1) {
+        var x: i32 = 0;
+        while (x < 20) : (x += 1) try std.testing.expectEqual(gutter, w.bitmap().get(x, y));
+    }
+
+    w.inject(.{ .pointer_enter = .{ .x = 150, .y = 60 } });
+    w.inject(.{ .scroll = .{ .x = 0, .y = 500 } });
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expect(!inkInTopRows(w.bitmap(), bg));
 }

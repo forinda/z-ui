@@ -102,11 +102,16 @@ const Range = struct { from: usize, to: usize };
 pub const Error = error{ OutOfMemory, InvalidEdit };
 
 pub fn init(gpa: std.mem.Allocator, replica: u16, text: []const u8) error{OutOfMemory}!Buffer {
-    return .{ .gpa = gpa, .text = try Rope.init(gpa, text), .replica = replica };
+    return fromRope(gpa, replica, try Rope.init(gpa, text));
+}
+
+/// A buffer over `text`, which it takes (a file's mapped rope, say).
+pub fn fromRope(gpa: std.mem.Allocator, replica: u16, text: Rope) Buffer {
+    return .{ .gpa = gpa, .text = text, .replica = replica };
 }
 
 pub fn deinit(b: *Buffer) void {
-    b.text.deinit(b.gpa);
+    b.text.deinit();
     for (b.log.items) |op| {
         b.gpa.free(op.removed);
         b.gpa.free(op.inserted);
@@ -131,8 +136,8 @@ pub fn len(b: *const Buffer) usize {
 }
 
 /// The text as it is now, shared: valid however the buffer changes after.
-pub fn snapshot(b: *const Buffer) error{OutOfMemory}!Rope {
-    return b.text.clone(b.gpa);
+pub fn snapshot(b: *const Buffer) Rope {
+    return b.text.clone();
 }
 
 /// Notes an op id seen from elsewhere (a remote peer), so this buffer's
@@ -333,7 +338,7 @@ fn apply(b: *Buffer, author: Author, edits: []const Edit, inverts: ?u32) error{O
         b.gpa.free(op.inserted);
     };
     var next: ?Rope = null;
-    errdefer if (next) |*r| r.deinit(b.gpa);
+    errdefer if (next) |*r| r.deinit();
     // Last to first, so each edit's offsets are still those it was given.
     var i = edits.len;
     while (i > 0) {
@@ -345,13 +350,13 @@ fn apply(b: *Buffer, author: Author, edits: []const Edit, inverts: ?u32) error{O
         const inserted = try b.gpa.dupe(u8, e.text);
         errdefer b.gpa.free(inserted);
         const replaced = try current.replace(b.gpa, e.from, e.to, e.text);
-        if (next) |*r| r.deinit(b.gpa);
+        if (next) |*r| r.deinit();
         next = replaced;
         ops[made] = .{ .id = .{ .replica = b.replica, .clock = b.clock + made + 1 }, .author = author, .group = g, .at = e.from, .removed = removed, .inserted = inserted };
         made += 1;
     }
 
-    b.text.deinit(b.gpa);
+    b.text.deinit();
     b.text = next.?;
     const first = b.log.items.len;
     for (ops) |op| {
@@ -562,8 +567,8 @@ test "undo refuses when someone else changed that text since" {
 test "a snapshot keeps the text it was taken at" {
     var b = try Buffer.init(testing.allocator, 0, "v1");
     defer b.deinit();
-    var snap = try b.snapshot();
-    defer snap.deinit(testing.allocator);
+    var snap = b.snapshot();
+    defer snap.deinit();
     try b.edit(local, &.{.{ .from = 1, .to = 2, .text = "2" }});
     try testing.expectEqual('1', snap.byteAt(1));
     try testing.expectEqual('2', b.text.byteAt(1));

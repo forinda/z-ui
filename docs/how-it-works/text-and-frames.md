@@ -387,15 +387,17 @@ Each loaded font is added to `ui.glyphs`, and the resulting `Face` list is the f
   font.
 - The gutter is `digits + 2` columns wide, where `digits` is the number of digits of the last line number. Line
   numbers are right-aligned one column before the gutter's edge; text starts one column after it.
-- Two `rect` commands paint the background and the gutter, then each line adds glyph commands for its number and its
-  text. Lines are split on `\n`, a trailing `\r` is trimmed, and the loop stops at the first line below the window.
-  There is no scrolling yet.
+- Two `rect` commands paint the background and the gutter, then each visible line adds glyph commands for its number
+  and its text. Lines come from the file's rope through `lines.Lines` (line endings left out); only the visible lines
+  are read, each only up to the last visible column. Until a big file's lines are counted, line positions are
+  estimated and the gutter stays empty (see [editor core](editor-core.md#drawing-a-big-file)).
 
 `View.drawLine` expands tabs. It draws the text up to a tab with `zui.text.draw`, then moves the pen to the next
 multiple of `tab_width * column_w` (4 columns), measured from the start of the text.
 
-Finally `main` opens a Wayland window titled `<file> - swala` and calls `ui.run(&window, &view, View.build)`. swala
-never sets `redraw`, so after the first frame it only redraws on resize or scale change.
+Finally `main` maps the file (`Rope.fromFile`), opens a Wayland window titled `<file> - swala` and calls
+`ui.run(&window, &view, View.build)`. swala sets `redraw` only while lines are being counted, so the numbers show
+once known; otherwise it redraws on input, resize or scale change.
 
 ## Deliberate limits
 

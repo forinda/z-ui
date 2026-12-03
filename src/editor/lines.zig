@@ -3,8 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Virtualized lines: what swala needs to draw only the visible part of
-//! a file, however big. `Lines` indexes where each line starts, so the
-//! first visible line is found without walking the file; `visible` turns
+//! a file, however big. `Lines` finds lines in the rope: by number once
+//! its newlines are counted, by estimate (bytes per line at the file's
+//! start) until then, so a huge file scrolls while it is being counted.
+//! A line is read only as far as the view needs (`text`). `visible` turns
 //! a scroll offset into a range of lines.
 //!
 //! Columns count code points as zui's UTF-8 decoder sees them (one per
@@ -12,54 +14,75 @@
 
 const std = @import("std");
 const utf8 = @import("zui").utf8;
+const rope = @import("rope.zig");
+const Rope = rope.Rope;
 
 pub const tab_width = 4;
 
-/// Start offset of every line of a source text. Lines end at '\n'; a
-/// trailing "\r" is not part of the line.
+/// Bytes at the start of a text sampled for the bytes-per-line estimate.
+const sample = 64 << 10;
+
+/// Lines of a rope. Lines end at '\n'; a trailing "\r" is not part of the
+/// line.
 pub const Lines = struct {
-    starts: []u32,
+    rope: *const Rope,
+    /// Bytes per line at the text's start, for estimates.
+    per_line: usize,
 
-    /// Indexes `source` (at most 4 GiB).
-    pub fn init(gpa: std.mem.Allocator, source: []const u8) error{OutOfMemory}!Lines {
-        // swala reads at most 64 MiB, far below this.
-        // ponytail: 4 bytes per line; a 64 MiB file of newlines makes a
-        // 256 MiB index. Index in blocks if huge files matter.
-        std.debug.assert(source.len < std.math.maxInt(u32));
-        const starts = try gpa.alloc(u32, std.mem.count(u8, source, "\n") + 1);
-        starts[0] = 0;
-        var n: usize = 1;
-        for (source, 0..) |c, i| if (c == '\n') {
-            starts[n] = @intCast(i + 1);
-            n += 1;
-        };
-        return .{ .starts = starts };
+    pub fn init(r: *const Rope) Lines {
+        var buf: [sample]u8 = undefined;
+        const head = r.copy(0, &buf);
+        const newlines = std.mem.count(u8, head, "\n");
+        return .{ .rope = r, .per_line = @max(1, head.len / @max(1, newlines)) };
     }
 
-    pub fn deinit(l: *Lines, gpa: std.mem.Allocator) void {
-        gpa.free(l.starts);
+    /// Whether lines are counted: `count` and `start` are exact.
+    pub fn known(l: *const Lines) bool {
+        return l.rope.linesKnown();
     }
 
-    /// Columns of the widest line.
-    pub fn widest(l: *const Lines, source: []const u8) usize {
-        var most: usize = 0;
-        for (0..l.count()) |i| most = @max(most, columns(l.line(source, i)));
-        return most;
-    }
-
+    /// Number of lines, or an estimate until counted.
     pub fn count(l: *const Lines) usize {
-        return l.starts.len;
+        return l.rope.lineCount() orelse l.rope.len() / l.per_line + 1;
     }
 
-    /// Line `i` of `source` (the text `init` indexed), without its line
-    /// ending.
-    pub fn line(l: *const Lines, source: []const u8, i: usize) []const u8 {
-        const start = l.starts[i];
-        const end = if (i + 1 < l.starts.len) l.starts[i + 1] - 1 else source.len;
-        const text = source[start..end];
-        return if (std.mem.endsWith(u8, text, "\r")) text[0 .. text.len - 1] else text;
+    /// Where line `i` starts, or (until counted) the first line start at
+    /// or after the byte the estimate puts it at: scrolling down never
+    /// shows an earlier line. `len` past the last line.
+    pub fn start(l: *const Lines, i: usize) usize {
+        if (l.rope.lineStart(i)) |at| return at;
+        const at = @min(std.math.mul(usize, i, l.per_line) catch l.rope.len(), l.rope.len());
+        if (at == 0 or l.rope.byteAt(at - 1) == '\n') return at;
+        return l.rope.nextLineStart(at) orelse l.rope.len();
+    }
+
+    /// Start of the line after the one starting at `at`; null on the last.
+    pub fn next(l: *const Lines, at: usize) ?usize {
+        return l.rope.nextLineStart(at);
+    }
+
+    /// The line starting at `at`, without its ending, copied into `buf`:
+    /// cut at `buf.len` bytes when longer, so only what shows is read.
+    pub fn text(l: *const Lines, at: usize, buf: []u8) []const u8 {
+        const got = l.rope.copy(at, buf);
+        const end = std.mem.indexOfScalar(u8, got, '\n') orelse return got;
+        return if (end > 0 and got[end - 1] == '\r') got[0 .. end - 1] else got[0..end];
     }
 };
+
+/// Columns of the widest line of `r`, read whole (only for texts that fit
+/// in memory twice).
+pub fn widest(gpa: std.mem.Allocator, r: *const Rope) error{OutOfMemory}!usize {
+    const all = try r.dupe(gpa, 0, r.len());
+    defer gpa.free(all);
+    var most: usize = 0;
+    var it = std.mem.splitScalar(u8, all, '\n');
+    while (it.next()) |line| {
+        const text = if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line;
+        most = @max(most, columns(text));
+    }
+    return most;
+}
 
 /// Lines [first, end).
 pub const Range = struct { first: usize, end: usize };
@@ -86,33 +109,81 @@ pub fn columns(line: []const u8) usize {
 
 const testing = std.testing;
 
+/// Line i of `l`, as drawn: copied up to `cap` bytes.
+fn testLine(l: *const Lines, i: usize, buf: []u8) []const u8 {
+    return l.text(l.start(i), buf);
+}
+
 test "lines are found by index, without their line endings" {
-    const src = "ab\r\n\ncd\nlast";
-    var l = try Lines.init(testing.allocator, src);
-    defer l.deinit(testing.allocator);
+    var r = try Rope.init(testing.allocator, "ab\r\n\ncd\nlast");
+    defer r.deinit();
+    const l: Lines = .init(&r);
+    var buf: [64]u8 = undefined;
+    try testing.expect(l.known());
     try testing.expectEqual(4, l.count());
-    try testing.expectEqualStrings("ab", l.line(src, 0));
-    try testing.expectEqualStrings("", l.line(src, 1));
-    try testing.expectEqualStrings("cd", l.line(src, 2));
-    try testing.expectEqualStrings("last", l.line(src, 3));
+    try testing.expectEqualStrings("ab", testLine(&l, 0, &buf));
+    try testing.expectEqualStrings("", testLine(&l, 1, &buf));
+    try testing.expectEqualStrings("cd", testLine(&l, 2, &buf));
+    try testing.expectEqualStrings("last", testLine(&l, 3, &buf));
+    try testing.expectEqual(8, l.next(5));
+    try testing.expectEqual(null, l.next(8));
+}
+
+test "a line is read only as far as the buffer: a huge line costs what shows" {
+    var r = try Rope.init(testing.allocator, "abcdefgh\nz");
+    defer r.deinit();
+    const l: Lines = .init(&r);
+    var buf: [3]u8 = undefined;
+    try testing.expectEqualStrings("abc", l.text(0, &buf));
+    var buf2: [9]u8 = undefined;
+    try testing.expectEqualStrings("abcdefgh", l.text(0, &buf2)); // cut at the newline
 }
 
 test "widest line in columns, \\r ignored" {
-    const src = "ab\n\tcd\r\nxyz";
-    var l = try Lines.init(testing.allocator, src);
-    defer l.deinit(testing.allocator);
-    try testing.expectEqual(6, l.widest(src));
+    var r = try Rope.init(testing.allocator, "ab\n\tcd\r\nxyz");
+    defer r.deinit();
+    try testing.expectEqual(6, try widest(testing.allocator, &r));
 }
 
 test "a trailing newline makes one more, empty line; empty text is one line" {
-    var l = try Lines.init(testing.allocator, "a\n");
-    defer l.deinit(testing.allocator);
+    var r = try Rope.init(testing.allocator, "a\n");
+    defer r.deinit();
+    const l: Lines = .init(&r);
+    var buf: [8]u8 = undefined;
     try testing.expectEqual(2, l.count());
-    try testing.expectEqualStrings("", l.line("a\n", 1));
-    var e = try Lines.init(testing.allocator, "");
-    defer e.deinit(testing.allocator);
-    try testing.expectEqual(1, e.count());
-    try testing.expectEqualStrings("", e.line("", 0));
+    try testing.expectEqualStrings("", testLine(&l, 1, &buf));
+    var e = try Rope.init(testing.allocator, "");
+    defer e.deinit();
+    const le: Lines = .init(&e);
+    try testing.expectEqual(1, le.count());
+    try testing.expectEqualStrings("", testLine(&le, 0, &buf));
+}
+
+test "until lines are counted, counts and starts are estimated from bytes" {
+    // 100 lines of 10 bytes ("123456789\n").
+    var text: [1000]u8 = undefined;
+    for (&text, 0..) |*c, i| c.* = if (i % 10 == 9) '\n' else '1' + @as(u8, @intCast(i % 10));
+    var r = try Rope.init(testing.allocator, &text);
+    defer r.deinit();
+    rope.forgetCounts(&r); // as a mapped file is while its count runs
+    const l: Lines = .init(&r);
+    try testing.expect(!l.known());
+    // The estimate comes from the start of the text: 10 bytes a line.
+    try testing.expectEqual(101, l.count());
+    // A start is always a real line start, near where the estimate says.
+    try testing.expectEqual(500, l.start(50));
+    try testing.expectEqual(990, l.start(99));
+    try testing.expectEqual(1000, l.start(500)); // clamped to the end
+}
+
+test "an estimated line never starts inside an earlier line" {
+    // One long line, then short ones: the sample says 3 bytes a line.
+    var r = try Rope.init(testing.allocator, "MMMMMMMMMM\n\n\n\n\n");
+    defer r.deinit();
+    rope.forgetCounts(&r);
+    const l: Lines = .init(&r);
+    try testing.expectEqual(11, l.start(3)); // byte 9 is in line 0: the next start
+    try testing.expectEqual(12, l.start(4)); // byte 12 starts a line
 }
 
 test "visible lines stay within the count however many there are" {

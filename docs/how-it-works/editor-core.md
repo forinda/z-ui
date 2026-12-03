@@ -6,30 +6,53 @@ and uses nothing from zui but its pure text functions.
 
 | File | What |
 |---|---|
-| `src/editor/rope.zig` | `Rope`: immutable text in shared chunks; lines; `replace` returns a new rope |
+| `src/editor/rope.zig` | `Rope`: immutable balanced tree over owned or mapped text; lines; `replace` returns a new rope; `save` |
 | `src/editor/Buffer.zig` | `Buffer`: a rope plus the log of operations; anchors; undo/redo per author |
 | `src/editor/selection.zig` | `Selections`: cursors and selections (many at once) as anchors; moves, typing, deleting |
 | `src/editor/Editor.zig` | `Editor`: buffer, each author's selections, and `Command`s run by name |
 
 ## The rope
 
-A `Rope` is a list of chunks of at most `chunk_size` (1024) bytes, and two prefix sums: the byte offset where each
-chunk starts (`starts`) and the newlines before it (`newlines`). So:
+A file can be bigger than memory (a 56 GB SQL dump), so the rope never needs the whole text at once.
 
-- the chunk holding an offset is a binary search over `starts` (`chunkAt`);
-- `lineStart(n)` binary-searches `newlines` for the chunk holding the n-th newline, then scans that one chunk;
-- `lineOf(offset)` is the newlines before the offset's chunk plus those in the chunk up to it.
+**Leaves over backings.** A `Rope` is a balanced binary tree (AVL). Its leaves are slices of a *backing*: bytes the
+rope owns (typed or pasted text), or a file mapped read-only (`fromFile`, `mmap`). An opened file is one leaf over its
+mapping. Nothing is read until looked at, and the OS pages in only what is, so memory follows what is on screen and
+what was edited, not the file's size. (Windows reads the file whole for now.)
 
-A rope never changes. `replace(from, to, text)` builds a new one: the chunks before and after the edit are shared
-(their reference count goes up), and only the bytes around the edit (`head ++ text ++ tail`) become new chunks, split
-into nearly equal pieces. `clone` is a snapshot: the same chunks, its own lists. When the last rope using a chunk
-goes, the chunk is freed.
+**Sums in the nodes.** Every node knows its subtree's length in bytes, and its newlines once counted. An offset is
+found by walking down: go left if it falls in the left subtree's bytes, else right with the offset reduced. A line
+number is found the same way with newlines. Both are O(log n).
 
-Lines end at `\n`. `\r\n` is one ending: `lineEnd` stops before the `\r`, so a line's text never includes it.
+**Edits share.** A rope never changes. `replace(from, to, text)` splits the tree at `from` and `to` and joins the head,
+a new leaf for `text` and the tail. Splitting and joining build only the nodes on the path, O(log n), and rebalance
+with AVL rotations; everything else is shared, reference counted (nodes and backings). Two small owned leaves are
+merged when joined, so typing doesn't leave a leaf per key. `clone` is a snapshot: the same root.
 
-Limits (`ponytail:` in `rope.zig`): each edit copies the chunk list and the sums, O(chunks), well under a millisecond
-for a 64 MiB file. A balanced tree with summaries (Zed's SumTree) is the upgrade. Small chunks left by edits aren't
-merged.
+**Lines counted in the background.** Newlines are counted per 1 MiB block of a backing: at once for owned text, by a
+thread for a mapped file (tens of seconds for tens of GB). Until then the line-number queries (`lineCount`,
+`lineStart`, `lineOf`) return null. The local ones (`lineStartAt`, `lineEndAt`, `nextLineStart`) scan from an offset
+and always work, so selections never wait for a count: they find lines by scanning, never by number. A node's count,
+once known, is cached in it.
+
+Lines end at `\n`. `\r\n` is one ending: `lineEndAt` stops before the `\r`, so a line's text never includes it.
+
+**Saving** (`save`) writes leaf by leaf into a new temp file beside the original, then renames it over the original. A
+crash midway leaves the old file whole, and a mapping of the old file stays valid: the renamed-over file lives on while
+mapped.
+
+Limits (`ponytail:` in `rope.zig`): another program truncating a mapped file makes reads past its new end fault
+(SIGBUS); saving will check size and mtime first (#192). Scanning for a line's start or end is linear in the line's
+length.
+
+### Drawing a big file
+
+swala's view (`lines.zig`) asks the rope for lines by number once they're counted. Until then it estimates: bytes per
+line from the file's first 64 KiB give a line count (for the scroll range) and, for line i, the first line start at or
+after byte `i × bytes per line`. The gutter shows no numbers until they're known, and the document's description says
+"counting lines". Each visible line is read only up to the last visible column (4 bytes a column always reaches it),
+so a 1 GB line costs what shows. The widest line (the horizontal scroll range) is measured whole for files up to
+64 MiB; for bigger ones it is the widest line shown so far.
 
 ## Operations
 

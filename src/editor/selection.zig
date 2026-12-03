@@ -97,13 +97,12 @@ pub const Selections = struct {
                 .up, .down => blk: {
                     const col = sel.goal orelse try column(b, at);
                     goal = col;
-                    const line = b.text.lineOf(at);
-                    if (motion == .up and line == 0) break :blk 0;
-                    if (motion == .down and line + 1 >= b.text.lineCount()) break :blk b.len();
-                    break :blk try atColumn(b, if (motion == .up) line - 1 else line + 1, col);
+                    const line = (if (motion == .up) above(b, at) else below(b, at)) orelse
+                        break :blk if (motion == .up) 0 else b.len();
+                    break :blk try atColumn(b, line, col);
                 },
-                .line_start => b.text.lineStart(b.text.lineOf(at)),
-                .line_end => b.text.lineEnd(b.text.lineOf(at)),
+                .line_start => b.text.lineStartAt(at),
+                .line_end => b.text.lineEndAt(at),
                 .doc_start => 0,
                 .doc_end => b.len(),
             };
@@ -120,11 +119,9 @@ pub const Selections = struct {
         s.normalize(b);
         const edge = if (up) s.list.items[0] else s.list.items[s.list.items.len - 1];
         const at = b.offset(edge.head);
-        const line = b.text.lineOf(at);
-        if (up and line == 0) return;
-        if (!up and line + 1 >= b.text.lineCount()) return;
+        const line = (if (up) above(b, at) else below(b, at)) orelse return;
         const col = edge.goal orelse try column(b, at);
-        var sel = try cursor(b, try atColumn(b, if (up) line - 1 else line + 1, col));
+        var sel = try cursor(b, try atColumn(b, line, col));
         sel.goal = col;
         s.list.append(b.gpa, sel) catch |err| {
             drop(b, sel);
@@ -251,17 +248,33 @@ fn drop(b: *Buffer, sel: Selection) void {
     b.removeAnchor(sel.head);
 }
 
-/// The text of `line` (without its ending), in a new allocation.
-fn lineText(b: *const Buffer, line: usize) error{OutOfMemory}![]u8 {
-    return b.text.dupe(b.gpa, b.text.lineStart(line), b.text.lineEnd(line));
+// Lines are found by scanning from an offset, never by number: line
+// numbers wait for a big file's newlines to be counted, carets don't.
+
+/// Start of the line above `at`'s; null on the first line.
+fn above(b: *const Buffer, at: usize) ?usize {
+    const start = b.text.lineStartAt(at);
+    return if (start == 0) null else b.text.lineStartAt(start - 1);
+}
+
+/// Start of the line below `at`'s; null on the last line.
+fn below(b: *const Buffer, at: usize) ?usize {
+    return b.text.nextLineStart(at);
+}
+
+/// The text of the line starting at `start` (without its ending), in a
+/// new allocation.
+// ponytail: copies the whole line; a line of gigabytes (one-line JSON)
+// wants grapheme stepping over the rope in place.
+fn lineText(b: *const Buffer, start: usize) error{OutOfMemory}![]u8 {
+    return b.text.dupe(b.gpa, start, b.text.lineEndAt(start));
 }
 
 /// One grapheme left of `at`; from a line's start, the previous line's end.
 fn left(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
-    const line = b.text.lineOf(at);
-    const start = b.text.lineStart(line);
-    if (at <= start) return if (line == 0) 0 else b.text.lineEnd(line - 1);
-    const text = try lineText(b, line);
+    const start = b.text.lineStartAt(at);
+    if (at <= start) return if (start == 0) 0 else b.text.lineEndAt(start - 1);
+    const text = try lineText(b, start);
     defer b.gpa.free(text);
     var it: zui.grapheme.Iterator = .{ .bytes = text };
     var last: usize = 0;
@@ -274,11 +287,10 @@ fn left(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
 
 /// One grapheme right of `at`; from a line's end, the next line's start.
 fn right(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
-    const line = b.text.lineOf(at);
-    const start = b.text.lineStart(line);
-    const end = b.text.lineEnd(line);
-    if (at >= end) return if (line + 1 >= b.text.lineCount()) b.len() else b.text.lineStart(line + 1);
-    const text = try lineText(b, line);
+    const start = b.text.lineStartAt(at);
+    const end = b.text.lineEndAt(at);
+    if (at >= end) return b.text.nextLineStart(at) orelse b.len();
+    const text = try lineText(b, start);
     defer b.gpa.free(text);
     var it: zui.grapheme.Iterator = .{ .bytes = text };
     while (it.next()) |_| if (it.i > at - start) return start + it.i;
@@ -287,17 +299,16 @@ fn right(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
 
 /// The column `at` is in: graphemes and tabs before it on its line.
 fn column(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
-    const line = b.text.lineOf(at);
-    const start = b.text.lineStart(line);
-    const text = try lineText(b, line);
+    const start = b.text.lineStartAt(at);
+    const text = try lineText(b, start);
     defer b.gpa.free(text);
     return columns(text[0..@min(text.len, at - start)]);
 }
 
-/// The place on `line` nearest column `col` without passing it.
-fn atColumn(b: *const Buffer, line: usize, col: usize) error{OutOfMemory}!usize {
-    const start = b.text.lineStart(line);
-    const text = try lineText(b, line);
+/// The place on the line starting at `start` nearest column `col` without
+/// passing it.
+fn atColumn(b: *const Buffer, start: usize, col: usize) error{OutOfMemory}!usize {
+    const text = try lineText(b, start);
     defer b.gpa.free(text);
     var it: zui.grapheme.Iterator = .{ .bytes = text };
     var n: usize = 0;
