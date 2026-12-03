@@ -371,7 +371,7 @@ fn apply(b: *Buffer, author: Author, edits: []const Edit, inverts: ?u32) error{O
         errdefer b.gpa.free(removed);
         const inserted = try b.gpa.dupe(u8, e.text);
         errdefer b.gpa.free(inserted);
-        const replaced = try current.replace(b.gpa, e.from, e.to, e.text);
+        const replaced = try current.replace(e.from, e.to, e.text);
         if (next) |*r| r.deinit();
         next = replaced;
         ops[made] = .{ .id = .{ .replica = b.replica, .clock = b.clock + made + 1 }, .author = author, .group = g, .at = e.from, .removed = removed, .inserted = inserted };

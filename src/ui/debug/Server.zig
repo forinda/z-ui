@@ -150,18 +150,26 @@ pub fn deinit(s: *Server) void {
 }
 
 /// Accepts connections and handles the requests that came in: input goes
-/// into `window` (`inject`), `tree` reads `nodes`. True when something
-/// asks for a frame (input injected, a screenshot wanted).
-pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node) error{OutOfMemory}!bool {
+/// into `window` (`inject`), `tree` reads `nodes`. `queued` is how many
+/// events the app holds already, not yet in a frame: input waits while
+/// the two queues lack room for it. True when something asks for a frame
+/// (input injected, a screenshot wanted).
+pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, queued: usize) error{OutOfMemory}!bool {
     s.accept();
     var redraw = false;
     clients: for (&s.clients, 0..) |*slot, i| {
         if (slot.* == null) continue;
-        if (!slot.*.?.eof and !try s.read(slot)) continue;
+        if (slot.*.?.eof) {
+            // Gone altogether, not just done sending: nobody reads replies.
+            if (hungUp(slot.*.?.fd)) {
+                s.drop(slot);
+                continue;
+            }
+        } else if (!try s.read(slot)) continue;
         // Every complete line is a request; one waiting holds the rest
         // back, as does a queue without room for another's input.
         var done: usize = 0;
-        while (!s.isWaiting(i) and roomFor(window)) {
+        while (!s.isWaiting(i) and roomFor(window, queued)) {
             const c = &slot.*.?;
             const end = std.mem.indexOfScalarPos(u8, c.buf.items, done, '\n') orelse break;
             const line = std.mem.trim(u8, c.buf.items[done..end], " \t\r");
@@ -186,13 +194,24 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node) error{Ou
     return redraw;
 }
 
-/// Whether requests are ready to handle without waiting for the socket:
-/// lines held back while the queue was full or a request waited, or a
+/// Whether requests can be handled without waiting for the socket:
+/// lines held back while the queues were full or a request waited, or a
 /// closed client to let go. `poll` again before blocking.
-pub fn pending(s: *const Server) bool {
+pub fn pending(s: *const Server, window: anytype, queued: usize) bool {
     for (s.clients, 0..) |slot, i| if (slot) |c| {
         if (s.isWaiting(i)) continue;
-        if (c.eof or std.mem.indexOfScalar(u8, c.buf.items, '\n') != null) return true;
+        if (c.eof) return true;
+        if (std.mem.indexOfScalar(u8, c.buf.items, '\n') != null and roomFor(window, queued)) return true;
+    };
+    return false;
+}
+
+/// Whether requests wait for room in the queues: the app must take its
+/// events (build a frame) before they can run.
+pub fn starved(s: *const Server, window: anytype, queued: usize) bool {
+    if (roomFor(window, queued)) return false;
+    for (s.clients, 0..) |slot, i| if (slot) |c| {
+        if (!s.isWaiting(i) and std.mem.indexOfScalar(u8, c.buf.items, '\n') != null) return true;
     };
     return false;
 }
@@ -208,9 +227,18 @@ fn isWaiting(s: *const Server, client: usize) bool {
     return false;
 }
 
-fn roomFor(window: anytype) bool {
+/// Whether the window's queue, and the app's after it (`queued` held),
+/// both have room for a request's events.
+fn roomFor(window: anytype, queued: usize) bool {
     const Queue = @TypeOf(window.events);
-    return Queue.capacity - window.events.len >= max_events;
+    return Queue.capacity -| (window.events.len + queued) >= max_events;
+}
+
+/// Whether the other end closed the connection altogether.
+fn hungUp(fd: linux.fd_t) bool {
+    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
+    if (linux.poll(&pfd, 1, 0) != 1) return false;
+    return pfd[0].revents & (linux.POLL.HUP | linux.POLL.ERR) != 0;
 }
 
 /// Answers the `screenshot`s waiting: `draw` renders the frame just built
@@ -324,7 +352,10 @@ fn read(s: *Server, slot: *?Client) error{OutOfMemory}!bool {
                     // A last request without a newline still counts.
                     if (c.buf.items.len > 0 and c.buf.items[c.buf.items.len - 1] != '\n') try c.buf.append(s.gpa, '\n');
                     c.eof = true;
-                    _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_DEL, c.fd, null); // readable for good now
+                    // Readable for good now: watch only for a full hang-up
+                    // (epoll reports it whatever the mask).
+                    var ev: linux.epoll_event = .{ .events = 0, .data = .{ .fd = c.fd } };
+                    _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_MOD, c.fd, &ev);
                     return true;
                 }
                 try c.buf.appendSlice(s.gpa, buf[0..rc]);

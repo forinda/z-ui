@@ -138,8 +138,11 @@ pub const Frame = struct {
 
     /// Puts `text` on the clipboard. A platform failure is logged, not
     /// returned: copying is never worth stopping the app for.
-    pub fn copy(f: *Frame, text: []const u8) error{OutOfMemory}!void {
-        if (f.clipboard) |c| try c.set(c.window, text);
+    /// Whether the clipboard took it: false without one, or when the
+    /// platform refused (logged). Cut deletes only after a true.
+    pub fn copy(f: *Frame, text: []const u8) error{OutOfMemory}!bool {
+        const c = f.clipboard orelse return false;
+        return c.set(c.window, text);
     }
 
     /// The clipboard's text (in the frame's arena), or null when it has
@@ -276,7 +279,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         window.watch_fd = d.epoll; // a request wakes the loop
     };
     while (true) {
-        if (ui.debug) |d| if (try d.poll(window, ui.semantics)) {
+        if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.pending.len)) {
             dirty = true;
             built_hidden = false;
         };
@@ -357,11 +360,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 ui.glyphs.hits - hits, ui.glyphs.misses - misses,
             });
             dirty = f.redraw;
-        } else if (dirty) if (ui.debug) |d| if (d.wantsFrame() and !built_hidden) {
+        } else if (dirty) if (ui.debug) |d| if ((d.wantsFrame() and !built_hidden) or d.starved(window, ui.pending.len)) {
             // Compositors send no frame callbacks to hidden windows
-            // (minimized, another workspace): a screenshot or wait_idle
-            // would wait forever. Build the frame off screen for them; the
-            // window shows its own once it can draw (`dirty` stays).
+            // (minimized, another workspace): a screenshot or wait_idle,
+            // or input waiting for the app to take its events, would wait
+            // forever. Build the frame off screen for them; the window
+            // shows its own once it can draw (`dirty` stays).
             const size = window.reported_size;
             var f = try ui.begin(@floatFromInt(size.width), @floatFromInt(size.height), size.scale);
             f.focused = focused;
@@ -377,7 +381,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             var busy = false;
             if (ui.debug) |d| {
                 if (!dirty or built_hidden) try d.idle();
-                busy = d.pending(); // requests held back: handle them first
+                busy = d.pending(window, ui.pending.len); // requests held back: handle them first
             }
             if (!busy) _ = try window.wait(null);
         }
@@ -388,7 +392,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
 /// (`setClipboard`, `readClipboard`) with platform errors logged.
 pub const Clipboard = struct {
     window: *anyopaque,
-    set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!void,
+    set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!bool,
     read: *const fn (*anyopaque, std.mem.Allocator) error{OutOfMemory}!?[]u8,
 
     /// The clipboard of `window`, or null when its backend has none.
@@ -396,12 +400,14 @@ pub const Clipboard = struct {
         const W = @TypeOf(window.*);
         if (!@hasDecl(W, "setClipboard")) return null;
         const S = struct {
-            fn set(ptr: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+            fn set(ptr: *anyopaque, text: []const u8) error{OutOfMemory}!bool {
                 const w: *W = @ptrCast(@alignCast(ptr));
                 w.setClipboard(text) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     std.log.scoped(.core).warn("copy failed: {t}", .{err});
+                    return false;
                 };
+                return true;
             }
             fn read(ptr: *anyopaque, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
                 const w: *W = @ptrCast(@alignCast(ptr));
@@ -783,17 +789,17 @@ test "frames say whether the window is focused, and a change of focus redraws" {
     defer ui.deinit();
     const App = struct {
         seen: std.ArrayList(bool) = .empty,
+        w: *Headless,
         fn build(app: *@This(), f: *Frame) !void {
             for (f.events) |e| if (e == .close) return;
             try app.seen.append(testing.allocator, f.focused);
+            app.w.activated = false; // focus goes, with no event (as a configure)
         }
     };
-    var app: App = .{};
+    var app: App = .{ .w = &w };
     defer app.seen.deinit(testing.allocator);
-    try ui.run(std.testing.io, &w, &app, App.build);
-    w.activated = false;
-    w.advance(16);
-    try ui.run(std.testing.io, &w, &app, App.build);
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, App.build); // one run sees the change
     try testing.expectEqualSlices(bool, &.{ true, false }, app.seen.items);
 }
 
@@ -839,7 +845,7 @@ test "a frame copies to the window's clipboard and pastes from it" {
             app.frames += 1;
             app.pasted_len = if (got) |g| g.len else null;
             if (got) |g| @memcpy(app.pasted[0..g.len], g);
-            try f.copy("copied");
+            try testing.expect(try f.copy("copied"));
         }
     };
     var app: App = .{};
@@ -875,4 +881,18 @@ test "a frame's text area goes to the window, only when it changes" {
     w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(null, w.text_area);
+}
+
+test "copy says whether the clipboard took the text" {
+    const Refusing = struct {
+        pub fn setClipboard(_: *@This(), _: []const u8) error{BrokenPipe}!void {
+            return error.BrokenPipe;
+        }
+        pub fn readClipboard(_: *@This(), _: std.mem.Allocator) error{BrokenPipe}!?[]u8 {
+            return null;
+        }
+    };
+    var w: Refusing = .{};
+    const c = Clipboard.of(&w).?;
+    try testing.expect(!try c.set(c.window, "text"));
 }

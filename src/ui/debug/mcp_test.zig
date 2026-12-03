@@ -186,3 +186,38 @@ test "ids are strings or integers; deep nesting is refused, not a crash" {
     try deep.appendSlice(arena, "}}}");
     try testing.expectEqual(-32602, (try handle(arena, &fake, deep.items)).?.object.get("error").?.object.get("code").?.integer);
 }
+
+test "wide arguments are not mistaken for deep ones" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    var line: std.ArrayList(u8) = .empty;
+    try line.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"type\",\"arguments\":{\"text\":\"x\",\"extra\":[");
+    for (0..500) |i| try line.print(arena, "{s}{{\"a\":[1]}}", .{if (i > 0) "," else ""});
+    try line.appendSlice(arena, "]}}}");
+    const r = (try handle(arena, &fake, line.items)).?;
+    try testing.expect(r.object.get("result") != null);
+}
+
+test "a debug server that stops reading times out the call, sending included" {
+    const linux = std.os.linux;
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/zui-mcp-test-{d}-deaf.sock", .{linux.getpid()}, 0);
+    _ = linux.unlink(path);
+    defer _ = linux.unlink(path);
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[0..path.len], path);
+    const listener: linux.fd_t = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    defer _ = linux.close(listener);
+    try testing.expectEqual(0, linux.bind(listener, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)));
+    try testing.expectEqual(0, linux.listen(listener, 4)); // never accepts, never reads
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const big = try arena.alloc(u8, 4 << 20); // more than the socket buffers hold
+    @memset(big, 'a');
+    var socket: mcp.Socket = .{ .path = path, .timeout_ms = 200 };
+    try testing.expectError(error.TimedOut, socket.call(arena, "type", try std.fmt.allocPrint(arena, "{{\"text\":\"{s}\"}}", .{big})));
+}

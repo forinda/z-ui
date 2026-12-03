@@ -390,8 +390,8 @@ pub const View = struct {
     fn copy(v: *View, f: *zui.Ui.Frame, cut: bool) !void {
         const text = try v.editor.selectedText(Editor.Buffer.local, f.arena);
         if (text.len == 0) return;
-        try f.copy(text);
-        if (cut) try v.run(.{ .insert = .{ .text = "" } });
+        // A cut keeps the text when it couldn't be copied.
+        if (try f.copy(text) and cut) try v.run(.{ .insert = .{ .text = "" } });
     }
 
     fn save(v: *View) void {

@@ -143,10 +143,11 @@ pub const TextInput = struct {
             },
             op.done => {
                 _ = try r.uint(); // serial: we apply every batch
-                // The preedit goes first (committed text replaces it), and
-                // only when it changed.
+                // The preedit goes first (committed text replaces it),
+                // when it changed or text comes: apps tell the input
+                // method's text from a key's by the preedit event before it.
                 const preedit = ti.pending.preedit orelse Event.Preedit{};
-                if (!std.meta.eql(preedit, ti.shown)) events.push(.{ .preedit = preedit });
+                if (!std.meta.eql(preedit, ti.shown) or ti.pending.commit.items.len > 0) events.push(.{ .preedit = preedit });
                 ti.shown = preedit;
                 events.pushText(ti.pending.commit.items);
                 ti.pending.preedit = null;

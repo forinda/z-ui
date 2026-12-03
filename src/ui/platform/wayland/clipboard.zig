@@ -166,6 +166,9 @@ pub const Clipboard = struct {
                     // then, else it is someone else's.
                     if (cb.selection != 0 and cb.selection != id) cb.forget(c, cb.selection);
                     cb.selection = if (cb.find(id) != null) id else 0;
+                    // Text copied only here (no source: before any input)
+                    // gives way to a selection someone else made.
+                    if (cb.source == 0 and cb.selection != 0) cb.dropSource(c);
                 },
                 else => {},
             }

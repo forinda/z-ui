@@ -391,7 +391,10 @@ pub const Rope = struct {
 
     /// A new rope with `from`..`to` replaced by `text`, sharing all but the
     /// O(log n) nodes on the edit's path with `r`, which is unchanged.
-    pub fn replace(r: *const Rope, gpa: std.mem.Allocator, from: usize, to: usize, text: []const u8) error{OutOfMemory}!Rope {
+    /// Allocates with `r`'s allocator: shared nodes are freed by whichever
+    /// rope lets go of them last.
+    pub fn replace(r: *const Rope, from: usize, to: usize, text: []const u8) error{OutOfMemory}!Rope {
+        const gpa = r.gpa;
         std.debug.assert(from <= to and to <= r.len());
         const head, const rest = try split(gpa, r.root, from);
         defer if (rest) |n| release(gpa, n);
@@ -444,9 +447,16 @@ pub const Rope = struct {
         // auto_da_alloc).
         if (options.permissions) |p| try file.file.setPermissions(io, p);
         try file.file.sync(io);
-        const stat = try file.file.stat(io);
+        // Windows opens the temp file write-only, which can't be asked
+        // for its stat: ask the path once it is in place.
+        // ponytail: there, a stat failing after the rename reports a
+        // failed save of a file that was saved.
+        const stat: ?std.Io.File.Stat = file.file.stat(io) catch |err| switch (err) {
+            error.AccessDenied => null,
+            else => |e| return e,
+        };
         try file.replace(io);
-        return stat;
+        return stat orelse try dir.statFile(io, sub_path, .{});
     }
 };
 
@@ -668,7 +678,7 @@ test "lines: starts, ends without \\r\\n, and the line of an offset" {
 test "replace returns a new rope and leaves the old one as it was" {
     var r = try Rope.init(testing.allocator, "hello world");
     defer r.deinit();
-    var r2 = try r.replace(testing.allocator, 6, 11, "rope\nlines");
+    var r2 = try r.replace(6, 11, "rope\nlines");
     defer r2.deinit();
     const a = try testText(&r);
     defer testing.allocator.free(a);
@@ -687,14 +697,14 @@ test "an edit shares what it doesn't touch, and builds O(log n) nodes" {
     var big: [2000]u8 = undefined;
     @memset(&big, 'x');
     for (0..64) |i| {
-        const next = try r.replace(testing.allocator, r.len(), r.len(), big[0 .. 1500 + i]);
+        const next = try r.replace(r.len(), r.len(), big[0 .. 1500 + i]);
         r.deinit();
         r = next;
     }
     try expectValid(r.root);
     var snap = r.clone();
     defer snap.deinit();
-    var r2 = try r.replace(testing.allocator, 50_000, 50_001, "y");
+    var r2 = try r.replace(50_000, 50_001, "y");
     defer r2.deinit();
     try expectValid(r2.root);
     // Nodes of r2 that aren't r's: those on the edit's path.
@@ -723,7 +733,7 @@ test "typing one byte at a time doesn't leave one leaf per byte" {
     var r = try Rope.init(testing.allocator, "");
     defer r.deinit();
     for (0..3000) |i| {
-        const next = try r.replace(testing.allocator, i, i, "k");
+        const next = try r.replace(i, i, "k");
         r.deinit();
         r = next;
     }
@@ -755,7 +765,7 @@ test "random edits agree with a plain byte array" {
         const n = rand.uintAtMost(usize, if (rand.boolean()) 5 else insert.len);
         for (insert[0..n]) |*c| c.* = if (rand.uintLessThan(u8, 10) == 0) '\n' else 'a' + rand.uintLessThan(u8, 26);
         try want.replaceRange(testing.allocator, from, to - from, insert[0..n]);
-        const next = try r.replace(testing.allocator, from, to, insert[0..n]);
+        const next = try r.replace(from, to, insert[0..n]);
         r.deinit();
         r = next;
 
@@ -784,9 +794,9 @@ test "running out of memory in replace leaks nothing and keeps the rope" {
         fn f(gpa: std.mem.Allocator) !void {
             var r = try Rope.init(gpa, "one\ntwo\nthree\n");
             defer r.deinit();
-            var r2 = try r.replace(gpa, 4, 7, "2");
+            var r2 = try r.replace(4, 7, "2");
             defer r2.deinit();
-            var r3 = try r2.replace(gpa, 0, 0, "zero\n");
+            var r3 = try r2.replace(0, 0, "zero\n");
             defer r3.deinit();
             try testing.expectEqual(5, r3.lineCount());
         }
@@ -820,7 +830,7 @@ test "a file is mapped, not read: one leaf over it, lines counted per block" {
     try testing.expectEqual(line * 97, r.lineStart(line));
     try testing.expectEqual(line, r.lineOf(line * 97 + 5));
     // An edit in the middle shares the mapping on both sides.
-    var r2 = try r.replace(testing.allocator, block_size, block_size + 10, "EDIT\n");
+    var r2 = try r.replace(block_size, block_size + 10, "EDIT\n");
     defer r2.deinit();
     try testing.expectEqual(std.mem.count(u8, text, "\n") + 1 - std.mem.count(u8, text[block_size..][0..10], "\n") + 1, r2.lineCount());
     try testing.expectEqual('E', r2.byteAt(block_size));
@@ -868,7 +878,7 @@ test "save writes the text to a temp file and renames it over the original" {
     var r = try Rope.fromFile(testing.allocator, testing.io, file, .now);
     defer r.deinit();
     file.close(testing.io);
-    var r2 = try r.replace(testing.allocator, 4, 7, "2");
+    var r2 = try r.replace(4, 7, "2");
     defer r2.deinit();
     _ = try r2.save(testing.io, tmp.dir, "f", .{});
     var buf: [64]u8 = undefined;
@@ -904,7 +914,7 @@ test "a multi-GB file opens with memory for its block counts only" {
     var end: [9]u8 = undefined;
     try testing.expectEqualStrings("last line", r.copy(size - 9, &end));
     // An edit at the end shares the mapping: memory stays small.
-    var r2 = try r.replace(counting.allocator(), size - 4, size, "LINE");
+    var r2 = try r.replace(size - 4, size, "LINE");
     defer r2.deinit();
     try testing.expect(counting.allocated_bytes < 64 << 10);
 }

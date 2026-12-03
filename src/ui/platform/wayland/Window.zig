@@ -2072,6 +2072,17 @@ test "copying before any input keeps the text in the window: no selection withou
     const own = (try w.readClipboard(testing.allocator)).?;
     defer testing.allocator.free(own);
     try testing.expectEqualStrings("early", own);
+
+    // Another client's selection replaces it.
+    f.paste_text = "from elsewhere";
+    const offer: u32 = 0xff00_0001;
+    try f.server.request(f.data_device_id, 0, .{offer});
+    try f.server.request(offer, 0, .{"text/plain;charset=utf-8"});
+    try f.server.request(f.data_device_id, 5, .{offer});
+    try w.roundtrip(&globals);
+    const got = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("from elsewhere", got);
     w.close();
     f.join();
 }
@@ -2165,7 +2176,7 @@ test "leaving and entering again re-enables text input" {
     f.join();
 }
 
-test "an input method batch that changes nothing queues nothing; a second commit replaces the first" {
+test "an input method batch that changes nothing queues nothing; a commit comes after a preedit, replacing an earlier one" {
     var f: Fake = undefined;
     var w = try imeWindow(&f);
     var globals: Globals = .{};
@@ -2180,7 +2191,10 @@ test "an input method batch that changes nothing queues nothing; a second commit
     try f.server.request(ti, 3, .{"second"});
     try f.server.request(ti, 5, .{@as(u32, 1)});
     try w.roundtrip(&globals);
-    try testing.expectEqualStrings("second", nextOf(&w, .text).?.slice());
+    // Committed text comes after a preedit event, even an unchanged one:
+    // it marks the text as the input method's, not a key's.
+    try testing.expectEqual(0, w.nextEvent().?.preedit.len);
+    try testing.expectEqualStrings("second", w.nextEvent().?.text.slice());
     try testing.expectEqual(null, w.nextEvent());
     w.close();
     f.join();

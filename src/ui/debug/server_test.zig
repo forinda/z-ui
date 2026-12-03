@@ -21,8 +21,11 @@ const App = struct {
     typed_len: usize = 0,
     keys: u32 = 0,
     scrolls: u32 = 0,
+    /// Always another frame: never idle.
+    animate: bool = false,
 
     fn build(app: *App, f: *Ui.Frame) !void {
+        if (app.animate) f.redraw = true;
         const id = f.id(@src(), 0);
         try f.describe(.{ .id = id, .role = .button, .label = "OK", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
         if ((try f.interact(id, .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .click = true })).clicked) app.clicks += 1;
@@ -323,4 +326,36 @@ test "listen replaces only a stale socket: not a file, not a live server" {
     try s.init();
     defer s.deinit();
     try testing.expectError(error.AddressInUse, Server.listen(testing.allocator, s.path));
+}
+
+test "a client that hangs up while waiting gives its slot back" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    s.app.animate = true; // wait_idle never comes
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"wait_idle\"}");
+    try s.run();
+    _ = linux.close(s.client); // gave up (an MCP timeout)
+    s.client = -1;
+    try s.run();
+    for (s.server.clients) |c| try testing.expectEqual(null, c);
+}
+
+test "input past what the app's queue holds waits on a hidden window too" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try s.run();
+    s.w.frame_due = s.w.clock + 1_000_000; // hidden: no frame callback comes
+    var all: std.ArrayList(u8) = .empty;
+    for (0..150) |i| try all.print(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"key\",\"params\":{{\"key\":\"enter\",\"mods\":[\"ctrl\"]}}}}\n", .{i});
+    try all.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":150,\"method\":\"wait_idle\"}\n");
+    _ = linux.write(s.client, all.items.ptr, all.items.len);
+    try s.ui.run(testing.io, &s.w, &s.app, App.build); // the clock doesn't move
+    for (0..151) |_| _ = try s.reply(arena);
+    try testing.expectEqual(150, s.app.keys);
+    try testing.expectEqual(0, s.ui.pending.dropped);
 }

@@ -420,7 +420,8 @@ Each is marked in the code with a `ponytail:` comment naming the upgrade path.
 Other limits that are visible in the code but not marked:
 
 - Linux only: raw syscalls from `std.os.linux`.
-- One seat, one pointer, one keyboard. No touch, tablet or input method (IME comes with `text-input-v3`).
+- One seat, one pointer, one keyboard. No touch or tablet. Input methods only through `text-input-v3`, when the
+  compositor advertises `zwp_text_input_manager_v3`.
 - One window per connection.
 - `memfd_create`/`ftruncate`/`mmap` failures (`sys`): ENOMEM is `error.OutOfMemory`, anything else (EMFILE, …)
   `error.SystemResources`.

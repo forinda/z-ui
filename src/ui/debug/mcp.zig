@@ -126,36 +126,37 @@ pub fn handle(arena: std.mem.Allocator, line: []const u8, fwd: anytype) Forward.
 /// writer stops at 256 levels).
 const max_depth = 64;
 
-/// Whether `v` nests deeper than `max_depth` (walked without recursion).
+/// Whether `v` nests deeper than `max_depth` (walked without recursion:
+/// a stack of the containers open, each with its next child).
 fn tooDeep(v: std.json.Value) bool {
-    const Item = struct { v: std.json.Value, depth: usize };
-    var stack: [max_depth * 2]Item = undefined;
+    if (!isContainer(v)) return false;
+    const Open = struct { v: std.json.Value, next: usize };
+    var stack: [max_depth]Open = undefined;
+    stack[0] = .{ .v = v, .next = 0 };
     var len: usize = 1;
-    stack[0] = .{ .v = v, .depth = 0 };
-    var budget: usize = 1 << 20; // nodes looked at
     while (len > 0) {
-        len -= 1;
-        const it = stack[len];
-        if (it.depth > max_depth) return true;
-        budget -|= 1;
-        if (budget == 0) return true;
-        switch (it.v) {
-            .array => |a| for (a.items) |child| {
-                if (child != .array and child != .object) continue;
-                if (len == stack.len) return true;
-                stack[len] = .{ .v = child, .depth = it.depth + 1 };
-                len += 1;
-            },
-            .object => |o| for (o.values()) |child| {
-                if (child != .array and child != .object) continue;
-                if (len == stack.len) return true;
-                stack[len] = .{ .v = child, .depth = it.depth + 1 };
-                len += 1;
-            },
-            else => {},
+        const top = &stack[len - 1];
+        const children: []const std.json.Value = switch (top.v) {
+            .array => |a| a.items,
+            .object => |o| o.values(),
+            else => unreachable,
+        };
+        if (top.next == children.len) {
+            len -= 1;
+            continue;
         }
+        const child = children[top.next];
+        top.next += 1;
+        if (!isContainer(child)) continue;
+        if (len == stack.len) return true;
+        stack[len] = .{ .v = child, .next = 0 };
+        len += 1;
     }
     return false;
+}
+
+fn isContainer(v: std.json.Value) bool {
+    return v == .array or v == .object;
 }
 
 fn toolText(arena: std.mem.Allocator, text: []const u8, is_error: bool) error{OutOfMemory}![]const u8 {
@@ -180,8 +181,9 @@ pub const Socket = struct {
     path: []const u8,
     next_id: u64 = 1,
 
-    /// How long a call may take, in ms (wait_idle waits for the app).
-    const timeout_ms = 30_000;
+    /// How long a call may take, in ms, connecting and sending included
+    /// (wait_idle waits for the app).
+    timeout_ms: i64 = 30_000,
     /// Largest reply read (a 4K screenshot, base64).
     // ponytail: a screenshot is copied a few times on its way (PNG,
     // base64, JSON), ~250 MB at 4K: compress the PNG, or scale it down.
@@ -191,11 +193,19 @@ pub const Socket = struct {
         var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
         if (s.path.len >= addr.path.len) return error.DebugServerGone;
         @memcpy(addr.path[0..s.path.len], s.path);
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        // Non-blocking, so one deadline covers connecting, sending and
+        // reading: an app that stops reading can't hold the call.
+        const deadline = now() + s.timeout_ms;
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
         if (linux.errno(rc) != .SUCCESS) return error.DebugServerGone;
         const fd: linux.fd_t = @intCast(rc);
         defer _ = linux.close(fd);
-        if (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.DebugServerGone;
+        while (true) switch (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)))) {
+            .SUCCESS => break,
+            .INTR => {},
+            .AGAIN => try waitFor(fd, linux.POLL.OUT, deadline), // its backlog is full
+            else => return error.DebugServerGone,
+        };
 
         const id = s.next_id;
         s.next_id += 1;
@@ -206,13 +216,13 @@ pub const Socket = struct {
             switch (linux.errno(n)) {
                 .SUCCESS => done += n,
                 .INTR => {},
+                .AGAIN => try waitFor(fd, linux.POLL.OUT, deadline),
                 else => return error.DebugServerGone,
             }
         }
         // The reply: one line.
         var line: std.ArrayList(u8) = .empty;
         var buf: [64 << 10]u8 = undefined;
-        const deadline = now() + timeout_ms;
         while (std.mem.indexOfScalar(u8, line.items, '\n') == null) {
             if (line.items.len > max_reply) return error.BadReply;
             const left = deadline - now();
@@ -225,7 +235,7 @@ pub const Socket = struct {
             const n = linux.read(fd, &buf, buf.len);
             switch (linux.errno(n)) {
                 .SUCCESS => if (n == 0) return error.DebugServerGone else try line.appendSlice(arena, buf[0..n]),
-                .INTR => {},
+                .INTR, .AGAIN => {},
                 else => return error.DebugServerGone,
             }
         }
@@ -238,6 +248,21 @@ pub const Socket = struct {
         }
         if (reply.object.get("error")) |e| if (e == .object) if (e.object.get("message")) |m| if (m == .string) return .{ .failed = m.string };
         return error.BadReply;
+    }
+
+    /// Waits until `fd` is ready for `events`, or the deadline passes.
+    fn waitFor(fd: linux.fd_t, events: i16, deadline: i64) Forward.Error!void {
+        while (true) {
+            const left = deadline - now();
+            if (left <= 0) return error.TimedOut;
+            var pfd = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+            const ready = linux.poll(&pfd, 1, @intCast(@min(left, std.math.maxInt(i32))));
+            switch (linux.errno(ready)) {
+                .SUCCESS => if (ready > 0) return,
+                .INTR => {},
+                else => return error.DebugServerGone,
+            }
+        }
     }
 
     fn now() i64 {

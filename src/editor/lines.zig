@@ -85,13 +85,27 @@ pub const Lines = struct {
             try out.appendSlice(arena, piece);
             pos += piece.len;
             if (out.items.len >= check) {
-                if (clusters(out.items) >= width + 2) return out.items;
+                // Enough: cut a character the piece split (its rest is
+                // in the next piece, unread).
+                if (clusters(out.items) >= width + 2) return out.items[0..wholeScalars(out.items)];
                 check = 2 * out.items.len;
             }
         }
         return out.items;
     }
 };
+
+/// Length of `bytes` without a last UTF-8 sequence that is cut short.
+fn wholeScalars(bytes: []const u8) usize {
+    var back: usize = 1;
+    while (back <= @min(3, bytes.len)) : (back += 1) {
+        const b = bytes[bytes.len - back];
+        if (b & 0xc0 == 0x80) continue; // a continuation byte: look further back
+        const need = std.unicode.utf8ByteSequenceLength(b) catch return bytes.len; // malformed: as it is
+        return if (need > back) bytes.len - back else bytes.len;
+    }
+    return bytes.len;
+}
 
 fn clusters(bytes: []const u8) usize {
     var it: grapheme.Iterator = .{ .bytes = bytes };
@@ -108,7 +122,9 @@ pub fn widest(gpa: std.mem.Allocator, r: *const Rope) error{OutOfMemory}!usize {
     var most: usize = 0;
     var it = std.mem.splitScalar(u8, all, '\n');
     while (it.next()) |line| {
-        const text = if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line;
+        // "\r\n" ends a line; a "\r" at the very end is text, as `text` reads it.
+        const ended = it.index != null;
+        const text = if (ended and std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line;
         most = @max(most, columns(text));
     }
     return most;
@@ -298,4 +314,27 @@ test "a column maps back to the nearest place between characters" {
 
 test "a column never maps inside a grapheme cluster" {
     try testing.expectEqual(3, byteAtColumn("e\u{301}x", 1)); // after é, not between e and its accent
+}
+
+test "a long line cut for the view never ends inside a character" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendNTimes(arena, 'a', 4095);
+    for (0..10) |_| try text.appendSlice(arena, "é");
+    var r = try Rope.init(testing.allocator, text.items);
+    defer r.deinit();
+    const l: Lines = .init(&r);
+    const got = try l.text(arena, 0, 1022); // the first 4096 bytes are enough
+    try testing.expect(std.unicode.utf8ValidateSlice(got));
+}
+
+test "widest measures a last line's \\r as the view reads it (kept)" {
+    var r = try Rope.init(testing.allocator, "a\r");
+    defer r.deinit();
+    const l: Lines = .init(&r);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqual(columns(try l.text(arena_state.allocator(), 0, 80)), try widest(testing.allocator, &r));
 }

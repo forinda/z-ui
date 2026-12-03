@@ -26,6 +26,7 @@
 //! sizes are bounded.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const keys = @import("../key.zig");
 
@@ -79,14 +80,19 @@ pub const Table = struct {
     }
 
     /// Adds the sequences in Compose file `source`. `locale_file` is
-    /// what `include "%L"` reads (null skips it).
+    /// what `include "%L"` reads (null skips it), once: a file asking
+    /// again gets nothing more (each would reparse thousands of lines).
     pub fn parse(t: *Table, gpa: std.mem.Allocator, source: []const u8, locale_file: ?[]const u8) error{OutOfMemory}!void {
+        var locale = locale_file;
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (std.mem.startsWith(u8, line, "include")) {
                 const arg = std.mem.trim(u8, line["include".len..], " \t");
-                if (std.mem.startsWith(u8, arg, "\"%L\"")) if (locale_file) |l| try t.parse(gpa, l, null);
+                if (std.mem.startsWith(u8, arg, "\"%L\"")) if (locale) |l| {
+                    try t.parse(gpa, l, null);
+                    locale = null;
+                };
                 continue;
             }
             t.parseLine(gpa, line) catch |err| switch (err) {
@@ -283,6 +289,9 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
 /// The whole file at `path`, or null when it can't be read.
 // ponytail: blocking reads on first use of Compose (a few hundred KiB).
 fn readFile(gpa: std.mem.Allocator, path: [:0]const u8) error{OutOfMemory}!?[]u8 {
+    // Compose files are an X11/Wayland thing: elsewhere there are none
+    // (and these are Linux syscalls).
+    if (builtin.os.tag != .linux) return null;
     // Non-blocking: a FIFO with no writer reads as empty, never hangs.
     const rc = linux.open(path, .{ .CLOEXEC = true, .NONBLOCK = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
@@ -400,4 +409,16 @@ test "locale names find their Compose file through compose.dir" {
     try testing.expectEqualStrings("/usr/share/X11/locale/pt_BR.UTF-8/Compose", localeFileFrom(&buf, "pt_BR.UTF-8", dir).?);
     try testing.expectEqualStrings("/usr/share/X11/locale/en_US.UTF-8/Compose", localeFileFrom(&buf, "xx_YY.UTF-8", dir).?); // unlisted UTF-8
     try testing.expectEqual(null, localeFileFrom(&buf, "../../etc", dir));
+}
+
+test "the locale's file is included once, however often asked" {
+    const locale = "<Multi_key> <o> <c> : \"©\"\n<Multi_key> <e> <e> : \"ē\"\n";
+    var once: Table = .{};
+    defer once.deinit(testing.allocator);
+    try once.parse(testing.allocator, "include \"%L\"\n", locale);
+    var thrice: Table = .{};
+    defer thrice.deinit(testing.allocator);
+    try thrice.parse(testing.allocator, "include \"%L\"\ninclude \"%L\"\ninclude \"%L\"\n", locale);
+    try testing.expectEqual(once.text.items.len, thrice.text.items.len);
+    try testing.expectEqual(once.entries.items.len, thrice.entries.items.len);
 }
