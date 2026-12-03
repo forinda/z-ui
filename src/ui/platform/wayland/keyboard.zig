@@ -164,6 +164,8 @@ pub const Keyboard = struct {
                 kb.composing = null;
                 return;
             };
+            // No sequences (no Compose file found): the next key types.
+            if (kb.compose.?.entries.items.len == 0) kb.composing = null;
             return;
         }
         if (kb.composing != null) return kb.composeWith(q, code, sym);
@@ -549,4 +551,13 @@ test "losing focus forgets a sequence being composed" {
     kb.leave(&q);
     kb.enter(&q);
     try testing.expectEqualStrings("c", typed(&kb, intl_c, &buf));
+}
+
+test "with no sequences, Compose doesn't swallow the next key" {
+    var kb = intlKeyboard();
+    defer kb.deinit();
+    kb.compose = .{};
+    var buf: [16]u8 = undefined;
+    _ = typed(&kb, intl_compose, &buf);
+    try testing.expectEqualStrings("a", typed(&kb, intl_a, &buf));
 }

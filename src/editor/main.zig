@@ -79,6 +79,7 @@ pub fn main(init: std.process.Init) !void {
     var window = try zui.wayland.Window.open(gpa, try zui.wayland.Connection.connect(socket), title);
     window.setComposeEnv(.{
         .xcomposefile = env.get("XCOMPOSEFILE"),
+        .xdg_config_home = env.get("XDG_CONFIG_HOME"),
         .home = env.get("HOME"),
         .lc_all = env.get("LC_ALL"),
         .lc_ctype = env.get("LC_CTYPE"),

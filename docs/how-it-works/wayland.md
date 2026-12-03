@@ -320,8 +320,10 @@ each dead key's combining mark. Test keymap: `testdata/us_intl.xkb`.
 
 The Compose key (`compose.zig`): a key mapped to `Multi_key` (often Right Alt, via the `compose:ralt` option), then
 keys that name a character: `o` `c` types ©, `-` `-` `-` an em dash. The sequences come from the X11 Compose file
-format, as xkbcommon reads it: `$XCOMPOSEFILE`, else `~/.XCompose`, else the locale's
-`/usr/share/X11/locale/<locale>/Compose` (`include "%L"` pulls the locale's file into the user's). The app passes those
+format, as xkbcommon reads it: the first readable of `$XCOMPOSEFILE`, `$XDG_CONFIG_HOME/XCompose`, `~/.XCompose`,
+else the locale's (found through `/usr/share/X11/locale/compose.dir`, the name normalized: `de_DE.utf8@euro` is
+`de_DE.UTF-8`; `include "%L"` pulls it into the user's). The same sequence again replaces it; a sequence that starts
+a longer one gives way, as in xkbcommon. With no sequences at all, Compose does nothing and the next key types. The app passes those
 variables with `Window.setComposeEnv`; the file is read the first time Compose is pressed. A sequence types its text
 once complete; one that matches nothing types nothing (logged at debug). Modifier keys keep it going, shortcuts and
 keys that type nothing end it. Lines that don't parse are skipped.

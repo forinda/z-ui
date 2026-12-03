@@ -14,9 +14,12 @@
 //! (and optionally a keysym name, ignored). Only sequences starting with
 //! `<Multi_key>` are kept: dead keys are `dead_keys.zig`'s.
 //!
-//! Which file (`Env`, from the app): `$XCOMPOSEFILE`, else `~/.XCompose`,
-//! else the locale's (`/usr/share/X11/locale/<locale>/Compose`, locale
-//! from `LC_ALL`, `LC_CTYPE`, `LANG`). `include "%L"` pulls in the locale's file;
+//! Which file (`Env`, from the app), as xkbcommon picks it: the first of
+//! `$XCOMPOSEFILE`, `$XDG_CONFIG_HOME/XCompose` (`~/.config/XCompose`),
+//! `~/.XCompose` that can be read, else the locale's (locale from
+//! `LC_ALL`, `LC_CTYPE`, `LANG`; its file from `compose.dir`). Of the
+//! same sequence, the later line wins; a sequence that starts a longer
+//! one gives way to it. `include "%L"` pulls in the locale's file;
 //! other includes are skipped.
 //!
 //! The files are untrusted text: lines that don't parse are skipped, and
@@ -103,7 +106,11 @@ pub const Table = struct {
             while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
             if (i >= line.len or line[i] != '<') break;
             const close = std.mem.indexOfScalarPos(u8, line, i, '>') orelse return error.Skip;
-            const sym = keys.keysym(line[i + 1 .. close]) orelse return error.Skip;
+            var sym = keys.keysym(line[i + 1 .. close]) orelse return error.Skip;
+            // Keymaps type Latin-1 characters as their Latin-1 keysyms
+            // (eacute, 0xe9), never as U00E9 (0x10000e9).
+            // ponytail: the keymap parser (key.keysym) could do this too.
+            if ((sym.keysym >= 0x1000020 and sym.keysym <= 0x100007e) or (sym.keysym >= 0x10000a0 and sym.keysym <= 0x10000ff)) sym.keysym -= 0x1000000;
             i = close + 1;
             if (first) {
                 if (sym.keysym != multi_key) return error.Skip; // dead keys and such: not ours
@@ -151,8 +158,23 @@ pub const Table = struct {
             buf[n] = c;
             n += 1;
         }
-        if (n == 0 or !std.unicode.utf8ValidateSlice(buf[0..n])) return error.Skip;
+        if (n == 0 or std.mem.indexOfScalar(u8, buf[0..n], 0) != null or !std.unicode.utf8ValidateSlice(buf[0..n])) return error.Skip;
         if (t.text.items.len + n > std.math.maxInt(u32)) return error.Skip;
+        // Conflicts, as xkbcommon resolves them: the same sequence again
+        // replaces it; a sequence that a longer one starts with gives way.
+        const seq = e.keysyms[0..e.len];
+        var i_old: usize = 0;
+        while (i_old < t.entries.items.len) {
+            const old = t.entries.items[i_old].keysyms[0..t.entries.items[i_old].len];
+            const shared = @min(old.len, seq.len);
+            if (std.mem.eql(u32, old[0..shared], seq[0..shared])) {
+                if (seq.len < old.len) return error.Skip; // the new one is a prefix
+                _ = t.entries.orderedRemove(i_old); // the same, or a prefix of the new
+                continue;
+            }
+            i_old += 1;
+        }
+        // ponytail: replaced entries' text stays in `text`.
         e.text_start = @intCast(t.text.items.len);
         e.text_len = @intCast(n);
         try t.text.appendSlice(gpa, buf[0..n]);
@@ -171,6 +193,7 @@ fn hexEnd(line: []const u8, from: usize) usize {
 /// app has them).
 pub const Env = struct {
     xcomposefile: ?[]const u8 = null,
+    xdg_config_home: ?[]const u8 = null,
     home: ?[]const u8 = null,
     lc_all: ?[]const u8 = null,
     lc_ctype: ?[]const u8 = null,
@@ -183,18 +206,21 @@ pub fn load(gpa: std.mem.Allocator, env: Env) error{OutOfMemory}!Table {
     var t: Table = .{};
     errdefer t.deinit(gpa);
     var locale_path: [256]u8 = undefined;
-    const locale = localeFile(&locale_path, env);
+    const locale = try localeFile(gpa, &locale_path, env);
     const locale_text = if (locale) |p| try readFile(gpa, p) else null;
     defer if (locale_text) |l| gpa.free(l);
 
-    var user_path: [512]u8 = undefined;
-    const user: ?[:0]const u8 = if (nonEmpty(env.xcomposefile)) |p|
-        std.fmt.bufPrintSentinel(&user_path, "{s}", .{p}, 0) catch null
-    else if (nonEmpty(env.home)) |h|
-        std.fmt.bufPrintSentinel(&user_path, "{s}/.XCompose", .{h}, 0) catch null
-    else
-        null;
-    if (user) |p| if (try readFile(gpa, p)) |text| {
+    // The user's file: the first of these that can be read.
+    var paths: [3][512]u8 = undefined;
+    var candidates: [3]?[:0]const u8 = @splat(null);
+    if (nonEmpty(env.xcomposefile)) |p| candidates[0] = std.fmt.bufPrintSentinel(&paths[0], "{s}", .{p}, 0) catch null;
+    if (nonEmpty(env.xdg_config_home)) |c| {
+        candidates[1] = std.fmt.bufPrintSentinel(&paths[1], "{s}/XCompose", .{c}, 0) catch null;
+    } else if (nonEmpty(env.home)) |h| {
+        candidates[1] = std.fmt.bufPrintSentinel(&paths[1], "{s}/.config/XCompose", .{h}, 0) catch null;
+    }
+    if (nonEmpty(env.home)) |h| candidates[2] = std.fmt.bufPrintSentinel(&paths[2], "{s}/.XCompose", .{h}, 0) catch null;
+    for (candidates) |candidate| if (candidate) |p| if (try readFile(gpa, p)) |text| {
         defer gpa.free(text);
         try t.parse(gpa, text, locale_text);
         log.debug("compose: {d} sequences from {s}", .{ t.entries.items.len, p });
@@ -205,12 +231,48 @@ pub fn load(gpa: std.mem.Allocator, env: Env) error{OutOfMemory}!Table {
     return t;
 }
 
-fn localeFile(buf: []u8, env: Env) ?[:0]const u8 {
+/// The locale's Compose file, as `compose.dir` maps it.
+fn localeFile(gpa: std.mem.Allocator, buf: []u8, env: Env) error{OutOfMemory}!?[:0]const u8 {
     const name = nonEmpty(env.lc_all) orelse nonEmpty(env.lc_ctype) orelse nonEmpty(env.lang) orelse "en_US.UTF-8";
+    const dir = try readFile(gpa, locale_root ++ "/compose.dir");
+    defer if (dir) |d| gpa.free(d);
+    return localeFileFrom(buf, name, dir orelse "");
+}
+
+const locale_root = "/usr/share/X11/locale";
+
+/// The Compose file of locale `name`, looked up in `compose_dir` (lines
+/// of "<file>: <locale>") after normalizing the name as libX11 does
+/// (`de_DE.utf8@euro` is `de_DE.UTF-8`); UTF-8 locales not listed use
+/// en_US's.
+fn localeFileFrom(buf: []u8, name: []const u8, compose_dir: []const u8) ?[:0]const u8 {
+    if (std.mem.indexOfAny(u8, name, "/ \t") != null) return null; // not a locale name
+    var norm: [64]u8 = undefined;
+    const at = std.mem.indexOfScalar(u8, name, '@') orelse name.len;
+    var l = name[0..at];
     // "C" and "POSIX" have no Compose file; theirs is en_US's.
-    const l = if (name.len == 0 or std.mem.eql(u8, name, "C") or std.mem.eql(u8, name, "POSIX") or std.mem.startsWith(u8, name, "C.")) "en_US.UTF-8" else name;
-    if (std.mem.indexOfAny(u8, l, "/") != null) return null; // not a path
-    return std.fmt.bufPrintSentinel(buf, "/usr/share/X11/locale/{s}/Compose", .{l}, 0) catch null;
+    if (l.len == 0 or std.mem.eql(u8, l, "C") or std.mem.eql(u8, l, "POSIX") or std.mem.startsWith(u8, l, "C.")) l = "en_US.UTF-8";
+    var utf8 = false;
+    if (std.mem.indexOfScalar(u8, l, '.')) |dot| {
+        const codeset = l[dot + 1 ..];
+        if (std.ascii.eqlIgnoreCase(codeset, "utf8") or std.ascii.eqlIgnoreCase(codeset, "utf-8")) {
+            utf8 = true;
+            l = std.fmt.bufPrint(&norm, "{s}.UTF-8", .{l[0..dot]}) catch return null;
+        }
+    }
+    var lines = std.mem.splitScalar(u8, compose_dir, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const locale = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        const file = line[0..colon];
+        if (!std.mem.eql(u8, locale, l)) continue;
+        if (std.mem.indexOf(u8, file, "..") != null) return null;
+        return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ locale_root, file }, 0) catch null;
+    }
+    if (!utf8) return null;
+    return std.fmt.bufPrintSentinel(buf, "{s}/en_US.UTF-8/Compose", .{locale_root}, 0) catch null;
 }
 
 fn nonEmpty(s: ?[]const u8) ?[]const u8 {
@@ -221,7 +283,8 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
 /// The whole file at `path`, or null when it can't be read.
 // ponytail: blocking reads on first use of Compose (a few hundred KiB).
 fn readFile(gpa: std.mem.Allocator, path: [:0]const u8) error{OutOfMemory}!?[]u8 {
-    const rc = linux.open(path, .{ .CLOEXEC = true }, 0);
+    // Non-blocking: a FIFO with no writer reads as empty, never hangs.
+    const rc = linux.open(path, .{ .CLOEXEC = true, .NONBLOCK = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: linux.fd_t = @intCast(rc);
     defer _ = linux.close(fd);
@@ -293,4 +356,48 @@ test "the system's Compose file, when there is one, parses" {
     const o = keys.keysym("o").?.keysym;
     const c = keys.keysym("c").?.keysym;
     try testing.expectEqualStrings("©", t.lookup(&.{ o, c }).text);
+}
+
+test "conflicts resolve as xkbcommon does: later wins, a prefix gives way to the longer" {
+    var t: Table = .{};
+    defer t.deinit(testing.allocator);
+    try t.parse(testing.allocator,
+        \\include "%L"
+        \\<Multi_key> <o> <c> : "(c)"
+        \\<Multi_key> <o> : "X"
+        \\<Multi_key> <e> <e> <e> : "ə"
+    , "<Multi_key> <o> <c> : \"©\"\n<Multi_key> <e> <e> : \"ē\"\n");
+    const o = keys.keysym("o").?.keysym;
+    const c = keys.keysym("c").?.keysym;
+    const e = keys.keysym("e").?.keysym;
+    try testing.expectEqualStrings("(c)", t.lookup(&.{ o, c }).text); // the user's
+    try testing.expectEqual(Table.Match.prefix, t.lookup(&.{o})); // "o" alone: skipped
+    try testing.expectEqual(Table.Match.prefix, t.lookup(&.{ e, e })); // "e e" gave way
+    try testing.expectEqualStrings("ə", t.lookup(&.{ e, e, e }).text);
+}
+
+test "U names of Latin-1 characters are their Latin-1 keysyms; NUL results are skipped" {
+    var t: Table = .{};
+    defer t.deinit(testing.allocator);
+    try t.parse(testing.allocator,
+        \\<Multi_key> <U0065> <U00E9> : "x"
+        \\<Multi_key> <a> <b> : "\0"
+    , null);
+    try testing.expectEqualStrings("x", t.lookup(&.{ keys.keysym("e").?.keysym, keys.keysym("eacute").?.keysym }).text);
+    try testing.expectEqual(1, t.entries.items.len);
+}
+
+test "locale names find their Compose file through compose.dir" {
+    const dir =
+        \\# comment
+        \\en_US.UTF-8/Compose:  en_US.UTF-8
+        \\en_US.UTF-8/Compose:  de_DE.UTF-8
+        \\pt_BR.UTF-8/Compose:  pt_BR.UTF-8
+        \\iso8859-1/Compose:  en_US.ISO8859-1
+    ;
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("/usr/share/X11/locale/en_US.UTF-8/Compose", localeFileFrom(&buf, "de_DE.utf8@euro", dir).?);
+    try testing.expectEqualStrings("/usr/share/X11/locale/pt_BR.UTF-8/Compose", localeFileFrom(&buf, "pt_BR.UTF-8", dir).?);
+    try testing.expectEqualStrings("/usr/share/X11/locale/en_US.UTF-8/Compose", localeFileFrom(&buf, "xx_YY.UTF-8", dir).?); // unlisted UTF-8
+    try testing.expectEqual(null, localeFileFrom(&buf, "../../etc", dir));
 }
