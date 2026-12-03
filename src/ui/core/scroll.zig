@@ -5,16 +5,16 @@
 //! Scroll containers: a viewport (a rectangle on screen) showing part of
 //! larger content, moved by scroll events while the pointer is over it.
 //!
-//! `Scroll` is the state, kept by the app from frame to frame:
+//! `Scroll` is the state, kept from frame to frame in the widget store:
 //!
+//!     const s = try f.state(Scroll, f.id(@src(), 0));
 //!     s.update(f, .{ .hit = viewport, .view = viewport, .content_w = w, .content_h = h, .step = 3 * line_h });
 //!     try s.begin(f, viewport); // clip to the viewport
 //!     // draw content at (viewport.x - s.x + cx, viewport.y - s.y + cy)
 //!     try s.end(f);
 //!
-//! ponytail: the app holds the state; widget IDs and a state store (#45)
-//! will keep it for the app, and input routing (#50) will decide which
-//! of nested scroll views gets the event.
+//! ponytail: every scroll view under the pointer takes the event; input
+//! routing (#50) will give it to the innermost one only.
 
 const std = @import("std");
 const Ui = @import("Ui.zig");

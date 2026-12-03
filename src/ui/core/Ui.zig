@@ -27,6 +27,8 @@ const GlyphCache = @import("../font/GlyphCache.zig");
 const Window = @import("../platform/wayland/Window.zig");
 const event = @import("../platform/event.zig");
 const Event = event.Event;
+const Id = @import("id.zig").Id;
+const Store = @import("store.zig").Store;
 const Cursor = @import("../platform/cursor.zig").Cursor;
 
 const Ui = @This();
@@ -43,6 +45,8 @@ pending: event.Queue = .{},
 pointer: ?Event.Point = null,
 /// Window scale from the last resize event; 0 before the first.
 scale: f32 = 0,
+/// Widget state kept across frames (`Frame.state`).
+store: Store,
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -78,19 +82,49 @@ pub const Frame = struct {
     // one frame of the old shape. Pick the cursor from the enter position
     // then.
     cursor: Cursor = .default,
+    /// Where widget state lives; null only in frames built by hand
+    /// (tests), which can't use `state`.
+    store: ?*Store = null,
+    /// IDs of the widgets being built, innermost last (`pushId`).
+    scopes: std.ArrayList(Id) = .empty,
 
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
     }
+
+    /// The ID of the widget created at `src` (pass `@src()`) with `key`
+    /// (0, or what tells apart widgets created by the same call: a loop
+    /// index, a record's id), inside the innermost pushed ID.
+    pub fn id(f: *const Frame, comptime src: std.builtin.SourceLocation, key: u64) Id {
+        const scope = if (f.scopes.items.len > 0) f.scopes.items[f.scopes.items.len - 1] else Id.none;
+        return .of(scope, src, key);
+    }
+
+    /// Makes `parent` the scope of the IDs created until `popId`, so the
+    /// same widget code inside two parents gets two IDs.
+    pub fn pushId(f: *Frame, parent: Id) error{OutOfMemory}!void {
+        try f.scopes.append(f.arena, parent);
+    }
+
+    pub fn popId(f: *Frame) void {
+        _ = f.scopes.pop();
+    }
+
+    /// The state of type `T` for widget `widget`, kept across frames as
+    /// long as it is asked for every frame (see `Store.get`).
+    pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {
+        return f.store.?.get(T, widget);
+    }
 };
 
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .store = .init(gpa) };
 }
 
 pub fn deinit(ui: *Ui) void {
     ui.arena.deinit();
     ui.glyphs.deinit();
+    ui.store.deinit();
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
 }
 
@@ -168,6 +202,7 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 /// previous frame's memory but keeping its capacity.
 pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Frame {
     _ = ui.arena.reset(.retain_capacity);
+    ui.store.beginFrame();
     const arena = ui.arena.allocator();
     // The frame gets the pending events; pending starts over.
     const events = try arena.alloc(Event, ui.pending.len);
@@ -187,6 +222,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .pointer = ui.pointer,
         .pointer_before = before,
         .scale_before = scale_before,
+        .store = &ui.store,
     };
 }
 
@@ -278,7 +314,7 @@ test "events reach the next frame, once" {
 }
 
 test "steady-state frames allocate nothing" {
-    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var counting = testing.FailingAllocator.init(testing.allocator, .{});
     var ui = Ui.init(counting.allocator());
     defer ui.deinit();
     var after_warmup: usize = 0;
@@ -312,4 +348,35 @@ test "render draws a built frame into a bitmap" {
     var b: Bitmap = .{ .pixels = &px, .width = 4, .height = 2, .stride = 4 };
     try ui.render(&f, &b);
     try testing.expectEqualSlices(u32, &.{ 0xff000000, 0xffffffff, 0xffffffff, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000 }, &px);
+}
+
+fn widgetId(f: *const Frame, key: u64) Id {
+    return f.id(@src(), key);
+}
+
+test "widget ids are stable across frames and differ by scope" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(10, 10, 1);
+    const outer = widgetId(&f, 0);
+    try f.pushId(outer);
+    const inner = widgetId(&f, 0); // same call and key, inside `outer`
+    f.popId();
+    try testing.expect(inner != outer);
+    try testing.expectEqual(outer, widgetId(&f, 0));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(outer, widgetId(&f, 0));
+}
+
+test "widget state lasts while the widget is built each frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(10, 10, 1);
+    (try f.state(u32, widgetId(&f, 1))).* = 5;
+    (try f.state(u32, widgetId(&f, 2))).* = 5;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(5, (try f.state(u32, widgetId(&f, 1))).*);
+    // Widget 2 wasn't built last frame: its state is gone.
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, (try f.state(u32, widgetId(&f, 2))).*);
 }

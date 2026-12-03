@@ -23,6 +23,8 @@ pub const Ui = @import("core/Ui.zig");
 pub const Event = @import("platform/event.zig").Event;
 pub const Cursor = @import("platform/cursor.zig").Cursor;
 pub const Scroll = @import("core/scroll.zig").Scroll;
+/// A widget ID (`Ui.Frame.id`).
+pub const Id = @import("core/id.zig").Id;
 pub const DrawList = @import("render/DrawList.zig");
 pub const Color = @import("render/color.zig").Color;
 pub const Font = @import("font/Font.zig");
@@ -56,6 +58,8 @@ test {
     _ = @import("platform/event.zig");
     _ = @import("platform/cursor.zig");
     _ = @import("core/scroll.zig");
+    _ = @import("core/id.zig");
+    _ = @import("core/store.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("platform/wayland/Connection.zig");

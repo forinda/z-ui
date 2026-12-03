@@ -36,7 +36,6 @@ const View = struct {
     // end of such lines can be out of reach. Text layout (E4) will
     // measure lines.
     widest: usize,
-    scroll: zui.Scroll = .{},
 
     fn init(gpa: std.mem.Allocator, faces: []const zui.text.Face, source: []const u8) !View {
         const index = try lines.Lines.init(gpa, source);
@@ -65,7 +64,9 @@ const View = struct {
         const content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit;
         const content_h = @as(f32, @floatFromInt(count)) * line_h + 2 * pad;
         // The gutter scrolls the text too, as in every editor.
-        v.scroll.update(f, .{
+        // The scroll offset is the text view's state, kept by zui.
+        const scroll = try f.state(zui.Scroll, f.id(@src(), 0));
+        scroll.update(f, .{
             .hit = .{ .x = 0, .y = 0, .w = f.width, .h = f.height },
             .view = text_view,
             .content_w = content_w,
@@ -77,9 +78,9 @@ const View = struct {
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = gutter_w, .h = f.height }, .color = theme.gutter } });
 
         // Only the visible lines: line i spans pad + i * line_h, scrolled.
-        const range = lines.visible(v.scroll.y, f.height, pad, line_h, count);
-        const top = @round(pad + m.ascent - v.scroll.y);
-        const text_x = gutter_w + digit - v.scroll.x;
+        const range = lines.visible(scroll.y, f.height, pad, line_h, count);
+        const top = @round(pad + m.ascent - scroll.y);
+        const text_x = gutter_w + digit - scroll.x;
         for (range.first..range.end) |i| {
             const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
             var buf: [20]u8 = undefined;
@@ -87,12 +88,12 @@ const View = struct {
             const label_x = gutter_w - digit - zui.text.width(v.faces, label, size);
             _ = try zui.text.draw(&f.list, f.arena, v.faces, label, label_x, baseline, size, theme.line_number);
         }
-        try v.scroll.begin(f, text_view);
+        try scroll.begin(f, text_view);
         for (range.first..range.end) |i| {
             const baseline = top + @as(f32, @floatFromInt(i)) * line_h;
             try v.drawLine(f, v.lines.line(v.source, i), text_x, baseline, size, digit, text_view.x, text_view.x + text_view.w);
         }
-        try v.scroll.end(f);
+        try scroll.end(f);
     }
 
     /// Draws the part of `line` (starting at `x`) that falls between
