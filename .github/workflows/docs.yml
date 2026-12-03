@@ -1,0 +1,52 @@
+name: API reference
+
+# zui's API reference (Zig autodoc, `zig build docs`) on GitHub Pages:
+# https://forinda.github.io/z-ui/. Built on every pull request so a
+# change that breaks it shows; published from main.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Build
+        run: zig build docs
+      - name: Check
+        run: |
+          test -s zig-out/docs/index.html
+          test -s zig-out/docs/main.wasm
+          tar tf zig-out/docs/sources.tar | grep -qx 'zui/root.zig'
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with:
+          path: zig-out/docs
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
