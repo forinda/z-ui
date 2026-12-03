@@ -173,6 +173,18 @@ pub const Fmt = struct {
         try w.writeAll(")");
     }
 
+    /// A compositor string in quotes, with quotes, backslashes and
+    /// control bytes escaped so it can't drive the terminal.
+    fn quoted(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+        try w.writeByte('"');
+        for (s) |c| switch (c) {
+            '"', '\\' => try w.print("\\{c}", .{c}),
+            0...0x1f, 0x7f => try w.print("\\x{x:0>2}", .{c}),
+            else => try w.writeByte(c),
+        };
+        try w.writeByte('"');
+    }
+
     fn object(f: Fmt, w: *std.Io.Writer, id: u32) std.Io.Writer.Error!void {
         if (id == 0) return w.writeAll("null");
         if (f.objects.get(id)) |i| try w.writeAll(@tagName(i));
@@ -184,9 +196,12 @@ pub const Fmt = struct {
             'i' => try w.print("{d}", .{try r.int()}),
             'u' => try w.print("{d}", .{try r.uint()}),
             'f' => try w.print("{d}", .{(try r.fixed()).toFloat()}),
-            's' => if (try r.string()) |s| try w.print("\"{s}\"", .{s}) else try w.writeAll("null"),
+            's' => if (try r.string()) |s| try quoted(w, s) else try w.writeAll("null"),
             'o' => try f.object(w, try r.uint()),
-            'n' => try w.print("new id {d}", .{try r.uint()}),
+            'n' => {
+                try w.writeAll("new id ");
+                try f.object(w, try r.uint());
+            },
             'a' => try w.print("[{d} bytes]", .{(try r.array()).len}),
             'h' => try w.writeAll("fd"),
             else => unreachable, // signatures are ours; a test checks the letters
@@ -226,7 +241,22 @@ test "requests decode with names, object types and every argument kind" {
     w.string("wl_compositor");
     w.uint(6);
     w.uint(4);
-    try expectTrace(&objects, .request, w.finish(), "wl_registry@2.bind(1, \"wl_compositor\", 6, new id 4)");
+    try expectTrace(&objects, .request, w.finish(), "wl_registry@2.bind(1, \"wl_compositor\", 6, new id @4)");
+
+    objects.put(10, .wl_callback);
+    w = wire.Writer.begin(&buf, 3, 3); // wl_surface.frame(callback): interface known
+    w.uint(10);
+    try expectTrace(&objects, .request, w.finish(), "wl_surface@3.frame(new id wl_callback@10)");
+}
+
+test "control bytes in strings are escaped" {
+    var objects: Objects = .{};
+    var buf: [64]u8 = undefined;
+    var w = wire.Writer.begin(&buf, 1, 0); // wl_display.error with an escape sequence
+    w.uint(0);
+    w.uint(1);
+    w.string("a\x1b[2Jb\"c\\");
+    try expectTrace(&objects, .event, w.finish(), "wl_display@1.error(null, 1, \"a\\x1b[2Jb\\\"c\\\\\")");
 }
 
 test "events decode, including arrays, fixed and null objects" {

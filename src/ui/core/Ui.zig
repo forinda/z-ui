@@ -85,8 +85,10 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
         if (dirty and window.canDraw()) {
             const hits = ui.glyphs.hits;
             const misses = ui.glyphs.misses;
-            const t0: std.Io.Timestamp = .now(io, .awake);
+            // ponytail: four clock reads a frame even when the core log
+            // is off (~100 ns); gate on the log level if that ever shows.
             const px = try window.frame();
+            const t0: std.Io.Timestamp = .now(io, .awake);
             var f = ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
             try build(ctx, &f);
             const t1: std.Io.Timestamp = .now(io, .awake);
