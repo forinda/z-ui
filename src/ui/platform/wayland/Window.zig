@@ -410,10 +410,11 @@ pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
     return w.clipboard.copy(&w.conn, text, w.input_serial);
 }
 
-/// The clipboard's text, in a new allocation; null when it holds none.
-/// Blocks while another client writes it (up to 2 s at a time).
+/// The clipboard's text, in a new allocation; null when it holds none,
+/// and while another client's text is read in the background (the first
+/// call starts it; a `paste` event says it is in, then this returns it).
 pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
-    return w.clipboard.paste(&w.conn, gpa);
+    return w.clipboard.paste(&w.conn, gpa, now());
 }
 
 /// Says which environment variables pick the Compose file
@@ -672,16 +673,18 @@ pub fn canDraw(w: *const Window) bool {
 // ponytail: only the Wayland socket is polled. Add an eventfd here when
 // other threads need to wake the loop (E5 redraw-request story).
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
-    var fds = [_]linux.pollfd{
-        .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 },
-        .{ .fd = w.watch_fd, .events = linux.POLL.IN, .revents = 0 }, // -1: ignored by poll
-    };
-    // A held key's next repeat cuts the wait short.
+    var fds: [2 + 1 + data_device.max_writes]linux.pollfd = undefined;
+    fds[0] = .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 };
+    fds[1] = .{ .fd = w.watch_fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
+    fds[2..].* = w.clipboard.pollFds(); // pastes being read and written
+    // A held key's next repeat, or a paste's source given up on, cuts
+    // the wait short.
     var timeout: i32 = timeout_ms orelse -1;
-    if (w.keys.timeout(now())) |ms| {
-        const repeat: i32 = @intCast(@min(ms, std.math.maxInt(i32)));
-        timeout = if (timeout < 0) repeat else @min(timeout, repeat);
-    }
+    const t = now();
+    for ([_]?i64{ w.keys.timeout(t), w.clipboard.timeout(t) }) |due| if (due) |ms| {
+        const soon: i32 = @intCast(std.math.clamp(ms, 0, std.math.maxInt(i32)));
+        timeout = if (timeout < 0) soon else @min(timeout, soon);
+    };
     while (true) {
         const rc = linux.poll(&fds, fds.len, timeout);
         switch (linux.errno(rc)) {
@@ -695,7 +698,8 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     const readable = fds[0].revents != 0;
     if (readable) try w.dispatch();
     const repeated = w.keys.tick(&w.events, now());
-    return readable or repeated or fds[1].revents != 0;
+    const pasted = w.clipboard.pump(fds[2..], now(), &w.events);
+    return readable or repeated or pasted or fds[1].revents != 0;
 }
 
 /// Part of a buffer, in pixels.
@@ -1994,6 +1998,10 @@ test "pasting reads another client's selection through a pipe" {
     try f.server.request(f.data_device_id, 5, .{offer}); // selection
     var globals: Globals = .{};
     try w.roundtrip(&globals);
+    // Read in the background: nothing yet, then a paste event once the
+    // source has written it all.
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    try waitFor(&w, .paste);
     const got = (try w.readClipboard(testing.allocator)).?;
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("from elsewhere", got);
@@ -2100,6 +2108,15 @@ fn imeWindow(f: *Fake) !Window {
     try f.server.request(f.text_input_id, 0, .{w.surface}); // enter
     try w.roundtrip(&globals);
     return w;
+}
+
+/// Waits (up to 5 s) until an event `tag` arrives.
+fn waitFor(w: *Window, comptime tag: std.meta.Tag(Event)) !void {
+    for (0..500) |_| {
+        while (w.nextEvent()) |e| if (e == tag) return;
+        _ = try w.wait(10);
+    }
+    return error.Timeout;
 }
 
 fn nextOf(w: *Window, comptime tag: std.meta.Tag(Event)) ?@FieldType(Event, @tagName(tag)) {
@@ -2211,6 +2228,66 @@ test "wait wakes when the watched fd is readable (a debug request)" {
     try testing.expect(!try w.wait(0)); // nothing yet
     _ = linux.write(p[1], "x", 1);
     try testing.expect(try w.wait(1000));
+    w.close();
+    f.join();
+}
+
+test "a paster that doesn't read stalls nothing: the rest is written as it reads" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    var globals: Globals = .{};
+    const text = try testing.allocator.alloc(u8, 1 << 20); // far more than a pipe holds
+    defer testing.allocator.free(text);
+    for (text, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast(i % 26));
+    try testing.expect(try w.setClipboard(text));
+    try w.roundtrip(&globals);
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    defer _ = linux.close(p[0]);
+    try f.server.request(f.source, 1, .{ "text/plain", Connection.Fd{ .fd = p[1] } }); // send
+    _ = linux.close(p[1]);
+    try w.roundtrip(&globals); // returns: the write didn't block on the full pipe
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    var buf: [64 << 10]u8 = undefined;
+    for (0..10_000) |_| {
+        const n = linux.read(p[0], &buf, buf.len);
+        if (linux.errno(n) == .SUCCESS) {
+            if (n == 0) break; // all written, closed
+            try got.appendSlice(testing.allocator, buf[0..n]);
+        }
+        _ = try w.wait(1);
+    }
+    try testing.expectEqualSlices(u8, text, got.items);
+    w.close();
+    f.join();
+}
+
+test "late sends for any number of replaced sources get their fds closed" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    var globals: Globals = .{};
+    _ = try w.setClipboard("first");
+    try w.roundtrip(&globals);
+    const old = f.source;
+    for (0..8) |_| _ = try w.setClipboard("later");
+    try w.roundtrip(&globals);
+    var p1: [2]linux.fd_t = undefined;
+    var p2: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p1, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    try testing.expectEqual(0, linux.pipe2(&p2, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    defer _ = linux.close(p1[0]);
+    defer _ = linux.close(p2[0]);
+    try f.server.request(old, 1, .{ "text/plain", Connection.Fd{ .fd = p1[1] } }); // sent before it saw the destroy
+    try f.server.request(f.source, 1, .{ "text/plain", Connection.Fd{ .fd = p2[1] } });
+    _ = linux.close(p1[1]);
+    _ = linux.close(p2[1]);
+    try w.roundtrip(&globals);
+    for (0..100) |_| _ = try w.wait(1); // writes finish
+    var buf: [16]u8 = undefined;
+    try testing.expectEqual(0, linux.read(p1[0], &buf, buf.len)); // closed, empty
+    const n = linux.read(p2[0], &buf, buf.len);
+    try testing.expectEqualStrings("later", buf[0..n]);
     w.close();
     f.join();
 }

@@ -9,25 +9,33 @@
 //! Copying makes a `wl_data_source` that offers text in three MIME types
 //! and sets it as the seat's selection. When someone pastes, the
 //! compositor sends `send(mime, fd)`: we write the text into the fd (a
-//! pipe to the paster). Another client copying cancels our source.
+//! pipe to the paster), never blocking: what the pipe won't take yet is
+//! written when it can (`pump`, from the window's wait), so a paster that
+//! is slow to read stalls nothing. Another client copying cancels our
+//! source. A source we destroy is kept until a `wl_display.sync` sent
+//! after the destroy comes back: `send`s the compositor sent before it
+//! saw the destroy still carry fds, which must be taken and closed.
 //!
 //! Pasting: the compositor announces every offer (`data_offer`, then one
 //! `offer(mime)` per type), then says which is the selection
 //! (`selection`). To read it we pass the write end of a pipe in
-//! `receive(mime, fd)` and read the other end until the source closes it.
-//! When the selection is our own source, the text comes straight from
-//! memory (writing into a pipe we're reading ourselves would deadlock).
+//! `receive(mime, fd)` and read the other end as the source writes it,
+//! in the background; when it closes its end, a `paste` event says the
+//! text is there, and pasting again takes it. The text is kept until the
+//! selection changes. When the selection is our own source, the text
+//! comes straight from memory.
 //!
 //! Everything from the compositor is untrusted: unknown ids, missing fds
 //! and odd MIME types are ignored, and pasted text is cut at `max_paste`.
 // ponytail: drag and drop isn't taken: offers announced for a drag are
-// destroyed on enter. Writing to a paster blocks until it reads; a stuck
-// paster stalls us (write from the event loop when the fd is writable).
+// destroyed on enter. Each paste in progress holds its own copy of the
+// text (at most `max_writes` at once; more are refused).
 
 const std = @import("std");
 const linux = std.os.linux;
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
+const Queue = @import("../event.zig").Queue;
 
 const log = std.log.scoped(.wayland);
 
@@ -36,6 +44,8 @@ pub const version = 3;
 const op = struct {
     const manager_create_data_source = 0;
     const manager_get_data_device = 1;
+    const display_sync = 0;
+    const callback_done = 0; // event
     const source_offer = 0;
     const source_destroy = 1;
     const source_send = 1; // event
@@ -55,13 +65,41 @@ const text_types = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "te
 
 /// Longest text a paste reads.
 pub const max_paste = 64 << 20;
-/// How long a paste waits for the source to write, in ms, each time.
+/// How long a paste waits for the source to write, in ms, each time:
+/// then what came is pasted.
 const paste_timeout_ms = 2000;
+/// Most pastes of our text in progress at once.
+pub const max_writes = 4;
 
 pub const Error = Connection.Error || wire.Reader.Error || error{ OutOfMemory, SystemResources };
 
 /// An offer announced by the compositor, and the best text type it has.
 const Offer = struct { id: u32, text: ?u8 = null };
+
+/// Our text being written to a paster.
+const Write = struct {
+    fd: linux.fd_t = -1,
+    text: []u8 = &.{},
+    done: usize = 0,
+};
+
+/// Another client's selection, being read or read.
+const Read = struct {
+    /// The pipe's read end; -1 once read (or before).
+    fd: linux.fd_t = -1,
+    /// The offer read; 0 for none.
+    offer: u32 = 0,
+    bytes: std.ArrayList(u8) = .empty,
+    /// When the source is given up on, unless it writes more (ms).
+    deadline: i64 = 0,
+    done: bool = false,
+    /// Whether the `paste` event for it was queued.
+    announced: bool = false,
+};
+
+/// A source we destroyed, and the sync that says the compositor has seen
+/// the destroy.
+const Dead = struct { source: u32 = 0, sync: u32 = 0 };
 
 pub const Clipboard = struct {
     gpa: std.mem.Allocator,
@@ -76,12 +114,15 @@ pub const Clipboard = struct {
     offers_len: usize = 0,
     /// The offer that is the selection, 0 for none (or our own).
     selection: u32 = 0,
-    /// Sources we destroyed: a `send` the compositor sent before it saw
-    /// the destroy still carries an fd, which must be taken and closed
-    /// (else the next fd-carrying event gets it). Client ids are never
-    /// reused, so the last few are enough.
-    dead: [4]u32 = @splat(0),
+    /// Sources we destroyed, until the compositor has surely seen it: a
+    /// `send` it sent before still carries an fd, which must be taken and
+    /// closed (else the next fd-carrying event gets it).
+    // ponytail: more than `dead.len` copies before one sync comes back
+    // forget the oldest early.
+    dead: [32]Dead = @splat(.{}),
     dead_next: usize = 0,
+    writes: [max_writes]Write = @splat(.{}),
+    read: Read = .{},
 
     const max_offers = 8;
     /// Lowest id a server-created object (an offer) can have.
@@ -102,6 +143,8 @@ pub const Clipboard = struct {
     /// Destroys what is left (best effort: the compositor may be gone).
     pub fn deinit(cb: *Clipboard, c: *Connection) void {
         cb.dropSource(c);
+        for (&cb.writes) |*w| cb.endWrite(w);
+        cb.endRead();
         for (cb.offers[0..cb.offers_len]) |o| c.request(o.id, op.offer_destroy, .{}) catch {};
         if (cb.device != 0 and cb.device_version >= 2) c.request(cb.device, op.device_release, .{}) catch {};
         cb.* = undefined;
@@ -130,20 +173,151 @@ pub const Clipboard = struct {
     }
 
     /// The selection's text, in a new allocation; null when there is none
-    /// or it has no text.
-    pub fn paste(cb: *Clipboard, c: *Connection, gpa: std.mem.Allocator) Error!?[]u8 {
+    /// or it has no text, and while another client's text is being read
+    /// (started by the first call; a `paste` event says when it is in).
+    /// `now` is the time in ms.
+    pub fn paste(cb: *Clipboard, c: *Connection, gpa: std.mem.Allocator, now: i64) Error!?[]u8 {
         if (cb.text) |t| return try gpa.dupe(u8, t);
         const offer = cb.find(cb.selection) orelse return null;
         const t = offer.text orelse return null;
+        if (cb.read.offer == offer.id) return if (cb.read.done) try gpa.dupe(u8, cb.read.bytes.items) else null;
+        cb.endRead();
         var p: [2]linux.fd_t = undefined;
-        if (linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true })) != .SUCCESS) return error.SystemResources;
-        defer _ = linux.close(p[0]);
+        if (linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.SystemResources;
         c.request(offer.id, op.offer_receive, .{ text_types[t], Connection.Fd{ .fd = p[1] } }) catch |err| {
+            _ = linux.close(p[0]);
             _ = linux.close(p[1]);
             return err;
         };
         _ = linux.close(p[1]); // the source has its own copy: EOF when it closes it
-        return try readAll(gpa, p[0]);
+        cb.read = .{ .fd = p[0], .offer = offer.id, .deadline = now + paste_timeout_ms };
+        return null;
+    }
+
+    /// What `pump` waits for: the read in progress and the writes, as
+    /// poll entries (fd -1, ignored by poll, where there is none).
+    pub fn pollFds(cb: *const Clipboard) [1 + max_writes]linux.pollfd {
+        var fds: [1 + max_writes]linux.pollfd = undefined;
+        fds[0] = .{ .fd = cb.read.fd, .events = linux.POLL.IN, .revents = 0 };
+        for (cb.writes, fds[1..]) |w, *f| f.* = .{ .fd = w.fd, .events = linux.POLL.OUT, .revents = 0 };
+        return fds;
+    }
+
+    /// Milliseconds until a read in progress is given up on, if one is.
+    pub fn timeout(cb: *const Clipboard, now: i64) ?i64 {
+        if (cb.read.fd < 0) return null;
+        return @max(0, cb.read.deadline - now);
+    }
+
+    /// Goes on with reads and writes that `fds` (from `pollFds`, polled)
+    /// say are ready, and gives up on a read past its deadline. A read
+    /// finished queues a `paste` event; true then.
+    pub fn pump(cb: *Clipboard, fds: []const linux.pollfd, now: i64, events: *Queue) bool {
+        for (&cb.writes, fds[1..]) |*w, f| if (w.fd >= 0 and f.fd == w.fd and f.revents != 0) cb.writeSome(w);
+        if (cb.read.fd >= 0 and fds[0].fd == cb.read.fd and fds[0].revents != 0) cb.readSome(now);
+        if (cb.read.fd >= 0 and now >= cb.read.deadline) {
+            log.warn("clipboard: the source sent nothing for {d} ms; pasting what came", .{paste_timeout_ms});
+            cb.finishRead();
+        }
+        if (!cb.read.done or cb.read.announced) return false;
+        cb.read.announced = true;
+        events.push(.paste);
+        return true;
+    }
+
+    /// Reads what the source has written, until the pipe is empty.
+    fn readSome(cb: *Clipboard, now: i64) void {
+        var buf: [16 << 10]u8 = undefined;
+        while (cb.read.bytes.items.len < max_paste) {
+            const n = linux.read(cb.read.fd, &buf, @min(buf.len, max_paste - cb.read.bytes.items.len));
+            switch (linux.errno(n)) {
+                .SUCCESS => {
+                    if (n == 0) break;
+                    cb.read.bytes.appendSlice(cb.gpa, buf[0..n]) catch {
+                        log.warn("clipboard: out of memory pasting; pasting what came", .{});
+                        break;
+                    };
+                    cb.read.deadline = now + paste_timeout_ms;
+                },
+                .INTR => {},
+                .AGAIN => return,
+                else => |e| {
+                    log.warn("clipboard: reading the paste failed ({t}); pasting what came", .{e});
+                    break;
+                },
+            }
+        }
+        cb.finishRead();
+    }
+
+    fn finishRead(cb: *Clipboard) void {
+        _ = linux.close(cb.read.fd);
+        cb.read.fd = -1;
+        cb.read.done = true;
+    }
+
+    /// Forgets the read, in progress or done.
+    fn endRead(cb: *Clipboard) void {
+        if (cb.read.fd >= 0) _ = linux.close(cb.read.fd);
+        cb.read.bytes.deinit(cb.gpa);
+        cb.read = .{};
+    }
+
+    /// Starts writing our text to `fd` (a paster's), taking it.
+    fn startWrite(cb: *Clipboard, fd: linux.fd_t) void {
+        const text = cb.text orelse {
+            _ = linux.close(fd);
+            return;
+        };
+        const w = for (&cb.writes) |*w| {
+            if (w.fd < 0) break w;
+        } else {
+            log.warn("clipboard: {d} pastes in progress; refusing another", .{max_writes});
+            _ = linux.close(fd);
+            return;
+        };
+        const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+        const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+        if (linux.errno(flags) != .SUCCESS or
+            linux.errno(linux.fcntl(fd, linux.F.SETFL, flags | nonblock)) != .SUCCESS)
+        {
+            _ = linux.close(fd);
+            return;
+        }
+        const owned = cb.gpa.dupe(u8, text) catch {
+            log.warn("clipboard: out of memory for a paste", .{});
+            _ = linux.close(fd);
+            return;
+        };
+        w.* = .{ .fd = fd, .text = owned };
+        cb.writeSome(w);
+    }
+
+    /// Writes what the paster's pipe takes; ends the write when all is
+    /// written, or the paster went away (EPIPE).
+    // ponytail: relies on SIGPIPE being ignored, as std.Io.Threaded does;
+    // an app that keeps it dies when a paster closes early.
+    fn writeSome(cb: *Clipboard, w: *Write) void {
+        while (w.done < w.text.len) {
+            const n = linux.write(w.fd, w.text[w.done..].ptr, w.text.len - w.done);
+            switch (linux.errno(n)) {
+                .SUCCESS => w.done += n,
+                .INTR => {},
+                .AGAIN => return,
+                else => |e| {
+                    log.info("clipboard: paster stopped reading ({t})", .{e});
+                    break;
+                },
+            }
+        }
+        cb.endWrite(w);
+    }
+
+    fn endWrite(cb: *Clipboard, w: *Write) void {
+        if (w.fd < 0) return;
+        _ = linux.close(w.fd);
+        cb.gpa.free(w.text);
+        w.* = .{};
     }
 
     /// Handles an event for one of the clipboard's objects; false when
@@ -176,11 +350,18 @@ pub const Clipboard = struct {
             }
             return true;
         }
-        if (std.mem.indexOfScalar(u32, &cb.dead, obj) != null) {
-            if (opcode == op.source_send) if (c.takeFd()) |fd| {
-                _ = linux.close(fd);
-            };
-            return true;
+        for (&cb.dead) |*d| {
+            if (d.source == 0) continue;
+            if (obj == d.source) {
+                if (opcode == op.source_send) if (c.takeFd()) |fd| {
+                    _ = linux.close(fd);
+                };
+                return true;
+            }
+            if (obj == d.sync) {
+                if (opcode == op.callback_done) d.* = .{}; // the compositor saw the destroy
+                return true;
+            }
         }
         if (obj == cb.source) {
             switch (opcode) {
@@ -189,8 +370,7 @@ pub const Clipboard = struct {
                     // ponytail: fds aren't tied to their message; a send
                     // without one (malformed) takes the next event's.
                     const fd = c.takeFd() orelse return true;
-                    defer _ = linux.close(fd);
-                    if (cb.text) |t| writeAll(fd, t);
+                    cb.startWrite(fd);
                 },
                 op.source_cancelled => cb.dropSource(c),
                 else => {},
@@ -234,6 +414,7 @@ pub const Clipboard = struct {
     fn forget(cb: *Clipboard, c: *Connection, id: u32) void {
         for (cb.offers[0..cb.offers_len], 0..) |o, i| if (o.id == id) {
             c.request(id, op.offer_destroy, .{}) catch {};
+            if (cb.read.offer == id) cb.endRead();
             cb.offers[i] = cb.offers[cb.offers_len - 1];
             cb.offers_len -= 1;
             if (cb.selection == id) cb.selection = 0;
@@ -244,7 +425,11 @@ pub const Clipboard = struct {
     fn dropSource(cb: *Clipboard, c: *Connection) void {
         if (cb.source != 0) {
             c.request(cb.source, op.source_destroy, .{}) catch {};
-            cb.dead[cb.dead_next] = cb.source;
+            // The sync's callback says the compositor has seen the destroy.
+            const sync = c.newObject(.wl_callback) catch 0;
+            if (sync != 0) c.request(1, op.display_sync, .{sync}) catch {};
+            if (cb.dead[cb.dead_next].source != 0) log.debug("clipboard: forgetting a destroyed source early", .{});
+            cb.dead[cb.dead_next] = .{ .source = cb.source, .sync = sync };
             cb.dead_next = (cb.dead_next + 1) % cb.dead.len;
         }
         cb.source = 0;
@@ -252,47 +437,3 @@ pub const Clipboard = struct {
         cb.text = null;
     }
 };
-
-/// Writes all of `bytes` to `fd`, giving up on an error (the paster went
-/// away: EPIPE).
-// ponytail: relies on SIGPIPE being ignored, as std.Io.Threaded does;
-// an app that keeps it dies when a paster closes early.
-fn writeAll(fd: linux.fd_t, bytes: []const u8) void {
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const n = linux.write(fd, bytes[done..].ptr, bytes.len - done);
-        switch (linux.errno(n)) {
-            .SUCCESS => done += n,
-            .INTR => {},
-            else => |e| {
-                log.info("clipboard: paster stopped reading ({t})", .{e});
-                return;
-            },
-        }
-    }
-}
-
-/// Reads `fd` to its end (at most `max_paste` bytes, waiting at most
-/// `paste_timeout_ms` for each part).
-fn readAll(gpa: std.mem.Allocator, fd: linux.fd_t) Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var buf: [16 << 10]u8 = undefined;
-    while (out.items.len < max_paste) {
-        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-        const ready = linux.poll(&pfd, 1, paste_timeout_ms);
-        if (linux.errno(ready) == .INTR) continue;
-        if (linux.errno(ready) != .SUCCESS) return error.SystemResources;
-        if (ready == 0) {
-            log.warn("clipboard: the source sent nothing for {d} ms; pasting what came", .{paste_timeout_ms});
-            break;
-        }
-        const n = linux.read(fd, &buf, @min(buf.len, max_paste - out.items.len));
-        switch (linux.errno(n)) {
-            .SUCCESS => if (n == 0) break else try out.appendSlice(gpa, buf[0..n]),
-            .INTR => {},
-            else => return error.SystemResources,
-        }
-    }
-    return out.toOwnedSlice(gpa);
-}

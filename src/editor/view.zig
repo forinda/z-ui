@@ -61,6 +61,9 @@ pub const View = struct {
     mods: zui.Mods = .{},
     /// What an input method is composing, shown at the first caret.
     preedit: zui.Event.Preedit = .{},
+    /// A paste is waiting for another app's text (read in the background):
+    /// it goes in at the caret when the `paste` event says it is there.
+    paste_wanted: bool = false,
     /// Where the selection being dragged started, while the left button
     /// is held on the text.
     // ponytail: an offset, not an anchor: an edit during a drag (another
@@ -190,6 +193,8 @@ pub const View = struct {
                                 .paste => if (try f.paste()) |text| {
                                     try v.run(.{ .insert = .{ .text = text } });
                                     moved = true;
+                                } else {
+                                    v.paste_wanted = true;
                                 },
                             }
                         },
@@ -205,6 +210,13 @@ pub const View = struct {
                 .preedit => |p| if (!std.meta.eql(p, v.preedit)) {
                     v.preedit = p;
                     moved = true; // composing shows the caret
+                },
+                .paste => if (v.paste_wanted) {
+                    v.paste_wanted = false;
+                    if (try f.paste()) |text| {
+                        try v.run(.{ .insert = .{ .text = text } });
+                        moved = true;
+                    }
                 },
                 .resize => |r| pointer_scale = r.scale,
                 .keyboard_leave => {
@@ -1423,4 +1435,29 @@ test "a click after a scale change in the same frame lands on the line drawn und
     h.click(.{ .x = 2 * p.x, .y = 2 * p.y }); // the same spot, in the new scale's pixels
     try h.frame();
     try std.testing.expectEqual(.{ 2, 2 }, h.range(0));
+}
+
+test "Ctrl+V while another app's text is read pastes it once it is in" {
+    var h: Harness = undefined;
+    try h.init("ab");
+    defer h.deinit();
+    _ = try h.w.setClipboard("XY");
+    h.w.holdPaste();
+    h.key(.end, .{});
+    h.key(.v, .{ .ctrl = true });
+    try h.frame();
+    var got = try h.contents();
+    try std.testing.expectEqualStrings("ab", got); // nothing yet
+    std.testing.allocator.free(got);
+    h.w.releasePaste();
+    try h.frame();
+    got = try h.contents();
+    try std.testing.expectEqualStrings("abXY", got);
+    std.testing.allocator.free(got);
+    // A paste event no Ctrl+V asked for pastes nothing.
+    h.w.inject(.paste);
+    try h.frame();
+    got = try h.contents();
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("abXY", got);
 }
