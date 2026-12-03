@@ -81,6 +81,10 @@ pub const SaveError = Rope.SaveError || error{
     /// The file changed on disk since it was read or saved: not
     /// overwritten.
     ChangedOnDisk,
+    /// The file the text was read from was cut short by another program
+    /// while it was saved: what was past its end would have been written
+    /// as NULs. Not saved.
+    Truncated,
 };
 
 /// Writes the text to the file (temp file, sync, rename: see
@@ -98,6 +102,12 @@ pub fn save(d: *Document) SaveError!void {
 pub const PendingSave = struct {
     file: Rope.Pending,
     mark: Buffer.Mark,
+    /// The file as it was when the save was prepared: finishing checks
+    /// against this, not `Document.disk`, which another save may have
+    /// moved on.
+    disk: Disk,
+    /// Whether the text read as truncated before it was written.
+    truncated: bool,
 
     pub fn deinit(p: *PendingSave, io: std.Io) void {
         p.file.deinit(io);
@@ -112,7 +122,13 @@ pub fn prepareSave(d: *Document) SaveError!PendingSave {
     const b = &d.editor.buffer;
     b.endTyping(Buffer.local); // typing after the save is a new step
     const mark = try b.mark(Buffer.local);
-    return .{ .file = try b.text.write(d.io, d.dir, d.path, .{ .permissions = stat.permissions }), .mark = mark };
+    const truncated = b.text.truncated();
+    return .{
+        .file = try b.text.write(d.io, d.dir, d.path, .{ .permissions = stat.permissions }),
+        .mark = mark,
+        .disk = d.disk,
+        .truncated = truncated,
+    };
 }
 
 /// The second half: checks the file again (writing a big file takes a
@@ -122,8 +138,11 @@ pub fn prepareSave(d: *Document) SaveError!PendingSave {
 // overwritten: rename can't compare and swap. The window is one stat
 // and one rename long.
 pub fn finishSave(d: *Document, p: *PendingSave) SaveError!void {
+    // Reading the text to write it may have found its file cut short
+    // (where reads fault: mapped.faults): the temp file holds NULs there.
+    if (!p.truncated and d.editor.buffer.text.truncated()) return error.Truncated;
     const stat = try d.dir.statFile(d.io, d.path, .{});
-    if (!std.meta.eql(Disk.of(stat), d.disk)) return error.ChangedOnDisk;
+    if (!std.meta.eql(Disk.of(stat), p.disk)) return error.ChangedOnDisk;
     // The new file's stat comes from the save itself, before the rename:
     // nothing can fail after the file is replaced (but on Windows, see
     // `Rope.save`).
@@ -217,6 +236,7 @@ test "a file renamed over the original, same size and time, is still a change on
 }
 
 const testing = std.testing;
+const mapped = @import("mapped.zig");
 var title_buf: [256]u8 = undefined;
 
 test "a file truncated by another program says so in the title" {
@@ -250,4 +270,48 @@ test "a file replaced while the save was being written is not overwritten" {
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("someone else's, longer", try tmp.dir.readFile(testing.io, "a.txt", &buf));
     try testing.expect(d.modified());
+}
+
+test "a save prepared before another one finished doesn't replace it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "base" });
+    var d = try Document.open(testing.allocator, testing.io, tmp.dir, "a.txt");
+    defer d.deinit();
+    try d.editor.run(Buffer.local, .{ .insert = .{ .text = "A" } });
+    var first = try d.prepareSave();
+    defer first.deinit(d.io);
+    try d.editor.run(Buffer.local, .{ .insert = .{ .text = "B" } });
+    try d.save(); // "ABbase" on disk
+    try testing.expectError(error.ChangedOnDisk, d.finishSave(&first));
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("ABbase", try tmp.dir.readFile(testing.io, "a.txt", &buf));
+}
+
+test "text read from a file cut short while saving isn't saved over the good one" {
+    if (!mapped.faults) return error.SkipZigTest; // only seen where reads fault
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = try testing.allocator.alloc(u8, 256 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = big });
+    // Another program keeps the file open...
+    const other = try tmp.dir.openFile(testing.io, "a.txt", .{ .mode = .read_write });
+    defer other.close(testing.io);
+    var d = try Document.open(testing.allocator, testing.io, tmp.dir, "a.txt");
+    defer d.deinit();
+    try d.editor.run(Buffer.local, .{ .insert = .{ .text = "1" } });
+    try d.save(); // a new file in its place; the text still maps the old one
+    // ...and cuts it short: the text past its new end reads as NULs.
+    try other.setLength(testing.io, 0);
+    try d.editor.run(Buffer.local, .{ .insert = .{ .text = "2" } });
+    try testing.expectError(error.Truncated, d.save());
+    const st = try tmp.dir.statFile(testing.io, "a.txt", .{});
+    try testing.expectEqual(big.len + 1, st.size);
+    var head: [4]u8 = undefined;
+    const f = try tmp.dir.openFile(testing.io, "a.txt", .{});
+    defer f.close(testing.io);
+    _ = try f.readPositionalAll(testing.io, &head, 0);
+    try testing.expectEqualStrings("1xxx", &head);
 }

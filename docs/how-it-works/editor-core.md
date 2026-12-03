@@ -256,7 +256,9 @@ when last saved.
   (or renamed another file over it): the save refuses (`error.ChangedOnDisk`) rather than overwrite their work. Otherwise `Rope.save` writes a temp file
   beside it with the old file's permissions, syncs it, and renames it over the old one; any failure leaves the old
   file whole and the text modified. Writing a big file takes a while, so the file is checked again just before the
-  rename (`prepareSave`, `finishSave`). Errors are logged.
+  rename (`prepareSave`, `finishSave`), against the file as it was when the save began. If reading the text to write it
+found the file it maps cut short (a program holding the old file open truncates it), the save stops
+(`error.Truncated`) rather than write NULs over the good file. Errors are logged.
 - **Title.** The window title is `● name - swala` while modified (`Frame.title`; zui sends it only when it changes).
 
 Limits (`ponytail:` in `Document.zig`): the file must exist; a file changed on disk can't be reloaded or merged yet;
