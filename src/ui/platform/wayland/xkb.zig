@@ -829,27 +829,7 @@ fn casePair(small: key.Sym, capital: key.Sym) bool {
 }
 
 /// The capital of a small letter; anything else unchanged.
-// ponytail: Latin, Latin-1, Latin Extended-A, Greek, Cyrillic and
-// Cyrillic Supplement only; other scripts' letters stay as they are
-// (their keys get TWO_LEVEL, and Caps Lock leaves them). Full Unicode
-// case data would cover the rest.
-fn upper(c: u21) u21 {
-    return switch (c) {
-        'a'...'z', 0xe0...0xf6, 0xf8...0xfe => c - 0x20, // not ÷
-        0xff => 0x178, // ÿ
-        0x131 => 'I', // dotless ı
-        // Latin Extended-A: pairs, capital first, but the run from Ĺ
-        // and the one from Ź start on odd code points.
-        0x101...0x130, 0x132...0x137, 0x14b...0x177 => if (c % 2 == 1) c - 1 else c,
-        0x13a...0x148, 0x17a...0x17e => if (c % 2 == 0) c - 1 else c,
-        0x3c2 => 0x3a3, // final ς
-        0x3b1...0x3c1, 0x3c3...0x3c9, 0x430...0x44f => c - 0x20, // Greek, Cyrillic
-        0x450...0x45f => c - 0x50,
-        0x461...0x481, 0x48b...0x4bf, 0x4d1...0x4ff => if (c % 2 == 1) c - 1 else c, // ґ ...
-        0x4c2...0x4ce => if (c % 2 == 0) c - 1 else c,
-        else => c,
-    };
-}
+const upper = @import("../../text/case.zig").upper;
 
 const testing = std.testing;
 const sample = @embedFile("testdata/us_ru.xkb");
@@ -1052,4 +1032,12 @@ test "repeat= with no value reads as unknown, not the token after it" {
     defer km2.deinit();
     try testing.expectEqual(null, km2.repeats(66)); // Caps_Lock: no value given
     try testing.expectEqual(false, km2.repeats(77)); // the next interpretation still reads
+}
+
+test "Caps Lock capitalizes letters of any script with case (Armenian)" {
+    var km = try Keymap.parse(testing.allocator, @embedFile("testdata/repeat.xkb"));
+    defer km.deinit();
+    try testing.expectEqual(0x561, cp(&km, 26, 0, 0)); // ա
+    try testing.expectEqual(0x531, cp(&km, 26, lock, 0)); // Ա: the key is ALPHABETIC
+    try testing.expectEqual(0x561, cp(&km, 26, shift | lock, 0));
 }

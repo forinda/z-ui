@@ -5,6 +5,7 @@ xkb_keycodes "evdev" {
 	<AE01>               = 10;
 	<AD01>               = 24;
 	<AD02>               = 25;
+	<AD03>               = 26;
 	<LFSH>               = 50;
 	<CAPS>               = 66;
 	<NMLK>               = 77;
@@ -74,6 +75,7 @@ xkb_symbols "repeat" {
 	key <AE01>               {	[               1,          exclam ] };
 	key <AD01>               {	repeat= No, [               q,               Q ] };
 	key <AD02>               {	[ { w, x },               W ] };
+	key <AD03>               {	[    Armenian_ayb,    Armenian_AYB ] };
 	key <LFSH>               {	repeat= Yes, symbols[Group1]= [         Shift_L ] };
 	key <CAPS>               {	[       Caps_Lock ] };
 	key <NMLK>               {	[        Num_Lock ] };
