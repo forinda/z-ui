@@ -20,6 +20,11 @@ const theme = struct {
     const gutter = zui.Color.hex(0x181825);
     const line_number = zui.Color.hex(0x6c7086);
     const text = zui.Color.hex(0xcdd6f4);
+    const scrollbar: zui.Scroll.BarStyle = .{
+        .track = .hexa(0x00000000),
+        .thumb = .hexa(0x6c708660),
+        .thumb_hot = .hexa(0x9399b2a0),
+    };
 };
 
 /// Text size in logical pixels.
@@ -61,19 +66,23 @@ const View = struct {
         // The text scrolls both ways inside its viewport; the gutter
         // follows it vertically only.
         const text_view: zui.DrawList.Rect = .{ .x = gutter_w, .y = 0, .w = @max(0, f.width - gutter_w), .h = f.height };
-        const content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit;
-        const content_h = @as(f32, @floatFromInt(count)) * line_h + 2 * pad;
+        // Room for the scrollbars after the last column and line.
+        const bar = @round(10 * s);
+        const content_w = @as(f32, @floatFromInt(v.widest + 2)) * digit + bar;
+        const content_h = @as(f32, @floatFromInt(count)) * line_h + 2 * pad + bar;
         // The gutter scrolls the text too, as in every editor.
         // The scroll offset is the text view's state, kept by zui.
         const text_id = f.id(@src(), 0);
         const scroll = try f.state(zui.Scroll, text_id);
-        try scroll.update(f, text_id, .{
+        const bounds: zui.Scroll.Bounds = .{
             .hit = .{ .x = 0, .y = 0, .w = f.width, .h = f.height },
             .view = text_view,
             .content_w = content_w,
             .content_h = content_h,
             .step = 3 * line_h,
-        });
+            .bar = bar,
+        };
+        try scroll.update(f, text_id, bounds);
 
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = theme.background } });
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = gutter_w, .h = f.height }, .color = theme.gutter } });
@@ -95,6 +104,7 @@ const View = struct {
             try v.drawLine(f, v.lines.line(v.source, i), text_x, baseline, size, digit, text_view.x, text_view.x + text_view.w);
         }
         try scroll.end(f);
+        try scroll.bars(f, text_id, bounds, theme.scrollbar);
     }
 
     /// Draws the part of `line` (starting at `x`) that falls between
