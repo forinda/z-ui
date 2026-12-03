@@ -79,6 +79,26 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
             if (in.w > 0 and in.h > 0) roundedRect(&shape, in, r_in, true);
             shape.fill(c.color);
         },
+        .shadow => |c| {
+            const s = c.spread;
+            const box: DrawList.Rect = .{ .x = c.rect.x - s, .y = c.rect.y - s, .w = c.rect.w + 2 * s, .h = c.rect.h + 2 * s };
+            if (!(box.w > 0 and box.h > 0)) continue;
+            // CSS grows rounded corners with the spread, square ones stay.
+            const grown: DrawList.Radii = .{
+                .top_left = if (c.radius.top_left > 0) @max(0, c.radius.top_left + s) else 0,
+                .top_right = if (c.radius.top_right > 0) @max(0, c.radius.top_right + s) else 0,
+                .bottom_right = if (c.radius.bottom_right > 0) @max(0, c.radius.bottom_right + s) else 0,
+                .bottom_left = if (c.radius.bottom_left > 0) @max(0, c.radius.bottom_left + s) else 0,
+            };
+            if (!(c.blur > 0)) {
+                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .bounds = box };
+                try shape.begin();
+                roundedRect(&shape, box, grown, false);
+                shape.fill(c.color);
+                continue;
+            }
+            drawShadow(&view, clip, box, fitRadii(box, grown), c.blur / 2, c.color);
+        },
         .line => |c| {
             const dx = c.to.x - c.from.x;
             const dy = c.to.y - c.from.y;
@@ -117,6 +137,81 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
         },
     };
     if (depth != 0) return error.UnbalancedClip;
+}
+
+/// Draws a blurred rounded rect: the rect's coverage convolved with a
+/// Gaussian of `sigma`, worked out per pixel instead of blurring pixels.
+/// Evan Wallace's method (https://madebyevan.com/shaders/fast-rounded-rectangle-shadows/):
+/// across x the blurred coverage of one row of the rect is exact (a
+/// difference of two error functions); down y it is summed over four
+/// rows within 3 sigma, each weighted by the Gaussian.
+// ponytail: one corner radius per pixel, picked by the quadrant it is in,
+// and four samples down y: close for shadows (blurry by nature); sample
+// more if large blurs show bands.
+fn drawShadow(view: *Bitmap, clip: Clip, box: DrawList.Rect, radii: DrawList.Radii, sigma: f32, color: Color) void {
+    const reach = 3 * sigma;
+    const x0 = @max(clip.x0, toPixel(@floor(box.x - reach)));
+    const y0 = @max(clip.y0, toPixel(@floor(box.y - reach)));
+    const x1 = @min(clip.x1, toPixel(@ceil(box.x + box.w + reach)));
+    const y1 = @min(clip.y1, toPixel(@ceil(box.y + box.h + reach)));
+    const half_w = box.w / 2;
+    const half_h = box.h / 2;
+    const cx = box.x + half_w;
+    const cy = box.y + half_h;
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            // Pixel center, from the box's center.
+            const px = @as(f32, @floatFromInt(x)) + 0.5 - cx;
+            const py = @as(f32, @floatFromInt(y)) + 0.5 - cy;
+            const corner = if (py < 0)
+                (if (px < 0) radii.top_left else radii.top_right)
+            else
+                (if (px < 0) radii.bottom_left else radii.bottom_right);
+            const a = shadowAt(px, py, half_w, half_h, corner, sigma);
+            const cov: u8 = @intFromFloat(std.math.clamp(@round(a * 255), 0, 255));
+            if (cov != 0) view.blend(x - clip.x0, y - clip.y0, color, cov);
+        }
+    }
+}
+
+/// How much of a box of half size (`hw`, `hh`) with corners of radius
+/// `corner`, centered at 0, covers the point (`px`, `py`) once blurred.
+fn shadowAt(px: f32, py: f32, hw: f32, hh: f32, corner: f32, sigma: f32) f32 {
+    // Only rows within 3 sigma of the point add anything.
+    const start = std.math.clamp(-3 * sigma, py - hh, py + hh);
+    const end = std.math.clamp(3 * sigma, py - hh, py + hh);
+    const step = (end - start) / 4;
+    var dy = start + step / 2;
+    var total: f32 = 0;
+    for (0..4) |_| {
+        total += shadowRow(px, py - dy, hw, hh, corner, sigma) * gaussian(dy, sigma) * step;
+        dy += step;
+    }
+    return total;
+}
+
+/// The blurred coverage across x of the box's row at `y`: its two ends
+/// pulled in where the corners curve.
+fn shadowRow(x: f32, y: f32, hw: f32, hh: f32, corner: f32, sigma: f32) f32 {
+    const into = @min(hh - corner - @abs(y), 0); // < 0 within a corner's rows
+    const half = hw - corner + @sqrt(@max(0, corner * corner - into * into));
+    const k = @sqrt(0.5) / sigma;
+    return 0.5 * (erf((x + half) * k) - erf((x - half) * k));
+}
+
+fn gaussian(x: f32, sigma: f32) f32 {
+    return @exp(-(x * x) / (2 * sigma * sigma)) / (@sqrt(2 * std.math.pi) * sigma);
+}
+
+/// The error function, within ~5e-4 (Abramowitz and Stegun 7.1.27).
+fn erf(x: f32) f32 {
+    const a = @abs(x);
+    var t = 1 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    t *= t;
+    const v = 1 - 1 / (t * t);
+    return if (x < 0) -v else v;
 }
 
 /// Current clip in target pixels, [x0, x1) × [y0, y1).
@@ -463,4 +558,60 @@ test "radii too big for their sides shrink together, keeping their ratio" {
     const fit = try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .{ .top_left = 6, .top_right = 2 } } }});
     try testing.expectEqualSlices(u32, &fit, &big);
     try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .all(4) } }})), &(try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .all(40) } }})));
+}
+
+/// Draws `cmds` on a 64 × 64 black bitmap; returns its pixels.
+fn draw64(cmds: []const DrawList.Command) ![64 * 64]u32 {
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    try drawInto(&b, cmds);
+    return px;
+}
+
+/// The green channel (white drawn on black: how covered).
+fn level(px: [64 * 64]u32, x: usize, y: usize) u8 {
+    return @truncate(px[y * 64 + x] >> 8);
+}
+
+const shadow_box: DrawList.Rect = .{ .x = 16, .y = 16, .w = 32, .h = 32 };
+
+test "a shadow is solid inside, fades across its edge, and is gone past three sigma" {
+    const px = try draw64(&.{.{ .shadow = .{ .rect = shadow_box, .color = white, .blur = 8 } }}); // sigma 4
+    try testing.expect(level(px, 32, 32) >= 0xfc);
+    // Half covered at the edge: 0.5 in linear light, ~0xbc in sRGB.
+    try testing.expect(level(px, 16, 32) > 0x90 and level(px, 16, 32) < 0xe0);
+    try testing.expect(level(px, 10, 32) < level(px, 14, 32));
+    try testing.expect(level(px, 14, 32) < level(px, 18, 32));
+    try testing.expectEqual(black, px[32 * 64 + 3]); // 13 px out: past 3 sigma
+    // Mirror images on both sides (pixel x and 63 - x).
+    for (0..64) |x| try testing.expect(@abs(@as(i16, level(px, x, 32)) - level(px, 63 - x, 32)) <= 1);
+}
+
+test "rounded shadows fade at the corners" {
+    const px = try draw64(&.{.{ .shadow = .{ .rect = shadow_box, .color = white, .blur = 2, .radius = .all(12) } }});
+    try testing.expect(level(px, 32, 17) > 0xe0); // along the edge
+    try testing.expect(level(px, 17, 17) < 0x40); // rounded away
+}
+
+test "a shadow without blur is its rect, grown by the spread" {
+    const shadow = try draw(&.{.{ .shadow = .{ .rect = .{ .x = 2, .y = 2, .w = 4, .h = 4 }, .color = white, .blur = 0, .spread = 1, .radius = .all(1) } }});
+    const rect = try draw(&.{.{ .rect = .{ .rect = .{ .x = 1, .y = 1, .w = 6, .h = 6 }, .color = white, .radius = .all(2) } }});
+    try testing.expectEqualSlices(u32, &rect, &shadow);
+}
+
+test "golden: shadows and per-corner radii" {
+    const w = 64;
+    const h = 40;
+    var px: [w * h]u32 = @splat(0xffeff1f5);
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    try drawInto(&b, &.{
+        // A card: its shadow 2 px down, then the card.
+        .{ .shadow = .{ .rect = .{ .x = 6, .y = 8, .w = 24, .h = 20 }, .color = Color.hexa(0x00000060), .blur = 8, .radius = .all(4) } },
+        .{ .rect = .{ .rect = .{ .x = 6, .y = 6, .w = 24, .h = 20 }, .color = Color.hex(0xffffff), .radius = .all(4) } },
+        // A tab: only its top corners round, sitting on a bar.
+        .{ .rect = .{ .rect = .{ .x = 34, .y = 30, .w = 28, .h = 8 }, .color = Color.hex(0x7287fd) } },
+        .{ .rect = .{ .rect = .{ .x = 38, .y = 18, .w = 18, .h = 12 }, .color = Color.hex(0x7287fd), .radius = .{ .top_left = 5, .top_right = 5 } } },
+        .{ .border = .{ .rect = .{ .x = 36, .y = 2, .w = 24, .h = 12 }, .color = Color.hex(0x4c4f69), .width = 1.5, .radius = .{ .top_left = 6, .bottom_right = 6 } } },
+    });
+    try golden.expectMatches(b, "software_shadows_corners");
 }

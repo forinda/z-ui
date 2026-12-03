@@ -27,6 +27,7 @@ The commands are a tagged union, `Command`:
 
 - `rect`: filled rectangle, its corners rounded by `radius` (a `Radii`: each corner on its own, or `.all(r)`).
 - `border`: an outline `width` pixels wide, drawn inside `rect`.
+- `shadow`: a blurred, optionally rounded rect (CSS `box-shadow`: `blur`, `spread`); draw it before its box.
 - `line`: a straight line of a given `width`.
 - `image`: premultiplied pixels copied unscaled at integer `(x, y)`. The slice is borrowed and must outlive rendering.
 - `glyph`: one glyph of a font, with the pen at `x` on the baseline `y`.
@@ -243,6 +244,22 @@ Inside the inner contour the windings `+1` and `−1` cancel and the sum is 0, s
 between the contours the sum is 1. Test `"border leaves the inside alone"`. If the inset leaves no area, only the
 outer contour is drawn, which fills the whole rect.
 
+### Shadows
+
+A `shadow` is a rounded rect, grown by `spread`, blurred with a Gaussian of sigma `blur / 2` (what CSS means by a blur
+radius). Blurring pixels would take a buffer and two passes; instead `drawShadow` works out each pixel's blurred
+coverage directly, with [Evan Wallace's method](https://madebyevan.com/shaders/fast-rounded-rectangle-shadows/):
+
+- Across x the blur is exact. One row of a rect, blurred, is the difference of two error functions at its ends
+  (`shadowRow`); within a corner's rows the ends are pulled in along the corner's circle.
+- Down y it is summed: four rows spread over the 3 sigma around the pixel, each weighted by the Gaussian
+  (`shadowAt`). Past 3 sigma the Gaussian holds 0.3% of its weight, so the shadow stops there.
+
+`erf` is the Abramowitz and Stegun approximation (error under 5·10⁻⁴). Each pixel takes its corner's radius by the
+quadrant it is in. With no blur the shadow is just its rounded rect, drawn by the rasterizer. Tests: `"a shadow is
+solid inside, fades across its edge, and is gone past three sigma"`, `"rounded shadows fade at the corners"`, and the
+golden `software_shadows_corners`.
+
 ### Lines
 
 A `line` is a thin rectangle. `render` computes the unit vector perpendicular to the line, scaled to half the width
@@ -338,6 +355,8 @@ Each of these is marked `ponytail:` in the code, naming the limit and the upgrad
 - **Clips** (`software.render`): rounded to whole pixels. Anti-aliased clip edges would need a coverage mask per clip.
 - **Borders** (`software.render`): the whole rect area is rasterized, about 1.5 ms for a window-sized border; split
   into edge and corner strips if that shows up in profiles.
+- **Shadows** (`software.drawShadow`): one corner radius per pixel, by quadrant, and four samples down y. Close for
+  blurry shapes; sample more if large blurs show bands.
 - **Glyph cache** (`GlyphCache.get`): clears everything when the byte budget is full; switch to LRU if profiles show
   thrashing.
 - **PNG reader** (`png.decode`): reads only what `encode` writes (8-bit RGBA, no interlace, filter 0, stored blocks).

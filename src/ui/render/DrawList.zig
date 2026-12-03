@@ -43,6 +43,12 @@ pub const Command = union(enum) {
     /// Outline `width` pixels wide drawn inside `rect`; its inner corners
     /// are rounded by `radius` less `width`.
     border: struct { rect: Rect, color: Color, width: f32, radius: Radii = .{} },
+    /// A soft shadow: `rect` (put it where the shadow falls, e.g. a few
+    /// pixels below its box) grown by `spread` on every side, its corners
+    /// rounded by `radius` (grown by `spread` too), blurred by `blur`
+    /// pixels: CSS box-shadow's blur radius, a Gaussian with sigma
+    /// `blur / 2`. Draw it before its box.
+    shadow: struct { rect: Rect, color: Color, blur: f32, spread: f32 = 0, radius: Radii = .{} },
     /// Straight line with flat (butt) ends at `from` and `to`.
     line: struct { from: Point, to: Point, width: f32, color: Color },
     /// Premultiplied ARGB pixels (Bitmap layout), unscaled, top-left at
