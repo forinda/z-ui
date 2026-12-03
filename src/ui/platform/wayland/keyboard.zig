@@ -18,6 +18,11 @@
 //!   accent alone after space or the dead key again, or the accent and
 //!   then its own text when no such letter exists. Modifier keys keep it
 //!   waiting; shortcuts and keys that type nothing (arrows) drop it.
+//! - Compose (compose.zig): the `Multi_key` key, then keys that name a
+//!   character in the user's Compose file (`o` `c` types ©); an unknown
+//!   sequence types nothing. The file is read the first time Compose is
+//!   pressed. Modifier keys keep it going; shortcuts and keys that type
+//!   nothing (arrows) end it.
 //! - repeat_info: how fast held keys repeat. Wayland leaves repeating to
 //!   the client: `timeout` says when the next repeat is due and `tick`
 //!   makes it.
@@ -25,6 +30,7 @@
 const std = @import("std");
 const xkb = @import("xkb.zig");
 const dead_keys = @import("dead_keys.zig");
+const compose_file = @import("compose.zig");
 const keys = @import("../key.zig");
 const event = @import("../event.zig");
 const Event = event.Event;
@@ -49,6 +55,12 @@ pub const Keyboard = struct {
     next_repeat: i64 = 0,
     /// A dead key pressed, waiting for the next key that types.
     dead: ?*const dead_keys.DeadKey = null,
+    /// Compose sequences; null until Compose is first pressed.
+    compose: ?compose_file.Table = null,
+    /// Where they are read from (set by the app; see `Window.setComposeEnv`).
+    compose_env: compose_file.Env = .{},
+    /// Keysyms typed since Compose, while composing.
+    composing: ?struct { keysyms: [compose_file.max_keys]u32 = undefined, len: usize = 0 } = null,
 
     pub fn init(gpa: std.mem.Allocator) Keyboard {
         return .{ .gpa = gpa };
@@ -56,6 +68,7 @@ pub const Keyboard = struct {
 
     pub fn deinit(kb: *Keyboard) void {
         if (kb.keymap) |*km| km.deinit();
+        if (kb.compose) |*t| t.deinit(kb.gpa);
     }
 
     /// Takes a new keymap (its text; a trailing NUL is ignored). One that
@@ -87,12 +100,14 @@ pub const Keyboard = struct {
     pub fn enter(kb: *Keyboard, q: *event.Queue) void {
         kb.repeating = null;
         kb.dead = null;
+        kb.composing = null;
         q.push(.keyboard_enter);
     }
 
     pub fn leave(kb: *Keyboard, q: *event.Queue) void {
         kb.repeating = null;
         kb.dead = null;
+        kb.composing = null;
         q.push(.keyboard_leave);
     }
 
@@ -137,9 +152,23 @@ pub const Keyboard = struct {
         if (!pressed) return;
         if (mods.ctrl or mods.alt or mods.super) { // shortcuts
             kb.dead = null;
+            kb.composing = null;
             return;
         }
         const sym = km.symbol(keycode, kb.mods, kb.group);
+        if (sym.keysym == compose_file.multi_key) {
+            kb.dead = null;
+            kb.composing = .{};
+            if (kb.compose == null) kb.compose = compose_file.load(kb.gpa, kb.compose_env) catch |err| {
+                log.warn("compose: sequences not read ({t})", .{err});
+                kb.composing = null;
+                return;
+            };
+            // No sequences (no Compose file found): the next key types.
+            if (kb.compose.?.entries.items.len == 0) kb.composing = null;
+            return;
+        }
+        if (kb.composing != null) return kb.composeWith(q, code, sym);
         if (dead_keys.find(sym.keysym)) |d| {
             if (kb.dead) |waiting| { // the same dead key twice, or another
                 kb.dead = if (waiting == d) null else d;
@@ -158,6 +187,34 @@ pub const Keyboard = struct {
         if (cp == ' ') return typeText(q, &.{waiting.spacing});
         if (dead_keys.compose(waiting, cp)) |accented| return typeText(q, &.{accented});
         typeText(q, &.{ waiting.spacing, cp });
+    }
+
+    /// Adds a key to the sequence being composed: types its text when it
+    /// completes one, waits when it may, ends it otherwise.
+    fn composeWith(kb: *Keyboard, q: *event.Queue, code: u32, sym: keys.Sym) void {
+        const seq = &kb.composing.?;
+        const is_dead = sym.keysym >= 0xfe50 and sym.keysym <= 0xfe8f;
+        if (sym.cp < 0x20 or (sym.cp >= 0x7f and sym.cp <= 0x9f)) if (!is_dead) {
+            if (!kb.isModifier(code)) kb.composing = null; // an arrow, Escape...
+            return;
+        };
+        if (seq.len == seq.keysyms.len) {
+            kb.composing = null;
+            return;
+        }
+        seq.keysyms[seq.len] = sym.keysym;
+        seq.len += 1;
+        switch (kb.compose.?.lookup(seq.keysyms[0..seq.len])) {
+            .prefix => {},
+            .text => |t| {
+                kb.composing = null;
+                q.pushText(t);
+            },
+            .none => {
+                log.debug("compose: no sequence for {d} keys", .{seq.len});
+                kb.composing = null;
+            },
+        }
     }
 
     /// Whether `code` repeats when held: as the keymap says (`repeat=`),
@@ -446,4 +503,61 @@ test "the keymap says which keys repeat; without a word, modifiers don't" {
     kb.key(&q, 58, false, 0);
     kb.key(&q, 2, true, 0); // 1: nothing said, not a modifier
     try testing.expect(kb.timeout(0) != null);
+}
+
+const intl_o = 24;
+const intl_c = 46;
+const intl_compose = 100; // Multi_key
+
+fn composeKeyboard() !Keyboard {
+    var kb = intlKeyboard();
+    kb.compose = .{};
+    try kb.compose.?.parse(testing.allocator,
+        \\<Multi_key> <o> <c> : "©"
+        \\<Multi_key> <e> <e> <e> : "ə"
+    , null);
+    return kb;
+}
+
+test "Compose then a known sequence types its result; an unknown one types nothing" {
+    var kb = try composeKeyboard();
+    defer kb.deinit();
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("", typed(&kb, intl_compose, &buf));
+    try testing.expectEqualStrings("", typed(&kb, intl_o, &buf));
+    try testing.expectEqualStrings("©", typed(&kb, intl_c, &buf));
+    try testing.expectEqualStrings("o", typed(&kb, intl_o, &buf)); // composing is over
+
+    _ = typed(&kb, intl_compose, &buf);
+    try testing.expectEqualStrings("", typed(&kb, intl_o, &buf));
+    try testing.expectEqualStrings("", typed(&kb, intl_o, &buf)); // "o o": no such sequence
+    try testing.expectEqualStrings("a", typed(&kb, intl_a, &buf));
+
+    // Shift doesn't end it; a key that types nothing (an arrow) does.
+    _ = typed(&kb, intl_compose, &buf);
+    _ = typed(&kb, intl_e, &buf);
+    try testing.expectEqualStrings("", typed(&kb, 42, &buf)); // Shift_L
+    _ = typed(&kb, intl_left, &buf);
+    try testing.expectEqualStrings("e", typed(&kb, intl_e, &buf));
+}
+
+test "losing focus forgets a sequence being composed" {
+    var kb = try composeKeyboard();
+    defer kb.deinit();
+    var buf: [16]u8 = undefined;
+    var q: event.Queue = .{};
+    _ = typed(&kb, intl_compose, &buf);
+    _ = typed(&kb, intl_o, &buf);
+    kb.leave(&q);
+    kb.enter(&q);
+    try testing.expectEqualStrings("c", typed(&kb, intl_c, &buf));
+}
+
+test "with no sequences, Compose doesn't swallow the next key" {
+    var kb = intlKeyboard();
+    defer kb.deinit();
+    kb.compose = .{};
+    var buf: [16]u8 = undefined;
+    _ = typed(&kb, intl_compose, &buf);
+    try testing.expectEqualStrings("a", typed(&kb, intl_a, &buf));
 }

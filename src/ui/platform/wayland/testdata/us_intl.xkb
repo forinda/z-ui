@@ -12,6 +12,9 @@ xkb_keycodes "evdev" {
 	<LFSH>               = 50;
 	<SPCE>               = 65;
 	<LEFT>               = 113;
+	<AD09>               = 32;
+	<AB03>               = 54;
+	<RALT>               = 108;
 };
 
 xkb_types "complete" {
@@ -89,6 +92,9 @@ xkb_symbols "pc+us(intl)" {
 	key <LFSH>               {	[         Shift_L ] };
 	key <SPCE>               {	[           space ] };
 	key <LEFT>               {	[            Left ] };
+	key <AD09>               {	[               o,               O ] };
+	key <AB03>               {	[               c,               C ] };
+	key <RALT>               {	[       Multi_key ] };
 	modifier_map Shift { <LFSH> };
 	modifier_map Control { <LCTL> };
 };

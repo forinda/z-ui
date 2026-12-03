@@ -73,6 +73,10 @@ pub const headless = struct {
     pub const Window = @import("platform/headless/Window.zig");
 };
 
+/// The debug server: JSON-RPC over a Unix socket for tests and agents
+/// (set `Ui.debug`).
+pub const DebugServer = @import("debug/Server.zig");
+
 pub const wayland = struct {
     pub const Connection = @import("platform/wayland/Connection.zig");
     pub const Window = @import("platform/wayland/Window.zig");
@@ -98,6 +102,8 @@ test {
     _ = @import("platform/wayland/dead_keys.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
+        _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
+        _ = @import("debug/mcp_test.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/Window.zig");
     }

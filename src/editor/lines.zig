@@ -9,11 +9,11 @@
 //! A line is read only as far as the view needs (`text`). `visible` turns
 //! a scroll offset into a range of lines.
 //!
-//! Columns count code points as zui's UTF-8 decoder sees them (one per
-//! malformed subpart too), with tabs to the next multiple of `tab_width`.
+//! Columns count grapheme clusters (one per malformed subpart too, as
+//! zui's UTF-8 decoder sees them), with tabs to the next multiple of
+//! `tab_width`.
 
 const std = @import("std");
-const utf8 = @import("zui").utf8;
 const grapheme = @import("zui").grapheme;
 const rope = @import("rope.zig");
 const Rope = rope.Rope;
@@ -129,12 +129,35 @@ pub fn visible(scroll_y: f32, view_h: f32, top: f32, line_h: f32, count: usize) 
     return .{ .first = @min(first, count), .end = @min(@max(end, first), count) };
 }
 
-/// Width of `line` in columns.
+/// Width of `line` in columns: one per grapheme cluster (a letter and
+/// its combining marks are one), tabs to the next multiple of
+/// `tab_width`; as selections count columns.
 pub fn columns(line: []const u8) usize {
     var n: usize = 0;
-    var it: utf8.Iterator = .{ .bytes = line };
-    while (it.next()) |cp| n = if (cp == '\t') (n / tab_width + 1) * tab_width else n + 1;
+    var it: grapheme.Iterator = .{ .bytes = line };
+    while (it.next()) |g| n = advance(n, g);
     return n;
+}
+
+/// The column after cluster `g` placed at column `n`.
+fn advance(n: usize, g: []const u8) usize {
+    return if (std.mem.eql(u8, g, "\t")) (n / tab_width + 1) * tab_width else n + 1;
+}
+
+/// The byte in `line` nearest column `col`, between grapheme clusters
+/// (where a click at that column puts the caret).
+pub fn byteAtColumn(line: []const u8, col: usize) usize {
+    var it: grapheme.Iterator = .{ .bytes = line };
+    var n: usize = 0;
+    var at: usize = 0;
+    while (it.next()) |g| {
+        const next = advance(n, g);
+        // Before this cluster if col is nearer its start than its end.
+        if (2 * col <= n + next) return at;
+        n = next;
+        at = it.i;
+    }
+    return line.len;
 }
 
 const testing = std.testing;
@@ -261,4 +284,18 @@ test "malformed UTF-8 counts like the decoder draws it" {
     try testing.expectEqual(7, columns("\x80\x80\x80\x80abc")); // each lone byte is a U+FFFD
     try testing.expectEqual(2, columns("\xc0\xaf")); // overlong: two
     try testing.expectEqual(3, columns("\xed\xa0\x80")); // surrogate: three
+}
+
+test "a column maps back to the nearest place between characters" {
+    try testing.expectEqual(0, byteAtColumn("abc", 0));
+    try testing.expectEqual(2, byteAtColumn("abc", 2));
+    try testing.expectEqual(3, byteAtColumn("abc", 9)); // past the end
+    try testing.expectEqual(3, byteAtColumn("héllo", 2)); // é is 2 bytes
+    // A tab spans columns 1..4: nearer its start, or past it.
+    try testing.expectEqual(1, byteAtColumn("a\tb", 2));
+    try testing.expectEqual(2, byteAtColumn("a\tb", 3));
+}
+
+test "a column never maps inside a grapheme cluster" {
+    try testing.expectEqual(3, byteAtColumn("e\u{301}x", 1)); // after é, not between e and its accent
 }

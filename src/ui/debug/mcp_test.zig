@@ -1,0 +1,188 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Tests of the MCP adapter (`mcp.zig`) with a fake debug server.
+
+const std = @import("std");
+const testing = std.testing;
+const mcp = @import("mcp.zig");
+
+/// Answers as the debug server would, and remembers what it was asked.
+const Fake = struct {
+    method: []const u8 = "",
+    params: []const u8 = "",
+    shot: []const u8 = "{\"png\":\"iVBORw0K\",\"width\":4,\"height\":4}",
+
+    pub fn call(f: *Fake, arena: std.mem.Allocator, method: []const u8, params: []const u8) mcp.Forward.Error!mcp.Forward.Reply {
+        f.method = try arena.dupe(u8, method);
+        f.params = try arena.dupe(u8, params);
+        if (std.mem.eql(u8, method, "screenshot")) return .{ .result = f.shot };
+        if (std.mem.eql(u8, method, "key")) return .{ .failed = "invalid params" };
+        if (std.mem.eql(u8, method, "tree")) return .{ .result = "[{\"role\":\"button\",\"label\":\"OK\"}]" };
+        return .{ .result = "true" };
+    }
+};
+
+fn handle(arena: std.mem.Allocator, fake: *Fake, line: []const u8) !?std.json.Value {
+    const reply = (try mcp.handle(arena, line, fake)) orelse return null;
+    try testing.expect(std.mem.indexOfScalar(u8, reply, '\n') == null); // one line
+    return try std.json.parseFromSliceLeaky(std.json.Value, arena, reply, .{});
+}
+
+test "initialize names the server and offers tools; notifications get no reply" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")).?;
+    const result = r.object.get("result").?.object;
+    try testing.expectEqualStrings("2025-06-18", result.get("protocolVersion").?.string);
+    try testing.expect(result.get("capabilities").?.object.get("tools") != null);
+    try testing.expectEqualStrings("zui-mcp", result.get("serverInfo").?.object.get("name").?.string);
+    try testing.expectEqual(null, try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"));
+    // A version we don't know: ours instead.
+    const old = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}")).?;
+    try testing.expectEqualStrings(mcp.protocol_version, old.object.get("result").?.object.get("protocolVersion").?.string);
+}
+
+test "tools/list describes every debug method with an input schema" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+    const tools = r.object.get("result").?.object.get("tools").?.array.items;
+    try testing.expectEqual(7, tools.len);
+    for (tools) |t| {
+        try testing.expect(t.object.get("description").?.string.len > 0);
+        try testing.expectEqualStrings("object", t.object.get("inputSchema").?.object.get("type").?.string);
+    }
+}
+
+test "tools/call forwards to the debug server; screenshots come back as images, failures as errors" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    var r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"click\",\"arguments\":{\"x\":5,\"y\":6}}}")).?;
+    try testing.expectEqualStrings("click", fake.method);
+    try testing.expectEqualStrings("{\"x\":5,\"y\":6}", fake.params);
+    try testing.expectEqualStrings("text", r.object.get("result").?.object.get("content").?.array.items[0].object.get("type").?.string);
+
+    r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\"}}")).?;
+    const image = r.object.get("result").?.object.get("content").?.array.items[0].object;
+    try testing.expectEqualStrings("image", image.get("type").?.string);
+    try testing.expectEqualStrings("image/png", image.get("mimeType").?.string);
+    try testing.expectEqualStrings("iVBORw0K", image.get("data").?.string);
+    try testing.expectEqualStrings("{}", fake.params);
+
+    r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"key\":\"nope\"}}}")).?;
+    try testing.expect(r.object.get("result").?.object.get("isError").?.bool);
+
+    r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"rm_rf\"}}")).?;
+    try testing.expectEqual(-32602, r.object.get("error").?.object.get("code").?.integer);
+}
+
+test "malformed messages get JSON-RPC errors; ping answers" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    try testing.expectEqual(-32700, (try handle(arena, &fake, "{oops")).?.object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(-32601, (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fly\"}")).?.object.get("error").?.object.get("code").?.integer);
+    const pong = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}")).?;
+    try testing.expectEqual(0, pong.object.get("result").?.object.count());
+}
+
+test "Socket forwards a tool call to a real debug server and back" {
+    const Server = @import("Server.zig");
+    const Ui = @import("../core/Ui.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    const linux = std.os.linux;
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/zui-mcp-test-{d}.sock", .{linux.getpid()}, 0);
+    var server = try Server.listen(testing.allocator, path);
+    defer server.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    const App = struct {
+        fn build(_: *@This(), f: *Ui.Frame) !void {
+            try f.describe(.{ .role = .button, .label = "OK", .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 4 } });
+        }
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build); // a tree to ask for
+
+    const Caller = struct {
+        socket: mcp.Socket,
+        reply: ?[]const u8 = null,
+        err: ?anyerror = null,
+        done: std.atomic.Value(bool) = .init(false),
+        arena: std.heap.ArenaAllocator,
+
+        fn run(c: *@This()) void {
+            defer c.done.store(true, .release);
+            c.reply = mcp.handle(c.arena.allocator(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tree\"}}", &c.socket) catch |err| blk: {
+                c.err = err;
+                break :blk null;
+            };
+        }
+    };
+    var caller: Caller = .{ .socket = .{ .path = path }, .arena = .init(testing.allocator) };
+    defer caller.arena.deinit();
+    const thread = try std.Thread.spawn(.{}, Caller.run, .{&caller});
+    var rounds: usize = 0;
+    while (!caller.done.load(.acquire) and rounds < 2000) : (rounds += 1) {
+        w.advance(16);
+        try ui.run(testing.io, &w, &app, App.build);
+        try std.Thread.yield();
+    }
+    thread.join();
+    if (caller.err) |err| return err;
+    const reply = caller.reply orelse return error.NoReply;
+    try testing.expect(std.mem.indexOf(u8, reply, "\\\"label\\\":\\\"OK\\\"") != null);
+    try testing.expect(std.mem.indexOf(u8, reply, "\"isError\":false") != null);
+}
+
+test "a debug server that isn't there is a tool error, not a crash" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var socket: mcp.Socket = .{ .path = "/tmp/zui-mcp-test-nobody-listens.sock" };
+    const reply = (try mcp.handle(arena_state.allocator(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tree\"}}", &socket)).?;
+    try testing.expect(std.mem.indexOf(u8, reply, "\"isError\":true") != null);
+}
+
+test "a reply is one line of valid JSON whatever the debug server sends" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .shot = "{\"png\":\"a\\\"b\\nc\",\"width\":1,\"height\":1}" };
+    const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\"}}")).?;
+    const image = r.object.get("result").?.object.get("content").?.array.items[0].object;
+    try testing.expectEqualStrings("a\"b\nc", image.get("data").?.string);
+}
+
+test "ids are strings or integers; deep nesting is refused, not a crash" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    try testing.expectEqual(-32600, (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")).?.object.get("error").?.object.get("code").?.integer);
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":");
+    try deep.appendNTimes(arena, '[', 300);
+    try deep.appendNTimes(arena, ']', 300);
+    try deep.append(arena, '}');
+    try testing.expectEqual(-32600, (try handle(arena, &fake, deep.items)).?.object.get("error").?.object.get("code").?.integer);
+
+    deep.clearRetainingCapacity();
+    try deep.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"click\",\"arguments\":{\"x\":");
+    try deep.appendNTimes(arena, '[', 300);
+    try deep.appendNTimes(arena, ']', 300);
+    try deep.appendSlice(arena, "}}}");
+    try testing.expectEqual(-32602, (try handle(arena, &fake, deep.items)).?.object.get("error").?.object.get("code").?.integer);
+}

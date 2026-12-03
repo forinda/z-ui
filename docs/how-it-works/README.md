@@ -12,6 +12,8 @@ One note per layer, written to be read next to the code. Bottom up:
    and the frame loop, layout (rows and columns), and swala as the worked example.
 5. [Editor core](editor-core.md): swala's model without a window. The rope, edits as operations, anchors, undo per
    author, selections, commands.
+6. [Debug server](debug-server.md): driving a running app over a Unix socket: screenshots, the semantic tree,
+   injected input.
 
 Decisions and their reasons are in [design.md](../design.md); what comes next is in [roadmap.md](../roadmap.md).
 Each note lists the layer's deliberate limits (`ponytail:` comments in the code).

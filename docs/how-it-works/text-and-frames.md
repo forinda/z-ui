@@ -11,7 +11,7 @@ build function to pixels on screen. Read it next to the code:
 | `tools/gen_grapheme.zig` | the generator for those tables |
 | `src/ui/text/measure.zig` | line metrics, text width, glyph commands, font fallback |
 | `src/ui/core/Ui.zig` | per-frame arena, `Frame`, the frame loop |
-| `src/editor/main.zig` | swala, the worked example of an app |
+| `src/editor/main.zig`, `view.zig` | swala, the worked example of an app |
 
 Fonts, the glyph cache and the software renderer have their own code under `src/ui/font/` and `src/ui/render/`. This
 note only touches them where text and frames meet them.
@@ -361,7 +361,8 @@ pixels get 33, 34 and 33, flush against each other.
 
 ## The worked example: swala
 
-`src/editor/main.zig` shows a file read-only with line numbers (milestone M1).
+`src/editor/view.zig` draws a file with line numbers (milestone M1); since #191 it also edits it (see
+[editor core](editor-core.md#the-view)).
 
 ### Fonts
 
