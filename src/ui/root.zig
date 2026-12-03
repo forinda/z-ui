@@ -102,6 +102,8 @@ test {
     _ = @import("platform/wayland/dead_keys.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
+        _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
+        _ = @import("debug/mcp_test.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/Window.zig");
     }
@@ -129,6 +131,4 @@ test {
     _ = @import("core/semantics.zig");
     _ = @import("hash_map.zig");
     _ = @import("render/damage.zig");
-    _ = @import("debug/server_test.zig");
-    _ = @import("debug/mcp_test.zig");
 }
