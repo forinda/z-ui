@@ -5,7 +5,7 @@
 //! Key bindings: key strokes, alone or in chords ("ctrl+k ctrl+c"), bound
 //! to actions. An action is an `Editor.Command` (the named commands every
 //! caller uses, design.md) or something the app does around the editor
-//! (save). `Keymap.press` follows a chord across key presses.
+//! (save, copy, cut, paste). `Keymap.press` follows a chord across key presses.
 
 const std = @import("std");
 const zui = @import("zui");
@@ -17,6 +17,12 @@ pub const Action = union(enum) {
     command: Editor.Command,
     /// Save the file.
     save,
+    /// Put the selected text on the clipboard.
+    copy,
+    /// Copy, then delete the selected text.
+    cut,
+    /// Insert the clipboard's text at each selection.
+    paste,
 };
 
 /// One key with the modifiers held, as bound. Caps Lock and Num Lock
@@ -223,6 +229,12 @@ pub const Keymap = struct {
             .{ "ctrl+alt+up", .{ .command = .{ .add_cursor = .{ .up = true } } } },
             .{ "ctrl+alt+down", .{ .command = .{ .add_cursor = .{} } } },
             .{ "ctrl+s", .save },
+            .{ "ctrl+c", .copy },
+            .{ "ctrl+insert", .copy },
+            .{ "ctrl+x", .cut },
+            .{ "shift+delete", .cut },
+            .{ "ctrl+v", .paste },
+            .{ "shift+insert", .paste },
         };
         for (others) |o| try bindKnown(&km, o[0], o[1]);
         return km;

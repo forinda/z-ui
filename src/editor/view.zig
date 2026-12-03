@@ -133,6 +133,15 @@ pub const View = struct {
                                 moved = true;
                             },
                             .save => if (!k.repeat) v.save(), // holding Ctrl+S saves once
+                            .copy => try v.copy(f, false),
+                            .cut => {
+                                try v.copy(f, true);
+                                moved = true;
+                            },
+                            .paste => if (try f.paste()) |text| {
+                                try v.run(.{ .insert = .{ .text = text } });
+                                moved = true;
+                            },
                         }
                     },
                     .pending => took = true,
@@ -336,6 +345,18 @@ pub const View = struct {
     /// Saves the document, if any. A failure is logged and leaves the
     /// text modified (the title says so).
     // ponytail: errors go to the log until swala has a status bar.
+    /// Puts the selected text on the clipboard; with `cut`, deletes it
+    /// (carets stay as they are). Nothing selected copies nothing.
+    // ponytail: no selection copies nothing; editors often copy the line
+    // then. Pasting puts all of the text at every cursor, not one line
+    // per cursor.
+    fn copy(v: *View, f: *zui.Ui.Frame, cut: bool) !void {
+        const text = try v.editor.selectedText(Editor.Buffer.local, f.arena);
+        if (text.len == 0) return;
+        try f.copy(text);
+        if (cut) try v.run(.{ .insert = .{ .text = "" } });
+    }
+
     fn save(v: *View) void {
         const d = v.document orelse return;
         d.save() catch |err| switch (err) {
@@ -913,6 +934,43 @@ test "before lines are counted, a click lands on the line drawn under it" {
     h.w.advance(16);
     try h.frame();
     try std.testing.expectEqual(.{ 105, 105 }, h.range(0)); // line 3: "M"×100, "\nx", "\nx", "\n" → 105
+}
+
+test "Ctrl+C copies the selection, Ctrl+X cuts it, Ctrl+V pastes" {
+    var h: Harness = undefined;
+    try h.init("hello world");
+    defer h.deinit();
+    const ctrl: zui.Mods = .{ .ctrl = true };
+    h.key(.end, .{ .shift = true }); // select all of it, from the start
+    // A key's text comes right after it: dropped, as the keymap took it.
+    h.w.inject(.{ .key = .{ .key = .c, .code = 0, .mods = ctrl, .pressed = true } });
+    h.w.inject(.{ .text = .init("c") });
+    h.w.inject(.{ .key = .{ .key = .c, .code = 0, .mods = ctrl, .pressed = false } });
+    try h.frame();
+    try std.testing.expectEqualStrings("hello world", h.w.clipboard().?);
+
+    try h.editor.run(Editor.Buffer.local, .{ .select = .{ .tail = 0, .head = 5 } });
+    h.key(.x, ctrl);
+    try h.frame();
+    try std.testing.expectEqualStrings("hello", h.w.clipboard().?);
+    var got = try h.contents();
+    try std.testing.expectEqualStrings(" world", got);
+    std.testing.allocator.free(got);
+
+    h.key(.end, .{});
+    h.key(.v, ctrl);
+    try h.frame();
+    got = try h.contents();
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(" worldhello", got);
+
+    // Cutting with nothing selected leaves the text alone.
+    h.key(.x, ctrl);
+    try h.frame();
+    const same = try h.contents();
+    defer std.testing.allocator.free(same);
+    try std.testing.expectEqualStrings(" worldhello", same);
+    try std.testing.expectEqualStrings("hello", h.w.clipboard().?);
 }
 
 test "Ctrl+S saves the document; the title shows when it is modified" {

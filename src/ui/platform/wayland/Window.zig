@@ -27,6 +27,8 @@ const log = std.log.scoped(.wayland);
 const trace = @import("trace.zig");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
+const data_device = @import("clipboard.zig");
+const Clipboard = data_device.Clipboard;
 const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
@@ -160,6 +162,11 @@ buffers: [2]Buffer = .{ .{}, .{} },
 configured: bool = false,
 // ponytail: the first seat only; multi-seat setups are rare on desktops.
 seat: u32 = 0,
+/// Copy and paste (`setClipboard`, `readClipboard`).
+clipboard: Clipboard,
+/// Serial of the latest key or button press: setting the selection needs
+/// one, to show the user asked for it.
+input_serial: u32 = 0,
 /// Bound wl_seat version (wl_pointer has the same).
 seat_bound: u32 = 0,
 pointer: u32 = 0,
@@ -257,7 +264,7 @@ pub const default_height = 600;
 /// (closed by `close`, or here on error). Returns after the first
 /// configure has been acked, so `width`/`height` are known.
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!Window {
-    var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa) };
+    var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa), .clipboard = .init(gpa) };
     errdefer w.conn.close();
     errdefer w.keys.deinit();
     const c = &w.conn;
@@ -291,6 +298,10 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
         w.cursor_shape_manager = try w.bind(g, "wp_cursor_shape_manager_v1", 2);
         w.cursor_shape_bound = @min(g.version, 2);
     }
+    if (globals.data_device_manager) |g| if (w.seat != 0) {
+        const manager = try w.bind(g, "wl_data_device_manager", data_device.version);
+        try w.clipboard.start(c, manager, @min(g.version, data_device.version), w.seat);
+    };
 
     if (w.fractional_manager == 0 and w.compositor_bound < 6) {
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
@@ -322,6 +333,7 @@ pub fn close(w: *Window) void {
     const c = &w.conn;
     w.destroyPool();
     // Best effort: the compositor may already be gone.
+    w.clipboard.deinit(c);
     if (w.cursor_device != 0) c.request(w.cursor_device, op.cursor_shape_device_destroy, .{}) catch {};
     if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
@@ -379,6 +391,18 @@ fn pixelSize(w: *const Window, logical: i32) i32 {
 pub fn setCursor(w: *Window, c: Cursor) Error!void {
     w.cursor = c;
     try w.applyCursor();
+}
+
+/// Puts `text` on the clipboard (the seat's selection), as of the latest
+/// key or button press.
+pub fn setClipboard(w: *Window, text: []const u8) Error!void {
+    try w.clipboard.copy(&w.conn, text, w.input_serial);
+}
+
+/// The clipboard's text, in a new allocation; null when it holds none.
+/// Blocks while another client writes it (up to 2 s at a time).
+pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return w.clipboard.paste(&w.conn, gpa);
 }
 
 /// Sets the window's title (xdg_toplevel.set_title), cut to
@@ -452,10 +476,11 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             w.keys.leave(&w.events);
         },
         op.keyboard_key => {
-            _ = try r.uint(); // serial
+            const serial = try r.uint();
             _ = try r.uint(); // time
             const code = try r.uint();
             const state = try r.uint();
+            if (state == 1) w.input_serial = serial;
             // 1 pressed; 0 released (2, repeated, only from v10).
             w.keys.key(&w.events, code, state == 1, now());
         },
@@ -534,10 +559,11 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             w.events.push(.pointer_leave);
         },
         op.pointer_button => {
-            _ = try r.uint(); // serial
+            const serial = try r.uint();
             _ = try r.uint(); // time
             const code = try r.uint();
             const pressed = (try r.uint()) == 1;
+            if (pressed) w.input_serial = serial;
             w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale } });
         },
         op.pointer_axis => {
@@ -775,6 +801,7 @@ const Globals = struct {
     viewporter: ?Global = null,
     seat: ?Global = null,
     cursor_shape_manager: ?Global = null,
+    data_device_manager: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -822,6 +849,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wp_viewporter")) globals.viewporter = g;
         if (std.mem.eql(u8, interface, "wl_seat") and globals.seat == null) globals.seat = g;
         if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1")) globals.cursor_shape_manager = g;
+        if (std.mem.eql(u8, interface, "wl_data_device_manager")) globals.data_device_manager = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
@@ -862,6 +890,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.configure_uncommitted = true;
         w.configured = true;
         w.noteSize();
+    } else if (try w.clipboard.handle(&w.conn, obj, opcode, &r)) {
+        // a clipboard object's event: handled
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
         const caps = try r.uint();
         try w.seatKeyboard(caps & 2 != 0);
@@ -929,6 +959,14 @@ const Fake = struct {
     cursor_shape: u32 = 0,
     /// The wl_compositor version advertised.
     compositor_version: u32 = 7,
+    /// Advertise wl_data_device_manager (v3).
+    data_device: bool = false,
+    /// What a paste from another client gives (wl_data_offer.receive).
+    paste_text: []const u8 = "",
+    data_device_manager: u32 = 0,
+    data_device_id: u32 = 0,
+    /// The client's latest wl_data_source.
+    source: u32 = 0,
     log: [64][64]u8 = undefined,
     log_len: usize = 0,
     // Ids learned from the client's requests.
@@ -991,6 +1029,7 @@ const Fake = struct {
                 try f.server.request(registry, 0, .{ @as(u32, 2), "wl_output", 4 }); // ignored
                 if (f.seat_caps != 0) try f.server.request(registry, 0, .{ @as(u32, 7), "wl_seat", 9 });
                 if (f.cursor_shape != 0) try f.server.request(registry, 0, .{ @as(u32, 8), "wp_cursor_shape_manager_v1", f.cursor_shape });
+                if (f.data_device) try f.server.request(registry, 0, .{ @as(u32, 9), "wl_data_device_manager", 3 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
                 if (f.fractional_scale != 0) {
@@ -1009,6 +1048,7 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "wl_shm")) f.shm = id;
                 if (std.mem.eql(u8, interface, "wp_fractional_scale_manager_v1")) f.fractional_manager = id;
                 if (std.mem.eql(u8, interface, "wp_viewporter")) f.viewporter = id;
+                if (std.mem.eql(u8, interface, "wl_data_device_manager")) f.data_device_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
                     if (f.seat_caps != 0) try f.server.request(id, 0, .{f.seat_caps}); // capabilities
@@ -1029,6 +1069,14 @@ const Fake = struct {
                 f.pool_size = @intCast(try r.int());
                 if (f.pool_fd >= 0) _ = linux.close(f.pool_fd); // keep only the latest pool
                 f.pool_fd = f.server.takeFd().?;
+            } else if (obj == f.data_device_manager and opcode == 0) { // create_data_source(id)
+                f.source = try r.uint();
+            } else if (obj == f.data_device_manager and opcode == 1) { // get_data_device(id, seat)
+                f.data_device_id = try r.uint();
+            } else if (obj >= 0xff00_0000 and opcode == 1) { // wl_data_offer.receive(mime, fd)
+                const fd = f.server.takeFd().?;
+                _ = linux.write(fd, f.paste_text.ptr, f.paste_text.len);
+                _ = linux.close(fd);
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
                 f.configure_sent = true;
                 try f.configure(f.configure_size[0], f.configure_size[1], &.{}, 42);
@@ -1851,4 +1899,96 @@ test "a title too long for one message is cut, at a UTF-8 boundary" {
     // The log keeps 64 bytes of each message: the length word says it all.
     const len = std.mem.readInt(u32, r.msg[8..12], .native);
     try testing.expectEqual(1023 + 1, len); // 341 "●" (1023 bytes), then the NUL
+}
+
+/// A window with a keyboard and a data device, its first key press
+/// (serial 55) handled.
+fn clipboardWindow(f: *Fake) !Window {
+    f.* = .{ .server = undefined, .client = undefined, .seat_caps = 2, .data_device = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    errdefer w.close();
+    var globals: Globals = .{};
+    try w.roundtrip(&globals); // capabilities handled: the keyboard exists
+    try f.server.request(w.keyboard, 3, .{ @as(u32, 55), @as(u32, 0), @as(u32, 30), @as(u32, 1) }); // key, serial 55
+    try w.roundtrip(&globals);
+    return w;
+}
+
+test "copying offers the text as the selection; a send writes it" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    try w.setClipboard("hello, clipboard");
+    var globals: Globals = .{};
+    try w.roundtrip(&globals); // the fake has seen everything
+    const i = f.find(0, f.data_device_id, 1).?; // wl_data_device.set_selection(source, serial)
+    var r = try f.logged(i, f.data_device_id, 1);
+    try testing.expectEqual(f.source, try r.uint());
+    try testing.expectEqual(55, try r.uint());
+    try testing.expect(f.find(0, f.source, 0) != null); // offer(mime)
+
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    defer _ = linux.close(p[0]);
+    try f.server.request(f.source, 1, .{ "text/plain;charset=utf-8", Connection.Fd{ .fd = p[1] } }); // send
+    _ = linux.close(p[1]);
+    try w.roundtrip(&globals);
+    var buf: [64]u8 = undefined;
+    const n = linux.read(p[0], &buf, buf.len);
+    try testing.expectEqualStrings("hello, clipboard", buf[0..n]);
+    // Our own selection pastes without a pipe.
+    const own = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(own);
+    try testing.expectEqualStrings("hello, clipboard", own);
+    w.close();
+    f.join();
+}
+
+test "pasting reads another client's selection through a pipe" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    f.paste_text = "from elsewhere";
+    const offer: u32 = 0xff00_0001;
+    try f.server.request(f.data_device_id, 0, .{offer}); // data_offer
+    try f.server.request(offer, 0, .{"image/png"}); // offer: not text
+    try f.server.request(offer, 0, .{"text/plain;charset=utf-8"});
+    try f.server.request(f.data_device_id, 5, .{offer}); // selection
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    const got = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("from elsewhere", got);
+
+    // The selection cleared: nothing to paste.
+    try f.server.request(f.data_device_id, 5, .{@as(u32, 0)});
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    w.close();
+    f.join();
+}
+
+test "a selection with no text, a cancelled source, and nonsense are no paste, never a crash" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    const offer: u32 = 0xff00_0002;
+    try f.server.request(f.data_device_id, 0, .{offer});
+    try f.server.request(offer, 0, .{"image/png"});
+    try f.server.request(f.data_device_id, 5, .{offer});
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+
+    try f.server.request(f.data_device_id, 5, .{@as(u32, 0xff00_0099)}); // never announced
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+
+    try w.setClipboard("mine");
+    try w.roundtrip(&globals);
+    try f.server.request(f.source, 1, .{"text/plain"}); // send without an fd
+    try f.server.request(f.source, 2, .{}); // cancelled: someone else copied
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    try testing.expect(f.find(0, f.source, 1) != null); // wl_data_source.destroy
+    w.close();
+    f.join();
 }

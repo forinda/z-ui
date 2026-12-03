@@ -325,6 +325,26 @@ are modifiers (by keysym). Test keymap: `testdata/repeat.xkb`.
 Wayland leaves key repeat to the client: `repeat_info` gives the rate and delay, and `wait` polls with a timeout
 that ends at the next repeat, then queues it.
 
+## Clipboard: the data device (`clipboard.zig`)
+
+Copy and paste go through the seat's `wl_data_device` (from the `wl_data_device_manager` global). Data never passes
+through the compositor: it hands one client a file descriptor (the write end of a pipe) that the other reads.
+
+- **Copying** (`setClipboard`) makes a `wl_data_source`, offers text in three MIME types
+  (`text/plain;charset=utf-8`, `UTF8_STRING`, `text/plain`) and calls `set_selection` with the serial of the latest
+  key or button press: compositors refuse a selection that no input asked for. When another client pastes, the
+  source gets `send(mime, fd)`; we write the text and close the fd. Another client copying sends `cancelled`.
+- **Pasting** (`readClipboard`). The compositor announces each offer (`data_offer`: a new object id it picked,
+  then one `offer(mime)` per type) and then which one is the selection (`selection`, 0 for none). We keep the offers
+  and their best text type; pasting sends `receive(mime, fd)` with a pipe's write end, closes our copy of it, and reads
+  the other end until the source closes it (at most 64 MiB, giving up after 2 s of silence).
+- **Our own selection** pastes from memory: reading a pipe we would also have to write, on the same thread, would
+  deadlock.
+
+Offer ids, MIME strings and fds come from the compositor: an unknown id, a missing fd or a selection never announced is
+ignored. Drag and drop offers (`enter`) are destroyed unread. In zui, `Frame.copy`/`Frame.paste` reach the window's
+clipboard through `Ui.Clipboard` (a pointer and two functions: the platform seam).
+
 ## Testing without a compositor: the fake
 
 CI has no compositor, so `Window.zig`'s tests run a scripted one. `Fake` creates a `socketpair`, gives one end

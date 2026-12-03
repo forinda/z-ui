@@ -45,6 +45,10 @@ pub const Interface = enum {
     wl_keyboard,
     wp_cursor_shape_manager_v1,
     wp_cursor_shape_device_v1,
+    wl_data_device_manager,
+    wl_data_source,
+    wl_data_device,
+    wl_data_offer,
 };
 
 /// One request or event: its name and argument signature.
@@ -90,6 +94,10 @@ pub fn requests(i: Interface) []const Message {
         .wl_keyboard => comptime &.{m("release", "")},
         .wp_cursor_shape_manager_v1 => comptime &.{ m("destroy", ""), m("get_pointer", "no"), m("get_tablet_tool_v2", "no") },
         .wp_cursor_shape_device_v1 => comptime &.{ m("destroy", ""), m("set_shape", "uu") },
+        .wl_data_device_manager => comptime &.{ m("create_data_source", "n"), m("get_data_device", "no") },
+        .wl_data_source => comptime &.{ m("offer", "s"), m("destroy", ""), m("set_actions", "u") },
+        .wl_data_device => comptime &.{ m("start_drag", "oooo"), m("set_selection", "ou"), m("release", "") },
+        .wl_data_offer => comptime &.{ m("accept", "us"), m("receive", "sh"), m("destroy", ""), m("finish", ""), m("set_actions", "uu") },
     };
 }
 
@@ -109,7 +117,16 @@ pub fn events(i: Interface) []const Message {
         .wp_viewporter, .wp_viewport, .wp_fractional_scale_manager_v1 => comptime &.{},
         .wp_fractional_scale_v1 => comptime &.{m("preferred_scale", "u")},
         .wl_seat => comptime &.{ m("capabilities", "u"), m("name", "s") },
-        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1 => &.{},
+        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1, .wl_data_device_manager => &.{},
+        .wl_data_source => comptime &.{
+            m("target", "s"),            m("send", "sh"),       m("cancelled", ""),
+            m("dnd_drop_performed", ""), m("dnd_finished", ""), m("action", "u"),
+        },
+        .wl_data_device => comptime &.{
+            m("data_offer", "n"), m("enter", "uoffo"), m("leave", ""),
+            m("motion", "uff"),   m("drop", ""),       m("selection", "o"),
+        },
+        .wl_data_offer => comptime &.{ m("offer", "s"), m("source_actions", "u"), m("action", "u") },
         .wl_pointer => comptime &.{
             m("enter", "uoff"),       m("leave", "uo"),                   m("motion", "uff"),
             m("button", "uuuu"),      m("axis", "uuf"),                   m("frame", ""),
