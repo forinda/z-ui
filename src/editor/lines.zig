@@ -76,6 +76,17 @@ pub const Lines = struct {
         return l.boundary(limit);
     }
 
+    /// Where a row ends, given where the next starts (`next`): before
+    /// its '\n' (`breaks`), or, for a row the budget cut, where the next
+    /// starts.
+    pub const RowEnd = struct { at: usize, breaks: bool };
+
+    pub fn rowEnd(l: *const Lines, next_start: ?usize) RowEnd {
+        const n = next_start orelse return .{ .at = l.rope.len(), .breaks = false };
+        if (n > 0 and l.rope.byteAt(n - 1) == '\n') return .{ .at = n - 1, .breaks = true };
+        return .{ .at = n, .breaks = false };
+    }
+
     /// `at`, moved forward to the start of a UTF-8 sequence (at most 3
     /// bytes): a provisional row never starts inside a character.
     fn boundary(l: *const Lines, at: usize) usize {
@@ -184,6 +195,49 @@ pub fn widest(gpa: std.mem.Allocator, r: *const Rope) error{OutOfMemory}!usize {
     return most;
 }
 
+/// Grapheme clusters of a rope span, read a window at a time: nothing
+/// allocated, however long the line. Start it at a cluster boundary (a
+/// caret, a line start): clusters don't depend on what comes before.
+// ponytail: a cluster longer than `keep` bytes that straddles a window's
+// end is split there.
+pub const Clusters = struct {
+    rope: *const Rope,
+    /// Where the next cluster starts.
+    pos: usize,
+    /// Where to stop.
+    end: usize,
+    buf: [window]u8 = undefined,
+    have: []const u8 = &.{},
+    /// Offset of `have[0]`.
+    have_at: usize = 0,
+
+    const window = 16 << 10;
+    /// Fewer bytes left in the window than this, and more text: refill,
+    /// so a cluster isn't cut at the window's end.
+    const keep = 1024;
+
+    pub fn init(r: *const Rope, from: usize, end: usize) Clusters {
+        return .{ .rope = r, .pos = from, .end = @min(end, r.len()) };
+    }
+
+    /// The next cluster (a slice valid until the next call), or null at
+    /// `end`. `pos` is then just past it.
+    pub fn next(c: *Clusters) ?[]const u8 {
+        if (c.pos >= c.end) return null;
+        const off = c.pos - c.have_at;
+        if (c.have.len == 0 or off >= c.have.len or
+            (c.have.len - off < keep and c.have_at + c.have.len < c.end))
+        {
+            c.have_at = c.pos;
+            c.have = c.rope.copy(c.pos, c.buf[0..@min(window, c.end - c.pos)]);
+        }
+        var it: grapheme.Iterator = .{ .bytes = c.have, .i = c.pos - c.have_at };
+        const g = it.next().?;
+        c.pos = c.have_at + it.i;
+        return g;
+    }
+};
+
 /// Lines [first, end).
 pub const Range = struct { first: usize, end: usize };
 
@@ -203,22 +257,33 @@ pub fn visible(scroll_y: f32, view_h: f32, top: f32, line_h: f32, count: usize) 
 /// its combining marks are one), tabs to the next multiple of
 /// `tab_width`; as selections count columns.
 pub fn columns(line: []const u8) usize {
-    var n: usize = 0;
-    var it: grapheme.Iterator = .{ .bytes = line };
+    return columnsFrom(0, line);
+}
+
+/// The column after `text` placed at column `col` (tab stops counted from
+/// the line's start).
+pub fn columnsFrom(col: usize, text: []const u8) usize {
+    var n = col;
+    var it: grapheme.Iterator = .{ .bytes = text };
     while (it.next()) |g| n = advance(n, g);
     return n;
 }
 
 /// The column after cluster `g` placed at column `n`.
-fn advance(n: usize, g: []const u8) usize {
+pub fn advance(n: usize, g: []const u8) usize {
     return if (std.mem.eql(u8, g, "\t")) (n / tab_width + 1) * tab_width else n + 1;
 }
 
 /// The byte in `line` nearest column `col`, between grapheme clusters
 /// (where a click at that column puts the caret).
 pub fn byteAtColumn(line: []const u8, col: usize) usize {
+    return byteAtColumnFrom(0, line, col);
+}
+
+/// `byteAtColumn` for `text` starting at column `col0` of its line.
+pub fn byteAtColumnFrom(col0: usize, line: []const u8, col: usize) usize {
     var it: grapheme.Iterator = .{ .bytes = line };
-    var n: usize = 0;
+    var n: usize = col0;
     var at: usize = 0;
     while (it.next()) |g| {
         const next = advance(n, g);
@@ -460,4 +525,19 @@ test "one cluster of a million combining marks is read up to a byte budget" {
     const got = try l.text(arena, 0, 80);
     try testing.expect(got.len <= bytesFor(80) + 4);
     try testing.expect(std.unicode.utf8ValidateSlice(got));
+}
+
+test "a row cut by the budget ends where the next starts, with no line break" {
+    const text = try testing.allocator.alloc(u8, 2 * scan_budget);
+    defer testing.allocator.free(text);
+    @memset(text, 'x');
+    text[0] = '\n';
+    var r = try Rope.init(testing.allocator, text);
+    defer r.deinit();
+    rope.forgetCounts(&r);
+    const l: Lines = .init(&r);
+    try testing.expectEqual(Lines.RowEnd{ .at = 0, .breaks = true }, l.rowEnd(1));
+    const n = l.next(1).?;
+    try testing.expectEqual(Lines.RowEnd{ .at = n, .breaks = false }, l.rowEnd(n));
+    try testing.expectEqual(Lines.RowEnd{ .at = r.len(), .breaks = false }, l.rowEnd(null));
 }

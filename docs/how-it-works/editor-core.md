@@ -51,7 +51,11 @@ one of ours maps a page of zeros over the faulting page (`MAP_FIXED`) and return
 The mapping is marked truncated (`Rope.truncated`), the title says "(shrank on disk)", and saving refuses (the size
 changed, #192). A fault anywhere else goes to the handler that was there before.
 
-Limits (`ponytail:` in `rope.zig`, `mapped.zig`): scanning for a line's start or end is linear in the line's length;
+Once counted, finding a line's start or end skips 1 MiB blocks without a newline by their counts, so a gigabyte line
+is crossed in about a thousand steps.
+
+Limits (`ponytail:` in `rope.zig`, `mapped.zig`): before counting, scanning for a line's start or end is linear in
+the line's length;
 at most 64 files are mapped at once (more are read into memory).
 
 ### Drawing a big file
@@ -62,6 +66,21 @@ after byte `i × bytes per line`. The gutter shows no numbers until they're know
 "counting lines". Each visible line is read leaf by leaf to its end, or until it holds as many grapheme clusters as
 the view has columns (plus two), so a short line costs its length and a 1 GB line what shows. The widest line (the horizontal scroll range) is measured whole for files up to
 64 MiB; for bigger ones it is the widest line shown so far.
+
+A gigabyte line must not cost its length per frame or per key:
+
+- Rows: until lines are counted, finding the next row (or aligning an estimate to a line start) reads at most 256 KiB
+  (`scan_budget`); with no newline by then, a row starts there, provisionally, at a character boundary, with no line
+  break at its end.
+- Text: a row is read up to 64 bytes a column (`bytesFor`): a cluster of a million combining marks is cut.
+- Columns: a row is read from a column at the view's left edge, not from column 0. `Clusters` walks a span of the rope
+  a window at a time, nothing allocated; the view keeps marks (column, byte) on long lines and walks on from the
+  nearest, so the next frame, the caret's column and a click start near where the view is. Tab stops still count
+  from the line's start. The first walk far into a long line reads up to there, once.
+- Caret steps (`selection.zig`): right reads the next cluster from the caret, left a 4 KiB window before it; up and
+  down walk to the column. Nothing copies the line.
+
+Horizontal positions are f32 pixels: columns past 16M can't be shown or clicked (#207).
 
 ## Operations
 

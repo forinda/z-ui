@@ -275,39 +275,46 @@ fn below(b: *const Buffer, at: usize) ?usize {
     return b.text.nextLineStart(at);
 }
 
-/// The text of the line starting at `start` (without its ending), in a
-/// new allocation.
-// ponytail: copies the whole line; a line of gigabytes (one-line JSON)
-// wants grapheme stepping over the rope in place.
-fn lineText(b: *const Buffer, start: usize) error{OutOfMemory}![]u8 {
-    return b.text.dupe(b.gpa, start, b.text.lineEndAt(start));
-}
+// Steps read a window of the rope around the caret, never the line:
+// a line can be gigabytes long. Clusters don't depend on what precedes
+// them, so reading from the caret (a boundary) finds the next one; the
+// previous one is found from the line's start, or from a character
+// boundary a window back on a long line.
+// ponytail: a cluster longer than the window (a letter with thousands
+// of accents) is stepped through in parts.
+
+/// Bytes read before the caret to step left.
+const window = 4096;
 
 /// One grapheme left of `at`; from a line's start, the previous line's end.
 fn left(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
-    const start = b.text.lineStartAt(at);
-    if (at <= start) return if (start == 0) 0 else b.text.lineEndAt(start - 1);
-    const text = try lineText(b, start);
-    defer b.gpa.free(text);
-    var it: zui.grapheme.Iterator = .{ .bytes = text };
-    var last: usize = 0;
+    if (at == 0) return 0;
+    const from = at -| window;
+    var buf: [window]u8 = undefined;
+    const before = b.text.copy(from, buf[0 .. at - from]);
+    if (before[before.len - 1] == '\n') {
+        // At a line's start: before the previous line's "\n" or "\r\n".
+        return if (before.len >= 2 and before[before.len - 2] == '\r') at - 2 else at - 1;
+    }
+    var i: usize = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |nl| nl + 1 else 0;
+    if (i == 0 and from > 0) {
+        // No line start in the window: start at a character boundary.
+        while (i < before.len - 1 and before[i] & 0xc0 == 0x80) i += 1;
+    }
+    var it: zui.grapheme.Iterator = .{ .bytes = before, .i = i };
+    var last = i;
     while (it.next()) |_| {
-        if (it.i >= at - start) break;
+        if (it.i >= before.len) break;
         last = it.i;
     }
-    return start + last;
+    return from + last;
 }
 
 /// One grapheme right of `at`; from a line's end, the next line's start.
 fn right(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
-    const start = b.text.lineStartAt(at);
-    const end = b.text.lineEndAt(at);
-    if (at >= end) return b.text.nextLineStart(at) orelse b.len();
-    const text = try lineText(b, start);
-    defer b.gpa.free(text);
-    var it: zui.grapheme.Iterator = .{ .bytes = text };
-    while (it.next()) |_| if (it.i > at - start) return start + it.i;
-    return end;
+    var c: lines.Clusters = .init(&b.text, at, b.len());
+    _ = c.next() orelse return b.len(); // "\r\n" is one cluster
+    return c.pos;
 }
 
 /// Whether `c` is part of a word: ASCII letters, digits and '_', and
@@ -338,36 +345,29 @@ fn wordLeft(b: *const Buffer, at: usize) usize {
 }
 
 /// The column `at` is in: graphemes and tabs before it on its line.
+// ponytail: reads the line from its start to `at` (a window at a time,
+// nothing kept): a caret far into a gigabyte line takes that long.
 fn column(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
-    const start = b.text.lineStartAt(at);
-    const text = try lineText(b, start);
-    defer b.gpa.free(text);
-    return columns(text[0..@min(text.len, at - start)]);
+    var c: lines.Clusters = .init(&b.text, b.text.lineStartAt(at), at);
+    var n: usize = 0;
+    while (c.next()) |g| n = lines.advance(n, g);
+    return n;
 }
 
 /// The place on the line starting at `start` nearest column `col` without
 /// passing it.
 fn atColumn(b: *const Buffer, start: usize, col: usize) error{OutOfMemory}!usize {
-    const text = try lineText(b, start);
-    defer b.gpa.free(text);
-    var it: zui.grapheme.Iterator = .{ .bytes = text };
+    var c: lines.Clusters = .init(&b.text, start, b.len());
     var n: usize = 0;
-    var at: usize = 0;
-    while (it.next()) |g| {
-        const next = if (std.mem.eql(u8, g, "\t")) (n / lines.tab_width + 1) * lines.tab_width else n + 1;
+    var at = start;
+    while (c.next()) |g| {
+        if (g[0] == '\n' or std.mem.eql(u8, g, "\r\n")) break; // the line's end
+        const next = lines.advance(n, g);
         if (next > col) break;
         n = next;
-        at = it.i;
+        at = c.pos;
     }
-    return start + at;
-}
-
-/// Columns of `text`: one per grapheme, tabs to the next stop.
-fn columns(text: []const u8) usize {
-    var it: zui.grapheme.Iterator = .{ .bytes = text };
-    var n: usize = 0;
-    while (it.next()) |g| n = if (std.mem.eql(u8, g, "\t")) (n / lines.tab_width + 1) * lines.tab_width else n + 1;
-    return n;
+    return at;
 }
 
 const testing = std.testing;
@@ -588,4 +588,41 @@ test "a cursor added at an offset joins the others, merged if it meets one" {
     try expectView(&b, &s, "a|bcd|ef");
     try s.addCursorAt(&b, 99); // clamped
     try expectView(&b, &s, "a|bcd|ef|");
+}
+
+test "moving on a long line copies nothing of it" {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "short\n");
+    for (0..1 << 20) |_| try text.appendSlice(testing.allocator, "ab\u{301}c"); // 5 MiB line
+    try text.appendSlice(testing.allocator, "\r\nend");
+    var b = try Buffer.init(testing.allocator, 0, text.items);
+    defer b.deinit();
+    const mid = 6 + 5 * 1000;
+    var s = try Selections.init(&b, mid);
+    defer s.deinit(&b);
+    // Any allocation now fails the test: a step reads around the caret.
+    const gpa = b.gpa;
+    b.gpa = testing.failing_allocator;
+    defer b.gpa = gpa;
+    try s.move(&b, .right, false);
+    try testing.expectEqual(mid + 1, s.caret(&b, 0)); // a
+    try s.move(&b, .right, false);
+    try testing.expectEqual(mid + 4, s.caret(&b, 0)); // b + accent
+    try s.move(&b, .left, false);
+    try s.move(&b, .left, false);
+    try testing.expectEqual(mid, s.caret(&b, 0));
+    try s.move(&b, .up, false); // column 3000 on "short": its end
+    try testing.expectEqual(5, s.caret(&b, 0));
+    try s.move(&b, .down, false); // back at the goal column
+    try testing.expectEqual(mid, s.caret(&b, 0));
+    try s.move(&b, .line_end, false);
+    const end = text.items.len - 5;
+    try testing.expectEqual(end, s.caret(&b, 0));
+    try s.move(&b, .right, false); // over "\r\n"
+    try testing.expectEqual(end + 2, s.caret(&b, 0));
+    try s.move(&b, .left, false);
+    try testing.expectEqual(end, s.caret(&b, 0));
+    try s.move(&b, .left, false);
+    try testing.expectEqual(end - 1, s.caret(&b, 0)); // c
 }
