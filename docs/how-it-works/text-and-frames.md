@@ -216,8 +216,10 @@ A `Frame` has:
 
 1. If the window's size or scale changed since the last frame, mark it dirty.
 2. If dirty and `window.canDraw()`: get a free buffer with `window.frame()`, `begin` a frame at its pixel size and
-   scale, call `build(ctx, &frame)`, `render` the draw list into the buffer, and `window.present()` it. The next dirty
-   flag is whatever the app left in `frame.redraw`.
+   scale, and call `build(ctx, &frame)`. Then ask the damage tracker (`render/damage.zig`) what changed for this
+   buffer: only that area is rendered, and `window.present` reports only it to the compositor. A frame that changed
+   nothing renders and presents nothing (with `frame.redraw` set, `window.requestFrame` still waits for the next
+   refresh). The next dirty flag is whatever the app left in `frame.redraw`.
 3. `window.wait(null)`: sleep in `poll(2)` until the compositor sends something, and handle it.
 
 `canDraw` is the frame callback. `present` asks the compositor for a `wl_surface.frame` callback and commits;
@@ -319,7 +321,6 @@ These are marked with `ponytail:` comments in the code:
   upgrade if profiles show it.
 - `Ui` imports the Wayland `Window` directly. It becomes the platform seam when Win32 and Cocoa arrive (M6).
 - `Window.wait` polls only the Wayland socket. An eventfd lets other threads wake the loop later (E5 redraw requests).
-- `Window.present` damages the whole buffer every frame until the renderer tracks dirty rectangles (E2).
 - swala reads its font setting from environment variables until it has a settings file.
 - Layout has no wrapping (children onto a next line), no percentages, and no text that reflows to its width (heights
   don't depend on widths). Floating layers are separate roots placed at the bounds' corner (`layout.zig`).

@@ -149,7 +149,7 @@ pub const Scroll = struct {
         const hot = i.active or (i.hovered and on_thumb);
         const radius = @min(bar.thumb.w, bar.thumb.h) / 2;
         if (style.track.a != 0) try f.add(.{ .rect = .{ .rect = bar.track, .color = style.track } });
-        try f.add(.{ .rect = .{ .rect = bar.thumb, .color = if (hot) style.thumb_hot else style.thumb, .radius = radius } });
+        try f.add(.{ .rect = .{ .rect = bar.thumb, .color = if (hot) style.thumb_hot else style.thumb, .radius = .all(radius) } });
     }
 
     /// Registers the view as `id`'s scroll region (`b.hit`), applies

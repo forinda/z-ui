@@ -17,16 +17,52 @@ const DrawList = @This();
 pub const Point = struct { x: f32, y: f32 };
 pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
 
+/// How a scaled image picks its colors.
+pub const Filter = enum {
+    /// Blends the four nearest pixels (bilinear): smooth photos and icons.
+    linear,
+    /// Takes the nearest pixel: sharp pixel art.
+    nearest,
+};
+
+/// Corner radii in pixels, each corner on its own (a tab rounds only its
+/// top two). Radii too big for their side shrink together, keeping their
+/// ratio, as in CSS (https://www.w3.org/TR/css-backgrounds-3/#corner-overlap).
+pub const Radii = struct {
+    top_left: f32 = 0,
+    top_right: f32 = 0,
+    bottom_right: f32 = 0,
+    bottom_left: f32 = 0,
+
+    /// The same radius on every corner.
+    pub fn all(r: f32) Radii {
+        return .{ .top_left = r, .top_right = r, .bottom_right = r, .bottom_left = r };
+    }
+
+    /// Whether every corner is square.
+    pub fn isZero(r: Radii) bool {
+        return r.top_left <= 0 and r.top_right <= 0 and r.bottom_right <= 0 and r.bottom_left <= 0;
+    }
+};
+
 pub const Command = union(enum) {
-    /// Filled rectangle; `radius` > 0 rounds the corners.
-    rect: struct { rect: Rect, color: Color, radius: f32 = 0 },
-    /// Outline `width` pixels wide drawn inside `rect`.
-    border: struct { rect: Rect, color: Color, width: f32, radius: f32 = 0 },
+    /// Filled rectangle, its corners rounded by `radius`.
+    rect: struct { rect: Rect, color: Color, radius: Radii = .{} },
+    /// Outline `width` pixels wide drawn inside `rect`; its inner corners
+    /// are rounded by `radius` less `width`.
+    border: struct { rect: Rect, color: Color, width: f32, radius: Radii = .{} },
+    /// A soft shadow: `rect` (put it where the shadow falls, e.g. a few
+    /// pixels below its box) grown by `spread` on every side, its corners
+    /// rounded by `radius` (grown by `spread` too), blurred by `blur`
+    /// pixels: CSS box-shadow's blur radius, a Gaussian with sigma
+    /// `blur / 2`. Draw it before its box.
+    shadow: struct { rect: Rect, color: Color, blur: f32, spread: f32 = 0, radius: Radii = .{} },
     /// Straight line with flat (butt) ends at `from` and `to`.
     line: struct { from: Point, to: Point, width: f32, color: Color },
-    /// Premultiplied ARGB pixels (Bitmap layout), unscaled, top-left at
-    /// (x, y). Borrowed: must stay alive until the list is rendered.
-    image: struct { x: i32, y: i32, width: usize, height: usize, pixels: []const u32 },
+    /// Premultiplied ARGB pixels (Bitmap layout), `width` × `height`,
+    /// scaled to fill `rect`: it draws the pixels whose centers `rect`
+    /// covers. Borrowed: must stay alive until the list is rendered.
+    image: struct { rect: Rect, width: usize, height: usize, pixels: []const u32, filter: Filter = .linear },
     /// One glyph, pen at x on the baseline y. Font ids come from the
     /// renderer's GlyphCache.
     glyph: struct { font: u16, glyph: u16, size: f32, x: f32, y: f32, color: Color },
