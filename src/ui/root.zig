@@ -114,6 +114,7 @@ test {
     _ = @import("font/discovery.zig");
     _ = @import("text/utf8.zig");
     _ = @import("text/grapheme.zig");
+    _ = @import("text/case.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");

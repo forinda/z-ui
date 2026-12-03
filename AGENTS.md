@@ -46,6 +46,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/font/bundled.zig`, `bundled/` | embedded JetBrains Mono + Inter (OFL 1.1, licenses beside them) |
 | `src/ui/font/test_font.zig` | test-only: builds TrueType fonts and `.ttc` collections in memory |
 | `src/ui/text/utf8.zig`, `grapheme.zig` | never-failing UTF-8 decode; grapheme clusters (UAX #29, Unicode 17), tables in `grapheme_tables.zig`, checked against `testdata/GraphemeBreakTest.txt` |
+| `src/ui/text/case.zig` | `upper`: simple uppercase mapping (Unicode 17, all scripts), tables in `case_tables.zig`; keymaps use it for Caps Lock and alphabetic keys |
 | `src/ui/text/measure.zig` | line metrics, text width, text → glyph commands with per-code-point font fallback (`Face` list) |
 | `src/ui/text/run.zig` | shaped runs: `shape` (glyphs with font, x, advance, source byte), `draw`; `Cache` keyed by text/size/faces, dropped when a frame doesn't use them (`Frame.textRun`) |
 | `src/ui/text/hit.zig` | hit testing on a run: `caretX` (byte → x), `hit` (x → nearest caret byte), `selection` (span between carets); places at grapheme cluster boundaries |
@@ -62,6 +63,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/core/semantics.zig` | semantic tree: `Role` (WAI-ARIA), `State`, `Node` (label, value, bounds, parent, depth), `Tree`; `write` dumps one node per line; built via `Frame.describe`/`beginNode`/`endNode`, kept in `Ui.semantics` |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `tools/gen_keysyms.zig` | regenerates `platform/keysym_table.zig` from X11's `keysymdef.h` (`/usr/include/X11/keysymdef.h`) |
+| `tools/gen_case.zig` | regenerates `text/case_tables.zig` from the UCD's `UnicodeData.txt` (e.g. in `.scratch/ucd/`) |
 | `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines; `lines.zig`: line index, visible lines and columns for drawing only what shows); leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
