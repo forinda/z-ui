@@ -44,7 +44,10 @@ pub fn main(init: std.process.Init) !void {
         }
         const n = linux.read(0, &buf, buf.len);
         switch (linux.errno(n)) {
-            .SUCCESS => if (n == 0) return else try pending.appendSlice(gpa, buf[0..n]), // EOF: the agent is done
+            .SUCCESS => if (n == 0) { // EOF: the agent is done; a last line without newline still counts
+                if (pending.items.len == 0 or pending.items[pending.items.len - 1] == '\n') return;
+                try pending.append(gpa, '\n');
+            } else try pending.appendSlice(gpa, buf[0..n]),
             .INTR => {},
             else => return error.ReadFailed,
         }

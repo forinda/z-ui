@@ -26,7 +26,7 @@ const known_versions = [_][]const u8{ "2024-11-05", "2025-03-26", "2025-06-18", 
 
 /// What forwarding a tool call to the debug server gives.
 pub const Forward = struct {
-    pub const Error = error{ OutOfMemory, DebugServerGone };
+    pub const Error = error{ OutOfMemory, DebugServerGone, TimedOut, BadReply };
     pub const Reply = union(enum) {
         /// The debug server's result, as JSON text.
         result: []const u8,
@@ -58,7 +58,11 @@ pub fn handle(arena: std.mem.Allocator, line: []const u8, fwd: anytype) Forward.
         return try replyError(arena, "null", -32700, "parse error");
     if (req != .object) return try replyError(arena, "null", -32600, "invalid request");
     const id_value = req.object.get("id") orelse return null; // a notification
-    const id = try stringify(arena, id_value);
+    // MCP ids are strings or integers (never null, never nested: echoed).
+    const id = switch (id_value) {
+        .integer, .number_string, .string => try stringify(arena, id_value),
+        else => return try replyError(arena, "null", -32600, "invalid request"),
+    };
     const method = req.object.get("method") orelse return try replyError(arena, id, -32600, "invalid request");
     if (method != .string) return try replyError(arena, id, -32600, "invalid request");
     const params: ?std.json.ObjectMap = if (req.object.get("params")) |p| (if (p == .object) p.object else null) else null;
@@ -93,10 +97,15 @@ pub fn handle(arena: std.mem.Allocator, line: []const u8, fwd: anytype) Forward.
         const tool = for (tools) |t| {
             if (std.mem.eql(u8, t.name, name.string)) break t;
         } else return try replyError(arena, id, -32602, "unknown tool");
-        const args = if (p.get("arguments")) |a| try stringify(arena, a) else "{}";
+        const args = if (p.get("arguments")) |a| blk: {
+            if (tooDeep(a)) return try replyError(arena, id, -32602, "arguments nested too deep");
+            break :blk try stringify(arena, a);
+        } else "{}";
         const reply = fwd.call(arena, tool.name, args) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.DebugServerGone => return try replyResult(arena, id, try toolText(arena, "the app's debug server can't be reached (is the app running, built with its debug server?)", true)),
+            error.TimedOut => return try replyResult(arena, id, try toolText(arena, "the app didn't answer in time (busy, or wait_idle on an app that never idles)", true)),
+            error.BadReply => return try replyResult(arena, id, try toolText(arena, "the debug server's reply couldn't be read (too large, or not JSON-RPC)", true)),
         };
         switch (reply) {
             .failed => |message| return try replyResult(arena, id, try toolText(arena, message, true)),
@@ -104,13 +113,49 @@ pub fn handle(arena: std.mem.Allocator, line: []const u8, fwd: anytype) Forward.
                 if (std.mem.eql(u8, tool.name, "screenshot")) {
                     const shot = std.json.parseFromSliceLeaky(struct { png: []const u8, width: i64, height: i64 }, arena, json, .{ .ignore_unknown_fields = true }) catch
                         return try replyResult(arena, id, try toolText(arena, "the debug server sent no picture", true));
-                    return try replyResult(arena, id, try std.fmt.allocPrint(arena, "{{\"content\":[{{\"type\":\"image\",\"data\":\"{s}\",\"mimeType\":\"image/png\"}},{{\"type\":\"text\",\"text\":\"{d}x{d} pixels\"}}]}}", .{ shot.png, shot.width, shot.height }));
+                    return try replyResult(arena, id, try std.fmt.allocPrint(arena, "{{\"content\":[{{\"type\":\"image\",\"data\":{s},\"mimeType\":\"image/png\"}},{{\"type\":\"text\",\"text\":\"{d}x{d} pixels\"}}]}}", .{ try stringify(arena, shot.png), shot.width, shot.height }));
                 }
                 return try replyResult(arena, id, try toolText(arena, json, false));
             },
         }
     }
     return try replyError(arena, id, -32601, "method not found");
+}
+
+/// JSON nested deeper than this isn't written back out (std.json's
+/// writer stops at 256 levels).
+const max_depth = 64;
+
+/// Whether `v` nests deeper than `max_depth` (walked without recursion).
+fn tooDeep(v: std.json.Value) bool {
+    const Item = struct { v: std.json.Value, depth: usize };
+    var stack: [max_depth * 2]Item = undefined;
+    var len: usize = 1;
+    stack[0] = .{ .v = v, .depth = 0 };
+    var budget: usize = 1 << 20; // nodes looked at
+    while (len > 0) {
+        len -= 1;
+        const it = stack[len];
+        if (it.depth > max_depth) return true;
+        budget -|= 1;
+        if (budget == 0) return true;
+        switch (it.v) {
+            .array => |a| for (a.items) |child| {
+                if (child != .array and child != .object) continue;
+                if (len == stack.len) return true;
+                stack[len] = .{ .v = child, .depth = it.depth + 1 };
+                len += 1;
+            },
+            .object => |o| for (o.values()) |child| {
+                if (child != .array and child != .object) continue;
+                if (len == stack.len) return true;
+                stack[len] = .{ .v = child, .depth = it.depth + 1 };
+                len += 1;
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn toolText(arena: std.mem.Allocator, text: []const u8, is_error: bool) error{OutOfMemory}![]const u8 {
@@ -135,9 +180,11 @@ pub const Socket = struct {
     path: []const u8,
     next_id: u64 = 1,
 
-    /// How long a call may take (wait_idle waits for the app).
+    /// How long a call may take, in ms (wait_idle waits for the app).
     const timeout_ms = 30_000;
     /// Largest reply read (a 4K screenshot, base64).
+    // ponytail: a screenshot is copied a few times on its way (PNG,
+    // base64, JSON), ~250 MB at 4K: compress the PNG, or scale it down.
     const max_reply = 128 << 20;
 
     pub fn call(s: *Socket, arena: std.mem.Allocator, method: []const u8, params: []const u8) Forward.Error!Forward.Reply {
@@ -165,12 +212,16 @@ pub const Socket = struct {
         // The reply: one line.
         var line: std.ArrayList(u8) = .empty;
         var buf: [64 << 10]u8 = undefined;
+        const deadline = now() + timeout_ms;
         while (std.mem.indexOfScalar(u8, line.items, '\n') == null) {
-            if (line.items.len > max_reply) return error.DebugServerGone;
+            if (line.items.len > max_reply) return error.BadReply;
+            const left = deadline - now();
+            if (left <= 0) return error.TimedOut;
             var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-            const ready = linux.poll(&pfd, 1, timeout_ms);
+            const ready = linux.poll(&pfd, 1, @intCast(left));
             if (linux.errno(ready) == .INTR) continue;
-            if (linux.errno(ready) != .SUCCESS or ready == 0) return error.DebugServerGone;
+            if (linux.errno(ready) != .SUCCESS) return error.DebugServerGone;
+            if (ready == 0) return error.TimedOut;
             const n = linux.read(fd, &buf, buf.len);
             switch (linux.errno(n)) {
                 .SUCCESS => if (n == 0) return error.DebugServerGone else try line.appendSlice(arena, buf[0..n]),
@@ -179,10 +230,19 @@ pub const Socket = struct {
             }
         }
         const text = line.items[0..std.mem.indexOfScalar(u8, line.items, '\n').?];
-        const reply = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.DebugServerGone;
-        if (reply != .object) return error.DebugServerGone;
-        if (reply.object.get("result")) |r| return .{ .result = try stringify(arena, r) };
+        const reply = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.BadReply;
+        if (reply != .object) return error.BadReply;
+        if (reply.object.get("result")) |r| {
+            if (tooDeep(r)) return error.BadReply;
+            return .{ .result = try stringify(arena, r) };
+        }
         if (reply.object.get("error")) |e| if (e == .object) if (e.object.get("message")) |m| if (m == .string) return .{ .failed = m.string };
-        return error.DebugServerGone;
+        return error.BadReply;
+    }
+
+    fn now() i64 {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
     }
 };

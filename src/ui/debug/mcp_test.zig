@@ -12,11 +12,12 @@ const mcp = @import("mcp.zig");
 const Fake = struct {
     method: []const u8 = "",
     params: []const u8 = "",
+    shot: []const u8 = "{\"png\":\"iVBORw0K\",\"width\":4,\"height\":4}",
 
     pub fn call(f: *Fake, arena: std.mem.Allocator, method: []const u8, params: []const u8) mcp.Forward.Error!mcp.Forward.Reply {
         f.method = try arena.dupe(u8, method);
         f.params = try arena.dupe(u8, params);
-        if (std.mem.eql(u8, method, "screenshot")) return .{ .result = "{\"png\":\"iVBORw0K\",\"width\":4,\"height\":4}" };
+        if (std.mem.eql(u8, method, "screenshot")) return .{ .result = f.shot };
         if (std.mem.eql(u8, method, "key")) return .{ .failed = "invalid params" };
         if (std.mem.eql(u8, method, "tree")) return .{ .result = "[{\"role\":\"button\",\"label\":\"OK\"}]" };
         return .{ .result = "true" };
@@ -119,12 +120,16 @@ test "Socket forwards a tool call to a real debug server and back" {
     const Caller = struct {
         socket: mcp.Socket,
         reply: ?[]const u8 = null,
+        err: ?anyerror = null,
         done: std.atomic.Value(bool) = .init(false),
         arena: std.heap.ArenaAllocator,
 
         fn run(c: *@This()) void {
             defer c.done.store(true, .release);
-            c.reply = mcp.handle(c.arena.allocator(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tree\"}}", &c.socket) catch null;
+            c.reply = mcp.handle(c.arena.allocator(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tree\"}}", &c.socket) catch |err| blk: {
+                c.err = err;
+                break :blk null;
+            };
         }
     };
     var caller: Caller = .{ .socket = .{ .path = path }, .arena = .init(testing.allocator) };
@@ -137,7 +142,8 @@ test "Socket forwards a tool call to a real debug server and back" {
         try std.Thread.yield();
     }
     thread.join();
-    const reply = caller.reply.?;
+    if (caller.err) |err| return err;
+    const reply = caller.reply orelse return error.NoReply;
     try testing.expect(std.mem.indexOf(u8, reply, "\\\"label\\\":\\\"OK\\\"") != null);
     try testing.expect(std.mem.indexOf(u8, reply, "\"isError\":false") != null);
 }
@@ -148,4 +154,35 @@ test "a debug server that isn't there is a tool error, not a crash" {
     var socket: mcp.Socket = .{ .path = "/tmp/zui-mcp-test-nobody-listens.sock" };
     const reply = (try mcp.handle(arena_state.allocator(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tree\"}}", &socket)).?;
     try testing.expect(std.mem.indexOf(u8, reply, "\"isError\":true") != null);
+}
+
+test "a reply is one line of valid JSON whatever the debug server sends" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .shot = "{\"png\":\"a\\\"b\\nc\",\"width\":1,\"height\":1}" };
+    const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\"}}")).?;
+    const image = r.object.get("result").?.object.get("content").?.array.items[0].object;
+    try testing.expectEqualStrings("a\"b\nc", image.get("data").?.string);
+}
+
+test "ids are strings or integers; deep nesting is refused, not a crash" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    try testing.expectEqual(-32600, (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")).?.object.get("error").?.object.get("code").?.integer);
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":");
+    try deep.appendNTimes(arena, '[', 300);
+    try deep.appendNTimes(arena, ']', 300);
+    try deep.append(arena, '}');
+    try testing.expectEqual(-32600, (try handle(arena, &fake, deep.items)).?.object.get("error").?.object.get("code").?.integer);
+
+    deep.clearRetainingCapacity();
+    try deep.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"click\",\"arguments\":{\"x\":");
+    try deep.appendNTimes(arena, '[', 300);
+    try deep.appendNTimes(arena, ']', 300);
+    try deep.appendSlice(arena, "}}}");
+    try testing.expectEqual(-32602, (try handle(arena, &fake, deep.items)).?.object.get("error").?.object.get("code").?.integer);
 }
