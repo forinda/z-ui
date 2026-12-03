@@ -411,7 +411,8 @@ pub const Rope = struct {
     }
 
     pub const SaveError = std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error || std.Io.File.SyncError ||
-        std.Io.File.SetPermissionsError || std.Io.File.Atomic.ReplaceError;
+        std.Io.File.SetPermissionsError || std.Io.File.StatError || std.Io.Dir.StatFileError ||
+        std.Io.File.Atomic.ReplaceError;
 
     pub const SaveOptions = struct {
         /// The new file's permissions (the old file's, to keep them);
@@ -424,9 +425,12 @@ pub const Rope = struct {
     /// A crash or full disk midway leaves the old file as it was, and a
     /// rope mapping the old file keeps reading it (the renamed-over file
     /// lives on while mapped).
+    /// Returns the new file's stat (taken before the rename, so a save
+    /// that returns has nothing left to fail).
     // ponytail: saving through a symlink replaces the link with a file,
-    // and hard links keep the old text.
-    pub fn save(r: *const Rope, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, options: SaveOptions) SaveError!void {
+    // hard links keep the old text, and the new file belongs to whoever
+    // saved it.
+    pub fn save(r: *const Rope, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, options: SaveOptions) SaveError!std.Io.File.Stat {
         var file = try dir.createFileAtomic(io, sub_path, .{ .replace = true });
         defer file.deinit(io);
         var at: usize = 0;
@@ -440,7 +444,9 @@ pub const Rope = struct {
         // auto_da_alloc).
         if (options.permissions) |p| try file.file.setPermissions(io, p);
         try file.file.sync(io);
+        const stat = try file.file.stat(io);
         try file.replace(io);
+        return stat;
     }
 };
 
@@ -864,7 +870,7 @@ test "save writes the text to a temp file and renames it over the original" {
     file.close(testing.io);
     var r2 = try r.replace(testing.allocator, 4, 7, "2");
     defer r2.deinit();
-    try r2.save(testing.io, tmp.dir, "f", .{});
+    _ = try r2.save(testing.io, tmp.dir, "f", .{});
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("one\n2\nthree\n", try tmp.dir.readFile(testing.io, "f", &buf));
     // The old mapping is of the replaced file, which lives on while
@@ -929,7 +935,7 @@ test "save keeps the permissions it is given" {
     const before = try tmp.dir.statFile(testing.io, "f", .{});
     var r = try Rope.init(testing.allocator, "y");
     defer r.deinit();
-    try r.save(testing.io, tmp.dir, "f", .{ .permissions = before.permissions });
+    _ = try r.save(testing.io, tmp.dir, "f", .{ .permissions = before.permissions });
     const after = try tmp.dir.statFile(testing.io, "f", .{});
     try testing.expectEqual(0o640, after.permissions.toMode() & 0o777);
 }

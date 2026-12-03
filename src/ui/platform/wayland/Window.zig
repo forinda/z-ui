@@ -376,15 +376,23 @@ fn pixelSize(w: *const Window, logical: i32) i32 {
 /// whatever cursor it had.
 // ponytail: no fallback without cursor-shape-v1 (themed XCursor files
 // drawn onto a cursor surface); the compositor's cursor stays.
-/// Sets the window's title (xdg_toplevel.set_title).
-pub fn setTitle(w: *Window, title: []const u8) Error!void {
-    try w.conn.request(w.toplevel, op.toplevel_set_title, .{title});
-}
-
 pub fn setCursor(w: *Window, c: Cursor) Error!void {
     w.cursor = c;
     try w.applyCursor();
 }
+
+/// Sets the window's title (xdg_toplevel.set_title), cut to
+/// `max_title` bytes at a UTF-8 boundary: one message holds 4 KiB.
+// ponytail: xdg-shell wants UTF-8; a title that isn't (a file name with
+// stray bytes) is sent as is.
+pub fn setTitle(w: *Window, title: []const u8) Error!void {
+    var n = @min(title.len, max_title);
+    while (n > 0 and n < title.len and title[n] & 0xc0 == 0x80) n -= 1;
+    try w.conn.request(w.toplevel, op.toplevel_set_title, .{title[0..n]});
+}
+
+/// Longest title sent.
+pub const max_title = 1024;
 
 /// Sends the wanted cursor, if the pointer is inside and the compositor
 /// takes shapes. Shapes newer than the bound version become `default`.
@@ -1828,4 +1836,19 @@ test "setTitle sends xdg_toplevel.set_title" {
     f.join();
     var r = try f.logged(f.find(9, w.toplevel, op.toplevel_set_title).?, w.toplevel, op.toplevel_set_title);
     try testing.expectEqualStrings("● a.txt - swala", (try r.string()).?);
+}
+
+test "a title too long for one message is cut, at a UTF-8 boundary" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    var long: [8000]u8 = undefined;
+    for (&long, 0..) |*c, i| c.* = if (i % 3 == 0) 0xe2 else if (i % 3 == 1) 0x97 else 0x8f; // "●" × 2666
+    try w.setTitle(&long);
+    w.close();
+    f.join();
+    const r = try f.logged(f.find(9, w.toplevel, op.toplevel_set_title).?, w.toplevel, op.toplevel_set_title);
+    // The log keeps 64 bytes of each message: the length word says it all.
+    const len = std.mem.readInt(u32, r.msg[8..12], .native);
+    try testing.expectEqual(1023 + 1, len); // 341 "●" (1023 bytes), then the NUL
 }

@@ -23,7 +23,20 @@ disk: Disk,
 /// The local author's history when last saved (or opened).
 saved: Buffer.Mark,
 
-const Disk = struct { size: u64, mtime: std.Io.Timestamp };
+/// What tells a file apart from what it was: another program writing it
+/// changes size or mtime; one renaming a file over it (`cp -p`, rsync)
+/// changes the inode, even with the same size and mtime.
+// ponytail: a same-size write within one mtime tick (FAT's 2 s) on the
+// same inode goes unseen.
+const Disk = struct {
+    size: u64,
+    mtime: std.Io.Timestamp,
+    inode: std.Io.File.INode,
+
+    fn of(stat: std.Io.File.Stat) Disk {
+        return .{ .size = stat.size, .mtime = stat.mtime, .inode = stat.inode };
+    }
+};
 
 pub const OpenError = Rope.FileError || std.Io.File.OpenError || error{OutOfMemory};
 
@@ -45,7 +58,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u
         .dir = dir,
         .path = owned,
         .editor = editor,
-        .disk = .{ .size = stat.size, .mtime = stat.mtime },
+        .disk = .of(stat),
         .saved = saved,
     };
 }
@@ -63,7 +76,7 @@ pub fn modified(d: *Document) bool {
     return !std.meta.eql(now, d.saved);
 }
 
-pub const SaveError = Rope.SaveError || std.Io.Dir.StatFileError || error{
+pub const SaveError = Rope.SaveError || error{
     OutOfMemory,
     /// The file changed on disk since it was read or saved: not
     /// overwritten.
@@ -77,13 +90,13 @@ pub const SaveError = Rope.SaveError || std.Io.Dir.StatFileError || error{
 // ponytail: reloading or merging a file changed on disk comes later.
 pub fn save(d: *Document) SaveError!void {
     const stat = try d.dir.statFile(d.io, d.path, .{});
-    if (stat.size != d.disk.size or !std.meta.eql(stat.mtime, d.disk.mtime)) return error.ChangedOnDisk;
+    if (!std.meta.eql(Disk.of(stat), d.disk)) return error.ChangedOnDisk;
     const b = &d.editor.buffer;
     b.endTyping(Buffer.local); // typing after the save is a new step
     const mark = try b.mark(Buffer.local);
-    try b.text.save(d.io, d.dir, d.path, .{ .permissions = stat.permissions });
-    const now = try d.dir.statFile(d.io, d.path, .{});
-    d.disk = .{ .size = now.size, .mtime = now.mtime };
+    // The new file's stat comes from the save itself, before the rename:
+    // nothing can fail after the file is replaced.
+    d.disk = .of(try b.text.save(d.io, d.dir, d.path, .{ .permissions = stat.permissions }));
     d.saved = mark;
 }
 
@@ -148,6 +161,25 @@ test "a save that fails leaves the file as it was and the buffer modified" {
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("old", try tmp.dir.readFile(testing.io, "ro/a.txt", &buf));
     try testing.expect(d.modified());
+}
+
+test "a file renamed over the original, same size and time, is still a change on disk" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "mine" });
+    var d = try Document.open(testing.allocator, testing.io, tmp.dir, "a.txt");
+    defer d.deinit();
+    try d.editor.run(Buffer.local, .{ .insert = .{ .text = "x" } });
+    // As `cp -p` or `rsync -t` would: other text, same size and mtime.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "them" });
+    {
+        const b = try tmp.dir.openFile(testing.io, "b.txt", .{ .mode = .read_write });
+        defer b.close(testing.io);
+        try b.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = d.disk.mtime } });
+    }
+    try tmp.dir.rename("b.txt", tmp.dir, "a.txt", testing.io);
+    try testing.expectError(error.ChangedOnDisk, d.save());
 }
 
 const testing = std.testing;

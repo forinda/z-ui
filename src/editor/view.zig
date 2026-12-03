@@ -114,7 +114,7 @@ pub const View = struct {
             .key => |k| {
                 v.trackMods(k);
                 if (k.pressed and k.key == .s and k.mods.ctrl) {
-                    v.save();
+                    if (!k.repeat) v.save(); // holding Ctrl+S saves once
                 } else if (k.pressed) if (keyCommand(k)) |cmd| {
                     try v.run(cmd);
                     moved = true;

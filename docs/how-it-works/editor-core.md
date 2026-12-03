@@ -196,11 +196,11 @@ when last saved.
 
 - **Modified.** `Buffer.mark(author)` says where an author's history stands: the group on top of their undo stack, as
   the group it stands for (a redo inverts an undo that inverts the original, so it stands for the original), and how
-  many groups everyone else made. The document is modified when its mark differs from the saved one, so undoing (or
+  many changes everyone else made (each typed key counts, even one that joins a step). The document is modified when its mark differs from the saved one, so undoing (or
   redoing) back to the saved text makes it unmodified again. Saving ends the typing run first, or typing on would
   join the saved step.
-- **Saving** (Ctrl+S in swala). If the file's size or mtime changed since it was read, someone else wrote it: the
-  save refuses (`error.ChangedOnDisk`) rather than overwrite their work. Otherwise `Rope.save` writes a temp file
+- **Saving** (Ctrl+S in swala). If the file's size, mtime or inode changed since it was read, someone else wrote it
+  (or renamed another file over it): the save refuses (`error.ChangedOnDisk`) rather than overwrite their work. Otherwise `Rope.save` writes a temp file
   beside it with the old file's permissions, syncs it, and renames it over the old one; any failure leaves the old
   file whole and the text modified. Errors are logged.
 - **Title.** The window title is `● name - swala` while modified (`Frame.title`; zui sends it only when it changes).

@@ -77,7 +77,8 @@ const Group = struct {
 const History = struct {
     undo: std.ArrayList(u32) = .empty,
     redo: std.ArrayList(u32) = .empty,
-    /// Groups this author made (edits, undos, redos), for `mark`.
+    /// Changes this author made (edits, joined or not; undos; redos), for
+    /// `mark`.
     made: usize = 0,
 };
 
@@ -87,7 +88,8 @@ pub const Mark = struct {
     /// The group on top of the author's undo stack, as the group it
     /// stands for (a redo stands for the group it redoes).
     top: ?u32,
-    /// Groups made by everyone else.
+    /// Changes made by everyone else (a typed key that joins a step
+    /// counts too).
     others: usize,
 };
 
@@ -108,6 +110,8 @@ free_anchors: std.ArrayList(u32) = .empty,
 /// Kept as the group grows, so checking where the next key lands costs
 /// one comparison per range, not a rebuild of the group's inverse.
 typing: std.ArrayList(Range) = .empty,
+/// Changes made, by everyone: edits (joined or not), undos, redos.
+changes: usize = 0,
 
 const Range = struct { from: usize, to: usize };
 
@@ -199,8 +203,9 @@ pub fn editWith(b: *Buffer, author: Author, edits: []const Edit, options: EditOp
     } else {
         b.groups.items[g].open = typing;
         h.undo.appendAssumeCapacity(g);
-        h.made += 1;
     }
+    h.made += 1;
+    b.changes += 1;
     h.redo.clearRetainingCapacity();
 }
 
@@ -279,6 +284,7 @@ pub fn undo(b: *Buffer, author: Author) (Error || error{Conflict})!bool {
     _ = h.undo.pop();
     h.redo.appendAssumeCapacity(done);
     h.made += 1;
+    b.changes += 1;
     return true;
 }
 
@@ -298,6 +304,7 @@ pub fn redo(b: *Buffer, author: Author) (Error || error{Conflict})!bool {
     _ = h.redo.pop();
     h.undo.appendAssumeCapacity(done);
     h.made += 1;
+    b.changes += 1;
     return true;
 }
 
@@ -470,7 +477,7 @@ fn transform(pos: usize, bias: Bias, op: Op) usize {
 pub fn mark(b: *Buffer, author: Author) error{OutOfMemory}!Mark {
     const h = try b.historyOf(author);
     const top = if (h.undo.getLastOrNull()) |g| b.original(g) else null;
-    return .{ .top = top, .others = b.groups.items.len - h.made };
+    return .{ .top = top, .others = b.changes - h.made };
 }
 
 /// The group `g` stands for: a redo inverts an undo that inverts the
@@ -758,4 +765,13 @@ test "a mark tells whether the text is as it was: undo back to it, it is again" 
     const before = try c.mark(local);
     try c.edit(7, &.{.{ .from = 0, .to = 0, .text = "y" }});
     try testing.expect(!std.meta.eql(before, try c.mark(local)));
+}
+
+test "another author's typing after a mark changes the mark, even when it joins their step" {
+    var b = try Buffer.init(testing.allocator, 0, "");
+    defer b.deinit();
+    try b.editWith(7, &.{.{ .from = 0, .to = 0, .text = "a" }}, .{ .merge = true });
+    const saved = try b.mark(local);
+    try b.editWith(7, &.{.{ .from = 1, .to = 1, .text = "b" }}, .{ .merge = true });
+    try testing.expect(!std.meta.eql(saved, try b.mark(local)));
 }
