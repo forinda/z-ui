@@ -216,10 +216,11 @@ pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
 }
 
 /// Puts `text` on the clipboard (kept in memory).
-pub fn setClipboard(w: *Window, text: []const u8) Error!void {
+pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
     const owned = try w.gpa.dupe(u8, text);
     if (w.clip) |c| w.gpa.free(c);
     w.clip = owned;
+    return true; // the only clipboard there is
 }
 
 /// The clipboard's text, in a new allocation; null when empty.

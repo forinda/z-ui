@@ -79,19 +79,27 @@ pub const Table = struct {
         return if (prefix) .prefix else .none;
     }
 
+    /// Most times one file expands `include "%L"`: each reparses
+    /// thousands of lines. Later ones are skipped.
+    pub const max_includes = 4;
+
     /// Adds the sequences in Compose file `source`. `locale_file` is
-    /// what `include "%L"` reads (null skips it), once: a file asking
-    /// again gets nothing more (each would reparse thousands of lines).
+    /// what `include "%L"` reads (null skips it), in place: later lines
+    /// win, so an include after an override restores the locale's rule.
     pub fn parse(t: *Table, gpa: std.mem.Allocator, source: []const u8, locale_file: ?[]const u8) error{OutOfMemory}!void {
-        var locale = locale_file;
+        var includes: usize = 0;
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (std.mem.startsWith(u8, line, "include")) {
                 const arg = std.mem.trim(u8, line["include".len..], " \t");
-                if (std.mem.startsWith(u8, arg, "\"%L\"")) if (locale) |l| {
-                    try t.parse(gpa, l, null);
-                    locale = null;
+                if (std.mem.startsWith(u8, arg, "\"%L\"")) if (locale_file) |l| {
+                    if (includes == max_includes) {
+                        log.info("compose: include \"%L\" asked over {d} times; skipping the rest", .{max_includes});
+                    } else {
+                        includes += 1;
+                        try t.parse(gpa, l, null);
+                    }
                 };
                 continue;
             }
@@ -411,14 +419,30 @@ test "locale names find their Compose file through compose.dir" {
     try testing.expectEqual(null, localeFileFrom(&buf, "../../etc", dir));
 }
 
-test "the locale's file is included once, however often asked" {
+test "the locale's file is included a few times at most, however often asked" {
     const locale = "<Multi_key> <o> <c> : \"©\"\n<Multi_key> <e> <e> : \"ē\"\n";
     var once: Table = .{};
     defer once.deinit(testing.allocator);
     try once.parse(testing.allocator, "include \"%L\"\n", locale);
-    var thrice: Table = .{};
-    defer thrice.deinit(testing.allocator);
-    try thrice.parse(testing.allocator, "include \"%L\"\ninclude \"%L\"\ninclude \"%L\"\n", locale);
-    try testing.expectEqual(once.text.items.len, thrice.text.items.len);
-    try testing.expectEqual(once.entries.items.len, thrice.entries.items.len);
+    var many: Table = .{};
+    defer many.deinit(testing.allocator);
+    var asks: std.ArrayList(u8) = .empty;
+    defer asks.deinit(testing.allocator);
+    for (0..100) |_| try asks.appendSlice(testing.allocator, "include \"%L\"\n");
+    try many.parse(testing.allocator, asks.items, locale);
+    try testing.expect(many.text.items.len <= Table.max_includes * once.text.items.len);
+    try testing.expectEqual(once.entries.items.len, many.entries.items.len);
+}
+
+test "a later include of the locale's file still wins over what came before" {
+    var t: Table = .{};
+    defer t.deinit(testing.allocator);
+    try t.parse(testing.allocator,
+        \\include "%L"
+        \\<Multi_key> <o> <c> : "(c)"
+        \\include "%L"
+    , "<Multi_key> <o> <c> : \"©\"\n");
+    const o = keys.keysym("o").?.keysym;
+    const c = keys.keysym("c").?.keysym;
+    try testing.expectEqualStrings("©", t.lookup(&.{ o, c }).text);
 }

@@ -107,24 +107,26 @@ pub const Clipboard = struct {
         cb.* = undefined;
     }
 
-    /// Makes `text` the selection, as of the input event with `serial`.
-    /// Without a data device, or before any input (serial 0, which
-    /// compositors reject), it is kept for pastes within this window.
+    /// Makes `text` the selection, as of the input event with `serial`;
+    /// true when it was offered to other clients. Without a data device,
+    /// or before any input (serial 0, which compositors reject), it is
+    /// kept for pastes within this window: false.
     // ponytail: a selection the compositor rejects for a stale serial
     // sends nothing back; we then keep pasting our own text.
-    pub fn copy(cb: *Clipboard, c: *Connection, text: []const u8, serial: u32) Error!void {
+    pub fn copy(cb: *Clipboard, c: *Connection, text: []const u8, serial: u32) Error!bool {
         const owned = try cb.gpa.dupe(u8, text);
         cb.dropSource(c);
         cb.text = owned;
-        if (cb.manager == 0) return;
+        if (cb.manager == 0) return false;
         if (serial == 0) {
             log.info("clipboard: copied before any input; other apps don't see it", .{});
-            return;
+            return false;
         }
         cb.source = try c.newObject(.wl_data_source);
         try c.request(cb.manager, op.manager_create_data_source, .{cb.source});
         for (text_types) |t| try c.request(cb.source, op.source_offer, .{t});
         try c.request(cb.device, op.device_set_selection, .{ cb.source, serial });
+        return true;
     }
 
     /// The selection's text, in a new allocation; null when there is none

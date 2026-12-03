@@ -138,10 +138,11 @@ pub const Frame = struct {
 
     /// Puts `text` on the clipboard. A platform failure is logged, not
     /// returned: copying is never worth stopping the app for.
-    /// Whether the clipboard took it: false without one, or when the
-    /// platform refused (logged). Cut deletes only after a true.
-    pub fn copy(f: *Frame, text: []const u8) error{OutOfMemory}!bool {
-        const c = f.clipboard orelse return false;
+    /// Where the text went: other apps see it (`published`), only this
+    /// window does (`local`), or nowhere (`failed`, logged; also without
+    /// a clipboard). Cut deletes only what was published.
+    pub fn copy(f: *Frame, text: []const u8) error{OutOfMemory}!Clipboard.Copied {
+        const c = f.clipboard orelse return .failed;
         return c.set(c.window, text);
     }
 
@@ -392,22 +393,25 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
 /// (`setClipboard`, `readClipboard`) with platform errors logged.
 pub const Clipboard = struct {
     window: *anyopaque,
-    set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!bool,
+    set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!Copied,
     read: *const fn (*anyopaque, std.mem.Allocator) error{OutOfMemory}!?[]u8,
+
+    /// Where copied text went.
+    pub const Copied = enum { published, local, failed };
 
     /// The clipboard of `window`, or null when its backend has none.
     fn of(window: anytype) ?Clipboard {
         const W = @TypeOf(window.*);
         if (!@hasDecl(W, "setClipboard")) return null;
         const S = struct {
-            fn set(ptr: *anyopaque, text: []const u8) error{OutOfMemory}!bool {
+            fn set(ptr: *anyopaque, text: []const u8) error{OutOfMemory}!Copied {
                 const w: *W = @ptrCast(@alignCast(ptr));
-                w.setClipboard(text) catch |err| {
+                const published = w.setClipboard(text) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     std.log.scoped(.core).warn("copy failed: {t}", .{err});
-                    return false;
+                    return .failed;
                 };
-                return true;
+                return if (published) .published else .local;
             }
             fn read(ptr: *anyopaque, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
                 const w: *W = @ptrCast(@alignCast(ptr));
@@ -845,7 +849,7 @@ test "a frame copies to the window's clipboard and pastes from it" {
             app.frames += 1;
             app.pasted_len = if (got) |g| g.len else null;
             if (got) |g| @memcpy(app.pasted[0..g.len], g);
-            try testing.expect(try f.copy("copied"));
+            try testing.expectEqual(Clipboard.Copied.published, try f.copy("copied"));
         }
     };
     var app: App = .{};
@@ -883,9 +887,9 @@ test "a frame's text area goes to the window, only when it changes" {
     try testing.expectEqual(null, w.text_area);
 }
 
-test "copy says whether the clipboard took the text" {
+test "copy says whether the text was published, kept in the window, or refused" {
     const Refusing = struct {
-        pub fn setClipboard(_: *@This(), _: []const u8) error{BrokenPipe}!void {
+        pub fn setClipboard(_: *@This(), _: []const u8) error{BrokenPipe}!bool {
             return error.BrokenPipe;
         }
         pub fn readClipboard(_: *@This(), _: std.mem.Allocator) error{BrokenPipe}!?[]u8 {
@@ -894,5 +898,16 @@ test "copy says whether the clipboard took the text" {
     };
     var w: Refusing = .{};
     const c = Clipboard.of(&w).?;
-    try testing.expect(!try c.set(c.window, "text"));
+    try testing.expectEqual(Clipboard.Copied.failed, try c.set(c.window, "text"));
+    const LocalOnly = struct {
+        pub fn setClipboard(_: *@This(), _: []const u8) error{}!bool {
+            return false; // kept in the window: no other app sees it
+        }
+        pub fn readClipboard(_: *@This(), _: std.mem.Allocator) error{}!?[]u8 {
+            return null;
+        }
+    };
+    var local: LocalOnly = .{};
+    const lc = Clipboard.of(&local).?;
+    try testing.expectEqual(Clipboard.Copied.local, try lc.set(lc.window, "text"));
 }

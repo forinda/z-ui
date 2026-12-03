@@ -87,24 +87,43 @@ pub const Lines = struct {
             if (out.items.len >= check) {
                 // Enough: cut a character the piece split (its rest is
                 // in the next piece, unread).
-                if (clusters(out.items) >= width + 2) return out.items[0..wholeScalars(out.items)];
+                if (clusters(out.items) >= width + 2) {
+                    try l.finishScalar(arena, &out, pos);
+                    return out.items;
+                }
                 check = 2 * out.items.len;
             }
         }
         return out.items;
     }
+
+    /// Reads the bytes after `pos` that finish `out`'s last character, if
+    /// the read stopped inside one; up to a newline, bytes that don't
+    /// continue it stay unread (then it was malformed in the file).
+    fn finishScalar(l: *const Lines, arena: std.mem.Allocator, out: *std.ArrayList(u8), pos: usize) error{OutOfMemory}!void {
+        var at = pos;
+        var n = missing(out.items);
+        while (n > 0 and at < l.rope.len()) : (n -= 1) {
+            var b: [1]u8 = undefined;
+            const byte = l.rope.copy(at, &b)[0];
+            if (byte & 0xc0 != 0x80) return;
+            try out.append(arena, byte);
+            at += 1;
+        }
+    }
 };
 
-/// Length of `bytes` without a last UTF-8 sequence that is cut short.
-fn wholeScalars(bytes: []const u8) usize {
+/// Bytes still missing from the last UTF-8 sequence of `bytes` (0 when
+/// it is whole, or malformed: then the decoder draws it as it is).
+fn missing(bytes: []const u8) usize {
     var back: usize = 1;
     while (back <= @min(3, bytes.len)) : (back += 1) {
         const b = bytes[bytes.len - back];
         if (b & 0xc0 == 0x80) continue; // a continuation byte: look further back
-        const need = std.unicode.utf8ByteSequenceLength(b) catch return bytes.len; // malformed: as it is
-        return if (need > back) bytes.len - back else bytes.len;
+        const need = std.unicode.utf8ByteSequenceLength(b) catch return 0;
+        return need -| back;
     }
-    return bytes.len;
+    return 0;
 }
 
 fn clusters(bytes: []const u8) usize {
@@ -337,4 +356,30 @@ test "widest measures a last line's \\r as the view reads it (kept)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectEqual(columns(try l.text(arena_state.allocator(), 0, 80)), try widest(testing.allocator, &r));
+}
+
+test "malformed bytes at the cut stay as the decoder draws them" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A lead byte at the piece's end whose next byte isn't a continuation:
+    // malformed in the file, not split by the read.
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendNTimes(arena, 'a', 4095);
+    try text.append(arena, 0xc3);
+    try text.appendNTimes(arena, 'b', 4096);
+    var r = try Rope.init(testing.allocator, text.items);
+    defer r.deinit();
+    const l: Lines = .init(&r);
+    const got = try l.text(arena, 0, 1022);
+    try testing.expectEqual(0xc3, got[4095]);
+    // Stray continuation bytes and bytes that never start a character.
+    for ([_]u8{ 0x80, 0xff }) |b| {
+        var bad: std.ArrayList(u8) = .empty;
+        try bad.appendNTimes(arena, b, 8192);
+        var rb = try Rope.init(testing.allocator, bad.items);
+        defer rb.deinit();
+        const lb: Lines = .init(&rb);
+        try testing.expectEqual(4096, (try lb.text(arena, 0, 1022)).len);
+    }
 }

@@ -406,8 +406,8 @@ pub fn setCursor(w: *Window, c: Cursor) Error!void {
 
 /// Puts `text` on the clipboard (the seat's selection), as of the latest
 /// key or button press.
-pub fn setClipboard(w: *Window, text: []const u8) Error!void {
-    try w.clipboard.copy(&w.conn, text, w.input_serial);
+pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
+    return w.clipboard.copy(&w.conn, text, w.input_serial);
 }
 
 /// The clipboard's text, in a new allocation; null when it holds none.
@@ -1957,7 +1957,7 @@ fn clipboardWindow(f: *Fake) !Window {
 test "copying offers the text as the selection; a send writes it" {
     var f: Fake = undefined;
     var w = try clipboardWindow(&f);
-    try w.setClipboard("hello, clipboard");
+    try testing.expect(try w.setClipboard("hello, clipboard"));
     var globals: Globals = .{};
     try w.roundtrip(&globals); // the fake has seen everything
     const i = f.find(0, f.data_device_id, 1).?; // wl_data_device.set_selection(source, serial)
@@ -2021,7 +2021,7 @@ test "a selection with no text, a cancelled source, and nonsense are no paste, n
     try w.roundtrip(&globals);
     try testing.expectEqual(null, try w.readClipboard(testing.allocator));
 
-    try w.setClipboard("mine");
+    try testing.expect(try w.setClipboard("mine"));
     try w.roundtrip(&globals);
     try f.server.request(f.source, 1, .{"text/plain"}); // send without an fd
     try f.server.request(f.source, 2, .{}); // cancelled: someone else copied
@@ -2036,10 +2036,10 @@ test "a send for a source already replaced gets its fd closed, not the next one'
     var f: Fake = undefined;
     var w = try clipboardWindow(&f);
     var globals: Globals = .{};
-    try w.setClipboard("first");
+    _ = try w.setClipboard("first");
     try w.roundtrip(&globals);
     const old = f.source;
-    try w.setClipboard("second");
+    try testing.expect(try w.setClipboard("second"));
     try w.roundtrip(&globals);
     var p1: [2]linux.fd_t = undefined;
     var p2: [2]linux.fd_t = undefined;
@@ -2066,7 +2066,7 @@ test "copying before any input keeps the text in the window: no selection withou
     var w = try Window.open(testing.allocator, f.client, "t");
     var globals: Globals = .{};
     try w.roundtrip(&globals);
-    try w.setClipboard("early");
+    try testing.expect(!try w.setClipboard("early")); // not published
     try w.roundtrip(&globals);
     try testing.expectEqual(null, f.find(0, f.data_device_id, 1)); // no set_selection
     const own = (try w.readClipboard(testing.allocator)).?;
