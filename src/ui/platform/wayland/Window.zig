@@ -2145,7 +2145,8 @@ test "leaving and entering again re-enables text input" {
     const first = f.find(0, f.text_input_id, 1).?;
     try f.server.request(f.text_input_id, 1, .{w.surface}); // leave
     try f.server.request(f.text_input_id, 0, .{w.surface}); // enter
-    try w.roundtrip(&globals);
+    try w.roundtrip(&globals); // handles enter: enable goes out after this sync
+    try w.roundtrip(&globals); // the fake has seen it
     try testing.expect(f.find(first + 1, f.text_input_id, 1) != null); // enabled again
     w.close();
     f.join();
