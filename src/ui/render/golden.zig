@@ -40,7 +40,7 @@ pub fn expectMatchesIn(dir: std.Io.Dir, where: []const u8, b: Bitmap, comptime n
     const golden_path = name ++ ".png";
     const actual_path = name ++ ".actual.png";
 
-    const golden_bytes = dir.readFileAlloc(io, golden_path, gpa, .limited(64 << 20)) catch |err| switch (err) {
+    const golden_bytes = dir.readFileAlloc(io, golden_path, gpa, .limited(png.max_encoded_len + 1)) catch |err| switch (err) {
         error.FileNotFound => {
             const bytes = try png.encode(gpa, b);
             defer gpa.free(bytes);
