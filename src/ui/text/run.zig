@@ -47,8 +47,13 @@ pub const Run = struct {
 };
 
 /// Lays `text` out at `size`, each code point in the first face that has
-/// it. The glyphs are allocated with `gpa` (free `run.glyphs`).
-pub fn shape(gpa: std.mem.Allocator, faces: []const Face, text: []const u8, size: f32) error{OutOfMemory}!Run {
+/// it. The glyphs are allocated with `gpa` (free `run.glyphs`). Only the
+/// first 4 GiB of `text` is laid out.
+// ponytail: byte offsets are u32 to keep glyphs small; text past 4 GiB is
+// cut rather than panicking. A line that long needs a different layout
+// (split into runs) anyway.
+pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32) error{OutOfMemory}!Run {
+    const text = all[0..@min(all.len, std.math.maxInt(u32))];
     var glyphs: std.ArrayList(Glyph) = .empty;
     errdefer glyphs.deinit(gpa);
     var pen: f32 = 0;
