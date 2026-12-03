@@ -21,6 +21,7 @@ zig build test                 # all tests (zui + swala)
 zig build run                  # run swala
 zig build run -Ddebug-server   # swala with the debug server (https://forinda.github.io/z-ui-website/how-it-works/debug-server)
 zig fmt src tools build.zig    # format; CI checks with --check
+zig build docs                 # API reference (autodoc) in zig-out/docs; published at https://forinda.github.io/z-ui/
 ```
 
 Run `zig fmt --check src tools build.zig` and `zig build test` before calling work done.
@@ -44,13 +45,14 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/render/png.zig`, `golden.zig` | PNG writer/reader (stored deflate, RGBA8); test-only `golden.expectMatches` against `render/testdata/golden/*.png` |
 | `src/ui/font/Font.zig` | OpenType/TrueType parsing: table directory, `.ttc` faces, head/hhea/maxp/hmtx, cmap 4/12, glyf/loca outlines (simple + composite), `post` fixed pitch |
 | `src/ui/font/names.zig` | family/style names from the `name` table |
+| `src/ui/font/kern.zig` | kerning between two glyphs: GPOS `kern` feature pair lookups (formats 1 and 2, extensions), else the `kern` table (format 0); `measure`/`run` apply it within one face, never in fixed-pitch fonts |
 | `src/ui/font/rasterize.zig`, `GlyphCache.zig` | glyph outline → coverage mask; cache keyed by (font, glyph, size in 1/64 px, quarter-pixel x), cleared when over budget |
 | `src/ui/font/discovery.zig` | system font scan (XDG dirs, partial reads), catalog, font setting → fallback list (`resolve`), `load` |
 | `src/ui/font/bundled.zig`, `bundled/` | embedded JetBrains Mono + Inter (OFL 1.1, licenses beside them) |
 | `src/ui/font/test_font.zig` | test-only: builds TrueType fonts and `.ttc` collections in memory |
 | `src/ui/text/utf8.zig`, `grapheme.zig` | never-failing UTF-8 decode; grapheme clusters (UAX #29, Unicode 17), tables in `grapheme_tables.zig`, checked against `testdata/GraphemeBreakTest.txt` |
 | `src/ui/text/case.zig` | `upper`: simple uppercase mapping (Unicode 17, all scripts), tables in `case_tables.zig`; keymaps use it for Caps Lock and alphabetic keys |
-| `src/ui/text/measure.zig` | line metrics (`lineMetricsFor`: with the fallback faces a text uses), text width, text → glyph commands with per-code-point font fallback (`Face` list) |
+| `src/ui/text/measure.zig` | line metrics (`lineMetricsFor`: with the fallback faces a text uses), text width, text → glyph commands with per-code-point font fallback (`Face` list), kerned (`kern`) |
 | `src/ui/text/run.zig` | shaped runs: `shape` (glyphs with font, x, advance, source byte), `draw`, `drawSpan` (only glyphs within an x span); `Cache` keyed by text/size/faces, dropped when a frame doesn't use them (`Frame.textRun`) |
 | `src/ui/text/hit.zig` | hit testing on a run: `caretX` (byte → x), `hit` (x → nearest caret byte), `selection` (span between carets); places at grapheme cluster boundaries |
 | `src/ui/platform/event.zig` | `Event` (pointer, scroll, key, text, preedit, resize, close, paste; pixels), `Area` (caret for input methods) every backend produces, and the window's `Queue`; injected events use the same queue |
@@ -62,6 +64,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/platform/wayland/xkb.zig`, `keyboard.zig`, `dead_keys.zig` | minimal XKB keymap text parser (keycodes, types, symbols per group/level, modifier_map); `Keyboard`: wl_keyboard events → key and text events, modifiers, focus, key repeat, dead keys (accent table from Unicode compositions) |
 | `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `copy`/`paste` (via `Clipboard`, the window's), `text_area` (the caret, for input methods), `pointer`, `cursor`, `title`, `focused`, widget `id`/`pushId`/`state`/`interact`, `targets`, `textRun`, `describe`/`beginNode`), render, frame loop (`run`), `wake` (from other threads) |
 | `src/ui/core/wake.zig` | `Waker`: `Ui.wake` from any thread asks the frame loop for a frame (atomic flag + eventfd the Wayland window's `wait` polls as `wake_fd`) |
+| `src/ui/core/theme.zig` | `Theme`: tokens (colors by role, spacing, radii, text sizes), `dark`/`light` presets (WCAG contrast tested), `Theme.contrast`; `Ui.theme` → `Frame.theme`; swala picks with `SWALA_THEME` |
 | `src/ui/core/scroll.zig` | `Scroll`: scroll offset (widget state), moved by the scroll events routed to its viewport, clamped; `begin`/`end` clip; scrollbars (`bars`: drag the thumb, press a drawn track to jump; an overlay bar, its track transparent, takes presses on its thumb only; described as `scrollbar` nodes) |
 | `src/ui/core/id.zig`, `store.zig` | `Id`: stable widget IDs from `@src()`, a key and the parent scope; `Store`: per-widget state across frames, dropped when a frame doesn't build the widget (table rebuilt by `hash_map.compact` as removals pile up) |
 | `src/ui/hash_map.zig` | `compact`: rebuild a std hash map without tombstones once removals outnumber entries (store, run cache); test-only `freeSlots` |

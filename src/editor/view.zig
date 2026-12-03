@@ -17,24 +17,6 @@ const Document = @import("Document.zig");
 const Keymap = @import("keymap.zig").Keymap;
 const log = std.log.scoped(.swala);
 
-pub const theme = struct {
-    const background = zui.Color.hex(0x1e1e2e);
-    const gutter = zui.Color.hex(0x181825);
-    const line_number = zui.Color.hex(0x6c7086);
-    const text = zui.Color.hex(0xcdd6f4);
-    const caret = zui.Color.hex(0xf5e0dc);
-    const selection = zui.Color.hex(0x45475a);
-    const selection_unfocused = zui.Color.hex(0x313244);
-    /// Underline of text an input method is composing.
-    const preedit = zui.Color.hex(0x89b4fa);
-    const preedit_back = zui.Color.hex(0x1e1e2e);
-    const scrollbar: zui.Scroll.BarStyle = .{
-        .track = .hexa(0x00000000),
-        .thumb = .hexa(0x6c708660),
-        .thumb_hot = .hexa(0x9399b2a0),
-    };
-};
-
 /// Text size in logical pixels.
 pub const font_size = 14;
 
@@ -301,8 +283,8 @@ pub const View = struct {
             v.geometry.line0_y = text_view.y + pad - scroll.y;
         }
 
-        try f.add(.{ .rect = .{ .rect = l.rect(window), .color = theme.background } });
-        try f.add(.{ .rect = .{ .rect = gutter_view, .color = theme.gutter } });
+        try f.add(.{ .rect = .{ .rect = l.rect(window), .color = f.theme.colors.background } });
+        try f.add(.{ .rect = .{ .rect = gutter_view, .color = f.theme.colors.surface } });
 
         // Only the visible lines: line i spans pad + i * line_h, scrolled.
         const range = lines.visible(scroll.y, f.height, pad, line_h, count);
@@ -337,7 +319,7 @@ pub const View = struct {
             var buf: [20]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
             const r = try f.textRun(v.faces, label, size);
-            try zui.run.draw(&f.list, f.arena, r, gutter_view.x + gutter_view.w - digit - r.width, baseline, theme.line_number);
+            try zui.run.draw(&f.list, f.arena, r, gutter_view.x + gutter_view.w - digit - r.width, baseline, f.theme.colors.text_muted);
         };
         try scroll.begin(f, text_view);
         // Each line is read to its end or up to the last visible column
@@ -381,7 +363,7 @@ pub const View = struct {
                 if (c1 <= c0) continue; // both past the right edge
                 try f.add(.{ .rect = .{
                     .rect = .{ .x = text_x + @as(f32, @floatFromInt(c0)) * digit, .y = line_top, .w = @as(f32, @floatFromInt(c1 - c0)) * digit, .h = line_h },
-                    .color = if (f.focused) theme.selection else theme.selection_unfocused,
+                    .color = if (f.focused) f.theme.colors.selection else f.theme.colors.selection_unfocused,
                 } });
             }
             try v.drawLine(f, line, from_mark.col, text_x, baseline, size, digit, text_view.x, right);
@@ -401,7 +383,7 @@ pub const View = struct {
                         continue;
                     }
                 }
-                try f.add(.{ .rect = .{ .rect = at_caret, .color = theme.caret } });
+                try f.add(.{ .rect = .{ .rect = at_caret, .color = f.theme.colors.caret } });
             };
             at = next;
         }
@@ -409,7 +391,7 @@ pub const View = struct {
         // methods stay on, their window at the view's top.
         if (f.focused and f.text_area == null) f.text_area = .{ .x = text_view.x, .y = text_view.y, .w = caret_w, .h = line_h };
         try scroll.end(f);
-        try scroll.bars(f, text_id, bounds, theme.scrollbar);
+        try scroll.bars(f, text_id, bounds, f.theme.scrollbar());
         f.endNode(); // document
         f.endNode(); // window
     }
@@ -422,12 +404,12 @@ pub const View = struct {
         const r = try f.textRun(v.faces, text, size);
         const w = @ceil(r.width);
         const thick = @max(1, @round(caret_w / 2));
-        try f.add(.{ .rect = .{ .rect = .{ .x = caret.x, .y = caret.y, .w = w, .h = caret.h }, .color = theme.preedit_back } });
-        try zui.run.draw(&f.list, f.arena, r, caret.x, baseline, theme.text);
-        try f.add(.{ .rect = .{ .rect = .{ .x = caret.x, .y = caret.y + caret.h - thick, .w = w, .h = thick }, .color = theme.preedit } });
+        try f.add(.{ .rect = .{ .rect = .{ .x = caret.x, .y = caret.y, .w = w, .h = caret.h }, .color = f.theme.colors.background } });
+        try zui.run.draw(&f.list, f.arena, r, caret.x, baseline, f.theme.colors.text);
+        try f.add(.{ .rect = .{ .rect = .{ .x = caret.x, .y = caret.y + caret.h - thick, .w = w, .h = thick }, .color = f.theme.colors.accent } });
         if (v.preedit.cursor) |c| {
             const x = caret.x + zui.hit.caretX(r, text, c);
-            try f.add(.{ .rect = .{ .rect = .{ .x = @round(x), .y = caret.y, .w = caret_w, .h = caret.h }, .color = theme.caret } });
+            try f.add(.{ .rect = .{ .rect = .{ .x = @round(x), .y = caret.y, .w = caret_w, .h = caret.h }, .color = f.theme.colors.caret } });
         }
     }
 
@@ -647,11 +629,11 @@ pub const View = struct {
                 const to = @min(seg.len, (last + 1) -| column);
                 if (from < to) {
                     const pen = x + @as(f32, @floatFromInt(column + from)) * column_w;
-                    try zui.run.draw(&f.list, f.arena, try f.textRun(v.faces, seg[from..to], size), pen, baseline, theme.text);
+                    try zui.run.draw(&f.list, f.arena, try f.textRun(v.faces, seg[from..to], size), pen, baseline, f.theme.colors.text);
                 }
             } else {
                 const pen = x + @as(f32, @floatFromInt(column)) * column_w;
-                try zui.run.drawSpan(&f.list, f.arena, try f.textRun(v.faces, seg, size), pen, baseline, theme.text, left, right);
+                try zui.run.drawSpan(&f.list, f.arena, try f.textRun(v.faces, seg, size), pen, baseline, f.theme.colors.text, left, right);
             }
             if (tab == rest.len) break;
             column = ((column + width) / lines.tab_width + 1) * lines.tab_width;
@@ -849,8 +831,8 @@ test "swala runs headless: draws a file, and a scroll moves it" {
     defer w.close();
     try ui.run(std.testing.io, &w, &view, View.build);
 
-    const bg = zui.Bitmap.pack(theme.background);
-    const gutter = zui.Bitmap.pack(theme.gutter);
+    const bg = zui.Bitmap.pack(zui.Theme.dark.colors.background);
+    const gutter = zui.Bitmap.pack(zui.Theme.dark.colors.surface);
     try std.testing.expectEqual(gutter, w.bitmap().get(1, 60));
     try std.testing.expect(inkInTopRows(w.bitmap(), bg));
 
@@ -858,6 +840,25 @@ test "swala runs headless: draws a file, and a scroll moves it" {
     w.inject(.{ .scroll = .{ .x = 0, .y = 500 } });
     try ui.run(std.testing.io, &w, &view, View.build);
     try std.testing.expect(!inkInTopRows(w.bitmap(), bg));
+}
+
+test "swala draws in the Ui's theme: light shows light" {
+    const gpa = std.testing.allocator;
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    ui.theme = .light;
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    var editor = try Editor.init(gpa, "light");
+    defer editor.deinit();
+    var view = try View.init(gpa, &faces, &editor);
+    defer view.deinit();
+    var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+    defer w.close();
+    try ui.run(std.testing.io, &w, &view, View.build);
+    const c = zui.Theme.light.colors;
+    try std.testing.expectEqual(zui.Bitmap.pack(c.surface), w.bitmap().get(1, 60)); // the gutter
+    try std.testing.expectEqual(zui.Bitmap.pack(c.background), w.bitmap().get(250, 100));
 }
 
 /// Whether anything but the background shows in the text area's top
@@ -923,10 +924,10 @@ test "before a big file's lines are counted, swala scrolls by estimate and shows
     try ui.run(std.testing.io, &w, &view, View.build);
 
     try std.testing.expectEqualStrings("counting lines", ui.semantics[2].value);
-    const bg = zui.Bitmap.pack(theme.background);
+    const bg = zui.Bitmap.pack(zui.Theme.dark.colors.background);
     try std.testing.expect(inkInTopRows(w.bitmap(), bg));
     // No numbers in the gutter: an estimated number would be wrong.
-    const gutter = zui.Bitmap.pack(theme.gutter);
+    const gutter = zui.Bitmap.pack(zui.Theme.dark.colors.surface);
     var y: i32 = 0;
     while (y < 120) : (y += 1) {
         var x: i32 = 0;
@@ -1015,7 +1016,7 @@ test "keys and text typed into swala edit the buffer; caret and selection are dr
     var h: Harness = undefined;
     try h.init("hello\nworld");
     defer h.deinit();
-    try std.testing.expect(h.shows(theme.caret));
+    try std.testing.expect(h.shows(zui.Theme.dark.colors.caret));
     h.key(.end, .{});
     h.w.inject(.{ .text = .init("!") });
     h.key(.down, .{});
@@ -1025,7 +1026,7 @@ test "keys and text typed into swala edit the buffer; caret and selection are dr
     defer std.testing.allocator.free(t);
     try std.testing.expectEqualStrings("hello!\nworld", t);
     try std.testing.expectEqual(.{ 11, 12 }, h.range(0));
-    try std.testing.expect(h.shows(theme.selection));
+    try std.testing.expect(h.shows(zui.Theme.dark.colors.selection));
     try std.testing.expectEqualStrings("lines 1-2 of 2; line 2, column 5", h.ui.semantics[2].value);
 }
 
@@ -1088,7 +1089,7 @@ test "no caret in a window that isn't focused" {
     h.w.activated = false;
     h.w.advance(16);
     try h.frame();
-    try std.testing.expect(!h.shows(theme.caret));
+    try std.testing.expect(!h.shows(zui.Theme.dark.colors.caret));
 }
 
 test "typing past the bottom scrolls the caret into view" {
@@ -1205,11 +1206,11 @@ test "an input method sees the caret and shows what it composes there" {
     try h.frame();
     const area = h.w.text_area.?;
     try std.testing.expectEqual(@round(h.at(0, 1).x), area.x);
-    try std.testing.expect(!h.shows(theme.preedit));
+    try std.testing.expect(!h.shows(zui.Theme.dark.colors.accent));
 
     h.w.inject(.{ .preedit = .init("にほ", 6) });
     try h.frame();
-    try std.testing.expect(h.shows(theme.preedit));
+    try std.testing.expect(h.shows(zui.Theme.dark.colors.accent));
     const text = try h.contents();
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("ab", text); // composing types nothing
@@ -1220,7 +1221,7 @@ test "an input method sees the caret and shows what it composes there" {
     h.w.inject(.{ .text = .init("日本") });
     h.w.inject(.{ .key = .{ .key = .s, .code = 0, .mods = .{ .ctrl = true }, .pressed = false } });
     try h.frame();
-    try std.testing.expect(!h.shows(theme.preedit));
+    try std.testing.expect(!h.shows(zui.Theme.dark.colors.accent));
     const typed = try h.contents();
     defer std.testing.allocator.free(typed);
     try std.testing.expectEqualStrings("a日本b", typed);
@@ -1356,7 +1357,7 @@ test "a caret scrolled out of view to the left isn't drawn at the edge" {
     h.w.inject(.{ .pointer_enter = .{ .x = 150, .y = 60 } });
     h.w.inject(.{ .scroll = .{ .x = 20 * h.view.geometry.column_w, .y = 0, .source = .finger } });
     try h.frame();
-    try std.testing.expect(!h.shows(theme.caret));
+    try std.testing.expect(!h.shows(zui.Theme.dark.colors.caret));
 }
 
 test "a click after an edit in the same frame lands where it was aimed" {

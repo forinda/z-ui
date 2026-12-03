@@ -27,6 +27,8 @@ pub const Key = @import("platform/key.zig").Key;
 /// Modifiers held with a key (`Event.key.mods`).
 pub const Mods = @import("platform/key.zig").Mods;
 pub const Scroll = @import("core/scroll.zig").Scroll;
+/// Theme tokens: colors by role, spacing, radii, text sizes; `Theme.dark`, `Theme.light`.
+pub const Theme = @import("core/theme.zig").Theme;
 /// A widget ID (`Ui.Frame.id`).
 pub const Id = @import("core/id.zig").Id;
 /// What an interactive region responds to (`Ui.Frame.interact`).
@@ -93,6 +95,7 @@ test {
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/cursor.zig");
     _ = @import("core/wake.zig");
+    _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");
     _ = @import("core/store.zig");
@@ -116,6 +119,7 @@ test {
     _ = @import("render/png.zig");
     _ = @import("render/golden.zig");
     _ = @import("font/Font.zig");
+    _ = @import("font/kern.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");
     _ = @import("font/bundled.zig");
