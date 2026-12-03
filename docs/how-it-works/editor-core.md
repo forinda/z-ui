@@ -254,7 +254,10 @@ when last saved.
 - **Saving** (Ctrl+S in swala). If the file's size, mtime or inode changed since it was read, someone else wrote it
   (or renamed another file over it): the save refuses (`error.ChangedOnDisk`) rather than overwrite their work. Otherwise `Rope.save` writes a temp file
   beside it with the old file's permissions, syncs it, and renames it over the old one; any failure leaves the old
-  file whole and the text modified. Errors are logged.
+  file whole and the text modified. Writing a big file takes a while, so the file is checked again just before the
+  rename (`prepareSave`, `finishSave`). Errors are logged.
 - **Title.** The window title is `● name - swala` while modified (`Frame.title`; zui sends it only when it changes).
 
-Limits (`ponytail:` in `Document.zig`): the file must exist; a file changed on disk can't be reloaded or merged yet.
+Limits (`ponytail:` in `Document.zig`): the file must exist; a file changed on disk can't be reloaded or merged yet;
+a change between the last check and the rename is still overwritten (rename can't compare and swap; the window is a
+stat and a rename long).
