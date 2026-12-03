@@ -35,10 +35,14 @@
 //! and unknown methods get JSON-RPC errors; a line longer than
 //! `max_line`, or more than `max_buffered` sent ahead, closes the
 //! connection.
-// ponytail: Linux only (Unix socket, epoll). Replies are written with a
-// 2 s send timeout that restarts while the client reads: one reading a
-// big screenshot a byte at a time stalls the UI (write from the loop
-// when the socket is writable instead).
+//
+//! Replies are queued per client and written without blocking, the rest
+//! when the socket takes more (epoll `EPOLLOUT` wakes the loop): a client
+//! slow to read holds nothing up. One that leaves more than `max_queued`
+//! bytes unread is dropped.
+// ponytail: Linux only (Unix socket, epoll). Screenshots are stored
+// PNGs, base64: big for a big window (compress or scale them if that
+// shows).
 
 const Server = @This();
 const std = @import("std");
@@ -61,10 +65,14 @@ epoll: linux.fd_t,
 clients: [max_clients]?Client = @splat(null),
 /// Requests waiting for a frame (`screenshot`) or for idle (`wait_idle`).
 waiting: std.ArrayList(Waiting) = .empty,
+/// Most reply bytes a client may leave unread: past it, it is dropped.
+max_queued: usize = default_max_queued,
 /// The listener is out of epoll: no fds were left to accept with (it
 /// would wake the loop forever). Back in when a client goes.
 paused: bool = false,
 
+/// `max_queued` unless changed: a few screenshots of a big window.
+pub const default_max_queued = 256 << 20;
 /// Longest request line.
 pub const max_line = 64 << 10;
 /// Longest text a `type` request types (it must fit the event queue).
@@ -84,6 +92,13 @@ const Client = struct {
     /// The client closed its end: what it sent is still handled and
     /// answered, then it goes.
     eof: bool = false,
+    /// Replies not yet written, from `sent` on.
+    out: std.ArrayList(u8) = .empty,
+    sent: usize = 0,
+
+    fn unsent(c: *const Client) usize {
+        return c.out.items.len - c.sent;
+    }
 };
 
 const Waiting = struct {
@@ -159,6 +174,7 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, queued: 
     var redraw = false;
     clients: for (&s.clients, 0..) |*slot, i| {
         if (slot.* == null) continue;
+        if (!s.flush(slot)) continue;
         if (slot.*.?.eof) {
             // Gone altogether, not just done sending: nobody reads replies.
             if (hungUp(slot.*.?.fd)) {
@@ -184,7 +200,7 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, queued: 
         if (tail > max_line) {
             log.info("debug server: a line over {d} bytes; closing that connection", .{max_line});
             s.drop(slot);
-        } else if (c.eof and !s.isWaiting(i) and std.mem.indexOfScalar(u8, c.buf.items, '\n') == null) {
+        } else if (c.eof and !s.isWaiting(i) and c.unsent() == 0 and std.mem.indexOfScalar(u8, c.buf.items, '\n') == null) {
             s.drop(slot); // all answered
         }
     }
@@ -200,7 +216,9 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, queued: 
 pub fn pending(s: *const Server, window: anytype, queued: usize) bool {
     for (s.clients, 0..) |slot, i| if (slot) |c| {
         if (s.isWaiting(i)) continue;
-        if (c.eof) return true;
+        // Closed and all answered: to let go of. Replies still waiting
+        // for room wait for epoll (EPOLLOUT), not a busy loop.
+        if (c.eof and c.unsent() == 0) return true;
         if (std.mem.indexOfScalar(u8, c.buf.items, '\n') != null and roomFor(window, queued)) return true;
     };
     return false;
@@ -320,12 +338,6 @@ fn accept(s: *Server) void {
             _ = linux.close(fd);
             continue;
         };
-        // Replies block a while for a slow reader, then give up.
-        const timeout: linux.timeval = .{ .sec = 2, .usec = 0 };
-        if (linux.errno(linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval))) != .SUCCESS) {
-            _ = linux.close(fd); // without it, a reply could block forever
-            continue;
-        }
         watch(s.epoll, fd) catch {
             _ = linux.close(fd);
             continue;
@@ -353,9 +365,9 @@ fn read(s: *Server, slot: *?Client) error{OutOfMemory}!bool {
                     if (c.buf.items.len > 0 and c.buf.items[c.buf.items.len - 1] != '\n') try c.buf.append(s.gpa, '\n');
                     c.eof = true;
                     // Readable for good now: watch only for a full hang-up
-                    // (epoll reports it whatever the mask).
-                    var ev: linux.epoll_event = .{ .events = 0, .data = .{ .fd = c.fd } };
-                    _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_MOD, c.fd, &ev);
+                    // (epoll reports it whatever the mask), and room for
+                    // replies.
+                    s.rewatch(c);
                     return true;
                 }
                 try c.buf.appendSlice(s.gpa, buf[0..rc]);
@@ -375,6 +387,7 @@ fn drop(s: *Server, slot: *?Client) void {
     _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_DEL, c.fd, null);
     _ = linux.close(c.fd);
     c.buf.deinit(s.gpa);
+    c.out.deinit(s.gpa);
     const index = (@intFromPtr(slot) - @intFromPtr(&s.clients)) / @sizeOf(?Client);
     var i: usize = 0;
     while (i < s.waiting.items.len) {
@@ -539,7 +552,7 @@ fn replyResult(s: *Server, client: usize, id: ?[]const u8, result: anytype) erro
     w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":", .{id_text}) catch return error.OutOfMemory;
     std.json.Stringify.value(result, .{}, w) catch return error.OutOfMemory;
     w.writeAll("}\n") catch return error.OutOfMemory;
-    s.send(client, out.written());
+    try s.send(client, out.written());
 }
 
 fn replyError(s: *Server, client: usize, id: ?[]const u8, code: i32, message: []const u8) error{OutOfMemory}!void {
@@ -547,26 +560,61 @@ fn replyError(s: *Server, client: usize, id: ?[]const u8, code: i32, message: []
     var out: std.Io.Writer.Allocating = .init(s.gpa);
     defer out.deinit();
     out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}\n", .{ id_text, code, message }) catch return error.OutOfMemory;
-    s.send(client, out.written());
+    try s.send(client, out.written());
 }
 
-/// Writes a reply; a client that won't take it is dropped.
-fn send(s: *Server, client: usize, bytes: []const u8) void {
+/// Queues a reply and writes what the socket takes; a client leaving
+/// more than `max_queued` bytes unread is dropped.
+fn send(s: *Server, client: usize, bytes: []const u8) error{OutOfMemory}!void {
     const slot = &s.clients[client];
-    const c = slot.* orelse return;
-    var done: usize = 0;
-    while (done < bytes.len) {
-        const rc = linux.sendto(c.fd, bytes[done..].ptr, bytes.len - done, linux.MSG.NOSIGNAL, null, 0);
+    const c = if (slot.*) |*c| c else return;
+    if (c.unsent() + bytes.len > s.max_queued) {
+        log.info("debug server: a client left over {d} bytes of replies unread; closing it", .{s.max_queued});
+        s.drop(slot);
+        return;
+    }
+    // What was written goes before the queue grows.
+    c.out.replaceRangeAssumeCapacity(0, c.sent, &.{});
+    c.sent = 0;
+    try c.out.appendSlice(s.gpa, bytes);
+    _ = s.flush(slot);
+}
+
+/// Writes queued replies until the socket is full; false when the client
+/// went (dropped).
+fn flush(s: *Server, slot: *?Client) bool {
+    const c = &slot.*.?;
+    if (c.unsent() == 0) return true;
+    while (c.unsent() > 0) {
+        const rest = c.out.items[c.sent..];
+        const rc = linux.sendto(c.fd, rest.ptr, rest.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
         switch (linux.errno(rc)) {
-            .SUCCESS => done += rc,
+            .SUCCESS => c.sent += rc,
             .INTR => {},
+            .AGAIN => break,
             else => |e| {
                 log.info("debug server: client not reading ({t}); closing it", .{e});
                 s.drop(slot);
-                return;
+                return false;
             },
         }
     }
+    if (c.unsent() == 0) {
+        c.out.clearRetainingCapacity();
+        c.sent = 0;
+        if (c.out.capacity > 1 << 20) c.out.clearAndFree(s.gpa); // a screenshot's worth: give it back
+    }
+    s.rewatch(c); // for room while something waits, not after
+    return true;
+}
+
+/// Sets what epoll watches a client for: input until its end, room
+/// while replies wait.
+fn rewatch(s: *Server, c: *const Client) void {
+    var events: u32 = if (c.eof) 0 else linux.EPOLL.IN;
+    if (c.unsent() > 0) events |= linux.EPOLL.OUT;
+    var ev: linux.epoll_event = .{ .events = events, .data = .{ .fd = c.fd } };
+    _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_MOD, c.fd, &ev);
 }
 
 fn watch(ep: linux.fd_t, fd: linux.fd_t) ListenError!void {

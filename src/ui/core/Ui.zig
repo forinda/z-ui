@@ -149,7 +149,8 @@ pub const Frame = struct {
     }
 
     /// The clipboard's text (in the frame's arena), or null when it has
-    /// none. Blocks while another app writes it.
+    /// none, and while another app's text is read in the background: a
+    /// `paste` event says it is in (paste again then).
     pub fn paste(f: *Frame) error{OutOfMemory}!?[]const u8 {
         const c = f.clipboard orelse return null;
         return c.read(c.window, f.arena);

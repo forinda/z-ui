@@ -42,6 +42,9 @@ pub const Event = union(enum) {
     resize: Size,
     /// The user asked to close the window.
     close,
+    /// The clipboard text a paste asked for has been read (from another
+    /// app, in the background): paste again to take it.
+    paste,
 
     pub const Point = struct { x: f32, y: f32 };
 
