@@ -79,7 +79,8 @@ pub const scopes = [_][]const u8{ "wayland", "font", "text", "render", "core", "
 /// The check compares file identity, not paths, so hard links and
 /// symlinks to the edited file are caught too.
 pub fn openLog(io: std.Io, dir: std.Io.Dir, path: []const u8, edited: ?[]const u8) !?std.Io.File {
-    const file = try dir.createFile(io, path, .{ .truncate = false });
+    // Read access too: Windows refuses to stat a write-only handle.
+    const file = try dir.createFile(io, path, .{ .truncate = false, .read = true });
     errdefer file.close(io);
     if (edited) |e| {
         if (dir.statFile(io, e, .{})) |a| {
