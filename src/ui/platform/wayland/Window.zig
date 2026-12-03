@@ -21,6 +21,7 @@
 //! viewporter.xml.
 
 const std = @import("std");
+const trace = @import("trace.zig");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
 const linux = std.os.linux;
@@ -170,7 +171,7 @@ pub fn open(conn: Connection, title: []const u8) Error!Window {
     // Globals: the registry announces them, the roundtrip waits until it
     // has announced all of them (global events are handled in `handle`).
     var globals: Globals = .{};
-    w.registry = c.newId();
+    w.registry = c.newObject(.wl_registry);
     try c.request(display_id, op.display_get_registry, .{w.registry});
     try w.roundtrip(&globals);
     const comp = globals.compositor orelse return error.MissingGlobal;
@@ -188,17 +189,17 @@ pub fn open(conn: Connection, title: []const u8) Error!Window {
     }
 
     // A wl_surface becomes a window by getting the xdg_toplevel role.
-    w.surface = c.newId();
+    w.surface = c.newObject(.wl_surface);
     try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
     if (w.fractional_manager != 0) {
-        w.fractional = c.newId();
+        w.fractional = c.newObject(.wp_fractional_scale_v1);
         try c.request(w.fractional_manager, op.fractional_manager_get_fractional_scale, .{ w.fractional, w.surface });
-        w.viewport = c.newId();
+        w.viewport = c.newObject(.wp_viewport);
         try c.request(w.viewporter, op.viewporter_get_viewport, .{ w.viewport, w.surface });
     }
-    w.xdg_surface = c.newId();
+    w.xdg_surface = c.newObject(.xdg_surface);
     try c.request(w.wm_base, op.wm_base_get_xdg_surface, .{ w.xdg_surface, w.surface });
-    w.toplevel = c.newId();
+    w.toplevel = c.newObject(.xdg_toplevel);
     try c.request(w.xdg_surface, op.xdg_surface_get_toplevel, .{w.toplevel});
     try c.request(w.toplevel, op.toplevel_set_title, .{title});
     // Committing without a buffer asks the compositor for a configure.
@@ -293,7 +294,7 @@ pub fn present(w: *Window, f: Frame) Error!void {
     const b = &w.buffers[f.buffer];
     const c = &w.conn;
     if (w.frame_callback == 0) {
-        w.frame_callback = c.newId();
+        w.frame_callback = c.newObject(.wl_callback);
         try c.request(w.surface, op.surface_frame, .{w.frame_callback});
     }
     // Scale state is double-buffered: it applies with this commit.
@@ -332,14 +333,14 @@ fn createPool(w: *Window, width: i32, height: i32) Error!void {
     _ = try sys(linux.ftruncate(fd, @intCast(size)));
     const addr = try sys(linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0));
     w.pool = .{
-        .id = w.conn.newId(),
+        .id = w.conn.newObject(.wl_shm_pool),
         .mem = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(addr))[0..size],
         .width = width,
         .height = height,
     };
     try w.conn.request(w.shm, op.shm_create_pool, .{ w.pool.id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(size)) });
     for (&w.buffers, 0..) |*b, i| {
-        b.* = .{ .id = w.conn.newId(), .offset = buffer_size * i };
+        b.* = .{ .id = w.conn.newObject(.wl_buffer), .offset = buffer_size * i };
         try w.conn.request(w.pool.id, op.shm_pool_create_buffer, .{
             b.id, @as(i32, @intCast(b.offset)), width, height,
             @as(i32, @intCast(stride)), @as(u32, 0), // format 0 = argb8888, always supported
@@ -385,7 +386,7 @@ const Globals = struct {
 const Global = struct { name: u32, version: u32 };
 
 fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u32 {
-    const id = w.conn.newId();
+    const id = if (std.meta.stringToEnum(trace.Interface, interface)) |i| w.conn.newObject(i) else w.conn.newId();
     try w.conn.request(w.registry, op.registry_bind, .{ g.name, interface, @min(g.version, max_version), id });
     return id;
 }
@@ -393,7 +394,7 @@ fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u3
 /// Sends wl_display.sync and handles events until its callback fires:
 /// everything the compositor sent before that is then processed.
 fn roundtrip(w: *Window, globals: *Globals) Error!void {
-    w.sync_callback = w.conn.newId();
+    w.sync_callback = w.conn.newObject(.wl_callback);
     try w.conn.request(display_id, op.display_sync, .{w.sync_callback});
     while (w.sync_callback != 0) try w.dispatchWith(globals);
 }
