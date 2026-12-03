@@ -123,12 +123,20 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
             shape.fill(c.color);
         },
         .image => |c| {
+            if (c.width == 0 or c.height == 0) continue;
             std.debug.assert(c.pixels.len >= c.width * c.height);
-            for (0..c.height) |iy| for (0..c.width) |ix| {
-                const x = c.x + @as(i32, @intCast(ix)) - clip.x0;
-                const y = c.y + @as(i32, @intCast(iy)) - clip.y0;
-                view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
-            };
+            const w: f32 = @floatFromInt(c.width);
+            const h: f32 = @floatFromInt(c.height);
+            if (isWhole(c.rect) and c.rect.w == w and c.rect.h == h) {
+                // Unscaled at whole pixels: a copy.
+                const left = toPixel(c.rect.x);
+                const top = toPixel(c.rect.y);
+                for (0..c.height) |iy| for (0..c.width) |ix| {
+                    const x = left + @as(i32, @intCast(ix)) - clip.x0;
+                    const y = top + @as(i32, @intCast(iy)) - clip.y0;
+                    view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
+                };
+            } else drawScaled(&view, clip, c.rect, c.width, c.height, c.pixels, c.filter);
         },
         .glyph => |c| {
             const p = try glyphs.get(c.font, c.glyph, c.size, c.x) orelse continue;
@@ -137,6 +145,68 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
         },
     };
     if (depth != 0) return error.UnbalancedClip;
+}
+
+/// Draws an image scaled into `rect`: each target pixel whose center is
+/// inside samples the image at the matching point.
+// ponytail: filters the stored (sRGB, premultiplied) values, not linear
+// light, and shrinking by more than 2× skips pixels (aliasing); add
+// mipmaps if large images get drawn small.
+fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, height: usize, pixels: []const u32, filter: DrawList.Filter) void {
+    if (!(rect.w > 0 and rect.h > 0)) return;
+    const w: f32 = @floatFromInt(width);
+    const h: f32 = @floatFromInt(height);
+    // Pixel x's center is x + 0.5: inside when rect.x <= x + 0.5 < right.
+    const x0 = @max(clip.x0, toPixel(@ceil(rect.x - 0.5)));
+    const y0 = @max(clip.y0, toPixel(@ceil(rect.y - 0.5)));
+    const x1 = @min(clip.x1, toPixel(@ceil(rect.x + rect.w - 0.5)));
+    const y1 = @min(clip.y1, toPixel(@ceil(rect.y + rect.h - 0.5)));
+    const sx = w / rect.w;
+    const sy = h / rect.h;
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        // Where the pixel center falls in the image, in image pixels.
+        const v = (@as(f32, @floatFromInt(y)) + 0.5 - rect.y) * sy;
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            const u = (@as(f32, @floatFromInt(x)) + 0.5 - rect.x) * sx;
+            const px = switch (filter) {
+                .nearest => pixels[index(v, height) * width + index(u, width)],
+                .linear => bilinear(pixels, width, height, u - 0.5, v - 0.5),
+            };
+            view.blendPremultiplied(x - clip.x0, y - clip.y0, px);
+        }
+    }
+}
+
+/// The image pixel at position `p` (in pixels) of a row or column of `n`.
+fn index(p: f32, n: usize) usize {
+    return @intFromFloat(std.math.clamp(@floor(p), 0, @as(f32, @floatFromInt(n - 1))));
+}
+
+/// The four pixels around (`u`, `v`), pixel centers at whole numbers,
+/// weighted by how close each is; edges repeat.
+fn bilinear(pixels: []const u32, width: usize, height: usize, u: f32, v: f32) u32 {
+    const fu = @floor(u);
+    const fv = @floor(v);
+    const tu = u - fu;
+    const tv = v - fv;
+    const last_x: f32 = @floatFromInt(width - 1);
+    const last_y: f32 = @floatFromInt(height - 1);
+    const xa: usize = @intFromFloat(std.math.clamp(fu, 0, last_x));
+    const xb: usize = @intFromFloat(std.math.clamp(fu + 1, 0, last_x));
+    const ya: usize = @intFromFloat(std.math.clamp(fv, 0, last_y));
+    const yb: usize = @intFromFloat(std.math.clamp(fv + 1, 0, last_y));
+    const p = [4]u32{ pixels[ya * width + xa], pixels[ya * width + xb], pixels[yb * width + xa], pixels[yb * width + xb] };
+    const wt = [4]f32{ (1 - tu) * (1 - tv), tu * (1 - tv), (1 - tu) * tv, tu * tv };
+    var out: u32 = 0;
+    for (0..4) |ch| {
+        const shift: u5 = @intCast(ch * 8);
+        var sum: f32 = 0;
+        for (p, wt) |px, k| sum += @as(f32, @floatFromInt((px >> shift) & 0xff)) * k;
+        out |= @as(u32, @intFromFloat(std.math.clamp(@round(sum), 0, 255))) << shift;
+    }
+    return out;
 }
 
 /// Draws a blurred rounded rect: the rect's coverage convolved with a
@@ -490,7 +560,7 @@ test "image draws premultiplied pixels and skips transparent ones" {
     const img = [_]u32{ 0xffffffff, 0x00000000, 0xffffffff, 0xffffffff };
     const px = try draw(&.{
         .{ .push_clip = .{ .x = 0, .y = 0, .w = 8, .h = 2 } },
-        .{ .image = .{ .x = 6, .y = 1, .width = 2, .height = 2, .pixels = &img } },
+        .{ .image = .{ .rect = .{ .x = 6, .y = 1, .w = 2, .h = 2 }, .width = 2, .height = 2, .pixels = &img } },
         .pop_clip,
     });
     try testing.expectEqualStrings(
@@ -531,7 +601,7 @@ test "golden: one of every command" {
         .{ .push_clip = .{ .x = 26, .y = 18, .w = 8, .h = 8 } },
         .{ .rect = .{ .rect = .{ .x = 22, .y = 14, .w = 16, .h = 16 }, .color = Color.hex(0xfab387), .radius = .all(8) } },
         .pop_clip,
-        .{ .image = .{ .x = 36, .y = 18, .width = 2, .height = 2, .pixels = &checker } },
+        .{ .image = .{ .rect = .{ .x = 36, .y = 18, .w = 2, .h = 2 }, .width = 2, .height = 2, .pixels = &checker } },
         .{ .glyph = .{ .font = 0, .glyph = 2, .size = 20, .x = 38.3, .y = 30, .color = Color.hex(0xffffff) } },
         .{ .glyph = .{ .font = 0, .glyph = 6, .size = 40, .x = 41.6, .y = 30, .color = Color.hex(0xcba6f7) } },
     });
@@ -614,4 +684,48 @@ test "golden: shadows and per-corner radii" {
         .{ .border = .{ .rect = .{ .x = 36, .y = 2, .w = 24, .h = 12 }, .color = Color.hex(0x4c4f69), .width = 1.5, .radius = .{ .top_left = 6, .bottom_right = 6 } } },
     });
     try golden.expectMatches(b, "software_shadows_corners");
+}
+
+const gray_ramp = [_]u32{ 0xff000000, 0xffffffff }; // black, white
+
+/// The green channel of pixel (x, y) in an 8-wide test bitmap.
+fn green(px: [W * W]u32, x: usize, y: usize) u8 {
+    return @truncate(at(px, x, y) >> 8);
+}
+
+test "images scale: nearest repeats pixels, linear blends between them" {
+    const big = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .width = 2, .height = 1, .pixels = &gray_ramp, .filter = .nearest } }});
+    try testing.expectEqualStrings(
+        "..##....\n" ++
+            "..##....\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n" ++
+            "........\n",
+        &rows(big),
+    );
+    // Sample points 0, 0.25, 0.75 and 1 of the way from black to white
+    // (edges clamp), in the pixels' own (sRGB, premultiplied) values.
+    const smooth = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 1 }, .width = 2, .height = 1, .pixels = &gray_ramp } }});
+    try testing.expectEqual(0x00, green(smooth, 0, 0));
+    try testing.expectEqual(0x40, green(smooth, 1, 0));
+    try testing.expectEqual(0xbf, green(smooth, 2, 0));
+    try testing.expectEqual(0xff, green(smooth, 3, 0));
+}
+
+test "images shrink, and draw only the pixels whose centers they cover" {
+    const four = [_]u32{ 0xffffffff, 0xff000000, 0xff000000, 0xffffffff };
+    // 4 × 1 into 2 × 1: each pixel samples between its two sources.
+    const half = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .width = 4, .height = 1, .pixels = &four } }});
+    try testing.expectEqual(0x80, green(half, 0, 0));
+    try testing.expectEqual(0x80, green(half, 1, 0));
+    // A rect from 1.6 to 4.4 covers the centers of pixels 2 and 3 only.
+    const white_px = [_]u32{0xffffffff};
+    const frac = try draw(&.{.{ .image = .{ .rect = .{ .x = 1.6, .y = 0, .w = 2.8, .h = 1 }, .width = 1, .height = 1, .pixels = &white_px } }});
+    try testing.expectEqualStrings("..##....", rows(frac)[0..8]);
+    // Empty images draw nothing.
+    const none = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .width = 0, .height = 0, .pixels = &.{} } }});
+    try testing.expectEqual(black, at(none, 0, 0));
 }

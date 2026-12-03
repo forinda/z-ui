@@ -29,7 +29,8 @@ The commands are a tagged union, `Command`:
 - `border`: an outline `width` pixels wide, drawn inside `rect`.
 - `shadow`: a blurred, optionally rounded rect (CSS `box-shadow`: `blur`, `spread`); draw it before its box.
 - `line`: a straight line of a given `width`.
-- `image`: premultiplied pixels copied unscaled at integer `(x, y)`. The slice is borrowed and must outlive rendering.
+- `image`: premultiplied pixels scaled into `rect` (`linear` or `nearest` filter). The slice is borrowed and must
+  outlive rendering.
 - `glyph`: one glyph of a font, with the pen at `x` on the baseline `y`.
 - `push_clip` / `pop_clip`: restrict later commands to a rectangle.
 
@@ -269,8 +270,19 @@ to 6).
 
 ### Images
 
-`image` blends each source pixel with `blendPremultiplied` into the clipped view. Fully transparent pixels are skipped,
-opaque ones copied.
+`image` blends pixels with `blendPremultiplied` into the clipped view. Fully transparent pixels are skipped, opaque ones
+copied.
+
+When `rect` is whole pixels and the image's own size, each image pixel is copied to one target pixel. Otherwise
+`drawScaled` visits the target pixels whose centers are inside `rect` and asks where that center falls in the image
+(`(x + 0.5 − rect.x) · width / rect.w`):
+
+- `nearest` takes the image pixel there: each pixel of a 2× pixel-art icon becomes a 2 × 2 block.
+- `linear` (bilinear) blends the four image pixels around it by distance, with pixel centers at whole numbers and the
+  edges repeated. A black-white pair stretched to four pixels gives 0, 25%, 75% and 100% white.
+
+Filtering mixes the stored values (premultiplied sRGB), the way most toolkits do; mixing in linear light would be
+truer to the eye.
 
 ## Clipping: views and the clip stack
 
@@ -355,6 +367,8 @@ Each of these is marked `ponytail:` in the code, naming the limit and the upgrad
 - **Clips** (`software.render`): rounded to whole pixels. Anti-aliased clip edges would need a coverage mask per clip.
 - **Borders** (`software.render`): the whole rect area is rasterized, about 1.5 ms for a window-sized border; split
   into edge and corner strips if that shows up in profiles.
+- **Image scaling** (`software.drawScaled`): filters premultiplied sRGB values, not linear light, and shrinking by
+  more than 2× skips image pixels (aliasing). Mipmaps when large images are drawn small.
 - **Shadows** (`software.drawShadow`): one corner radius per pixel, by quadrant, and four samples down y. Close for
   blurry shapes; sample more if large blurs show bands.
 - **Glyph cache** (`GlyphCache.get`): clears everything when the byte budget is full; switch to LRU if profiles show
