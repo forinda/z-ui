@@ -9,14 +9,17 @@
 //! is error.InvalidFont at parse time or glyph 0 (.notdef) at lookup time,
 //! never an out-of-bounds read. All numbers in the file are big-endian.
 //!
-//! Outlines (glyf/loca) come out as path commands in font units, y up:
-//! moveTo, lineTo, quadTo, close, on any sink that has those methods.
+//! Outlines (glyf/loca, or CFF/CFF2 in `cff.zig`) come out as path
+//! commands in font units, y up: moveTo, lineTo, quadTo, close, on any
+//! sink that has those methods. CFF's cubics are split into quadratics.
 //!
 //! Spec: https://learn.microsoft.com/typography/opentype/spec/otff
 //! (table directory), .../head, .../hhea, .../maxp, .../cmap, .../hmtx,
 //! .../glyf, .../loca
 
 const std = @import("std");
+const Cff = @import("cff.zig").Cff;
+const Quadratics = @import("cff.zig").Quadratics;
 
 const Font = @This();
 
@@ -33,6 +36,11 @@ line_gap: i16,
 long_loca: bool,
 /// post.isFixedPitch: the font says it is monospaced.
 fixed_pitch: bool,
+/// The bounding box of all glyphs (head), in design units.
+bbox: Box,
+/// PostScript outlines (`CFF ` or `CFF2`), when the font has them and
+/// they parse.
+cff: ?Cff,
 
 num_h_metrics: u16,
 hmtx: []const u8,
@@ -44,6 +52,7 @@ pub const Tables = struct {
     glyf: ?[]const u8 = null,
     loca: ?[]const u8 = null,
     cff: ?[]const u8 = null,
+    cff2: ?[]const u8 = null,
     kern: ?[]const u8 = null,
     gpos: ?[]const u8 = null,
     gsub: ?[]const u8 = null,
@@ -136,6 +145,15 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
         .descender = be(i16, hhea, 6) orelse return error.InvalidFont,
         .line_gap = be(i16, hhea, 8) orelse return error.InvalidFont,
         .long_loca = loca_format == 1,
+        .bbox = .{
+            .x_min = be(i16, head, 36) orelse return error.InvalidFont,
+            .y_min = be(i16, head, 38) orelse return error.InvalidFont,
+            .x_max = be(i16, head, 40) orelse return error.InvalidFont,
+            .y_max = be(i16, head, 42) orelse return error.InvalidFont,
+        },
+        // A malformed CFF table leaves the font without outlines (it is
+        // then skipped like any font we can't draw), not unreadable.
+        .cff = if (findTable(data, dir, "CFF2") orelse findTable(data, dir, "CFF ")) |t| Cff.parse(t) catch null else null,
         .fixed_pitch = if (findTable(data, dir, "post")) |post| (be(u32, post, 12) orelse 0) != 0 else false,
         .num_h_metrics = num_h_metrics,
         .hmtx = hmtx,
@@ -144,6 +162,7 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
             .glyf = findTable(data, dir, "glyf"),
             .loca = findTable(data, dir, "loca"),
             .cff = findTable(data, dir, "CFF "),
+            .cff2 = findTable(data, dir, "CFF2"),
             .kern = findTable(data, dir, "kern"),
             .gpos = findTable(data, dir, "GPOS"),
             .gsub = findTable(data, dir, "GSUB"),
@@ -152,11 +171,9 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
     };
 }
 
-/// Whether we can draw this font's glyphs: TrueType (glyf) outlines.
-/// ponytail: CFF (.otf) outlines are not read yet (#34); such fonts parse
-/// but draw nothing.
+/// Whether we can draw this font's glyphs: TrueType (glyf) or CFF outlines.
 pub fn hasOutlines(f: *const Font) bool {
-    return f.tables.glyf != null and f.tables.loca != null;
+    return (f.tables.glyf != null and f.tables.loca != null) or f.cff != null;
 }
 
 /// Glyph for a Unicode code point; 0 (.notdef) when the font has none.
@@ -182,9 +199,12 @@ pub fn hMetric(f: *const Font, glyph: u16) HMetric {
     };
 }
 
-/// The glyph's bounding box, or null for empty glyphs (space) and
-/// glyphs without TrueType outlines.
+/// The glyph's bounding box, or null for empty glyphs (space). CFF
+/// glyphs store none: the font's box stands in for every glyph.
+/// ponytail: computing a CFF glyph's box means running its charstring;
+/// the font's box only makes damage areas larger than they need be.
 pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
+    if (f.tables.glyf == null and f.cff != null) return if (glyph < f.num_glyphs) f.bbox else null;
     const d = f.glyphData(glyph) orelse return null;
     return .{
         .x_min = be(i16, d, 2) orelse return null,
@@ -199,6 +219,10 @@ pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
 /// `close` means "line back to the contour's start". Empty glyphs emit
 /// nothing. `gpa` holds one glyph's points while decoding.
 pub fn outline(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype) (Error || error{OutOfMemory})!void {
+    if (f.tables.glyf == null) if (f.cff) |*c| {
+        var pen: Quadratics(@TypeOf(sink)) = .{ .sink = sink };
+        return c.outline(glyph, &pen);
+    };
     var budget: u32 = max_components;
     try f.outlineAt(gpa, glyph, sink, .{}, 0, &budget);
 }
@@ -722,6 +746,41 @@ test "outlines of every truncated font are safe" {
     for (0..data.len) |n| {
         const f = Font.parse(data[0..n]) catch continue;
         for (0..8) |g| {
+            var path: PathText = .{};
+            f.outline(testing.allocator, @intCast(g), &path) catch {};
+            _ = f.glyphBox(@intCast(g));
+        }
+    }
+}
+
+test "CFF fonts (.otf) are drawable: cubics come out as quadratics" {
+    var t: TestFont = .{ .cff = true };
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expect(f.hasOutlines());
+    try testing.expectEqualStrings("M0,0 L100,0 Q100,49.25,100,100 L0,100 Z", try outlineText(&f, 1));
+    try testing.expectEqualStrings("", try outlineText(&f, 0));
+    // CFF glyphs have no box of their own: the font's (head) stands in.
+    try testing.expectEqual(Box{ .x_min = -10, .y_min = -200, .x_max = 900, .y_max = 800 }, f.glyphBox(1).?);
+}
+
+test "a CFF table that doesn't parse leaves the font without outlines" {
+    var t: TestFont = .{ .cff = true };
+    defer t.deinit();
+    const data = try t.build(false);
+    tableBytes(data, "CFF ")[0] = 9; // an unknown major version
+    const f = try Font.parse(data);
+    try testing.expect(!f.hasOutlines());
+    try testing.expectEqualStrings("", try outlineText(&f, 1));
+}
+
+test "outlines of every truncated CFF font are safe" {
+    var t: TestFont = .{ .cff = true };
+    defer t.deinit();
+    const data = try t.build(false);
+    for (0..data.len) |n| {
+        const f = Font.parse(data[0..n]) catch continue;
+        for (0..3) |g| {
             var path: PathText = .{};
             f.outline(testing.allocator, @intCast(g), &path) catch {};
             _ = f.glyphBox(@intCast(g));

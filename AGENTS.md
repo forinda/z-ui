@@ -46,6 +46,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/font/Font.zig` | OpenType/TrueType parsing: table directory, `.ttc` faces, head/hhea/maxp/hmtx, cmap 4/12, glyf/loca outlines (simple + composite), `post` fixed pitch |
 | `src/ui/font/names.zig` | family/style names from the `name` table |
 | `src/ui/font/kern.zig` | kerning between two glyphs: GPOS `kern` feature pair lookups (formats 1 and 2, extensions), else the `kern` table (format 0); `measure`/`run` apply it within one face, never in fixed-pitch fonts |
+| `src/ui/font/cff.zig` | CFF and CFF2 outlines (`.otf`): INDEX/DICT parsing, CID fonts (FDSelect), a Type 2 charstring interpreter (subrs, hints skipped, flex, CFF2 `blend` at the default instance), `Quadratics` splits cubics into quadratics for the rasterizer |
 | `src/ui/font/rasterize.zig`, `GlyphCache.zig` | glyph outline → coverage mask; cache keyed by (font, glyph, size in 1/64 px, quarter-pixel x), cleared when over budget |
 | `src/ui/font/discovery.zig` | system font scan (XDG dirs, partial reads), catalog, font setting → fallback list (`resolve`), `load` |
 | `src/ui/font/bundled.zig`, `bundled/` | embedded JetBrains Mono + Inter (OFL 1.1, licenses beside them) |
