@@ -100,7 +100,7 @@ pub const Keyboard = struct {
     pub fn key(kb: *Keyboard, q: *event.Queue, code: u32, pressed: bool, now: i64) void {
         kb.emit(q, code, pressed, false);
         if (pressed) {
-            if (kb.rate > 0 and !kb.isModifier(code)) {
+            if (kb.rate > 0 and kb.repeats(code)) {
                 kb.repeating = code;
                 kb.next_repeat = now + kb.delay;
             }
@@ -160,10 +160,15 @@ pub const Keyboard = struct {
         typeText(q, &.{ waiting.spacing, cp });
     }
 
-    /// Modifier keys (and AltGr, Caps Lock...) don't repeat, and don't drop
-    /// a waiting dead key.
-    // ponytail: XKB marks repeating keys per key (`repeat=`) in xkb_compat
-    // and xkb_symbols; this goes by keysym instead.
+    /// Whether `code` repeats when held: as the keymap says (`repeat=`),
+    /// else every key but modifiers.
+    fn repeats(kb: *const Keyboard, code: u32) bool {
+        if (kb.keymap) |*km| if (km.repeats(code +| 8)) |r| return r;
+        return !kb.isModifier(code);
+    }
+
+    /// Modifier keys (Shift, AltGr, Caps Lock...), by keysym: they don't
+    /// drop a waiting dead key, and repeat only if the keymap says so.
     fn isModifier(kb: *const Keyboard, code: u32) bool {
         const km = if (kb.keymap) |*m| m else return false;
         const ks = km.symbol(code +| 8, 0, kb.group).keysym;
@@ -426,4 +431,19 @@ test "losing focus forgets a pending dead key" {
     kb.leave(&q);
     kb.enter(&q);
     try testing.expectEqualStrings("e", typed(&kb, intl_e, &buf));
+}
+
+test "the keymap says which keys repeat; without a word, modifiers don't" {
+    var kb: Keyboard = .init(testing.allocator);
+    defer kb.deinit();
+    kb.setKeymap(@embedFile("testdata/repeat.xkb"));
+    var q: event.Queue = .{};
+    kb.key(&q, 16, true, 0); // q: repeat= No
+    try testing.expectEqual(null, kb.timeout(0));
+    kb.key(&q, 16, false, 0);
+    kb.key(&q, 58, true, 0); // Caps_Lock: its interpretation says repeat= True
+    try testing.expect(kb.timeout(0) != null);
+    kb.key(&q, 58, false, 0);
+    kb.key(&q, 2, true, 0); // 1: nothing said, not a modifier
+    try testing.expect(kb.timeout(0) != null);
 }

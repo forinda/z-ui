@@ -1,0 +1,92 @@
+xkb_keymap {
+xkb_keycodes "evdev" {
+	minimum = 8;
+	maximum = 255;
+	<AE01>               = 10;
+	<AE02>               = 11;
+	<AE04>               = 13;
+	<AE06>               = 15;
+	<AD01>               = 24;
+	<AC10>               = 47;
+	<LFSH>               = 50;
+	<LCTL>               = 37;
+};
+
+xkb_types "complete" {
+	virtual_modifiers NumLock,Alt,LevelThree,LAlt,RAlt,RControl,LControl,ScrollLock,LevelFive,AltGr,Meta,Super,Hyper;
+
+	type "ONE_LEVEL" {
+		modifiers= none;
+		level_name[1]= "Any";
+	};
+	type "TWO_LEVEL" {
+		modifiers= Shift;
+		map[Shift]= 2;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+	};
+	type "ALPHABETIC" {
+		modifiers= Shift+Lock;
+		map[Shift]= 2;
+		map[Lock]= 2;
+		level_name[1]= "Base";
+		level_name[2]= "Caps";
+	};
+	type "KEYPAD" {
+		modifiers= Shift+NumLock;
+		map[None]= 1;
+		map[Shift]= 2;
+		map[NumLock]= 2;
+		map[Shift+NumLock]= 1;
+		level_name[1]= "Base";
+		level_name[2]= "Number";
+	};
+	type "FOUR_LEVEL" {
+		modifiers= Shift+LevelThree;
+		map[None]= 1;
+		map[Shift]= 2;
+		map[LevelThree]= 3;
+		map[Shift+LevelThree]= 4;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+		level_name[3]= "Alt Base";
+		level_name[4]= "Shift Alt";
+	};
+};
+
+xkb_compat "complete" {
+	virtual_modifiers NumLock,Alt,LevelThree,LAlt,RAlt,RControl,LControl,ScrollLock,LevelFive,AltGr,Meta,Super,Hyper;
+
+	interpret.useModMapMods= AnyLevel;
+	interpret.repeat= False;
+	interpret ISO_Level3_Shift+AnyOf(all) {
+		virtualModifier= LevelThree;
+		useModMapMods=level1;
+		action= SetMods(modifiers=LevelThree,clearLocks);
+	};
+	interpret Num_Lock+AnyOf(all) {
+		virtualModifier= NumLock;
+		action= LockMods(modifiers=NumLock);
+	};
+	indicator "Caps Lock" {
+		whichModState= locked;
+		modifiers= Lock;
+	};
+};
+
+xkb_symbols "pc+fr" {
+	name[Group1]="French";
+
+	key <AE01>               {	[       ampersand,               1 ] };
+	key <AE02>               {	[          eacute,               2 ] };
+	key <AE04>               {	[      apostrophe,               4 ] };
+	key <AE06>               {	[           minus,               6 ] };
+	key <AD01>               {	[               a,               A ] };
+	key <AC10>               {	[               m,               M ] };
+	key <LFSH>               {	[         Shift_L ] };
+	key <LCTL>               {	[       Control_L ] };
+	modifier_map Shift { <LFSH> };
+	modifier_map Control { <LCTL> };
+};
+
+};
