@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const log = std.log.scoped(.wayland);
 const trace = @import("trace.zig");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
@@ -202,7 +203,9 @@ sync_callback: u32 = 0,
 /// the window is hidden).
 frame_callback: u32 = 0,
 
-pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory };
+/// `SystemResources`: the system refused a resource other than memory
+/// for the buffer pool (a file descriptor limit, say).
+pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory, SystemResources };
 
 /// Shared memory holding both buffers at the current window size.
 pub const Pool = struct {
@@ -262,7 +265,7 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     // Globals: the registry announces them, the roundtrip waits until it
     // has announced all of them (global events are handled in `handle`).
     var globals: Globals = .{};
-    w.registry = c.newObject(.wl_registry);
+    w.registry = try c.newObject(.wl_registry);
     try c.request(display_id, op.display_get_registry, .{w.registry});
     try w.roundtrip(&globals);
     const comp = globals.compositor orelse return error.MissingGlobal;
@@ -289,18 +292,22 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
         w.cursor_shape_bound = @min(g.version, 2);
     }
 
+    if (w.fractional_manager == 0 and w.compositor_bound < 6) {
+        log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
+    }
+
     // A wl_surface becomes a window by getting the xdg_toplevel role.
-    w.surface = c.newObject(.wl_surface);
+    w.surface = try c.newObject(.wl_surface);
     try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
     if (w.fractional_manager != 0) {
-        w.fractional = c.newObject(.wp_fractional_scale_v1);
+        w.fractional = try c.newObject(.wp_fractional_scale_v1);
         try c.request(w.fractional_manager, op.fractional_manager_get_fractional_scale, .{ w.fractional, w.surface });
-        w.viewport = c.newObject(.wp_viewport);
+        w.viewport = try c.newObject(.wp_viewport);
         try c.request(w.viewporter, op.viewporter_get_viewport, .{ w.viewport, w.surface });
     }
-    w.xdg_surface = c.newObject(.xdg_surface);
+    w.xdg_surface = try c.newObject(.xdg_surface);
     try c.request(w.wm_base, op.wm_base_get_xdg_surface, .{ w.xdg_surface, w.surface });
-    w.toplevel = c.newObject(.xdg_toplevel);
+    w.toplevel = try c.newObject(.xdg_toplevel);
     try c.request(w.xdg_surface, op.xdg_surface_get_toplevel, .{w.toplevel});
     try c.request(w.toplevel, op.toplevel_set_title, .{title});
     // Committing without a buffer asks the compositor for a configure.
@@ -399,7 +406,7 @@ pub fn nextEvent(w: *Window) ?Event {
 /// Gets the seat's keyboard when it has one, drops it when it goes.
 fn seatKeyboard(w: *Window, has: bool) Error!void {
     if (has and w.keyboard == 0) {
-        w.keyboard = w.conn.newObject(.wl_keyboard);
+        w.keyboard = try w.conn.newObject(.wl_keyboard);
         try w.conn.request(w.seat, op.seat_get_keyboard, .{w.keyboard});
     } else if (!has and w.keyboard != 0) {
         if (w.seat_bound >= 3) try w.conn.request(w.keyboard, op.keyboard_release, .{});
@@ -641,7 +648,7 @@ pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
         if (w.committed_width != w.width or w.committed_height != w.height) {
             try c.request(w.viewport, op.viewport_set_destination, .{ w.width, w.height });
         }
-    } else if (w.committed_scale120 != w.scale120) {
+    } else if (w.committed_scale120 != w.scale120 and w.compositor_bound >= 3) {
         try c.request(w.surface, op.surface_set_buffer_scale, .{@as(i32, @intCast(w.scale120 / 120))});
     }
     w.committed_scale120 = w.scale120;
@@ -682,7 +689,7 @@ pub fn requestFrame(w: *Window) Error!void {
 /// Asks for a frame callback with the next commit, unless one is pending.
 fn askFrame(w: *Window) Error!void {
     if (w.frame_callback != 0) return;
-    w.frame_callback = w.conn.newObject(.wl_callback);
+    w.frame_callback = try w.conn.newObject(.wl_callback);
     try w.conn.request(w.surface, op.surface_frame, .{w.frame_callback});
 }
 
@@ -693,20 +700,22 @@ fn createPool(w: *Window, width: i32, height: i32) Error!void {
     const buffer_size = stride * @as(usize, @intCast(height));
     const size = buffer_size * w.buffers.len;
 
+    // The id first: nothing to undo if ids have run out.
+    const pool_id = try w.conn.newObject(.wl_shm_pool);
     // An anonymous in-memory file both sides can map.
     const fd: linux.fd_t = @intCast(try sys(linux.memfd_create("z-ui-shm", linux.MFD.CLOEXEC)));
     defer _ = linux.close(fd); // the compositor gets its own copy over the socket
     _ = try sys(linux.ftruncate(fd, @intCast(size)));
     const addr = try sys(linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0));
     w.pool = .{
-        .id = w.conn.newObject(.wl_shm_pool),
+        .id = pool_id,
         .mem = @as([*]align(std.heap.page_size_min) u8, @ptrFromInt(addr))[0..size],
         .width = width,
         .height = height,
     };
     try w.conn.request(w.shm, op.shm_create_pool, .{ w.pool.id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(size)) });
     for (&w.buffers, 0..) |*b, i| {
-        b.* = .{ .id = w.conn.newObject(.wl_buffer), .offset = buffer_size * i };
+        b.* = .{ .id = try w.conn.newObject(.wl_buffer), .offset = buffer_size * i };
         try w.conn.request(w.pool.id, op.shm_pool_create_buffer, .{
             b.id, @as(i32, @intCast(b.offset)), width, height,
             @as(i32, @intCast(stride)), @as(u32, 0), // format 0 = argb8888, always supported
@@ -727,10 +736,14 @@ fn destroyPool(w: *Window) void {
     w.pool = .{};
 }
 
-/// Raw syscall result to value; failures here mean we are out of memory.
-fn sys(rc: usize) error{OutOfMemory}!usize {
-    if (linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
-    return rc;
+/// Raw syscall result (memfd_create, ftruncate, mmap) to value: ENOMEM
+/// is out of memory, any other failure (EMFILE...) a system resource.
+fn sys(rc: usize) error{ OutOfMemory, SystemResources }!usize {
+    return switch (linux.errno(rc)) {
+        .SUCCESS => rc,
+        .NOMEM => error.OutOfMemory,
+        else => error.SystemResources,
+    };
 }
 
 /// Blocks until the compositor sends something, then handles every
@@ -754,7 +767,7 @@ const Globals = struct {
 const Global = struct { name: u32, version: u32 };
 
 fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u32 {
-    const id = if (std.meta.stringToEnum(trace.Interface, interface)) |i| w.conn.newObject(i) else w.conn.newId();
+    const id = if (std.meta.stringToEnum(trace.Interface, interface)) |i| try w.conn.newObject(i) else try w.conn.newId();
     try w.conn.request(w.registry, op.registry_bind, .{ g.name, interface, @min(g.version, max_version), id });
     return id;
 }
@@ -762,7 +775,7 @@ fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u3
 /// Sends wl_display.sync and handles events until its callback fires:
 /// everything the compositor sent before that is then processed.
 fn roundtrip(w: *Window, globals: *Globals) Error!void {
-    w.sync_callback = w.conn.newObject(.wl_callback);
+    w.sync_callback = try w.conn.newObject(.wl_callback);
     try w.conn.request(display_id, op.display_sync, .{w.sync_callback});
     while (w.sync_callback != 0) try w.dispatchWith(globals);
 }
@@ -802,8 +815,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.scale120 = clampScale(try r.uint());
         w.noteSize();
     } else if (obj == w.surface and opcode == op.surface_preferred_buffer_scale) {
-        // Integer fallback; fractional scale wins when available.
-        if (w.fractional == 0) w.scale120 = clampScale(@as(u64, @intCast(@max(1, try r.int()))) * 120);
+        // Integer fallback; fractional scale wins when available. The
+        // event is v6; from an older wl_compositor, and with no
+        // set_buffer_scale (v3) to answer it, it is ignored.
+        if (w.fractional == 0 and w.compositor_bound >= 6) w.scale120 = clampScale(@as(u64, @intCast(@max(1, try r.int()))) * 120);
         w.noteSize();
     } else if (obj == w.frame_callback and opcode == op.callback_done) {
         w.frame_callback = 0;
@@ -839,10 +854,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         try w.seatKeyboard(caps & 2 != 0);
         const has_pointer = caps & 1 != 0;
         if (has_pointer and w.pointer == 0) {
-            w.pointer = w.conn.newObject(.wl_pointer);
+            w.pointer = try w.conn.newObject(.wl_pointer);
             try w.conn.request(w.seat, op.seat_get_pointer, .{w.pointer});
             if (w.cursor_shape_manager != 0) {
-                w.cursor_device = w.conn.newObject(.wp_cursor_shape_device_v1);
+                w.cursor_device = try w.conn.newObject(.wp_cursor_shape_device_v1);
                 try w.conn.request(w.cursor_shape_manager, op.cursor_shape_manager_get_pointer, .{ w.cursor_device, w.pointer });
             }
         } else if (!has_pointer and w.pointer != 0) {
@@ -899,6 +914,8 @@ const Fake = struct {
     seat: u32 = 0,
     /// Advertise wp_cursor_shape_manager_v1 at this version. 0 = don't.
     cursor_shape: u32 = 0,
+    /// The wl_compositor version advertised.
+    compositor_version: u32 = 7,
     log: [64][64]u8 = undefined,
     log_len: usize = 0,
     // Ids learned from the client's requests.
@@ -957,7 +974,7 @@ const Fake = struct {
                     try f.server.request(1, 0, .{ registry, @as(u32, 1), "bad thing" });
                     continue;
                 }
-                try f.server.request(registry, 0, .{ @as(u32, 1), "wl_compositor", 7 });
+                try f.server.request(registry, 0, .{ @as(u32, 1), "wl_compositor", f.compositor_version });
                 try f.server.request(registry, 0, .{ @as(u32, 2), "wl_output", 4 }); // ignored
                 if (f.seat_caps != 0) try f.server.request(registry, 0, .{ @as(u32, 7), "wl_seat", 9 });
                 if (f.cursor_shape != 0) try f.server.request(registry, 0, .{ @as(u32, 8), "wp_cursor_shape_manager_v1", f.cursor_shape });
@@ -1234,6 +1251,29 @@ test "integer buffer scale doubles the buffer and sets buffer scale" {
     const at = f.find(0, f.surface, 8).?; // set_buffer_scale
     var r = try f.logged(at, f.surface, 8);
     try testing.expectEqual(2, try r.int());
+}
+
+test "an old compositor gets no buffer scale it can't take" {
+    // v2 has no set_buffer_scale (v3) nor preferred_buffer_scale (v6); a
+    // preferred_buffer_scale sent anyway is ignored.
+    var f: Fake = .{ .server = undefined, .client = undefined, .buffer_scale = 2, .compositor_version = 2 };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    const fr = try w.frame();
+    try testing.expectEqual(64, fr.width);
+    try testing.expectEqual(1.0, fr.scale);
+    try w.present(fr, null);
+    w.close();
+    f.join();
+    try testing.expectEqual(null, f.find(0, f.surface, 8)); // no set_buffer_scale
+    try testing.expect(f.find(0, f.surface, 2) != null); // wl_surface.damage (v4 damage_buffer neither)
+}
+
+test "syscall failures: ENOMEM is out of memory, others are system resources" {
+    try testing.expectEqual(5, try sys(5));
+    try testing.expectError(error.OutOfMemory, sys(@bitCast(@as(isize, -@as(isize, @backingInt(linux.E.NOMEM))))));
+    try testing.expectError(error.SystemResources, sys(@bitCast(@as(isize, -@as(isize, @backingInt(linux.E.MFILE))))));
 }
 
 test "a new configure size resizes the next frame" {
