@@ -197,11 +197,14 @@ Modifiers must match exactly; Caps Lock and Num Lock don't count. `bind` replace
 
 `Keymap.press(key)` follows a chord: a stroke that completes a binding gives its action; one that (with the strokes
 before) starts a longer binding gives `pending` and waits, longest first (with `ctrl+k` and `ctrl+k ctrl+c` both
-bound, Ctrl+K waits); anything else ends the chord and gives `none`. Modifier keys pressed alone don't end a chord.
-The view drops the text event of a key the keymap took, so a chord's second stroke (`ctrl+k x`) doesn't type `x`.
+bound, Ctrl+K waits, so `ctrl+k` alone never runs, as in other editors). A stroke that breaks a chord counts on its
+own (Ctrl+K then Ctrl+Z undoes). Modifier and lock keys pressed alone don't end a chord, nor does the held first
+stroke repeating; repeats of a chord's last key are taken too, so holding `x` in `ctrl+k x` types nothing. Losing
+focus forgets the chord (`reset`). The view drops the text event of a key the keymap took, so a chord's second stroke
+doesn't type. Modifiers, locks and `unknown` can't be bound.
 
 `Keymap.default` holds swala's keys: arrows (Ctrl: by word, Shift: extend), Home/End (Ctrl: document), Backspace,
-Delete, Enter, Tab, Escape (one cursor), Ctrl+A, Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor),
+Delete (Ctrl too, by character for now), Enter, Tab (Shift too), Escape (one cursor), Ctrl+A, Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor),
 Ctrl+S (save). There is no settings file to change them from yet.
 
 ## Documents and saving

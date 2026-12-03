@@ -55,11 +55,15 @@ pub const Stroke = struct {
     }
 };
 
-/// The key called `name`, ignoring case and '_'.
+/// The key called `name`, ignoring case and '_'; null for keys that
+/// can't be bound (modifiers, locks, `unknown`: `press` never matches them).
 fn keyNamed(name: []const u8) ?zui.Key {
     if (name.len == 0) return null;
     inline for (@typeInfo(zui.Key).@"enum".field_names) |field| {
-        if (sameName(field, name)) return @field(zui.Key, field);
+        if (sameName(field, name)) {
+            const k = @field(zui.Key, field);
+            return if (isModifier(k) or k == .unknown) null else k;
+        }
     }
     return null;
 }
@@ -83,6 +87,9 @@ pub const Keymap = struct {
     bindings: std.ArrayList(Binding) = .empty,
     /// Strokes of a chord typed so far.
     pending: Strokes = .{},
+    /// The last key of the chord that ran last: its repeats are taken
+    /// (they'd type it), until another key is pressed.
+    chord_end: ?zui.Key = null,
 
     /// Longest chord.
     pub const max_strokes = 4;
@@ -111,7 +118,8 @@ pub const Keymap = struct {
     }
 
     /// Binds `keys` ("ctrl+z", or a chord "ctrl+k ctrl+c") to `action`,
-    /// replacing what they were bound to.
+    /// replacing what they were bound to. Text in `action` (an insert's)
+    /// is not copied: it must outlive the keymap.
     pub fn bind(km: *Keymap, keys: []const u8, action: Action) (error{InvalidBinding} || std.mem.Allocator.Error)!void {
         const strokes = try parseKeys(keys);
         for (km.bindings.items) |*b| if (sameStrokes(b.strokes.slice(), strokes.slice())) {
@@ -130,13 +138,35 @@ pub const Keymap = struct {
         };
     }
 
+    /// Forgets the chord being typed (the window lost focus).
+    pub fn reset(km: *Keymap) void {
+        km.pending = .{};
+        km.chord_end = null;
+    }
+
     /// Follows a key press: an action when it completes a binding,
-    /// `pending` when it (with the strokes before) starts a longer one.
-    /// A chord is longest-first: "ctrl+k" bound alone waits when
-    /// "ctrl+k ctrl+c" is bound too. Modifier keys pressed alone change
-    /// nothing.
+    /// `pending` when it (with the strokes before) starts a longer one,
+    /// or when it is taken but does nothing (a repeat inside a chord).
+    /// A chord is longest-first: with "ctrl+k ctrl+c" bound, Ctrl+K waits,
+    /// and "ctrl+k" bound alone never runs (as in other editors). A stroke
+    /// that breaks a chord counts on its own. Modifier and lock keys
+    /// pressed alone change nothing.
     pub fn press(km: *Keymap, k: zui.Event.Key) Result {
         if (isModifier(k.key)) return if (km.pending.len > 0) .pending else .none;
+        if (k.repeat) {
+            if (km.pending.len > 0) return .pending; // the held first stroke
+            if (km.chord_end == k.key) return .pending;
+        } else km.chord_end = null;
+        if (km.pending.len > 0) {
+            const result = km.follow(k);
+            if (result != .none) return result;
+        }
+        return km.follow(k);
+    }
+
+    /// `press` for the strokes pending, then `k`; pending is cleared,
+    /// or holds them all when a longer binding starts with them.
+    fn follow(km: *Keymap, k: zui.Event.Key) Result {
         var typed = km.pending;
         typed.append(.of(k)) catch return .none; // pending is never full
         km.pending = .{};
@@ -151,7 +181,9 @@ pub const Keymap = struct {
             km.pending = typed;
             return .pending;
         }
-        return if (exact) |a| .{ .action = a } else .none;
+        const a = exact orelse return .none;
+        if (typed.len > 1) km.chord_end = k.key;
+        return .{ .action = a };
     }
 
     /// The bindings swala starts with.
@@ -174,10 +206,15 @@ pub const Keymap = struct {
         const others = [_]struct { []const u8, Action }{
             .{ "backspace", .{ .command = .{ .delete = .{} } } },
             .{ "delete", .{ .command = .{ .delete = .{ .forward = true } } } },
+            // ponytail: by character; by word once there is a command.
+            .{ "ctrl+backspace", .{ .command = .{ .delete = .{} } } },
+            .{ "ctrl+delete", .{ .command = .{ .delete = .{ .forward = true } } } },
             .{ "enter", .{ .command = .{ .insert = .{ .text = "\n" } } } },
             .{ "shift+enter", .{ .command = .{ .insert = .{ .text = "\n" } } } },
             .{ "shift+backspace", .{ .command = .{ .delete = .{} } } },
             .{ "tab", .{ .command = .{ .insert = .{ .text = "\t" } } } },
+            // ponytail: a tab, until there is an outdent command.
+            .{ "shift+tab", .{ .command = .{ .insert = .{ .text = "\t" } } } },
             .{ "escape", .{ .command = .{ .collapse = .{} } } },
             .{ "ctrl+a", .{ .command = .{ .select_all = .{} } } },
             .{ "ctrl+z", .{ .command = .{ .undo = .{} } } },
@@ -232,6 +269,7 @@ fn sameStrokes(a: []const Stroke, b: []const Stroke) bool {
 fn isModifier(k: zui.Key) bool {
     return switch (k) {
         .shift_left, .shift_right, .control_left, .control_right, .alt_left, .alt_right, .super_left, .super_right => true,
+        .caps_lock, .num_lock, .scroll_lock => true,
         else => false,
     };
 }
@@ -297,4 +335,52 @@ test "the default keymap binds the editor's keys" {
     try testing.expectEqual(Keymap.Result{ .action = .{ .command = .{ .move = .{ .motion = .word_left, .extend = true } } } }, km.press(stroke(.left, .{ .ctrl = true, .shift = true })));
     try testing.expectEqual(Keymap.Result{ .action = .save }, km.press(stroke(.s, .{ .ctrl = true })));
     try testing.expectEqual(Keymap.Result{ .action = .{ .command = .{ .insert = .{ .text = "\n" } } } }, km.press(stroke(.enter, .{})));
+}
+
+test "holding a chord's first stroke keeps the chord; holding its last types nothing more" {
+    var km: Keymap = .init(testing.allocator);
+    defer km.deinit();
+    try km.bind("ctrl+k x", .save);
+    try testing.expectEqual(Keymap.Result.pending, km.press(stroke(.k, .{ .ctrl = true })));
+    var again = stroke(.k, .{ .ctrl = true });
+    again.repeat = true;
+    try testing.expectEqual(Keymap.Result.pending, km.press(again));
+    try testing.expectEqual(Keymap.Result{ .action = .save }, km.press(stroke(.x, .{})));
+    var x = stroke(.x, .{});
+    x.repeat = true;
+    try testing.expectEqual(Keymap.Result.pending, km.press(x)); // taken: its text is dropped
+    try testing.expectEqual(Keymap.Result.none, km.press(stroke(.x, .{}))); // a new press types
+}
+
+test "a stroke that breaks a chord counts on its own; lock keys and reset" {
+    var km: Keymap = .init(testing.allocator);
+    defer km.deinit();
+    try km.bind("ctrl+k ctrl+c", .save);
+    try km.bind("ctrl+z", .{ .command = .{ .undo = .{} } });
+    _ = km.press(stroke(.k, .{ .ctrl = true }));
+    try testing.expectEqual(Keymap.Result{ .action = .{ .command = .{ .undo = .{} } } }, km.press(stroke(.z, .{ .ctrl = true })));
+
+    _ = km.press(stroke(.k, .{ .ctrl = true }));
+    try testing.expectEqual(Keymap.Result.pending, km.press(stroke(.caps_lock, .{})));
+    try testing.expectEqual(Keymap.Result{ .action = .save }, km.press(stroke(.c, .{ .ctrl = true })));
+
+    _ = km.press(stroke(.k, .{ .ctrl = true }));
+    km.reset(); // focus lost
+    try testing.expectEqual(Keymap.Result.none, km.press(stroke(.c, .{ .ctrl = true })));
+}
+
+test "modifier keys, lock keys and unknown keys can't be bound" {
+    var km: Keymap = .init(testing.allocator);
+    defer km.deinit();
+    try testing.expectError(error.InvalidBinding, km.bind("ctrl+shift_left", .save));
+    try testing.expectError(error.InvalidBinding, km.bind("ctrl+unknown", .save));
+    try testing.expectError(error.InvalidBinding, km.bind("caps_lock", .save));
+}
+
+test "defaults: Shift+Tab, Ctrl+Backspace and Ctrl+Delete do what their plain keys do" {
+    var km: Keymap = try .default(testing.allocator);
+    defer km.deinit();
+    try testing.expectEqualStrings("\t", km.press(stroke(.tab, .{ .shift = true })).action.command.insert.text);
+    try testing.expectEqual(Keymap.Result{ .action = .{ .command = .{ .delete = .{} } } }, km.press(stroke(.backspace, .{ .ctrl = true })));
+    try testing.expectEqual(Keymap.Result{ .action = .{ .command = .{ .delete = .{ .forward = true } } } }, km.press(stroke(.delete, .{ .ctrl = true })));
 }

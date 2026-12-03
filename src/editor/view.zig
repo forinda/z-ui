@@ -147,7 +147,10 @@ pub const View = struct {
                 try v.run(.{ .insert = .{ .text = t.slice() } });
                 moved = true;
             },
-            .keyboard_leave => v.mods = .{},
+            .keyboard_leave => {
+                v.mods = .{};
+                v.keymap.reset(); // a chord doesn't wait across focus changes
+            },
             .pointer_button => |p| if (p.pressed and p.button == .left) {
                 press_mods = v.mods;
             },
