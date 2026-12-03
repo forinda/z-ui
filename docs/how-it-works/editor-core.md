@@ -164,6 +164,10 @@ swala's window (`view.zig`) draws an `Editor` and edits through it, as the local
   view keeps each drawn row's start), column from x (`lines.byteAtColumn`, the nearest place between grapheme
   clusters). Columns count clusters, as selections do, so clicks, carets and arrow keys agree.
 - After a command, the view scrolls the first caret into view, with a column and the scrollbar's room to spare.
+- The first caret is the frame's `text_area`: input methods open their candidates beside it. What they compose (the
+  preedit) is drawn there, underlined, over the text after it; it types nothing until committed.
+- The scrollbars lie over the text with no track drawn: only a thumb takes presses, so a click at the text's right or
+  bottom edge places the caret.
 - Each visible line draws the part of each selection on it (one more column past its end for the line break), then
   its text, then its carets: bars 2 logical pixels wide, only while the window is focused (`Frame.focused`, the
   compositor's `activated`).
@@ -190,7 +194,7 @@ user's cursor only as any edit does, through anchors, and undo stays per author.
 ## Key bindings
 
 `keymap.zig` binds key strokes to actions. An action is an `Editor.Command` or something swala does around the editor
-(`save`). Bindings are written as text: a stroke is modifiers then a key, `ctrl+shift+z` (key names as `zui.Key` has
+(`save`, `copy`, `cut`, `paste`). Bindings are written as text: a stroke is modifiers then a key, `ctrl+shift+z` (key names as `zui.Key` has
 them, case and `_` ignored: `PageDown`), and a chord is strokes separated by spaces, `ctrl+k ctrl+c` (up to 4).
 Modifiers must match exactly; Caps Lock and Num Lock don't count. `bind` replaces what the keys were bound to,
 `unbind` removes it.
@@ -204,8 +208,10 @@ focus forgets the chord (`reset`). The view drops the text event of a key the ke
 doesn't type. Modifiers, locks and `unknown` can't be bound.
 
 `Keymap.default` holds swala's keys: arrows (Ctrl: by word, Shift: extend), Home/End (Ctrl: document), Backspace,
-Delete (Ctrl too, by character for now), Enter, Tab (Shift too), Escape (one cursor), Ctrl+A, Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor),
-Ctrl+S (save). There is no settings file to change them from yet.
+Delete (Ctrl too, by character for now), Enter, Tab (Shift too), Escape (one cursor), Ctrl+A, Ctrl+Z, Ctrl+Shift+Z
+or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor), Ctrl+S (save), Ctrl+C or Ctrl+Insert (copy), Ctrl+X or Shift+Delete (cut),
+Ctrl+V or Shift+Insert (paste). Copying takes each non-empty selection's text, one per line; cutting then deletes it.
+There is no settings file to change them from yet.
 
 ## Documents and saving
 

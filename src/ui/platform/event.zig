@@ -35,6 +35,9 @@ pub const Event = union(enum) {
     key: Key,
     /// Text typed (after keyboard layout and input method).
     text: Text,
+    /// Text an input method is composing, not yet typed (shown at the
+    /// caret, underlined); empty when composition ends. Replaces the last.
+    preedit: Preedit,
     /// The window's size or scale changed; the next frame has this size.
     resize: Size,
     /// The user asked to close the window.
@@ -99,12 +102,47 @@ pub const Event = union(enum) {
         }
     };
 
+    pub const Preedit = struct {
+        /// Zero past `len`, so equal preedits are equal events.
+        bytes: [max_preedit]u8 = @splat(0),
+        len: u8 = 0,
+        /// The caret, as a byte offset into the text; null to hide it.
+        cursor: ?u8 = null,
+
+        pub const max_preedit = 125;
+
+        /// Preedit holding `s`, cut at `max_preedit` bytes (on a UTF-8
+        /// boundary), with the caret at byte `cursor` when it lies on a
+        /// character boundary within what is kept.
+        // ponytail: compositions over 41 CJK characters are cut; hold
+        // them in the window if that shows.
+        pub fn init(s: []const u8, cursor: ?usize) Preedit {
+            var n = @min(s.len, max_preedit);
+            while (n > 0 and n < s.len and s[n] & 0xc0 == 0x80) n -= 1;
+            var p: Preedit = .{ .len = @intCast(n) };
+            @memcpy(p.bytes[0..n], s[0..n]);
+            if (cursor) |c| if (c <= n and (c == n or s[c] & 0xc0 != 0x80)) {
+                p.cursor = @intCast(c);
+            };
+            return p;
+        }
+
+        pub fn slice(p: *const Preedit) []const u8 {
+            return p.bytes[0..p.len];
+        }
+    };
+
     pub const Size = struct { width: i32, height: i32, scale: f32 };
+
+    /// Where text is being typed (the caret), in pixels: input methods
+    /// put their candidate window beside it.
+    pub const Area = struct { x: f32, y: f32, w: f32, h: f32 };
 
     /// Prints the event for logs: its name, then its fields.
     pub fn format(e: Event, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (e) {
             .text => |t| try w.print("text \"{s}\"", .{t.slice()}),
+            .preedit => |p| try w.print("preedit \"{s}\" cursor {?d}", .{ p.slice(), p.cursor }),
             .key => |k| {
                 try w.print("key {t} ({d}) {s}", .{ k.key, k.code, if (k.repeat) "repeat" else if (k.pressed) "down" else "up" });
                 var sep: []const u8 = " ";
@@ -152,6 +190,18 @@ pub const Queue = struct {
         }
         q.items[(q.head + q.len) % capacity] = e;
         q.len += 1;
+    }
+
+    /// Adds `s` as text events, as many as it takes (`Text.max_text`
+    /// bytes each, split on UTF-8 boundaries).
+    pub fn pushText(q: *Queue, s: []const u8) void {
+        var rest = s;
+        while (rest.len > 0) {
+            const t: Event.Text = .init(rest);
+            if (t.len == 0) return; // a character longer than a text: malformed
+            q.push(.{ .text = t });
+            rest = rest[t.len..];
+        }
     }
 
     /// Takes the oldest event, if any.
@@ -218,4 +268,31 @@ test "keys print compactly: name, code, state, modifiers" {
         Event{ .key = .{ .key = .tab, .code = 15, .mods = .{ .shift = true, .ctrl = true }, .pressed = true, .repeat = true } },
     });
     try testing.expectEqualStrings("key o (24) down|key tab (15) repeat shift+ctrl", w.buffered());
+}
+
+test "long text is queued as several text events, split on UTF-8 boundaries" {
+    var q: Queue = .{};
+    const s = "日本語の文章を入力するとこうなります"; // 3-byte characters, 54 bytes
+    q.pushText(s);
+    var got: [64]u8 = undefined;
+    var n: usize = 0;
+    var events: usize = 0;
+    while (q.pop()) |e| {
+        @memcpy(got[n..][0..e.text.len], e.text.slice());
+        n += e.text.len;
+        events += 1;
+        try testing.expect(std.unicode.utf8ValidateSlice(e.text.slice()));
+    }
+    try testing.expectEqualStrings(s, got[0..n]);
+    try testing.expectEqual(2, events);
+}
+
+test "a preedit holds its text and caret, cut on a UTF-8 boundary" {
+    const p: Event.Preedit = .init("にほん", 3);
+    try testing.expectEqualStrings("にほん", p.slice());
+    try testing.expectEqual(3, p.cursor.?);
+    const long: Event.Preedit = .init("ああああああああああああああああああああああああああああああああああああああああああああ", 132); // 132 bytes
+    try testing.expectEqual(123, long.len);
+    try testing.expectEqual(null, long.cursor); // past what is kept: hidden
+    try testing.expectEqual(null, Event.Preedit.init("x", 2).cursor); // past the end, or inside a character
 }

@@ -110,9 +110,41 @@ pub fn selectionsOf(e: *Editor, author: Buffer.Author) error{OutOfMemory}!*Selec
     return entry.value_ptr;
 }
 
+/// What `author` has selected, in a new allocation: each non-empty
+/// selection's text, in order, one per line ("" when all are carets).
+pub fn selectedText(e: *Editor, author: Buffer.Author, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const s = try e.selectionsOf(author);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (0..s.list.items.len) |i| {
+        const from, const to = s.range(&e.buffer, i);
+        if (from == to) continue;
+        if (out.items.len > 0) try out.append(gpa, '\n');
+        const part = try e.buffer.text.dupe(gpa, from, to);
+        defer gpa.free(part);
+        try out.appendSlice(gpa, part);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 /// The whole text, in a new allocation.
 pub fn text(e: *const Editor, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
     return e.buffer.text.dupe(gpa, 0, e.buffer.len());
+}
+
+test "selected text: each selection's, in order, one per line; carets give nothing" {
+    var e = try Editor.init(testing.allocator, "one two\nthree four\n");
+    defer e.deinit();
+    const none = try e.selectedText(Buffer.local, testing.allocator);
+    defer testing.allocator.free(none);
+    try testing.expectEqualStrings("", none);
+
+    try e.run(Buffer.local, .{ .select = .{ .tail = 8, .head = 13 } }); // "three"
+    try e.run(Buffer.local, .{ .add_cursor_at = .{ .at = 0 } });
+    try e.run(Buffer.local, .{ .move = .{ .motion = .word_right, .extend = true } });
+    const both = try e.selectedText(Buffer.local, testing.allocator);
+    defer testing.allocator.free(both);
+    try testing.expectEqualStrings("one\nthree four", both); // the word move extends both
 }
 
 const testing = std.testing;
