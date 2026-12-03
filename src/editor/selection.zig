@@ -1,0 +1,445 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Cursors and selections over a `Buffer`, one or many (multi-cursor).
+//!
+//! A selection is two anchors: `tail`, where it was started, and `head`,
+//! the caret that moves. Empty (tail = head), it is a cursor. Being
+//! anchors, they follow the text when anyone edits it, an agent or a
+//! remote peer included.
+//!
+//! `Selections` keeps them sorted and never overlapping: a move or edit
+//! that makes two meet merges them. Moves step over grapheme clusters
+//! (UAX #29: "é" written as e + accent is one step, as is "\r\n") and,
+//! up and down, keep a goal column (tabs expanded, as swala draws them).
+//! Typing, deleting, undo and redo act on every selection at once, as one
+//! undo step.
+// ponytail: no word motions, no select-by-click (the view comes with
+// #90's follow-ups); undo doesn't restore the selections it was made
+// with, they stay where the anchors went.
+
+const std = @import("std");
+const zui = @import("zui");
+const Buffer = @import("Buffer.zig");
+const lines = @import("lines.zig");
+
+pub const Selection = struct {
+    /// Where the selection started; doesn't move when it is extended.
+    tail: Buffer.Anchor,
+    /// The caret.
+    head: Buffer.Anchor,
+    /// Column up/down moves aim for, kept across them; null after any
+    /// other move.
+    goal: ?usize = null,
+};
+
+/// Where a move goes.
+pub const Motion = enum { left, right, up, down, line_start, line_end, doc_start, doc_end };
+
+pub const Error = Buffer.Error;
+
+pub const Selections = struct {
+    /// Sorted by position, not overlapping, never empty.
+    list: std.ArrayList(Selection) = .empty,
+
+    /// One cursor at `at`.
+    pub fn init(b: *Buffer, at: usize) error{OutOfMemory}!Selections {
+        var s: Selections = .{};
+        try s.list.append(b.gpa, try cursor(b, at));
+        return s;
+    }
+
+    pub fn deinit(s: *Selections, b: *Buffer) void {
+        for (s.list.items) |sel| drop(b, sel);
+        s.list.deinit(b.gpa);
+    }
+
+    /// Start and end offset of selection `i` (start <= end).
+    pub fn range(s: *const Selections, b: *const Buffer, i: usize) struct { usize, usize } {
+        const t = b.offset(s.list.items[i].tail);
+        const h = b.offset(s.list.items[i].head);
+        return .{ @min(t, h), @max(t, h) };
+    }
+
+    /// Caret offset of selection `i`.
+    pub fn caret(s: *const Selections, b: *const Buffer, i: usize) usize {
+        return b.offset(s.list.items[i].head);
+    }
+
+    /// Replaces every selection with one, from `tail` to `head`.
+    pub fn set(s: *Selections, b: *Buffer, tail: usize, head: usize) error{OutOfMemory}!void {
+        const sel: Selection = .{ .tail = try b.addAnchor(tail, .right), .head = try b.addAnchor(head, .right) };
+        for (s.list.items) |old| drop(b, old);
+        s.list.clearRetainingCapacity();
+        s.list.appendAssumeCapacity(sel);
+    }
+
+    /// Moves every caret. `extend` keeps the tails (selecting); otherwise
+    /// a selection collapses, and left/right on one goes to its start/end.
+    pub fn move(s: *Selections, b: *Buffer, motion: Motion, extend: bool) error{OutOfMemory}!void {
+        for (s.list.items, 0..) |*sel, i| {
+            const start, const end = s.range(b, i);
+            const at = b.offset(sel.head);
+            var goal: ?usize = null;
+            const to = if (!extend and start != end and (motion == .left or motion == .right))
+                (if (motion == .left) start else end)
+            else switch (motion) {
+                .left => try left(b, at),
+                .right => try right(b, at),
+                .up, .down => blk: {
+                    const col = sel.goal orelse try column(b, at);
+                    goal = col;
+                    const line = b.text.lineOf(at);
+                    if (motion == .up and line == 0) break :blk 0;
+                    if (motion == .down and line + 1 >= b.text.lineCount()) break :blk b.len();
+                    break :blk try atColumn(b, if (motion == .up) line - 1 else line + 1, col);
+                },
+                .line_start => b.text.lineStart(b.text.lineOf(at)),
+                .line_end => b.text.lineEnd(b.text.lineOf(at)),
+                .doc_start => 0,
+                .doc_end => b.len(),
+            };
+            b.moveAnchor(sel.head, to);
+            if (!extend) b.moveAnchor(sel.tail, to);
+            sel.goal = goal;
+        }
+        s.normalize(b);
+    }
+
+    /// Adds a cursor on the line above (`up`) or below the topmost or
+    /// bottommost caret, at its column.
+    pub fn addCursor(s: *Selections, b: *Buffer, up: bool) error{OutOfMemory}!void {
+        const edge = if (up) s.list.items[0] else s.list.items[s.list.items.len - 1];
+        const at = b.offset(edge.head);
+        const line = b.text.lineOf(at);
+        if (up and line == 0) return;
+        if (!up and line + 1 >= b.text.lineCount()) return;
+        const col = edge.goal orelse try column(b, at);
+        var sel = try cursor(b, try atColumn(b, if (up) line - 1 else line + 1, col));
+        sel.goal = col;
+        try s.list.append(b.gpa, sel);
+        s.normalize(b);
+    }
+
+    /// Keeps only the first selection (Escape).
+    pub fn collapse(s: *Selections, b: *Buffer) void {
+        for (s.list.items[1..]) |sel| drop(b, sel);
+        s.list.shrinkRetainingCapacity(1);
+    }
+
+    /// Types `text` at every selection, replacing what is selected; the
+    /// carets end after it. Typing goes into one undo step with the
+    /// typing before it, unless something replaced a selection.
+    pub fn insert(s: *Selections, b: *Buffer, author: Buffer.Author, text: []const u8) Error!void {
+        const edits = try b.gpa.alloc(Buffer.Edit, s.list.items.len);
+        defer b.gpa.free(edits);
+        var merge = true;
+        for (edits, 0..) |*e, i| {
+            const start, const end = s.range(b, i);
+            if (start != end) merge = false;
+            e.* = .{ .from = start, .to = end, .text = text };
+        }
+        try b.editWith(author, edits, .{ .merge = merge });
+        s.collapseToHeads(b);
+    }
+
+    /// Backspace (`forward` false) or Delete: removes each selection, or
+    /// for a cursor the grapheme before or after it.
+    pub fn delete(s: *Selections, b: *Buffer, author: Buffer.Author, forward: bool) Error!void {
+        var edits: std.ArrayList(Buffer.Edit) = .empty;
+        defer edits.deinit(b.gpa);
+        for (0..s.list.items.len) |i| {
+            var start, var end = s.range(b, i);
+            if (start == end) {
+                if (forward) end = try right(b, end) else start = try left(b, start);
+            }
+            if (start == end) continue; // at the start or end of the text
+            // Cursors one step apart reach the same character: one edit.
+            if (edits.items.len > 0 and start < edits.items[edits.items.len - 1].to) {
+                edits.items[edits.items.len - 1].to = @max(end, edits.items[edits.items.len - 1].to);
+                continue;
+            }
+            try edits.append(b.gpa, .{ .from = start, .to = end, .text = "" });
+        }
+        try b.edit(author, edits.items);
+        s.collapseToHeads(b);
+    }
+
+    /// Reverts `author`'s last change; false when there is none.
+    pub fn undo(s: *Selections, b: *Buffer, author: Buffer.Author) (Error || error{Conflict})!bool {
+        defer s.normalize(b);
+        return b.undo(author);
+    }
+
+    /// Applies again what `author`'s last undo reverted.
+    pub fn redo(s: *Selections, b: *Buffer, author: Buffer.Author) (Error || error{Conflict})!bool {
+        defer s.normalize(b);
+        return b.redo(author);
+    }
+
+    fn collapseToHeads(s: *Selections, b: *Buffer) void {
+        for (s.list.items) |*sel| {
+            b.moveAnchor(sel.tail, b.offset(sel.head));
+            sel.goal = null;
+        }
+        s.normalize(b);
+    }
+
+    /// Sorts, and merges selections that overlap (or cursors that meet).
+    fn normalize(s: *Selections, b: *Buffer) void {
+        const Ctx = struct {
+            b: *const Buffer,
+            fn less(c: @This(), x: Selection, y: Selection) bool {
+                return @min(c.b.offset(x.tail), c.b.offset(x.head)) < @min(c.b.offset(y.tail), c.b.offset(y.head));
+            }
+        };
+        std.mem.sort(Selection, s.list.items, Ctx{ .b = b }, Ctx.less);
+        var out: usize = 0;
+        for (s.list.items) |sel| {
+            if (out > 0) {
+                const prev = &s.list.items[out - 1];
+                const p_start = @min(b.offset(prev.tail), b.offset(prev.head));
+                const p_end = @max(b.offset(prev.tail), b.offset(prev.head));
+                const start = @min(b.offset(sel.tail), b.offset(sel.head));
+                const end = @max(b.offset(sel.tail), b.offset(sel.head));
+                if (start < p_end or start == p_start) {
+                    // One selection covering both, caret on the side the
+                    // later one's caret was.
+                    const lo = @min(p_start, start);
+                    const hi = @max(p_end, end);
+                    const forward = b.offset(sel.head) >= b.offset(sel.tail);
+                    b.moveAnchor(prev.tail, if (forward) lo else hi);
+                    b.moveAnchor(prev.head, if (forward) hi else lo);
+                    drop(b, sel);
+                    continue;
+                }
+            }
+            s.list.items[out] = sel;
+            out += 1;
+        }
+        s.list.shrinkRetainingCapacity(out);
+    }
+};
+
+fn cursor(b: *Buffer, at: usize) error{OutOfMemory}!Selection {
+    const tail = try b.addAnchor(at, .right);
+    errdefer b.removeAnchor(tail);
+    return .{ .tail = tail, .head = try b.addAnchor(at, .right) };
+}
+
+fn drop(b: *Buffer, sel: Selection) void {
+    b.removeAnchor(sel.tail);
+    b.removeAnchor(sel.head);
+}
+
+/// The text of `line` (without its ending), in a new allocation.
+fn lineText(b: *const Buffer, line: usize) error{OutOfMemory}![]u8 {
+    return b.text.dupe(b.gpa, b.text.lineStart(line), b.text.lineEnd(line));
+}
+
+/// One grapheme left of `at`; from a line's start, the previous line's end.
+fn left(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
+    const line = b.text.lineOf(at);
+    const start = b.text.lineStart(line);
+    if (at <= start) return if (line == 0) 0 else b.text.lineEnd(line - 1);
+    const text = try lineText(b, line);
+    defer b.gpa.free(text);
+    var it: zui.grapheme.Iterator = .{ .bytes = text };
+    var last: usize = 0;
+    while (it.next()) |_| {
+        if (it.i >= at - start) break;
+        last = it.i;
+    }
+    return start + last;
+}
+
+/// One grapheme right of `at`; from a line's end, the next line's start.
+fn right(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
+    const line = b.text.lineOf(at);
+    const start = b.text.lineStart(line);
+    const end = b.text.lineEnd(line);
+    if (at >= end) return if (line + 1 >= b.text.lineCount()) b.len() else b.text.lineStart(line + 1);
+    const text = try lineText(b, line);
+    defer b.gpa.free(text);
+    var it: zui.grapheme.Iterator = .{ .bytes = text };
+    while (it.next()) |_| if (it.i > at - start) return start + it.i;
+    return end;
+}
+
+/// The column `at` is in: graphemes and tabs before it on its line.
+fn column(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
+    const line = b.text.lineOf(at);
+    const start = b.text.lineStart(line);
+    const text = try lineText(b, line);
+    defer b.gpa.free(text);
+    return columns(text[0..@min(text.len, at - start)]);
+}
+
+/// The place on `line` nearest column `col` without passing it.
+fn atColumn(b: *const Buffer, line: usize, col: usize) error{OutOfMemory}!usize {
+    const start = b.text.lineStart(line);
+    const text = try lineText(b, line);
+    defer b.gpa.free(text);
+    var it: zui.grapheme.Iterator = .{ .bytes = text };
+    var n: usize = 0;
+    var at: usize = 0;
+    while (it.next()) |g| {
+        const next = if (std.mem.eql(u8, g, "\t")) (n / lines.tab_width + 1) * lines.tab_width else n + 1;
+        if (next > col) break;
+        n = next;
+        at = it.i;
+    }
+    return start + at;
+}
+
+/// Columns of `text`: one per grapheme, tabs to the next stop.
+fn columns(text: []const u8) usize {
+    var it: zui.grapheme.Iterator = .{ .bytes = text };
+    var n: usize = 0;
+    while (it.next()) |g| n = if (std.mem.eql(u8, g, "\t")) (n / lines.tab_width + 1) * lines.tab_width else n + 1;
+    return n;
+}
+
+const testing = std.testing;
+
+/// The buffer's text with `|` at carets and `[` `]` around selections.
+fn expectView(b: *const Buffer, s: *const Selections, want: []const u8) !void {
+    const text = try b.text.dupe(testing.allocator, 0, b.len());
+    defer testing.allocator.free(text);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var i: usize = 0;
+    for (0..s.list.items.len) |k| {
+        const start, const end = s.range(b, k);
+        try out.appendSlice(testing.allocator, text[i..start]);
+        if (start == end) {
+            try out.append(testing.allocator, '|');
+        } else {
+            try out.append(testing.allocator, '[');
+            try out.appendSlice(testing.allocator, text[start..end]);
+            try out.append(testing.allocator, ']');
+        }
+        i = end;
+    }
+    try out.appendSlice(testing.allocator, text[i..]);
+    try testing.expectEqualStrings(want, out.items);
+}
+
+test "left and right step over grapheme clusters and line endings" {
+    var b = try Buffer.init(testing.allocator, 0, "ae\u{301}\r\nz");
+    defer b.deinit();
+    var s = try Selections.init(&b, 0);
+    defer s.deinit(&b);
+    const stops = [_]usize{ 1, 4, 6, 7, 7 }; // a | é | \r\n | z | end
+    for (stops) |want| {
+        try s.move(&b, .right, false);
+        try testing.expectEqual(want, s.caret(&b, 0));
+    }
+    for ([_]usize{ 6, 4, 1, 0, 0 }) |want| {
+        try s.move(&b, .left, false);
+        try testing.expectEqual(want, s.caret(&b, 0));
+    }
+}
+
+test "up and down keep the goal column through short lines and tabs" {
+    var b = try Buffer.init(testing.allocator, 0, "abcdefgh\nab\n\tcdef");
+    defer b.deinit();
+    var s = try Selections.init(&b, 6); // column 6
+    defer s.deinit(&b);
+    try s.move(&b, .down, false);
+    try expectView(&b, &s, "abcdefgh\nab|\n\tcdef"); // short line: its end
+    try s.move(&b, .down, false);
+    try expectView(&b, &s, "abcdefgh\nab\n\tcd|ef"); // tab is 4 columns
+    try s.move(&b, .up, false);
+    try s.move(&b, .up, false);
+    try expectView(&b, &s, "abcdef|gh\nab\n\tcdef");
+    try s.move(&b, .up, false); // first line: to the start
+    try expectView(&b, &s, "|abcdefgh\nab\n\tcdef");
+    try s.move(&b, .doc_end, false);
+    try s.move(&b, .line_start, false);
+    try expectView(&b, &s, "abcdefgh\nab\n|\tcdef");
+}
+
+test "extending selects; moving without extend collapses to the side" {
+    var b = try Buffer.init(testing.allocator, 0, "hello world");
+    defer b.deinit();
+    var s = try Selections.init(&b, 0);
+    defer s.deinit(&b);
+    for (0..5) |_| try s.move(&b, .right, true);
+    try expectView(&b, &s, "[hello] world");
+    try s.move(&b, .left, false);
+    try expectView(&b, &s, "|hello world");
+    try s.move(&b, .line_end, true);
+    try expectView(&b, &s, "[hello world]");
+    try s.move(&b, .right, false);
+    try expectView(&b, &s, "hello world|");
+}
+
+test "typing at several cursors, one undo step" {
+    var b = try Buffer.init(testing.allocator, 0, "a\nb\nc");
+    defer b.deinit();
+    var s = try Selections.init(&b, 1);
+    defer s.deinit(&b);
+    try s.addCursor(&b, false);
+    try s.addCursor(&b, false);
+    try expectView(&b, &s, "a|\nb|\nc|");
+    for ([_][]const u8{ ";", " ", "/" }) |t| try s.insert(&b, Buffer.local, t);
+    try expectView(&b, &s, "a; /|\nb; /|\nc; /|");
+    try s.delete(&b, Buffer.local, false);
+    try expectView(&b, &s, "a; |\nb; |\nc; |");
+    try testing.expect(try s.undo(&b, Buffer.local)); // the backspace
+    try testing.expect(try s.undo(&b, Buffer.local)); // all the typing
+    try testing.expectEqual(5, b.len());
+    try testing.expect(try s.redo(&b, Buffer.local));
+    try expectView(&b, &s, "a; /|\nb; /|\nc; /|");
+    s.collapse(&b);
+    try expectView(&b, &s, "a; /|\nb; /\nc; /");
+}
+
+test "typing replaces selections; cursors that meet merge" {
+    var b = try Buffer.init(testing.allocator, 0, "abcd");
+    defer b.deinit();
+    var s = try Selections.init(&b, 1);
+    defer s.deinit(&b);
+    try s.addCursor(&b, false); // only one line: nothing added
+    try testing.expectEqual(1, s.list.items.len);
+    try s.set(&b, 1, 3);
+    try s.insert(&b, Buffer.local, "X");
+    try expectView(&b, &s, "aX|d");
+
+    var b2 = try Buffer.init(testing.allocator, 0, "ab\ncd");
+    defer b2.deinit();
+    var s2 = try Selections.init(&b2, 1);
+    defer s2.deinit(&b2);
+    try s2.addCursor(&b2, false); // a|b c|d
+    try s2.move(&b2, .doc_start, false); // both to 0: one cursor
+    try expectView(&b2, &s2, "|ab\ncd");
+    try s2.delete(&b2, Buffer.local, false); // nothing before it
+    try expectView(&b2, &s2, "|ab\ncd");
+    try s2.delete(&b2, Buffer.local, true);
+    try expectView(&b2, &s2, "|b\ncd");
+}
+
+test "backspace deletes a whole grapheme; cursors one apart delete once" {
+    var b = try Buffer.init(testing.allocator, 0, "xe\u{301}y");
+    defer b.deinit();
+    var s = try Selections.init(&b, 4);
+    defer s.deinit(&b);
+    try s.delete(&b, Buffer.local, false);
+    try expectView(&b, &s, "x|y");
+    try s.set(&b, 1, 1);
+    try s.list.append(b.gpa, try cursor(&b, 2));
+    try s.delete(&b, Buffer.local, false); // "x" and "y": two edits
+    try expectView(&b, &s, "|");
+}
+
+test "selections follow another author's edit" {
+    var b = try Buffer.init(testing.allocator, 0, "let a = 1;");
+    defer b.deinit();
+    var s = try Selections.init(&b, 4);
+    defer s.deinit(&b);
+    try s.move(&b, .right, true);
+    try b.edit(1, &.{.{ .from = 0, .to = 0, .text = "pub " }});
+    try expectView(&b, &s, "pub let [a] = 1;");
+}
