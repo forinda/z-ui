@@ -330,3 +330,39 @@ test "a font without a digit width draws nothing and doesn't crash" {
     try view.drawLine(&f, "abc", -50, 20, 14, 0, 0, 800);
     try std.testing.expectEqual(0, f.list.commands.items.len);
 }
+
+test "swala runs headless: draws a file, and a scroll moves it" {
+    const gpa = std.testing.allocator;
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    // A full first line, then many empty ones to scroll through.
+    const newlines: [200]u8 = @splat('\n');
+    var view = try View.init(gpa, &faces, "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMM" ++ newlines);
+    defer view.deinit(gpa);
+    var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+    defer w.close();
+    try ui.run(std.testing.io, &w, &view, View.build);
+
+    const bg = zui.Bitmap.pack(theme.background);
+    const gutter = zui.Bitmap.pack(theme.gutter);
+    try std.testing.expectEqual(gutter, w.bitmap().get(1, 60));
+    try std.testing.expect(inkInTopRows(w.bitmap(), bg));
+
+    w.inject(.{ .pointer_enter = .{ .x = 150, .y = 60 } });
+    w.inject(.{ .scroll = .{ .x = 0, .y = 500 } });
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expect(!inkInTopRows(w.bitmap(), bg));
+}
+
+/// Whether anything but the background shows in the text area's top
+/// 20 rows (the first line's glyphs), right of the gutter.
+fn inkInTopRows(b: zui.Bitmap, bg: u32) bool {
+    var y: i32 = 0;
+    while (y < 20) : (y += 1) {
+        var x: i32 = 100;
+        while (x < 250) : (x += 1) if (b.get(x, y) != bg) return true;
+    }
+    return false;
+}

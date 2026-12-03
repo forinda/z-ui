@@ -260,6 +260,27 @@ Things that cause a new frame today: the first frame, a resize, a scale change, 
 happen, the loop is blocked in `poll` and the app uses no CPU. Input events do not cause redraws yet, because there is
 no input yet.
 
+### Without a screen: the headless window
+
+`window` in `Ui.run` is `anytype`: any type with the methods above works, checked at compile time. That is the
+platform seam. Besides Wayland's there is `platform/headless/Window.zig` (`zui.headless.Window`): frames are drawn
+into memory it owns, input comes only from `inject`, `canDraw` is always true and `present` just counts. It keeps one
+buffer, so damage tracking repaints only what changed, as on screen. When its input runs out, `wait` queues `close`:
+`run` builds the frames the injected events call for, builds the closing frame, and returns. Then `bitmap()` holds
+what the app last showed.
+
+```zig
+var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+defer w.close();
+w.inject(.{ .pointer_enter = .{ .x = 150, .y = 60 } });
+w.inject(.{ .scroll = .{ .x = 0, .y = 500 } });
+try ui.run(io, &w, &view, View.build);
+const px = w.bitmap().get(10, 10);
+```
+
+swala's test "swala runs headless" does this: the whole editor, a file, a scroll, no compositor. No time passes in a
+headless window, so key repeat and animations stop at the first wait (`ponytail:` in the file).
+
 `Ui.render` draws a built frame into a `Bitmap` with the software renderer, using the `GlyphCache` in `ui.glyphs` (16
 MiB budget) and a scratch `Rasterizer` created on first use.
 

@@ -25,9 +25,6 @@ const Damage = @import("../render/damage.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
 const text_run = @import("../text/run.zig");
 const Face = @import("../text/measure.zig").Face;
-// ponytail: Wayland only; becomes the platform seam when Win32 and Cocoa
-// arrive (M6).
-const Window = @import("../platform/wayland/Window.zig");
 const event = @import("../platform/event.zig");
 const Event = event.Event;
 const Id = @import("id.zig").Id;
@@ -193,7 +190,13 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// Runs the frame loop on `window` until the user closes it, calling
 /// `build(ctx, *Frame)` whenever a new frame is needed. `io` times each
 /// frame for the `core` debug log.
-pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: anytype) !void {
+///
+/// `window` is a pointer to a platform window: Wayland's
+/// (platform/wayland/Window.zig) or a headless one
+/// (platform/headless/Window.zig). This is the platform seam: any type
+/// with their methods (`nextEvent`, `frame`, `present`, `wait`, ...)
+/// works, checked at compile time.
+pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const log = std.log.scoped(.core);
     var dirty = true;
     while (true) {
@@ -471,4 +474,45 @@ test "interact routes events to the widget's region from the last frame" {
     const i = try f.interact(widgetId(&f, 0), rect, .{ .click = true, .scroll = true });
     try testing.expect(i.hovered and i.pressed and i.active);
     try testing.expectEqualSlices(Id, &.{ .none, widgetId(&f, 0), .none }, f.targets);
+}
+
+test "run drives a headless window: injected clicks change what's drawn, then it closes" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        clicks: u32 = 0,
+        frames: u32 = 0,
+        closed: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.events) |e| switch (e) {
+                .pointer_button => |b| if (b.pressed) {
+                    app.clicks += 1;
+                },
+                .close => app.closed = true,
+                else => {},
+            };
+            f.cursor = .pointer;
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            // One white column per click so far.
+            const n: f32 = @floatFromInt(app.clicks);
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    const click: Event.Button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 };
+    w.inject(.{ .pointer_button = click });
+    w.inject(.{ .pointer_button = click });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(app.closed);
+    try testing.expectEqual(2, app.clicks);
+    try testing.expectEqual(2, app.frames); // the events' frame, then the closing one
+    try testing.expectEqual(1, w.presented); // the closing frame isn't shown
+    try testing.expectEqual(.pointer, w.cursor);
+    const b = w.bitmap();
+    try testing.expectEqual(0xffffffff, b.get(1, 3));
+    try testing.expectEqual(0xff000000, b.get(2, 0));
 }
