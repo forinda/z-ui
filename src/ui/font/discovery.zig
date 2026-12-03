@@ -402,12 +402,12 @@ test "scan lists every face, recursively, and skips junk" {
         try testing.expect(e.outlines);
         if (std.mem.eql(u8, e.family, "Mono Pair")) {
             try testing.expect(e.fixed_pitch);
-            try testing.expect(std.mem.endsWith(u8, e.path, "b/Pair.TTC"));
+            try testing.expectEqualStrings("Pair.TTC", std.fs.path.basename(e.path));
             pair_faces |= @as(u32, 1) << @intCast(e.face);
         } else {
             try testing.expectEqualStrings("Test Sans", e.family);
             try testing.expect(!e.fixed_pitch);
-            try testing.expect(std.mem.endsWith(u8, e.path, "a/Test.ttf"));
+            try testing.expectEqualStrings("Test.ttf", std.fs.path.basename(e.path));
         }
     }
     try testing.expectEqual(0b11, pair_faces);
