@@ -318,12 +318,59 @@ both (´q), so nothing typed is lost. Shift in between keeps the dead key waitin
 nothing (an arrow) or losing focus drops it. The letters are Unicode's canonical compositions of A-Z and a-z with
 each dead key's combining mark. Test keymap: `testdata/us_intl.xkb`.
 
+The Compose key (`compose.zig`): a key mapped to `Multi_key` (often Right Alt, via the `compose:ralt` option), then
+keys that name a character: `o` `c` types ©, `-` `-` `-` an em dash. The sequences come from the X11 Compose file
+format, as xkbcommon reads it: the first readable of `$XCOMPOSEFILE`, `$XDG_CONFIG_HOME/XCompose`, `~/.XCompose`,
+else the locale's (found through `/usr/share/X11/locale/compose.dir`, the name normalized: `de_DE.utf8@euro` is
+`de_DE.UTF-8`; `include "%L"` pulls it into the user's). The same sequence again replaces it; a sequence that starts
+a longer one gives way, as in xkbcommon. With no sequences at all, Compose does nothing and the next key types. The app passes those
+variables with `Window.setComposeEnv`; the file is read the first time Compose is pressed. A sequence types its text
+once complete; one that matches nothing types nothing (logged at debug). Modifier keys keep it going, shortcuts and
+keys that type nothing end it. Lines that don't parse are skipped.
+
 Which keys repeat comes from the keymap: a key's own `repeat=`, or the xkb_compat interpretation of its keysym
 (`interpret.repeat= False;` before them sets the default). Keys the keymap says nothing about repeat unless they
 are modifiers (by keysym). Test keymap: `testdata/repeat.xkb`.
 
 Wayland leaves key repeat to the client: `repeat_info` gives the rate and delay, and `wait` polls with a timeout
 that ends at the next repeat, then queues it.
+
+## Clipboard: the data device (`clipboard.zig`)
+
+Copy and paste go through the seat's `wl_data_device` (from the `wl_data_device_manager` global). Data never passes
+through the compositor: it hands one client a file descriptor (the write end of a pipe) that the other reads.
+
+- **Copying** (`setClipboard`) makes a `wl_data_source`, offers text in three MIME types
+  (`text/plain;charset=utf-8`, `UTF8_STRING`, `text/plain`) and calls `set_selection` with the serial of the latest
+  key or button press: compositors refuse a selection that no input asked for. When another client pastes, the
+  source gets `send(mime, fd)`; we write the text and close the fd. Another client copying sends `cancelled`.
+- **Pasting** (`readClipboard`). The compositor announces each offer (`data_offer`: a new object id it picked,
+  then one `offer(mime)` per type) and then which one is the selection (`selection`, 0 for none). We keep the offers
+  and their best text type; pasting sends `receive(mime, fd)` with a pipe's write end, closes our copy of it, and reads
+  the other end until the source closes it (at most 64 MiB, giving up after 2 s of silence).
+- **Our own selection** pastes from memory: reading a pipe we would also have to write, on the same thread, would
+  deadlock.
+
+Offer ids, MIME strings and fds come from the compositor: an unknown id, a missing fd or a selection never announced is
+ignored. Drag and drop offers (`enter`) are destroyed unread. In zui, `Frame.copy`/`Frame.paste` reach the window's
+clipboard through `Ui.Clipboard` (a pointer and two functions: the platform seam).
+
+## Input methods: text-input-v3 (`text_input.zig`)
+
+Scripts like Chinese or Japanese are typed through an input method: several keys compose one or more characters,
+picked from a candidate window. On Wayland the compositor relays between the app and the input method through
+`zwp_text_input_v3`, one per seat.
+
+- While our surface has text focus (`enter` to `leave`) and the app has a caret (`Frame.text_area`, sent with
+  `setTextInput`), we `enable`, send the caret's rectangle in logical coordinates (`set_cursor_rectangle`: the
+  candidate window opens beside it) and `commit`. No caret: `disable`, `commit`.
+- The input method answers in batches ended by `done`: `preedit_string` (text being composed, with a caret) and
+  `commit_string` (text to type). On `done` we queue a `preedit` event (empty when the batch has none: composition
+  over), only when it changed, and then the committed text as `text` events, split at 30 bytes on UTF-8 boundaries.
+- Keys the input method consumes never arrive as `wl_keyboard.key`; the others do, as before.
+
+Preedit carets outside the text or inside a character are hidden; a commit is capped at 4 KiB. Surrounding text isn't
+sent and `delete_surrounding_text` is ignored (a `ponytail:`).
 
 ## Testing without a compositor: the fake
 
@@ -366,13 +413,15 @@ Each is marked in the code with a `ponytail:` comment naming the upgrade path.
 | `Window.zig` `op` | Opcodes written by hand | Generate from the protocol XML once the list grows |
 | `Window.zig` `wait` | Only the Wayland socket is polled | Add an eventfd so other threads can wake the loop |
 | `xkb.zig` | No actions or `preserve[]` (shortcuts match all modifiers held, so none are consumed to preserve); several keysyms on a level keep only the first; interpretations matched by keysym, for `repeat` only; virtual modifiers resolved by keysym | Read the rest of `xkb_compat` if a layout needs it |
-| `dead_keys.zig` | Dead keys accent ASCII letters only; the Compose key (Multi_key) does nothing | The locale's Compose file, or `text-input-v3`, which composes for us |
+| `dead_keys.zig` | Dead keys accent ASCII letters only | The locale's Compose file's dead-key sequences |
+| `compose.zig` | Only Multi_key sequences; includes other than `%L` skipped; the file is read on the event thread | `%H`/`%S` includes; read it off-thread |
 | `Ui.zig` | Imports the Wayland `Window` directly | Becomes the platform seam when Win32 and Cocoa arrive (M6) |
 
 Other limits that are visible in the code but not marked:
 
 - Linux only: raw syscalls from `std.os.linux`.
-- One seat, one pointer, one keyboard. No touch, tablet or input method (IME comes with `text-input-v3`).
+- One seat, one pointer, one keyboard. No touch or tablet. Input methods only through `text-input-v3`, when the
+  compositor advertises `zwp_text_input_manager_v3`.
 - One window per connection.
 - `memfd_create`/`ftruncate`/`mmap` failures (`sys`): ENOMEM is `error.OutOfMemory`, anything else (EMFILE, …)
   `error.SystemResources`.

@@ -6,30 +6,57 @@ and uses nothing from zui but its pure text functions.
 
 | File | What |
 |---|---|
-| `src/editor/rope.zig` | `Rope`: immutable text in shared chunks; lines; `replace` returns a new rope |
+| `src/editor/rope.zig` | `Rope`: immutable balanced tree over owned or mapped text; lines; `replace` returns a new rope; `save` |
 | `src/editor/Buffer.zig` | `Buffer`: a rope plus the log of operations; anchors; undo/redo per author |
 | `src/editor/selection.zig` | `Selections`: cursors and selections (many at once) as anchors; moves, typing, deleting |
 | `src/editor/Editor.zig` | `Editor`: buffer, each author's selections, and `Command`s run by name |
+| `src/editor/Document.zig` | `Document`: an `Editor` over a file; saving, modified state |
+| `src/editor/view.zig` | swala's window onto an `Editor`: drawing, keys, clicks |
 
 ## The rope
 
-A `Rope` is a list of chunks of at most `chunk_size` (1024) bytes, and two prefix sums: the byte offset where each
-chunk starts (`starts`) and the newlines before it (`newlines`). So:
+A file can be bigger than memory (a 56 GB SQL dump), so the rope never needs the whole text at once.
 
-- the chunk holding an offset is a binary search over `starts` (`chunkAt`);
-- `lineStart(n)` binary-searches `newlines` for the chunk holding the n-th newline, then scans that one chunk;
-- `lineOf(offset)` is the newlines before the offset's chunk plus those in the chunk up to it.
+**Leaves over backings.** A `Rope` is a balanced binary tree (AVL). Its leaves are slices of a *backing*: bytes the
+rope owns (typed or pasted text), or a file mapped read-only (`fromFile`, `mmap`). An opened file is one leaf over its
+mapping. Nothing is read until looked at, and the OS pages in only what is, so memory follows what is on screen and
+what was edited, not the file's size. (Windows reads the file whole for now.)
 
-A rope never changes. `replace(from, to, text)` builds a new one: the chunks before and after the edit are shared
-(their reference count goes up), and only the bytes around the edit (`head ++ text ++ tail`) become new chunks, split
-into nearly equal pieces. `clone` is a snapshot: the same chunks, its own lists. When the last rope using a chunk
-goes, the chunk is freed.
+**Sums in the nodes.** Every node knows its subtree's length in bytes, and its newlines once counted. An offset is
+found by walking down: go left if it falls in the left subtree's bytes, else right with the offset reduced. A line
+number is found the same way with newlines. Both are O(log n).
 
-Lines end at `\n`. `\r\n` is one ending: `lineEnd` stops before the `\r`, so a line's text never includes it.
+**Edits share.** A rope never changes. `replace(from, to, text)` splits the tree at `from` and `to` and joins the head,
+a new leaf for `text` and the tail. Splitting and joining build only the nodes on the path, O(log n), and rebalance
+with AVL rotations; everything else is shared, reference counted (nodes and backings). Two small owned leaves are
+merged when joined, so typing doesn't leave a leaf per key. `clone` is a snapshot: the same root.
 
-Limits (`ponytail:` in `rope.zig`): each edit copies the chunk list and the sums, O(chunks), well under a millisecond
-for a 64 MiB file. A balanced tree with summaries (Zed's SumTree) is the upgrade. Small chunks left by edits aren't
-merged.
+**Lines counted in the background.** Newlines are counted per 1 MiB block of a backing: at once for owned text, by a
+thread for a mapped file (tens of seconds for tens of GB). Until then the line-number queries (`lineCount`,
+`lineStart`, `lineOf`) return null. The local ones (`lineStartAt`, `lineEndAt`, `nextLineStart`) scan from an offset
+and always work, so selections never wait for a count: they find lines by scanning, never by number. A node's count,
+once known, is cached in it.
+
+Lines end at `\n`. `\r\n` is one ending: `lineEndAt` stops before the `\r`, so a line's text never includes it.
+
+**Saving** (`save`) writes leaf by leaf into a new temp file beside the original, syncs it to disk, then renames it
+over the original. A
+crash midway leaves the old file whole, and a mapping of the old file stays valid: the renamed-over file lives on while
+mapped.
+
+Limits (`ponytail:` in `rope.zig`): another program changing a mapped file shows through. Rewritten in place, lines
+come out wrong (searches stop at the leaf's end, never read past it); truncated, reads past its new end fault
+(SIGBUS). Saving will check size and mtime first (#192). Scanning for a line's start or end is linear in the line's
+length.
+
+### Drawing a big file
+
+swala's view (`lines.zig`) asks the rope for lines by number once they're counted. Until then it estimates: bytes per
+line from the file's first 64 KiB give a line count (for the scroll range) and, for line i, the first line start at or
+after byte `i × bytes per line`. The gutter shows no numbers until they're known, and the document's description says
+"counting lines". Each visible line is read leaf by leaf to its end, or until it holds as many grapheme clusters as
+the view has columns (plus two), so a short line costs its length and a 1 GB line what shows. The widest line (the horizontal scroll range) is measured whole for files up to
+64 MiB; for bigger ones it is the widest line shown so far.
 
 ## Operations
 
@@ -101,6 +128,9 @@ non-empty. Another author's edit moves the anchors without the selections knowin
 
 Moves (`move(motion, extend)`):
 
+- `word_left`/`word_right` go to the start of the word before or the end of the word after: back or forward past what
+  isn't a word, then past the word. Word characters are ASCII letters, digits, `_`, and every non-ASCII byte (a
+  simplification of UAX #29).
 - `left`/`right` step over one grapheme cluster (`zui.grapheme`, UAX #29) within the line's text; at a line's edge
   they go to the neighbouring line's end or start, so `\r\n` is one step. Without `extend`, a selection collapses to
   its start (left) or end (right) instead.
@@ -116,10 +146,35 @@ Editing works on every selection at once, as one `Buffer.edit`:
   cursors merges into the previous typing step; replacing a selection starts a new step.
 - `delete(forward)` removes each selection, or for a cursor the grapheme before (Backspace) or after (Delete) it.
   Cursors that reach the same text make one edit.
-- `addCursor(up)` adds a cursor above the first or below the last caret, at its column; `collapse` keeps the first.
+- `addCursor(up)` adds a cursor above the first or below the last caret, at its column; `addCursorAt(at)` adds one at an
+  offset (Alt+click); `collapse` keeps the first.
 
-Limits (`ponytail:` in `selection.zig`): no word motions or clicks yet, and undo doesn't put back the selections an
-edit was made with.
+Limits (`ponytail:` in `selection.zig`): words are simplified, and undo doesn't put back the selections an edit was
+made with.
+
+## The view
+
+swala's window (`view.zig`) draws an `Editor` and edits through it, as the local author:
+
+- Key presses go through the view's `Keymap` (below). Typed text is `insert`, unless the keymap took the key that
+  typed it.
+- A press on the text places the caret (Shift extends the first selection, Alt adds a cursor); holding it and moving
+  selects. The modifiers are the ones held when the button went down, followed through key events in order.
+- Clicks are placed by the last frame's geometry: line from y (the line drawn there: before lines are counted, the
+  view keeps each drawn row's start), column from x (`lines.byteAtColumn`, the nearest place between grapheme
+  clusters). Columns count clusters, as selections do, so clicks, carets and arrow keys agree.
+- After a command, the view scrolls the first caret into view, with a column and the scrollbar's room to spare.
+- The first caret is the frame's `text_area`: input methods open their candidates beside it. What they compose (the
+  preedit) is drawn there, underlined, over the text after it; it types nothing until committed.
+- The scrollbars lie over the text with no track drawn: only a thumb takes presses, so a click at the text's right or
+  bottom edge places the caret.
+- Each visible line draws the part of each selection on it (one more column past its end for the line break), then
+  its text, then its carets: bars 2 logical pixels wide, only while the window is focused (`Frame.focused`, the
+  compositor's `activated`).
+- The document's description adds the caret's line and column: `lines 1-7 of 100; line 3, column 5`.
+
+Carets and clicks use columns times the width of "0", as the text is laid out: right for monospace ASCII, off for
+wide characters (text layout, E4, will measure).
 
 ## Commands
 
@@ -135,3 +190,44 @@ changes nothing. Offsets an outsider passes are clamped to the text.
 
 Each author's selections are made on first use (one cursor at the start). An agent typing at its cursors moves the
 user's cursor only as any edit does, through anchors, and undo stays per author.
+
+## Key bindings
+
+`keymap.zig` binds key strokes to actions. An action is an `Editor.Command` or something swala does around the editor
+(`save`, `copy`, `cut`, `paste`). Bindings are written as text: a stroke is modifiers then a key, `ctrl+shift+z` (key names as `zui.Key` has
+them, case and `_` ignored: `PageDown`), and a chord is strokes separated by spaces, `ctrl+k ctrl+c` (up to 4).
+Modifiers must match exactly; Caps Lock and Num Lock don't count. `bind` replaces what the keys were bound to,
+`unbind` removes it.
+
+`Keymap.press(key)` follows a chord: a stroke that completes a binding gives its action; one that (with the strokes
+before) starts a longer binding gives `pending` and waits, longest first (with `ctrl+k` and `ctrl+k ctrl+c` both
+bound, Ctrl+K waits, so `ctrl+k` alone never runs, as in other editors). A stroke that breaks a chord counts on its
+own (Ctrl+K then Ctrl+Z undoes). Modifier and lock keys pressed alone don't end a chord, nor does the held first
+stroke repeating; repeats of a chord's last key are taken too, so holding `x` in `ctrl+k x` types nothing. Losing
+focus forgets the chord (`reset`). The view drops the text event of a key the keymap took, so a chord's second stroke
+doesn't type. Modifiers, locks and `unknown` can't be bound.
+
+`Keymap.default` holds swala's keys: arrows (Ctrl: by word, Shift: extend), Home/End (Ctrl: document), Backspace,
+Delete (Ctrl too, by character for now), Enter, Tab (Shift too), Escape (one cursor), Ctrl+A, Ctrl+Z, Ctrl+Shift+Z
+or Ctrl+Y, Ctrl+Alt+Up/Down (add a cursor), Ctrl+S (save), Ctrl+C or Ctrl+Insert (copy), Ctrl+X or Shift+Delete (cut),
+Ctrl+V or Shift+Insert (paste). Copying takes each non-empty selection's text, one per line; cutting then deletes it.
+There is no settings file to change them from yet.
+
+## Documents and saving
+
+A `Document` is an `Editor` over a file (`Document.open`: mapped, lines counted in the background) plus what saving
+needs: the path, the file's size and modification time as last read or written, and the local author's history
+when last saved.
+
+- **Modified.** `Buffer.mark(author)` says where an author's history stands: the group on top of their undo stack, as
+  the group it stands for (a redo inverts an undo that inverts the original, so it stands for the original), and how
+  many changes everyone else made (each typed key counts, even one that joins a step). The document is modified when its mark differs from the saved one, so undoing (or
+  redoing) back to the saved text makes it unmodified again. Saving ends the typing run first, or typing on would
+  join the saved step.
+- **Saving** (Ctrl+S in swala). If the file's size, mtime or inode changed since it was read, someone else wrote it
+  (or renamed another file over it): the save refuses (`error.ChangedOnDisk`) rather than overwrite their work. Otherwise `Rope.save` writes a temp file
+  beside it with the old file's permissions, syncs it, and renames it over the old one; any failure leaves the old
+  file whole and the text modified. Errors are logged.
+- **Title.** The window title is `● name - swala` while modified (`Frame.title`; zui sends it only when it changes).
+
+Limits (`ponytail:` in `Document.zig`): the file must exist; a file changed on disk can't be reloaded or merged yet.

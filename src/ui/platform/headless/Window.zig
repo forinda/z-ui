@@ -41,6 +41,19 @@ events: event.Queue = .{},
 reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 0 },
 /// The cursor the UI asked for last.
 cursor: Cursor = .default,
+/// Whether the window is focused (as Wayland's `activated`); tests set it.
+activated: bool = true,
+/// The title set last (`title()`), cut at 256 bytes, and how many times
+/// one was set.
+title_buf: [256]u8 = undefined,
+title_len: usize = 0,
+titles_set: u32 = 0,
+/// Where the app said text is typed (`setTextInput`), and how often it
+/// said so.
+text_area: ?Event.Area = null,
+text_areas_set: u32 = 0,
+/// The clipboard's text, set by `setClipboard`; null when empty.
+clip: ?[]u8 = null,
 /// New pixels since the last `present` (a resize): the next frame must
 /// paint all of them, even if it draws the same as the last.
 fresh: bool = false,
@@ -96,6 +109,7 @@ pub fn open(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!W
 
 pub fn close(w: *Window) void {
     w.gpa.free(w.pixels);
+    if (w.clip) |c| w.gpa.free(c);
     w.* = undefined;
 }
 
@@ -181,6 +195,42 @@ pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
     w.presented += 1;
     w.fresh = false;
     w.damage = damage;
+}
+
+/// Sets the window's title.
+pub fn setTitle(w: *Window, t: []const u8) Error!void {
+    w.title_len = @min(t.len, w.title_buf.len);
+    @memcpy(w.title_buf[0..w.title_len], t[0..w.title_len]);
+    w.titles_set += 1;
+}
+
+/// The title set last.
+pub fn title(w: *const Window) []const u8 {
+    return w.title_buf[0..w.title_len];
+}
+
+/// Records where text is typed; input method events are injected.
+pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
+    w.text_area = area;
+    w.text_areas_set += 1;
+}
+
+/// Puts `text` on the clipboard (kept in memory).
+pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
+    const owned = try w.gpa.dupe(u8, text);
+    if (w.clip) |c| w.gpa.free(c);
+    w.clip = owned;
+    return true; // the only clipboard there is
+}
+
+/// The clipboard's text, in a new allocation; null when empty.
+pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return if (w.clip) |c| try gpa.dupe(u8, c) else null;
+}
+
+/// The clipboard's text, as a test sees it.
+pub fn clipboard(w: *const Window) ?[]const u8 {
+    return w.clip;
 }
 
 pub fn setCursor(w: *Window, c: Cursor) Error!void {

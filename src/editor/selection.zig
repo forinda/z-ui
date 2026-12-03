@@ -36,7 +36,7 @@ pub const Selection = struct {
 };
 
 /// Where a move goes.
-pub const Motion = enum { left, right, up, down, line_start, line_end, doc_start, doc_end };
+pub const Motion = enum { left, right, word_left, word_right, up, down, line_start, line_end, doc_start, doc_end };
 
 pub const Error = Buffer.Error;
 
@@ -94,16 +94,17 @@ pub const Selections = struct {
             else switch (motion) {
                 .left => try left(b, at),
                 .right => try right(b, at),
+                .word_left => wordLeft(b, at),
+                .word_right => wordRight(b, at),
                 .up, .down => blk: {
                     const col = sel.goal orelse try column(b, at);
                     goal = col;
-                    const line = b.text.lineOf(at);
-                    if (motion == .up and line == 0) break :blk 0;
-                    if (motion == .down and line + 1 >= b.text.lineCount()) break :blk b.len();
-                    break :blk try atColumn(b, if (motion == .up) line - 1 else line + 1, col);
+                    const line = (if (motion == .up) above(b, at) else below(b, at)) orelse
+                        break :blk if (motion == .up) 0 else b.len();
+                    break :blk try atColumn(b, line, col);
                 },
-                .line_start => b.text.lineStart(b.text.lineOf(at)),
-                .line_end => b.text.lineEnd(b.text.lineOf(at)),
+                .line_start => b.text.lineStartAt(at),
+                .line_end => b.text.lineEndAt(at),
                 .doc_start => 0,
                 .doc_end => b.len(),
             };
@@ -120,12 +121,21 @@ pub const Selections = struct {
         s.normalize(b);
         const edge = if (up) s.list.items[0] else s.list.items[s.list.items.len - 1];
         const at = b.offset(edge.head);
-        const line = b.text.lineOf(at);
-        if (up and line == 0) return;
-        if (!up and line + 1 >= b.text.lineCount()) return;
+        const line = (if (up) above(b, at) else below(b, at)) orelse return;
         const col = edge.goal orelse try column(b, at);
-        var sel = try cursor(b, try atColumn(b, if (up) line - 1 else line + 1, col));
+        var sel = try cursor(b, try atColumn(b, line, col));
         sel.goal = col;
+        s.list.append(b.gpa, sel) catch |err| {
+            drop(b, sel);
+            return err;
+        };
+        s.normalize(b);
+    }
+
+    /// Adds a cursor at `at` (clamped to the text); one that meets
+    /// another merges with it.
+    pub fn addCursorAt(s: *Selections, b: *Buffer, at: usize) error{OutOfMemory}!void {
+        const sel = try cursor(b, @min(at, b.len()));
         s.list.append(b.gpa, sel) catch |err| {
             drop(b, sel);
             return err;
@@ -251,17 +261,33 @@ fn drop(b: *Buffer, sel: Selection) void {
     b.removeAnchor(sel.head);
 }
 
-/// The text of `line` (without its ending), in a new allocation.
-fn lineText(b: *const Buffer, line: usize) error{OutOfMemory}![]u8 {
-    return b.text.dupe(b.gpa, b.text.lineStart(line), b.text.lineEnd(line));
+// Lines are found by scanning from an offset, never by number: line
+// numbers wait for a big file's newlines to be counted, carets don't.
+
+/// Start of the line above `at`'s; null on the first line.
+fn above(b: *const Buffer, at: usize) ?usize {
+    const start = b.text.lineStartAt(at);
+    return if (start == 0) null else b.text.lineStartAt(start - 1);
+}
+
+/// Start of the line below `at`'s; null on the last line.
+fn below(b: *const Buffer, at: usize) ?usize {
+    return b.text.nextLineStart(at);
+}
+
+/// The text of the line starting at `start` (without its ending), in a
+/// new allocation.
+// ponytail: copies the whole line; a line of gigabytes (one-line JSON)
+// wants grapheme stepping over the rope in place.
+fn lineText(b: *const Buffer, start: usize) error{OutOfMemory}![]u8 {
+    return b.text.dupe(b.gpa, start, b.text.lineEndAt(start));
 }
 
 /// One grapheme left of `at`; from a line's start, the previous line's end.
 fn left(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
-    const line = b.text.lineOf(at);
-    const start = b.text.lineStart(line);
-    if (at <= start) return if (line == 0) 0 else b.text.lineEnd(line - 1);
-    const text = try lineText(b, line);
+    const start = b.text.lineStartAt(at);
+    if (at <= start) return if (start == 0) 0 else b.text.lineEndAt(start - 1);
+    const text = try lineText(b, start);
     defer b.gpa.free(text);
     var it: zui.grapheme.Iterator = .{ .bytes = text };
     var last: usize = 0;
@@ -274,30 +300,55 @@ fn left(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
 
 /// One grapheme right of `at`; from a line's end, the next line's start.
 fn right(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
-    const line = b.text.lineOf(at);
-    const start = b.text.lineStart(line);
-    const end = b.text.lineEnd(line);
-    if (at >= end) return if (line + 1 >= b.text.lineCount()) b.len() else b.text.lineStart(line + 1);
-    const text = try lineText(b, line);
+    const start = b.text.lineStartAt(at);
+    const end = b.text.lineEndAt(at);
+    if (at >= end) return b.text.nextLineStart(at) orelse b.len();
+    const text = try lineText(b, start);
     defer b.gpa.free(text);
     var it: zui.grapheme.Iterator = .{ .bytes = text };
     while (it.next()) |_| if (it.i > at - start) return start + it.i;
     return end;
 }
 
+/// Whether `c` is part of a word: ASCII letters, digits and '_', and
+/// every byte of a non-ASCII character.
+// ponytail: a simplification of UAX #29 word boundaries: non-ASCII
+// punctuation and spaces count as word characters, and CJK runs are one
+// word.
+// ponytail: word moves read one byte at a time from the rope (a tree
+// walk each); a word or a gap of many megabytes takes seconds.
+fn isWord(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
+}
+
+/// End of the next word after `at`: past what isn't word, then the word.
+fn wordRight(b: *const Buffer, at: usize) usize {
+    var i = at;
+    while (i < b.len() and !isWord(b.text.byteAt(i))) i += 1;
+    while (i < b.len() and isWord(b.text.byteAt(i))) i += 1;
+    return i;
+}
+
+/// Start of the word before `at`: back past what isn't word, then the word.
+fn wordLeft(b: *const Buffer, at: usize) usize {
+    var i = at;
+    while (i > 0 and !isWord(b.text.byteAt(i - 1))) i -= 1;
+    while (i > 0 and isWord(b.text.byteAt(i - 1))) i -= 1;
+    return i;
+}
+
 /// The column `at` is in: graphemes and tabs before it on its line.
 fn column(b: *const Buffer, at: usize) error{OutOfMemory}!usize {
-    const line = b.text.lineOf(at);
-    const start = b.text.lineStart(line);
-    const text = try lineText(b, line);
+    const start = b.text.lineStartAt(at);
+    const text = try lineText(b, start);
     defer b.gpa.free(text);
     return columns(text[0..@min(text.len, at - start)]);
 }
 
-/// The place on `line` nearest column `col` without passing it.
-fn atColumn(b: *const Buffer, line: usize, col: usize) error{OutOfMemory}!usize {
-    const start = b.text.lineStart(line);
-    const text = try lineText(b, line);
+/// The place on the line starting at `start` nearest column `col` without
+/// passing it.
+fn atColumn(b: *const Buffer, start: usize, col: usize) error{OutOfMemory}!usize {
+    const text = try lineText(b, start);
     defer b.gpa.free(text);
     var it: zui.grapheme.Iterator = .{ .bytes = text };
     var n: usize = 0;
@@ -507,4 +558,34 @@ fn liveAnchors(b: *const Buffer) usize {
     var n: usize = 0;
     for (b.anchors.items) |a| n += @intFromBool(a != null);
     return n;
+}
+
+test "word motions skip to the end of the next word and the start of the previous" {
+    var b = try Buffer.init(testing.allocator, 0, "foo bar.baz\nqux");
+    defer b.deinit();
+    var s = try Selections.init(&b, 0);
+    defer s.deinit(&b);
+    for ([_]usize{ 3, 7, 11, 15, 15 }) |want| {
+        try s.move(&b, .word_right, false);
+        try testing.expectEqual(want, s.caret(&b, 0));
+    }
+    for ([_]usize{ 12, 8, 4, 0, 0 }) |want| {
+        try s.move(&b, .word_left, false);
+        try testing.expectEqual(want, s.caret(&b, 0));
+    }
+    try s.move(&b, .word_right, true);
+    try expectView(&b, &s, "[foo] bar.baz\nqux");
+}
+
+test "a cursor added at an offset joins the others, merged if it meets one" {
+    var b = try Buffer.init(testing.allocator, 0, "abcdef");
+    defer b.deinit();
+    var s = try Selections.init(&b, 1);
+    defer s.deinit(&b);
+    try s.addCursorAt(&b, 4);
+    try expectView(&b, &s, "a|bcd|ef");
+    try s.addCursorAt(&b, 1);
+    try expectView(&b, &s, "a|bcd|ef");
+    try s.addCursorAt(&b, 99); // clamped
+    try expectView(&b, &s, "a|bcd|ef|");
 }

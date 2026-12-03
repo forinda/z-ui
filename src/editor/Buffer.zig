@@ -77,6 +77,20 @@ const Group = struct {
 const History = struct {
     undo: std.ArrayList(u32) = .empty,
     redo: std.ArrayList(u32) = .empty,
+    /// Changes this author made (edits, joined or not; undos; redos), for
+    /// `mark`.
+    made: usize = 0,
+};
+
+/// Where an author's history stands, to tell later whether the text is
+/// as it was (`mark`).
+pub const Mark = struct {
+    /// The group on top of the author's undo stack, as the group it
+    /// stands for (a redo stands for the group it redoes).
+    top: ?u32,
+    /// Changes made by everyone else (a typed key that joins a step
+    /// counts too).
+    others: usize,
 };
 
 gpa: std.mem.Allocator,
@@ -96,17 +110,24 @@ free_anchors: std.ArrayList(u32) = .empty,
 /// Kept as the group grows, so checking where the next key lands costs
 /// one comparison per range, not a rebuild of the group's inverse.
 typing: std.ArrayList(Range) = .empty,
+/// Changes made, by everyone: edits (joined or not), undos, redos.
+changes: usize = 0,
 
 const Range = struct { from: usize, to: usize };
 
 pub const Error = error{ OutOfMemory, InvalidEdit };
 
 pub fn init(gpa: std.mem.Allocator, replica: u16, text: []const u8) error{OutOfMemory}!Buffer {
-    return .{ .gpa = gpa, .text = try Rope.init(gpa, text), .replica = replica };
+    return fromRope(gpa, replica, try Rope.init(gpa, text));
+}
+
+/// A buffer over `text`, which it takes (a file's mapped rope, say).
+pub fn fromRope(gpa: std.mem.Allocator, replica: u16, text: Rope) Buffer {
+    return .{ .gpa = gpa, .text = text, .replica = replica };
 }
 
 pub fn deinit(b: *Buffer) void {
-    b.text.deinit(b.gpa);
+    b.text.deinit();
     for (b.log.items) |op| {
         b.gpa.free(op.removed);
         b.gpa.free(op.inserted);
@@ -131,8 +152,8 @@ pub fn len(b: *const Buffer) usize {
 }
 
 /// The text as it is now, shared: valid however the buffer changes after.
-pub fn snapshot(b: *const Buffer) error{OutOfMemory}!Rope {
-    return b.text.clone(b.gpa);
+pub fn snapshot(b: *const Buffer) Rope {
+    return b.text.clone();
 }
 
 /// Notes an op id seen from elsewhere (a remote peer), so this buffer's
@@ -183,6 +204,8 @@ pub fn editWith(b: *Buffer, author: Author, edits: []const Edit, options: EditOp
         b.groups.items[g].open = typing;
         h.undo.appendAssumeCapacity(g);
     }
+    h.made += 1;
+    b.changes += 1;
     h.redo.clearRetainingCapacity();
 }
 
@@ -260,6 +283,8 @@ pub fn undo(b: *Buffer, author: Author) (Error || error{Conflict})!bool {
     const done = try b.apply(author, inverse, g);
     _ = h.undo.pop();
     h.redo.appendAssumeCapacity(done);
+    h.made += 1;
+    b.changes += 1;
     return true;
 }
 
@@ -278,6 +303,8 @@ pub fn redo(b: *Buffer, author: Author) (Error || error{Conflict})!bool {
     const done = try b.apply(author, inverse, g);
     _ = h.redo.pop();
     h.undo.appendAssumeCapacity(done);
+    h.made += 1;
+    b.changes += 1;
     return true;
 }
 
@@ -333,7 +360,7 @@ fn apply(b: *Buffer, author: Author, edits: []const Edit, inverts: ?u32) error{O
         b.gpa.free(op.inserted);
     };
     var next: ?Rope = null;
-    errdefer if (next) |*r| r.deinit(b.gpa);
+    errdefer if (next) |*r| r.deinit();
     // Last to first, so each edit's offsets are still those it was given.
     var i = edits.len;
     while (i > 0) {
@@ -344,14 +371,14 @@ fn apply(b: *Buffer, author: Author, edits: []const Edit, inverts: ?u32) error{O
         errdefer b.gpa.free(removed);
         const inserted = try b.gpa.dupe(u8, e.text);
         errdefer b.gpa.free(inserted);
-        const replaced = try current.replace(b.gpa, e.from, e.to, e.text);
-        if (next) |*r| r.deinit(b.gpa);
+        const replaced = try current.replace(e.from, e.to, e.text);
+        if (next) |*r| r.deinit();
         next = replaced;
         ops[made] = .{ .id = .{ .replica = b.replica, .clock = b.clock + made + 1 }, .author = author, .group = g, .at = e.from, .removed = removed, .inserted = inserted };
         made += 1;
     }
 
-    b.text.deinit(b.gpa);
+    b.text.deinit();
     b.text = next.?;
     const first = b.log.items.len;
     for (ops) |op| {
@@ -441,6 +468,27 @@ fn transform(pos: usize, bias: Bias, op: Op) usize {
         .left => op.at,
         .right => op.at + op.inserted.len,
     };
+}
+
+/// Where `author`'s history stands. The text is as it was when a mark
+/// was taken if the mark is the same now: after undoing (or redoing) back
+/// to it too. End typing first (`endTyping`), or more typing would join
+/// the marked step.
+pub fn mark(b: *Buffer, author: Author) error{OutOfMemory}!Mark {
+    const h = try b.historyOf(author);
+    const top = if (h.undo.getLastOrNull()) |g| b.original(g) else null;
+    return .{ .top = top, .others = b.changes - h.made };
+}
+
+/// The group `g` stands for: a redo inverts an undo that inverts the
+/// original, so it stands for that.
+fn original(b: *const Buffer, g: u32) u32 {
+    var at = g;
+    while (b.groups.items[at].inverts) |undone| {
+        const redone = b.groups.items[undone].inverts orelse break;
+        at = redone;
+    }
+    return at;
 }
 
 fn historyOf(b: *Buffer, author: Author) error{OutOfMemory}!*History {
@@ -562,8 +610,8 @@ test "undo refuses when someone else changed that text since" {
 test "a snapshot keeps the text it was taken at" {
     var b = try Buffer.init(testing.allocator, 0, "v1");
     defer b.deinit();
-    var snap = try b.snapshot();
-    defer snap.deinit(testing.allocator);
+    var snap = b.snapshot();
+    defer snap.deinit();
     try b.edit(local, &.{.{ .from = 1, .to = 2, .text = "2" }});
     try testing.expectEqual('1', snap.byteAt(1));
     try testing.expectEqual('2', b.text.byteAt(1));
@@ -694,4 +742,36 @@ test "a long run of typing keeps its check for joining small" {
     try testing.expectEqual(1, b.typing.items.len); // one range, not 5000
     try testing.expect(try b.undo(local));
     try testing.expectEqual(0, b.len());
+}
+
+test "a mark tells whether the text is as it was: undo back to it, it is again" {
+    var b = try Buffer.init(testing.allocator, 0, "");
+    defer b.deinit();
+    try b.editWith(local, &.{.{ .from = 0, .to = 0, .text = "ab" }}, .{ .merge = true });
+    b.endTyping(local); // saving ends the typing run
+    const saved = try b.mark(local);
+    try testing.expectEqual(saved, try b.mark(local));
+    try b.editWith(local, &.{.{ .from = 2, .to = 2, .text = "c" }}, .{ .merge = true });
+    try testing.expect(!std.meta.eql(saved, try b.mark(local)));
+    _ = try b.undo(local);
+    try testing.expectEqual(saved, try b.mark(local));
+    _ = try b.undo(local);
+    try testing.expect(!std.meta.eql(saved, try b.mark(local)));
+    _ = try b.redo(local); // back to "ab": the redo stands for the group it redoes
+    try testing.expectEqual(saved, try b.mark(local));
+    // Someone else's edit changes the text too.
+    var c = try Buffer.init(testing.allocator, 0, "x");
+    defer c.deinit();
+    const before = try c.mark(local);
+    try c.edit(7, &.{.{ .from = 0, .to = 0, .text = "y" }});
+    try testing.expect(!std.meta.eql(before, try c.mark(local)));
+}
+
+test "another author's typing after a mark changes the mark, even when it joins their step" {
+    var b = try Buffer.init(testing.allocator, 0, "");
+    defer b.deinit();
+    try b.editWith(7, &.{.{ .from = 0, .to = 0, .text = "a" }}, .{ .merge = true });
+    const saved = try b.mark(local);
+    try b.editWith(7, &.{.{ .from = 1, .to = 1, .text = "b" }}, .{ .merge = true });
+    try testing.expect(!std.meta.eql(saved, try b.mark(local)));
 }

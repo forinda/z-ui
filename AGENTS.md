@@ -17,6 +17,7 @@ Zig 0.17 only. No other tools or system libraries.
 ```sh
 zig build test                 # all tests (zui + swala)
 zig build run                  # run swala
+zig build run -Ddebug-server   # swala with the debug server (docs/how-it-works/debug-server.md)
 zig fmt src tools build.zig    # format; CI checks with --check
 ```
 
@@ -50,21 +51,26 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/text/measure.zig` | line metrics (`lineMetricsFor`: with the fallback faces a text uses), text width, text → glyph commands with per-code-point font fallback (`Face` list) |
 | `src/ui/text/run.zig` | shaped runs: `shape` (glyphs with font, x, advance, source byte), `draw`, `drawSpan` (only glyphs within an x span); `Cache` keyed by text/size/faces, dropped when a frame doesn't use them (`Frame.textRun`) |
 | `src/ui/text/hit.zig` | hit testing on a run: `caretX` (byte → x), `hit` (x → nearest caret byte), `selection` (span between carets); places at grapheme cluster boundaries |
-| `src/ui/platform/event.zig` | `Event` (pointer, scroll, key, text, resize, close; pixels) every backend produces, and the window's `Queue`; injected events use the same queue |
+| `src/ui/platform/event.zig` | `Event` (pointer, scroll, key, text, preedit, resize, close; pixels), `Area` (caret for input methods) every backend produces, and the window's `Queue`; injected events use the same queue |
 | `src/ui/platform/cursor.zig` | `Cursor`: mouse cursor shapes, CSS names (cursor-shape-v1 values) |
 | `src/ui/platform/key.zig`, `keysym_table.zig` | `Key` (named keys), `Mods`; keysym names → value and code point (table generated from X11's keysymdef.h), keysym → `Key` |
+| `src/ui/platform/wayland/text_input.zig` | input methods via `zwp_text_input_v3`: enable/disable at the app's caret (`Window.setTextInput`), preedit and committed text applied on `done` as `preedit`/`text` events |
+| `src/ui/platform/wayland/clipboard.zig` | copy/paste via `wl_data_device`: our `wl_data_source` (writes text to `send` fds), offers and the selection (`receive` into a pipe, bounded read); `Window.setClipboard`/`readClipboard` |
+| `src/ui/platform/wayland/compose.zig` | Compose key sequences from the X11 Compose file (`$XCOMPOSEFILE`, `~/.XCompose`, the locale's; `include "%L"`), `Table.lookup` a key at a time; `Window.setComposeEnv` |
 | `src/ui/platform/wayland/xkb.zig`, `keyboard.zig`, `dead_keys.zig` | minimal XKB keymap text parser (keycodes, types, symbols per group/level, modifier_map); `Keyboard`: wl_keyboard events → key and text events, modifiers, focus, key repeat, dead keys (accent table from Unicode compositions) |
-| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `pointer`, `cursor`, widget `id`/`pushId`/`state`/`interact`, `targets`, `textRun`, `describe`/`beginNode`), render, frame loop (`run`) |
-| `src/ui/core/scroll.zig` | `Scroll`: scroll offset (widget state), moved by the scroll events routed to its viewport, clamped; `begin`/`end` clip; scrollbars (`bars`: drag the thumb, press the track to jump; described as `scrollbar` nodes) |
+| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `copy`/`paste` (via `Clipboard`, the window's), `text_area` (the caret, for input methods), `pointer`, `cursor`, `title`, `focused`, widget `id`/`pushId`/`state`/`interact`, `targets`, `textRun`, `describe`/`beginNode`), render, frame loop (`run`) |
+| `src/ui/core/scroll.zig` | `Scroll`: scroll offset (widget state), moved by the scroll events routed to its viewport, clamped; `begin`/`end` clip; scrollbars (`bars`: drag the thumb, press a drawn track to jump; an overlay bar, its track transparent, takes presses on its thumb only; described as `scrollbar` nodes) |
 | `src/ui/core/id.zig`, `store.zig` | `Id`: stable widget IDs from `@src()`, a key and the parent scope; `Store`: per-widget state across frames, dropped when a frame doesn't build the widget (table rebuilt by `hash_map.compact` as removals pile up) |
 | `src/ui/hash_map.zig` | `compact`: rebuild a std hash map without tombstones once removals outnumber entries (store, run cache); test-only `freeSlots` |
 | `src/ui/core/input.zig` | `Input`: routes events to last frame's widget regions (topmost first): hover, press/click, active (held), focus (click, Tab/Shift+Tab), scroll targets; a region missing a sense passes to those beneath, unless it blocks (`Sense.block`: overlays hide what's beneath) |
 | `src/ui/core/layout.zig` | `Layout`: flexbox subset (row/column, padding, gap, fixed/fit/grow with min/max, main/cross align); nodes in an arena, `solve` (Clay's passes, no recursion), `rect` rounded to whole pixels |
 | `src/ui/core/semantics.zig` | semantic tree: `Role` (WAI-ARIA), `State`, `Node` (label, value, bounds, parent, depth), `Tree`; `write` dumps one node per line; built via `Frame.describe`/`beginNode`/`endNode`, kept in `Ui.semantics` |
+| `src/ui/debug/Server.zig`, `server_test.zig` | debug server: JSON-RPC 2.0 over a Unix socket (0600), `screenshot`/`tree`/`click`/`type`/`key`/`scroll`/`wait_idle`; polled by `Ui.run` (`Ui.debug`), wakes the window via `watch_fd`; swala with `-Ddebug-server` |
+| `src/ui/debug/mcp.zig`, `mcp_main.zig`, `mcp_test.zig` | `zui-mcp`: MCP server on stdio exposing the debug server's methods as tools (`initialize`, `tools/list`, `tools/call` forwarded over the socket by `Socket`) |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `tools/gen_keysyms.zig` | regenerates `platform/keysym_table.zig` from X11's `keysymdef.h` (`/usr/include/X11/keysymdef.h`) |
 | `tools/gen_case.zig` | regenerates `text/case_tables.zig` from the UCD's `UnicodeData.txt` (e.g. in `.scratch/ucd/`) |
-| `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines; `lines.zig`: line index, visible lines and columns for drawing only what shows; `rope.zig`: immutable chunked text, lines, snapshots; `Buffer.zig`: edits as operations (author, replica, Lamport clock), anchors, undo/redo per author; `selection.zig`: cursors and selections, multi-cursor, moves by grapheme and column, typing as one undo step; `Editor.zig`: headless core, per-author selections, named `Command`s, JSON for agents); leaves for its own repo once ready |
+| `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines; `lines.zig`: lines of the rope by number or estimate, visible lines and columns for drawing only what shows; `rope.zig`: immutable balanced tree over owned or mapped (`mmap`) text, newlines counted in the background, snapshots, `save` via temp file + rename; `Buffer.zig`: edits as operations (author, replica, Lamport clock), anchors, undo/redo per author; `selection.zig`: cursors and selections, multi-cursor, moves by grapheme and column, typing as one undo step; `Editor.zig`: headless core, per-author selections, named `Command`s, JSON for agents; `Document.zig`: an Editor over a file, save (refuses files changed on disk), modified state via `Buffer.mark`; `keymap.zig`: key strokes and chords bound to actions (commands, save), `Keymap.default`; `view.zig`: the window's view of the Editor: lines, carets, selections, keys and clicks as commands); leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer, plus swala's editor core), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
