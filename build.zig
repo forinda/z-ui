@@ -29,6 +29,10 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run swala").dependOn(&run.step);
 
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = zui })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = editor.root_module })).step);
+    for ([_]*std.Build.Module{ zui, editor.root_module }) |m| {
+        const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));
+        // Golden images are read and written relative to the repo root.
+        run_tests.setCwd(b.path("."));
+        test_step.dependOn(&run_tests.step);
+    }
 }

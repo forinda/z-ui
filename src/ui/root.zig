@@ -9,6 +9,16 @@ pub const Ui = @import("core/Ui.zig");
 pub const DrawList = @import("render/DrawList.zig");
 pub const Color = @import("render/color.zig").Color;
 pub const Font = @import("font/Font.zig");
+/// Bundled fonts, system font discovery and font names.
+pub const fonts = struct {
+    const bundled = @import("font/bundled.zig");
+    /// JetBrains Mono Regular, OFL 1.1.
+    pub const mono = bundled.mono;
+    /// Inter Regular, OFL 1.1.
+    pub const sans = bundled.sans;
+    pub const discovery = @import("font/discovery.zig");
+    pub const names = @import("font/names.zig");
+};
 /// Text measurement and placing text into a draw list.
 pub const text = @import("text/measure.zig");
 /// Linux windowing. Win32 and Cocoa backends join in M6.
@@ -33,9 +43,14 @@ test {
     _ = @import("render/Rasterizer.zig");
     _ = @import("render/DrawList.zig");
     _ = @import("render/software.zig");
+    _ = @import("render/png.zig");
+    _ = @import("render/golden.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");
+    _ = @import("font/bundled.zig");
+    _ = @import("font/names.zig");
+    _ = @import("font/discovery.zig");
     _ = @import("text/utf8.zig");
     _ = @import("text/grapheme.zig");
     _ = @import("text/measure.zig");

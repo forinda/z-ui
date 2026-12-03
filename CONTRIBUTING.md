@@ -41,6 +41,9 @@ zig fmt src tools build.zig
 2. Branch from `main`: `<issue-number>-short-name`, e.g. `8-wayland-window`.
 3. **Write the test first.** Add a failing test that shows the bug or the new behavior, watch it fail, then make it
    pass. Bug fixes always start with a test that reproduces the bug. Tests live next to the code (`test "..." {}`).
+   Rendering tests can compare against a golden image with `golden.expectMatches(bitmap, "name")`: the first run
+   writes `src/ui/render/testdata/golden/name.png` and fails so you look at it before committing; a mismatch writes
+   `name.actual.png` beside it. To accept a changed rendering, delete the golden and rerun.
 4. Run `zig fmt` and `zig build test`. Both must be clean. Platform code you can't unit test (a window opening, a key
    press) gets checked by hand on a real system: say which in the PR.
 5. Commit with [Conventional Commits](https://www.conventionalcommits.org) and a scope: `feat(wayland):`,

@@ -31,6 +31,8 @@ descender: i16,
 line_gap: i16,
 /// loca offsets are u32 (true) or u16 / 2 (false).
 long_loca: bool,
+/// post.isFixedPitch: the font says it is monospaced.
+fixed_pitch: bool,
 
 num_h_metrics: u16,
 hmtx: []const u8,
@@ -45,6 +47,8 @@ pub const Tables = struct {
     kern: ?[]const u8 = null,
     gpos: ?[]const u8 = null,
     gsub: ?[]const u8 = null,
+    /// Family and style names; read with `names.zig`.
+    name: ?[]const u8 = null,
 };
 
 /// The chosen Unicode cmap subtable, already validated to fit its table.
@@ -70,26 +74,45 @@ const max_components = 1024;
 
 pub const Error = error{ InvalidFont, Unsupported };
 
-/// Parses the font in `data` (an .otf or .ttf file). Borrows `data`.
+/// Parses the font in `data` (an .otf, .ttf, or the first face of a
+/// .ttc collection). Borrows `data`.
 pub fn parse(data: []const u8) Error!Font {
-    const version = be(u32, data, 0) orelse return error.InvalidFont;
-    switch (version) {
+    return parseFace(data, 0);
+}
+
+/// Most faces a collection may list; real ones hold a few dozen.
+const max_faces = 1024;
+
+/// How many faces `data` holds: 1 for a single font, the face count for
+/// a .ttc collection.
+pub fn faceCount(data: []const u8) Error!u32 {
+    if (be(u32, data, 0) != tagValue("ttcf")) return 1;
+    const n = be(u32, data, 8) orelse return error.InvalidFont;
+    if (n == 0 or n > max_faces or 12 + @as(u64, n) * 4 > data.len) return error.InvalidFont;
+    return n;
+}
+
+/// Parses face `index` of `data` (0 for a single font). In a collection,
+/// faces share the file and their table offsets count from its start.
+/// Spec: https://learn.microsoft.com/typography/opentype/spec/otff#font-collections
+pub fn parseFace(data: []const u8, index: u32) Error!Font {
+    const count = try faceCount(data);
+    if (index >= count) return error.InvalidFont;
+    const start: usize = if (be(u32, data, 0) == tagValue("ttcf")) be(u32, data, 12 + 4 * @as(usize, index)).? else 0;
+    switch (be(u32, data, start) orelse return error.InvalidFont) {
         0x00010000, tagValue("true"), tagValue("OTTO") => {},
-        // ponytail: collections (.ttc) unsupported; pick face 0 from the
-        // ttcf header's offset table when system fonts need it.
-        tagValue("ttcf") => return error.Unsupported,
         else => return error.InvalidFont,
     }
-    const num_tables = be(u16, data, 4) orelse return error.InvalidFont;
-    if (12 + @as(usize, num_tables) * 16 > data.len) return error.InvalidFont;
+    const num_tables = be(u16, data, start + 4) orelse return error.InvalidFont;
+    if (@as(u64, start) + 12 + @as(u64, num_tables) * 16 > data.len) return error.InvalidFont;
 
     // Every record must point inside the file, whether we use it or not.
     for (0..num_tables) |i| {
-        const off = be(u32, data, 12 + i * 16 + 8).?;
-        const len = be(u32, data, 12 + i * 16 + 12).?;
+        const off = be(u32, data, start + 12 + i * 16 + 8).?;
+        const len = be(u32, data, start + 12 + i * 16 + 12).?;
         if (@as(u64, off) + len > data.len) return error.InvalidFont;
     }
-    const dir = data[12..][0 .. @as(usize, num_tables) * 16];
+    const dir = data[start + 12 ..][0 .. @as(usize, num_tables) * 16];
 
     const head = findTable(data, dir, "head") orelse return error.InvalidFont;
     const hhea = findTable(data, dir, "hhea") orelse return error.InvalidFont;
@@ -113,6 +136,7 @@ pub fn parse(data: []const u8) Error!Font {
         .descender = be(i16, hhea, 6) orelse return error.InvalidFont,
         .line_gap = be(i16, hhea, 8) orelse return error.InvalidFont,
         .long_loca = loca_format == 1,
+        .fixed_pitch = if (findTable(data, dir, "post")) |post| (be(u32, post, 12) orelse 0) != 0 else false,
         .num_h_metrics = num_h_metrics,
         .hmtx = hmtx,
         .cmap = if (findTable(data, dir, "cmap")) |c| pickCmap(c) else .none,
@@ -123,8 +147,16 @@ pub fn parse(data: []const u8) Error!Font {
             .kern = findTable(data, dir, "kern"),
             .gpos = findTable(data, dir, "GPOS"),
             .gsub = findTable(data, dir, "GSUB"),
+            .name = findTable(data, dir, "name"),
         },
     };
+}
+
+/// Whether we can draw this font's glyphs: TrueType (glyf) outlines.
+/// ponytail: CFF (.otf) outlines are not read yet (#34); such fonts parse
+/// but draw nothing.
+pub fn hasOutlines(f: *const Font) bool {
+    return f.tables.glyf != null and f.tables.loca != null;
 }
 
 /// Glyph for a Unicode code point; 0 (.notdef) when the font has none.
@@ -479,7 +511,9 @@ fn be(comptime T: type, bytes: []const u8, off: usize) ?T {
 
 const testing = std.testing;
 
-const TestFont = @import("test_font.zig").TestFont;
+const test_font = @import("test_font.zig");
+const TestFont = test_font.TestFont;
+const names = @import("names.zig");
 
 test "parses global metrics" {
     var t: TestFont = .{};
@@ -526,8 +560,48 @@ test "hmtx advances repeat the last long metric" {
 
 test "rejects what is not a font" {
     try testing.expectError(error.InvalidFont, Font.parse("hello, world"));
-    var ttc = "ttcf".* ++ @as([8]u8, @splat(0));
-    try testing.expectError(error.Unsupported, Font.parse(&ttc));
+    var ttc = "ttcf".* ++ @as([8]u8, @splat(0)); // a collection of no fonts
+    try testing.expectError(error.InvalidFont, Font.parse(&ttc));
+}
+
+test "a collection holds several faces, each parsed on its own" {
+    var a: TestFont = .{};
+    defer a.deinit();
+    var b: TestFont = .{ .family = "Second", .fixed_pitch = true };
+    defer b.deinit();
+    const ttc = try test_font.collection(&.{ try a.build(false), try b.build(true) });
+    defer testing.allocator.free(ttc);
+
+    try testing.expectEqual(2, try Font.faceCount(ttc));
+    try testing.expectEqual(1, try Font.faceCount(try a.build(false)));
+    const first = try Font.parseFace(ttc, 0);
+    const second = try Font.parseFace(ttc, 1);
+    try testing.expectEqual(1, first.glyphIndex('A')); // format 4 cmap
+    try testing.expectEqual(3, second.glyphIndex(0x1f600)); // format 12 cmap
+    try testing.expect(!first.fixed_pitch);
+    try testing.expect(second.fixed_pitch);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("Second", names.family(second.tables.name.?, &buf).?);
+    try testing.expectError(error.InvalidFont, Font.parseFace(ttc, 2));
+    try testing.expectError(error.InvalidFont, Font.parseFace(try a.build(false), 1));
+}
+
+test "every truncated collection is rejected or safe" {
+    var a: TestFont = .{};
+    defer a.deinit();
+    const ttc = try test_font.collection(&.{try a.build(false)});
+    defer testing.allocator.free(ttc);
+    for (0..ttc.len) |n| {
+        _ = Font.faceCount(ttc[0..n]) catch {};
+        const f = Font.parseFace(ttc[0..n], 0) catch continue;
+        _ = f.glyphIndex('A');
+    }
+}
+
+test "fonts with glyf outlines are drawable" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    try testing.expect((try Font.parse(try t.build(false))).hasOutlines());
 }
 
 test "every truncation is rejected or safe, never a crash" {

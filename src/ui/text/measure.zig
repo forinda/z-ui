@@ -35,27 +35,48 @@ pub fn lineMetrics(font: *const Font, size: f32) LineMetrics {
     return .{ .ascent = ascent, .descent = descent, .height = ascent + descent + @as(f32, @floatFromInt(font.line_gap)) * s };
 }
 
-/// Width in pixels of `text` (UTF-8, any bytes) set in one line.
+/// A font and the id it was registered under in the GlyphCache. Text
+/// takes a list of faces: a fallback chain, primary first.
+pub const Face = struct { font: *const Font, id: u16 };
+
+/// Width in pixels of `text` (UTF-8, any bytes) set in one line, each
+/// code point from the first face in `faces` that has it.
 // ponytail: advances only, no kerning or shaping (kern/GPOS/GSUB come
 // with the shaping story); fine for monospace code.
-pub fn width(font: *const Font, text: []const u8, size: f32) f32 {
+pub fn width(faces: []const Face, text: []const u8, size: f32) f32 {
     var pen: f32 = 0;
     var it: utf8.Iterator = .{ .bytes = text };
-    while (it.next()) |cp| pen += advance(font, font.glyphIndex(cp), size);
+    while (it.next()) |cp| {
+        const f, const g = pick(faces, cp);
+        pen += advance(f.font, g, size);
+    }
     return pen;
 }
 
 /// Appends one glyph command per code point of `text`, pen starting at x
-/// on baseline y. Returns the pen position after the last glyph.
-pub fn draw(list: *DrawList, gpa: std.mem.Allocator, font: *const Font, font_id: u16, text: []const u8, x: f32, y: f32, size: f32, color: Color) error{OutOfMemory}!f32 {
+/// on baseline y, each code point from the first face that has it.
+/// Returns the pen position after the last glyph.
+pub fn draw(list: *DrawList, gpa: std.mem.Allocator, faces: []const Face, text: []const u8, x: f32, y: f32, size: f32, color: Color) error{OutOfMemory}!f32 {
     var pen = x;
     var it: utf8.Iterator = .{ .bytes = text };
     while (it.next()) |cp| {
-        const g = font.glyphIndex(cp);
-        try list.add(gpa, .{ .glyph = .{ .font = font_id, .glyph = g, .size = size, .x = pen, .y = y, .color = color } });
-        pen += advance(font, g, size);
+        const f, const g = pick(faces, cp);
+        try list.add(gpa, .{ .glyph = .{ .font = f.id, .glyph = g, .size = size, .x = pen, .y = y, .color = color } });
+        pen += advance(f.font, g, size);
     }
     return pen;
+}
+
+/// The first face that maps `cp`, and its glyph; the primary face's
+/// .notdef when none does. `faces` must not be empty.
+// ponytail: walks the list per code point; cache (cp → face) per run if
+// long fallback lists show in profiles.
+fn pick(faces: []const Face, cp: u21) struct { Face, u16 } {
+    for (faces) |f| {
+        const g = f.font.glyphIndex(cp);
+        if (g != 0) return .{ f, g };
+    }
+    return .{ faces[0], 0 };
 }
 
 fn advance(font: *const Font, glyph: u16, size: f32) f32 {
@@ -87,11 +108,11 @@ test "width sums advances, unmapped and invalid text included" {
     var t: TestFont = .{};
     defer t.deinit();
     const f = try Font.parse(try t.build(false));
-    try testing.expectEqual(0, width(&f, "", 10));
-    try testing.expectEqual(18, width(&f, "ABC", 10));
-    try testing.expectEqual(11, width(&f, "Az", 10));
-    try testing.expectEqual(11, width(&f, "A\xFF", 10)); // U+FFFD, unmapped
-    try testing.expectEqual(36, width(&f, "ABC", 20));
+    try testing.expectEqual(0, width(&.{.{ .font = &f, .id = 0 }}, "", 10));
+    try testing.expectEqual(18, width(&.{.{ .font = &f, .id = 0 }}, "ABC", 10));
+    try testing.expectEqual(11, width(&.{.{ .font = &f, .id = 0 }}, "Az", 10));
+    try testing.expectEqual(11, width(&.{.{ .font = &f, .id = 0 }}, "A\xFF", 10)); // U+FFFD, unmapped
+    try testing.expectEqual(36, width(&.{.{ .font = &f, .id = 0 }}, "ABC", 20));
 }
 
 test "draw places one glyph command per code point and returns the pen" {
@@ -100,7 +121,7 @@ test "draw places one glyph command per code point and returns the pen" {
     const f = try Font.parse(try t.build(false));
     var list: DrawList = .{};
     defer list.deinit(testing.allocator);
-    const end = try draw(&list, testing.allocator, &f, 7, "AzB", 2, 30, 10, Color.hex(0xffffff));
+    const end = try draw(&list, testing.allocator, &.{.{ .font = &f, .id = 7 }}, "AzB", 2, 30, 10, Color.hex(0xffffff));
     try testing.expectEqual(2 + 6 + 5 + 6, end);
     const cmds = list.commands.items;
     try testing.expectEqual(3, cmds.len);
@@ -110,4 +131,59 @@ test "draw places one glyph command per code point and returns the pen" {
         try testing.expectEqual(30, c.glyph.y);
         try testing.expectEqual(7, c.glyph.font);
     }
+}
+
+test "each code point takes the first font in the list that has it" {
+    var t1: TestFont = .{};
+    defer t1.deinit();
+    var t2: TestFont = .{};
+    defer t2.deinit();
+    const primary = try Font.parse(try t1.build(false)); // A..C, α β
+    const emoji = try Font.parse(try t2.build(true)); // U+1F600..1F601
+    const faces = [_]Face{ .{ .font = &primary, .id = 4 }, .{ .font = &emoji, .id = 9 } };
+
+    // 😀 is glyph 3 in the second font (advance 6 at 10 px), not .notdef
+    // (advance 5) in the first.
+    try testing.expectEqual(12, width(&faces, "A\u{1F600}", 10));
+    try testing.expectEqual(11, width(faces[0..1], "A\u{1F600}", 10));
+
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    _ = try draw(&list, testing.allocator, &faces, "A\u{1F600}z", 0, 10, 10, Color.hex(0xffffff));
+    const cmds = list.commands.items;
+    for (cmds, [_]u16{ 4, 9, 4 }, [_]u16{ 1, 3, 0 }) |c, font, glyph| {
+        try testing.expectEqual(font, c.glyph.font);
+        try testing.expectEqual(glyph, c.glyph.glyph);
+    }
+}
+
+test "golden: bundled fonts drawn through the software renderer" {
+    const bundled = @import("../font/bundled.zig");
+    const Bitmap = @import("../render/Bitmap.zig");
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const software = @import("../render/software.zig");
+    const golden = @import("../render/golden.zig");
+
+    const w = 240;
+    const h = 52;
+    var px: [w * h]u32 = @splat(0xff1e1e2e);
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    const mono = try Font.parse(bundled.mono);
+    const sans = try Font.parse(bundled.sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const mono_id = try cache.addFont(mono);
+    const sans_id = try cache.addFont(sans);
+
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    const fg = Color.hex(0xcdd6f4);
+    _ = try draw(&list, testing.allocator, &.{.{ .font = &mono, .id = mono_id }}, "fn main() -> {0x1f} != []", 4, 18, 14, fg);
+    _ = try draw(&list, testing.allocator, &.{.{ .font = &sans, .id = sans_id }}, "The quick brown fox, ÆØÅ ß €", 4, 42, 15, fg);
+
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+    try golden.expectMatches(b, "text_bundled_fonts");
 }

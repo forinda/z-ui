@@ -226,6 +226,7 @@ fn arc(s: *Shape, cx: f32, cy: f32, rad: f32, a0: f32, a1: f32, first: bool) voi
 const testing = std.testing;
 const TestFont = @import("../font/test_font.zig").TestFont;
 const Font = @import("../font/Font.zig");
+const golden = @import("golden.zig");
 
 const white = Color.hex(0xffffff);
 const black: u32 = 0xff000000;
@@ -235,6 +236,12 @@ const W = 8;
 fn draw(cmds: []const DrawList.Command) ![W * W]u32 {
     var px: [W * W]u32 = @splat(black);
     var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
+    try drawInto(&b, cmds);
+    return px;
+}
+
+/// Renders `cmds` onto `b` with the test font as font 0.
+fn drawInto(b: *Bitmap, cmds: []const DrawList.Command) !void {
     var r = try Rasterizer.init(testing.allocator, 1, 1);
     defer r.deinit(testing.allocator);
     var t: TestFont = .{};
@@ -242,8 +249,7 @@ fn draw(cmds: []const DrawList.Command) ![W * W]u32 {
     var cache = GlyphCache.init(testing.allocator, 1 << 20);
     defer cache.deinit();
     _ = try cache.addFont(try Font.parse(try t.build(false)));
-    try render(testing.allocator, cmds, &b, &r, &cache);
-    return px;
+    try render(testing.allocator, cmds, b, &r, &cache);
 }
 
 fn at(px: [W * W]u32, x: usize, y: usize) u32 {
@@ -381,4 +387,26 @@ test "glyph lands on the pen and baseline" {
     var lit: usize = 0;
     for (px) |p| lit += @intFromBool(p != black);
     try testing.expectEqual(1, lit);
+}
+
+test "golden: one of every command" {
+    const w = 48;
+    const h = 32;
+    var px: [w * h]u32 = @splat(0xff1e1e2e);
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    const checker = [_]u32{ 0xffffffff, 0x80000080, 0x80000080, 0xffffffff };
+    try drawInto(&b, &.{
+        .{ .rect = .{ .rect = .{ .x = 2, .y = 2, .w = 12, .h = 8 }, .color = Color.hex(0x89b4fa) } },
+        .{ .rect = .{ .rect = .{ .x = 16.5, .y = 2.25, .w = 13, .h = 9.5 }, .color = Color.hex(0xa6e3a1), .radius = 4 } },
+        .{ .rect = .{ .rect = .{ .x = 10, .y = 6, .w = 12, .h = 8 }, .color = Color.hexa(0xf38ba880) } },
+        .{ .border = .{ .rect = .{ .x = 32, .y = 2, .w = 14, .h = 12 }, .color = Color.hex(0xf9e2af), .width = 1.5, .radius = 3 } },
+        .{ .line = .{ .from = .{ .x = 2, .y = 30 }, .to = .{ .x = 22, .y = 16 }, .width = 1.25, .color = Color.hex(0xcdd6f4) } },
+        .{ .push_clip = .{ .x = 26, .y = 18, .w = 8, .h = 8 } },
+        .{ .rect = .{ .rect = .{ .x = 22, .y = 14, .w = 16, .h = 16 }, .color = Color.hex(0xfab387), .radius = 8 } },
+        .pop_clip,
+        .{ .image = .{ .x = 36, .y = 18, .width = 2, .height = 2, .pixels = &checker } },
+        .{ .glyph = .{ .font = 0, .glyph = 2, .size = 20, .x = 38.3, .y = 30, .color = Color.hex(0xffffff) } },
+        .{ .glyph = .{ .font = 0, .glyph = 6, .size = 40, .x = 41.6, .y = 30, .color = Color.hex(0xcba6f7) } },
+    });
+    try golden.expectMatches(b, "software_every_command");
 }
