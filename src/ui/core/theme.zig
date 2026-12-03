@@ -1,0 +1,159 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Theme tokens: the named colors, spacings, corner radii and text sizes
+//! widgets draw with, instead of numbers in each widget. An app picks a
+//! theme (`Ui.theme`, `Theme.dark` or `Theme.light`, or its own) and every
+//! frame carries it (`Frame.theme`); switching themes is setting another.
+//!
+//! Colors are named by role (background, text, accent...), not by hue,
+//! so a light theme is the same names with other values. Both presets
+//! keep text readable: WCAG 2.2 contrast of at least 4.5:1 for text (and
+//! the accent: links are text) on the backgrounds it's drawn on, 3:1 for
+//! the caret (checked by the tests below). The palettes are Catppuccin's
+//! (MIT): Mocha for dark, Latte for light, a few steps adjusted for that
+//! contrast.
+//!
+//! Sizes are logical pixels: the frame's scale turns them into pixels.
+//!
+//! Spec: https://www.w3.org/TR/WCAG22/#contrast-minimum (contrast ratio,
+//! relative luminance); https://catppuccin.com/palette
+// ponytail: the app picks dark or light; following the desktop's choice
+// (xdg-desktop-portal's color-scheme setting, over D-Bus) comes with a
+// D-Bus client.
+
+const std = @import("std");
+const color = @import("../render/color.zig");
+const Color = color.Color;
+const Scroll = @import("scroll.zig").Scroll;
+
+/// The tokens a frame draws with: colors by role, spacing, radii, text
+/// sizes. `dark` and `light` are ready; an app can build its own.
+pub const Theme = struct {
+    scheme: Scheme,
+    colors: Colors,
+    spacing: Spacing = .{},
+    radii: Radii = .{},
+    text: TextSizes = .{},
+
+    /// Whether a theme is dark (light text on dark backgrounds) or light.
+    pub const Scheme = enum { dark, light };
+
+    /// Colors by role.
+    pub const Colors = struct {
+        /// Behind everything: the window, an editor's text.
+        background: Color,
+        /// Panels set apart from the background: sidebars, gutters, bars.
+        surface: Color,
+        /// Body text, and anything drawn to be read.
+        text: Color,
+        /// Text that matters less: line numbers, hints, placeholders.
+        text_muted: Color,
+        /// What is active or wants attention: focus rings, links, an
+        /// input method's composing underline.
+        accent: Color,
+        /// The text cursor.
+        caret: Color,
+        /// Behind selected text in a focused window.
+        selection: Color,
+        /// Behind selected text in a window that isn't focused.
+        selection_unfocused: Color,
+        /// Scrollbar thumbs, at rest and under the pointer or dragged;
+        /// their tracks are transparent.
+        scrollbar: Color,
+        scrollbar_hot: Color,
+    };
+
+    /// Space between and inside things, smallest to largest.
+    pub const Spacing = struct { xs: f32 = 2, sm: f32 = 4, md: f32 = 8, lg: f32 = 12, xl: f32 = 16, xxl: f32 = 24 };
+
+    /// Corner radii: small controls, cards and menus, dialogs; `full`
+    /// rounds a short side completely (pills, round buttons).
+    pub const Radii = struct { sm: f32 = 2, md: f32 = 4, lg: f32 = 8, full: f32 = 9999 };
+
+    /// Text sizes: captions, body text, code, headings.
+    pub const TextSizes = struct { small: f32 = 12, body: f32 = 14, code: f32 = 14, title: f32 = 20 };
+
+    /// Catppuccin Mocha, text_muted raised to Overlay 2 for 4.5:1.
+    pub const dark: Theme = .{ .scheme = .dark, .colors = .{
+        .background = .hex(0x1e1e2e),
+        .surface = .hex(0x181825),
+        .text = .hex(0xcdd6f4),
+        .text_muted = .hex(0x9399b2),
+        .accent = .hex(0x89b4fa),
+        .caret = .hex(0xf5e0dc),
+        .selection = .hex(0x45475a),
+        .selection_unfocused = .hex(0x313244),
+        .scrollbar = .hexa(0x6c708660),
+        .scrollbar_hot = .hexa(0x9399b2a0),
+    } };
+
+    /// Catppuccin Latte, text_muted (Subtext 1), accent, caret (Text) and
+    /// selections adjusted for contrast.
+    pub const light: Theme = .{
+        .scheme = .light,
+        .colors = .{
+            .background = .hex(0xeff1f5),
+            .surface = .hex(0xe6e9ef),
+            .text = .hex(0x4c4f69),
+            .text_muted = .hex(0x5c5f77),
+            .accent = .hex(0x1a5fe0), // Latte blue 0x1e66f5, darkened to 4.6:1 for links
+            .caret = .hex(0x4c4f69),
+            .selection = .hex(0xccd0da),
+            .selection_unfocused = .hex(0xdce0e8),
+            .scrollbar = .hexa(0x7c7f9360),
+            .scrollbar_hot = .hexa(0x5c5f77a0),
+        },
+    };
+
+    /// WCAG contrast ratio of two opaque colors: 1 (same) to 21 (black on
+    /// white). 4.5 is the least for text (AA), 3 for other things seen.
+    pub fn contrast(a: Color, b: Color) f32 {
+        const la = luminance(a);
+        const lb = luminance(b);
+        return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
+    }
+
+    /// The scrollbar style for `Scroll.bars`: the theme's thumbs on a
+    /// transparent track.
+    pub fn scrollbar(t: *const Theme) Scroll.BarStyle {
+        return .{ .track = .transparent, .thumb = t.colors.scrollbar, .thumb_hot = t.colors.scrollbar_hot };
+    }
+};
+
+/// Relative luminance: linear-light channels weighted by how bright the
+/// eye sees each.
+fn luminance(c: Color) f32 {
+    const max: f32 = @floatFromInt(color.linear_max);
+    const r: f32 = @floatFromInt(color.decode(c.r));
+    const g: f32 = @floatFromInt(color.decode(c.g));
+    const b: f32 = @floatFromInt(color.decode(c.b));
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / max;
+}
+
+const testing = std.testing;
+
+test "contrast: black on white is 21, a color on itself 1" {
+    try testing.expectApproxEqAbs(21, Theme.contrast(.hex(0x000000), .hex(0xffffff)), 0.05);
+    try testing.expectApproxEqAbs(1, Theme.contrast(.hex(0x336699), .hex(0x336699)), 0.001);
+    // A known pair: #767676 on white is just over 4.5.
+    try testing.expectApproxEqAbs(4.54, Theme.contrast(.hex(0x767676), .hex(0xffffff)), 0.03);
+}
+
+test "both presets keep text readable on every background it's drawn on" {
+    for ([_]Theme{ .dark, .light }) |t| {
+        const c = t.colors;
+        // Text, and the caret at its end, over any background.
+        for ([_]Color{ c.background, c.surface, c.selection, c.selection_unfocused }) |back| {
+            try testing.expect(Theme.contrast(c.text, back) >= 4.5);
+            try testing.expect(Theme.contrast(c.caret, back) >= 3);
+        }
+        // Muted text and the accent (links are text) on plain backgrounds.
+        for ([_]Color{ c.background, c.surface }) |back| {
+            try testing.expect(Theme.contrast(c.text_muted, back) >= 4.5);
+            try testing.expect(Theme.contrast(c.accent, back) >= 4.5);
+        }
+    }
+    try testing.expect(Theme.dark.scheme == .dark and Theme.light.scheme == .light);
+}

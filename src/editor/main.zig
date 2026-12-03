@@ -32,7 +32,17 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
     const path = std.mem.span(args[1]);
-    var doc = Document.open(gpa, io, std.Io.Dir.cwd(), path) catch |e| {
+    // Made before the document: its line counter wakes the frame loop
+    // when done (the document goes first, its counter joined).
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const wake: @import("rope.zig").Rope.Done = .{ .ctx = &ui, .call = struct {
+        fn call(ctx: *anyopaque) void {
+            const u: *zui.Ui = @ptrCast(@alignCast(ctx));
+            u.wake();
+        }
+    }.call };
+    var doc = Document.openCounted(gpa, io, std.Io.Dir.cwd(), path, wake) catch |e| {
         std.debug.print("swala: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         std.process.exit(1);
     };
@@ -64,8 +74,14 @@ pub fn main(init: std.process.Init) !void {
     var loaded = try d.load(gpa, io, sources.items, env.get("HOME"));
     defer loaded.deinit();
 
-    var ui = zui.Ui.init(gpa);
-    defer ui.deinit();
+    // $SWALA_THEME: dark (the default) or light.
+    // ponytail: an environment variable until swala has settings, and
+    // until zui follows the desktop's choice (see core/theme.zig).
+    if (env.get("SWALA_THEME")) |t| {
+        if (std.mem.eql(u8, t, "light")) {
+            ui.theme = .light;
+        } else if (!std.mem.eql(u8, t, "dark")) std.log.warn("SWALA_THEME={s}: not dark or light; using dark", .{t});
+    }
     const faces = try gpa.alloc(zui.text.Face, loaded.fonts.items.len);
     defer gpa.free(faces);
     for (faces, loaded.fonts.items) |*face, *font| face.* = .{ .font = font, .id = try ui.glyphs.addFont(font.*) };

@@ -44,12 +44,18 @@ pub const OpenError = Rope.FileError || std.Io.File.OpenError || error{OutOfMemo
 // ponytail: the file must exist; opening a new file comes with a file
 // picker.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) OpenError!Document {
+    return openCounted(gpa, io, dir, path, null);
+}
+
+/// `open`, and `counted` is called (from the counting thread) once the
+/// lines are counted: the window wakes to show the numbers.
+pub fn openCounted(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, counted: ?Rope.Done) OpenError!Document {
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
     const owned = try gpa.dupe(u8, path);
     errdefer gpa.free(owned);
-    var editor: Editor = .fromRope(gpa, try Rope.fromFile(gpa, io, file, .background));
+    var editor: Editor = .fromRope(gpa, try Rope.fromFile(gpa, io, file, .{ .background = counted }));
     errdefer editor.deinit();
     const saved = try editor.buffer.mark(Buffer.local);
     return .{
