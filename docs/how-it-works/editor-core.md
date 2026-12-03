@@ -1,0 +1,137 @@
+# Editor core
+
+swala's model of a file being edited, with no window: the text, every change made to it, and positions that follow
+the text. Tests, agents and (later) remote peers drive this model; the view only draws it. It lives in `src/editor/`
+and uses nothing from zui but its pure text functions.
+
+| File | What |
+|---|---|
+| `src/editor/rope.zig` | `Rope`: immutable text in shared chunks; lines; `replace` returns a new rope |
+| `src/editor/Buffer.zig` | `Buffer`: a rope plus the log of operations; anchors; undo/redo per author |
+| `src/editor/selection.zig` | `Selections`: cursors and selections (many at once) as anchors; moves, typing, deleting |
+| `src/editor/Editor.zig` | `Editor`: buffer, each author's selections, and `Command`s run by name |
+
+## The rope
+
+A `Rope` is a list of chunks of at most `chunk_size` (1024) bytes, and two prefix sums: the byte offset where each
+chunk starts (`starts`) and the newlines before it (`newlines`). So:
+
+- the chunk holding an offset is a binary search over `starts` (`chunkAt`);
+- `lineStart(n)` binary-searches `newlines` for the chunk holding the n-th newline, then scans that one chunk;
+- `lineOf(offset)` is the newlines before the offset's chunk plus those in the chunk up to it.
+
+A rope never changes. `replace(from, to, text)` builds a new one: the chunks before and after the edit are shared
+(their reference count goes up), and only the bytes around the edit (`head ++ text ++ tail`) become new chunks, split
+into nearly equal pieces. `clone` is a snapshot: the same chunks, its own lists. When the last rope using a chunk
+goes, the chunk is freed.
+
+Lines end at `\n`. `\r\n` is one ending: `lineEnd` stops before the `\r`, so a line's text never includes it.
+
+Limits (`ponytail:` in `rope.zig`): each edit copies the chunk list and the sums, O(chunks), well under a millisecond
+for a 64 MiB file. A balanced tree with summaries (Zed's SumTree) is the upgrade. Small chunks left by edits aren't
+merged.
+
+## Operations
+
+A `Buffer` is a rope and a log. `edit(author, edits)` takes one or more replacements (`Edit{ from, to, text }`, one
+per cursor), sorted and not overlapping, in the current text's offsets. They are applied last to first, so each one's
+offsets are still right when its turn comes, and each becomes an `Op`:
+
+- `id`: replica and Lamport clock. Each op takes `clock + 1`; `witness(c)` raises the clock past an op seen from
+  another replica, so ops can be put in one order across replicas (by clock, then replica).
+- `author`: who made it (`local` = 0 is the user; agents and peers get other numbers).
+- `group`: the `edit` call it came from, the unit of undo.
+- `at`, `removed`, `inserted`: what changed, in the text as it was just before. Enough to revert it.
+
+Invalid edits (out of order, overlapping, past the end, `from > to`) return `error.InvalidEdit` and change nothing.
+
+## Anchors
+
+`addAnchor(at, bias)` gives a position that follows the text. After each op, every anchor is moved (`transform`):
+
+- before the replaced text, its start included: stays;
+- after it, its end included: moves by the length difference;
+- strictly inside removed text, or exactly where text was only inserted: the bias decides. `.left` goes to the
+  start, `.right` past the new text. A cursor is a right anchor (typing pushes it along). At a selection's start,
+  a `.left` anchor stays before text inserted there, so the selection grows to take it in; a `.right` one moves past
+  it and the selection doesn't grow. swala's selections use `.right` for both ends.
+
+Removed anchors' slots are reused.
+
+## Undo and redo
+
+Each author has an undo and a redo stack of groups. `undo(author)` takes the author's last group and builds its
+inverse (`invert`): for each op, replace its inserted text with what it removed.
+
+The inverse must use offsets of the text as it is now, not as it was:
+
+1. Within the group, ops were applied last to first, so a later op sits before an earlier one and shifts it. Op k's
+   inserted text starts at its `at` plus the length differences of the group's ops after it.
+2. Then every group since is gone through: an edit entirely before the range shifts it, one entirely after leaves it
+   alone, one that overlaps it means someone changed that text since. Then `undo` returns `error.Conflict` and drops
+   the group from the author's history (the next undo goes further back).
+3. Groups that cancel out are skipped: an edit and the undo right after it (or an undo and its redo), matched like
+   brackets. Without this, undoing twice in a row would conflict with the first undo.
+
+Typing is one undo step per run, not per key: `editWith(…, .{ .merge = true })` joins the author's last group when
+that was typing too and nothing happened since (no other group in the log, no undo). Only insertions join, and
+only where they don't land inside text the step inserted (`landsInside`): undoing the step would otherwise have to
+take out text with new text in its middle. The step's inserted text is kept as ranges (`typing`, touching ranges
+merged, so a run at one cursor is one range) and moved along as the step grows, so the check costs one comparison
+per range, however long the run. `endTyping(author)` ends a run; `Editor.run` calls it for every command but `insert`, so typing, moving the
+caret and typing again are two steps. Because a
+merged group's ops go forward (each after the last) while a multi-cursor group's go backward, `invert` moves each op
+through every op after it in the group, then through the groups since, with the same rules. Insertions that end up
+at the same offset keep their order: the group's later op is earlier in the text.
+
+The inverse is applied as a new group (so the log only grows) that remembers which group it reverts (`inverts`), and
+goes on the redo stack. `redo` does the same from the redo stack back to undo. A new `edit` clears the author's redo.
+
+Limits (`ponytail:` in `Buffer.zig`): one replica. Anchors are offsets moved by each local op and remote ops can't be
+merged yet; collaboration (E16) makes anchors (op id, offset in its insertion) and merges ops by id. The log keeps
+every op's text for the buffer's life.
+
+## Selections
+
+A `Selection` is two anchors, `tail` (where it started) and `head` (the caret), both right-biased: typing at a cursor
+pushes it along. Empty, it is a cursor. Since they are anchors, every edit, anyone's, moves them; `normalize` then
+sorts the list and merges selections that overlap or cursors that meet, so the list stays sorted, disjoint and
+non-empty. Another author's edit moves the anchors without the selections knowing, so `insert`, `delete` and
+`addCursor` normalize first: two cursors that an edit brought together type once.
+
+Moves (`move(motion, extend)`):
+
+- `left`/`right` step over one grapheme cluster (`zui.grapheme`, UAX #29) within the line's text; at a line's edge
+  they go to the neighbouring line's end or start, so `\r\n` is one step. Without `extend`, a selection collapses to
+  its start (left) or end (right) instead.
+- `up`/`down` go to the same column on the next line: columns count graphemes, tabs to the next stop of
+  `lines.tab_width`, as swala draws them. The column is kept as `goal`, so passing a short line doesn't lose it.
+  Up on the first line goes to the start, down on the last to the end.
+- `line_start`, `line_end`, `doc_start`, `doc_end`.
+
+Editing works on every selection at once, as one `Buffer.edit`:
+
+- `insert(text)` replaces each selection (a cursor replaces nothing) and leaves the carets after the text, also for
+  selections made backwards (heads are turned to the ends first). Typing at
+  cursors merges into the previous typing step; replacing a selection starts a new step.
+- `delete(forward)` removes each selection, or for a cursor the grapheme before (Backspace) or after (Delete) it.
+  Cursors that reach the same text make one edit.
+- `addCursor(up)` adds a cursor above the first or below the last caret, at its column; `collapse` keeps the first.
+
+Limits (`ponytail:` in `selection.zig`): no word motions or clicks yet, and undo doesn't put back the selections an
+edit was made with.
+
+## Commands
+
+`Editor` is the core as the rest of swala (and anything outside it) sees it: a `Buffer`, a `Selections` per author,
+and `run(author, command)`. Nothing edits but through a command, so keys (once bound, #66), the palette, tests,
+agents and remote peers all do the same thing the same way.
+
+`Command` is a tagged union: the tag is the command's name, its payload the arguments (`move: { motion, extend }`,
+`insert: { text }`, `delete: { forward }`, `add_cursor`, `collapse`, `select: { tail, head }`, `select_all`, `undo`,
+`redo`). `runJson` takes the same as JSON, `{"insert": {"text": "x"}}`, parsed by `std.json` straight into the union:
+an unknown name or field, a missing or mistyped argument, or two commands in one object is `error.InvalidCommand` and
+changes nothing. Offsets an outsider passes are clamped to the text.
+
+Each author's selections are made on first use (one cursor at the start). An agent typing at its cursors moves the
+user's cursor only as any edit does, through anchors, and undo stays per author.
