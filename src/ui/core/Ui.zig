@@ -29,6 +29,7 @@ const event = @import("../platform/event.zig");
 const Event = event.Event;
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
+const routing = @import("input.zig");
 const Cursor = @import("../platform/cursor.zig").Cursor;
 
 const Ui = @This();
@@ -47,6 +48,8 @@ pointer: ?Event.Point = null,
 scale: f32 = 0,
 /// Widget state kept across frames (`Frame.state`).
 store: Store,
+/// Where events go: hover, press, focus, scroll targets (`Frame.interact`).
+input: routing.Input,
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -85,6 +88,13 @@ pub const Frame = struct {
     /// Where widget state lives; null only in frames built by hand
     /// (tests), where `state` asserts.
     store: ?*Store = null,
+    /// Where input routing lives; null only in frames built by hand
+    /// (tests), which can't use `interact`.
+    input: ?*routing.Input = null,
+    /// For each of `events`, the widget it was routed to: for a scroll,
+    /// the topmost scroll region under the pointer; none for others.
+    /// Same length as `events`, or empty in frames built by hand.
+    targets: []const Id = &.{},
     /// IDs of the widgets being built, innermost last (`pushId`).
     scopes: std.ArrayList(Id) = .empty,
 
@@ -111,6 +121,21 @@ pub const Frame = struct {
         _ = f.scopes.pop();
     }
 
+    /// Registers `widget` as interactive over `rect` (pixels) for the
+    /// next frame's events, and says how it is being interacted with in
+    /// this one (routed to where it was last frame).
+    pub fn interact(f: *Frame, widget: Id, rect: DrawList.Rect, sense: routing.Sense) error{OutOfMemory}!routing.Interaction {
+        const in = f.input.?;
+        try in.add(.{ .id = widget, .rect = rect, .sense = sense });
+        return in.interaction(widget);
+    }
+
+    /// How `widget` is being interacted with this frame, without
+    /// registering it (`interact` does both).
+    pub fn interaction(f: *const Frame, widget: Id) routing.Interaction {
+        return f.input.?.interaction(widget);
+    }
+
     /// The state of type `T` for widget `widget`, kept across frames as
     /// long as it is asked for every frame (see `Store.get`).
     pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {
@@ -119,13 +144,14 @@ pub const Frame = struct {
 };
 
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .store = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .store = .init(gpa), .input = .init(gpa) };
 }
 
 pub fn deinit(ui: *Ui) void {
     ui.arena.deinit();
     ui.glyphs.deinit();
     ui.store.deinit();
+    ui.input.deinit();
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
 }
 
@@ -207,6 +233,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const arena = ui.arena.allocator();
     // The frame gets the pending events; pending starts over.
     const events = try arena.alloc(Event, ui.pending.len);
+    const targets = try arena.alloc(Id, ui.pending.len); // before anything changes
     const before = ui.pointer;
     if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
     const scale_before = ui.scale;
@@ -214,6 +241,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         e.* = ui.pending.pop().?;
         trackPointer(&ui.pointer, &ui.scale, e.*);
     }
+    ui.input.beginFrame(targets, events, before, scale_before, scale);
     // Only a frame that will be built counts (state unused for a frame
     // is dropped).
     ui.store.beginFrame();
@@ -227,6 +255,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .pointer_before = before,
         .scale_before = scale_before,
         .store = &ui.store,
+        .input = &ui.input,
+        .targets = targets,
     };
 }
 
@@ -326,6 +356,11 @@ test "steady-state frames allocate nothing" {
         var f = try ui.begin(800, 600, 1);
         for (0..1000) |_| try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = 0, .g = 0, .b = 0 } } });
         _ = try f.arena.alloc(u8, 3000); // widget scratch
+        for (0..100) |k| { // interactive widgets with state
+            const w = f.id(@src(), k);
+            _ = try f.interact(w, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .{ .click = true });
+            _ = try f.state(u32, w);
+        }
         if (i == 2) after_warmup = counting.allocations;
     }
     try testing.expectEqual(after_warmup, counting.allocations);
@@ -383,4 +418,19 @@ test "widget state lasts while the widget is built each frame" {
     // Widget 2 wasn't built last frame: its state is gone.
     f = try ui.begin(10, 10, 1);
     try testing.expectEqual(0, (try f.state(u32, widgetId(&f, 2))).*);
+}
+
+test "interact routes events to the widget's region from the last frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .click = true, .scroll = true });
+    ui.addEvent(.{ .pointer_enter = .{ .x = 15, .y = 15 } });
+    ui.addEvent(.{ .scroll = .{ .x = 0, .y = 15, .steps_y = 1, .source = .wheel } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 15, .y = 15 } });
+    f = try ui.begin(100, 100, 1);
+    const i = try f.interact(widgetId(&f, 0), rect, .{ .click = true, .scroll = true });
+    try testing.expect(i.hovered and i.pressed and i.active);
+    try testing.expectEqualSlices(Id, &.{ .none, widgetId(&f, 0), .none }, f.targets);
 }
