@@ -11,6 +11,10 @@ const testing = std.testing;
 /// Test helper: builds a font file in memory, big-endian, table by table.
 pub const TestFont = struct {
     buf: std.ArrayList(u8) = .empty,
+    /// Family name in the name table (style is always "Regular").
+    family: []const u8 = "Test Sans",
+    /// post.isFixedPitch.
+    fixed_pitch: bool = false,
 
     fn u16be(t: *TestFont, v: u16) !void {
         try t.buf.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
@@ -61,7 +65,7 @@ pub const TestFont = struct {
 
     /// A whole font: 8 glyphs, 2 hmtx long metrics, units per em 1000.
     pub fn build(t: *TestFont, format12: bool) ![]u8 {
-        const tags = [_]*const [4]u8{ "cmap", "head", "hhea", "hmtx", "maxp", "glyf", "loca" };
+        const tags = [_]*const [4]u8{ "cmap", "head", "hhea", "hmtx", "maxp", "name", "post", "glyf", "loca" };
         var glyf: TestFont = .{};
         defer glyf.deinit();
         var loca: [9]u32 = undefined;
@@ -104,6 +108,23 @@ pub const TestFont = struct {
             } else if (std.mem.eql(u8, tag, "maxp")) {
                 try t.u32be(0x00005000); // version 0.5
                 try t.u16be(8); // numGlyphs
+            } else if (std.mem.eql(u8, tag, "name")) {
+                // Windows, Unicode BMP, en-US: 1 family, 2 "Regular".
+                const strings = [_][]const u8{ t.family, "Regular" };
+                try t.u16be(0); // version
+                try t.u16be(strings.len);
+                try t.u16be(6 + 12 * strings.len); // storageOffset
+                var pool_off: u16 = 0;
+                for (strings, 1..) |str, id| {
+                    for ([_]u16{ 3, 1, 0x409, @intCast(id), @intCast(2 * str.len), pool_off }) |v| try t.u16be(v);
+                    pool_off += @intCast(2 * str.len);
+                }
+                for (strings) |str| for (str) |c| try t.u16be(c); // ASCII as UTF-16BE
+            } else if (std.mem.eql(u8, tag, "post")) {
+                try t.u32be(0x00030000); // version 3: no glyph names
+                try t.zeros(8); // italicAngle, underline position and thickness
+                try t.u32be(@intFromBool(t.fixed_pitch));
+                try t.zeros(16);
             } else if (std.mem.eql(u8, tag, "glyf")) {
                 try t.buf.appendSlice(testing.allocator, glyf.buf.items);
             } else if (std.mem.eql(u8, tag, "loca")) {
@@ -209,3 +230,30 @@ pub const TestFont = struct {
         t.buf.deinit(testing.allocator);
     }
 };
+
+/// Test helper: a .ttc collection of `faces` (fonts from TestFont.build).
+/// Each face's table offsets are moved to count from the collection's
+/// start, as the format requires. Caller frees.
+pub fn collection(faces: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    const header = 12 + 4 * faces.len;
+    try out.appendSlice(testing.allocator, "ttcf\x00\x01\x00\x00");
+    try out.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(faces.len))));
+    var at = header;
+    for (faces) |f| {
+        try out.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(at))));
+        at += f.len;
+    }
+    for (faces) |f| {
+        const base: u32 = @intCast(out.items.len);
+        try out.appendSlice(testing.allocator, f);
+        const face = out.items[base..];
+        const n = std.mem.readInt(u16, face[4..6], .big);
+        for (0..n) |i| {
+            const off = face[12 + 16 * i + 8 ..][0..4];
+            std.mem.writeInt(u32, off, std.mem.readInt(u32, off, .big) + base, .big);
+        }
+    }
+    return out.toOwnedSlice(testing.allocator);
+}

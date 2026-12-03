@@ -44,7 +44,7 @@ pub fn get(table: []const u8, id: Id, buf: []u8) ?[]const u8 {
         const name_id = be16At(table, rec + 6) orelse return null;
         const len = be16At(table, rec + 8) orelse return null;
         const off = be16At(table, rec + 10) orelse return null;
-        if (name_id != @intFromEnum(id)) continue;
+        if (name_id != @backingInt(id)) continue;
         const start = @as(usize, storage) + off;
         if (start > table.len or table.len - start < len) continue;
         // Higher is better; 0 means an encoding we can't read.

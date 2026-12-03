@@ -52,3 +52,15 @@ test "every printable ASCII glyph rasterizes" {
         }
     }
 }
+
+test "bundled fonts name themselves and say which is monospaced" {
+    const names = @import("names.zig");
+    var buf: [64]u8 = undefined;
+    const m = try Font.parse(mono);
+    const s = try Font.parse(sans);
+    try testing.expectEqualStrings("JetBrains Mono", names.family(m.tables.name.?, &buf).?);
+    try testing.expectEqualStrings("Regular", names.style(m.tables.name.?, &buf).?);
+    try testing.expectEqualStrings("Inter", names.family(s.tables.name.?, &buf).?);
+    try testing.expect(m.fixed_pitch);
+    try testing.expect(!s.fixed_pitch);
+}
