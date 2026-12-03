@@ -48,6 +48,17 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(mcp);
     }
 
+    // API reference: Zig's autodoc for zui's public surface, a static
+    // site in zig-out/docs (open index.html through a web server; CI
+    // publishes it to GitHub Pages).
+    const docs_lib = b.addLibrary(.{ .name = "zui", .root_module = zui });
+    const docs = b.addInstallDirectory(.{
+        .source_dir = docs_lib.getEmittedDocs(),
+        .install_dir = .prefix,
+        .install_subdir = "docs",
+    });
+    b.step("docs", "Build zui's API reference into zig-out/docs").dependOn(&docs.step);
+
     const test_step = b.step("test", "Run tests");
     for ([_]*std.Build.Module{ zui, editor.root_module }) |m| {
         const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));

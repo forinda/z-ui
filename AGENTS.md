@@ -21,6 +21,7 @@ zig build test                 # all tests (zui + swala)
 zig build run                  # run swala
 zig build run -Ddebug-server   # swala with the debug server (https://forinda.github.io/z-ui-website/how-it-works/debug-server)
 zig fmt src tools build.zig    # format; CI checks with --check
+zig build docs                 # API reference (autodoc) in zig-out/docs; published at https://forinda.github.io/z-ui/
 ```
 
 Run `zig fmt --check src tools build.zig` and `zig build test` before calling work done.
