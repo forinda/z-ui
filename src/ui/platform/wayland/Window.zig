@@ -138,9 +138,12 @@ seat: u32 = 0,
 /// Bound wl_seat version (wl_pointer has the same).
 seat_bound: u32 = 0,
 pointer: u32 = 0,
-/// Pointer position in pixels, for button events.
+/// Pointer position in logical units (scaled when an event is queued,
+/// so a scale change between motion and a click is honored).
 pointer_x: f32 = 0,
 pointer_y: f32 = 0,
+/// Between pointer enter and leave.
+pointer_inside: bool = false,
 /// Axis events of the current pointer frame, sent as one scroll event.
 scroll: Event.Scroll = .{ .x = 0, .y = 0 },
 scroll_pending: bool = false,
@@ -331,24 +334,32 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
         op.pointer_enter, op.pointer_motion => {
             _ = try r.uint(); // serial or time
             if (opcode == op.pointer_enter) _ = try r.uint(); // surface: we have one
-            w.pointer_x = @as(f32, @floatCast((try r.fixed()).toFloat())) * scale;
-            w.pointer_y = @as(f32, @floatCast((try r.fixed()).toFloat())) * scale;
-            const at: Event.Point = .{ .x = w.pointer_x, .y = w.pointer_y };
+            w.pointer_x = @floatCast((try r.fixed()).toFloat());
+            w.pointer_y = @floatCast((try r.fixed()).toFloat());
+            const at: Event.Point = .{ .x = w.pointer_x * scale, .y = w.pointer_y * scale };
+            if (opcode == op.pointer_enter) w.pointer_inside = true;
             w.events.push(if (opcode == op.pointer_enter) .{ .pointer_enter = at } else .{ .pointer_motion = at });
         },
-        op.pointer_leave => w.events.push(.pointer_leave),
+        op.pointer_leave => {
+            w.pointer_inside = false;
+            w.events.push(.pointer_leave);
+        },
         op.pointer_button => {
             _ = try r.uint(); // serial
             _ = try r.uint(); // time
             const code = try r.uint();
             const pressed = (try r.uint()) == 1;
-            w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x, .y = w.pointer_y } });
+            w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale } });
         },
         op.pointer_axis => {
             _ = try r.uint(); // time
             const axis = try r.uint();
             const px = @as(f32, @floatCast((try r.fixed()).toFloat())) * scale;
-            if (axis == 0) w.scroll.y += px else w.scroll.x += px;
+            switch (axis) {
+                0 => w.scroll.y += px,
+                1 => w.scroll.x += px,
+                else => return, // not an axis wl_pointer has
+            }
             w.scroll_pending = true;
             // Before v5 there are no frames: each axis event stands alone.
             if (w.seat_bound < 5) w.flushScroll();
@@ -364,7 +375,11 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const axis = try r.uint();
             var steps: f32 = @floatFromInt(try r.int());
             if (opcode == op.pointer_axis_value120) steps /= 120;
-            if (axis == 0) w.scroll.steps_y += steps else w.scroll.steps_x += steps;
+            switch (axis) {
+                0 => w.scroll.steps_y += steps,
+                1 => w.scroll.steps_x += steps,
+                else => {},
+            }
         },
         op.pointer_frame => w.flushScroll(),
         else => {}, // axis_stop, axis_relative_direction: not needed yet
@@ -610,6 +625,12 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         } else if (!has_pointer and w.pointer != 0) {
             if (w.seat_bound >= 3) try w.conn.request(w.pointer, op.pointer_release, .{});
             w.pointer = 0;
+            // The compositor needn't send leave first; the app still
+            // needs to hear the pointer is gone.
+            if (w.pointer_inside) w.events.push(.pointer_leave);
+            w.pointer_inside = false;
+            w.scroll = .{ .x = 0, .y = 0 };
+            w.scroll_pending = false;
         }
     } else if (obj == w.pointer and obj != 0) {
         try w.handlePointer(opcode, &r);
@@ -1147,4 +1168,52 @@ test "absurd sizes and scales from the compositor are clamped" {
     try testing.expectEqual(Event.Size{ .width = 64 * 8, .height = 32 * 8, .scale = 8 }, v.nextEvent().?.resize);
     v.close();
     g.join();
+}
+
+test "losing the pointer leaves, and drops half a scroll" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    var w = try openWithPointer(&f);
+    const p = w.pointer;
+    try f.server.request(p, 0, .{ @as(u32, 1), w.surface, fx(1), fx(2) }); // enter
+    try f.server.request(p, 4, .{ @as(u32, 9), @as(u32, 0), fx(10) }); // axis, no frame yet
+    try f.server.request(w.seat, 0, .{@as(u32, 0)}); // capabilities: no pointer
+    try expectEvents(&w, &.{ .{ .pointer_enter = .{ .x = 1, .y = 2 } }, .pointer_leave });
+    try testing.expectEqual(0, w.pointer);
+    try f.server.request(w.seat, 0, .{@as(u32, 1)}); // the pointer is back
+    var tries: usize = 0;
+    while (w.pointer == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try f.server.request(w.pointer, 5, .{}); // frame: nothing left to send
+    try f.server.request(w.pointer, 1, .{ @as(u32, 3), w.surface }); // leave, as a marker
+    try expectEvents(&w, &.{.pointer_leave});
+    w.close();
+    f.join();
+}
+
+test "button positions follow a scale change" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .fractional_scale = 180 };
+    defer f.closePool();
+    var w = try openWithPointer(&f);
+    const p = w.pointer;
+    try f.server.request(p, 0, .{ @as(u32, 1), w.surface, fx(10), fx(20) }); // enter
+    try f.server.request(w.fractional, 0, .{@as(u32, 240)}); // preferred_scale 2
+    try f.server.request(p, 3, .{ @as(u32, 2), @as(u32, 6), @as(u32, 0x110), @as(u32, 1) }); // button
+    try expectEvents(&w, &.{
+        .{ .pointer_enter = .{ .x = 15, .y = 30 } },
+        .{ .resize = .{ .width = 128, .height = 64, .scale = 2 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 20, .y = 40 } },
+    });
+    w.close();
+    f.join();
+}
+
+test "unknown scroll axes are ignored" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    var w = try openWithPointer(&f);
+    try f.server.request(w.pointer, 4, .{ @as(u32, 9), @as(u32, 2), fx(10) }); // axis 2: no such axis
+    try f.server.request(w.pointer, 9, .{ @as(u32, 7), @as(i32, 120) }); // axis_value120 on axis 7
+    try f.server.request(w.pointer, 5, .{});
+    try f.server.request(w.pointer, 1, .{ @as(u32, 3), w.surface }); // leave, as a marker
+    try expectEvents(&w, &.{.pointer_leave});
+    w.close();
+    f.join();
 }
