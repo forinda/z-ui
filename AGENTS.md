@@ -47,9 +47,10 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/text/measure.zig` | line metrics, text width, text → glyph commands with per-code-point font fallback (`Face` list) |
 | `src/ui/platform/event.zig` | `Event` (pointer, scroll, key, text, resize, close; pixels) every backend produces, and the window's `Queue`; injected events use the same queue |
 | `src/ui/platform/cursor.zig` | `Cursor`: mouse cursor shapes, CSS names (cursor-shape-v1 values) |
-| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `pointer`, `cursor`, widget `id`/`pushId`/`state`), render, frame loop (`run`) |
-| `src/ui/core/scroll.zig` | `Scroll`: scroll offset (widget state), moved by scroll events over a viewport, clamped; `begin`/`end` clip |
+| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `pointer`, `cursor`, widget `id`/`pushId`/`state`/`interact`, `targets`), render, frame loop (`run`) |
+| `src/ui/core/scroll.zig` | `Scroll`: scroll offset (widget state), moved by the scroll events routed to its viewport, clamped; `begin`/`end` clip |
 | `src/ui/core/id.zig`, `store.zig` | `Id`: stable widget IDs from `@src()`, a key and the parent scope; `Store`: per-widget state across frames, dropped when a frame doesn't build the widget |
+| `src/ui/core/input.zig` | `Input`: routes events to last frame's widget regions (topmost first): hover, press/click, active (held), focus (click, Tab/Shift+Tab), scroll targets |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines; `lines.zig`: line index, visible lines and columns for drawing only what shows); leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |

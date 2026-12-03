@@ -65,8 +65,9 @@ const View = struct {
         const content_h = @as(f32, @floatFromInt(count)) * line_h + 2 * pad;
         // The gutter scrolls the text too, as in every editor.
         // The scroll offset is the text view's state, kept by zui.
-        const scroll = try f.state(zui.Scroll, f.id(@src(), 0));
-        scroll.update(f, .{
+        const text_id = f.id(@src(), 0);
+        const scroll = try f.state(zui.Scroll, text_id);
+        try scroll.update(f, text_id, .{
             .hit = .{ .x = 0, .y = 0, .w = f.width, .h = f.height },
             .view = text_view,
             .content_w = content_w,
