@@ -50,7 +50,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `pointer`, `cursor`), render, frame loop (`run`) |
 | `src/ui/core/scroll.zig` | `Scroll`: scroll offset kept by the app, moved by scroll events over a viewport, clamped; `begin`/`end` clip |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
-| `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines); leaves for its own repo once ready |
+| `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines; `lines.zig`: line index, visible lines and columns for drawing only what shows); leaves for its own repo once ready |
 | `docs/` | `design.md`, `roadmap.md`, `how-it-works/` (one note per layer), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
