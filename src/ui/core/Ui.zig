@@ -28,6 +28,7 @@ const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
+const Waker = @import("wake.zig");
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const routing = @import("input.zig");
@@ -64,6 +65,8 @@ title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
 /// requests (see `debug/Server.zig`).
 debug: ?*DebugServer = null,
+/// Wakes `run` from other threads (`wake`).
+waker: Waker,
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 
@@ -233,10 +236,18 @@ pub const Frame = struct {
 };
 
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init() };
+}
+
+/// Asks `run` for a new frame: from any thread (a background job that
+/// finished), any number of times; never blocks. A sleeping loop wakes
+/// at once (Linux; elsewhere at the next event, see core/wake.zig).
+pub fn wake(ui: *Ui) void {
+    ui.waker.wake();
 }
 
 pub fn deinit(ui: *Ui) void {
+    ui.waker.deinit();
     ui.arena.deinit();
     ui.glyphs.deinit();
     ui.runs.deinit();
@@ -282,7 +293,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     if (ui.debug) |d| if (@hasField(@TypeOf(window.*), "watch_fd")) {
         window.watch_fd = d.epoll; // a request wakes the loop
     };
+    if (@hasField(@TypeOf(window.*), "wake_fd")) window.wake_fd = ui.waker.fd;
     while (true) {
+        if (ui.waker.take()) dirty = true; // another thread asked for a frame
         if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.pending.len)) {
             dirty = true;
             built_hidden = false;
@@ -788,6 +801,30 @@ test "an animation on a headless window draws one frame per frame_ms of time giv
     w.advance(32);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(9, app.frames); // at 80 (after the pause), 96 and 112
+}
+
+test "a wake builds a frame, once however many came" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        ui: *Ui,
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.events) |e| if (e == .close) return;
+            app.frames += 1;
+            // A background job finishing during the first frame.
+            if (app.frames == 1) for (0..3) |_| app.ui.wake();
+            const x: f32 = @floatFromInt(app.frames % 4);
+            try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{ .ui = &ui };
+    w.advance(80);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(2, app.frames);
 }
 
 test "frames say whether the window is focused, and a change of focus redraws" {

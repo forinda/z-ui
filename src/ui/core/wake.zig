@@ -1,0 +1,92 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Waking the frame loop from another thread: a background job that
+//! finished (a file loaded, lines counted, a search done) asks for a new
+//! frame with `Ui.wake`, and the loop, asleep in the window's `wait`,
+//! builds one.
+//!
+//! Two parts: an atomic flag the loop takes once per turn (`take`), and,
+//! on Linux, an eventfd the window's `wait` polls beside its compositor
+//! socket, so a sleeping loop wakes at once. Writing to an eventfd adds to
+//! its counter and never blocks for a long time; many wakes before the
+//! loop runs are one frame.
+//!
+//! Spec: https://man7.org/linux/man-pages/man2/eventfd.2.html
+// ponytail: the fd is Linux only; other platforms get the flag, taken at
+// the loop's next turn. Win32 (PostMessage) and Cocoa (an empty event)
+// wake their loops with the platform backends (M6).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+
+const Waker = @This();
+
+requested: std.atomic.Value(bool) = .init(false),
+/// Readable while a wake is pending (Linux); -1 elsewhere or when the
+/// eventfd couldn't be made.
+fd: i32 = -1,
+
+/// A waker with its eventfd (nonblocking, closed on exec). Without one
+/// (other platforms, or out of fds) wakes still count at the next turn.
+pub fn init() Waker {
+    if (builtin.os.tag != .linux) return .{};
+    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(rc) != .SUCCESS) {
+        std.log.scoped(.core).warn("no eventfd for wakes ({t}): they wait for the next event", .{linux.errno(rc)});
+        return .{};
+    }
+    return .{ .fd = @intCast(rc) };
+}
+
+pub fn deinit(w: *Waker) void {
+    if (w.fd >= 0) _ = linux.close(w.fd);
+    w.fd = -1;
+}
+
+/// Asks the loop for a new frame. Safe from any thread, any number of
+/// times; never blocks.
+pub fn wake(w: *Waker) void {
+    w.requested.store(true, .release);
+    if (w.fd >= 0) {
+        const one: u64 = 1;
+        // EAGAIN only when the counter is near 2^64: already pending.
+        _ = linux.write(w.fd, std.mem.asBytes(&one), 8);
+    }
+}
+
+/// Whether a wake came since the last `take`; clears it (and the fd).
+/// Loop thread only.
+pub fn take(w: *Waker) bool {
+    if (!w.requested.swap(false, .acq_rel)) return false;
+    if (w.fd >= 0) {
+        var n: u64 = undefined;
+        _ = linux.read(w.fd, std.mem.asBytes(&n), 8); // EAGAIN: already read
+    }
+    return true;
+}
+
+const testing = std.testing;
+
+fn readable(fd: i32, timeout_ms: i32) bool {
+    var p = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    return linux.poll(&p, 1, timeout_ms) == 1;
+}
+
+test "a wake from another thread makes the fd readable; taking it clears both" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var w: Waker = .init();
+    defer w.deinit();
+    try testing.expect(w.fd >= 0);
+    try testing.expect(!w.take());
+    try testing.expect(!readable(w.fd, 0));
+    const t = try std.Thread.spawn(.{}, wake, .{&w});
+    try testing.expect(readable(w.fd, 5000));
+    t.join();
+    w.wake(); // several wakes are one
+    try testing.expect(w.take());
+    try testing.expect(!w.take());
+    try testing.expect(!readable(w.fd, 0));
+}
