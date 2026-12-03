@@ -27,6 +27,9 @@ const log = std.log.scoped(.wayland);
 const trace = @import("trace.zig");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
+const data_device = @import("clipboard.zig");
+const Clipboard = data_device.Clipboard;
+const TextInput = @import("text_input.zig").TextInput;
 const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
@@ -160,6 +163,16 @@ buffers: [2]Buffer = .{ .{}, .{} },
 configured: bool = false,
 // ponytail: the first seat only; multi-seat setups are rare on desktops.
 seat: u32 = 0,
+/// Another fd `wait` watches (the debug server's): readable, it ends the
+/// wait. -1 for none.
+watch_fd: linux.fd_t = -1,
+/// Copy and paste (`setClipboard`, `readClipboard`).
+clipboard: Clipboard,
+/// Input methods (`setTextInput`; text and preedit events).
+text_input: TextInput = .{},
+/// Serial of the latest key or button press: setting the selection needs
+/// one, to show the user asked for it.
+input_serial: u32 = 0,
 /// Bound wl_seat version (wl_pointer has the same).
 seat_bound: u32 = 0,
 pointer: u32 = 0,
@@ -257,7 +270,7 @@ pub const default_height = 600;
 /// (closed by `close`, or here on error). Returns after the first
 /// configure has been acked, so `width`/`height` are known.
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!Window {
-    var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa) };
+    var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa), .clipboard = .init(gpa) };
     errdefer w.conn.close();
     errdefer w.keys.deinit();
     const c = &w.conn;
@@ -291,6 +304,14 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
         w.cursor_shape_manager = try w.bind(g, "wp_cursor_shape_manager_v1", 2);
         w.cursor_shape_bound = @min(g.version, 2);
     }
+    if (globals.data_device_manager) |g| if (w.seat != 0) {
+        const manager = try w.bind(g, "wl_data_device_manager", data_device.version);
+        try w.clipboard.start(c, manager, @min(g.version, data_device.version), w.seat);
+    };
+    if (globals.text_input_manager) |g| if (w.seat != 0) {
+        const manager = try w.bind(g, "zwp_text_input_manager_v3", 1);
+        try w.text_input.start(c, manager, w.seat);
+    };
 
     if (w.fractional_manager == 0 and w.compositor_bound < 6) {
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
@@ -322,6 +343,8 @@ pub fn close(w: *Window) void {
     const c = &w.conn;
     w.destroyPool();
     // Best effort: the compositor may already be gone.
+    w.clipboard.deinit(c);
+    w.text_input.deinit(c, w.keys.gpa);
     if (w.cursor_device != 0) c.request(w.cursor_device, op.cursor_shape_device_destroy, .{}) catch {};
     if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
@@ -381,6 +404,44 @@ pub fn setCursor(w: *Window, c: Cursor) Error!void {
     try w.applyCursor();
 }
 
+/// Puts `text` on the clipboard (the seat's selection), as of the latest
+/// key or button press.
+pub fn setClipboard(w: *Window, text: []const u8) Error!void {
+    try w.clipboard.copy(&w.conn, text, w.input_serial);
+}
+
+/// The clipboard's text, in a new allocation; null when it holds none.
+/// Blocks while another client writes it (up to 2 s at a time).
+pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return w.clipboard.paste(&w.conn, gpa);
+}
+
+/// Says which environment variables pick the Compose file
+/// (`XCOMPOSEFILE`, `HOME`, `LC_ALL`, `LC_CTYPE`, `LANG`); the strings
+/// must outlive the window. Without it, the en_US one is read.
+pub fn setComposeEnv(w: *Window, env: @import("compose.zig").Env) void {
+    w.keys.compose_env = env;
+}
+
+/// Says where the app's caret is (pixels), for input methods, or null
+/// when nothing takes text.
+pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
+    try w.text_input.set(&w.conn, area, @as(f32, @floatFromInt(w.scale120)) / 120.0);
+}
+
+/// Sets the window's title (xdg_toplevel.set_title), cut to
+/// `max_title` bytes at a UTF-8 boundary: one message holds 4 KiB.
+// ponytail: xdg-shell wants UTF-8; a title that isn't (a file name with
+// stray bytes) is sent as is.
+pub fn setTitle(w: *Window, title: []const u8) Error!void {
+    var n = @min(title.len, max_title);
+    while (n > 0 and n < title.len and title[n] & 0xc0 == 0x80) n -= 1;
+    try w.conn.request(w.toplevel, op.toplevel_set_title, .{title[0..n]});
+}
+
+/// Longest title sent.
+pub const max_title = 1024;
+
 /// Sends the wanted cursor, if the pointer is inside and the compositor
 /// takes shapes. Shapes newer than the bound version become `default`.
 fn applyCursor(w: *Window) Error!void {
@@ -439,10 +500,11 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             w.keys.leave(&w.events);
         },
         op.keyboard_key => {
-            _ = try r.uint(); // serial
+            const serial = try r.uint();
             _ = try r.uint(); // time
             const code = try r.uint();
             const state = try r.uint();
+            if (state == 1) w.input_serial = serial;
             // 1 pressed; 0 released (2, repeated, only from v10).
             w.keys.key(&w.events, code, state == 1, now());
         },
@@ -521,10 +583,11 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             w.events.push(.pointer_leave);
         },
         op.pointer_button => {
-            _ = try r.uint(); // serial
+            const serial = try r.uint();
             _ = try r.uint(); // time
             const code = try r.uint();
             const pressed = (try r.uint()) == 1;
+            if (pressed) w.input_serial = serial;
             w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale } });
         },
         op.pointer_axis => {
@@ -609,7 +672,10 @@ pub fn canDraw(w: *const Window) bool {
 // ponytail: only the Wayland socket is polled. Add an eventfd here when
 // other threads need to wake the loop (E5 redraw-request story).
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
-    var fds = [_]linux.pollfd{.{ .fd = w.conn.fd, .events = linux.POLL.IN }};
+    var fds = [_]linux.pollfd{
+        .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 },
+        .{ .fd = w.watch_fd, .events = linux.POLL.IN, .revents = 0 }, // -1: ignored by poll
+    };
     // A held key's next repeat cuts the wait short.
     var timeout: i32 = timeout_ms orelse -1;
     if (w.keys.timeout(now())) |ms| {
@@ -629,7 +695,7 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     const readable = fds[0].revents != 0;
     if (readable) try w.dispatch();
     const repeated = w.keys.tick(&w.events, now());
-    return readable or repeated;
+    return readable or repeated or fds[1].revents != 0;
 }
 
 /// Part of a buffer, in pixels.
@@ -762,6 +828,8 @@ const Globals = struct {
     viewporter: ?Global = null,
     seat: ?Global = null,
     cursor_shape_manager: ?Global = null,
+    data_device_manager: ?Global = null,
+    text_input_manager: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -809,6 +877,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wp_viewporter")) globals.viewporter = g;
         if (std.mem.eql(u8, interface, "wl_seat") and globals.seat == null) globals.seat = g;
         if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1")) globals.cursor_shape_manager = g;
+        if (std.mem.eql(u8, interface, "wl_data_device_manager")) globals.data_device_manager = g;
+        if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) globals.text_input_manager = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
@@ -849,6 +919,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.configure_uncommitted = true;
         w.configured = true;
         w.noteSize();
+    } else if (try w.clipboard.handle(&w.conn, obj, opcode, &r)) {
+        // a clipboard object's event: handled
+    } else if (try w.text_input.handle(&w.conn, w.keys.gpa, obj, opcode, &r, &w.events)) {
+        // the input method's: handled
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
         const caps = try r.uint();
         try w.seatKeyboard(caps & 2 != 0);
@@ -916,6 +990,18 @@ const Fake = struct {
     cursor_shape: u32 = 0,
     /// The wl_compositor version advertised.
     compositor_version: u32 = 7,
+    /// Advertise wl_data_device_manager (v3).
+    data_device: bool = false,
+    /// Advertise zwp_text_input_manager_v3.
+    text_input: bool = false,
+    text_input_manager: u32 = 0,
+    text_input_id: u32 = 0,
+    /// What a paste from another client gives (wl_data_offer.receive).
+    paste_text: []const u8 = "",
+    data_device_manager: u32 = 0,
+    data_device_id: u32 = 0,
+    /// The client's latest wl_data_source.
+    source: u32 = 0,
     log: [64][64]u8 = undefined,
     log_len: usize = 0,
     // Ids learned from the client's requests.
@@ -978,6 +1064,8 @@ const Fake = struct {
                 try f.server.request(registry, 0, .{ @as(u32, 2), "wl_output", 4 }); // ignored
                 if (f.seat_caps != 0) try f.server.request(registry, 0, .{ @as(u32, 7), "wl_seat", 9 });
                 if (f.cursor_shape != 0) try f.server.request(registry, 0, .{ @as(u32, 8), "wp_cursor_shape_manager_v1", f.cursor_shape });
+                if (f.data_device) try f.server.request(registry, 0, .{ @as(u32, 9), "wl_data_device_manager", 3 });
+                if (f.text_input) try f.server.request(registry, 0, .{ @as(u32, 10), "zwp_text_input_manager_v3", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
                 if (f.fractional_scale != 0) {
@@ -996,6 +1084,8 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "wl_shm")) f.shm = id;
                 if (std.mem.eql(u8, interface, "wp_fractional_scale_manager_v1")) f.fractional_manager = id;
                 if (std.mem.eql(u8, interface, "wp_viewporter")) f.viewporter = id;
+                if (std.mem.eql(u8, interface, "wl_data_device_manager")) f.data_device_manager = id;
+                if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) f.text_input_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
                     if (f.seat_caps != 0) try f.server.request(id, 0, .{f.seat_caps}); // capabilities
@@ -1016,6 +1106,16 @@ const Fake = struct {
                 f.pool_size = @intCast(try r.int());
                 if (f.pool_fd >= 0) _ = linux.close(f.pool_fd); // keep only the latest pool
                 f.pool_fd = f.server.takeFd().?;
+            } else if (obj == f.text_input_manager and opcode == 1) { // get_text_input(id, seat)
+                f.text_input_id = try r.uint();
+            } else if (obj == f.data_device_manager and opcode == 0) { // create_data_source(id)
+                f.source = try r.uint();
+            } else if (obj == f.data_device_manager and opcode == 1) { // get_data_device(id, seat)
+                f.data_device_id = try r.uint();
+            } else if (obj >= 0xff00_0000 and opcode == 1) { // wl_data_offer.receive(mime, fd)
+                const fd = f.server.takeFd().?;
+                _ = linux.write(fd, f.paste_text.ptr, f.paste_text.len);
+                _ = linux.close(fd);
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
                 f.configure_sent = true;
                 try f.configure(f.configure_size[0], f.configure_size[1], &.{}, 42);
@@ -1810,6 +1910,294 @@ test "state waits for a commit after a configure, until present" {
     try testing.expect(w.needsCommit());
     try w.present(try w.frame(), null);
     try testing.expect(!w.needsCommit());
+    w.close();
+    f.join();
+}
+
+test "setTitle sends xdg_toplevel.set_title" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try w.setTitle("● a.txt - swala");
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(9, w.toplevel, op.toplevel_set_title).?, w.toplevel, op.toplevel_set_title);
+    try testing.expectEqualStrings("● a.txt - swala", (try r.string()).?);
+}
+
+test "a title too long for one message is cut, at a UTF-8 boundary" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    var long: [8000]u8 = undefined;
+    for (&long, 0..) |*c, i| c.* = if (i % 3 == 0) 0xe2 else if (i % 3 == 1) 0x97 else 0x8f; // "●" × 2666
+    try w.setTitle(&long);
+    w.close();
+    f.join();
+    const r = try f.logged(f.find(9, w.toplevel, op.toplevel_set_title).?, w.toplevel, op.toplevel_set_title);
+    // The log keeps 64 bytes of each message: the length word says it all.
+    const len = std.mem.readInt(u32, r.msg[8..12], .native);
+    try testing.expectEqual(1023 + 1, len); // 341 "●" (1023 bytes), then the NUL
+}
+
+/// A window with a keyboard and a data device, its first key press
+/// (serial 55) handled.
+fn clipboardWindow(f: *Fake) !Window {
+    f.* = .{ .server = undefined, .client = undefined, .seat_caps = 2, .data_device = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    errdefer w.close();
+    var globals: Globals = .{};
+    try w.roundtrip(&globals); // capabilities handled: the keyboard exists
+    try f.server.request(w.keyboard, 3, .{ @as(u32, 55), @as(u32, 0), @as(u32, 30), @as(u32, 1) }); // key, serial 55
+    try w.roundtrip(&globals);
+    return w;
+}
+
+test "copying offers the text as the selection; a send writes it" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    try w.setClipboard("hello, clipboard");
+    var globals: Globals = .{};
+    try w.roundtrip(&globals); // the fake has seen everything
+    const i = f.find(0, f.data_device_id, 1).?; // wl_data_device.set_selection(source, serial)
+    var r = try f.logged(i, f.data_device_id, 1);
+    try testing.expectEqual(f.source, try r.uint());
+    try testing.expectEqual(55, try r.uint());
+    try testing.expect(f.find(0, f.source, 0) != null); // offer(mime)
+
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    defer _ = linux.close(p[0]);
+    try f.server.request(f.source, 1, .{ "text/plain;charset=utf-8", Connection.Fd{ .fd = p[1] } }); // send
+    _ = linux.close(p[1]);
+    try w.roundtrip(&globals);
+    var buf: [64]u8 = undefined;
+    const n = linux.read(p[0], &buf, buf.len);
+    try testing.expectEqualStrings("hello, clipboard", buf[0..n]);
+    // Our own selection pastes without a pipe.
+    const own = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(own);
+    try testing.expectEqualStrings("hello, clipboard", own);
+    w.close();
+    f.join();
+}
+
+test "pasting reads another client's selection through a pipe" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    f.paste_text = "from elsewhere";
+    const offer: u32 = 0xff00_0001;
+    try f.server.request(f.data_device_id, 0, .{offer}); // data_offer
+    try f.server.request(offer, 0, .{"image/png"}); // offer: not text
+    try f.server.request(offer, 0, .{"text/plain;charset=utf-8"});
+    try f.server.request(f.data_device_id, 5, .{offer}); // selection
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    const got = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("from elsewhere", got);
+
+    // The selection cleared: nothing to paste.
+    try f.server.request(f.data_device_id, 5, .{@as(u32, 0)});
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    w.close();
+    f.join();
+}
+
+test "a selection with no text, a cancelled source, and nonsense are no paste, never a crash" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    const offer: u32 = 0xff00_0002;
+    try f.server.request(f.data_device_id, 0, .{offer});
+    try f.server.request(offer, 0, .{"image/png"});
+    try f.server.request(f.data_device_id, 5, .{offer});
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+
+    try f.server.request(f.data_device_id, 5, .{@as(u32, 0xff00_0099)}); // never announced
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+
+    try w.setClipboard("mine");
+    try w.roundtrip(&globals);
+    try f.server.request(f.source, 1, .{"text/plain"}); // send without an fd
+    try f.server.request(f.source, 2, .{}); // cancelled: someone else copied
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    try testing.expect(f.find(0, f.source, 1) != null); // wl_data_source.destroy
+    w.close();
+    f.join();
+}
+
+test "a send for a source already replaced gets its fd closed, not the next one's" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    var globals: Globals = .{};
+    try w.setClipboard("first");
+    try w.roundtrip(&globals);
+    const old = f.source;
+    try w.setClipboard("second");
+    try w.roundtrip(&globals);
+    var p1: [2]linux.fd_t = undefined;
+    var p2: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p1, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    try testing.expectEqual(0, linux.pipe2(&p2, .{ .CLOEXEC = true, .NONBLOCK = true }));
+    defer _ = linux.close(p1[0]);
+    defer _ = linux.close(p2[0]);
+    try f.server.request(old, 1, .{ "text/plain", Connection.Fd{ .fd = p1[1] } }); // sent before it saw the destroy
+    try f.server.request(f.source, 1, .{ "text/plain", Connection.Fd{ .fd = p2[1] } });
+    _ = linux.close(p1[1]);
+    _ = linux.close(p2[1]);
+    try w.roundtrip(&globals);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqual(0, linux.read(p1[0], &buf, buf.len)); // closed, empty
+    const n = linux.read(p2[0], &buf, buf.len);
+    try testing.expectEqualStrings("second", buf[0..n]);
+    w.close();
+    f.join();
+}
+
+test "copying before any input keeps the text in the window: no selection without a serial" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 2, .data_device = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try w.setClipboard("early");
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, f.find(0, f.data_device_id, 1)); // no set_selection
+    const own = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(own);
+    try testing.expectEqualStrings("early", own);
+    w.close();
+    f.join();
+}
+
+/// A window with a keyboard and text input, its surface entered by the
+/// input method.
+fn imeWindow(f: *Fake) !Window {
+    f.* = .{ .server = undefined, .client = undefined, .seat_caps = 2, .text_input = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    errdefer w.close();
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try testing.expect(f.text_input_id != 0);
+    try f.server.request(f.text_input_id, 0, .{w.surface}); // enter
+    try w.roundtrip(&globals);
+    return w;
+}
+
+fn nextOf(w: *Window, comptime tag: std.meta.Tag(Event)) ?@FieldType(Event, @tagName(tag)) {
+    while (w.nextEvent()) |e| if (e == tag) return @field(e, @tagName(tag));
+    return null;
+}
+
+test "text input is enabled where the app types, at its caret, in logical coordinates" {
+    var f: Fake = undefined;
+    var w = try imeWindow(&f);
+    var globals: Globals = .{};
+    try w.setTextInput(null);
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, f.find(0, f.text_input_id, 1)); // not wanted: not enabled
+    try w.setTextInput(.{ .x = 20, .y = 40, .w = 2, .h = 16 });
+    try w.roundtrip(&globals);
+    const enable = f.find(0, f.text_input_id, 1).?;
+    var r = try f.logged(f.find(enable, f.text_input_id, 6).?, f.text_input_id, 6); // set_cursor_rectangle
+    try testing.expectEqual(20, try r.int());
+    try testing.expectEqual(40, try r.int());
+    try testing.expect(f.find(enable, f.text_input_id, 7) != null); // commit
+    try w.setTextInput(null);
+    try w.roundtrip(&globals);
+    try testing.expect(f.find(enable, f.text_input_id, 2) != null); // disable
+    w.close();
+    f.join();
+}
+
+test "an input method's preedit and committed text arrive as events on done" {
+    var f: Fake = undefined;
+    var w = try imeWindow(&f);
+    var globals: Globals = .{};
+    try w.setTextInput(.{ .x = 0, .y = 0, .w = 1, .h = 10 });
+    try w.roundtrip(&globals);
+    const ti = f.text_input_id;
+    try f.server.request(ti, 2, .{ "にほ", @as(i32, 6), @as(i32, 6) }); // preedit_string
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, nextOf(&w, .preedit)); // nothing before done
+    try f.server.request(ti, 5, .{@as(u32, 1)}); // done
+    try w.roundtrip(&globals);
+    const p = nextOf(&w, .preedit).?;
+    try testing.expectEqualStrings("にほ", p.slice());
+    try testing.expectEqual(6, p.cursor.?);
+
+    try f.server.request(ti, 3, .{"日本語の文章を入力するとこうなります"}); // commit_string, 54 bytes
+    try f.server.request(ti, 5, .{@as(u32, 1)}); // done, preedit not sent: cleared
+    try w.roundtrip(&globals);
+    try testing.expectEqual(0, nextOf(&w, .preedit).?.len); // the preedit goes first
+    try testing.expectEqualStrings("日本語の文章を入力す", nextOf(&w, .text).?.slice());
+    try testing.expectEqualStrings("るとこうなります", nextOf(&w, .text).?.slice());
+
+    // Malformed: a caret outside the text is hidden, a null string clears.
+    try f.server.request(ti, 2, .{ "x", @as(i32, -5), @as(i32, 99) });
+    try f.server.request(ti, 5, .{@as(u32, 1)});
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, nextOf(&w, .preedit).?.cursor);
+    w.close();
+    f.join();
+}
+
+test "leaving and entering again re-enables text input" {
+    var f: Fake = undefined;
+    var w = try imeWindow(&f);
+    var globals: Globals = .{};
+    try w.setTextInput(.{ .x = 0, .y = 0, .w = 1, .h = 10 });
+    try w.roundtrip(&globals);
+    const first = f.find(0, f.text_input_id, 1).?;
+    try f.server.request(f.text_input_id, 1, .{w.surface}); // leave
+    try f.server.request(f.text_input_id, 0, .{w.surface}); // enter
+    try w.roundtrip(&globals); // handles enter: enable goes out after this sync
+    try w.roundtrip(&globals); // the fake has seen it
+    try testing.expect(f.find(first + 1, f.text_input_id, 1) != null); // enabled again
+    w.close();
+    f.join();
+}
+
+test "an input method batch that changes nothing queues nothing; a second commit replaces the first" {
+    var f: Fake = undefined;
+    var w = try imeWindow(&f);
+    var globals: Globals = .{};
+    try w.setTextInput(.{ .x = 0, .y = 0, .w = 1, .h = 10 });
+    try w.roundtrip(&globals);
+    const ti = f.text_input_id;
+    while (w.nextEvent()) |_| {} // the window's own (resize...)
+    try f.server.request(ti, 5, .{@as(u32, 1)}); // an empty done
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, w.nextEvent());
+    try f.server.request(ti, 3, .{"first"});
+    try f.server.request(ti, 3, .{"second"});
+    try f.server.request(ti, 5, .{@as(u32, 1)});
+    try w.roundtrip(&globals);
+    try testing.expectEqualStrings("second", nextOf(&w, .text).?.slice());
+    try testing.expectEqual(null, w.nextEvent());
+    w.close();
+    f.join();
+}
+
+test "wait wakes when the watched fd is readable (a debug request)" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    defer _ = linux.close(p[0]);
+    defer _ = linux.close(p[1]);
+    w.watch_fd = p[0];
+    try testing.expect(!try w.wait(0)); // nothing yet
+    _ = linux.write(p[1], "x", 1);
+    try testing.expect(try w.wait(1000));
     w.close();
     f.join();
 }

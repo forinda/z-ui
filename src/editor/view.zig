@@ -13,6 +13,8 @@ const lines = @import("lines.zig");
 const Rope = @import("rope.zig").Rope;
 const Editor = @import("Editor.zig");
 const Buffer = Editor.Buffer;
+const Document = @import("Document.zig");
+const Keymap = @import("keymap.zig").Keymap;
 const log = std.log.scoped(.swala);
 
 pub const theme = struct {
@@ -23,6 +25,9 @@ pub const theme = struct {
     const caret = zui.Color.hex(0xf5e0dc);
     const selection = zui.Color.hex(0x45475a);
     const selection_unfocused = zui.Color.hex(0x313244);
+    /// Underline of text an input method is composing.
+    const preedit = zui.Color.hex(0x89b4fa);
+    const preedit_back = zui.Color.hex(0x1e1e2e);
     const scrollbar: zui.Scroll.BarStyle = .{
         .track = .hexa(0x00000000),
         .thumb = .hexa(0x6c708660),
@@ -37,7 +42,12 @@ pub const View = struct {
     /// Fallback chain, primary first; line metrics come from the primary.
     faces: []const zui.text.Face,
     editor: *Editor,
+    /// The file `editor` edits, if any: Ctrl+S saves it, and the window
+    /// title names it (with `●` when modified).
+    document: ?*Document = null,
     lines: lines.Lines,
+    /// What keys do: `Keymap.default` to start with.
+    keymap: Keymap,
     /// Columns of the widest line, for the horizontal scroll range: of
     /// the whole text when it is small enough to measure, otherwise of
     /// the lines shown so far (the range grows as wider lines show).
@@ -49,6 +59,8 @@ pub const View = struct {
     /// Modifiers held, followed through key events: clicks need them
     /// (Alt adds a cursor, Shift extends).
     mods: zui.Mods = .{},
+    /// What an input method is composing, shown at the first caret.
+    preedit: zui.Event.Preedit = .{},
     /// Where the selection being dragged started, while the left button
     /// is held on the text.
     // ponytail: an offset, not an anchor: an edit during a drag (another
@@ -85,7 +97,11 @@ pub const View = struct {
     pub fn init(gpa: std.mem.Allocator, faces: []const zui.text.Face, editor: *Editor) !View {
         const text = &editor.buffer.text;
         const widest = if (text.len() <= measured) try lines.widest(gpa, text) else 0;
-        return .{ .faces = faces, .editor = editor, .lines = .init(text), .widest = widest };
+        return .{ .faces = faces, .editor = editor, .lines = .init(text), .keymap = try .default(gpa), .widest = widest };
+    }
+
+    pub fn deinit(v: *View) void {
+        v.keymap.deinit();
     }
 
     pub fn build(v: *View, f: *zui.Ui.Frame) !void {
@@ -106,24 +122,62 @@ pub const View = struct {
         // Modifiers as they were when the left button went down, in event
         // order (Alt can be released in the same frame as the click).
         var press_mods = v.mods;
-        for (f.events) |e| switch (e) {
-            .key => |k| {
-                v.trackMods(k);
-                if (k.pressed) if (keyCommand(k)) |cmd| {
-                    try v.run(cmd);
+        // A key the keymap took (an action, or part of a chord) types
+        // nothing: its text event, right after it, is dropped. Text with
+        // no key right before it (an input method's) always types.
+        var took = false;
+        for (f.events) |e| {
+            const drop_text = took;
+            took = false;
+            switch (e) {
+                .key => |k| {
+                    v.trackMods(k);
+                    if (k.pressed) switch (v.keymap.press(k)) {
+                        .action => |a| {
+                            took = true;
+                            switch (a) {
+                                .command => |cmd| {
+                                    try v.run(cmd);
+                                    moved = true;
+                                },
+                                .save => if (!k.repeat) v.save(), // holding Ctrl+S saves once
+                                .copy => try v.copy(f, false),
+                                .cut => {
+                                    try v.copy(f, true);
+                                    moved = true;
+                                },
+                                .paste => if (try f.paste()) |text| {
+                                    try v.run(.{ .insert = .{ .text = text } });
+                                    moved = true;
+                                },
+                            }
+                        },
+                        .pending => took = true,
+                        .none => {},
+                    };
+                },
+                .text => |t| {
+                    if (drop_text) continue;
+                    try v.run(.{ .insert = .{ .text = t.slice() } });
                     moved = true;
-                };
-            },
-            .text => |t| {
-                try v.run(.{ .insert = .{ .text = t.slice() } });
-                moved = true;
-            },
-            .keyboard_leave => v.mods = .{},
-            .pointer_button => |p| if (p.pressed and p.button == .left) {
-                press_mods = v.mods;
-            },
-            else => {},
-        };
+                },
+                .preedit => |p| if (!std.meta.eql(p, v.preedit)) {
+                    v.preedit = p;
+                    moved = true; // composing shows the caret
+                },
+                .keyboard_leave => {
+                    v.mods = .{};
+                    v.preedit = .{};
+                    v.keymap.reset(); // a chord doesn't wait across focus changes
+                },
+                .pointer_button => |p| if (p.pressed and p.button == .left) {
+                    press_mods = v.mods;
+                },
+                else => {},
+            }
+        }
+
+        if (v.document) |d| f.title = try d.title(try f.arena.alloc(u8, d.path.len + 32));
 
         // Until a big file's lines are counted, the count and line starts
         // are estimates; frames keep coming so the numbers show once
@@ -277,17 +331,43 @@ pub const View = struct {
                 const head = sel.caret(b, k);
                 if (head < start or head > end) continue;
                 const c = colIn(line, whole, start, head, visible_columns);
-                try f.add(.{ .rect = .{
-                    .rect = .{ .x = @round(text_x + @as(f32, @floatFromInt(c)) * digit), .y = line_top, .w = caret_w, .h = line_h },
-                    .color = theme.caret,
-                } });
+                const at_caret: zui.DrawList.Rect = .{ .x = @round(text_x + @as(f32, @floatFromInt(c)) * digit), .y = line_top, .w = caret_w, .h = line_h };
+                if (k == 0) {
+                    // Input methods open their candidates by the first caret.
+                    f.text_area = .{ .x = at_caret.x, .y = at_caret.y, .w = at_caret.w, .h = at_caret.h };
+                    if (v.preedit.len > 0) {
+                        try v.drawPreedit(f, at_caret, baseline, size, caret_w);
+                        continue;
+                    }
+                }
+                try f.add(.{ .rect = .{ .rect = at_caret, .color = theme.caret } });
             };
             at = next;
         }
+        // The first caret scrolled out of view still takes text: input
+        // methods stay on, their window at the view's top.
+        if (f.focused and f.text_area == null) f.text_area = .{ .x = text_view.x, .y = text_view.y, .w = caret_w, .h = line_h };
         try scroll.end(f);
         try scroll.bars(f, text_id, bounds, theme.scrollbar);
         f.endNode(); // document
         f.endNode(); // window
+    }
+
+    /// Draws the text an input method is composing at `caret`, over the
+    /// text after it, underlined, with its own caret.
+    // ponytail: drawn over the line, not pushing the rest of it aside.
+    fn drawPreedit(v: *const View, f: *zui.Ui.Frame, caret: zui.DrawList.Rect, baseline: f32, size: f32, caret_w: f32) !void {
+        const text = v.preedit.slice();
+        const r = try f.textRun(v.faces, text, size);
+        const w = @ceil(r.width);
+        const thick = @max(1, @round(caret_w / 2));
+        try f.add(.{ .rect = .{ .rect = .{ .x = caret.x, .y = caret.y, .w = w, .h = caret.h }, .color = theme.preedit_back } });
+        try zui.run.draw(&f.list, f.arena, r, caret.x, baseline, theme.text);
+        try f.add(.{ .rect = .{ .rect = .{ .x = caret.x, .y = caret.y + caret.h - thick, .w = w, .h = thick }, .color = theme.preedit } });
+        if (v.preedit.cursor) |c| {
+            const x = caret.x + zui.hit.caretX(r, text, c);
+            try f.add(.{ .rect = .{ .rect = .{ .x = @round(x), .y = caret.y, .w = caret_w, .h = caret.h }, .color = theme.caret } });
+        }
     }
 
     /// Runs `cmd` as the local user. An undo or redo over text someone
@@ -296,6 +376,29 @@ pub const View = struct {
         v.editor.run(Buffer.local, cmd) catch |err| switch (err) {
             error.Conflict => log.info("{t}: someone else changed that text since; skipped", .{cmd}),
             else => |e| return e,
+        };
+    }
+
+    /// Saves the document, if any. A failure is logged and leaves the
+    /// text modified (the title says so).
+    // ponytail: errors go to the log until swala has a status bar.
+    /// Puts the selected text on the clipboard; with `cut`, deletes it
+    /// (carets stay as they are). Nothing selected copies nothing.
+    // ponytail: no selection copies nothing; editors often copy the line
+    // then. Pasting puts all of the text at every cursor, not one line
+    // per cursor.
+    fn copy(v: *View, f: *zui.Ui.Frame, cut: bool) !void {
+        const text = try v.editor.selectedText(Editor.Buffer.local, f.arena);
+        if (text.len == 0) return;
+        try f.copy(text);
+        if (cut) try v.run(.{ .insert = .{ .text = "" } });
+    }
+
+    fn save(v: *View) void {
+        const d = v.document orelse return;
+        d.save() catch |err| switch (err) {
+            error.ChangedOnDisk => log.warn("{s} changed on disk since it was opened; not saved", .{d.path}),
+            else => log.err("saving {s}: {t}", .{ d.path, err }),
         };
     }
 
@@ -409,30 +512,6 @@ fn colIn(line: []const u8, whole: bool, start: usize, off: usize, visible_column
     return @min(col, visible_columns + 1);
 }
 
-/// The command a key press runs, or null.
-// ponytail: a fixed table; #66 makes bindings configurable.
-fn keyCommand(k: zui.Event.Key) ?Editor.Command {
-    const m = k.mods;
-    const extend = m.shift;
-    return switch (k.key) {
-        .left => .{ .move = .{ .motion = if (m.ctrl) .word_left else .left, .extend = extend } },
-        .right => .{ .move = .{ .motion = if (m.ctrl) .word_right else .right, .extend = extend } },
-        .up => if (m.ctrl and m.alt) .{ .add_cursor = .{ .up = true } } else .{ .move = .{ .motion = .up, .extend = extend } },
-        .down => if (m.ctrl and m.alt) .{ .add_cursor = .{} } else .{ .move = .{ .motion = .down, .extend = extend } },
-        .home => .{ .move = .{ .motion = if (m.ctrl) .doc_start else .line_start, .extend = extend } },
-        .end => .{ .move = .{ .motion = if (m.ctrl) .doc_end else .line_end, .extend = extend } },
-        .backspace => .{ .delete = .{} },
-        .delete => .{ .delete = .{ .forward = true } },
-        .enter => .{ .insert = .{ .text = "\n" } },
-        .tab => if (m.ctrl or m.alt) null else .{ .insert = .{ .text = "\t" } },
-        .escape => .{ .collapse = .{} },
-        .a => if (m.ctrl) .{ .select_all = .{} } else null,
-        .z => if (m.ctrl) (if (m.shift) .{ .redo = .{} } else .{ .undo = .{} }) else null,
-        .y => if (m.ctrl) .{ .redo = .{} } else null,
-        else => null,
-    };
-}
-
 fn isAscii(text: []const u8) bool {
     for (text) |c| if (c >= 0x80) return false;
     return true;
@@ -446,6 +525,7 @@ test "tabs stop at whole columns, whatever the fractional start" {
     var editor = try Editor.init(std.testing.allocator, "");
     defer editor.deinit();
     var view = try View.init(std.testing.allocator, &faces, &editor);
+    defer view.deinit();
     const digit = zui.text.width(&faces, "0", 14);
     // Sweep many fractional starts: float tab stops misplace a tab only
     // at a few of them (#48 review: 23 in 20 000).
@@ -468,6 +548,7 @@ test "only the visible columns of a long line are drawn" {
     var editor = try Editor.init(std.testing.allocator, "");
     defer editor.deinit();
     var view = try View.init(std.testing.allocator, &faces, &editor);
+    defer view.deinit();
     const digit = zui.text.width(&faces, "0", 14);
     var line: [10_000]u8 = undefined;
     for (&line, 0..) |*c, i| c.* = '0' + @as(u8, @intCast(i % 10));
@@ -484,7 +565,7 @@ test "only the visible columns of a long line are drawn" {
 fn testView(ui: *zui.Ui, font: *const zui.Font, faces: *[1]zui.text.Face) !View {
     faces.* = .{.{ .font = font, .id = try ui.glyphs.addFont(font.*) }};
     // Only drawLine is used: no editor, no lines.
-    return .{ .faces = faces, .editor = undefined, .lines = undefined, .widest = 0 };
+    return .{ .faces = faces, .editor = undefined, .lines = undefined, .keymap = undefined, .widest = 0 };
 }
 
 /// x of every glyph drawLine emits.
@@ -593,6 +674,7 @@ test "swala runs headless: draws a file, and a scroll moves it" {
     var editor = try Editor.init(gpa, "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMM" ++ newlines);
     defer editor.deinit();
     var view = try View.init(gpa, &faces, &editor);
+    defer view.deinit();
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
     try ui.run(std.testing.io, &w, &view, View.build);
@@ -629,6 +711,7 @@ test "swala describes itself: window, line numbers, and which lines the text sho
     var editor = try Editor.init(gpa, "fn main() {}" ++ newlines);
     defer editor.deinit();
     var view = try View.init(gpa, &faces, &editor);
+    defer view.deinit();
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
     try ui.run(std.testing.io, &w, &view, View.build);
@@ -664,6 +747,7 @@ test "before a big file's lines are counted, swala scrolls by estimate and shows
     defer editor.deinit();
     @import("rope.zig").forgetCounts(&editor.buffer.text);
     var view = try View.init(gpa, &faces, &editor);
+    defer view.deinit();
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
     try ui.run(std.testing.io, &w, &view, View.build);
@@ -707,6 +791,7 @@ const Harness = struct {
 
     fn deinit(h: *Harness) void {
         h.w.close();
+        h.view.deinit();
         h.editor.deinit();
         h.ui.deinit();
     }
@@ -886,4 +971,149 @@ test "before lines are counted, a click lands on the line drawn under it" {
     h.w.advance(16);
     try h.frame();
     try std.testing.expectEqual(.{ 105, 105 }, h.range(0)); // line 3: "M"×100, "\nx", "\nx", "\n" → 105
+}
+
+test "Ctrl+C copies the selection, Ctrl+X cuts it, Ctrl+V pastes" {
+    var h: Harness = undefined;
+    try h.init("hello world");
+    defer h.deinit();
+    const ctrl: zui.Mods = .{ .ctrl = true };
+    h.key(.end, .{ .shift = true }); // select all of it, from the start
+    // A key's text comes right after it: dropped, as the keymap took it.
+    h.w.inject(.{ .key = .{ .key = .c, .code = 0, .mods = ctrl, .pressed = true } });
+    h.w.inject(.{ .text = .init("c") });
+    h.w.inject(.{ .key = .{ .key = .c, .code = 0, .mods = ctrl, .pressed = false } });
+    try h.frame();
+    try std.testing.expectEqualStrings("hello world", h.w.clipboard().?);
+
+    try h.editor.run(Editor.Buffer.local, .{ .select = .{ .tail = 0, .head = 5 } });
+    h.key(.x, ctrl);
+    try h.frame();
+    try std.testing.expectEqualStrings("hello", h.w.clipboard().?);
+    var got = try h.contents();
+    try std.testing.expectEqualStrings(" world", got);
+    std.testing.allocator.free(got);
+
+    h.key(.end, .{});
+    h.key(.v, ctrl);
+    try h.frame();
+    got = try h.contents();
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(" worldhello", got);
+
+    // Cutting with nothing selected leaves the text alone.
+    h.key(.x, ctrl);
+    try h.frame();
+    const same = try h.contents();
+    defer std.testing.allocator.free(same);
+    try std.testing.expectEqualStrings(" worldhello", same);
+    try std.testing.expectEqualStrings("hello", h.w.clipboard().?);
+}
+
+test "a click at the text's right edge, under the overlay scrollbar's track, places the caret" {
+    var h: Harness = undefined;
+    var text: [40 * 6]u8 = undefined;
+    for (0..40) |i| @memcpy(text[i * 6 ..][0..6], "abcde\n"); // 40 lines: a vertical bar
+    try h.init(&text);
+    defer h.deinit();
+    const p = h.at(2, 0);
+    const top = h.view.geometry.line0_y;
+    const edge: f32 = @floatFromInt(h.w.reported_size.width - 3);
+    h.w.inject(.{ .pointer_motion = .{ .x = edge, .y = p.y } });
+    h.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = edge, .y = p.y } });
+    h.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = edge, .y = p.y } });
+    try h.frame();
+    try std.testing.expectEqual(.{ 2 * 6 + 5, 2 * 6 + 5 }, h.range(0)); // the end of line 2
+    try std.testing.expectEqual(top, h.view.geometry.line0_y); // not scrolled
+}
+
+test "an input method sees the caret and shows what it composes there" {
+    var h: Harness = undefined;
+    try h.init("ab");
+    defer h.deinit();
+    h.key(.right, .{});
+    try h.frame();
+    const area = h.w.text_area.?;
+    try std.testing.expectEqual(@round(h.at(0, 1).x), area.x);
+    try std.testing.expect(!h.shows(theme.preedit));
+
+    h.w.inject(.{ .preedit = .init("にほ", 6) });
+    try h.frame();
+    try std.testing.expect(h.shows(theme.preedit));
+    const text = try h.contents();
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("ab", text); // composing types nothing
+
+    // A key the keymap takes, then the input method's commit: it types.
+    h.w.inject(.{ .key = .{ .key = .s, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    h.w.inject(.{ .preedit = .{} });
+    h.w.inject(.{ .text = .init("日本") });
+    h.w.inject(.{ .key = .{ .key = .s, .code = 0, .mods = .{ .ctrl = true }, .pressed = false } });
+    try h.frame();
+    try std.testing.expect(!h.shows(theme.preedit));
+    const typed = try h.contents();
+    defer std.testing.allocator.free(typed);
+    try std.testing.expectEqualStrings("a日本b", typed);
+}
+
+test "the input method stays on with the caret scrolled away, and an unchanged preedit doesn't scroll back" {
+    var h: Harness = undefined;
+    var text: [40 * 6]u8 = undefined;
+    for (0..40) |i| @memcpy(text[i * 6 ..][0..6], "abcde\n");
+    try h.init(&text);
+    defer h.deinit();
+    h.w.inject(.{ .pointer_enter = .{ .x = 100, .y = 50 } });
+    h.w.inject(.{ .scroll = .{ .x = 0, .y = 400 } });
+    try h.frame();
+    const top = h.view.geometry.line0_y;
+    try std.testing.expect(top < 0); // scrolled: the caret on line 0 is off-screen
+    try std.testing.expect(h.w.text_area != null);
+    h.w.inject(.{ .preedit = .{} });
+    try h.frame();
+    try std.testing.expectEqual(top, h.view.geometry.line0_y);
+}
+
+test "Ctrl+S saves the document; the title shows when it is modified" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "hi" });
+    var doc = try Document.open(gpa, std.testing.io, tmp.dir, "a.txt");
+    defer doc.deinit();
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    var view = try View.init(gpa, &faces, &doc.editor);
+    defer view.deinit();
+    view.document = &doc;
+    var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+    defer w.close();
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expectEqualStrings("a.txt - swala", w.title());
+
+    w.inject(.{ .text = .init("!") });
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expectEqualStrings("● a.txt - swala", w.title());
+
+    w.inject(.{ .key = .{ .key = .s, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expectEqualStrings("a.txt - swala", w.title());
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("!hi", try tmp.dir.readFile(std.testing.io, "a.txt", &buf));
+}
+
+test "keys go through the keymap: a chord runs, and its keys type nothing" {
+    var h: Harness = undefined;
+    try h.init("abc");
+    defer h.deinit();
+    try h.view.keymap.bind("ctrl+k x", .{ .command = .{ .move = .{ .motion = .doc_end } } });
+    h.w.inject(.{ .key = .{ .key = .k, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    h.w.inject(.{ .key = .{ .key = .x, .code = 0, .pressed = true } });
+    h.w.inject(.{ .text = .init("x") });
+    try h.frame();
+    const t = try h.contents();
+    defer std.testing.allocator.free(t);
+    try std.testing.expectEqualStrings("abc", t);
+    try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
 }
