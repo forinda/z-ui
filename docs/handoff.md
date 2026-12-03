@@ -1,8 +1,8 @@
 # Handoff
 
 Where the project stands and how to pick it up. Updated 2026-12-03, when M1 closed.
-Read [AGENTS.md](../AGENTS.md), [design.md](design.md), [roadmap.md](roadmap.md) and
-[how-it-works/](how-it-works/README.md) first; this file covers what they don't: current state, open threads, and the
+Read [AGENTS.md](../AGENTS.md), [Design](https://forinda.github.io/z-ui-website/design), [Roadmap](https://forinda.github.io/z-ui-website/design/roadmap) and
+[How it works](https://forinda.github.io/z-ui-website/how-it-works) first; this file covers what they don't: current state, open threads, and the
 things that bit us.
 
 ## State

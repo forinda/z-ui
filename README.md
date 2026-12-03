@@ -26,7 +26,7 @@ Everything is written in Zig and talks directly to the OS:
 ## Layout
 
 ```
-docs/       design (with background research) and roadmap
+docs/       pointer to the website (docs live there), handoff notes
 src/ui/     zui framework (never imports editor code)
 src/editor/ swala, the editor app
 ```
@@ -43,8 +43,13 @@ zig build docs   # API docs into zig-out/docs (once E0 lands)
 
 ## Docs
 
-- [Design](docs/design.md)
-- [Roadmap](docs/roadmap.md)
+The docs live on the website, https://forinda.github.io/z-ui-website/:
+
+- [Getting started](https://forinda.github.io/z-ui-website/guide/getting-started)
+- [Design](https://forinda.github.io/z-ui-website/design)
+- [Roadmap](https://forinda.github.io/z-ui-website/design/roadmap)
+- [Features](https://forinda.github.io/z-ui-website/design/features): what is built and what is still missing
+- [How it works](https://forinda.github.io/z-ui-website/how-it-works)
 - [Contributing](CONTRIBUTING.md)
 - [Agent and code rules](AGENTS.md)
 - [Security policy](SECURITY.md)

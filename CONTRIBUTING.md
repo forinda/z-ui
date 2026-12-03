@@ -3,7 +3,8 @@
 Thanks for helping. z-ui is a young project built from scratch on purpose: the point is to understand every layer,
 from the Wayland socket to the font rasterizer. The most useful contributions right now are stories from the
 [milestones](https://github.com/forinda/z-ui/milestones), bug reports with a small reproduction, and feedback on the
-design in [docs/design.md](docs/design.md).
+design on the website: [Design](https://forinda.github.io/z-ui-website/design). All docs live there
+([Writing docs](https://forinda.github.io/z-ui-website/guide/writing-docs)).
 
 ## Before you start
 
@@ -35,7 +36,7 @@ zig fmt src tools build.zig
 | `src/ui/core/` | frame loop: per-frame arena, draw list, render, present |
 | `tools/` | generators for Unicode tables |
 | `src/editor/` | swala, the editor built on zui; moves to its own repo once ready |
-| `docs/` | `design.md` (decisions, why, background and references), `roadmap.md` (epics and milestones), `how-it-works/` (one note per layer) |
+| `docs/` | `README.md`: points to the website (https://forinda.github.io/z-ui-website/), where design, roadmap, features and the how-it-works notes live |
 
 [AGENTS.md](AGENTS.md) has the full layout and the rules the code follows. They apply to people as much as to AI tools.
 
@@ -110,7 +111,7 @@ an OS feature are gated in `src/ui/root.zig`; everything else runs on Linux, Win
 - [ ] Tests added or updated, and `zig build test` passes
 - [ ] `zig fmt --check src tools build.zig` is clean
 - [ ] Public declarations have `///` doc comments; new files have a `//!` header and the MPL header
-- [ ] Docs updated if a design decision changed (`docs/design.md`, README)
+- [ ] Docs updated on the website if behavior or a design decision changed: linked z-ui-website PR
 
 ## License
 

@@ -23,7 +23,7 @@
 //! Sizes are in pixels, like the draw list (multiply logical sizes by
 //! `Frame.scale`).
 //!
-//! How it works: docs/how-it-works/text-and-frames.md ("Boxes").
+//! How it works: https://forinda.github.io/z-ui-website/how-it-works/text-and-frames ("Boxes").
 
 // ponytail: no wrapping onto a next line, no percentages, and heights
 // don't depend on widths (no text that reflows): add a pass between the

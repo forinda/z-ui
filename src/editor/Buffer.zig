@@ -4,7 +4,7 @@
 
 //! A text buffer: a rope plus the log of every change made to it.
 //!
-//! Changes are operations, not mutations (design.md, "AI agents and
+//! Changes are operations, not mutations (the Design page, "AI agents and
 //! collaboration"). `edit` takes a set of replacements, one per cursor,
 //! from one author, and records each as an `Op`: who made it, an id
 //! (replica + Lamport clock) that orders it among every replica's ops,

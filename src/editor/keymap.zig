@@ -4,7 +4,7 @@
 
 //! Key bindings: key strokes, alone or in chords ("ctrl+k ctrl+c"), bound
 //! to actions. An action is an `Editor.Command` (the named commands every
-//! caller uses, design.md) or something the app does around the editor
+//! caller uses, the Design page) or something the app does around the editor
 //! (save, copy, cut, paste). `Keymap.press` follows a chord across key presses.
 
 const std = @import("std");

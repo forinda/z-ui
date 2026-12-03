@@ -6,7 +6,7 @@
 //! (pointer, keys, text, resize, close) into one `Event` type, and puts it
 //! in its window's `Queue`. Events injected by tests or the debug server go
 //! into the same queue, so the UI can't tell them apart from real input.
-//! See docs/design.md, "Input as data".
+//! See https://forinda.github.io/z-ui-website/design ("Input as data").
 //!
 //! Positions and sizes are in pixels, like the draw list: a backend
 //! multiplies the OS's logical coordinates by the window scale.
