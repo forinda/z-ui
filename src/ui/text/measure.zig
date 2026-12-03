@@ -111,3 +111,34 @@ test "draw places one glyph command per code point and returns the pen" {
         try testing.expectEqual(7, c.glyph.font);
     }
 }
+
+test "golden: bundled fonts drawn through the software renderer" {
+    const bundled = @import("../font/bundled.zig");
+    const Bitmap = @import("../render/Bitmap.zig");
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const software = @import("../render/software.zig");
+    const golden = @import("../render/golden.zig");
+
+    const w = 240;
+    const h = 52;
+    var px: [w * h]u32 = @splat(0xff1e1e2e);
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    const mono = try Font.parse(bundled.mono);
+    const sans = try Font.parse(bundled.sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const mono_id = try cache.addFont(mono);
+    const sans_id = try cache.addFont(sans);
+
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    const fg = Color.hex(0xcdd6f4);
+    _ = try draw(&list, testing.allocator, &mono, mono_id, "fn main() -> {0x1f} != []", 4, 18, 14, fg);
+    _ = try draw(&list, testing.allocator, &sans, sans_id, "The quick brown fox, ÆØÅ ß €", 4, 42, 15, fg);
+
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+    try golden.expectMatches(b, "text_bundled_fonts");
+}

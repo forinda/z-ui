@@ -10,16 +10,6 @@
 const std = @import("std");
 const zui = @import("zui");
 
-/// Monospace fonts tried in order until #36 bundles one. $SWALA_FONT
-/// overrides.
-const font_paths = [_][]const u8{
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-};
-
 const theme = struct {
     const background = zui.Color.hex(0x1e1e2e);
     const gutter = zui.Color.hex(0x181825);
@@ -98,9 +88,13 @@ pub fn main(init: std.process.Init) !void {
     };
     defer gpa.free(source);
 
-    const font_data = try loadFont(gpa, io, env.get("SWALA_FONT"));
-    defer gpa.free(font_data);
-    const font = try zui.Font.parse(font_data);
+    // The bundled mono font unless $SWALA_FONT names a .ttf file.
+    const font_file: ?[]u8 = if (env.get("SWALA_FONT")) |p| std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(64 << 20)) catch |e| {
+        std.debug.print("swala: cannot read font {s}: {s}\n", .{ p, @errorName(e) });
+        std.process.exit(1);
+    } else null;
+    defer if (font_file) |f| gpa.free(f);
+    const font = try zui.Font.parse(font_file orelse zui.fonts.mono);
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
@@ -113,13 +107,4 @@ pub fn main(init: std.process.Init) !void {
     var window = try zui.wayland.Window.open(try zui.wayland.Connection.connect(socket), title);
     defer window.close();
     try ui.run(&window, &view, View.build);
-}
-
-fn loadFont(gpa: std.mem.Allocator, io: std.Io, override: ?[]const u8) ![]u8 {
-    if (override) |p| return std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(64 << 20));
-    for (font_paths) |p| {
-        return std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(64 << 20)) catch continue;
-    }
-    std.debug.print("swala: no monospace font found; set SWALA_FONT to a .ttf file\n", .{});
-    std.process.exit(1);
 }
