@@ -5,13 +5,13 @@
 //! Virtualized lines: what swala needs to draw only the visible part of
 //! a file, however big. `Lines` indexes where each line starts, so the
 //! first visible line is found without walking the file; `visible` turns
-//! a scroll offset into a range of lines; `skipColumns` finds where the
-//! first visible column of a long line starts.
+//! a scroll offset into a range of lines.
 //!
-//! Columns count code points, with tabs to the next multiple of
-//! `tab_width` (the same rule as drawing).
+//! Columns count code points as zui's UTF-8 decoder sees them (one per
+//! malformed subpart too), with tabs to the next multiple of `tab_width`.
 
 const std = @import("std");
+const utf8 = @import("zui").utf8;
 
 pub const tab_width = 4;
 
@@ -22,7 +22,10 @@ pub const Lines = struct {
 
     /// Indexes `source` (at most 4 GiB).
     pub fn init(gpa: std.mem.Allocator, source: []const u8) error{OutOfMemory}!Lines {
-        std.debug.assert(source.len <= std.math.maxInt(u32));
+        // swala reads at most 64 MiB, far below this.
+        // ponytail: 4 bytes per line; a 64 MiB file of newlines makes a
+        // 256 MiB index. Index in blocks if huge files matter.
+        std.debug.assert(source.len < std.math.maxInt(u32));
         const starts = try gpa.alloc(u32, std.mem.count(u8, source, "\n") + 1);
         starts[0] = 0;
         var n: usize = 1;
@@ -61,46 +64,23 @@ pub const Lines = struct {
 /// Lines [first, end).
 pub const Range = struct { first: usize, end: usize };
 
-/// Where to start drawing a line: a byte offset and its column.
-pub const Skip = struct { byte: usize, column: usize };
-
 /// Lines [first, end) that intersect a viewport `view_h` pixels tall
 /// scrolled down by `scroll_y`, when line i spans
 /// [top + i * line_h, top + (i + 1) * line_h).
 pub fn visible(scroll_y: f32, view_h: f32, top: f32, line_h: f32, count: usize) Range {
     if (count == 0 or !(view_h > 0) or !(line_h > 0)) return .{ .first = 0, .end = 0 };
-    const n: f32 = @floatFromInt(count);
-    const first = std.math.clamp(@floor((scroll_y - top) / line_h), 0, n);
-    const end = std.math.clamp(@ceil((scroll_y + view_h - top) / line_h), first, n);
-    return .{ .first = @intFromFloat(first), .end = @intFromFloat(end) };
-}
-
-/// Where to start drawing `line` to show column `first` onwards: the byte
-/// offset and column of the first code point (or tab) that ends after
-/// column `first`.
-pub fn skipColumns(line: []const u8, first: usize) Skip {
-    var column: usize = 0;
-    var i: usize = 0;
-    while (i < line.len) {
-        const next = if (line[i] == '\t') (column / tab_width + 1) * tab_width else column + 1;
-        if (next > first) return .{ .byte = i, .column = column };
-        column = next;
-        i += 1;
-        while (i < line.len and line[i] & 0xc0 == 0x80) i += 1; // rest of the code point
-    }
-    return .{ .byte = line.len, .column = column };
+    // f64, then clamped as integers: f32 can't hold every count above 2^24.
+    const n: f64 = @floatFromInt(count);
+    const first: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, scroll_y) - top) / line_h), 0, n));
+    const end: usize = @intFromFloat(std.math.clamp(@ceil((@as(f64, scroll_y) + view_h - top) / line_h), 0, n));
+    return .{ .first = @min(first, count), .end = @min(@max(end, first), count) };
 }
 
 /// Width of `line` in columns.
 pub fn columns(line: []const u8) usize {
     var n: usize = 0;
-    for (line) |c| {
-        if (c == '\t') {
-            n = (n / tab_width + 1) * tab_width;
-        } else if (c & 0xc0 != 0x80) { // not a UTF-8 continuation byte
-            n += 1;
-        }
-    }
+    var it: utf8.Iterator = .{ .bytes = line };
+    while (it.next()) |cp| n = if (cp == '\t') (n / tab_width + 1) * tab_width else n + 1;
     return n;
 }
 
@@ -135,6 +115,14 @@ test "a trailing newline makes one more, empty line; empty text is one line" {
     try testing.expectEqualStrings("", e.line("", 0));
 }
 
+test "visible lines stay within the count however many there are" {
+    const count: usize = (1 << 24) + 3; // f32 can't hold it exactly
+    const line_h: f32 = 10;
+    const bottom = @as(f32, @floatFromInt(count)) * line_h - 25;
+    const r = visible(bottom, 25, 0, line_h, count);
+    try testing.expect(r.end <= count and r.first < r.end);
+}
+
 test "visible lines follow the scroll offset" {
     // Lines 10 px tall from y = 4; a 25 px viewport.
     try testing.expectEqual(Range{ .first = 0, .end = 3 }, visible(0, 25, 4, 10, 100)); // 4..34
@@ -144,19 +132,16 @@ test "visible lines follow the scroll offset" {
     try testing.expectEqual(Range{ .first = 0, .end = 0 }, visible(0, 0, 4, 10, 5)); // no height
 }
 
-test "skipping columns lands on the code point or tab that covers the column" {
-    try testing.expectEqual(Skip{ .byte = 0, .column = 0 }, skipColumns("abc", 0));
-    try testing.expectEqual(Skip{ .byte = 2, .column = 2 }, skipColumns("abc", 2));
-    try testing.expectEqual(Skip{ .byte = 3, .column = 3 }, skipColumns("abc", 9)); // past the end
-    try testing.expectEqual(Skip{ .byte = 5, .column = 2 }, skipColumns("é€x", 2)); // multi-byte
-    try testing.expectEqual(Skip{ .byte = 1, .column = 1 }, skipColumns("a\tb", 2)); // inside the tab
-    try testing.expectEqual(Skip{ .byte = 2, .column = 4 }, skipColumns("a\tb", 4));
-}
-
 test "columns count code points and expand tabs to the next stop" {
     try testing.expectEqual(0, columns(""));
     try testing.expectEqual(5, columns("héllo"));
     try testing.expectEqual(4, columns("\t"));
     try testing.expectEqual(5, columns("ab\tc"));
     try testing.expectEqual(8, columns("abcd\t"));
+}
+
+test "malformed UTF-8 counts like the decoder draws it" {
+    try testing.expectEqual(7, columns("\x80\x80\x80\x80abc")); // each lone byte is a U+FFFD
+    try testing.expectEqual(2, columns("\xc0\xaf")); // overlong: two
+    try testing.expectEqual(3, columns("\xed\xa0\x80")); // surrogate: three
 }

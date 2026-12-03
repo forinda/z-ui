@@ -99,26 +99,45 @@ const View = struct {
     /// `left` and `right`, expanding tabs to the next multiple of
     /// `lines.tab_width` columns.
     fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, x: f32, baseline: f32, size: f32, column_w: f32, left: f32, right: f32) !void {
-        // Columns, not pixels, place every segment: from pixels, a
-        // fractional `x` (touchpad scrolling) could land a pen just short
-        // of a tab stop and make the tab 0 wide.
-        const first: usize = @intFromFloat(@max(0, @floor((left - x) / column_w)));
-        const last: usize = @intFromFloat(@max(0, @ceil((right - x) / column_w)));
-        const skip = lines.skipColumns(line, first);
-        var column = skip.column;
-        var rest = line[skip.byte..];
-        while (rest.len > 0 and column <= last) {
+        if (!(column_w > 0)) return; // a font without digit widths: nothing to place
+        const most: f64 = @floatFromInt(line.len * lines.tab_width + 1);
+        const first: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, left) - x) / column_w), 0, most));
+        const last: usize = @intFromFloat(std.math.clamp(@ceil((@as(f64, right) - x) / column_w), 0, most));
+        // Segments between tabs start at whole columns (tab stops), never
+        // at pixels: a fractional `x` (touchpad scrolling) could otherwise
+        // make a tab 0 wide. Only ASCII segments are cut to the visible
+        // columns, where a column is exactly one glyph.
+        // ponytail: other segments (combining marks, wide CJK, malformed
+        // bytes) are laid out whole, since their glyphs and columns
+        // differ; text layout (E4) will measure them and cut them too.
+        var column: usize = 0;
+        var rest = line;
+        while (column <= last) {
             const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse rest.len;
-            // No tabs in a segment: one column per code point.
-            const seg = rest[0..lines.skipColumns(rest[0..tab], last + 1 - column).byte];
-            const pen = x + @as(f32, @floatFromInt(column)) * column_w;
-            _ = try zui.text.draw(&f.list, f.arena, v.faces, seg, pen, baseline, size, theme.text);
-            if (seg.len < tab or tab == rest.len) break;
-            column = ((column + lines.columns(seg)) / lines.tab_width + 1) * lines.tab_width;
+            const seg = rest[0..tab];
+            const width = if (isAscii(seg)) seg.len else lines.columns(seg);
+            if (isAscii(seg)) {
+                const from = @min(seg.len, first -| column);
+                const to = @min(seg.len, (last + 1) -| column);
+                if (from < to) {
+                    const pen = x + @as(f32, @floatFromInt(column + from)) * column_w;
+                    _ = try zui.text.draw(&f.list, f.arena, v.faces, seg[from..to], pen, baseline, size, theme.text);
+                }
+            } else {
+                const pen = x + @as(f32, @floatFromInt(column)) * column_w;
+                _ = try zui.text.draw(&f.list, f.arena, v.faces, seg, pen, baseline, size, theme.text);
+            }
+            if (tab == rest.len) break;
+            column = ((column + width) / lines.tab_width + 1) * lines.tab_width;
             rest = rest[tab + 1 ..];
         }
     }
 };
+
+fn isAscii(text: []const u8) bool {
+    for (text) |c| if (c >= 0x80) return false;
+    return true;
+}
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -225,4 +244,70 @@ test "only the visible columns of a long line are drawn" {
     const visible_columns: usize = @intFromFloat(@ceil(200 / digit));
     try std.testing.expect(glyphs.len >= visible_columns and glyphs.len <= visible_columns + 2);
     try std.testing.expectApproxEqAbs(x + 5000 * digit, glyphs[0].glyph.x, 0.001);
+}
+
+fn testView(ui: *zui.Ui, font: *const zui.Font, faces: *[1]zui.text.Face) !View {
+    faces.* = .{.{ .font = font, .id = try ui.glyphs.addFont(font.*) }};
+    return View.init(std.testing.allocator, faces, "");
+}
+
+/// x of every glyph drawLine emits.
+fn glyphXs(f: *const zui.Ui.Frame, out: []f32) []f32 {
+    var n: usize = 0;
+    for (f.list.commands.items) |c| {
+        out[n] = c.glyph.x;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+test "non-ASCII segments are drawn whole: combining marks aren't columns" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    var view = try testView(&ui, &font, &faces);
+    defer view.deinit(std.testing.allocator);
+    const digit = zui.text.width(&faces, "0", 14);
+    const e = "e\u{301}"; // e + combining acute: 2 code points, 1 wide
+    const line = e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e; // 10 wide, 20 code points
+    var f = try ui.begin(800, 100, 1);
+    try view.drawLine(&f, line, 0, 20, 14, digit, 0, 10.5 * digit);
+    try std.testing.expectEqual(20, f.list.commands.items.len);
+}
+
+test "scrolling sideways moves text, never reflows it" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    var view = try testView(&ui, &font, &faces);
+    defer view.deinit(std.testing.allocator);
+    const digit = zui.text.width(&faces, "0", 14);
+    // ASCII cut inside a segment before a tab; malformed bytes and a
+    // combining mark in another segment.
+    const line = "abcdefgh\tz\x80\x80e\u{301}\tend";
+    var all: [64]f32 = undefined;
+    var f = try ui.begin(800, 100, 1);
+    try view.drawLine(&f, line, 0, 20, 14, digit, 0, 800);
+    const unscrolled = glyphXs(&f, &all);
+    var some: [64]f32 = undefined;
+    var g = try ui.begin(800, 100, 1);
+    try view.drawLine(&g, line, 0, 20, 14, digit, 6.5 * digit, 800); // inside column 6
+    const scrolled = glyphXs(&g, &some);
+    // Every glyph still drawn sits where it did unscrolled.
+    try std.testing.expectEqual(unscrolled.len - 6, scrolled.len); // "abcdef" cut
+    for (scrolled, unscrolled[6..]) |a, b| try std.testing.expectApproxEqAbs(b, a, 0.001);
+}
+
+test "a font without a digit width draws nothing and doesn't crash" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    var view = try testView(&ui, &font, &faces);
+    defer view.deinit(std.testing.allocator);
+    var f = try ui.begin(800, 100, 1);
+    try view.drawLine(&f, "abc", -50, 20, 14, 0, 0, 800);
+    try std.testing.expectEqual(0, f.list.commands.items.len);
 }
