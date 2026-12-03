@@ -60,6 +60,8 @@ widgets. Each lives under `src/ui/<layer>/`.
 - **Explain as you go.** This codebase is also for learning: every file starts with a `//!` header saying what it does
   and linking the spec it follows (Wayland protocol, OpenType, Unicode annexes). Public declarations get `///` docs.
 - **Keep it small.** Deliberate shortcuts get a `ponytail:` comment naming the limit and the upgrade path.
+- **Code style:** file layout, naming, doc comments, errors and tests follow
+  [CONTRIBUTING.md § Code style](CONTRIBUTING.md#code-style).
 
 ## Work tracking
 
