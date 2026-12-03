@@ -30,12 +30,13 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/root.zig` | zui's public surface; its `test {}` block pulls in every file's tests |
 | `src/ui/platform/wayland/wire.zig` | wire format: `Writer` (encode), `Reader` (decode), `Header`, `Fixed` |
 | `src/ui/platform/wayland/Connection.zig` | socket path, connect, `request` (tuple args), `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
-| `src/ui/platform/wayland/Window.zig` | registry + globals, `wl_surface` with `xdg_toplevel` role, configure/ack, ping/pong, close; events (`nextEvent`, `inject`); seat + pointer + keyboard (`wl_keyboard`, repeat deadline in `wait`) (motion, buttons, scroll gathered per `wl_pointer.frame`); cursor shapes (cursor-shape-v1, `setCursor`); `frame`/`present` via a double-buffered `wl_shm` memfd pool (ARGB8888), frame callbacks + `wait` (poll), HiDPI (fractional scale + viewport, integer fallback; `width`/`height` logical, `Frame` in pixels); tests use a threaded fake compositor |
+| `src/ui/platform/wayland/Window.zig` | registry + globals, `wl_surface` with `xdg_toplevel` role, configure/ack, ping/pong, close; events (`nextEvent`, `inject`); seat + pointer + keyboard (`wl_keyboard`, repeat deadline in `wait`) (motion, buttons, scroll gathered per `wl_pointer.frame`); cursor shapes (cursor-shape-v1, `setCursor`); `frame`/`present` (damage area), `requestFrame` via a double-buffered `wl_shm` memfd pool (ARGB8888), frame callbacks + `wait` (poll), HiDPI (fractional scale + viewport, integer fallback; `width`/`height` logical, `Frame` in pixels); tests use a threaded fake compositor |
 | `src/ui/render/color.zig` | `Color` (straight sRGB `u8`, `hex`/`hexa`), sRGB ⇄ linear tables (`decode`, `encode`) |
 | `src/ui/render/Bitmap.zig` | CPU pixel buffer (premultiplied ARGB8888, same layout as `Window.Frame`): `clear`, `blend` (source-over in linear light), `fillRect`, `blendMask`, `view` (clipping) |
 | `src/ui/render/Rasterizer.zig` | signed-area coverage rasterizer: paths (lines, quadratics) → per-pixel coverage |
-| `src/ui/render/DrawList.zig` | flat list of draw commands (`rect`, `border`, `line`, `image`, `glyph`, `push_clip`/`pop_clip`) in pixels; the boundary between widgets and renderers |
-| `src/ui/render/software.zig` | CPU renderer: `render` draws a draw list into a `Bitmap` (shapes via the rasterizer, glyphs via `GlyphCache`, clip stack) |
+| `src/ui/render/DrawList.zig` | flat list of draw commands (`rect`/`border` with per-corner `Radii`, `shadow`, `line`, `image` scaled into a rect, `glyph`, `push_clip`/`pop_clip`) in pixels; the boundary between widgets and renderers |
+| `src/ui/render/software.zig` | CPU renderer: `render`/`renderArea` draw a draw list into a `Bitmap` (shapes via the rasterizer, shadows per pixel, scaled images, glyphs via `GlyphCache`, clip stack) |
+| `src/ui/render/damage.zig` | dirty rectangles: `diff` two draw lists → damaged `Area`, `bounds` per command; `Tracker`: per-buffer damage for double buffering |
 | `src/ui/render/png.zig`, `golden.zig` | PNG writer/reader (stored deflate, RGBA8); test-only `golden.expectMatches` against `render/testdata/golden/*.png` |
 | `src/ui/font/Font.zig` | OpenType/TrueType parsing: table directory, `.ttc` faces, head/hhea/maxp/hmtx, cmap 4/12, glyf/loca outlines (simple + composite), `post` fixed pitch |
 | `src/ui/font/names.zig` | family/style names from the `name` table |
@@ -53,6 +54,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/core/scroll.zig` | `Scroll`: scroll offset (widget state), moved by the scroll events routed to its viewport, clamped; `begin`/`end` clip; scrollbars (`bars`: drag the thumb, press the track to jump) |
 | `src/ui/core/id.zig`, `store.zig` | `Id`: stable widget IDs from `@src()`, a key and the parent scope; `Store`: per-widget state across frames, dropped when a frame doesn't build the widget |
 | `src/ui/core/input.zig` | `Input`: routes events to last frame's widget regions (topmost first): hover, press/click, active (held), focus (click, Tab/Shift+Tab), scroll targets |
+| `src/ui/core/layout.zig` | `Layout`: flexbox subset (row/column, padding, gap, fixed/fit/grow with min/max, main/cross align); nodes in an arena, `solve` (Clay's passes, no recursion), `rect` rounded to whole pixels |
 | `tools/gen_grapheme.zig` | regenerates `text/grapheme_tables.zig` from the Unicode Character Database (download it, e.g. into `.scratch/ucd/`) |
 | `tools/gen_keysyms.zig` | regenerates `platform/keysym_table.zig` from X11's `keysymdef.h` (`/usr/include/X11/keysymdef.h`) |
 | `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines; `lines.zig`: line index, visible lines and columns for drawing only what shows); leaves for its own repo once ready |

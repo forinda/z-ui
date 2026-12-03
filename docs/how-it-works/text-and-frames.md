@@ -216,8 +216,10 @@ A `Frame` has:
 
 1. If the window's size or scale changed since the last frame, mark it dirty.
 2. If dirty and `window.canDraw()`: get a free buffer with `window.frame()`, `begin` a frame at its pixel size and
-   scale, call `build(ctx, &frame)`, `render` the draw list into the buffer, and `window.present()` it. The next dirty
-   flag is whatever the app left in `frame.redraw`.
+   scale, and call `build(ctx, &frame)`. Then ask the damage tracker (`render/damage.zig`) what changed for this
+   buffer: only that area is rendered, and `window.present` reports only it to the compositor. A frame that changed
+   nothing renders and presents nothing (with `frame.redraw` set, `window.requestFrame` still waits for the next
+   refresh). The next dirty flag is whatever the app left in `frame.redraw`.
 3. `window.wait(null)`: sleep in `poll(2)` until the compositor sends something, and handle it.
 
 `canDraw` is the frame callback. `present` asks the compositor for a `wl_surface.frame` callback and commits;
@@ -231,6 +233,45 @@ no input yet.
 
 `Ui.render` draws a built frame into a `Bitmap` with the software renderer, using the `GlyphCache` in `ui.glyphs` (16
 MiB budget) and a scratch `Rasterizer` created on first use.
+
+## Boxes: `layout.zig`
+
+Layout is a subset of CSS flexbox, computed the way [Clay](https://github.com/nicbarker/clay) does it. A frame builds a
+tree of nodes in its arena, solves it, then draws each node at its rect:
+
+```zig
+var l: zui.layout.Layout = .init(f.arena);
+const window = try l.node(.none, .{ .width = .grow, .height = .grow });
+const gutter = try l.node(window, .{ .width = .fixed(gutter_w), .height = .grow });
+const text = try l.node(window, .{ .width = .grow, .height = .grow });
+l.solve(.{ .x = 0, .y = 0, .w = f.width, .h = f.height });
+// draw at l.rect(gutter), l.rect(text)
+```
+
+A node lays out its children in a `row` (side by side) or a `column`, with `padding` inside its edges and a `gap`
+between children. On each axis its size is `fixed`, `fit` (its children, gaps and padding; a leaf is just its padding)
+or `grow` (its fit size plus whatever its parent has left), between a `min` and a `max`. Without a `min`, a node
+shrinks no further than its children can (CSS's `min-width: auto`), so its background stays under them: a box around
+two fixed buttons keeps their width. Setting `min` lets it shrink below that, and its children overflow.
+
+`solve` works one axis at a time, in two passes, then places everything:
+
+1. **Fit, children up.** Along a row a node's content is its children's widths plus the gaps; across it, the widest
+   child. Padding is added and the result clamped. The same walk works out each node's minimum from its children's.
+2. **Grow and shrink, parents down.** Along the direction, space left over goes to the growing children, smallest
+   first, so they even out (water filling): with 240 to share between children at 150 and 0, the second grows to 90
+   and the first stays. When the children don't fit, the ones that aren't `fixed` give space back, largest first,
+   down to their minimum; what still doesn't fit overflows at the end. Across the direction, a growing child takes
+   the whole inside of its parent and a `fit` child too big for it shrinks, again no further than its minimum.
+3. **Place, parents down.** Children follow one another from the padding, offset by `main_align` (start, center, end)
+   in the free space; across, each is aligned on its own (`cross_align`). With no free space they start at the
+   start, so overflow stays reachable by scrolling.
+
+Nodes are kept in the order they were made, and a parent always exists before its children, so "children up" is a
+walk of the list backwards and "parents down" a walk forwards: no recursion, no stack depth to worry about.
+
+Sizes are pixels, like the draw list. `rect` rounds each edge to a whole pixel, so three children growing into 100
+pixels get 33, 34 and 33, flush against each other.
 
 ## The worked example: swala
 
@@ -280,8 +321,9 @@ These are marked with `ponytail:` comments in the code:
   upgrade if profiles show it.
 - `Ui` imports the Wayland `Window` directly. It becomes the platform seam when Win32 and Cocoa arrive (M6).
 - `Window.wait` polls only the Wayland socket. An eventfd lets other threads wake the loop later (E5 redraw requests).
-- `Window.present` damages the whole buffer every frame until the renderer tracks dirty rectangles (E2).
 - swala reads its font setting from environment variables until it has a settings file.
+- Layout has no wrapping (children onto a next line), no percentages, and no text that reflows to its width (heights
+  don't depend on widths). Floating layers are separate roots placed at the bounds' corner (`layout.zig`).
 
 Limits that follow from the code without a `ponytail:` comment:
 
@@ -291,11 +333,9 @@ Limits that follow from the code without a `ponytail:` comment:
 
 ## What comes next
 
-There is no layout engine yet. What exists is measurement (`lineMetrics`, `width`) and placement at a position the
-caller computes (`draw`); swala does its layout by hand. The [roadmap](../roadmap.md) lists what follows: in E4 (text
-layout) shaped run caches, line breaking per UAX #14, and hit testing from x to cluster for the caret; in E5 (UI core)
-the full input → build → layout → draw list → render → present loop, stable widget IDs, and a flex row/column layout
-engine.
+Layout is solved by whoever builds the frame, then drawn: widgets don't yet lay themselves out into a shared tree.
+The [roadmap](../roadmap.md) lists what follows: in E4 (text layout) shaped run caches, line breaking per UAX #14,
+and hit testing from x to cluster for the caret; in E6, widgets built on the layout engine.
 
 ## Specs
 
