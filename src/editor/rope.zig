@@ -129,6 +129,39 @@ const Backing = struct {
         return n;
     }
 
+    /// Index (in `bytes`) of the first '\n' in [from, to). Once counted,
+    /// blocks without one are skipped by their count, not read: a line
+    /// of gigabytes is crossed in a step per megabyte.
+    fn nextNewline(b: *const Backing, from: usize, to: usize) ?usize {
+        const counted = b.counted.load(.acquire);
+        var at = from;
+        while (at < to) {
+            const blk = at / block_size;
+            const blk_end = @min(to, (blk + 1) * block_size);
+            if (!(counted and b.counts[blk] == 0)) {
+                if (std.mem.indexOfScalar(u8, b.bytes[at..blk_end], '\n')) |i| return at + i;
+            }
+            at = blk_end;
+        }
+        return null;
+    }
+
+    /// Index (in `bytes`) of the last '\n' in [from, to), skipping
+    /// counted blocks without one.
+    fn prevNewline(b: *const Backing, from: usize, to: usize) ?usize {
+        const counted = b.counted.load(.acquire);
+        var end = to;
+        while (end > from) {
+            const blk = (end - 1) / block_size;
+            const blk_start = @max(from, blk * block_size);
+            if (!(counted and b.counts[blk] == 0)) {
+                if (std.mem.lastIndexOfScalar(u8, b.bytes[blk_start..end], '\n')) |i| return blk_start + i;
+            }
+            end = blk_start;
+        }
+        return null;
+    }
+
     /// Offset (in `bytes`) just after the k-th newline (1-based) in
     /// [start, end); null if there are fewer (the file was rewritten in
     /// place since it was counted: the mapping shows other programs'
@@ -201,6 +234,8 @@ pub const Rope = struct {
         background,
         /// Before returning (tests, small files).
         now,
+        /// Not at all: as if the count never finished (tests).
+        never,
     };
 
     pub const FileError = error{ OutOfMemory, FileTooBig, ReadFailed } || std.Io.File.StatError ||
@@ -225,6 +260,7 @@ pub const Rope = struct {
         defer b.release(gpa);
         switch (counting) {
             .now => b.count(),
+            .never => {},
             .background => b.thread = try std.Thread.spawn(.{}, Backing.count, .{b}),
         }
         return .{ .gpa = gpa, .root = try leaf(gpa, b, 0, size) };
@@ -292,7 +328,13 @@ pub const Rope = struct {
 
     /// The leaf holding `offset` (< `len`): its bytes and where they start.
     pub fn leafAt(r: *const Rope, offset: usize) struct { []const u8, usize } {
-        var n = r.root.?;
+        const n, const base = r.leafNodeAt(offset);
+        return .{ n.slice(), base };
+    }
+
+    /// The leaf node holding `offset` (< `len`), and where it starts.
+    fn leafNodeAt(r: *const Rope, offset: usize) struct { *const Node, usize } {
+        var n: *const Node = r.root.?;
         var base: usize = 0;
         while (!n.isLeaf()) {
             const l = n.left.?;
@@ -303,7 +345,7 @@ pub const Rope = struct {
                 n = n.right.?;
             }
         }
-        return .{ n.slice(), base };
+        return .{ n, base };
     }
 
     /// The byte at `offset` (< `len`).
@@ -338,20 +380,29 @@ pub const Rope = struct {
     pub fn lineStartAt(r: *const Rope, offset: usize) usize {
         var at = @min(offset, r.len());
         while (at > 0) {
-            const bytes, const start = r.leafAt(at - 1);
-            if (std.mem.lastIndexOfScalar(u8, bytes[0 .. at - start], '\n')) |i| return start + i + 1;
-            at = start;
+            const n, const base = r.leafNodeAt(at - 1);
+            const b = n.backing.?;
+            if (b.prevNewline(n.start, n.start + (at - base))) |i| return base + (i - n.start) + 1;
+            at = base;
         }
         return 0;
     }
 
     /// Start of the line after `offset`'s; null on the last line.
     pub fn nextLineStart(r: *const Rope, offset: usize) ?usize {
+        return r.nextLineStartBefore(offset, r.len());
+    }
+
+    /// Start of the line after `offset`'s if its newline is before
+    /// `limit`; null otherwise (the search reads no further).
+    pub fn nextLineStartBefore(r: *const Rope, offset: usize, limit: usize) ?usize {
         var at = offset;
-        while (at < r.len()) {
-            const bytes, const start = r.leafAt(at);
-            if (std.mem.indexOfScalar(u8, bytes[at - start ..], '\n')) |i| return at + i + 1;
-            at = start + bytes.len;
+        while (at < @min(limit, r.len())) {
+            const n, const base = r.leafNodeAt(at);
+            const b = n.backing.?;
+            const to = @min(n.bytes, limit - base);
+            if (b.nextNewline(n.start + (at - base), n.start + to)) |i| return base + (i - n.start) + 1;
+            at = base + n.bytes;
         }
         return null;
     }
@@ -359,9 +410,9 @@ pub const Rope = struct {
     /// End of the line `offset` is on: before its "\n" or "\r\n", or `len`.
     pub fn lineEndAt(r: *const Rope, offset: usize) usize {
         const next = r.nextLineStart(offset) orelse return r.len();
-        const start = r.lineStartAt(offset);
         var end = next - 1;
-        if (end > start and r.byteAt(end - 1) == '\r') end -= 1;
+        // A '\r' before the '\n' is on this line (it isn't a '\n').
+        if (end > 0 and r.byteAt(end - 1) == '\r') end -= 1;
         return end;
     }
 
@@ -462,8 +513,38 @@ pub const Rope = struct {
     // hard links keep the old text, and the new file belongs to whoever
     // saved it.
     pub fn save(r: *const Rope, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, options: SaveOptions) SaveError!std.Io.File.Stat {
+        var pending = try r.write(io, dir, sub_path, options);
+        defer pending.deinit(io);
+        return pending.replace(io);
+    }
+
+    /// A save written and synced to its temp file, not yet in place:
+    /// `replace` renames it over the file, `deinit` without it removes it.
+    pub const Pending = struct {
+        file: std.Io.File.Atomic,
+        dir: std.Io.Dir,
+        sub_path: []const u8,
+        /// The temp file's stat, when it can be had (not on Windows).
+        stat: ?std.Io.File.Stat,
+
+        /// Renames the temp file over the file; returns the new file's
+        /// stat.
+        pub fn replace(p: *Pending, io: std.Io) SaveError!std.Io.File.Stat {
+            try p.file.replace(io);
+            return p.stat orelse try p.dir.statFile(io, p.sub_path, .{});
+        }
+
+        pub fn deinit(p: *Pending, io: std.Io) void {
+            p.file.deinit(io);
+        }
+    };
+
+    /// The first half of `save`: the text written and synced into a temp
+    /// file beside `sub_path`, for the caller to check the file once more
+    /// before `Pending.replace`. `sub_path` must outlive the result.
+    pub fn write(r: *const Rope, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, options: SaveOptions) SaveError!Pending {
         var file = try dir.createFileAtomic(io, sub_path, .{ .replace = true });
-        defer file.deinit(io);
+        errdefer file.deinit(io);
         // Through a buffer, not straight from the mapping: a page another
         // program truncated away faults in our own read (mapped.zig turns
         // it into zeros), where in write(2) it would be EFAULT.
@@ -487,8 +568,7 @@ pub const Rope = struct {
             error.AccessDenied => null,
             else => |e| return e,
         };
-        try file.replace(io);
-        return stat orelse try dir.statFile(io, sub_path, .{});
+        return .{ .file = file, .dir = dir, .sub_path = sub_path, .stat = stat };
     }
 };
 
@@ -1037,4 +1117,21 @@ test "saving a file truncated by another program writes NULs for what's gone, ne
     const st = try tmp.dir.statFile(testing.io, "g", .{});
     try testing.expectEqual(size, st.size);
     try testing.expect(r.truncated());
+}
+
+test "once counted, line scans skip blocks without newlines" {
+    const text = try testing.allocator.alloc(u8, 3 * block_size);
+    defer testing.allocator.free(text);
+    @memset(text, 'x');
+    text[block_size + 5] = '\n'; // in block 1
+    text[2 * block_size + 7] = '\n'; // in block 2
+    var r = try Rope.init(testing.allocator, text);
+    defer r.deinit();
+    // Pretend block 1 was counted without its newline: a scan that trusts
+    // the counts never looks at its bytes.
+    r.root.?.backing.?.counts[1] = 0;
+    try testing.expectEqual(2 * block_size + 8, r.nextLineStart(0));
+    try testing.expectEqual(2 * block_size + 8, r.lineStartAt(3 * block_size - 1));
+    try testing.expectEqual(0, r.lineStartAt(2 * block_size)); // block 1 skipped back to the start
+    try testing.expectEqual(2 * block_size + 7, r.lineEndAt(10));
 }

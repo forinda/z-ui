@@ -454,6 +454,21 @@ fn moveThrough(e: *Edit, later: Op) bool {
     return false;
 }
 
+/// Where the line starting at `pos`, in the text as it was when the log
+/// held `since` ops, starts now. Text inserted right at it joins
+/// the line (as `.left`), except what comes up to a line break in it,
+/// which is a line of its own before.
+pub fn followLineStart(b: *const Buffer, pos: usize, since: usize) usize {
+    var at = pos;
+    for (b.log.items[@min(since, b.log.items.len)..]) |op| {
+        at = transform(at, .left, op);
+        if (op.removed.len == 0 and at == op.at) {
+            if (std.mem.lastIndexOfScalar(u8, op.inserted, '\n')) |nl| at += nl + 1;
+        }
+    }
+    return at;
+}
+
 /// Where a position goes through `op`.
 fn transform(pos: usize, bias: Bias, op: Op) usize {
     const end = op.at + op.removed.len;
