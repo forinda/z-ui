@@ -29,6 +29,9 @@ rasterizer: ?Rasterizer = null,
 /// Bytes of coverage held, and the most we hold before clearing.
 bytes: usize = 0,
 budget: usize,
+/// The last mask bigger than the whole budget: returned, not cached,
+/// freed by the next `get`.
+oversize: ?raster.GlyphBitmap = null,
 hits: u64 = 0,
 misses: u64 = 0,
 
@@ -83,6 +86,7 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
         return if (entry.*) |*g| .{ .mask = g, .x = whole + g.left } else null;
     }
     c.misses += 1;
+    c.dropOversize();
 
     if (c.rasterizer == null) c.rasterizer = try Rasterizer.init(c.gpa, 1, 1);
     var bitmap = try raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, size_px, @as(f32, @floatFromInt(quarter)) / 4);
@@ -91,6 +95,10 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     // ponytail: clears everything when full; a re-fill costs one frame of
     // rasterizing. Switch to LRU eviction if profiles show thrashing.
     log.debug("rasterized glyph {d} of font {d} at {d:.2} px ({d} bytes)", .{ glyph, font, size_px, size });
+    if (size > c.budget) {
+        c.oversize = bitmap;
+        return .{ .mask = &c.oversize.?, .x = whole + c.oversize.?.left };
+    }
     if (c.bytes + size > c.budget) {
         log.debug("over budget ({d} + {d} of {d} bytes): clearing {d} glyphs", .{ c.bytes, size, c.budget, c.map.count() });
         c.clear();
@@ -101,8 +109,14 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     return if (entry.value_ptr.*) |*g| .{ .mask = g, .x = whole + g.left } else null;
 }
 
+fn dropOversize(c: *GlyphCache) void {
+    if (c.oversize) |*g| g.deinit(c.gpa);
+    c.oversize = null;
+}
+
 /// Drops every cached glyph (fonts stay).
 pub fn clear(c: *GlyphCache) void {
+    c.dropOversize();
     var it = c.map.valueIterator();
     while (it.next()) |v| if (v.*) |*g| g.deinit(c.gpa);
     c.map.clearRetainingCapacity();
@@ -173,6 +187,21 @@ test "sizes and fonts are separate entries" {
     _ = try c.get(id, 1, 20, 0);
     _ = try c.get(id2, 1, 10, 0);
     try testing.expectEqual(3, c.misses);
+}
+
+test "a mask bigger than the budget is drawn, not cached: bytes stay within it" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 64);
+    defer c.deinit();
+    _ = try c.get(id, 1, 10, 0);
+    const big = (try c.get(id, 2, 50, 0)).?; // a few hundred bytes
+    try testing.expect(big.mask.coverage.len > 64);
+    try testing.expect(c.bytes <= 64);
+    try testing.expectEqual(1, c.count()); // the small one stays
+    const again = (try c.get(id, 2, 50, 0)).?; // rasterized again, the old one freed
+    try testing.expect(again.mask.coverage.len > 64);
+    try testing.expect(c.bytes <= 64);
 }
 
 test "going over budget clears the cache and keeps working" {

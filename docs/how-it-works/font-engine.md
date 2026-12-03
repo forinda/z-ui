@@ -273,7 +273,9 @@ size has at most four masks, and spacing stays within a quarter pixel. Glyphs wi
 space is not re-measured every frame.
 
 The cache counts the bytes of coverage it holds. When a new mask would go over `budget`, `get` clears the whole cache
-and then inserts the new mask. The returned `Placed.mask` pointer is valid only until the next `get`.
+and then inserts the new mask. A mask bigger than the whole budget (a huge size) isn't cached at all: it is kept in
+`oversize` and freed by the next `get`, so `bytes` never exceeds `budget`. The returned `Placed.mask` pointer is
+valid only until the next `get`.
 
 ## Names
 
