@@ -33,6 +33,7 @@ const Ui = @import("Ui.zig");
 const Id = @import("id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
 const Event = @import("../platform/event.zig").Event;
+const Mods = @import("../platform/key.zig").Mods;
 
 /// What a region responds to.
 pub const Sense = struct {
@@ -61,13 +62,6 @@ pub const Interaction = struct {
     focused: bool = false,
 };
 
-// ponytail: key codes are evdev's until keyboard input (#12) names keys
-// and tracks modifiers; Shift released while the window is unfocused
-// stays held until pressed again (no keyboard leave yet).
-const key_tab = 15;
-const key_left_shift = 42;
-const key_right_shift = 54;
-
 /// Routing state, kept across frames.
 pub const Input = struct {
     gpa: std.mem.Allocator,
@@ -85,7 +79,6 @@ pub const Input = struct {
     /// Where `pressed` went down, in the frame's scale.
     pressed_at: Event.Point = .{ .x = 0, .y = 0 },
     focused: Id = .none,
-    shift: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) Input {
         return .{ .gpa = gpa };
@@ -142,10 +135,10 @@ pub const Input = struct {
                 // The compositor ended the press elsewhere (a grab broke):
                 // no release follows, so let go here.
                 .pointer_leave => in.active = .none,
-                .key => |k| switch (k.code) {
-                    key_left_shift, key_right_shift => in.shift = k.pressed,
-                    key_tab => if (k.pressed and !in.keepsTab()) in.cycleFocus(),
-                    else => {},
+                // Tab and Shift+Tab move focus; with Ctrl or Alt they are
+                // the app's.
+                .key => |k| if (k.key == .tab and k.pressed and !k.mods.ctrl and !k.mods.alt and !in.keepsTab()) {
+                    in.cycleFocus(k.mods.shift);
                 },
                 else => {},
             }
@@ -210,7 +203,7 @@ pub const Input = struct {
 
     /// Moves focus to the next focusable region (the previous one with
     /// Shift), wrapping around; from no focus, to the first (last).
-    fn cycleFocus(in: *Input) void {
+    fn cycleFocus(in: *Input, back: bool) void {
         var first: Id = .none;
         var last: Id = .none;
         var before: Id = .none; // the focusable region before the focused one
@@ -229,8 +222,8 @@ pub const Input = struct {
             }
         }
         if (!seen) {
-            in.focused = if (in.shift) last else first;
-        } else if (in.shift) {
+            in.focused = if (back) last else first;
+        } else if (back) {
             in.focused = if (before != .none) before else last;
         } else {
             in.focused = if (after != .none) after else first;
@@ -273,9 +266,12 @@ fn release(x: f32, y: f32) Event {
     return .{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } };
 }
 
-fn key(code: u32, pressed: bool) Event {
-    return .{ .key = .{ .code = code, .pressed = pressed } };
+fn tab(mods: Mods) Event {
+    return .{ .key = .{ .key = .tab, .code = 15, .mods = mods, .pressed = true } };
 }
+
+const shift_tab = tab(.{ .shift = true });
+const plain_tab = tab(.{});
 
 const wheel: Event = .{ .scroll = .{ .x = 0, .y = 15, .steps_y = 1, .source = .wheel } };
 
@@ -341,13 +337,16 @@ test "clicking focuses a focusable widget, elsewhere unfocuses; Tab cycles" {
     try testing.expect(in.interaction(testId(12)).focused);
     _ = try step(&in, arena.allocator(), &regions, &.{ press(90, 90), release(90, 90) }, null);
     try testing.expectEqual(Id.none, in.focused);
-    _ = try step(&in, arena.allocator(), &regions, &.{ key(key_tab, true), key(key_tab, false) }, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ plain_tab, .{ .key = .{ .key = .tab, .code = 15, .pressed = false } } }, null);
     try testing.expectEqual(testId(11), in.focused); // from nothing: the first
-    _ = try step(&in, arena.allocator(), &regions, &.{ key(key_tab, true), key(key_tab, true) }, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ plain_tab, plain_tab }, null);
     try testing.expectEqual(testId(13), in.focused);
-    _ = try step(&in, arena.allocator(), &regions, &.{ key(key_tab, true), key(key_left_shift, true), key(key_tab, true), key(key_tab, true) }, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ plain_tab, shift_tab, shift_tab }, null);
     try testing.expectEqual(testId(12), in.focused); // to 11 (wraps), then back to 13, then 12
-    _ = try step(&in, arena.allocator(), &regions, &.{ key(key_left_shift, false), key(key_tab, true) }, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{plain_tab}, null);
+    try testing.expectEqual(testId(13), in.focused);
+    // Ctrl+Tab, Alt+Tab: the app's (switching tabs, windows), not focus.
+    _ = try step(&in, arena.allocator(), &regions, &.{ tab(.{ .ctrl = true }), tab(.{ .alt = true }) }, null);
     try testing.expectEqual(testId(13), in.focused);
 }
 
@@ -458,15 +457,15 @@ test "Tab with one focusable widget stays, with none does nothing; a widget can 
     var in: Input = .init(testing.allocator);
     defer in.deinit();
     _ = try step(&in, arena.allocator(), &.{button}, &.{}, null);
-    _ = try step(&in, arena.allocator(), &.{focusable(11, 0)}, &.{key(key_tab, true)}, null);
+    _ = try step(&in, arena.allocator(), &.{focusable(11, 0)}, &.{plain_tab}, null);
     try testing.expectEqual(Id.none, in.focused);
-    _ = try step(&in, arena.allocator(), &.{focusable(11, 0)}, &.{ key(key_tab, true), key(key_tab, true) }, null);
+    _ = try step(&in, arena.allocator(), &.{focusable(11, 0)}, &.{ plain_tab, plain_tab }, null);
     try testing.expectEqual(testId(11), in.focused);
     // A text editor indents with Tab: focused, it keeps the key.
     var editor = focusable(12, 20);
     editor.sense.tab = true;
     const regions = [_]Region{ focusable(11, 0), editor };
     _ = try step(&in, arena.allocator(), &regions, &.{}, null);
-    _ = try step(&in, arena.allocator(), &regions, &.{ press(25, 5), release(25, 5), key(key_tab, true) }, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(25, 5), release(25, 5), plain_tab }, null);
     try testing.expectEqual(testId(12), in.focused);
 }

@@ -18,7 +18,8 @@
 //! Protocols: wayland.xml (wl_display, wl_registry, wl_compositor,
 //! wl_surface, wl_shm, wl_shm_pool, wl_buffer), xdg-shell.xml
 //! (xdg_wm_base, xdg_surface, xdg_toplevel), fractional-scale-v1.xml,
-//! viewporter.xml.
+//! viewporter.xml; input: wl_seat, wl_pointer, wl_keyboard (keymap and
+//! key handling in `keyboard.zig`), cursor-shape-v1.
 
 const std = @import("std");
 const trace = @import("trace.zig");
@@ -27,6 +28,7 @@ const wire = @import("wire.zig");
 const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
+const Keyboard = @import("keyboard.zig").Keyboard;
 const linux = std.os.linux;
 
 const Window = @This();
@@ -48,6 +50,14 @@ const op = struct {
     const cursor_shape_device_destroy = 0;
     const cursor_shape_device_set_shape = 1;
     const seat_get_pointer = 0;
+    const seat_get_keyboard = 1;
+    const keyboard_release = 0; // since v3
+    const keyboard_keymap = 0; // events from here on
+    const keyboard_enter = 1;
+    const keyboard_leave = 2;
+    const keyboard_key = 3;
+    const keyboard_modifiers = 4;
+    const keyboard_repeat_info = 5; // since v4
     const seat_release = 3; // since v5
     const seat_capabilities = 0; // event
     const pointer_release = 1; // since v3
@@ -143,6 +153,11 @@ seat: u32 = 0,
 /// Bound wl_seat version (wl_pointer has the same).
 seat_bound: u32 = 0,
 pointer: u32 = 0,
+keyboard: u32 = 0,
+/// Keymap, modifiers, focus and repeat of the keyboard.
+keys: Keyboard,
+/// Whether the window has keyboard focus (enter, no leave since).
+keyboard_focus: bool = false,
 cursor_shape_manager: u32 = 0,
 /// Bound wp_cursor_shape_manager_v1 version (2 adds dnd_ask, all_resize).
 cursor_shape_bound: u32 = 0,
@@ -227,9 +242,10 @@ pub const default_height = 600;
 /// Creates a top-level window on `conn`, which it takes ownership of
 /// (closed by `close`, or here on error). Returns after the first
 /// configure has been acked, so `width`/`height` are known.
-pub fn open(conn: Connection, title: []const u8) Error!Window {
-    var w: Window = .{ .conn = conn, .registry = 0 };
+pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!Window {
+    var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa) };
     errdefer w.conn.close();
+    errdefer w.keys.deinit();
     const c = &w.conn;
 
     // Globals: the registry announces them, the roundtrip waits until it
@@ -291,6 +307,8 @@ pub fn close(w: *Window) void {
     if (w.cursor_device != 0) c.request(w.cursor_device, op.cursor_shape_device_destroy, .{}) catch {};
     if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
+    if (w.keyboard != 0 and w.seat_bound >= 3) c.request(w.keyboard, op.keyboard_release, .{}) catch {};
+    w.keys.deinit();
     if (w.seat != 0 and w.seat_bound >= 5) c.request(w.seat, op.seat_release, .{}) catch {};
     if (w.viewport != 0) c.request(w.viewport, op.viewport_destroy, .{}) catch {};
     if (w.fractional != 0) c.request(w.fractional, op.fractional_destroy, .{}) catch {};
@@ -369,6 +387,89 @@ pub fn nextEvent(w: *Window) ?Event {
 
 /// Turns a wl_pointer event into `Event`s. Coordinates arrive in
 /// surface-local logical units and leave in pixels.
+/// Gets the seat's keyboard when it has one, drops it when it goes.
+fn seatKeyboard(w: *Window, has: bool) Error!void {
+    if (has and w.keyboard == 0) {
+        w.keyboard = w.conn.newObject(.wl_keyboard);
+        try w.conn.request(w.seat, op.seat_get_keyboard, .{w.keyboard});
+    } else if (!has and w.keyboard != 0) {
+        if (w.seat_bound >= 3) try w.conn.request(w.keyboard, op.keyboard_release, .{});
+        w.keyboard = 0;
+        if (w.keyboard_focus) w.keys.leave(&w.events);
+        w.keyboard_focus = false;
+    }
+}
+
+fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
+    switch (opcode) {
+        op.keyboard_keymap => {
+            const format = try r.uint();
+            const size = try r.uint();
+            // The fd comes with the message whatever its format: take it.
+            const fd = w.conn.takeFd() orelse return error.ProtocolError;
+            defer _ = linux.close(fd);
+            if (format != 1) return; // 1: xkb_v1; 0: no keymap
+            w.readKeymap(fd, size);
+        },
+        op.keyboard_enter => {
+            // The keys already held come along; they get no events (they
+            // were pressed elsewhere).
+            w.keyboard_focus = true;
+            w.keys.enter(&w.events);
+        },
+        op.keyboard_leave => {
+            w.keyboard_focus = false;
+            w.keys.leave(&w.events);
+        },
+        op.keyboard_key => {
+            _ = try r.uint(); // serial
+            _ = try r.uint(); // time
+            const code = try r.uint();
+            const state = try r.uint();
+            // 1 pressed; 0 released (2, repeated, only from v10).
+            w.keys.key(&w.events, code, state == 1, now());
+        },
+        op.keyboard_modifiers => {
+            _ = try r.uint(); // serial
+            const depressed = try r.uint();
+            const latched = try r.uint();
+            const locked = try r.uint();
+            w.keys.modifiers(depressed, latched, locked, try r.uint());
+        },
+        op.keyboard_repeat_info => {
+            const rate = try r.int();
+            w.keys.repeatInfo(rate, try r.int());
+        },
+        else => {},
+    }
+}
+
+/// Reads the keymap from the compositor's fd: mapped read-only, private
+/// (compositors may share one sealed memfd with every client).
+fn readKeymap(w: *Window, fd: linux.fd_t, size: u32) void {
+    if (size == 0 or size > keyboard_max_keymap) {
+        std.log.scoped(.wayland).warn("keymap of {d} bytes ignored", .{size});
+        return;
+    }
+    const addr = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+    if (linux.errno(addr) != .SUCCESS) {
+        std.log.scoped(.wayland).warn("keymap not mapped: {t}", .{linux.errno(addr)});
+        return;
+    }
+    const bytes: [*]const u8 = @ptrFromInt(addr);
+    defer _ = linux.munmap(bytes, size);
+    w.keys.setKeymap(bytes[0..size]);
+}
+
+const keyboard_max_keymap = @import("keyboard.zig").max_keymap_size;
+
+/// Monotonic milliseconds, for key repeat.
+fn now() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
+
 fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
     const scale = @as(f32, @floatFromInt(w.scale120)) / 120.0;
     switch (opcode) {
@@ -482,15 +583,22 @@ pub fn canDraw(w: *const Window) bool {
 // other threads need to wake the loop (E5 redraw-request story).
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     var fds = [_]linux.pollfd{.{ .fd = w.conn.fd, .events = linux.POLL.IN }};
+    // A held key's next repeat cuts the wait short.
+    var timeout: i32 = timeout_ms orelse -1;
+    if (w.keys.timeout(now())) |ms| {
+        const repeat: i32 = @intCast(@min(ms, std.math.maxInt(i32)));
+        timeout = if (timeout < 0) repeat else @min(timeout, repeat);
+    }
     while (true) {
-        const rc = linux.poll(&fds, fds.len, timeout_ms orelse -1);
+        const rc = linux.poll(&fds, fds.len, timeout);
         switch (linux.errno(rc)) {
             .SUCCESS => break,
             .INTR => continue,
             else => return error.Unexpected,
         }
     }
-    if (fds[0].revents == 0) return false;
+    const repeated = w.keys.tick(&w.events, now());
+    if (fds[0].revents == 0) return repeated;
     try w.dispatch();
     return true;
 }
@@ -668,7 +776,9 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.configured = true;
         w.noteSize();
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
-        const has_pointer = (try r.uint()) & 1 != 0;
+        const caps = try r.uint();
+        try w.seatKeyboard(caps & 2 != 0);
+        const has_pointer = caps & 1 != 0;
         if (has_pointer and w.pointer == 0) {
             w.pointer = w.conn.newObject(.wl_pointer);
             try w.conn.request(w.seat, op.seat_get_pointer, .{w.pointer});
@@ -690,6 +800,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         }
     } else if (obj == w.pointer and obj != 0) {
         try w.handlePointer(opcode, &r);
+    } else if (obj == w.keyboard and obj != 0) {
+        try w.handleKeyboard(opcode, &r);
     } else if (opcode == op.buffer_release) {
         for (&w.buffers) |*b| {
             if (b.id == obj and obj != 0) b.busy = false;
@@ -855,7 +967,7 @@ const Fake = struct {
 test "open binds globals, assigns roles and acks the first configure" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(f.client, "hello");
+    var w = try Window.open(testing.allocator, f.client, "hello");
     try testing.expectEqual(64, w.width);
     try testing.expectEqual(32, w.height);
     w.close();
@@ -889,7 +1001,7 @@ test "open binds globals, assigns roles and acks the first configure" {
 test "ping is answered with pong" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try f.server.request(5, 0, .{@as(u32, 99)}); // xdg_wm_base.ping
     try w.dispatch();
     w.close();
@@ -901,7 +1013,7 @@ test "ping is answered with pong" {
 test "toplevel close is an event; the window stays open" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expect(w.nextEvent().? == .resize);
     try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
     try w.dispatch();
@@ -913,14 +1025,14 @@ test "toplevel close is an event; the window stays open" {
 test "missing xdg_wm_base is an error" {
     var f: Fake = .{ .server = undefined, .client = undefined, .with_wm_base = false };
     try f.init();
-    try testing.expectError(error.MissingGlobal, Window.open(f.client, "t"));
+    try testing.expectError(error.MissingGlobal, Window.open(testing.allocator, f.client, "t"));
     f.join();
 }
 
 test "wl_display.error becomes ProtocolError" {
     var f: Fake = .{ .server = undefined, .client = undefined, .error_on_registry = true };
     try f.init();
-    try testing.expectError(error.ProtocolError, Window.open(f.client, "t"));
+    try testing.expectError(error.ProtocolError, Window.open(testing.allocator, f.client, "t"));
     f.join();
 }
 
@@ -928,7 +1040,7 @@ test "present shares the frame's pixels and commits them" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     const fr = try w.frame();
     try testing.expectEqual(64, fr.width);
     try testing.expectEqual(32, fr.height);
@@ -965,7 +1077,7 @@ test "present shares the frame's pixels and commits them" {
 test "frames alternate buffers and reuse one once released" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     defer {
         w.close();
         f.join();
@@ -984,7 +1096,7 @@ test "frames alternate buffers and reuse one once released" {
 test "present asks for a frame callback; canDraw waits for it" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expect(w.canDraw());
     const fr = try w.frame();
     try w.present(fr);
@@ -1007,7 +1119,7 @@ test "present asks for a frame callback; canDraw waits for it" {
 test "wait times out when the compositor is quiet" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expect(!try w.wait(10));
     try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
     try testing.expect(try w.wait(1000));
@@ -1021,7 +1133,7 @@ test "fractional scale draws a larger buffer and maps it back with a viewport" {
     var f: Fake = .{ .server = undefined, .client = undefined, .fractional_scale = 180 }; // 1.5x
     try f.init();
     defer f.closePool();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expectEqual(64, w.width); // logical size is unchanged
     const fr = try w.frame();
     try testing.expectEqual(96, fr.width);
@@ -1043,7 +1155,7 @@ test "integer buffer scale doubles the buffer and sets buffer scale" {
     var f: Fake = .{ .server = undefined, .client = undefined, .buffer_scale = 2 };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     const fr = try w.frame();
     try testing.expectEqual(128, fr.width);
     try testing.expectEqual(64, fr.height);
@@ -1060,7 +1172,7 @@ test "a new configure size resizes the next frame" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try w.present(try w.frame());
     try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
     try f.server.request(f.xdg_surface, 0, .{@as(u32, 43)}); // xdg_surface.configure
@@ -1077,7 +1189,7 @@ test "the first configure, a resize and close arrive as events" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expectEqual(Event.Size{ .width = 64, .height = 32, .scale = 1 }, w.nextEvent().?.resize);
     try testing.expectEqual(null, w.nextEvent());
     try f.server.request(f.toplevel, 0, .{ @as(i32, 100), @as(i32, 50), "" }); // toplevel.configure
@@ -1095,7 +1207,7 @@ test "a fractional scale reports the size in pixels" {
     var f: Fake = .{ .server = undefined, .client = undefined, .fractional_scale = 180 };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expectEqual(Event.Size{ .width = 96, .height = 48, .scale = 1.5 }, w.nextEvent().?.resize);
     try testing.expectEqual(null, w.nextEvent());
     w.close();
@@ -1105,7 +1217,7 @@ test "a fractional scale reports the size in pixels" {
 test "injected events queue with the compositor's, in order" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     w.inject(.{ .key = .{ .code = 30, .pressed = true } });
     try f.server.request(f.toplevel, 1, .{}); // xdg_toplevel.close
     while (w.events.len < 3) _ = try w.wait(1000);
@@ -1119,7 +1231,7 @@ test "injected events queue with the compositor's, in order" {
 test "a 0x0 configure gets the default size, reported once" {
     var f: Fake = .{ .server = undefined, .client = undefined, .configure_size = .{ 0, 0 } };
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expectEqual(Event.Size{ .width = default_width, .height = default_height, .scale = 1 }, w.nextEvent().?.resize);
     try testing.expectEqual(null, w.nextEvent());
     w.close();
@@ -1139,7 +1251,7 @@ fn expectEvents(w: *Window, want: []const Event) !void {
 /// the first resize event already taken.
 fn openWithPointer(f: *Fake) !Window {
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     var tries: usize = 0;
     while (w.pointer == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
     try testing.expect(w.pointer != 0);
@@ -1205,7 +1317,7 @@ test "scroll gathers a frame's axis events into one event" {
 test "no pointer capability, no pointer" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 2 };
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     var globals: Globals = .{};
     try w.roundtrip(&globals); // the capabilities event has been handled
     try testing.expect(w.seat != 0);
@@ -1217,14 +1329,14 @@ test "no pointer capability, no pointer" {
 test "absurd sizes and scales from the compositor are clamped" {
     var f: Fake = .{ .server = undefined, .client = undefined, .configure_size = .{ 1 << 30, 1 << 30 }, .fractional_scale = 0xffff_ffff };
     try f.init();
-    var w = try Window.open(f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t");
     try testing.expectEqual(Event.Size{ .width = max_pixels, .height = max_pixels, .scale = 8 }, w.nextEvent().?.resize);
     w.close();
     f.join();
 
     var g: Fake = .{ .server = undefined, .client = undefined, .buffer_scale = std.math.maxInt(i32) };
     try g.init();
-    var v = try Window.open(g.client, "t");
+    var v = try Window.open(testing.allocator, g.client, "t");
     try testing.expectEqual(Event.Size{ .width = 64 * 8, .height = 32 * 8, .scale = 8 }, v.nextEvent().?.resize);
     v.close();
     g.join();
@@ -1362,6 +1474,116 @@ test "without cursor-shape-v1 setting a cursor is a no-op" {
     try f.server.request(w.pointer, 0, .{ @as(u32, 5), w.surface, fx(1), fx(1) }); // enter
     try expectEvents(&w, &.{.{ .pointer_enter = .{ .x = 1, .y = 1 } }});
     try w.setCursor(.text);
+    w.close();
+    f.join();
+}
+
+fn openWithKeyboard(f: *Fake) !Window {
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    var tries: usize = 0;
+    while (w.keyboard == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(w.keyboard != 0);
+    try testing.expect(w.nextEvent().? == .resize);
+    return w;
+}
+
+/// Sends `text` as the keymap, in a memfd like compositors do.
+fn sendKeymap(f: *Fake, keyboard: u32, format: u32, text: []const u8, size: u32) !void {
+    const fd: linux.fd_t = @intCast(linux.memfd_create("keymap", linux.MFD.CLOEXEC));
+    defer _ = linux.close(fd);
+    try testing.expectEqual(text.len, linux.write(fd, text.ptr, text.len));
+    try f.server.request(keyboard, 0, .{ format, Connection.Fd{ .fd = fd }, size });
+}
+
+fn sendKeyboardEnter(f: *Fake, keyboard: u32, surface: u32) !void {
+    var buf: [64]u8 = undefined;
+    var m = wire.Writer.begin(&buf, keyboard, 1); // enter(serial, surface, keys)
+    m.uint(1);
+    m.uint(surface);
+    m.array(&.{ 30, 0, 0, 0 }); // a key held as focus arrives: no event for it
+    try f.server.send(m.finish(), &.{});
+}
+
+const test_keymap = @embedFile("testdata/us_ru.xkb") ++ "\x00";
+
+test "keys arrive named, with their text and modifiers" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try openWithKeyboard(&f);
+    const k = w.keyboard;
+    try sendKeymap(&f, k, 1, test_keymap, test_keymap.len);
+    try f.server.request(k, 5, .{ @as(i32, 0), @as(i32, 600) }); // repeat_info: no repeat
+    try sendKeyboardEnter(&f, k, w.surface);
+    try f.server.request(k, 3, .{ @as(u32, 2), @as(u32, 100), @as(u32, 30), @as(u32, 1) }); // key a down
+    try f.server.request(k, 4, .{ @as(u32, 3), @as(u32, 1), @as(u32, 0), @as(u32, 0), @as(u32, 0) }); // Shift
+    try f.server.request(k, 3, .{ @as(u32, 4), @as(u32, 101), @as(u32, 2), @as(u32, 1) }); // key 1 down
+    try f.server.request(k, 3, .{ @as(u32, 5), @as(u32, 102), @as(u32, 2), @as(u32, 0) }); // key 1 up
+    try f.server.request(k, 2, .{ @as(u32, 6), w.surface }); // leave
+    try expectEvents(&w, &.{
+        .keyboard_enter,
+        .{ .key = .{ .key = .a, .code = 30, .pressed = true } },
+        .{ .text = .init("a") },
+        .{ .key = .{ .key = .@"1", .code = 2, .mods = .{ .shift = true }, .pressed = true } },
+        .{ .text = .init("!") },
+        .{ .key = .{ .key = .@"1", .code = 2, .mods = .{ .shift = true }, .pressed = false } },
+        .keyboard_leave,
+    });
+    w.close();
+    f.join();
+}
+
+test "a held key repeats while the window waits" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try openWithKeyboard(&f);
+    const k = w.keyboard;
+    try sendKeymap(&f, k, 1, test_keymap, test_keymap.len);
+    try f.server.request(k, 5, .{ @as(i32, 100), @as(i32, 30) }); // every 10 ms after 30
+    try sendKeyboardEnter(&f, k, w.surface);
+    try f.server.request(k, 3, .{ @as(u32, 2), @as(u32, 100), @as(u32, 30), @as(u32, 1) });
+    var repeats: usize = 0;
+    var tries: usize = 0;
+    while (repeats < 3 and tries < 100) : (tries += 1) {
+        _ = try w.wait(200); // the repeat deadline wakes it before 200 ms
+        while (w.nextEvent()) |e| if (e == .key and e.key.repeat) {
+            repeats += 1;
+        };
+    }
+    try testing.expectEqual(3, repeats);
+    w.close();
+    f.join();
+}
+
+test "keymaps in another format, too big, or unreadable are ignored" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try openWithKeyboard(&f);
+    const k = w.keyboard;
+    try sendKeymap(&f, k, 0, test_keymap, test_keymap.len); // no_keymap format
+    try sendKeymap(&f, k, 1, test_keymap, 64 << 20); // claims 64 MiB
+    try sendKeymap(&f, k, 1, "garbage", 7);
+    try f.server.request(k, 3, .{ @as(u32, 2), @as(u32, 100), @as(u32, 30), @as(u32, 1) });
+    try f.server.request(k, 2, .{ @as(u32, 6), w.surface }); // leave, as a marker
+    try expectEvents(&w, &.{
+        .{ .key = .{ .code = 30, .pressed = true } },
+        .keyboard_leave,
+    });
+    try testing.expectEqual(null, w.keys.keymap);
+    w.close();
+    f.join();
+}
+
+test "losing the keyboard leaves" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try openWithKeyboard(&f);
+    try sendKeyboardEnter(&f, w.keyboard, w.surface);
+    try f.server.request(f.seat, 0, .{@as(u32, 1)}); // capabilities: pointer only
+    try f.server.request(w.pointer, 1, .{ @as(u32, 7), w.surface }); // pointer leave, as a marker
+    try f.server.request(w.pointer, 5, .{});
+    try expectEvents(&w, &.{ .keyboard_enter, .keyboard_leave, .pointer_leave });
+    try testing.expectEqual(0, w.keyboard);
     w.close();
     f.join();
 }
