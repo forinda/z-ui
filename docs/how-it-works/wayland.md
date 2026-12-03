@@ -269,6 +269,36 @@ Two ways to learn and apply the scale:
 a 64 × 32 window draws a 96 × 48 buffer. The `committed_*` fields remember what was last committed so scale requests
 are sent only on change.
 
+## Keyboard: keymaps, keys, text and repeat
+
+When the seat has a keyboard (`capabilities` bit 2), `Window` asks for a `wl_keyboard`. Its first event is
+`keymap`: an fd to the layout as XKB keymap text (the format xkbcommon writes; ~40 KB). We map it read-only and private
+(compositors may hand every client the same sealed memfd), and `xkb.zig` reads what turns a key into a keysym:
+
+- `xkb_keycodes`: key names to keycodes. A keycode is the evdev code + 8: `<AC01> = 38` is evdev 30, the key right of
+  Caps Lock.
+- `xkb_types`: which modifiers a kind of key looks at, and which level each combination picks. `ALPHABETIC` maps
+  Shift *or* Caps Lock to level 2, so both give capitals and Shift+Caps gives small letters again. `KEYPAD` maps
+  NumLock to the digits.
+- `xkb_symbols`: each key's keysyms per group (layout) and level: `key <AC01> { [ a, A ], [ Cyrillic_ef,
+  Cyrillic_EF ] }` is `a`/`A` in the first layout and `ф`/`Ф` in the second. `modifier_map Mod2 { <NMLK> }` says
+  which real modifier a key sets.
+
+Keysyms are X11's names for what keys produce. `keysym_table.zig`, generated from X11's `keysymdef.h` by
+`tools/gen_keysyms.zig`, gives each name its value and Unicode code point.
+
+Then come `enter`/`leave` (focus), `modifiers` (the real modifiers down, latched and locked, and the group), and
+`key` (an evdev code, pressed or released). `keyboard.zig` turns a key into two events:
+
+1. `key`: the key named by its first level (`z` is the key that types "z" in this layout, so shortcuts follow the
+   layout; in a Cyrillic layout it falls back to the first group's name, so Ctrl+С is still Ctrl+C), its raw code,
+   and the modifiers.
+2. `text`: what the key types at the current level, unless Ctrl or Alt is held (a shortcut) or it's a control
+   character (Enter, Tab and Backspace are keys, not text).
+
+Wayland leaves key repeat to the client: `repeat_info` gives the rate and delay, and `wait` polls with a timeout
+that ends at the next repeat, then queues it.
+
 ## Testing without a compositor: the fake
 
 CI has no compositor, so `Window.zig`'s tests run a scripted one. `Fake` creates a `socketpair`, gives one end
@@ -309,11 +339,15 @@ Each is marked in the code with a `ponytail:` comment naming the upgrade path.
 | `Window.zig` `op` | Opcodes written by hand | Generate from the protocol XML once the list grows |
 | `Window.zig` `wait` | Only the Wayland socket is polled | Add an eventfd so other threads can wake the loop |
 | `Window.zig` `present` | Damages the whole buffer every frame | Pass dirty rectangles once the renderer tracks them |
+| `xkb.zig` | No actions, `preserve[]`, or several keysyms per level; virtual modifiers resolved by keysym | Read `xkb_compat` if a layout needs it |
+| `keyboard.zig` | Modifier keys don't repeat, by keysym; XKB's per-key `repeat=` is not read | Read it from the keymap |
+| `keyboard.zig` | Dead keys and Compose type nothing (no ê from ^ then e) | A Compose table, or `text-input-v3`, which composes for us |
+| `xkb.zig` `upper` | Case pairs (alphabetic keys, Caps Lock) for Latin, Greek and Cyrillic only | Unicode case data |
 | `Ui.zig` | Imports the Wayland `Window` directly | Becomes the platform seam when Win32 and Cocoa arrive (M6) |
 
 Other limits that are visible in the code but not marked:
 
 - Linux only: raw syscalls from `std.os.linux`.
-- No input yet: `wl_seat` is advertised by compositors but not bound, so there is no keyboard or pointer.
+- One seat, one pointer, one keyboard. No touch, tablet or input method (IME comes with `text-input-v3`).
 - One window per connection.
 - Any `memfd_create`/`ftruncate`/`mmap` failure is reported as `error.OutOfMemory` (`sys`).

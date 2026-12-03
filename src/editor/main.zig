@@ -207,7 +207,7 @@ pub fn main(init: std.process.Init) !void {
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
     var title_buf: [256]u8 = undefined;
     const title = std.fmt.bufPrint(&title_buf, "{s} - swala", .{std.fs.path.basename(path)}) catch "swala";
-    var window = try zui.wayland.Window.open(try zui.wayland.Connection.connect(socket), title);
+    var window = try zui.wayland.Window.open(gpa, try zui.wayland.Connection.connect(socket), title);
     defer window.close();
     try ui.run(io, &window, &view, View.build);
 }

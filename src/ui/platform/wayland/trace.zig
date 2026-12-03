@@ -42,6 +42,7 @@ pub const Interface = enum {
     wp_fractional_scale_v1,
     wl_seat,
     wl_pointer,
+    wl_keyboard,
     wp_cursor_shape_manager_v1,
     wp_cursor_shape_device_v1,
 };
@@ -86,6 +87,7 @@ pub fn requests(i: Interface) []const Message {
         .wp_fractional_scale_v1 => comptime &.{m("destroy", "")},
         .wl_seat => comptime &.{ m("get_pointer", "n"), m("get_keyboard", "n"), m("get_touch", "n"), m("release", "") },
         .wl_pointer => comptime &.{ m("set_cursor", "uoii"), m("release", "") },
+        .wl_keyboard => comptime &.{m("release", "")},
         .wp_cursor_shape_manager_v1 => comptime &.{ m("destroy", ""), m("get_pointer", "no"), m("get_tablet_tool_v2", "no") },
         .wp_cursor_shape_device_v1 => comptime &.{ m("destroy", ""), m("set_shape", "uu") },
     };
@@ -113,6 +115,10 @@ pub fn events(i: Interface) []const Message {
             m("button", "uuuu"),      m("axis", "uuf"),                   m("frame", ""),
             m("axis_source", "u"),    m("axis_stop", "uu"),               m("axis_discrete", "ui"),
             m("axis_value120", "ui"), m("axis_relative_direction", "uu"),
+        },
+        .wl_keyboard => comptime &.{
+            m("keymap", "uhu"), m("enter", "uoa"),       m("leave", "uo"),
+            m("key", "uuuu"),   m("modifiers", "uuuuu"), m("repeat_info", "ii"),
         },
     };
 }

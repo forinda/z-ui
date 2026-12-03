@@ -22,6 +22,10 @@
 pub const Ui = @import("core/Ui.zig");
 pub const Event = @import("platform/event.zig").Event;
 pub const Cursor = @import("platform/cursor.zig").Cursor;
+/// A named key (`Event.key.key`).
+pub const Key = @import("platform/key.zig").Key;
+/// Modifiers held with a key (`Event.key.mods`).
+pub const Mods = @import("platform/key.zig").Mods;
 pub const Scroll = @import("core/scroll.zig").Scroll;
 /// A widget ID (`Ui.Frame.id`).
 pub const Id = @import("core/id.zig").Id;
@@ -65,6 +69,9 @@ test {
     _ = @import("core/id.zig");
     _ = @import("core/store.zig");
     _ = @import("core/input.zig");
+    _ = @import("platform/key.zig");
+    _ = @import("platform/wayland/xkb.zig");
+    _ = @import("platform/wayland/keyboard.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("platform/wayland/Connection.zig");
