@@ -133,14 +133,15 @@ pub fn witness(b: *Buffer, clock: u64) void {
 
 /// Applies `edits` as one change by `author`: one undo step. Edits are in
 /// the text's current offsets, sorted, and don't overlap (they may
-/// touch); otherwise `error.InvalidEdit` and nothing changes. Clears the
-/// author's redo.
+/// touch); otherwise `error.InvalidEdit` and nothing changes. Out of
+/// memory, nothing changes either. Clears the author's redo.
 pub fn edit(b: *Buffer, author: Author, edits: []const Edit) Error!void {
     try b.validate(edits);
     if (edits.len == 0) return;
-    const g = try b.apply(author, edits, null);
     const h = try b.historyOf(author);
-    try h.undo.append(b.gpa, g);
+    try h.undo.ensureUnusedCapacity(b.gpa, 1);
+    const g = try b.apply(author, edits, null);
+    h.undo.appendAssumeCapacity(g);
     h.redo.clearRetainingCapacity();
 }
 
@@ -150,11 +151,17 @@ pub fn edit(b: *Buffer, author: Author, edits: []const Edit) Error!void {
 /// goes further back.
 pub fn undo(b: *Buffer, author: Author) (Error || error{Conflict})!bool {
     const h = try b.historyOf(author);
-    const g = h.undo.pop() orelse return false;
-    const inverse = try b.invert(g) orelse return error.Conflict;
+    // The step stays in the history until nothing more can fail.
+    const g = h.undo.getLastOrNull() orelse return false;
+    try h.redo.ensureUnusedCapacity(b.gpa, 1);
+    const inverse = try b.invert(g) orelse {
+        _ = h.undo.pop();
+        return error.Conflict;
+    };
     defer b.gpa.free(inverse);
     const done = try b.apply(author, inverse, g);
-    try h.redo.append(b.gpa, done);
+    _ = h.undo.pop();
+    h.redo.appendAssumeCapacity(done);
     return true;
 }
 
@@ -162,11 +169,17 @@ pub fn undo(b: *Buffer, author: Author) (Error || error{Conflict})!bool {
 /// nothing to redo, `error.Conflict` as for `undo`.
 pub fn redo(b: *Buffer, author: Author) (Error || error{Conflict})!bool {
     const h = try b.historyOf(author);
-    const g = h.redo.pop() orelse return false;
-    const inverse = try b.invert(g) orelse return error.Conflict;
+    // The step stays in the history until nothing more can fail.
+    const g = h.redo.getLastOrNull() orelse return false;
+    try h.undo.ensureUnusedCapacity(b.gpa, 1);
+    const inverse = try b.invert(g) orelse {
+        _ = h.redo.pop();
+        return error.Conflict;
+    };
     defer b.gpa.free(inverse);
     const done = try b.apply(author, inverse, g);
-    try h.undo.append(b.gpa, done);
+    _ = h.redo.pop();
+    h.undo.appendAssumeCapacity(done);
     return true;
 }
 
@@ -212,28 +225,45 @@ fn apply(b: *Buffer, author: Author, edits: []const Edit, inverts: ?u32) error{O
     const g: u32 = @intCast(b.groups.items.len);
     try b.groups.ensureUnusedCapacity(b.gpa, 1);
     try b.log.ensureUnusedCapacity(b.gpa, edits.len);
-    const first = b.log.items.len;
+    // Everything that can fail first, on the side: the ops' texts and the
+    // new rope. Then the commit, which can't fail: an edit is all or nothing.
+    const ops = try b.gpa.alloc(Op, edits.len);
+    defer b.gpa.free(ops);
+    var made: usize = 0;
+    errdefer for (ops[0..made]) |op| {
+        b.gpa.free(op.removed);
+        b.gpa.free(op.inserted);
+    };
+    var next: ?Rope = null;
+    errdefer if (next) |*r| r.deinit(b.gpa);
     // Last to first, so each edit's offsets are still those it was given.
     var i = edits.len;
     while (i > 0) {
         i -= 1;
         const e = edits[i];
-        const removed = try b.text.dupe(b.gpa, e.from, e.to);
+        const current = if (next) |*r| r else &b.text;
+        const removed = try current.dupe(b.gpa, e.from, e.to);
         errdefer b.gpa.free(removed);
         const inserted = try b.gpa.dupe(u8, e.text);
         errdefer b.gpa.free(inserted);
-        var next = try b.text.replace(b.gpa, e.from, e.to, e.text);
-        b.text.deinit(b.gpa);
-        b.text = next;
-        _ = &next;
-        b.clock += 1;
-        const op: Op = .{ .id = .{ .replica = b.replica, .clock = b.clock }, .author = author, .group = g, .at = e.from, .removed = removed, .inserted = inserted };
+        const replaced = try current.replace(b.gpa, e.from, e.to, e.text);
+        if (next) |*r| r.deinit(b.gpa);
+        next = replaced;
+        ops[made] = .{ .id = .{ .replica = b.replica, .clock = b.clock + made + 1 }, .author = author, .group = g, .at = e.from, .removed = removed, .inserted = inserted };
+        made += 1;
+    }
+
+    b.text.deinit(b.gpa);
+    b.text = next.?;
+    const first = b.log.items.len;
+    for (ops) |op| {
         b.log.appendAssumeCapacity(op);
         for (b.anchors.items) |*slot| if (slot.*) |*a| {
             a.offset = transform(a.offset, a.bias, op);
         };
     }
-    b.groups.appendAssumeCapacity(.{ .author = author, .first = first, .count = b.log.items.len - first, .inverts = inverts });
+    b.clock += ops.len;
+    b.groups.appendAssumeCapacity(.{ .author = author, .first = first, .count = ops.len, .inverts = inverts });
     return g;
 }
 
@@ -450,4 +480,56 @@ test "random multi-cursor edits all undo back to the start and redo to the end" 
     try expectText(&b, start);
     while (try b.redo(local)) {}
     try expectText(&b, end);
+}
+
+test "running out of memory mid-edit changes nothing" {
+    // Fail each allocation of a three-cursor edit in turn: the edit either
+    // happens whole or not at all, and the history stays usable.
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+        var b = try Buffer.init(failing.allocator(), 0, "aaaa bbbb cccc");
+        defer b.deinit();
+        try b.edit(local, &.{.{ .from = 0, .to = 1, .text = "A" }});
+        const a = try b.addAnchor(12, .left);
+        failing.fail_index = failing.alloc_index + k;
+        const result = b.edit(local, &.{ .{ .from = 0, .to = 1, .text = "X" }, .{ .from = 5, .to = 6, .text = "Y" }, .{ .from = 10, .to = 11, .text = "Z" } });
+        if (result) |_| {
+            try expectText(&b, "Xaaa Ybbb Zccc");
+            break; // no allocation left to fail
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try expectText(&b, "Aaaa bbbb cccc");
+            try testing.expectEqual(1, b.log.items.len);
+            try testing.expectEqual(12, b.offset(a));
+            failing.fail_index = std.math.maxInt(usize);
+            try testing.expect(try b.undo(local));
+            try expectText(&b, "aaaa bbbb cccc");
+        }
+    }
+    try testing.expect(k > 3);
+}
+
+test "running out of memory in undo keeps the step to undo" {
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+        var b = try Buffer.init(failing.allocator(), 0, "abc");
+        defer b.deinit();
+        try b.edit(local, &.{.{ .from = 1, .to = 2, .text = "B" }});
+        failing.fail_index = failing.alloc_index + k;
+        if (b.undo(local)) |done| {
+            try testing.expect(done);
+            try expectText(&b, "abc");
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try expectText(&b, "aBc");
+            failing.fail_index = std.math.maxInt(usize);
+            try testing.expect(try b.undo(local));
+            try expectText(&b, "abc");
+            try testing.expect(try b.redo(local));
+            try expectText(&b, "aBc");
+        }
+    }
 }
