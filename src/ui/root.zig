@@ -119,5 +119,6 @@ test {
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
+    _ = @import("hash_map.zig");
     _ = @import("render/damage.zig");
 }

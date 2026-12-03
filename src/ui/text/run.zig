@@ -23,6 +23,7 @@ const Color = @import("../render/color.zig").Color;
 const measure = @import("measure.zig");
 const utf8 = @import("utf8.zig");
 const Face = measure.Face;
+const compact = @import("../hash_map.zig").compact;
 
 /// One glyph of a run.
 pub const Glyph = struct {
@@ -83,6 +84,8 @@ pub const Cache = struct {
     map: std.HashMapUnmanaged(Key, *Entry, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
     /// Shaped runs (cache misses), for tests and the debug log.
     misses: u64 = 0,
+    /// Runs dropped since the table was last rebuilt (`hash_map.compact`).
+    removed: usize = 0,
 
     const Key = struct { text: []const u8, size: u32, faces: u64 };
     const Entry = struct { text: []u8, run: Run, used: bool };
@@ -141,9 +144,8 @@ pub const Cache = struct {
         return &e.run;
     }
 
-    /// Starts a frame: drops the runs the last frame didn't ask for.
-    // ponytail: removals leave tombstones in the hash map, as in the
-    // widget state store (#155); rebuild the map when they pile up.
+    /// Starts a frame: drops the runs the last frame didn't ask for, and
+    /// rebuilds the table when the drops pile up (see `hash_map.compact`).
     pub fn beginFrame(c: *Cache) void {
         var it = c.map.iterator();
         while (it.next()) |kv| {
@@ -154,7 +156,9 @@ pub const Cache = struct {
             }
             c.map.removeByPtr(kv.key_ptr);
             c.free(e);
+            c.removed += 1;
         }
+        compact(&c.map, c.gpa, &c.removed);
     }
 
     /// How many runs are kept.
@@ -242,4 +246,24 @@ test "the cache shapes once per text, size and faces, and drops what a frame did
     c.beginFrame();
     c.beginFrame(); // nothing asked for
     try testing.expectEqual(0, c.count());
+}
+
+test "runs coming and going don't fill the table with tombstones" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    var c: Cache = .init(testing.allocator);
+    defer c.deinit();
+    var next: u64 = 0;
+    for (0..1000) |_| {
+        c.beginFrame();
+        for (0..50) |_| {
+            var buf: [20]u8 = undefined;
+            _ = try c.get(&faces, try std.fmt.bufPrint(&buf, "{d}", .{next}), 10);
+            next += 1;
+        }
+        try testing.expect(@import("../hash_map.zig").freeSlots(c.map) > 0);
+    }
+    try testing.expect(c.count() <= 100);
 }
