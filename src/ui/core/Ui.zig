@@ -93,6 +93,7 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
         // Every event gets a frame for now (resize included); widgets
         // will say whether an event changed anything once they exist.
         while (window.nextEvent()) |e| {
+            log.debug("event {any}", .{e});
             try ui.addEvent(e);
             dirty = true;
         }
