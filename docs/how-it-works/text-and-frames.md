@@ -278,8 +278,14 @@ try ui.run(io, &w, &view, View.build);
 const px = w.bitmap().get(10, 10);
 ```
 
-swala's test "swala runs headless" does this: the whole editor, a file, a scroll, no compositor. No time passes in a
-headless window, so key repeat and animations stop at the first wait (`ponytail:` in the file).
+swala's test "swala runs headless" does this: the whole editor, a file, a scroll, no compositor.
+
+Time passes in a headless window only when the caller gives it: `w.advance(ms)`. `wait` then jumps the clock to the
+next thing due within that time and makes it happen: a held key's next repeat (`pressKey`/`releaseKey`, at
+`repeat_rate` after `repeat_delay`, as a compositor's keyboard would), or the frame callback `frame_ms` (16) after a
+present. So an animating app (`frame.redraw`) gets one frame per 16 ms given, and a test of a held key sees exactly
+the repeats that fit. When nothing more is due, the clock moves to the end of the time given and the window closes;
+the next `run` carries on from there. The same input and steps always give the same frames.
 
 ### What the UI means: the semantic tree
 

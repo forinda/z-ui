@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const Id = @import("id.zig").Id;
+const compact = @import("../hash_map.zig").compact;
 
 /// Per-widget state, keyed by ID.
 pub const Store = struct {
@@ -18,6 +19,8 @@ pub const Store = struct {
     entries: std.AutoHashMapUnmanaged(Id, Entry) = .empty,
     /// Frames begun so far; entries remember the last one that used them.
     frame: u64 = 0,
+    /// Entries removed since the table was last rebuilt (`compact`).
+    removed: usize = 0,
 
     const Entry = struct {
         /// `typeId` of the value, to catch an ID reused with another type.
@@ -79,7 +82,9 @@ pub const Store = struct {
         while (it.next()) |e| if (e.value_ptr.used + 1 < s.frame) {
             s.gpa.free(e.value_ptr.bytes);
             s.entries.removeByPtr(e.key_ptr);
+            s.removed += 1;
         };
+        compact(&s.entries, s.gpa, &s.removed);
     }
 };
 
@@ -161,4 +166,23 @@ test "out of memory leaks nothing" {
             _ = try s.get(Counter, b);
         }
     }.run, .{});
+}
+
+test "widgets coming and going don't fill the table with tombstones" {
+    var s: Store = .init(testing.allocator);
+    defer s.deinit();
+    // A scrolling list with keyed rows: 50 new ids a frame, each built
+    // for one frame.
+    var next: u64 = 1;
+    for (0..1000) |_| {
+        s.beginFrame();
+        for (0..50) |_| {
+            _ = try s.get(Counter, @fromBackingInt(next));
+            next += 1;
+        }
+        // Removed entries leave tombstones; with no free slot left, every
+        // new id's lookup would probe the whole table.
+        try testing.expect(@import("../hash_map.zig").freeSlots(s.entries) > 0);
+    }
+    try testing.expect(s.entries.count() <= 100);
 }
