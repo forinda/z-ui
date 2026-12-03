@@ -2150,3 +2150,24 @@ test "leaving and entering again re-enables text input" {
     w.close();
     f.join();
 }
+
+test "an input method batch that changes nothing queues nothing; a second commit replaces the first" {
+    var f: Fake = undefined;
+    var w = try imeWindow(&f);
+    var globals: Globals = .{};
+    try w.setTextInput(.{ .x = 0, .y = 0, .w = 1, .h = 10 });
+    try w.roundtrip(&globals);
+    const ti = f.text_input_id;
+    while (w.nextEvent()) |_| {} // the window's own (resize...)
+    try f.server.request(ti, 5, .{@as(u32, 1)}); // an empty done
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, w.nextEvent());
+    try f.server.request(ti, 3, .{"first"});
+    try f.server.request(ti, 3, .{"second"});
+    try f.server.request(ti, 5, .{@as(u32, 1)});
+    try w.roundtrip(&globals);
+    try testing.expectEqualStrings("second", nextOf(&w, .text).?.slice());
+    try testing.expectEqual(null, w.nextEvent());
+    w.close();
+    f.join();
+}

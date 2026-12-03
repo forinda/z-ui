@@ -109,13 +109,13 @@ pub const Event = union(enum) {
         /// The caret, as a byte offset into the text; null to hide it.
         cursor: ?u8 = null,
 
-        pub const max_preedit = 45;
+        pub const max_preedit = 125;
 
         /// Preedit holding `s`, cut at `max_preedit` bytes (on a UTF-8
         /// boundary), with the caret at byte `cursor` when it lies on a
         /// character boundary within what is kept.
-        // ponytail: longer compositions are cut (an input method composes
-        // a few words at a time); hold them in the window if that shows.
+        // ponytail: compositions over 41 CJK characters are cut; hold
+        // them in the window if that shows.
         pub fn init(s: []const u8, cursor: ?usize) Preedit {
             var n = @min(s.len, max_preedit);
             while (n > 0 and n < s.len and s[n] & 0xc0 == 0x80) n -= 1;
@@ -291,8 +291,8 @@ test "a preedit holds its text and caret, cut on a UTF-8 boundary" {
     const p: Event.Preedit = .init("にほん", 3);
     try testing.expectEqualStrings("にほん", p.slice());
     try testing.expectEqual(3, p.cursor.?);
-    const long: Event.Preedit = .init("ああああああああああああああああああああ", 60); // 60 bytes
-    try testing.expectEqual(45, long.len);
+    const long: Event.Preedit = .init("ああああああああああああああああああああああああああああああああああああああああああああ", 132); // 132 bytes
+    try testing.expectEqual(123, long.len);
     try testing.expectEqual(null, long.cursor); // past what is kept: hidden
     try testing.expectEqual(null, Event.Preedit.init("x", 2).cursor); // past the end, or inside a character
 }

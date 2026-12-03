@@ -57,6 +57,8 @@ pub const TextInput = struct {
     wanted: ?Rect = null,
     /// The rectangle last sent.
     sent: ?Rect = null,
+    /// The preedit last queued: a batch that leaves it as is queues none.
+    shown: Event.Preedit = .{},
     /// A batch being received, applied on `done`.
     pending: struct {
         preedit: ?Event.Preedit = null,
@@ -120,7 +122,8 @@ pub const TextInput = struct {
                 ti.entered = false;
                 ti.enabled = false;
                 ti.sent = null;
-                events.push(.{ .preedit = .{} }); // composition is over
+                if (ti.shown.len > 0) events.push(.{ .preedit = .{} }); // composition is over
+                ti.shown = .{};
                 ti.pending.preedit = null;
                 ti.pending.commit.clearRetainingCapacity();
             },
@@ -132,14 +135,19 @@ pub const TextInput = struct {
                 const cursor: ?usize = if (begin < 0 or end < 0) null else @intCast(end);
                 ti.pending.preedit = .init(text, cursor);
             },
-            op.commit_string => if (try r.string()) |text| {
-                // Cut by what one frame's typing needs.
-                if (ti.pending.commit.items.len + text.len <= max_commit) try ti.pending.commit.appendSlice(gpa, text);
+            op.commit_string => {
+                // Double-buffered: the batch's last one counts; null clears.
+                ti.pending.commit.clearRetainingCapacity();
+                const text = (try r.string()) orelse "";
+                if (text.len <= max_commit) try ti.pending.commit.appendSlice(gpa, text);
             },
             op.done => {
                 _ = try r.uint(); // serial: we apply every batch
-                // The preedit goes first: committed text replaces it.
-                events.push(.{ .preedit = ti.pending.preedit orelse .{} });
+                // The preedit goes first (committed text replaces it), and
+                // only when it changed.
+                const preedit = ti.pending.preedit orelse Event.Preedit{};
+                if (!std.meta.eql(preedit, ti.shown)) events.push(.{ .preedit = preedit });
+                ti.shown = preedit;
                 events.pushText(ti.pending.commit.items);
                 ti.pending.preedit = null;
                 ti.pending.commit.clearRetainingCapacity();

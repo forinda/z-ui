@@ -356,7 +356,7 @@ picked from a candidate window. On Wayland the compositor relays between the app
   candidate window opens beside it) and `commit`. No caret: `disable`, `commit`.
 - The input method answers in batches ended by `done`: `preedit_string` (text being composed, with a caret) and
   `commit_string` (text to type). On `done` we queue a `preedit` event (empty when the batch has none: composition
-  over) and then the committed text as `text` events, split at 30 bytes on UTF-8 boundaries.
+  over), only when it changed, and then the committed text as `text` events, split at 30 bytes on UTF-8 boundaries.
 - Keys the input method consumes never arrive as `wl_keyboard.key`; the others do, as before.
 
 Preedit carets outside the text or inside a character are hidden; a commit is capped at 4 KiB. Surrounding text isn't

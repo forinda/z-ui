@@ -161,9 +161,9 @@ pub const View = struct {
                     try v.run(.{ .insert = .{ .text = t.slice() } });
                     moved = true;
                 },
-                .preedit => |p| {
+                .preedit => |p| if (!std.meta.eql(p, v.preedit)) {
                     v.preedit = p;
-                    moved = true;
+                    moved = true; // composing shows the caret
                 },
                 .keyboard_leave => {
                     v.mods = .{};
@@ -344,6 +344,9 @@ pub const View = struct {
             };
             at = next;
         }
+        // The first caret scrolled out of view still takes text: input
+        // methods stay on, their window at the view's top.
+        if (f.focused and f.text_area == null) f.text_area = .{ .x = text_view.x, .y = text_view.y, .w = caret_w, .h = line_h };
         try scroll.end(f);
         try scroll.bars(f, text_id, bounds, theme.scrollbar);
         f.endNode(); // document
@@ -1051,6 +1054,23 @@ test "an input method sees the caret and shows what it composes there" {
     const typed = try h.contents();
     defer std.testing.allocator.free(typed);
     try std.testing.expectEqualStrings("a日本b", typed);
+}
+
+test "the input method stays on with the caret scrolled away, and an unchanged preedit doesn't scroll back" {
+    var h: Harness = undefined;
+    var text: [40 * 6]u8 = undefined;
+    for (0..40) |i| @memcpy(text[i * 6 ..][0..6], "abcde\n");
+    try h.init(&text);
+    defer h.deinit();
+    h.w.inject(.{ .pointer_enter = .{ .x = 100, .y = 50 } });
+    h.w.inject(.{ .scroll = .{ .x = 0, .y = 400 } });
+    try h.frame();
+    const top = h.view.geometry.line0_y;
+    try std.testing.expect(top < 0); // scrolled: the caret on line 0 is off-screen
+    try std.testing.expect(h.w.text_area != null);
+    h.w.inject(.{ .preedit = .{} });
+    try h.frame();
+    try std.testing.expectEqual(top, h.view.geometry.line0_y);
 }
 
 test "Ctrl+S saves the document; the title shows when it is modified" {
