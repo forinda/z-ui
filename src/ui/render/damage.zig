@@ -9,6 +9,9 @@
 //! that area is reported to the compositor (wl_surface.damage_buffer,
 //! https://wayland.app/protocols/wayland#wl_surface:request:damage_buffer).
 //!
+//! Images are compared by their pixels (a hash), so an image rebuilt in
+//! the same memory with new contents is still seen to change.
+//!
 //! `Tracker` adds double buffering: the buffer drawn now last showed the
 //! frame before the previous one, so it also repaints what changed while
 //! the other buffer was on screen.
@@ -16,6 +19,7 @@
 const std = @import("std");
 const DrawList = @import("DrawList.zig");
 const Command = DrawList.Command;
+const Font = @import("../font/Font.zig");
 
 /// Pixels [x0, x1) × [y0, y1).
 pub const Area = struct {
@@ -55,7 +59,13 @@ const max_clips = 64;
 // ponytail: one rectangle around all changes, and no matching of moved
 // or inserted commands; keep a few rectangles, or match by widget, if
 // two far-apart changes (a caret and a status bar) repaint too much.
-pub fn diff(prev: []const Command, cur: []const Command, screen: Area) ?Area {
+pub fn diff(prev: []const Command, cur: []const Command, screen: Area, fonts: []const Font) ?Area {
+    return diffWith(prev, null, cur, screen, fonts);
+}
+
+/// `diff`, with the image hashes of `prev` worked out before (its pixels
+/// may be gone), or null to hash them now.
+fn diffWith(prev: []const Command, prev_sums: ?[]const u64, cur: []const Command, screen: Area, fonts: []const Font) ?Area {
     var old: Clips = .{ .clip = screen };
     var new: Clips = .{ .clip = screen };
     var damage: ?Area = null;
@@ -67,17 +77,37 @@ pub fn diff(prev: []const Command, cur: []const Command, screen: Area) ?Area {
         const clip_b = new.clip;
         if (a) |c| old.follow(c) catch return screen;
         if (b) |c| new.follow(c) catch return screen;
-        const same = a != null and b != null and std.meta.eql(a.?, b.?) and std.meta.eql(clip_a, clip_b);
+        const same = a != null and b != null and std.meta.eql(clip_a, clip_b) and
+            sameCommand(a.?, if (prev_sums) |sums| sums[i] else sum(a.?), b.?);
         if (same) continue;
-        if (a) |c| if (bounds(c)) |area| if (area.meet(clip_a)) |hit| {
+        if (a) |c| if (bounds(c, fonts)) |area| if (area.meet(clip_a)) |hit| {
             damage = .join(damage, hit);
         };
-        if (b) |c| if (bounds(c)) |area| if (area.meet(clip_b)) |hit| {
+        if (b) |c| if (bounds(c, fonts)) |area| if (area.meet(clip_b)) |hit| {
             damage = .join(damage, hit);
         };
     }
     if (old.depth != 0 or new.depth != 0) return screen;
     return damage;
+}
+
+/// Whether `a` (with image hash `a_sum`) draws the same as `b`.
+fn sameCommand(a: Command, a_sum: u64, b: Command) bool {
+    if (a == .image and b == .image) {
+        const x = a.image;
+        const y = b.image;
+        return std.meta.eql(x.rect, y.rect) and x.width == y.width and x.height == y.height and
+            x.filter == y.filter and a_sum == sum(b);
+    }
+    return std.meta.eql(a, b);
+}
+
+/// A hash of an image command's pixels; 0 for other commands.
+fn sum(cmd: Command) u64 {
+    if (cmd != .image) return 0;
+    const c = cmd.image;
+    const n = @min(c.pixels.len, c.width * c.height);
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(c.pixels[0..n]));
 }
 
 /// The clip stack while walking a list, as the renderer keeps it.
@@ -111,7 +141,8 @@ const Clips = struct {
 };
 
 /// The pixels `cmd` may change, or null for none (clip commands).
-pub fn bounds(cmd: Command) ?Area {
+/// `fonts` are the renderer's, by glyph command font id.
+pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
     return switch (cmd) {
         .rect => |c| .around(c.rect),
         .border => |c| .around(c.rect),
@@ -129,19 +160,34 @@ pub fn bounds(cmd: Command) ?Area {
             });
         },
         .image => |c| .around(c.rect),
-        // ponytail: a box around the pen sized from the font size (1.5×
-        // above the baseline, 0.5× below and left, 2× right), not the
-        // glyph's own: generous, so a typed letter repaints a few of its
-        // neighbours. Ask the glyph cache if that shows.
-        .glyph => |c| .around(.{ .x = c.x - c.size / 2, .y = c.y - 1.5 * c.size, .w = 2.5 * c.size, .h = 2 * c.size }),
+        .glyph => |c| glyphBounds(c.font, c.glyph, c.size, c.x, c.y, fonts),
         .push_clip, .pop_clip => null,
     };
 }
 
+/// A glyph's box from its outline's bounds (`glyf` header), scaled, plus
+/// a pixel each way for anti-aliasing and the quarter-pixel pen. Without
+/// the font, a box around the pen big enough for any sane glyph.
+fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, fonts: []const Font) Area {
+    if (font < fonts.len) {
+        const f = &fonts[font];
+        const box = f.glyphBox(glyph) orelse return .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 }; // no ink
+        const k = size / @as(f32, @floatFromInt(f.units_per_em));
+        const x0 = x + @as(f32, @floatFromInt(box.x_min)) * k - 1;
+        const x1 = x + @as(f32, @floatFromInt(box.x_max)) * k + 1;
+        const y0 = y - @as(f32, @floatFromInt(box.y_max)) * k - 1;
+        const y1 = y - @as(f32, @floatFromInt(box.y_min)) * k + 1;
+        return .around(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
+    }
+    return .around(.{ .x = x - 4 * size, .y = y - 4 * size, .w = 9 * size, .h = 8 * size });
+}
+
 /// Damage across frames for a window with two buffers.
 pub const Tracker = struct {
-    /// The last frame's commands.
+    /// The last frame's commands, and their image hashes (their pixels
+    /// may be gone by the next frame).
     prev: std.ArrayList(Command) = .empty,
+    sums: std.ArrayList(u64) = .empty,
     width: i32 = -1,
     height: i32 = -1,
     /// What each buffer missed while the other was shown.
@@ -149,23 +195,35 @@ pub const Tracker = struct {
 
     pub fn deinit(t: *Tracker, gpa: std.mem.Allocator) void {
         t.prev.deinit(gpa);
+        t.sums.deinit(gpa);
     }
+
+    pub const Options = struct {
+        /// Repaint and show everything (the window has state to commit,
+        /// like a new scale at the same pixel size).
+        force: bool = false,
+        /// The renderer's fonts, for glyph bounds.
+        fonts: []const Font = &.{},
+    };
 
     /// What to repaint in `buffer` (`width` × `height` pixels) to show
     /// `cmds`, or null when they look like the last frame: nothing to
     /// draw or show. A new size repaints everything.
-    pub fn next(t: *Tracker, gpa: std.mem.Allocator, cmds: []const Command, buffer: u1, width: i32, height: i32) error{OutOfMemory}!?Area {
+    pub fn next(t: *Tracker, gpa: std.mem.Allocator, cmds: []const Command, buffer: u1, width: i32, height: i32, opts: Options) error{OutOfMemory}!?Area {
         const whole: Area = .{ .x0 = 0, .y0 = 0, .x1 = width, .y1 = height };
         var change: ?Area = null;
-        if (width != t.width or height != t.height) {
+        if (width != t.width or height != t.height or opts.force) {
             // New buffers (the window recreates them): nothing in either.
             t.width = width;
             t.height = height;
             t.owed = .{ whole, whole };
             change = whole;
-        } else change = diff(t.prev.items, cmds, whole);
+        } else change = diffWith(t.prev.items, t.sums.items, cmds, whole, opts.fonts);
         t.prev.clearRetainingCapacity();
+        t.sums.clearRetainingCapacity();
         try t.prev.appendSlice(gpa, cmds);
+        try t.sums.ensureTotalCapacity(gpa, cmds.len);
+        for (cmds) |c| t.sums.appendAssumeCapacity(sum(c));
         const c = change orelse return null;
         const area = Area.join(t.owed[buffer], c);
         t.owed[buffer] = null;
@@ -186,44 +244,44 @@ fn rect(x: f32, y: f32, w: f32, h: f32) Command {
 
 test "the same list damages nothing" {
     const list = [_]Command{ rect(0, 0, 100, 80), rect(10, 10, 5, 5) };
-    try testing.expectEqual(null, diff(&list, &list, test_screen));
+    try testing.expectEqual(null, diff(&list, &list, test_screen, &.{}));
 }
 
 test "a changed command damages where it was and where it is" {
     const before = [_]Command{ rect(0, 0, 100, 80), rect(10, 10, 5, 5) };
     const after = [_]Command{ rect(0, 0, 100, 80), rect(30, 20, 5.5, 5) };
-    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 36, .y1 = 25 }, diff(&before, &after, test_screen).?);
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 36, .y1 = 25 }, diff(&before, &after, test_screen, &.{}).?);
 }
 
 test "added and removed commands damage what they cover, within the screen" {
     const short = [_]Command{rect(0, 0, 100, 80)};
     const long = [_]Command{ rect(0, 0, 100, 80), rect(90, 70, 20, 20) };
-    try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, diff(&short, &long, test_screen).?);
-    try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, diff(&long, &short, test_screen).?);
+    try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, diff(&short, &long, test_screen, &.{}).?);
+    try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, diff(&long, &short, test_screen, &.{}).?);
 }
 
 test "a changed clip damages what draws under it, clipped" {
     const before = [_]Command{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 20, .h = 20 } }, rect(0, 0, 50, 50), .pop_clip };
     const after = [_]Command{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 30, .h = 20 } }, rect(0, 0, 50, 50), .pop_clip };
-    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 30, .y1 = 20 }, diff(&before, &after, test_screen).?);
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 30, .y1 = 20 }, diff(&before, &after, test_screen, &.{}).?);
     // Unbalanced or too deep: everything.
-    try testing.expectEqual(test_screen, diff(&.{}, &.{.pop_clip}, test_screen).?);
+    try testing.expectEqual(test_screen, diff(&.{}, &.{.pop_clip}, test_screen, &.{}).?);
 }
 
 test "bounds reach as far as each command draws" {
-    try testing.expectEqual(Area{ .x0 = 1, .y0 = 2, .x1 = 5, .y1 = 7 }, bounds(rect(1.5, 2, 3, 4.5)).?);
+    try testing.expectEqual(Area{ .x0 = 1, .y0 = 2, .x1 = 5, .y1 = 7 }, bounds(rect(1.5, 2, 3, 4.5), &.{}).?);
     // A shadow: grown by the spread, then 3 sigma (blur / 2) of blur.
     const shadow: Command = .{ .shadow = .{ .rect = .{ .x = 20, .y = 20, .w = 10, .h = 10 }, .color = white, .blur = 4, .spread = 1 } };
-    try testing.expectEqual(Area{ .x0 = 13, .y0 = 13, .x1 = 37, .y1 = 37 }, bounds(shadow).?);
+    try testing.expectEqual(Area{ .x0 = 13, .y0 = 13, .x1 = 37, .y1 = 37 }, bounds(shadow, &.{}).?);
     // A line: its ends, padded by half its width.
     const line: Command = .{ .line = .{ .from = .{ .x = 10, .y = 10 }, .to = .{ .x = 20, .y = 10 }, .width = 2, .color = white } };
-    try testing.expectEqual(Area{ .x0 = 9, .y0 = 9, .x1 = 21, .y1 = 11 }, bounds(line).?);
+    try testing.expectEqual(Area{ .x0 = 9, .y0 = 9, .x1 = 21, .y1 = 11 }, bounds(line, &.{}).?);
     // A glyph: generously around the pen (accents above, descenders
     // below, wide glyphs to the right).
     const glyph: Command = .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = 50, .y = 40, .color = white } };
-    const g = bounds(glyph).?;
+    const g = bounds(glyph, &.{}).?;
     try testing.expect(g.x0 <= 50 - 5 and g.x1 >= 50 + 15 and g.y0 <= 40 - 15 and g.y1 >= 40 + 5);
-    try testing.expectEqual(null, bounds(.pop_clip));
+    try testing.expectEqual(null, bounds(.pop_clip, &.{}));
 }
 
 test "each buffer repaints what changed since it was last drawn" {
@@ -232,16 +290,42 @@ test "each buffer repaints what changed since it was last drawn" {
     const a = [_]Command{ rect(0, 0, 100, 80), rect(10, 10, 5, 5) };
     const b = [_]Command{ rect(0, 0, 100, 80), rect(40, 40, 5, 5) };
     // Both buffers start empty: each is painted whole the first time.
-    try testing.expectEqual(test_screen, (try t.next(testing.allocator, &a, 0, 100, 80)).?);
-    try testing.expectEqual(test_screen, (try t.next(testing.allocator, &b, 1, 100, 80)).?);
+    try testing.expectEqual(test_screen, (try t.next(testing.allocator, &a, 0, 100, 80, .{})).?);
+    try testing.expectEqual(test_screen, (try t.next(testing.allocator, &b, 1, 100, 80, .{})).?);
     // Back to `a` in buffer 0, which already shows `a`: but the test_screen
     // shows `b`, so the change is drawn and shown.
-    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 45, .y1 = 45 }, (try t.next(testing.allocator, &a, 0, 100, 80)).?);
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 45, .y1 = 45 }, (try t.next(testing.allocator, &a, 0, 100, 80, .{})).?);
     // Nothing new: nothing to draw.
-    try testing.expectEqual(null, try t.next(testing.allocator, &a, 1, 100, 80));
+    try testing.expectEqual(null, try t.next(testing.allocator, &a, 1, 100, 80, .{}));
     // A change, drawn into buffer 1: it also owes the a → b → a changes
     // it missed while buffer 0 was shown.
-    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 45, .y1 = 45 }, (try t.next(testing.allocator, &b, 1, 100, 80)).?);
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 45, .y1 = 45 }, (try t.next(testing.allocator, &b, 1, 100, 80, .{})).?);
     // A new size repaints everything.
-    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 120, .y1 = 80 }, (try t.next(testing.allocator, &b, 0, 120, 80)).?);
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 120, .y1 = 80 }, (try t.next(testing.allocator, &b, 0, 120, 80, .{})).?);
+}
+
+test "an image redrawn in the same memory with new pixels is damaged" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    var pixels = [_]u32{ 0xff000000, 0xff000000 };
+    const list = [_]Command{.{ .image = .{ .rect = .{ .x = 10, .y = 10, .w = 2, .h = 1 }, .width = 2, .height = 1, .pixels = &pixels } }};
+    _ = try t.next(testing.allocator, &list, 0, 100, 80, .{});
+    pixels[1] = 0xffffffff; // same slice, new contents
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 }, (try t.next(testing.allocator, &list, 1, 100, 80, .{})).?); // buffer 1 was never drawn
+    pixels[0] = 0xffffffff;
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 12, .y1 = 11 }, (try t.next(testing.allocator, &list, 0, 100, 80, .{})).?);
+    try testing.expectEqual(null, try t.next(testing.allocator, &list, 1, 100, 80, .{}));
+}
+
+test "a forced frame repaints and shows everything" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    const list = [_]Command{rect(0, 0, 100, 80)};
+    _ = try t.next(testing.allocator, &list, 0, 100, 80, .{});
+    _ = try t.next(testing.allocator, &list, 1, 100, 80, .{});
+    try testing.expectEqual(null, try t.next(testing.allocator, &list, 0, 100, 80, .{}));
+    // The window has state to commit (a new scale at the same pixel size).
+    try testing.expectEqual(test_screen, (try t.next(testing.allocator, &list, 0, 100, 80, .{ .force = true })).?);
+    // That frame committed the state; nothing changed since: nothing to do.
+    try testing.expectEqual(null, try t.next(testing.allocator, &list, 1, 100, 80, .{}));
 }

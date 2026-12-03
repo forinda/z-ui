@@ -307,15 +307,21 @@ coordinates before drawing (`fillAligned`, `Shape.fill`, images, glyphs). Test `
 Most frames change little: a caret blinks, a scrollbar lights up under the pointer. `damage.diff` compares the new
 draw list with the last one, position by position. Where the command differs, or the clip it draws under does, both
 the old command's pixels and the new one's are damaged. `bounds` says how far each command reaches: its rect rounded
-outward, a line's ends padded by half its width, a shadow's rect plus spread plus 3 sigma, and a generous box around a
-glyph's pen. The result is one rectangle around all of it, clipped to the screen, or null when nothing changed.
+outward, a line's ends padded by half its width, a shadow's rect plus spread plus 3 sigma, and a glyph's own outline box
+(from its `glyf` header, scaled, plus a pixel for anti-aliasing): combining marks reach well left of their pen. Test
+`"no command changes a pixel outside its damage bounds"` renders every kind of command, and glyphs from the bundled
+fonts that reach far, and checks nothing outside `bounds` changed. Images are compared by a hash of their pixels, so
+one rebuilt in the same memory with new contents still counts as changed. The result is one rectangle around all of
+it, clipped to the screen, or null when nothing changed.
 
 `renderArea` then draws the whole list clipped to that rectangle, so pixels outside keep what the buffer held, and
 the window reports only that rectangle to the compositor.
 
 The window has two buffers, and the one drawn now last showed the frame before the previous one. `damage.Tracker`
 keeps, for each buffer, what changed while the other was on screen (`owed`), and the buffer being drawn repaints that
-too. A new size (new buffers, empty) repaints everything in both. Test: `"each buffer repaints what changed since it
+too. A new size (new buffers, empty) repaints everything in both, and so does a forced frame: the window says
+(`needsCommit`) when it has state only a present sends, like an acked configure or a new scale at the same pixel size.
+Test: `"each buffer repaints what changed since it
 was last drawn"`.
 
 ## Glyphs and the glyph cache
@@ -385,7 +391,7 @@ Each of these is marked `ponytail:` in the code, naming the limit and the upgrad
   into edge and corner strips if that shows up in profiles.
 - **Damage** (`damage.diff`): one rectangle around all changes, and commands are matched by position, so a command
   inserted early damages everything after it. Keep a few rectangles, or match by widget, if far-apart changes repaint
-  too much. Glyph bounds are a box sized from the font size, not the glyph's own.
+  too much.
 - **Image scaling** (`software.drawScaled`): filters premultiplied sRGB values, not linear light, and shrinking by
   more than 2× skips image pixels (aliasing). Mipmaps when large images are drawn small.
 - **Shadows** (`software.drawShadow`): four samples down y. Close for blurry shapes; sample more if large blurs show

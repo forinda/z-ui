@@ -831,3 +831,53 @@ test "a shadow follows corners bigger than half its box, each on its own" {
     try testing.expect(level(px, 13, 50) > 0xe0);
     try testing.expect(level(px, 40, 30) > 0xe0); // inside the disc
 }
+
+test "no command changes a pixel outside its damage bounds" {
+    var cache = GlyphCache.init(testing.allocator, 4 << 20);
+    defer cache.deinit();
+    const bundled = @import("../font/bundled.zig");
+    const mono = try cache.addFont(try Font.parse(bundled.mono));
+    const sans = try cache.addFont(try Font.parse(bundled.sans));
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const img = [_]u32{ 0xffffffff, 0xff808080, 0xff404040, 0xffffffff };
+
+    var cmds: std.ArrayList(DrawList.Command) = .empty;
+    defer cmds.deinit(testing.allocator);
+    const wht = Color.hex(0xffffff);
+    try cmds.appendSlice(testing.allocator, &.{
+        .{ .rect = .{ .rect = .{ .x = 10.3, .y = 20.7, .w = 30.2, .h = 9.1 }, .color = wht, .radius = .all(3) } },
+        .{ .border = .{ .rect = .{ .x = 10.5, .y = 20.5, .w = 30, .h = 30 }, .color = wht, .width = 2.5, .radius = .{ .top_left = 9 } } },
+        .{ .line = .{ .from = .{ .x = 12.2, .y = 90.6 }, .to = .{ .x = 70.4, .y = 31.1 }, .width = 3.3, .color = wht } },
+        .{ .shadow = .{ .rect = .{ .x = 40, .y = 40, .w = 30, .h = 20 }, .color = wht, .blur = 9, .spread = -3, .radius = .all(6) } },
+        .{ .shadow = .{ .rect = .{ .x = 40.5, .y = 40.5, .w = 30, .h = 20 }, .color = wht, .blur = 0, .spread = 2.5 } },
+        .{ .image = .{ .rect = .{ .x = 30.4, .y = 50.6, .w = 17.3, .h = 9.2 }, .width = 2, .height = 2, .pixels = &img } },
+    });
+    // Glyphs that reach far from their pen: combining marks to the left
+    // (U+0336 in JetBrains Mono, U+0488 in Inter), tall and deep ones.
+    for ([_]struct { font: u16, cp: u21 }{
+        .{ .font = mono, .cp = 0x336 }, .{ .font = mono, .cp = 0x30f }, .{ .font = mono, .cp = 'g' },
+        .{ .font = mono, .cp = 0xc5 },  .{ .font = mono, .cp = 'W' },   .{ .font = sans, .cp = 0x488 },
+        .{ .font = sans, .cp = 0x489 }, .{ .font = sans, .cp = 'j' },   .{ .font = sans, .cp = 0x1ec4 },
+    }) |g| for ([_]f32{ 14, 31.3 }) |size| {
+        const id = cache.fonts.items[g.font].glyphIndex(g.cp);
+        try testing.expect(id != 0);
+        try cmds.append(testing.allocator, .{ .glyph = .{ .font = g.font, .glyph = id, .size = size, .x = 60.37, .y = 70.2, .color = wht } });
+    };
+
+    for (cmds.items) |cmd| {
+        var px: [128 * 128]u32 = @splat(black);
+        var b: Bitmap = .{ .pixels = &px, .width = 128, .height = 128, .stride = 128 };
+        try render(testing.allocator, &.{cmd}, &b, &r, &cache);
+        const area = damage.bounds(cmd, cache.fonts.items).?;
+        for (0..128) |y| for (0..128) |x| {
+            const ix: i32 = @intCast(x);
+            const iy: i32 = @intCast(y);
+            const inside = ix >= area.x0 and ix < area.x1 and iy >= area.y0 and iy < area.y1;
+            if (!inside and px[y * 128 + x] != black) {
+                std.debug.print("{t} drew at ({d}, {d}) outside {any}\n", .{ cmd, x, y, area });
+                return error.TestUnexpectedResult;
+            }
+        };
+    }
+}

@@ -225,6 +225,9 @@ released. The contents are whatever was last drawn into that buffer.
    recomposites only that part.
 5. `wl_surface.commit`, and marks the buffer busy.
 
+`needsCommit()` says whether the window has state only `present` sends: a configure acked but not committed, or a
+scale or size the compositor hasn't been told. The UI loop then presents even a frame that draws the same.
+
 `requestFrame()` is the frame callback and a commit without a buffer: for a frame that changed nothing, it keeps an
 animating app paced by the display without showing anything new.
 

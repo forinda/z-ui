@@ -215,7 +215,10 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
             const t1: std.Io.Timestamp = .now(io, .awake);
             // Only what changed is drawn and shown; a frame that changed
             // nothing just waits for the next one.
-            const area = try ui.damage.next(ui.gpa, f.list.commands.items, px.buffer, px.width, px.height);
+            const area = try ui.damage.next(ui.gpa, f.list.commands.items, px.buffer, px.width, px.height, .{
+                .force = window.needsCommit(),
+                .fonts = ui.glyphs.fonts.items,
+            });
             if (area) |a| {
                 var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
                 try ui.renderArea(&f, &b, a);

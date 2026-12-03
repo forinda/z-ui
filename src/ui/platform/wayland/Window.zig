@@ -141,6 +141,8 @@ pending_height: i32 = 0,
 scale120: u32 = 120,
 /// What the surface was last committed with, to send changes only.
 committed_scale120: u32 = 120,
+/// A configure was acked and no commit has followed yet.
+configure_uncommitted: bool = false,
 committed_width: i32 = 0,
 committed_height: i32 = 0,
 
@@ -647,7 +649,17 @@ pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
         try c.request(w.surface, op.surface_damage, .{ @as(i32, 0), @as(i32, 0), f.width, f.height });
     }
     try c.request(w.surface, op.surface_commit, .{});
+    w.configure_uncommitted = false;
     b.busy = true;
+}
+
+/// Whether the window has state only a `present` sends: a configure
+/// acked but not committed yet, or a scale or size the compositor hasn't
+/// been told. Then the next frame should be presented even when it draws
+/// the same.
+pub fn needsCommit(w: *const Window) bool {
+    return w.configure_uncommitted or w.committed_scale120 != w.scale120 or
+        w.committed_width != w.width or w.committed_height != w.height;
 }
 
 /// Waits for the next frame without showing anything new: asks for a
@@ -804,6 +816,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (w.width == 0) w.width = default_width;
         if (w.height == 0) w.height = default_height;
         try w.conn.request(w.xdg_surface, op.xdg_surface_ack_configure, .{try r.uint()});
+        w.configure_uncommitted = true;
         w.configured = true;
         w.noteSize();
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
@@ -1710,4 +1723,20 @@ test "requestFrame waits for the next frame without showing a buffer" {
     _ = try f.logged(frame_req + 1, f.surface, 6); // commit
     try testing.expectEqual(null, f.find(0, f.surface, 1)); // no attach
     try testing.expectEqual(null, f.find(frame_req + 1, f.surface, 3)); // one frame request
+}
+
+test "state waits for a commit after a configure, until present" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expect(w.needsCommit()); // the first configure, acked, nothing shown yet
+    try w.present(try w.frame(), null);
+    try testing.expect(!w.needsCommit());
+    w.scale120 = 240; // as a preferred-scale event would
+    try testing.expect(w.needsCommit());
+    try w.present(try w.frame(), null);
+    try testing.expect(!w.needsCommit());
+    w.close();
+    f.join();
 }
