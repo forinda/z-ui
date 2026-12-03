@@ -28,6 +28,8 @@ const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
+/// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
+pub const Theme = @import("theme.zig").Theme;
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const routing = @import("input.zig");
@@ -64,6 +66,8 @@ title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
 /// requests (see `debug/Server.zig`).
 debug: ?*DebugServer = null,
+/// The theme frames are built with (`Frame.theme`): set it to switch.
+theme: Theme = .dark,
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 
@@ -82,6 +86,9 @@ pub const Frame = struct {
     scale: f32,
     /// Set by the app to get another frame after this one (animation).
     redraw: bool = false,
+    /// The colors, spacings, radii and text sizes to draw with
+    /// (`Ui.theme`).
+    theme: *const Theme = &Theme.dark,
     /// Set by the app: the window's title; null keeps it. Sent to the
     /// window only when it changes.
     title: ?[]const u8 = null,
@@ -480,6 +487,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .pointer = ui.pointer,
         .pointer_before = before,
         .scale_before = scale_before,
+        .theme = &ui.theme,
         .store = &ui.store,
         .input = &ui.input,
         .runs = &ui.runs,
@@ -788,6 +796,19 @@ test "an animation on a headless window draws one frame per frame_ms of time giv
     w.advance(32);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(9, app.frames); // at 80 (after the pause), 96 and 112
+}
+
+test "frames carry the app's theme, dark until it picks another" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark.colors.background, f.theme.colors.background);
+    ui.theme = .light;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.light, f.theme.scheme);
+    // A frame made by hand has one too.
+    const hand: Frame = .{ .arena = testing.allocator, .width = 1, .height = 1, .scale = 1 };
+    try testing.expectEqual(.dark, hand.theme.scheme);
 }
 
 test "frames say whether the window is focused, and a change of focus redraws" {
