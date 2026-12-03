@@ -215,13 +215,21 @@ buffer is busy the compositor may still be reading it, so we must not draw into 
 `stride` in pixels (not bytes), `scale`, and which `buffer` it is. If both are busy it dispatches events until one is
 released. The contents are whatever was last drawn into that buffer.
 
-`present(frame)`:
+`present(frame, damage)`:
 
 1. Asks for a frame callback if none is pending (see below).
 2. Sends scale changes (see HiDPI).
 3. `wl_surface.attach(buffer, 0, 0)`.
-4. Damages the whole buffer: `damage_buffer` (in pixels, needs `wl_compositor` v4) or the older `damage`.
+4. Reports what changed: `damage_buffer` with the `damage` area in pixels (all of it when null; needs
+   `wl_compositor` v4), or the older `damage` (logical units) over the whole surface. The compositor then copies and
+   recomposites only that part.
 5. `wl_surface.commit`, and marks the buffer busy.
+
+`needsCommit()` says whether the window has state only `present` sends: a configure acked but not committed, or a
+scale or size the compositor hasn't been told. The UI loop then presents even a frame that draws the same.
+
+`requestFrame()` is the frame callback and a commit without a buffer: for a frame that changed nothing, it keeps an
+animating app paced by the display without showing anything new.
 
 Surface state in Wayland is double-buffered: attach, damage, scale and the frame callback are all pending until the
 commit, which applies them together.
@@ -338,7 +346,6 @@ Each is marked in the code with a `ponytail:` comment naming the upgrade path.
 | `Connection.zig` `send` | One `sendmsg` per message | Batch into an out buffer if syscalls show in a profile |
 | `Window.zig` `op` | Opcodes written by hand | Generate from the protocol XML once the list grows |
 | `Window.zig` `wait` | Only the Wayland socket is polled | Add an eventfd so other threads can wake the loop |
-| `Window.zig` `present` | Damages the whole buffer every frame | Pass dirty rectangles once the renderer tracks them |
 | `xkb.zig` | No actions, `preserve[]`, or several keysyms per level; virtual modifiers resolved by keysym | Read `xkb_compat` if a layout needs it |
 | `keyboard.zig` | Modifier keys don't repeat, by keysym; XKB's per-key `repeat=` is not read | Read it from the keymap |
 | `keyboard.zig` | Dead keys and Compose type nothing (no ê from ^ then e) | A Compose table, or `text-input-v3`, which composes for us |

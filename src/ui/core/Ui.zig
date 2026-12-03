@@ -21,6 +21,7 @@ const Bitmap = @import("../render/Bitmap.zig");
 const Rasterizer = @import("../render/Rasterizer.zig");
 const Color = @import("../render/color.zig").Color;
 const software = @import("../render/software.zig");
+const Damage = @import("../render/damage.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
 // ponytail: Wayland only; becomes the platform seam when Win32 and Cocoa
 // arrive (M6).
@@ -50,6 +51,8 @@ scale: f32 = 0,
 store: Store,
 /// Where events go: hover, press, focus, scroll targets (`Frame.interact`).
 input: routing.Input,
+/// What changed since the frames in the window's two buffers.
+damage: Damage.Tracker = .{},
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -152,6 +155,7 @@ pub fn deinit(ui: *Ui) void {
     ui.glyphs.deinit();
     ui.store.deinit();
     ui.input.deinit();
+    ui.damage.deinit(ui.gpa);
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
 }
 
@@ -162,8 +166,13 @@ pub fn addEvent(ui: *Ui, e: Event) void {
 
 /// Draws a built frame into `target`.
 pub fn render(ui: *Ui, f: *const Frame, target: *Bitmap) software.Error!void {
+    try ui.renderArea(f, target, .{ .x0 = 0, .y0 = 0, .x1 = target.width, .y1 = target.height });
+}
+
+/// Draws the part of a built frame in `area` into `target`.
+pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) software.Error!void {
     if (ui.rasterizer == null) ui.rasterizer = try Rasterizer.init(ui.gpa, 1, 1);
-    try software.render(ui.gpa, f.list.commands.items, target, &ui.rasterizer.?, &ui.glyphs);
+    try software.renderArea(ui.gpa, f.list.commands.items, target, area, &ui.rasterizer.?, &ui.glyphs);
 }
 
 /// Runs the frame loop on `window` until the user closes it, calling
@@ -204,15 +213,27 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
             std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
             try window.setCursor(f.cursor);
             const t1: std.Io.Timestamp = .now(io, .awake);
-            var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
-            try ui.render(&f, &b);
+            // Only what changed is drawn and shown; a frame that changed
+            // nothing just waits for the next one.
+            const area = try ui.damage.next(ui.gpa, f.list.commands.items, px.buffer, px.width, px.height, .{
+                .force = window.needsCommit(),
+                .fonts = ui.glyphs.fonts.items,
+            });
+            if (area) |a| {
+                var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
+                try ui.renderArea(&f, &b, a);
+            }
             const t2: std.Io.Timestamp = .now(io, .awake);
-            try window.present(px);
+            if (area) |a| {
+                try window.present(px, .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 });
+            } else if (f.redraw) try window.requestFrame();
             const t3: std.Io.Timestamp = .now(io, .awake);
-            log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms, present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
-                px.width,                  px.height,             px.scale,
-                ms(t0, t1),                ms(t1, t2),            ms(t2, t3),
-                f.list.commands.items.len, ui.glyphs.hits - hits, ui.glyphs.misses - misses,
+            const d = area orelse Damage.Area{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 };
+            log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms ({d}x{d} damaged), present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
+                px.width,              px.height,                 px.scale,
+                ms(t0, t1),            ms(t1, t2),                d.x1 - d.x0,
+                d.y1 - d.y0,           ms(t2, t3),                f.list.commands.items.len,
+                ui.glyphs.hits - hits, ui.glyphs.misses - misses,
             });
             dirty = f.redraw;
         }

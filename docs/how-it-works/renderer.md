@@ -302,6 +302,28 @@ saved clips (`max_clips = 64`):
 Since the view's origin is the clip's top-left, every command subtracts `clip.x0` and `clip.y0` from its target
 coordinates before drawing (`fillAligned`, `Shape.fill`, images, glyphs). Test `"clips nest and pop"`.
 
+## Dirty rectangles: `damage.zig`
+
+Most frames change little: a caret blinks, a scrollbar lights up under the pointer. `damage.diff` compares the new
+draw list with the last one, position by position. Where the command differs, or the clip it draws under does, both
+the old command's pixels and the new one's are damaged. `bounds` says how far each command reaches: its rect rounded
+outward, a line's ends padded by half its width, a shadow's rect plus spread plus 3 sigma, and a glyph's own outline box
+(from its `glyf` header, scaled, plus a pixel for anti-aliasing): combining marks reach well left of their pen. Test
+`"no command changes a pixel outside its damage bounds"` renders every kind of command, and glyphs from the bundled
+fonts that reach far, and checks nothing outside `bounds` changed. Images are compared by a hash of their pixels, so
+one rebuilt in the same memory with new contents still counts as changed. The result is one rectangle around all of
+it, clipped to the screen, or null when nothing changed.
+
+`renderArea` then draws the whole list clipped to that rectangle, so pixels outside keep what the buffer held, and
+the window reports only that rectangle to the compositor.
+
+The window has two buffers, and the one drawn now last showed the frame before the previous one. `damage.Tracker`
+keeps, for each buffer, what changed while the other was on screen (`owed`), and the buffer being drawn repaints that
+too. A new size (new buffers, empty) repaints everything in both, and so does a forced frame: the window says
+(`needsCommit`) when it has state only a present sends, like an acked configure or a new scale at the same pixel size.
+Test: `"each buffer repaints what changed since it
+was last drawn"`.
+
 ## Glyphs and the glyph cache
 
 A `glyph` command names a font id, a glyph id, a size in pixels and a pen position. It does not rasterize anything
@@ -367,6 +389,9 @@ Each of these is marked `ponytail:` in the code, naming the limit and the upgrad
 - **Clips** (`software.render`): rounded to whole pixels. Anti-aliased clip edges would need a coverage mask per clip.
 - **Borders** (`software.render`): the whole rect area is rasterized, about 1.5 ms for a window-sized border; split
   into edge and corner strips if that shows up in profiles.
+- **Damage** (`damage.diff`): one rectangle around all changes, and commands are matched by position, so a command
+  inserted early damages everything after it. Keep a few rectangles, or match by widget, if far-apart changes repaint
+  too much.
 - **Image scaling** (`software.drawScaled`): filters premultiplied sRGB values, not linear light, and shrinking by
   more than 2× skips image pixels (aliasing). Mipmaps when large images are drawn small.
 - **Shadows** (`software.drawShadow`): four samples down y. Close for blurry shapes; sample more if large blurs show
