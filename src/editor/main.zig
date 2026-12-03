@@ -141,10 +141,10 @@ const View = struct {
         // Segments between tabs start at whole columns (tab stops), never
         // at pixels: a fractional `x` (touchpad scrolling) could otherwise
         // make a tab 0 wide. Only ASCII segments are cut to the visible
-        // columns, where a column is exactly one glyph.
-        // ponytail: other segments (combining marks, wide CJK, malformed
-        // bytes) are laid out whole, since their glyphs and columns
-        // differ; text layout (E4) will measure them and cut them too.
+        // columns, where a column is exactly one glyph. Other segments
+        // (combining marks, wide CJK, malformed bytes) are shaped whole,
+        // since their glyphs and columns differ, and drawn only where
+        // their glyphs reach into the view.
         var column: usize = 0;
         var rest = line;
         while (column <= last) {
@@ -160,7 +160,7 @@ const View = struct {
                 }
             } else {
                 const pen = x + @as(f32, @floatFromInt(column)) * column_w;
-                try zui.run.draw(&f.list, f.arena, try f.textRun(v.faces, seg, size), pen, baseline, theme.text);
+                try zui.run.drawSpan(&f.list, f.arena, try f.textRun(v.faces, seg, size), pen, baseline, theme.text, left, right);
             }
             if (tab == rest.len) break;
             column = ((column + width) / lines.tab_width + 1) * lines.tab_width;
@@ -309,6 +309,45 @@ test "non-ASCII segments are drawn whole: combining marks aren't columns" {
     var f = try ui.begin(800, 100, 1);
     try view.drawLine(&f, line, 0, 20, 14, digit, 0, 10.5 * digit);
     try std.testing.expectEqual(20, f.list.commands.items.len);
+}
+
+test "a long non-ASCII line draws only what the view shows" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    var view = try testView(&ui, &font, &faces);
+    defer view.deinit(std.testing.allocator);
+    const digit = zui.text.width(&faces, "0", 14);
+    var buf: [10_000]u8 = undefined; // é ×5000: one column, two bytes each
+    for (0..5000) |i| buf[2 * i ..][0..2].* = "\u{e9}".*;
+    const line: []const u8 = &buf;
+    // Scrolled 2000 columns right; the viewport spans x 100..300.
+    const x = 100 - 2000 * digit;
+    var f = try ui.begin(800, 100, 1);
+    try view.drawLine(&f, line, x, 20, 14, digit, 100, 300);
+    const visible_columns: usize = @intFromFloat(@ceil(200 / digit));
+    const glyphs = f.list.commands.items;
+    try std.testing.expect(glyphs.len >= visible_columns and glyphs.len <= visible_columns + 2);
+    try std.testing.expect(glyphs[0].glyph.x + digit > 100);
+    try std.testing.expect(glyphs[glyphs.len - 1].glyph.x < 300);
+}
+
+test "the last visible letter keeps its combining mark" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    var view = try testView(&ui, &font, &faces);
+    defer view.deinit(std.testing.allocator);
+    const digit = zui.text.width(&faces, "0", 14);
+    // The right edge cuts the second e, then falls on its end: its accent
+    // (zero advance, pen at the e's end) is drawn either way.
+    for ([_]f32{ 1.5, 2 }) |cols| {
+        var f = try ui.begin(800, 100, 1);
+        try view.drawLine(&f, "e\u{301}e\u{301}e\u{301}", 0, 20, 14, digit, 0, cols * digit);
+        try std.testing.expectEqual(4, f.list.commands.items.len);
+    }
 }
 
 test "scrolling sideways moves text, never reflows it" {

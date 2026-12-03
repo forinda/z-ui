@@ -195,7 +195,8 @@ blends its coverage mask at the baseline.
 `measure.draw` looks every code point up again each time: decode it, find the first face that has it, read its
 advance. An editor draws mostly the same lines frame after frame, so `run.shape` does that once and keeps the result,
 a `Run`: for each glyph its font id, glyph id, x from the run's start, advance, and the byte of the text it came from;
-plus the run's width. `run.draw` turns a run into glyph commands at a pen position. The byte offsets are what hit
+plus the run's width. `run.draw` turns a run into glyph commands at a pen position; `run.drawSpan` only those whose
+glyph box reaches into an x span (swala: the visible part of a long line). The byte offsets are what hit
 testing reads (x to a place in the text, carets, selections).
 
 `run.Cache` keeps runs keyed by text, size and the faces' ids. It copies the text, so the key is the cache's own and a
