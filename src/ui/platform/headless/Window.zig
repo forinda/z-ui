@@ -43,6 +43,11 @@ reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 0 },
 cursor: Cursor = .default,
 /// Whether the window is focused (as Wayland's `activated`); tests set it.
 activated: bool = true,
+/// The title set last (`title()`), cut at 256 bytes, and how many times
+/// one was set.
+title_buf: [256]u8 = undefined,
+title_len: usize = 0,
+titles_set: u32 = 0,
 /// New pixels since the last `present` (a resize): the next frame must
 /// paint all of them, even if it draws the same as the last.
 fresh: bool = false,
@@ -183,6 +188,18 @@ pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
     w.presented += 1;
     w.fresh = false;
     w.damage = damage;
+}
+
+/// Sets the window's title.
+pub fn setTitle(w: *Window, t: []const u8) Error!void {
+    w.title_len = @min(t.len, w.title_buf.len);
+    @memcpy(w.title_buf[0..w.title_len], t[0..w.title_len]);
+    w.titles_set += 1;
+}
+
+/// The title set last.
+pub fn title(w: *const Window) []const u8 {
+    return w.title_buf[0..w.title_len];
 }
 
 pub fn setCursor(w: *Window, c: Cursor) Error!void {

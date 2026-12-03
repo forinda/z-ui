@@ -10,6 +10,8 @@ and uses nothing from zui but its pure text functions.
 | `src/editor/Buffer.zig` | `Buffer`: a rope plus the log of operations; anchors; undo/redo per author |
 | `src/editor/selection.zig` | `Selections`: cursors and selections (many at once) as anchors; moves, typing, deleting |
 | `src/editor/Editor.zig` | `Editor`: buffer, each author's selections, and `Command`s run by name |
+| `src/editor/Document.zig` | `Document`: an `Editor` over a file; saving, modified state |
+| `src/editor/view.zig` | swala's window onto an `Editor`: drawing, keys, clicks |
 
 ## The rope
 
@@ -185,3 +187,22 @@ changes nothing. Offsets an outsider passes are clamped to the text.
 
 Each author's selections are made on first use (one cursor at the start). An agent typing at its cursors moves the
 user's cursor only as any edit does, through anchors, and undo stays per author.
+
+## Documents and saving
+
+A `Document` is an `Editor` over a file (`Document.open`: mapped, lines counted in the background) plus what saving
+needs: the path, the file's size and modification time as last read or written, and the local author's history
+when last saved.
+
+- **Modified.** `Buffer.mark(author)` says where an author's history stands: the group on top of their undo stack, as
+  the group it stands for (a redo inverts an undo that inverts the original, so it stands for the original), and how
+  many groups everyone else made. The document is modified when its mark differs from the saved one, so undoing (or
+  redoing) back to the saved text makes it unmodified again. Saving ends the typing run first, or typing on would
+  join the saved step.
+- **Saving** (Ctrl+S in swala). If the file's size or mtime changed since it was read, someone else wrote it: the
+  save refuses (`error.ChangedOnDisk`) rather than overwrite their work. Otherwise `Rope.save` writes a temp file
+  beside it with the old file's permissions, syncs it, and renames it over the old one; any failure leaves the old
+  file whole and the text modified. Errors are logged.
+- **Title.** The window title is `● name - swala` while modified (`Frame.title`; zui sends it only when it changes).
+
+Limits (`ponytail:` in `Document.zig`): the file must exist; a file changed on disk can't be reloaded or merged yet.

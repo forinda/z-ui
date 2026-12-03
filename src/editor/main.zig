@@ -5,7 +5,8 @@
 //! swala: the editor application, built on zui.
 //!
 //! `swala <file>` opens the file for editing in a window (`view.zig`):
-//! line numbers, scrolling, carets and selections, keys and clicks. The file is mapped, not
+//! line numbers, scrolling, carets and selections, keys and clicks;
+//! Ctrl+S saves (`Document.zig`). The file is mapped, not
 //! read (`rope.Rope.fromFile`), so any size opens at once; line numbers
 //! show once its lines are counted in the background.
 
@@ -13,8 +14,7 @@ const std = @import("std");
 const zui = @import("zui");
 const log = @import("log.zig");
 const View = @import("view.zig").View;
-const Editor = @import("Editor.zig");
-const Rope = @import("rope.zig").Rope;
+const Document = @import("Document.zig");
 
 /// Every message is compiled in; `log.logFn` filters at run time.
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = log.logFn };
@@ -31,11 +31,11 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
     const path = std.mem.span(args[1]);
-    var editor: Editor = .fromRope(gpa, openFile(gpa, io, path) catch |e| {
+    var doc = Document.open(gpa, io, std.Io.Dir.cwd(), path) catch |e| {
         std.debug.print("swala: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         std.process.exit(1);
-    });
-    defer editor.deinit();
+    };
+    defer doc.deinit();
 
     // $SWALA_FONT: fonts tried left to right per character, as family
     // names, .ttf/.ttc paths or `monospace`; the bundled mono font is
@@ -68,7 +68,8 @@ pub fn main(init: std.process.Init) !void {
     const faces = try gpa.alloc(zui.text.Face, loaded.fonts.items.len);
     defer gpa.free(faces);
     for (faces, loaded.fonts.items) |*face, *font| face.* = .{ .font = font, .id = try ui.glyphs.addFont(font.*) };
-    var view = try View.init(gpa, faces, &editor);
+    var view = try View.init(gpa, faces, &doc.editor);
+    view.document = &doc;
 
     var socket_buf: [108]u8 = undefined;
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
@@ -79,13 +80,6 @@ pub fn main(init: std.process.Init) !void {
     try ui.run(io, &window, &view, View.build);
 }
 
-/// The file at `path`, mapped; its lines are counted in the background.
-fn openFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Rope {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    return Rope.fromFile(gpa, io, file, .background);
-}
-
 test {
     _ = @import("log.zig");
     _ = @import("lines.zig");
@@ -94,4 +88,5 @@ test {
     _ = @import("Buffer.zig");
     _ = @import("selection.zig");
     _ = @import("Editor.zig");
+    _ = @import("Document.zig");
 }

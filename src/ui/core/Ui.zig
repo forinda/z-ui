@@ -58,6 +58,8 @@ damage: Damage.Tracker = .{},
 /// The semantic tree of the last frame `run` built: what each widget is,
 /// says, how it is and where. Valid until the next `begin`.
 semantics: []const Semantics.Node = &.{},
+/// The title last sent to the window (`Frame.title`).
+title: std.ArrayList(u8) = .empty,
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -74,6 +76,9 @@ pub const Frame = struct {
     scale: f32,
     /// Set by the app to get another frame after this one (animation).
     redraw: bool = false,
+    /// Set by the app: the window's title; null keeps it. Sent to the
+    /// window only when it changes.
+    title: ?[]const u8 = null,
     /// Whether the window is the focused one (activated, on Wayland):
     /// carets and selection colors show it.
     focused: bool = true,
@@ -205,6 +210,7 @@ pub fn deinit(ui: *Ui) void {
     ui.store.deinit();
     ui.input.deinit();
     ui.damage.deinit(ui.gpa);
+    ui.title.deinit(ui.gpa);
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
 }
 
@@ -278,6 +284,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
             ui.semantics = f.semantics.nodes.items;
             try window.setCursor(f.cursor);
+            if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
+                try window.setTitle(t);
+                ui.title.clearRetainingCapacity();
+                try ui.title.appendSlice(ui.gpa, t);
+            };
             const t1: std.Io.Timestamp = .now(io, .awake);
             // Only what changed is drawn and shown; a frame that changed
             // nothing just waits for the next one.
@@ -678,4 +689,30 @@ test "frames say whether the window is focused, and a change of focus redraws" {
     w.advance(16);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqualSlices(bool, &.{ true, false }, app.seen.items);
+}
+
+test "a frame's title becomes the window's, sent only when it changes" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        title: []const u8,
+        fn build(app: *@This(), f: *Frame) !void {
+            f.title = app.title;
+        }
+    };
+    var app: App = .{ .title = "a.txt - swala" };
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("a.txt - swala", w.title());
+    try testing.expectEqual(1, w.titles_set);
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, w.titles_set);
+    app.title = "● a.txt - swala";
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("● a.txt - swala", w.title());
 }

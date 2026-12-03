@@ -376,6 +376,11 @@ fn pixelSize(w: *const Window, logical: i32) i32 {
 /// whatever cursor it had.
 // ponytail: no fallback without cursor-shape-v1 (themed XCursor files
 // drawn onto a cursor surface); the compositor's cursor stays.
+/// Sets the window's title (xdg_toplevel.set_title).
+pub fn setTitle(w: *Window, title: []const u8) Error!void {
+    try w.conn.request(w.toplevel, op.toplevel_set_title, .{title});
+}
+
 pub fn setCursor(w: *Window, c: Cursor) Error!void {
     w.cursor = c;
     try w.applyCursor();
@@ -1812,4 +1817,15 @@ test "state waits for a commit after a configure, until present" {
     try testing.expect(!w.needsCommit());
     w.close();
     f.join();
+}
+
+test "setTitle sends xdg_toplevel.set_title" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try w.setTitle("● a.txt - swala");
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(9, w.toplevel, op.toplevel_set_title).?, w.toplevel, op.toplevel_set_title);
+    try testing.expectEqualStrings("● a.txt - swala", (try r.string()).?);
 }

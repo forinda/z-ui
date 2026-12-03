@@ -411,16 +411,22 @@ pub const Rope = struct {
     }
 
     pub const SaveError = std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error || std.Io.File.SyncError ||
-        std.Io.File.Atomic.ReplaceError;
+        std.Io.File.SetPermissionsError || std.Io.File.Atomic.ReplaceError;
+
+    pub const SaveOptions = struct {
+        /// The new file's permissions (the old file's, to keep them);
+        /// null: the defaults, less the umask.
+        permissions: ?std.Io.File.Permissions = null,
+    };
 
     /// Writes the text to `sub_path` in `dir`: into a new temp file beside
     /// it, leaf by leaf (nothing is copied whole), then renamed over it.
     /// A crash or full disk midway leaves the old file as it was, and a
     /// rope mapping the old file keeps reading it (the renamed-over file
     /// lives on while mapped).
-    // ponytail: the new file gets default permissions, not the old one's
-    // (#192).
-    pub fn save(r: *const Rope, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) SaveError!void {
+    // ponytail: saving through a symlink replaces the link with a file,
+    // and hard links keep the old text.
+    pub fn save(r: *const Rope, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, options: SaveOptions) SaveError!void {
         var file = try dir.createFileAtomic(io, sub_path, .{ .replace = true });
         defer file.deinit(io);
         var at: usize = 0;
@@ -432,6 +438,7 @@ pub const Rope = struct {
         // On disk before the rename: otherwise a power loss right after
         // can leave the new name on an empty file (XFS, ext4 without
         // auto_da_alloc).
+        if (options.permissions) |p| try file.file.setPermissions(io, p);
         try file.file.sync(io);
         try file.replace(io);
     }
@@ -857,7 +864,7 @@ test "save writes the text to a temp file and renames it over the original" {
     file.close(testing.io);
     var r2 = try r.replace(testing.allocator, 4, 7, "2");
     defer r2.deinit();
-    try r2.save(testing.io, tmp.dir, "f");
+    try r2.save(testing.io, tmp.dir, "f", .{});
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("one\n2\nthree\n", try tmp.dir.readFile(testing.io, "f", &buf));
     // The old mapping is of the replaced file, which lives on while
@@ -910,4 +917,19 @@ test "a file rewritten in place after counting gives wrong lines, never a read p
     defer w.close(testing.io);
     try w.writePositionalAll(testing.io, "abcdefgh", 0);
     try testing.expect(r.lineStart(3).? <= r.len());
+}
+
+test "save keeps the permissions it is given" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try testFile(&tmp, "x");
+    file.close(testing.io);
+    try tmp.dir.setFilePermissions(testing.io, "f", .fromMode(0o640), .{});
+    const before = try tmp.dir.statFile(testing.io, "f", .{});
+    var r = try Rope.init(testing.allocator, "y");
+    defer r.deinit();
+    try r.save(testing.io, tmp.dir, "f", .{ .permissions = before.permissions });
+    const after = try tmp.dir.statFile(testing.io, "f", .{});
+    try testing.expectEqual(0o640, after.permissions.toMode() & 0o777);
 }

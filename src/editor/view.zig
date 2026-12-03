@@ -13,6 +13,7 @@ const lines = @import("lines.zig");
 const Rope = @import("rope.zig").Rope;
 const Editor = @import("Editor.zig");
 const Buffer = Editor.Buffer;
+const Document = @import("Document.zig");
 const log = std.log.scoped(.swala);
 
 pub const theme = struct {
@@ -37,6 +38,9 @@ pub const View = struct {
     /// Fallback chain, primary first; line metrics come from the primary.
     faces: []const zui.text.Face,
     editor: *Editor,
+    /// The file `editor` edits, if any: Ctrl+S saves it, and the window
+    /// title names it (with `●` when modified).
+    document: ?*Document = null,
     lines: lines.Lines,
     /// Columns of the widest line, for the horizontal scroll range: of
     /// the whole text when it is small enough to measure, otherwise of
@@ -109,7 +113,9 @@ pub const View = struct {
         for (f.events) |e| switch (e) {
             .key => |k| {
                 v.trackMods(k);
-                if (k.pressed) if (keyCommand(k)) |cmd| {
+                if (k.pressed and k.key == .s and k.mods.ctrl) {
+                    v.save();
+                } else if (k.pressed) if (keyCommand(k)) |cmd| {
                     try v.run(cmd);
                     moved = true;
                 };
@@ -124,6 +130,8 @@ pub const View = struct {
             },
             else => {},
         };
+
+        if (v.document) |d| f.title = try d.title(try f.arena.alloc(u8, d.path.len + 32));
 
         // Until a big file's lines are counted, the count and line starts
         // are estimates; frames keep coming so the numbers show once
@@ -296,6 +304,17 @@ pub const View = struct {
         v.editor.run(Buffer.local, cmd) catch |err| switch (err) {
             error.Conflict => log.info("{t}: someone else changed that text since; skipped", .{cmd}),
             else => |e| return e,
+        };
+    }
+
+    /// Saves the document, if any. A failure is logged and leaves the
+    /// text modified (the title says so).
+    // ponytail: errors go to the log until swala has a status bar.
+    fn save(v: *View) void {
+        const d = v.document orelse return;
+        d.save() catch |err| switch (err) {
+            error.ChangedOnDisk => log.warn("{s} changed on disk since it was opened; not saved", .{d.path}),
+            else => log.err("saving {s}: {t}", .{ d.path, err }),
         };
     }
 
@@ -886,4 +905,33 @@ test "before lines are counted, a click lands on the line drawn under it" {
     h.w.advance(16);
     try h.frame();
     try std.testing.expectEqual(.{ 105, 105 }, h.range(0)); // line 3: "M"×100, "\nx", "\nx", "\n" → 105
+}
+
+test "Ctrl+S saves the document; the title shows when it is modified" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "hi" });
+    var doc = try Document.open(gpa, std.testing.io, tmp.dir, "a.txt");
+    defer doc.deinit();
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    var view = try View.init(gpa, &faces, &doc.editor);
+    view.document = &doc;
+    var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+    defer w.close();
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expectEqualStrings("a.txt - swala", w.title());
+
+    w.inject(.{ .text = .init("!") });
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expectEqualStrings("● a.txt - swala", w.title());
+
+    w.inject(.{ .key = .{ .key = .s, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expectEqualStrings("a.txt - swala", w.title());
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("!hi", try tmp.dir.readFile(std.testing.io, "a.txt", &buf));
 }
