@@ -55,6 +55,9 @@ const View = struct {
         f.cursor = .text; // the whole window is text, for now
         const s = f.scale;
         const size = font_size * s;
+        // One line height from the primary font (not lineMetricsFor): line
+        // positions stay arithmetic; a taller fallback glyph (emoji, CJK)
+        // may reach into the next line, as in other code editors.
         const m = zui.text.lineMetrics(v.faces[0].font, size);
         const line_h = @ceil(m.height);
         const digit = zui.text.width(v.faces, "0", size);

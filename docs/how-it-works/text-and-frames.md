@@ -151,6 +151,12 @@ the font parser keeps (`ascender`, `descender`, `line_gap`) and returns a `LineM
 With the test font (1000 units per em, ascender 800, descender -200, line gap 90) at 10 px: ascent 8, descent 2,
 height 10.9.
 
+`lineMetricsFor(faces, text, size)` is the same for a line of text set with a fallback chain: the tallest ascent and
+deepest descent of the primary and of every fallback face the text draws from, and the larger line gap, so glyphs
+from a taller fallback (emoji, CJK, symbols) fit in the line. swala keeps the primary's `lineMetrics` on purpose:
+one height for every line keeps line positions simple arithmetic, and a taller fallback glyph may reach into the
+next line, as in other code editors.
+
 The horizontal step from one glyph to the next is its advance width from the [`hmtx`
 table](https://learn.microsoft.com/typography/opentype/spec/hmtx), `Font.hMetric(glyph).advance`, scaled the same way
 (`advance` in the file).
@@ -375,7 +381,7 @@ Each loaded font is added to `ui.glyphs`, and the resulting `Face` list is the f
 `View.build` runs every frame:
 
 - Sizes are logical, so the pixel size is `font_size * f.scale` (14 logical pixels).
-- Line metrics come from the primary face only. The line step is `@ceil(m.height)`, so baselines stay on whole pixels.
+- Line metrics come from the primary face only, on purpose (one line height; see `lineMetricsFor`). The line step is `@ceil(m.height)`, so baselines stay on whole pixels.
 - `digit` is the width of `"0"`. It is the column width for the gutter and for tabs, which assumes a monospace primary
   font.
 - The gutter is `digits + 2` columns wide, where `digits` is the number of digits of the last line number. Line
