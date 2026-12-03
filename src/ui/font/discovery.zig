@@ -238,6 +238,76 @@ pub fn resolve(gpa: std.mem.Allocator, catalog: ?*const Catalog, setting: []cons
     try out.append(gpa, last);
 }
 
+/// Whether `setting` names any family, so resolving it needs a catalog;
+/// settings of only paths and generic names skip the scan.
+pub fn wantsCatalog(setting: []const u8) bool {
+    var it = std.mem.splitScalar(u8, setting, ',');
+    while (it.next()) |raw| {
+        const entry = std.mem.trim(u8, std.mem.trim(u8, raw, " \t"), "'\"");
+        if (entry.len > 0 and generic(entry) == null and !isPath(entry)) return true;
+    }
+    return false;
+}
+
+/// Fonts loaded from sources, in order. Owns the file bytes they borrow.
+pub const Loaded = struct {
+    gpa: std.mem.Allocator,
+    fonts: std.ArrayList(Font) = .empty,
+    files: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(l: *Loaded) void {
+        for (l.files.items) |f| l.gpa.free(f);
+        l.files.deinit(l.gpa);
+        l.fonts.deinit(l.gpa);
+    }
+};
+
+/// Biggest font file `load` reads.
+const max_font_file = 64 << 20;
+
+/// Loads each source. Files that are missing, malformed or have no
+/// outlines we can draw are skipped with a warning, so a bad entry in a
+/// setting falls through to the next. A path starting with `~/` is under
+/// `home`.
+pub fn load(gpa: std.mem.Allocator, io: std.Io, sources: []const Source, home: ?[]const u8) error{OutOfMemory}!Loaded {
+    const bundled = @import("bundled.zig");
+    var l: Loaded = .{ .gpa = gpa };
+    errdefer l.deinit();
+    for (sources) |src| switch (src) {
+        .bundled_mono, .bundled_sans => try l.fonts.append(gpa, Font.parse(if (src == .bundled_mono) bundled.mono else bundled.sans) catch unreachable),
+        .file => |f| {
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = if (std.mem.startsWith(u8, f.path, "~/") and home != null)
+                std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ trimSlash(home.?), f.path[2..] }) catch continue
+            else
+                f.path;
+            const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_font_file)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    std.log.warn("font {s}: {s}", .{ path, @errorName(err) });
+                    continue;
+                },
+            };
+            const font = Font.parseFace(data, f.face) catch |err| {
+                std.log.warn("font {s}: {s}", .{ path, @errorName(err) });
+                gpa.free(data);
+                continue;
+            };
+            if (!font.hasOutlines()) {
+                std.log.warn("font {s}: no TrueType outlines (CFF fonts are not supported yet)", .{path});
+                gpa.free(data);
+                continue;
+            }
+            l.files.append(gpa, data) catch |err| {
+                gpa.free(data);
+                return err;
+            };
+            try l.fonts.append(gpa, font);
+        },
+    };
+    return l;
+}
+
 fn generic(name: []const u8) ?Source {
     if (std.ascii.eqlIgnoreCase(name, "monospace")) return .bundled_mono;
     for ([_][]const u8{ "sans-serif", "sans", "system-ui" }) |g| if (std.ascii.eqlIgnoreCase(name, g)) return .bundled_sans;
@@ -377,4 +447,34 @@ test "resolve without a catalog keeps paths and generics, and never duplicates t
     out.clearRetainingCapacity();
     try resolve(testing.allocator, null, "", .bundled_sans, &out);
     try testing.expectEqual(1, out.items.len);
+}
+
+test "wantsCatalog only when the setting names a family" {
+    try testing.expect(!wantsCatalog(""));
+    try testing.expect(!wantsCatalog("monospace, /x/y.ttf, '~/z.ttf'"));
+    try testing.expect(wantsCatalog("monospace, Fira Code"));
+}
+
+test "load reads each source, skips unreadable ones, expands ~" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    var buf: [256]u8 = undefined;
+    const ttf = try tmpPath(&tmp, "a/Test.ttf", &buf);
+    var home_buf: [256]u8 = undefined;
+    const home = try tmpPath(&tmp, "a", &home_buf);
+    var loaded = try load(testing.allocator, testing.io, &.{
+        .{ .file = .{ .path = ttf } },
+        .{ .file = .{ .path = "/nonexistent/font.ttf" } },
+        .{ .file = .{ .path = "~/broken.ttf" } },
+        .{ .file = .{ .path = "~/b/Pair.TTC", .face = 1 } },
+        .bundled_mono,
+    }, home);
+    defer loaded.deinit();
+    const fonts = loaded.fonts.items;
+    try testing.expectEqual(3, fonts.len);
+    var nb: [64]u8 = undefined;
+    try testing.expectEqualStrings("Test Sans", names.family(fonts[0].tables.name.?, &nb).?);
+    try testing.expectEqualStrings("Mono Pair", names.family(fonts[1].tables.name.?, &nb).?);
+    try testing.expectEqualStrings("JetBrains Mono", names.family(fonts[2].tables.name.?, &nb).?);
 }

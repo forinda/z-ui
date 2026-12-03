@@ -22,16 +22,16 @@ const font_size = 14;
 const tab_width = 4;
 
 const View = struct {
-    font: *const zui.Font,
-    font_id: u16,
+    /// Fallback chain, primary first; line metrics come from the primary.
+    faces: []const zui.text.Face,
     source: []const u8,
 
     fn build(v: *const View, f: *zui.Ui.Frame) !void {
         const s = f.scale;
         const size = font_size * s;
-        const m = zui.text.lineMetrics(v.font, size);
+        const m = zui.text.lineMetrics(v.faces[0].font, size);
         const line_h = @ceil(m.height);
-        const digit = zui.text.width(v.font, "0", size);
+        const digit = zui.text.width(v.faces, "0", size);
         const lines = std.mem.count(u8, v.source, "\n") + 1;
         const digits: f32 = @floatFromInt(std.fmt.count("{d}", .{lines}));
         const gutter_w = @round((digits + 2) * digit);
@@ -49,8 +49,8 @@ const View = struct {
             if (baseline - m.ascent > f.height) break;
             var buf: [20]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}", .{number}) catch unreachable;
-            const label_x = gutter_w - digit - zui.text.width(v.font, label, size);
-            _ = try zui.text.draw(&f.list, f.arena, v.font, v.font_id, label, label_x, baseline, size, theme.line_number);
+            const label_x = gutter_w - digit - zui.text.width(v.faces, label, size);
+            _ = try zui.text.draw(&f.list, f.arena, v.faces, label, label_x, baseline, size, theme.line_number);
             try v.drawLine(f, std.mem.trimEnd(u8, line, "\r"), gutter_w + digit, baseline, size, digit);
         }
     }
@@ -62,7 +62,7 @@ const View = struct {
         var rest = line;
         while (rest.len > 0) {
             const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse rest.len;
-            pen = try zui.text.draw(&f.list, f.arena, v.font, v.font_id, rest[0..tab], pen, baseline, size, theme.text);
+            pen = try zui.text.draw(&f.list, f.arena, v.faces, rest[0..tab], pen, baseline, size, theme.text);
             if (tab == rest.len) break;
             const stop = tab_width * column_w;
             pen = x + (@floor((pen - x) / stop) + 1) * stop;
@@ -88,17 +88,37 @@ pub fn main(init: std.process.Init) !void {
     };
     defer gpa.free(source);
 
-    // The bundled mono font unless $SWALA_FONT names a .ttf file.
-    const font_file: ?[]u8 = if (env.get("SWALA_FONT")) |p| std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(64 << 20)) catch |e| {
-        std.debug.print("swala: cannot read font {s}: {s}\n", .{ p, @errorName(e) });
-        std.process.exit(1);
-    } else null;
-    defer if (font_file) |f| gpa.free(f);
-    const font = try zui.Font.parse(font_file orelse zui.fonts.mono);
+    // $SWALA_FONT: fonts tried left to right per character, as family
+    // names, .ttf/.ttc paths or `monospace`; the bundled mono font is
+    // always last. SWALA_FONT_DISCOVERY=off skips scanning system fonts.
+    // ponytail: environment variables until swala has a settings file.
+    const d = zui.fonts.discovery;
+    const setting = env.get("SWALA_FONT") orelse "monospace";
+    const discover = !std.mem.eql(u8, env.get("SWALA_FONT_DISCOVERY") orelse "on", "off") and d.wantsCatalog(setting);
+    var catalog: ?d.Catalog = null;
+    defer if (catalog) |*c| c.deinit();
+    if (discover) {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const dirs = try d.linuxDirs(arena.allocator(), .{
+            .home = env.get("HOME"),
+            .xdg_data_home = env.get("XDG_DATA_HOME"),
+            .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
+        });
+        catalog = try d.scan(gpa, io, dirs);
+    }
+    var sources: std.ArrayList(d.Source) = .empty;
+    defer sources.deinit(gpa);
+    try d.resolve(gpa, if (catalog) |*c| c else null, setting, .bundled_mono, &sources);
+    var loaded = try d.load(gpa, io, sources.items, env.get("HOME"));
+    defer loaded.deinit();
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    const view: View = .{ .font = &font, .font_id = try ui.glyphs.addFont(font), .source = source };
+    const faces = try gpa.alloc(zui.text.Face, loaded.fonts.items.len);
+    defer gpa.free(faces);
+    for (faces, loaded.fonts.items) |*face, *font| face.* = .{ .font = font, .id = try ui.glyphs.addFont(font.*) };
+    const view: View = .{ .faces = faces, .source = source };
 
     var socket_buf: [108]u8 = undefined;
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
