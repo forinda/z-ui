@@ -125,21 +125,23 @@ fn isFontFile(name: []const u8) bool {
     return false;
 }
 
-/// Most tables a face may list, and the most of a name table we read
-/// (string offsets are u16 past a u16 storage offset: ~128 KiB is all).
+/// Most tables a face may list, and the biggest name table there can be:
+/// a 6-byte header, up to 65535 12-byte records, and strings that end at
+/// most at storage offset + string offset + length, each a u16. Bigger
+/// is never needed, so nothing valid is cut off.
 const max_tables = 256;
-const max_name_table = 1 << 17;
+const max_name_table = 6 + 12 * 65535 + 3 * 65535;
 
 /// Adds every face of `file` to the catalog. Malformed faces are skipped.
 fn addFile(cat: *Catalog, gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, root: []const u8, sub: []const u8) error{OutOfMemory}!void {
     var head: [12]u8 = undefined;
     if ((file.readPositionalAll(io, &head, 0) catch return) < head.len) return;
-    var offsets_buf: [256]u32 = undefined;
+    var offsets_buf: [Font.max_faces]u32 = undefined;
     var offsets: []const u32 = &.{0};
     if (std.mem.eql(u8, head[0..4], "ttcf")) {
         const n = std.mem.readInt(u32, head[8..12], .big);
-        if (n == 0 or n > offsets_buf.len) return;
-        var raw: [4 * offsets_buf.len]u8 = undefined;
+        if (n == 0 or n > Font.max_faces) return;
+        var raw: [4 * Font.max_faces]u8 = undefined;
         if ((file.readPositionalAll(io, raw[0 .. 4 * n], 12) catch return) < 4 * n) return;
         for (0..n) |i| offsets_buf[i] = std.mem.readInt(u32, raw[4 * i ..][0..4], .big);
         offsets = offsets_buf[0..n];
@@ -411,6 +413,23 @@ test "scan lists every face, recursively, and skips junk" {
         }
     }
     try testing.expectEqual(0b11, pair_faces);
+}
+
+test "scan lists collections with more than 256 faces" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t: test_font.TestFont = .{};
+    defer t.deinit();
+    const face = try t.build(false);
+    var faces: [300][]const u8 = undefined;
+    @memset(&faces, face);
+    const ttc = try test_font.collection(&faces);
+    defer testing.allocator.free(ttc);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Many.ttc", .data = ttc });
+    var buf: [256]u8 = undefined;
+    var cat = try scan(testing.allocator, testing.io, &.{try tmpPath(&tmp, "", &buf)});
+    defer cat.deinit();
+    try testing.expectEqual(300, cat.entries.items.len);
 }
 
 test "resolve reads the setting left to right and ends with the fallback" {

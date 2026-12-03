@@ -81,7 +81,7 @@ pub fn parse(data: []const u8) Error!Font {
 }
 
 /// Most faces a collection may list; real ones hold a few dozen.
-const max_faces = 1024;
+pub const max_faces = 1024;
 
 /// How many faces `data` holds: 1 for a single font, the face count for
 /// a .ttc collection.
@@ -124,7 +124,7 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
     const loca_format = be(i16, head, 50) orelse return error.InvalidFont;
     const num_glyphs = be(u16, maxp, 4) orelse return error.InvalidFont;
     const num_h_metrics = be(u16, hhea, 34) orelse return error.InvalidFont;
-    if (num_glyphs > 0 and (num_h_metrics == 0 or num_h_metrics > num_glyphs)) return error.InvalidFont;
+    if (num_h_metrics > num_glyphs or (num_glyphs > 0 and num_h_metrics == 0)) return error.InvalidFont;
     const hmtx_len = 4 * @as(usize, num_h_metrics) + 2 * @as(usize, num_glyphs - num_h_metrics);
     if (hmtx.len < hmtx_len) return error.InvalidFont;
 
@@ -482,7 +482,9 @@ fn format12Lookup(t: []const u8, cp: u21) u32 {
         } else if (cp > last) {
             lo = mid + 1;
         } else {
-            return be(u32, t, g + 8).? + (cp - first);
+            // u64: a hostile start glyph near maxInt(u32) must not wrap; the
+            // caller turns anything >= num_glyphs into glyph 0.
+            return @min(@as(u64, be(u32, t, g + 8).?) + (cp - first), std.math.maxInt(u32));
         }
     }
     return 0;
@@ -725,4 +727,37 @@ test "outlines of every truncated font are safe" {
             _ = f.glyphBox(@intCast(g));
         }
     }
+}
+
+/// Test helper: the bytes of table `tag` in a single (non-collection) font.
+fn tableBytes(data: []u8, tag: *const [4]u8) []u8 {
+    const n = std.mem.readInt(u16, data[4..6], .big);
+    for (0..n) |i| {
+        const rec = data[12 + 16 * i ..][0..16];
+        if (!std.mem.eql(u8, rec[0..4], tag)) continue;
+        const off = std.mem.readInt(u32, rec[8..12], .big);
+        const len = std.mem.readInt(u32, rec[12..16], .big);
+        return data[off..][0..len];
+    }
+    unreachable;
+}
+
+test "a font with no glyphs but some horizontal metrics is invalid, not a panic" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const data = try t.build(false);
+    std.mem.writeInt(u16, tableBytes(data, "maxp")[4..6], 0, .big); // numGlyphs = 0
+    try testing.expectError(error.InvalidFont, Font.parse(data));
+}
+
+test "a cmap 12 group whose glyph ids run past u32 maps to glyph 0" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const data = try t.build(true);
+    // The one group, 0x1F600..0x1F601 -> 3: make its start glyph 0xFFFFFFFF.
+    const cmap = tableBytes(data, "cmap");
+    std.mem.writeInt(u32, cmap[12 + 16 + 8 ..][0..4], 0xffffffff, .big);
+    const f = try Font.parse(data);
+    try testing.expectEqual(0, f.glyphIndex(0x1f600));
+    try testing.expectEqual(0, f.glyphIndex(0x1f601));
 }
