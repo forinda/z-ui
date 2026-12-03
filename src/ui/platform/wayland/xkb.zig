@@ -1026,7 +1026,11 @@ test "repeat= with no value reads as unknown, not the token after it" {
     defer km.deinit();
     try testing.expectEqual(null, km.repeats(24));
     try testing.expectEqual('q', cp(&km, 24, 0, 0)); // the symbols after it still read
-    const in_compat = try std.mem.replaceOwned(u8, testing.allocator, text, "repeat= True;\n\t\taction= LockMods(modifiers=Lock);", "action= LockMods(modifiers=Lock); repeat=");
+    // Caps_Lock's interpretation ends right after it. Patterns stay within
+    // a line: checkouts may end lines with CRLF.
+    const no_true = try std.mem.replaceOwned(u8, testing.allocator, text, "repeat= True;", "");
+    defer testing.allocator.free(no_true);
+    const in_compat = try std.mem.replaceOwned(u8, testing.allocator, no_true, "LockMods(modifiers=Lock);", "LockMods(modifiers=Lock); repeat=");
     defer testing.allocator.free(in_compat);
     var km2 = try Keymap.parse(testing.allocator, in_compat);
     defer km2.deinit();
