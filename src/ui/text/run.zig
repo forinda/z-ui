@@ -13,9 +13,11 @@
 //! the next frame begins, like widget state (core/store.zig).
 //!
 //! Shaping here is per code point, as in measure.zig: one glyph per code
-//! point, advances from hmtx.
-// ponytail: no kerning, ligatures or complex scripts (kern/GPOS/GSUB);
-// shaping proper fills the same `Run` later (E3 shaping story).
+//! point, advances from hmtx, kerned with the next glyph: a glyph's
+//! `advance` includes its kerning, so the next glyph starts where its box
+//! ends (carets and hit testing need no more).
+// ponytail: no ligatures or complex scripts (GSUB); shaping proper fills
+// the same `Run` later (E3 shaping story).
 
 const std = @import("std");
 const DrawList = @import("../render/DrawList.zig");
@@ -58,10 +60,18 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
     var glyphs: std.ArrayList(Glyph) = .empty;
     errdefer glyphs.deinit(gpa);
     var pen: f32 = 0;
+    var prev: Face = undefined; // the last glyph's face
     var at: usize = 0;
     while (at < text.len) {
         const d = utf8.decode(text[at..]);
         const f, const g = measure.pick(faces, d.cp);
+        if (glyphs.items.len > 0) {
+            const last = &glyphs.items[glyphs.items.len - 1];
+            const k = measure.kern(prev, last.glyph, f, g, size);
+            last.advance += k;
+            pen += k;
+        }
+        prev = f;
         const adv = measure.advance(f.font, g, size);
         try glyphs.append(gpa, .{ .font = f.id, .glyph = g, .x = pen, .advance = adv, .byte = @intCast(at) });
         pen += adv;
@@ -303,4 +313,16 @@ test "runs coming and going don't fill the table with tombstones" {
         try testing.expect(@import("../hash_map.zig").freeSlots(c.map) > 0);
     }
     try testing.expect(c.count() <= 100);
+}
+
+test "a kerned pair: the first glyph's advance takes the kerning, so carets and widths agree" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    const run = try shape(testing.allocator, &faces, "AV", 20);
+    defer testing.allocator.free(run.glyphs);
+    const k = measure.kern(faces[0], run.glyphs[0].glyph, faces[0], run.glyphs[1].glyph, 20);
+    try testing.expect(k < 0);
+    try testing.expectEqual(measure.advance(&sans, run.glyphs[0].glyph, 20) + k, run.glyphs[0].advance);
+    try testing.expectEqual(run.glyphs[0].advance, run.glyphs[1].x);
+    try testing.expectEqual(measure.width(&faces, "AV", 20), run.width);
 }

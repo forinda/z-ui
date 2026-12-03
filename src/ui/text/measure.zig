@@ -5,7 +5,8 @@
 //! Text measurement for layout, and placing text into a draw list.
 //!
 //! A run of text is laid out by advancing a pen by each glyph's advance
-//! width (hmtx), scaled from font units to pixels by size / units_per_em.
+//! width (hmtx), scaled from font units to pixels by size / units_per_em,
+//! plus the kerning between it and the next glyph (font/kern.zig).
 //! Vertical metrics come from hhea: ascender above the baseline,
 //! descender below it, line gap between lines.
 //!
@@ -14,6 +15,7 @@
 
 const std = @import("std");
 const Font = @import("../font/Font.zig");
+const kerning = @import("../font/kern.zig");
 const DrawList = @import("../render/DrawList.zig");
 const Color = @import("../render/color.zig").Color;
 const utf8 = @import("utf8.zig");
@@ -65,15 +67,18 @@ pub fn lineMetricsFor(faces: []const Face, text: []const u8, size: f32) LineMetr
 pub const Face = struct { font: *const Font, id: u16 };
 
 /// Width in pixels of `text` (UTF-8, any bytes) set in one line, each
-/// code point from the first face in `faces` that has it.
-// ponytail: advances only, no kerning or shaping (kern/GPOS/GSUB come
-// with the shaping story); fine for monospace code.
+/// code point from the first face in `faces` that has it, pairs kerned.
+// ponytail: one glyph per code point: no ligatures or other substitutions
+// (GSUB, #33), no complex scripts.
 pub fn width(faces: []const Face, text: []const u8, size: f32) f32 {
     var pen: f32 = 0;
+    var prev: ?struct { Face, u16 } = null;
     var it: utf8.Iterator = .{ .bytes = text };
     while (it.next()) |cp| {
         const f, const g = pick(faces, cp);
+        if (prev) |p| pen += kern(p[0], p[1], f, g, size);
         pen += advance(f.font, g, size);
+        prev = .{ f, g };
     }
     return pen;
 }
@@ -83,11 +88,14 @@ pub fn width(faces: []const Face, text: []const u8, size: f32) f32 {
 /// Returns the pen position after the last glyph.
 pub fn draw(list: *DrawList, gpa: std.mem.Allocator, faces: []const Face, text: []const u8, x: f32, y: f32, size: f32, color: Color) error{OutOfMemory}!f32 {
     var pen = x;
+    var prev: ?struct { Face, u16 } = null;
     var it: utf8.Iterator = .{ .bytes = text };
     while (it.next()) |cp| {
         const f, const g = pick(faces, cp);
+        if (prev) |p| pen += kern(p[0], p[1], f, g, size);
         try list.add(gpa, .{ .glyph = .{ .font = f.id, .glyph = g, .size = size, .x = pen, .y = y, .color = color } });
         pen += advance(f.font, g, size);
+        prev = .{ f, g };
     }
     return pen;
 }
@@ -107,6 +115,15 @@ pub fn pick(faces: []const Face, cp: u21) struct { Face, u16 } {
 /// How far `glyph` moves the pen at `size`, in pixels.
 pub fn advance(font: *const Font, glyph: u16, size: f32) f32 {
     return @as(f32, @floatFromInt(font.hMetric(glyph).advance)) * scale(font, size);
+}
+
+/// The kerning between glyph `left` of face `a` and glyph `right` of face
+/// `b` set next to it, in pixels at `size`. Glyphs from different faces
+/// (a fallback beside the primary) aren't kerned, nor are fixed-pitch
+/// fonts': code stays on its column grid.
+pub fn kern(a: Face, left: u16, b: Face, right: u16, size: f32) f32 {
+    if (a.id != b.id or a.font.fixed_pitch) return 0;
+    return @as(f32, @floatFromInt(kerning.pair(a.font, left, right))) * scale(a.font, size);
 }
 
 fn scale(font: *const Font, size: f32) f32 {
@@ -237,4 +254,26 @@ test "golden: bundled fonts drawn through the software renderer" {
     defer r.deinit(testing.allocator);
     try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
     try golden.expectMatches(b, "text_bundled_fonts");
+}
+
+test "kerning pulls pairs in, within one face, never in fixed-pitch fonts" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const s: Face = .{ .font = &sans, .id = 0 };
+    const A = sans.glyphIndex('A');
+    const V = sans.glyphIndex('V');
+    const sum = advance(&sans, A, 20) + advance(&sans, V, 20);
+    try testing.expect(kern(s, A, s, V, 20) < 0);
+    try testing.expectEqual(sum + kern(s, A, s, V, 20), width(&.{s}, "AV", 20));
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try testing.expectEqual(width(&.{s}, "AV", 20), try draw(&list, testing.allocator, &.{s}, "AV", 0, 0, 20, Color.hex(0)));
+    try testing.expectEqual(advance(&sans, A, 20) + kern(s, A, s, V, 20), list.commands.items[1].glyph.x);
+    // Another face's glyphs (a fallback) aren't kerned with this one's.
+    const other: Face = .{ .font = &sans, .id = 1 };
+    try testing.expectEqual(0, kern(s, A, other, V, 20));
+    // Fixed pitch: columns stay on a grid.
+    var kerned = sans;
+    kerned.fixed_pitch = true;
+    const k: Face = .{ .font = &kerned, .id = 0 };
+    try testing.expectEqual(0, kern(k, A, k, V, 20));
 }
