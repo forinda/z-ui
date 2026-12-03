@@ -361,7 +361,6 @@ Each is marked in the code with a `ponytail:` comment naming the upgrade path.
 | `Window.zig` `wait` | Only the Wayland socket is polled | Add an eventfd so other threads can wake the loop |
 | `xkb.zig` | No actions or `preserve[]` (shortcuts match all modifiers held, so none are consumed to preserve); several keysyms on a level keep only the first; interpretations matched by keysym, for `repeat` only; virtual modifiers resolved by keysym | Read the rest of `xkb_compat` if a layout needs it |
 | `dead_keys.zig` | Dead keys accent ASCII letters only; the Compose key (Multi_key) does nothing | The locale's Compose file, or `text-input-v3`, which composes for us |
-| `xkb.zig` `upper` | Case pairs (alphabetic keys, Caps Lock) for Latin, Greek and Cyrillic only | Unicode case data |
 | `Ui.zig` | Imports the Wayland `Window` directly | Becomes the platform seam when Win32 and Cocoa arrive (M6) |
 
 Other limits that are visible in the code but not marked:
