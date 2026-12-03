@@ -25,6 +25,9 @@ pub const theme = struct {
     const caret = zui.Color.hex(0xf5e0dc);
     const selection = zui.Color.hex(0x45475a);
     const selection_unfocused = zui.Color.hex(0x313244);
+    /// Underline of text an input method is composing.
+    const preedit = zui.Color.hex(0x89b4fa);
+    const preedit_back = zui.Color.hex(0x1e1e2e);
     const scrollbar: zui.Scroll.BarStyle = .{
         .track = .hexa(0x00000000),
         .thumb = .hexa(0x6c708660),
@@ -56,6 +59,8 @@ pub const View = struct {
     /// Modifiers held, followed through key events: clicks need them
     /// (Alt adds a cursor, Shift extends).
     mods: zui.Mods = .{},
+    /// What an input method is composing, shown at the first caret.
+    preedit: zui.Event.Preedit = .{},
     /// Where the selection being dragged started, while the left button
     /// is held on the text.
     // ponytail: an offset, not an anchor: an edit during a drag (another
@@ -118,53 +123,59 @@ pub const View = struct {
         // order (Alt can be released in the same frame as the click).
         var press_mods = v.mods;
         // A key the keymap took (an action, or part of a chord) types
-        // nothing: its text event, right after it, is dropped.
+        // nothing: its text event, right after it, is dropped. Text with
+        // no key right before it (an input method's) always types.
         var took = false;
-        for (f.events) |e| switch (e) {
-            .key => |k| {
-                v.trackMods(k);
-                took = false;
-                if (k.pressed) switch (v.keymap.press(k)) {
-                    .action => |a| {
-                        took = true;
-                        switch (a) {
-                            .command => |cmd| {
-                                try v.run(cmd);
-                                moved = true;
-                            },
-                            .save => if (!k.repeat) v.save(), // holding Ctrl+S saves once
-                            .copy => try v.copy(f, false),
-                            .cut => {
-                                try v.copy(f, true);
-                                moved = true;
-                            },
-                            .paste => if (try f.paste()) |text| {
-                                try v.run(.{ .insert = .{ .text = text } });
-                                moved = true;
-                            },
-                        }
-                    },
-                    .pending => took = true,
-                    .none => {},
-                };
-            },
-            .text => |t| {
-                if (took) {
-                    took = false;
-                    continue;
-                }
-                try v.run(.{ .insert = .{ .text = t.slice() } });
-                moved = true;
-            },
-            .keyboard_leave => {
-                v.mods = .{};
-                v.keymap.reset(); // a chord doesn't wait across focus changes
-            },
-            .pointer_button => |p| if (p.pressed and p.button == .left) {
-                press_mods = v.mods;
-            },
-            else => {},
-        };
+        for (f.events) |e| {
+            const drop_text = took;
+            took = false;
+            switch (e) {
+                .key => |k| {
+                    v.trackMods(k);
+                    if (k.pressed) switch (v.keymap.press(k)) {
+                        .action => |a| {
+                            took = true;
+                            switch (a) {
+                                .command => |cmd| {
+                                    try v.run(cmd);
+                                    moved = true;
+                                },
+                                .save => if (!k.repeat) v.save(), // holding Ctrl+S saves once
+                                .copy => try v.copy(f, false),
+                                .cut => {
+                                    try v.copy(f, true);
+                                    moved = true;
+                                },
+                                .paste => if (try f.paste()) |text| {
+                                    try v.run(.{ .insert = .{ .text = text } });
+                                    moved = true;
+                                },
+                            }
+                        },
+                        .pending => took = true,
+                        .none => {},
+                    };
+                },
+                .text => |t| {
+                    if (drop_text) continue;
+                    try v.run(.{ .insert = .{ .text = t.slice() } });
+                    moved = true;
+                },
+                .preedit => |p| if (!std.meta.eql(p, v.preedit)) {
+                    v.preedit = p;
+                    moved = true; // composing shows the caret
+                },
+                .keyboard_leave => {
+                    v.mods = .{};
+                    v.preedit = .{};
+                    v.keymap.reset(); // a chord doesn't wait across focus changes
+                },
+                .pointer_button => |p| if (p.pressed and p.button == .left) {
+                    press_mods = v.mods;
+                },
+                else => {},
+            }
+        }
 
         if (v.document) |d| f.title = try d.title(try f.arena.alloc(u8, d.path.len + 32));
 
@@ -320,17 +331,43 @@ pub const View = struct {
                 const head = sel.caret(b, k);
                 if (head < start or head > end) continue;
                 const c = colIn(line, whole, start, head, visible_columns);
-                try f.add(.{ .rect = .{
-                    .rect = .{ .x = @round(text_x + @as(f32, @floatFromInt(c)) * digit), .y = line_top, .w = caret_w, .h = line_h },
-                    .color = theme.caret,
-                } });
+                const at_caret: zui.DrawList.Rect = .{ .x = @round(text_x + @as(f32, @floatFromInt(c)) * digit), .y = line_top, .w = caret_w, .h = line_h };
+                if (k == 0) {
+                    // Input methods open their candidates by the first caret.
+                    f.text_area = .{ .x = at_caret.x, .y = at_caret.y, .w = at_caret.w, .h = at_caret.h };
+                    if (v.preedit.len > 0) {
+                        try v.drawPreedit(f, at_caret, baseline, size, caret_w);
+                        continue;
+                    }
+                }
+                try f.add(.{ .rect = .{ .rect = at_caret, .color = theme.caret } });
             };
             at = next;
         }
+        // The first caret scrolled out of view still takes text: input
+        // methods stay on, their window at the view's top.
+        if (f.focused and f.text_area == null) f.text_area = .{ .x = text_view.x, .y = text_view.y, .w = caret_w, .h = line_h };
         try scroll.end(f);
         try scroll.bars(f, text_id, bounds, theme.scrollbar);
         f.endNode(); // document
         f.endNode(); // window
+    }
+
+    /// Draws the text an input method is composing at `caret`, over the
+    /// text after it, underlined, with its own caret.
+    // ponytail: drawn over the line, not pushing the rest of it aside.
+    fn drawPreedit(v: *const View, f: *zui.Ui.Frame, caret: zui.DrawList.Rect, baseline: f32, size: f32, caret_w: f32) !void {
+        const text = v.preedit.slice();
+        const r = try f.textRun(v.faces, text, size);
+        const w = @ceil(r.width);
+        const thick = @max(1, @round(caret_w / 2));
+        try f.add(.{ .rect = .{ .rect = .{ .x = caret.x, .y = caret.y, .w = w, .h = caret.h }, .color = theme.preedit_back } });
+        try zui.run.draw(&f.list, f.arena, r, caret.x, baseline, theme.text);
+        try f.add(.{ .rect = .{ .rect = .{ .x = caret.x, .y = caret.y + caret.h - thick, .w = w, .h = thick }, .color = theme.preedit } });
+        if (v.preedit.cursor) |c| {
+            const x = caret.x + zui.hit.caretX(r, text, c);
+            try f.add(.{ .rect = .{ .rect = .{ .x = @round(x), .y = caret.y, .w = caret_w, .h = caret.h }, .color = theme.caret } });
+        }
     }
 
     /// Runs `cmd` as the local user. An undo or redo over text someone
@@ -988,6 +1025,52 @@ test "a click at the text's right edge, under the overlay scrollbar's track, pla
     try h.frame();
     try std.testing.expectEqual(.{ 2 * 6 + 5, 2 * 6 + 5 }, h.range(0)); // the end of line 2
     try std.testing.expectEqual(top, h.view.geometry.line0_y); // not scrolled
+}
+
+test "an input method sees the caret and shows what it composes there" {
+    var h: Harness = undefined;
+    try h.init("ab");
+    defer h.deinit();
+    h.key(.right, .{});
+    try h.frame();
+    const area = h.w.text_area.?;
+    try std.testing.expectEqual(@round(h.at(0, 1).x), area.x);
+    try std.testing.expect(!h.shows(theme.preedit));
+
+    h.w.inject(.{ .preedit = .init("にほ", 6) });
+    try h.frame();
+    try std.testing.expect(h.shows(theme.preedit));
+    const text = try h.contents();
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("ab", text); // composing types nothing
+
+    // A key the keymap takes, then the input method's commit: it types.
+    h.w.inject(.{ .key = .{ .key = .s, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    h.w.inject(.{ .preedit = .{} });
+    h.w.inject(.{ .text = .init("日本") });
+    h.w.inject(.{ .key = .{ .key = .s, .code = 0, .mods = .{ .ctrl = true }, .pressed = false } });
+    try h.frame();
+    try std.testing.expect(!h.shows(theme.preedit));
+    const typed = try h.contents();
+    defer std.testing.allocator.free(typed);
+    try std.testing.expectEqualStrings("a日本b", typed);
+}
+
+test "the input method stays on with the caret scrolled away, and an unchanged preedit doesn't scroll back" {
+    var h: Harness = undefined;
+    var text: [40 * 6]u8 = undefined;
+    for (0..40) |i| @memcpy(text[i * 6 ..][0..6], "abcde\n");
+    try h.init(&text);
+    defer h.deinit();
+    h.w.inject(.{ .pointer_enter = .{ .x = 100, .y = 50 } });
+    h.w.inject(.{ .scroll = .{ .x = 0, .y = 400 } });
+    try h.frame();
+    const top = h.view.geometry.line0_y;
+    try std.testing.expect(top < 0); // scrolled: the caret on line 0 is off-screen
+    try std.testing.expect(h.w.text_area != null);
+    h.w.inject(.{ .preedit = .{} });
+    try h.frame();
+    try std.testing.expectEqual(top, h.view.geometry.line0_y);
 }
 
 test "Ctrl+S saves the document; the title shows when it is modified" {
