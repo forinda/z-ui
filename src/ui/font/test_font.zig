@@ -15,6 +15,10 @@ pub const TestFont = struct {
     family: []const u8 = "Test Sans",
     /// post.isFixedPitch.
     fixed_pitch: bool = false,
+    /// hhea vertical metrics, in font units.
+    ascender: i16 = 800,
+    descender: i16 = -200,
+    line_gap: i16 = 90,
 
     fn u16be(t: *TestFont, v: u16) !void {
         try t.buf.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
@@ -94,9 +98,9 @@ pub const TestFont = struct {
                 try t.i16be(0); // glyphDataFormat
             } else if (std.mem.eql(u8, tag, "hhea")) {
                 try t.u32be(0x00010000);
-                try t.i16be(800); // ascender
-                try t.i16be(-200); // descender
-                try t.i16be(90); // lineGap
+                try t.i16be(t.ascender);
+                try t.i16be(t.descender);
+                try t.i16be(t.line_gap);
                 try t.zeros(34 - 10);
                 try t.u16be(2); // numberOfHMetrics
             } else if (std.mem.eql(u8, tag, "hmtx")) {
