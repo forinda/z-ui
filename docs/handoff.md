@@ -76,7 +76,7 @@ Every one is marked `ponytail:` in the code with its limit and upgrade path. Fin
 - `&`, `^` and `|` share one precedence level, left to right: `a | b & c` is `(a | b) & c`. Parenthesize.
 - A function that builds a slice with `++` at comptime must be called with `comptime` from a test body (at container
   level it already is, and `comptime` there is an error).
-- `Dir.walk` returns paths with the native separator (`\\` on Windows); compare basenames in tests.
+- `Dir.walk` returns paths with the native separator (`\` on Windows); compare basenames in tests.
 - Tests run with the repo root as working directory (`setCwd` in build.zig) so goldens resolve.
 
 ## Testing patterns
