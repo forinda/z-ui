@@ -70,13 +70,7 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
             roundedRect(&shape, c.rect, c.radius, false);
             const in: DrawList.Rect = .{ .x = c.rect.x + c.width, .y = c.rect.y + c.width, .w = c.rect.w - 2 * c.width, .h = c.rect.h - 2 * c.width };
             // The inner outline runs the other way, cutting a hole.
-            const r_in: DrawList.Radii = .{
-                .top_left = @max(0, c.radius.top_left - c.width),
-                .top_right = @max(0, c.radius.top_right - c.width),
-                .bottom_right = @max(0, c.radius.bottom_right - c.width),
-                .bottom_left = @max(0, c.radius.bottom_left - c.width),
-            };
-            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, r_in, true);
+            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, innerRadii(c.rect, c.radius, c.width), true);
             shape.fill(c.color);
         },
         .shadow => |c| {
@@ -215,9 +209,8 @@ fn bilinear(pixels: []const u32, width: usize, height: usize, u: f32, v: f32) u3
 /// across x the blurred coverage of one row of the rect is exact (a
 /// difference of two error functions); down y it is summed over four
 /// rows within 3 sigma, each weighted by the Gaussian.
-// ponytail: one corner radius per pixel, picked by the quadrant it is in,
-// and four samples down y: close for shadows (blurry by nature); sample
-// more if large blurs show bands.
+// ponytail: four samples down y: close for shadows (blurry by nature);
+// sample more if large blurs show bands.
 fn drawShadow(view: *Bitmap, clip: Clip, box: DrawList.Rect, radii: DrawList.Radii, sigma: f32, color: Color) void {
     const reach = 3 * sigma;
     const x0 = @max(clip.x0, toPixel(@floor(box.x - reach)));
@@ -235,20 +228,17 @@ fn drawShadow(view: *Bitmap, clip: Clip, box: DrawList.Rect, radii: DrawList.Rad
             // Pixel center, from the box's center.
             const px = @as(f32, @floatFromInt(x)) + 0.5 - cx;
             const py = @as(f32, @floatFromInt(y)) + 0.5 - cy;
-            const corner = if (py < 0)
-                (if (px < 0) radii.top_left else radii.top_right)
-            else
-                (if (px < 0) radii.bottom_left else radii.bottom_right);
-            const a = shadowAt(px, py, half_w, half_h, corner, sigma);
+            const a = shadowAt(px, py, half_w, half_h, radii, sigma);
             const cov: u8 = @intFromFloat(std.math.clamp(@round(a * 255), 0, 255));
             if (cov != 0) view.blend(x - clip.x0, y - clip.y0, color, cov);
         }
     }
 }
 
-/// How much of a box of half size (`hw`, `hh`) with corners of radius
-/// `corner`, centered at 0, covers the point (`px`, `py`) once blurred.
-fn shadowAt(px: f32, py: f32, hw: f32, hh: f32, corner: f32, sigma: f32) f32 {
+/// How much of a box of half size (`hw`, `hh`) with corners `radii`
+/// (fitted to it), centered at 0, covers the point (`px`, `py`) once
+/// blurred.
+fn shadowAt(px: f32, py: f32, hw: f32, hh: f32, radii: DrawList.Radii, sigma: f32) f32 {
     // Only rows within 3 sigma of the point add anything.
     const start = std.math.clamp(-3 * sigma, py - hh, py + hh);
     const end = std.math.clamp(3 * sigma, py - hh, py + hh);
@@ -256,29 +246,43 @@ fn shadowAt(px: f32, py: f32, hw: f32, hh: f32, corner: f32, sigma: f32) f32 {
     var dy = start + step / 2;
     var total: f32 = 0;
     for (0..4) |_| {
-        total += shadowRow(px, py - dy, hw, hh, corner, sigma) * gaussian(dy, sigma) * step;
+        total += shadowRow(px, py - dy, hw, hh, radii, sigma) * gaussian(dy, sigma) * step;
         dy += step;
     }
     return total;
 }
 
-/// The blurred coverage across x of the box's row at `y`: its two ends
-/// pulled in where the corners curve.
-fn shadowRow(x: f32, y: f32, hw: f32, hh: f32, corner: f32, sigma: f32) f32 {
-    const into = @min(hh - corner - @abs(y), 0); // < 0 within a corner's rows
-    const half = hw - corner + @sqrt(@max(0, corner * corner - into * into));
+/// The blurred coverage across x of the box's row at `y`: from its left
+/// end to its right end, each pulled in where its corner curves.
+fn shadowRow(x: f32, y: f32, hw: f32, hh: f32, radii: DrawList.Radii, sigma: f32) f32 {
+    const left = -hw + inset(y, hh, radii.top_left, radii.bottom_left);
+    const right = hw - inset(y, hh, radii.top_right, radii.bottom_right);
+    if (!(left < right)) return 0;
     const k = @sqrt(0.5) / sigma;
-    return 0.5 * (erf((x + half) * k) - erf((x - half) * k));
+    return 0.5 * (erf((x - left) * k) - erf((x - right) * k));
+}
+
+/// How far a corner of radius `top` (above) or `bottom` (below) pulls a
+/// side in at row `y` of a box of half height `hh`. Fitted radii on one
+/// side add up to at most the side, so their rows never overlap.
+fn inset(y: f32, hh: f32, top: f32, bottom: f32) f32 {
+    const r, const from_center = if (y < -hh + top)
+        .{ top, -hh + top - y }
+    else if (y > hh - bottom)
+        .{ bottom, y - (hh - bottom) }
+    else
+        return 0;
+    return r - @sqrt(@max(0, r * r - from_center * from_center));
 }
 
 fn gaussian(x: f32, sigma: f32) f32 {
     return @exp(-(x * x) / (2 * sigma * sigma)) / (@sqrt(2 * std.math.pi) * sigma);
 }
 
-/// The error function, within ~5e-4 (Abramowitz and Stegun 7.1.27).
+/// The error function, within 5e-4 (Abramowitz and Stegun 7.1.27).
 fn erf(x: f32) f32 {
     const a = @abs(x);
-    var t = 1 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    var t = 1 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a;
     t *= t;
     const v = 1 - 1 / (t * t);
     return if (x < 0) -v else v;
@@ -378,13 +382,22 @@ fn roundedRect(s: *Shape, rc: DrawList.Rect, radius: DrawList.Radii, reverse: bo
 }
 
 /// Radii no smaller than 0, scaled down together so the two on each side
-/// fit along it (CSS backgrounds 3, "Overlapping Curves").
+/// fit along it (CSS backgrounds 3, "Overlapping Curves"). Infinite radii
+/// make a pill; NaN ones are square.
 fn fitRadii(rc: DrawList.Rect, radius: DrawList.Radii) DrawList.Radii {
+    // An infinite radius would turn the scaling below into inf * 0 =
+    // NaN: cap it at a finite one so big that it still takes the whole
+    // side, and finite neighbours shrink to nothing next to it.
+    const clamp = struct {
+        fn f(v: f32) f32 {
+            return if (v > 0) @min(v, 1e30) else 0; // NaN fails `>`
+        }
+    }.f;
     var r: DrawList.Radii = .{
-        .top_left = @max(0, radius.top_left),
-        .top_right = @max(0, radius.top_right),
-        .bottom_right = @max(0, radius.bottom_right),
-        .bottom_left = @max(0, radius.bottom_left),
+        .top_left = clamp(radius.top_left),
+        .top_right = clamp(radius.top_right),
+        .bottom_right = clamp(radius.bottom_right),
+        .bottom_left = clamp(radius.bottom_left),
     };
     var f: f32 = 1;
     for ([_][2]f32{
@@ -400,6 +413,18 @@ fn fitRadii(rc: DrawList.Rect, radius: DrawList.Radii) DrawList.Radii {
     r.bottom_right *= f;
     r.bottom_left *= f;
     return r;
+}
+
+/// A border's inner corner radii: the outer ones as fitted to `rc`, less
+/// the border's `width`.
+fn innerRadii(rc: DrawList.Rect, radius: DrawList.Radii, width: f32) DrawList.Radii {
+    const r = fitRadii(rc, radius);
+    return .{
+        .top_left = @max(0, r.top_left - width),
+        .top_right = @max(0, r.top_right - width),
+        .bottom_right = @max(0, r.bottom_right - width),
+        .bottom_left = @max(0, r.bottom_left - width),
+    };
 }
 
 /// Circular arc as two quadratic curves (off by at most 0.32% of the radius).
@@ -728,4 +753,37 @@ test "images shrink, and draw only the pixels whose centers they cover" {
     // Empty images draw nothing.
     const none = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .width = 0, .height = 0, .pixels = &.{} } }});
     try testing.expectEqual(black, at(none, 0, 0));
+}
+
+test "infinite and NaN radii stay finite: a pill, and square corners" {
+    const sq: DrawList.Rect = .{ .x = 0, .y = 0, .w = 6, .h = 4 };
+    const pill = fitRadii(sq, .all(std.math.inf(f32)));
+    try testing.expectEqual(DrawList.Radii.all(2), pill);
+    try testing.expectEqual(DrawList.Radii{}, fitRadii(sq, .all(std.math.nan(f32))));
+}
+
+test "a border's inner corners follow its fitted outer ones" {
+    // 12 + 4 along 8 px fit to 6 + 2; 1 px in, 5 + 1 (as CSS).
+    const r = innerRadii(.{ .x = 0, .y = 0, .w = 8, .h = 8 }, .{ .top_left = 12, .top_right = 4 }, 1);
+    try testing.expectEqual(DrawList.Radii{ .top_left = 5, .top_right = 1 }, r);
+}
+
+test "erf is within 5e-4 everywhere" {
+    // Reference values of the error function.
+    const cases = [_][2]f32{ .{ 0.1, 0.1124629 }, .{ 0.3, 0.3286268 }, .{ 0.5, 0.5204999 }, .{ 0.8, 0.7421010 }, .{ 1, 0.8427008 }, .{ 1.5, 0.9661051 }, .{ 2, 0.9953223 }, .{ 3, 0.9999779 } };
+    for (cases) |c| {
+        try testing.expectApproxEqAbs(c[1], erf(c[0]), 5e-4);
+        try testing.expectApproxEqAbs(-c[1], erf(-c[0]), 5e-4);
+    }
+}
+
+test "a shadow follows corners bigger than half its box, each on its own" {
+    // A quarter disc: the top-left corner is the whole 40 px box.
+    const px = try draw64(&.{.{ .shadow = .{ .rect = .{ .x = 12, .y = 12, .w = 40, .h = 40 }, .color = white, .blur = 1, .radius = .{ .top_left = 40 } } }});
+    try testing.expect(level(px, 32, 12) < 0x20); // top edge, middle: outside the disc
+    try testing.expect(level(px, 13, 32) < 0x20); // left edge, middle: outside too
+    try testing.expect(level(px, 50, 13) > 0xe0); // the square corners stay
+    try testing.expect(level(px, 50, 50) > 0xe0);
+    try testing.expect(level(px, 13, 50) > 0xe0);
+    try testing.expect(level(px, 40, 30) > 0xe0); // inside the disc
 }
