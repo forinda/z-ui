@@ -49,7 +49,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/font/bundled.zig`, `bundled/` | embedded JetBrains Mono + Inter (OFL 1.1, licenses beside them) |
 | `src/ui/font/test_font.zig` | test-only: builds TrueType fonts and `.ttc` collections in memory |
 | `src/ui/text/utf8.zig`, `grapheme.zig` | never-failing UTF-8 decode; grapheme clusters (UAX #29, Unicode 17), tables in `grapheme_tables.zig`, checked against `testdata/GraphemeBreakTest.txt` |
-| `src/ui/text/case.zig` | `upper`: simple uppercase mapping (Unicode 17, all scripts), tables in `case_tables.zig`; keymaps use it for Caps Lock and alphabetic keys |
+| `src/ui/text/case.zig` | `upper`/`lower`: simple case mappings (Unicode 17, all scripts), `isSmall`/`isCapital`, tables in `case_tables.zig`; keymaps use them for Caps Lock and alphabetic keys (checked against xkbcommon on real keymaps in `platform/wayland/testdata/`) |
 | `src/ui/text/measure.zig` | line metrics (`lineMetricsFor`: with the fallback faces a text uses), text width, text → glyph commands with per-code-point font fallback (`Face` list) |
 | `src/ui/text/run.zig` | shaped runs: `shape` (glyphs with font, x, advance, source byte), `draw`, `drawSpan` (only glyphs within an x span); `Cache` keyed by text/size/faces, dropped when a frame doesn't use them (`Frame.textRun`) |
 | `src/ui/text/hit.zig` | hit testing on a run: `caretX` (byte → x), `hit` (x → nearest caret byte), `selection` (span between carets); places at grapheme cluster boundaries |
