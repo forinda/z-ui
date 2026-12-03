@@ -46,11 +46,13 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `src/ui/font/test_font.zig` | test-only: builds TrueType fonts and `.ttc` collections in memory |
 | `src/ui/text/utf8.zig`, `grapheme.zig` | never-failing UTF-8 decode; grapheme clusters (UAX #29, Unicode 17), tables in `grapheme_tables.zig`, checked against `testdata/GraphemeBreakTest.txt` |
 | `src/ui/text/measure.zig` | line metrics, text width, text → glyph commands with per-code-point font fallback (`Face` list) |
+| `src/ui/text/run.zig` | shaped runs: `shape` (glyphs with font, x, advance, source byte), `draw`; `Cache` keyed by text/size/faces, dropped when a frame doesn't use them (`Frame.textRun`) |
+| `src/ui/text/hit.zig` | hit testing on a run: `caretX` (byte → x), `hit` (x → nearest caret byte), `selection` (span between carets); places at grapheme cluster boundaries |
 | `src/ui/platform/event.zig` | `Event` (pointer, scroll, key, text, resize, close; pixels) every backend produces, and the window's `Queue`; injected events use the same queue |
 | `src/ui/platform/cursor.zig` | `Cursor`: mouse cursor shapes, CSS names (cursor-shape-v1 values) |
 | `src/ui/platform/key.zig`, `keysym_table.zig` | `Key` (named keys), `Mods`; keysym names → value and code point (table generated from X11's keysymdef.h), keysym → `Key` |
 | `src/ui/platform/wayland/xkb.zig`, `keyboard.zig` | minimal XKB keymap text parser (keycodes, types, symbols per group/level, modifier_map); `Keyboard`: wl_keyboard events → key and text events, modifiers, focus, key repeat |
-| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `pointer`, `cursor`, widget `id`/`pushId`/`state`/`interact`, `targets`), render, frame loop (`run`) |
+| `src/ui/core/Ui.zig` | per-frame arena + `Frame` (draw list, `events`, `pointer`, `cursor`, widget `id`/`pushId`/`state`/`interact`, `targets`, `textRun`), render, frame loop (`run`) |
 | `src/ui/core/scroll.zig` | `Scroll`: scroll offset (widget state), moved by the scroll events routed to its viewport, clamped; `begin`/`end` clip; scrollbars (`bars`: drag the thumb, press the track to jump) |
 | `src/ui/core/id.zig`, `store.zig` | `Id`: stable widget IDs from `@src()`, a key and the parent scope; `Store`: per-widget state across frames, dropped when a frame doesn't build the widget |
 | `src/ui/core/input.zig` | `Input`: routes events to last frame's widget regions (topmost first): hover, press/click, active (held), focus (click, Tab/Shift+Tab), scroll targets |

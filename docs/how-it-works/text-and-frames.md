@@ -184,6 +184,35 @@ The text layer stops there. The software renderer (`src/ui/render/software.zig`)
 it asks the `GlyphCache` for the rasterized glyph by font id, glyph, size and x (quantized to a quarter pixel) and
 blends its coverage mask at the baseline.
 
+## Shaped runs: `run.zig`
+
+`measure.draw` looks every code point up again each time: decode it, find the first face that has it, read its
+advance. An editor draws mostly the same lines frame after frame, so `run.shape` does that once and keeps the result,
+a `Run`: for each glyph its font id, glyph id, x from the run's start, advance, and the byte of the text it came from;
+plus the run's width. `run.draw` turns a run into glyph commands at a pen position. The byte offsets are what hit
+testing reads (x to a place in the text, carets, selections).
+
+`run.Cache` keeps runs keyed by text, size and the faces' ids. It copies the text, so the key is the cache's own and a
+caller can reuse its buffer. Like widget state, a run that a frame didn't ask for is dropped when the next frame
+begins (`beginFrame`, called by `Ui.begin`). `Frame.textRun(faces, text, size)` gets a run from the frame's cache;
+it stays valid until the next frame.
+
+## Hit testing: `hit.zig`
+
+A caret sits between grapheme clusters, never inside one: between "e" and its combining accent there is no place
+to type. So places in a run are byte offsets at cluster boundaries (`grapheme.Iterator`), and each cluster spans from
+its first glyph's x to the next cluster's (the last one to the run's width).
+
+- `caretX(run, text, at)`: the x of the caret before byte `at`. A byte inside a cluster moves back to the cluster's
+  start; past the end, the run's width.
+- `hit(run, text, x)`: the place a click at `x` lands on. Left of a cluster's middle is its start, right of it its
+  end; left of everything is 0, right of everything the end.
+- `selection(run, text, a, b)`: the span between two carets, in either order.
+
+A glyph's x is found by binary search on its byte (glyphs are in text order). Text that doesn't match the run can't
+read out of bounds: a byte no glyph starts at takes the next glyph's x, or the width. Left to right only for now:
+bidirectional text gives one byte two caret positions and a selection several spans (`ponytail:` in hit.zig).
+
 ## A frame: `Ui.zig`
 
 zui is immediate mode: every frame, the app describes its whole UI again into a fresh draw list. There are no widget

@@ -50,6 +50,12 @@ pub const fonts = struct {
 };
 /// Text measurement and placing text into a draw list.
 pub const text = @import("text/measure.zig");
+/// Shaped runs: text laid out once (glyphs with positions and bytes),
+/// drawn with `run.draw`, cached across frames by `Frame.textRun`.
+pub const run = @import("text/run.zig");
+/// Hit testing on a run: caret x for a byte, byte for a click, selection
+/// spans; places at grapheme cluster boundaries.
+pub const hit = @import("text/hit.zig");
 /// Never-failing UTF-8 decoding, the way text is drawn.
 pub const utf8 = @import("text/utf8.zig");
 /// Linux windowing. Win32 and Cocoa backends join in M6.
@@ -95,6 +101,8 @@ test {
     _ = @import("text/utf8.zig");
     _ = @import("text/grapheme.zig");
     _ = @import("text/measure.zig");
+    _ = @import("text/run.zig");
+    _ = @import("text/hit.zig");
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
     _ = @import("render/damage.zig");
