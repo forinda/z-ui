@@ -33,6 +33,7 @@ test {
 
 test {
     _ = @import("platform/wayland/wire.zig");
+    _ = @import("platform/wayland/trace.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("platform/wayland/Connection.zig");

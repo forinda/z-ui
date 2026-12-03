@@ -133,7 +133,7 @@ pub fn main(init: std.process.Init) !void {
     const title = std.fmt.bufPrint(&title_buf, "{s} - swala", .{std.fs.path.basename(path)}) catch "swala";
     var window = try zui.wayland.Window.open(try zui.wayland.Connection.connect(socket), title);
     defer window.close();
-    try ui.run(&window, &view, View.build);
+    try ui.run(io, &window, &view, View.build);
 }
 
 test {

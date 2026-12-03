@@ -11,6 +11,8 @@
 const std = @import("std");
 const linux = std.os.linux;
 const wire = @import("wire.zig");
+const trace = @import("trace.zig");
+const log = std.log.scoped(.wayland);
 
 const Connection = @This();
 
@@ -22,6 +24,8 @@ fd: linux.fd_t,
 // ponytail: ids are never reused; u32 space lasts years at 60 fps. Add a
 // free list fed by wl_display.delete_id if that ever matters.
 next_id: u32 = 2,
+/// Interface of each live object, for the debug wire trace.
+objects: trace.Objects = .{},
 
 /// Received bytes not yet consumed: in[in_start..in_end].
 in: [wire.max_message_size * 4]u8 = undefined,
@@ -85,6 +89,14 @@ pub fn newId(c: *Connection) u32 {
     return c.next_id;
 }
 
+/// `newId` for an object of interface `i`, remembered so the debug wire
+/// trace can name it.
+pub fn newObject(c: *Connection, i: trace.Interface) u32 {
+    const id = c.newId();
+    c.objects.put(id, i);
+    return id;
+}
+
 /// Sends one encoded message, with `fds` attached to its first byte.
 // ponytail: one sendmsg per message; batch into an out buffer if syscall
 // count ever shows up in a profile.
@@ -144,7 +156,9 @@ pub fn request(c: *Connection, object: u32, opcode: u16, args: anytype) Error!vo
             else => if (comptime isStringLiteral(T)) w.string(arg) else @compileError("unsupported argument type " ++ @typeName(T)),
         }
     }
-    try c.send(w.finish(), fds[0..n_fds]);
+    const msg = w.finish();
+    log.debug("-> {f}", .{trace.Fmt{ .objects = &c.objects, .msg = msg, .direction = .request }});
+    try c.send(msg, fds[0..n_fds]);
 }
 
 fn isStringLiteral(comptime T: type) bool {
@@ -207,7 +221,11 @@ pub fn nextMessage(c: *Connection) error{Malformed}!?Message {
     const bytes = c.in[c.in_start..c.in_end];
     const header = try wire.Header.parse(bytes) orelse return null;
     c.in_start += header.size;
-    return .{ .header = header, .bytes = bytes[0..header.size] };
+    const msg = bytes[0..header.size];
+    log.debug("<- {f}", .{trace.Fmt{ .objects = &c.objects, .msg = msg, .direction = .event }});
+    // wl_display.delete_id(id): the compositor is done with that object.
+    if (header.object == 1 and header.opcode == 1 and msg.len >= 12) c.objects.remove(std.mem.readInt(u32, msg[8..12], .native));
+    return .{ .header = header, .bytes = msg };
 }
 
 /// Takes the oldest received fd. Events with fd arguments consume them in

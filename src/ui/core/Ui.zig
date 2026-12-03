@@ -72,8 +72,10 @@ pub fn render(ui: *Ui, f: *const Frame, target: *Bitmap) software.Error!void {
 }
 
 /// Runs the frame loop on `window` until the user closes it, calling
-/// `build(ctx, *Frame)` whenever a new frame is needed.
-pub fn run(ui: *Ui, window: *Window, ctx: anytype, comptime build: anytype) !void {
+/// `build(ctx, *Frame)` whenever a new frame is needed. `io` times each
+/// frame for the `core` debug log.
+pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: anytype) !void {
+    const log = std.log.scoped(.core);
     var dirty = true;
     var last_w: i32 = 0;
     var last_h: i32 = 0;
@@ -81,12 +83,23 @@ pub fn run(ui: *Ui, window: *Window, ctx: anytype, comptime build: anytype) !voi
     while (!window.should_close) {
         if (window.width != last_w or window.height != last_h or window.scale120 != last_scale) dirty = true;
         if (dirty and window.canDraw()) {
+            const hits = ui.glyphs.hits;
+            const misses = ui.glyphs.misses;
+            const t0: std.Io.Timestamp = .now(io, .awake);
             const px = try window.frame();
             var f = ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
             try build(ctx, &f);
+            const t1: std.Io.Timestamp = .now(io, .awake);
             var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
             try ui.render(&f, &b);
+            const t2: std.Io.Timestamp = .now(io, .awake);
             try window.present(px);
+            const t3: std.Io.Timestamp = .now(io, .awake);
+            log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms, present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
+                px.width,                  px.height,             px.scale,
+                ms(t0, t1),                ms(t1, t2),            ms(t2, t3),
+                f.list.commands.items.len, ui.glyphs.hits - hits, ui.glyphs.misses - misses,
+            });
             dirty = f.redraw;
             last_w = window.width;
             last_h = window.height;
@@ -96,6 +109,10 @@ pub fn run(ui: *Ui, window: *Window, ctx: anytype, comptime build: anytype) !voi
         // or the frame callback that makes canDraw true again.
         _ = try window.wait(null);
     }
+}
+
+fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(from.durationTo(to).toNanoseconds())) / std.time.ns_per_ms;
 }
 
 /// Starts a frame `width` × `height` pixels at `scale`, discarding the

@@ -1,0 +1,285 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Wire trace: Wayland messages decoded into readable lines, like
+//! libwayland's WAYLAND_DEBUG=1:
+//!
+//!     -> wl_surface@3.attach(wl_buffer@7, 0, 0)
+//!     <- xdg_toplevel@9.configure(800, 600, [0 bytes])
+//!
+//! Each interface we use has its requests and events listed with an
+//! argument signature, one letter per argument as in libwayland: `i` int,
+//! `u` uint, `f` fixed, `s` string, `o` object, `n` new_id, `a` array,
+//! `h` fd (sent out of band, no bytes). Names and signatures come from
+//! the protocol XML:
+//! https://gitlab.freedesktop.org/wayland/wayland/-/blob/main/protocol/wayland.xml
+//! and wayland-protocols (xdg-shell, viewporter, fractional-scale-v1).
+//!
+//! `Objects` remembers which interface each live object id has, so a
+//! message can be named. `Fmt` decodes only when printed, so a trace
+//! line that the log filter drops costs nothing but the level check.
+
+const std = @import("std");
+const wire = @import("wire.zig");
+
+/// The interfaces zui speaks.
+pub const Interface = enum {
+    wl_display,
+    wl_registry,
+    wl_callback,
+    wl_compositor,
+    wl_surface,
+    wl_shm,
+    wl_shm_pool,
+    wl_buffer,
+    xdg_wm_base,
+    xdg_surface,
+    xdg_toplevel,
+    wp_viewporter,
+    wp_viewport,
+    wp_fractional_scale_manager_v1,
+    wp_fractional_scale_v1,
+};
+
+/// One request or event: its name and argument signature.
+pub const Message = struct { name: []const u8, sig: []const u8 };
+
+fn m(name: []const u8, sig: []const u8) Message {
+    return .{ .name = name, .sig = sig };
+}
+
+/// Requests of `i`, indexed by opcode.
+pub fn requests(i: Interface) []const Message {
+    return switch (i) {
+        .wl_display => comptime &.{ m("sync", "n"), m("get_registry", "n") },
+        // bind's new_id has no fixed interface, so the wire carries the
+        // interface name and version before the id.
+        .wl_registry => comptime &.{m("bind", "usun")},
+        .wl_callback => comptime &.{},
+        .wl_compositor => comptime &.{ m("create_surface", "n"), m("create_region", "n") },
+        .wl_surface => comptime &.{
+            m("destroy", ""),           m("attach", "oii"),             m("damage", "iiii"),
+            m("frame", "n"),            m("set_opaque_region", "o"),    m("set_input_region", "o"),
+            m("commit", ""),            m("set_buffer_transform", "i"), m("set_buffer_scale", "i"),
+            m("damage_buffer", "iiii"), m("offset", "ii"),
+        },
+        .wl_shm => comptime &.{ m("create_pool", "nhi"), m("release", "") },
+        .wl_shm_pool => comptime &.{ m("create_buffer", "niiiiu"), m("destroy", ""), m("resize", "i") },
+        .wl_buffer => comptime &.{m("destroy", "")},
+        .xdg_wm_base => comptime &.{ m("destroy", ""), m("create_positioner", "n"), m("get_xdg_surface", "no"), m("pong", "u") },
+        .xdg_surface => comptime &.{ m("destroy", ""), m("get_toplevel", "n"), m("get_popup", "noo"), m("set_window_geometry", "iiii"), m("ack_configure", "u") },
+        .xdg_toplevel => comptime &.{
+            m("destroy", ""),          m("set_parent", "o"),          m("set_title", "s"),
+            m("set_app_id", "s"),      m("show_window_menu", "ouii"), m("move", "ou"),
+            m("resize", "ouu"),        m("set_max_size", "ii"),       m("set_min_size", "ii"),
+            m("set_maximized", ""),    m("unset_maximized", ""),      m("set_fullscreen", "o"),
+            m("unset_fullscreen", ""), m("set_minimized", ""),
+        },
+        .wp_viewporter => comptime &.{ m("destroy", ""), m("get_viewport", "no") },
+        .wp_viewport => comptime &.{ m("destroy", ""), m("set_source", "ffff"), m("set_destination", "ii") },
+        .wp_fractional_scale_manager_v1 => comptime &.{ m("destroy", ""), m("get_fractional_scale", "no") },
+        .wp_fractional_scale_v1 => comptime &.{m("destroy", "")},
+    };
+}
+
+/// Events of `i`, indexed by opcode.
+pub fn events(i: Interface) []const Message {
+    return switch (i) {
+        .wl_display => comptime &.{ m("error", "ous"), m("delete_id", "u") },
+        .wl_registry => comptime &.{ m("global", "usu"), m("global_remove", "u") },
+        .wl_callback => comptime &.{m("done", "u")},
+        .wl_compositor, .wl_shm_pool => comptime &.{},
+        .wl_surface => comptime &.{ m("enter", "o"), m("leave", "o"), m("preferred_buffer_scale", "i"), m("preferred_buffer_transform", "u") },
+        .wl_shm => comptime &.{m("format", "u")},
+        .wl_buffer => comptime &.{m("release", "")},
+        .xdg_wm_base => comptime &.{m("ping", "u")},
+        .xdg_surface => comptime &.{m("configure", "u")},
+        .xdg_toplevel => comptime &.{ m("configure", "iia"), m("close", ""), m("configure_bounds", "ii"), m("wm_capabilities", "a") },
+        .wp_viewporter, .wp_viewport, .wp_fractional_scale_manager_v1 => comptime &.{},
+        .wp_fractional_scale_v1 => comptime &.{m("preferred_scale", "u")},
+    };
+}
+
+/// Which interface each live object id has. Ids not listed (table full,
+/// or never told) print as `@id`.
+pub const Objects = struct {
+    slots: [capacity]Slot = @splat(.{ .id = 0, .interface = .wl_display }),
+
+    const capacity = 64;
+    const Slot = struct { id: u32, interface: Interface };
+
+    /// Records that object `id` has interface `i`.
+    pub fn put(o: *Objects, id: u32, i: Interface) void {
+        if (id == 0) return;
+        for (&o.slots) |*slot| {
+            if (slot.id == 0 or slot.id == id) {
+                slot.* = .{ .id = id, .interface = i };
+                return;
+            }
+        }
+        // ponytail: a full table forgets new objects (they trace as @id);
+        // grow it if a trace shows that, 64 live objects is plenty today.
+    }
+
+    /// The interface of `id`, if known. wl_display (id 1) always is.
+    pub fn get(o: *const Objects, id: u32) ?Interface {
+        if (id == 1) return .wl_display;
+        if (id == 0) return null;
+        for (o.slots) |slot| if (slot.id == id) return slot.interface;
+        return null;
+    }
+
+    /// Forgets `id` (after wl_display.delete_id).
+    pub fn remove(o: *Objects, id: u32) void {
+        if (id == 0) return;
+        for (&o.slots) |*slot| if (slot.id == id) {
+            slot.id = 0;
+        };
+    }
+};
+
+/// Which way a message goes, which picks the request or event table.
+pub const Direction = enum { request, event };
+
+/// Formats one encoded message (header included) with `{f}`.
+pub const Fmt = struct {
+    objects: *const Objects,
+    msg: []const u8,
+    direction: Direction,
+
+    pub fn format(f: Fmt, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const h = (wire.Header.parse(f.msg) catch null) orelse return w.writeAll("<malformed>");
+        const msg = f.msg[0..h.size];
+        const interface = f.objects.get(h.object);
+        try f.object(w, h.object);
+        const list = if (interface) |i| (if (f.direction == .request) requests(i) else events(i)) else &.{};
+        if (h.opcode >= list.len) {
+            return w.print(".{t} {d} ({d} bytes)", .{ f.direction, h.opcode, msg.len - wire.Header.len });
+        }
+        const message = list[h.opcode];
+        try w.print(".{s}(", .{message.name});
+        var r = wire.Reader.init(msg);
+        for (message.sig, 0..) |c, n| {
+            if (n > 0) try w.writeAll(", ");
+            f.argument(w, &r, c) catch |err| switch (err) {
+                error.Truncated => {
+                    try w.writeAll("<truncated>");
+                    break;
+                },
+                error.WriteFailed => return error.WriteFailed,
+            };
+        }
+        try w.writeAll(")");
+    }
+
+    fn object(f: Fmt, w: *std.Io.Writer, id: u32) std.Io.Writer.Error!void {
+        if (id == 0) return w.writeAll("null");
+        if (f.objects.get(id)) |i| try w.writeAll(@tagName(i));
+        try w.print("@{d}", .{id});
+    }
+
+    fn argument(f: Fmt, w: *std.Io.Writer, r: *wire.Reader, c: u8) (wire.Reader.Error || std.Io.Writer.Error)!void {
+        switch (c) {
+            'i' => try w.print("{d}", .{try r.int()}),
+            'u' => try w.print("{d}", .{try r.uint()}),
+            'f' => try w.print("{d}", .{(try r.fixed()).toFloat()}),
+            's' => if (try r.string()) |s| try w.print("\"{s}\"", .{s}) else try w.writeAll("null"),
+            'o' => try f.object(w, try r.uint()),
+            'n' => try w.print("new id {d}", .{try r.uint()}),
+            'a' => try w.print("[{d} bytes]", .{(try r.array()).len}),
+            'h' => try w.writeAll("fd"),
+            else => unreachable, // signatures are ours; a test checks the letters
+        }
+    }
+};
+
+const testing = std.testing;
+
+fn expectTrace(objects: *const Objects, direction: Direction, msg: []const u8, want: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{Fmt{ .objects = objects, .msg = msg, .direction = direction }});
+    try testing.expectEqualStrings(want, w.buffered());
+}
+
+test "requests decode with names, object types and every argument kind" {
+    var objects: Objects = .{};
+    objects.put(3, .wl_surface);
+    objects.put(7, .wl_buffer);
+    objects.put(9, .xdg_toplevel);
+    objects.put(2, .wl_registry);
+    var buf: [128]u8 = undefined;
+
+    var w = wire.Writer.begin(&buf, 3, 1); // wl_surface.attach(buffer, x, y)
+    w.uint(7);
+    w.int(-2);
+    w.int(5);
+    try expectTrace(&objects, .request, w.finish(), "wl_surface@3.attach(wl_buffer@7, -2, 5)");
+
+    w = wire.Writer.begin(&buf, 9, 2); // xdg_toplevel.set_title(title)
+    w.string("hi");
+    try expectTrace(&objects, .request, w.finish(), "xdg_toplevel@9.set_title(\"hi\")");
+
+    w = wire.Writer.begin(&buf, 2, 0); // wl_registry.bind(name, interface, version, id)
+    w.uint(1);
+    w.string("wl_compositor");
+    w.uint(6);
+    w.uint(4);
+    try expectTrace(&objects, .request, w.finish(), "wl_registry@2.bind(1, \"wl_compositor\", 6, new id 4)");
+}
+
+test "events decode, including arrays, fixed and null objects" {
+    var objects: Objects = .{};
+    objects.put(9, .xdg_toplevel);
+    objects.put(3, .wl_surface);
+    var buf: [128]u8 = undefined;
+
+    var w = wire.Writer.begin(&buf, 9, 0); // xdg_toplevel.configure(width, height, states)
+    w.int(800);
+    w.int(600);
+    w.array(&.{ 1, 0, 0, 0 });
+    try expectTrace(&objects, .event, w.finish(), "xdg_toplevel@9.configure(800, 600, [4 bytes])");
+
+    w = wire.Writer.begin(&buf, 3, 0); // wl_surface.enter(output): unknown output object
+    w.uint(12);
+    try expectTrace(&objects, .event, w.finish(), "wl_surface@3.enter(@12)");
+
+    w = wire.Writer.begin(&buf, 1, 0); // wl_display.error(object, code, message)
+    w.uint(0);
+    w.uint(2);
+    w.string("bad");
+    try expectTrace(&objects, .event, w.finish(), "wl_display@1.error(null, 2, \"bad\")");
+}
+
+test "unknown objects and opcodes, and malformed arguments, still print" {
+    var objects: Objects = .{};
+    objects.put(3, .wl_surface);
+    var buf: [64]u8 = undefined;
+    var w = wire.Writer.begin(&buf, 40, 5);
+    w.uint(1);
+    try expectTrace(&objects, .event, w.finish(), "@40.event 5 (4 bytes)");
+    w = wire.Writer.begin(&buf, 3, 99);
+    try expectTrace(&objects, .request, w.finish(), "wl_surface@3.request 99 (0 bytes)");
+    w = wire.Writer.begin(&buf, 3, 1); // attach, but no arguments
+    try expectTrace(&objects, .request, w.finish(), "wl_surface@3.attach(<truncated>)");
+}
+
+test "objects are remembered until removed" {
+    var objects: Objects = .{};
+    try testing.expectEqual(Interface.wl_display, objects.get(1).?);
+    objects.put(5, .wl_callback);
+    try testing.expectEqual(Interface.wl_callback, objects.get(5).?);
+    objects.remove(5);
+    try testing.expectEqual(null, objects.get(5));
+    try testing.expectEqual(null, objects.get(0));
+}
+
+test "every signature uses only known argument letters" {
+    for (std.enums.values(Interface)) |i| {
+        for ([_][]const Message{ requests(i), events(i) }) |list| for (list) |message| {
+            for (message.sig) |c| try testing.expect(std.mem.indexOfScalar(u8, "iufsonah", c) != null);
+        };
+    }
+    try testing.expect(requests(.wl_surface).len == 11);
+}
