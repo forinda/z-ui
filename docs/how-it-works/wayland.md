@@ -318,6 +318,16 @@ both (´q), so nothing typed is lost. Shift in between keeps the dead key waitin
 nothing (an arrow) or losing focus drops it. The letters are Unicode's canonical compositions of A-Z and a-z with
 each dead key's combining mark. Test keymap: `testdata/us_intl.xkb`.
 
+The Compose key (`compose.zig`): a key mapped to `Multi_key` (often Right Alt, via the `compose:ralt` option), then
+keys that name a character: `o` `c` types ©, `-` `-` `-` an em dash. The sequences come from the X11 Compose file
+format, as xkbcommon reads it: the first readable of `$XCOMPOSEFILE`, `$XDG_CONFIG_HOME/XCompose`, `~/.XCompose`,
+else the locale's (found through `/usr/share/X11/locale/compose.dir`, the name normalized: `de_DE.utf8@euro` is
+`de_DE.UTF-8`; `include "%L"` pulls it into the user's). The same sequence again replaces it; a sequence that starts
+a longer one gives way, as in xkbcommon. With no sequences at all, Compose does nothing and the next key types. The app passes those
+variables with `Window.setComposeEnv`; the file is read the first time Compose is pressed. A sequence types its text
+once complete; one that matches nothing types nothing (logged at debug). Modifier keys keep it going, shortcuts and
+keys that type nothing end it. Lines that don't parse are skipped.
+
 Which keys repeat comes from the keymap: a key's own `repeat=`, or the xkb_compat interpretation of its keysym
 (`interpret.repeat= False;` before them sets the default). Keys the keymap says nothing about repeat unless they
 are modifiers (by keysym). Test keymap: `testdata/repeat.xkb`.
@@ -403,7 +413,8 @@ Each is marked in the code with a `ponytail:` comment naming the upgrade path.
 | `Window.zig` `op` | Opcodes written by hand | Generate from the protocol XML once the list grows |
 | `Window.zig` `wait` | Only the Wayland socket is polled | Add an eventfd so other threads can wake the loop |
 | `xkb.zig` | No actions or `preserve[]` (shortcuts match all modifiers held, so none are consumed to preserve); several keysyms on a level keep only the first; interpretations matched by keysym, for `repeat` only; virtual modifiers resolved by keysym | Read the rest of `xkb_compat` if a layout needs it |
-| `dead_keys.zig` | Dead keys accent ASCII letters only; the Compose key (Multi_key) does nothing | The locale's Compose file, or `text-input-v3`, which composes for us |
+| `dead_keys.zig` | Dead keys accent ASCII letters only | The locale's Compose file's dead-key sequences |
+| `compose.zig` | Only Multi_key sequences; includes other than `%L` skipped; the file is read on the event thread | `%H`/`%S` includes; read it off-thread |
 | `Ui.zig` | Imports the Wayland `Window` directly | Becomes the platform seam when Win32 and Cocoa arrive (M6) |
 
 Other limits that are visible in the code but not marked:
