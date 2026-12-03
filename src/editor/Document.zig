@@ -89,15 +89,46 @@ pub const SaveError = Rope.SaveError || error{
 /// was and the text stays modified.
 // ponytail: reloading or merging a file changed on disk comes later.
 pub fn save(d: *Document) SaveError!void {
+    var pending = try d.prepareSave();
+    defer pending.deinit(d.io);
+    try d.finishSave(&pending);
+}
+
+/// A save written beside the file, waiting for `finishSave`.
+pub const PendingSave = struct {
+    file: Rope.Pending,
+    mark: Buffer.Mark,
+
+    pub fn deinit(p: *PendingSave, io: std.Io) void {
+        p.file.deinit(io);
+    }
+};
+
+/// The first half of `save`: checks the file is as last read or saved,
+/// then writes and syncs the text into a temp file beside it.
+pub fn prepareSave(d: *Document) SaveError!PendingSave {
     const stat = try d.dir.statFile(d.io, d.path, .{});
     if (!std.meta.eql(Disk.of(stat), d.disk)) return error.ChangedOnDisk;
     const b = &d.editor.buffer;
     b.endTyping(Buffer.local); // typing after the save is a new step
     const mark = try b.mark(Buffer.local);
+    return .{ .file = try b.text.write(d.io, d.dir, d.path, .{ .permissions = stat.permissions }), .mark = mark };
+}
+
+/// The second half: checks the file again (writing a big file takes a
+/// while, another program may have changed it meanwhile), then renames
+/// the temp file over it.
+// ponytail: a change between this check and the rename is still
+// overwritten: rename can't compare and swap. The window is one stat
+// and one rename long.
+pub fn finishSave(d: *Document, p: *PendingSave) SaveError!void {
+    const stat = try d.dir.statFile(d.io, d.path, .{});
+    if (!std.meta.eql(Disk.of(stat), d.disk)) return error.ChangedOnDisk;
     // The new file's stat comes from the save itself, before the rename:
-    // nothing can fail after the file is replaced.
-    d.disk = .of(try b.text.save(d.io, d.dir, d.path, .{ .permissions = stat.permissions }));
-    d.saved = mark;
+    // nothing can fail after the file is replaced (but on Windows, see
+    // `Rope.save`).
+    d.disk = .of(try p.file.replace(d.io));
+    d.saved = p.mark;
 }
 
 /// The window title: the file's name, after `●` when modified.
@@ -202,4 +233,20 @@ test "a file truncated by another program says so in the title" {
     var buf: [64]u8 = undefined;
     _ = d.editor.buffer.text.copy(60 << 10, &buf); // drawn: past the new end
     try testing.expectEqualStrings("log.txt (shrank on disk) - swala", try d.title(&title_buf));
+}
+
+test "a file replaced while the save was being written is not overwritten" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "mine" });
+    var d = try Document.open(testing.allocator, testing.io, tmp.dir, "a.txt");
+    defer d.deinit();
+    try d.editor.run(Buffer.local, .{ .insert = .{ .text = "x" } });
+    var pending = try d.prepareSave(); // written and synced beside the file
+    defer pending.deinit(d.io);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "someone else's, longer" });
+    try testing.expectError(error.ChangedOnDisk, d.finishSave(&pending));
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("someone else's, longer", try tmp.dir.readFile(testing.io, "a.txt", &buf));
+    try testing.expect(d.modified());
 }

@@ -513,8 +513,38 @@ pub const Rope = struct {
     // hard links keep the old text, and the new file belongs to whoever
     // saved it.
     pub fn save(r: *const Rope, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, options: SaveOptions) SaveError!std.Io.File.Stat {
+        var pending = try r.write(io, dir, sub_path, options);
+        defer pending.deinit(io);
+        return pending.replace(io);
+    }
+
+    /// A save written and synced to its temp file, not yet in place:
+    /// `replace` renames it over the file, `deinit` without it removes it.
+    pub const Pending = struct {
+        file: std.Io.File.Atomic,
+        dir: std.Io.Dir,
+        sub_path: []const u8,
+        /// The temp file's stat, when it can be had (not on Windows).
+        stat: ?std.Io.File.Stat,
+
+        /// Renames the temp file over the file; returns the new file's
+        /// stat.
+        pub fn replace(p: *Pending, io: std.Io) SaveError!std.Io.File.Stat {
+            try p.file.replace(io);
+            return p.stat orelse try p.dir.statFile(io, p.sub_path, .{});
+        }
+
+        pub fn deinit(p: *Pending, io: std.Io) void {
+            p.file.deinit(io);
+        }
+    };
+
+    /// The first half of `save`: the text written and synced into a temp
+    /// file beside `sub_path`, for the caller to check the file once more
+    /// before `Pending.replace`. `sub_path` must outlive the result.
+    pub fn write(r: *const Rope, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, options: SaveOptions) SaveError!Pending {
         var file = try dir.createFileAtomic(io, sub_path, .{ .replace = true });
-        defer file.deinit(io);
+        errdefer file.deinit(io);
         // Through a buffer, not straight from the mapping: a page another
         // program truncated away faults in our own read (mapped.zig turns
         // it into zeros), where in write(2) it would be EFAULT.
@@ -538,8 +568,7 @@ pub const Rope = struct {
             error.AccessDenied => null,
             else => |e| return e,
         };
-        try file.replace(io);
-        return stat orelse try dir.statFile(io, sub_path, .{});
+        return .{ .file = file, .dir = dir, .sub_path = sub_path, .stat = stat };
     }
 };
 
