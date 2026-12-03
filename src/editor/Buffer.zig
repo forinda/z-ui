@@ -455,6 +455,15 @@ fn moveThrough(e: *Edit, later: Op) bool {
 }
 
 /// Where a position goes through `op`.
+/// Where offset `pos` of the text as it was when the log held `since`
+/// ops is now: moved through every op after those, as an anchor with
+/// `bias` would be.
+pub fn follow(b: *const Buffer, pos: usize, since: usize, bias: Bias) usize {
+    var at = pos;
+    for (b.log.items[@min(since, b.log.items.len)..]) |op| at = transform(at, bias, op);
+    return at;
+}
+
 fn transform(pos: usize, bias: Bias, op: Op) usize {
     const end = op.at + op.removed.len;
     const insertion = op.removed.len == 0;

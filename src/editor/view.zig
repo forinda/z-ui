@@ -80,6 +80,9 @@ pub const View = struct {
     rows: [max_rows]usize = undefined,
     rows_first: usize = 0,
     rows_len: usize = 0,
+    /// The buffer's log length when `rows` were found: edits since (made
+    /// earlier in the frame a click comes in) move them.
+    rows_ops: usize = 0,
     /// Places reached on long lines, so the next frame (or caret column)
     /// walks on from near where the view is, not from the line's start.
     /// Dropped when the text changes.
@@ -321,6 +324,7 @@ pub const View = struct {
         var at: ?usize = if (range.end > range.first) v.lines.start(range.first) else null;
         v.rows_first = range.first;
         v.rows_len = 0;
+        v.rows_ops = b.log.items.len;
         for (range.first..range.end) |i| {
             const start = at orelse break;
             if (v.rows_len < max_rows) {
@@ -452,7 +456,12 @@ pub const View = struct {
         const count: f64 = @floatFromInt(v.lines.count());
         const line: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, p.y) - g.line0_y) / g.line_h), 0, count - 1));
         const col: usize = @intFromFloat(std.math.clamp(@round((@as(f64, p.x) - g.text_x) / g.column_w), 0, 1 << 24));
-        const start = if (line >= v.rows_first and line - v.rows_first < v.rows_len) v.rows[line - v.rows_first] else v.lines.start(line);
+        // Rows drawn last frame, moved through edits made since (earlier
+        // this frame); text typed at a row's start is on that row (left).
+        const start = if (line >= v.rows_first and line - v.rows_first < v.rows_len)
+            v.editor.buffer.follow(v.rows[line - v.rows_first], v.rows_ops, .left)
+        else
+            v.lines.start(line);
         // From the last boundary a column before: the click may be nearer
         // the next cluster's start.
         const m = v.walkTo(start, col -| 1, std.math.maxInt(usize), .point);
@@ -1292,4 +1301,20 @@ test "a caret scrolled out of view to the left isn't drawn at the edge" {
     h.w.inject(.{ .scroll = .{ .x = 20 * h.view.geometry.column_w, .y = 0, .source = .finger } });
     try h.frame();
     try std.testing.expect(!h.shows(theme.caret));
+}
+
+test "a click after an edit in the same frame lands where it was aimed" {
+    var h: Harness = undefined;
+    try h.init("a\nb\nc");
+    defer h.deinit();
+    h.w.inject(.{ .text = .init("X") }); // caret at 0: "Xa\nb\nc"
+    h.click(h.at(1, 0)); // the start of "b", as drawn before the edit
+    try h.frame();
+    try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
+    // Typed at a row's start, then that row's start clicked: the new text
+    // is on the row, the caret before it.
+    h.w.inject(.{ .text = .init("Y") }); // "Xa\nYb\nc"
+    h.click(h.at(1, 0));
+    try h.frame();
+    try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
 }
