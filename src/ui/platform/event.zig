@@ -85,7 +85,13 @@ pub const Event = union(enum) {
         bytes: [max_text]u8 = @splat(0),
         len: u8 = 0,
 
-        pub const max_text = 30;
+        /// As much as fits in the room a `Preedit` already gives every
+        /// event: an input method's commit (up to 4 KiB) takes ~33
+        /// events, so a few fit the queue whole.
+        // ponytail: more commits than that, unread, still drop the
+        // oldest events (counted in `Queue.dropped`); keeping commits in
+        // the window until there is room would never drop them.
+        pub const max_text = 127;
 
         /// Text event holding `s`, cut at `max_text` bytes (on a UTF-8
         /// boundary).
@@ -248,8 +254,11 @@ test "a full queue drops the oldest events and counts them" {
 }
 
 test "text is cut on a UTF-8 boundary" {
-    const t = Event.Text.init("a€€€€€€€€€€"); // 1 + 10 × 3 bytes
-    try testing.expectEqualStrings("a€€€€€€€€€", t.slice());
+    var s: [128]u8 = undefined; // "ab", then 42 × "€" (3 bytes)
+    s[0..2].* = "ab".*;
+    for (0..42) |i| s[2 + 3 * i ..][0..3].* = "\u{20AC}".*;
+    const t = Event.Text.init(&s);
+    try testing.expectEqualStrings(s[0 .. 2 + 3 * 41], t.slice());
     try testing.expectEqualStrings("hi", Event.Text.init("hi").slice());
 }
 
@@ -272,9 +281,10 @@ test "keys print compactly: name, code, state, modifiers" {
 
 test "long text is queued as several text events, split on UTF-8 boundaries" {
     var q: Queue = .{};
-    const s = "日本語の文章を入力するとこうなります"; // 3-byte characters, 54 bytes
+    const part = "日本語の文章を入力するとこうなります"; // 3-byte characters, 54 bytes
+    const s = part ++ part ++ part;
     q.pushText(s);
-    var got: [64]u8 = undefined;
+    var got: [256]u8 = undefined;
     var n: usize = 0;
     var events: usize = 0;
     while (q.pop()) |e| {
@@ -295,4 +305,22 @@ test "a preedit holds its text and caret, cut on a UTF-8 boundary" {
     try testing.expectEqual(123, long.len);
     try testing.expectEqual(null, long.cursor); // past what is kept: hidden
     try testing.expectEqual(null, Event.Preedit.init("x", 2).cursor); // past the end, or inside a character
+}
+
+test "two of the longest input method commits fit in the queue whole" {
+    var q: Queue = .{};
+    var commit: [4096]u8 = undefined; // text_input's max_commit
+    for (&commit, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast(i % 26));
+    q.pushText(&commit);
+    q.pushText(&commit);
+    q.push(.{ .key = .{ .code = 1, .pressed = true } }); // and the keys around them
+    try testing.expectEqual(0, q.dropped);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    while (q.pop()) |e| if (e == .text) try got.appendSlice(testing.allocator, e.text.slice());
+    try testing.expectEqual(2 * commit.len, got.items.len);
+}
+
+test "text events are no bigger than the events already are" {
+    try testing.expect(@sizeOf(Event.Text) <= @sizeOf(Event.Preedit));
 }

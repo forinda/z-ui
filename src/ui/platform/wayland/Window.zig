@@ -2148,8 +2148,7 @@ test "an input method's preedit and committed text arrive as events on done" {
     try f.server.request(ti, 5, .{@as(u32, 1)}); // done, preedit not sent: cleared
     try w.roundtrip(&globals);
     try testing.expectEqual(0, nextOf(&w, .preedit).?.len); // the preedit goes first
-    try testing.expectEqualStrings("日本語の文章を入力す", nextOf(&w, .text).?.slice());
-    try testing.expectEqualStrings("るとこうなります", nextOf(&w, .text).?.slice());
+    try testing.expectEqualStrings("日本語の文章を入力するとこうなります", nextOf(&w, .text).?.slice()); // one event: 54 bytes
 
     // Malformed: a caret outside the text is hidden, a null string clears.
     try f.server.request(ti, 2, .{ "x", @as(i32, -5), @as(i32, 99) });

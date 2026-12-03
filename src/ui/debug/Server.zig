@@ -73,9 +73,9 @@ pub const max_text = 4096;
 const max_buffered = 1 << 20;
 const max_clients = 4;
 /// Most events one request injects: `type` with `max_text` bytes, a text
-/// event per 27 bytes or more (30, cut on a UTF-8 boundary). A request
-/// runs only when the queue has this much room.
-const max_events = 160;
+/// event per `Text.max_text` bytes less 3 (cut on a UTF-8 boundary), and
+/// a few more. A request runs only when the queue has this much room.
+const max_events = max_text / (Event.Text.max_text - 3) + 8;
 
 const Client = struct {
     fd: linux.fd_t,
