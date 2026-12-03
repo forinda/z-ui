@@ -83,7 +83,7 @@ pub const Frame = struct {
     // then.
     cursor: Cursor = .default,
     /// Where widget state lives; null only in frames built by hand
-    /// (tests), which can't use `state`.
+    /// (tests), where `state` asserts.
     store: ?*Store = null,
     /// IDs of the widgets being built, innermost last (`pushId`).
     scopes: std.ArrayList(Id) = .empty,
@@ -107,6 +107,7 @@ pub const Frame = struct {
     }
 
     pub fn popId(f: *Frame) void {
+        std.debug.assert(f.scopes.items.len > 0); // a popId without pushId
         _ = f.scopes.pop();
     }
 
@@ -174,6 +175,7 @@ pub fn run(ui: *Ui, io: std.Io, window: *Window, ctx: anytype, comptime build: a
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
             try build(ctx, &f);
+            std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
             try window.setCursor(f.cursor);
             const t1: std.Io.Timestamp = .now(io, .awake);
             var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
@@ -202,7 +204,6 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 /// previous frame's memory but keeping its capacity.
 pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Frame {
     _ = ui.arena.reset(.retain_capacity);
-    ui.store.beginFrame();
     const arena = ui.arena.allocator();
     // The frame gets the pending events; pending starts over.
     const events = try arena.alloc(Event, ui.pending.len);
@@ -213,6 +214,9 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         e.* = ui.pending.pop().?;
         trackPointer(&ui.pointer, &ui.scale, e.*);
     }
+    // Only a frame that will be built counts (state unused for a frame
+    // is dropped).
+    ui.store.beginFrame();
     return .{
         .arena = arena,
         .width = width,

@@ -20,8 +20,8 @@ pub const Store = struct {
     frame: u64 = 0,
 
     const Entry = struct {
-        /// `@typeName` of the value, to catch an ID reused with another type.
-        type_name: []const u8,
+        /// `typeId` of the value, to catch an ID reused with another type.
+        type_id: *const anyopaque,
         bytes: []align(max_align) u8,
         used: u64,
     };
@@ -53,7 +53,8 @@ pub const Store = struct {
         comptime std.debug.assert(@alignOf(T) <= max_align);
         const slot = try s.entries.getOrPut(s.gpa, id);
         if (slot.found_existing) {
-            if (!std.mem.eql(u8, slot.value_ptr.type_name, @typeName(T))) return error.StateTypeMismatch;
+            const e = slot.value_ptr;
+            if (e.type_id != typeId(T) or e.bytes.len != @sizeOf(T)) return error.StateTypeMismatch;
         } else {
             errdefer s.entries.removeByPtr(slot.key_ptr);
             const bytes = try s.gpa.alignedAlloc(u8, .fromByteUnits(max_align), @sizeOf(T));
@@ -62,7 +63,7 @@ pub const Store = struct {
                 .@"struct" => .{},
                 else => std.mem.zeroes(T),
             };
-            slot.value_ptr.* = .{ .type_name = @typeName(T), .bytes = bytes, .used = 0 };
+            slot.value_ptr.* = .{ .type_id = typeId(T), .bytes = bytes, .used = 0 };
         }
         slot.value_ptr.used = s.frame;
         return @ptrCast(slot.value_ptr.bytes.ptr);
@@ -81,6 +82,15 @@ pub const Store = struct {
         };
     }
 };
+
+/// An address unique to `T` (names aren't: a type declared in a generic
+/// function has one name for every instance).
+fn typeId(comptime T: type) *const anyopaque {
+    return &struct {
+        const Of = T;
+        var byte: u8 = 0;
+    }.byte;
+}
 
 const testing = std.testing;
 const Counter = struct { n: u32 = 7 };
@@ -119,6 +129,26 @@ test "an id reused with another type is an error, not a reinterpretation" {
     s.beginFrame();
     _ = try s.get(Counter, a);
     try testing.expectError(error.StateTypeMismatch, s.get(f64, a));
+}
+
+fn Generic(comptime T: type) type {
+    const State = struct { v: T = 0 };
+    return State; // same @typeName for every T
+}
+
+test "two types with the same name are still different types" {
+    var s: Store = .init(testing.allocator);
+    defer s.deinit();
+    s.beginFrame();
+    _ = try s.get(Generic(u8), a);
+    try testing.expectError(error.StateTypeMismatch, s.get(Generic(u64), a));
+}
+
+test "zero-size state works" {
+    var s: Store = .init(testing.allocator);
+    defer s.deinit();
+    s.beginFrame();
+    _ = try s.get(struct {}, a);
 }
 
 test "out of memory leaks nothing" {
