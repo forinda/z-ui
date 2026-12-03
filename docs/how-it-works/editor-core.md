@@ -80,7 +80,10 @@ A gigabyte line must not cost its length per frame or per key:
 - Caret steps (`selection.zig`): right reads the next cluster from the caret, left a 4 KiB window before it; up and
   down walk to the column. Nothing copies the line.
 
-Horizontal positions are f32 pixels: columns past 16M can't be shown or clicked (#207).
+Pixels are f32 when drawn, exact only up to 16M: at 17 px a line, a million lines. So zui's `Scroll` keeps its offset
+and content size in f64, and swala computes each row's y from line 0's (far above the view) in f64, converting only
+the result, a position within the view, to f32. Horizontal positions stay f32: columns past 16M can't be shown or
+clicked.
 
 ## Operations
 
