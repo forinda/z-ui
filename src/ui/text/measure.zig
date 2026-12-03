@@ -28,11 +28,36 @@ pub const LineMetrics = struct {
     height: f32,
 };
 
+/// Line metrics of one font at `size` px.
 pub fn lineMetrics(font: *const Font, size: f32) LineMetrics {
     const s = scale(font, size);
     const ascent = @as(f32, @floatFromInt(font.ascender)) * s;
     const descent = -@as(f32, @floatFromInt(font.descender)) * s;
     return .{ .ascent = ascent, .descent = descent, .height = ascent + descent + @as(f32, @floatFromInt(font.line_gap)) * s };
+}
+
+/// Line metrics for `text` set with `faces`: the tallest ascent and
+/// deepest descent of the primary face and every fallback face the text
+/// draws a code point from, and the larger line gap. So glyphs from a
+/// taller fallback (CJK, emoji, symbols) fit in the line box.
+///
+/// A view with one line height for every line (a code editor) uses the
+/// primary's `lineMetrics` instead and lets such glyphs reach into the
+/// next line: one height keeps line positions simple arithmetic.
+pub fn lineMetricsFor(faces: []const Face, text: []const u8, size: f32) LineMetrics {
+    var m = lineMetrics(faces[0].font, size);
+    var gap = m.height - m.ascent - m.descent;
+    var it: utf8.Iterator = .{ .bytes = text };
+    while (it.next()) |cp| {
+        const f, _ = pick(faces, cp);
+        if (f.font == faces[0].font) continue;
+        const o = lineMetrics(f.font, size);
+        m.ascent = @max(m.ascent, o.ascent);
+        m.descent = @max(m.descent, o.descent);
+        gap = @max(gap, o.height - o.ascent - o.descent);
+    }
+    m.height = m.ascent + m.descent + gap;
+    return m;
 }
 
 /// A font and the id it was registered under in the GlyphCache. Text
@@ -132,6 +157,31 @@ test "draw places one glyph command per code point and returns the pen" {
         try testing.expectEqual(30, c.glyph.y);
         try testing.expectEqual(7, c.glyph.font);
     }
+}
+
+test "a line is as tall as the fonts its text uses, primary included" {
+    var t1: TestFont = .{};
+    defer t1.deinit();
+    var t2: TestFont = .{ .ascender = 1200, .descender = -400, .line_gap = 0 };
+    defer t2.deinit();
+    const primary = try Font.parse(try t1.build(false)); // A..C
+    const emoji = try Font.parse(try t2.build(true)); // U+1F600..1F601, taller
+    const faces = [_]Face{ .{ .font = &primary, .id = 0 }, .{ .font = &emoji, .id = 1 } };
+    const own = lineMetrics(&primary, 10);
+
+    // Only the primary is used: its metrics.
+    try testing.expectEqual(own, lineMetricsFor(&faces, "AB", 10));
+    try testing.expectEqual(own, lineMetricsFor(&faces, "", 10));
+    // A missing code point is drawn as the primary's .notdef: no change.
+    try testing.expectEqual(own, lineMetricsFor(&faces, "z", 10));
+    // The emoji comes from the taller fallback: the line grows to fit it,
+    // and keeps the primary's line gap.
+    const tall = lineMetrics(&emoji, 10);
+    const m = lineMetricsFor(&faces, "A\u{1F600}", 10);
+    try testing.expectEqual(tall.ascent, m.ascent);
+    try testing.expectEqual(tall.descent, m.descent);
+    try testing.expectEqual(m.ascent + m.descent + own.height - own.ascent - own.descent, m.height);
+    try testing.expect(m.height > own.height);
 }
 
 test "each code point takes the first font in the list that has it" {
