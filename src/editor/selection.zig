@@ -47,7 +47,11 @@ pub const Selections = struct {
     /// One cursor at `at`.
     pub fn init(b: *Buffer, at: usize) error{OutOfMemory}!Selections {
         var s: Selections = .{};
-        try s.list.append(b.gpa, try cursor(b, at));
+        const sel = try cursor(b, at);
+        s.list.append(b.gpa, sel) catch |err| {
+            drop(b, sel);
+            return err;
+        };
         return s;
     }
 
@@ -122,7 +126,10 @@ pub const Selections = struct {
         const col = edge.goal orelse try column(b, at);
         var sel = try cursor(b, try atColumn(b, if (up) line - 1 else line + 1, col));
         sel.goal = col;
-        try s.list.append(b.gpa, sel);
+        s.list.append(b.gpa, sel) catch |err| {
+            drop(b, sel);
+            return err;
+        };
         s.normalize(b);
     }
 
@@ -139,6 +146,11 @@ pub const Selections = struct {
         s.normalize(b); // others' edits may have brought selections together
         const edits = try b.gpa.alloc(Buffer.Edit, s.list.items.len);
         defer b.gpa.free(edits);
+        // Heads at the ends: a replaced selection's end lands after the new
+        // text, so carets do too, whichever way it was selected.
+        for (s.list.items) |*sel| {
+            if (b.offset(sel.head) < b.offset(sel.tail)) std.mem.swap(Buffer.Anchor, &sel.head, &sel.tail);
+        }
         var merge = true;
         for (edits, 0..) |*e, i| {
             const start, const end = s.range(b, i);
@@ -459,4 +471,40 @@ test "cursors another author's edit brought together type once" {
     try b.edit(1, &.{.{ .from = 0, .to = 4, .text = "" }}); // both now at 0
     try s.insert(&b, Buffer.local, "x");
     try expectView(&b, &s, "x|c\n");
+}
+
+test "replacing a backward selection leaves the caret after the new text" {
+    var b = try Buffer.init(testing.allocator, 0, "abcd");
+    defer b.deinit();
+    var s = try Selections.init(&b, 0);
+    defer s.deinit(&b);
+    try s.set(&b, 3, 1); // "bc", caret at its start
+    try s.insert(&b, Buffer.local, "X");
+    try expectView(&b, &s, "aX|d");
+    try s.insert(&b, Buffer.local, "Y");
+    try expectView(&b, &s, "aXY|d");
+}
+
+test "running out of memory adding a cursor leaves no stray anchors" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var b = try Buffer.init(failing.allocator(), 0, "a\nb\nc");
+    defer b.deinit();
+    var s = try Selections.init(&b, 0);
+    defer s.deinit(&b);
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        const live = liveAnchors(&b);
+        s.list.shrinkAndFree(b.gpa, s.list.items.len); // so adding to it allocates
+        failing.fail_index = failing.alloc_index + k;
+        if (s.addCursor(&b, false)) |_| break else |_| {}
+        try testing.expectEqual(live, liveAnchors(&b));
+    }
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expectEqual(2, s.list.items.len);
+}
+
+fn liveAnchors(b: *const Buffer) usize {
+    var n: usize = 0;
+    for (b.anchors.items) |a| n += @intFromBool(a != null);
+    return n;
 }

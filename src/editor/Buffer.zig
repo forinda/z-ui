@@ -91,6 +91,13 @@ history: std.AutoHashMapUnmanaged(Author, History) = .empty,
 anchors: std.ArrayList(?AnchorState) = .empty,
 /// Removed anchors' slots, for reuse.
 free_anchors: std.ArrayList(u32) = .empty,
+/// The text the open typing group inserted, as it is now: sorted, with
+/// touching ranges merged (a run of typing at one cursor is one range).
+/// Kept as the group grows, so checking where the next key lands costs
+/// one comparison per range, not a rebuild of the group's inverse.
+typing: std.ArrayList(Range) = .empty,
+
+const Range = struct { from: usize, to: usize };
 
 pub const Error = error{ OutOfMemory, InvalidEdit };
 
@@ -114,6 +121,7 @@ pub fn deinit(b: *Buffer) void {
     b.history.deinit(b.gpa);
     b.anchors.deinit(b.gpa);
     b.free_anchors.deinit(b.gpa);
+    b.typing.deinit(b.gpa);
     b.* = undefined;
 }
 
@@ -159,17 +167,20 @@ pub fn editWith(b: *Buffer, author: Author, edits: []const Edit, options: EditOp
     const inserts = for (edits) |e| {
         if (e.from != e.to) break false;
     } else true;
-    const joins = options.merge and inserts and last != null and b.groups.items[last.?].open and
+    const typing = options.merge and inserts;
+    if (typing) try b.typing.ensureUnusedCapacity(b.gpa, edits.len);
+    const joins = typing and last != null and b.groups.items[last.?].open and
         h.undo.items.len > 0 and h.undo.items[h.undo.items.len - 1] == last.? and
-        !try b.landsInside(last.?, edits);
+        !b.landsInside(edits);
     const g = try b.apply(author, edits, null);
+    if (typing) b.noteTyping(edits, joins);
     if (joins) {
         // The new ops follow the last group's in the log: extend it.
         const new = b.groups.pop().?;
         b.groups.items[last.?].count += new.count;
         for (b.log.items[new.first..]) |*op| op.group = last.?;
     } else {
-        b.groups.items[g].open = options.merge and inserts;
+        b.groups.items[g].open = typing;
         h.undo.appendAssumeCapacity(g);
     }
     h.redo.clearRetainingCapacity();
@@ -184,16 +195,52 @@ pub fn endTyping(b: *Buffer, author: Author) void {
     b.groups.items[g].open = false;
 }
 
-/// Whether an edit starts strictly inside text group `g` inserted (as it
-/// is now): typing there must stay its own undo step, or undoing the
+/// Whether an edit starts strictly inside text the open typing group
+/// inserted: typing there must stay its own undo step, or undoing the
 /// group would have to remove text with new text in the middle of it.
-fn landsInside(b: *Buffer, g: u32, edits: []const Edit) error{OutOfMemory}!bool {
-    const inverse = try b.invert(g) orelse return true;
-    defer b.gpa.free(inverse);
-    for (edits) |e| for (inverse) |r| {
+fn landsInside(b: *const Buffer, edits: []const Edit) bool {
+    for (edits) |e| for (b.typing.items) |r| {
         if (r.from < e.from and e.from < r.to) return true;
     };
     return false;
+}
+
+/// Updates `typing` after insertions `edits` (offsets from before them)
+/// were applied: moved along by them when they joined the open group,
+/// started over when they open a new one. Room was reserved.
+fn noteTyping(b: *Buffer, edits: []const Edit, joined: bool) void {
+    if (joined) {
+        // None landed inside a range: each moves by what went in at or
+        // before its start.
+        for (b.typing.items) |*r| {
+            var shift: usize = 0;
+            for (edits) |e| if (e.from <= r.from) {
+                shift += e.text.len;
+            };
+            r.from += shift;
+            r.to += shift;
+        }
+    } else b.typing.clearRetainingCapacity();
+    var before: usize = 0; // inserted by earlier edits of this call
+    for (edits) |e| {
+        b.typing.appendAssumeCapacity(.{ .from = e.from + before, .to = e.from + before + e.text.len });
+        before += e.text.len;
+    }
+    std.mem.sort(Range, b.typing.items, {}, struct {
+        fn less(_: void, x: Range, y: Range) bool {
+            return x.from < y.from;
+        }
+    }.less);
+    var out: usize = 0;
+    for (b.typing.items) |r| {
+        if (out > 0 and r.from <= b.typing.items[out - 1].to) {
+            b.typing.items[out - 1].to = @max(b.typing.items[out - 1].to, r.to);
+        } else {
+            b.typing.items[out] = r;
+            out += 1;
+        }
+    }
+    b.typing.shrinkRetainingCapacity(out);
 }
 
 /// Reverts `author`'s last change. Returns false when there is none, and
@@ -637,4 +684,14 @@ test "typing inside the text just typed starts a new undo step" {
     try expectText(&b, "hello");
     try testing.expect(try b.undo(local));
     try expectText(&b, "");
+}
+
+test "a long run of typing keeps its check for joining small" {
+    var b = try Buffer.init(testing.allocator, 0, "");
+    defer b.deinit();
+    for (0..5000) |_| try b.editWith(local, &.{.{ .from = b.len(), .to = b.len(), .text = "x" }}, .{ .merge = true });
+    try testing.expectEqual(1, b.groups.items.len);
+    try testing.expectEqual(1, b.typing.items.len); // one range, not 5000
+    try testing.expect(try b.undo(local));
+    try testing.expectEqual(0, b.len());
 }

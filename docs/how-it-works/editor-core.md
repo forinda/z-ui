@@ -52,8 +52,9 @@ Invalid edits (out of order, overlapping, past the end, `from > to`) return `err
 - before the replaced text, its start included: stays;
 - after it, its end included: moves by the length difference;
 - strictly inside removed text, or exactly where text was only inserted: the bias decides. `.left` goes to the
-  start, `.right` past the new text. A cursor is a right anchor (typing pushes it along); the start of a selection
-  that should not grow is a left one.
+  start, `.right` past the new text. A cursor is a right anchor (typing pushes it along). At a selection's start,
+  a `.left` anchor stays before text inserted there, so the selection grows to take it in; a `.right` one moves past
+  it and the selection doesn't grow. swala's selections use `.right` for both ends.
 
 Removed anchors' slots are reused.
 
@@ -75,7 +76,9 @@ The inverse must use offsets of the text as it is now, not as it was:
 Typing is one undo step per run, not per key: `editWith(…, .{ .merge = true })` joins the author's last group when
 that was typing too and nothing happened since (no other group in the log, no undo). Only insertions join, and
 only where they don't land inside text the step inserted (`landsInside`): undoing the step would otherwise have to
-take out text with new text in its middle. `endTyping(author)` ends a run; `Editor.run` calls it for every command but `insert`, so typing, moving the
+take out text with new text in its middle. The step's inserted text is kept as ranges (`typing`, touching ranges
+merged, so a run at one cursor is one range) and moved along as the step grows, so the check costs one comparison
+per range, however long the run. `endTyping(author)` ends a run; `Editor.run` calls it for every command but `insert`, so typing, moving the
 caret and typing again are two steps. Because a
 merged group's ops go forward (each after the last) while a multi-cursor group's go backward, `invert` moves each op
 through every op after it in the group, then through the groups since, with the same rules. Insertions that end up
@@ -108,7 +111,8 @@ Moves (`move(motion, extend)`):
 
 Editing works on every selection at once, as one `Buffer.edit`:
 
-- `insert(text)` replaces each selection (a cursor replaces nothing) and leaves the carets after the text. Typing at
+- `insert(text)` replaces each selection (a cursor replaces nothing) and leaves the carets after the text, also for
+  selections made backwards (heads are turned to the ends first). Typing at
   cursors merges into the previous typing step; replacing a selection starts a new step.
 - `delete(forward)` removes each selection, or for a cursor the grapheme before (Backspace) or after (Delete) it.
   Cursors that reach the same text make one edit.
