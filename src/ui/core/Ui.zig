@@ -516,3 +516,22 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     try testing.expectEqual(0xffffffff, b.get(1, 3));
     try testing.expectEqual(0xff000000, b.get(2, 0));
 }
+
+test "a headless resize to the same pixel size repaints everything" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 4 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(0xffffffff, w.bitmap().get(1, 1));
+    try w.resize(8, 4, 2); // new scale, same pixels: the same draw list
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(0xffffffff, w.bitmap().get(1, 1));
+}

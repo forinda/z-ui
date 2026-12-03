@@ -37,6 +37,9 @@ events: event.Queue = .{},
 reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 0 },
 /// The cursor the UI asked for last.
 cursor: Cursor = .default,
+/// New pixels since the last `present` (a resize): the next frame must
+/// paint all of them, even if it draws the same as the last.
+fresh: bool = false,
 /// Frames presented, and the area the last one changed (null: all).
 presented: u64 = 0,
 damage: ?Area = null,
@@ -88,6 +91,7 @@ pub fn resize(w: *Window, width: i32, height: i32, scale: f32) Error!void {
     w.height = ph;
     // NaN fails both comparisons; then 1.
     w.scale = if (scale >= 0.25) @min(scale, 8) else if (scale < 0.25) 0.25 else 1;
+    w.fresh = true;
     w.reported_size = .{ .width = pw, .height = ph, .scale = w.scale };
     w.events.push(.{ .resize = w.reported_size });
 }
@@ -117,6 +121,7 @@ pub fn frame(w: *Window) Error!Frame {
 pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
     _ = f; // drawn in place: the frame's pixels are the window's
     w.presented += 1;
+    w.fresh = false;
     w.damage = damage;
 }
 
@@ -124,10 +129,10 @@ pub fn setCursor(w: *Window, c: Cursor) Error!void {
     w.cursor = c;
 }
 
-/// Never: there is no compositor to tell anything.
+/// After a resize, until a frame is presented: the pixels were cleared,
+/// so the next frame repaints all of them even if it draws the same.
 pub fn needsCommit(w: *const Window) bool {
-    _ = w;
-    return false;
+    return w.fresh;
 }
 
 /// Nothing to wait for.
