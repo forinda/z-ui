@@ -25,7 +25,7 @@ The rules of the list, from the `//!` header:
 
 The commands are a tagged union, `Command`:
 
-- `rect`: filled rectangle, rounded when `radius > 0`.
+- `rect`: filled rectangle, its corners rounded by `radius` (a `Radii`: each corner on its own, or `.all(r)`).
 - `border`: an outline `width` pixels wide, drawn inside `rect`.
 - `line`: a straight line of a given `width`.
 - `image`: premultiplied pixels copied unscaled at integer `(x, y)`. The slice is borrowed and must outlive rendering.
@@ -218,7 +218,10 @@ the clipped view.
 A `rect` with no radius and whole-number position and size (`isWhole`) needs no rasterizer: `fillAligned` turns it into
 a `fillRect` of the pixels it covers. Every other rect goes through `roundedRect`.
 
-`roundedRect` clamps the radius to half the shorter side and visits the four corners clockwise (y down): top right,
+`roundedRect` first fits the radii to the rect (`fitRadii`): when the two radii along a side add up to more than the
+side, all four shrink by the same factor, keeping their ratio, as CSS does ("Overlapping Curves" in CSS Backgrounds 3).
+So `.all(40)` on an 8 px square is a circle, and a 12 + 4 pair along 8 px becomes 6 + 2. Then it visits the four
+corners clockwise (y down), each with its own radius: top right,
 bottom right, bottom left, top left. For each corner `arc` adds a 90° circular arc, joined to the previous one by a
 straight line (the straight side of the rectangle). With radius 0 the arcs collapse to the corner points and the
 result is a plain rectangle, which is how fractional rects get anti-aliased edges (test `"fractional rect edges are
@@ -232,7 +235,8 @@ meet: on the middle angle, at distance `radius / cos(half the sweep)`.
 A `border` is two contours in one rasterizer pass:
 
 1. The outer rounded rect, clockwise.
-2. The inner rect, inset by `width` on each side, with radius `radius − width` (at least 0), drawn with `reverse = true`:
+2. The inner rect, inset by `width` on each side, each corner's radius less `width` (at least 0), drawn with
+   `reverse = true`:
    corners visited in the opposite order and each arc swept backwards, so the contour runs counter-clockwise.
 
 Inside the inner contour the windings `+1` and `−1` cancel and the sum is 0, so the inside is left alone; in the band

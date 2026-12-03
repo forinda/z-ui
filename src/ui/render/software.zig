@@ -52,7 +52,7 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
             view = target.view(clip.x0, clip.y0, clip.x1, clip.y1);
         },
         .rect => |c| {
-            if (c.radius <= 0 and isWhole(c.rect)) {
+            if (c.radius.isZero() and isWhole(c.rect)) {
                 fillAligned(&view, clip, c.rect, c.color);
             } else {
                 var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .bounds = c.rect };
@@ -70,7 +70,13 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
             roundedRect(&shape, c.rect, c.radius, false);
             const in: DrawList.Rect = .{ .x = c.rect.x + c.width, .y = c.rect.y + c.width, .w = c.rect.w - 2 * c.width, .h = c.rect.h - 2 * c.width };
             // The inner outline runs the other way, cutting a hole.
-            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, @max(0, c.radius - c.width), true);
+            const r_in: DrawList.Radii = .{
+                .top_left = @max(0, c.radius.top_left - c.width),
+                .top_right = @max(0, c.radius.top_right - c.width),
+                .bottom_right = @max(0, c.radius.bottom_right - c.width),
+                .bottom_left = @max(0, c.radius.bottom_left - c.width),
+            };
+            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, r_in, true);
             shape.fill(c.color);
         },
         .line => |c| {
@@ -187,22 +193,48 @@ const Shape = struct {
 
 /// Rectangle with circular corners, clockwise (y down), or
 /// counter-clockwise when `reverse` (for holes).
-fn roundedRect(s: *Shape, rc: DrawList.Rect, radius: f32, reverse: bool) void {
-    const rad = std.math.clamp(radius, 0, @min(rc.w, rc.h) / 2);
-    // Corner centers and the angle (degrees, y down) each arc starts at.
-    const corners = [4][3]f32{
-        .{ rc.x + rc.w - rad, rc.y + rad, -90 }, // top right
-        .{ rc.x + rc.w - rad, rc.y + rc.h - rad, 0 }, // bottom right
-        .{ rc.x + rad, rc.y + rc.h - rad, 90 }, // bottom left
-        .{ rc.x + rad, rc.y + rad, 180 }, // top left
+fn roundedRect(s: *Shape, rc: DrawList.Rect, radius: DrawList.Radii, reverse: bool) void {
+    const r = fitRadii(rc, radius);
+    // Corner centers, radius, and the angle (degrees, y down) each arc
+    // starts at.
+    const corners = [4][4]f32{
+        .{ rc.x + rc.w - r.top_right, rc.y + r.top_right, r.top_right, -90 },
+        .{ rc.x + rc.w - r.bottom_right, rc.y + rc.h - r.bottom_right, r.bottom_right, 0 },
+        .{ rc.x + r.bottom_left, rc.y + rc.h - r.bottom_left, r.bottom_left, 90 },
+        .{ rc.x + r.top_left, rc.y + r.top_left, r.top_left, 180 },
     };
     for (0..4) |i| {
         const c = corners[if (reverse) 3 - i else i];
-        const a0 = if (reverse) c[2] + 90 else c[2];
-        const a1 = if (reverse) c[2] else c[2] + 90;
-        arc(s, c[0], c[1], rad, a0, a1, i == 0);
+        const a0 = if (reverse) c[3] + 90 else c[3];
+        const a1 = if (reverse) c[3] else c[3] + 90;
+        arc(s, c[0], c[1], c[2], a0, a1, i == 0);
     }
     s.close();
+}
+
+/// Radii no smaller than 0, scaled down together so the two on each side
+/// fit along it (CSS backgrounds 3, "Overlapping Curves").
+fn fitRadii(rc: DrawList.Rect, radius: DrawList.Radii) DrawList.Radii {
+    var r: DrawList.Radii = .{
+        .top_left = @max(0, radius.top_left),
+        .top_right = @max(0, radius.top_right),
+        .bottom_right = @max(0, radius.bottom_right),
+        .bottom_left = @max(0, radius.bottom_left),
+    };
+    var f: f32 = 1;
+    for ([_][2]f32{
+        .{ rc.w, r.top_left + r.top_right },
+        .{ rc.w, r.bottom_left + r.bottom_right },
+        .{ rc.h, r.top_left + r.bottom_left },
+        .{ rc.h, r.top_right + r.bottom_right },
+    }) |side| {
+        if (side[1] > 0) f = @min(f, @max(0, side[0]) / side[1]);
+    }
+    r.top_left *= f;
+    r.top_right *= f;
+    r.bottom_right *= f;
+    r.bottom_left *= f;
+    return r;
 }
 
 /// Circular arc as two quadratic curves (off by at most 0.32% of the radius).
@@ -293,7 +325,7 @@ test "fractional rect edges are anti-aliased" {
 }
 
 test "rounded rect has soft, symmetric corners" {
-    const px = try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white, .radius = 4 } }});
+    const px = try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white, .radius = .all(4) } }});
     try testing.expect(at(px, 0, 0) & 0xff < 0x40); // corner mostly outside
     try testing.expectEqual(0xffffffff, at(px, 4, 4));
     try testing.expect(at(px, 0, 4) & 0xff > 0xf0); // radius 4 makes a circle: ~97% covered here
@@ -397,16 +429,38 @@ test "golden: one of every command" {
     const checker = [_]u32{ 0xffffffff, 0x80000080, 0x80000080, 0xffffffff };
     try drawInto(&b, &.{
         .{ .rect = .{ .rect = .{ .x = 2, .y = 2, .w = 12, .h = 8 }, .color = Color.hex(0x89b4fa) } },
-        .{ .rect = .{ .rect = .{ .x = 16.5, .y = 2.25, .w = 13, .h = 9.5 }, .color = Color.hex(0xa6e3a1), .radius = 4 } },
+        .{ .rect = .{ .rect = .{ .x = 16.5, .y = 2.25, .w = 13, .h = 9.5 }, .color = Color.hex(0xa6e3a1), .radius = .all(4) } },
         .{ .rect = .{ .rect = .{ .x = 10, .y = 6, .w = 12, .h = 8 }, .color = Color.hexa(0xf38ba880) } },
-        .{ .border = .{ .rect = .{ .x = 32, .y = 2, .w = 14, .h = 12 }, .color = Color.hex(0xf9e2af), .width = 1.5, .radius = 3 } },
+        .{ .border = .{ .rect = .{ .x = 32, .y = 2, .w = 14, .h = 12 }, .color = Color.hex(0xf9e2af), .width = 1.5, .radius = .all(3) } },
         .{ .line = .{ .from = .{ .x = 2, .y = 30 }, .to = .{ .x = 22, .y = 16 }, .width = 1.25, .color = Color.hex(0xcdd6f4) } },
         .{ .push_clip = .{ .x = 26, .y = 18, .w = 8, .h = 8 } },
-        .{ .rect = .{ .rect = .{ .x = 22, .y = 14, .w = 16, .h = 16 }, .color = Color.hex(0xfab387), .radius = 8 } },
+        .{ .rect = .{ .rect = .{ .x = 22, .y = 14, .w = 16, .h = 16 }, .color = Color.hex(0xfab387), .radius = .all(8) } },
         .pop_clip,
         .{ .image = .{ .x = 36, .y = 18, .width = 2, .height = 2, .pixels = &checker } },
         .{ .glyph = .{ .font = 0, .glyph = 2, .size = 20, .x = 38.3, .y = 30, .color = Color.hex(0xffffff) } },
         .{ .glyph = .{ .font = 0, .glyph = 6, .size = 40, .x = 41.6, .y = 30, .color = Color.hex(0xcba6f7) } },
     });
     try golden.expectMatches(b, "software_every_command");
+}
+
+test "corners round on their own" {
+    const sq: DrawList.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    const px = try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .{ .top_left = 4, .top_right = 4 } } }});
+    try testing.expect(at(px, 0, 0) & 0xff < 0x40); // rounded away
+    try testing.expect(at(px, 7, 0) & 0xff < 0x40);
+    try testing.expectEqual(0xffffffff, at(px, 0, 7)); // square
+    try testing.expectEqual(0xffffffff, at(px, 7, 7));
+    const ring = try draw(&.{.{ .border = .{ .rect = sq, .color = white, .width = 1, .radius = .{ .bottom_right = 4 } } }});
+    try testing.expectEqual(0xffffffff, at(ring, 0, 0));
+    try testing.expect(at(ring, 7, 7) & 0xff < 0x40);
+    try testing.expectEqual(black, at(ring, 3, 3)); // the hole
+}
+
+test "radii too big for their sides shrink together, keeping their ratio" {
+    const sq: DrawList.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    // 12 + 4 along an 8 px side: both halve (CSS backgrounds 5.5).
+    const big = try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .{ .top_left = 12, .top_right = 4 } } }});
+    const fit = try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .{ .top_left = 6, .top_right = 2 } } }});
+    try testing.expectEqualSlices(u32, &fit, &big);
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .all(4) } }})), &(try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .all(40) } }})));
 }

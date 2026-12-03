@@ -382,7 +382,7 @@ test "render draws a built frame into a bitmap" {
     defer ui.deinit();
     var f = try ui.begin(4, 2, 1);
     try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .color = Color.hex(0x000000) } });
-    try f.add(.{ .rect = .{ .rect = .{ .x = 1, .y = 0, .w = 2, .h = 1 }, .color = Color.hex(0xffffff), .radius = 0 } });
+    try f.add(.{ .rect = .{ .rect = .{ .x = 1, .y = 0, .w = 2, .h = 1 }, .color = Color.hex(0xffffff) } });
     var px: [8]u32 = @splat(0x12345678);
     var b: Bitmap = .{ .pixels = &px, .width = 4, .height = 2, .stride = 4 };
     try ui.render(&f, &b);
