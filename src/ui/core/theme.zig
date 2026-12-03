@@ -9,10 +9,11 @@
 //!
 //! Colors are named by role (background, text, accent...), not by hue,
 //! so a light theme is the same names with other values. Both presets
-//! keep text readable: WCAG 2.2 contrast of at least 4.5:1 for text on
-//! every background it is drawn on, 3:1 for the caret and accent (checked
-//! by the tests below). The palettes are Catppuccin's (MIT): Mocha for
-//! dark, Latte for light, a few steps adjusted for that contrast.
+//! keep text readable: WCAG 2.2 contrast of at least 4.5:1 for text (and
+//! the accent: links are text) on the backgrounds it's drawn on, 3:1 for
+//! the caret (checked by the tests below). The palettes are Catppuccin's
+//! (MIT): Mocha for dark, Latte for light, a few steps adjusted for that
+//! contrast.
 //!
 //! Sizes are logical pixels: the frame's scale turns them into pixels.
 //!
@@ -27,6 +28,8 @@ const color = @import("../render/color.zig");
 const Color = color.Color;
 const Scroll = @import("scroll.zig").Scroll;
 
+/// The tokens a frame draws with: colors by role, spacing, radii, text
+/// sizes. `dark` and `light` are ready; an app can build its own.
 pub const Theme = struct {
     scheme: Scheme,
     colors: Colors,
@@ -43,16 +46,18 @@ pub const Theme = struct {
         background: Color,
         /// Panels set apart from the background: sidebars, gutters, bars.
         surface: Color,
+        /// Body text, and anything drawn to be read.
         text: Color,
         /// Text that matters less: line numbers, hints, placeholders.
         text_muted: Color,
         /// What is active or wants attention: focus rings, links, an
         /// input method's composing underline.
         accent: Color,
+        /// The text cursor.
         caret: Color,
-        /// Behind selected text in a focused window, and in one that
-        /// isn't.
+        /// Behind selected text in a focused window.
         selection: Color,
+        /// Behind selected text in a window that isn't focused.
         selection_unfocused: Color,
         /// Scrollbar thumbs, at rest and under the pointer or dragged;
         /// their tracks are transparent.
@@ -70,6 +75,7 @@ pub const Theme = struct {
     /// Text sizes: captions, body text, code, headings.
     pub const TextSizes = struct { small: f32 = 12, body: f32 = 14, code: f32 = 14, title: f32 = 20 };
 
+    /// Catppuccin Mocha, text_muted raised to Overlay 2 for 4.5:1.
     pub const dark: Theme = .{ .scheme = .dark, .colors = .{
         .background = .hex(0x1e1e2e),
         .surface = .hex(0x181825),
@@ -83,18 +89,31 @@ pub const Theme = struct {
         .scrollbar_hot = .hexa(0x9399b2a0),
     } };
 
-    pub const light: Theme = .{ .scheme = .light, .colors = .{
-        .background = .hex(0xeff1f5),
-        .surface = .hex(0xe6e9ef),
-        .text = .hex(0x4c4f69),
-        .text_muted = .hex(0x5c5f77),
-        .accent = .hex(0x1e66f5),
-        .caret = .hex(0x4c4f69),
-        .selection = .hex(0xccd0da),
-        .selection_unfocused = .hex(0xdce0e8),
-        .scrollbar = .hexa(0x7c7f9360),
-        .scrollbar_hot = .hexa(0x5c5f77a0),
-    } };
+    /// Catppuccin Latte, text_muted (Subtext 1), accent, caret (Text) and
+    /// selections adjusted for contrast.
+    pub const light: Theme = .{
+        .scheme = .light,
+        .colors = .{
+            .background = .hex(0xeff1f5),
+            .surface = .hex(0xe6e9ef),
+            .text = .hex(0x4c4f69),
+            .text_muted = .hex(0x5c5f77),
+            .accent = .hex(0x1a5fe0), // Latte blue 0x1e66f5, darkened to 4.6:1 for links
+            .caret = .hex(0x4c4f69),
+            .selection = .hex(0xccd0da),
+            .selection_unfocused = .hex(0xdce0e8),
+            .scrollbar = .hexa(0x7c7f9360),
+            .scrollbar_hot = .hexa(0x5c5f77a0),
+        },
+    };
+
+    /// WCAG contrast ratio of two opaque colors: 1 (same) to 21 (black on
+    /// white). 4.5 is the least for text (AA), 3 for other things seen.
+    pub fn contrast(a: Color, b: Color) f32 {
+        const la = luminance(a);
+        const lb = luminance(b);
+        return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
+    }
 
     /// The scrollbar style for `Scroll.bars`: the theme's thumbs on a
     /// transparent track.
@@ -102,14 +121,6 @@ pub const Theme = struct {
         return .{ .track = .transparent, .thumb = t.colors.scrollbar, .thumb_hot = t.colors.scrollbar_hot };
     }
 };
-
-/// WCAG contrast ratio of two opaque colors: 1 (same) to 21 (black on
-/// white).
-pub fn contrast(a: Color, b: Color) f32 {
-    const la = luminance(a);
-    const lb = luminance(b);
-    return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
-}
 
 /// Relative luminance: linear-light channels weighted by how bright the
 /// eye sees each.
@@ -124,22 +135,24 @@ fn luminance(c: Color) f32 {
 const testing = std.testing;
 
 test "contrast: black on white is 21, a color on itself 1" {
-    try testing.expectApproxEqAbs(21, contrast(.hex(0x000000), .hex(0xffffff)), 0.05);
-    try testing.expectApproxEqAbs(1, contrast(.hex(0x336699), .hex(0x336699)), 0.001);
+    try testing.expectApproxEqAbs(21, Theme.contrast(.hex(0x000000), .hex(0xffffff)), 0.05);
+    try testing.expectApproxEqAbs(1, Theme.contrast(.hex(0x336699), .hex(0x336699)), 0.001);
     // A known pair: #767676 on white is just over 4.5.
-    try testing.expectApproxEqAbs(4.54, contrast(.hex(0x767676), .hex(0xffffff)), 0.03);
+    try testing.expectApproxEqAbs(4.54, Theme.contrast(.hex(0x767676), .hex(0xffffff)), 0.03);
 }
 
 test "both presets keep text readable on every background it's drawn on" {
     for ([_]Theme{ .dark, .light }) |t| {
         const c = t.colors;
+        // Text, and the caret at its end, over any background.
         for ([_]Color{ c.background, c.surface, c.selection, c.selection_unfocused }) |back| {
-            try testing.expect(contrast(c.text, back) >= 4.5);
+            try testing.expect(Theme.contrast(c.text, back) >= 4.5);
+            try testing.expect(Theme.contrast(c.caret, back) >= 3);
         }
+        // Muted text and the accent (links are text) on plain backgrounds.
         for ([_]Color{ c.background, c.surface }) |back| {
-            try testing.expect(contrast(c.text_muted, back) >= 4.5);
-            try testing.expect(contrast(c.caret, back) >= 3);
-            try testing.expect(contrast(c.accent, back) >= 3);
+            try testing.expect(Theme.contrast(c.text_muted, back) >= 4.5);
+            try testing.expect(Theme.contrast(c.accent, back) >= 4.5);
         }
     }
     try testing.expect(Theme.dark.scheme == .dark and Theme.light.scheme == .light);
