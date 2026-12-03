@@ -1,0 +1,145 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The UI core: each frame the app describes its whole UI again into a
+//! fresh draw list (immediate mode), and everything that frame allocates
+//! lives in one arena that is reset, not freed, when the next frame
+//! begins. After the first few frames, building a UI allocates nothing
+//! from the system.
+//!
+//! The loop (`run`): wait for events; when something changed (size,
+//! scale, or the app asked for another frame) build the frame, render it,
+//! present it. Otherwise sleep, so an idle app uses no CPU.
+//!
+//! Design: docs/design.md (UI model: hybrid, per-frame arena).
+
+const std = @import("std");
+const DrawList = @import("../render/DrawList.zig");
+const Bitmap = @import("../render/Bitmap.zig");
+const Rasterizer = @import("../render/Rasterizer.zig");
+const Color = @import("../render/color.zig").Color;
+const software = @import("../render/software.zig");
+const GlyphCache = @import("../font/GlyphCache.zig");
+// ponytail: Wayland only; becomes the platform seam when Win32 and Cocoa
+// arrive (M6).
+const Window = @import("../platform/wayland/Window.zig");
+
+const Ui = @This();
+
+gpa: std.mem.Allocator,
+arena: std.heap.ArenaAllocator,
+/// Rasterized glyphs; add fonts here and use the ids in glyph commands.
+glyphs: GlyphCache,
+/// Scratch canvas for shapes, created on first render.
+rasterizer: ?Rasterizer = null,
+
+/// Glyph cache memory budget.
+const glyph_budget = 16 << 20;
+
+/// One frame being built. Everything in it, the draw list included, is
+/// valid until the next `begin`.
+pub const Frame = struct {
+    /// Scratch memory for this frame; freed all at once next frame.
+    arena: std.mem.Allocator,
+    list: DrawList = .{},
+    /// Size in pixels, and pixels per logical unit.
+    width: f32,
+    height: f32,
+    scale: f32,
+    /// Set by the app to get another frame after this one (animation).
+    redraw: bool = false,
+
+    pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
+        try f.list.add(f.arena, c);
+    }
+};
+
+pub fn init(gpa: std.mem.Allocator) Ui {
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget) };
+}
+
+pub fn deinit(ui: *Ui) void {
+    ui.arena.deinit();
+    ui.glyphs.deinit();
+    if (ui.rasterizer) |*r| r.deinit(ui.gpa);
+}
+
+/// Draws a built frame into `target`.
+pub fn render(ui: *Ui, f: *const Frame, target: *Bitmap) software.Error!void {
+    if (ui.rasterizer == null) ui.rasterizer = try Rasterizer.init(ui.gpa, 1, 1);
+    try software.render(ui.gpa, f.list.commands.items, target, &ui.rasterizer.?, &ui.glyphs);
+}
+
+/// Runs the frame loop on `window` until the user closes it, calling
+/// `build(ctx, *Frame)` whenever a new frame is needed.
+pub fn run(ui: *Ui, window: *Window, ctx: anytype, comptime build: anytype) !void {
+    var dirty = true;
+    var last_w: i32 = 0;
+    var last_h: i32 = 0;
+    var last_scale: u32 = 0;
+    while (!window.should_close) {
+        if (window.width != last_w or window.height != last_h or window.scale120 != last_scale) dirty = true;
+        if (dirty and window.canDraw()) {
+            const px = try window.frame();
+            var f = ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
+            try build(ctx, &f);
+            var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
+            try ui.render(&f, &b);
+            try window.present(px);
+            dirty = f.redraw;
+            last_w = window.width;
+            last_h = window.height;
+            last_scale = window.scale120;
+        }
+        // Blocks until the compositor has something: a resize, a close,
+        // or the frame callback that makes canDraw true again.
+        _ = try window.wait(null);
+    }
+}
+
+/// Starts a frame `width` × `height` pixels at `scale`, discarding the
+/// previous frame's memory but keeping its capacity.
+pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) Frame {
+    _ = ui.arena.reset(.retain_capacity);
+    return .{ .arena = ui.arena.allocator(), .width = width, .height = height, .scale = scale };
+}
+
+const testing = std.testing;
+
+test "steady-state frames allocate nothing" {
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var ui = Ui.init(counting.allocator());
+    defer ui.deinit();
+    var after_warmup: usize = 0;
+    for (0..50) |i| {
+        var f = ui.begin(800, 600, 1);
+        for (0..1000) |_| try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = 0, .g = 0, .b = 0 } } });
+        _ = try f.arena.alloc(u8, 3000); // widget scratch
+        if (i == 2) after_warmup = counting.allocations;
+    }
+    try testing.expectEqual(after_warmup, counting.allocations);
+}
+
+test "a frame carries its size and starts empty" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = ui.begin(800, 600, 1.5);
+    try f.add(.pop_clip);
+    f = ui.begin(800, 600, 1.5);
+    try testing.expectEqual(0, f.list.commands.items.len);
+    try testing.expectEqual(1.5, f.scale);
+    try testing.expectEqual(800, f.width);
+}
+
+test "render draws a built frame into a bitmap" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = ui.begin(4, 2, 1);
+    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .color = Color.hex(0x000000) } });
+    try f.add(.{ .rect = .{ .rect = .{ .x = 1, .y = 0, .w = 2, .h = 1 }, .color = Color.hex(0xffffff), .radius = 0 } });
+    var px: [8]u32 = @splat(0x12345678);
+    var b: Bitmap = .{ .pixels = &px, .width = 4, .height = 2, .stride = 4 };
+    try ui.render(&f, &b);
+    try testing.expectEqualSlices(u32, &.{ 0xff000000, 0xffffffff, 0xffffffff, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000 }, &px);
+}

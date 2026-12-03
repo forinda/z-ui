@@ -48,6 +48,52 @@ pub fn blend(b: *Bitmap, x: i32, y: i32, c: Color, coverage: u8) void {
     p.* = over(p.*, c, mul(c.a, coverage));
 }
 
+/// The part of the bitmap inside [x0, x1) × [y0, y1), clamped to its
+/// bounds, as a bitmap sharing the same memory. Drawing into the view
+/// cannot touch pixels outside it, which is how clipping works.
+pub fn view(b: Bitmap, x0: i32, y0: i32, x1: i32, y1: i32) Bitmap {
+    const cx0 = std.math.clamp(x0, 0, b.width);
+    const cy0 = std.math.clamp(y0, 0, b.height);
+    const cx1 = std.math.clamp(x1, cx0, b.width);
+    const cy1 = std.math.clamp(y1, cy0, b.height);
+    if (cx1 == cx0 or cy1 == cy0) return .{ .pixels = b.pixels[0..0], .width = 0, .height = 0, .stride = b.stride };
+    const start = @as(usize, @intCast(cy0)) * b.stride + @as(usize, @intCast(cx0));
+    return .{ .pixels = b.pixels[start..], .width = cx1 - cx0, .height = cy1 - cy0, .stride = b.stride };
+}
+
+/// Source-over of one premultiplied ARGB pixel (an image's) at (x, y).
+pub fn blendPremultiplied(b: *Bitmap, x: i32, y: i32, src: u32) void {
+    const a: u8 = @intCast(src >> 24);
+    if (a == 0 or x < 0 or y < 0 or x >= b.width or y >= b.height) return;
+    if (a == 255) {
+        b.pixels[@as(usize, @intCast(y)) * b.stride + @as(usize, @intCast(x))] = src;
+        return;
+    }
+    // ponytail: un-premultiplies to reuse blend (loses a little precision
+    // at low alpha); blend premultiplied directly if images need it.
+    const un = struct {
+        fn f(v: u32, alpha: u8) u8 {
+            return @intCast(@min(255, ((v & 0xff) * 255 + alpha / 2) / alpha));
+        }
+    }.f;
+    b.blend(x, y, .{ .r = un(src >> 16, a), .g = un(src >> 8, a), .b = un(src, a), .a = a }, 255);
+}
+
+/// Fills [x0, x1) × [y0, y1), clipped to the bitmap. Opaque colors are
+/// stored directly, row by row; translucent ones are blended.
+pub fn fillRect(b: *Bitmap, x0: i32, y0: i32, x1: i32, y1: i32, c: Color) void {
+    const cx0: usize = @intCast(std.math.clamp(x0, 0, b.width));
+    const cy0: usize = @intCast(std.math.clamp(y0, 0, b.height));
+    const cx1: usize = @intCast(std.math.clamp(x1, @as(i32, @intCast(cx0)), b.width));
+    const cy1: usize = @intCast(std.math.clamp(y1, @as(i32, @intCast(cy0)), b.height));
+    if (c.a == 255) {
+        const v = pack(c);
+        for (cy0..cy1) |y| @memset(b.pixels[y * b.stride + cx0 .. y * b.stride + cx1], v);
+        return;
+    }
+    for (cy0..cy1) |y| for (cx0..cx1) |x| b.blend(@intCast(x), @intCast(y), c, 255);
+}
+
 /// Draws a width × height coverage mask (a glyph) in color `c` with its
 /// top-left at (x, y). Parts outside the bitmap are clipped.
 pub fn blendMask(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color) void {
@@ -162,4 +208,16 @@ test "blendMask draws a coverage mask in a color" {
     try std.testing.expectEqualSlices(u32, &.{ 0xff000000, 0xffffffff, 0xffbcbcbc }, &px);
     b.blendMask(2, 0, 2, 1, &.{ 0, 255 }, Color.hex(0xff0000)); // clipped on the right
     try std.testing.expectEqual(0xffbcbcbc, px[2]);
+}
+
+test "fillRect clips and matches blend" {
+    var px: [12]u32 = @splat(0xff000000);
+    var b: Bitmap = .{ .pixels = &px, .width = 4, .height = 3, .stride = 4 };
+    b.fillRect(-1, 1, 2, 9, Color.hex(0xffffff)); // opaque: plain stores
+    b.fillRect(3, 0, 9, 1, Color.hexa(0xffffff80)); // translucent: blended
+    try std.testing.expectEqualSlices(u32, &.{
+        0xff000000, 0xff000000, 0xff000000, 0xffbcbcbc,
+        0xffffffff, 0xffffffff, 0xff000000, 0xff000000,
+        0xffffffff, 0xffffffff, 0xff000000, 0xff000000,
+    }, &px);
 }

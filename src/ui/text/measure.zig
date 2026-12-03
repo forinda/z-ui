@@ -1,0 +1,113 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Text measurement for layout, and placing text into a draw list.
+//!
+//! A run of text is laid out by advancing a pen by each glyph's advance
+//! width (hmtx), scaled from font units to pixels by size / units_per_em.
+//! Vertical metrics come from hhea: ascender above the baseline,
+//! descender below it, line gap between lines.
+//!
+//! Spec: https://learn.microsoft.com/typography/opentype/spec/hhea,
+//! .../hmtx
+
+const std = @import("std");
+const Font = @import("../font/Font.zig");
+const DrawList = @import("../render/DrawList.zig");
+const Color = @import("../render/color.zig").Color;
+const utf8 = @import("utf8.zig");
+
+/// Vertical metrics of one line, in pixels.
+pub const LineMetrics = struct {
+    /// Baseline to the top of the tallest glyphs.
+    ascent: f32,
+    /// Baseline to the bottom of the deepest glyphs (positive).
+    descent: f32,
+    /// Baseline to baseline: ascent + descent + line gap.
+    height: f32,
+};
+
+pub fn lineMetrics(font: *const Font, size: f32) LineMetrics {
+    const s = scale(font, size);
+    const ascent = @as(f32, @floatFromInt(font.ascender)) * s;
+    const descent = -@as(f32, @floatFromInt(font.descender)) * s;
+    return .{ .ascent = ascent, .descent = descent, .height = ascent + descent + @as(f32, @floatFromInt(font.line_gap)) * s };
+}
+
+/// Width in pixels of `text` (UTF-8, any bytes) set in one line.
+// ponytail: advances only, no kerning or shaping (kern/GPOS/GSUB come
+// with the shaping story); fine for monospace code.
+pub fn width(font: *const Font, text: []const u8, size: f32) f32 {
+    var pen: f32 = 0;
+    var it: utf8.Iterator = .{ .bytes = text };
+    while (it.next()) |cp| pen += advance(font, font.glyphIndex(cp), size);
+    return pen;
+}
+
+/// Appends one glyph command per code point of `text`, pen starting at x
+/// on baseline y. Returns the pen position after the last glyph.
+pub fn draw(list: *DrawList, gpa: std.mem.Allocator, font: *const Font, font_id: u16, text: []const u8, x: f32, y: f32, size: f32, color: Color) error{OutOfMemory}!f32 {
+    var pen = x;
+    var it: utf8.Iterator = .{ .bytes = text };
+    while (it.next()) |cp| {
+        const g = font.glyphIndex(cp);
+        try list.add(gpa, .{ .glyph = .{ .font = font_id, .glyph = g, .size = size, .x = pen, .y = y, .color = color } });
+        pen += advance(font, g, size);
+    }
+    return pen;
+}
+
+fn advance(font: *const Font, glyph: u16, size: f32) f32 {
+    return @as(f32, @floatFromInt(font.hMetric(glyph).advance)) * scale(font, size);
+}
+
+fn scale(font: *const Font, size: f32) f32 {
+    return size / @as(f32, @floatFromInt(font.units_per_em));
+}
+
+const testing = std.testing;
+const TestFont = @import("../font/test_font.zig").TestFont;
+
+// Test font: units per em 1000, ascender 800, descender -200, line gap 90;
+// 'A' 'B' 'C' are glyphs 1-3 advancing 600, anything else is .notdef
+// advancing 500.
+
+test "line metrics scale with size" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const m = lineMetrics(&f, 10);
+    try testing.expectEqual(8, m.ascent);
+    try testing.expectEqual(2, m.descent);
+    try testing.expectApproxEqAbs(10.9, m.height, 1e-5);
+}
+
+test "width sums advances, unmapped and invalid text included" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqual(0, width(&f, "", 10));
+    try testing.expectEqual(18, width(&f, "ABC", 10));
+    try testing.expectEqual(11, width(&f, "Az", 10));
+    try testing.expectEqual(11, width(&f, "A\xFF", 10)); // U+FFFD, unmapped
+    try testing.expectEqual(36, width(&f, "ABC", 20));
+}
+
+test "draw places one glyph command per code point and returns the pen" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    const end = try draw(&list, testing.allocator, &f, 7, "AzB", 2, 30, 10, Color.hex(0xffffff));
+    try testing.expectEqual(2 + 6 + 5 + 6, end);
+    const cmds = list.commands.items;
+    try testing.expectEqual(3, cmds.len);
+    for (cmds, [_]f32{ 2, 8, 13 }, [_]u16{ 1, 0, 2 }) |c, x, g| {
+        try testing.expectEqual(x, c.glyph.x);
+        try testing.expectEqual(g, c.glyph.glyph);
+        try testing.expectEqual(30, c.glyph.y);
+        try testing.expectEqual(7, c.glyph.font);
+    }
+}
