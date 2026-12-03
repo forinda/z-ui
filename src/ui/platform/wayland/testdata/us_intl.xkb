@@ -1,0 +1,96 @@
+xkb_keymap {
+xkb_keycodes "evdev" {
+	minimum = 8;
+	maximum = 255;
+	<ESC>                = 9;
+	<AE06>               = 15;
+	<AD01>               = 24;
+	<AD03>               = 26;
+	<LCTL>               = 37;
+	<AC01>               = 38;
+	<AC11>               = 48;
+	<LFSH>               = 50;
+	<SPCE>               = 65;
+	<LEFT>               = 113;
+};
+
+xkb_types "complete" {
+	virtual_modifiers NumLock,Alt,LevelThree,LAlt,RAlt,RControl,LControl,ScrollLock,LevelFive,AltGr,Meta,Super,Hyper;
+
+	type "ONE_LEVEL" {
+		modifiers= none;
+		level_name[1]= "Any";
+	};
+	type "TWO_LEVEL" {
+		modifiers= Shift;
+		map[Shift]= 2;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+	};
+	type "ALPHABETIC" {
+		modifiers= Shift+Lock;
+		map[Shift]= 2;
+		map[Lock]= 2;
+		level_name[1]= "Base";
+		level_name[2]= "Caps";
+	};
+	type "KEYPAD" {
+		modifiers= Shift+NumLock;
+		map[None]= 1;
+		map[Shift]= 2;
+		map[NumLock]= 2;
+		map[Shift+NumLock]= 1;
+		level_name[1]= "Base";
+		level_name[2]= "Number";
+	};
+	type "FOUR_LEVEL" {
+		modifiers= Shift+LevelThree;
+		map[None]= 1;
+		map[Shift]= 2;
+		map[LevelThree]= 3;
+		map[Shift+LevelThree]= 4;
+		level_name[1]= "Base";
+		level_name[2]= "Shift";
+		level_name[3]= "Alt Base";
+		level_name[4]= "Shift Alt";
+	};
+};
+
+xkb_compat "complete" {
+	virtual_modifiers NumLock,Alt,LevelThree,LAlt,RAlt,RControl,LControl,ScrollLock,LevelFive,AltGr,Meta,Super,Hyper;
+
+	interpret.useModMapMods= AnyLevel;
+	interpret.repeat= False;
+	interpret ISO_Level3_Shift+AnyOf(all) {
+		virtualModifier= LevelThree;
+		useModMapMods=level1;
+		action= SetMods(modifiers=LevelThree,clearLocks);
+	};
+	interpret Num_Lock+AnyOf(all) {
+		virtualModifier= NumLock;
+		action= LockMods(modifiers=NumLock);
+	};
+	indicator "Caps Lock" {
+		whichModState= locked;
+		modifiers= Lock;
+	};
+};
+
+xkb_symbols "pc+us(intl)" {
+	name[Group1]="English (US, intl., with dead keys)";
+
+	key <ESC>                {	[          Escape ] };
+	key <AE06>               {	[               6, dead_circumflex ] };
+	key <AD01>               {	[               q,               Q ] };
+	key <AD03>               {	[               e,               E ] };
+	key <LCTL>               {	[       Control_L ] };
+	key <AC01>               {	[               a,               A ] };
+	key <AC11>               {	[      dead_acute,  dead_diaeresis ] };
+	key <LFSH>               {	[         Shift_L ] };
+	key <SPCE>               {	[           space ] };
+	key <LEFT>               {	[            Left ] };
+	modifier_map Shift { <LFSH> };
+	modifier_map Control { <LCTL> };
+};
+
+};

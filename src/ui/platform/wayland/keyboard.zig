@@ -13,12 +13,18 @@
 //!   the keymap, plus a text event when the key types something (not
 //!   with Ctrl or Alt held: those are shortcuts);
 //! - enter / leave: keyboard focus;
+//! - dead keys (dead_keys.zig): a dead key types nothing and waits; the
+//!   next key that types puts the accent on its letter (é), or types the
+//!   accent alone after space or the dead key again, or the accent and
+//!   then its own text when no such letter exists. Modifier keys keep it
+//!   waiting; shortcuts and keys that type nothing (arrows) drop it.
 //! - repeat_info: how fast held keys repeat. Wayland leaves repeating to
 //!   the client: `timeout` says when the next repeat is due and `tick`
 //!   makes it.
 
 const std = @import("std");
 const xkb = @import("xkb.zig");
+const dead_keys = @import("dead_keys.zig");
 const keys = @import("../key.zig");
 const event = @import("../event.zig");
 const Event = event.Event;
@@ -41,6 +47,8 @@ pub const Keyboard = struct {
     /// The key repeating (evdev code) and when it repeats next (ms).
     repeating: ?u32 = null,
     next_repeat: i64 = 0,
+    /// A dead key pressed, waiting for the next key that types.
+    dead: ?*const dead_keys.DeadKey = null,
 
     pub fn init(gpa: std.mem.Allocator) Keyboard {
         return .{ .gpa = gpa };
@@ -78,11 +86,13 @@ pub const Keyboard = struct {
 
     pub fn enter(kb: *Keyboard, q: *event.Queue) void {
         kb.repeating = null;
+        kb.dead = null;
         q.push(.keyboard_enter);
     }
 
     pub fn leave(kb: *Keyboard, q: *event.Queue) void {
         kb.repeating = null;
+        kb.dead = null;
         q.push(.keyboard_leave);
     }
 
@@ -90,7 +100,7 @@ pub const Keyboard = struct {
     pub fn key(kb: *Keyboard, q: *event.Queue, code: u32, pressed: bool, now: i64) void {
         kb.emit(q, code, pressed, false);
         if (pressed) {
-            if (kb.rate > 0 and !kb.isModifier(code)) {
+            if (kb.rate > 0 and kb.repeats(code)) {
                 kb.repeating = code;
                 kb.next_repeat = now + kb.delay;
             }
@@ -116,7 +126,7 @@ pub const Keyboard = struct {
     }
 
     /// Pushes the key event for `code`, and on a press its text.
-    fn emit(kb: *const Keyboard, q: *event.Queue, code: u32, pressed: bool, repeat: bool) void {
+    fn emit(kb: *Keyboard, q: *event.Queue, code: u32, pressed: bool, repeat: bool) void {
         const keycode = code +| 8; // XKB keycodes are evdev's plus 8
         const km = if (kb.keymap) |*m| m else {
             q.push(.{ .key = .{ .code = code, .mods = standardMods(kb.mods), .pressed = pressed, .repeat = repeat } });
@@ -124,27 +134,55 @@ pub const Keyboard = struct {
         };
         const mods = km.modsOf(kb.mods);
         q.push(.{ .key = .{ .key = km.keyOf(keycode, kb.group), .code = code, .mods = mods, .pressed = pressed, .repeat = repeat } });
-        if (!pressed or mods.ctrl or mods.alt or mods.super) return; // shortcuts
-        const cp = km.symbol(keycode, kb.mods, kb.group).cp;
+        if (!pressed) return;
+        if (mods.ctrl or mods.alt or mods.super) { // shortcuts
+            kb.dead = null;
+            return;
+        }
+        const sym = km.symbol(keycode, kb.mods, kb.group);
+        if (dead_keys.find(sym.keysym)) |d| {
+            if (kb.dead) |waiting| { // the same dead key twice, or another
+                kb.dead = if (waiting == d) null else d;
+                typeText(q, &.{waiting.spacing});
+            } else kb.dead = d;
+            return;
+        }
+        const cp = sym.cp;
         // Nothing, or a control character (C0, DEL, C1).
-        // ponytail: dead keys (dead_acute...) and Compose sequences type
-        // nothing: combining them needs a Compose table, or
-        // text-input-v3 (IME), which does it for us.
-        if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return;
-        var buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &buf) catch return; // surrogates
-        q.push(.{ .text = .init(buf[0..n]) });
+        if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) {
+            if (!kb.isModifier(code)) kb.dead = null; // Shift keeps it waiting
+            return;
+        }
+        const waiting = kb.dead orelse return typeText(q, &.{cp});
+        kb.dead = null;
+        if (cp == ' ') return typeText(q, &.{waiting.spacing});
+        if (dead_keys.compose(waiting, cp)) |accented| return typeText(q, &.{accented});
+        typeText(q, &.{ waiting.spacing, cp });
     }
 
-    /// Modifier keys (and AltGr, Caps Lock...) don't repeat.
-    // ponytail: XKB marks repeating keys per key (`repeat=`) in xkb_compat
-    // and xkb_symbols; this goes by keysym instead.
+    /// Whether `code` repeats when held: as the keymap says (`repeat=`),
+    /// else every key but modifiers.
+    fn repeats(kb: *const Keyboard, code: u32) bool {
+        if (kb.keymap) |*km| if (km.repeats(code +| 8)) |r| return r;
+        return !kb.isModifier(code);
+    }
+
+    /// Modifier keys (Shift, AltGr, Caps Lock...), by keysym: they don't
+    /// drop a waiting dead key, and repeat only if the keymap says so.
     fn isModifier(kb: *const Keyboard, code: u32) bool {
         const km = if (kb.keymap) |*m| m else return false;
         const ks = km.symbol(code +| 8, 0, kb.group).keysym;
         return (ks >= 0xffe1 and ks <= 0xffee) or (ks >= 0xfe01 and ks <= 0xfe13) or ks == 0xff7e or ks == 0xff7f or ks == 0xff14;
     }
 };
+
+/// Pushes `cps` as one text event (surrogates are skipped).
+fn typeText(q: *event.Queue, cps: []const u21) void {
+    var buf: [8]u8 = undefined;
+    var n: usize = 0;
+    for (cps) |cp| n += std.unicode.utf8Encode(cp, buf[n..]) catch 0;
+    if (n > 0) q.push(.{ .text = .init(buf[0..n]) });
+}
 
 /// Modifier bits as almost every keymap has them, for when there is none.
 fn standardMods(mods: u8) keys.Mods {
@@ -303,4 +341,109 @@ test "Super shortcuts type nothing; a bad keymap update keeps the old one" {
     try testing.expectEqual(null, q.pop());
     kb.setKeymap("garbage");
     try testing.expect(kb.keymap != null);
+}
+
+// The dead-key keymap (testdata/us_intl.xkb), evdev codes.
+const intl_6 = 7; // 6, Shift: dead_circumflex
+const intl_q = 16;
+const intl_e = 18;
+const intl_a = 30;
+const intl_quote = 40; // dead_acute, Shift: dead_diaeresis
+const intl_space = 57;
+const intl_left = 105;
+
+fn intlKeyboard() Keyboard {
+    var kb: Keyboard = .init(testing.allocator);
+    kb.setKeymap(@embedFile("testdata/us_intl.xkb"));
+    return kb;
+}
+
+/// Presses and releases `code`; returns the text it typed (into `buf`).
+fn typed(kb: *Keyboard, code: u32, buf: []u8) []const u8 {
+    var q: event.Queue = .{};
+    kb.key(&q, code, true, 0);
+    kb.key(&q, code, false, 0);
+    var n: usize = 0;
+    while (q.pop()) |e| if (e == .text) {
+        const t = e.text.slice();
+        @memcpy(buf[n..][0..t.len], t);
+        n += t.len;
+    };
+    return buf[0..n];
+}
+
+test "a dead key types nothing, then the letter with its accent" {
+    var kb = intlKeyboard();
+    defer kb.deinit();
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("", typed(&kb, intl_quote, &buf));
+    try testing.expectEqualStrings("\u{e9}", typed(&kb, intl_e, &buf)); // é
+    try testing.expectEqualStrings("e", typed(&kb, intl_e, &buf)); // used up
+    kb.modifiers(1, 0, 0, 0); // Shift: dead_circumflex, then capitals
+    try testing.expectEqualStrings("", typed(&kb, intl_6, &buf));
+    try testing.expectEqualStrings("\u{ca}", typed(&kb, intl_e, &buf)); // Ê
+    try testing.expectEqualStrings("", typed(&kb, intl_quote, &buf)); // dead_diaeresis
+    kb.modifiers(0, 0, 0, 0);
+    try testing.expectEqualStrings("\u{e4}", typed(&kb, intl_a, &buf)); // ä
+}
+
+test "a dead key then space, or itself again, types the accent" {
+    var kb = intlKeyboard();
+    defer kb.deinit();
+    var buf: [16]u8 = undefined;
+    _ = typed(&kb, intl_quote, &buf);
+    try testing.expectEqualStrings("\u{b4}", typed(&kb, intl_space, &buf)); // ´
+    _ = typed(&kb, intl_quote, &buf);
+    try testing.expectEqualStrings("\u{b4}", typed(&kb, intl_quote, &buf));
+    try testing.expectEqualStrings("a", typed(&kb, intl_a, &buf)); // nothing pending
+}
+
+test "a letter the accent doesn't go on types both; keys that type nothing cancel" {
+    var kb = intlKeyboard();
+    defer kb.deinit();
+    var buf: [16]u8 = undefined;
+    _ = typed(&kb, intl_quote, &buf);
+    try testing.expectEqualStrings("\u{b4}q", typed(&kb, intl_q, &buf));
+    _ = typed(&kb, intl_quote, &buf);
+    _ = typed(&kb, intl_left, &buf);
+    try testing.expectEqualStrings("e", typed(&kb, intl_e, &buf));
+    // A modifier pressed in between keeps it pending (Shift for capitals).
+    _ = typed(&kb, intl_quote, &buf);
+    var q: event.Queue = .{};
+    kb.key(&q, 42, true, 0); // Shift_L
+    kb.modifiers(1, 0, 0, 0);
+    try testing.expectEqualStrings("\u{c9}", typed(&kb, intl_e, &buf)); // É
+    kb.modifiers(0, 0, 0, 0);
+    // A shortcut in between cancels it, and types nothing itself.
+    _ = typed(&kb, intl_quote, &buf);
+    kb.modifiers(4, 0, 0, 0); // Control
+    try testing.expectEqualStrings("", typed(&kb, intl_a, &buf));
+    kb.modifiers(0, 0, 0, 0);
+    try testing.expectEqualStrings("e", typed(&kb, intl_e, &buf));
+}
+
+test "losing focus forgets a pending dead key" {
+    var kb = intlKeyboard();
+    defer kb.deinit();
+    var buf: [16]u8 = undefined;
+    var q: event.Queue = .{};
+    _ = typed(&kb, intl_quote, &buf);
+    kb.leave(&q);
+    kb.enter(&q);
+    try testing.expectEqualStrings("e", typed(&kb, intl_e, &buf));
+}
+
+test "the keymap says which keys repeat; without a word, modifiers don't" {
+    var kb: Keyboard = .init(testing.allocator);
+    defer kb.deinit();
+    kb.setKeymap(@embedFile("testdata/repeat.xkb"));
+    var q: event.Queue = .{};
+    kb.key(&q, 16, true, 0); // q: repeat= No
+    try testing.expectEqual(null, kb.timeout(0));
+    kb.key(&q, 16, false, 0);
+    kb.key(&q, 58, true, 0); // Caps_Lock: its interpretation says repeat= True
+    try testing.expect(kb.timeout(0) != null);
+    kb.key(&q, 58, false, 0);
+    kb.key(&q, 2, true, 0); // 1: nothing said, not a modifier
+    try testing.expect(kb.timeout(0) != null);
 }

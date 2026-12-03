@@ -300,9 +300,22 @@ Then come `enter`/`leave` (focus), `modifiers` (the real modifiers down, latched
 
 1. `key`: the key named by its first level (`z` is the key that types "z" in this layout, so shortcuts follow the
    layout; in a Cyrillic layout it falls back to the first group's name, so Ctrl+С is still Ctrl+C), its raw code,
-   and the modifiers.
+   and the modifiers. A key with a digit on another level is named by that digit unless its first level is a letter
+   or digit: AZERTY's digit row types `&`, `é`, `'` and digits with Shift, and is still `1`, `2`, `4`
+   (`testdata/fr_azerty.xkb`).
 2. `text`: what the key types at the current level, unless Ctrl or Alt is held (a shortcut) or it's a control
    character (Enter, Tab and Backspace are keys, not text).
+
+Dead keys (`dead_keys.zig`): on German, French, Spanish or US-International layouts a key like `^` or `´` types
+nothing and waits for the next key that types. A letter that takes the accent types the accented letter (`´` then
+`e` is é, with Shift É); space, or the dead key again, types the accent alone; a letter that doesn't take it types
+both (´q), so nothing typed is lost. Shift in between keeps the dead key waiting; a shortcut, a key that types
+nothing (an arrow) or losing focus drops it. The letters are Unicode's canonical compositions of A-Z and a-z with
+each dead key's combining mark. Test keymap: `testdata/us_intl.xkb`.
+
+Which keys repeat comes from the keymap: a key's own `repeat=`, or the xkb_compat interpretation of its keysym
+(`interpret.repeat= False;` before them sets the default). Keys the keymap says nothing about repeat unless they
+are modifiers (by keysym). Test keymap: `testdata/repeat.xkb`.
 
 Wayland leaves key repeat to the client: `repeat_info` gives the rate and delay, and `wait` polls with a timeout
 that ends at the next repeat, then queues it.
@@ -346,10 +359,8 @@ Each is marked in the code with a `ponytail:` comment naming the upgrade path.
 | `Connection.zig` `send` | One `sendmsg` per message | Batch into an out buffer if syscalls show in a profile |
 | `Window.zig` `op` | Opcodes written by hand | Generate from the protocol XML once the list grows |
 | `Window.zig` `wait` | Only the Wayland socket is polled | Add an eventfd so other threads can wake the loop |
-| `xkb.zig` | No actions, `preserve[]`, or several keysyms per level; virtual modifiers resolved by keysym | Read `xkb_compat` if a layout needs it |
-| `keyboard.zig` | Modifier keys don't repeat, by keysym; XKB's per-key `repeat=` is not read | Read it from the keymap |
-| `keyboard.zig` | Dead keys and Compose type nothing (no ê from ^ then e) | A Compose table, or `text-input-v3`, which composes for us |
-| `xkb.zig` `upper` | Case pairs (alphabetic keys, Caps Lock) for Latin, Greek and Cyrillic only | Unicode case data |
+| `xkb.zig` | No actions or `preserve[]` (shortcuts match all modifiers held, so none are consumed to preserve); several keysyms on a level keep only the first; interpretations matched by keysym, for `repeat` only; virtual modifiers resolved by keysym | Read the rest of `xkb_compat` if a layout needs it |
+| `dead_keys.zig` | Dead keys accent ASCII letters only; the Compose key (Multi_key) does nothing | The locale's Compose file, or `text-input-v3`, which composes for us |
 | `Ui.zig` | Imports the Wayland `Window` directly | Becomes the platform seam when Win32 and Cocoa arrive (M6) |
 
 Other limits that are visible in the code but not marked:
