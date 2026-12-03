@@ -70,6 +70,8 @@ const Group = struct {
     count: usize,
     /// The group this one reverts (an undo or redo), if any.
     inverts: ?u32 = null,
+    /// Typing: the next `merge` edit by the same author may join it.
+    open: bool = false,
 };
 
 const History = struct {
@@ -136,13 +138,62 @@ pub fn witness(b: *Buffer, clock: u64) void {
 /// touch); otherwise `error.InvalidEdit` and nothing changes. Out of
 /// memory, nothing changes either. Clears the author's redo.
 pub fn edit(b: *Buffer, author: Author, edits: []const Edit) Error!void {
+    return b.editWith(author, edits, .{});
+}
+
+pub const EditOptions = struct {
+    /// Typing: join the author's last change if it was typing too and
+    /// nothing happened since, so undo takes back a run of typing at once.
+    /// Only insertions join; callers merge typing at the cursors the last
+    /// typing left (text typed into earlier typing can't be undone apart).
+    merge: bool = false,
+};
+
+/// `edit`, with options.
+pub fn editWith(b: *Buffer, author: Author, edits: []const Edit, options: EditOptions) Error!void {
     try b.validate(edits);
     if (edits.len == 0) return;
     const h = try b.historyOf(author);
     try h.undo.ensureUnusedCapacity(b.gpa, 1);
+    const last: ?u32 = if (b.groups.items.len > 0) @intCast(b.groups.items.len - 1) else null;
+    const inserts = for (edits) |e| {
+        if (e.from != e.to) break false;
+    } else true;
+    const joins = options.merge and inserts and last != null and b.groups.items[last.?].open and
+        h.undo.items.len > 0 and h.undo.items[h.undo.items.len - 1] == last.? and
+        !try b.landsInside(last.?, edits);
     const g = try b.apply(author, edits, null);
-    h.undo.appendAssumeCapacity(g);
+    if (joins) {
+        // The new ops follow the last group's in the log: extend it.
+        const new = b.groups.pop().?;
+        b.groups.items[last.?].count += new.count;
+        for (b.log.items[new.first..]) |*op| op.group = last.?;
+    } else {
+        b.groups.items[g].open = options.merge and inserts;
+        h.undo.appendAssumeCapacity(g);
+    }
     h.redo.clearRetainingCapacity();
+}
+
+/// Ends `author`'s run of typing: their next typing starts a new undo
+/// step. Callers end it on anything else the author does (moving the
+/// caret, say).
+pub fn endTyping(b: *Buffer, author: Author) void {
+    const h = b.history.getPtr(author) orelse return;
+    const g = h.undo.getLastOrNull() orelse return;
+    b.groups.items[g].open = false;
+}
+
+/// Whether an edit starts strictly inside text group `g` inserted (as it
+/// is now): typing there must stay its own undo step, or undoing the
+/// group would have to remove text with new text in the middle of it.
+fn landsInside(b: *Buffer, g: u32, edits: []const Edit) error{OutOfMemory}!bool {
+    const inverse = try b.invert(g) orelse return true;
+    defer b.gpa.free(inverse);
+    for (edits) |e| for (inverse) |r| {
+        if (r.from < e.from and e.from < r.to) return true;
+    };
+    return false;
 }
 
 /// Reverts `author`'s last change. Returns false when there is none, and
@@ -274,15 +325,17 @@ fn invert(b: *Buffer, g: u32) error{OutOfMemory}!?[]Edit {
     const ops = b.log.items[group.first..][0..group.count];
     const out = try b.gpa.alloc(Edit, ops.len);
     errdefer b.gpa.free(out);
-    // A group's ops went last to first: each later one sits before the
-    // earlier ones and shifts them. So in the text right after the group,
-    // op k's insertion starts at its `at` plus what the ops after it in
-    // the group added. Ops come out in ascending order, reversed.
-    for (ops, 0..) |op, k| {
-        var at = op.at;
-        for (ops[k + 1 ..]) |later| at = at + later.inserted.len - later.removed.len;
-        out[ops.len - 1 - k] = .{ .from = at, .to = at + op.inserted.len, .text = op.removed };
-    }
+    // Each op's inserted text, moved through the ops after it: first the
+    // rest of its group (a multi-cursor edit went last to first, so later
+    // ops sit before earlier ones and shift them; merged typing goes
+    // forward and leaves earlier text alone), then the groups since.
+    for (ops, out) |op, *e| e.* = .{ .from = op.at, .to = op.at + op.inserted.len, .text = op.removed };
+    for (out, 0..) |*e, k| for (ops[k + 1 ..]) |later| {
+        if (!moveThrough(e, later)) {
+            b.gpa.free(out);
+            return null;
+        }
+    };
     // Then through every group since, except those an adjacent later one
     // reverted (an edit and its undo, an undo and its redo): together they
     // change nothing. Matched like brackets.
@@ -296,19 +349,35 @@ fn invert(b: *Buffer, g: u32) error{OutOfMemory}!?[]Edit {
         } else try since.append(b.gpa, h);
     }
     for (since.items) |h| for (b.log.items[b.groups.items[h].first..][0..b.groups.items[h].count]) |later| {
-        for (out) |*e| {
-            const end = later.at + later.removed.len;
-            if (e.to <= later.at and !(e.to == later.at and e.from == e.to and later.removed.len == 0)) continue;
-            if (e.from >= end) {
-                e.from = e.from + later.inserted.len - later.removed.len;
-                e.to = e.to + later.inserted.len - later.removed.len;
-                continue;
-            }
+        for (out) |*e| if (!moveThrough(e, later)) {
             b.gpa.free(out);
             return null;
-        }
+        };
     };
+    // Insertions at one place: the group's later op is earlier in the
+    // text (edits apply last to first). Reverse, then a stable sort.
+    std.mem.reverse(Edit, out);
+    std.mem.sort(Edit, out, {}, struct {
+        fn less(_: void, x: Edit, y: Edit) bool {
+            return x.from < y.from;
+        }
+    }.less);
     return out;
+}
+
+/// Moves `e`'s range through `later`: shifted when `later` is entirely
+/// before it, unchanged when entirely after; false when they overlap.
+fn moveThrough(e: *Edit, later: Op) bool {
+    const end = later.at + later.removed.len;
+    const delta = @as(isize, @intCast(later.inserted.len)) - @as(isize, @intCast(later.removed.len));
+    // An insertion exactly at an empty range goes before it.
+    if (e.to < later.at or (e.to == later.at and !(e.from == e.to and later.removed.len == 0))) return true;
+    if (e.from >= end) {
+        e.from = @intCast(@as(isize, @intCast(e.from)) + delta);
+        e.to = @intCast(@as(isize, @intCast(e.to)) + delta);
+        return true;
+    }
+    return false;
 }
 
 /// Where a position goes through `op`.
@@ -532,4 +601,40 @@ test "running out of memory in undo keeps the step to undo" {
             try expectText(&b, "aBc");
         }
     }
+}
+
+test "typing merges into one undo step until something else happens" {
+    var b = try Buffer.init(testing.allocator, 0, "");
+    defer b.deinit();
+    for ("abc") |c| try b.editWith(local, &.{.{ .from = b.len(), .to = b.len(), .text = &.{c} }}, .{ .merge = true });
+    try b.edit(local, &.{.{ .from = 3, .to = 3, .text = " " }}); // not typing: its own step
+    for ("de") |c| try b.editWith(local, &.{.{ .from = b.len(), .to = b.len(), .text = &.{c} }}, .{ .merge = true });
+    try expectText(&b, "abc de");
+    try testing.expect(try b.undo(local));
+    try expectText(&b, "abc ");
+    try testing.expect(try b.undo(local));
+    try expectText(&b, "abc");
+    try testing.expect(try b.undo(local));
+    try expectText(&b, "");
+    try testing.expect(try b.redo(local));
+    try expectText(&b, "abc");
+    // Another author's edit in between ends the step.
+    try b.editWith(local, &.{.{ .from = 3, .to = 3, .text = "!" }}, .{ .merge = true });
+    try b.edit(1, &.{.{ .from = 0, .to = 0, .text = ">" }});
+    try b.editWith(local, &.{.{ .from = 5, .to = 5, .text = "?" }}, .{ .merge = true });
+    try testing.expect(try b.undo(local));
+    try expectText(&b, ">abc!");
+}
+
+test "typing inside the text just typed starts a new undo step" {
+    var b = try Buffer.init(testing.allocator, 0, "");
+    defer b.deinit();
+    try b.editWith(local, &.{.{ .from = 0, .to = 0, .text = "hello" }}, .{ .merge = true });
+    try b.editWith(local, &.{.{ .from = 3, .to = 3, .text = "X" }}, .{ .merge = true });
+    try b.editWith(local, &.{.{ .from = 6, .to = 6, .text = "!" }}, .{ .merge = true }); // after it: joins X
+    try expectText(&b, "helXlo!");
+    try testing.expect(try b.undo(local));
+    try expectText(&b, "hello");
+    try testing.expect(try b.undo(local));
+    try expectText(&b, "");
 }
