@@ -16,7 +16,9 @@
 //! Spec: https://man7.org/linux/man-pages/man2/eventfd.2.html
 // ponytail: the fd is Linux only; other platforms get the flag, taken at
 // the loop's next turn. Win32 (PostMessage) and Cocoa (an empty event)
-// wake their loops with the platform backends (M6).
+// wake their loops with the platform backends (M6). Likewise on Linux
+// when no eventfd could be made (out of fds): logged, and a wake waits
+// for the next event.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -60,12 +62,16 @@ pub fn wake(w: *Waker) void {
 /// Whether a wake came since the last `take`; clears it (and the fd).
 /// Loop thread only.
 pub fn take(w: *Waker) bool {
-    if (!w.requested.swap(false, .acq_rel)) return false;
+    // The fd first, always: `wake` sets the flag, then writes. A write
+    // landing after this read leaves the fd readable for the next wait,
+    // which returns once, and the next take reads it; reading only when
+    // the flag was set would leave such a write readable for good, and
+    // every wait would return at once.
     if (w.fd >= 0) {
         var n: u64 = undefined;
-        _ = linux.read(w.fd, std.mem.asBytes(&n), 8); // EAGAIN: already read
+        _ = linux.read(w.fd, std.mem.asBytes(&n), 8); // EAGAIN: nothing written
     }
-    return true;
+    return w.requested.swap(false, .acq_rel);
 }
 
 const testing = std.testing;
@@ -88,5 +94,20 @@ test "a wake from another thread makes the fd readable; taking it clears both" {
     w.wake(); // several wakes are one
     try testing.expect(w.take());
     try testing.expect(!w.take());
+    try testing.expect(!readable(w.fd, 0));
+}
+
+test "a wake split by a take (flag taken, fd written after) leaves nothing readable once taken again" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var w: Waker = .init();
+    defer w.deinit();
+    // The other thread set the flag; the loop took it before the write...
+    w.requested.store(true, .release);
+    try testing.expect(w.take());
+    const one: u64 = 1;
+    _ = linux.write(w.fd, std.mem.asBytes(&one), 8); // ...which lands now.
+    // The wait returns once for it; the next take must clear the fd, or
+    // every wait returns at once (a busy loop).
+    _ = w.take();
     try testing.expect(!readable(w.fd, 0));
 }
