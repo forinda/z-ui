@@ -49,6 +49,8 @@ pub const Interface = enum {
     wl_data_source,
     wl_data_device,
     wl_data_offer,
+    zwp_text_input_manager_v3,
+    zwp_text_input_v3,
 };
 
 /// One request or event: its name and argument signature.
@@ -98,6 +100,12 @@ pub fn requests(i: Interface) []const Message {
         .wl_data_source => comptime &.{ m("offer", "s"), m("destroy", ""), m("set_actions", "u") },
         .wl_data_device => comptime &.{ m("start_drag", "ooou"), m("set_selection", "ou"), m("release", "") },
         .wl_data_offer => comptime &.{ m("accept", "us"), m("receive", "sh"), m("destroy", ""), m("finish", ""), m("set_actions", "uu") },
+        .zwp_text_input_manager_v3 => comptime &.{ m("destroy", ""), m("get_text_input", "no") },
+        .zwp_text_input_v3 => comptime &.{
+            m("destroy", ""),                  m("enable", ""),                 m("disable", ""),
+            m("set_surrounding_text", "sii"),  m("set_text_change_cause", "u"), m("set_content_type", "uu"),
+            m("set_cursor_rectangle", "iiii"), m("commit", ""),
+        },
     };
 }
 
@@ -117,7 +125,11 @@ pub fn events(i: Interface) []const Message {
         .wp_viewporter, .wp_viewport, .wp_fractional_scale_manager_v1 => comptime &.{},
         .wp_fractional_scale_v1 => comptime &.{m("preferred_scale", "u")},
         .wl_seat => comptime &.{ m("capabilities", "u"), m("name", "s") },
-        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1, .wl_data_device_manager => &.{},
+        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1, .wl_data_device_manager, .zwp_text_input_manager_v3 => &.{},
+        .zwp_text_input_v3 => comptime &.{
+            m("enter", "o"),         m("leave", "o"),                    m("preedit_string", "sii"),
+            m("commit_string", "s"), m("delete_surrounding_text", "uu"), m("done", "u"),
+        },
         .wl_data_source => comptime &.{
             m("target", "s"),            m("send", "sh"),       m("cancelled", ""),
             m("dnd_drop_performed", ""), m("dnd_finished", ""), m("action", "u"),

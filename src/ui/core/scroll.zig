@@ -134,7 +134,8 @@ pub const Scroll = struct {
     }
 
     /// Draws the scrollbars over the view, registers them for input
-    /// (dragged in the next frame's `update`) and describes them in the
+    /// (dragged in the next frame's `update`; only the thumb when the
+    /// track is transparent) and describes them in the
     /// semantic tree (role `scrollbar`, value: how far along, in percent).
     /// Call after drawing the content, so the bars are on top.
     pub fn bars(s: *const Scroll, f: *Ui.Frame, id: Id, b: Bounds, style: BarStyle) error{OutOfMemory}!void {
@@ -149,7 +150,13 @@ pub const Scroll = struct {
         var buf: [8]u8 = undefined;
         const percent = std.fmt.bufPrint(&buf, "{d:.0}%", .{100 * std.math.clamp(along, 0, 1)}) catch unreachable;
         try f.describe(.{ .id = id, .role = .scrollbar, .label = label, .value = percent, .bounds = bar.track });
-        const i = try f.interact(id, bar.track, .{ .click = true });
+        // An overlay bar (no track drawn) lies over the content: only its
+        // thumb takes presses, the rest reach the content beneath (text
+        // at a view's edge). A drawn track jumps where it is pressed.
+        // ponytail: overlay bars can't jump by the track; a thin strip
+        // at the outer edge could.
+        const overlay = style.track.a == 0;
+        const i = try f.interact(id, if (overlay) bar.thumb else bar.track, .{ .click = true });
         // Lit while held, or with the pointer on the thumb itself.
         const on_thumb = if (f.pointer) |p| p.x >= bar.thumb.x and p.x < bar.thumb.x + bar.thumb.w and p.y >= bar.thumb.y and p.y < bar.thumb.y + bar.thumb.h else false;
         const hot = i.active or (i.hovered and on_thumb);
@@ -513,4 +520,35 @@ test "a wheel over a button drawn in the view scrolls the view, scopes or not" {
     var f = try ui.begin(200, 200, 1);
     try s.update(&f, testId(1), b);
     try testing.expectEqual(2 * b.step, s.y);
+}
+
+test "overlay bars (no track drawn) take presses on the thumb only; the rest goes beneath" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var s: Scroll = .{};
+    const b = barBounds(100, 550); // thumb at y 10..30 of a 10..60 track, x 100..110
+    const overlay: Scroll.BarStyle = .{ .track = .hexa(0x00000000), .thumb = test_style.thumb, .thumb_hot = test_style.thumb_hot };
+    const Under = struct {
+        /// A frame in which a region beneath the bars (registered first) takes clicks.
+        fn frame(u: *Ui, sc: *Scroll, bb: Scroll.Bounds, style: Scroll.BarStyle, events: []const Event) !@import("input.zig").Interaction {
+            for (events) |e| u.addEvent(e);
+            var f = try u.begin(200, 200, 1);
+            try sc.update(&f, testId(1), bb);
+            const i = try f.interact(testId(2), bb.view, .{ .click = true });
+            try sc.bars(&f, testId(1), bb, style);
+            return i;
+        }
+    };
+    _ = try Under.frame(&ui, &s, b, overlay, &.{.{ .pointer_enter = .{ .x = 105, .y = 45 } }});
+    // On the track, below the thumb: the text beneath gets it, the view stays.
+    const under = try Under.frame(&ui, &s, b, overlay, &.{.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 105, .y = 45 } }});
+    try testing.expect(under.pressed);
+    try testing.expectEqual(0, s.y);
+    _ = try Under.frame(&ui, &s, b, overlay, &.{.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 105, .y = 45 } }});
+    // The thumb still drags.
+    _ = try Under.frame(&ui, &s, b, overlay, &.{
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 105, .y = 15 } },
+        .{ .pointer_motion = .{ .x = 105, .y = 30 } },
+    });
+    try testing.expectEqual(250, s.y);
 }
