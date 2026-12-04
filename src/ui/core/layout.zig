@@ -50,15 +50,17 @@ pub const Size = struct {
     /// The size of a `fixed` node.
     value: f32 = 0,
     /// Bounds for `fit` and `grow` nodes. With no `min`, a node shrinks
-    /// no further than its children can (CSS's `min-width: auto`): its
-    /// background stays under them. Set one to let it shrink further.
+    /// no further than its children (or its `Content`'s `min_width`) can
+    /// (CSS's `min-width: auto`): its background stays under them. Set
+    /// one to let it shrink further.
     min: ?f32 = null,
     max: f32 = std.math.inf(f32),
 
     pub const Kind = enum {
         /// Exactly `value`.
         fixed,
-        /// Its children and padding (just the padding for a leaf).
+        /// Its children (or its `Content`) and padding (just the padding
+        /// for an empty leaf).
         fit,
         /// Its fit size, plus what its parent has left over.
         grow,
@@ -106,7 +108,9 @@ pub const Content = struct {
     /// The narrowest it can go: text's longest unbreakable piece (CSS's
     /// min-content).
     min_width: f32,
-    /// Its height at `width` (padding excluded).
+    /// Its height at `width` (padding excluded, whole pixels: a widget
+    /// wrapping at its rect's width minus padding gets no more lines).
+    /// NaN, infinite or negative sizes count as 0.
     height: *const fn (ctx: *const anyopaque, width: f32) f32,
 };
 
@@ -191,7 +195,9 @@ pub const Layout = struct {
         for (l.nodes.items) |*d| {
             const c = d.style.content orelse continue;
             if (d.children != 0) continue;
-            d.content_height = c.height(c.ctx, @max(0, d.size[0] - padSum(d.style.padding, 0)));
+            // At whole pixels: `rect` rounds edges, and its width is never
+            // under the floor, so text wrapped at it needs no more lines.
+            d.content_height = sane(c.height(c.ctx, @floor(@max(0, d.size[0] - padSum(d.style.padding, 0)))));
         }
     }
 
@@ -213,8 +219,8 @@ pub const Layout = struct {
             var least: f32 = 0;
             if (d.style.content != null and d.children == 0) {
                 const c = d.style.content.?;
-                content = if (a == 0) c.max_width else d.content_height;
-                least = if (a == 0) @min(c.min_width, c.max_width) else d.content_height;
+                content = if (a == 0) sane(c.max_width) else d.content_height;
+                least = if (a == 0) @min(sane(c.min_width), content) else d.content_height;
             } else if (mainAxis(d.style) == a) {
                 content = l.used(d, a);
                 least = content - l.sum(d, a, .size) + l.sum(d, a, .least);
@@ -394,6 +400,12 @@ fn sizeOf(style: Style, a: usize) Size {
 
 fn mainAxis(style: Style) usize {
     return if (style.dir == .row) 0 else 1;
+}
+
+/// A size a `Content` callback gave, made usable: NaN, infinite and
+/// negative sizes are 0.
+fn sane(v: f32) f32 {
+    return if (std.math.isFinite(v) and v > 0) v else 0;
 }
 
 /// `v` within `s`'s min (0 if unset) and max; min wins when they cross.
@@ -759,4 +771,70 @@ test "text with room keeps one line; a fixed height wins over its content" {
     try expectRect(&l, one, 0, 0, 30, 10);
     try expectRect(&l, capped, 0, 10, 10, 15);
     try expectRect(&l, grown, 0, 25, 30, 10);
+}
+
+/// Test content that reports bad numbers.
+const Bad = struct {
+    fn height(_: *const anyopaque, _: f32) f32 {
+        return std.math.nan(f32);
+    }
+    fn negative(_: *const anyopaque, _: f32) f32 {
+        return -50;
+    }
+};
+
+test "content: padding, solving twice, several fit parents, min and max, bad numbers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const words: Words = .{ .words = 10 };
+    // fixed column > fit row > fit column (padding 2) > text (padding 5).
+    const root = try l.node(.none, .{ .dir = .column, .width = .fixed(45) });
+    const row = try l.node(root, .{});
+    const col = try l.node(row, .{ .dir = .column, .padding = .all(2) });
+    const text = try l.node(col, .{ .padding = .all(5), .content = words.content() });
+    // A node with children ignores its content.
+    const parent = try l.node(root, .{ .content = words.content() });
+    _ = try l.node(parent, .{ .width = .fixed(7), .height = .fixed(7) });
+    // Max caps the width; min 0 lets it go under the longest word.
+    const capped = try l.node(root, .{ .width = .{ .max = 25 }, .content = words.content() });
+    for (0..2) |_| {
+        l.solve(screen);
+        try expectRect(&l, text, 2, 2, 41, 50); // 31 inside: 3 a line, 4 lines + 10
+        try testing.expectEqual(54, l.rect(row).h);
+        try expectRect(&l, parent, 0, 54, 7, 7);
+        try expectRect(&l, capped, 0, 61, 25, 50);
+    }
+    var m: Layout = .init(arena.allocator());
+    const tight = try m.node(.none, .{ .dir = .column, .width = .fixed(5) });
+    const squeezed = try m.node(tight, .{ .width = .{ .min = 0 }, .content = words.content() });
+    const nan = try m.node(tight, .{ .content = .{ .ctx = &words, .max_width = std.math.nan(f32), .min_width = -3, .height = Bad.height } });
+    const neg = try m.node(tight, .{ .content = .{ .ctx = &words, .max_width = 5, .min_width = 5, .height = Bad.negative } });
+    m.solve(screen);
+    try expectRect(&m, squeezed, 0, 0, 5, 100);
+    try expectRect(&m, nan, 0, 100, 0, 0);
+    try expectRect(&m, neg, 0, 100, 5, 0);
+}
+
+test "content is measured at the whole pixels its rect will have at least" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    // Three growing children share 100: 33.33 each. The text is asked its
+    // height at 33, the least its rect's width can round to, so the
+    // widget wrapping at its rect's width needs no more lines.
+    const Record = struct {
+        var width: f32 = 0;
+        fn height(_: *const anyopaque, w: f32) f32 {
+            width = w;
+            return 10;
+        }
+    };
+    const row = try l.node(.none, .{ .width = .fixed(100) });
+    _ = try l.node(row, .{ .width = .grow });
+    _ = try l.node(row, .{ .width = .grow });
+    const text = try l.node(row, .{ .width = .grow, .content = .{ .ctx = &Record.width, .max_width = 0, .min_width = 0, .height = Record.height } });
+    l.solve(screen);
+    try testing.expectEqual(33, Record.width);
+    try testing.expect(l.rect(text).w >= Record.width);
 }
