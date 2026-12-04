@@ -227,7 +227,7 @@ pub const View = struct {
         }
         const chosen = try zui.widgets.palette(f, palette_src, &v.palette_open, v.editor.gpa, &v.palette_query, items, .{ .placeholder = "Run a command", .return_focus = v.palette_return }) orelse return false;
         const name = commands.no_args[chosen].name;
-        commands.run(v, f.arena, Buffer.local, name, null) catch |e| {
+        _ = commands.run(v, f.arena, Buffer.local, name, null) catch |e| {
             log.warn("command {s}: {t}", .{ name, e });
             return false;
         };
@@ -1314,7 +1314,7 @@ fn runJsonForTest(v: *View, json: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
-    return @import("commands.zig").run(v, arena.allocator(), Buffer.local, value.object.keys()[0], value.object.values()[0]);
+    _ = try @import("commands.zig").run(v, arena.allocator(), Buffer.local, value.object.keys()[0], value.object.values()[0]);
 }
 
 test "set_option changes the view: no line numbers hides the gutter, the tab width moves tab stops" {

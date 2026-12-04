@@ -326,20 +326,20 @@ const App = struct {
         return .{ .ctx = app, .list = commands.list_json, .run = runRemote };
     }
 
-    fn runRemote(ctx: *anyopaque, arena: std.mem.Allocator, author: Buffer.Author, name: []const u8, args: ?std.json.Value) ?[]const u8 {
+    fn runRemote(ctx: *anyopaque, arena: std.mem.Allocator, author: Buffer.Author, name: []const u8, args: ?std.json.Value) remote.Reply {
         const app: *App = @ptrCast(@alignCast(ctx));
         app.lock.lockUncancelable(app.io);
         defer app.lock.unlock(app.io);
         defer if (app.ui) |u| u.wake();
-        commands.run(app.view, arena, author, name, args) catch |e| return switch (e) {
+        const result = commands.run(app.view, arena, author, name, args) catch |e| return .{ .failure = switch (e) {
             error.UnknownCommand => "no such command (list_commands lists them)",
             error.BadArguments => "arguments that don't fit the command (list_commands has their schema)",
             error.NotSaved => "not saved (see swala's log)",
             error.Conflict => "someone else changed that text since; skipped",
             error.OutOfMemory => "out of memory",
             else => "the command failed",
-        };
-        return null;
+        } };
+        return .{ .result = result };
     }
 
     /// Puts the config's options in the view.
@@ -469,6 +469,7 @@ test {
     _ = @import("project/glob.zig");
     _ = @import("project/ignore.zig");
     _ = @import("project/walk.zig");
+    _ = @import("project/search.zig");
     _ = @import("syntax/tree_sitter.zig");
     _ = @import("syntax/Syntax.zig");
     _ = @import("syntax/Background.zig");
