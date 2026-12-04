@@ -14,7 +14,8 @@
 //! `h` fd (sent out of band, no bytes). Names and signatures come from
 //! the protocol XML:
 //! https://gitlab.freedesktop.org/wayland/wayland/-/blob/main/protocol/wayland.xml
-//! and wayland-protocols (xdg-shell, viewporter, fractional-scale-v1).
+//! and wayland-protocols (xdg-shell, xdg-decoration, viewporter,
+//! fractional-scale-v1).
 //!
 //! `Objects` remembers which interface each live object id has, so a
 //! message can be named. `Fmt` decodes only when printed, so a trace
@@ -51,6 +52,8 @@ pub const Interface = enum {
     wl_data_offer,
     zwp_text_input_manager_v3,
     zwp_text_input_v3,
+    zxdg_decoration_manager_v1,
+    zxdg_toplevel_decoration_v1,
 };
 
 /// One request or event: its name and argument signature.
@@ -101,6 +104,8 @@ pub fn requests(i: Interface) []const Message {
         .wl_data_device => comptime &.{ m("start_drag", "ooou"), m("set_selection", "ou"), m("release", "") },
         .wl_data_offer => comptime &.{ m("accept", "us"), m("receive", "sh"), m("destroy", ""), m("finish", ""), m("set_actions", "uu") },
         .zwp_text_input_manager_v3 => comptime &.{ m("destroy", ""), m("get_text_input", "no") },
+        .zxdg_decoration_manager_v1 => comptime &.{ m("destroy", ""), m("get_toplevel_decoration", "no") },
+        .zxdg_toplevel_decoration_v1 => comptime &.{ m("destroy", ""), m("set_mode", "u"), m("unset_mode", "") },
         .zwp_text_input_v3 => comptime &.{
             m("destroy", ""),                  m("enable", ""),                 m("disable", ""),
             m("set_surrounding_text", "sii"),  m("set_text_change_cause", "u"), m("set_content_type", "uu"),
@@ -125,7 +130,8 @@ pub fn events(i: Interface) []const Message {
         .wp_viewporter, .wp_viewport, .wp_fractional_scale_manager_v1 => comptime &.{},
         .wp_fractional_scale_v1 => comptime &.{m("preferred_scale", "u")},
         .wl_seat => comptime &.{ m("capabilities", "u"), m("name", "s") },
-        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1, .wl_data_device_manager, .zwp_text_input_manager_v3 => &.{},
+        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1, .wl_data_device_manager, .zwp_text_input_manager_v3, .zxdg_decoration_manager_v1 => &.{},
+        .zxdg_toplevel_decoration_v1 => comptime &.{m("configure", "u")},
         .zwp_text_input_v3 => comptime &.{
             m("enter", "o"),         m("leave", "o"),                    m("preedit_string", "sii"),
             m("commit_string", "s"), m("delete_surrounding_text", "uu"), m("done", "u"),

@@ -24,6 +24,7 @@ const std = @import("std");
 const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
+const WindowFrame = @import("../frame.zig");
 const Bitmap = @import("../../render/Bitmap.zig");
 
 const Window = @This();
@@ -43,6 +44,21 @@ reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 0 },
 cursor: Cursor = .default,
 /// Whether the window is focused (as Wayland's `activated`); tests set it.
 activated: bool = true,
+/// Whether the window draws the title bar when asked (`setDecorations`),
+/// as a compositor with xdg-decoration does (KDE): on, so an app's frames
+/// are all its own. Off, as on GNOME, for zui's title bar.
+offers_decorations: bool = true,
+/// Who draws the title bar and borders: the window, as asked when a
+/// Wayland window opens on a compositor that offers to; `setDecorations`
+/// changes it.
+decorations: WindowFrame.Decorations = .server,
+/// Maximized, fullscreen, tiled: set it as a compositor's configure would.
+state: WindowFrame.State = .{},
+/// Window controls supported: set it to hide some.
+capabilities: WindowFrame.Capabilities = .{},
+/// What the app asked of the window (`request`, `requests`).
+request_buf: [16]WindowFrame.Request = undefined,
+request_len: usize = 0,
 /// The title set last (`title()`), cut at 256 bytes, and how many times
 /// one was set.
 title_buf: [256]u8 = undefined,
@@ -220,6 +236,34 @@ pub fn setTitle(w: *Window, t: []const u8) Error!void {
     w.title_len = @min(t.len, w.title_buf.len);
     @memcpy(w.title_buf[0..w.title_len], t[0..w.title_len]);
     w.titles_set += 1;
+}
+
+/// The window draws the title bar if it offers to (`offers_decorations`)
+/// and is asked to; otherwise the app does.
+pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
+    w.decorations = if (d == .server and w.offers_decorations) .server else .client;
+}
+
+/// Records `r` (the last 16 are kept). Maximize and unmaximize change
+/// `state` at once, close queues a `close` event; the rest only record.
+pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
+    if (w.request_len == w.request_buf.len) {
+        std.mem.copyForwards(WindowFrame.Request, w.request_buf[0 .. w.request_len - 1], w.request_buf[1..]);
+        w.request_len -= 1;
+    }
+    w.request_buf[w.request_len] = r;
+    w.request_len += 1;
+    switch (r) {
+        .maximize => w.state.maximized = true,
+        .unmaximize => w.state.maximized = false,
+        .close => w.events.push(.close),
+        else => {},
+    }
+}
+
+/// The requests made, oldest first.
+pub fn requests(w: *const Window) []const WindowFrame.Request {
+    return w.request_buf[0..w.request_len];
 }
 
 /// The title set last.
@@ -441,4 +485,32 @@ test "odd settings can't stop the clock: zero frame time, endless budgets" {
         while (w.nextEvent()) |_| {}
     }
     try testing.expect(w.clock > before);
+}
+
+test "decorations: the app's, unless the window offers to draw them and is asked" {
+    var w = try Window.open(testing.allocator, 10, 10, 1);
+    defer w.close();
+    try testing.expectEqual(.server, w.decorations); // asked for at open
+    w.offers_decorations = false;
+    try w.setDecorations(.server);
+    try testing.expectEqual(.client, w.decorations); // like GNOME: nothing offered
+    w.offers_decorations = true;
+    try w.setDecorations(.server);
+    try testing.expectEqual(.server, w.decorations);
+    try w.setDecorations(.client);
+    try testing.expectEqual(.client, w.decorations);
+}
+
+test "requests are recorded; maximize and close act at once" {
+    var w = try Window.open(testing.allocator, 10, 10, 1);
+    defer w.close();
+    _ = w.nextEvent(); // the first resize
+    try w.request(.move);
+    try w.request(.maximize);
+    try testing.expect(w.state.maximized);
+    try w.request(.unmaximize);
+    try testing.expect(!w.state.maximized);
+    try w.request(.close);
+    try testing.expectEqualSlices(WindowFrame.Request, &.{ .move, .maximize, .unmaximize, .close }, w.requests());
+    try testing.expectEqual(.close, std.meta.activeTag(w.nextEvent().?));
 }

@@ -48,27 +48,30 @@ const App = struct {
         const h = w.controlHeight(f);
         const button_w = @round(80 * s);
         const status_h = @round(f.theme.text.small * s * 2);
+        // The window less its title bar, when zui draws one.
+        const c = f.content;
+        const bottom = c.y + c.h;
         // zui draws only what's built: the window's background first.
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         // The field and the Add button on the first row; Enter adds too.
-        const field: zui.DrawList.Rect = .{ .x = pad, .y = pad, .w = @max(0, f.width - 2 * pad - gap - button_w), .h = h };
+        const field: zui.DrawList.Rect = .{ .x = c.x + pad, .y = c.y + pad, .w = @max(0, c.w - 2 * pad - gap - button_w), .h = h };
         const typed = try w.textInput(f, @src(), field, app.gpa, &app.draft, .{ .placeholder = "What needs doing?", .max_len = 200 });
-        const pressed = try w.button(f, @src(), .{ .x = field.x + field.w + gap, .y = pad, .w = button_w, .h = h }, "Add", .{ .kind = .primary });
+        const pressed = try w.button(f, @src(), .{ .x = field.x + field.w + gap, .y = field.y, .w = button_w, .h = h }, "Add", .{ .kind = .primary });
         if (typed.submitted or pressed) try app.add();
 
         // One checkbox per item; a key per item tells their IDs apart.
-        var y = pad + h + pad;
+        var y = field.y + h + pad;
         var done: usize = 0;
         for (app.items.items, 0..) |*it, i| {
-            if (y + h > f.height - status_h) break; // ponytail: no scrolling; a long list is cut
-            _ = try w.checkbox(f, @src(), .{ .x = pad, .y = y, .w = f.width - 2 * pad, .h = h }, it.text, &it.done, .{ .key = i });
+            if (y + h > bottom - status_h) break; // ponytail: no scrolling; a long list is cut
+            _ = try w.checkbox(f, @src(), .{ .x = c.x + pad, .y = y, .w = c.w - 2 * pad, .h = h }, it.text, &it.done, .{ .key = i });
             y += h + gap;
         }
         for (app.items.items) |it| done += @intFromBool(it.done);
 
         const count = try std.fmt.allocPrint(f.arena, "{d} of {d} done", .{ done, app.items.items.len });
-        try w.statusBar(f, .{ .x = 0, .y = f.height - status_h, .w = f.width, .h = status_h }, &.{count}, &.{});
+        try w.statusBar(f, .{ .x = c.x, .y = bottom - status_h, .w = c.w, .h = status_h }, &.{count}, &.{});
     }
 };
 

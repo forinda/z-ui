@@ -17,6 +17,10 @@
 
 const std = @import("std");
 const DrawList = @import("../render/DrawList.zig");
+const platform_frame = @import("../platform/frame.zig");
+/// zui's title bar and resize borders (`decorations`): a widget the
+/// frame loop draws itself.
+const window_widgets = @import("../widgets/window.zig");
 const Bitmap = @import("../render/Bitmap.zig");
 const Rasterizer = @import("../render/Rasterizer.zig");
 const Color = @import("../render/color.zig").Color;
@@ -82,6 +86,31 @@ last_frame: FrameTime = .{},
 /// primary first, registered in `glyphs`. Set by the app; widgets draw
 /// no text without them.
 faces: []const Face = &.{},
+/// Who draws the window's title bar, when the system doesn't (GNOME).
+decorations: Decorations = .auto,
+
+/// Who draws the title bar when the system leaves it to the app
+/// (`Ui.decorations`).
+pub const Decorations = enum {
+    /// The system's when it offers them (KDE, Sway), zui's otherwise:
+    /// a title bar above `Frame.content`, and resize borders.
+    auto,
+    /// The app's: it builds its own title bar (widgets/window.zig:
+    /// `titleBar`, or `dragArea` and `windowControls` around its tabs or
+    /// menus) anywhere in the window, which is all content. zui keeps
+    /// the resize borders. zui asks for client-side decorations, but a
+    /// compositor may draw its own anyway: skip the app's title bar when
+    /// `Frame.window.decorations` is `.server`.
+    app,
+};
+
+/// Who draws the title bar (`Frame.window`, `Ui.decorations`).
+pub const WindowFrame = struct {
+    /// `.server` in frames built by hand: no title bar of zui's.
+    decorations: platform_frame.Decorations = .server,
+    state: platform_frame.State = .{},
+    capabilities: platform_frame.Capabilities = .{},
+};
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -123,6 +152,15 @@ pub const Frame = struct {
     /// Whether the window is the focused one (activated, on Wayland):
     /// carets and selection colors show it.
     focused: bool = true,
+    /// Where the app's content goes, in pixels: the whole window, less
+    /// zui's title bar when zui draws one (`Ui.decorations`).
+    content: DrawList.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// The window's frame as the system reports it: who draws the title
+    /// bar and borders, maximized or tiled, which controls it supports.
+    window: WindowFrame = .{},
+    /// Set by a title bar or border (widgets/window.zig): what to ask
+    /// the window for, sent once the frame is built.
+    window_request: ?platform_frame.Request = null,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
     /// Where the pointer is (pixels), or null when it isn't over the
@@ -339,7 +377,14 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     var f = try ui.begin(width, height, scale);
     f.focused = focused;
     f.clipboard = .of(window);
+    f.window = windowFrameOf(window);
+    const own_bar = ui.decorations == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
+    const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
+    f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
     try build(ctx, &f);
+    // The window's frame goes over the app's, taking presses first.
+    if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
+    try window_widgets.resizeBorders(&f);
     try f.end();
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
@@ -402,6 +447,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         window.watch_fd = d.epoll; // a request wakes the loop
     };
     if (@hasField(@TypeOf(window.*), "wake_fd")) window.wake_fd = ui.waker.fd;
+    if (@hasDecl(@TypeOf(window.*), "setDecorations")) try window.setDecorations(if (ui.decorations == .app) .client else .server);
+    var window_frame = windowFrameOf(window);
     while (true) {
         if (ui.waker.take()) dirty = true; // another thread asked for a frame
         if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.pending.len)) {
@@ -423,6 +470,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             focused = !focused;
             dirty = true;
         }
+        // So does maximizing, tiling or who decorates the window.
+        if (!std.meta.eql(windowFrameOf(window), window_frame)) {
+            window_frame = windowFrameOf(window);
+            dirty = true;
+        }
         if (closing) {
             // The app sees `close` in one last frame, built but not shown
             // (the window may be hidden and never get a frame callback).
@@ -440,6 +492,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const px = try window.frame();
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
+            if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
             try window.setCursor(f.cursor);
             if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
                 try window.setTitle(t);
@@ -489,6 +542,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // shows its own once it can draw (`dirty` stays).
             const size = window.reported_size;
             var f = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+            // It took the frame's input: a close or maximize clicked in it
+            // is asked for here, or never.
+            if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
             try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
             built_hidden = true;
         };
@@ -578,6 +634,14 @@ const Shot = struct {
 
 /// Whether `window` is focused: its `activated`, for backends that have
 /// one; otherwise always.
+/// The window's frame as `Frame.window` gives it; a window that doesn't
+/// say is decorated by the system.
+fn windowFrameOf(window: anytype) WindowFrame {
+    const W = @TypeOf(window.*);
+    if (!@hasField(W, "decorations")) return .{};
+    return .{ .decorations = window.decorations, .state = window.state, .capabilities = window.capabilities };
+}
+
 fn isFocused(window: anytype) bool {
     const W = @TypeOf(window.*);
     return if (@hasField(W, "activated")) window.activated else true;
@@ -632,6 +696,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .width = width,
         .height = height,
         .scale = scale,
+        .content = .{ .x = 0, .y = 0, .w = width, .h = height },
         .events = events,
         .pointer = ui.pointer,
         .pointer_before = before,
@@ -1264,4 +1329,154 @@ test "copy says whether the text was published, kept in the window, or refused" 
     var local: LocalOnly = .{};
     const lc = Clipboard.of(&local).?;
     try testing.expectEqual(Clipboard.Copied.local, try lc.set(lc.window, "text"));
+}
+
+/// An app that remembers what its frames looked like.
+const FrameSpy = struct {
+    content: DrawList.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    window: WindowFrame = .{},
+    frames: usize = 0,
+    closed: bool = false,
+    fn build(app: *@This(), f: *Frame) !void {
+        app.content = f.content;
+        app.window = f.window;
+        app.frames += 1;
+        for (f.events) |e| if (e == .close) {
+            app.closed = true;
+        };
+        f.title = "notes";
+    }
+};
+
+fn spyFaces(ui: *Ui) !void {
+    const sans = try testing.allocator.create(@import("../font/Font.zig"));
+    sans.* = try .parse(@import("../font/bundled.zig").sans);
+    const faces = try testing.allocator.alloc(Face, 1);
+    faces[0] = .{ .font = sans, .id = try ui.glyphs.addFont(sans.*) };
+    ui.faces = faces;
+}
+
+fn freeFaces(ui: *Ui) void {
+    testing.allocator.destroy(@constCast(ui.faces[0].font));
+    testing.allocator.free(ui.faces);
+}
+
+fn nodeLabeled(ui: *const Ui, name: []const u8) ?DrawList.Rect {
+    for (ui.semantics) |n| if (std.mem.eql(u8, n.label, name)) return n.bounds;
+    return null;
+}
+
+test "a window the app decorates gets zui's title bar; content starts below it" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    w.offers_decorations = false; // GNOME
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqual(.client, app.window.decorations);
+    try testing.expect(nodeLabeled(&ui, "Close") != null);
+    const f = try ui.begin(400, 300, 1);
+    const h = @import("../widgets/window.zig").titleBarHeight(&f);
+    try testing.expect(h > 20 and h < 60);
+    try testing.expectEqual(DrawList.Rect{ .x = 0, .y = h, .w = 400, .h = 300 - h }, app.content);
+}
+
+test "a window the system decorates: the whole window is content, no title bar" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqual(.server, w.decorations);
+    try testing.expectEqual(DrawList.Rect{ .x = 0, .y = 0, .w = 400, .h = 300 }, app.content);
+    try testing.expectEqual(null, nodeLabeled(&ui, "Close"));
+}
+
+test "an app with its own title bar keeps the decorations and the whole window" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    ui.decorations = .app;
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqual(.client, w.decorations); // asked for
+    try testing.expectEqual(DrawList.Rect{ .x = 0, .y = 0, .w = 400, .h = 300 }, app.content);
+    try testing.expectEqual(null, nodeLabeled(&ui, "Close"));
+    // zui still resizes the window from its borders.
+    w.advance(100);
+    w.inject(.{ .pointer_motion = .{ .x = 1, .y = 150 } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 150 } });
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqualSlices(platform_frame.Request, &.{.{ .resize = .{ .left = true } }}, w.requests());
+}
+
+test "zui's close button closes the window: the app sees close and run returns" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    w.offers_decorations = false; // GNOME
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    const close = nodeLabeled(&ui, "Close").?;
+    const x = close.x + close.w / 2;
+    const y = close.y + close.h / 2;
+    w.advance(100);
+    w.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expect(app.closed);
+    try testing.expectEqualSlices(platform_frame.Request, &.{.close}, w.requests());
+}
+
+test "a change of window state redraws with the new state" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    w.offers_decorations = false; // GNOME
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    const frames = app.frames;
+    w.state.maximized = true;
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expect(app.frames > frames);
+    try testing.expect(app.window.state.maximized);
+    try testing.expect(nodeLabeled(&ui, "Restore") != null);
+}
+
+test "fullscreen, zui's title bar goes: the whole window is content" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    w.offers_decorations = false; // GNOME
+    w.state.fullscreen = true;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqual(DrawList.Rect{ .x = 0, .y = 0, .w = 400, .h = 300 }, app.content);
+    try testing.expectEqual(null, nodeLabeled(&ui, "Close"));
 }

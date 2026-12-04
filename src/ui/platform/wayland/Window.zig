@@ -33,6 +33,7 @@ const TextInput = @import("text_input.zig").TextInput;
 const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
+const WindowFrame = @import("../frame.zig");
 const Keyboard = @import("keyboard.zig").Keyboard;
 const linux = std.os.linux;
 
@@ -113,10 +114,35 @@ const op = struct {
     const xdg_surface_configure = 0; // event
     const toplevel_destroy = 0;
     const toplevel_set_title = 2;
+    const toplevel_show_window_menu = 4;
+    const toplevel_move = 5;
+    const toplevel_resize = 6;
+    const toplevel_set_maximized = 9;
+    const toplevel_unset_maximized = 10;
+    const toplevel_set_minimized = 13;
     const toplevel_configure = 0; // event
     const toplevel_close = 1; // event
+    const toplevel_wm_capabilities = 3; // event, since v5
     /// xdg_toplevel.state values (in configure's `states` array).
+    const state_maximized = 1;
+    const state_fullscreen = 2;
     const state_activated = 4;
+    const state_tiled_left = 5;
+    const state_tiled_right = 6;
+    const state_tiled_top = 7;
+    const state_tiled_bottom = 8;
+    /// xdg_toplevel.wm_capabilities values.
+    const capability_window_menu = 1;
+    const capability_maximize = 2;
+    const capability_fullscreen = 3;
+    const capability_minimize = 4;
+    const decoration_manager_destroy = 0;
+    const decoration_manager_get_toplevel_decoration = 1;
+    const decoration_destroy = 0;
+    const decoration_set_mode = 1;
+    const decoration_configure = 0; // event
+    const decoration_client_side = 1;
+    const decoration_server_side = 2;
 };
 
 conn: Connection,
@@ -146,6 +172,18 @@ pending_activated: bool = false,
 /// The compositor says the window is active (has focus): its last
 /// configure listed xdg_toplevel's `activated` state.
 activated: bool = false,
+/// Maximized, fullscreen, tiled sides: from the last configure.
+state: WindowFrame.State = .{},
+pending_state: WindowFrame.State = .{},
+/// Window controls the compositor supports (xdg_toplevel.wm_capabilities).
+capabilities: WindowFrame.Capabilities = .{},
+/// Who draws the title bar and borders: the compositor when it offers
+/// xdg-decoration and agrees (`setDecorations`), else the app.
+decorations: WindowFrame.Decorations = .client,
+pending_decorations: WindowFrame.Decorations = .client,
+decoration_manager: u32 = 0,
+/// zxdg_toplevel_decoration_v1 of the toplevel.
+decoration: u32 = 0,
 
 /// Preferred scale in 120ths (120 = 1.0, 180 = 1.5), from
 /// wp_fractional_scale_v1 or 120 × wl_surface.preferred_buffer_scale.
@@ -334,6 +372,14 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     w.toplevel = try c.newObject(.xdg_toplevel);
     try c.request(w.xdg_surface, op.xdg_surface_get_toplevel, .{w.toplevel});
     try c.request(w.toplevel, op.toplevel_set_title, .{title});
+    // Server-side decorations when the compositor offers them, asked
+    // before the first commit; it says what it picked in a configure.
+    if (globals.decoration_manager) |g| {
+        w.decoration_manager = try w.bind(g, "zxdg_decoration_manager_v1", 1);
+        w.decoration = try c.newObject(.zxdg_toplevel_decoration_v1);
+        try c.request(w.decoration_manager, op.decoration_manager_get_toplevel_decoration, .{ w.decoration, w.toplevel });
+        try c.request(w.decoration, op.decoration_set_mode, .{@as(u32, op.decoration_server_side)});
+    }
     // Committing without a buffer asks the compositor for a configure.
     try c.request(w.surface, op.surface_commit, .{});
 
@@ -358,6 +404,8 @@ pub fn close(w: *Window) void {
     if (w.fractional != 0) c.request(w.fractional, op.fractional_destroy, .{}) catch {};
     if (w.viewporter != 0) c.request(w.viewporter, op.viewporter_destroy, .{}) catch {};
     if (w.fractional_manager != 0) c.request(w.fractional_manager, op.fractional_manager_destroy, .{}) catch {};
+    if (w.decoration != 0) c.request(w.decoration, op.decoration_destroy, .{}) catch {};
+    if (w.decoration_manager != 0) c.request(w.decoration_manager, op.decoration_manager_destroy, .{}) catch {};
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
     if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
@@ -431,6 +479,42 @@ pub fn setComposeEnv(w: *Window, env: @import("compose.zig").Env) void {
 /// when nothing takes text.
 pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
     try w.text_input.set(&w.conn, area, @as(f32, @floatFromInt(w.scale120)) / 120.0);
+}
+
+/// Says who should draw the title bar and borders: `.server` asks the
+/// compositor (xdg-decoration), `.client` keeps them the app's (an app
+/// drawing its own title bar). The answer arrives as `decorations` with
+/// a configure; without xdg-decoration they stay the app's.
+pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
+    if (w.decoration == 0) return;
+    const mode: u32 = if (d == .server) op.decoration_server_side else op.decoration_client_side;
+    try w.conn.request(w.decoration, op.decoration_set_mode, .{mode});
+}
+
+/// Asks the compositor for what the window's title bar or borders were
+/// used for: move and resize follow the pointer while the button that
+/// pressed stays held (they quote that press's serial), the window menu
+/// opens at the pointer. `close` queues a `close` event, as the
+/// compositor's close button does. Without a seat, the requests that
+/// need one are dropped.
+pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
+    const c = &w.conn;
+    switch (r) {
+        .minimize => try c.request(w.toplevel, op.toplevel_set_minimized, .{}),
+        .maximize => try c.request(w.toplevel, op.toplevel_set_maximized, .{}),
+        .unmaximize => try c.request(w.toplevel, op.toplevel_unset_maximized, .{}),
+        .close => w.events.push(.close),
+        .move => if (w.seat != 0) try c.request(w.toplevel, op.toplevel_move, .{ w.seat, w.input_serial }),
+        .resize => |edges| if (w.seat != 0) {
+            try c.request(w.toplevel, op.toplevel_resize, .{ w.seat, w.input_serial, @as(u32, @as(u4, @bitCast(edges))) });
+        },
+        .window_menu => |p| if (w.seat != 0) {
+            const scale = @as(f32, @floatFromInt(w.scale120)) / 120;
+            const x: i32 = @intFromFloat(@round(p.x / scale));
+            const y: i32 = @intFromFloat(@round(p.y / scale));
+            try c.request(w.toplevel, op.toplevel_show_window_menu, .{ w.seat, w.input_serial, x, y });
+        },
+    }
 }
 
 /// Sets the window's title (xdg_toplevel.set_title), cut to
@@ -588,11 +672,11 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
         },
         op.pointer_button => {
             const serial = try r.uint();
-            _ = try r.uint(); // time
+            const time = try r.uint();
             const code = try r.uint();
             const pressed = (try r.uint()) == 1;
             if (pressed) w.input_serial = serial;
-            w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale } });
+            w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale, .time = time } });
         },
         op.pointer_axis => {
             _ = try r.uint(); // time
@@ -837,6 +921,7 @@ const Globals = struct {
     cursor_shape_manager: ?Global = null,
     data_device_manager: ?Global = null,
     text_input_manager: ?Global = null,
+    decoration_manager: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -886,6 +971,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1")) globals.cursor_shape_manager = g;
         if (std.mem.eql(u8, interface, "wl_data_device_manager")) globals.data_device_manager = g;
         if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) globals.text_input_manager = g;
+        if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) globals.decoration_manager = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
@@ -909,14 +995,40 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         // states: an array of u32 (native order); a stray tail is ignored.
         const states = try r.array();
         w.pending_activated = false;
+        w.pending_state = .{};
+        const s = &w.pending_state;
         var i: usize = 0;
-        while (i + 4 <= states.len) : (i += 4) {
-            if (std.mem.readInt(u32, states[i..][0..4], builtin.cpu.arch.endian()) == op.state_activated) w.pending_activated = true;
-        }
+        while (i + 4 <= states.len) : (i += 4) switch (std.mem.readInt(u32, states[i..][0..4], builtin.cpu.arch.endian())) {
+            op.state_activated => w.pending_activated = true,
+            op.state_maximized => s.maximized = true,
+            op.state_fullscreen => s.fullscreen = true,
+            op.state_tiled_left => s.tiled.left = true,
+            op.state_tiled_right => s.tiled.right = true,
+            op.state_tiled_top => s.tiled.top = true,
+            op.state_tiled_bottom => s.tiled.bottom = true,
+            else => {}, // resizing, suspended, constrained_*: not used
+        };
+    } else if (obj == w.toplevel and opcode == op.toplevel_wm_capabilities) {
+        // Only what is listed is supported; unknown values are ignored.
+        const caps = try r.array();
+        w.capabilities = .{ .window_menu = false, .maximize = false, .fullscreen = false, .minimize = false };
+        var i: usize = 0;
+        while (i + 4 <= caps.len) : (i += 4) switch (std.mem.readInt(u32, caps[i..][0..4], builtin.cpu.arch.endian())) {
+            op.capability_window_menu => w.capabilities.window_menu = true,
+            op.capability_maximize => w.capabilities.maximize = true,
+            op.capability_fullscreen => w.capabilities.fullscreen = true,
+            op.capability_minimize => w.capabilities.minimize = true,
+            else => {},
+        };
+    } else if (obj == w.decoration and obj != 0 and opcode == op.decoration_configure) {
+        // Applied with the xdg_surface.configure that follows.
+        w.pending_decorations = if (try r.uint() == op.decoration_server_side) .server else .client;
     } else if (obj == w.toplevel and opcode == op.toplevel_close) {
         w.events.push(.close);
     } else if (obj == w.xdg_surface and opcode == op.xdg_surface_configure) {
         w.activated = w.pending_activated;
+        w.state = w.pending_state;
+        w.decorations = w.pending_decorations;
         if (w.pending_width > 0) w.width = @min(w.pending_width, max_pixels);
         if (w.pending_height > 0) w.height = @min(w.pending_height, max_pixels);
         // 0 means "you choose": keep the size we have, the default at first.
@@ -999,6 +1111,17 @@ const Fake = struct {
     compositor_version: u32 = 7,
     /// Advertise wl_data_device_manager (v3).
     data_device: bool = false,
+    /// Advertise zxdg_decoration_manager_v1, and answer set_mode with
+    /// this mode (1 client-side, 2 server-side); 0 = what was asked.
+    decoration: bool = false,
+    decoration_answer: u32 = 0,
+    decoration_manager: u32 = 0,
+    decoration_id: u32 = 0,
+    /// The mode last asked for or answered; 0 = none yet.
+    decoration_mode: u32 = 0,
+    /// Send xdg_toplevel.wm_capabilities with these before the first
+    /// configure. null = don't (an xdg_wm_base before v5).
+    wm_capabilities: ?[]const u32 = null,
     /// Advertise zwp_text_input_manager_v3.
     text_input: bool = false,
     text_input_manager: u32 = 0,
@@ -1077,6 +1200,7 @@ const Fake = struct {
                 if (f.cursor_shape != 0) try f.server.request(registry, 0, .{ @as(u32, 8), "wp_cursor_shape_manager_v1", f.cursor_shape });
                 if (f.data_device) try f.server.request(registry, 0, .{ @as(u32, 9), "wl_data_device_manager", 3 });
                 if (f.text_input) try f.server.request(registry, 0, .{ @as(u32, 10), "zwp_text_input_manager_v3", 1 });
+                if (f.decoration) try f.server.request(registry, 0, .{ @as(u32, 11), "zxdg_decoration_manager_v1", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
                 if (f.fractional_scale != 0) {
@@ -1097,6 +1221,7 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "wp_viewporter")) f.viewporter = id;
                 if (std.mem.eql(u8, interface, "wl_data_device_manager")) f.data_device_manager = id;
                 if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) f.text_input_manager = id;
+                if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) f.decoration_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
                     if (f.seat_caps != 0) try f.server.request(id, 0, .{f.seat_caps}); // capabilities
@@ -1117,6 +1242,12 @@ const Fake = struct {
                 f.pool_size = @intCast(try r.int());
                 if (f.pool_fd >= 0) _ = linux.close(f.pool_fd); // keep only the latest pool
                 f.pool_fd = f.server.takeFd().?;
+            } else if (obj == f.decoration_manager and opcode == 1) { // get_toplevel_decoration(id, toplevel)
+                f.decoration_id = try r.uint();
+            } else if (obj == f.decoration_id and obj != 0 and opcode == 1) { // set_mode(mode)
+                const asked = try r.uint();
+                f.decoration_mode = if (f.decoration_answer != 0) f.decoration_answer else asked;
+                if (f.configure_sent) try f.configure(f.configure_size[0], f.configure_size[1], &.{}, 50);
             } else if (obj == f.text_input_manager and opcode == 1) { // get_text_input(id, seat)
                 f.text_input_id = try r.uint();
             } else if (obj == f.source and opcode == 1 and f.late_send_fd >= 0) { // wl_data_source.destroy
@@ -1133,13 +1264,16 @@ const Fake = struct {
                 _ = linux.close(fd);
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
                 f.configure_sent = true;
+                if (f.wm_capabilities) |caps| try f.server.request(f.toplevel, 3, .{Connection.Array{ .bytes = std.mem.sliceAsBytes(caps) }});
                 try f.configure(f.configure_size[0], f.configure_size[1], &.{}, 42);
             }
         }
     }
 
-    /// Sends xdg_toplevel.configure (size, states) and xdg_surface.configure (serial).
+    /// Sends xdg_toplevel.configure (size, states) and xdg_surface.configure
+    /// (serial), after the decoration's configure when there is one.
     fn configure(f: *Fake, width: i32, height: i32, states: []const u32, serial: u32) !void {
+        if (f.decoration_id != 0 and f.decoration_mode != 0) try f.server.request(f.decoration_id, 0, .{f.decoration_mode});
         try f.server.request(f.toplevel, 0, .{ width, height, Connection.Array{ .bytes = std.mem.sliceAsBytes(states) } });
         try f.server.request(f.xdg_surface, 0, .{serial});
     }
@@ -1439,6 +1573,130 @@ test "configure states: activated while the compositor says so" {
     f.join();
 }
 
+test "configure states: maximized, fullscreen and tiled sides" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expectEqual(WindowFrame.State{}, w.state);
+    try f.configure(100, 50, &.{ 1, 5, 8 }, 43); // maximized, tiled left and bottom
+    while (!w.state.maximized) _ = try w.wait(1000);
+    try testing.expectEqual(WindowFrame.State{ .maximized = true, .tiled = .{ .left = true, .bottom = true } }, w.state);
+    try f.configure(100, 50, &.{ 2, 6, 7 }, 44); // fullscreen, tiled right and top
+    while (!w.state.fullscreen) _ = try w.wait(1000);
+    try testing.expectEqual(WindowFrame.State{ .fullscreen = true, .tiled = .{ .right = true, .top = true } }, w.state);
+    w.close();
+    f.join();
+}
+
+test "wm_capabilities hides the controls the compositor lacks" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .wm_capabilities = &.{ 1, 4, 99 } };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expectEqual(WindowFrame.Capabilities{ .window_menu = true, .minimize = true, .maximize = false, .fullscreen = false }, w.capabilities);
+    w.close();
+    f.join();
+}
+
+test "without wm_capabilities every control is there" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expectEqual(WindowFrame.Capabilities{}, w.capabilities);
+    w.close();
+    f.join();
+}
+
+test "server-side decorations are asked for when offered" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .decoration = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expectEqual(.server, w.decorations);
+    // Asked before the first commit, as xdg-decoration requires.
+    const set_mode = f.find(0, f.decoration_id, 1).?;
+    try testing.expect(set_mode < f.find(0, f.surface, op.surface_commit).?);
+    var r = try f.logged(set_mode, f.decoration_id, 1);
+    try testing.expectEqual(2, try r.uint());
+    w.close();
+    f.join();
+    try testing.expect(f.find(0, f.decoration_id, 0) != null); // destroyed
+}
+
+test "a compositor that answers client-side gets zui's decorations" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .decoration = true, .decoration_answer = 1 };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expectEqual(.client, w.decorations);
+    w.close();
+    f.join();
+}
+
+test "an app that draws its own title bar asks for client-side" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .decoration = true };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try w.setDecorations(.client);
+    while (w.decorations != .client) _ = try w.wait(1000);
+    try w.setDecorations(.server);
+    while (w.decorations != .server) _ = try w.wait(1000);
+    w.close();
+    f.join();
+}
+
+test "without xdg-decoration the window is the app's to decorate" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expectEqual(.client, w.decorations);
+    try w.setDecorations(.server); // nothing to ask
+    try testing.expectEqual(.client, w.decorations);
+    w.close();
+    f.join();
+}
+
+test "window requests go to xdg_toplevel with the seat and the press's serial" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .fractional_scale = 240 };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    w.input_serial = 77;
+    try w.request(.move);
+    try w.request(.{ .resize = .{ .bottom = true, .right = true } });
+    try w.request(.minimize);
+    try w.request(.maximize);
+    try w.request(.unmaximize);
+    try w.request(.{ .window_menu = .{ .x = 40, .y = 20 } }); // pixels at 2x
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(0, w.toplevel, 5).?, w.toplevel, 5); // move(seat, serial)
+    try testing.expectEqual(f.seat, try r.uint());
+    try testing.expectEqual(77, try r.uint());
+    r = try f.logged(f.find(0, w.toplevel, 6).?, w.toplevel, 6); // resize(seat, serial, edges)
+    try testing.expectEqual(f.seat, try r.uint());
+    try testing.expectEqual(77, try r.uint());
+    try testing.expectEqual(10, try r.uint());
+    try testing.expect(f.find(0, w.toplevel, 13) != null); // set_minimized
+    try testing.expect(f.find(0, w.toplevel, 9) != null); // set_maximized
+    try testing.expect(f.find(0, w.toplevel, 10) != null); // unset_maximized
+    r = try f.logged(f.find(0, w.toplevel, 4).?, w.toplevel, 4); // show_window_menu(seat, serial, x, y)
+    try testing.expectEqual(f.seat, try r.uint());
+    try testing.expectEqual(77, try r.uint());
+    try testing.expectEqual(20, try r.int()); // logical
+    try testing.expectEqual(10, try r.int());
+}
+
+test "a close request is a close event, as the compositor's" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    while (w.nextEvent()) |_| {} // the first configure's resize
+    try w.request(.close);
+    try testing.expectEqual(.close, std.meta.activeTag(w.nextEvent().?));
+    w.close();
+    f.join();
+}
+
 test "a fractional scale reports the size in pixels" {
     var f: Fake = .{ .server = undefined, .client = undefined, .fractional_scale = 180 };
     try f.init();
@@ -1515,9 +1773,9 @@ test "enter, motion and buttons arrive as events, in pixels" {
     try expectEvents(&w, &.{
         .{ .pointer_enter = .{ .x = 15, .y = 30 } },
         .{ .pointer_motion = .{ .x = 45, .y = 60.75 } },
-        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 45, .y = 60.75 } },
-        .{ .pointer_button = .{ .button = .right, .pressed = false, .x = 45, .y = 60.75 } },
-        .{ .pointer_button = .{ .button = .back, .pressed = true, .x = 45, .y = 60.75 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 45, .y = 60.75, .time = 6 } },
+        .{ .pointer_button = .{ .button = .right, .pressed = false, .x = 45, .y = 60.75, .time = 7 } },
+        .{ .pointer_button = .{ .button = .back, .pressed = true, .x = 45, .y = 60.75, .time = 8 } },
         .pointer_leave,
     });
     w.close();
@@ -1608,7 +1866,7 @@ test "button positions follow a scale change" {
     try expectEvents(&w, &.{
         .{ .pointer_enter = .{ .x = 15, .y = 30 } },
         .{ .resize = .{ .width = 128, .height = 64, .scale = 2 } },
-        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 20, .y = 40 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 20, .y = 40, .time = 6 } },
     });
     w.close();
     f.join();

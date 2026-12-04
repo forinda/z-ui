@@ -48,7 +48,9 @@ const App = struct {
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         // Sidebar and main area, with a divider to drag.
-        const panes = try w.split(f, @src(), .{ .x = 0, .y = 0, .w = f.width, .h = f.height - status_h }, .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
+        // The window less its title bar, when zui draws one.
+        const c = f.content;
+        const panes = try w.split(f, @src(), .{ .x = c.x, .y = c.y, .w = c.w, .h = c.h - status_h }, .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
 
         // The sidebar: one control per row.
         const side = try w.panel(f, inset(panes[0], pad / 2), .{ .title = "Controls" });
@@ -105,7 +107,7 @@ const App = struct {
         }
 
         const clicks = try std.fmt.allocPrint(f.arena, "{d} presses", .{app.clicks});
-        try w.statusBar(f, .{ .x = 0, .y = f.height - status_h, .w = f.width, .h = status_h }, &.{ "zui widgets", clicks }, &.{if (app.light) "Light" else "Dark"});
+        try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", clicks }, &.{if (app.light) "Light" else "Dark"});
     }
 };
 
@@ -181,7 +183,7 @@ fn tree(app: *App, f: *zui.Ui.Frame, body: zui.DrawList.Rect, status_h: f32) !vo
             if (p > 0) app.file = rows[p - 1];
         }
     }
-    try w.statusBar(f, .{ .x = 0, .y = f.height - status_h, .w = f.width, .h = status_h }, &.{ "zui widgets", files[app.file].name }, &.{if (app.light) "Light" else "Dark"});
+    try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", files[app.file].name }, &.{if (app.light) "Light" else "Dark"});
 }
 
 /// `r` shrunk by `by` on every side.
