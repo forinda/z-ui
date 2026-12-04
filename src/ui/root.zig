@@ -172,6 +172,7 @@ test {
     _ = @import("widgets/popup.zig");
     _ = @import("widgets/pane.zig");
     _ = @import("widgets/tabs.zig");
+    _ = @import("widgets/window.zig");
     _ = @import("hash_map.zig");
     _ = @import("render/damage.zig");
 }

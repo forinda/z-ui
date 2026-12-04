@@ -26,6 +26,8 @@ const App = struct {
         f.title = "hello";
         const pad = f.theme.spacing.xl * f.scale;
         const h = zui.widgets.controlHeight(f);
+        // The window less its title bar, when zui draws one.
+        const c = f.content;
 
         var buf: [64]u8 = undefined;
         const text = switch (app.clicks) {
@@ -33,11 +35,11 @@ const App = struct {
             1 => "Clicked once.",
             else => try std.fmt.bufPrint(&buf, "Clicked {d} times.", .{app.clicks}),
         };
-        try zui.widgets.label(f, .{ .x = pad, .y = pad, .w = f.width - 2 * pad, .h = h }, text, .{});
+        try zui.widgets.label(f, .{ .x = c.x + pad, .y = c.y + pad, .w = c.w - 2 * pad, .h = h }, text, .{});
 
         // `@src()` gives the button a stable identity across frames, so
         // zui can tell it's the one pressed (and keep its hover, focus).
-        const button: zui.DrawList.Rect = .{ .x = pad, .y = pad + h + pad / 2, .w = 120 * f.scale, .h = h };
+        const button: zui.DrawList.Rect = .{ .x = c.x + pad, .y = c.y + pad + h + pad / 2, .w = 120 * f.scale, .h = h };
         if (try zui.widgets.button(f, @src(), button, "Click me", .{ .kind = .primary })) app.clicks += 1;
     }
 };

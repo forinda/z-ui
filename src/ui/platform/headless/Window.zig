@@ -45,10 +45,13 @@ cursor: Cursor = .default,
 /// Whether the window is focused (as Wayland's `activated`); tests set it.
 activated: bool = true,
 /// Whether the window draws the title bar when asked (`setDecorations`),
-/// as a compositor with xdg-decoration does. Off, as on GNOME.
-offers_decorations: bool = false,
-/// Who draws the title bar and borders.
-decorations: WindowFrame.Decorations = .client,
+/// as a compositor with xdg-decoration does (KDE): on, so an app's frames
+/// are all its own. Off, as on GNOME, for zui's title bar.
+offers_decorations: bool = true,
+/// Who draws the title bar and borders: the window, as asked when a
+/// Wayland window opens on a compositor that offers to; `setDecorations`
+/// changes it.
+decorations: WindowFrame.Decorations = .server,
 /// Maximized, fullscreen, tiled: set it as a compositor's configure would.
 state: WindowFrame.State = .{},
 /// Window controls supported: set it to hide some.
@@ -487,7 +490,8 @@ test "odd settings can't stop the clock: zero frame time, endless budgets" {
 test "decorations: the app's, unless the window offers to draw them and is asked" {
     var w = try Window.open(testing.allocator, 10, 10, 1);
     defer w.close();
-    try testing.expectEqual(.client, w.decorations);
+    try testing.expectEqual(.server, w.decorations); // asked for at open
+    w.offers_decorations = false;
     try w.setDecorations(.server);
     try testing.expectEqual(.client, w.decorations); // like GNOME: nothing offered
     w.offers_decorations = true;
