@@ -124,6 +124,8 @@ test {
     _ = @import("render/golden.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/kern.zig");
+    _ = @import("font/otl.zig");
+    _ = @import("font/gsub.zig");
     _ = @import("font/cff.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");

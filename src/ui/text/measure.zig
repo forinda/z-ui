@@ -64,12 +64,18 @@ pub fn lineMetricsFor(faces: []const Face, text: []const u8, size: f32) LineMetr
 
 /// A font and the id it was registered under in the GlyphCache. Text
 /// takes a list of faces: a fallback chain, primary first.
-pub const Face = struct { font: *const Font, id: u16 };
+pub const Face = struct {
+    font: *const Font,
+    id: u16,
+    /// Ligatures and contextual alternates (code ligatures among them),
+    /// applied by shaped runs (`run.shape`).
+    ligatures: bool = true,
+};
 
 /// Width in pixels of `text` (UTF-8, any bytes) set in one line, each
 /// code point from the first face in `faces` that has it, pairs kerned.
 // ponytail: one glyph per code point: no ligatures or other substitutions
-// (GSUB, #33), no complex scripts.
+// (run.shape applies them), no complex scripts.
 pub fn width(faces: []const Face, text: []const u8, size: f32) f32 {
     var pen: f32 = 0;
     var prev: ?struct { Face, u16 } = null;
