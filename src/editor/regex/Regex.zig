@@ -437,6 +437,19 @@ test "nested counts of nothing compile at once: copies that add nothing stop" {
     try testing.expectEqual(sp(1, 2), try m.find(&Bytes{ .bytes = "ax" }, 0));
 }
 
+test "many nested counts of nothing compile at once: the body isn't compiled twice" {
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(testing.allocator);
+    for (0..40) |_| try pattern.appendSlice(testing.allocator, "(?:");
+    for (0..40) |_| try pattern.appendSlice(testing.allocator, "){2}");
+    try pattern.append(testing.allocator, 'x');
+    var re = try compile(testing.allocator, pattern.items, null);
+    defer re.deinit(testing.allocator);
+    var m = try Matcher.init(testing.allocator, &re, .{});
+    defer m.deinit();
+    try testing.expectEqual(sp(1, 2), try m.find(&Bytes{ .bytes = "ax" }, 0));
+}
+
 test "a search after one that ran out of memory starts clean" {
     var re = try compile(testing.allocator, "(a|ab)(c|bcd)(d*)", null);
     defer re.deinit(testing.allocator);

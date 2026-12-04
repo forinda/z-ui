@@ -152,16 +152,30 @@ const Compiler = struct {
         c.insts.items[at] = .{ .split = if (greedy) .{ .x = body, .y = out } else .{ .x = out, .y = body } };
     }
 
+    /// Whether `n` compiles to no instructions: it can only match the
+    /// empty string, and has no groups or assertions. Looks no deeper
+    /// than the first node that emits.
+    fn emitsNothing(n: Node) bool {
+        return switch (n) {
+            .empty => true,
+            .char, .class, .look, .alt => false, // an alternation splits
+            .group => |g| g.index == null and emitsNothing(g.node.*),
+            .concat => |items| for (items) |item| {
+                if (!emitsNothing(item)) break false;
+            } else true,
+            .repeat => |r| r.max == 0 or emitsNothing(r.node.*),
+        };
+    }
+
     fn repeat(c: *Compiler, body: Node, min: u32, max: ?u32, greedy: bool) Error!void {
+        // A body that emits nothing (`(?:)`) repeats to nothing. Not even
+        // one copy is compiled: nested counts of it (`(?:(?:){2}){2}`...)
+        // would otherwise compile it 2^depth times, emitting nothing for
+        // `max_insts` to stop.
+        if (emitsNothing(body) or max == 0) return;
         // The required copies: all but the last, which loops when
         // unbounded (`e+`: L: e; split L, out).
-        for (0..min -| 1) |_| {
-            const before = c.pc();
-            try c.node(body);
-            // A body that emits nothing (`(?:){1000}`) adds nothing more
-            // in copies; nested, the copies alone would never end.
-            if (c.pc() == before) break;
-        }
+        for (0..min -| 1) |_| try c.node(body);
         if (max == null) {
             if (min > 0) {
                 const top = c.pc();
