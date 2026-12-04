@@ -9,7 +9,9 @@
 //! worker thread so a huge file never blocks typing.
 
 const std = @import("std");
+const zui = @import("zui");
 const Regex = @import("regex/Regex.zig");
+const class = @import("regex/class.zig");
 const Buffer = @import("Buffer.zig");
 const Rope = Buffer.Rope;
 
@@ -34,8 +36,8 @@ pub fn compile(gpa: std.mem.Allocator, q: Query, diag: ?*Regex.Diagnostic) Regex
     var p: std.ArrayList(u8) = .empty;
     defer p.deinit(gpa);
     if (!q.case_sensitive) try p.appendSlice(gpa, "(?i)");
-    const word_start = q.regex or isWord(q.pattern[0]);
-    const word_end = q.regex or isWord(q.pattern[q.pattern.len - 1]);
+    const word_start = q.regex or class.isWord(zui.utf8.decode(q.pattern).cp);
+    const word_end = q.regex or class.isWord(lastCodePoint(q.pattern));
     if (q.whole_word and word_start) try p.appendSlice(gpa, "\\b");
     try p.appendSlice(gpa, "(?:");
     if (q.regex) {
@@ -49,8 +51,12 @@ pub fn compile(gpa: std.mem.Allocator, q: Query, diag: ?*Regex.Diagnostic) Regex
     return Regex.compile(gpa, p.items, diag);
 }
 
-fn isWord(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
+/// The code point `text` (not empty) ends with.
+fn lastCodePoint(text: []const u8) u21 {
+    var i = text.len - 1;
+    while (i > 0 and text.len - i < 4 and text[i] & 0xC0 == 0x80) i -= 1;
+    const d = zui.utf8.decode(text[i..]);
+    return if (i + d.len == text.len) d.cp else zui.utf8.replacement;
 }
 
 /// A replacement: `template` with `$1` or `${1}` (a group), `${name}`
@@ -211,13 +217,19 @@ pub const Finder = struct {
     /// `InvalidPattern` (`diag` says why), and finds nothing.
     pub fn set(f: *Finder, b: *const Buffer, q: Query, diag: ?*Regex.Diagnostic) Regex.Error!void {
         f.clear();
-        var re = try compile(f.gpa, q, diag);
-        errdefer re.deinit(f.gpa);
-        var owned = q;
-        owned.pattern = try f.gpa.dupe(u8, q.pattern);
-        f.query = owned;
-        f.re = re;
-        try f.restart(b);
+        {
+            var re = try compile(f.gpa, q, diag);
+            errdefer re.deinit(f.gpa);
+            var owned = q;
+            owned.pattern = try f.gpa.dupe(u8, q.pattern);
+            f.query = owned;
+            f.re = re;
+        }
+        // Held from here on: `clear` frees them.
+        f.restart(b) catch |e| {
+            f.clear();
+            return e;
+        };
     }
 
     /// Brings the matches up to date with `b`: through edits since the
@@ -304,6 +316,8 @@ pub const Finder = struct {
     /// The last match starting before `pos`, else (when the search is
     /// done) the last of all.
     pub fn previous(f: *const Finder, pos: usize) ?usize {
+        // Matches between how far the search has read and `pos` aren't in.
+        if (!f.done and f.scanned < pos) return null;
         const i = firstFrom(f.matches.items, pos);
         if (i > 0) return i - 1;
         if (f.done and f.matches.items.len > 0) return f.matches.items.len - 1;
@@ -375,6 +389,14 @@ const Scan = struct {
         s.gpa.destroy(s);
     }
 
+    /// How far a search has read once it found `sp`: every match starting
+    /// before it is in.
+    /// After an empty match the next one starts further on, so that
+    /// place is past too.
+    fn reached(sp: Span) usize {
+        return if (sp.start == sp.end) sp.end + 1 else sp.end;
+    }
+
     fn run(s: *Scan) void {
         s.search() catch {
             // Out of memory: what was found stands; the search ends there.
@@ -402,7 +424,7 @@ const Scan = struct {
                 try s.found.appendSlice(s.gpa, pending.items);
                 pending.clearRetainingCapacity();
                 // Past the last match: every match starting before it is in.
-                s.scanned = if (span) |sp| sp.end else s.rope.len() + 1;
+                s.scanned = if (span) |sp| reached(sp) else s.rope.len() + 1;
                 if (span == null) s.done = true;
             }
             if (span == null) return;
@@ -496,4 +518,41 @@ test "a finder in the background: results come in, a wake each time, stale searc
     _ = try f.sync(&b);
     f.clear();
     try testing.expect(t0.durationTo(.now(testing.io, .awake)).toNanoseconds() < std.time.ns_per_s);
+}
+
+test "whole words: a literal starting or ending with non-word text outside ASCII" {
+    try expectSpans(.{ .pattern = "€5", .whole_word = true }, "a €5 b x€5", &.{ .{ 2, 6 }, .{ 10, 14 } });
+    try expectSpans(.{ .pattern = "née", .whole_word = true }, "née nées", &.{.{ 0, 4 }});
+}
+
+test "previous waits while the search hasn't reached the caret" {
+    var f: Finder = .init(testing.allocator);
+    defer f.deinit();
+    f.done = false;
+    try f.take(&.{.{ .start = 0, .end = 3 }}, 10);
+    try testing.expectEqual(null, f.previous(100)); // 10..100 not searched yet
+    try testing.expectEqual(0, f.previous(5).?);
+}
+
+test "an empty match ending a batch isn't lost when the next comes in" {
+    var f: Finder = .init(testing.allocator);
+    defer f.deinit();
+    f.done = false;
+    const first = [_]Span{ .{ .start = 0, .end = 0 }, .{ .start = 5, .end = 5 } };
+    try f.take(&first, Scan.reached(first[1]));
+    try f.take(&.{.{ .start = 7, .end = 7 }}, Scan.reached(.{ .start = 7, .end = 7 }));
+    try testing.expectEqual(3, f.matches.items.len);
+}
+
+test "a finder out of memory while setting a query frees what it holds once" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var b = try Buffer.init(gpa, 0, "cat dog cat");
+            defer b.deinit();
+            var f: Finder = .init(gpa);
+            defer f.deinit();
+            try f.set(&b, .{ .pattern = "cat" }, null);
+            try f.set(&b, .{ .pattern = "dog" }, null);
+        }
+    }.run, .{});
 }

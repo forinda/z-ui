@@ -17,6 +17,7 @@ const zui = @import("zui");
 const Editor = @import("Editor.zig");
 const Buffer = Editor.Buffer;
 const View = @import("view.zig").View;
+const Action = @import("keymap.zig").Action;
 
 const w = zui.widgets;
 
@@ -33,6 +34,8 @@ pub const FindBar = struct {
     invalid: bool = false,
     /// Focus the query field in the next frame built.
     focus_query: bool = false,
+    /// Search again in the next frame built (the query was set by `show`).
+    refind: bool = false,
 
     pub fn deinit(bar: *FindBar, gpa: std.mem.Allocator) void {
         bar.query.deinit(gpa);
@@ -45,6 +48,7 @@ pub const FindBar = struct {
         bar.open = true;
         bar.replace = replace;
         bar.focus_query = true;
+        bar.refind = true;
         const s = try editor.selectionsOf(Buffer.local);
         const from, const to = s.range(&editor.buffer, 0);
         if (to > from and to - from <= 1000) {
@@ -63,6 +67,19 @@ pub const FindBar = struct {
         const rows: f32 = if (bar.replace) 2 else 1;
         const gap = @round(4 * f.scale);
         return rows * w.controlHeight(f) + (rows + 1) * gap;
+    }
+
+    /// Whether a key bound to `a` runs while a bar field has the keys: not
+    /// those about editing text, which are the field's own.
+    pub fn passes(a: Action) bool {
+        return switch (a) {
+            .save, .option, .open_find, .open_replace => true,
+            .copy, .cut, .paste => false,
+            .command => |c| switch (c) {
+                .find, .find_next, .find_previous, .select_all_matches, .replace, .replace_all => true,
+                else => false,
+            },
+        };
     }
 
     /// Whether event `k` was sent to one of the bar's widgets (not the text).
@@ -104,7 +121,8 @@ pub const FindBar = struct {
         if (bar.replace) _ = try w.textInput(f, with_src, .{ .x = rect.x + gap, .y = row2, .w = field_w, .h = ch }, gpa, &bar.with, .{ .placeholder = "Replace", .label = "replace with" });
 
         var x = query_rect.x + query_rect.w + gap;
-        var refind = q.changed;
+        var refind = q.changed or bar.refind;
+        bar.refind = false;
         inline for (.{ .{ "Aa", "case_sensitive" }, .{ "ab", "whole_word" }, .{ ".*", "regex" } }, 0..) |t, i| {
             const on = &@field(bar, t[1]);
             if (try w.button(f, @src(), .{ .x = x, .y = row1, .w = toggle_w, .h = ch }, t[0], .{ .key = i, .kind = if (on.*) .primary else .normal })) {

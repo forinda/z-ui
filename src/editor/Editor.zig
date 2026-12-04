@@ -69,7 +69,7 @@ selections: std.AutoHashMapUnmanaged(Buffer.Author, Selections) = .empty,
 finder: find.Finder,
 /// A `find_next` or `find_previous` waiting for a background search to
 /// reach its match (`syncFind`).
-find_pending: ?struct { author: Buffer.Author, forward: bool } = null,
+find_pending: ?struct { author: Buffer.Author, forward: bool, step: bool } = null,
 
 pub fn init(gpa: std.mem.Allocator, initial: []const u8) error{OutOfMemory}!Editor {
     return .{ .gpa = gpa, .buffer = try Buffer.init(gpa, 0, initial), .finder = .init(gpa) };
@@ -95,6 +95,11 @@ pub fn run(e: *Editor, author: Buffer.Author, command: Command) Error!void {
     const b = &e.buffer;
     // Anything but typing ends a run of typing (one undo step per run).
     if (command != .insert) b.endTyping(author);
+    // A find waiting for its match is given up by any other command.
+    switch (command) {
+        .find, .find_next, .find_previous => {},
+        else => e.find_pending = null,
+    }
     switch (command) {
         .move => |m| try s.move(b, m.motion, m.extend),
         .insert => |i| try s.insert(b, author, i.text),
@@ -140,12 +145,12 @@ fn goToMatch(e: *Editor, author: Buffer.Author, forward: bool, step: bool) Error
     const from, const to = s.range(b, 0);
     const on_match = step and e.finder.at(from, to) != null;
     const i = if (forward) e.finder.next(if (on_match) from + 1 else from) else e.finder.previous(from);
-    const m = e.finder.matches.items[
-        i orelse {
-            e.find_pending = .{ .author = author, .forward = forward };
-            return;
-        }
-    ];
+    // Nothing yet: wait for the search, unless it's over.
+    const at = i orelse {
+        e.find_pending = if (e.finder.done) null else .{ .author = author, .forward = forward, .step = step };
+        return;
+    };
+    const m = e.finder.matches.items[at];
     e.find_pending = null;
     try s.set(b, m.start, m.end);
 }
@@ -155,7 +160,7 @@ fn goToMatch(e: *Editor, author: Buffer.Author, forward: bool, step: bool) Error
 /// the matches changed. The view calls it every frame.
 pub fn syncFind(e: *Editor) Error!bool {
     const changed = try e.finder.sync(&e.buffer);
-    if (changed) if (e.find_pending) |p| try e.goToMatch(p.author, p.forward, true);
+    if (changed) if (e.find_pending) |p| try e.goToMatch(p.author, p.forward, p.step);
     return changed;
 }
 
@@ -433,6 +438,17 @@ test "find selects the next match from the caret; next and previous wrap" {
     try e.run(me, .{ .find = .{ .query = "d.g", .regex = true } });
     try expectSelected(&e, me, &.{.{ 12, 15 }});
     try testing.expectError(error.InvalidPattern, e.run(me, .{ .find = .{ .query = "(", .regex = true } }));
+}
+
+test "a find that found nothing doesn't select text typed later" {
+    var e = try Editor.init(testing.allocator, "abc ");
+    defer e.deinit();
+    const me = Buffer.local;
+    try e.run(me, .{ .find = .{ .query = "zz" } });
+    try e.run(me, .{ .move = .{ .motion = .doc_end } });
+    try e.run(me, .{ .insert = .{ .text = "zz" } });
+    _ = try e.syncFind();
+    try expectSelected(&e, me, &.{.{ 6, 6 }});
 }
 
 test "select all matches: one selection each, typing edits them all" {

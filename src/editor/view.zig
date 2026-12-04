@@ -14,7 +14,8 @@ const Rope = @import("rope.zig").Rope;
 const Editor = @import("Editor.zig");
 const Buffer = Editor.Buffer;
 const Document = @import("Document.zig");
-const Keymap = @import("keymap.zig").Keymap;
+const keymap = @import("keymap.zig");
+const Keymap = keymap.Keymap;
 const syntax = @import("syntax/tree_sitter.zig");
 const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
@@ -155,6 +156,38 @@ pub const View = struct {
         v.find_bar.deinit(v.editor.gpa);
     }
 
+    /// Does what a key bound to `a` asks (key `k`); true when the
+    /// selection moved.
+    fn act(v: *View, f: *zui.Ui.Frame, a: keymap.Action, k: zui.Event.Key) !bool {
+        switch (a) {
+            .command => |cmd| {
+                try v.run(cmd);
+                return true;
+            },
+            .save => if (!k.repeat) v.save(), // holding Ctrl+S saves once
+            .copy => try v.copy(f, false),
+            .cut => {
+                try v.copy(f, true);
+                return true;
+            },
+            .option => |o| {
+                var opts = v.options;
+                // Checked when bound (keymap.json).
+                opts.set(o.name, o.value) catch {};
+                try v.setOptions(opts);
+            },
+            .paste => if (try f.paste()) |text| {
+                try v.run(.{ .insert = .{ .text = text } });
+                return true;
+            } else {
+                v.paste_wanted = true;
+            },
+            .open_find => try v.find_bar.show(v.editor.gpa, v.editor, false),
+            .open_replace => try v.find_bar.show(v.editor.gpa, v.editor, true),
+        }
+        return false;
+    }
+
     pub fn build(v: *View, f: *zui.Ui.Frame) !void {
         f.cursor = .text; // the whole window is text, for now
         const s = f.scale;
@@ -188,9 +221,19 @@ pub const View = struct {
         for (f.events, 0..) |e, ei| {
             const drop_text = took;
             took = false;
-            // Keys and text for the find bar's fields are theirs.
+            // Keys and text for the find bar's fields are theirs, but for
+            // bindings that aren't about editing text (save, find next,
+            // ...): those still run.
             if (e == .key or e == .text or e == .preedit or e == .paste) if (FindBar.took(f, ei, click_id)) {
-                if (e == .key) v.trackMods(e.key);
+                if (e == .key) {
+                    v.trackMods(e.key);
+                    if (e.key.pressed) switch (v.keymap.press(e.key)) {
+                        .action => |a| if (FindBar.passes(a)) {
+                            if (try v.act(f, a, e.key)) moved = true;
+                        },
+                        else => {},
+                    };
+                }
                 continue;
             };
             switch (e) {
@@ -199,32 +242,7 @@ pub const View = struct {
                     if (k.pressed) switch (v.keymap.press(k)) {
                         .action => |a| {
                             took = true;
-                            switch (a) {
-                                .command => |cmd| {
-                                    try v.run(cmd);
-                                    moved = true;
-                                },
-                                .save => if (!k.repeat) v.save(), // holding Ctrl+S saves once
-                                .copy => try v.copy(f, false),
-                                .cut => {
-                                    try v.copy(f, true);
-                                    moved = true;
-                                },
-                                .option => |o| {
-                                    var opts = v.options;
-                                    // Checked when bound (keymap.json).
-                                    opts.set(o.name, o.value) catch {};
-                                    try v.setOptions(opts);
-                                },
-                                .paste => if (try f.paste()) |text| {
-                                    try v.run(.{ .insert = .{ .text = text } });
-                                    moved = true;
-                                } else {
-                                    v.paste_wanted = true;
-                                },
-                                .open_find => try v.find_bar.show(v.editor.gpa, v.editor, false),
-                                .open_replace => try v.find_bar.show(v.editor.gpa, v.editor, true),
-                            }
+                            if (try v.act(f, a, k)) moved = true;
                         },
                         .pending => took = true,
                         .none => {},
@@ -270,6 +288,13 @@ pub const View = struct {
         const waiting = v.editor.find_pending != null;
         if (try v.editor.syncFind() and waiting and v.editor.find_pending == null) moved = true;
 
+        // The find bar, before the text is measured: what it runs (replace
+        // all) shows in this frame.
+        if (v.find_bar.open) {
+            const bar_rect: zui.DrawList.Rect = .{ .x = 0, .y = 0, .w = f.width, .h = v.find_bar.height(f) };
+            if (try v.find_bar.build(f, bar_rect, v, click_id)) moved = true;
+        }
+
         if (v.document) |d| f.title = try d.title(try f.arena.alloc(u8, d.path.len + 32));
 
         // Until a big file's lines are counted, the count and line starts
@@ -286,7 +311,7 @@ pub const View = struct {
         // The find bar, when open, above both.
         var l: zui.layout.Layout = .init(f.arena);
         const window = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow });
-        const find_area = try l.node(window, .{ .width = .grow, .height = .fixed(v.find_bar.height(f)) });
+        _ = try l.node(window, .{ .width = .grow, .height = .fixed(v.find_bar.height(f)) });
         const body = try l.node(window, .{ .width = .grow, .height = .grow });
         const gutter = try l.node(body, .{ .width = .fixed(gutter_w), .height = .grow });
         const text = try l.node(body, .{ .width = .grow, .height = .grow });
@@ -332,10 +357,6 @@ pub const View = struct {
                 moved = true;
             };
         } else if (!click.active) v.drag_from = null;
-
-        if (v.find_bar.open) {
-            if (try v.find_bar.build(f, l.rect(find_area), v, click_id)) moved = true;
-        }
 
         if (moved) {
             try v.reveal(f, scroll, &bounds, pad);
@@ -436,10 +457,13 @@ pub const View = struct {
                 try v.laidLine(f, start, size, digit);
             if (laid) |ll| v.widest = @max(v.widest, columnsOf(ll.run.width, digit));
             while (mi < matches.len and matches[mi].end <= start) mi += 1;
-            var mj = mi;
+            // Only those in view: from the first reaching what was read,
+            // up to the first past it (right of the view).
+            var mj = if (laid == null) @max(mi, firstEndingAfter(matches, s0)) else mi;
             while (mj < matches.len and matches[mj].start <= end) : (mj += 1) {
                 const from = matches[mj].start;
                 const to = matches[mj].end;
+                if (laid == null and from > s0 + line.len) break;
                 if (laid) |ll| {
                     const a = @min(from -| start, ll.text.len);
                     const z = @min(to -| start, ll.text.len);
@@ -2322,4 +2346,84 @@ test "with the find bar open, the text starts below it: glyphs and highlights on
     for (f.list.commands.items) |c| if (c == .glyph) {
         try std.testing.expect(c.glyph.y >= bar_h);
     };
+}
+
+test "Ctrl+F with a selection searches for it at once" {
+    var h: Harness = undefined;
+    try h.init("cat dog cat dog");
+    defer h.deinit();
+    try h.view.runLocal(.{ .select = .{ .tail = 4, .head = 7 } });
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    try std.testing.expectEqualStrings("1 of 2", nodeNamed(&h.ui, "matches").?.value);
+    h.key(.enter, .{});
+    try h.frame();
+    try std.testing.expectEqual(.{ 12, 15 }, h.range(0));
+}
+
+test "bindings still work from the find bar's fields" {
+    var h: Harness = undefined;
+    try h.init("cat cat");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    h.key(.h, .{ .ctrl = true }); // the replacement row, from the query field
+    try h.frame();
+    try std.testing.expect(nodeNamed(&h.ui, "replace with") != null);
+    h.key(.l, .{ .ctrl = true, .shift = true }); // every match selected
+    try h.frame();
+    try std.testing.expectEqual(2, (try h.view.editor.selectionsOf(Buffer.local)).list.items.len);
+    // The field's own keys stay the field's: Ctrl+A selects its text, not
+    // the document's.
+    h.key(.a, .{ .ctrl = true });
+    try h.frame();
+    try std.testing.expectEqual(2, (try h.view.editor.selectionsOf(Buffer.local)).list.items.len);
+}
+
+test "replace all from the bar: the frame drawn shows the text after it" {
+    var h: Harness = undefined;
+    try h.init("a\nb\nc\nd");
+    defer h.deinit();
+    h.key(.h, .{ .ctrl = true });
+    try h.frame();
+    h.view.find_bar.regex = true;
+    h.w.inject(.{ .text = .init("\\n") });
+    try h.frame();
+    h.key(.enter, .{ .ctrl = true, .alt = true });
+    try h.frame();
+    const text = try h.contents();
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("abcd", text);
+    // No line number drawn below the first (the gutter is plain there).
+    const g = h.view.geometry;
+    const b = h.w.bitmap();
+    const top: i32 = @intFromFloat(g.line0_y + g.line_h);
+    const plain = b.get(1, top);
+    var y = top;
+    while (y < @min(b.height, @as(i32, @intFromFloat(g.line0_y + 4 * g.line_h)))) : (y += 1) {
+        var x: i32 = 0;
+        while (x < @as(i32, @intFromFloat(g.text_x - g.column_w))) : (x += 1) try std.testing.expectEqual(plain, b.get(x, y));
+    }
+}
+
+test "a long line of matches: those in view are drawn" {
+    var h: Harness = undefined;
+    const line = try std.testing.allocator.alloc(u8, 3 * 5000);
+    defer std.testing.allocator.free(line);
+    for (0..5000) |i| @memcpy(line[3 * i ..][0..3], "ab ");
+    try h.init(line);
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.w.inject(.{ .text = .init("ab") });
+    try h.frame();
+    const f = try h.built();
+    const mc = matchColor(zui.Theme.dark);
+    var n: usize = 0;
+    for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, mc)) {
+        n += 1;
+    };
+    try std.testing.expect(n > 0 and n < 200);
 }

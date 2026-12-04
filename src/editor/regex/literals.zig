@@ -77,7 +77,8 @@ pub fn prefilter(gpa: std.mem.Allocator, node: Node) error{OutOfMemory}!?Prefilt
     var first: [256]bool = @splat(false);
     outer: for (seq.items.items) |s| {
         for (needles.items) |n| if (std.mem.eql(u8, n, s)) continue :outer;
-        try needles.append(gpa, try gpa.dupe(u8, s));
+        try needles.ensureUnusedCapacity(gpa, 1);
+        needles.appendAssumeCapacity(try gpa.dupe(u8, s));
         first[s[0]] = true;
     }
     return .{ .needles = try needles.toOwnedSlice(gpa), .first = first };
