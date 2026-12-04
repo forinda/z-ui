@@ -21,6 +21,7 @@ const Cursor = @import("../platform/cursor.zig").Cursor;
 const label = @import("label.zig");
 const common = @import("common.zig");
 
+/// Options every window-frame widget takes.
 pub const Options = struct {
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,

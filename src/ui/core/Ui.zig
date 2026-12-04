@@ -89,6 +89,8 @@ faces: []const Face = &.{},
 /// Who draws the window's title bar, when the system doesn't (GNOME).
 decorations: Decorations = .auto,
 
+/// Who draws the title bar when the system leaves it to the app
+/// (`Ui.decorations`).
 pub const Decorations = enum {
     /// The system's when it offers them (KDE, Sway), zui's otherwise:
     /// a title bar above `Frame.content`, and resize borders.
@@ -96,7 +98,9 @@ pub const Decorations = enum {
     /// The app's: it builds its own title bar (widgets/window.zig:
     /// `titleBar`, or `dragArea` and `windowControls` around its tabs or
     /// menus) anywhere in the window, which is all content. zui keeps
-    /// the resize borders.
+    /// the resize borders. zui asks for client-side decorations, but a
+    /// compositor may draw its own anyway: skip the app's title bar when
+    /// `Frame.window.decorations` is `.server`.
     app,
 };
 
@@ -374,7 +378,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.focused = focused;
     f.clipboard = .of(window);
     f.window = windowFrameOf(window);
-    const own_bar = ui.decorations == .auto and f.window.decorations == .client;
+    const own_bar = ui.decorations == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
     f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
     try build(ctx, &f);
@@ -538,6 +542,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // shows its own once it can draw (`dirty` stays).
             const size = window.reported_size;
             var f = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+            // It took the frame's input: a close or maximize clicked in it
+            // is asked for here, or never.
+            if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
             try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
             built_hidden = true;
         };
@@ -1456,4 +1463,20 @@ test "a change of window state redraws with the new state" {
     try testing.expect(app.frames > frames);
     try testing.expect(app.window.state.maximized);
     try testing.expect(nodeLabeled(&ui, "Restore") != null);
+}
+
+test "fullscreen, zui's title bar goes: the whole window is content" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    w.offers_decorations = false; // GNOME
+    w.state.fullscreen = true;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqual(DrawList.Rect{ .x = 0, .y = 0, .w = 400, .h = 300 }, app.content);
+    try testing.expectEqual(null, nodeLabeled(&ui, "Close"));
 }

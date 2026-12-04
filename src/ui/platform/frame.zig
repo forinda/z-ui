@@ -29,8 +29,10 @@ pub const Edges = packed struct(u4) {
     left: bool = false,
     right: bool = false,
 
+    /// No side.
     pub const none: Edges = .{};
 
+    /// Whether any side is set.
     pub fn any(e: Edges) bool {
         return @as(u4, @bitCast(e)) != 0;
     }
