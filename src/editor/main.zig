@@ -111,6 +111,9 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     defer doc.deinit();
+    // Find (Ctrl+F) searches on a worker thread, waking the frame loop
+    // as matches come in.
+    doc.editor.finder.background = .{ .io = io, .wake = wake };
 
     // Settings: config.json in ~/.config/swala (config.zig), watched for
     // changes while swala runs.
@@ -167,6 +170,14 @@ pub fn main(init: std.process.Init) !void {
     const faces = try gpa.alloc(zui.text.Face, loaded.fonts.items.len);
     defer gpa.free(faces);
     for (faces, loaded.fonts.items) |*face, *font| face.* = .{ .font = font, .id = try ui.glyphs.addFont(font.*) };
+    // The bundled sans for widgets (the find bar), then the text's
+    // fonts for what it lacks.
+    const sans = try zui.Font.parse(zui.fonts.sans);
+    const ui_faces = try gpa.alloc(zui.text.Face, faces.len + 1);
+    defer gpa.free(ui_faces);
+    ui_faces[0] = .{ .font = &sans, .id = try ui.glyphs.addFont(sans) };
+    @memcpy(ui_faces[1..], faces);
+    ui.faces = ui_faces;
     var view = try View.init(gpa, faces, &doc.editor);
     defer view.deinit();
     view.document = &doc;
@@ -432,6 +443,7 @@ test {
     _ = @import("commands.zig");
     _ = @import("remote.zig");
     _ = @import("find.zig");
+    _ = @import("find_bar.zig");
     _ = @import("syntax/lexer.zig");
     _ = @import("syntax/crash.zig");
     _ = @import("lines.zig");

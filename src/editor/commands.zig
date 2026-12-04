@@ -28,6 +28,12 @@ const editor_descriptions = .{
     .select_all = "Select the whole text.",
     .undo = "Undo this author's last change.",
     .redo = "Redo this author's last undone change.",
+    .find = "Look for `query` (text, or a regular expression when `regex`), and select the next match from the first selection.",
+    .find_next = "Select the next match of the find query, wrapping at the end.",
+    .find_previous = "Select the previous match of the find query, wrapping at the start.",
+    .select_all_matches = "Select every match of the find query: one selection each.",
+    .replace = "Replace the selected match with `with` ($1 or ${name}: a group; $$: a dollar sign), then select the next.",
+    .replace_all = "Replace every match of the find query with `with`, as one undo step.",
 };
 
 /// The view's own commands, after the editor's.

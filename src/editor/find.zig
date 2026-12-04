@@ -295,7 +295,8 @@ pub const Finder = struct {
     /// The first match starting at or after `pos`, else (when the search
     /// is done) the first of all: wrapping.
     pub fn next(f: *const Finder, pos: usize) ?usize {
-        for (f.matches.items, 0..) |m, i| if (m.start >= pos) return i;
+        const i = firstFrom(f.matches.items, pos);
+        if (i < f.matches.items.len) return i;
         if (f.done and f.matches.items.len > 0) return 0;
         return null;
     }
@@ -303,24 +304,36 @@ pub const Finder = struct {
     /// The last match starting before `pos`, else (when the search is
     /// done) the last of all.
     pub fn previous(f: *const Finder, pos: usize) ?usize {
-        var i = f.matches.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (f.matches.items[i].start < pos) return i;
-        }
+        const i = firstFrom(f.matches.items, pos);
+        if (i > 0) return i - 1;
         if (f.done and f.matches.items.len > 0) return f.matches.items.len - 1;
         return null;
     }
 
     /// The match exactly from `start` to `end`, if one is.
     pub fn at(f: *const Finder, start: usize, end: usize) ?usize {
-        for (f.matches.items, 0..) |m, i| {
-            if (m.start == start and m.end == end) return i;
-            if (m.start > start) break;
-        }
+        const i = firstFrom(f.matches.items, start);
+        if (i < f.matches.items.len and f.matches.items[i].start == start and f.matches.items[i].end == end) return i;
         return null;
     }
+
+    /// Whether a match starts in `from`..`to`.
+    pub fn anyStartingIn(f: *const Finder, from: usize, to: usize) bool {
+        const i = firstFrom(f.matches.items, from);
+        return i < f.matches.items.len and f.matches.items[i].start < to;
+    }
 };
+
+/// The first of `matches` (sorted) starting at or after `pos`.
+fn firstFrom(matches: []const Span, pos: usize) usize {
+    var lo: usize = 0;
+    var hi = matches.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (matches[mid].start < pos) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
 
 /// A search on a worker thread over a snapshot.
 const Scan = struct {
@@ -337,8 +350,11 @@ const Scan = struct {
     scanned: usize = 0,
     done: bool = false,
 
-    /// How many matches between reports to the frame loop.
-    const batch = 256;
+    /// How many matches between handing them over, and how long at least
+    /// between wakes of the frame loop (a frame per batch of a search
+    /// finding millions would be thousands of frames).
+    const batch = 4096;
+    const wake_ms = 50;
 
     fn start(gpa: std.mem.Allocator, bg: Finder.Background, rope: Rope, re: *const Regex) (error{OutOfMemory} || std.Thread.SpawnError)!*Scan {
         var r = rope;
@@ -375,6 +391,7 @@ const Scan = struct {
         var pending: std.ArrayList(Span) = .empty;
         defer pending.deinit(s.gpa);
         var it = m.iterator(&s.rope, 0);
+        var woke: std.Io.Timestamp = .now(s.io, .awake);
         while (true) {
             const span = try it.next();
             if (s.quit.load(.monotonic)) return;
@@ -389,7 +406,13 @@ const Scan = struct {
                 if (span == null) s.done = true;
             }
             if (span == null) return;
-            if (pending.items.len == 0) s.wake.call(s.wake.ctx);
+            if (pending.items.len == 0) {
+                const now: std.Io.Timestamp = .now(s.io, .awake);
+                if (woke.durationTo(now).toMilliseconds() >= wake_ms) {
+                    woke = now;
+                    s.wake.call(s.wake.ctx);
+                }
+            }
         }
     }
 };

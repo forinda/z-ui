@@ -131,6 +131,7 @@ pub const Matcher = struct {
     /// `haystack` (input.zig).
     pub fn find(m: *Matcher, haystack: anytype, from: usize) error{OutOfMemory}!?Span {
         var cursor = input.Cursor(@TypeOf(haystack.*)).init(haystack);
+        cursor.stop = m.vm.stop;
         return m.findIn(&cursor, from);
     }
 
@@ -176,7 +177,9 @@ pub const Matcher = struct {
     // one search is linear. The upgrade is a DFA pass that stops at
     // the earliest match end, as Rust's regex crate does.
     pub fn iterator(m: *Matcher, haystack: anytype, from: usize) Iterator(@TypeOf(haystack.*)) {
-        return .{ .m = m, .cursor = .init(haystack), .pos = from };
+        var cursor: input.Cursor(@TypeOf(haystack.*)) = .init(haystack);
+        cursor.stop = m.vm.stop;
+        return .{ .m = m, .cursor = cursor, .pos = from };
     }
 };
 
@@ -689,4 +692,40 @@ test "a search stops when its stop flag is raised: no match, quickly" {
     try testing.expectEqual(null, try it.next());
     stop.store(false, .monotonic);
     try testing.expectEqual(Span{ .start = 0, .end = 100_001 }, (try m.find(&text, 0)).?);
+}
+
+test "the stop flag also ends the scan for a required literal" {
+    // Patterns whose literals (`needle`; any case: several needles) are
+    // looked for first, over a text without them, in many pieces.
+    for ([_][]const u8{ "x+needle", "(?i)needle" }) |pattern| try stopsScanning(pattern);
+}
+
+fn stopsScanning(pattern: []const u8) !void {
+    var re = try Regex.compile(testing.allocator, pattern, null);
+    defer re.deinit(testing.allocator);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var m = try Matcher.init(testing.allocator, &re, .{ .stop = &stop });
+    defer m.deinit();
+    // Raises the flag at its first read: a search already scanning.
+    const Counted = struct {
+        reads: usize = 0,
+        stop: *std.atomic.Value(bool),
+        pub fn len(_: *const @This()) usize {
+            return 1 << 30;
+        }
+        pub fn leafAt(c: *const @This(), pos: usize) struct { []const u8, usize } {
+            @constCast(c).reads += 1;
+            c.stop.store(true, .monotonic);
+            const piece = comptime blk: {
+                @setEvalBranchQuota(10_000);
+                var p: [4096]u8 = undefined;
+                for (&p, 0..) |*b, i| b.* = "abcdefgh"[i % 8];
+                break :blk p;
+            };
+            return .{ &piece, pos - pos % piece.len };
+        }
+    };
+    var h: Counted = .{ .stop = &stop };
+    try testing.expectEqual(null, try m.find(&h, 0));
+    try testing.expect(h.reads < 16); // stopped at once, not after 2^30 bytes
 }

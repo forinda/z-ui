@@ -18,6 +18,8 @@ const Editor = @This();
 const std = @import("std");
 pub const Buffer = @import("Buffer.zig");
 const selection = @import("selection.zig");
+const find = @import("find.zig");
+const Regex = @import("regex/Regex.zig");
 pub const Selections = selection.Selections;
 pub const Motion = selection.Motion;
 
@@ -40,28 +42,49 @@ pub const Command = union(enum) {
     select_all: struct {},
     undo: struct {},
     redo: struct {},
+    /// Look for `query` from now on (find.zig) and select the next match
+    /// from the first selection's start.
+    find: struct { query: []const u8, regex: bool = false, case_sensitive: bool = false, whole_word: bool = false },
+    /// Select the next match after the first selection, wrapping.
+    find_next: struct {},
+    /// Select the match before the first selection, wrapping.
+    find_previous: struct {},
+    /// One selection per match.
+    select_all_matches: struct {},
+    /// Replace the selected match with `with` (`$1`, `${name}`: groups;
+    /// `$$`: a `$`), then select the next one.
+    replace: struct { with: []const u8 },
+    /// Replace every match with `with`, as one undo step.
+    replace_all: struct { with: []const u8 },
 };
 
-pub const Error = Buffer.Error || error{Conflict};
+/// `InvalidPattern`: a `find` query that doesn't compile.
+pub const Error = Buffer.Error || error{ Conflict, InvalidPattern };
 
 gpa: std.mem.Allocator,
 buffer: Buffer,
 /// Each author's selections, made on first use (a cursor at the start).
 selections: std.AutoHashMapUnmanaged(Buffer.Author, Selections) = .empty,
+/// The last `find`'s matches (one query, shared by every author).
+finder: find.Finder,
+/// A `find_next` or `find_previous` waiting for a background search to
+/// reach its match (`syncFind`).
+find_pending: ?struct { author: Buffer.Author, forward: bool } = null,
 
 pub fn init(gpa: std.mem.Allocator, initial: []const u8) error{OutOfMemory}!Editor {
-    return .{ .gpa = gpa, .buffer = try Buffer.init(gpa, 0, initial) };
+    return .{ .gpa = gpa, .buffer = try Buffer.init(gpa, 0, initial), .finder = .init(gpa) };
 }
 
 /// An editor over `initial`, which it takes (a file's mapped rope, say).
 pub fn fromRope(gpa: std.mem.Allocator, initial: Buffer.Rope) Editor {
-    return .{ .gpa = gpa, .buffer = .fromRope(gpa, 0, initial) };
+    return .{ .gpa = gpa, .buffer = .fromRope(gpa, 0, initial), .finder = .init(gpa) };
 }
 
 pub fn deinit(e: *Editor) void {
     var it = e.selections.valueIterator();
     while (it.next()) |s| s.deinit(&e.buffer);
     e.selections.deinit(e.gpa);
+    e.finder.deinit();
     e.buffer.deinit();
 }
 
@@ -83,7 +106,116 @@ pub fn run(e: *Editor, author: Buffer.Author, command: Command) Error!void {
         .select_all => try s.set(b, 0, b.len()),
         .undo => _ = try s.undo(b, author),
         .redo => _ = try s.redo(b, author),
+        .find => |q| {
+            e.finder.set(b, .{ .pattern = q.query, .regex = q.regex, .case_sensitive = q.case_sensitive, .whole_word = q.whole_word }, null) catch |err| {
+                e.find_pending = null;
+                return err;
+            };
+            try e.goToMatch(author, true, false);
+        },
+        .find_next => try e.goToMatch(author, true, true),
+        .find_previous => try e.goToMatch(author, false, true),
+        .select_all_matches => {
+            const spans = try e.allMatches(e.gpa, false);
+            defer e.gpa.free(spans);
+            const ranges = try e.gpa.alloc([2]usize, spans.len);
+            defer e.gpa.free(ranges);
+            for (spans, ranges) |sp, *r| r.* = .{ sp.start, sp.end };
+            try s.setAll(b, ranges);
+        },
+        .replace => |r| try e.replaceOne(author, r.with),
+        .replace_all => |r| try e.replaceAll(author, r.with),
     }
+}
+
+/// Selects the next (`forward`) or previous match from `author`'s first
+/// selection; `step`: past a selection that is a match already (else
+/// from its start). With the search still running and its match not in
+/// yet, `syncFind` selects it when it comes.
+fn goToMatch(e: *Editor, author: Buffer.Author, forward: bool, step: bool) Error!void {
+    const s = try e.selectionsOf(author);
+    const b = &e.buffer;
+    _ = try e.finder.sync(b);
+    if (e.finder.query == null) return;
+    const from, const to = s.range(b, 0);
+    const on_match = step and e.finder.at(from, to) != null;
+    const i = if (forward) e.finder.next(if (on_match) from + 1 else from) else e.finder.previous(from);
+    const m = e.finder.matches.items[
+        i orelse {
+            e.find_pending = .{ .author = author, .forward = forward };
+            return;
+        }
+    ];
+    e.find_pending = null;
+    try s.set(b, m.start, m.end);
+}
+
+/// Brings the find matches up to date (edits, a background search's
+/// results) and selects a match a `find_next` was waiting for. True when
+/// the matches changed. The view calls it every frame.
+pub fn syncFind(e: *Editor) Error!bool {
+    const changed = try e.finder.sync(&e.buffer);
+    if (changed) if (e.find_pending) |p| try e.goToMatch(p.author, p.forward, true);
+    return changed;
+}
+
+/// Every match of the find query in the text now, in `gpa`; with
+/// `captures`, `m` keeps groups (for `replaceAll`, which re-runs it).
+// ponytail: searches the whole text at once, also on a huge file
+// (blocking); from the background search's list once it is complete
+// and the text unchanged since.
+fn allMatches(e: *Editor, gpa: std.mem.Allocator, captures: bool) error{OutOfMemory}![]find.Span {
+    const re = &(e.finder.re orelse return &.{});
+    var m = try Regex.Matcher.init(gpa, re, .{ .captures = captures });
+    defer m.deinit();
+    var out: std.ArrayList(find.Span) = .empty;
+    errdefer out.deinit(gpa);
+    var it = m.iterator(&e.buffer.text, 0);
+    while (try it.next()) |span| try out.append(gpa, span);
+    return out.toOwnedSlice(gpa);
+}
+
+/// Replaces `author`'s first selection with `with` when it is a match,
+/// then selects the next match.
+fn replaceOne(e: *Editor, author: Buffer.Author, with: []const u8) Error!void {
+    const s = try e.selectionsOf(author);
+    const b = &e.buffer;
+    _ = try e.finder.sync(b);
+    const re = &(e.finder.re orelse return);
+    const from, const to = s.range(b, 0);
+    if (e.finder.at(from, to) != null) {
+        var arena: std.heap.ArenaAllocator = .init(e.gpa);
+        defer arena.deinit();
+        var m = try Regex.Matcher.init(arena.allocator(), re, .{});
+        defer m.deinit();
+        const found = try m.find(&b.text, from);
+        if (found != null and found.?.start == from and found.?.end == to) {
+            const replacement = try find.expand(arena.allocator(), with, re, &m, &b.text);
+            try s.set(b, from, to);
+            try s.insert(b, author, replacement);
+            b.endTyping(author);
+        }
+    }
+    try e.goToMatch(author, true, false);
+}
+
+/// Replaces every match with `with`, in one edit: one undo step.
+fn replaceAll(e: *Editor, author: Buffer.Author, with: []const u8) Error!void {
+    const b = &e.buffer;
+    const re = &(e.finder.re orelse return);
+    var arena: std.heap.ArenaAllocator = .init(e.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = try Regex.Matcher.init(a, re, .{});
+    defer m.deinit();
+    var edits: std.ArrayList(Buffer.Edit) = .empty;
+    var it = m.iterator(&b.text, 0);
+    while (try it.next()) |span| {
+        try edits.append(a, .{ .from = span.start, .to = span.end, .text = try find.expand(a, with, re, &m, &b.text) });
+    }
+    if (edits.items.len == 0) return;
+    try b.edit(author, edits.items);
+    _ = try e.finder.sync(b);
 }
 
 /// `run` with the command as JSON: `{"name": {arguments}}`. Anything else
@@ -276,4 +408,66 @@ test "commands from untrusted JSON: a number with a fraction or exponent is refu
     try std.testing.expectError(error.InvalidCommand, e.runJson(Buffer.local, "{\"select\": {\"tail\": 0, \"head\": 1.0}}"));
     try std.testing.expectError(error.InvalidCommand, e.runJson(Buffer.local, "{\"add_cursor_at\": {\"at\": 1e2}}"));
     try e.runJson(Buffer.local, "{\"add_cursor_at\": {\"at\": 2}}");
+}
+
+fn expectSelected(e: *Editor, author: Buffer.Author, want: []const [2]usize) !void {
+    const s = try e.selectionsOf(author);
+    try testing.expectEqual(want.len, s.list.items.len);
+    for (want, 0..) |w, i| {
+        const from, const to = s.range(&e.buffer, i);
+        try testing.expectEqual(w, [2]usize{ from, to });
+    }
+}
+
+test "find selects the next match from the caret; next and previous wrap" {
+    var e = try Editor.init(testing.allocator, "cat dog cat dog");
+    defer e.deinit();
+    const me = Buffer.local;
+    try e.run(me, .{ .move = .{ .motion = .right } });
+    try e.run(me, .{ .find = .{ .query = "CAT" } });
+    try expectSelected(&e, me, &.{.{ 8, 11 }});
+    try e.run(me, .{ .find_next = .{} });
+    try expectSelected(&e, me, &.{.{ 0, 3 }}); // wrapped
+    try e.run(me, .{ .find_previous = .{} });
+    try expectSelected(&e, me, &.{.{ 8, 11 }});
+    try e.run(me, .{ .find = .{ .query = "d.g", .regex = true } });
+    try expectSelected(&e, me, &.{.{ 12, 15 }});
+    try testing.expectError(error.InvalidPattern, e.run(me, .{ .find = .{ .query = "(", .regex = true } }));
+}
+
+test "select all matches: one selection each, typing edits them all" {
+    var e = try Editor.init(testing.allocator, "x = 1; x = 2; xx = 3;");
+    defer e.deinit();
+    const me = Buffer.local;
+    try e.run(me, .{ .find = .{ .query = "x", .whole_word = true, .case_sensitive = true } });
+    try e.run(me, .{ .select_all_matches = .{} });
+    try expectSelected(&e, me, &.{ .{ 0, 1 }, .{ 7, 8 } });
+    try e.run(me, .{ .insert = .{ .text = "y" } });
+    try expectText(&e, "y = 1; y = 2; xx = 3;");
+}
+
+test "replace: the selected match, then on to the next; replace all as one undo step, with groups" {
+    var e = try Editor.init(testing.allocator, "a=1 b=2 c=3");
+    defer e.deinit();
+    const me = Buffer.local;
+    try e.run(me, .{ .find = .{ .query = "(\\w)=(\\d)", .regex = true } });
+    try expectSelected(&e, me, &.{.{ 0, 3 }});
+    try e.run(me, .{ .replace = .{ .with = "$2:$1" } });
+    try expectText(&e, "1:a b=2 c=3");
+    try expectSelected(&e, me, &.{.{ 4, 7 }}); // the next
+    // Not on a match: replace only moves to the next.
+    try e.run(me, .{ .select = .{ .tail = 0, .head = 0 } });
+    try e.run(me, .{ .replace = .{ .with = "!" } });
+    try expectText(&e, "1:a b=2 c=3");
+    try expectSelected(&e, me, &.{.{ 4, 7 }});
+    try e.run(me, .{ .replace_all = .{ .with = "<$0>" } });
+    try expectText(&e, "1:a <b=2> <c=3>");
+    try e.run(me, .{ .undo = .{} });
+    try expectText(&e, "1:a b=2 c=3");
+    // With nothing to find, they do nothing.
+    var plain = try Editor.init(testing.allocator, "abc");
+    defer plain.deinit();
+    try plain.run(me, .{ .find_next = .{} });
+    try plain.run(me, .{ .replace_all = .{ .with = "x" } });
+    try expectText(&plain, "abc");
 }
