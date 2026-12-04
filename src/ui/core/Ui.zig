@@ -74,6 +74,10 @@ waker: Waker,
 theme: Theme = .dark,
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
+/// The fonts widgets draw text with (`Frame.faces`): a fallback chain,
+/// primary first, registered in `glyphs`. Set by the app; widgets draw
+/// no text without them.
+faces: []const Face = &.{},
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
@@ -144,6 +148,8 @@ pub const Frame = struct {
     scopes: std.ArrayList(Id) = .empty,
     /// What the widgets built so far are (`describe`, `beginNode`).
     semantics: Semantics.Tree = .{},
+    /// The fonts widgets draw text with (`Ui.faces`).
+    faces: []const Face = &.{},
 
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
@@ -507,6 +513,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .input = &ui.input,
         .runs = &ui.runs,
         .targets = targets,
+        .faces = ui.faces,
     };
 }
 

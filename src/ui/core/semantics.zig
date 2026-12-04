@@ -43,6 +43,8 @@ pub const Role = enum {
     list,
     list_item,
     image,
+    /// A line between groups of widgets.
+    separator,
 };
 
 /// How a widget is, this frame.

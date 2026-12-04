@@ -37,6 +37,8 @@ pub const Sense = @import("core/input.zig").Sense;
 pub const Interaction = @import("core/input.zig").Interaction;
 /// Rows and columns of boxes: build nodes, `solve`, draw at `rect`.
 pub const layout = @import("core/layout.zig");
+/// Widgets: label, icon, image, separator, spacer (`widgets/widgets.zig`).
+pub const widgets = @import("widgets/widgets.zig");
 /// The semantic tree: what each widget is, says, how it is and where;
 /// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
 pub const semantics = @import("core/semantics.zig");
@@ -146,6 +148,11 @@ test {
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
+    _ = @import("widgets/label.zig");
+    _ = @import("widgets/icon.zig");
+    _ = @import("widgets/image.zig");
+    _ = @import("widgets/separator.zig");
+    _ = @import("widgets/widgets.zig");
     _ = @import("hash_map.zig");
     _ = @import("render/damage.zig");
 }

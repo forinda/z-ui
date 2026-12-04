@@ -11,14 +11,16 @@
 //! so a light theme is the same names with other values. Both presets
 //! keep text readable: WCAG 2.2 contrast of at least 4.5:1 for text (and
 //! the accent: links are text) on the backgrounds it's drawn on, 3:1 for
-//! the caret (checked by the tests below). The palettes are Catppuccin's
+//! the caret and for borders that show a control's edge (WCAG's non-text
+//! contrast; checked by the tests below). The palettes are Catppuccin's
 //! (MIT): Mocha for dark, Latte for light, a few steps adjusted for that
 //! contrast.
 //!
 //! Sizes are logical pixels: the frame's scale turns them into pixels.
 //!
 //! Spec: https://www.w3.org/TR/WCAG22/#contrast-minimum (contrast ratio,
-//! relative luminance); https://catppuccin.com/palette
+//! relative luminance), https://www.w3.org/TR/WCAG22/#non-text-contrast;
+//! https://catppuccin.com/palette
 // ponytail: the app picks dark or light; following the desktop's choice
 // (xdg-desktop-portal's color-scheme setting, over D-Bus) comes with a
 // D-Bus client.
@@ -59,6 +61,9 @@ pub const Theme = struct {
         selection: Color,
         /// Behind selected text in a window that isn't focused.
         selection_unfocused: Color,
+        /// The edges of controls and the lines between groups: a text
+        /// field's outline, an unchecked checkbox, a separator.
+        border: Color,
         /// Scrollbar thumbs, at rest and under the pointer or dragged;
         /// their tracks are transparent.
         scrollbar: Color,
@@ -85,6 +90,7 @@ pub const Theme = struct {
         .caret = .hex(0xf5e0dc),
         .selection = .hex(0x45475a),
         .selection_unfocused = .hex(0x313244),
+        .border = .hex(0x7f849c),
         .scrollbar = .hexa(0x6c708660),
         .scrollbar_hot = .hexa(0x9399b2a0),
     } };
@@ -102,6 +108,7 @@ pub const Theme = struct {
             .caret = .hex(0x4c4f69),
             .selection = .hex(0xccd0da),
             .selection_unfocused = .hex(0xdce0e8),
+            .border = .hex(0x7c7f93),
             .scrollbar = .hexa(0x7c7f9360),
             .scrollbar_hot = .hexa(0x5c5f77a0),
         },
@@ -156,4 +163,12 @@ test "both presets keep text readable on every background it's drawn on" {
         }
     }
     try testing.expect(Theme.dark.scheme == .dark and Theme.light.scheme == .light);
+}
+
+test "both presets draw control edges visibly: borders at 3:1" {
+    for ([_]Theme{ .dark, .light }) |t| {
+        for ([_]Color{ t.colors.background, t.colors.surface }) |back| {
+            try testing.expect(Theme.contrast(t.colors.border, back) >= 3);
+        }
+    }
 }
