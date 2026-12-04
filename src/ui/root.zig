@@ -76,6 +76,8 @@ pub const utf8 = @import("text/utf8.zig");
 pub const grapheme = @import("text/grapheme.zig");
 /// Bidirectional text (UAX #9): embedding levels and visual order.
 pub const bidi = @import("text/bidi.zig");
+/// General categories of code points (UAX #44): `category.of(cp)`.
+pub const category = @import("text/category.zig");
 /// Line break opportunities (UAX #14): where wrapped text may end a line.
 pub const linebreak = @import("text/linebreak.zig");
 /// Linux windowing. Win32 and Cocoa backends join in M6.
@@ -143,6 +145,7 @@ test {
     _ = @import("text/bidi.zig");
     _ = @import("text/linebreak.zig");
     _ = @import("text/case.zig");
+    _ = @import("text/category.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");
