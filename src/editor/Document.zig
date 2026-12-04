@@ -28,12 +28,12 @@ saved: Buffer.Mark,
 /// changes the inode, even with the same size and mtime.
 // ponytail: a same-size write within one mtime tick (FAT's 2 s) on the
 // same inode goes unseen.
-const Disk = struct {
+pub const Disk = struct {
     size: u64,
     mtime: std.Io.Timestamp,
     inode: std.Io.File.INode,
 
-    fn of(stat: std.Io.File.Stat) Disk {
+    pub fn of(stat: std.Io.File.Stat) Disk {
         return .{ .size = stat.size, .mtime = stat.mtime, .inode = stat.inode };
     }
 };

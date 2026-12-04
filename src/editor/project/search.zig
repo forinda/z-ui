@@ -18,6 +18,7 @@
 // and shared with the open documents.
 
 const std = @import("std");
+const Document = @import("../Document.zig");
 const find = @import("../find.zig");
 const Regex = @import("../regex/Regex.zig");
 const Rope = @import("../rope.zig").Rope;
@@ -33,6 +34,8 @@ pub const Options = struct {
     max_file_size: usize = 64 << 20,
     /// Worker threads; 0 for one per CPU.
     threads: usize = 0,
+    /// Tests: workers wait while this is raised (a search held mid-way).
+    hold: ?*const std.atomic.Value(bool) = null,
 };
 
 /// A file open in the editor: searched as its buffer is, not as on disk.
@@ -41,6 +44,17 @@ pub const Open = struct {
     path: []const u8,
     /// A snapshot of the buffer (`Buffer.snapshot`); the search owns it.
     text: Rope,
+    /// How many ops the buffer had then (`Buffer.log`): its version.
+    ops: usize = 0,
+};
+
+/// Which text a file's matches were found in: a replace applies only
+/// to that one (`FileMatches.version`).
+pub const Version = union(enum) {
+    /// An open buffer, after this many ops.
+    buffer: usize,
+    /// The file on disk, as it was then.
+    disk: Document.Disk,
 };
 
 /// One match.
@@ -63,6 +77,8 @@ pub const FileMatches = struct {
     /// Relative to the searched folder; lives as long as the search.
     path: []const u8,
     matches: []const Match,
+    /// The text they were found in.
+    version: Version,
 };
 
 /// Most bytes of context kept per match.
@@ -123,7 +139,7 @@ pub const Search = struct {
         s.opts.walk.include = try dupeAll(a, opts.walk.include);
         s.opts.walk.exclude = try dupeAll(a, opts.walk.exclude);
         s.open = try a.alloc(Open, open.len);
-        for (open, s.open) |o, *mine| mine.* = .{ .path = try a.dupe(u8, o.path), .text = o.text };
+        for (open, s.open) |o, *mine| mine.* = .{ .path = try a.dupe(u8, o.path), .text = o.text, .ops = o.ops };
         owned = false;
         errdefer for (s.open) |*o| o.text.deinit();
         s.thread = try std.Thread.spawn(.{}, run, .{s});
@@ -216,16 +232,19 @@ pub const Search = struct {
         }
         var m = Regex.Matcher.init(s.gpa, &s.re, .{ .captures = false, .stop = &s.quit }) catch return;
         defer m.deinit();
+        if (s.opts.hold) |h| while (h.load(.monotonic) and !s.quit.load(.monotonic)) {
+            s.io.sleep(.fromMilliseconds(1), .awake) catch break;
+        };
         while (!s.quit.load(.monotonic)) {
             const k = s.next_file.fetchAdd(1, .monotonic);
             if (k >= s.files.len) break;
             const path = s.files[k];
             defer _ = s.searched.fetchAdd(1, .monotonic);
-            const found = s.searchFile(arena.allocator(), &m, dir, path) catch continue;
+            const found, const version = s.searchFile(arena.allocator(), &m, dir, path) catch continue;
             if (found.len == 0) continue;
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
-            s.pending.append(s.gpa, .{ .path = path, .matches = found }) catch continue;
+            s.pending.append(s.gpa, .{ .path = path, .matches = found, .version = version }) catch continue;
             const now: std.Io.Timestamp = .now(s.io, .awake);
             if (s.woke == null or s.woke.?.durationTo(now).toMilliseconds() >= wake_ms) {
                 s.woke = now;
@@ -239,12 +258,20 @@ pub const Search = struct {
         try s.kept_arenas.append(s.gpa, arena.*);
     }
 
-    fn searchFile(s: *Search, a: std.mem.Allocator, m: *Regex.Matcher, dir: std.Io.Dir, path: []const u8) ![]const Match {
-        for (s.open) |*o| if (std.mem.eql(u8, o.path, path)) return s.searchIn(a, m, &o.text);
-        const data = dir.readFileAlloc(s.io, path, s.gpa, .limited(s.opts.max_file_size)) catch return &.{};
+    /// `path`'s matches and the version of it searched; none when it
+    /// can't be read.
+    fn searchFile(s: *Search, a: std.mem.Allocator, m: *Regex.Matcher, dir: std.Io.Dir, path: []const u8) !struct { []const Match, Version } {
+        for (s.open) |*o| if (std.mem.eql(u8, o.path, path)) return .{ try s.searchIn(a, m, &o.text), .{ .buffer = o.ops } };
+        // Stat and read through one handle: the version is the text's.
+        const file = dir.openFile(s.io, path, .{}) catch return .{ &.{}, .{ .buffer = 0 } }; // no matches: no version needed
+        defer file.close(s.io);
+        const stat = file.stat(s.io) catch return .{ &.{}, .{ .buffer = 0 } }; // no matches: no version needed
+        if (stat.size > s.opts.max_file_size) return .{ &.{}, .{ .buffer = 0 } }; // no matches: no version needed
+        const data = try s.gpa.alloc(u8, @intCast(stat.size));
         defer s.gpa.free(data);
-        const bytes: input.Bytes = .{ .bytes = data };
-        return s.searchIn(a, m, &bytes);
+        const n = file.readPositionalAll(s.io, data, 0) catch return .{ &.{}, .{ .buffer = 0 } }; // no matches: no version needed
+        const bytes: input.Bytes = .{ .bytes = data[0..n] };
+        return .{ try s.searchIn(a, m, &bytes), .{ .disk = .of(stat) } };
     }
 
     fn searchIn(s: *Search, a: std.mem.Allocator, m: *Regex.Matcher, hay: anytype) ![]const Match {
@@ -473,4 +500,22 @@ test "the options are the search's own: the caller's slices may go once it start
     }
     try testing.expectEqual(1, all.items.len);
     try testing.expectEqualStrings("b.zig", all.items[0].path);
+}
+
+test "each file's matches say which version was searched: the buffer's ops, or the file on disk" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try write(tmp.dir, "a.txt", "cat\n");
+    try write(tmp.dir, "b.txt", "a cat\n");
+    var buf: [128]u8 = undefined;
+    var all: std.ArrayList(FileMatches) = .empty;
+    defer all.deinit(testing.allocator);
+    var waits: Waits = .{};
+    const edited = try Rope.init(testing.allocator, "cat cat\n");
+    const s = try searchAll(try tmpPath(&tmp, &buf), .{ .query = .{ .pattern = "cat" } }, &.{.{ .path = "a.txt", .text = edited, .ops = 7 }}, &all, &waits);
+    defer s.stop();
+    try testing.expectEqual(2, all.items.len);
+    try testing.expectEqual(Version{ .buffer = 7 }, all.items[0].version);
+    const stat = try tmp.dir.statFile(testing.io, "b.txt", .{});
+    try testing.expectEqual(Version{ .disk = .of(stat) }, all.items[1].version);
 }

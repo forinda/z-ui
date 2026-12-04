@@ -67,9 +67,15 @@ pub const Files = struct {
         fs.list.deinit(fs.gpa);
     }
 
+    /// `path`, if it's open.
+    pub fn find(fs: *const Files, path: []const u8) ?*Open {
+        for (fs.list.items) |o| if (std.mem.eql(u8, clean(o.doc.path), clean(path))) return o;
+        return null;
+    }
+
     /// `path` open: the one already open, else opened now.
     pub fn open(fs: *Files, path: []const u8) !*Open {
-        for (fs.list.items) |o| if (std.mem.eql(u8, clean(o.doc.path), clean(path))) return o;
+        if (fs.find(path)) |o| return o;
         try fs.list.ensureUnusedCapacity(fs.gpa, 1);
         const o = try fs.gpa.create(Open);
         errdefer fs.gpa.destroy(o);

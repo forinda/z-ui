@@ -9,11 +9,18 @@
 //! the match in the accent color). Typing searches again (the search in
 //! flight stops: `project/search.zig`); Up and Down in the query move
 //! through the matches, Enter opens the selected one, as a press on it
-//! does. Agents run the same search with the `search_project` command
-//! and read it with `project_results`.
+//! does. A replacement typed below the query shows in every row (the
+//! match, then what takes its place); Replace all (or Ctrl+Alt+Enter)
+//! applies it to the files listed (`project/replace.zig`), each in one
+//! undo step. Agents run the same search with the `search_project`
+//! command, read it with `project_results`, replace with
+//! `replace_project`.
 // ponytail: results are sorted by path as they come in, so the rows
 // below the selection move while a search runs; a stable order (the
-// walk's) would keep them still.
+// walk's) would keep them still. The preview fills a template's groups
+// from the match's line alone: a pattern looking past the line (`\n`,
+// `$` before a line end) may preview differently from what replacing
+// writes.
 
 const std = @import("std");
 const zui = @import("zui");
@@ -23,6 +30,8 @@ const Search = search.Search;
 const find = @import("find.zig");
 const Rope = @import("rope.zig").Rope;
 const View = @import("view.zig").View;
+const replace = @import("project/replace.zig");
+const Regex = @import("regex/Regex.zig");
 
 pub const ProjectPanel = struct {
     open: bool = false,
@@ -45,9 +54,20 @@ pub const ProjectPanel = struct {
     invalid: bool = false,
     /// The selected row (files and matches, as listed).
     selected: usize = 0,
+    /// Tests: searches wait while it's raised (`search.Options.hold`).
+    hold: ?*const std.atomic.Value(bool) = null,
+    /// What replaces each match.
+    with: std.ArrayList(u8) = .empty,
+    /// What the last replace did, for the status line ("" for none).
+    note: []const u8 = "",
+    note_buf: [160]u8 = undefined,
 
     const query_src = srcHere();
     fn srcHere() std.builtin.SourceLocation {
+        return @src();
+    }
+    const with_src = withHere();
+    fn withHere() std.builtin.SourceLocation {
         return @src();
     }
 
@@ -59,6 +79,7 @@ pub const ProjectPanel = struct {
         p.stop(gpa);
         p.query.deinit(gpa);
         p.files.deinit(gpa);
+        p.with.deinit(gpa);
     }
 
     /// Closes the panel, stopping its search; the fields stay, and
@@ -88,6 +109,7 @@ pub const ProjectPanel = struct {
         const gpa = v.editor.gpa;
         p.stop(gpa);
         p.invalid = false;
+        p.note = "";
         if (p.query.items.len == 0) return;
         const bg = p.background orelse return;
         var include: std.ArrayList([]const u8) = .empty;
@@ -100,16 +122,26 @@ pub const ProjectPanel = struct {
                 if (g.len > 1) try exclude.append(gpa, g[1..]);
             } else try include.append(gpa, g);
         }
-        var open: [1]search.Open = undefined;
-        var n: usize = 0;
-        if (v.document) |d| if (relative(p.root, d.path)) |rel| {
-            open[0] = .{ .path = rel, .text = v.editor.buffer.snapshot() };
-            n = 1;
+        // Open files are searched as their buffers are.
+        var open: std.ArrayList(search.Open) = .empty;
+        defer open.deinit(gpa);
+        errdefer for (open.items) |*o| o.text.deinit();
+        if (v.files) |fs| {
+            for (fs.list.items) |o| if (relative(p.root, o.doc.path)) |rel| try open.append(gpa, .{
+                .path = rel,
+                .text = o.doc.editor.buffer.snapshot(),
+                .ops = o.doc.editor.buffer.log.items.len,
+            });
+        } else if (v.document) |d| if (relative(p.root, d.path)) |rel| {
+            try open.append(gpa, .{ .path = rel, .text = v.editor.buffer.snapshot(), .ops = v.editor.buffer.log.items.len });
         };
+        const buffers = try open.toOwnedSlice(gpa); // the search frees their texts, even on failure
+        defer gpa.free(buffers);
         p.search = Search.start(gpa, bg.io, p.root, .{
             .query = .{ .pattern = p.query.items, .regex = p.regex, .case_sensitive = p.case_sensitive, .whole_word = p.whole_word },
             .walk = .{ .include = include.items, .exclude = exclude.items },
-        }, open[0..n], bg.wake) catch |e| switch (e) {
+            .hold = p.hold,
+        }, buffers, bg.wake) catch |e| switch (e) {
             error.InvalidPattern => {
                 p.invalid = true;
                 return;
@@ -169,13 +201,25 @@ pub const ProjectPanel = struct {
         }
 
         // Keys in the query: Up, Down and Enter are the results'.
+        // Ctrl+Alt+Enter, there or in the replacement, replaces all.
+        const with_id = f.id(with_src, 0);
         var move: isize = 0;
         var enter = false;
-        for (f.events, 0..) |e, k| if (e == .key and e.key.pressed and k < f.targets.len and f.targets[k] == query_id) {
+        var replace_all = false;
+        for (f.events, 0..) |e, k| if (e == .key and e.key.pressed and k < f.targets.len and (f.targets[k] == query_id or f.targets[k] == with_id)) {
+            const in_query = f.targets[k] == query_id;
             switch (e.key.key) {
-                .down => move += 1,
-                .up => move -= 1,
-                .enter => enter = !e.key.repeat,
+                .down => if (in_query) {
+                    move += 1;
+                },
+                .up => if (in_query) {
+                    move -= 1;
+                },
+                .enter => if (e.key.mods.ctrl and e.key.mods.alt) {
+                    replace_all = !e.key.repeat;
+                } else if (in_query) {
+                    enter = !e.key.repeat;
+                },
                 else => {},
             }
         };
@@ -203,8 +247,17 @@ pub const ProjectPanel = struct {
         if (again) try p.restart(v);
         try p.poll(gpa);
 
-        // The status line, then the results.
-        const row2 = row1 + ch + gap;
+        // The replacement, then the status line, then the results.
+        const row_r = row1 + ch + gap;
+        const button_w = @round(110 * s);
+        const with_w = @max(0, field_w);
+        _ = try w.textInput(f, with_src, .{ .x = rect.x + gap, .y = row_r, .w = with_w, .h = ch }, gpa, &p.with, .{ .placeholder = "Replace", .label = "replace with" });
+        if (try w.button(f, @src(), .{ .x = rect.x + 2 * gap + with_w, .y = row_r, .w = button_w, .h = ch }, "Replace all", .{})) replace_all = true;
+        if (replace_all) {
+            _ = try p.replaceAll(v, f.arena);
+            f.focus(query_id);
+        }
+        const row2 = row_r + ch + gap;
         var buf: [128]u8 = undefined;
         const said = p.status(&buf);
         try w.label(f, .{ .x = rect.x + gap, .y = row2, .w = @max(0, rect.w - 2 * gap), .h = ch }, said, .{ .color = if (p.invalid) c.accent else c.text_muted, .size = f.theme.text.small });
@@ -239,12 +292,14 @@ pub const ProjectPanel = struct {
             const at = p.row(r.index) orelse continue;
             const fm = p.results.items[at.file];
             const inner: zui.DrawList.Rect = .{ .x = r.rect.x + pad, .y = r.rect.y, .w = @max(0, r.rect.w - 2 * pad), .h = r.rect.h };
-            if (at.match) |mi| {
-                const m = fm.matches[mi];
-                const text = try std.fmt.allocPrint(f.arena, "{d}: {s}", .{ m.line + 1, m.context });
-                const lead: u32 = @intCast(text.len - m.context.len);
-                const hl = [_]zui.run.Colored{.{ .start = lead + @as(u32, @intCast(m.context_start)), .end = lead + @as(u32, @intCast(m.context_end)), .color = c.accent }};
-                try w.label(f, .{ .x = inner.x + pad, .y = inner.y, .w = @max(0, inner.w - pad), .h = inner.h }, text, .{ .highlight = try f.arena.dupe(zui.run.Colored, &hl) });
+            if (at.match != null) {
+                // The match in the accent color; with a replacement, the
+                // match muted and the replacement after it.
+                const t = (try p.rowText(f.arena, r.index)).?;
+                const hl = try f.arena.alloc(zui.run.Colored, 2);
+                hl[0] = .{ .start = @intCast(t.old.start), .end = @intCast(t.old.end), .color = if (p.with.items.len > 0) c.text_muted else c.accent };
+                hl[1] = .{ .start = @intCast(t.new.start), .end = @intCast(t.new.end), .color = c.accent };
+                try w.label(f, .{ .x = inner.x + pad, .y = inner.y, .w = @max(0, inner.w - pad), .h = inner.h }, t.text, .{ .highlight = hl });
             } else {
                 const text = try std.fmt.allocPrint(f.arena, "{s}  ({d})", .{ fm.path, fm.matches.len });
                 try w.label(f, inner, text, .{ .color = c.text_muted });
@@ -258,6 +313,62 @@ pub const ProjectPanel = struct {
         return null;
     }
 
+    pub const Span = struct { start: usize, end: usize };
+
+    /// Row `k`'s text when it's a match: its line number and context,
+    /// with the replacement (if any) right after the match; where the
+    /// match (`old`) and the replacement (`new`) are in it.
+    pub fn rowText(p: *const ProjectPanel, arena: std.mem.Allocator, k: usize) !?struct { text: []const u8, old: Span, new: Span } {
+        const at = p.row(k) orelse return null;
+        const m = p.results.items[at.file].matches[at.match orelse return null];
+        const new = try p.preview(arena, m);
+        const text = try std.fmt.allocPrint(arena, "{d}: {s}{s}{s}", .{ m.line + 1, m.context[0..m.context_end], new, m.context[m.context_end..] });
+        const lead = text.len - m.context.len - new.len;
+        const old: Span = .{ .start = lead + m.context_start, .end = lead + m.context_end };
+        return .{ .text = text, .old = old, .new = .{ .start = old.end, .end = old.end + new.len } };
+    }
+
+    /// What replaces `m`: the template, its groups filled from the
+    /// match in its line.
+    fn preview(p: *const ProjectPanel, arena: std.mem.Allocator, m: search.Match) ![]const u8 {
+        const template = p.with.items;
+        if (std.mem.indexOfScalar(u8, template, '$') == null) return template;
+        const s = p.search orelse return template;
+        var line = try Rope.init(arena, m.context);
+        defer line.deinit();
+        var matcher = try Regex.Matcher.init(arena, &s.re, .{});
+        defer matcher.deinit();
+        var it = matcher.iterator(&line, m.context_start);
+        const span = (try it.next()) orelse return template;
+        if (span.start != m.context_start) return template;
+        return find.expand(arena, template, &s.re, &matcher, &line);
+    }
+
+    /// Replaces every match listed (the search must be done), then
+    /// searches again; what happened goes in `note` (and is returned,
+    /// in `arena`). Null when there was nothing to replace or no files
+    /// to do it in.
+    pub fn replaceAll(p: *ProjectPanel, v: *View, arena: std.mem.Allocator) !?replace.Outcome {
+        const s = p.search orelse return null;
+        const fs = v.files orelse return null;
+        if (!p.progress.done) {
+            p.note = "Wait for the search to finish";
+            return null;
+        }
+        const out = try replace.apply(arena, fs, p.root, &s.re, p.with.items, p.results.items, @import("Buffer.zig").local);
+        try p.restart(v);
+        p.note = noteFor(&p.note_buf, out);
+        return out;
+    }
+
+    fn noteFor(buf: []u8, out: replace.Outcome) []const u8 {
+        var b: std.Io.Writer = .fixed(buf);
+        b.print("Replaced {d} {s} in {d} {s}", .{ out.replaced, if (out.replaced == 1) "match" else "matches", out.files, if (out.files == 1) "file" else "files" }) catch return b.buffered();
+        if (out.refused.len > 0) b.print("; {d} changed since the search, left alone", .{out.refused.len}) catch return b.buffered();
+        if (out.unsaved.len > 0) b.print("; {d} not saved (see the log)", .{out.unsaved.len}) catch return b.buffered();
+        return b.buffered();
+    }
+
     fn choice(p: *const ProjectPanel, k: usize) ?Choice {
         const at = p.row(k) orelse return null;
         const fm = p.results.items[at.file];
@@ -268,6 +379,7 @@ pub const ProjectPanel = struct {
     /// "12 matches in 3 files", with how far the search is.
     fn status(p: *const ProjectPanel, buf: []u8) []const u8 {
         if (p.invalid) return "Not a valid regular expression";
+        if (p.note.len > 0) return p.note;
         if (p.search == null) return if (p.query.items.len == 0) "Type to search every file in the folder" else "";
         var matches: usize = 0;
         for (p.results.items) |fm| matches += fm.matches.len;

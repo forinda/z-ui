@@ -224,6 +224,7 @@ pub fn main(init: std.process.Init) !void {
     try view.show(&opened.doc.editor, &opened.doc, opened.syntax());
     // Project search (Ctrl+Shift+F) in the working folder, on threads.
     view.project.background = .{ .io = io, .wake = wake };
+    view.files = &files;
 
     var socket_buf: [108]u8 = undefined;
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
@@ -341,7 +342,8 @@ const App = struct {
             error.UnknownCommand => "no such command (list_commands lists them)",
             error.BadArguments => "arguments that don't fit the command (list_commands has their schema)",
             error.NotSaved => "not saved (see swala's log)",
-            error.NotStarted => "the search couldn't start (see swala's log)",
+            error.NotStarted => "the search or replace couldn't run (see swala's log)",
+            error.Busy => "the search is still running (project_results says when it's done)",
             error.Conflict => "someone else changed that text since; skipped",
             error.OutOfMemory => "out of memory",
             else => "the command failed",
@@ -478,6 +480,7 @@ test {
     _ = @import("project/ignore.zig");
     _ = @import("project/walk.zig");
     _ = @import("project/search.zig");
+    _ = @import("project/replace.zig");
     _ = @import("syntax/tree_sitter.zig");
     _ = @import("syntax/Syntax.zig");
     _ = @import("syntax/Background.zig");

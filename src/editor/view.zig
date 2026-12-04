@@ -57,6 +57,9 @@ pub const View = struct {
     palette_return: zui.Id = .none,
     /// Project search, below the text (Ctrl+Shift+F).
     project: ProjectPanel = .{},
+    /// The files open (main's): searched as buffers, and where a
+    /// project replace makes its edits. Null: only `document`.
+    files: ?*@import("files.zig").Files = null,
     /// Opens another file (a project search result): true when it's
     /// open, in this view's editor. Unset, only the file shown opens.
     open_file: ?struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, path: []const u8) bool } = null,
@@ -2792,6 +2795,9 @@ const ProjectFixture = struct {
     tmp: std.testing.TmpDir,
     root_buf: [128]u8 = undefined,
     opened: std.ArrayList(u8) = .empty,
+    config: @import("config.zig").Config = undefined,
+    set: highlight.Set = undefined,
+    files: ?@import("files.zig").Files = null,
 
     fn init(p: *ProjectFixture, h: *Harness) !void {
         p.* = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }) };
@@ -2816,7 +2822,24 @@ const ProjectFixture = struct {
 
     fn deinit(p: *ProjectFixture) void {
         p.opened.deinit(std.testing.allocator);
+        if (p.files) |*fs| {
+            fs.deinit();
+            p.set.deinit();
+            p.config.deinit();
+        }
         p.tmp.cleanup();
+    }
+
+    /// Replacing needs the files open as documents: the view gets them.
+    fn withFiles(p: *ProjectFixture, h: *Harness) !void {
+        p.config = try .parse(std.testing.allocator, "{}", "config.json");
+        p.set = .init(std.testing.allocator, &@import("theme.zig").Theme.dark);
+        p.files = .{ .gpa = std.testing.allocator, .io = std.testing.io, .dir = std.Io.Dir.cwd(), .wake = h.view.project.background.?.wake, .config = &p.config, .set = &p.set };
+        h.view.files = &p.files.?;
+    }
+
+    fn read(p: *ProjectFixture, path: []const u8) ![]u8 {
+        return p.tmp.dir.readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 20));
     }
 
     /// Frames until the search is done.
@@ -2901,4 +2924,89 @@ test "show puts another editor in the view: its text, its selections" {
     h.w.inject(.{ .text = .init("x") });
     try h.frame();
     try expectContents(&h, "xsecond");
+}
+
+test "Ctrl+Alt+Enter in the panel replaces every match it lists; each row previews its change first" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    try p.withFiles(&h);
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    try ProjectFixture.settle(&h);
+    try h.view.project.with.appendSlice(std.testing.allocator, "lion");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const row = (try h.view.project.rowText(arena.allocator(), 1)).?; // a.txt's match
+    try std.testing.expectEqualStrings("2: two catlion", row.text);
+    try std.testing.expectEqualStrings("cat", row.text[row.old.start..row.old.end]);
+    try std.testing.expectEqualStrings("lion", row.text[row.new.start..row.new.end]);
+    h.key(.enter, .{ .ctrl = true, .alt = true });
+    try h.frame();
+    const a = try p.read("a.txt");
+    defer std.testing.allocator.free(a);
+    try std.testing.expectEqualStrings("one\ntwo lion\n", a);
+    const b = try p.read("src/b.zig");
+    defer std.testing.allocator.free(b);
+    try std.testing.expectEqualStrings("const lion = 1;\n", b);
+    try std.testing.expectEqualStrings("Replaced 2 matches in 2 files", h.view.project.note);
+}
+
+test "replace_project: the same for agents, after the search is done" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = @import("commands.zig").run;
+    const parse = struct {
+        fn f(al: std.mem.Allocator, json: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, al, json, .{});
+        }
+    }.f;
+    // Nothing searched yet.
+    try std.testing.expectError(error.BadArguments, run(&h.view, a, Buffer.local, "replace_project", try parse(a, "{\"with\": \"x\"}")));
+    try p.withFiles(&h);
+    _ = try run(&h.view, a, Buffer.local, "search_project", try parse(a, "{\"query\": \"cat\"}"));
+    try ProjectFixture.settle(&h);
+    try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "changed cat\n" }); // since the search
+    const json = (try run(&h.view, a, Buffer.local, "replace_project", try parse(a, "{\"with\": \"dog\"}"))).?;
+    try std.testing.expectEqualStrings("{\"files\":1,\"replaced\":1,\"refused\":[\"a.txt\"],\"unsaved\":[]}", json);
+    const b = try p.read("src/b.zig");
+    defer std.testing.allocator.free(b);
+    try std.testing.expectEqualStrings("const dog = 1;\n", b);
+}
+
+test "frames keep coming while a search over a big tree runs; results stream in" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    try p.tmp.dir.createDirPath(std.testing.io, "big");
+    for (0..2000) |i| {
+        var name: [32]u8 = undefined;
+        try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.bufPrint(&name, "big/f{d}.txt", .{i}), .data = "a cat here\n" });
+    }
+    var hold: std.atomic.Value(bool) = .init(true);
+    h.view.project.hold = &hold;
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("cat") });
+    // The workers wait: every frame still returns, the search not done.
+    for (0..5) |_| try h.frame();
+    try std.testing.expect(!h.view.project.progress.done);
+    hold.store(false, .monotonic);
+    try ProjectFixture.settle(&h);
+    var n: usize = 0;
+    for (h.view.project.results.items) |fm| n += fm.matches.len;
+    try std.testing.expectEqual(2002, n); // big/ and the fixture's two
 }
