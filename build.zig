@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
 }
 
 /// The apps in examples/, by file name.
-const example_names = [_][]const u8{"hello"};
+const example_names = [_][]const u8{ "hello", "todo", "widgets" };
 
 /// tree-sitter (vendor/tree-sitter, MIT): the one third-party dependency,
 /// for swala only (#251). zui never links it, nor libc. The runtime is
