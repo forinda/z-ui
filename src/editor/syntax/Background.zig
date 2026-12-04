@@ -77,6 +77,10 @@ syntax: ?Syntax = null,
 inflight: std.ArrayList(Buffer.Op) = .empty,
 /// The log length `inflight` ends at.
 inflight_end: usize = 0,
+/// A publication was lost (allocation failure, or text past 4 GiB): the
+/// next one reports the whole text, since ranges reported before can't
+/// be moved through what was lost. The worker's.
+lost: bool = false,
 /// Parsing (`waitIdle`). Under `mutex`.
 busy: bool = false,
 idle: Io.Condition = .init,
@@ -190,10 +194,12 @@ fn run(bg: *Background) void {
         if (dropped or !moved) {
             // Edits lost to allocation failure: the tree can't follow
             // them; parse the whole text.
-            bg.inflight.clearRetainingCapacity();
             if (bg.syntax) |*s| s.deinit();
             bg.syntax = null;
+            bg.lost = true;
         }
+        // Without a tree the whole text is parsed: edits don't matter.
+        if (bg.syntax == null) bg.inflight.clearRetainingCapacity();
         const pr: ts.Parser.Progress = .{ .ctx = bg, .call = progress };
         var changed: []ts.Range = undefined;
         if (bg.syntax) |*s| {
@@ -207,15 +213,16 @@ fn run(bg: *Background) void {
                     // now on, ops or not, until it fits.
                     log.warn("not parsed: past 4 GiB", .{});
                     bg.inflight.clearRetainingCapacity();
+                    bg.lost = true;
                     continue;
                 },
                 error.OutOfMemory => {
                     // The tree can't follow ops it won't see: start over
                     // with the next text.
                     log.warn("not parsed: out of memory", .{});
-                    bg.inflight.clearRetainingCapacity();
                     s.deinit();
                     bg.syntax = null;
+                    bg.lost = true;
                     continue;
                 },
             };
@@ -230,12 +237,16 @@ fn run(bg: *Background) void {
             };
             changed = bg.gpa.dupe(ts.Range, &.{.{ .start = 0, .end = bg.syntax.?.text.len() }}) catch {
                 log.warn("not published: out of memory", .{});
+                bg.lost = true;
                 continue;
             };
         }
         const applied = bg.inflight.items;
         defer bg.inflight.clearRetainingCapacity();
-        bg.publish(changed, applied, end) catch log.warn("not published: out of memory", .{});
+        bg.publish(changed, applied, end) catch {
+            log.warn("not published: out of memory", .{});
+            bg.lost = true;
+        };
     }
 }
 
@@ -247,6 +258,14 @@ fn publish(bg: *Background, changed: []ts.Range, applied: []const Buffer.Op, end
     defer bg.gpa.free(changed);
     bg.mutex.lockUncancelable(bg.io);
     defer bg.mutex.unlock(bg.io);
+    if (bg.lost) {
+        // Everything, in place of what was reported before.
+        const all = try bg.gpa.dupe(ts.Range, &.{.{ .start = 0, .end = bg.syntax.?.text.len() }});
+        if (bg.published) |*p| p.deinit(bg.gpa);
+        bg.published = .{ .tree = bg.syntax.?.tree.copy(), .changed = all, .ops = end };
+        bg.lost = false;
+        return;
+    }
     const old: []ts.Range = if (bg.published) |p| p.changed else &.{};
     const both = try bg.gpa.alloc(ts.Range, old.len + changed.len);
     defer bg.gpa.free(both);
@@ -301,7 +320,11 @@ test "a document is parsed away from the UI thread, and each edit after" {
     defer first.deinit(gpa);
     try expectFreshTree(&b, &first.tree);
     try testing.expectEqualSlices(ts.Range, &.{.{ .start = 0, .end = 6 }}, first.changed);
-    try testing.expect(woken.load(.monotonic) >= 1);
+    // `done` comes after the publication is let go: wait for it.
+    for (0..5000) |_| {
+        if (woken.load(.monotonic) >= 1) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
 
     try b.edit(Buffer.local, &.{.{ .from = 5, .to = 5, .text = ", true" }});
     bg.submit(&b);
@@ -339,6 +362,9 @@ test "typing during a slow parse never waits, cancels it, and ends with the tree
     var hold: Hold = .{};
     const bg = try Background.startWith(gpa, testing.io, .json(), &b, null, .{ .ctx = &hold, .call = Hold.call });
     defer bg.stop();
+    // Let go before stopping (defers run last first), also when an
+    // expectation below fails: the worker would wait for it forever.
+    defer hold.release.set(testing.io);
     // The first parse is held mid-way: typing goes on regardless.
     hold.started.waitUncancelable(testing.io);
     for (0..50) |i| {
