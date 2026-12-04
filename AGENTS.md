@@ -30,7 +30,7 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 
 | Path | What |
 |---|---|
-| `build.zig` | module `zui` (`src/ui/root.zig`, exported to package consumers) and executable `swala` (`src/editor/main.zig`) |
+| `build.zig` | module `zui` (`src/ui/root.zig`, exported to package consumers) and executable `swala` (`src/editor/main.zig`, with tree-sitter from `vendor/` and libc: `addTreeSitter`) |
 | `src/ui/root.zig` | zui's public surface; its `test {}` block pulls in every file's tests |
 | `src/ui/platform/wayland/wire.zig` | wire format: `Writer` (encode), `Reader` (decode), `Header`, `Fixed` |
 | `src/ui/platform/wayland/Connection.zig` | socket path, connect, `request` (tuple args), `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
@@ -88,7 +88,9 @@ Run `zig fmt --check src tools build.zig` and `zig build test` before calling wo
 | `tools/gen_fold.zig` | regenerates `src/editor/regex/fold_tables.zig` from the UCD's `CaseFolding.txt` (statuses C and S; URL in its header) |
 | `tools/gen_linebreak.zig` | regenerates `text/linebreak_tables.zig` from the UCD's `LineBreak.txt`, `EastAsianWidth.txt`, `emoji-data.txt` and `UnicodeData.txt` (URLs in its header) |
 | `src/editor/regex/` | swala's regex engine, a search linear in the text (iterating every match can be quadratic: `ponytail:` in `Regex.zig`): `syntax.zig` (parser: Perl classes, `\p{..}`, groups, lazy and counted repetition, flags `imsx`; backreferences and lookaround refused with an error naming them; bounded), `class.zig` (code point sets, case closing by simple case folding, orbits in `fold_tables.zig`), `compile.zig` (Thompson program), `pike.zig` (Pike VM with captures, explicit stack), `literals.zig` (prefix prefilter, required literal), `input.zig` (haystacks in pieces: `Bytes`, `Pieces`, a rope; UTF-8 across pieces), `Regex.zig` (`compile`, `Matcher.find`/`group`/`iterator`; tests: a span table also run over 1-byte pieces, random patterns checked against a backtracking reference) |
+| `src/editor/syntax/` | syntax trees: `tree_sitter.zig` (the vendored C runtime's API as `c`, translated from `api.h` by `build.zig`; grammars compiled in: JSON; the Zig binding comes with #252) |
 | `src/editor/` | swala (`main.zig`; `log.zig`: `SWALA_LOG` filter and log lines; `lines.zig`: lines of the rope by number or estimate, visible lines and columns for drawing only what shows; `rope.zig`: immutable balanced tree over owned or mapped (`mmap`) text, newlines counted in the background (a `Done` callback when finished), snapshots, `save` via temp file + rename; `mapped.zig`: file mappings that survive other programs truncating the file (SIGBUS handler maps zeros over the fault); `Buffer.zig`: edits as operations (author, replica, Lamport clock), anchors, undo/redo per author; `selection.zig`: cursors and selections, multi-cursor, moves by grapheme and column, typing as one undo step; `Editor.zig`: headless core, per-author selections, named `Command`s, JSON for agents; `Document.zig`: an Editor over a file, save (refuses files changed on disk), modified state via `Buffer.mark`; `keymap.zig`: key strokes and chords bound to actions (commands, save), `Keymap.default`; `view.zig`: the window's view of the Editor: lines, carets, selections, keys and clicks as commands; lines with right-to-left text laid out whole (one run, tab stops kept) and hit-tested with `zui.hit`); leaves for its own repo once ready |
+| `vendor/` | third-party code swala builds from source (tree-sitter's runtime, grammars); `README.md` lists versions, licenses and how to update; never imported by zui |
 | `docs/` | `README.md` (points to the website, where the docs live), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
@@ -97,7 +99,9 @@ widgets. Each lives under `src/ui/<layer>/`.
 
 ## Rules
 
-- **From scratch.** No third-party dependencies. The only planned exception is tree-sitter (swala, later). Linking
+- **From scratch.** No third-party dependencies. The one exception is tree-sitter, for swala only (decided in #251):
+  its C runtime and grammars are vendored in `vendor/` (see its README) and built by `build.zig`, which links libc
+  into swala and nothing else. zui stays dependency-free and libc-free. Linking
   OS-provided interfaces (syscalls, Win32, Cocoa) is fine; C libraries that do the work for us (libwayland, xkbcommon,
   FreeType, HarfBuzz, SDL) are not. Adding any dependency is a deliberate change discussed in an issue first.
 - **zui never imports swala.** Nothing under `src/ui/` imports `src/editor/`. swala moves to its own repo and depends

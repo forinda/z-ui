@@ -27,6 +27,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     editor.root_module.addOptions("build_options", options);
+    addTreeSitter(b, editor.root_module, target, optimize);
     b.installArtifact(editor);
 
     const run = b.addRunArtifact(editor);
@@ -66,4 +67,30 @@ pub fn build(b: *std.Build) void {
         run_tests.setCwd(b.path("."));
         test_step.dependOn(&run_tests.step);
     }
+}
+
+/// tree-sitter (vendor/tree-sitter, MIT): the one third-party dependency,
+/// for swala only (#251). zui never links it, nor libc. The runtime is
+/// its amalgamation `lib.c`, wasm off; grammars are their generated
+/// `parser.c`. Its C API comes in as the `tree_sitter_c` module.
+fn addTreeSitter(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) void {
+    m.link_libc = true;
+    const flags: []const []const u8 = &.{ "-std=c11", "-fvisibility=hidden" };
+    m.addIncludePath(b.path("vendor/tree-sitter/lib/include"));
+    m.addIncludePath(b.path("vendor/tree-sitter/lib/src"));
+    // As upstream's build.zig: the POSIX and BSD declarations it uses
+    // (le16toh, fdopen).
+    m.addCMacro("_POSIX_C_SOURCE", "200112L");
+    m.addCMacro("_DEFAULT_SOURCE", "");
+    m.addCMacro("_BSD_SOURCE", "");
+    m.addCMacro("_DARWIN_C_SOURCE", "");
+    m.addCSourceFile(.{ .file = b.path("vendor/tree-sitter/lib/src/lib.c"), .flags = flags });
+    for ([_][]const u8{"vendor/tree-sitter-json/src/parser.c"}) |grammar|
+        m.addCSourceFile(.{ .file = b.path(grammar), .flags = flags });
+    const api = b.addTranslateC(.{
+        .root_source_file = b.path("vendor/tree-sitter/lib/include/tree_sitter/api.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    m.addImport("tree_sitter_c", api.createModule());
 }

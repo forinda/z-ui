@@ -135,4 +135,5 @@ test {
     _ = @import("regex/pike.zig");
     _ = @import("regex/literals.zig");
     _ = @import("regex/Regex.zig");
+    _ = @import("syntax/tree_sitter.zig");
 }
