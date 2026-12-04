@@ -26,6 +26,7 @@
 // for swala to hold more than one document.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const Buffer = @import("Buffer.zig");
@@ -76,14 +77,14 @@ pub fn handle(arena: std.mem.Allocator, h: Handler, line: []const u8) error{OutO
         return try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"result\":{s}}}", .{ std.json.fmt(i, .{}), h.list });
     }
     if (std.mem.eql(u8, method.string, "run_command")) {
-        const p = params orelse return try failure(arena, id orelse .null, -32602, "params: {name, args?, author?}");
-        if (p != .object) return try failure(arena, id orelse .null, -32602, "params: {name, args?, author?}");
+        const p = params orelse return try failure(arena, id orelse return null, -32602, "params: {name, args?, author?}");
+        if (p != .object) return try failure(arena, id orelse return null, -32602, "params: {name, args?, author?}");
         const name = p.object.get("name") orelse .null;
-        if (name != .string) return try failure(arena, id orelse .null, -32602, "params.name: a command's name");
+        if (name != .string) return try failure(arena, id orelse return null, -32602, "params.name: a command's name");
         var author: Buffer.Author = Buffer.local;
         if (p.object.get("author")) |a| {
             if (a != .integer or a.integer < 0 or a.integer > std.math.maxInt(Buffer.Author))
-                return try failure(arena, id orelse .null, -32602, "params.author: a whole number from 0");
+                return try failure(arena, id orelse return null, -32602, "params.author: a whole number from 0");
             author = @intCast(a.integer);
         }
         if (h.run(h.ctx, arena, author, name.string, p.object.get("args"))) |message|
@@ -119,6 +120,10 @@ pub const Server = struct {
 
     /// Listens at `path`, unless a running swala already does (`InUse`).
     /// A socket left by one that's gone is replaced.
+    // ponytail: on Windows (where swala doesn't run yet) a refused
+    // connection comes back as `error.Unexpected` from std, so a stale
+    // socket is never replaced; map NTSTATUS CONNECTION_REFUSED there
+    // when swala gets a Windows window.
     pub fn start(gpa: std.mem.Allocator, io: Io, path: []const u8, handler: Handler) StartError!*Server {
         const address = net.UnixAddress.init(path) catch return error.Unavailable;
         if (address.connect(io)) |stream| {
@@ -147,6 +152,18 @@ pub const Server = struct {
             return error.Unavailable;
         } };
         errdefer s.listener.deinit(io);
+        // The user's only, whatever the umask; and `serve` turns away
+        // peers that aren't the user (`SWALA_SOCKET` may be in /tmp).
+        if (builtin.os.tag == .linux) {
+            var z: [std.fs.max_path_bytes:0]u8 = undefined;
+            @memcpy(z[0..path.len], path);
+            z[path.len] = 0;
+            if (std.os.linux.errno(std.os.linux.fchmodat(std.os.linux.AT.FDCWD, &z, 0o600)) != .SUCCESS) {
+                log.warn("remote: can't make {s} private; not serving", .{path});
+                Io.Dir.cwd().deleteFile(io, path) catch {};
+                return error.Unavailable;
+            }
+        }
         if (Io.Dir.cwd().statFile(io, path, .{})) |st| {
             s.inode = st.inode;
         } else |_| {}
@@ -191,6 +208,11 @@ pub const Server = struct {
                     continue;
                 },
             };
+            if (!fromUs(stream)) {
+                log.warn("remote: a connection from another user; closed", .{});
+                stream.close(s.io);
+                continue;
+            }
             s.client_lock.lockUncancelable(s.io);
             s.client = stream;
             s.client_lock.unlock(s.io);
@@ -239,6 +261,20 @@ pub fn call(gpa: std.mem.Allocator, io: Io, path: []const u8, method: []const u8
     var reader = net.Stream.Reader.init(stream, io, buf);
     const line = (try reader.interface.takeDelimiter('\n')) orelse return error.NoReply;
     return gpa.dupe(u8, line);
+}
+
+/// Whether the peer of `stream` runs as this process's user (Linux:
+/// SO_PEERCRED). Elsewhere the socket's mode is all there is.
+// ponytail: other systems (getpeereid) when swala runs there.
+fn fromUs(stream: net.Stream) bool {
+    if (builtin.os.tag != .linux) return true;
+    const linux = std.os.linux;
+    // struct ucred (socket(7)); std doesn't name it.
+    const Cred = extern struct { pid: i32, uid: u32, gid: u32 };
+    var cred: Cred = undefined;
+    var len: linux.socklen_t = @sizeOf(Cred);
+    if (linux.errno(linux.getsockopt(stream.socket.handle, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len)) != .SUCCESS) return false;
+    return cred.uid == linux.getuid();
 }
 
 const testing = std.testing;
@@ -296,6 +332,7 @@ test "the socket path: $SWALA_SOCKET, else the runtime directory's" {
 }
 
 test "a server answers over its socket; a second one finds it in use; stop is quick" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // see Server.start
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -331,6 +368,7 @@ test "an id that isn't a string, number or null is refused, however deep (never 
 }
 
 test "start never deletes a file that isn't a socket; stop works when the socket file is gone" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // see Server.start
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -354,4 +392,36 @@ test "start never deletes a file that isn't a socket; stop works when the socket
     const theirs = try tmp.dir.readFileAlloc(testing.io, "s.sock", testing.allocator, .limited(64));
     defer testing.allocator.free(theirs);
     try testing.expectEqualStrings("theirs", theirs);
+}
+
+test "a notification gets no reply, not even for bad params" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t: TestHandler = .{};
+    defer t.ran.deinit(testing.allocator);
+    for ([_][]const u8{
+        "{\"method\":\"run_command\"}",
+        "{\"method\":\"run_command\",\"params\":{}}",
+        "{\"method\":\"run_command\",\"params\":{\"name\":\"x\",\"author\":-1}}",
+    }) |line| try testing.expectEqual(null, try handle(arena.allocator(), t.handler(), line));
+}
+
+test "the socket is the user's only (0600), whatever the umask" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/swala.sock", .{dir});
+    if (path.len > net.UnixAddress.max_len) return error.SkipZigTest;
+    var t: TestHandler = .{};
+    defer t.ran.deinit(testing.allocator);
+    const linux = std.os.linux;
+    const old = linux.syscall1(.umask, 0);
+    defer _ = linux.syscall1(.umask, old);
+    const s = try Server.start(testing.allocator, testing.io, path, t.handler());
+    defer s.stop();
+    const st = try Io.Dir.cwd().statFile(testing.io, path, .{});
+    try testing.expectEqual(0o600, st.permissions.toMode() & 0o777);
 }

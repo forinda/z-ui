@@ -158,7 +158,8 @@ pub const View = struct {
 
     /// Does what a key bound to `a` asks (key `k`); true when the
     /// selection moved.
-    fn act(v: *View, f: *zui.Ui.Frame, a: keymap.Action, k: zui.Event.Key) !bool {
+    /// `ei`: the key's event.
+    fn act(v: *View, f: *zui.Ui.Frame, a: keymap.Action, k: zui.Event.Key, ei: usize) !bool {
         switch (a) {
             .command => |cmd| {
                 try v.run(cmd);
@@ -182,8 +183,11 @@ pub const View = struct {
             } else {
                 v.paste_wanted = true;
             },
-            .open_find => try v.find_bar.show(v.editor.gpa, v.editor, false),
-            .open_replace => try v.find_bar.show(v.editor.gpa, v.editor, true),
+            .open_find, .open_replace => {
+                try v.find_bar.show(v.editor.gpa, v.editor, a == .open_replace);
+                // What's typed after the shortcut goes to the query.
+                f.focusAfter(FindBar.queryId(f), ei);
+            },
         }
         return false;
     }
@@ -224,12 +228,22 @@ pub const View = struct {
             // Keys and text for the find bar's fields are theirs, but for
             // bindings that aren't about editing text (save, find next,
             // ...): those still run.
-            if (e == .key or e == .text or e == .preedit or e == .paste) if (FindBar.took(f, ei, click_id)) {
+            // A paste the text asked for (Ctrl+V before the bar opened) is
+            // still the text's.
+            const bar_event = e == .key or e == .text or e == .preedit or (e == .paste and !v.paste_wanted);
+            if (bar_event) if (FindBar.took(f, ei, click_id)) {
                 if (e == .key) {
                     v.trackMods(e.key);
+                    // Escape closes the bar here, so what's typed after
+                    // it in this frame goes to the text.
+                    if (e.key.pressed and e.key.key == .escape and v.find_bar.open) {
+                        v.find_bar.open = false;
+                        f.focusAfter(click_id, ei);
+                        continue;
+                    }
                     if (e.key.pressed) switch (v.keymap.press(e.key)) {
                         .action => |a| if (FindBar.passes(a)) {
-                            if (try v.act(f, a, e.key)) moved = true;
+                            if (try v.act(f, a, e.key, ei)) moved = true;
                         },
                         else => {},
                     };
@@ -242,7 +256,7 @@ pub const View = struct {
                     if (k.pressed) switch (v.keymap.press(k)) {
                         .action => |a| {
                             took = true;
-                            if (try v.act(f, a, k)) moved = true;
+                            if (try v.act(f, a, k, ei)) moved = true;
                         },
                         .pending => took = true,
                         .none => {},
@@ -471,10 +485,15 @@ pub const View = struct {
                         .rect = .{ .x = text_x + span.x0, .y = line_top, .w = span.x1 - span.x0, .h = line_h },
                         .color = match_color,
                     } });
+                    // A matched line break: a column after the line's end.
+                    if (to > end and row_end.breaks) try f.add(.{ .rect = .{
+                        .rect = .{ .x = text_x + ll.run.width, .y = line_top, .w = digit, .h = line_h },
+                        .color = match_color,
+                    } });
                     continue;
                 }
                 const c0 = if (from <= start) 0 else part.colOf(from);
-                const c1 = if (to > end) part.colOf(end) else part.colOf(to);
+                const c1 = if (to > end) part.colOf(end) + @intFromBool(row_end.breaks) else part.colOf(to);
                 if (c1 <= c0) continue;
                 try f.add(.{ .rect = .{
                     .rect = .{ .x = text_x + @as(f32, @floatFromInt(c0)) * digit, .y = line_top, .w = @as(f32, @floatFromInt(c1 - c0)) * digit, .h = line_h },
@@ -528,7 +547,8 @@ pub const View = struct {
                 const at_caret: zui.DrawList.Rect = .{ .x = @round(caret_x), .y = line_top, .w = caret_w, .h = line_h };
                 if (k == 0) {
                     // Input methods open their candidates by the first caret.
-                    f.text_area = .{ .x = at_caret.x, .y = at_caret.y, .w = at_caret.w, .h = at_caret.h };
+                    // Unless a find field has the keys (and put its caret).
+                    if (f.text_area == null) f.text_area = .{ .x = at_caret.x, .y = at_caret.y, .w = at_caret.w, .h = at_caret.h };
                     if (v.preedit.len > 0) {
                         try v.drawPreedit(f, at_caret, baseline, size, caret_w);
                         continue;
@@ -588,7 +608,12 @@ pub const View = struct {
         lines.setTabWidth(o.tab_width);
         // Columns of tabbed lines moved: measure again (as `init`).
         const text = &v.editor.buffer.text;
-        if (tab_changed and text.len() <= measured) v.widest = try lines.widest(v.editor.gpa, text);
+        if (!tab_changed) return;
+        // Columns remembered with the old width.
+        v.caret_column = null;
+        v.marks_len = 0;
+        v.marks_next = 0;
+        if (text.len() <= measured) v.widest = try lines.widest(v.editor.gpa, text);
     }
 
     /// Runs `cmd` as the local user. An undo or redo over text someone
@@ -1409,6 +1434,7 @@ const Harness = struct {
         h.font = try zui.Font.parse(zui.fonts.mono);
         h.ui = zui.Ui.init(gpa);
         h.faces = .{.{ .font = &h.font, .id = try h.ui.glyphs.addFont(h.font) }};
+        h.ui.faces = &h.faces; // widgets' font (the find bar's), as main sets it
         h.editor = try Editor.init(gpa, text);
         h.view = try View.init(gpa, &h.faces, &h.editor);
         h.w = try .open(gpa, 300, 120, 1);
@@ -2340,12 +2366,15 @@ test "with the find bar open, the text starts below it: glyphs and highlights on
     const f = try h.built();
     const bar_h = h.view.find_bar.height(&f);
     try std.testing.expect(bar_h > 0);
-    // The first row's top is under the bar, and every glyph drawn is
-    // inside the rows (none up in the bar).
+    // The first row's top is under the bar, and the text's four glyphs
+    // and two line numbers are drawn below it (the bar's own text,
+    // "Find", above).
     try std.testing.expect(h.view.geometry.line0_y >= bar_h);
-    for (f.list.commands.items) |c| if (c == .glyph) {
-        try std.testing.expect(c.glyph.y >= bar_h);
+    var below: usize = 0;
+    for (f.list.commands.items) |c| if (c == .glyph and c.glyph.y >= bar_h) {
+        below += 1;
     };
+    try std.testing.expectEqual(6, below);
 }
 
 test "Ctrl+F with a selection searches for it at once" {
@@ -2426,4 +2455,139 @@ test "a long line of matches: those in view are drawn" {
         n += 1;
     };
     try std.testing.expect(n > 0 and n < 200);
+}
+
+fn expectContents(h: *Harness, want: []const u8) !void {
+    const got = try h.contents();
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+test "Alt+Enter with no matches keeps the bar open, its field focused" {
+    var h: Harness = undefined;
+    try h.init("cat dog");
+    defer h.deinit();
+    try h.view.runLocal(.{ .select = .{ .tail = 0, .head = 3 } });
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.key(.a, .{ .ctrl = true });
+    h.w.inject(.{ .text = .init("zz") });
+    try h.frame();
+    h.key(.enter, .{ .alt = true });
+    try h.frame();
+    try std.testing.expect(h.view.find_bar.open);
+    h.w.inject(.{ .text = .init("q") });
+    try h.frame();
+    try expectContents(&h, "cat dog"); // "cat" not typed over
+    try std.testing.expectEqualStrings("zzq", h.view.find_bar.query.items);
+}
+
+test "the find bar's controls stay inside it when the window is narrow" {
+    var h: Harness = undefined;
+    try h.init("cat");
+    defer h.deinit();
+    h.key(.h, .{ .ctrl = true });
+    try h.frame();
+    for (h.ui.semantics) |n| if (n.role == .button or n.role == .text_input) {
+        try std.testing.expect(n.bounds.x >= 0 and n.bounds.x + n.bounds.w <= 300);
+    };
+}
+
+test "Ctrl+Alt+Enter replaces all only with the replacement field shown" {
+    var h: Harness = undefined;
+    try h.init("cat cat");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    h.key(.enter, .{ .ctrl = true, .alt = true });
+    try h.frame();
+    try expectContents(&h, "cat cat");
+}
+
+test "F3 in a find field steps one match" {
+    var h: Harness = undefined;
+    try h.init("cat cat cat");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    try std.testing.expectEqual(.{ 0, 3 }, h.range(0));
+    h.key(.f3, .{});
+    try h.frame();
+    try std.testing.expectEqual(.{ 4, 7 }, h.range(0));
+}
+
+test "a Ctrl+V still being read when the find bar opens pastes into the text" {
+    var h: Harness = undefined;
+    try h.init("ab");
+    defer h.deinit();
+    _ = try h.w.setClipboard("XY");
+    h.w.holdPaste();
+    h.key(.end, .{});
+    h.key(.v, .{ .ctrl = true });
+    try h.frame();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.w.releasePaste();
+    try h.frame();
+    try expectContents(&h, "abXY");
+}
+
+test "keys after Ctrl+F or Escape in the same frame go where the focus went" {
+    var h: Harness = undefined;
+    try h.init("ab");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    h.w.inject(.{ .text = .init("c") });
+    try h.frame();
+    try expectContents(&h, "ab");
+    try std.testing.expectEqualStrings("c", h.view.find_bar.query.items);
+    h.key(.escape, .{});
+    h.w.inject(.{ .text = .init("x") });
+    try h.frame();
+    try std.testing.expectEqualStrings("c", h.view.find_bar.query.items);
+    try expectContents(&h, "xab");
+}
+
+test "with a find field focused, the input method's caret is the field's" {
+    var h: Harness = undefined;
+    try h.init("ab");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    try h.frame();
+    const area = h.w.text_area.?;
+    try std.testing.expect(area.y < h.view.geometry.line0_y);
+}
+
+test "a matched line break is highlighted, one column wide" {
+    var h: Harness = undefined;
+    try h.init("a\nb\nc");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.view.find_bar.regex = true;
+    h.w.inject(.{ .text = .init("\\n") });
+    try h.frame();
+    // The first is selected (drawn as a selection); the second shows as a match.
+    try std.testing.expect(h.shows(matchColor(zui.Theme.dark)));
+}
+
+test "a new tab width moves the caret's column at once" {
+    var h: Harness = undefined;
+    try h.init("\tx");
+    defer h.deinit();
+    defer lines.setTabWidth(4);
+    h.key(.right, .{});
+    try h.frame();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(4, try h.view.caretColumn(arena.allocator(), 1));
+    var o = h.view.options;
+    o.tab_width = 2;
+    try h.view.setOptions(o);
+    try std.testing.expectEqual(2, try h.view.caretColumn(arena.allocator(), 1));
 }

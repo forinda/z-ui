@@ -35,8 +35,8 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, place: *Place) Error!st
 }
 
 /// `text` with comments and trailing commas turned into spaces, in
-/// `gpa`'s memory; strings are left as they are. An unclosed comment
-/// runs to the end (std.json then reports what's missing).
+/// `gpa`'s memory; strings are left as they are. An unclosed block
+/// comment is left as it is (std.json then reports it where it starts).
 pub fn blank(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
     const out = try gpa.dupe(u8, text);
     // Comments.
@@ -49,7 +49,8 @@ pub fn blank(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
                 @memset(out[i..end], ' ');
                 i = end;
             } else if (i + 1 < out.len and out[i + 1] == '*') {
-                const end = if (std.mem.indexOfPos(u8, out, i + 2, "*/")) |e| e + 2 else out.len;
+                // Unclosed: left as it is, for std.json to report there.
+                const end = (std.mem.indexOfPos(u8, out, i + 2, "*/") orelse break) + 2;
                 for (out[i..end]) |*c| {
                     if (c.* != '\n') c.* = ' ';
                 }
@@ -127,4 +128,14 @@ test "parse: lenient JSON to a value; a syntax error says where" {
     // Unclosed comment, unclosed string, nothing at all: errors, no panic.
     for ([_][]const u8{ "{ /* forever", "{\"a\": \"open", "", "/", "{,}", "[1,,]" }) |bad|
         try testing.expectError(error.SyntaxError, parse(arena.allocator(), bad, &place));
+}
+
+test "an unclosed block comment is an error where it starts, even after a whole value" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var place: Place = .{ .line = 0, .column = 0 };
+    try testing.expectError(error.SyntaxError, parse(arena.allocator(), "{\"tab_width\": 2}\n  /* unfinished", &place));
+    try testing.expectEqual(2, place.line);
+    // A closed one at the end is fine.
+    _ = try parse(arena.allocator(), "{\"tab_width\": 2} /* done */", &place);
 }

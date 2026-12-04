@@ -82,6 +82,11 @@ pub const FindBar = struct {
         };
     }
 
+    /// The query field's widget id.
+    pub fn queryId(f: *zui.Ui.Frame) zui.Id {
+        return f.id(query_src, 0);
+    }
+
     /// Whether event `k` was sent to one of the bar's widgets (not the text).
     pub fn took(f: *const zui.Ui.Frame, k: usize, text_id: zui.Id) bool {
         if (f.targets.len != f.events.len) return false;
@@ -103,11 +108,17 @@ pub const FindBar = struct {
         const close_w = ch;
         const toggle_w = @round(ch * 1.3);
         const count_w = @round(150 * s);
-        const field_w = @max(@round(60 * s), rect.w - 3 * toggle_w - count_w - close_w - 7 * gap);
+        // Everything stays inside the bar: × pinned at the right, the
+        // field at least 60 px (less only in a tinier window); what
+        // doesn't fit after the field is left out, the count first.
+        const close_x = rect.x + rect.w - gap - close_w;
+        const right = close_x - gap; // what the first row's other controls must end before
+        const room = @max(0, right - (rect.x + gap));
+        const field_w = @min(room, @max(@round(60 * s), room - 3 * (toggle_w + gap) - count_w));
         const row1 = rect.y + gap;
         const row2 = row1 + ch + gap;
         const query_rect: zui.DrawList.Rect = .{ .x = rect.x + gap, .y = row1, .w = field_w, .h = ch };
-        const query_id = f.id(query_src, 0);
+        const query_id = queryId(f);
         const with_id = f.id(with_src, 0);
         if (bar.focus_query) {
             f.focus(query_id);
@@ -123,7 +134,8 @@ pub const FindBar = struct {
         var x = query_rect.x + query_rect.w + gap;
         var refind = q.changed or bar.refind;
         bar.refind = false;
-        inline for (.{ .{ "Aa", "case_sensitive" }, .{ "ab", "whole_word" }, .{ ".*", "regex" } }, 0..) |t, i| {
+        inline for (.{ .{ "Aa", "case_sensitive" }, .{ "ab", "whole_word" }, .{ ".*", "regex" } }, 0..) |t, i| fits: {
+            if (x + toggle_w > right) break :fits;
             const on = &@field(bar, t[1]);
             if (try w.button(f, @src(), .{ .x = x, .y = row1, .w = toggle_w, .h = ch }, t[0], .{ .key = i, .kind = if (on.*) .primary else .normal })) {
                 on.* = !on.*;
@@ -135,6 +147,10 @@ pub const FindBar = struct {
         if (refind) moved = try bar.find(v) or moved;
 
         // Keys sent to the fields.
+        // ponytail: the fields took this frame's text before these keys
+        // run, so Enter followed by more typing in the same frame replaces
+        // with the text typed after it too (a frame is a few ms of input);
+        // running the bar's keys between the field's events would fix it.
         for (f.events, 0..) |e, k| {
             if (e != .key or !e.key.pressed) continue;
             const key = e.key;
@@ -143,16 +159,15 @@ pub const FindBar = struct {
             if (!in_query and !in_with) continue;
             const m = key.mods;
             switch (key.key) {
-                .escape => {
-                    bar.open = false;
-                    f.focus(text_id);
-                    return moved;
-                },
+                // Escape: the view closes the bar (it routes what follows).
                 .enter => if (m.ctrl and m.alt) {
+                    if (!bar.replace) continue; // no replacement shown
                     try v.runLocal(.{ .replace_all = .{ .with = bar.with.items } });
                     moved = true;
                 } else if (m.alt) {
                     try v.runLocal(.{ .select_all_matches = .{} });
+                    // None: the bar stays, its field keeps the keys.
+                    if (v.editor.finder.matches.items.len == 0) continue;
                     bar.open = false;
                     f.focus(text_id);
                     return true;
@@ -163,10 +178,6 @@ pub const FindBar = struct {
                     try v.runLocal(if (m.shift) .{ .find_previous = .{} } else .{ .find_next = .{} });
                     moved = true;
                 },
-                .f3 => {
-                    try v.runLocal(if (m.shift) .{ .find_previous = .{} } else .{ .find_next = .{} });
-                    moved = true;
-                },
                 else => {},
             }
         }
@@ -174,25 +185,27 @@ pub const FindBar = struct {
         // The count, after whatever ran.
         var buf: [96]u8 = undefined;
         const count = bar.status(v, &buf);
-        const count_rect: zui.DrawList.Rect = .{ .x = x, .y = row1, .w = count_w, .h = ch };
-        try w.label(f, count_rect, count, .{ .color = if (bar.invalid) f.theme.colors.accent else f.theme.colors.text_muted });
-        try f.describe(.{ .role = .label, .label = "matches", .value = count, .bounds = count_rect });
-        x += count_w + gap;
-        if (try w.button(f, @src(), .{ .x = x, .y = row1, .w = close_w, .h = ch }, "×", .{})) {
+        const count_rect: zui.DrawList.Rect = .{ .x = x, .y = row1, .w = @min(count_w, right - x), .h = ch };
+        if (count_rect.w >= @round(40 * s)) {
+            try w.label(f, count_rect, count, .{ .color = if (bar.invalid) f.theme.colors.accent else f.theme.colors.text_muted });
+            try f.describe(.{ .role = .label, .label = "matches", .value = count, .bounds = count_rect });
+        }
+        if (close_x >= rect.x) if (try w.button(f, @src(), .{ .x = close_x, .y = row1, .w = close_w, .h = ch }, "×", .{})) {
             bar.open = false;
             f.focus(text_id);
-        }
+        };
         if (bar.replace) {
             const bx = rect.x + gap + field_w + gap;
             const bw = @round(80 * s);
-            if (try w.button(f, @src(), .{ .x = bx, .y = row2, .w = bw, .h = ch }, "Replace", .{})) {
+            const end = rect.x + rect.w - gap;
+            if (bx + bw <= end) if (try w.button(f, @src(), .{ .x = bx, .y = row2, .w = bw, .h = ch }, "Replace", .{})) {
                 try v.runLocal(.{ .replace = .{ .with = bar.with.items } });
                 moved = true;
-            }
-            if (try w.button(f, @src(), .{ .x = bx + bw + gap, .y = row2, .w = bw, .h = ch }, "All", .{})) {
+            };
+            if (bx + 2 * bw + gap <= end) if (try w.button(f, @src(), .{ .x = bx + bw + gap, .y = row2, .w = bw, .h = ch }, "All", .{})) {
                 try v.runLocal(.{ .replace_all = .{ .with = bar.with.items } });
                 moved = true;
-            }
+            };
         }
         return moved;
     }

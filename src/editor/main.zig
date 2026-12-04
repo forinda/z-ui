@@ -19,7 +19,8 @@ const Document = @import("Document.zig");
 const languages = @import("syntax/languages.zig");
 const themeMod = @import("theme.zig");
 const configMod = @import("config.zig");
-const Watch = @import("watch.zig").Watch;
+const watchMod = @import("watch.zig");
+const Watch = watchMod.Watch;
 const Keymap = @import("keymap.zig").Keymap;
 const remote = @import("remote.zig");
 const commands = @import("commands.zig");
@@ -123,6 +124,9 @@ pub fn main(init: std.process.Init) !void {
     else
         null;
     defer if (config_dir) |*dir| dir.close(io);
+    // Taken before loading: an edit made before the watches start is seen.
+    const config_seen = if (config_dir) |dir| watchMod.stamp(io, dir, configMod.file_name) else null;
+    const keys_seen = if (config_dir) |dir| watchMod.stamp(io, dir, Keymap.file_name) else null;
     var config = try configMod.Config.load(gpa, io, config_dir);
     defer config.deinit();
 
@@ -272,9 +276,9 @@ pub fn main(init: std.process.Init) !void {
             u.wake();
         }
     }.call };
-    const watch: ?*Watch = if (config_dir) |dir| try Watch.start(gpa, io, dir, configMod.file_name, 1000, wake_ui) else null;
+    const watch: ?*Watch = if (config_dir) |dir| try Watch.start(gpa, io, dir, configMod.file_name, 1000, config_seen, wake_ui) else null;
     defer if (watch) |w| w.stop(gpa);
-    const watch_keys: ?*Watch = if (config_dir) |dir| try Watch.start(gpa, io, dir, Keymap.file_name, 1000, wake_ui) else null;
+    const watch_keys: ?*Watch = if (config_dir) |dir| try Watch.start(gpa, io, dir, Keymap.file_name, 1000, keys_seen, wake_ui) else null;
     defer if (watch_keys) |w| w.stop(gpa);
     app.watch = watch;
     app.watch_keys = watch_keys;

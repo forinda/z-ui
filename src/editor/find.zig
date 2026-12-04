@@ -186,6 +186,8 @@ pub const Finder = struct {
     scanned: usize = 0,
     /// The current search has read the whole text.
     done: bool = true,
+    /// A restart ran out of memory: the next `sync` tries again.
+    retry: bool = false,
     since: usize = 0,
     scan: ?*Scan = null,
 
@@ -211,6 +213,7 @@ pub const Finder = struct {
         f.matches.clearRetainingCapacity();
         f.scanned = 0;
         f.done = true;
+        f.retry = false;
     }
 
     /// Looks for `q` in `b` from now on. A pattern that doesn't compile is
@@ -250,6 +253,10 @@ pub const Finder = struct {
             try f.restart(b);
             return true;
         }
+        if (f.retry) {
+            try f.restart(b);
+            return true;
+        }
         const s = f.scan orelse return false;
         {
             s.lock.lockUncancelable(s.io);
@@ -274,15 +281,18 @@ pub const Finder = struct {
         f.scanned = scanned_to;
     }
 
-    /// Searches `b` again from the start.
+    /// Searches `b` again from the start. Out of memory, `retry` stays
+    /// up and the next `sync` tries again (the matches already moved).
     fn restart(f: *Finder, b: *const Buffer) error{OutOfMemory}!void {
         f.since = b.log.items.len;
         f.scanned = 0;
         f.done = false;
+        f.retry = true;
         const re = &f.re.?;
         if (f.background) |bg| {
             if (Scan.start(f.gpa, bg, b.snapshot(), re)) |scan| {
                 f.scan = scan;
+                f.retry = false;
                 return;
             } else |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -297,6 +307,7 @@ pub const Finder = struct {
         while (try it.next()) |span| try found.append(f.gpa, span);
         try f.take(found.items, b.len() + 1);
         f.done = true;
+        f.retry = false;
     }
 
     fn stopScan(f: *Finder) void {
@@ -555,4 +566,19 @@ test "a finder out of memory while setting a query frees what it holds once" {
             try f.set(&b, .{ .pattern = "dog" }, null);
         }
     }.run, .{});
+}
+
+test "a search that ran out of memory starting again is retried by the next sync" {
+    var b = try testBuffer("cat dog");
+    defer b.deinit();
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var f: Finder = .init(failing.allocator());
+    defer f.deinit();
+    try f.set(&b, .{ .pattern = "cat" }, null);
+    try b.edit(0, &.{.{ .from = 7, .to = 7, .text = " cat" }}); // "cat dog cat"
+    failing.fail_index = failing.alloc_index; // the next allocation fails
+    try testing.expectError(error.OutOfMemory, f.sync(&b));
+    failing.fail_index = std.math.maxInt(usize);
+    _ = try f.sync(&b);
+    try expectMatches(&f, &.{ .{ 0, 3 }, .{ 8, 11 } });
 }

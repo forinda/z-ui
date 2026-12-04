@@ -285,6 +285,23 @@ pub const Frame = struct {
         f.input.?.focused = widget;
     }
 
+    /// `focus`, from event `k` on: keys, text and pastes after it that
+    /// went to the widget focused before now go to `widget` (typing
+    /// right after the shortcut that opened a field lands in it).
+    pub fn focusAfter(f: *Frame, widget: Id, k: usize) void {
+        const was = f.input.?.focused;
+        f.focus(widget);
+        if (f.targets.len != f.events.len or k >= f.events.len) return;
+        // The frame's own copy (in its arena): routed again, not shared.
+        const targets: []Id = @constCast(f.targets);
+        for (f.events[k + 1 ..], targets[k + 1 ..]) |e, *t| switch (e) {
+            .key, .text, .preedit, .paste => if (t.* == was) {
+                t.* = widget;
+            },
+            else => {},
+        };
+    }
+
     /// How `widget` is being interacted with this frame, without
     /// registering it (`interact` does both).
     pub fn interaction(f: *const Frame, widget: Id) routing.Interaction {
@@ -774,6 +791,27 @@ test "interact routes events to the widget's region from the last frame" {
     // The press goes to the widget pressed, so the app can take it in
     // order with the other events.
     try testing.expectEqualSlices(Id, &.{ .none, widgetId(&f, 0), widgetId(&f, 0) }, f.targets);
+}
+
+test "focusAfter: keys after a shortcut go where it moved the focus; those before stay" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .focus = true });
+    f.focus(widgetId(&f, 0));
+    try f.end();
+    ui.addEvent(.{ .text = .init("a") });
+    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .pressed = true } });
+    ui.addEvent(.{ .pointer_enter = .{ .x = 15, .y = 15 } });
+    ui.addEvent(.{ .text = .init("b") });
+    f = try ui.begin(100, 100, 1);
+    const a = widgetId(&f, 0);
+    const b = widgetId(&f, 1);
+    try testing.expectEqualSlices(Id, &.{ a, a, .none, a }, f.targets);
+    f.focusAfter(b, 1); // the key at 1 moved it
+    try testing.expectEqualSlices(Id, &.{ a, a, .none, b }, f.targets);
+    _ = try f.interact(a, rect, .{ .focus = true });
 }
 
 test "every frame run builds is ended: its layers are in its list" {

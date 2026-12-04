@@ -117,6 +117,7 @@ pub const Matcher = struct {
         vm.stop = opts.stop;
         var caps_vm: ?pike.Vm = if (width > 2) try pike.Vm.init(gpa, &re.prog, width) else null;
         errdefer if (caps_vm) |*c| c.deinit();
+        if (caps_vm) |*c| c.stop = opts.stop;
         return .{ .re = re, .vm = vm, .caps_vm = caps_vm, .slots = try gpa.alloc(?usize, width) };
     }
 
@@ -149,6 +150,7 @@ pub const Matcher = struct {
         // matched. Should that ever fail, the bounds stand, groups unset.
         if (m.caps_vm) |*c| {
             const found = try c.exec(cursor, span.start, m.slots, null, true);
+            if (!found and c.stopped()) return null;
             if (!found or m.slots[1] != span.end) {
                 @memset(m.slots, null);
                 m.slots[0] = span.start;
@@ -728,4 +730,23 @@ fn stopsScanning(pattern: []const u8) !void {
     var h: Counted = .{ .stop = &stop };
     try testing.expectEqual(null, try m.find(&h, 0));
     try testing.expect(h.reads < 16); // stopped at once, not after 2^30 bytes
+}
+
+test "the stop flag also ends the groups' pass" {
+    // `(a+)`: the span VM finds the match, then the capture VM runs over
+    // it; the flag goes up in between (at the first read past the span
+    // search), and the capture pass must give up: no match.
+    var re = try Regex.compile(testing.allocator, "(a+)", null);
+    defer re.deinit(testing.allocator);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var m = try Matcher.init(testing.allocator, &re, .{ .stop = &stop });
+    defer m.deinit();
+    m.caps_vm.?.steps = 0;
+    const text = @as([20000]u8, @splat('a'));
+    // Raise the flag once the span VM is done: run it alone first.
+    var cursor = input.Cursor(Bytes).init(&Bytes{ .bytes = &text });
+    cursor.stop = &stop;
+    try testing.expect(try m.vm.exec(&cursor, 0, m.slots[0..2], null, false));
+    stop.store(true, .monotonic);
+    try testing.expect(!try m.caps_vm.?.exec(&cursor, 0, m.slots, null, true));
 }
