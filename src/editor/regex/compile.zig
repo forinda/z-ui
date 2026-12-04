@@ -21,6 +21,7 @@ const Node = syntax.Node;
 /// Instructions a program may have; bigger patterns are refused.
 pub const max_insts = 100_000;
 
+/// One instruction of a program.
 pub const Inst = union(enum) {
     /// Consumes this code point.
     char: u21,
@@ -28,13 +29,16 @@ pub const Inst = union(enum) {
     class: struct { start: u32, len: u32 },
     /// Goes on at both, `x` preferred.
     split: struct { x: u32, y: u32 },
+    /// Goes on at this instruction.
     jmp: u32,
     /// Records the position in capture slot `n`.
     save: u32,
     look: syntax.Look,
+    /// A match: the thread that gets here first wins.
     match,
 };
 
+/// A compiled pattern: instructions, starting at 0.
 pub const Program = struct {
     insts: []const Inst,
     /// Every class's ranges, end to end.
@@ -44,6 +48,7 @@ pub const Program = struct {
     /// Group names (index - 1), "" for none.
     names: []const []const u8,
 
+    /// Frees what `compile` allocated.
     pub fn deinit(p: *Program, gpa: std.mem.Allocator) void {
         gpa.free(p.insts);
         gpa.free(p.ranges);
@@ -51,11 +56,14 @@ pub const Program = struct {
         gpa.free(p.names);
     }
 
+    /// The ranges of a `class` instruction.
     pub fn classOf(p: *const Program, c: anytype) []const class.Range {
         return p.ranges[c.start..][0..c.len];
     }
 };
 
+/// `TooBig`: the program would pass `max_insts` (or its classes, four
+/// times that in ranges).
 pub const Error = error{ TooBig, OutOfMemory };
 
 /// Compiles `ast` into a program owned by `gpa`: the whole match is
@@ -156,12 +164,20 @@ const Compiler = struct {
                 try c.emit(.{ .jmp = 0 });
                 c.setSplit(s, top, c.pc(), greedy);
             } else {
-                // `e*`: L: split body, out; body: e; jmp L; out:
-                const s = c.pc();
+                // `e*` as `(e+)?`: split L, out; L: e; split L, out.
+                // Not `L: split body, out; e; jmp L`: when `e` can match
+                // nothing, an empty pass jumps back to L, already taken
+                // at that position, so the thread dies and a worse branch
+                // inside `e` beats leaving the loop (`(|a)*` on "a" would
+                // match "a"; rust-lang/regex#779).
+                const first = c.pc();
                 try c.emit(.{ .jmp = 0 });
+                const top = c.pc();
                 try c.node(body);
-                try c.emit(.{ .jmp = s });
-                c.setSplit(s, s + 1, c.pc(), greedy);
+                const again = c.pc();
+                try c.emit(.{ .jmp = 0 });
+                c.setSplit(first, top, c.pc(), greedy);
+                c.setSplit(again, top, c.pc(), greedy);
             }
             return;
         }
@@ -195,11 +211,12 @@ test "a pattern compiles to saves around its instructions, then match" {
     try testing.expectEqualSlices(Inst, &want, p.insts);
 }
 
-test "a star is a split before its body and a jump back; lazy prefers out" {
+test "a star is a split around a plus; lazy prefers out" {
     var p = try compiled("a*?");
     defer p.deinit(testing.allocator);
     try testing.expectEqual(Inst{ .split = .{ .x = 4, .y = 2 } }, p.insts[1]);
-    try testing.expectEqual(Inst{ .jmp = 1 }, p.insts[3]);
+    try testing.expectEqual(Inst{ .char = 'a' }, p.insts[2]);
+    try testing.expectEqual(Inst{ .split = .{ .x = 4, .y = 2 } }, p.insts[3]);
 }
 
 test "counted repetition is spelled out, and too many copies are refused" {

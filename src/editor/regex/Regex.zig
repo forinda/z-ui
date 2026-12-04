@@ -24,11 +24,14 @@ const syntax = @import("syntax.zig");
 const compile_ = @import("compile.zig");
 const literals = @import("literals.zig");
 const pike = @import("pike.zig");
+/// Haystacks: `input.Bytes`, `input.Pieces`, or a rope.
 pub const input = @import("input.zig");
 
 const Regex = @This();
 
+/// Where a pattern went wrong and why.
 pub const Diagnostic = syntax.Diagnostic;
+/// `InvalidPattern`: the pattern is malformed, unsupported or too big.
 pub const Error = error{ InvalidPattern, OutOfMemory };
 
 /// Bytes `start`..`end` of the haystack.
@@ -39,9 +42,10 @@ prefilter: ?literals.Prefilter,
 /// A string every match contains.
 required: ?[]const u8,
 
-/// Capture slots times instructions a program may need (the VM keeps
-/// slots per instruction, twice).
-const max_cells = 4 << 20;
+/// Capture slots times instructions a program may need: a step with
+/// captures copies up to this many slots, so it bounds the cost per byte
+/// of finding groups (over the match only: see `Matcher.find`).
+const max_cells = 1 << 18;
 
 /// Compiles `pattern`; on `error.InvalidPattern`, `diag` says where and
 /// why.
@@ -62,10 +66,11 @@ pub fn compile(gpa: std.mem.Allocator, pattern: []const u8, diag: ?*Diagnostic) 
 }
 
 fn tooBig(diag: ?*Diagnostic) error{InvalidPattern} {
-    if (diag) |d| d.* = .{ .pos = 0, .message = "pattern too big once compiled (counted repetitions multiply it)" };
+    if (diag) |d| d.* = .{ .pos = 0, .message = "pattern too big once compiled (counted repetitions multiply it; so do many groups)" };
     return error.InvalidPattern;
 }
 
+/// Frees the program and literals.
 pub fn deinit(re: *Regex, gpa: std.mem.Allocator) void {
     re.prog.deinit(gpa);
     if (re.prefilter) |*p| p.deinit(gpa);
@@ -87,24 +92,34 @@ pub fn groupNamed(re: *const Regex, name: []const u8) ?usize {
 /// matcher per thread.
 pub const Matcher = struct {
     re: *const Regex,
+    /// Finds where matches are: two slots a thread, cheap.
     vm: pike.Vm,
+    /// Finds the groups of a match found, over that match only (null
+    /// when captures are off or there are no groups).
+    caps_vm: ?pike.Vm,
     slots: []?usize,
 
+    /// What a matcher keeps.
     pub const Options = struct {
         /// Keep groups' spans (`group`); off, only the whole match's.
         captures: bool = true,
     };
 
+    /// A matcher for `re`, which must outlive it.
     pub fn init(gpa: std.mem.Allocator, re: *const Regex, opts: Options) error{OutOfMemory}!Matcher {
         const width: usize = if (opts.captures) re.prog.slots else 2;
-        var vm = try pike.Vm.init(gpa, &re.prog, width);
+        var vm = try pike.Vm.init(gpa, &re.prog, 2);
         errdefer vm.deinit();
-        return .{ .re = re, .vm = vm, .slots = try gpa.alloc(?usize, width) };
+        var caps_vm: ?pike.Vm = if (width > 2) try pike.Vm.init(gpa, &re.prog, width) else null;
+        errdefer if (caps_vm) |*c| c.deinit();
+        return .{ .re = re, .vm = vm, .caps_vm = caps_vm, .slots = try gpa.alloc(?usize, width) };
     }
 
+    /// Frees the VMs' memory.
     pub fn deinit(m: *Matcher) void {
         m.vm.gpa.free(m.slots);
         m.vm.deinit();
+        if (m.caps_vm) |*c| c.deinit();
     }
 
     /// The leftmost-first match starting at or after `from` in
@@ -118,8 +133,22 @@ pub const Matcher = struct {
         if (from > cursor.len) return null;
         if (m.re.required) |r| if (cursor.find(from, r) == null) return null;
         const pre: ?*const literals.Prefilter = if (m.re.prefilter) |*p| p else null;
-        if (!try m.vm.exec(cursor, from, m.slots, pre)) return null;
-        return .{ .start = m.slots[0].?, .end = m.slots[1].? };
+        if (!try m.vm.exec(cursor, from, m.slots[0..2], pre, false)) return null;
+        const span: Span = .{ .start = m.slots[0].?, .end = m.slots[1].? };
+        // The groups: the same search, from the match's start only, so
+        // its threads live no longer than the match. It finds the same
+        // match: a thread from an earlier start that took one of this
+        // match's places at a position had the same future, and never
+        // matched. Should that ever fail, the bounds stand, groups unset.
+        if (m.caps_vm) |*c| {
+            const found = try c.exec(cursor, span.start, m.slots, null, true);
+            if (!found or m.slots[1] != span.end) {
+                @memset(m.slots, null);
+                m.slots[0] = span.start;
+                m.slots[1] = span.end;
+            }
+        }
+        return span;
     }
 
     /// Group `i`'s span in the last match (0: the whole match); null if
@@ -140,6 +169,7 @@ pub const Matcher = struct {
     }
 };
 
+/// The matches of a matcher over a haystack of type `H` (`Matcher.iterator`).
 pub fn Iterator(comptime H: type) type {
     return struct {
         m: *Matcher,
@@ -148,6 +178,7 @@ pub fn Iterator(comptime H: type) type {
         last_end: ?usize = null,
         done: bool = false,
 
+        /// The next match, or null after the last.
         pub fn next(it: *@This()) error{OutOfMemory}!?Span {
             while (!it.done) {
                 const span = try it.m.findIn(&it.cursor, it.pos) orelse {
@@ -261,6 +292,18 @@ const cases = [_]Case{
     .{ .pattern = "a.b", .text = "a\xffb", .want = null },
     .{ .pattern = "\\w+", .text = "ab\xffcd", .want = sp(0, 2) },
     .{ .pattern = "\u{FFFD}", .text = "\xff\u{FFFD}", .want = sp(1, 4) },
+    // A loop whose body can match nothing: `e*` prefers leaving to an
+    // empty iteration, as Rust and Python do (rust-lang/regex#779).
+    .{ .pattern = "(|a)*", .text = "a", .want = sp(0, 0) },
+    .{ .pattern = "(?:|a)*", .text = "aaa", .want = sp(0, 0) },
+    .{ .pattern = "(a*)*", .text = "b", .want = sp(0, 0), .group = .{ 1, sp(0, 0) } },
+    .{ .pattern = "(?:a{0,2})*?(b?)*(|a)*\\b", .text = " aa", .want = sp(1, 1) },
+    // Turkish dotless and dotted i fold only with Turkish rules
+    // (CaseFolding.txt T and F), so not here.
+    .{ .pattern = "(?i)i", .text = "\u{131}\u{130}", .want = null },
+    .{ .pattern = "(?i)file", .text = "f\u{131}le", .want = null },
+    // Under (?x), spaces in a class are ignored too.
+    .{ .pattern = "(?x)[a b]", .text = " b", .want = sp(1, 2) },
     // Empty pattern.
     .{ .pattern = "", .text = "abc", .want = sp(0, 0) },
 };
@@ -317,6 +360,39 @@ test "groups by name" {
     try testing.expectEqual(2, re.groups());
     try testing.expectEqual(@as(?usize, 2), re.groupNamed("value"));
     try testing.expectEqual(@as(?usize, null), re.groupNamed("nope"));
+}
+
+test "a pattern with many groups for its size is refused: captures would cost too much per byte" {
+    const gpa = testing.allocator;
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(gpa);
+    for (0..600) |_| try pattern.appendSlice(gpa, "(a?)");
+    try pattern.append(gpa, 'b');
+    var d: Diagnostic = .{};
+    try testing.expectError(error.InvalidPattern, compile(gpa, pattern.items, &d));
+}
+
+test "captures are found over the match only: the search for it copies two slots a thread" {
+    const gpa = testing.allocator;
+    const n = 20_000;
+    const text = try gpa.alloc(u8, n);
+    defer gpa.free(text);
+    @memset(text, 'a');
+    text[n - 1] = 'b';
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(gpa);
+    for (0..40) |_| try pattern.appendSlice(gpa, "(a?)");
+    try pattern.append(gpa, 'b');
+    var re = try compile(gpa, pattern.items, null);
+    defer re.deinit(gpa);
+    var m = try Matcher.init(gpa, &re, .{});
+    defer m.deinit();
+    try testing.expectEqual(sp(n - 41, n), try m.find(&Bytes{ .bytes = text }, 0));
+    try testing.expectEqual(sp(n - 41, n - 40), m.group(1));
+    // Over the text: two slots per thread step; over the match (41
+    // bytes): every slot.
+    const insts = re.prog.insts.len;
+    try testing.expect(m.vm.copied + m.caps_vm.?.copied <= 2 * 2 * insts * (n + 1) + re.prog.slots * insts * 42);
 }
 
 test "a pattern too big once compiled is refused" {

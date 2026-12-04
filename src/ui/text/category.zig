@@ -77,6 +77,7 @@ pub const Range = tables.Range;
 /// in none are Cn.
 pub const ranges: []const Range = &tables.ranges;
 
+/// The Unicode version the tables were generated from.
 pub const unicode_version = tables.unicode_version;
 
 test "categories of letters, digits, marks, spaces and the unassigned" {

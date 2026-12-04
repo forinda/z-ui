@@ -33,6 +33,7 @@ pub const Prefilter = struct {
     /// First bytes of the needles.
     first: [256]bool,
 
+    /// Frees the needles.
     pub fn deinit(p: *Prefilter, gpa: std.mem.Allocator) void {
         for (p.needles) |n| gpa.free(n);
         gpa.free(p.needles);
@@ -171,7 +172,7 @@ fn requiredOf(a: std.mem.Allocator, n: Node) error{OutOfMemory}!?[]const u8 {
             for (items) |item| {
                 if (item == .char) {
                     var buf: [4]u8 = undefined;
-                    const k = std.unicode.utf8Encode(item.char, &buf) catch unreachable;
+                    const k = std.unicode.utf8Encode(item.char, &buf) catch unreachable; // parsed: a scalar value
                     try run.appendSlice(a, buf[0..k]);
                     continue;
                 }

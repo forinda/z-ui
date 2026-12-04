@@ -7,9 +7,12 @@
 //! canonical (sorted, overlapping and touching ranges merged) before they
 //! are negated, closed under case or matched against.
 //!
-//! The Perl classes are Unicode-aware, as in UTS #18 (Unicode regular
+//! The Perl classes are Unicode-aware, after UTS #18 (Unicode regular
 //! expressions) annex C: `\d` is Nd, `\w` letters, marks, decimal and
 //! letter numbers, connector punctuation and the joiners, `\s` White_Space.
+// ponytail: annex C makes `\w` Alphabetic, not the letter categories:
+// Other_Alphabetic symbols (circled letters, Ⓐ) are missed. The upgrade
+// is a table from PropList.txt, with `\p{Alphabetic}`.
 //!
 //! Spec: https://www.unicode.org/reports/tr18/#Compatibility_Properties
 
@@ -17,6 +20,7 @@ const std = @import("std");
 const zui = @import("zui");
 const Category = zui.category.Category;
 
+/// The last Unicode code point.
 pub const max_cp: u21 = 0x10FFFF;
 
 /// Code points `lo` to `hi`, both included.
@@ -27,6 +31,7 @@ pub const Range = struct { lo: u21, hi: u21 };
 pub const Set = struct {
     ranges: std.ArrayList(Range) = .empty,
 
+    /// Frees the ranges.
     pub fn deinit(s: *Set, gpa: std.mem.Allocator) void {
         s.ranges.deinit(gpa);
     }
@@ -36,6 +41,7 @@ pub const Set = struct {
         try s.ranges.append(gpa, .{ .lo = @min(lo, hi), .hi = @max(lo, hi) });
     }
 
+    /// Adds every range of `other`; canonical again only after `canonical`.
     pub fn addSet(s: *Set, gpa: std.mem.Allocator, other: []const Range) error{OutOfMemory}!void {
         try s.ranges.appendSlice(gpa, other);
     }
@@ -76,7 +82,11 @@ pub const Set = struct {
 
     /// Adds the simple case mappings of everything in the (canonical)
     /// set, both ways, until nothing more is added: `k` brings `K` and
-    /// the Kelvin sign, `s` brings `S` and the long s (`ſ`).
+    /// the Kelvin sign, `s` brings `S` and the long s (`ſ`). The result
+    /// is what simple case folding (CaseFolding.txt, statuses C and S)
+    /// puts together, as Rust's regex crate and RE2 do: the dotted
+    /// capital I (U+0130) and dotless small i (U+0131) fold only under
+    /// Turkish rules (T) or full folding (F), so they are left alone.
     pub fn caseClose(s: *Set, gpa: std.mem.Allocator) error{OutOfMemory}!void {
         for (0..4) |_| { // a chain is at most three steps long
             const before = s.ranges.items.len;
@@ -86,6 +96,7 @@ pub const Set = struct {
                 while (cp <= run.hi) : (cp += run.stride) {
                     const to: u21 = @intCast(@as(i64, cp) + run.delta);
                     const from: u21 = @intCast(cp);
+                    if (isTurkishI(from) or isTurkishI(to)) continue;
                     const has_from = contains(s.ranges.items[0..before], from);
                     const has_to = contains(s.ranges.items[0..before], to);
                     if (has_from and !has_to) {
@@ -114,6 +125,10 @@ pub const Set = struct {
         s.canonical();
     }
 };
+
+fn isTurkishI(cp: u21) bool {
+    return cp == 0x130 or cp == 0x131;
+}
 
 /// Whether canonical `ranges` hold `cp`.
 pub fn contains(ranges: []const Range, cp: u21) bool {
@@ -208,6 +223,15 @@ test "closing under case adds capitals, small letters and the odd ones out" {
     try s.caseClose(testing.allocator);
     for ([_]u21{ 'k', 'K', 0x212A, 's', 'S', 0x17F }) |c| try testing.expect(contains(s.ranges.items, c));
     try testing.expect(!contains(s.ranges.items, 't'));
+}
+
+test "the Turkish dotted and dotless i stay out of i's case" {
+    var s: Set = .{};
+    defer s.deinit(testing.allocator);
+    try s.add(testing.allocator, 'i', 'i');
+    s.canonical();
+    try s.caseClose(testing.allocator);
+    try expectRanges(&.{ .{ .lo = 'I', .hi = 'I' }, .{ .lo = 'i', .hi = 'i' } }, s);
 }
 
 test "Perl classes are Unicode: digits, words, spaces" {

@@ -83,6 +83,9 @@ pub const Vm = struct {
     /// Epsilon moves and steps taken, all told: tests check a search is
     /// linear with it.
     steps: usize = 0,
+    /// Capture slots copied, all told (tests check captures cost what
+    /// they should).
+    copied: usize = 0,
 
     /// `slots`: how many capture slots to keep (2: the whole match only;
     /// `prog.slots`: every group). Saves past them are skipped.
@@ -95,6 +98,7 @@ pub const Vm = struct {
         return .{ .gpa = gpa, .prog = prog, .clist = clist, .nlist = nlist, .scratch = try gpa.alloc(?usize, width) };
     }
 
+    /// Frees the thread lists and stack.
     pub fn deinit(vm: *Vm) void {
         vm.clist.deinit(vm.gpa);
         vm.nlist.deinit(vm.gpa);
@@ -105,8 +109,9 @@ pub const Vm = struct {
     /// Searches from `from` for the leftmost-first match; its slots go to
     /// `out` (`width` long). `pre`, if not null, has `find(cursor, pos)
     /// ?usize`: the next position at or after `pos` a match can start at,
-    /// so the VM skips to it when no thread is running.
-    pub fn exec(vm: *Vm, cursor: anytype, from: usize, out: []?usize, pre: anytype) error{OutOfMemory}!bool {
+    /// so the VM skips to it when no thread is running. `anchored`: the
+    /// match must start at `from`.
+    pub fn exec(vm: *Vm, cursor: anytype, from: usize, out: []?usize, pre: anytype, anchored: bool) error{OutOfMemory}!bool {
         var clist = &vm.clist;
         var nlist = &vm.nlist;
         clist.n = 0;
@@ -115,7 +120,7 @@ pub const Vm = struct {
         var prev = cursor.unitBefore(pos);
         var unit = cursor.unitAt(pos);
         while (true) {
-            if (!matched and clist.n == 0) {
+            if (!matched and !anchored and clist.n == 0) {
                 if (@TypeOf(pre) != @TypeOf(null)) if (pre) |p| {
                     const at = p.find(cursor, pos) orelse break;
                     if (at != pos) {
@@ -125,7 +130,7 @@ pub const Vm = struct {
                     }
                 };
             }
-            if (!matched) {
+            if (!matched and (!anchored or pos == from)) {
                 @memset(vm.scratch, null);
                 try vm.add(clist, 0, pos, cursor, prev, unit);
             }
@@ -145,6 +150,7 @@ pub const Vm = struct {
                     else => false, // epsilon moves: followed when added
                 };
                 if (takes) {
+                    vm.copied += vm.scratch.len;
                     @memcpy(vm.scratch, clist.slotsOf(pc));
                     try vm.add(nlist, pc + 1, npos, cursor, unit, next);
                 }
@@ -183,7 +189,10 @@ pub const Vm = struct {
                             try vm.stack.append(vm.gpa, .{ .explore = pc + 1 });
                         },
                         .look => |l| if (holds(l, pos, cursor.len, prev, next)) try vm.stack.append(vm.gpa, .{ .explore = pc + 1 }),
-                        .char, .class, .match => @memcpy(list.slotsOf(pc), vm.scratch),
+                        .char, .class, .match => {
+                            vm.copied += vm.scratch.len;
+                            @memcpy(list.slotsOf(pc), vm.scratch);
+                        },
                     }
                 },
             }

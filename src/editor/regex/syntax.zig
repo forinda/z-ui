@@ -59,6 +59,7 @@ pub const Look = enum {
     not_word,
 };
 
+/// A node of a parsed pattern.
 pub const Node = union(enum) {
     /// Matches the empty string.
     empty,
@@ -82,6 +83,7 @@ pub const Diagnostic = struct {
     message: []const u8 = "",
 };
 
+/// `InvalidPattern`: see the `Diagnostic`.
 pub const Error = error{ InvalidPattern, OutOfMemory };
 
 /// A parsed pattern: the tree, in the arena given to `parse`.
@@ -130,6 +132,10 @@ const Parser = struct {
     diag: ?*Diagnostic,
     groups: u32 = 0,
     names: std.ArrayList([]const u8) = .empty,
+    /// Classes from escapes (`\w`, `\p{Lu}`), built once per pattern:
+    /// a `\w` is some 1500 ranges, and a pattern may hold thousands.
+    /// Keyed by case flag, letter and property name.
+    escapes: std.StringHashMapUnmanaged([]const Range) = .empty,
 
     fn fail(p: *Parser, pos: usize, message: []const u8) error{InvalidPattern} {
         if (p.diag) |d| d.* = .{ .pos = pos, .message = message };
@@ -416,44 +422,48 @@ const Parser = struct {
             'G', 'K' => return p.fail(start, "'\\G' and '\\K' aren't supported"),
             else => {},
         }
-        var s: Set = .{};
         p.pos = start;
-        if (try p.classEscape(&s, flags)) {
-            s.canonical();
-            return .{ .class = s.ranges.items };
-        }
+        if (try p.classEscape(flags)) |ranges| return .{ .class = ranges };
         p.pos = start;
         return try p.literal(try p.charEscape(), flags);
     }
 
-    /// `\d \w \s \D \W \S \p.. \P..` at `pos` (on the '\'), added to `s`
-    /// (closed under case for `(?i)`); false (not moved) for others.
-    fn classEscape(p: *Parser, s: *Set, flags: Flags) Error!bool {
+    /// The class of a `\d \w \s \D \W \S \p.. \P..` at `pos` (on the
+    /// '\'), moved past (closed under case for `(?i)`); null (not moved)
+    /// for other escapes. Shared: built once per pattern.
+    fn classEscape(p: *Parser, flags: Flags) Error!?[]const Range {
         const start = p.pos;
-        if (p.pos + 1 >= p.src.len) return false;
+        if (p.pos + 1 >= p.src.len) return null;
         const c = p.src[p.pos + 1];
-        var one: Set = .{};
+        var key_buf: [2 + max_property]u8 = undefined;
+        key_buf[0] = if (flags.i) 'i' else '-';
+        key_buf[1] = c;
+        var key: []const u8 = key_buf[0..2];
         switch (c) {
-            'd', 'w', 's', 'D', 'W', 'S' => {
-                p.pos += 2;
-                try class.perl(&one, p.arena, std.ascii.toLower(c));
-            },
+            'd', 'w', 's', 'D', 'W', 'S' => p.pos += 2,
             'p', 'P' => {
                 p.pos += 2;
-                try p.property(&one, start);
+                const name = try p.propertyName(start, key_buf[2..]);
+                key = key_buf[0 .. 2 + name.len];
             },
-            else => return false,
+            else => return null,
         }
+        if (p.escapes.get(key)) |ranges| return ranges;
+        var one: Set = .{};
+        if (c == 'p' or c == 'P') {
+            if (!try addProperty(&one, p.arena, key[2..])) return p.fail(start, "unknown Unicode property; supported: general categories (L, Lu, Letter, Nd...), Any, ASCII");
+            one.canonical();
+        } else try class.perl(&one, p.arena, std.ascii.toLower(c));
         if (flags.i) try one.caseClose(p.arena);
         if (std.ascii.isUpper(c)) try one.negate(p.arena);
-        try s.addSet(p.arena, one.ranges.items);
-        return true;
+        try p.escapes.put(p.arena, try p.arena.dupe(u8, key), one.ranges.items);
+        return one.ranges.items;
     }
 
-    /// The name after `\p`: one letter, or `{...}`; its code points
-    /// added to `s`.
-    fn property(p: *Parser, s: *Set, start: usize) Error!void {
-        const name = if (p.peek() == '{') name: {
+    /// The name after `\p` (one letter, or `{...}`), moved past, made
+    /// loose (UAX #44 LM3: case, spaces, '-' and '_' ignored) into `buf`.
+    fn propertyName(p: *Parser, start: usize, buf: []u8) Error![]const u8 {
+        const raw = if (p.peek() == '{') name: {
             const close = std.mem.indexOfScalarPos(u8, p.src, p.pos, '}') orelse return p.fail(start, "unclosed '\\p{'");
             const n = p.src[p.pos + 1 .. close];
             p.pos = close + 1;
@@ -463,8 +473,13 @@ const Parser = struct {
             p.pos += 1;
             break :name p.src[p.pos - 1 .. p.pos];
         } else return p.fail(start, "'\\p' needs a property: '\\pL' or '\\p{Lu}'");
-        if (try addProperty(s, p.arena, name)) return;
-        return p.fail(start, "unknown Unicode property; supported: general categories (L, Lu, Letter, Nd...), Any, ASCII");
+        var n: usize = 0;
+        for (raw) |c| if (c != ' ' and c != '-' and c != '_') {
+            if (n == buf.len) return p.fail(start, "unknown Unicode property; supported: general categories (L, Lu, Letter, Nd...), Any, ASCII");
+            buf[n] = std.ascii.toLower(c);
+            n += 1;
+        };
+        return buf[0..n];
     }
 
     /// One code point from an escape at `pos` (on the '\'), moved past.
@@ -494,7 +509,9 @@ const Parser = struct {
                     hex = p.src[p.pos..][0..n];
                     p.pos += n;
                 }
-                const v = std.fmt.parseInt(u32, hex, 16) catch return p.fail(start, "bad hex digits in escape");
+                if (hex.len == 0 or hex.len > 6) return p.fail(start, "bad hex digits in escape");
+                for (hex) |h| if (!std.ascii.isHex(h)) return p.fail(start, "bad hex digits in escape");
+                const v = std.fmt.parseInt(u32, hex, 16) catch unreachable; // 1-6 hex digits
                 if (v > class.max_cp or (v >= 0xD800 and v <= 0xDFFF)) return p.fail(start, "escape is not a Unicode scalar value");
                 return @intCast(v);
             },
@@ -517,8 +534,14 @@ const Parser = struct {
             p.pos += 1;
         }
         var s: Set = .{};
+        // Escape classes added so far: each shared set once.
+        var added: std.ArrayList([*]const Range) = .empty;
         var first = true;
         while (true) {
+            if (flags.x) while (p.peek()) |w| {
+                if (w != ' ' and w != '\t' and w != '\n' and w != '\r') break;
+                p.pos += 1;
+            };
             const c = p.peek() orelse return p.fail(start, "unclosed '['");
             if (c == ']' and !first) {
                 p.pos += 1;
@@ -528,7 +551,15 @@ const Parser = struct {
             if (p.startsWith("[:")) {
                 if (try p.posix(&s)) continue;
             }
-            if (c == '\\' and try p.classEscape(&s, .{})) continue;
+            if (c == '\\') if (try p.classEscape(.{})) |ranges| {
+                for (added.items) |a| {
+                    if (a == ranges.ptr) break;
+                } else {
+                    try added.append(p.arena, ranges.ptr);
+                    try s.addSet(p.arena, ranges);
+                }
+                continue;
+            };
             const lo = try p.bracketChar();
             if (p.peek() == '-' and p.pos + 1 < p.src.len and p.src[p.pos + 1] != ']') {
                 p.pos += 1;
@@ -591,8 +622,8 @@ fn digits(src: []const u8, i: *usize) ?u64 {
     const start = i.*;
     var v: u64 = 0;
     while (i.* < src.len and std.ascii.isDigit(src[i.*])) : (i.* += 1) {
-        if (i.* - start >= 9) return std.math.maxInt(u32); // past any limit
-        v = v * 10 + (src[i.*] - '0');
+        // Saturates: past any limit, and reported as too big.
+        v = @min(v * 10 + (src[i.*] - '0'), std.math.maxInt(u32));
     }
     return if (i.* == start) null else v;
 }
@@ -601,8 +632,11 @@ fn digits(src: []const u8, i: *usize) ?u64 {
 /// by short or long name, `Any`, `ASCII`) to `s`; false if unknown.
 // ponytail: no scripts (\p{Greek}) or binary properties (\p{Alphabetic});
 // both want tables generated from Scripts.txt and PropList.txt.
+/// Longest property name looked up (`connectorpunctuation` is 20).
+const max_property = 40;
+
 fn addProperty(s: *Set, gpa: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!bool {
-    var buf: [40]u8 = undefined;
+    var buf: [max_property]u8 = undefined;
     if (raw.len > buf.len) return false;
     // Loose matching (UAX #44 LM3): case, spaces, '-' and '_' ignored.
     var n: usize = 0;
@@ -805,6 +839,41 @@ test "malformed patterns are errors that say where" {
     try expectError("(?<n>a)(?<n>b)", 12, "one name");
     try expectError("a\xff", 1, "UTF-8");
     try expectError("\\", 0, "ends with");
+}
+
+test "hex escapes take hex digits only; a huge count is too big, not a literal" {
+    try expectError("\\x+1", 0, "hex");
+    try expectError("\\x{1_0}", 0, "hex");
+    try expectError("a{12345678901}", 1, "too big");
+}
+
+test "every truncated prefix of a valid pattern parses or fails cleanly" {
+    const pattern = "(?P<n>[a-c\\d[:alpha:]]+?)|\\p{Lu}{2,5}(?i:x\\b)\\x{1F600}$";
+    for (0..pattern.len + 1) |n| {
+        var a = std.heap.ArenaAllocator.init(testing.allocator);
+        defer a.deinit();
+        var d: Diagnostic = .{};
+        _ = parse(a.allocator(), pattern[0..n], &d) catch |e| {
+            try testing.expectEqual(error.InvalidPattern, e);
+            try testing.expect(d.message.len > 0 and d.pos <= n);
+        };
+    }
+}
+
+test "a pattern full of big classes takes little memory: each class is built once" {
+    var buf: [limits.pattern]u8 = undefined;
+    var n: usize = 0;
+    buf[0] = '(';
+    @memcpy(buf[1..5], "?i)[");
+    n = 5;
+    while (n + 3 <= buf.len - 1) : (n += 2) @memcpy(buf[n..][0..2], "\\W");
+    buf[n] = ']';
+    n += 1;
+    // Counting what the arena takes.
+    var counting = std.heap.ArenaAllocator.init(testing.allocator);
+    defer counting.deinit();
+    _ = try parse(counting.allocator(), buf[0..n], null);
+    try testing.expect(counting.queryCapacity() < 16 << 20);
 }
 
 test "nesting is bounded, not a stack overflow" {

@@ -20,10 +20,12 @@ const std = @import("std");
 pub const Bytes = struct {
     bytes: []const u8,
 
+    /// Bytes in the slice.
     pub fn len(b: *const Bytes) usize {
         return b.bytes.len;
     }
 
+    /// The whole slice, starting at 0.
     pub fn leafAt(b: *const Bytes, pos: usize) struct { []const u8, usize } {
         _ = pos;
         return .{ b.bytes, 0 };
@@ -34,12 +36,14 @@ pub const Bytes = struct {
 pub const Pieces = struct {
     pieces: []const []const u8,
 
+    /// Bytes in all pieces.
     pub fn len(p: *const Pieces) usize {
         var n: usize = 0;
         for (p.pieces) |s| n += s.len;
         return n;
     }
 
+    /// The piece holding `pos` (< `len`), and where it starts.
     pub fn leafAt(p: *const Pieces, pos: usize) struct { []const u8, usize } {
         var base: usize = 0;
         for (p.pieces) |s| {
@@ -56,6 +60,7 @@ pub const Unit = struct {
     cp: ?u21,
     len: u3,
 
+    /// Past the last byte.
     pub const end: Unit = .{ .cp = null, .len = 0 };
 };
 
@@ -69,6 +74,7 @@ pub fn Cursor(comptime H: type) type {
         leaf: []const u8 = &.{},
         base: usize = 0,
 
+        /// A cursor over `h`, which must outlive it.
         pub fn init(h: *const H) Self {
             return .{ .h = h, .len = h.len() };
         }
@@ -81,6 +87,7 @@ pub fn Cursor(comptime H: type) type {
             return c.leaf[pos - c.base ..];
         }
 
+        /// The byte at `pos` (< `len`).
         pub fn byte(c: *Self, pos: usize) u8 {
             return c.chunk(pos)[0];
         }
