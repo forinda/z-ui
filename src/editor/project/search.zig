@@ -119,12 +119,21 @@ pub const Search = struct {
         errdefer s.arena.deinit();
         const a = s.arena.allocator();
         s.root = try a.dupe(u8, root);
+        s.opts.query.pattern = try a.dupe(u8, opts.query.pattern);
+        s.opts.walk.include = try dupeAll(a, opts.walk.include);
+        s.opts.walk.exclude = try dupeAll(a, opts.walk.exclude);
         s.open = try a.alloc(Open, open.len);
         for (open, s.open) |o, *mine| mine.* = .{ .path = try a.dupe(u8, o.path), .text = o.text };
         owned = false;
         errdefer for (s.open) |*o| o.text.deinit();
         s.thread = try std.Thread.spawn(.{}, run, .{s});
         return s;
+    }
+
+    fn dupeAll(a: std.mem.Allocator, globs: []const []const u8) ![]const []const u8 {
+        const out = try a.alloc([]const u8, globs.len);
+        for (out, globs) |*o, g| o.* = try a.dupe(u8, g);
+        return out;
     }
 
     /// Stops the search (soon: every loop checks the flag), frees it.
@@ -431,4 +440,37 @@ test "stop ends a search over many files at once" {
 test "a bad pattern fails to start" {
     var waits: Waits = .{};
     try testing.expectError(error.InvalidPattern, Search.start(testing.allocator, testing.io, ".", .{ .query = .{ .pattern = "(", .regex = true } }, &.{}, waits.done()));
+}
+
+test "the options are the search's own: the caller's slices may go once it starts" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try write(tmp.dir, "a.txt", "cat\n");
+    try write(tmp.dir, "b.zig", "cat\n");
+    var buf: [128]u8 = undefined;
+    const gpa = testing.allocator;
+    // Freed (and overwritten) before the search runs.
+    const pattern = try gpa.dupe(u8, "cat");
+    const glob = try gpa.dupe(u8, "*.zig");
+    const include = try gpa.dupe([]const u8, &.{glob});
+    var waits: Waits = .{};
+    const s = try Search.start(gpa, testing.io, try tmpPath(&tmp, &buf), .{ .query = .{ .pattern = pattern }, .walk = .{ .include = include } }, &.{}, waits.done());
+    defer s.stop();
+    @memset(pattern, 'x');
+    @memset(glob, 'x');
+    gpa.free(pattern);
+    gpa.free(glob);
+    @memset(include, "");
+    gpa.free(include);
+    var all: std.ArrayList(FileMatches) = .empty;
+    defer all.deinit(gpa);
+    var p: Search.Progress = .{};
+    var tries: usize = 0;
+    while (!p.done) : (tries += 1) {
+        if (tries > 5000) return error.TestTimeout;
+        p = try s.poll(gpa, &all);
+        if (!p.done) try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(1, all.items.len);
+    try testing.expectEqualStrings("b.zig", all.items[0].path);
 }

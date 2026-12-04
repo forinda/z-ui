@@ -39,6 +39,8 @@ const editor_descriptions = .{
 /// The view's own commands, after the editor's.
 const view_commands = [_]struct { name: []const u8, description: []const u8, args: []const u8 }{
     .{ .name = "save", .description = "Save the file (refused when it changed on disk since).", .args = schemaOf(struct {}) },
+    .{ .name = "search_project", .description = "Search every file in the folder (ignore rules apply) for `query`, as the project search panel does; read the results with project_results.", .args = schemaOf(struct { query: []const u8, regex: bool = false, case_sensitive: bool = false, whole_word: bool = false, files: []const u8 = "" }) },
+    .{ .name = "project_results", .description = "The project search's results so far: done, files searched, matches (path, line, column, text).", .args = schemaOf(struct {}) },
     .{ .name = "set_option", .description = "Set an option while swala runs, as config.json would.", .args = std.fmt.comptimePrint(
         \\{{"type":"object","properties":{{"name":{{"enum":{s}}},"value":{{}}}},"required":["name","value"],"additionalProperties":false}}
     , .{enumList(std.meta.fieldNames(config.Options))}) },
@@ -102,6 +104,7 @@ fn enumList(comptime names: []const []const u8) []const u8 {
 /// The commands that run with no arguments (none required), with their
 /// descriptions: what a command palette offers.
 pub const no_args: []const Described = blk: {
+    @setEvalBranchQuota(100_000);
     var out: []const Described = &.{};
     for (@typeInfo(Editor.Command).@"union".field_names, @typeInfo(Editor.Command).@"union".field_types) |name, T| {
         const required = for (@typeInfo(T).@"struct".field_attrs) |a| {
@@ -125,6 +128,8 @@ pub const Error = Editor.Error || error{
     BadArguments,
     /// The file couldn't be saved (`save`): logged with the reason.
     NotSaved,
+    /// A search couldn't start (no threads): logged with the reason.
+    NotStarted,
 };
 
 /// Runs the command `name` with `args` (an object, or null for none) as
@@ -138,6 +143,43 @@ pub fn run(v: *View, arena: std.mem.Allocator, author: Buffer.Author, name: []co
         if (given.object.count() != 0) return error.BadArguments;
         if (!v.saveNow()) return error.NotSaved;
         return null;
+    }
+    if (std.mem.eql(u8, name, "search_project")) {
+        const o = given.object;
+        const q = o.get("query") orelse return error.BadArguments;
+        if (q != .string or q.string.len == 0) return error.BadArguments;
+        var p = &v.project;
+        inline for (.{ "regex", "case_sensitive", "whole_word" }) |flag| {
+            @field(p, flag) = if (o.get(flag)) |b| (if (b == .bool) b.bool else return error.BadArguments) else false;
+        }
+        var files: []const u8 = "";
+        if (o.get("files")) |g| files = if (g == .string) g.string else return error.BadArguments;
+        var it = o.iterator();
+        while (it.next()) |kv| {
+            const known = for ([_][]const u8{ "query", "regex", "case_sensitive", "whole_word", "files" }) |k| {
+                if (std.mem.eql(u8, k, kv.key_ptr.*)) break true;
+            } else false;
+            if (!known) return error.BadArguments;
+        }
+        const gpa = v.editor.gpa;
+        p.query.clearRetainingCapacity();
+        try p.query.appendSlice(gpa, q.string);
+        p.files.clearRetainingCapacity();
+        try p.files.appendSlice(gpa, files);
+        p.open = true;
+        p.restart(v) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.scoped(.swala).warn("search_project: {t}", .{e});
+                return error.NotStarted;
+            },
+        };
+        if (p.invalid) return error.BadArguments;
+        return "{\"started\":true}";
+    }
+    if (std.mem.eql(u8, name, "project_results")) {
+        if (given.object.count() != 0) return error.BadArguments;
+        return v.project.json(v.editor.gpa, arena) catch return error.OutOfMemory; // writing to memory
     }
     if (std.mem.eql(u8, name, "set_option")) {
         const o = given.object;

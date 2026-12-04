@@ -25,6 +25,7 @@ const Keymap = @import("keymap.zig").Keymap;
 const remote = @import("remote.zig");
 const commands = @import("commands.zig");
 const Buffer = @import("Buffer.zig");
+const Files = @import("files.zig").Files;
 
 /// `swala --remote <command> [json]`: runs a command in the running
 /// swala (`list_commands` lists them); the exit status says whether it ran.
@@ -107,14 +108,6 @@ pub fn main(init: std.process.Init) !void {
             u.wake();
         }
     }.call };
-    var doc = Document.openCounted(gpa, io, std.Io.Dir.cwd(), path, wake) catch |e| {
-        std.debug.print("swala: cannot read {s}: {s}\n", .{ path, @errorName(e) });
-        std.process.exit(1);
-    };
-    defer doc.deinit();
-    // Find (Ctrl+F) searches on a worker thread, waking the frame loop
-    // as matches come in.
-    doc.editor.finder.background = .{ .io = io, .wake = wake };
 
     // Settings: config.json in ~/.config/swala (config.zig), watched for
     // changes while swala runs.
@@ -182,18 +175,10 @@ pub fn main(init: std.process.Init) !void {
     ui_faces[0] = .{ .font = &sans, .id = try ui.glyphs.addFont(sans) };
     @memcpy(ui_faces[1..], faces);
     ui.faces = ui_faces;
-    var view = try View.init(gpa, faces, &doc.editor);
-    defer view.deinit();
-    view.document = &doc;
 
     // Syntax highlighting, for the languages swala has grammars for
     // (by the file's extension, else its first line): parsed on a worker
-    // thread, which wakes the frame loop when a tree is in. Stopped
-    // before the document goes (it reads the buffer).
-    const text = &doc.editor.buffer.text;
-    const first = try text.dupe(gpa, 0, @min(text.len(), 256));
-    const language = config.languageFor(path) orelse languages.detect(path, first);
-    gpa.free(first);
+    // thread, which wakes the frame loop when a tree is in (files.zig).
     //
     // Safety limits (#259): files over $SWALA_SYNTAX_MAX_MB (16) and
     // parses over $SWALA_SYNTAX_BUDGET_MS (3000) are colored by a small
@@ -221,23 +206,24 @@ pub fn main(init: std.process.Init) !void {
     var set = highlight.Set.init(gpa, &theme);
     set.flags = &flags;
     defer set.deinit();
-    var highlights: ?highlight.Highlights = if (language) |l| .init(gpa, &set, l) else null;
-    defer if (highlights) |*h| h.deinit();
-    const parse = if (language) |l| !set.isCrashed(l) else false;
-    if (language != null and !parse) highlights.?.useLexer();
-    const background: ?*Background = if (parse) try Background.startOptions(gpa, io, language.?.grammar(), &doc.editor.buffer, .{ .ctx = &ui, .call = struct {
-        fn call(ctx: *anyopaque) void {
-            const u: *zui.Ui = @ptrCast(@alignCast(ctx));
-            u.wake();
-        }
-    }.call }, .{
+
+    // The files open: the one named, then those project search opens.
+    // Documents go after the view and the frame loop (declared before).
+    var files: Files = .{ .gpa = gpa, .io = io, .dir = std.Io.Dir.cwd(), .wake = wake, .config = &config, .set = &set, .parse = .{
         .max_bytes = envNumber(env, "SWALA_SYNTAX_MAX_MB", Background.default_max_bytes >> 20) << 20,
         .budget_ms = envNumber(env, "SWALA_SYNTAX_BUDGET_MS", Background.default_budget_ms),
         .flags = &flags,
-        .name = language.?.names[0],
-    }) else null;
-    defer if (background) |bg| bg.stop();
-    if (highlights) |*h| view.syntax = .{ .highlights = h, .background = background };
+    } };
+    defer files.deinit();
+    const opened = files.open(path) catch |e| {
+        std.debug.print("swala: cannot read {s}: {s}\n", .{ path, @errorName(e) });
+        std.process.exit(1);
+    };
+    var view = try View.init(gpa, faces, &opened.doc.editor);
+    defer view.deinit();
+    try view.show(&opened.doc.editor, &opened.doc, opened.syntax());
+    // Project search (Ctrl+Shift+F) in the working folder, on threads.
+    view.project.background = .{ .io = io, .wake = wake };
 
     var socket_buf: [108]u8 = undefined;
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
@@ -268,7 +254,8 @@ pub fn main(init: std.process.Init) !void {
     const keys = try Keymap.load(gpa, io, config_dir);
     view.keymap.deinit();
     view.keymap = keys;
-    var app: App = .{ .gpa = gpa, .io = io, .view = &view, .config = &config, .dir = config_dir, .language = if (language) |l| l.names[0] else null };
+    var app: App = .{ .gpa = gpa, .io = io, .view = &view, .config = &config, .dir = config_dir, .language = opened.languageName(), .files = &files };
+    view.open_file = .{ .ctx = &app, .call = App.openFile };
     try app.apply();
     const wake_ui: @import("watch.zig").Done = .{ .ctx = &ui, .call = struct {
         fn call(ctx: *anyopaque) void {
@@ -320,6 +307,25 @@ const App = struct {
     lock: std.Io.Mutex = .init,
     /// Wakes the frame loop after a remote command.
     ui: ?*zui.Ui = null,
+    /// The files open (null in tests of the app's settings).
+    files: ?*Files = null,
+
+    /// Shows `path` (opened if it isn't): `View.open_file`.
+    fn openFile(ctx: *anyopaque, path: []const u8) bool {
+        const app: *App = @ptrCast(@alignCast(ctx));
+        const fs = app.files orelse return false;
+        const o = fs.open(path) catch |e| {
+            std.log.warn("{s}: not opened: {t}", .{ path, e });
+            return false;
+        };
+        app.view.show(&o.doc.editor, &o.doc, o.syntax()) catch |e| {
+            std.log.warn("{s}: not shown: {t}", .{ path, e });
+            return false;
+        };
+        app.language = o.languageName();
+        app.apply() catch |e| std.log.warn("{s}: options not applied: {t}", .{ path, e });
+        return true;
+    }
 
     fn handler(app: *App, ui: *zui.Ui) remote.Handler {
         app.ui = ui;
@@ -335,6 +341,7 @@ const App = struct {
             error.UnknownCommand => "no such command (list_commands lists them)",
             error.BadArguments => "arguments that don't fit the command (list_commands has their schema)",
             error.NotSaved => "not saved (see swala's log)",
+            error.NotStarted => "the search couldn't start (see swala's log)",
             error.Conflict => "someone else changed that text since; skipped",
             error.OutOfMemory => "out of memory",
             else => "the command failed",
@@ -446,6 +453,7 @@ test {
     _ = @import("watch.zig");
     _ = @import("commands.zig");
     _ = @import("remote.zig");
+    _ = @import("files.zig");
     _ = @import("find.zig");
     _ = @import("find_bar.zig");
     _ = @import("syntax/lexer.zig");
