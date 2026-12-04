@@ -30,6 +30,7 @@ const text_input_mod = @import("text_input.zig");
 const popup_mod = @import("popup.zig");
 const pane_mod = @import("pane.zig");
 const tabs_mod = @import("tabs.zig");
+const list_mod = @import("list.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -87,6 +88,12 @@ pub const statusBar = pane_mod.statusBar;
 
 pub const tabs = tabs_mod.tabs;
 pub const TabsOptions = tabs_mod.Options;
+
+pub const beginList = list_mod.beginList;
+pub const List = list_mod.List;
+pub const ListRow = list_mod.Row;
+pub const ListOptions = list_mod.Options;
+pub const ListResult = list_mod.Result;
 
 test "golden: the basic widgets laid out together, dark and light" {
     const std = @import("std");
@@ -255,5 +262,40 @@ test "golden: a workbench: split, panel, tabs, status bar, dark and light" {
         const b = try t.render(&f);
         defer std.testing.allocator.free(b.pixels);
         if (k == 0) try golden.expectMatches(b, "widgets_workbench_dark") else try golden.expectMatches(b, "widgets_workbench_light");
+    }
+}
+
+test "golden: a tree list, a row selected and focused, dark and light" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const names = [_][]const u8{ "src", "ui", "list.zig", "editor", "build.zig" };
+    const depths = [_]usize{ 0, 1, 2, 1, 0 };
+    const nodes = [_]ListRow.Node{ .open, .open, .leaf, .closed, .leaf };
+    for ([_]@import("../core/theme.zig").Theme{ .dark, .light }, 0..) |theme, k| {
+        t.ui.theme = theme;
+        var sel: usize = 2;
+        // Two frames: the first takes focus (Tab), the second shows it.
+        for (0..2) |n| {
+            if (n == 1) t_ui.key(&t.ui, .tab);
+            var f = try t.frame(200, 130, 1);
+            var l = try beginList(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 130 }, names.len, &sel, .{ .label = "Files", .tree = true });
+            while (l.next()) |row| {
+                var r = row;
+                r.disclosure(depths[r.index], nodes[r.index]);
+                try label(&f, r.rect, names[r.index], .{});
+            }
+            _ = try l.end();
+            if (n == 0) {
+                try f.end();
+                continue;
+            }
+            const b = try t.render(&f);
+            defer std.testing.allocator.free(b.pixels);
+            if (k == 0) try golden.expectMatches(b, "widgets_list_dark") else try golden.expectMatches(b, "widgets_list_light");
+        }
     }
 }

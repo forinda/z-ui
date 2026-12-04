@@ -154,6 +154,7 @@ test {
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
     _ = @import("widgets/label.zig");
+    _ = @import("widgets/list.zig");
     _ = @import("widgets/icon.zig");
     _ = @import("widgets/image.zig");
     _ = @import("widgets/separator.zig");
