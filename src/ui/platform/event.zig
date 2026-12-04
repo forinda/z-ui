@@ -54,6 +54,9 @@ pub const Event = union(enum) {
         /// Pointer position when it happened.
         x: f32,
         y: f32,
+        /// When it happened, in milliseconds from an arbitrary start (the
+        /// system's clock): for double clicks. 0 when unknown.
+        time: u32 = 0,
     };
 
     pub const MouseButton = enum { left, right, middle, back, forward, other };
