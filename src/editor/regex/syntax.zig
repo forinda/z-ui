@@ -572,19 +572,24 @@ const Parser = struct {
             };
             const lo = try p.bracketChar();
             const after_lo = p.pos;
+            // A range: `lo-hi`, with spaces around '-' under (?x). A '-'
+            // with only ']' (or nothing) after it is literal.
             p.skipSpace(flags);
-            if (p.peek() == '-' and p.pos + 1 < p.src.len and p.src[p.pos + 1] != ']') {
+            const is_range = p.peek() == '-' and range: {
                 p.pos += 1;
                 p.skipSpace(flags);
-                if (p.peek() == '\\' and p.pos + 1 < p.src.len and std.mem.indexOfScalar(u8, "dwsDWSpP", p.src[p.pos + 1]) != null)
-                    return p.fail(p.pos, "a range can't end in a class");
-                const hi = try p.bracketChar();
-                if (hi < lo) return p.fail(start, "class range is backwards");
-                try s.add(p.arena, lo, hi);
-            } else {
-                p.pos = after_lo; // the spaces are skipped at the top
+                break :range p.peek() != null and p.peek() != ']';
+            };
+            if (!is_range) {
+                p.pos = after_lo; // the spaces and '-' are read next time round
                 try s.add(p.arena, lo, lo);
+                continue;
             }
+            if (p.peek() == '\\' and p.pos + 1 < p.src.len and std.mem.indexOfScalar(u8, "dwsDWSpP", p.src[p.pos + 1]) != null)
+                return p.fail(p.pos, "a range can't end in a class");
+            const hi = try p.bracketChar();
+            if (hi < lo) return p.fail(start, "class range is backwards");
+            try s.add(p.arena, lo, hi);
         }
         s.canonical();
         if (flags.i) try s.caseClose(p.arena);

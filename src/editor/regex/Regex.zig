@@ -318,6 +318,10 @@ const cases = [_]Case{
     .{ .pattern = "(?i)[[:^lower:]]", .text = "Aa1", .want = sp(2, 3) },
     // Under (?x), a range may have spaces around its '-'.
     .{ .pattern = "(?x)[a - z]", .text = "-m", .want = sp(1, 2) },
+    // ...but a '-' before the closing ']', spaces or not, is literal; an
+    // escaped space still counts.
+    .{ .pattern = "(?x)[a - ]", .text = "b-", .want = sp(1, 2) },
+    .{ .pattern = "(?x)[\\ -!]", .text = "a!", .want = sp(1, 2) },
     .{ .pattern = "(?x)[a # a comment\n]", .text = "# a", .want = sp(2, 3) },
     // `[:` with no `:]` right after its name is literal.
     .{ .pattern = "[[:a]x:]", .text = "ax:]", .want = sp(0, 4) },
