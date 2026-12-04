@@ -52,6 +52,8 @@ pub const Action = union(enum) {
     open_replace,
     /// Open the command palette.
     open_palette,
+    /// Open the project search panel.
+    open_project_search,
 };
 
 /// One key with the modifiers held, as bound. Caps Lock and Num Lock
@@ -295,7 +297,7 @@ pub const Keymap = struct {
     fn actionOf(a: std.mem.Allocator, v: std.json.Value) error{ UnknownCommand, BadArguments, UnknownOption }!Action {
         switch (v) {
             .string => |name| {
-                inline for (.{ "save", "copy", "cut", "paste", "open_find", "open_replace", "open_palette" }) |n| if (std.mem.eql(u8, name, n)) return @field(Action, n);
+                inline for (.{ "save", "copy", "cut", "paste", "open_find", "open_replace", "open_palette", "open_project_search" }) |n| if (std.mem.eql(u8, name, n)) return @field(Action, n);
                 return error.UnknownCommand;
             },
             .object => |o| {
@@ -449,6 +451,7 @@ pub const Keymap = struct {
             .{ "ctrl+f", .open_find },
             .{ "ctrl+h", .open_replace },
             .{ "ctrl+shift+p", .open_palette },
+            .{ "ctrl+shift+f", .open_project_search },
             .{ "f3", .{ .command = .{ .find_next = .{} } } },
             .{ "shift+f3", .{ .command = .{ .find_previous = .{} } } },
             .{ "ctrl+shift+l", .{ .command = .{ .select_all_matches = .{} } } },

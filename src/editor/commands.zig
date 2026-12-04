@@ -39,6 +39,9 @@ const editor_descriptions = .{
 /// The view's own commands, after the editor's.
 const view_commands = [_]struct { name: []const u8, description: []const u8, args: []const u8 }{
     .{ .name = "save", .description = "Save the file (refused when it changed on disk since).", .args = schemaOf(struct {}) },
+    .{ .name = "search_project", .description = "Search every file in the folder (ignore rules apply) for `query`, as the project search panel does; read the results with project_results.", .args = schemaOf(struct { query: []const u8, regex: bool = false, case_sensitive: bool = false, whole_word: bool = false, files: []const u8 = "" }) },
+    .{ .name = "replace_project", .description = "Replace every match of the finished project search with `with` ($1, ${name} fill from groups), one undo step per file; files changed since the search are left alone. Returns what changed.", .args = schemaOf(struct { with: []const u8 }) },
+    .{ .name = "project_results", .description = "The project search's results so far: done, files searched, matches (path, line, column, text).", .args = schemaOf(struct {}) },
     .{ .name = "set_option", .description = "Set an option while swala runs, as config.json would.", .args = std.fmt.comptimePrint(
         \\{{"type":"object","properties":{{"name":{{"enum":{s}}},"value":{{}}}},"required":["name","value"],"additionalProperties":false}}
     , .{enumList(std.meta.fieldNames(config.Options))}) },
@@ -102,6 +105,7 @@ fn enumList(comptime names: []const []const u8) []const u8 {
 /// The commands that run with no arguments (none required), with their
 /// descriptions: what a command palette offers.
 pub const no_args: []const Described = blk: {
+    @setEvalBranchQuota(100_000);
     var out: []const Described = &.{};
     for (@typeInfo(Editor.Command).@"union".field_names, @typeInfo(Editor.Command).@"union".field_types) |name, T| {
         const required = for (@typeInfo(T).@"struct".field_attrs) |a| {
@@ -125,18 +129,84 @@ pub const Error = Editor.Error || error{
     BadArguments,
     /// The file couldn't be saved (`save`): logged with the reason.
     NotSaved,
+    /// A search couldn't start (no threads), or a replace couldn't run:
+    /// logged with the reason.
+    NotStarted,
+    /// The project search is still running.
+    Busy,
 };
 
 /// Runs the command `name` with `args` (an object, or null for none) as
 /// `author`. Arguments are untrusted: what doesn't fit is `BadArguments`.
-/// `arena` holds what parsing the arguments needs.
-pub fn run(v: *View, arena: std.mem.Allocator, author: Buffer.Author, name: []const u8, args: ?std.json.Value) Error!void {
+/// `arena` holds what parsing the arguments needs, and the result: JSON,
+/// or null for commands that give none.
+pub fn run(v: *View, arena: std.mem.Allocator, author: Buffer.Author, name: []const u8, args: ?std.json.Value) Error!?[]const u8 {
     const given: std.json.Value = args orelse .{ .object = .empty };
     if (given != .object) return error.BadArguments;
     if (std.mem.eql(u8, name, "save")) {
         if (given.object.count() != 0) return error.BadArguments;
         if (!v.saveNow()) return error.NotSaved;
-        return;
+        return null;
+    }
+    if (std.mem.eql(u8, name, "search_project")) {
+        const o = given.object;
+        const q = o.get("query") orelse return error.BadArguments;
+        if (q != .string or q.string.len == 0) return error.BadArguments;
+        // Every argument checked before anything changes.
+        var it = o.iterator();
+        while (it.next()) |kv| {
+            const known = for ([_][]const u8{ "query", "regex", "case_sensitive", "whole_word", "files" }) |k| {
+                if (std.mem.eql(u8, k, kv.key_ptr.*)) break true;
+            } else false;
+            if (!known) return error.BadArguments;
+        }
+        var flags: [3]bool = .{ false, false, false };
+        inline for (.{ "regex", "case_sensitive", "whole_word" }, &flags) |flag, *on| {
+            if (o.get(flag)) |b| on.* = if (b == .bool) b.bool else return error.BadArguments;
+        }
+        var files: []const u8 = "";
+        if (o.get("files")) |g| files = if (g == .string) g.string else return error.BadArguments;
+        var p = &v.project;
+        p.regex, p.case_sensitive, p.whole_word = flags;
+        const gpa = v.editor.gpa;
+        p.query.clearRetainingCapacity();
+        try p.query.appendSlice(gpa, q.string);
+        p.files.clearRetainingCapacity();
+        try p.files.appendSlice(gpa, files);
+        p.open = true;
+        p.restart(v) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.scoped(.swala).warn("search_project: {t}", .{e});
+                return error.NotStarted;
+            },
+        };
+        if (p.invalid) return error.BadArguments;
+        return "{\"started\":true}";
+    }
+    if (std.mem.eql(u8, name, "replace_project")) {
+        const o = given.object;
+        const with = o.get("with") orelse return error.BadArguments;
+        if (with != .string or o.count() != 1) return error.BadArguments;
+        const p = &v.project;
+        if (p.search == null) return error.BadArguments; // nothing searched
+        try p.poll(v.editor.gpa);
+        if (!p.progress.done) return error.Busy;
+        p.with.clearRetainingCapacity();
+        try p.with.appendSlice(v.editor.gpa, with.string);
+        const ran = p.replaceAll(v, arena, author) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.scoped(.swala).warn("replace_project: {t}", .{e});
+                return error.NotStarted;
+            },
+        };
+        const out = ran orelse return error.NotStarted; // no files to edit
+        return std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(out, .{})}) catch return error.OutOfMemory;
+    }
+    if (std.mem.eql(u8, name, "project_results")) {
+        if (given.object.count() != 0) return error.BadArguments;
+        return v.project.json(v.editor.gpa, arena) catch return error.OutOfMemory; // writing to memory
     }
     if (std.mem.eql(u8, name, "set_option")) {
         const o = given.object;
@@ -145,7 +215,8 @@ pub fn run(v: *View, arena: std.mem.Allocator, author: Buffer.Author, name: []co
         if (o.count() != 2 or n != .string) return error.BadArguments;
         var opts = v.options;
         opts.set(n.string, to) catch return error.BadArguments;
-        return v.setOptions(opts);
+        try v.setOptions(opts);
+        return null;
     }
     const known = for (std.meta.fieldNames(Editor.Command)) |f| {
         if (std.mem.eql(u8, f, name)) break true;
@@ -157,8 +228,8 @@ pub fn run(v: *View, arena: std.mem.Allocator, author: Buffer.Author, name: []co
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidCommand => error.BadArguments,
     };
-    if (author == Buffer.local) return v.runLocal(cmd);
-    return v.editor.run(author, cmd);
+    if (author == Buffer.local) try v.runLocal(cmd) else try v.editor.run(author, cmd);
+    return null;
 }
 
 const testing = std.testing;
@@ -220,12 +291,12 @@ test "run: an editor command as any author; unknown names and bad arguments are 
     var view = try testView(gpa, &editor);
     defer view.deinit();
     const agent: Buffer.Author = 7;
-    try run(&view, a, agent, "move", try parse(a, "{\"motion\": \"doc_end\"}"));
-    try run(&view, a, agent, "insert", try parse(a, "{\"text\": \"!\"}"));
+    _ = try run(&view, a, agent, "move", try parse(a, "{\"motion\": \"doc_end\"}"));
+    _ = try run(&view, a, agent, "insert", try parse(a, "{\"text\": \"!\"}"));
     // The user's caret didn't move with the agent's.
-    try run(&view, a, Buffer.local, "insert", try parse(a, "{\"text\": \"<\"}"));
+    _ = try run(&view, a, Buffer.local, "insert", try parse(a, "{\"text\": \"<\"}"));
     // No arguments: as `{}`; undo is the agent's own.
-    try run(&view, a, agent, "undo", null);
+    _ = try run(&view, a, agent, "undo", null);
     const text = try editor.buffer.text.dupe(gpa, 0, editor.buffer.text.len());
     defer gpa.free(text);
     try testing.expectEqualStrings("<abc", text);
@@ -251,12 +322,12 @@ test "run: set_option and save" {
     defer view.deinit();
     view.document = &doc;
     defer @import("lines.zig").setTabWidth(4);
-    try run(&view, a, Buffer.local, "set_option", try parse(a, "{\"name\": \"line_numbers\", \"value\": false}"));
+    _ = try run(&view, a, Buffer.local, "set_option", try parse(a, "{\"name\": \"line_numbers\", \"value\": false}"));
     try testing.expect(!view.options.line_numbers);
     try testing.expectError(error.BadArguments, run(&view, a, Buffer.local, "set_option", try parse(a, "{\"name\": \"tab_width\", \"value\": 99}")));
     try testing.expectError(error.BadArguments, run(&view, a, Buffer.local, "set_option", try parse(a, "{\"name\": \"colour\", \"value\": 1}")));
-    try run(&view, a, Buffer.local, "insert", try parse(a, "{\"text\": \"y\"}"));
-    try run(&view, a, Buffer.local, "save", null);
+    _ = try run(&view, a, Buffer.local, "insert", try parse(a, "{\"text\": \"y\"}"));
+    _ = try run(&view, a, Buffer.local, "save", null);
     const saved = try tmp.dir.readFileAlloc(testing.io, "f.txt", gpa, .limited(64));
     defer gpa.free(saved);
     try testing.expectEqualStrings("yx", saved);

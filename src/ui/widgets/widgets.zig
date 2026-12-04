@@ -74,6 +74,7 @@ pub const ProgressOptions = slider_mod.ProgressOptions;
 pub const textInput = text_input_mod.textInput;
 pub const TextInputOptions = text_input_mod.Options;
 pub const TextInputResult = text_input_mod.Result;
+pub const textInputSelectAll = text_input_mod.selectAll;
 
 pub const beginPopup = popup_mod.beginPopup;
 pub const endPopup = popup_mod.endPopup;

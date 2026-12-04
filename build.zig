@@ -35,6 +35,24 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run swala").dependOn(&run.step);
 
+    // bench: swala's benchmarks (src/editor/bench/), always a release
+    // build, whatever -Doptimize says: numbers from debug builds mislead.
+    const bench_zui = b.createModule(.{ .root_source_file = b.path("src/ui/root.zig"), .target = target, .optimize = .ReleaseFast });
+    const bench = b.addExecutable(.{
+        .name = "bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/editor/bench_main.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "zui", .module = bench_zui }},
+        }),
+    });
+    addTreeSitter(b, bench.root_module, target, .ReleaseFast);
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.setCwd(b.path("."));
+    run_bench.addPassthruArgs();
+    b.step("bench", "Run swala's benchmarks (release build); JSON lines on stdout").dependOn(&run_bench.step);
+
     // zui-mcp: the debug server as MCP tools, for agents (stdio). Linux
     // only, as the debug server is.
     if (target.result.os.tag == .linux) {
