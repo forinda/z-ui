@@ -89,7 +89,16 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     c.dropOversize();
 
     if (c.rasterizer == null) c.rasterizer = try Rasterizer.init(c.gpa, 1, 1);
-    var bitmap = try raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, size_px, @as(f32, @floatFromInt(quarter)) / 4);
+    // A glyph the font can't give us (malformed, or an operator we don't
+    // run) has no ink, and is cached so: one bad glyph doesn't stop the
+    // rest of a frame from drawing.
+    var bitmap = raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, size_px, @as(f32, @floatFromInt(quarter)) / 4) catch |err| switch (err) {
+        error.InvalidFont, error.Unsupported => blk: {
+            log.warn("glyph {d} of font {d}: {s}; drawn as nothing", .{ glyph, font, @errorName(err) });
+            break :blk null;
+        },
+        else => |e| return e,
+    };
     errdefer if (bitmap) |*b| b.deinit(c.gpa);
     const size = if (bitmap) |b| b.coverage.len else 0;
     // ponytail: clears everything when full; a re-fill costs one frame of
@@ -214,4 +223,14 @@ test "going over budget clears the cache and keeps working" {
     try testing.expectEqualSlices(u8, &.{255}, a.mask.coverage);
     try testing.expect(c.bytes <= 64);
     try testing.expectEqual(1, c.count());
+}
+
+test "a glyph the font can't draw has no ink; others still draw" {
+    var t: TestFont = .{ .cff = true };
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    // Glyph 2 runs an arithmetic operator (error.Unsupported).
+    try testing.expectEqual(null, try c.get(id, 2, 10, 0));
+    try testing.expect((try c.get(id, 1, 10, 0)) != null);
 }
