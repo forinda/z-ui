@@ -19,6 +19,9 @@ pub const TestFont = struct {
     ascender: i16 = 800,
     descender: i16 = -200,
     line_gap: i16 = 90,
+    /// PostScript outlines: an OpenType font with `cff_table` instead of
+    /// glyf/loca.
+    cff: bool = false,
 
     fn u16be(t: *TestFont, v: u16) !void {
         try t.buf.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
@@ -69,13 +72,16 @@ pub const TestFont = struct {
 
     /// A whole font: 8 glyphs, 2 hmtx long metrics, units per em 1000.
     pub fn build(t: *TestFont, format12: bool) ![]u8 {
-        const tags = [_]*const [4]u8{ "cmap", "head", "hhea", "hmtx", "maxp", "name", "post", "glyf", "loca" };
+        const tags: []const *const [4]u8 = if (t.cff)
+            &.{ "CFF ", "cmap", "head", "hhea", "hmtx", "maxp", "name", "post" }
+        else
+            &.{ "cmap", "head", "hhea", "hmtx", "maxp", "name", "post", "glyf", "loca" };
         var glyf: TestFont = .{};
         defer glyf.deinit();
         var loca: [9]u32 = undefined;
         try glyf.glyphs(&loca);
-        try t.u32be(0x00010000); // TrueType outlines
-        try t.u16be(tags.len);
+        try t.u32be(if (t.cff) 0x4f54544f else 0x00010000); // 'OTTO' or TrueType outlines
+        try t.u16be(@intCast(tags.len));
         try t.zeros(6); // searchRange, entrySelector, rangeShift
         const dir = t.buf.items.len;
         try t.zeros(16 * tags.len); // records, filled in as tables are written
@@ -93,7 +99,9 @@ pub const TestFont = struct {
                 try t.u32be(0x5f0f3cf5); // magicNumber
                 try t.u16be(0); // flags
                 try t.u16be(1000); // unitsPerEm
-                try t.zeros(50 - 20);
+                try t.zeros(36 - 20); // created, modified
+                for ([_]i16{ -10, -200, 900, 800 }) |v| try t.i16be(v); // xMin, yMin, xMax, yMax
+                try t.zeros(50 - 44);
                 try t.i16be(1); // indexToLocFormat: long
                 try t.i16be(0); // glyphDataFormat
             } else if (std.mem.eql(u8, tag, "hhea")) {
@@ -131,6 +139,8 @@ pub const TestFont = struct {
                 try t.zeros(16);
             } else if (std.mem.eql(u8, tag, "glyf")) {
                 try t.buf.appendSlice(testing.allocator, glyf.buf.items);
+            } else if (std.mem.eql(u8, tag, "CFF ")) {
+                try t.buf.appendSlice(testing.allocator, &cff_table);
             } else if (std.mem.eql(u8, tag, "loca")) {
                 for (loca) |o| try t.u32be(o);
             }
@@ -233,6 +243,31 @@ pub const TestFont = struct {
     pub fn deinit(t: *TestFont) void {
         t.buf.deinit(testing.allocator);
     }
+};
+
+/// A CFF table, byte by byte: glyph 0 is empty; glyph 1 goes right 100,
+/// up 100 along a straight cubic, and back left.
+pub const cff_table = [_]u8{
+    1, 0, 4, 1, // header: version 1.0, header size 4, offSize 1
+    0, 1, 1, 1, 2, 'T', // Name INDEX: one name, "T"
+    0, 1, 1, 1, 3, 160, 17, // Top DICT INDEX: one DICT, "21 CharStrings" (160 = 21 + 139)
+    0, 0, // String INDEX: empty
+    0,  0, // Global Subr INDEX: empty
+    // CharStrings INDEX, at 21: a glyph per glyph of the font (8).
+    0,  8,
+    1,  1,
+    2,  19,
+    24, 25,
+    26, 27,
+    28, 29,
+    14, // 0: endchar
+    0x8b, 0x8b, 21, // 0 0 rmoveto
+    0xef, 0x8b, 5, // 100 0 rlineto
+    0x8b, 0xac, 0x8b, 0xac, 0x8b, 0xad, 8, // 0 33 0 33 0 34 rrcurveto
+    0x27, 0x8b, 5, // -100 0 rlineto
+    14, // endchar
+    0x8c, 0x8d, 12, 10, 14, // 2: 1 2 add endchar (an operator we don't run)
+    14, 14, 14, 14, 14, // 3-7: endchar
 };
 
 /// Test helper: a .ttc collection of `faces` (fonts from TestFont.build).

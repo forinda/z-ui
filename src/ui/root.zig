@@ -64,12 +64,16 @@ pub const run = @import("text/run.zig");
 /// Hit testing on a run: caret x for a byte, byte for a click, selection
 /// spans; places at grapheme cluster boundaries.
 pub const hit = @import("text/hit.zig");
+/// Wrapping a shaped run into lines no wider than a width.
+pub const wrap = @import("text/wrap.zig");
 /// Never-failing UTF-8 decoding, the way text is drawn.
 pub const utf8 = @import("text/utf8.zig");
 /// Grapheme clusters (UAX #29): what a caret steps over.
 pub const grapheme = @import("text/grapheme.zig");
 /// Bidirectional text (UAX #9): embedding levels and visual order.
 pub const bidi = @import("text/bidi.zig");
+/// Line break opportunities (UAX #14): where wrapped text may end a line.
+pub const linebreak = @import("text/linebreak.zig");
 /// Linux windowing. Win32 and Cocoa backends join in M6.
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -124,6 +128,7 @@ test {
     _ = @import("font/kern.zig");
     _ = @import("font/otl.zig");
     _ = @import("font/gsub.zig");
+    _ = @import("font/cff.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");
     _ = @import("font/bundled.zig");
@@ -132,10 +137,12 @@ test {
     _ = @import("text/utf8.zig");
     _ = @import("text/grapheme.zig");
     _ = @import("text/bidi.zig");
+    _ = @import("text/linebreak.zig");
     _ = @import("text/case.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");
+    _ = @import("text/wrap.zig");
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
