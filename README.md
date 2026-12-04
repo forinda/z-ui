@@ -3,8 +3,9 @@
 # z-ui
 
 A lean desktop UI framework written from scratch in Zig: no browser engine, no C libraries, not even libc. It talks to the OS
-directly, draws its own pixels and reads its own fonts. **swala**, a code editor built on it, drives the work; it
-parses code with tree-sitter, the one third-party dependency, vendored and built from source (swala only).
+directly, draws its own pixels and reads its own fonts. **swala**, a code editor built on it, drives the work. For
+syntax it will use tree-sitter, the one third-party dependency: vendored and built from source, for swala only
+(the runtime is in; parsing and highlighting in the editor are being built).
 
 > **Pre-alpha.** Nothing is stable yet. Today swala opens, scrolls, edits and saves files on Linux (Wayland); Windows
 > and macOS come later. [Where z-ui stands](https://forinda.github.io/z-ui-website/design/features).

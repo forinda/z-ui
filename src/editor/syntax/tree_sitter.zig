@@ -41,6 +41,22 @@ test "the runtime parses JSON with the vendored grammar" {
     try testing.expectEqual(@as(u32, text.len), c.ts_node_end_byte(object));
 }
 
+test "JSON numbers with exponents are one number each (RFC 8259)" {
+    const p = c.ts_parser_new() orelse return error.OutOfMemory;
+    defer c.ts_parser_delete(p);
+    try testing.expect(c.ts_parser_set_language(p, tree_sitter_json()));
+    for ([_][]const u8{ "1e2", "1e+2", "1e-2", "-1.5E+10" }) |text| {
+        const tree = c.ts_parser_parse_string(p, null, text.ptr, @intCast(text.len)) orelse return error.OutOfMemory;
+        defer c.ts_tree_delete(tree);
+        const root = c.ts_tree_root_node(tree);
+        errdefer std.debug.print("{s}: {s}\n", .{ text, c.ts_node_string(root) });
+        try testing.expect(!c.ts_node_has_error(root));
+        const number = c.ts_node_named_child(root, 0);
+        try testing.expectEqualStrings("number", kind(number));
+        try testing.expectEqual(@as(u32, @intCast(text.len)), c.ts_node_end_byte(number));
+    }
+}
+
 test "malformed text gives a tree with errors, not a crash" {
     const p = c.ts_parser_new() orelse return error.OutOfMemory;
     defer c.ts_parser_delete(p);
