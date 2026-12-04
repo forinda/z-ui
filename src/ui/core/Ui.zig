@@ -74,6 +74,10 @@ waker: Waker,
 theme: Theme = .dark,
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
+/// Frames `run` has shown, and how long the last one took: for
+/// benchmarks and the numbers an app reports about itself.
+frames_shown: u64 = 0,
+last_frame: FrameTime = .{},
 /// The fonts widgets draw text with (`Frame.faces`): a fallback chain,
 /// primary first, registered in `glyphs`. Set by the app; widgets draw
 /// no text without them.
@@ -466,6 +470,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 try window.present(px, shown[0..region.len]);
             } else if (f.redraw) try window.requestFrame();
             const t3: std.Io.Timestamp = .now(io, .awake);
+            ui.frames_shown += 1;
+            ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3) };
             log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms ({d} px damaged in {d} areas), present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
                 px.width,                   px.height,                 px.scale,
                 ms(t0, t1),                 ms(t1, t2),                if (area) |r| r.pixels() else 0,
@@ -573,6 +579,25 @@ const Shot = struct {
 fn isFocused(window: anytype) bool {
     const W = @TypeOf(window.*);
     return if (@hasField(W, "activated")) window.activated else true;
+}
+
+/// Where a shown frame's time went, in nanoseconds.
+pub const FrameTime = struct {
+    /// The app's build (widgets, layout) and what follows it before
+    /// drawing (cursor, title, input method area).
+    build_ns: u64 = 0,
+    /// Damage and drawing into the buffer.
+    render_ns: u64 = 0,
+    /// Handing the buffer to the window.
+    present_ns: u64 = 0,
+
+    pub fn total(t: FrameTime) u64 {
+        return t.build_ns + t.render_ns + t.present_ns;
+    }
+};
+
+fn ns(from: std.Io.Timestamp, to: std.Io.Timestamp) u64 {
+    return @intCast(@max(0, from.durationTo(to).toNanoseconds()));
 }
 
 fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
@@ -925,6 +950,11 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     try testing.expectEqual(2, app.clicks);
     try testing.expectEqual(2, app.frames); // the events' frame, then the closing one
     try testing.expectEqual(1, w.presented); // the closing frame isn't shown
+    // Its timing is kept: one frame shown, its parts measured.
+    try testing.expectEqual(1, ui.frames_shown);
+    const t = ui.last_frame;
+    try testing.expect(t.build_ns > 0 and t.render_ns > 0);
+    try testing.expectEqual(t.build_ns + t.render_ns + t.present_ns, t.total());
     try testing.expectEqual(.pointer, w.cursor);
     const b = w.bitmap();
     try testing.expectEqual(0xffffffff, b.get(1, 3));
