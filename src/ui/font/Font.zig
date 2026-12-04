@@ -152,8 +152,12 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
             .y_max = be(i16, head, 42) orelse return error.InvalidFont,
         },
         // A malformed CFF table leaves the font without outlines (it is
-        // then skipped like any font we can't draw), not unreadable.
-        .cff = if (findTable(data, dir, "CFF2") orelse findTable(data, dir, "CFF ")) |t| Cff.parse(t) catch null else null,
+        // then skipped like any font we can't draw), not unreadable. Its
+        // CharStrings must have one per glyph, as the spec requires.
+        .cff = if (findTable(data, dir, "CFF2") orelse findTable(data, dir, "CFF ")) |t| cff: {
+            const c = Cff.parse(t) catch break :cff null;
+            break :cff if (c.charstrings.count == num_glyphs) c else null;
+        } else null,
         .fixed_pitch = if (findTable(data, dir, "post")) |post| (be(u32, post, 12) orelse 0) != 0 else false,
         .num_h_metrics = num_h_metrics,
         .hmtx = hmtx,
@@ -173,7 +177,13 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
 
 /// Whether we can draw this font's glyphs: TrueType (glyf) or CFF outlines.
 pub fn hasOutlines(f: *const Font) bool {
-    return (f.tables.glyf != null and f.tables.loca != null) or f.cff != null;
+    return f.hasGlyf() or f.cff != null;
+}
+
+/// TrueType outlines: glyf and loca both. They win over CFF when a font
+/// has both; without the pair, CFF is used.
+fn hasGlyf(f: *const Font) bool {
+    return f.tables.glyf != null and f.tables.loca != null;
 }
 
 /// Glyph for a Unicode code point; 0 (.notdef) when the font has none.
@@ -204,7 +214,7 @@ pub fn hMetric(f: *const Font, glyph: u16) HMetric {
 /// ponytail: computing a CFF glyph's box means running its charstring;
 /// the font's box only makes damage areas larger than they need be.
 pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
-    if (f.tables.glyf == null and f.cff != null) return if (glyph < f.num_glyphs) f.bbox else null;
+    if (!f.hasGlyf() and f.cff != null) return if (glyph < f.num_glyphs) f.bbox else null;
     const d = f.glyphData(glyph) orelse return null;
     return .{
         .x_min = be(i16, d, 2) orelse return null,
@@ -219,7 +229,7 @@ pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
 /// `close` means "line back to the contour's start". Empty glyphs emit
 /// nothing. `gpa` holds one glyph's points while decoding.
 pub fn outline(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype) (Error || error{OutOfMemory})!void {
-    if (f.tables.glyf == null) if (f.cff) |*c| {
+    if (!f.hasGlyf()) if (f.cff) |*c| {
         var pen: Quadratics(@TypeOf(sink)) = .{ .sink = sink };
         return c.outline(glyph, &pen);
     };
@@ -819,4 +829,24 @@ test "a cmap 12 group whose glyph ids run past u32 maps to glyph 0" {
     const f = try Font.parse(data);
     try testing.expectEqual(0, f.glyphIndex(0x1f600));
     try testing.expectEqual(0, f.glyphIndex(0x1f601));
+}
+
+test "a CFF table with fewer glyphs than the font leaves it without outlines" {
+    var t: TestFont = .{ .cff = true };
+    defer t.deinit();
+    const data = try t.build(false);
+    const cff = tableBytes(data, "CFF ");
+    cff[22] = 7; // CharStrings count 8 → 7 (the last glyph's offset becomes data)
+    const f = try Font.parse(data);
+    try testing.expect(!f.hasOutlines());
+}
+
+test "glyf without loca: CFF outlines are used, for the box too" {
+    var t: TestFont = .{ .cff = true };
+    defer t.deinit();
+    var f = try Font.parse(try t.build(false));
+    f.tables.glyf = "not used without loca";
+    try testing.expect(f.hasOutlines());
+    try testing.expectEqualStrings("M0,0 L100,0 Q100,49.25,100,100 L0,100 Z", try outlineText(&f, 1));
+    try testing.expect(f.glyphBox(1) != null);
 }

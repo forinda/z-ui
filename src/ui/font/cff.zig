@@ -39,6 +39,11 @@
 const std = @import("std");
 const Point = @import("Font.zig").Point;
 
+/// `InvalidFont`: the table or a charstring is malformed (bad offsets,
+/// stack overflow, a CFF glyph without `endchar`, too many steps).
+/// `Unsupported`: well-formed, but uses something we don't run (an
+/// arithmetic or storage charstring operator, a charstring type other
+/// than 2).
 pub const Error = error{ InvalidFont, Unsupported };
 
 /// Deepest subroutine nesting (the spec's limit).
@@ -84,7 +89,9 @@ const Index = struct {
         if (i >= idx.count) return null;
         const a = idx.offset(i);
         const b = idx.offset(i + 1);
-        if (a < 1 or b < a or @as(u64, idx.base) + b > idx.table.len) return null;
+        // Within the INDEX's data (its last offset), which parse checked
+        // against the table; equal offsets are an empty item.
+        if (a < 1 or b < a or b > idx.offset(idx.count)) return null;
         return idx.table[idx.base + a .. idx.base + b];
     }
 
@@ -264,6 +271,10 @@ pub const Cff = struct {
                 const n: u32 = if (wide) be(u32, t, @as(usize, at) + 1) orelse return error.InvalidFont else be(u16, t, @as(usize, at) + 1) orelse return error.InvalidFont;
                 const ranges: usize = @as(usize, at) + if (wide) @as(usize, 5) else 3;
                 const rec: usize = if (wide) 6 else 3;
+                // The ranges and their sentinel must fit, so the search's
+                // offsets can't overflow (on 32-bit targets either).
+                const sentinel: u64 = if (wide) 4 else 2;
+                if (@as(u64, ranges) + @as(u64, n) * rec + sentinel > t.len) return error.InvalidFont;
                 // Binary search for the last range starting at or before glyph.
                 var lo: u32 = 0;
                 var hi: u32 = n;
@@ -286,25 +297,29 @@ pub const Cff = struct {
     /// CFF2: how many regions item variation data `vsindex` blends, which
     /// is how many deltas follow each blended value.
     fn regions(c: *const Cff, vsindex: u32) Error!u32 {
-        const at = @as(usize, c.vstore orelse return error.InvalidFont) + 2; // after its length
-        const t = c.table;
-        const count = be(u16, t, at + 6) orelse return error.InvalidFont;
+        const at: usize = c.vstore orelse return error.InvalidFont;
+        const len = be(u16, c.table, at) orelse return error.InvalidFont;
+        // Only the store's own bytes, as long as it says it is.
+        if (@as(u64, at) + 2 + len > c.table.len) return error.InvalidFont;
+        const t = c.table[at + 2 ..][0..len];
+        const count = be(u16, t, 6) orelse return error.InvalidFont;
         if (vsindex >= count) return error.InvalidFont;
-        const data = be(u32, t, at + 8 + 4 * @as(usize, vsindex)) orelse return error.InvalidFont;
-        const rec = @as(u64, at) + data + 4;
-        if (rec > t.len) return error.InvalidFont;
-        return be(u16, t, @intCast(rec)) orelse error.InvalidFont;
+        const data = be(u32, t, 8 + 4 * @as(usize, vsindex)) orelse return error.InvalidFont;
+        if (@as(u64, data) + 6 > t.len) return error.InvalidFont;
+        return be(u16, t, @as(usize, @intCast(data)) + 4) orelse error.InvalidFont;
     }
 
     /// Runs glyph `glyph`'s charstring, emitting its contours to `pen`:
     /// `moveTo(p)`, `lineTo(p)`, `cubicTo(c1, c2, p)`, `close()`, in font
-    /// units, y up. Out-of-range glyphs draw nothing.
+    /// units, y up. Out-of-range glyphs draw nothing. A CFF (not CFF2)
+    /// charstring must end with `endchar`, else `InvalidFont`.
     pub fn outline(c: *const Cff, glyph: u16, pen: anytype) Error!void {
         const cs = c.charstrings.get(glyph) orelse return;
         const lsubrs, const vsindex = try c.localFor(glyph);
         var m: Machine(@TypeOf(pen)) = .{ .cff = c, .pen = pen, .lsubrs = lsubrs, .max_stack = if (c.cff2) 513 else 48 };
         if (c.cff2) m.regions = c.regions(vsindex) catch null;
-        _ = try m.run(cs, 0);
+        const ended = try m.run(cs, 0);
+        if (!c.cff2 and !ended) return error.InvalidFont;
         m.closePath();
     }
 };
@@ -566,7 +581,9 @@ fn number(code: []const u8, i: usize) Error!struct { f32, usize } {
 
 /// Adapts a pen with `cubicTo` to a sink with `quadTo` (the rasterizer's,
 /// the font tests'): each cubic becomes a few quadratics, as many as keep
-/// them within `tolerance` font units of it.
+/// them within `tolerance` font units of it, up to 16. Best effort past
+/// that: only a curve spanning tens of thousands of units (far beyond a
+/// glyph's em) needs more, and stays within about 1.5 units with 16.
 pub fn Quadratics(comptime Sink: type) type {
     return struct {
         const Q = @This();
@@ -576,17 +593,22 @@ pub fn Quadratics(comptime Sink: type) type {
         sink: Sink,
         cur: Point = .{ .x = 0, .y = 0 },
 
+        /// Starts a contour at `p` (font units, y up), the current point.
         pub fn moveTo(q: *Q, p: Point) void {
             q.cur = p;
             q.sink.moveTo(p);
         }
+        /// A line from the current point to `p`, the new current point.
         pub fn lineTo(q: *Q, p: Point) void {
             q.cur = p;
             q.sink.lineTo(p);
         }
+        /// Closes the contour (back to its start); the sink draws the line.
         pub fn close(q: *Q) void {
             q.sink.close();
         }
+        /// A cubic from the current point through controls `c1`, `c2` to
+        /// `p`, sent to the sink as quadratics; `p` is the new current point.
         pub fn cubicTo(q: *Q, c1: Point, c2: Point, p: Point) void {
             const p0 = q.cur;
             // A single quadratic is off by at most sqrt(3)/36 * |p3 - 3 c2 +
@@ -825,6 +847,8 @@ const Cff2 = struct {
     gsubrs: []const []const u8 = &.{},
     lsubrs: []const []const u8 = &.{},
     regions: []const u16 = &.{2},
+    /// Declare the variation store shorter than its header.
+    short_store: bool = false,
 
     fn build(s: Cff2) ![]u8 {
         var offs: [3]i32 = .{ 0, 0, 0 };
@@ -839,18 +863,35 @@ const Cff2 = struct {
             try b.bytes(&top);
             try b.index(s.gsubrs, true);
             offs[2] = @intCast(b.buf.items.len);
-            // VariationStore: length, then an ItemVariationStore.
-            const ivs_len: u16 = @intCast(8 + 4 * s.regions.len + 6 * s.regions.len);
-            try b.int(u16, ivs_len);
+            // VariationStore: length, then an ItemVariationStore: header,
+            // item variation data (each with its region indexes), then a
+            // region list with as many regions as the largest count, one
+            // axis each.
+            var max_regions: u16 = 0;
+            for (s.regions) |r| max_regions = @max(max_regions, r);
+            var data_len: usize = 0;
+            for (s.regions) |r| data_len += 6 + 2 * @as(usize, r);
+            const header = 8 + 4 * s.regions.len;
+            const list_at = header + data_len;
+            const ivs_len: usize = list_at + 4 + 6 * @as(usize, max_regions);
+            try b.int(u16, if (s.short_store) 4 else @intCast(ivs_len));
             try b.int(u16, 1); // format
-            try b.int(u32, 0); // regionListOffset (unused here)
+            try b.int(u32, @intCast(list_at)); // regionListOffset
             try b.int(u16, @intCast(s.regions.len));
-            for (0..s.regions.len) |i| try b.int(u32, @intCast(8 + 4 * s.regions.len + 6 * i));
+            var at: usize = header;
+            for (s.regions) |r| {
+                try b.int(u32, @intCast(at));
+                at += 6 + 2 * @as(usize, r);
+            }
             for (s.regions) |r| {
                 try b.int(u16, 0); // itemCount
                 try b.int(u16, 0); // wordDeltaCount
-                try b.int(u16, r); // regionIndexCount (indexes would follow)
+                try b.int(u16, r); // regionIndexCount
+                for (0..r) |i| try b.int(u16, @intCast(i));
             }
+            try b.int(u16, 1); // axisCount
+            try b.int(u16, max_regions);
+            for (0..max_regions) |_| try b.bytes(&.{ 0, 0, 0x40, 0, 0x40, 0 }); // start 0, peak 1, end 1 (F2DOT14)
             offs[0] = @intCast(b.buf.items.len);
             try b.index(s.charstrings, true);
             const priv: i32 = @intCast(b.buf.items.len);
@@ -1133,7 +1174,7 @@ test "cubics become quadratics that stay within the tolerance" {
             }
             prev = piece[1];
         }
-        try testing.expect(worst <= 0.3);
+        try testing.expect(worst <= 0.2 + 1e-3); // the tolerance, plus float rounding
     }
 }
 
@@ -1180,4 +1221,29 @@ test "CFF2: a vsindex past the variation data, or a blend short of operands, is 
     var path: PathText = .{};
     try testing.expectError(error.InvalidFont, c.outline(0, &path));
     try testing.expectError(error.InvalidFont, c.outline(1, &path));
+}
+
+test "an INDEX item can't reach past the INDEX's data" {
+    // Offsets 1, 2, 5, 3: the data ends at 3, so item 1 (2..5) reaches
+    // into the bytes after the INDEX.
+    const t = [_]u8{ 0, 3, 1, 1, 2, 5, 3, 'a', 'b', 'c', 'd' };
+    const idx, _ = try Index.parse(&t, 0, false);
+    try testing.expectEqualStrings("a", idx.get(0).?);
+    try testing.expectEqual(null, idx.get(1));
+}
+
+test "a CFF glyph must end with endchar" {
+    const t = try (Cff1{ .charstrings = &.{asm_("0 0 rmoveto 10 hlineto")} }).build();
+    defer testing.allocator.free(t);
+    const c = try Cff.parse(t);
+    var path: PathText = .{};
+    try testing.expectError(error.InvalidFont, c.outline(0, &path));
+}
+
+test "CFF2: region counts come from inside the declared variation store" {
+    const t = try (Cff2{ .charstrings = &.{asm_("0 0 rmoveto 10 20 1 2 1 blend rlineto")}, .short_store = true }).build();
+    defer testing.allocator.free(t);
+    const c = try Cff.parse(t);
+    var path: PathText = .{};
+    try testing.expectError(error.InvalidFont, c.outline(0, &path));
 }

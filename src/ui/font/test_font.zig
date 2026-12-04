@@ -249,20 +249,25 @@ pub const TestFont = struct {
 /// up 100 along a straight cubic, and back left.
 pub const cff_table = [_]u8{
     1, 0, 4, 1, // header: version 1.0, header size 4, offSize 1
-    0, 0, // Name INDEX: empty
-    0, 1, 1, 1, 3, 156, 17, // Top DICT INDEX: one DICT, "17 CharStrings" (156 = 17 + 139)
+    0, 1, 1, 1, 2, 'T', // Name INDEX: one name, "T"
+    0, 1, 1, 1, 3, 160, 17, // Top DICT INDEX: one DICT, "21 CharStrings" (160 = 21 + 139)
     0, 0, // String INDEX: empty
-    0, 0, // Global Subr INDEX: empty
-    // CharStrings INDEX, at 17: two glyphs.
-    0, 2,
-    1, 1,
-    2, 19,
-    14, // endchar
+    0,  0, // Global Subr INDEX: empty
+    // CharStrings INDEX, at 21: a glyph per glyph of the font (8).
+    0,  8,
+    1,  1,
+    2,  19,
+    24, 25,
+    26, 27,
+    28, 29,
+    14, // 0: endchar
     0x8b, 0x8b, 21, // 0 0 rmoveto
     0xef, 0x8b, 5, // 100 0 rlineto
     0x8b, 0xac, 0x8b, 0xac, 0x8b, 0xad, 8, // 0 33 0 33 0 34 rrcurveto
     0x27, 0x8b, 5, // -100 0 rlineto
     14, // endchar
+    0x8c, 0x8d, 12, 10, 14, // 2: 1 2 add endchar (an operator we don't run)
+    14, 14, 14, 14, 14, // 3-7: endchar
 };
 
 /// Test helper: a .ttc collection of `faces` (fonts from TestFont.build).
