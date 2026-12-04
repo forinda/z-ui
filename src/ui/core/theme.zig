@@ -16,6 +16,10 @@
 //! (MIT): Mocha for dark, Latte for light, a few steps adjusted for that
 //! contrast.
 //!
+//! Code is colored by what each token is (`Syntax`: keyword, string,
+//! comment...), with bold and italic; every color reads at 4.5:1 on the
+//! background.
+//!
 //! Sizes are logical pixels: the frame's scale turns them into pixels.
 //!
 //! Spec: https://www.w3.org/TR/WCAG22/#contrast-minimum (contrast ratio,
@@ -38,6 +42,8 @@ pub const Theme = struct {
     spacing: Spacing = .{},
     radii: Radii = .{},
     text: TextSizes = .{},
+    /// How code is colored, by what each token is (`Syntax`).
+    syntax: SyntaxStyles,
 
     /// Whether a theme is dark (light text on dark backgrounds) or light.
     pub const Scheme = enum { dark, light };
@@ -87,23 +93,97 @@ pub const Theme = struct {
     /// Text sizes: captions, body text, code, headings.
     pub const TextSizes = struct { small: f32 = 12, body: f32 = 14, code: f32 = 14, title: f32 = 20 };
 
+    /// What a token of code is, for any code view to color it: a
+    /// keyword, a string... and in prose markup, a heading or a link.
+    /// Generic on purpose: a highlighter (tree-sitter's capture names,
+    /// a lexer) maps its own names to these.
+    pub const Syntax = enum {
+        keyword,
+        function,
+        type,
+        /// Plain names; drawn as text.
+        variable,
+        constant,
+        string,
+        number,
+        comment,
+        operator,
+        punctuation,
+        /// Fields, members, object keys.
+        property,
+        tag,
+        attribute,
+        /// Modules, packages, imports.
+        namespace,
+        macro,
+        /// Escapes in strings (`\n`).
+        escape,
+        label,
+        /// Code the parser couldn't read.
+        @"error",
+        heading,
+        emphasis,
+        strong,
+        link,
+        /// Code and verbatim text inside prose.
+        literal,
+    };
+
+    /// How one kind of token is drawn.
+    pub const TokenStyle = struct {
+        color: Color,
+        bold: bool = false,
+        italic: bool = false,
+    };
+
+    /// A style for every `Syntax`.
+    pub const SyntaxStyles = std.EnumArray(Syntax, TokenStyle);
+
     /// Catppuccin Mocha, text_muted raised to Overlay 2 for 4.5:1.
-    pub const dark: Theme = .{ .scheme = .dark, .colors = .{
-        .background = .hex(0x1e1e2e),
-        .surface = .hex(0x181825),
-        .text = .hex(0xcdd6f4),
-        .text_muted = .hex(0x9399b2),
-        .accent = .hex(0x89b4fa),
-        .caret = .hex(0xf5e0dc),
-        .selection = .hex(0x45475a),
-        .selection_unfocused = .hex(0x313244),
-        .border = .hex(0x7f849c),
-        .control = .hex(0x313244),
-        .control_hover = .hex(0x45475a),
-        .on_accent = .hex(0x11111b),
-        .scrollbar = .hexa(0x6c708660),
-        .scrollbar_hot = .hexa(0x9399b2a0),
-    } };
+    pub const dark: Theme = .{
+        .scheme = .dark,
+        .colors = .{
+            .background = .hex(0x1e1e2e),
+            .surface = .hex(0x181825),
+            .text = .hex(0xcdd6f4),
+            .text_muted = .hex(0x9399b2),
+            .accent = .hex(0x89b4fa),
+            .caret = .hex(0xf5e0dc),
+            .selection = .hex(0x45475a),
+            .selection_unfocused = .hex(0x313244),
+            .border = .hex(0x7f849c),
+            .control = .hex(0x313244),
+            .control_hover = .hex(0x45475a),
+            .on_accent = .hex(0x11111b),
+            .scrollbar = .hexa(0x6c708660),
+            .scrollbar_hot = .hexa(0x9399b2a0),
+        },
+        .syntax = .init(.{
+            .keyword = .{ .color = .hex(0xcba6f7) }, // mauve
+            .function = .{ .color = .hex(0x89b4fa) }, // blue
+            .type = .{ .color = .hex(0xf9e2af) }, // yellow
+            .variable = .{ .color = .hex(0xcdd6f4) }, // text
+            .constant = .{ .color = .hex(0xf38ba8) }, // red
+            .string = .{ .color = .hex(0xa6e3a1) }, // green
+            .number = .{ .color = .hex(0xfab387) }, // peach
+            .comment = .{ .color = .hex(0x9399b2), .italic = true }, // overlay 2
+            .operator = .{ .color = .hex(0x89dceb) }, // sky
+            .punctuation = .{ .color = .hex(0x9399b2) }, // overlay 2
+            .property = .{ .color = .hex(0xb4befe) }, // lavender
+            .tag = .{ .color = .hex(0xcba6f7) }, // mauve
+            .attribute = .{ .color = .hex(0xf9e2af) }, // yellow
+            .namespace = .{ .color = .hex(0xb4befe) }, // lavender
+            .macro = .{ .color = .hex(0x94e2d5) }, // teal
+            .escape = .{ .color = .hex(0xf5c2e7) }, // pink
+            .label = .{ .color = .hex(0x74c7ec) }, // sapphire
+            .@"error" = .{ .color = .hex(0xf38ba8) }, // red
+            .heading = .{ .color = .hex(0xf38ba8), .bold = true }, // red
+            .emphasis = .{ .color = .hex(0xf5c2e7), .italic = true }, // pink
+            .strong = .{ .color = .hex(0xfab387), .bold = true }, // peach
+            .link = .{ .color = .hex(0x74c7ec) }, // sapphire
+            .literal = .{ .color = .hex(0xa6e3a1) }, // green
+        }),
+    };
 
     /// Catppuccin Latte, text_muted (Subtext 1), accent, caret (Text) and
     /// selections adjusted for contrast.
@@ -125,6 +205,32 @@ pub const Theme = struct {
             .scrollbar = .hexa(0x7c7f9360),
             .scrollbar_hot = .hexa(0x5c5f77a0),
         },
+        // Latte's hues, darkened where needed to 4.5:1 on the background.
+        .syntax = .init(.{
+            .keyword = .{ .color = .hex(0x7a2bd9) }, // mauve 0x8839ef
+            .function = .{ .color = .hex(0x1e57d6) }, // blue 0x1e66f5
+            .type = .{ .color = .hex(0x8a5a0b) }, // yellow 0xdf8e1d
+            .variable = .{ .color = .hex(0x4c4f69) }, // text
+            .constant = .{ .color = .hex(0xb80d32) }, // red 0xd20f39
+            .string = .{ .color = .hex(0x2f7a1f) }, // green 0x40a02b
+            .number = .{ .color = .hex(0xb04a08) }, // peach 0xfe640b
+            .comment = .{ .color = .hex(0x5c5f77), .italic = true }, // subtext 1
+            .operator = .{ .color = .hex(0x0b6e7a) }, // sky 0x04a5e5
+            .punctuation = .{ .color = .hex(0x5c5f77) }, // subtext 1
+            .property = .{ .color = .hex(0x5a4fc4) }, // lavender 0x7287fd
+            .tag = .{ .color = .hex(0x7a2bd9) }, // mauve
+            .attribute = .{ .color = .hex(0x8a5a0b) }, // yellow
+            .namespace = .{ .color = .hex(0x5a4fc4) }, // lavender
+            .macro = .{ .color = .hex(0x0f6b70) }, // teal 0x179299
+            .escape = .{ .color = .hex(0xa8327f) }, // pink 0xea76cb
+            .label = .{ .color = .hex(0x166e98) }, // sapphire 0x209fb5
+            .@"error" = .{ .color = .hex(0xb80d32) }, // red
+            .heading = .{ .color = .hex(0xb80d32), .bold = true }, // red
+            .emphasis = .{ .color = .hex(0xa8327f), .italic = true }, // pink
+            .strong = .{ .color = .hex(0xb04a08), .bold = true }, // peach
+            .link = .{ .color = .hex(0x166e98) }, // sapphire
+            .literal = .{ .color = .hex(0x2f7a1f) }, // green
+        }),
     };
 
     /// WCAG contrast ratio of two opaque colors: 1 (same) to 21 (black on
@@ -194,5 +300,26 @@ test "both presets draw control edges visibly: borders at 3:1" {
         for ([_]Color{ t.colors.background, t.colors.surface }) |back| {
             try testing.expect(Theme.contrast(t.colors.border, back) >= 3);
         }
+    }
+}
+
+test "both presets color every kind of code token readably on the background (4.5:1)" {
+    for ([_]Theme{ .dark, .light }) |t| {
+        for (std.enums.values(Theme.Syntax)) |role| {
+            const ratio = Theme.contrast(t.syntax.get(role).color, t.colors.background);
+            if (ratio < 4.5) {
+                std.debug.print("{t} on {t}: {d:.2}\n", .{ role, t.scheme, ratio });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "syntax styles: variables are plain text; comments and emphasis italic, headings and strong bold" {
+    for ([_]Theme{ .dark, .light }) |t| {
+        try testing.expectEqual(t.colors.text, t.syntax.get(.variable).color);
+        try testing.expect(t.syntax.get(.comment).italic and t.syntax.get(.emphasis).italic);
+        try testing.expect(t.syntax.get(.heading).bold and t.syntax.get(.strong).bold);
+        try testing.expect(!t.syntax.get(.keyword).bold and !t.syntax.get(.keyword).italic);
     }
 }

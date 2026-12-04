@@ -103,28 +103,17 @@ pub const Style = enum(u8) {
     }
 };
 
-/// The color `style` is drawn in, by the theme's scheme; null for the
-/// theme's text color. Dark: Catppuccin Mocha's accents, as the dark
-/// theme; light: Latte's hues darkened to 4.5:1 on its background.
-// ponytail: a palette in code until swala has settings and themes;
-// emphasis and strong are colors, until fonts have italic and bold.
-pub fn color(style: Style, scheme: zui.Theme.Scheme) ?zui.Color {
-    const dark = scheme == .dark;
-    const hex: u24 = switch (style) {
+/// The color `style` is drawn in: the theme's syntax color for it
+/// (`zui.Theme.syntax`); null for the theme's text color.
+// ponytail: the styles' bold and italic aren't drawn: swala loads one
+// face. Bold and italic faces (or synthesized ones) come with fonts.
+pub fn color(style: Style, theme: *const zui.Theme) ?zui.Color {
+    const role: zui.Theme.Syntax = switch (style) {
         .none, .variable => return null,
-        .keyword, .tag => if (dark) 0xcba6f7 else 0x7a2bd9,
-        .string, .literal => if (dark) 0xa6e3a1 else 0x2f7a1f,
-        .key, .function => if (dark) 0x89b4fa else 0x1e57d6,
-        .number, .strong => if (dark) 0xfab387 else 0xb04a08,
-        .constant, .heading => if (dark) 0xf38ba8 else 0xb80d32,
-        .comment, .punctuation => if (dark) 0x9399b2 else 0x5c5f77,
-        .escape, .emphasis => if (dark) 0xf5c2e7 else 0xa8327f,
-        .type, .attribute => if (dark) 0xf9e2af else 0x8a5a0b,
-        .property => if (dark) 0xb4befe else 0x5a4fc4,
-        .operator => if (dark) 0x89dceb else 0x0b6e7a,
-        .label, .link => if (dark) 0x74c7ec else 0x166e98,
+        .key => .property,
+        inline else => |s| @field(zui.Theme.Syntax, @tagName(s)),
     };
-    return .hex(hex);
+    return theme.syntax.get(role).color;
 }
 
 /// Bytes `start..end` of a text drawn as `style`.
@@ -1136,20 +1125,16 @@ test "until the new tree is in, the old highlights move with the edits; typed te
     try testing.expectEqualSlices(Span, &.{ .{ .start = 1, .end = 5, .style = .constant }, .{ .start = 7, .end = 8, .style = .number } }, again);
 }
 
-test "every style's color reads on the background, dark and light (WCAG 4.5:1)" {
-    for ([_]zui.Theme{ .dark, .light }) |theme| {
-        for (std.enums.values(Style)) |style| {
-            const c = color(style, theme.scheme) orelse continue;
-            const ratio = zui.Theme.contrast(c, theme.colors.background);
-            if (ratio < 4.5) {
-                std.debug.print("{t} on {t}: {d:.2}\n", .{ style, theme.scheme, ratio });
-                return error.TestUnexpectedResult;
-            }
-        }
+test "styles are drawn in the theme's syntax colors" {
+    for ([_]*const zui.Theme{ &.dark, &.light }) |theme| {
+        try testing.expectEqual(theme.syntax.get(.keyword).color, color(.keyword, theme).?);
+        try testing.expectEqual(theme.syntax.get(.heading).color, color(.heading, theme).?);
+        // Object keys are properties.
+        try testing.expectEqual(theme.syntax.get(.property).color, color(.key, theme).?);
+        // Plain text and variables take the theme's text color.
+        try testing.expectEqual(@as(?zui.Color, null), color(.none, theme));
+        try testing.expectEqual(@as(?zui.Color, null), color(.variable, theme));
     }
-    // Plain text and variables take the theme's text color.
-    try testing.expectEqual(@as(?zui.Color, null), color(.none, .dark));
-    try testing.expectEqual(@as(?zui.Color, null), color(.variable, .light));
 }
 
 test "a line joined over a big deletion the tree hasn't seen costs its own length, not the deletion's" {

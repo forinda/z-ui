@@ -722,7 +722,7 @@ pub const View = struct {
         const spans = try sy.highlights.line(f.arena, &v.editor.buffer, at, at + len);
         var out: std.ArrayList(zui.run.Colored) = .empty;
         for (spans) |span| {
-            const c = highlight.color(span.style, f.theme.scheme) orelse continue;
+            const c = highlight.color(span.style, f.theme) orelse continue;
             try out.append(f.arena, .{ .start = @intCast(span.start - at), .end = @intCast(span.end - at), .color = c });
         }
         return out.items;
@@ -2038,7 +2038,7 @@ test "highlighted: typing during a slow parse keeps drawing, and ends in the col
         const style = for (spans.items) |s| {
             if (s.start <= col and col < s.end) break s.style;
         } else highlight.Style.none;
-        const expect = highlight.color(style, h.ui.theme.scheme) orelse plain;
+        const expect = highlight.color(style, &h.ui.theme) orelse plain;
         try std.testing.expectEqual(expect, cmd.glyph.color);
         try got.append(gpa, cmd.glyph.color);
     };
