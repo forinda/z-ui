@@ -29,6 +29,8 @@ const Background = @This();
 /// A finished parse, owned by whoever `take`s it.
 pub const Published = struct {
     tree: ts.Tree,
+    /// The text `tree` was parsed from (predicates read it).
+    text: Rope,
     /// Byte ranges of the tree's text whose highlights may differ from
     /// those of the tree published before (all of it, the first time),
     /// sorted and merged.
@@ -38,6 +40,7 @@ pub const Published = struct {
 
     pub fn deinit(p: *Published, gpa: std.mem.Allocator) void {
         p.tree.deinit();
+        p.text.deinit();
         gpa.free(p.changed);
     }
 };
@@ -262,7 +265,7 @@ fn publish(bg: *Background, changed: []ts.Range, applied: []const Buffer.Op, end
         // Everything, in place of what was reported before.
         const all = try bg.gpa.dupe(ts.Range, &.{.{ .start = 0, .end = bg.syntax.?.text.len() }});
         if (bg.published) |*p| p.deinit(bg.gpa);
-        bg.published = .{ .tree = bg.syntax.?.tree.copy(), .changed = all, .ops = end };
+        bg.published = .{ .tree = bg.syntax.?.tree.copy(), .text = bg.syntax.?.text.clone(), .changed = all, .ops = end };
         bg.lost = false;
         return;
     }
@@ -274,7 +277,7 @@ fn publish(bg: *Background, changed: []ts.Range, applied: []const Buffer.Op, end
     @memcpy(both[old.len..], changed);
     const all = try Syntax.mergeRanges(bg.gpa, both);
     if (bg.published) |*p| p.deinit(bg.gpa);
-    bg.published = .{ .tree = bg.syntax.?.tree.copy(), .changed = all, .ops = end };
+    bg.published = .{ .tree = bg.syntax.?.tree.copy(), .text = bg.syntax.?.text.clone(), .changed = all, .ops = end };
 }
 
 const testing = std.testing;
@@ -320,6 +323,7 @@ test "a document is parsed away from the UI thread, and each edit after" {
     defer first.deinit(gpa);
     try expectFreshTree(&b, &first.tree);
     try testing.expectEqualSlices(ts.Range, &.{.{ .start = 0, .end = 6 }}, first.changed);
+    try testing.expectEqual(@as(usize, 6), first.text.len());
     // `done` comes after the publication is let go: wait for it.
     for (0..5000) |_| {
         if (woken.load(.monotonic) >= 1) break;

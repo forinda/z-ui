@@ -16,6 +16,9 @@ const build_options = @import("build_options");
 const log = @import("log.zig");
 const View = @import("view.zig").View;
 const Document = @import("Document.zig");
+const languages = @import("syntax/languages.zig");
+const highlight = @import("syntax/highlight.zig");
+const Background = @import("syntax/Background.zig");
 
 /// Every message is compiled in; `log.logFn` filters at run time.
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = log.logFn };
@@ -89,6 +92,27 @@ pub fn main(init: std.process.Init) !void {
     defer view.deinit();
     view.document = &doc;
 
+    // Syntax highlighting, for the languages swala has grammars for
+    // (by the file's extension, else its first line): parsed on a worker
+    // thread, which wakes the frame loop when a tree is in. Stopped
+    // before the document goes (it reads the buffer).
+    const text = &doc.editor.buffer.text;
+    const first = try text.dupe(gpa, 0, @min(text.len(), 256));
+    const language = languages.detect(path, first);
+    gpa.free(first);
+    var set = highlight.Set.init(gpa);
+    defer set.deinit();
+    var highlights: ?highlight.Highlights = if (language) |l| .init(gpa, &set, l) else null;
+    defer if (highlights) |*h| h.deinit();
+    const background: ?*Background = if (language) |l| try Background.start(gpa, io, l.grammar(), &doc.editor.buffer, .{ .ctx = &ui, .call = struct {
+        fn call(ctx: *anyopaque) void {
+            const u: *zui.Ui = @ptrCast(@alignCast(ctx));
+            u.wake();
+        }
+    }.call }) else null;
+    defer if (background) |bg| bg.stop();
+    if (background) |bg| view.syntax = .{ .highlights = &highlights.?, .background = bg };
+
     var socket_buf: [108]u8 = undefined;
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
     var title_buf: [256]u8 = undefined;
@@ -138,4 +162,6 @@ test {
     _ = @import("syntax/tree_sitter.zig");
     _ = @import("syntax/Syntax.zig");
     _ = @import("syntax/Background.zig");
+    _ = @import("syntax/highlight.zig");
+    _ = @import("syntax/languages.zig");
 }

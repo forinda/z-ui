@@ -221,6 +221,16 @@ pub fn draw(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y:
 /// into `left`..`right`, and the zero-advance marks on them: text
 /// scrolled past a view's edges costs no draw commands.
 pub fn drawSpan(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color, left: f32, right: f32) error{OutOfMemory}!void {
+    return drawColored(list, gpa, run, x, y, color, &.{}, left, right);
+}
+
+/// Bytes `start..end` of a run's text drawn in `color` (syntax
+/// highlighting, say).
+pub const Colored = struct { start: u32, end: u32, color: Color };
+
+/// `drawSpan`, each glyph in the color of the range in `ranges` (sorted,
+/// not overlapping) holding its byte, `color` outside them.
+pub fn drawColored(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color, ranges: []const Colored, left: f32, right: f32) error{OutOfMemory}!void {
     // A zero-advance glyph (a combining mark) sits at its base's end and
     // inks over the base: it is drawn exactly when its base is.
     var base_drawn = false;
@@ -237,8 +247,20 @@ pub fn drawSpan(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32
             base_drawn = at + g.advance > left;
             if (!base_drawn) continue;
         }
-        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at, .y = y, .color = color } });
+        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at, .y = y, .color = colorAt(ranges, g.byte, color) } });
     }
+}
+
+/// The color of the range holding `byte`, else `color`.
+fn colorAt(ranges: []const Colored, byte: u32, color: Color) Color {
+    // Glyphs come in visual order, not by byte: a search each.
+    var lo: usize = 0;
+    var hi = ranges.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (ranges[mid].end <= byte) lo = mid + 1 else hi = mid;
+    }
+    return if (lo < ranges.len and ranges[lo].start <= byte) ranges[lo].color else color;
 }
 
 /// Runs kept across frames, keyed by text, size and faces.
@@ -378,6 +400,29 @@ test "drawSpan draws only the glyphs that reach into the span" {
         try testing.expectEqual(want.len, list.commands.items.len);
         for (list.commands.items, want) |c, glyph| try testing.expectEqual(glyph, c.glyph.glyph);
     }
+}
+
+test "drawColored: each glyph in the color of the range holding its byte" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    // A, é (2 bytes), B: bytes 0, 1, 3.
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "A\u{e9}B", 10, null);
+    defer testing.allocator.free(run.glyphs);
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    const white = Color.hex(0xffffff);
+    const red = Color.hex(0xff0000);
+    const blue = Color.hex(0x0000ff);
+    // Ranges sorted; bytes outside any are `color`.
+    try drawColored(&list, testing.allocator, &run, 100, 20, white, &.{ .{ .start = 1, .end = 3, .color = red }, .{ .start = 3, .end = 9, .color = blue } }, 0, 1000);
+    try testing.expectEqual(@as(usize, 3), list.commands.items.len);
+    for (list.commands.items, [_]Color{ white, red, blue }) |c, want| try testing.expectEqual(want, c.glyph.color);
+    // Cut like drawSpan: only é reaches into 107..110.
+    list.commands.clearRetainingCapacity();
+    try drawColored(&list, testing.allocator, &run, 100, 20, white, &.{.{ .start = 1, .end = 3, .color = red }}, 107, 110);
+    try testing.expectEqual(@as(usize, 1), list.commands.items.len);
+    try testing.expectEqual(red, list.commands.items[0].glyph.color);
 }
 
 test "drawing a run gives the same commands as drawing the text" {

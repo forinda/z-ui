@@ -15,6 +15,9 @@ const Editor = @import("Editor.zig");
 const Buffer = Editor.Buffer;
 const Document = @import("Document.zig");
 const Keymap = @import("keymap.zig").Keymap;
+const syntax = @import("syntax/tree_sitter.zig");
+const highlight = @import("syntax/highlight.zig");
+const Background = @import("syntax/Background.zig");
 const log = std.log.scoped(.swala);
 
 /// Text size in logical pixels.
@@ -30,6 +33,9 @@ pub const View = struct {
     lines: lines.Lines,
     /// What keys do: `Keymap.default` to start with.
     keymap: Keymap,
+    /// Syntax highlighting, when the text's language is known: the
+    /// highlights drawn and the worker parsing the text. Plain otherwise.
+    syntax: ?Syntax = null,
     /// Columns of the widest line, for the horizontal scroll range: of
     /// the whole text when it is small enough to measure, otherwise of
     /// the lines shown so far (the range grows as wider lines show).
@@ -86,6 +92,9 @@ pub const View = struct {
     /// Bytes walked over to reach columns, all told (tests check a step
     /// adds little).
     walked: usize = 0,
+
+    /// Highlighting for the view (`syntax`): both outlive it.
+    pub const Syntax = struct { highlights: *highlight.Highlights, background: *Background };
 
     const max_rows = 512;
     /// A view mark and a caret (or click) mark for every row shown.
@@ -304,6 +313,8 @@ pub const View = struct {
         const range = lines.visible(scroll.y, f.height, pad, line_h, count);
         const sel = try v.editor.selectionsOf(Buffer.local);
         const b = &v.editor.buffer;
+        // This frame's edits to the parser; its newest tree, if one is in.
+        if (v.syntax) |sy| sy.highlights.follow(sy.background, b);
         const caret = sel.caret(b, 0);
 
         // What it is, for tests, agents and (later) screen readers.
@@ -405,10 +416,13 @@ pub const View = struct {
                     .color = selection_color,
                 } });
             }
+            // ponytail: lines laid out whole (right-to-left text) are drawn
+            // plain; their glyphs' bytes are the line's, so drawColored
+            // with the line's spans would do.
             if (laid) |ll|
                 try zui.run.drawSpan(&f.list, f.arena, &ll.shown, text_x, baseline, f.theme.colors.text, text_view.x, right)
             else
-                try v.drawLine(f, line, from_mark.col, text_x, baseline, size, digit, text_view.x, right);
+                try v.drawLine(f, line, from_mark.col, text_x, baseline, size, digit, text_view.x, right, try v.colorsOf(f, s0, line.len));
             if (f.focused) for (0..sel.list.items.len) |k| {
                 const head = sel.caret(b, k);
                 // A caret where a cut row ends is drawn on the next row.
@@ -701,7 +715,33 @@ pub const View = struct {
     /// Draws `line`, which starts at column `col0` of a line whose
     /// column 0 is at `x`. Lines with right-to-left text are drawn from
     /// their `Laid` instead, short enough ones (`max_laid`).
-    fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, col0: usize, x: f32, baseline: f32, size: f32, column_w: f32, left: f32, right: f32) !void {
+    /// The highlights of `len` bytes from offset `at`, as colors over
+    /// those bytes (0 at `at`); none without syntax.
+    fn colorsOf(v: *View, f: *zui.Ui.Frame, at: usize, len: usize) ![]const zui.run.Colored {
+        const sy = v.syntax orelse return &.{};
+        const spans = try sy.highlights.line(f.arena, &v.editor.buffer, at, at + len);
+        var out: std.ArrayList(zui.run.Colored) = .empty;
+        for (spans) |span| {
+            const c = highlight.color(span.style, f.theme.scheme) orelse continue;
+            try out.append(f.arena, .{ .start = @intCast(span.start - at), .end = @intCast(span.end - at), .color = c });
+        }
+        return out.items;
+    }
+
+    /// `colored` (over `line`'s bytes) for the bytes `from..from+len` of
+    /// it, moved to start at 0.
+    fn colorsIn(arena: std.mem.Allocator, colored: []const zui.run.Colored, from: usize, len: usize) ![]const zui.run.Colored {
+        if (colored.len == 0) return &.{};
+        var out: std.ArrayList(zui.run.Colored) = .empty;
+        for (colored) |c| {
+            const s = @max(c.start, from);
+            const e = @min(c.end, from + len);
+            if (s < e) try out.append(arena, .{ .start = @intCast(s - from), .end = @intCast(e - from), .color = c.color });
+        }
+        return out.items;
+    }
+
+    fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, col0: usize, x: f32, baseline: f32, size: f32, column_w: f32, left: f32, right: f32, colored: []const zui.run.Colored) !void {
         if (!(column_w > 0)) return; // a font without digit widths: nothing to place
         const most: f64 = @floatFromInt(col0 + line.len * lines.tab_width + 1);
         const first: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, left) - x) / column_w), 0, most));
@@ -715,6 +755,7 @@ pub const View = struct {
         // their glyphs reach into the view.
         var column: usize = col0;
         var rest = line;
+        var seg_at: usize = 0; // where `rest` starts in `line`
         while (column <= last) {
             const tab = std.mem.indexOfScalar(u8, rest, '\t') orelse rest.len;
             const seg = rest[0..tab];
@@ -724,15 +765,18 @@ pub const View = struct {
                 const to = @min(seg.len, (last + 1) -| column);
                 if (from < to) {
                     const pen = x + @as(f32, @floatFromInt(column + from)) * column_w;
-                    try zui.run.draw(&f.list, f.arena, try f.textRun(v.faces, seg[from..to], size, .ltr), pen, baseline, f.theme.colors.text);
+                    const colors = try colorsIn(f.arena, colored, seg_at + from, to - from);
+                    try zui.run.drawColored(&f.list, f.arena, try f.textRun(v.faces, seg[from..to], size, .ltr), pen, baseline, f.theme.colors.text, colors, -std.math.inf(f32), std.math.inf(f32));
                 }
             } else {
                 const pen = x + @as(f32, @floatFromInt(column)) * column_w;
-                try zui.run.drawSpan(&f.list, f.arena, try f.textRun(v.faces, seg, size, .ltr), pen, baseline, f.theme.colors.text, left, right);
+                const colors = try colorsIn(f.arena, colored, seg_at, seg.len);
+                try zui.run.drawColored(&f.list, f.arena, try f.textRun(v.faces, seg, size, .ltr), pen, baseline, f.theme.colors.text, colors, left, right);
             }
             if (tab == rest.len) break;
             column = ((column + width) / lines.tab_width + 1) * lines.tab_width;
             rest = rest[tab + 1 ..];
+            seg_at += tab + 1;
         }
     }
 };
@@ -880,7 +924,7 @@ test "tabs stop at whole columns, whatever the fractional start" {
     var x: f32 = 31.3;
     while (x < 31.3 + 20_000 * 0.0137) : (x += 0.0137) {
         var f = try ui.begin(800, 100, 1);
-        try view.drawLine(&f, "abcd\tz", 0, x, 20, 14, digit, 0, 800);
+        try view.drawLine(&f, "abcd\tz", 0, x, 20, 14, digit, 0, 800, &.{});
         const glyphs = f.list.commands.items;
         try std.testing.expectEqual(5, glyphs.len);
         // z sits at column 8: a full tab after "abcd", never 0 wide.
@@ -903,7 +947,7 @@ test "only the visible columns of a long line are drawn" {
     // Scrolled 5000 columns right; the viewport spans x 100..300.
     const x = 100 - 5000 * digit;
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, &line, 0, x, 20, 14, digit, 100, 300);
+    try view.drawLine(&f, &line, 0, x, 20, 14, digit, 100, 300, &.{});
     const glyphs = f.list.commands.items;
     const visible_columns: usize = @intFromFloat(@ceil(200 / digit));
     try std.testing.expect(glyphs.len >= visible_columns and glyphs.len <= visible_columns + 2);
@@ -936,7 +980,7 @@ test "non-ASCII segments are drawn whole: combining marks aren't columns" {
     const e = "e\u{301}"; // e + combining acute: 2 code points, 1 wide
     const line = e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e ++ e; // 10 wide, 20 code points
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, line, 0, 0, 20, 14, digit, 0, 10.5 * digit);
+    try view.drawLine(&f, line, 0, 0, 20, 14, digit, 0, 10.5 * digit, &.{});
     try std.testing.expectEqual(20, f.list.commands.items.len);
 }
 
@@ -953,7 +997,7 @@ test "a long non-ASCII line draws only what the view shows" {
     // Scrolled 2000 columns right; the viewport spans x 100..300.
     const x = 100 - 2000 * digit;
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, line, 0, x, 20, 14, digit, 100, 300);
+    try view.drawLine(&f, line, 0, x, 20, 14, digit, 100, 300, &.{});
     const visible_columns: usize = @intFromFloat(@ceil(200 / digit));
     const glyphs = f.list.commands.items;
     try std.testing.expect(glyphs.len >= visible_columns and glyphs.len <= visible_columns + 2);
@@ -972,7 +1016,7 @@ test "the last visible letter keeps its combining mark" {
     // (zero advance, pen at the e's end) is drawn either way.
     for ([_]f32{ 1.5, 2 }) |cols| {
         var f = try ui.begin(800, 100, 1);
-        try view.drawLine(&f, "e\u{301}e\u{301}e\u{301}", 0, 0, 20, 14, digit, 0, cols * digit);
+        try view.drawLine(&f, "e\u{301}e\u{301}e\u{301}", 0, 0, 20, 14, digit, 0, cols * digit, &.{});
         try std.testing.expectEqual(4, f.list.commands.items.len);
     }
 }
@@ -989,11 +1033,11 @@ test "scrolling sideways moves text, never reflows it" {
     const line = "abcdefgh\tz\x80\x80e\u{301}\tend";
     var all: [64]f32 = undefined;
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, line, 0, 0, 20, 14, digit, 0, 800);
+    try view.drawLine(&f, line, 0, 0, 20, 14, digit, 0, 800, &.{});
     const unscrolled = glyphXs(&f, &all);
     var some: [64]f32 = undefined;
     var g = try ui.begin(800, 100, 1);
-    try view.drawLine(&g, line, 0, 0, 20, 14, digit, 6.5 * digit, 800); // inside column 6
+    try view.drawLine(&g, line, 0, 0, 20, 14, digit, 6.5 * digit, 800, &.{}); // inside column 6
     const scrolled = glyphXs(&g, &some);
     // Every glyph still drawn sits where it did unscrolled.
     try std.testing.expectEqual(unscrolled.len - 6, scrolled.len); // "abcdef" cut
@@ -1007,7 +1051,7 @@ test "a font without a digit width draws nothing and doesn't crash" {
     var faces: [1]zui.text.Face = undefined;
     var view = try testView(&ui, &font, &faces);
     var f = try ui.begin(800, 100, 1);
-    try view.drawLine(&f, "abc", 0, -50, 20, 14, 0, 0, 800);
+    try view.drawLine(&f, "abc", 0, -50, 20, 14, 0, 0, 800, &.{});
     try std.testing.expectEqual(0, f.list.commands.items.len);
 }
 
@@ -1914,4 +1958,90 @@ test "a lone carriage return ending the file stays on its right-to-left line" {
     h.click(h.atX(0, 20)); // past the line's end
     try h.frame();
     try std.testing.expectEqual(.{ rtl_line.len + 1, rtl_line.len + 1 }, h.range(0));
+}
+
+/// Holds the first parse it sees until let go.
+const HoldParse = struct {
+    started: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    calls: std.atomic.Value(u32) = .init(0),
+    fn call(ctx: *anyopaque, _: usize) bool {
+        const h: *HoldParse = @ptrCast(@alignCast(ctx));
+        if (h.calls.fetchAdd(1, .monotonic) == 0) {
+            h.started.set(std.testing.io);
+            h.release.waitUncancelable(std.testing.io);
+        }
+        return false;
+    }
+};
+
+test "highlighted: typing during a slow parse keeps drawing, and ends in the colors of a fresh parse" {
+    const gpa = std.testing.allocator;
+    // Big enough that progress is checked mid-parse; the view shows the top.
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(gpa);
+    try doc.appendSlice(gpa, "[\"s\", 1,\n");
+    for (0..5000) |i| try doc.print(gpa, " {d},\n", .{i});
+    try doc.appendSlice(gpa, " 0]\n");
+    var h: Harness = undefined;
+    try h.init(doc.items);
+    defer h.deinit();
+
+    var set = highlight.Set.init(gpa);
+    defer set.deinit();
+    var highlights = highlight.Highlights.init(gpa, &set, &@import("syntax/languages.zig").json);
+    const highlighter = try set.highlighter(&@import("syntax/languages.zig").json);
+    defer highlights.deinit();
+    var hold: HoldParse = .{};
+    const bg = try Background.startWith(gpa, std.testing.io, .json(), &h.editor.buffer, null, .{ .ctx = &hold, .call = HoldParse.call });
+    defer bg.stop();
+    defer hold.release.set(std.testing.io); // before stop, also on failure
+    h.view.syntax = .{ .highlights = &highlights, .background = bg };
+
+    // The first parse is held: frames go on, plain, while typing.
+    hold.started.waitUncancelable(std.testing.io);
+    for ("true, ") |c| {
+        h.w.inject(.{ .text = .init(&.{c}) });
+        try h.frame();
+    }
+    var f = try h.built();
+    const plain = h.ui.theme.colors.text;
+    // The text's glyphs (not the line numbers in the gutter).
+    for (f.list.commands.items) |cmd| if (cmd == .glyph and cmd.glyph.x >= h.colX(0) - 0.5) try std.testing.expectEqual(plain, cmd.glyph.color);
+
+    // Let go: the parse is cancelled by the typing, the next one shows.
+    hold.release.set(std.testing.io);
+    try bg.waitIdle();
+    try h.frame();
+    f = try h.built();
+    const text = try h.contents();
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "true, [\"s\", 1,"));
+    // Glyph by glyph on the first line, colors as a fresh parse has them.
+    var fresh_p = try syntax.Parser.init(.json());
+    defer fresh_p.deinit();
+    var rope = try Rope.init(gpa, text);
+    defer rope.deinit();
+    var fresh = try fresh_p.parse(&rope, null);
+    defer fresh.deinit();
+    var spans: std.ArrayList(highlight.Span) = .empty;
+    defer spans.deinit(gpa);
+    const first_line = std.mem.indexOfScalar(u8, text, '\n').?;
+    try highlighter.spans(gpa, &fresh, &rope, 0, first_line, &spans);
+    var got: std.ArrayList(zui.Color) = .empty;
+    defer got.deinit(gpa);
+    const x0 = h.colX(0);
+    const x1 = h.colX(@floatFromInt(first_line));
+    const y_first = h.view.geometry.line0_y + h.view.geometry.line_h;
+    for (f.list.commands.items) |cmd| if (cmd == .glyph and cmd.glyph.y < y_first and cmd.glyph.x >= x0 - 0.5 and cmd.glyph.x < x1) {
+        const col: usize = @intFromFloat(@round((cmd.glyph.x - x0) / h.view.geometry.column_w));
+        const style = for (spans.items) |s| {
+            if (s.start <= col and col < s.end) break s.style;
+        } else highlight.Style.none;
+        const expect = highlight.color(style, h.ui.theme.scheme) orelse plain;
+        try std.testing.expectEqual(expect, cmd.glyph.color);
+        try got.append(gpa, cmd.glyph.color);
+    };
+    try std.testing.expect(got.items.len >= 10);
+    try std.testing.expectEqual(@as(u32, 1), bg.cancelled.load(.monotonic));
 }
