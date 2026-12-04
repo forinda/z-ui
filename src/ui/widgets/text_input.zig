@@ -80,7 +80,15 @@ const State = struct {
     preedit: Event.Preedit = .{},
     /// A paste asked for text still being read.
     paste_pending: bool = false,
+    /// Pressed and held: pointer moves select.
+    dragging: bool = false,
 };
+
+/// The caret nearest `x` (from the text's start) in `text` as it is now.
+fn caretAt(f: *Ui.Frame, text: []const u8, size: f32, x: f32) error{OutOfMemory}!usize {
+    const r = try f.textRun(f.faces, text, size, .ltr);
+    return hit.hit(r, text, x).at;
+}
 
 /// A text field over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
@@ -92,13 +100,31 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     st.anchor = boundary(text.items, st.anchor);
 
     var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .max_len = opts.max_len };
-    // Each event goes to the field focused when it came (a Tab between
-    // typed texts moves the rest on).
-    if (!opts.disabled) for (f.events, 0..) |e, n| if (common.sentTo(f, n, id, i)) {
-        switch (e) {
-            .text => |t| {
-                st.preedit = .{};
-                if (try ed.insert(t.slice())) ed.result.changed = true;
+    const size = f.theme.text.body * f.scale;
+    const x0 = textX(f, rect);
+    // Events in the order they came: a click then typing types where the
+    // click put the caret. The pointer: a press on the field places the
+    // caret, moves while it is held select.
+    for (f.events, 0..) |e, n| switch (e) {
+        .pointer_button => |b| if (b.button == .left) {
+            const on_field = if (f.targets.len == f.events.len) f.targets[n] == id and id != .none else i.pressed;
+            if (b.pressed and on_field and f.faces.len > 0) {
+                st.caret = try caretAt(f, text.items, size, b.x - x0 + st.scroll);
+                st.anchor = st.caret;
+                st.dragging = true;
+            } else if (!b.pressed) st.dragging = false;
+        },
+        .pointer_motion => |m| if (st.dragging and f.faces.len > 0) {
+            st.caret = try caretAt(f, text.items, size, m.x - x0 + st.scroll);
+        },
+        .pointer_leave => st.dragging = false,
+        // The rest go to the field focused when each came (a Tab between
+        // typed texts moves the rest on).
+        else => if (!opts.disabled and common.sentTo(f, n, id, i)) switch (e) {
+            // Committed text: the preedit event before it (empty, or the
+            // next composition begun) has already set the preedit.
+            .text => |t| if (try ed.insert(t.slice())) {
+                ed.result.changed = true;
             },
             .preedit => |p| st.preedit = p,
             .paste => if (st.paste_pending) {
@@ -109,8 +135,9 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
             },
             .key => |k| if (k.pressed) try ed.key(k),
             else => {},
-        }
+        },
     };
+    if (!i.active) st.dragging = false;
     if (!i.focused) {
         st.preedit = .{};
         st.paste_pending = false;
@@ -146,18 +173,6 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const size = f.theme.text.body * f.scale;
     const x0 = textX(f, rect);
     const inner_w = @max(0, rect.w - 2 * (x0 - rect.x));
-    // The pointer, on the text as it was shown (last frame's scroll).
-    if (i.pressed or i.active) {
-        const r = try f.textRun(f.faces, text, size, .ltr);
-        if (i.pressed) {
-            st.caret = hit.hit(r, text, i.pressed_at.x - x0 + st.scroll).at;
-            st.anchor = st.caret;
-        }
-        if (i.active) if (f.pointer) |p| {
-            st.caret = hit.hit(r, text, p.x - x0 + st.scroll).at;
-        };
-    }
-
     // The preedit goes in at the caret, for show.
     const pre = st.preedit.slice();
     const shown = if (pre.len == 0) text else try std.mem.concat(f.arena, u8, &.{ text[0..st.caret], pre, text[st.caret..] });
@@ -729,4 +744,40 @@ test "typing, then Tab, then typing in one frame fills both fields in turn" {
     }
     try testing.expectEqualStrings("one", a.items);
     try testing.expectEqualStrings("two", b.items);
+}
+
+test "a commit that comes with the next preedit keeps that preedit (Hangul: one syllable done, the next begun)" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.t.ui.addEvent(.{ .preedit = .init("ㄱ", null) });
+    t_ui.typeText(&fd.t.ui, "한");
+    try fd.frame();
+    try testing.expectEqualStrings("한", fd.text.items);
+    try testing.expectEqualStrings("ㄱ", fd.st().preedit.slice());
+}
+
+test "a click and typing in one frame type where the click put the caret" {
+    var fd: Field = undefined;
+    try fd.init("hello world");
+    defer fd.deinit();
+    try fd.key(.end);
+    t_ui.click(&fd.t.ui, fd.xOf(5), 20);
+    t_ui.typeText(&fd.t.ui, "X");
+    try fd.frame();
+    try testing.expectEqualStrings("helloX world", fd.text.items);
+    try testing.expectEqual(6, fd.st().caret);
+    try testing.expectEqual(6, fd.st().anchor);
+}
+
+test "typing while the button is still held after a press doesn't select what was typed" {
+    var fd: Field = undefined;
+    try fd.init("hello world");
+    defer fd.deinit();
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = fd.xOf(1), .y = 20 } });
+    try fd.frame();
+    try fd.typed("X");
+    try testing.expectEqualStrings("hXello world", fd.text.items);
+    try testing.expectEqual(2, fd.st().caret);
+    try testing.expectEqual(2, fd.st().anchor);
 }
