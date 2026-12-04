@@ -31,6 +31,10 @@ const popup_mod = @import("popup.zig");
 const pane_mod = @import("pane.zig");
 const tabs_mod = @import("tabs.zig");
 
+/// The height of a one-line control (button, text field) in pixels, for
+/// placing controls by hand.
+pub const controlHeight = @import("common.zig").controlHeight;
+
 pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
 pub const LabelOptions = label_mod.Options;

@@ -17,20 +17,22 @@ Status: pre-alpha, nothing stable.
 Zig 0.17 only. No other tools or system libraries.
 
 ```sh
-zig build test                 # all tests (zui + swala)
-zig build run                  # run swala
-zig build run -Ddebug-server   # swala with the debug server (https://forinda.github.io/z-ui-website/how-it-works/debug-server)
-zig fmt src tools build.zig    # format; CI checks with --check
-zig build docs                 # API reference (autodoc) in zig-out/docs; published at https://forinda.github.io/z-ui/
+zig build test                        # all tests (zui + swala)
+zig build run                         # run swala
+zig build run -Ddebug-server          # swala with the debug server (https://forinda.github.io/z-ui-website/how-it-works/debug-server)
+zig build hello                       # run an example (examples/<name>.zig)
+zig fmt src tools examples build.zig  # format; CI checks with --check
+zig build docs                        # API reference (autodoc) in zig-out/docs; published at https://forinda.github.io/z-ui/
 ```
 
-Run `zig fmt --check src tools build.zig` and `zig build test` before calling work done.
+Run `zig fmt --check src tools examples build.zig` and `zig build test` before calling work done.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `build.zig` | module `zui` (`src/ui/root.zig`, exported to package consumers) and executable `swala` (`src/editor/main.zig`, with tree-sitter from `vendor/` and libc: `addTreeSitter`) |
+| `examples/` | small apps on zui, each `zig build <name>` and tested with the rest (`example_names` in `build.zig`): `hello.zig` (a label and a button counting clicks; the getting started guide shows it whole, keep the two in step) |
 | `src/ui/root.zig` | zui's public surface; its `test {}` block pulls in every file's tests |
 | `src/ui/platform/wayland/wire.zig` | wire format: `Writer` (encode), `Reader` (decode), `Header`, `Fixed` |
 | `src/ui/platform/wayland/Connection.zig` | socket path, connect, `request` (tuple args), `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
