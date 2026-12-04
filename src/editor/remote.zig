@@ -126,19 +126,24 @@ pub const Server = struct {
     // when swala gets a Windows window.
     pub fn start(gpa: std.mem.Allocator, io: Io, path: []const u8, handler: Handler) StartError!*Server {
         const address = net.UnixAddress.init(path) catch return error.Unavailable;
+        // Anything at the path that isn't a socket is someone's file: left
+        // alone, and never connected to (macOS fails that with ENOTSOCK,
+        // which std takes for a bug and panics on in debug builds).
+        if (Io.Dir.cwd().statFile(io, path, .{})) |st| {
+            if (st.kind != .unix_domain_socket) {
+                log.warn("remote: {s} is not a socket; not serving", .{path});
+                return error.Unavailable;
+            }
+        } else |_| {}
         if (address.connect(io)) |stream| {
             stream.close(io);
             return error.InUse;
         } else |e| switch (e) {
             error.FileNotFound => {},
             // A socket no one listens at: left by a swala that's gone.
-            // Anything else at the path is someone's file: left alone.
             error.ConnectionRefused => {
                 const st = Io.Dir.cwd().statFile(io, path, .{}) catch return error.Unavailable;
-                if (st.kind != .unix_domain_socket) {
-                    log.warn("remote: {s} is not a socket; not serving", .{path});
-                    return error.Unavailable;
-                }
+                if (st.kind != .unix_domain_socket) return error.Unavailable; // replaced meanwhile
                 Io.Dir.cwd().deleteFile(io, path) catch return error.Unavailable;
             },
             else => return error.Unavailable,
@@ -248,6 +253,10 @@ pub const Server = struct {
 /// (in `gpa`).
 pub fn call(gpa: std.mem.Allocator, io: Io, path: []const u8, method: []const u8, params: ?std.json.Value) ![]u8 {
     const address = try net.UnixAddress.init(path);
+    // Never connect to what isn't a socket (see `Server.start`).
+    if (Io.Dir.cwd().statFile(io, path, .{})) |st| {
+        if (st.kind != .unix_domain_socket) return error.NotASocket;
+    } else |_| {}
     const stream = try address.connect(io);
     defer stream.close(io);
     var out: [4096]u8 = undefined;
@@ -424,4 +433,16 @@ test "the socket is the user's only (0600), whatever the umask" {
     defer s.stop();
     const st = try Io.Dir.cwd().statFile(testing.io, path, .{});
     try testing.expectEqual(0o600, st.permissions.toMode() & 0o777);
+}
+
+test "call refuses a path that isn't a socket without connecting to it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "mine" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/notes.txt", .{dir});
+    if (path.len > net.UnixAddress.max_len) return error.SkipZigTest;
+    try testing.expectError(error.NotASocket, call(testing.allocator, testing.io, path, "list_commands", null));
 }
