@@ -47,7 +47,8 @@ pub const Language = struct {
 /// or cursor exists. Each block carries its size in a 16-byte header.
 pub const memory = struct {
     var in_use: std.atomic.Value(usize) = .init(0);
-    var installed: std.atomic.Value(bool) = .init(false);
+    /// 0: not yet, 1: being installed, 2: in.
+    var state: std.atomic.Value(u8) = .init(0);
     const header = 16;
     const gpa = std.heap.c_allocator;
 
@@ -56,9 +57,17 @@ pub const memory = struct {
         return in_use.load(.monotonic);
     }
 
+    /// Installs the hooks once; a thread that comes while another is
+    /// installing them waits until they are in, so nothing it allocates
+    /// bypasses them.
     fn install() void {
-        if (installed.swap(true, .acq_rel)) return;
-        c.ts_set_allocator(malloc, calloc, realloc, free);
+        if (state.load(.acquire) == 2) return;
+        if (state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+            c.ts_set_allocator(malloc, calloc, realloc, free);
+            state.store(2, .release);
+            return;
+        }
+        while (state.load(.acquire) != 2) std.atomic.spinLoopHint();
     }
 
     fn block(ptr: *anyopaque) []align(header) u8 {
@@ -135,22 +144,10 @@ pub const Parser = struct {
     pub fn parse(p: *Parser, text: anytype, old: ?*const Tree) error{ TooBig, Cancelled }!Tree {
         const H = @TypeOf(text.*);
         if (text.len() > std.math.maxInt(u32)) return error.TooBig;
-        const read = struct {
-            fn read(payload: ?*anyopaque, at: u32, _: c.TSPoint, n: [*c]u32) callconv(.c) [*c]const u8 {
-                const h: *const H = @ptrCast(@alignCast(payload));
-                if (at >= h.len()) {
-                    n.* = 0;
-                    return "";
-                }
-                const leaf, const base = h.leafAt(at);
-                const rest = leaf[at - base ..];
-                n.* = @intCast(rest.len);
-                return rest.ptr;
-            }
-        }.read;
+        var reader: Reader(H) = .{ .h = text };
         const in: c.TSInput = .{
-            .payload = @ptrCast(@constCast(text)),
-            .read = read,
+            .payload = @ptrCast(&reader),
+            .read = Reader(H).read,
             .encoding = c.TSInputEncodingUTF8,
             .decode = null,
         };
@@ -159,6 +156,50 @@ pub const Parser = struct {
         return .{ .raw = raw };
     }
 };
+
+/// What a parse reads text through: the rest of the leaf holding an
+/// offset, in place. One exception: when a leaf ends inside a UTF-8
+/// sequence, the lexer asks again from the character's start, and the
+/// same short tail would fail to decode again (byte by byte, as errors);
+/// that one character is put together in `buf` instead.
+fn Reader(comptime H: type) type {
+    return struct {
+        const Self = @This();
+
+        h: *const H,
+        buf: [4]u8 = undefined,
+
+        fn read(payload: ?*anyopaque, at: u32, _: c.TSPoint, n: [*c]u32) callconv(.c) [*c]const u8 {
+            const r: *Self = @ptrCast(@alignCast(payload));
+            return r.chunk(at, n);
+        }
+
+        fn chunk(r: *Self, at: usize, n: *u32) [*]const u8 {
+            const len = r.h.len();
+            if (at >= len) {
+                n.* = 0;
+                return "";
+            }
+            const leaf, const base = r.h.leafAt(at);
+            const rest = leaf[at - base ..];
+            const want = @min(std.unicode.utf8ByteSequenceLength(rest[0]) catch 1, len - at);
+            if (want <= rest.len) {
+                n.* = @intCast(rest.len);
+                return rest.ptr;
+            }
+            // The character runs into the next leaves.
+            var k: usize = 0;
+            while (k < want) {
+                const l, const b = r.h.leafAt(at + k);
+                const part = l[at + k - b ..][0..@min(l.len - (at + k - b), want - k)];
+                @memcpy(r.buf[k..][0..part.len], part);
+                k += part.len;
+            }
+            n.* = @intCast(want);
+            return &r.buf;
+        }
+    };
+}
 
 /// A syntax tree. Immutable once made; `copy` is cheap (shared, counted).
 pub const Tree = struct {
@@ -312,6 +353,7 @@ pub const Query = struct {
 
     /// The name of capture `index` (from `Capture.index`).
     pub fn captureName(q: *const Query, index: u32) []const u8 {
+        std.debug.assert(index < q.captureCount());
         var len: u32 = 0;
         const name = c.ts_query_capture_name_for_id(q.raw, index, &len);
         return name[0..len];
@@ -325,11 +367,14 @@ pub const Capture = struct { node: Node, index: u32 };
 /// appear in the text. Not for two threads at once.
 pub const QueryCursor = struct {
     raw: *c.TSQueryCursor,
+    /// An empty byte range was set: nothing matches.
+    empty: bool = false,
 
-    /// A cursor; reuse it from query to query.
-    pub fn init() error{OutOfMemory}!QueryCursor {
+    /// A cursor; reuse it from query to query. (Allocation failure
+    /// panics, as everywhere in tree-sitter: see `memory`.)
+    pub fn init() QueryCursor {
         memory.install();
-        return .{ .raw = c.ts_query_cursor_new().? }; // allocation failure panics
+        return .{ .raw = c.ts_query_cursor_new().? };
     }
 
     /// Frees the cursor.
@@ -337,11 +382,21 @@ pub const QueryCursor = struct {
         c.ts_query_cursor_delete(qc.raw);
     }
 
-    /// Limits the next `exec` to matches that overlap bytes `from..to`
-    /// (what's on screen).
+    /// Limits `exec` to matches that overlap bytes `from..to` (what's
+    /// on screen), from now until changed. An empty range (`from >=
+    /// to`) matches nothing.
     pub fn setByteRange(qc: *QueryCursor, from: usize, to: usize) void {
+        qc.empty = from >= to;
+        if (qc.empty) return;
         const clamp = std.math.maxInt(u32);
+        // `to` isn't 0 here: tree-sitter would read 0 as "to the end".
         _ = c.ts_query_cursor_set_byte_range(qc.raw, @intCast(@min(from, clamp)), @intCast(@min(to, clamp)));
+    }
+
+    /// Lets `exec` see the whole tree again.
+    pub fn clearByteRange(qc: *QueryCursor) void {
+        qc.empty = false;
+        _ = c.ts_query_cursor_set_byte_range(qc.raw, 0, std.math.maxInt(u32));
     }
 
     /// Starts `q` over `node` and what's below it.
@@ -351,6 +406,7 @@ pub const QueryCursor = struct {
 
     /// The next capture, or null when there are no more.
     pub fn nextCapture(qc: *QueryCursor) ?Capture {
+        if (qc.empty) return null;
         var match: c.TSQueryMatch = undefined;
         var i: u32 = 0;
         if (!c.ts_query_cursor_next_capture(qc.raw, &match, &i)) return null;
@@ -470,7 +526,7 @@ test "a query's captures, by name, limited to a byte range" {
     var tree = try p.parse(&input.Bytes{ .bytes = text }, null);
     defer tree.deinit();
 
-    var cursor = try QueryCursor.init();
+    var cursor = QueryCursor.init();
     defer cursor.deinit();
     cursor.exec(&q, tree.root());
     var got: std.ArrayList(u8) = .empty;
@@ -484,6 +540,53 @@ test "a query's captures, by name, limited to a byte range" {
     got.clearRetainingCapacity();
     while (cursor.nextCapture()) |cap| try got.print(testing.allocator, "{s} ", .{q.captureName(cap.index)});
     try testing.expectEqualStrings("number constant.builtin ", got.items);
+}
+
+test "a character split across leaves is read whole: the lexer re-reads from its start" {
+    // "é" is \xC3\xA9, split between two pieces.
+    const text: input.Pieces = .{ .pieces = &.{ "[\"caf\xC3", "\xA9\"]" } };
+    var r: Reader(input.Pieces) = .{ .h = &text };
+    var n: u32 = 0;
+    // Mid-leaf: the rest of the leaf, as it is.
+    try testing.expectEqualStrings("caf\xC3", r.chunk(2, &n)[0..n]);
+    // At the split character: the whole character.
+    try testing.expectEqualStrings("\xC3\xA9", r.chunk(5, &n)[0..n]);
+    try testing.expectEqualStrings("\"]", r.chunk(7, &n)[0..n]);
+    _ = r.chunk(9, &n);
+    try testing.expectEqual(@as(u32, 0), n);
+    // A lead byte at the very end of the text: what there is.
+    const cut: input.Pieces = .{ .pieces = &.{ "a", "\xE2\x82" } };
+    var r2: Reader(input.Pieces) = .{ .h = &cut };
+    try testing.expectEqualStrings("\xE2\x82", r2.chunk(1, &n)[0..n]);
+}
+
+test "a byte range stays until changed; an empty or backwards one matches nothing" {
+    var q = try Query.init(.json(), highlights_json, null);
+    defer q.deinit();
+    var p = try Parser.init(.json());
+    defer p.deinit();
+    var tree = try p.parse(&input.Bytes{ .bytes = "[1, 2, 3]" }, null);
+    defer tree.deinit();
+    var cursor = QueryCursor.init();
+    defer cursor.deinit();
+    const count = struct {
+        fn count(qc: *QueryCursor, query: *const Query, root: Node) usize {
+            qc.exec(query, root);
+            var k: usize = 0;
+            while (qc.nextCapture()) |_| k += 1;
+            return k;
+        }
+    }.count;
+    try testing.expectEqual(@as(usize, 3), count(&cursor, &q, tree.root()));
+    cursor.setByteRange(0, 2);
+    try testing.expectEqual(@as(usize, 1), count(&cursor, &q, tree.root()));
+    try testing.expectEqual(@as(usize, 1), count(&cursor, &q, tree.root())); // still set
+    cursor.setByteRange(0, 0);
+    try testing.expectEqual(@as(usize, 0), count(&cursor, &q, tree.root()));
+    cursor.setByteRange(7, 2);
+    try testing.expectEqual(@as(usize, 0), count(&cursor, &q, tree.root()));
+    cursor.clearByteRange();
+    try testing.expectEqual(@as(usize, 3), count(&cursor, &q, tree.root()));
 }
 
 test "a malformed query says where and why" {
