@@ -9,7 +9,8 @@
 //! tiny, so they keep working.
 //!
 //! Each benchmark takes several samples after warm-up ones and records
-//! their median (`stats.zig`):
+//! their median (`stats.zig`). Frames are timed as the frame loop times
+//! them (`Ui.last_frame`), with the file's lines already counted:
 //!
 //! - `type_<size>`, `scroll_<size>`: a frame after typing a character,
 //!   after the wheel scrolls a page (milliseconds; the frame lays out, draws and
@@ -63,8 +64,10 @@ pub const Bench = struct {
     warmup: usize = 3,
     /// Only benchmarks whose name contains this.
     filter: ?[]const u8 = null,
-    /// Each result as a line of JSON.
+    /// Each result as a line of JSON (flushed after each).
     out: *std.Io.Writer,
+    /// Told of each result too (a table for people).
+    on_result: ?*const fn (stats.Result) void = null,
     /// How many results were written.
     count: usize = 0,
     /// Paths made for generated files (`pathFor`).
@@ -90,8 +93,10 @@ pub const Bench = struct {
 
     fn record(b: *Bench, name: []const u8, metric: []const u8, unit: []const u8, samples: []f64) !void {
         const s = stats.summarize(samples);
-        try stats.write(b.out, .{ .name = name, .metric = metric, .value = s.median, .unit = unit, .iterations = 1, .runs = samples.len, .min = s.min, .max = s.max, .spread = s.spread });
+        const r: stats.Result = .{ .name = name, .metric = metric, .value = s.median, .unit = unit, .iterations = 1, .runs = samples.len, .min = s.min, .max = s.max, .spread = s.spread };
+        try stats.write(b.out, r);
         try b.out.flush();
+        if (b.on_result) |f| f(r);
         b.count += 1;
     }
 
@@ -112,16 +117,15 @@ pub const Bench = struct {
         if (!b.wants(typing) and !b.wants(scrolling)) return;
         const path = try b.textFile(size);
         var s: Screen = undefined;
-        try s.init(b.gpa, b.io, b.dir, path);
+        try s.init(b.gpa, b.io, b.dir, path, .counted);
         defer s.deinit();
         const samples = try b.gpa.alloc(f64, b.samples);
         defer b.gpa.free(samples);
         if (b.wants(typing)) {
             for (0..b.warmup + b.samples) |i| {
                 s.w.inject(.{ .text = .init("x") });
-                const t = b.now();
-                try s.frame();
-                if (i >= b.warmup) samples[i - b.warmup] = b.ms(t);
+                const took = try s.oneFrame();
+                if (i >= b.warmup) samples[i - b.warmup] = took;
             }
             // Self-check: the characters went in.
             if (s.doc.editor.buffer.text.len() != size + b.warmup + b.samples) return error.NothingTyped;
@@ -133,9 +137,8 @@ pub const Bench = struct {
             const before = s.view.rows_first;
             for (0..b.warmup + b.samples) |i| {
                 s.w.inject(.{ .scroll = .{ .x = 0, .y = 1000 } });
-                const t = b.now();
-                try s.frame();
-                if (i >= b.warmup) samples[i - b.warmup] = b.ms(t);
+                const took = try s.oneFrame();
+                if (i >= b.warmup) samples[i - b.warmup] = took;
             }
             // Self-check: the pages went by.
             if (s.view.rows_first <= before) return error.NothingScrolled;
@@ -155,8 +158,9 @@ pub const Bench = struct {
         for (0..b.warmup + n) |i| {
             const t = b.now();
             var s: Screen = undefined;
-            try s.init(b.gpa, b.io, b.dir, path);
-            const took = b.ms(t);
+            try s.init(b.gpa, b.io, b.dir, path, .uncounted); // swala counts lines later
+            // Up to the first frame drawn (not the run's closing build).
+            const took = between(t, s.ready) + nsToMs(s.ui.last_frame.total());
             s.deinit();
             if (i >= b.warmup) samples[i - b.warmup] = took;
         }
@@ -173,7 +177,7 @@ pub const Bench = struct {
         var doc = try Document.open(counting.allocator(), b.io, b.dir, path);
         defer doc.deinit();
         // Lines counted (a background thread), so their index is in.
-        while (doc.editor.buffer.text.lineCount() == null) try b.io.sleep(.fromMilliseconds(1), .awake);
+        try waitCounted(b.io, &doc.editor.buffer.text);
         var one = [_]f64{@floatFromInt(counting.in_use)};
         try b.record(opened, "heap", "bytes", &one);
         // 1000 one-character edits spread over the text.
@@ -196,6 +200,7 @@ pub const Bench = struct {
         var doc = try Document.open(b.gpa, b.io, b.dir, path);
         defer doc.deinit();
         const text = &doc.editor.buffer.text;
+        try waitCounted(b.io, text); // not scanned by two threads at once
         const n = @max(3, b.samples / 4);
         const samples = try b.gpa.alloc(f64, n);
         defer b.gpa.free(samples);
@@ -261,10 +266,8 @@ pub const Bench = struct {
         const bg = try Background.startOptions(b.gpa, b.io, .zig(), &buf, null, .{ .budget_ms = null, .max_bytes = 1 << 30 });
         defer bg.stop();
         try bg.waitIdle();
-        if (bg.take()) |p| {
-            var q = p;
-            q.deinit(b.gpa);
-        }
+        var first = bg.take() orelse return error.NotParsed;
+        first.deinit(b.gpa);
         const samples = try b.gpa.alloc(f64, b.samples);
         defer b.gpa.free(samples);
         for (0..b.warmup + b.samples) |i| {
@@ -274,10 +277,9 @@ pub const Bench = struct {
             bg.submit(&buf);
             try bg.waitIdle();
             const took = b.ms(t);
-            if (bg.take()) |p| {
-                var q = p;
-                q.deinit(b.gpa);
-            }
+            // Self-check: a tree came of it.
+            var p = bg.take() orelse return error.NotParsed;
+            p.deinit(b.gpa);
             if (i >= b.warmup) samples[i - b.warmup] = took;
         }
         try b.record(name, "reparse", "ms", samples);
@@ -286,7 +288,9 @@ pub const Bench = struct {
     /// A text file of `size` bytes in `dir` (made if it isn't there):
     /// lines like code, about 60 bytes each.
     fn textFile(b: *Bench, size: usize) ![]const u8 {
-        const name = try std.fmt.allocPrint(b.gpa, "text-{d}.txt", .{size});
+        // The generator's version in the name: a change to `lineOf` makes
+        // new files, never compares numbers over different texts.
+        const name = try std.fmt.allocPrint(b.gpa, "text-v{d}-{d}.txt", .{ generator, size });
         defer b.gpa.free(name);
         const path = try b.pathFor(name);
         if (b.dir.statFile(b.io, path, .{})) |st| {
@@ -311,11 +315,12 @@ pub const Bench = struct {
 
     /// `files` files of `each` bytes under a folder in `dir` (made once).
     fn tree(b: *Bench, files: usize, each: usize) ![]const u8 {
-        const name = try std.fmt.allocPrint(b.gpa, "tree-{d}x{d}", .{ files, each });
+        const name = try std.fmt.allocPrint(b.gpa, "tree-v{d}-{d}x{d}", .{ generator, files, each });
         defer b.gpa.free(name);
         const root = try b.pathFor(name);
-        var last: [64]u8 = undefined;
-        const marker = try std.fmt.bufPrint(&last, "{s}/d{d}/f{d}.txt", .{ root, (files - 1) / 100, files - 1 });
+        // Written last: a tree cut short by a killed run is made again.
+        var marker_buf: [128]u8 = undefined;
+        const marker = try std.fmt.bufPrint(&marker_buf, "{s}/.done", .{root});
         if (b.dir.statFile(b.io, marker, .{})) |_| return root else |_| {}
         const data = try b.gpa.alloc(u8, each);
         defer b.gpa.free(data);
@@ -334,6 +339,7 @@ pub const Bench = struct {
             try b.dir.createDirPath(b.io, sub);
             try b.dir.writeFile(b.io, .{ .sub_path = try std.fmt.bufPrint(&p, "{s}/d{d}/f{d}.txt", .{ root, i / 100, i }), .data = data });
         }
+        try b.dir.writeFile(b.io, .{ .sub_path = marker, .data = "" });
         return root;
     }
 
@@ -350,6 +356,22 @@ pub const Bench = struct {
         b.paths.deinit(b.gpa);
     }
 };
+
+/// The generated inputs' version: raise it when `lineOf` or the tree
+/// changes.
+const generator = 1;
+
+fn waitCounted(io: std.Io, text: *const Rope) !void {
+    while (text.lineCount() == null) try io.sleep(.fromMilliseconds(1), .awake);
+}
+
+fn between(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(from.durationTo(to).toNanoseconds())) / std.time.ns_per_ms;
+}
+
+fn nsToMs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
 
 /// Line `n` of the generated text.
 fn lineOf(buf: []u8, n: usize) []const u8 {
@@ -388,8 +410,10 @@ const Screen = struct {
     doc: Document,
     view: View,
     w: zui.headless.Window,
+    /// When everything was set up, just before the first frame.
+    ready: std.Io.Timestamp,
 
-    fn init(s: *Screen, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+    fn init(s: *Screen, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, lines: enum { counted, uncounted }) !void {
         s.io = io;
         s.font = try zui.Font.parse(zui.fonts.mono);
         s.ui = zui.Ui.init(gpa);
@@ -398,11 +422,25 @@ const Screen = struct {
         s.ui.faces = &s.faces;
         s.doc = try Document.open(gpa, io, dir, path);
         errdefer s.doc.deinit();
+        // Frames timed with the lines known: one code path per number,
+        // no counting thread beside them.
+        if (lines == .counted) try waitCounted(io, &s.doc.editor.buffer.text);
         s.view = try View.init(gpa, &s.faces, &s.doc.editor);
         errdefer s.view.deinit();
         s.view.document = &s.doc;
         s.w = try .open(gpa, 1920, 1080, 1);
+        s.ready = .now(io, .awake);
         try s.frame();
+    }
+
+    /// Runs the input given and returns the one frame it made, in ms
+    /// (as the frame loop times it: build, render, present; not the
+    /// run's closing build).
+    fn oneFrame(s: *Screen) !f64 {
+        const before = s.ui.frames_shown;
+        try s.frame();
+        if (s.ui.frames_shown != before + 1) return error.NotOneFrame;
+        return nsToMs(s.ui.last_frame.total());
     }
 
     fn deinit(s: *Screen) void {

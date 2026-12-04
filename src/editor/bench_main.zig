@@ -61,58 +61,19 @@ pub fn main(init: std.process.Init) !void {
     // JSON lines to stdout; a table, as results come, to stderr.
     var out_buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
-    var tee: Tee = .{ .json = &stdout.interface, .io = io };
-    var b: Bench = .{ .gpa = gpa, .io = io, .dir = dir, .dir_path = dir_path, .scale = if (tiny) .tiny else .full, .samples = samples, .warmup = warmup, .filter = filter, .out = &tee.writer };
+    var b: Bench = .{ .gpa = gpa, .io = io, .dir = dir, .dir_path = dir_path, .scale = if (tiny) .tiny else .full, .samples = samples, .warmup = warmup, .filter = filter, .out = &stdout.interface, .on_result = row };
     defer b.deinit();
     std.debug.print("{s:<28} {s:>12} {s:<6} {s:>7}  {s}\n", .{ "benchmark", "median", "unit", "spread", "min .. max" });
     try b.all();
-    try tee.writer.flush();
+    try stdout.interface.flush();
     if (b.count == 0) std.debug.print("no benchmark matches {s}\n", .{filter orelse ""});
+}
+
+fn row(r: stats.Result) void {
+    std.debug.print("{s:<28} {d:>12.3} {s:<6} {d:>6.1}%  {d:.3} .. {d:.3}\n", .{ r.name, r.value, r.unit, r.spread * 100, r.min, r.max });
 }
 
 fn fail(message: []const u8) void {
     std.debug.print("{s}", .{message});
     std.process.exit(2);
 }
-
-/// A writer passing JSON lines on, and printing each as a table row.
-const Tee = struct {
-    json: *std.Io.Writer,
-    io: std.Io,
-    line: [1024]u8 = undefined,
-    /// Bytes of the line so far (past `line.len`: cut).
-    fill: usize = 0,
-    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
-
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const t: *Tee = @alignCast(@fieldParentPtr("writer", w));
-        var n: usize = 0;
-        for (data[0 .. data.len - 1]) |d| {
-            try t.pass(d);
-            n += d.len;
-        }
-        const last = data[data.len - 1];
-        for (0..splat) |_| try t.pass(last);
-        return n + last.len * splat;
-    }
-
-    fn pass(t: *Tee, bytes: []const u8) std.Io.Writer.Error!void {
-        try t.json.writeAll(bytes);
-        for (bytes) |c| {
-            if (c != '\n') {
-                if (t.fill < t.line.len) t.line[t.fill] = c;
-                t.fill += 1;
-                continue;
-            }
-            row(t.line[0..@min(t.fill, t.line.len)]);
-            t.fill = 0;
-        }
-    }
-
-    fn row(json: []const u8) void {
-        var buf: [4096]u8 = undefined;
-        var fba: std.heap.FixedBufferAllocator = .init(&buf);
-        const r = std.json.parseFromSliceLeaky(stats.Result, fba.allocator(), json, .{}) catch return;
-        std.debug.print("{s:<28} {d:>12.3} {s:<6} {d:>6.1}%  {d:.3} .. {d:.3}\n", .{ r.name, r.value, r.unit, r.spread * 100, r.min, r.max });
-    }
-};

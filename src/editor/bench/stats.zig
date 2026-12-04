@@ -30,23 +30,18 @@ pub const Result = struct {
 /// What `summarize` makes of runs: their median, extremes and spread.
 pub const Summary = struct { median: f64, min: f64, max: f64, spread: f64 };
 
-/// Sums up `samples` (sorted in place). None: all zeros.
+/// Sums up `samples`, using them as scratch (they're left as their
+/// deviations from the median). None: all zeros.
 pub fn summarize(samples: []f64) Summary {
     if (samples.len == 0) return .{ .median = 0, .min = 0, .max = 0, .spread = 0 };
     std.mem.sort(f64, samples, {}, std.sort.asc(f64));
     const m = median(samples);
-    // Deviations, sorted, in a copy on the stack when small enough.
-    var buf: [64]f64 = undefined;
-    const n = @min(samples.len, buf.len);
-    for (buf[0..n], samples[0..n]) |*d, s| d.* = @abs(s - m);
-    std.mem.sort(f64, buf[0..n], {}, std.sort.asc(f64));
-    const mad = median(buf[0..n]);
-    return .{
-        .median = m,
-        .min = samples[0],
-        .max = samples[samples.len - 1],
-        .spread = if (m == 0) 0 else mad / m,
-    };
+    const lo = samples[0];
+    const hi = samples[samples.len - 1];
+    for (samples) |*s| s.* = @abs(s.* - m);
+    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
+    const mad = median(samples);
+    return .{ .median = m, .min = lo, .max = hi, .spread = if (m == 0) 0 else mad / m };
 }
 
 fn median(sorted: []const f64) f64 {
@@ -81,4 +76,14 @@ test "a result is one line of JSON" {
         \\{"name":"find_literal_100MB","metric":"throughput","value":1500.5,"unit":"MB/s","iterations":1,"runs":5,"min":1400,"max":1600,"spread":0.02}
         \\
     , w.buffered());
+}
+
+test "the spread counts every sample, however many" {
+    // 0 to 99: median 49.5; deviations 0.5 to 49.5, twice each: their
+    // median is 25 (the 64 fastest alone would say less).
+    var runs: [100]f64 = undefined;
+    for (&runs, 0..) |*r, i| r.* = @floatFromInt(99 - i);
+    const s = summarize(&runs);
+    try testing.expectEqual(49.5, s.median);
+    try testing.expectEqual(25.0 / 49.5, s.spread);
 }
