@@ -94,6 +94,9 @@ pub const Frame = struct {
     layers: std.ArrayList(Layered) = .empty,
     /// Layers being built, innermost last.
     open_layers: std.ArrayList(OpenLayer) = .empty,
+    /// The popups being built, innermost last: their state, for
+    /// widgets/popup.zig (a submenu tells its menus where it is).
+    popups: std.ArrayList(*anyopaque) = .empty,
     /// Size in pixels, and pixels per logical unit.
     width: f32,
     height: f32,
@@ -300,6 +303,22 @@ pub fn init(gpa: std.mem.Allocator) Ui {
     return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init() };
 }
 
+/// Builds a frame `width` × `height` at `scale` for `window` with
+/// `build(ctx, *Frame)`, and ends it (`Frame.end`: layers on top); keeps
+/// its semantic tree. Every frame `run` builds goes through here, shown,
+/// built off screen for the debug server, or the last before closing.
+fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, scale: f32, ctx: anytype, comptime build: anytype) !Frame {
+    var f = try ui.begin(width, height, scale);
+    f.focused = focused;
+    f.clipboard = .of(window);
+    try build(ctx, &f);
+    try f.end();
+    std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
+    std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
+    ui.semantics = f.semantics.nodes.items;
+    return f;
+}
+
 /// Asks `run` for a new frame: from any thread (a background job that
 /// finished), any number of times; never blocks. A sleeping loop wakes
 /// at once (Linux; elsewhere at the next event, see core/wake.zig).
@@ -382,11 +401,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // ponytail: the app can't keep the window open yet ("save
             // changes?"); add a way to veto when swala needs it.
             const size = window.reported_size;
-            var f = try ui.begin(@floatFromInt(size.width), @floatFromInt(size.height), size.scale);
-            f.focused = focused;
-            f.clipboard = .of(window);
-            try build(ctx, &f);
-            ui.semantics = f.semantics.nodes.items;
+            _ = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
             return;
         }
         if (dirty and window.canDraw()) {
@@ -396,14 +411,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // is off (~100 ns); gate on the log level if that ever shows.
             const px = try window.frame();
             const t0: std.Io.Timestamp = .now(io, .awake);
-            var f = try ui.begin(@floatFromInt(px.width), @floatFromInt(px.height), px.scale);
-            f.focused = focused;
-            f.clipboard = .of(window);
-            try build(ctx, &f);
-            try f.end();
-            std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
-            std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
-            ui.semantics = f.semantics.nodes.items;
+            var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             try window.setCursor(f.cursor);
             if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
                 try window.setTitle(t);
@@ -446,11 +454,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // forever. Build the frame off screen for them; the window
             // shows its own once it can draw (`dirty` stays).
             const size = window.reported_size;
-            var f = try ui.begin(@floatFromInt(size.width), @floatFromInt(size.height), size.scale);
-            f.focused = focused;
-            f.clipboard = .of(window);
-            try build(ctx, &f);
-            ui.semantics = f.semantics.nodes.items;
+            var f = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
             try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
             built_hidden = true;
         };
@@ -467,8 +471,6 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     }
 }
 
-/// A window's clipboard, for frames: the window and its methods
-/// (`setClipboard`, `readClipboard`) with platform errors logged.
 /// Where a layer goes (`Frame.pushLayer`): higher over lower, all over
 /// the base.
 pub const Layer = enum(u8) {
@@ -493,6 +495,8 @@ const OpenLayer = struct {
     regions_from: usize,
 };
 
+/// A window's clipboard, for frames: the window and its methods
+/// (`setClipboard`, `readClipboard`) with platform errors logged.
 pub const Clipboard = struct {
     window: *anyopaque,
     set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!Copied,
@@ -763,6 +767,24 @@ test "interact routes events to the widget's region from the last frame" {
     // The press goes to the widget pressed, so the app can take it in
     // order with the other events.
     try testing.expectEqualSlices(Id, &.{ .none, widgetId(&f, 0), widgetId(&f, 0) }, f.targets);
+}
+
+test "every frame run builds is ended: its layers are in its list" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    const App = struct {
+        fn build(_: void, f: *Frame) !void {
+            try f.pushLayer(.popup);
+            try colorRect(f, 9);
+            try f.popLayer();
+        }
+    };
+    const f = try ui.buildFrame(&w, true, 8, 4, 1, {}, App.build);
+    try testing.expectEqual(1, f.list.commands.items.len);
+    try testing.expect(f.focused);
 }
 
 fn colorRect(f: *Frame, c: u8) !void {
