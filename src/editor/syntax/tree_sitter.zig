@@ -27,9 +27,19 @@ const input = @import("../regex/input.zig");
 pub const c = @import("tree_sitter_c");
 
 extern fn tree_sitter_json() *const c.TSLanguage;
+extern fn tree_sitter_zig() *const c.TSLanguage;
+extern fn tree_sitter_markdown() *const c.TSLanguage;
+extern fn tree_sitter_markdown_inline() *const c.TSLanguage;
 
-/// JSON's highlight query (vendor/tree-sitter-json/queries).
+/// The grammars' queries (vendor/*/queries): what to highlight, and
+/// where other languages are embedded (injections).
 pub const highlights_json = @embedFile("json_highlights");
+pub const highlights_zig = @embedFile("zig_highlights");
+pub const injections_zig = @embedFile("zig_injections");
+pub const highlights_markdown = @embedFile("markdown_highlights");
+pub const injections_markdown = @embedFile("markdown_injections");
+pub const highlights_markdown_inline = @embedFile("markdown_inline_highlights");
+pub const injections_markdown_inline = @embedFile("markdown_inline_injections");
 
 /// A grammar compiled into swala.
 pub const Language = struct {
@@ -38,6 +48,22 @@ pub const Language = struct {
     /// JSON (vendor/tree-sitter-json).
     pub fn json() Language {
         return .{ .raw = tree_sitter_json() };
+    }
+
+    /// Zig (vendor/tree-sitter-zig).
+    pub fn zig() Language {
+        return .{ .raw = tree_sitter_zig() };
+    }
+
+    /// Markdown's block structure: headings, lists, code blocks; the
+    /// text inside them is `inline` nodes, for `markdownInline`.
+    pub fn markdown() Language {
+        return .{ .raw = tree_sitter_markdown() };
+    }
+
+    /// Markdown's inline syntax: emphasis, code spans, links.
+    pub fn markdownInline() Language {
+        return .{ .raw = tree_sitter_markdown_inline() };
     }
 };
 
@@ -106,7 +132,8 @@ pub const memory = struct {
         return new;
     }
 
-    fn free(ptr: ?*anyopaque) callconv(.c) void {
+    /// Frees what tree-sitter allocated and handed over (`ts_node_string`).
+    pub fn free(ptr: ?*anyopaque) callconv(.c) void {
         const p = ptr orelse return;
         const b = block(p);
         _ = in_use.fetchSub(b.len - header, .monotonic);
@@ -118,6 +145,12 @@ pub const memory = struct {
 /// Not for two threads at once.
 pub const Parser = struct {
     raw: *c.TSParser,
+    /// Asked every so often during a parse whether to stop (#254).
+    progress: ?Progress = null,
+
+    /// `call(ctx, at)`, `at` the byte the parse has reached: true stops
+    /// it (`error.Cancelled`). Called on the parsing thread.
+    pub const Progress = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, at: usize) bool };
 
     /// `TooBig`: text past 4 GiB. `Cancelled`: the parse was stopped
     /// (#254).
@@ -133,6 +166,20 @@ pub const Parser = struct {
             return error.IncompatibleLanguage;
         }
         return .{ .raw = raw };
+    }
+
+    /// Limits later parses to `ranges` of the text (sorted, not
+    /// overlapping): a language embedded in another (injections).
+    /// Empty: the whole text again.
+    pub fn setIncludedRanges(p: *Parser, gpa: std.mem.Allocator, ranges: []const Range) error{ OutOfMemory, TooBig }!void {
+        const buf = try gpa.alloc(c.TSRange, ranges.len);
+        defer gpa.free(buf); // tree-sitter keeps a copy
+        for (ranges, buf) |r, *t| {
+            if (r.end > std.math.maxInt(u32)) return error.TooBig;
+            t.* = .{ .start_byte = @intCast(r.start), .end_byte = @intCast(r.end), .start_point = .{ .row = 0, .column = 0 }, .end_point = .{ .row = 0, .column = 0 } };
+        }
+        // False only for ranges unsorted or overlapping: the caller's.
+        std.debug.assert(c.ts_parser_set_included_ranges(p.raw, buf.ptr, @intCast(buf.len)));
     }
 
     /// Frees the parser; trees it made live on.
@@ -155,9 +202,23 @@ pub const Parser = struct {
             .encoding = c.TSInputEncodingUTF8,
             .decode = null,
         };
-        // Null only when a parse is cancelled (#254): a language is set.
-        const raw = c.ts_parser_parse(p.raw, if (old) |o| o.raw else null, in) orelse return error.Cancelled;
+        const options: c.TSParseOptions = .{
+            .payload = if (p.progress) |*pr| @ptrCast(pr) else null,
+            .progress_callback = if (p.progress != null) check else null,
+        };
+        // Null only when a parse is cancelled: a language is set.
+        const raw = c.ts_parser_parse_with_options(p.raw, if (old) |o| o.raw else null, in, options) orelse {
+            // A stopped parse would resume on the next call, whatever its
+            // text: start over instead.
+            c.ts_parser_reset(p.raw);
+            return error.Cancelled;
+        };
         return .{ .raw = raw };
+    }
+
+    fn check(state: [*c]c.TSParseState) callconv(.c) bool {
+        const pr: *const Progress = @ptrCast(@alignCast(state.*.payload));
+        return pr.call(pr.ctx, state.*.current_byte_offset);
     }
 };
 
@@ -418,6 +479,46 @@ pub const Query = struct {
         const name = c.ts_query_capture_name_for_id(q.raw, index, &len);
         return name[0..len];
     }
+
+    /// How many patterns the query has.
+    pub fn patternCount(q: *const Query) u32 {
+        return c.ts_query_pattern_count(q.raw);
+    }
+
+    /// Pattern `pattern`'s predicates (`(#eq? @a "b")`), as steps: each
+    /// predicate is its name, its arguments, then `done` (`step` reads
+    /// them). tree-sitter only parses them; the caller evaluates them.
+    pub fn predicates(q: *const Query, pattern: u32) []const c.TSQueryPredicateStep {
+        std.debug.assert(pattern < q.patternCount());
+        var len: u32 = 0;
+        const steps = c.ts_query_predicates_for_pattern(q.raw, pattern, &len);
+        return if (len == 0) &.{} else steps[0..len];
+    }
+
+    /// One predicate step.
+    pub const Step = union(enum) { done, capture: u32, string: []const u8 };
+
+    pub fn step(q: *const Query, s: c.TSQueryPredicateStep) Step {
+        return switch (s.type) {
+            c.TSQueryPredicateStepTypeCapture => .{ .capture = s.value_id },
+            c.TSQueryPredicateStepTypeString => {
+                var len: u32 = 0;
+                const str = c.ts_query_string_value_for_id(q.raw, s.value_id, &len);
+                return .{ .string = str[0..len] };
+            },
+            else => .done,
+        };
+    }
+};
+
+/// One match of a pattern: its captures, for the pattern's predicates.
+pub const Match = struct {
+    pattern: u32,
+    captures: []const c.TSQueryCapture,
+
+    pub fn capture(m: Match, i: usize) Capture {
+        return .{ .node = .{ .raw = m.captures[i].node }, .index = m.captures[i].index };
+    }
 };
 
 /// A node a query captured, and which capture name (`Query.captureName`).
@@ -462,6 +563,15 @@ pub const QueryCursor = struct {
     /// Starts `q` over `node` and what's below it.
     pub fn exec(qc: *QueryCursor, q: *const Query, node: Node) void {
         c.ts_query_cursor_exec(qc.raw, q.raw, node.raw);
+    }
+
+    /// The next match, or null when there are no more. Its captures are
+    /// valid until the next call.
+    pub fn nextMatch(qc: *QueryCursor) ?Match {
+        if (qc.empty) return null;
+        var match: c.TSQueryMatch = undefined;
+        if (!c.ts_query_cursor_next_match(qc.raw, &match)) return null;
+        return .{ .pattern = match.pattern_index, .captures = if (match.capture_count == 0) &.{} else match.captures[0..match.capture_count] };
     }
 
     /// The next capture, or null when there are no more.
@@ -680,4 +790,126 @@ test "tree-sitter's memory is counted, and given back" {
     tree.deinit();
     p.deinit();
     try testing.expectEqual(before, memory.inUse());
+}
+
+test "a parse stops when its progress check says so, and the parser starts over after" {
+    const gpa = testing.allocator;
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(gpa);
+    try big.append(gpa, '[');
+    for (0..20_000) |i| try big.print(gpa, "{d}, ", .{i});
+    try big.appendSlice(gpa, "0]");
+    var text = input.Bytes{ .bytes = big.items };
+    var p = try Parser.init(.json());
+    defer p.deinit();
+
+    const Count = struct {
+        calls: usize = 0,
+        stop_at: usize,
+        last: usize = 0,
+        fn check(ctx: *anyopaque, at: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(at >= self.last);
+            self.last = at;
+            self.calls += 1;
+            return self.calls >= self.stop_at;
+        }
+    };
+    var stop: Count = .{ .stop_at = 3 };
+    p.progress = .{ .ctx = &stop, .call = Count.check };
+    try testing.expectError(error.Cancelled, p.parse(&text, null));
+    try testing.expectEqual(@as(usize, 3), stop.calls);
+    try testing.expect(stop.last > 0 and stop.last < big.items.len);
+
+    // Other text after a cancelled parse: parsed from the start, not
+    // resumed from where the old one stopped.
+    var go: Count = .{ .stop_at = std.math.maxInt(usize) };
+    p.progress = .{ .ctx = &go, .call = Count.check };
+    var small = input.Bytes{ .bytes = "{\"a\": [true]}" };
+    var t = try p.parse(&small, null);
+    defer t.deinit();
+    try testing.expect(!t.root().hasError());
+    try testing.expectEqualStrings("object", t.root().namedChild(0).?.kind());
+}
+
+test "matches come whole, with their pattern; a pattern's predicates are read as steps" {
+    var p = try Parser.init(.json());
+    defer p.deinit();
+    const text = "{\"a\": 1}";
+    var tree = try p.parse(&input.Bytes{ .bytes = text }, null);
+    defer tree.deinit();
+    var q = try Query.init(.json(),
+        \\(number) @n
+        \\((pair key: (string) @k value: (_) @v) (#eq? @k "\"a\"") (#any-of? @v "1" "2"))
+    , null);
+    defer q.deinit();
+    try testing.expectEqual(@as(u32, 2), q.patternCount());
+    try testing.expectEqual(@as(usize, 0), q.predicates(0).len);
+    const steps = q.predicates(1);
+    // #eq? @k "\"a\"" ; #any-of? @v "1" "2" ; each ends in `done`.
+    try testing.expectEqual(@as(usize, 9), steps.len);
+    try testing.expectEqualStrings("eq?", q.step(steps[0]).string);
+    try testing.expectEqualStrings("k", q.captureName(q.step(steps[1]).capture));
+    try testing.expectEqualStrings("\"a\"", q.step(steps[2]).string);
+    try testing.expect(q.step(steps[3]) == .done);
+    try testing.expectEqualStrings("any-of?", q.step(steps[4]).string);
+
+    var cursor = QueryCursor.init();
+    defer cursor.deinit();
+    cursor.exec(&q, tree.root());
+    var seen: [2]bool = .{ false, false };
+    while (cursor.nextMatch()) |m| {
+        seen[m.pattern] = true;
+        if (m.pattern == 1) {
+            try testing.expectEqual(@as(usize, 2), m.captures.len);
+            try testing.expectEqual(@as(usize, 1), m.capture(0).node.start());
+            try testing.expectEqualStrings("number", m.capture(1).node.kind());
+        }
+    }
+    try testing.expect(seen[0] and seen[1]);
+}
+
+test "the Zig and Markdown grammars parse; their queries compile" {
+    var p = try Parser.init(.zig());
+    defer p.deinit();
+    var t = try p.parse(&input.Bytes{ .bytes = "const std = @import(\"std\");\npub fn main() void {}\n" }, null);
+    defer t.deinit();
+    try testing.expect(!t.root().hasError());
+    try testing.expectEqualStrings("source_file", t.root().kind());
+
+    var md = try Parser.init(.markdown());
+    defer md.deinit();
+    var m = try md.parse(&input.Bytes{ .bytes = "# Title\n\nSome *text*.\n\n```zig\nconst a = 1;\n```\n" }, null);
+    defer m.deinit();
+    try testing.expect(!m.root().hasError());
+    try testing.expectEqualStrings("document", m.root().kind());
+
+    for ([_]struct { Language, []const u8 }{
+        .{ .zig(), highlights_zig },                        .{ .zig(), injections_zig },
+        .{ .markdown(), highlights_markdown },              .{ .markdown(), injections_markdown },
+        .{ .markdownInline(), highlights_markdown_inline }, .{ .markdownInline(), injections_markdown_inline },
+    }) |pair| {
+        var q = try Query.init(pair[0], pair[1], null);
+        q.deinit();
+    }
+}
+
+test "included ranges: a parse sees only those bytes" {
+    // The inline grammar over the two halves of "*a* | `b`", the middle
+    // left out: emphasis, then a code span, nothing between.
+    const text = "*a* | `b`";
+    var p = try Parser.init(.markdownInline());
+    defer p.deinit();
+    try p.setIncludedRanges(testing.allocator, &.{ .{ .start = 0, .end = 3 }, .{ .start = 6, .end = 9 } });
+    var t = try p.parse(&input.Bytes{ .bytes = text }, null);
+    defer t.deinit();
+    const root = t.root();
+    try testing.expectEqual(@as(usize, 2), root.namedChildCount());
+    try testing.expectEqualStrings("emphasis", root.namedChild(0).?.kind());
+    try testing.expectEqualStrings("code_span", root.namedChild(1).?.kind());
+    try testing.expectEqual(@as(usize, 6), root.namedChild(1).?.start());
+    // Back to the whole text.
+    try p.setIncludedRanges(testing.allocator, &.{});
+    var whole = try p.parse(&input.Bytes{ .bytes = "x" }, null);
+    whole.deinit();
 }
