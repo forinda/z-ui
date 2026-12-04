@@ -78,6 +78,8 @@ pub const Vm = struct {
     clist: Threads,
     nlist: Threads,
     stack: std.ArrayList(Frame) = .empty,
+    /// Raised, `exec` gives up (no match); checked every `stop_every` steps.
+    stop: ?*const std.atomic.Value(bool) = null,
     /// The slots of the thread being followed.
     scratch: []?usize,
     /// Epsilon moves and steps taken, all told: tests check a search is
@@ -106,11 +108,20 @@ pub const Vm = struct {
         vm.gpa.free(vm.scratch);
     }
 
+    const stop_every = 4096;
+
+    /// Whether the stop flag is up.
+    pub fn stopped(vm: *const Vm) bool {
+        const s = vm.stop orelse return false;
+        return s.load(.monotonic);
+    }
+
     /// Searches from `from` for the leftmost-first match; its slots go to
     /// `out` (`width` long). `pre`, if not null, has `find(cursor, pos)
     /// ?usize`: the next position at or after `pos` a match can start at,
     /// so the VM skips to it when no thread is running. `anchored`: the
     /// match must start at `from`.
+    /// A raised stop flag ends it with no match.
     pub fn exec(vm: *Vm, cursor: anytype, from: usize, out: []?usize, pre: anytype, anchored: bool) error{OutOfMemory}!bool {
         var clist = &vm.clist;
         var nlist = &vm.nlist;
@@ -121,7 +132,13 @@ pub const Vm = struct {
         var pos = from;
         var prev = cursor.unitBefore(pos);
         var unit = cursor.unitAt(pos);
+        var until_check: u32 = stop_every;
         while (true) {
+            until_check -= 1;
+            if (until_check == 0) {
+                if (vm.stopped()) return false;
+                until_check = stop_every;
+            }
             if (!matched and !anchored and clist.n == 0) {
                 if (@TypeOf(pre) != @TypeOf(null)) if (pre) |p| {
                     const at = p.find(cursor, pos) orelse break;

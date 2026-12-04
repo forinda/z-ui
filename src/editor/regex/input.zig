@@ -73,6 +73,18 @@ pub fn Cursor(comptime H: type) type {
         len: usize,
         leaf: []const u8 = &.{},
         base: usize = 0,
+        /// Raised, `find` gives up (null) within `scan_step` bytes.
+        stop: ?*const std.atomic.Value(bool) = null,
+
+        /// The most a scan reads between looks at `stop` (a piece may be a
+        /// whole mapped file).
+        pub const scan_step = 1 << 20;
+
+        /// `chunk`, at most `scan_step` long: what a scan reads at once.
+        pub fn scanChunk(c: *Self, pos: usize) []const u8 {
+            const piece = c.chunk(pos);
+            return piece[0..@min(piece.len, scan_step)];
+        }
 
         /// A cursor over `h`, which must outlive it.
         pub fn init(h: *const H) Self {
@@ -141,7 +153,8 @@ pub fn Cursor(comptime H: type) type {
         pub fn find(c: *Self, from: usize, needle: []const u8) ?usize {
             var pos = from;
             while (pos < c.len) {
-                const piece = c.chunk(pos);
+                if (c.stop) |s| if (s.load(.monotonic)) return null;
+                const piece = c.scanChunk(pos);
                 if (std.mem.indexOf(u8, piece, needle)) |i| {
                     // A match across into the next piece may start earlier.
                     const before = pos + i;
@@ -203,4 +216,38 @@ test "find sees a needle split between pieces, and the first of two" {
     try testing.expectEqual(@as(?usize, 6), c.find(3, "abc"));
     try testing.expectEqual(@as(?usize, null), c.find(7, "abc"));
     try testing.expect(c.startsWith(2, "abcx"));
+}
+
+/// Test-only: one long piece (a mapped file is one) whose first read
+/// raises `stop`, with a needle at its very end.
+pub const testing_long_piece = struct {
+    pub const Haystack = struct {
+        text: []const u8,
+        stop: *std.atomic.Value(bool),
+        pub fn len(h: *const Haystack) usize {
+            return h.text.len;
+        }
+        pub fn leafAt(h: *const Haystack, _: usize) struct { []const u8, usize } {
+            h.stop.store(true, .monotonic);
+            return .{ h.text, 0 };
+        }
+    };
+
+    /// 8 MiB ending in "needle"; free with `testing.allocator`.
+    pub fn text() ![]u8 {
+        const big = try testing.allocator.alloc(u8, 8 << 20);
+        for (big, 0..) |*b, i| b.* = "abcdefgh"[i % 8];
+        @memcpy(big[big.len - 6 ..], "needle");
+        return big;
+    }
+};
+
+test "a stop flag raised mid-scan ends find within one long piece" {
+    const big = try testing_long_piece.text();
+    defer testing.allocator.free(big);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const h: testing_long_piece.Haystack = .{ .text = big, .stop = &stop };
+    var c = Cursor(testing_long_piece.Haystack).init(&h);
+    c.stop = &stop;
+    try testing.expectEqual(null, c.find(0, "needle"));
 }
