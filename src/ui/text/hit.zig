@@ -3,83 +3,161 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Hit testing on a shaped run: where a caret at a place in the text is
-//! drawn (`caretX`), which place a click at x lands on (`hit`), and the
-//! span a selection covers (`selection`).
+//! drawn (`caretX`, `carets`), which place a click at x lands on (`hit`),
+//! and the spans a selection covers (`selection`).
 //!
 //! Places are byte offsets at grapheme cluster boundaries (UAX #29,
 //! https://www.unicode.org/reports/tr29/): a caret never goes between an
 //! "e" and its combining accent, or inside an emoji sequence. A cluster
-//! spans from its first glyph's x to the next cluster's (or the run's end).
-//! A ligature (one glyph for several characters, see font/gsub.zig)
-//! has its width split evenly between the clusters it covers, so carets
-//! go between the characters it joins.
-// ponytail: left to right only; bidirectional text (UAX #9) makes one
-// byte two caret positions and a selection several spans.
+//! covers its glyphs on screen. A ligature (one glyph for several
+//! characters, see font/gsub.zig) has its width split evenly between the
+//! clusters it covers, so carets go between the characters it joins.
+//!
+//! Bidirectional text (bidi.zig, UAX #9, https://www.unicode.org/reports/tr9/):
+//! a right-to-left cluster's leading edge is its right one. A caret
+//! before a cluster sits at that cluster's leading edge; where the
+//! direction changes, the trailing edge of the cluster before is a second
+//! place for it (`carets`). A selection of consecutive characters can be
+//! several spans on screen.
+// ponytail: caretX and hit walk the clusters from the run's start, O(n)
+// per call, as before bidi; fine for lines, an index per run when a
+// widget hit-tests long paragraphs.
 
 const std = @import("std");
 const Run = @import("run.zig").Run;
 const Glyph = @import("run.zig").Glyph;
 const grapheme = @import("grapheme.zig");
 
-/// The x (from the run's start) of a caret before byte `at` of `text`;
-/// `at` inside a cluster moves back to its start, past the end to the end.
-/// `text` is the text `run` was shaped from.
+/// The x (from the run's start) of a caret before byte `at` of `text`:
+/// the leading edge of the cluster there (its left edge left to right,
+/// its right edge right to left). `at` inside a cluster moves back to its
+/// start; at or past the end, the last cluster's trailing edge. `text` is
+/// the text `run` was shaped from.
 pub fn caretX(run: *const Run, text: []const u8, at: usize) f32 {
-    var it: grapheme.Iterator = .{ .bytes = text };
-    var start: usize = 0;
-    while (it.next()) |_| {
-        if (at < it.i) return xOf(run, text, start);
-        start = it.i;
-    }
-    return run.width;
+    return carets(run, text, at)[0];
 }
 
-/// The byte offset of the caret nearest `x` (from the run's start): a
-/// cluster's start when `x` is in its first half, its end in the second.
+/// Both places of a caret before byte `at`: `caretX`, and the trailing
+/// edge of the cluster before it. The same x unless the direction
+/// changes at `at`.
+pub fn carets(run: *const Run, text: []const u8, at: usize) [2]f32 {
+    var it: grapheme.Iterator = .{ .bytes = text };
+    var start: usize = 0;
+    var before: ?Span = null;
+    var before_rtl = false;
+    while (it.next()) |_| {
+        const e = spanOf(run, text, start, it.i);
+        if (at < it.i) {
+            const lead = if (e.rtl) e.span.x1 else e.span.x0;
+            const prev = if (before) |p| (if (before_rtl) p.x0 else p.x1) else lead;
+            return .{ lead, prev };
+        }
+        before = e.span;
+        before_rtl = e.rtl;
+        start = it.i;
+    }
+    const end = if (before) |p| (if (before_rtl) p.x0 else p.x1) else run.width;
+    return .{ end, end };
+}
+
+/// The byte offset of the caret nearest `x` (from the run's start): in
+/// the cluster under `x` (or the nearest one), its start when `x` is in
+/// its leading half, its end in the trailing half.
 pub fn hit(run: *const Run, text: []const u8, x: f32) usize {
     var it: grapheme.Iterator = .{ .bytes = text };
     var start: usize = 0;
-    var x0: f32 = 0;
+    var best: usize = 0;
+    var best_distance = std.math.inf(f32);
     while (it.next()) |_| {
-        const x1 = xOf(run, text, it.i);
-        if (x < (x0 + x1) / 2) return start;
+        const e = spanOf(run, text, start, it.i);
+        const distance = if (x < e.span.x0) e.span.x0 - x else if (x >= e.span.x1) x - e.span.x1 else -1;
+        if (distance < best_distance) {
+            const left_half = x < (e.span.x0 + e.span.x1) / 2;
+            best = if (left_half != e.rtl) start else it.i;
+            best_distance = distance;
+            if (distance < 0) break;
+        }
         start = it.i;
-        x0 = x1;
     }
-    return text.len;
+    return best;
 }
 
 /// A horizontal span, from the run's start.
 pub const Span = struct { x0: f32, x1: f32 };
 
-/// What a selection between carets at `a` and `b` (either order) covers.
-pub fn selection(run: *const Run, text: []const u8, a: usize, b: usize) Span {
-    return .{ .x0 = caretX(run, text, @min(a, b)), .x1 = caretX(run, text, @max(a, b)) };
+/// What a selection between carets at `a` and `b` (either order) covers
+/// on screen, left to right: one span for left-to-right text, several
+/// when the selection crosses a change of direction. Caller frees.
+pub fn selection(gpa: std.mem.Allocator, run: *const Run, text: []const u8, a: usize, b: usize) error{OutOfMemory}![]Span {
+    const lo = @min(a, b);
+    const hi = @max(a, b);
+    var spans: std.ArrayList(Span) = .empty;
+    errdefer spans.deinit(gpa);
+    var it: grapheme.Iterator = .{ .bytes = text };
+    var start: usize = 0;
+    while (it.next()) |_| {
+        defer start = it.i;
+        if (it.i <= lo or start >= hi) continue;
+        const e = spanOf(run, text, start, it.i);
+        if (e.span.x1 > e.span.x0) try spans.append(gpa, e.span);
+    }
+    std.mem.sort(Span, spans.items, {}, struct {
+        fn lt(_: void, p: Span, q: Span) bool {
+            return p.x0 < q.x0;
+        }
+    }.lt);
+    // Merge spans that touch.
+    var n: usize = 0;
+    for (spans.items) |sp| {
+        if (n > 0 and sp.x0 <= spans.items[n - 1].x1 + 0.01) {
+            spans.items[n - 1].x1 = @max(spans.items[n - 1].x1, sp.x1);
+        } else {
+            spans.items[n] = sp;
+            n += 1;
+        }
+    }
+    spans.shrinkRetainingCapacity(n);
+    return spans.toOwnedSlice(gpa);
 }
 
-/// The x of a caret before `byte`: the first glyph at it. Inside a
-/// ligature (a glyph covering several characters), the ligature's width
-/// split evenly between the grapheme clusters it covers. The run's width
-/// past the last glyph. Glyphs are in byte order, so a binary search
-/// finds them.
-fn xOf(run: *const Run, text: []const u8, byte: usize) f32 {
-    const i = std.sort.lowerBound(Glyph, run.glyphs, byte, Ctx.before);
-    const x1 = if (i < run.glyphs.len) run.glyphs[i].x else run.width;
-    if (i == 0 or (i < run.glyphs.len and run.glyphs[i].byte == byte)) return x1;
-    // `byte` falls inside the cluster of glyph i - 1, from `start` up to
-    // the next glyph's byte (or the text's end).
-    const start: usize = run.glyphs[i - 1].byte;
-    const end: usize = if (i < run.glyphs.len) run.glyphs[i].byte else @min(run.len, text.len);
-    if (byte >= end or start >= end) return x1;
-    const x0 = run.glyphs[std.sort.lowerBound(Glyph, run.glyphs, start, Ctx.before)].x;
-    var it: grapheme.Iterator = .{ .bytes = text[start..end] };
-    var before: f32 = 0;
-    var total: f32 = 0;
-    while (it.next()) |_| {
-        total += 1;
-        if (start + it.i <= byte) before += 1;
+/// Where a cluster is on screen, and its direction.
+const Extent = struct { span: Span, rtl: bool };
+
+/// The extent of the cluster `text[s..e]`: its glyphs' boxes; a share of
+/// a ligature's when one glyph covers it and other clusters.
+fn spanOf(run: *const Run, text: []const u8, s: usize, e: usize) Extent {
+    var g0 = std.sort.lowerBound(Glyph, run.glyphs, s, Ctx.before);
+    const g1 = std.sort.lowerBound(Glyph, run.glyphs, e, Ctx.before);
+    if (g0 == g1) {
+        // No glyph starts here: inside the ligature before.
+        if (g0 == 0) return .{ .span = .{ .x0 = 0, .x1 = 0 }, .rtl = false };
+        g0 -= 1;
     }
-    return x0 + (x1 - x0) * before / total;
+    var x0 = std.math.inf(f32);
+    var x1 = -std.math.inf(f32);
+    for (run.glyphs[g0..g1]) |g| {
+        x0 = @min(x0, g.x);
+        x1 = @max(x1, g.x + g.advance);
+    }
+    const rtl = run.glyphs[g0].level & 1 == 1;
+    // The bytes those glyphs cover: more than the cluster in a ligature.
+    const cover_start: usize = run.glyphs[g0].byte;
+    const cover_end: usize = if (g1 < run.glyphs.len) run.glyphs[g1].byte else @min(run.len, text.len);
+    if (cover_start >= s and cover_end <= e) return .{ .span = .{ .x0 = x0, .x1 = x1 }, .rtl = rtl };
+    var it: grapheme.Iterator = .{ .bytes = text[0..@max(cover_end, e)], .i = cover_start };
+    var total: f32 = 0;
+    var index: f32 = 0;
+    var at = cover_start;
+    while (it.next()) |_| {
+        if (at == s) index = total;
+        total += 1;
+        at = it.i;
+    }
+    const w = (x1 - x0) / @max(total, 1);
+    return .{
+        .span = if (rtl) .{ .x0 = x1 - (index + 1) * w, .x1 = x1 - index * w } else .{ .x0 = x0 + index * w, .x1 = x0 + (index + 1) * w },
+        .rtl = rtl,
+    };
 }
 
 const Ctx = struct {
@@ -131,9 +209,9 @@ test "a selection spans its two carets, in either order" {
     const f = try Font.parse(try t.build(false));
     const run = try shaped(&f, "ABC");
     defer testing.allocator.free(run.glyphs);
-    try testing.expectEqual(Span{ .x0 = 6, .x1 = 18 }, selection(&run, "ABC", 1, 3));
-    try testing.expectEqual(Span{ .x0 = 6, .x1 = 18 }, selection(&run, "ABC", 3, 1));
-    try testing.expectEqual(Span{ .x0 = 12, .x1 = 12 }, selection(&run, "ABC", 2, 2));
+    try expectSpans(&.{.{ .x0 = 6, .x1 = 18 }}, &run, "ABC", 1, 3);
+    try expectSpans(&.{.{ .x0 = 6, .x1 = 18 }}, &run, "ABC", 3, 1);
+    try expectSpans(&.{}, &run, "ABC", 2, 2);
 }
 
 test "empty and malformed text" {
@@ -162,7 +240,7 @@ test "a ligature covering several characters: carets inside it split its width" 
     try testing.expectEqual(1, hit(&run, "->x", w / 2 + 0.1));
     try testing.expectEqual(0, hit(&run, "->x", w / 4 - 0.1));
     try testing.expectEqual(2, hit(&run, "->x", w * 3 / 4 + 0.1));
-    try testing.expectEqual(Span{ .x0 = w / 2, .x1 = w }, selection(&run, "->x", 1, 2));
+    try expectSpans(&.{.{ .x0 = w / 2, .x1 = w }}, &run, "->x", 1, 2);
 }
 
 test "a ligature at the end of the run" {
@@ -173,4 +251,54 @@ test "a ligature at the end of the run" {
     const x0 = run.glyphs[1].x;
     try testing.expectEqual(x0 + (run.width - x0) / 2, caretX(&run, "x->", 2));
     try testing.expectEqual(run.width, caretX(&run, "x->", 3));
+}
+
+fn expectSpans(want: []const Span, run: *const Run, text: []const u8, a: usize, b: usize) !void {
+    const got = try selection(testing.allocator, run, text, a, b);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(Span, want, got);
+}
+
+// "AB" then Hebrew א ב (.notdef, 5 wide), then "C": shows as A B ב א C,
+// x 0, 6, 12 (ב), 17 (א), 22 (C), 28.
+const mixed = "AB\u{5D0}\u{5D1}C";
+
+test "right to left: a caret goes at the leading edge of the character after it" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const run = try shaped(&f, mixed);
+    defer testing.allocator.free(run.glyphs);
+    // Bytes: A 0, B 1, א 2, ב 4, C 6, end 7.
+    for ([_]usize{ 0, 1, 2, 4, 6, 7 }, [_]f32{ 0, 6, 22, 17, 22, 28 }) |at, x| try testing.expectEqual(x, caretX(&run, mixed, at));
+    // At a direction change a caret has two places: also the trailing
+    // edge of the character before.
+    try testing.expectEqual([2]f32{ 22, 12 }, carets(&run, mixed, 2));
+    try testing.expectEqual([2]f32{ 22, 12 }, carets(&run, mixed, 6));
+    try testing.expectEqual([2]f32{ 17, 17 }, carets(&run, mixed, 4));
+    try testing.expectEqual([2]f32{ 0, 0 }, carets(&run, mixed, 0));
+}
+
+test "right to left: a click lands on the nearer edge, in the character's direction" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const run = try shaped(&f, mixed);
+    defer testing.allocator.free(run.glyphs);
+    // ב spans 12..17: its left half is its end (6), its right half its start (4).
+    for ([_]f32{ 13, 16, 18, 21, 23, 27, 100, -3 }, [_]usize{ 6, 4, 4, 2, 6, 7, 7, 0 }) |x, at| try testing.expectEqual(at, hit(&run, mixed, x));
+}
+
+test "right to left: a selection is a span per stretch it covers on screen" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const run = try shaped(&f, mixed);
+    defer testing.allocator.free(run.glyphs);
+    // B and א: apart on screen.
+    try expectSpans(&.{ .{ .x0 = 6, .x1 = 12 }, .{ .x0 = 17, .x1 = 22 } }, &run, mixed, 1, 4);
+    // א ב: together.
+    try expectSpans(&.{.{ .x0 = 12, .x1 = 22 }}, &run, mixed, 2, 6);
+    // All of it.
+    try expectSpans(&.{.{ .x0 = 0, .x1 = 28 }}, &run, mixed, 0, 7);
 }

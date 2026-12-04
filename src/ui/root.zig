@@ -68,6 +68,8 @@ pub const hit = @import("text/hit.zig");
 pub const utf8 = @import("text/utf8.zig");
 /// Grapheme clusters (UAX #29): what a caret steps over.
 pub const grapheme = @import("text/grapheme.zig");
+/// Bidirectional text (UAX #9): embedding levels and visual order.
+pub const bidi = @import("text/bidi.zig");
 /// Linux windowing. Win32 and Cocoa backends join in M6.
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -129,6 +131,7 @@ test {
     _ = @import("font/discovery.zig");
     _ = @import("text/utf8.zig");
     _ = @import("text/grapheme.zig");
+    _ = @import("text/bidi.zig");
     _ = @import("text/case.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");

@@ -19,8 +19,18 @@
 //! its kerning, so the next glyph starts where its box ends. A ligature
 //! keeps the byte of its first character; hit.zig splits its width
 //! between the characters it covers.
+//!
+//! Bidirectional text (bidi.zig, UAX #9): each code point gets an
+//! embedding level, the paragraph's direction from its first strong
+//! character. Stretches split where the level changes; brackets at odd
+//! levels mirror; then glyphs, each with the marks after it, are placed
+//! in visual order. `glyphs` stays in byte order, so x no longer rises
+//! with it once `rtl` is set.
 // ponytail: no complex scripts (reordering, positioning marks: GPOS mark
-// attachment); shaping proper fills the same `Run` later (E3).
+// attachment); shaping proper fills the same `Run` later (E3). The
+// paragraph direction always comes from the text (no caller override yet:
+// add a parameter when a widget needs a fixed one), and marks in
+// right-to-left text sit after their base as in left-to-right text.
 
 const std = @import("std");
 const DrawList = @import("../render/DrawList.zig");
@@ -28,6 +38,7 @@ const Color = @import("../render/color.zig").Color;
 const measure = @import("measure.zig");
 const utf8 = @import("utf8.zig");
 const gsub = @import("../font/gsub.zig");
+const bidi = @import("bidi.zig");
 const Face = measure.Face;
 const compact = @import("../hash_map.zig").compact;
 
@@ -41,6 +52,8 @@ pub const Glyph = struct {
     advance: f32,
     /// Byte offset in the text of the code point it shows.
     byte: u32,
+    /// Its bidi embedding level: odd is right to left (bidi.zig).
+    level: u8 = 0,
 };
 
 /// A laid-out string.
@@ -51,6 +64,8 @@ pub const Run = struct {
     size: f32,
     /// Length of the text in bytes.
     len: u32,
+    /// Some glyphs are right to left: x no longer rises with the byte.
+    rtl: bool = false,
 };
 
 /// Lays `text` out at `size`, each code point in the first face that has
@@ -65,19 +80,31 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
     errdefer glyphs.deinit(gpa);
     var stretch: std.ArrayList(gsub.Item) = .empty;
     defer stretch.deinit(gpa);
+
+    // Bidi levels per byte, when the text has anything right to left.
+    const levels = try bidiLevels(gpa, text);
+    defer if (levels) |l| gpa.free(l);
+    const levelAt = struct {
+        fn f(ls: ?[]const u8, at: usize) u8 {
+            return if (ls) |l| l[at] else 0;
+        }
+    }.f;
+
     var pen: f32 = 0;
     var prev: Face = undefined; // the last glyph's face
     var at: usize = 0;
     while (at < text.len) {
-        // A stretch of code points whose glyphs come from one face.
+        // A stretch of code points whose glyphs come from one face, at
+        // one level.
+        const level = levelAt(levels, at);
         const d = utf8.decode(text[at..]);
-        const f, const g = measure.pick(faces, d.cp);
+        const f, const g = measure.pick(faces, cpAt(d.cp, level));
         stretch.clearRetainingCapacity();
         try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at) });
         at += d.len;
-        while (at < text.len) {
+        while (at < text.len and levelAt(levels, at) == level) {
             const e = utf8.decode(text[at..]);
-            const f2, const g2 = measure.pick(faces, e.cp);
+            const f2, const g2 = measure.pick(faces, cpAt(e.cp, level));
             if (f2.id != f.id) break;
             try stretch.append(gpa, .{ .glyph = g2, .byte = @intCast(at) });
             at += e.len;
@@ -86,17 +113,96 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
         for (stretch.items) |item| {
             if (glyphs.items.len > 0) {
                 const last = &glyphs.items[glyphs.items.len - 1];
-                const k = measure.kern(prev, last.glyph, f, item.glyph, size);
-                last.advance += k;
-                pen += k;
+                // Kerning within one direction only: across a change the
+                // two aren't neighbours on screen.
+                if (last.level == level) {
+                    const k = measure.kern(prev, last.glyph, f, item.glyph, size);
+                    last.advance += k;
+                    pen += k;
+                }
             }
             prev = f;
             const adv = measure.advance(f.font, item.glyph, size);
-            try glyphs.append(gpa, .{ .font = f.id, .glyph = item.glyph, .x = pen, .advance = adv, .byte = item.byte });
+            try glyphs.append(gpa, .{ .font = f.id, .glyph = item.glyph, .x = pen, .advance = adv, .byte = item.byte, .level = level });
             pen += adv;
         }
     }
-    return .{ .glyphs = try glyphs.toOwnedSlice(gpa), .width = pen, .size = size, .len = @intCast(text.len) };
+    const rtl = levels != null and try placeVisually(gpa, glyphs.items);
+    return .{ .glyphs = try glyphs.toOwnedSlice(gpa), .width = pen, .size = size, .len = @intCast(text.len), .rtl = rtl };
+}
+
+/// The code point to draw: its mirror at a right-to-left level ("(" for
+/// ")", rule L4).
+fn cpAt(cp: u21, level: u8) u21 {
+    return if (level & 1 == 1) bidi.mirrored(cp) else cp;
+}
+
+/// The bidi level of each byte of `text` (its code point's), or null when
+/// nothing in it is right to left. Characters bidi leaves out (embedding
+/// controls) take the level before them.
+fn bidiLevels(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+    var any = false;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (n += 1) {
+        const d = utf8.decode(text[i..]);
+        i += d.len;
+        switch (bidi.classOf(d.cp)) {
+            .r, .al, .an, .rle, .rlo, .rli, .fsi => any = true,
+            else => {},
+        }
+    }
+    if (!any) return null;
+    const cps = try gpa.alloc(u21, n);
+    defer gpa.free(cps);
+    i = 0;
+    for (cps) |*cp| {
+        const d = utf8.decode(text[i..]);
+        cp.* = d.cp;
+        i += d.len;
+    }
+    const cp_levels = try gpa.alloc(u8, n);
+    defer gpa.free(cp_levels);
+    const para = try bidi.resolve(gpa, cps, null, cp_levels);
+    const out = try gpa.alloc(u8, text.len);
+    var last = para;
+    i = 0;
+    for (cp_levels) |l| {
+        const d = utf8.decode(text[i..]);
+        if (l != bidi.removed) last = l;
+        @memset(out[i..][0..d.len], last);
+        i += d.len;
+    }
+    return out;
+}
+
+/// Places glyphs in visual order (UAX #9 rule L2): each glyph with the
+/// marks after it (zero advance) is one unit, reordered by its level;
+/// x follows that order. Returns whether any unit is right to left.
+fn placeVisually(gpa: std.mem.Allocator, glyphs: []Glyph) error{OutOfMemory}!bool {
+    var units: std.ArrayList(u32) = .empty; // the first glyph of each unit
+    defer units.deinit(gpa);
+    var unit_levels: std.ArrayList(u8) = .empty;
+    defer unit_levels.deinit(gpa);
+    var rtl = false;
+    for (glyphs, 0..) |g, k| {
+        if (k > 0 and g.advance == 0 and glyphs[k - 1].level == g.level) continue;
+        try units.append(gpa, @intCast(k));
+        try unit_levels.append(gpa, g.level);
+        if (g.level & 1 == 1) rtl = true;
+    }
+    if (!rtl) return false;
+    const order = try gpa.alloc(u32, units.items.len);
+    defer gpa.free(order);
+    var pen: f32 = 0;
+    for (bidi.reorder(unit_levels.items, order)) |u| {
+        const end = if (u + 1 < units.items.len) units.items[u + 1] else glyphs.len;
+        for (glyphs[units.items[u]..end]) |*g| {
+            g.x = pen;
+            pen += g.advance;
+        }
+    }
+    return true;
 }
 
 /// Appends `run`'s glyph commands, pen starting at `x` on baseline `y`.
@@ -119,7 +225,10 @@ pub fn drawSpan(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32
         if (g.advance == 0) {
             if (!base_drawn) continue;
         } else {
-            if (at >= right) break; // glyphs go left to right
+            if (at >= right) {
+                if (run.rtl) continue; // x doesn't rise with the byte
+                break; // glyphs go left to right
+            }
             base_drawn = at + g.advance > left;
             if (!base_drawn) continue;
         }
@@ -386,4 +495,56 @@ test "substitution happens within each face's stretch of text" {
     try testing.expectEqual(1, run.glyphs[0].font);
     try testing.expectEqual(1742, run.glyphs[1].glyph);
     try testing.expectEqual(881, run.glyphs[2].glyph);
+}
+
+test "right-to-left text: Hebrew inside Latin is placed right to left, by level" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    // A B א ב C: the Hebrew letters (.notdef here, 5 wide) show as ב א.
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "AB\u{5D0}\u{5D1}C", 10);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expect(run.rtl);
+    for (run.glyphs, [_]f32{ 0, 6, 17, 12, 22 }, [_]u8{ 0, 0, 1, 1, 0 }, [_]u32{ 0, 1, 2, 4, 6 }) |g, x, level, byte| {
+        try testing.expectEqual(x, g.x);
+        try testing.expectEqual(level, g.level);
+        try testing.expectEqual(byte, g.byte);
+    }
+    try testing.expectEqual(28, run.width);
+    const ltr = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "ABC", 10);
+    defer testing.allocator.free(ltr.glyphs);
+    try testing.expect(!ltr.rtl);
+}
+
+test "right-to-left: brackets mirror, marks stay after their base" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    // A right-to-left paragraph: "(" shows as ")".
+    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "\u{5D0}(", 20);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(sans.glyphIndex(')'), run.glyphs[1].glyph);
+    try testing.expect(run.glyphs[1].x < run.glyphs[0].x);
+    // א with a point (zero advance): the point stays after its base, at
+    // its end, as in left-to-right text; ב goes left of them.
+    var glyphs = [_]Glyph{
+        .{ .font = 0, .glyph = 1, .x = 0, .advance = 6, .byte = 0 },
+        .{ .font = 0, .glyph = 2, .x = 0, .advance = 5, .byte = 1, .level = 1 },
+        .{ .font = 0, .glyph = 3, .x = 0, .advance = 0, .byte = 3, .level = 1 },
+        .{ .font = 0, .glyph = 4, .x = 0, .advance = 5, .byte = 5, .level = 1 },
+    };
+    try testing.expect(try placeVisually(testing.allocator, &glyphs));
+    for (glyphs, [_]f32{ 0, 11, 16, 6 }) |g, x| try testing.expectEqual(x, g.x);
+}
+
+test "drawSpan draws right-to-left glyphs in the span wherever they are" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "AB\u{5D0}\u{5D1}C", 10);
+    defer testing.allocator.free(run.glyphs);
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    // Only ב (12..17) and א (17..22) reach into 13..21; א comes first in
+    // the run but sits right of ב.
+    try drawSpan(&list, testing.allocator, &run, 0, 0, Color.hex(0xffffff), 13, 21);
+    try testing.expectEqual(2, list.commands.items.len);
 }
