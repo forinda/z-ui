@@ -18,6 +18,7 @@ const Keymap = @import("keymap.zig").Keymap;
 const syntax = @import("syntax/tree_sitter.zig");
 const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
+const config = @import("config.zig");
 const log = std.log.scoped(.swala);
 
 /// Text size in logical pixels.
@@ -33,6 +34,8 @@ pub const View = struct {
     lines: lines.Lines,
     /// What keys do: `Keymap.default` to start with.
     keymap: Keymap,
+    /// Settings that change while swala runs (`set_option`, config.json).
+    options: config.Options = .{},
     /// Syntax highlighting, when the text's language is known: the
     /// highlights drawn and the worker parsing the text. Plain otherwise.
     syntax: ?Syntax = null,
@@ -252,7 +255,7 @@ pub const View = struct {
         const known = v.lines.known();
         const count = v.lines.count();
         const digits: f32 = @floatFromInt(std.fmt.count("{d}", .{count}));
-        const gutter_w = @round((digits + 2) * digit);
+        const gutter_w = if (v.options.line_numbers) @round((digits + 2) * digit) else 0;
 
         // A row: the gutter, then the text in the rest. The text scrolls
         // both ways inside its viewport; the gutter follows it vertically
@@ -309,7 +312,7 @@ pub const View = struct {
         }
 
         try f.add(.{ .rect = .{ .rect = l.rect(window), .color = f.theme.colors.background } });
-        try f.add(.{ .rect = .{ .rect = gutter_view, .color = f.theme.colors.surface } });
+        if (v.options.line_numbers) try f.add(.{ .rect = .{ .rect = gutter_view, .color = f.theme.colors.surface } });
 
         // Only the visible lines: line i spans pad + i * line_h, scrolled.
         const range = lines.visible(scroll.y, f.height, pad, line_h, count);
@@ -321,7 +324,7 @@ pub const View = struct {
 
         // What it is, for tests, agents and (later) screen readers.
         try f.beginNode(.{ .role = .window, .label = "swala", .bounds = l.rect(window) });
-        try f.describe(.{ .role = .group, .label = "line numbers", .bounds = gutter_view });
+        if (v.options.line_numbers) try f.describe(.{ .role = .group, .label = "line numbers", .bounds = gutter_view });
         var shown_buf: [96]u8 = undefined;
         const shown = if (range.end <= range.first)
             "no lines"
@@ -341,7 +344,7 @@ pub const View = struct {
         const line0 = @round(text_view.y + pad - scroll.y);
         const text_x = v.geometry.text_x;
         // Numbers only once known: an estimated line number is wrong.
-        if (known) for (range.first..range.end) |i| {
+        if (known and v.options.line_numbers) for (range.first..range.end) |i| {
             const baseline: f32 = @floatCast(top + @as(f64, @floatFromInt(i)) * line_h);
             var buf: [20]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
@@ -477,6 +480,36 @@ pub const View = struct {
 
     /// Runs `cmd` as the local user. An undo or redo over text someone
     /// else changed since is dropped (and logged).
+    /// Runs a command given as JSON, `{"name": {arguments}}`: the view's
+    /// own (`set_option`: `{"name": "tab_width", "value": 2}`), else the
+    /// editor's (`Editor.runJson`), as the local author.
+    pub fn runJson(v: *View, json: []const u8) (Editor.Error || error{InvalidCommand})!void {
+        var arena: std.heap.ArenaAllocator = .init(v.editor.gpa);
+        defer arena.deinit();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidCommand,
+        };
+        if (value == .object and value.object.count() == 1) if (value.object.get("set_option")) |args| {
+            if (args != .object) return error.InvalidCommand;
+            const name = args.object.get("name") orelse return error.InvalidCommand;
+            const to = args.object.get("value") orelse return error.InvalidCommand;
+            if (name != .string) return error.InvalidCommand;
+            var o = v.options;
+            o.set(name.string, to) catch return error.InvalidCommand;
+            v.setOptions(o);
+            return;
+        };
+        v.trailing = null;
+        try v.editor.runJson(Buffer.local, json);
+    }
+
+    /// Uses `o` from the next frame.
+    pub fn setOptions(v: *View, o: config.Options) void {
+        v.options = o;
+        lines.setTabWidth(o.tab_width);
+    }
+
     fn run(v: *View, cmd: Editor.Command) !void {
         v.trailing = null;
         v.editor.run(Buffer.local, cmd) catch |err| switch (err) {
@@ -745,7 +778,7 @@ pub const View = struct {
 
     fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, col0: usize, x: f32, baseline: f32, size: f32, column_w: f32, left: f32, right: f32, colored: []const zui.run.Colored) !void {
         if (!(column_w > 0)) return; // a font without digit widths: nothing to place
-        const most: f64 = @floatFromInt(col0 + line.len * lines.tab_width + 1);
+        const most: f64 = @floatFromInt(col0 + line.len * lines.tabWidth() + 1);
         const first: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, left) - x) / column_w), 0, most));
         const last: usize = @intFromFloat(std.math.clamp(@ceil((@as(f64, right) - x) / column_w), 0, most));
         // Segments between tabs start at whole columns (tab stops), never
@@ -776,7 +809,7 @@ pub const View = struct {
                 try zui.run.drawColored(&f.list, f.arena, try f.textRun(v.faces, seg, size, .ltr), pen, baseline, f.theme.colors.text, colors, left, right);
             }
             if (tab == rest.len) break;
-            column = ((column + width) / lines.tab_width + 1) * lines.tab_width;
+            column = ((column + width) / lines.tabWidth() + 1) * lines.tabWidth();
             rest = rest[tab + 1 ..];
             seg_at += tab + 1;
         }
@@ -838,7 +871,7 @@ fn layOut(f: *zui.Ui.Frame, faces: []const zui.text.Face, text: []const u8, size
     for (text, 0..) |c, i| if (c == '\t') {
         stop[k] = @as(f32, @floatFromInt(column)) * column_w;
         tab_at[k] = i;
-        column = ((column + lines.columns(text[seg_start..i])) / lines.tab_width + 1) * lines.tab_width;
+        column = ((column + lines.columns(text[seg_start..i])) / lines.tabWidth() + 1) * lines.tabWidth();
         seg_start = i + 1;
         k += 1;
     };
@@ -1082,6 +1115,33 @@ test "swala runs headless: draws a file, and a scroll moves it" {
     w.inject(.{ .scroll = .{ .x = 0, .y = 500 } });
     try ui.run(std.testing.io, &w, &view, View.build);
     try std.testing.expect(!inkInTopRows(w.bitmap(), bg));
+}
+
+test "set_option changes the view: no line numbers hides the gutter, the tab width moves tab stops" {
+    const gpa = std.testing.allocator;
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    var editor = try Editor.init(gpa, "\tx\n");
+    defer editor.deinit();
+    var view = try View.init(gpa, &faces, &editor);
+    defer view.deinit();
+    defer lines.setTabWidth(4);
+    try view.runJson("{\"set_option\": {\"name\": \"line_numbers\", \"value\": false}}");
+    try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
+    try std.testing.expectEqual(2, lines.tabWidth());
+    try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 99}}"));
+    try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {\"name\": \"nope\", \"value\": 1}}"));
+    try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {}}"));
+    // Editor commands go on to the editor.
+    try view.runJson("{\"insert\": {\"text\": \"a\"}}");
+    try std.testing.expectEqual(2, view.options.tab_width);
+    var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+    defer w.close();
+    try ui.run(std.testing.io, &w, &view, View.build);
+    const bg = zui.Bitmap.pack(zui.Theme.dark.colors.background);
+    try std.testing.expectEqual(bg, w.bitmap().get(1, 60)); // no gutter
 }
 
 test "swala draws in the Ui's theme: light shows light" {

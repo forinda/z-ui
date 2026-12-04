@@ -18,6 +18,8 @@ const View = @import("view.zig").View;
 const Document = @import("Document.zig");
 const languages = @import("syntax/languages.zig");
 const themeMod = @import("theme.zig");
+const configMod = @import("config.zig");
+const Watch = @import("watch.zig").Watch;
 const crash = @import("syntax/crash.zig");
 const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
@@ -53,13 +55,24 @@ pub fn main(init: std.process.Init) !void {
     };
     defer doc.deinit();
 
-    // $SWALA_FONT: fonts tried left to right per character, as family
-    // names, .ttf/.ttc paths or `monospace`; the bundled mono font is
-    // always in the list (last unless the setting names it earlier).
-    // SWALA_FONT_DISCOVERY=off skips scanning system fonts.
-    // ponytail: environment variables until swala has a settings file.
+    // Settings: config.json in ~/.config/swala (config.zig), watched for
+    // changes while swala runs.
+    var config_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var config_dir: ?std.Io.Dir = if (configMod.configDir(&config_buf, env.get("XDG_CONFIG_HOME"), env.get("HOME"))) |p|
+        std.Io.Dir.cwd().openDir(io, p, .{}) catch null
+    else
+        null;
+    defer if (config_dir) |*dir| dir.close(io);
+    var config = try configMod.Config.load(gpa, io, config_dir);
+    defer config.deinit();
+
+    // Fonts: `font` in config.json, or $SWALA_FONT for one run: tried
+    // left to right per character, as family names, .ttf/.ttc paths or
+    // `monospace`; the bundled mono font is always in the list (last
+    // unless the setting names it earlier). SWALA_FONT_DISCOVERY=off
+    // skips scanning system fonts.
     const d = zui.fonts.discovery;
-    const setting = env.get("SWALA_FONT") orelse "monospace";
+    const setting = env.get("SWALA_FONT") orelse config.font;
     const discover = !std.mem.eql(u8, env.get("SWALA_FONT_DISCOVERY") orelse "on", "off") and d.wantsCatalog(setting);
     var catalog: ?d.Catalog = null;
     defer if (catalog) |*c| c.deinit();
@@ -79,16 +92,17 @@ pub fn main(init: std.process.Init) !void {
     var loaded = try d.load(gpa, io, sources.items, env.get("HOME"));
     defer loaded.deinit();
 
-    // $SWALA_THEME: dark (the default), light, or a theme file's name
-    // (<name>.json in ~/.config/swala/themes; see theme.zig).
-    // ponytail: an environment variable until swala has settings, and
-    // until zui follows the desktop's choice (see core/theme.zig).
+    // The theme: `theme` in config.json: dark (the default), light, or a
+    // theme file's name (<name>.json in ~/.config/swala/themes; see
+    // theme.zig).
+    // ponytail: until zui follows the desktop's choice (see core/theme.zig).
+    if (env.get("SWALA_THEME") != null) std.log.warn("SWALA_THEME is no longer read: set \"theme\" in config.json", .{});
     var themes_buf: [std.fs.max_path_bytes]u8 = undefined;
     var themes_dir: ?std.Io.Dir = if (themeMod.themesDir(&themes_buf, env.get("XDG_CONFIG_HOME"), env.get("HOME"))) |p|
         std.Io.Dir.cwd().openDir(io, p, .{}) catch null
     else
         null;
-    var theme = themeMod.pick(gpa, io, themes_dir, env.get("SWALA_THEME") orelse "dark");
+    var theme = themeMod.pick(gpa, io, themes_dir, config.theme);
     defer theme.deinit();
     if (themes_dir) |*dir| dir.close(io);
     themes_dir = null;
@@ -106,7 +120,7 @@ pub fn main(init: std.process.Init) !void {
     // before the document goes (it reads the buffer).
     const text = &doc.editor.buffer.text;
     const first = try text.dupe(gpa, 0, @min(text.len(), 256));
-    const language = languages.detect(path, first);
+    const language = config.languageFor(path) orelse languages.detect(path, first);
     gpa.free(first);
     //
     // Safety limits (#259): files over $SWALA_SYNTAX_MAX_MB (16) and
@@ -178,7 +192,74 @@ pub fn main(init: std.process.Init) !void {
         std.log.info("debug server listening on {s}", .{p});
     }
     defer if (build_options.debug_server) debug.deinit();
-    try ui.run(io, &window, &view, View.build);
+    var app: App = .{ .gpa = gpa, .io = io, .view = &view, .config = &config, .dir = config_dir, .language = if (language) |l| l.names[0] else null };
+    app.apply();
+    const watch: ?*Watch = if (config_dir) |dir| try Watch.start(gpa, io, dir, configMod.file_name, 1000, .{ .ctx = &ui, .call = struct {
+        fn call(ctx: *anyopaque) void {
+            const u: *zui.Ui = @ptrCast(@alignCast(ctx));
+            u.wake();
+        }
+    }.call }) else null;
+    defer if (watch) |w| w.stop(gpa);
+    app.watch = watch;
+    try ui.run(io, &window, &app, App.build);
+}
+
+/// The frame loop's app: the view, and config.json reloaded when it
+/// changes.
+const App = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    view: *View,
+    config: *configMod.Config,
+    dir: ?std.Io.Dir,
+    /// The document's language, for its tab width.
+    language: ?[]const u8,
+    watch: ?*Watch = null,
+
+    /// Puts the config's options in the view.
+    fn apply(app: *App) void {
+        var o = app.config.options;
+        o.tab_width = app.config.tabWidthFor(app.language);
+        app.view.setOptions(o);
+    }
+
+    fn build(app: *App, f: *zui.Ui.Frame) !void {
+        if (app.watch) |w| if (w.take()) try app.reload();
+        try app.view.build(f);
+    }
+
+    /// Reads config.json again: options apply now; a new font or theme
+    /// from the next start.
+    // ponytail: font and theme are set up once (glyph cache, highlight
+    // styles resolved per theme); applying them live needs both rebuilt.
+    fn reload(app: *App) !void {
+        const fresh = try configMod.Config.load(app.gpa, app.io, app.dir);
+        if (!std.mem.eql(u8, fresh.font, app.config.font) or !std.mem.eql(u8, fresh.theme, app.config.theme))
+            std.log.info("{s}: the font and theme change when swala starts again", .{configMod.file_name});
+        app.config.deinit();
+        app.config.* = fresh;
+        app.apply();
+        std.log.info("{s}: reloaded", .{configMod.file_name});
+    }
+};
+
+test "the app applies config.json's options for the document's language" {
+    const gpa = std.testing.allocator;
+    var editor = try @import("Editor.zig").init(gpa, "x");
+    defer editor.deinit();
+    var view = try View.init(gpa, &.{}, &editor);
+    defer view.deinit();
+    defer @import("lines.zig").setTabWidth(4);
+    var config = try configMod.Config.parse(gpa, "{ \"tab_width\": 8, \"line_numbers\": false, \"languages\": { \"zig\": { \"tab_width\": 3 } } }", "config.json");
+    defer config.deinit();
+    var app: App = .{ .gpa = gpa, .io = std.testing.io, .view = &view, .config = &config, .dir = null, .language = "zig" };
+    app.apply();
+    try std.testing.expectEqual(configMod.Options{ .tab_width = 3, .line_numbers = false }, view.options);
+    try std.testing.expectEqual(3, @import("lines.zig").tabWidth());
+    app.language = null;
+    app.apply();
+    try std.testing.expectEqual(8, view.options.tab_width);
 }
 
 /// Environment variable `name` as a whole number, else `default` (with
@@ -194,6 +275,9 @@ fn envNumber(env: *const std.process.Environ.Map, name: []const u8, default: u64
 test {
     _ = @import("log.zig");
     _ = @import("theme.zig");
+    _ = @import("jsonc.zig");
+    _ = @import("config.zig");
+    _ = @import("watch.zig");
     _ = @import("syntax/lexer.zig");
     _ = @import("syntax/crash.zig");
     _ = @import("lines.zig");

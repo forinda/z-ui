@@ -18,7 +18,8 @@
 //! drawing is a table lookup (`style`).
 //!
 //! Theme files are JSON, in `$XDG_CONFIG_HOME/swala/themes/<name>.json`
-//! (`~/.config` without it), picked with `SWALA_THEME=<name>`:
+//! (`~/.config` without it), picked with `"theme": "<name>"` in
+//! config.json (`config.zig`):
 //!
 //! ```json
 //! {
@@ -187,7 +188,7 @@ pub fn themesDir(buf: []u8, xdg_config_home: ?[]const u8, home: ?[]const u8) ?[]
     return std.fmt.bufPrint(buf, "{s}/.config/swala/themes", .{h}) catch null;
 }
 
-/// The theme named `name` (`SWALA_THEME`): a preset or a file in `dir`;
+/// The theme named `name` (config.json's `theme`): a preset or a file in `dir`;
 /// dark, with a warning, when it can't be used.
 pub fn pick(gpa: std.mem.Allocator, io: std.Io, dir: ?std.Io.Dir, name: []const u8) Theme {
     if (preset(name)) |p| return p;

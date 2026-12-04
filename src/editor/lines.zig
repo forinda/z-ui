@@ -11,14 +11,28 @@
 //!
 //! Columns count grapheme clusters (one per malformed subpart too, as
 //! zui's UTF-8 decoder sees them), with tabs to the next multiple of
-//! `tab_width`.
+//! the tab width (`tabWidth`, a setting: `tab_width` in config.json).
 
 const std = @import("std");
 const grapheme = @import("zui").grapheme;
 const rope = @import("rope.zig");
 const Rope = rope.Rope;
 
-pub const tab_width = 4;
+/// Columns between tab stops; read from any thread (the line counter's
+/// widest line).
+// ponytail: one for the process, as swala has one document; per
+// document (each language's) when it opens several.
+var tab_width: std.atomic.Value(u8) = .init(4);
+
+/// Columns between tab stops.
+pub fn tabWidth() usize {
+    return tab_width.load(.monotonic);
+}
+
+/// Sets the columns between tab stops, clamped to 1..16.
+pub fn setTabWidth(n: usize) void {
+    tab_width.store(@intCast(std.math.clamp(n, 1, 16)), .monotonic);
+}
 
 /// Bytes at the start of a text sampled for the bytes-per-line estimate.
 const sample = 64 << 10;
@@ -272,7 +286,7 @@ pub fn visible(scroll_y: f64, view_h: f32, top: f32, line_h: f32, count: usize) 
 
 /// Width of `line` in columns: one per grapheme cluster (a letter and
 /// its combining marks are one), tabs to the next multiple of
-/// `tab_width`; as selections count columns.
+/// `tabWidth`; as selections count columns.
 pub fn columns(line: []const u8) usize {
     return columnsFrom(0, line);
 }
@@ -288,7 +302,8 @@ pub fn columnsFrom(col: usize, text: []const u8) usize {
 
 /// The column after cluster `g` placed at column `n`.
 pub fn advance(n: usize, g: []const u8) usize {
-    return if (std.mem.eql(u8, g, "\t")) (n / tab_width + 1) * tab_width else n + 1;
+    const w = tabWidth();
+    return if (std.mem.eql(u8, g, "\t")) (n / w + 1) * w else n + 1;
 }
 
 /// The byte in `line` nearest column `col`, between grapheme clusters
@@ -583,4 +598,16 @@ test "cluster windows end between characters, never inside one" {
     defer r.deinit();
     var c: Clusters = .init(&r, 0, r.len());
     while (c.next()) |_| try testing.expect(c.pos == r.len() or r.byteAt(c.pos) & 0xc0 != 0x80);
+}
+
+test "the tab width is a setting: tab stops move with it" {
+    defer setTabWidth(4);
+    try std.testing.expectEqual(5, columns("\tx"));
+    setTabWidth(2);
+    try std.testing.expectEqual(2, tabWidth());
+    try std.testing.expectEqual(3, columns("\tx"));
+    try std.testing.expectEqual(3, columns("a\tb"));
+    try std.testing.expectEqual(1, byteAtColumn("\tx", 2)); // before the x
+    setTabWidth(0); // out of range: clamped
+    try std.testing.expectEqual(1, tabWidth());
 }
