@@ -231,6 +231,7 @@ pub const Highlighter = struct {
                 };
                 break :blk .{ .not = not, .capture = capture, .arg = .{ .any_of = list } };
             } else return unsupported(q, pattern, name);
+            errdefer freePredicate(h.gpa, p);
             try out.append(h.gpa, p);
         }
         return out.toOwnedSlice(h.gpa);
@@ -411,16 +412,18 @@ pub const Highlights = struct {
             hl.cache_ops = now;
         }
         const key: ts.Range = .{ .start = from, .end = to };
-        if (hl.cache.get(key)) |cached| return cached;
+        if (hl.cache.get(key)) |cached| return arena.dupe(Span, cached);
 
-        // Edits since the tree: where the line was in its text.
+        // Edits since the tree: where the line's pieces were in its text
+        // (no more than the line: text typed since isn't there, text
+        // deleted since isn't looked at).
         const ops = buffer.log.items[@min(hl.ops, now)..now];
-        const a = back(from, ops, .start);
-        const z = @max(a, back(to, ops, .end));
         var found: std.ArrayList(Span) = .empty;
         defer found.deinit(hl.gpa);
-        try hl.highlighter.spans(hl.gpa, tree, text, a, z, &found);
-        hl.queried += z - a;
+        for (try back(arena, from, to, ops)) |piece| {
+            try hl.highlighter.spans(hl.gpa, tree, text, piece.start, piece.end, &found);
+            hl.queried += piece.end - piece.start;
+        }
         // And where its spans are now.
         var out: std.ArrayList(Span) = .empty;
         errdefer out.deinit(hl.gpa);
@@ -453,20 +456,27 @@ pub const Highlights = struct {
         return p;
     }
 
-    /// Where `pos` (now) was before `ops`; inside text they inserted, the
-    /// edge of what they replaced (`side`).
-    fn back(pos: usize, ops: []const Buffer.Op, side: enum { start, end }) usize {
-        var p = pos;
+    /// The pieces of bytes `from..to` (now) as they were before `ops`,
+    /// sorted: text the ops inserted is left out.
+    fn back(arena: std.mem.Allocator, from: usize, to: usize, ops: []const Buffer.Op) error{OutOfMemory}![]const ts.Range {
+        var cur: std.ArrayList(ts.Range) = .empty;
+        try cur.append(arena, .{ .start = from, .end = to });
         var i = ops.len;
         while (i > 0) {
             i -= 1;
             const op = ops[i];
-            if (p <= op.at) continue;
-            if (p >= op.at + op.inserted.len) {
-                p = p - op.inserted.len + op.removed.len;
-            } else p = if (side == .start) op.at else op.at + op.removed.len;
+            const ins_end = op.at + op.inserted.len;
+            var next: std.ArrayList(ts.Range) = .empty;
+            for (cur.items) |r| {
+                if (r.start < op.at) try next.append(arena, .{ .start = r.start, .end = @min(r.end, op.at) });
+                if (r.end > ins_end) {
+                    const s0 = @max(r.start, ins_end);
+                    try next.append(arena, .{ .start = s0 - op.inserted.len + op.removed.len, .end = r.end - op.inserted.len + op.removed.len });
+                }
+            }
+            cur = next;
         }
-        return p;
+        return cur.items;
     }
 };
 
@@ -658,4 +668,28 @@ test "every style's color reads on the background, dark and light (WCAG 4.5:1)" 
     // Plain text and variables take the theme's text color.
     try testing.expectEqual(@as(?zui.Color, null), color(.none, .dark));
     try testing.expectEqual(@as(?zui.Color, null), color(.variable, .light));
+}
+
+test "a line joined over a big deletion the tree hasn't seen costs its own length, not the deletion's" {
+    const gpa = testing.allocator;
+    const doc = try manyLines(gpa, 2000);
+    defer gpa.free(doc);
+    var b = try Buffer.init(gpa, 1, doc);
+    defer b.deinit();
+    var s = try Syntax.init(.json(), &b);
+    defer s.deinit();
+    var h = try Highlighter.init(gpa, .json(), ts.highlights_json);
+    defer h.deinit();
+    var hl = Highlights.init(gpa, &h);
+    defer hl.deinit();
+    hl.show(s.tree.copy(), s.text.clone(), b.log.items.len);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // From line 1's middle to line 1990's: one short line now.
+    const lines = try lineRanges(gpa, &b, 1, 1991);
+    defer gpa.free(lines);
+    try b.edit(Buffer.local, &.{.{ .from = lines[0].start + 5, .to = lines[lines.len - 1].start + 5, .text = "" }});
+    const line_len = lines[0].end - lines[0].start; // about the same as before
+    _ = try hl.line(arena.allocator(), &b, lines[0].start, lines[0].start + line_len);
+    try testing.expect(hl.queried <= 4 * line_len);
 }
