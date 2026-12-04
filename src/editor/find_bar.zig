@@ -73,7 +73,7 @@ pub const FindBar = struct {
     /// those about editing text, which are the field's own.
     pub fn passes(a: Action) bool {
         return switch (a) {
-            .save, .option, .open_find, .open_replace => true,
+            .save, .option, .open_find, .open_replace, .open_palette, .open_project_search => true,
             .copy, .cut, .paste => false,
             .command => |c| switch (c) {
                 .find, .find_next, .find_previous, .select_all_matches, .replace, .replace_all => true,
@@ -83,6 +83,11 @@ pub const FindBar = struct {
     }
 
     /// The query field's widget id.
+    /// Whether `id` is one of the bar's fields.
+    pub fn owns(f: *zui.Ui.Frame, id: zui.Id) bool {
+        return id == queryId(f) or id == f.id(with_src, 0);
+    }
+
     pub fn queryId(f: *zui.Ui.Frame) zui.Id {
         return f.id(query_src, 0);
     }

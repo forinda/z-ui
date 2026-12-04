@@ -43,6 +43,10 @@ pub const Options = struct {
     @"align": Align = .start,
     /// Break lines between words to the rectangle's width.
     wrap: bool = false,
+    /// Byte ranges of the text drawn in their own color (sorted, not
+    /// overlapping): a fuzzy match's letters. One line only: ignored
+    /// when wrapping.
+    highlight: []const text_run.Colored = &.{},
 };
 
 const ellipsis = "\u{2026}";
@@ -84,7 +88,21 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
             .center => rect.x + (rect.w - r.width) / 2,
             .end => if (dir == .rtl) left else right,
         };
-        try text_run.draw(&f.list, f.arena, r, x, @round(top + baseline_in_line), color);
+        const baseline = @round(top + baseline_in_line);
+        if (opts.highlight.len > 0 and lines.len == 1) {
+            // Cut with an ellipsis: only what's kept is highlighted.
+            const kept: u32 = if (r.len < shown.len) r.len -| @as(u32, ellipsis.len) else r.len;
+            var ranges = try f.arena.alloc(text_run.Colored, opts.highlight.len);
+            var n: usize = 0;
+            for (opts.highlight) |h| if (h.start < kept) {
+                ranges[n] = .{ .start = h.start, .end = @min(h.end, kept), .color = h.color };
+                n += 1;
+            };
+            ranges = ranges[0..n];
+            try text_run.drawColored(&f.list, f.arena, r, x, baseline, color, ranges, -std.math.inf(f32), std.math.inf(f32));
+        } else {
+            try text_run.draw(&f.list, f.arena, r, x, baseline, color);
+        }
         top += line_h;
     }
     if (clip) try f.add(.pop_clip);
@@ -359,4 +377,21 @@ test "wrapped lines keep their paragraph's direction; start is the right edge in
     // Its line ends at the right edge.
     const line2 = measure.width(&t.faces, "abc.", 14);
     try testing.expectApproxEqAbs(rect.w - line2, dot, 0.5);
+}
+
+test "highlighted bytes draw in their color, the rest in the label's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 40, 1);
+    const accent = f.theme.colors.accent;
+    try label(&f, .{ .x = 0, .y = 0, .w = 200, .h = 40 }, "save_file", .{ .highlight = &.{ .{ .start = 0, .end = 1, .color = accent }, .{ .start = 5, .end = 6, .color = accent } } });
+    var lit: usize = 0;
+    var other: usize = 0;
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        if (std.meta.eql(c.glyph.color, accent)) lit += 1 else other += 1;
+    };
+    try std.testing.expectEqual(2, lit);
+    try std.testing.expectEqual(7, other);
+    try f.end();
 }

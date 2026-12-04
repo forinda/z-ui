@@ -42,8 +42,16 @@ pub const Handler = struct {
     ctx: *anyopaque,
     /// The `list_commands` result, as JSON.
     list: []const u8,
-    /// Runs a command; null when it ran, else what went wrong.
-    run: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, author: Buffer.Author, name: []const u8, args: ?std.json.Value) ?[]const u8,
+    /// Runs a command: its result, or what went wrong.
+    run: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, author: Buffer.Author, name: []const u8, args: ?std.json.Value) Reply,
+};
+
+/// What running a command came to.
+pub const Reply = union(enum) {
+    /// It ran: its result as JSON (in the request's arena), null for none.
+    result: ?[]const u8,
+    /// It didn't: why, for people.
+    failure: []const u8,
 };
 
 /// The socket's path: `$SWALA_SOCKET`, else swala.sock in
@@ -87,10 +95,12 @@ pub fn handle(arena: std.mem.Allocator, h: Handler, line: []const u8) error{OutO
                 return try failure(arena, id orelse return null, -32602, "params.author: a whole number from 0");
             author = @intCast(a.integer);
         }
-        if (h.run(h.ctx, arena, author, name.string, p.object.get("args"))) |message|
-            return try failure(arena, id orelse return null, -32000, message);
+        const result = switch (h.run(h.ctx, arena, author, name.string, p.object.get("args"))) {
+            .failure => |message| return try failure(arena, id orelse return null, -32000, message),
+            .result => |r| r orelse "null",
+        };
         const i = id orelse return null;
-        return try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"result\":null}}", .{std.json.fmt(i, .{})});
+        return try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"result\":{s}}}", .{ std.json.fmt(i, .{}), result });
     }
     return try failure(arena, id orelse return null, -32601, "no such method (list_commands, run_command)");
 }
@@ -290,12 +300,13 @@ const testing = std.testing;
 
 const TestHandler = struct {
     ran: std.ArrayList(u8) = .empty,
-    fn run(ctx: *anyopaque, arena: std.mem.Allocator, author: Buffer.Author, name: []const u8, args: ?std.json.Value) ?[]const u8 {
+    fn run(ctx: *anyopaque, arena: std.mem.Allocator, author: Buffer.Author, name: []const u8, args: ?std.json.Value) Reply {
         const t: *TestHandler = @ptrCast(@alignCast(ctx));
         _ = arena;
-        if (std.mem.eql(u8, name, "fail")) return "it failed";
+        if (std.mem.eql(u8, name, "fail")) return .{ .failure = "it failed" };
+        if (std.mem.eql(u8, name, "count")) return .{ .result = "{\"n\":3}" };
         t.ran.print(testing.allocator, "{s} by {d} with {s}", .{ name, author, if (args) |a| @tagName(a) else "nothing" }) catch {};
-        return null;
+        return .{ .result = null };
     }
     fn handler(t: *TestHandler) Handler {
         return .{ .ctx = t, .list = "[{\"name\":\"x\"}]", .run = run };
@@ -316,6 +327,8 @@ test "requests: list_commands, run_command with an author; errors as JSON-RPC er
     try testing.expectEqual(null, try handle(a, h, "{\"method\":\"run_command\",\"params\":{\"name\":\"undo\"}}"));
     try testing.expectEqualStrings("insert by 7 with objectundo by 0 with nothing", t.ran.items);
     try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"it failed\"}}", (try handle(a, h, "{\"id\":2,\"method\":\"run_command\",\"params\":{\"name\":\"fail\"}}")).?);
+    // A command with a result: it's the reply's.
+    try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"n\":3}}", (try handle(a, h, "{\"id\":4,\"method\":\"run_command\",\"params\":{\"name\":\"count\"}}")).?);
     for ([_]struct { []const u8, []const u8 }{
         .{ "{oops", "-32700" },
         .{ "[1]", "-32600" },
