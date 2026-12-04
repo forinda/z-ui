@@ -36,6 +36,7 @@
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
+const Id = @import("../core/id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
 const Event = @import("../platform/event.zig").Event;
 const Interaction = @import("../core/input.zig").Interaction;
@@ -83,6 +84,15 @@ const State = struct {
     /// Pressed and held: pointer moves select.
     dragging: bool = false,
 };
+
+/// Selects all of field `id`'s text (as Ctrl+A does), so what's typed
+/// next replaces it: for a field given the focus from code with its old
+/// text in it (a search reopened).
+pub fn selectAll(f: *Ui.Frame, id: Id) !void {
+    const st = try f.state(State, id);
+    st.anchor = 0;
+    st.caret = std.math.maxInt(usize); // the end: clamped to the text next frame
+}
 
 /// The caret nearest `x` (from the text's start) in `text` as it is now.
 fn caretAt(f: *Ui.Frame, text: []const u8, size: f32, x: f32) error{OutOfMemory}!usize {
@@ -558,6 +568,15 @@ test "Ctrl+A selects all, Ctrl+C copies, Ctrl+X cuts, Ctrl+V pastes over the sel
     // Copying nothing leaves the clipboard alone.
     try fd.keyWith(.c, .{ .ctrl = true });
     try testing.expectEqualStrings("hello", fd.clip.text.items);
+}
+
+test "selectAll from code: what's typed next replaces the text" {
+    var fd: Field = undefined;
+    try fd.init("old query");
+    defer fd.deinit();
+    try selectAll(&fd.f, fd.f.id(here, 0));
+    try fd.typed("new");
+    try testing.expectEqualStrings("new", fd.text.items);
 }
 
 test "a paste still being read goes in when the paste event says it's in" {

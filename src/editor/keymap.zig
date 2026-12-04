@@ -50,6 +50,10 @@ pub const Action = union(enum) {
     open_find,
     /// Open the find bar with its replacement field.
     open_replace,
+    /// Open the command palette.
+    open_palette,
+    /// Open the project search panel.
+    open_project_search,
 };
 
 /// One key with the modifiers held, as bound. Caps Lock and Num Lock
@@ -87,6 +91,39 @@ pub const Stroke = struct {
         return s;
     }
 };
+
+/// Whether `cmd` has its arguments' defaults (as run with none given).
+fn withoutArgs(cmd: Editor.Command) bool {
+    switch (cmd) {
+        inline else => |args| {
+            const T = @TypeOf(args);
+            const defaults = comptime for (@typeInfo(T).@"struct".field_attrs) |a| {
+                if (a.default_value_ptr == null) break false;
+            } else true;
+            if (comptime !defaults) return false;
+            return std.meta.eql(args, T{});
+        },
+    }
+}
+
+/// "Ctrl+Shift+PageDown": modifiers, then the key, its name's words
+/// capitalized; after a space when `space`.
+fn writeStroke(w: *std.Io.Writer, st: Stroke, space: bool) std.Io.Writer.Error!void {
+    if (space) try w.writeByte(' ');
+    if (st.ctrl) try w.writeAll("Ctrl+");
+    if (st.shift) try w.writeAll("Shift+");
+    if (st.alt) try w.writeAll("Alt+");
+    if (st.super) try w.writeAll("Super+");
+    var up = true;
+    for (@tagName(st.key)) |c| {
+        if (c == '_') {
+            up = true;
+            continue;
+        }
+        try w.writeByte(if (up) std.ascii.toUpper(c) else c);
+        up = false;
+    }
+}
 
 /// The key called `name`, ignoring case and '_'; null for keys that
 /// can't be bound (modifiers, locks, `unknown`: `press` never matches them).
@@ -260,7 +297,7 @@ pub const Keymap = struct {
     fn actionOf(a: std.mem.Allocator, v: std.json.Value) error{ UnknownCommand, BadArguments, UnknownOption }!Action {
         switch (v) {
             .string => |name| {
-                inline for (.{ "save", "copy", "cut", "paste", "open_find", "open_replace" }) |n| if (std.mem.eql(u8, name, n)) return @field(Action, n);
+                inline for (.{ "save", "copy", "cut", "paste", "open_find", "open_replace", "open_palette", "open_project_search" }) |n| if (std.mem.eql(u8, name, n)) return @field(Action, n);
                 return error.UnknownCommand;
             },
             .object => |o| {
@@ -306,6 +343,35 @@ pub const Keymap = struct {
             _ = km.bindings.orderedRemove(i);
             return;
         };
+    }
+
+    /// The keys bound to the command `name` run with no arguments (or to
+    /// the view's `save`), written as "Ctrl+Shift+Z" ("Ctrl+K Ctrl+U" for
+    /// a chord) into `buf`: the first such binding. Null when none is
+    /// bound, or it doesn't fit.
+    pub fn shortcut(km: *const Keymap, buf: []u8, name: []const u8) ?[]const u8 {
+        for (km.bindings.items) |b| {
+            const bound = switch (b.action) {
+                .command => |cmd| std.mem.eql(u8, @tagName(cmd), name) and withoutArgs(cmd),
+                .save => std.mem.eql(u8, name, "save"),
+                else => false,
+            };
+            if (!bound or km.shadowed(b.strokes.slice())) continue;
+            var w: std.Io.Writer = .fixed(buf);
+            for (b.strokes.slice(), 0..) |st, i| writeStroke(&w, st, i > 0) catch return null;
+            return w.buffered();
+        }
+        return null;
+    }
+
+    /// Whether a longer binding starts with `strokes`: they then wait for
+    /// it (`follow`), so a binding of them alone never runs.
+    fn shadowed(km: *const Keymap, strokes: []const Stroke) bool {
+        for (km.bindings.items) |o| {
+            const os = o.strokes.slice();
+            if (os.len > strokes.len and sameStrokes(os[0..strokes.len], strokes)) return true;
+        }
+        return false;
     }
 
     /// Forgets the chord being typed (the window lost focus).
@@ -394,6 +460,8 @@ pub const Keymap = struct {
             .{ "ctrl+s", .save },
             .{ "ctrl+f", .open_find },
             .{ "ctrl+h", .open_replace },
+            .{ "ctrl+shift+p", .open_palette },
+            .{ "ctrl+shift+f", .open_project_search },
             .{ "f3", .{ .command = .{ .find_next = .{} } } },
             .{ "shift+f3", .{ .command = .{ .find_previous = .{} } } },
             .{ "ctrl+shift+l", .{ .command = .{ .select_all_matches = .{} } } },
@@ -657,4 +725,23 @@ test "keymap.json: keys spelled two ways are one binding; set_option takes only 
     defer km.deinit();
     try testing.expectEqual(0, try km.apply("{ \"ctrl+k\": \"save\", \"Ctrl+K\": null }", "keymap.json"));
     try testing.expectEqual(1, try km.apply("{ \"ctrl+j\": { \"set_option\": { \"name\": \"line_numbers\", \"value\": true, \"bogus\": 1 } } }", "keymap.json"));
+}
+
+test "a command's shortcut, as the palette shows it; none when unbound" {
+    var km = try Keymap.default(testing.allocator);
+    defer km.deinit();
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("Ctrl+Shift+Z", km.shortcut(&buf, "redo").?);
+    try testing.expectEqualStrings("F3", km.shortcut(&buf, "find_next").?);
+    try testing.expectEqualStrings("Ctrl+S", km.shortcut(&buf, "save").?);
+    try testing.expectEqualStrings("Ctrl+Alt+Down", km.shortcut(&buf, "add_cursor").?); // the one with no arguments
+    try testing.expectEqual(null, km.shortcut(&buf, "collapse_nothing"));
+    try km.bind("ctrl+k ctrl+u", .{ .command = .{ .undo = .{} } });
+    km.unbind("ctrl+z") catch {};
+    try testing.expectEqualStrings("Ctrl+K Ctrl+U", km.shortcut(&buf, "undo").?);
+    var small: [4]u8 = undefined;
+    try testing.expectEqual(null, km.shortcut(&small, "redo")); // doesn't fit
+    // A longer chord starting with Ctrl+Shift+Z makes it wait: not shown.
+    try km.bind("ctrl+shift+z x", .{ .command = .{ .undo = .{} } });
+    try testing.expectEqualStrings("Ctrl+Y", km.shortcut(&buf, "redo").?);
 }

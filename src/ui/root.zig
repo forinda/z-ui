@@ -80,6 +80,8 @@ pub const bidi = @import("text/bidi.zig");
 pub const category = @import("text/category.zig");
 /// Line break opportunities (UAX #14): where wrapped text may end a line.
 pub const linebreak = @import("text/linebreak.zig");
+/// Fuzzy matching: subsequence scores and match positions (palettes, finders).
+pub const fuzzy = @import("text/fuzzy.zig");
 /// Linux windowing. Win32 and Cocoa backends join in M6.
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -150,10 +152,13 @@ test {
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");
     _ = @import("text/wrap.zig");
+    _ = @import("text/fuzzy.zig");
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
     _ = @import("widgets/label.zig");
+    _ = @import("widgets/list.zig");
+    _ = @import("widgets/palette.zig");
     _ = @import("widgets/icon.zig");
     _ = @import("widgets/image.zig");
     _ = @import("widgets/separator.zig");

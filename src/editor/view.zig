@@ -21,6 +21,15 @@ const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
 const config = @import("config.zig");
 const FindBar = @import("find_bar.zig").FindBar;
+const commands = @import("commands.zig");
+const ProjectPanel = @import("project_panel.zig").ProjectPanel;
+
+/// The palette's place in the source, for its ID.
+const palette_src = paletteSrc();
+
+fn paletteSrc() std.builtin.SourceLocation {
+    return @src();
+}
 const find = @import("find.zig");
 const log = std.log.scoped(.swala);
 
@@ -41,6 +50,19 @@ pub const View = struct {
     options: config.Options = .{},
     /// Find and replace, above the text (Ctrl+F, Ctrl+H).
     find_bar: FindBar = .{},
+    /// The command palette (Ctrl+Shift+P): shown, and what's typed in it.
+    palette_open: bool = false,
+    palette_query: std.ArrayList(u8) = .empty,
+    /// What had the focus when the palette opened.
+    palette_return: zui.Id = .none,
+    /// Project search, below the text (Ctrl+Shift+F).
+    project: ProjectPanel = .{},
+    /// The files open (main's): searched as buffers, and where a
+    /// project replace makes its edits. Null: only `document`.
+    files: ?*@import("files.zig").Files = null,
+    /// Opens another file (a project search result): true when it's
+    /// open, in this view's editor. Unset, only the file shown opens.
+    open_file: ?struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, path: []const u8) bool } = null,
     /// Syntax highlighting, when the text's language is known: the
     /// highlights drawn and the worker parsing the text. Plain otherwise.
     syntax: ?Syntax = null,
@@ -151,9 +173,36 @@ pub const View = struct {
         return .{ .faces = faces, .editor = editor, .lines = .init(text), .keymap = try .default(gpa), .widest = widest };
     }
 
+    /// Shows `editor` (`document` its file, `syntax` its colors) in
+    /// place of the one shown: what was cached for the old text goes;
+    /// the keys, options and panels stay.
+    pub fn show(v: *View, editor: *Editor, document: ?*Document, colors: ?Syntax) !void {
+        const text = &editor.buffer.text;
+        v.widest = if (text.len() <= measured) try lines.widest(editor.gpa, text) else 0;
+        v.editor = editor;
+        v.document = document;
+        v.syntax = colors;
+        v.lines = .init(text);
+        v.preedit = .{};
+        v.drag_from = null;
+        v.trailing = null;
+        v.caret_column = null;
+        v.rows_len = 0;
+        v.rows_ops = 0;
+        v.marks_len = 0;
+        v.marks_ops = 0;
+        v.walked = 0;
+        // A Ctrl+V still being read was for the editor shown before.
+        v.paste_wanted = false;
+        // An open find bar's query applies to this editor too.
+        v.find_bar.refind = true;
+    }
+
     pub fn deinit(v: *View) void {
         v.keymap.deinit();
         v.find_bar.deinit(v.editor.gpa);
+        v.palette_query.deinit(v.editor.gpa);
+        v.project.deinit(v.editor.gpa);
     }
 
     /// Does what a key bound to `a` asks (key `k`); true when the
@@ -184,12 +233,46 @@ pub const View = struct {
                 v.paste_wanted = true;
             },
             .open_find, .open_replace => {
+                v.palette_open = false; // from the palette's field: the bar instead
                 try v.find_bar.show(v.editor.gpa, v.editor, a == .open_replace);
                 // What's typed after the shortcut goes to the query.
                 f.focusAfter(FindBar.queryId(f), ei);
             },
+            .open_project_search => {
+                v.palette_open = false;
+                try v.project.show(v.editor.gpa, v.editor);
+                // What's typed after the shortcut goes to the query.
+                f.focusAfter(ProjectPanel.queryId(f), ei);
+            },
+            .open_palette => {
+                if (!v.palette_open) v.palette_return = f.input.?.focused;
+                v.palette_open = true;
+                f.focusAfter(zui.widgets.paletteFieldId(f, palette_src, 0), ei);
+            },
         }
         return false;
+    }
+
+    /// The command palette, while open: the commands that need no
+    /// arguments, with their shortcuts; true when it ran one.
+    fn buildPalette(v: *View, f: *zui.Ui.Frame) !bool {
+        if (!v.palette_open) {
+            // Built closed too: it gives the focus back when it closes.
+            _ = try zui.widgets.palette(f, palette_src, &v.palette_open, v.editor.gpa, &v.palette_query, &.{}, .{});
+            return false;
+        }
+        const items = try f.arena.alloc(zui.widgets.PaletteItem, commands.no_args.len);
+        for (commands.no_args, items) |c, *it| {
+            const buf = try f.arena.alloc(u8, 128);
+            it.* = .{ .label = c.name, .detail = v.keymap.shortcut(buf, c.name) orelse "" };
+        }
+        const chosen = try zui.widgets.palette(f, palette_src, &v.palette_open, v.editor.gpa, &v.palette_query, items, .{ .placeholder = "Run a command", .return_focus = v.palette_return }) orelse return false;
+        const name = commands.no_args[chosen].name;
+        _ = commands.run(v, f.arena, Buffer.local, name, null) catch |e| {
+            log.warn("command {s}: {t}", .{ name, e });
+            return false;
+        };
+        return true;
     }
 
     pub fn build(v: *View, f: *zui.Ui.Frame) !void {
@@ -236,10 +319,24 @@ pub const View = struct {
                     v.trackMods(e.key);
                     // Escape closes the bar here, so what's typed after
                     // it in this frame goes to the text.
-                    if (e.key.pressed and e.key.key == .escape and v.find_bar.open) {
-                        v.find_bar.open = false;
-                        f.focusAfter(click_id, ei);
-                        continue;
+                    // With the palette open, Escape is its (it closes);
+                    // else it closes the bar or panel that has the keys.
+                    if (e.key.pressed and e.key.key == .escape and !v.palette_open) {
+                        if (v.find_bar.open and FindBar.owns(f, f.targets[ei])) {
+                            v.find_bar.open = false;
+                            f.focusAfter(click_id, ei);
+                            continue;
+                        }
+                        if (v.project.open) {
+                            v.project.close(v.editor.gpa);
+                            f.focusAfter(click_id, ei);
+                            continue;
+                        }
+                        if (v.find_bar.open) {
+                            v.find_bar.open = false;
+                            f.focusAfter(click_id, ei);
+                            continue;
+                        }
                     }
                     if (e.key.pressed) switch (v.keymap.press(e.key)) {
                         .action => |a| if (FindBar.passes(a)) {
@@ -308,6 +405,19 @@ pub const View = struct {
             const bar_rect: zui.DrawList.Rect = .{ .x = 0, .y = 0, .w = f.width, .h = v.find_bar.height(f) };
             if (try v.find_bar.build(f, bar_rect, v, click_id)) moved = true;
         }
+        // Project search, below the text; a match chosen opens.
+        if (v.project.open) {
+            const ph = v.project.height(f);
+            if (try v.project.build(f, .{ .x = 0, .y = f.height - ph, .w = f.width, .h = ph }, v)) |c| {
+                if (try v.openMatch(c)) {
+                    f.focus(click_id);
+                    moved = true;
+                }
+            }
+        }
+        // The command palette, over everything (a popup layer); what it
+        // runs shows in this frame.
+        if (try v.buildPalette(f)) moved = true;
 
         if (v.document) |d| f.title = try d.title(try f.arena.alloc(u8, d.path.len + 32));
 
@@ -329,6 +439,7 @@ pub const View = struct {
         const body = try l.node(window, .{ .width = .grow, .height = .grow });
         const gutter = try l.node(body, .{ .width = .fixed(gutter_w), .height = .grow });
         const text = try l.node(body, .{ .width = .grow, .height = .grow });
+        _ = try l.node(window, .{ .width = .grow, .height = .fixed(v.project.height(f)) });
         l.solve(.{ .x = 0, .y = 0, .w = f.width, .h = f.height });
         const gutter_view = l.rect(gutter);
         const text_view = l.rect(text);
@@ -619,6 +730,27 @@ pub const View = struct {
     /// Runs `cmd` as the local user. An undo or redo over text someone
     /// else changed since is dropped (and logged).
     /// `run`, for callers outside the view (the command registry).
+    /// Opens a project search match: in this file, or through
+    /// `open_file`; selects it. False when it couldn't be opened.
+    fn openMatch(v: *View, c: ProjectPanel.Choice) !bool {
+        const root = v.project.root;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = if (std.mem.eql(u8, root, ".")) c.path else std.fmt.bufPrint(&buf, "{s}/{s}", .{ root, c.path }) catch return false;
+        const d = v.document;
+        const here = if (v.files) |fs|
+            (if (fs.find(path)) |o| d == &o.doc else false)
+        else if (d) |doc|
+            (if (@import("project_panel.zig").relative(root, doc.path)) |rel| std.mem.eql(u8, rel, c.path) else false)
+        else
+            false;
+        if (!here) {
+            const o = v.open_file orelse return false;
+            if (!o.call(o.ctx, path)) return false;
+        }
+        try v.runLocal(.{ .select = .{ .tail = c.start, .head = c.end } });
+        return true;
+    }
+
     pub fn runLocal(v: *View, cmd: Editor.Command) Editor.Error!void {
         return v.run(cmd);
     }
@@ -1268,7 +1400,7 @@ fn runJsonForTest(v: *View, json: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
-    return @import("commands.zig").run(v, arena.allocator(), Buffer.local, value.object.keys()[0], value.object.values()[0]);
+    _ = try @import("commands.zig").run(v, arena.allocator(), Buffer.local, value.object.keys()[0], value.object.values()[0]);
 }
 
 test "set_option changes the view: no line numbers hides the gutter, the tab width moves tab stops" {
@@ -1458,12 +1590,12 @@ const Harness = struct {
     }
 
     fn contents(h: *Harness) ![]u8 {
-        return h.editor.text(std.testing.allocator);
+        return h.view.editor.text(std.testing.allocator); // the editor shown
     }
 
     fn range(h: *Harness, i: usize) struct { usize, usize } {
-        const s = h.editor.selectionsOf(Editor.Buffer.local) catch unreachable;
-        return s.range(&h.editor.buffer, i);
+        const s = h.view.editor.selectionsOf(Editor.Buffer.local) catch unreachable;
+        return s.range(&h.view.editor.buffer, i);
     }
 
     /// Pixel position of column `col` on line `line` (middle of the line).
@@ -2609,4 +2741,423 @@ test "the find bar's controls stay inside it however narrow the window, down to 
             };
         };
     }
+}
+
+test "Ctrl+Shift+P opens the command palette; typing filters, Enter runs the command" {
+    var h: Harness = undefined;
+    try h.init("cat dog");
+    defer h.deinit();
+    h.key(.p, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("selall") }); // right after the shortcut: the palette's
+    try h.frame();
+    try std.testing.expect(h.view.palette_open);
+    try std.testing.expectEqualStrings("selall", h.view.palette_query.items);
+    try expectContents(&h, "cat dog");
+    h.key(.enter, .{});
+    try h.frame();
+    try std.testing.expect(!h.view.palette_open);
+    try std.testing.expectEqual(.{ 0, 7 }, h.range(0)); // select_all ran
+    // The keys are the text's again.
+    h.w.inject(.{ .text = .init("x") });
+    try h.frame();
+    try expectContents(&h, "x");
+}
+
+test "Escape closes the palette and leaves the find bar open" {
+    var h: Harness = undefined;
+    try h.init("cat");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.key(.p, .{ .ctrl = true, .shift = true });
+    try h.frame();
+    h.key(.escape, .{});
+    try h.frame();
+    try std.testing.expect(!h.view.palette_open);
+    try std.testing.expect(h.view.find_bar.open);
+}
+
+test "the palette over the find bar gives the keys back to the bar's query; Ctrl+F in it closes it" {
+    var h: Harness = undefined;
+    try h.init("cat");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.key(.p, .{ .ctrl = true, .shift = true });
+    try h.frame();
+    h.key(.escape, .{});
+    try h.frame();
+    h.w.inject(.{ .text = .init("x") });
+    try h.frame();
+    try expectContents(&h, "cat");
+    try std.testing.expectEqualStrings("x", h.view.find_bar.query.items);
+    // Ctrl+F from the palette: the find bar's query, the palette gone.
+    h.key(.p, .{ .ctrl = true, .shift = true });
+    try h.frame();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    try std.testing.expect(!h.view.palette_open);
+    h.w.inject(.{ .text = .init("z") });
+    try h.frame();
+    try expectContents(&h, "cat");
+    try std.testing.expect(std.mem.endsWith(u8, h.view.find_bar.query.items, "z"));
+}
+
+/// Project search in a temporary tree: the harness's panel searches it,
+/// on threads, waking nothing (frames poll).
+const ProjectFixture = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [128]u8 = undefined,
+    opened: std.ArrayList(u8) = .empty,
+    config: @import("config.zig").Config = undefined,
+    set: highlight.Set = undefined,
+    files: ?@import("files.zig").Files = null,
+
+    fn init(p: *ProjectFixture, h: *Harness) !void {
+        p.* = .{ .tmp = std.testing.tmpDir(.{ .iterate = true }) };
+        try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "one\ntwo cat\n" });
+        try p.tmp.dir.createDirPath(std.testing.io, "src");
+        try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/b.zig", .data = "const cat = 1;\n" });
+        h.view.project.root = try std.fmt.bufPrint(&p.root_buf, ".zig-cache/tmp/{s}", .{p.tmp.sub_path});
+        h.view.project.background = .{ .io = std.testing.io, .wake = .{ .ctx = p, .call = struct {
+            fn call(_: *anyopaque) void {}
+        }.call } };
+        h.view.open_file = .{
+            .ctx = p,
+            .call = struct {
+                fn call(ctx: *anyopaque, path: []const u8) bool {
+                    const q: *ProjectFixture = @ptrCast(@alignCast(ctx));
+                    q.opened.appendSlice(std.testing.allocator, path) catch {};
+                    return true; // as if opened: the view selects the match in its editor
+                }
+            }.call,
+        };
+    }
+
+    fn deinit(p: *ProjectFixture) void {
+        p.opened.deinit(std.testing.allocator);
+        if (p.files) |*fs| {
+            fs.deinit();
+            p.set.deinit();
+            p.config.deinit();
+        }
+        p.tmp.cleanup();
+    }
+
+    /// Replacing needs the files open as documents: the view gets them.
+    fn withFiles(p: *ProjectFixture, h: *Harness) !void {
+        p.config = try .parse(std.testing.allocator, "{}", "config.json");
+        p.set = .init(std.testing.allocator, &@import("theme.zig").Theme.dark);
+        p.files = .{ .gpa = std.testing.allocator, .io = std.testing.io, .dir = std.Io.Dir.cwd(), .wake = h.view.project.background.?.wake, .config = &p.config, .set = &p.set };
+        h.view.files = &p.files.?;
+    }
+
+    fn read(p: *ProjectFixture, path: []const u8) ![]u8 {
+        return p.tmp.dir.readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 20));
+    }
+
+    /// Frames until the search is done.
+    fn settle(h: *Harness) !void {
+        var n: usize = 0;
+        while (h.view.project.search != null and !h.view.project.progress.done) : (n += 1) {
+            if (n > 2000) return error.TestTimeout;
+            try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            try h.frame();
+        }
+        try h.frame();
+    }
+};
+
+test "Ctrl+Shift+F searches the project; Enter opens the selected match" {
+    var h: Harness = undefined;
+    try h.init("0123456789");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    try std.testing.expect(h.view.project.open);
+    try ProjectFixture.settle(&h);
+    try std.testing.expectEqual(2, h.view.project.results.items.len);
+    try std.testing.expectEqualStrings("a.txt", h.view.project.results.items[0].path); // sorted by path
+    try expectContents(&h, "0123456789"); // nothing typed into the text
+    h.key(.down, .{}); // a.txt's match to src/b.zig's
+    h.key(.enter, .{});
+    try h.frame();
+    // Under the searched folder, as the working folder sees it.
+    var want: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/src/b.zig", .{h.view.project.root}), p.opened.items);
+    try std.testing.expectEqual(.{ 6, 9 }, h.range(0)); // "cat" in "const cat"
+    // Escape: the panel closes, the keys are the text's.
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    try h.frame();
+    h.key(.escape, .{});
+    try h.frame();
+    try std.testing.expect(!h.view.project.open);
+    try std.testing.expectEqual(null, h.view.project.search); // stopped
+    try std.testing.expectEqualStrings("678", h.view.project.query.items); // reopened on the selected match: it's the query
+}
+
+test "a folder in the files field (src/) searches the files under it" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"cat\", \"files\": \"src/\"}", .{});
+    _ = try @import("commands.zig").run(&h.view, a, Buffer.local, "search_project", args);
+    try ProjectFixture.settle(&h);
+    const json = (try @import("commands.zig").run(&h.view, a, Buffer.local, "project_results", null)).?;
+    const r = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    const ms = r.object.get("matches").?.array.items;
+    try std.testing.expectEqual(1, ms.len);
+    try std.testing.expectEqualStrings("src/b.zig", ms[0].object.get("path").?.string);
+}
+
+test "search_project and project_results: the same search for agents, as JSON" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"c.t\", \"regex\": true, \"files\": \"*.zig\"}", .{});
+    _ = try @import("commands.zig").run(&h.view, a, Buffer.local, "search_project", args);
+    try ProjectFixture.settle(&h);
+    const json = (try @import("commands.zig").run(&h.view, a, Buffer.local, "project_results", null)).?;
+    const r = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    try std.testing.expect(r.object.get("done").?.bool);
+    const ms = r.object.get("matches").?.array.items;
+    try std.testing.expectEqual(1, ms.len);
+    try std.testing.expectEqualStrings("src/b.zig", ms[0].object.get("path").?.string);
+    try std.testing.expectEqual(1, ms[0].object.get("line").?.integer); // from 1
+    try std.testing.expectEqual(7, ms[0].object.get("column").?.integer);
+    try std.testing.expectEqualStrings("const cat = 1;", ms[0].object.get("text").?.string);
+}
+
+test "show puts another editor in the view: its text, its selections" {
+    var h: Harness = undefined;
+    try h.init("first file\nline two");
+    defer h.deinit();
+    h.key(.end, .{ .ctrl = true });
+    try h.frame();
+    var other = try Editor.init(std.testing.allocator, "second");
+    defer other.deinit();
+    try h.view.show(&other, null, null);
+    try h.frame();
+    try expectContents(&h, "second");
+    try std.testing.expectEqual(1, h.view.lines.count());
+    try std.testing.expectEqual(.{ 0, 0 }, h.range(0)); // its own caret, not the first file's
+    h.w.inject(.{ .text = .init("x") });
+    try h.frame();
+    try expectContents(&h, "xsecond");
+}
+
+test "an open find bar searches the editor show puts in the view" {
+    var h: Harness = undefined;
+    try h.init("cat dog");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    try std.testing.expectEqualStrings("1 of 1", nodeNamed(&h.ui, "matches").?.value);
+    var other = try Editor.init(std.testing.allocator, "cat cat cat");
+    defer other.deinit();
+    try h.view.show(&other, null, null);
+    try h.frame();
+    try std.testing.expectEqualStrings("1 of 3", nodeNamed(&h.ui, "matches").?.value);
+}
+
+test "a paste still being read when another editor is shown goes nowhere" {
+    var h: Harness = undefined;
+    try h.init("ab");
+    defer h.deinit();
+    _ = try h.w.setClipboard("XY");
+    h.w.holdPaste();
+    h.key(.v, .{ .ctrl = true });
+    try h.frame();
+    var other = try Editor.init(std.testing.allocator, "other");
+    defer other.deinit();
+    try h.view.show(&other, null, null);
+    h.w.releasePaste();
+    try h.frame();
+    try expectContents(&h, "other");
+}
+
+test "Ctrl+Alt+Enter in the panel replaces every match it lists; each row previews its change first" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    try p.withFiles(&h);
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    try ProjectFixture.settle(&h);
+    try h.view.project.with.appendSlice(std.testing.allocator, "lion");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const row = (try h.view.project.rowText(arena.allocator(), 1)).?; // a.txt's match
+    try std.testing.expectEqualStrings("2: two catlion", row.text);
+    try std.testing.expectEqualStrings("cat", row.text[row.old.start..row.old.end]);
+    try std.testing.expectEqualStrings("lion", row.text[row.new.start..row.new.end]);
+    h.key(.enter, .{ .ctrl = true, .alt = true });
+    try h.frame();
+    const a = try p.read("a.txt");
+    defer std.testing.allocator.free(a);
+    try std.testing.expectEqualStrings("one\ntwo lion\n", a);
+    const b = try p.read("src/b.zig");
+    defer std.testing.allocator.free(b);
+    try std.testing.expectEqualStrings("const lion = 1;\n", b);
+    try std.testing.expectEqualStrings("Replaced 2 matches in 2 files", h.view.project.note);
+}
+
+test "replace_project: the same for agents, after the search is done" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = @import("commands.zig").run;
+    const parse = struct {
+        fn f(al: std.mem.Allocator, json: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, al, json, .{});
+        }
+    }.f;
+    // Nothing searched yet.
+    try std.testing.expectError(error.BadArguments, run(&h.view, a, Buffer.local, "replace_project", try parse(a, "{\"with\": \"x\"}")));
+    try p.withFiles(&h);
+    _ = try run(&h.view, a, Buffer.local, "search_project", try parse(a, "{\"query\": \"cat\"}"));
+    try ProjectFixture.settle(&h);
+    try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "changed cat\n" }); // since the search
+    const json = (try run(&h.view, a, Buffer.local, "replace_project", try parse(a, "{\"with\": \"dog\"}"))).?;
+    try std.testing.expectEqualStrings("{\"files\":1,\"replaced\":1,\"refused\":[\"a.txt\"],\"unsaved\":[],\"unlisted\":0}", json);
+    const b = try p.read("src/b.zig");
+    defer std.testing.allocator.free(b);
+    try std.testing.expectEqualStrings("const dog = 1;\n", b);
+}
+
+test "frames keep coming while a search over a big tree runs; results stream in" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    try p.tmp.dir.createDirPath(std.testing.io, "big");
+    for (0..2000) |i| {
+        var name: [32]u8 = undefined;
+        try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.bufPrint(&name, "big/f{d}.txt", .{i}), .data = "a cat here\n" });
+    }
+    var hold: std.atomic.Value(bool) = .init(true);
+    h.view.project.hold = &hold;
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("cat") });
+    // The workers wait: every frame still returns, the search not done.
+    for (0..5) |_| try h.frame();
+    try std.testing.expect(!h.view.project.progress.done);
+    hold.store(false, .monotonic);
+    try ProjectFixture.settle(&h);
+    var n: usize = 0;
+    for (h.view.project.results.items) |fm| n += fm.matches.len;
+    try std.testing.expectEqual(2002, n); // big/ and the fixture's two
+}
+
+test "replace_project edits as the agent that ran it: its undo, not yours" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    try p.withFiles(&h);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = @import("commands.zig").run;
+    const agent: Buffer.Author = 7;
+    _ = try run(&h.view, a, agent, "search_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"cat\"}", .{}));
+    try ProjectFixture.settle(&h);
+    _ = try run(&h.view, a, agent, "replace_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"with\": \"dog\"}", .{}));
+    var path: [160]u8 = undefined;
+    const b = p.files.?.find(try std.fmt.bufPrint(&path, "{s}/src/b.zig", .{h.view.project.root})).?;
+    const e = &b.doc.editor;
+    try e.run(Buffer.local, .{ .undo = .{} }); // yours: nothing of yours to undo
+    try std.testing.expectEqualStrings("const dog = 1;\n", try e.text(a));
+    try e.run(agent, .{ .undo = .{} });
+    try std.testing.expectEqualStrings("const cat = 1;\n", try e.text(a));
+}
+
+test "replace_project says how many matches past the cap weren't replaced" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    try p.withFiles(&h);
+    h.view.project.max_matches = 1;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = @import("commands.zig").run;
+    _ = try run(&h.view, a, Buffer.local, "search_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"cat\"}", .{}));
+    try ProjectFixture.settle(&h);
+    const json = (try run(&h.view, a, Buffer.local, "replace_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"with\": \"dog\"}", .{}))).?;
+    try std.testing.expectEqualStrings("{\"files\":1,\"replaced\":1,\"refused\":[],\"unsaved\":[],\"unlisted\":1}", json);
+    try std.testing.expectEqualStrings("Replaced 1 match in 1 file; 1 past the limit not replaced", h.view.project.note);
+}
+
+test "search_project with arguments it doesn't take changes nothing" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = @import("commands.zig").run;
+    try std.testing.expectError(error.BadArguments, run(&h.view, a, Buffer.local, "search_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"q\", \"regex\": true, \"colour\": 1}", .{})));
+    try std.testing.expect(!h.view.project.regex);
+    try std.testing.expectEqual(0, h.view.project.query.items.len);
+}
+
+test "Ctrl+Shift+F again: a one-line selection is the query, else the old query is selected" {
+    var h: Harness = undefined;
+    try h.init("0123456789");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    h.key(.escape, .{});
+    try h.frame();
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("dog") });
+    try h.frame();
+    try std.testing.expectEqualStrings("dog", h.view.project.query.items); // typed over, not after
+    h.key(.escape, .{});
+    try h.frame();
+    h.key(.right, .{ .shift = true });
+    h.key(.right, .{ .shift = true });
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    try h.frame();
+    try std.testing.expectEqualStrings("01", h.view.project.query.items);
 }
