@@ -35,8 +35,9 @@ const none = -std.math.inf(f32);
 /// Code points in the dynamic program; past these a candidate or query
 /// is matched greedily (each query code point at its first place).
 // ponytail: greedy past 512 code points (or a 64 code point query) can
-// miss the best placement; a banded dynamic program would find it in
-// bounded memory.
+// miss the best placement (scored with the same bonuses and gaps, so on
+// the same scale); a banded dynamic program would find it in bounded
+// memory.
 const max_candidate = 512;
 const max_query = 64;
 
@@ -183,7 +184,9 @@ pub fn positions(gpa: std.mem.Allocator, query: []const u8, candidate: []const u
             j -= 1;
             const dij = d[i * n + j];
             if (dij != none and (required or dij == m[i * n + j])) {
-                required = i > 0 and j > 0 and m[i * n + j] == d[(i - 1) * n + j - 1] + consecutive;
+                // The match taken continues a run: the one before must be
+                // right before it.
+                required = i > 0 and j > 0 and dij == d[(i - 1) * n + j - 1] + consecutive;
                 out[i] = c.at[j];
                 break;
             }
@@ -223,6 +226,9 @@ fn greedy(query: []const u8, candidate: []const u8, out: ?[]usize) ?f32 {
         k += 1;
         qi += want.len;
     }
+    // The gap after the last match, as the program charges it.
+    while (ci < candidate.len) : (n += 1) ci += utf8.decode(candidate[ci..]).len;
+    s += @as(f32, @floatFromInt(n - last.? - 1)) * gap_trailing;
     return s;
 }
 
@@ -253,6 +259,7 @@ test "positions: the best placement, not the first, in bytes" {
         .{ "é", "Café", &.{3} },
         .{ "cé", "CAFÉ", &.{ 0, 3 } },
         .{ "", "abc", &.{} },
+        .{ "bba", "bBBABABA. b", &.{ 1, 2, 3 } }, // the run, as score finds it
     };
     for (cases) |c| {
         const got = (try positions(testing.allocator, c[0], c[1])).?;
@@ -272,6 +279,12 @@ test "long candidates and queries, and bad UTF-8, still match without failing" {
     defer testing.allocator.free(at);
     try testing.expectEqualSlices(usize, &.{ 100, 4900 }, at);
     try testing.expect(score("a\xffb", "a\xffb") != null);
+    // Past the program, scores stay on its scale: a longer candidate
+    // with the same match scores lower.
+    var save: [600]u8 = undefined;
+    @memset(&save, 'x');
+    @memcpy(save[0..4], "save");
+    try testing.expect(score("save", &save).? < score("save", save[0..100]).?);
     // A query longer than the candidate can't match.
     try testing.expectEqual(null, score(long[0..300], long[0..200]));
 }

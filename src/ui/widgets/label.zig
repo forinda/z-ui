@@ -90,7 +90,16 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
         };
         const baseline = @round(top + baseline_in_line);
         if (opts.highlight.len > 0 and lines.len == 1) {
-            try text_run.drawColored(&f.list, f.arena, r, x, baseline, color, opts.highlight, -std.math.inf(f32), std.math.inf(f32));
+            // Cut with an ellipsis: only what's kept is highlighted.
+            const kept: u32 = if (r.len < shown.len) r.len -| @as(u32, ellipsis.len) else r.len;
+            var ranges = try f.arena.alloc(text_run.Colored, opts.highlight.len);
+            var n: usize = 0;
+            for (opts.highlight) |h| if (h.start < kept) {
+                ranges[n] = .{ .start = h.start, .end = @min(h.end, kept), .color = h.color };
+                n += 1;
+            };
+            ranges = ranges[0..n];
+            try text_run.drawColored(&f.list, f.arena, r, x, baseline, color, ranges, -std.math.inf(f32), std.math.inf(f32));
         } else {
             try text_run.draw(&f.list, f.arena, r, x, baseline, color);
         }

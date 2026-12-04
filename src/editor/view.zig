@@ -52,6 +52,8 @@ pub const View = struct {
     /// The command palette (Ctrl+Shift+P): shown, and what's typed in it.
     palette_open: bool = false,
     palette_query: std.ArrayList(u8) = .empty,
+    /// What had the focus when the palette opened.
+    palette_return: zui.Id = .none,
     /// Syntax highlighting, when the text's language is known: the
     /// highlights drawn and the worker parsing the text. Plain otherwise.
     syntax: ?Syntax = null,
@@ -196,11 +198,13 @@ pub const View = struct {
                 v.paste_wanted = true;
             },
             .open_find, .open_replace => {
+                v.palette_open = false; // from the palette's field: the bar instead
                 try v.find_bar.show(v.editor.gpa, v.editor, a == .open_replace);
                 // What's typed after the shortcut goes to the query.
                 f.focusAfter(FindBar.queryId(f), ei);
             },
             .open_palette => {
+                if (!v.palette_open) v.palette_return = f.input.?.focused;
                 v.palette_open = true;
                 f.focusAfter(zui.widgets.paletteFieldId(f, palette_src, 0), ei);
             },
@@ -218,10 +222,10 @@ pub const View = struct {
         }
         const items = try f.arena.alloc(zui.widgets.PaletteItem, commands.no_args.len);
         for (commands.no_args, items) |c, *it| {
-            const buf = try f.arena.alloc(u8, 48);
+            const buf = try f.arena.alloc(u8, 128);
             it.* = .{ .label = c.name, .detail = v.keymap.shortcut(buf, c.name) orelse "" };
         }
-        const chosen = try zui.widgets.palette(f, palette_src, &v.palette_open, v.editor.gpa, &v.palette_query, items, .{ .placeholder = "Run a command" }) orelse return false;
+        const chosen = try zui.widgets.palette(f, palette_src, &v.palette_open, v.editor.gpa, &v.palette_query, items, .{ .placeholder = "Run a command", .return_focus = v.palette_return }) orelse return false;
         const name = commands.no_args[chosen].name;
         commands.run(v, f.arena, Buffer.local, name, null) catch |e| {
             log.warn("command {s}: {t}", .{ name, e });
@@ -2685,4 +2689,30 @@ test "Escape closes the palette and leaves the find bar open" {
     try h.frame();
     try std.testing.expect(!h.view.palette_open);
     try std.testing.expect(h.view.find_bar.open);
+}
+
+test "the palette over the find bar gives the keys back to the bar's query; Ctrl+F in it closes it" {
+    var h: Harness = undefined;
+    try h.init("cat");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.key(.p, .{ .ctrl = true, .shift = true });
+    try h.frame();
+    h.key(.escape, .{});
+    try h.frame();
+    h.w.inject(.{ .text = .init("x") });
+    try h.frame();
+    try expectContents(&h, "cat");
+    try std.testing.expectEqualStrings("x", h.view.find_bar.query.items);
+    // Ctrl+F from the palette: the find bar's query, the palette gone.
+    h.key(.p, .{ .ctrl = true, .shift = true });
+    try h.frame();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    try std.testing.expect(!h.view.palette_open);
+    h.w.inject(.{ .text = .init("z") });
+    try h.frame();
+    try expectContents(&h, "cat");
+    try std.testing.expect(std.mem.endsWith(u8, h.view.find_bar.query.items, "z"));
 }

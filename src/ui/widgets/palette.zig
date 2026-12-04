@@ -50,6 +50,10 @@ pub const Options = struct {
     width: f32 = 560,
     /// Most matches shown at once; the rest scroll.
     rows: usize = 10,
+    /// What gets the focus back on closing; null: what had it when the
+    /// palette opened. An app that sends the field the keys typed after
+    /// its shortcut (`fieldId`) passes what had the focus before that.
+    return_focus: ?Id = null,
 };
 
 /// Builds the palette while `open.*`; the index in `items` of the item
@@ -63,7 +67,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         return null;
     }
     if (!st.open) {
-        st.* = .{ .open = true, .focus_before = f.input.?.focused };
+        st.* = .{ .open = true, .focus_before = opts.return_focus orelse f.input.?.focused };
         query.clearRetainingCapacity();
     }
     try f.pushId(id);
@@ -126,6 +130,8 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     const list_rect: Rect = .{ .x = in.x, .y = in.y + field_h + gap, .w = in.w, .h = @max(0, in.y + in.h - (in.y + field_h + gap)) };
     var sel = st.selected;
     var l = try list.beginList(f, @src(), list_rect, matches.len, &sel, .{ .label = opts.label, .row_h = row_h / s });
+    st.field = field_id;
+    st.list = l.id;
     const c = f.theme.colors;
     const pad_x = @round(f.theme.spacing.md * s);
     while (try l.next()) |row| {
@@ -178,12 +184,18 @@ const State = struct {
     focus_field: bool = true,
     /// What had the focus before opening, given back on closing.
     focus_before: Id = .none,
+    /// The palette's own focusable widgets.
+    field: Id = .none,
+    list: Id = .none,
     /// The selected match, as an index into the matches.
     selected: usize = 0,
 
+    /// Gives the focus back, unless it went elsewhere already (a press
+    /// on a widget outside the palette focuses that).
     fn close(st: *State, f: *Ui.Frame) void {
         if (!st.open) return;
-        f.focus(st.focus_before);
+        const now = f.input.?.focused;
+        if (now == .none or now == st.field or now == st.list) f.focus(st.focus_before);
         st.* = .{};
     }
 };
@@ -220,6 +232,8 @@ const Fixture = struct {
     open: bool = true,
     query: std.ArrayList(u8) = .empty,
     chosen: ?usize = null,
+    /// The focusable widget behind the palette.
+    behind: Id = .none,
     /// The labels shown, in order, last frame.
     shown: std.ArrayList([]const u8) = .empty,
     bounds: std.ArrayList(Rect) = .empty,
@@ -239,7 +253,8 @@ const Fixture = struct {
     fn frame(x: *Fixture) !void {
         var f = try x.t.frame(800, 600, 1);
         // Something focused before: the palette gives it back on close.
-        _ = try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 560, .w = 800, .h = 40 }, .{ .focus = true });
+        x.behind = f.id(@src(), 0);
+        _ = try f.interact(x.behind, .{ .x = 0, .y = 560, .w = 800, .h = 40 }, .{ .click = true, .focus = true });
         x.chosen = try palette(&f, @src(), &x.open, testing.allocator, &x.query, &commands, .{});
         x.shown.clearRetainingCapacity();
         x.bounds.clearRetainingCapacity();
@@ -311,6 +326,20 @@ test "a click on a match chooses it; Escape closes without a choice" {
     try x.frame();
     try testing.expectEqual(null, x.chosen);
     try testing.expect(!x.open);
+}
+
+test "a press on a widget outside closes the palette and leaves the focus there" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    try x.frame();
+    t_ui.click(&x.t.ui, 10, 580); // the focusable widget behind
+    try x.frame();
+    try testing.expect(!x.open);
+    try x.frame();
+    try testing.expect(x.t.ui.input.focused != .none);
+    try testing.expectEqual(x.behind, x.t.ui.input.focused);
 }
 
 test "no matches: Enter chooses nothing" {
