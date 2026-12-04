@@ -27,6 +27,7 @@ const button_mod = @import("button.zig");
 const check_mod = @import("check.zig");
 const slider_mod = @import("slider.zig");
 const text_input_mod = @import("text_input.zig");
+const popup_mod = @import("popup.zig");
 
 pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
@@ -65,6 +66,12 @@ pub const ProgressOptions = slider_mod.ProgressOptions;
 pub const textInput = text_input_mod.textInput;
 pub const TextInputOptions = text_input_mod.Options;
 pub const TextInputResult = text_input_mod.Result;
+
+pub const beginPopup = popup_mod.beginPopup;
+pub const endPopup = popup_mod.endPopup;
+pub const PopupOptions = popup_mod.Options;
+pub const place = popup_mod.place;
+pub const Side = popup_mod.Side;
 
 test "golden: the basic widgets laid out together, dark and light" {
     const std = @import("std");
@@ -177,5 +184,32 @@ test "golden: text fields, dark and light: placeholder, a selection, disabled" {
             defer gpa.free(b.pixels);
             if (k == 0) try golden.expectMatches(b, "widgets_text_input_dark") else try golden.expectMatches(b, "widgets_text_input_light");
         }
+    }
+}
+
+test "golden: a popup over what's built after it, dark and light" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]@import("../core/theme.zig").Theme{ .dark, .light }, 0..) |theme, k| {
+        t.ui.theme = theme;
+        var f = try t.frame(240, 140, 1);
+        const at: @import("../render/DrawList.zig").Rect = .{ .x = 10, .y = 10, .w = 70, .h = 28 };
+        var open = true;
+        _ = try button(&f, @src(), at, "Sort", .{});
+        if (try beginPopup(&f, @src(), &open, at, 120, 64, .{ .label = "Sort by" })) |in| {
+            const Order = enum { name, date };
+            var order: Order = .date;
+            _ = try radio(&f, @src(), .{ .x = in.x, .y = in.y, .w = in.w, .h = 28 }, "Name", &order, .name, .{});
+            _ = try radio(&f, @src(), .{ .x = in.x, .y = in.y + 28, .w = in.w, .h = 28 }, "Date", &order, .date, .{});
+            try endPopup(&f);
+        }
+        try label(&f, .{ .x = 10, .y = 44, .w = 220, .h = 90 }, "Text built after the popup, drawn beneath it.", .{ .wrap = true });
+        const b = try t.render(&f);
+        defer std.testing.allocator.free(b.pixels);
+        if (k == 0) try golden.expectMatches(b, "widgets_popup_dark") else try golden.expectMatches(b, "widgets_popup_light");
     }
 }

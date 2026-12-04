@@ -36,8 +36,10 @@ pub const TestUi = struct {
         return t.ui.begin(w, h, scale);
     }
 
-    /// Renders `f` over the theme's background; caller frees `pixels`.
-    pub fn render(t: *TestUi, f: *const Ui.Frame) !Bitmap {
+    /// Ends `f` (layers go on top) and renders it over the theme's
+    /// background; caller frees `pixels`.
+    pub fn render(t: *TestUi, f: *Ui.Frame) !Bitmap {
+        try f.end();
         const w: usize = @intFromFloat(f.width);
         const h: usize = @intFromFloat(f.height);
         const px = try testing.allocator.alloc(u32, w * h);

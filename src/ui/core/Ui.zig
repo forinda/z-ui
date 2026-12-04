@@ -87,7 +87,13 @@ const glyph_budget = 16 << 20;
 pub const Frame = struct {
     /// Scratch memory for this frame; freed all at once next frame.
     arena: std.mem.Allocator,
+    /// What the frame draws. While a layer is being built (`pushLayer`),
+    /// that layer's commands; after `end`, the base and every layer.
     list: DrawList = .{},
+    /// Layers built this frame, in the order pushed (`pushLayer`).
+    layers: std.ArrayList(Layered) = .empty,
+    /// Layers being built, innermost last.
+    open_layers: std.ArrayList(OpenLayer) = .empty,
     /// Size in pixels, and pixels per logical unit.
     width: f32,
     height: f32,
@@ -208,6 +214,45 @@ pub const Frame = struct {
 
     pub fn endNode(f: *Frame) void {
         f.semantics.close();
+    }
+
+    /// Starts a layer at `z`: what is drawn and made interactive until
+    /// `popLayer` goes over the base (everything not in a layer) and
+    /// over layers of a lower `z`, and takes input before them, wherever
+    /// in the frame it is built. Layers of one `z` stack in the order
+    /// pushed (a submenu over its menu). A layer starts unclipped.
+    pub fn pushLayer(f: *Frame, z: Layer) error{OutOfMemory}!void {
+        try f.layers.append(f.arena, .{ .z = z });
+        try f.open_layers.append(f.arena, .{
+            .index = f.layers.items.len - 1,
+            .outer = f.list,
+            .regions_from = if (f.input) |in| in.next.items.len else 0,
+        });
+        f.list = .{};
+    }
+
+    /// Ends the innermost layer (`pushLayer`).
+    pub fn popLayer(f: *Frame) error{OutOfMemory}!void {
+        const open = f.open_layers.pop() orelse unreachable; // a popLayer without pushLayer
+        const layer = &f.layers.items[open.index];
+        layer.list = f.list;
+        f.list = open.outer;
+        if (f.input) |in| {
+            layer.regions = try f.arena.dupe(routing.Region, in.next.items[open.regions_from..]);
+            in.next.shrinkRetainingCapacity(open.regions_from);
+        }
+    }
+
+    /// Finishes building: puts the layers over the base, in `list` and in
+    /// input routing. `Ui.run` calls it after `build`; call it before
+    /// rendering a frame built by hand that has layers.
+    pub fn end(f: *Frame) error{OutOfMemory}!void {
+        std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
+        for (std.enums.values(Layer)) |z| for (f.layers.items) |layer| if (layer.z == z) {
+            try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
+            if (f.input) |in| try in.next.appendSlice(in.gpa, layer.regions);
+        };
+        f.layers.clearRetainingCapacity();
     }
 
     /// Makes `parent` the scope of the IDs created until `popId`, so the
@@ -355,6 +400,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             f.focused = focused;
             f.clipboard = .of(window);
             try build(ctx, &f);
+            try f.end();
             std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
             std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
             ui.semantics = f.semantics.nodes.items;
@@ -423,6 +469,30 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
 
 /// A window's clipboard, for frames: the window and its methods
 /// (`setClipboard`, `readClipboard`) with platform errors logged.
+/// Where a layer goes (`Frame.pushLayer`): higher over lower, all over
+/// the base.
+pub const Layer = enum(u8) {
+    /// Popups, menus, dropdowns.
+    popup = 1,
+    /// Tooltips: over everything.
+    tooltip = 2,
+};
+
+/// A layer's commands and input regions, kept until `Frame.end`.
+const Layered = struct {
+    z: Layer,
+    list: DrawList = .{},
+    regions: []const routing.Region = &.{},
+};
+
+/// A layer being built: where it is in `layers`, the list it replaced
+/// in `Frame.list`, and where its regions start.
+const OpenLayer = struct {
+    index: usize,
+    outer: DrawList,
+    regions_from: usize,
+};
+
 pub const Clipboard = struct {
     window: *anyopaque,
     set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!Copied,
@@ -693,6 +763,62 @@ test "interact routes events to the widget's region from the last frame" {
     // The press goes to the widget pressed, so the app can take it in
     // order with the other events.
     try testing.expectEqualSlices(Id, &.{ .none, widgetId(&f, 0), widgetId(&f, 0) }, f.targets);
+}
+
+fn colorRect(f: *Frame, c: u8) !void {
+    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = c, .g = 0, .b = 0 } } });
+}
+
+test "layers draw over the base, whenever they're built: by z, then in the order pushed" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(100, 100, 1);
+    try colorRect(&f, 1);
+    try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 5, .h = 5 } });
+    try f.pushLayer(.tooltip);
+    try colorRect(&f, 5);
+    try f.popLayer();
+    try f.pushLayer(.popup);
+    try colorRect(&f, 3);
+    try f.pushLayer(.popup); // a submenu: pushed later, drawn over its menu
+    try colorRect(&f, 4);
+    try f.popLayer();
+    try f.popLayer();
+    try f.add(.pop_clip);
+    try colorRect(&f, 2);
+    try f.end();
+    var order: [8]u8 = undefined;
+    var n: usize = 0;
+    for (f.list.commands.items) |c| {
+        order[n] = switch (c) {
+            .rect => |r| '0' + r.color.r,
+            .push_clip => '(',
+            .pop_clip => ')',
+            else => '?',
+        };
+        n += 1;
+    }
+    // Layers start unclipped: the base's clip ends before them.
+    try testing.expectEqualStrings("1()2345", order[0..n]);
+}
+
+test "a layer's regions take input before the base's beneath them" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    for (0..2) |frame| {
+        if (frame == 1) {
+            ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 15, .y = 15 } });
+            ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 15, .y = 15 } });
+        }
+        var f = try ui.begin(100, 100, 1);
+        try f.pushLayer(.popup);
+        const top = try f.interact(widgetId(&f, 1), rect, .{ .click = true });
+        try f.popLayer();
+        const base = try f.interact(widgetId(&f, 2), rect, .{ .click = true }); // built after, drawn under
+        try f.end();
+        if (frame == 1) try testing.expect(top.clicked and !base.clicked);
+    }
 }
 
 test "run drives a headless window: injected clicks change what's drawn, then it closes" {
