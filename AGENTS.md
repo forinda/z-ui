@@ -43,7 +43,7 @@ Run `zig fmt --check src tools examples build.zig` and `zig build test` before c
 | `src/ui/render/Rasterizer.zig` | signed-area coverage rasterizer: paths (lines, quadratics) → per-pixel coverage |
 | `src/ui/render/DrawList.zig` | flat list of draw commands (`rect`/`border` with per-corner `Radii`, `shadow`, `line`, `image` scaled into a rect, `glyph`, `push_clip`/`pop_clip`) in pixels; the boundary between widgets and renderers |
 | `src/ui/render/software.zig` | CPU renderer: `render`/`renderArea` draw a draw list into a `Bitmap` (shapes via the rasterizer, shadows per pixel, scaled images, glyphs via `GlyphCache`, clip stack) |
-| `src/ui/render/damage.zig` | dirty rectangles: `diff` two draw lists → damaged `Area`, `bounds` per command; `Tracker`: per-buffer damage for double buffering |
+| `src/ui/render/damage.zig` | dirty rectangles: `diff` two draw lists → a damaged `Region` (up to 4 `Area`s, cheap merges), `bounds` per command; `Tracker`: per-buffer damage for double buffering; `present` takes the areas |
 | `src/ui/render/png.zig`, `golden.zig` | PNG writer/reader (stored deflate, RGBA8); test-only `golden.expectMatches` against `render/testdata/golden/*.png` |
 | `src/ui/font/Font.zig` | OpenType/TrueType parsing: table directory, `.ttc` faces, head/hhea/maxp/hmtx, cmap 4/12, glyf/loca outlines (simple + composite), `post` fixed pitch |
 | `src/ui/font/names.zig` | family/style names from the `name` table |

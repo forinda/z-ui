@@ -77,9 +77,14 @@ repeat_delay: i32 = 600,
 held: ?Event.Key = null,
 held_text: Event.Text = .init(""),
 next_repeat: i64 = 0,
-/// Frames presented, and the area the last one changed (null: all).
+/// Frames presented, and the areas the last one changed (`damaged`).
 presented: u64 = 0,
-damage: ?Area = null,
+damage_buf: [max_damage]Area = undefined,
+damage_len: ?usize = null,
+
+/// Most areas `damaged` keeps; past that, the window counts as all
+/// damaged (as a compositor might).
+pub const max_damage = 16;
 
 /// Largest side in pixels, as on Wayland.
 pub const max_pixels = 16383;
@@ -191,13 +196,23 @@ pub fn frame(w: *Window) Error!Frame {
     return .{ .pixels = w.pixels, .width = w.width, .height = w.height, .scale = w.scale, .stride = @intCast(w.width) };
 }
 
-/// Records the frame as shown.
-pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
+/// Records the frame as shown, with the areas it changed (`damage`;
+/// null: all of it).
+pub fn present(w: *Window, f: Frame, damage: ?[]const Area) Error!void {
     _ = f; // drawn in place: the frame's pixels are the window's
     w.askFrame();
     w.presented += 1;
     w.fresh = false;
-    w.damage = damage;
+    w.damage_len = null;
+    if (damage) |d| if (d.len <= max_damage) {
+        @memcpy(w.damage_buf[0..d.len], d);
+        w.damage_len = d.len;
+    };
+}
+
+/// The areas the last frame shown changed; null: all of it.
+pub fn damaged(w: *const Window) ?[]const Area {
+    return w.damage_buf[0 .. w.damage_len orelse return null];
 }
 
 /// Sets the window's title.
@@ -324,9 +339,9 @@ test "a headless window starts with a resize, draws into memory it keeps" {
     try testing.expectEqual(1.5, f.scale);
     try testing.expectEqual(40, f.stride);
     f.pixels[41] = 0xff112233;
-    try w.present(f, .{ .x = 1, .y = 1, .width = 1, .height = 1 });
+    try w.present(f, &.{ .{ .x = 1, .y = 1, .width = 1, .height = 1 }, .{ .x = 9, .y = 9, .width = 2, .height = 2 } });
     try testing.expectEqual(1, w.presented);
-    try testing.expectEqual(Area{ .x = 1, .y = 1, .width = 1, .height = 1 }, w.damage.?);
+    try testing.expectEqualSlices(Area, &.{ .{ .x = 1, .y = 1, .width = 1, .height = 1 }, .{ .x = 9, .y = 9, .width = 2, .height = 2 } }, w.damaged().?);
     try testing.expectEqual(0xff112233, w.bitmap().get(1, 1));
     try testing.expectEqual(0xff112233, (try w.frame()).pixels[41]); // kept
 }
