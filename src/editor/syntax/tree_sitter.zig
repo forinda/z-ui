@@ -119,6 +119,10 @@ pub const memory = struct {
 pub const Parser = struct {
     raw: *c.TSParser,
 
+    /// `TooBig`: text past 4 GiB. `Cancelled`: the parse was stopped
+    /// (#254).
+    pub const Error = error{ TooBig, Cancelled };
+
     /// A parser for `language`; `error.IncompatibleLanguage` if the
     /// grammar was generated for an ABI the runtime doesn't take.
     pub fn init(language: Language) error{IncompatibleLanguage}!Parser {
@@ -141,7 +145,7 @@ pub const Parser = struct {
     /// parse). With `old`, the tree of the text before an edit that has
     /// been applied to it with `Tree.edit` (#253), unchanged parts are
     /// reused.
-    pub fn parse(p: *Parser, text: anytype, old: ?*const Tree) error{ TooBig, Cancelled }!Tree {
+    pub fn parse(p: *Parser, text: anytype, old: ?*const Tree) Error!Tree {
         const H = @TypeOf(text.*);
         if (text.len() > std.math.maxInt(u32)) return error.TooBig;
         var reader: Reader(H) = .{ .h = text };
@@ -201,6 +205,32 @@ fn Reader(comptime H: type) type {
     };
 }
 
+/// A position as row and byte column, both from 0.
+pub const Point = struct { row: usize, column: usize };
+
+/// Bytes `start..end`.
+pub const Range = struct { start: usize, end: usize };
+
+/// One change to a tree's text, for `Tree.edit`: bytes `start..old_end`
+/// became `start..new_end`. Points are optional: null (zero) while the
+/// text's lines aren't counted. tree-sitter asks for them, but reuses
+/// nodes by bytes: in our tests the trees come out the same, rows and
+/// columns included, with or without them.
+pub const InputEdit = struct {
+    start: usize,
+    old_end: usize,
+    new_end: usize,
+    start_point: ?Point = null,
+    old_end_point: ?Point = null,
+    new_end_point: ?Point = null,
+};
+
+fn point(p: ?Point) c.TSPoint {
+    const q = p orelse return .{ .row = 0, .column = 0 };
+    const clamp = std.math.maxInt(u32);
+    return .{ .row = @intCast(@min(q.row, clamp)), .column = @intCast(@min(q.column, clamp)) };
+}
+
 /// A syntax tree. Immutable once made; `copy` is cheap (shared, counted).
 pub const Tree = struct {
     raw: *c.TSTree,
@@ -218,6 +248,35 @@ pub const Tree = struct {
     /// The root node.
     pub fn root(t: *const Tree) Node {
         return .{ .raw = c.ts_tree_root_node(t.raw) };
+    }
+
+    /// Tells the tree its text changed, so the next `Parser.parse` with
+    /// it reuses what the change didn't touch. Edits on one tree are
+    /// applied in the order they were made, each in the offsets of the
+    /// text as it was just before. Offsets fit in 32 bits: `parse`
+    /// refused anything bigger.
+    pub fn edit(t: *Tree, e: InputEdit) void {
+        const in: c.TSInputEdit = .{
+            .start_byte = @intCast(e.start),
+            .old_end_byte = @intCast(e.old_end),
+            .new_end_byte = @intCast(e.new_end),
+            .start_point = point(e.start_point),
+            .old_end_point = point(e.old_end_point),
+            .new_end_point = point(e.new_end_point),
+        };
+        c.ts_tree_edit(t.raw, &in);
+    }
+
+    /// Appends to `out` the ranges of `new` whose syntax differs from
+    /// `old` (`old` edited to match the text `new` was parsed from).
+    pub fn changedRanges(old: *const Tree, new: *const Tree, gpa: std.mem.Allocator, out: *std.ArrayList(Range)) error{OutOfMemory}!void {
+        var n: u32 = 0;
+        const ranges = c.ts_tree_get_changed_ranges(old.raw, new.raw, &n);
+        // Allocated through tree-sitter's allocator: `memory`'s hooks.
+        defer memory.free(ranges);
+        if (n == 0) return; // null then
+        try out.ensureUnusedCapacity(gpa, n);
+        for (ranges[0..n]) |r| out.appendAssumeCapacity(.{ .start = r.start_byte, .end = r.end_byte });
     }
 };
 
