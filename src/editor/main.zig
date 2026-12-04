@@ -466,6 +466,9 @@ test {
     _ = @import("regex/pike.zig");
     _ = @import("regex/literals.zig");
     _ = @import("regex/Regex.zig");
+    _ = @import("project/glob.zig");
+    _ = @import("project/ignore.zig");
+    _ = @import("project/walk.zig");
     _ = @import("syntax/tree_sitter.zig");
     _ = @import("syntax/Syntax.zig");
     _ = @import("syntax/Background.zig");
