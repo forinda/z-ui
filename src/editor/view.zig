@@ -53,6 +53,11 @@ pub const View = struct {
     // ponytail: an offset, not an anchor: an edit during a drag (another
     // author's) shifts what it points at.
     drag_from: ?usize = null,
+    /// A caret, put by a click at the trailing edge of the
+    /// cluster before it (`zui.hit.Place.trailing`): where the direction
+    /// changes, one offset has two places on screen, and the caret shows
+    /// on the edge clicked. Dropped by the next command, or an edit.
+    trailing: ?struct { at: usize, ops: usize } = null,
     /// The first caret's column, kept until the caret or the text changes
     /// (finding it reads the line up to the caret).
     caret_column: ?struct { at: usize, ops: usize, column: usize } = null,
@@ -87,6 +92,13 @@ pub const View = struct {
     const max_marks = 2 * max_rows;
     /// Lines shorter than this are walked from their start: no mark.
     const mark_after = 4096;
+    /// Lines with right-to-left text up to this long (bytes) are laid
+    /// out whole (`Laid`); longer ones go by column.
+    // ponytail: past it, right-to-left text is drawn in visual order per
+    // tab segment but carets, selections and clicks go by logical
+    // column; laying out only the part in view (from a mark) would lift
+    // the limit.
+    const max_laid = mark_after;
 
     /// Column `col` of the line starting at `start` begins `at` bytes in,
     /// at a cluster boundary. A line keeps one of each kind: where the
@@ -213,7 +225,7 @@ pub const View = struct {
                     if (ei < f.targets.len and f.targets[ei] == click_id) {
                         // Into last frame's pixels, where the text was drawn.
                         const k = if (pointer_scale > 0) v.geometry.scale / pointer_scale else 1;
-                        try v.press(f.arena, .{ .x = p.x * k, .y = p.y * k }, press_mods);
+                        try v.press(f, .{ .x = p.x * k, .y = p.y * k }, press_mods);
                         moved = true;
                     }
                 },
@@ -272,13 +284,15 @@ pub const View = struct {
         // A press was taken with the events above; a held one drags.
         if (click.active and !click.pressed) {
             if (v.drag_from) |from| if (f.pointer) |p| {
-                try v.run(.{ .select = .{ .tail = from, .head = try v.offsetAt(f.arena, p) } });
+                const place = try v.offsetAt(f, p);
+                try v.run(.{ .select = .{ .tail = from, .head = place.at } });
+                v.keepEdge(place);
                 moved = true;
             };
         } else if (!click.active) v.drag_from = null;
 
         if (moved) {
-            try v.reveal(f.arena, scroll, &bounds, pad);
+            try v.reveal(f, scroll, &bounds, pad);
             v.geometry.text_x = @floatCast(text_view.x + digit - scroll.x);
             v.geometry.line0_y = text_view.y + pad - scroll.y;
         }
@@ -355,26 +369,58 @@ pub const View = struct {
             // Whether `text` read the whole line (up to a "\r\n" too).
             const whole = s0 + line.len == end or (s0 + line.len + 1 == end and b.text.byteAt(end - 1) == '\r');
             const part: Part = .{ .line = line, .whole = whole, .start = s0, .col = from_mark.col, .last = visible_columns };
+            // A line with right-to-left text: laid out whole, if short.
+            // Decided from the whole line: the part in view may have no
+            // right-to-left text and still be reordered with some.
+            const laid = if (end - start > max_laid + 1)
+                null
+            else if (s0 == start and whole and line.len <= max_laid)
+                try layOutIfRtl(f, v.faces, line, size, digit) // all of it read already
+            else
+                try v.laidLine(f, start, size, digit);
+            if (laid) |ll| v.widest = @max(v.widest, columnsOf(ll.run.width, digit));
+            const selection_color = if (f.focused) f.theme.colors.selection else f.theme.colors.selection_unfocused;
             for (0..sel.list.items.len) |k| {
                 const from, const to = sel.range(b, k);
                 if (from == to or to < start or from > end) continue;
+                if (laid) |ll| {
+                    const a = @min(from -| start, ll.text.len);
+                    const z = @min(to - start, ll.text.len);
+                    for (try zui.hit.selection(f.arena, &ll.run, ll.text, a, z)) |span| try f.add(.{ .rect = .{
+                        .rect = .{ .x = text_x + span.x0, .y = line_top, .w = span.x1 - span.x0, .h = line_h },
+                        .color = selection_color,
+                    } });
+                    // The line break: a column after the line's end.
+                    if (to > end and row_end.breaks) try f.add(.{ .rect = .{
+                        .rect = .{ .x = text_x + ll.run.width, .y = line_top, .w = digit, .h = line_h },
+                        .color = selection_color,
+                    } });
+                    continue;
+                }
                 const c0 = if (from <= start) 0 else part.colOf(from);
                 const c1 = if (to > end) part.colOf(end) + @intFromBool(row_end.breaks) else part.colOf(to);
                 if (c1 <= c0) continue; // both past the right edge
                 try f.add(.{ .rect = .{
                     .rect = .{ .x = text_x + @as(f32, @floatFromInt(c0)) * digit, .y = line_top, .w = @as(f32, @floatFromInt(c1 - c0)) * digit, .h = line_h },
-                    .color = if (f.focused) f.theme.colors.selection else f.theme.colors.selection_unfocused,
+                    .color = selection_color,
                 } });
             }
-            try v.drawLine(f, line, from_mark.col, text_x, baseline, size, digit, text_view.x, right);
+            if (laid) |ll|
+                try zui.run.drawSpan(&f.list, f.arena, &ll.shown, text_x, baseline, f.theme.colors.text, text_view.x, right)
+            else
+                try v.drawLine(f, line, from_mark.col, text_x, baseline, size, digit, text_view.x, right);
             if (f.focused) for (0..sel.list.items.len) |k| {
                 const head = sel.caret(b, k);
                 // A caret where a cut row ends is drawn on the next row.
                 if (head < start or head > end or (head == end and !row_end.breaks and next != null)) continue;
-                // Left of what was read: left of the view, not drawn.
-                if (head < part.start and part.col > 0) continue;
-                const c = part.colOf(head);
-                const at_caret: zui.DrawList.Rect = .{ .x = @round(text_x + @as(f32, @floatFromInt(c)) * digit), .y = line_top, .w = caret_w, .h = line_h };
+                const caret_x = if (laid) |ll|
+                    text_x + zui.hit.caretAt(&ll.run, ll.text, v.placeOf(head, start, ll.text.len))
+                else x: {
+                    // Left of what was read: left of the view, not drawn.
+                    if (head < part.start and part.col > 0) continue;
+                    break :x text_x + @as(f32, @floatFromInt(part.colOf(head))) * digit;
+                };
+                const at_caret: zui.DrawList.Rect = .{ .x = @round(caret_x), .y = line_top, .w = caret_w, .h = line_h };
                 if (k == 0) {
                     // Input methods open their candidates by the first caret.
                     f.text_area = .{ .x = at_caret.x, .y = at_caret.y, .w = at_caret.w, .h = at_caret.h };
@@ -416,6 +462,7 @@ pub const View = struct {
     /// Runs `cmd` as the local user. An undo or redo over text someone
     /// else changed since is dropped (and logged).
     fn run(v: *View, cmd: Editor.Command) !void {
+        v.trailing = null;
         v.editor.run(Buffer.local, cmd) catch |err| switch (err) {
             error.Conflict => log.info("{t}: someone else changed that text since; skipped", .{cmd}),
             else => |e| return e,
@@ -459,23 +506,33 @@ pub const View = struct {
 
     /// A press on the text at `p`: places the caret (Shift: extends, Alt:
     /// adds a cursor) and starts a drag.
-    fn press(v: *View, arena: std.mem.Allocator, p: zui.Event.Point, mods: zui.Mods) !void {
-        const at = try v.offsetAt(arena, p);
+    fn press(v: *View, f: *zui.Ui.Frame, p: zui.Event.Point, mods: zui.Mods) !void {
+        const place = try v.offsetAt(f, p);
+        const at = place.at;
         const sel = try v.editor.selectionsOf(Buffer.local);
         if (mods.alt) {
             try v.run(.{ .add_cursor_at = .{ .at = at } });
+            v.keepEdge(place);
             v.drag_from = null;
         } else {
             const tail = if (mods.shift) v.editor.buffer.offset(sel.list.items[0].tail) else at;
             try v.run(.{ .select = .{ .tail = tail, .head = at } });
+            v.keepEdge(place);
             v.drag_from = tail;
         }
     }
 
-    /// The byte offset nearest pixel `p` (by last frame's geometry).
-    fn offsetAt(v: *View, arena: std.mem.Allocator, p: zui.Event.Point) !usize {
+    /// Shows the first caret, just put at `place`, on the edge `place`
+    /// says.
+    fn keepEdge(v: *View, place: zui.hit.Place) void {
+        if (place.trailing) v.trailing = .{ .at = place.at, .ops = v.editor.buffer.log.items.len };
+    }
+
+    /// The place nearest pixel `p` (by last frame's geometry): a byte
+    /// offset, and on a line with right-to-left text the edge it shows on.
+    fn offsetAt(v: *View, f: *zui.Ui.Frame, p: zui.Event.Point) !zui.hit.Place {
         const g = v.geometry;
-        if (!(g.line_h > 0) or !(g.column_w > 0)) return 0;
+        if (!(g.line_h > 0) or !(g.column_w > 0)) return .{ .at = 0 };
         const count: f64 = @floatFromInt(v.lines.count());
         const line: usize = @intFromFloat(std.math.clamp(@floor((@as(f64, p.y) - g.line0_y) / g.line_h), 0, count - 1));
         const col: usize = @intFromFloat(std.math.clamp(@round((@as(f64, p.x) - g.text_x) / g.column_w), 0, 1 << 24));
@@ -486,9 +543,12 @@ pub const View = struct {
             v.editor.buffer.followLineStart(v.rows[line - v.rows_first], v.rows_ops)
         else
             v.lines.start(line);
+        if (try v.laidLine(f, start, font_size * g.scale, g.column_w)) |laid| {
+            const place = zui.hit.hit(&laid.run, laid.text, @floatCast(@as(f64, p.x) - g.text_x));
+            return .{ .at = start + place.at, .trailing = place.trailing };
+        }
         // From the last boundary a column before: the click may be nearer
         // the next cluster's start.
-        _ = arena;
         const m = v.walkTo(start, col -| 1, std.math.maxInt(usize), .point);
         // Cluster by cluster from there (not `Lines.text`, whose byte
         // budget can cut a cluster): before the one whose middle is past
@@ -504,7 +564,7 @@ pub const View = struct {
             n = next;
             at = c.pos;
         }
-        return at;
+        return .{ .at = at };
     }
 
     /// The mark of the line starting at `start` usable to reach column
@@ -582,12 +642,20 @@ pub const View = struct {
 
     /// Scrolls so the first caret shows, with a column and the scrollbar's
     /// room to spare; widens the content when the caret is past it.
-    fn reveal(v: *View, arena: std.mem.Allocator, scroll: *zui.Scroll, bounds: *zui.Scroll.Bounds, pad: f32) !void {
+    fn reveal(v: *View, f: *zui.Ui.Frame, scroll: *zui.Scroll, bounds: *zui.Scroll.Bounds, pad: f32) !void {
         const b = &v.editor.buffer;
         const caret = (try v.editor.selectionsOf(Buffer.local)).caret(b, 0);
-        const col = try v.columnOf(arena, caret);
-        v.widest = @max(v.widest, col);
         const g = v.geometry;
+        // The caret's x in columns: on a line with right-to-left text,
+        // where it is drawn.
+        var col = try v.columnOf(f.arena, caret);
+        const start = b.text.lineStartAt(caret);
+        if (try v.laidLine(f, start, font_size * g.scale, g.column_w)) |laid| {
+            const x = zui.hit.caretAt(&laid.run, laid.text, v.placeOf(caret, start, laid.text.len));
+            col = @intFromFloat(std.math.clamp(@floor(x / g.column_w), 0, 1 << 24));
+            v.widest = @max(v.widest, columnsOf(laid.run.width, g.column_w));
+        }
+        v.widest = @max(v.widest, col);
         bounds.content_w = @max(bounds.content_w, @as(f64, @floatFromInt(v.widest + 2)) * g.column_w + bounds.bar);
         const view = bounds.view;
         // ponytail: vertically only once lines are counted (the caret's
@@ -604,13 +672,35 @@ pub const View = struct {
         scroll.y = std.math.clamp(scroll.y, 0, @max(0, bounds.content_h - view.h));
     }
 
+    /// The place of a caret at `at` on the line starting at `start`
+    /// (`len` bytes long): on the edge a click put it, if it is still
+    /// there.
+    fn placeOf(v: *const View, at: usize, start: usize, len: usize) zui.hit.Place {
+        const t = v.trailing;
+        const kept = t != null and t.?.at == at and t.?.ops == v.editor.buffer.log.items.len;
+        return .{ .at = @min(at - start, len), .trailing = kept };
+    }
+
+    /// The line starting at `start` laid out whole (`Laid`), if it is a
+    /// line (not a row the read budget cut), has right-to-left text, and
+    /// is at most `max_laid` bytes long; null otherwise.
+    fn laidLine(v: *const View, f: *zui.Ui.Frame, start: usize, size: f32, column_w: f32) !?Laid {
+        const t = &v.editor.buffer.text;
+        if (start > 0 and t.byteAt(start - 1) != '\n') return null;
+        // Its end, reading no further than a line can be laid out.
+        const limit = start +| (max_laid + 2);
+        const end = if (t.nextLineStartBefore(start, limit)) |n| n - 1 else if (limit >= t.len()) t.len() else return null;
+        var text = try t.dupe(f.arena, start, end);
+        // A '\r' before the '\n' ends the line with it (as `Lines.text`
+        // reads it); a lone one ending the file is text.
+        if (end < t.len() and text.len > 0 and text[text.len - 1] == '\r') text.len -= 1;
+        if (text.len > max_laid) return null;
+        return try layOutIfRtl(f, v.faces, text, size, column_w);
+    }
+
     /// Draws `line`, which starts at column `col0` of a line whose
-    /// column 0 is at `x`.
-    // ponytail: right-to-left text is drawn in visual order within each
-    // segment, but carets, selections and clicks still go by logical
-    // column, so they don't line up on such lines; per-segment levels
-    // also make each tab segment its own paragraph. Issue #272: hit
-    // testing per line with right-to-left text.
+    /// column 0 is at `x`. Lines with right-to-left text are drawn from
+    /// their `Laid` instead, short enough ones (`max_laid`).
     fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, col0: usize, x: f32, baseline: f32, size: f32, column_w: f32, left: f32, right: f32) !void {
         if (!(column_w > 0)) return; // a font without digit widths: nothing to place
         const most: f64 = @floatFromInt(col0 + line.len * lines.tab_width + 1);
@@ -668,6 +758,107 @@ const Part = struct {
         return @min(col, p.last + 1);
     }
 };
+
+/// A line with right-to-left text, laid out whole: one run, its bidi
+/// levels resolved over the line (UAX #9 resolves a paragraph at a time;
+/// a tab doesn't end one), x in pixels from the line's column 0. Its
+/// carets, selections and clicks come from hit.zig.
+const Laid = struct {
+    /// The line, without its ending.
+    text: []const u8,
+    /// Its glyphs, tabs too: each tab's advance reaches the next tab stop.
+    run: zui.run.Run,
+    /// `run` without the tabs' glyphs: what is drawn.
+    shown: zui.run.Run,
+};
+
+/// Lays `text`, a line with right-to-left text, out as `Laid`, in
+/// `f.arena`. Tabs are segment separators: bidi puts them at the
+/// paragraph's level (rule L1), so on a left-to-right line each tab
+/// segment stays in place, its glyphs together. Each segment is moved
+/// to start at its tab stop column, as on other lines.
+fn layOut(f: *zui.Ui.Frame, faces: []const zui.text.Face, text: []const u8, size: f32, column_w: f32) error{OutOfMemory}!Laid {
+    const r = try f.textRun(faces, text, size, .ltr);
+    const glyphs = try f.arena.dupe(zui.run.Glyph, r.glyphs);
+    const tabs = std.mem.count(u8, text, "\t");
+    // Segment k (after k tabs): its column, and its left edge in the run.
+    const stop = try f.arena.alloc(f32, tabs + 1);
+    const left = try f.arena.alloc(f32, tabs + 1);
+    const tab_at = try f.arena.alloc(usize, tabs);
+    const tab_x = try f.arena.alloc(f32, tabs); // each tab's glyph, in the run
+    var column: usize = 0;
+    var seg_start: usize = 0;
+    var k: usize = 0;
+    for (text, 0..) |c, i| if (c == '\t') {
+        stop[k] = @as(f32, @floatFromInt(column)) * column_w;
+        tab_at[k] = i;
+        column = ((column + lines.columns(text[seg_start..i])) / lines.tab_width + 1) * lines.tab_width;
+        seg_start = i + 1;
+        k += 1;
+    };
+    stop[k] = @as(f32, @floatFromInt(column)) * column_w;
+    @memset(left, std.math.inf(f32));
+    @memset(tab_x, -std.math.inf(f32));
+    // Glyphs are in byte order: a glyph's segment is the tabs before it.
+    // A tab's glyph is its segment's last, on the right.
+    k = 0;
+    for (glyphs) |g| {
+        while (k < tabs and g.byte > tab_at[k]) k += 1;
+        left[k] = @min(left[k], g.x);
+        if (text[g.byte] == '\t') tab_x[k] = g.x;
+    }
+    // Where each segment starts: at its tab stop, or after the tab
+    // ending the one before if that reaches further (glyphs from a
+    // proportional fallback font wider than their columns).
+    const pos = try f.arena.alloc(f32, tabs + 1);
+    pos[0] = 0;
+    for (1..tabs + 1) |j| {
+        const tab_end = tab_x[j - 1] - left[j - 1] + pos[j - 1];
+        pos[j] = @max(stop[j], tab_end);
+    }
+    k = 0;
+    var shown: std.ArrayList(zui.run.Glyph) = .empty;
+    var width: f32 = 0;
+    for (glyphs) |*g| {
+        while (k < tabs and g.byte > tab_at[k]) k += 1;
+        g.x += pos[k] - left[k];
+        if (text[g.byte] == '\t') {
+            g.advance = @max(0, pos[k + 1] - g.x);
+        } else try shown.append(f.arena, g.*);
+        width = @max(width, g.x + g.advance);
+    }
+    return .{
+        .text = text,
+        .run = .{ .glyphs = glyphs, .width = width, .size = r.size, .len = r.len, .rtl = r.rtl },
+        .shown = .{ .glyphs = shown.items, .width = width, .size = r.size, .len = r.len, .rtl = r.rtl },
+    };
+}
+
+/// `layOut`, if `text` has right-to-left text; null otherwise.
+fn layOutIfRtl(f: *zui.Ui.Frame, faces: []const zui.text.Face, text: []const u8, size: f32, column_w: f32) error{OutOfMemory}!?Laid {
+    return if (hasRtl(text)) try layOut(f, faces, text, size, column_w) else null;
+}
+
+/// Columns `w` pixels take, rounded up.
+fn columnsOf(w: f32, column_w: f32) usize {
+    return @intFromFloat(std.math.clamp(@ceil(w / column_w), 0, 1 << 24));
+}
+
+/// Whether `text` has anything bidi lays out right to left: what makes
+/// `zui.run.shape` reorder.
+fn hasRtl(text: []const u8) bool {
+    if (isAscii(text)) return false;
+    var i: usize = 0;
+    while (i < text.len) {
+        const d = zui.utf8.decode(text[i..]);
+        i += d.len;
+        switch (zui.bidi.classOf(d.cp)) {
+            .r, .al, .an, .rle, .rlo, .rli, .fsi => return true,
+            else => {},
+        }
+    }
+    return false;
+}
 
 fn isAscii(text: []const u8) bool {
     for (text) |c| if (c >= 0x80) return false;
@@ -1003,6 +1194,26 @@ const Harness = struct {
         h.w.inject(.{ .pointer_motion = p });
         h.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = p.x, .y = p.y } });
         h.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = p.x, .y = p.y } });
+    }
+
+    /// A frame built with no events, for looking at what it draws.
+    fn built(h: *Harness) !zui.Ui.Frame {
+        var f = try h.ui.begin(300, 120, 1);
+        try h.view.build(&f);
+        try f.end();
+        return f;
+    }
+
+    /// x of visual column `col` (fractional) of the text.
+    fn colX(h: *Harness, col: f32) f32 {
+        return h.view.geometry.text_x + col * h.view.geometry.column_w;
+    }
+
+    /// A point on line `line` at visual column `col` (fractional).
+    fn atX(h: *Harness, line: usize, col: f32) zui.Event.Point {
+        var p = h.at(line, 0);
+        p.x = h.colX(col);
+        return p;
     }
 
     fn shows(h: *Harness, c: zui.Color) bool {
@@ -1483,4 +1694,224 @@ test "a paste event for an earlier read doesn't use up a Ctrl+V still waiting" {
     const got = try h.contents();
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("abXY", got);
+}
+
+/// The rects of color `c` in `f`.
+fn rectsOf(f: *const zui.Ui.Frame, c: zui.Color, out: []zui.DrawList.Rect) []zui.DrawList.Rect {
+    var n: usize = 0;
+    for (f.list.commands.items) |cmd| if (cmd == .rect and std.meta.eql(cmd.rect.color, c) and n < out.len) {
+        out[n] = cmd.rect.rect;
+        n += 1;
+    };
+    return out[0..n];
+}
+
+/// x of the first glyph `glyph` drawn in `f`.
+fn glyphAt(f: *const zui.Ui.Frame, glyph: u16) ?f32 {
+    for (f.list.commands.items) |cmd| if (cmd == .glyph and cmd.glyph.glyph == glyph) return cmd.glyph.x;
+    return null;
+}
+
+/// "ab ", Hebrew alef, bet, gimel, " cd": shown as "ab גבא cd", the
+/// Hebrew right to left. Bytes: a 0, b 1, space 2, alef 3, bet 5,
+/// gimel 7, space 9, c 10, d 11. The mono font has no Hebrew: each
+/// letter is its missing glyph, one column wide, so columns stay exact.
+const rtl_line = "ab \u{5d0}\u{5d1}\u{5d2} cd";
+
+test "on a line with right-to-left text, carets and selections are where its glyphs are" {
+    var h: Harness = undefined;
+    try h.init(rtl_line);
+    defer h.deinit();
+    var buf: [8]zui.DrawList.Rect = undefined;
+    // Before bet: between alef (column 5) and bet (column 4).
+    try h.editor.run(Buffer.local, .{ .select = .{ .tail = 5, .head = 5 } });
+    var f = try h.built();
+    const carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(1, carets.len);
+    try std.testing.expectEqual(@round(h.colX(5)), carets[0].x);
+    // Alef and bet: columns 4 and 5.
+    try h.editor.run(Buffer.local, .{ .select = .{ .tail = 3, .head = 7 } });
+    f = try h.built();
+    const sel = rectsOf(&f, f.theme.colors.selection, &buf);
+    try std.testing.expectEqual(1, sel.len);
+    try std.testing.expectApproxEqAbs(h.colX(4), sel[0].x, 0.01);
+    try std.testing.expectApproxEqAbs(2 * h.view.geometry.column_w, sel[0].w, 0.01);
+}
+
+test "a selection on right-to-left text across a direction change is drawn in pieces" {
+    var h: Harness = undefined;
+    try h.init(rtl_line);
+    defer h.deinit();
+    var buf: [8]zui.DrawList.Rect = undefined;
+    // "b" and alef: column 1, and column 5.
+    try h.editor.run(Buffer.local, .{ .select = .{ .tail = 1, .head = 5 } });
+    const f = try h.built();
+    const sel = rectsOf(&f, f.theme.colors.selection, &buf);
+    try std.testing.expectEqual(2, sel.len);
+    try std.testing.expectApproxEqAbs(h.colX(1), sel[0].x, 0.01);
+    try std.testing.expectApproxEqAbs(2 * h.view.geometry.column_w, sel[0].w, 0.01); // "b "
+    try std.testing.expectApproxEqAbs(h.colX(5), sel[1].x, 0.01);
+    try std.testing.expectApproxEqAbs(h.view.geometry.column_w, sel[1].w, 0.01);
+}
+
+test "a click on right-to-left text lands on the cluster under it; the caret stays on the edge clicked" {
+    var h: Harness = undefined;
+    try h.init(rtl_line);
+    defer h.deinit();
+    // Alef's right half (its leading half, right to left): before it.
+    h.click(h.atX(0, 5.8));
+    try h.frame();
+    try std.testing.expectEqual(.{ 3, 3 }, h.range(0));
+    // Gimel's left half: after it, the caret on gimel's left edge
+    // (column 3), not where the space after it starts (column 6).
+    h.click(h.atX(0, 3.2));
+    try h.frame();
+    try std.testing.expectEqual(.{ 9, 9 }, h.range(0));
+    var buf: [8]zui.DrawList.Rect = undefined;
+    var f = try h.built();
+    var carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(@round(h.colX(3)), carets[0].x);
+    // A key moves the caret on: the edge clicked no longer holds.
+    h.key(.right, .{});
+    h.key(.left, .{});
+    try h.frame();
+    f = try h.built();
+    carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(@round(h.colX(6)), carets[0].x);
+}
+
+test "levels are resolved over the whole line: an override goes on past a tab" {
+    var h: Harness = undefined;
+    // Right-to-left override, "ab", tab, "cd": both shown reversed.
+    try h.init("\u{202e}ab\tcd");
+    defer h.deinit();
+    const f = try h.built();
+    const c = glyphAt(&f, h.font.glyphIndex('c')).?;
+    const d = glyphAt(&f, h.font.glyphIndex('d')).?;
+    try std.testing.expect(d < c);
+    // Still at the tab stop: column 4 and 5.
+    try std.testing.expectApproxEqAbs(h.colX(4), d, 0.01);
+}
+
+test "the caret on a right-to-left line is scrolled into view where it is drawn" {
+    var h: Harness = undefined;
+    // 60 Hebrew letters: wider than the window. The caret at the start
+    // shows at the line's right end.
+    var text: [120]u8 = undefined;
+    for (0..60) |i| text[2 * i ..][0..2].* = "\u{5d0}".*;
+    try h.init(&text);
+    defer h.deinit();
+    h.key(.right, .{});
+    h.key(.left, .{});
+    try h.frame();
+    var buf: [8]zui.DrawList.Rect = undefined;
+    const f = try h.built();
+    const carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(1, carets.len);
+    try std.testing.expect(carets[0].x > 0 and carets[0].x < 300);
+}
+
+test "a selection past the end of a right-to-left line takes a column for its line break" {
+    var h: Harness = undefined;
+    try h.init(rtl_line ++ "\r\nz");
+    defer h.deinit();
+    var buf: [8]zui.DrawList.Rect = undefined;
+    // "d", the line break, "z".
+    try h.editor.run(Buffer.local, .{ .select = .{ .tail = 11, .head = 15 } });
+    const f = try h.built();
+    const sel = rectsOf(&f, f.theme.colors.selection, &buf);
+    try std.testing.expectEqual(3, sel.len);
+    try std.testing.expectApproxEqAbs(h.colX(8), sel[0].x, 0.01); // "d"
+    try std.testing.expectApproxEqAbs(h.colX(9), sel[1].x, 0.01); // the break
+    try std.testing.expectApproxEqAbs(h.view.geometry.column_w, sel[1].w, 0.01);
+}
+
+test "a right-to-left line scrolled past its Hebrew is still drawn as laid out, the caret in view" {
+    var h: Harness = undefined;
+    // In view after End: only digits, but they are laid out with the
+    // alef (right to left, around them): digits at columns 11-50, alef
+    // at 52.
+    try h.init("aaaaaaaaaa \u{5d0} 1234567890123456789012345678901234567890");
+    defer h.deinit();
+    h.key(.end, .{});
+    try h.frame();
+    const f = try h.built();
+    try std.testing.expectApproxEqAbs(h.colX(52), glyphAt(&f, 0).?, 0.01); // alef: the missing glyph
+    var buf: [8]zui.DrawList.Rect = undefined;
+    const carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(1, carets.len);
+    try std.testing.expect(carets[0].x >= 0 and carets[0].x < 300);
+}
+
+test "a right-to-left segment wider than its columns pushes the next tab segment along, never over it" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    _ = try testView(&ui, &font, &faces);
+    const digit = zui.text.width(&faces, "0", 14);
+    var f = try ui.begin(800, 100, 1);
+    // Columns half a glyph wide: three letters (3 glyphs wide) pass the
+    // tab stop at column 4 (2 glyphs).
+    const text = "\u{5d0}\u{5d1}\u{5d2}\tz";
+    const laid = try layOut(&f, &faces, text, 14, digit / 2);
+    const tab = laid.run.glyphs[3];
+    const z = laid.run.glyphs[4];
+    try std.testing.expectApproxEqAbs(3 * digit, tab.x, 0.01);
+    try std.testing.expect(z.x >= tab.x + tab.advance - 0.01);
+    try std.testing.expect(z.x >= 3 * digit);
+}
+
+test "a click on right-to-left text after a tab lands on the cluster drawn there" {
+    var h: Harness = undefined;
+    // "x", tab, alef, bet: bet at column 4 (the tab stop), alef at 5.
+    try h.init("x\t\u{5d0}\u{5d1}");
+    defer h.deinit();
+    h.click(h.atX(0, 4.8)); // bet's right half: before it
+    try h.frame();
+    try std.testing.expectEqual(.{ 4, 4 }, h.range(0));
+}
+
+test "a right-to-left line one byte past the layout limit is drawn and clicked by column alike" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    // 4097 bytes in a few clusters: read whole, too long to lay out.
+    try text.appendSlice(gpa, rtl_line ++ "a");
+    while (text.items.len < View.max_laid + 1) try text.appendSlice(gpa, "\u{301}");
+    try std.testing.expectEqual(View.max_laid + 1, text.items.len);
+    var h: Harness = undefined;
+    try h.init(text.items);
+    defer h.deinit();
+    h.click(h.atX(0, 3.2));
+    try h.frame();
+    var buf: [8]zui.DrawList.Rect = undefined;
+    const f = try h.built();
+    const carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(@round(h.colX(3)), carets[0].x);
+}
+
+test "an Alt+click keeps the edge clicked for the cursor it adds" {
+    var h: Harness = undefined;
+    try h.init(rtl_line);
+    defer h.deinit();
+    h.w.inject(.{ .key = .{ .key = .alt_left, .code = 0, .pressed = true } });
+    h.click(h.atX(0, 3.2)); // gimel's left half: after it, on its left edge
+    h.w.inject(.{ .key = .{ .key = .alt_left, .code = 0, .pressed = false } });
+    try h.frame();
+    try std.testing.expectEqual(.{ 9, 9 }, h.range(1));
+    var buf: [8]zui.DrawList.Rect = undefined;
+    const f = try h.built();
+    const carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(2, carets.len);
+    try std.testing.expectEqual(@round(h.colX(3)), carets[1].x);
+}
+
+test "a lone carriage return ending the file stays on its right-to-left line" {
+    var h: Harness = undefined;
+    try h.init(rtl_line ++ "\r");
+    defer h.deinit();
+    h.click(h.atX(0, 20)); // past the line's end
+    try h.frame();
+    try std.testing.expectEqual(.{ rtl_line.len + 1, rtl_line.len + 1 }, h.range(0));
 }
