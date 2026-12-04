@@ -37,8 +37,11 @@
 //!   name; `dark` when left out.
 //! - `palette`: names for colors, used anywhere a color goes.
 //! - `ui`: the window's colors, by `zui.Theme.Colors` field.
-//! - `syntax`: a color, or `color`, `bold`, `italic`; what's left out is
-//!   kept from the style the name had in the theme inherited.
+//! - `syntax`: a color, or `color`, `bold`, `italic`; what's left out
+//!   comes from the name's nearest parent in this theme, the file's own
+//!   settings included (`keyword.control.import` from `keyword.control`
+//!   if the file sets it, else from `keyword`). At most `max_rules`
+//!   names.
 //!
 //! Colors are `#rrggbb` or `#rrggbbaa`. Files are read defensively: a
 //! key swala doesn't know, a bad color or a value of the wrong kind is
@@ -198,6 +201,10 @@ pub fn pick(gpa: std.mem.Allocator, io: std.Io, dir: ?std.Io.Dir, name: []const 
     };
 }
 
+/// Capture names a theme (with what it inherits) styles, at most: far
+/// more than any needs, and few enough that loading stays quick.
+pub const max_rules = 1024;
+
 /// Files a theme may inherit through, at most.
 const max_depth = 16;
 /// The biggest theme file read.
@@ -292,20 +299,36 @@ fn loadFile(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8,
         // is in this theme.
         var sit = entries.iterator();
         while (sit.next()) |e| if (std.meta.stringToEnum(Role, e.key_ptr.*)) |role| {
-            t.ui.syntax.set(role, p.at(e.key_ptr.*).tokenStyle(e.value_ptr.*, t.ui.syntax.get(role), &palette));
+            if (p.at(e.key_ptr.*).tokenStyle(e.value_ptr.*, t.ui.syntax.get(role), &palette)) |st| t.ui.syntax.set(role, st);
         };
-        sit = entries.iterator();
-        while (sit.next()) |e| {
-            const rule = e.key_ptr.*;
-            if (std.meta.stringToEnum(Role, rule) != null) continue;
-            const own = for (rules.items) |*r| {
-                if (std.mem.eql(u8, r.name, rule)) break r;
-            } else null;
+        // Then the other names, parents before children whatever the
+        // file's order: `keyword.control.import` starts from what
+        // `keyword.control` is in this theme, the file's own included.
+        var names: std.ArrayList([]const u8) = .empty;
+        for (entries.keys()) |k| if (std.meta.stringToEnum(Role, k) == null) try names.append(a, k);
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.count(u8, x, ".") < std.mem.count(u8, y, ".");
+            }
+        }.less);
+        var index: std.StringHashMapUnmanaged(usize) = .empty;
+        for (rules.items, 0..) |r, i| try index.put(a, r.name, i);
+        var capped = false;
+        for (names.items) |rule| {
+            const own = index.get(rule);
             t.rules = rules.items;
             const plain_style: TokenStyle = .{ .color = t.ui.colors.text };
-            const base: TokenStyle = if (own) |r| r.style else if (t.resolve(rule)) |s| t.style(s) orelse plain_style else plain_style;
-            const st = p.at(rule).tokenStyle(e.value_ptr.*, base, &palette);
-            if (own) |r| r.style = st else try rules.append(a, .{ .name = rule, .style = st });
+            const base: TokenStyle = if (own) |i| rules.items[i].style else if (t.resolve(rule)) |st| t.style(st) orelse plain_style else plain_style;
+            const st = p.at(rule).tokenStyle(entries.get(rule).?, base, &palette) orelse continue;
+            if (own) |i| {
+                rules.items[i].style = st;
+            } else if (rules.items.len >= max_rules) {
+                if (!capped) log.warn("theme {s}: syntax: over {d} names; the rest left out", .{ file, max_rules });
+                capped = true;
+            } else {
+                try index.put(a, rule, rules.items.len);
+                try rules.append(a, .{ .name = rule, .style = st });
+            }
         }
     }
     t.rules = rules.items;
@@ -354,12 +377,15 @@ const Place = struct {
         return null;
     }
 
-    /// A color, or `color`/`bold`/`italic`, over `base`.
-    fn tokenStyle(p: Place, v: std.json.Value, base: TokenStyle, palette: *const std.StringHashMapUnmanaged(zui.Color)) TokenStyle {
+    /// A color, or `color`/`bold`/`italic`, over `base`; null when none
+    /// of it could be used.
+    fn tokenStyle(p: Place, v: std.json.Value, base: TokenStyle, palette: *const std.StringHashMapUnmanaged(zui.Color)) ?TokenStyle {
         var st = base;
+        var used = false;
         switch (v) {
             .string => if (p.color(v, palette)) |c| {
                 st.color = c;
+                used = true;
             },
             .object => |o| {
                 var it = o.iterator();
@@ -367,19 +393,23 @@ const Place = struct {
                     const k = e.key_ptr.*;
                     const val = e.value_ptr.*;
                     if (std.mem.eql(u8, k, "color")) {
-                        if (p.color(val, palette)) |c| st.color = c;
+                        if (p.color(val, palette)) |c| {
+                            st.color = c;
+                            used = true;
+                        }
                     } else if (std.mem.eql(u8, k, "bold") or std.mem.eql(u8, k, "italic")) {
                         if (val != .bool) {
                             p.warn("{s}: not true or false", .{k});
                             continue;
                         }
                         if (k[0] == 'b') st.bold = val.bool else st.italic = val.bool;
+                        used = true;
                     } else p.warn("{s}: not color, bold or italic", .{k});
                 }
             },
             else => p.warn("not a color or an object", .{}),
         }
-        return st;
+        return if (used) st else null;
     }
 };
 
@@ -589,4 +619,34 @@ test "the example in this file's doc (and the website's) loads as described" {
     try testing.expectEqual(zui.Color.hex(0xf5c2e7), t.ui.syntax.get(.keyword).color);
     try testing.expectEqual(TokenStyle{ .color = .hex(0xcba6f7), .bold = true }, t.style(t.resolve("keyword.control.import").?).?);
     try testing.expectEqual(1, t.rules.len);
+}
+
+test "a theme file's own names: parents first whatever the key order, and no more than max_rules" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The child is written first; it still starts from its parent's red.
+    try writeFiles(tmp.dir, &.{.{
+        "order.json",
+        \\{"syntax": {"keyword.control.import": {"bold": true}, "keyword.control": "#ff0000", "string.x": 3}}
+    }});
+    const gpa = testing.allocator;
+    var t = try Theme.load(gpa, testing.io, tmp.dir, "order");
+    defer t.deinit();
+    const import = t.style(t.resolve("keyword.control.import").?).?;
+    try testing.expectEqual(zui.Color.hex(0xff0000), import.color);
+    try testing.expect(import.bold);
+    // A value with nothing usable adds no name.
+    try testing.expectEqual(2, t.rules.len);
+
+    // Hostile: far more names than a theme needs. Loads, capped, quickly.
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(gpa);
+    try big.appendSlice(gpa, "{\"syntax\": {");
+    for (0..50_000) |i| try big.print(gpa, "{s}\"r{d}\": \"#123456\"", .{ if (i > 0) "," else "", i });
+    try big.appendSlice(gpa, "}}");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "big.json", .data = big.items });
+    var b = try Theme.load(gpa, testing.io, tmp.dir, "big");
+    defer b.deinit();
+    try testing.expectEqual(max_rules, b.rules.len);
+    try testing.expect(b.resolve("r0") != null);
 }
