@@ -115,6 +115,9 @@ pub const FindBar = struct {
         const right = close_x - gap; // what the first row's other controls must end before
         const room = @max(0, right - (rect.x + gap));
         const field_w = @min(room, @max(@round(60 * s), room - 3 * (toggle_w + gap) - count_w));
+        // Too narrow for even the field (a window a few pixels wide): the
+        // surface only, no controls outside it.
+        if (field_w < 1) return false;
         const row1 = rect.y + gap;
         const row2 = row1 + ch + gap;
         const query_rect: zui.DrawList.Rect = .{ .x = rect.x + gap, .y = row1, .w = field_w, .h = ch };

@@ -2591,3 +2591,22 @@ test "a new tab width moves the caret's column at once" {
     try h.view.setOptions(o);
     try std.testing.expectEqual(2, try h.view.caretColumn(arena.allocator(), 1));
 }
+
+test "the find bar's controls stay inside it however narrow the window, down to 2 px" {
+    var h: Harness = undefined;
+    try h.init("cat");
+    defer h.deinit();
+    h.key(.h, .{ .ctrl = true });
+    try h.frame();
+    for ([_]f32{ 2, 6, 20, 40, 60, 100, 300 }) |width| {
+        var f = try h.ui.begin(width, 120, 1);
+        try h.view.build(&f);
+        try f.end();
+        for (f.semantics.nodes.items) |n| if (n.role == .button or n.role == .text_input or n.role == .label) {
+            std.testing.expect(n.bounds.x >= 0 and n.bounds.x + n.bounds.w <= width) catch |e| {
+                std.debug.print("width {d}: {s} at {d}..{d}\n", .{ width, n.label, n.bounds.x, n.bounds.x + n.bounds.w });
+                return e;
+            };
+        };
+    }
+}
