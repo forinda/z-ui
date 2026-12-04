@@ -53,6 +53,12 @@ pub const Role = enum {
     slider,
     /// How far along a task is.
     progressbar,
+    /// A row of tabs; its children are `tab`s.
+    tab_list,
+    /// One tab: `checked` when it is the one shown.
+    tab,
+    /// A bar of status messages (a status bar).
+    status,
 };
 
 /// How a widget is, this frame.

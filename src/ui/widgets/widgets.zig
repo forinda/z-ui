@@ -28,6 +28,8 @@ const check_mod = @import("check.zig");
 const slider_mod = @import("slider.zig");
 const text_input_mod = @import("text_input.zig");
 const popup_mod = @import("popup.zig");
+const pane_mod = @import("pane.zig");
+const tabs_mod = @import("tabs.zig");
 
 pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
@@ -72,6 +74,15 @@ pub const endPopup = popup_mod.endPopup;
 pub const PopupOptions = popup_mod.Options;
 pub const place = popup_mod.place;
 pub const Side = popup_mod.Side;
+
+pub const split = pane_mod.split;
+pub const SplitOptions = pane_mod.SplitOptions;
+pub const panel = pane_mod.panel;
+pub const PanelOptions = pane_mod.PanelOptions;
+pub const statusBar = pane_mod.statusBar;
+
+pub const tabs = tabs_mod.tabs;
+pub const TabsOptions = tabs_mod.Options;
 
 test "golden: the basic widgets laid out together, dark and light" {
     const std = @import("std");
@@ -211,5 +222,34 @@ test "golden: a popup over what's built after it, dark and light" {
         const b = try t.render(&f);
         defer std.testing.allocator.free(b.pixels);
         if (k == 0) try golden.expectMatches(b, "widgets_popup_dark") else try golden.expectMatches(b, "widgets_popup_light");
+    }
+}
+
+test "golden: a workbench: split, panel, tabs, status bar, dark and light" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    const Rect = @import("../render/DrawList.zig").Rect;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]@import("../core/theme.zig").Theme{ .dark, .light }, 0..) |theme, k| {
+        t.ui.theme = theme;
+        var f = try t.frame(320, 180, 1);
+        var side: f32 = 0.3;
+        const sides = try split(&f, @src(), .{ .x = 0, .y = 0, .w = 320, .h = 156 }, .row, &side, .{ .min_a = 80 });
+        const files = try panel(&f, sides[0], .{ .title = "Files" });
+        try label(&f, .{ .x = files.x, .y = files.y, .w = files.w, .h = 20 }, "main.zig", .{ .color = f.theme.colors.text_muted });
+        try label(&f, .{ .x = files.x, .y = files.y + 20, .w = files.w, .h = 20 }, "Ui.zig", .{ .color = f.theme.colors.text_muted });
+        var tab: usize = 1;
+        const right = sides[1];
+        _ = try tabs(&f, @src(), .{ .x = right.x, .y = right.y, .w = right.w, .h = 32 }, &.{ "main.zig", "Ui.zig" }, &tab, .{});
+        try separator(&f, .{ .x = right.x, .y = right.y + 32, .w = right.w, .h = 1 }, .{});
+        const body: Rect = .{ .x = right.x + 8, .y = right.y + 40, .w = right.w - 16, .h = 100 };
+        try label(&f, body, "The editor goes here.", .{ .wrap = true });
+        try statusBar(&f, .{ .x = 0, .y = 156, .w = 320, .h = 24 }, &.{ "main", "UTF-8" }, &.{"Ln 1, Col 1"});
+        const b = try t.render(&f);
+        defer std.testing.allocator.free(b.pixels);
+        if (k == 0) try golden.expectMatches(b, "widgets_workbench_dark") else try golden.expectMatches(b, "widgets_workbench_light");
     }
 }
