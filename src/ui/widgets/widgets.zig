@@ -26,6 +26,7 @@ const separator_mod = @import("separator.zig");
 const button_mod = @import("button.zig");
 const check_mod = @import("check.zig");
 const slider_mod = @import("slider.zig");
+const text_input_mod = @import("text_input.zig");
 
 pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
@@ -60,6 +61,10 @@ pub const slider = slider_mod.slider;
 pub const SliderOptions = slider_mod.Options;
 pub const progress = slider_mod.progress;
 pub const ProgressOptions = slider_mod.ProgressOptions;
+
+pub const textInput = text_input_mod.textInput;
+pub const TextInputOptions = text_input_mod.Options;
+pub const TextInputResult = text_input_mod.Result;
 
 test "golden: the basic widgets laid out together, dark and light" {
     const std = @import("std");
@@ -141,4 +146,36 @@ fn controls(f: *@import("../core/Ui.zig").Frame) !void {
     var v: f32 = 4;
     _ = try slider(f, @src(), r(10, 124, 100, 20), "Volume", &v, 0, 10, .{});
     try progress(f, r(120, 130, 110, 8), 0.6, .{ .label = "Indexing" });
+}
+
+test "golden: text fields, dark and light: placeholder, a selection, disabled" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const gpa = std.testing.allocator;
+    var empty: std.ArrayList(u8) = .empty;
+    var some: std.ArrayList(u8) = .empty;
+    defer some.deinit(gpa);
+    try some.appendSlice(gpa, "Selected text");
+    var off: std.ArrayList(u8) = .empty;
+    defer off.deinit(gpa);
+    try off.appendSlice(gpa, "Disabled");
+    for ([_]@import("../core/theme.zig").Theme{ .dark, .light }, 0..) |theme, k| {
+        t.ui.theme = theme;
+        for (0..3) |frame| {
+            if (k == 0 and frame == 1) t_ui.click(&t.ui, 200, 55); // the second field, at its end
+            if (k == 0 and frame == 2) t_ui.keyWith(&t.ui, .left, .{ .ctrl = true, .shift = true });
+            var f = try t.frame(240, 120, 1);
+            _ = try textInput(&f, @src(), .{ .x = 10, .y = 10, .w = 220, .h = 30 }, gpa, &empty, .{ .placeholder = "Search" });
+            _ = try textInput(&f, @src(), .{ .x = 10, .y = 45, .w = 220, .h = 30 }, gpa, &some, .{});
+            _ = try textInput(&f, @src(), .{ .x = 10, .y = 80, .w = 220, .h = 30 }, gpa, &off, .{ .disabled = true });
+            if (frame < 2) continue;
+            const b = try t.render(&f);
+            defer gpa.free(b.pixels);
+            if (k == 0) try golden.expectMatches(b, "widgets_text_input_dark") else try golden.expectMatches(b, "widgets_text_input_light");
+        }
+    }
 }

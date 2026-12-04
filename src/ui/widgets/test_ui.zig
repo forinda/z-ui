@@ -75,3 +75,43 @@ pub fn click(ui: *Ui, x: f32, y: f32) void {
 pub fn key(ui: *Ui, k: Key) void {
     ui.addEvent(.{ .key = .{ .key = k, .code = 0, .pressed = true } });
 }
+
+/// Queues a key press with modifiers for the next frame.
+pub fn keyWith(ui: *Ui, k: Key, mods: @import("../platform/key.zig").Mods) void {
+    ui.addEvent(.{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = true } });
+}
+
+/// Queues typed text for the next frame.
+pub fn typeText(ui: *Ui, s: []const u8) void {
+    ui.addEvent(.{ .text = .init(s) });
+}
+
+/// A clipboard in memory: what was copied, and whether reading it is
+/// still under way (as another app's text is, read in the background).
+pub const FakeClipboard = struct {
+    text: std.ArrayList(u8) = .empty,
+    /// Reads return null (still reading) while set.
+    pending: bool = false,
+
+    pub fn deinit(c: *FakeClipboard) void {
+        c.text.deinit(testing.allocator);
+    }
+
+    /// The clipboard for `f`: set `f.clipboard` to it.
+    pub fn clipboard(c: *FakeClipboard) Ui.Clipboard {
+        const S = struct {
+            fn set(ptr: *anyopaque, s: []const u8) error{OutOfMemory}!Ui.Clipboard.Copied {
+                const fc: *FakeClipboard = @ptrCast(@alignCast(ptr));
+                fc.text.clearRetainingCapacity();
+                try fc.text.appendSlice(testing.allocator, s);
+                return .published;
+            }
+            fn read(ptr: *anyopaque, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+                const fc: *FakeClipboard = @ptrCast(@alignCast(ptr));
+                if (fc.pending) return null;
+                return try gpa.dupe(u8, fc.text.items);
+            }
+        };
+        return .{ .window = c, .set = S.set, .read = S.read };
+    }
+};

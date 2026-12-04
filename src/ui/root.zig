@@ -38,7 +38,7 @@ pub const Interaction = @import("core/input.zig").Interaction;
 /// Rows and columns of boxes: build nodes, `solve`, draw at `rect`.
 pub const layout = @import("core/layout.zig");
 /// Widgets: label, icon, image, separator, spacer, button, checkbox,
-/// switch, radio, slider, progress (`widgets/widgets.zig`).
+/// switch, radio, slider, progress, text input (`widgets/widgets.zig`).
 pub const widgets = @import("widgets/widgets.zig");
 /// The semantic tree: what each widget is, says, how it is and where;
 /// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
@@ -158,6 +158,7 @@ test {
     _ = @import("widgets/button.zig");
     _ = @import("widgets/check.zig");
     _ = @import("widgets/slider.zig");
+    _ = @import("widgets/text_input.zig");
     _ = @import("hash_map.zig");
     _ = @import("render/damage.zig");
 }
