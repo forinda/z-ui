@@ -25,13 +25,15 @@ apps, with everything from the window to the glyphs in one small codebase you ca
 Requires Zig 0.17, nothing else.
 
 ```sh
-zig build run    # run swala
-zig build test   # run the tests
+zig build run -- README.md   # run swala on a file
+zig build hello              # a first zui app (examples/hello.zig)
+zig build test               # run the tests
 ```
 
 ## Learn more
 
-Docs, design notes and how each layer works: **[forinda.github.io/z-ui-website](https://forinda.github.io/z-ui-website/)**.
+[Getting started](https://forinda.github.io/z-ui-website/guide/getting-started) writes a first app on zui. Docs, design
+notes and how each layer works: **[forinda.github.io/z-ui-website](https://forinda.github.io/z-ui-website/)**.
 Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License

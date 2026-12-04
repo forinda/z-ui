@@ -60,14 +60,33 @@ pub fn build(b: *std.Build) void {
     });
     b.step("docs", "Build zui's API reference into zig-out/docs").dependOn(&docs.step);
 
+    // Examples: small apps on zui, each `zig build <name>`; built and
+    // tested with everything else.
+    var examples: [example_names.len]*std.Build.Module = undefined;
+    for (example_names, &examples) |name, *m| {
+        m.* = b.createModule(.{
+            .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zui", .module = zui }},
+        });
+        const exe = b.addExecutable(.{ .name = name, .root_module = m.* });
+        b.installArtifact(exe);
+        const run_example = b.addRunArtifact(exe);
+        b.step(name, b.fmt("Run the {s} example", .{name})).dependOn(&run_example.step);
+    }
+
     const test_step = b.step("test", "Run tests");
-    for ([_]*std.Build.Module{ zui, editor.root_module }) |m| {
+    for ([_]*std.Build.Module{ zui, editor.root_module } ++ examples) |m| {
         const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));
         // Golden images are read and written relative to the repo root.
         run_tests.setCwd(b.path("."));
         test_step.dependOn(&run_tests.step);
     }
 }
+
+/// The apps in examples/, by file name.
+const example_names = [_][]const u8{"hello"};
 
 /// tree-sitter (vendor/tree-sitter, MIT): the one third-party dependency,
 /// for swala only (#251). zui never links it, nor libc. The runtime is
