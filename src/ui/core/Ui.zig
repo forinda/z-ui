@@ -141,7 +141,8 @@ pub const Frame = struct {
     /// For each of `events`, the widget it was routed to: for a scroll,
     /// the topmost scroll region under the pointer; for a left press,
     /// the widget pressed (so an app can take presses in order with keys
-    /// and text); none for others.
+    /// and text); for keys, text, preedits and pastes, the widget focused
+    /// when it came (a Tab in the frame moves the rest); none for others.
     /// Same length as `events`, or empty in frames built by hand.
     targets: []const Id = &.{},
     /// IDs of the widgets being built, innermost last (`pushId`).

@@ -102,7 +102,9 @@ pub const Input = struct {
     /// pointer at `pointer_before`, in `scale_before`) to last frame's
     /// regions, and fills `targets` (one per event) with the widget each
     /// goes to: for a scroll, the topmost scroll region under the
-    /// pointer; for a left press, the widget pressed; none for others.
+    /// pointer; for a left press, the widget pressed; for keys, text,
+    /// preedits and pastes, the widget focused when it came (a Tab moves
+    /// the rest); none for others.
     pub fn beginFrame(in: *Input, targets: []Id, events: []const Event, pointer_before: ?Event.Point, scale_before: f32, scale: f32) void {
         std.debug.assert(targets.len == events.len);
         std.mem.swap(std.ArrayList(Region), &in.regions, &in.next);
@@ -147,9 +149,15 @@ pub const Input = struct {
                 .pointer_leave => in.active = .none,
                 // Tab and Shift+Tab move focus; with Ctrl or Alt they are
                 // the app's.
-                .key => |k| if (k.key == .tab and k.pressed and !k.mods.ctrl and !k.mods.alt and !in.keepsTab()) {
-                    in.cycleFocus(k.mods.shift);
+                .key => |k| {
+                    target.* = in.focused;
+                    if (k.key == .tab and k.pressed and !k.mods.ctrl and !k.mods.alt and !in.keepsTab()) {
+                        in.cycleFocus(k.mods.shift);
+                    }
                 },
+                // To the widget focused when it came: a Tab before it in
+                // this frame has already moved focus.
+                .text, .preedit, .paste => target.* = in.focused,
                 else => {},
             }
         }
@@ -361,6 +369,24 @@ test "clicking focuses a focusable widget, elsewhere unfocuses; Tab cycles" {
     // Ctrl+Tab, Alt+Tab: the app's (switching tabs, windows), not focus.
     _ = try step(&in, arena.allocator(), &regions, &.{ tab(.{ .ctrl = true }), tab(.{ .alt = true }) }, null);
     try testing.expectEqual(testId(13), in.focused);
+}
+
+test "keys, text and preedits go to the widget focused when each came: a Tab moves the rest" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const regions = [_]Region{ focusable(11, 0), focusable(12, 20) };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(5, 5), release(5, 5) }, null);
+    const space: Event = .{ .key = .{ .key = .space, .code = 57, .pressed = true } };
+    const targets = try step(&in, arena.allocator(), &regions, &.{ space, .{ .text = .init(" ") }, plain_tab, .{ .text = .init("x") }, .{ .preedit = .init("k", 1) }, .paste }, null);
+    const a = testId(11);
+    const b = testId(12);
+    try testing.expectEqualSlices(Id, &.{ a, a, a, b, b, b }, targets);
+    // With nothing focused they go nowhere.
+    const none = try step(&in, arena.allocator(), &regions, &.{ press(90, 90), release(90, 90), space }, null);
+    try testing.expectEqual(Id.none, none[2]);
 }
 
 test "a widget that is no longer built loses focus and its hold" {

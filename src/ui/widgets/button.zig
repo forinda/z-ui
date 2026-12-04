@@ -68,7 +68,7 @@ fn base(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, text: []cons
     try f.add(.{ .rect = .{ .rect = rect, .color = bg, .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     const fg = if (opts.disabled) c.text_muted else if (opts.kind == .primary) c.on_accent else c.text;
-    return .{ !opts.disabled and common.activated(f, i), fg };
+    return .{ !opts.disabled and common.activated(f, id, i), fg };
 }
 
 /// A button's size for layout: its label with the theme's large spacing

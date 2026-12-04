@@ -39,10 +39,11 @@ pub const Options = struct {
 /// A box, ticked when `checked.*`, and `text` after it. Flips `checked`
 /// and returns true when clicked or Space is pressed.
 pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, checked: *bool, opts: Options) error{OutOfMemory}!bool {
-    const i = try route(f, f.id(src, opts.key), rect, opts);
-    const changed = !opts.disabled and common.toggled(f, i);
+    const id = f.id(src, opts.key);
+    const i = try route(f, id, rect, opts);
+    const changed = !opts.disabled and common.toggled(f, id, i);
     if (changed) checked.* = !checked.*;
-    try f.describe(.{ .id = if (opts.disabled) .none else f.id(src, opts.key), .role = .checkbox, .label = text, .bounds = rect, .disabled = opts.disabled, .checked = checked.* });
+    try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .checkbox, .label = text, .bounds = rect, .disabled = opts.disabled, .checked = checked.* });
     const box = markRect(f, rect, 1);
     const c = f.theme.colors;
     const radius = f.theme.radii.sm * f.scale;
@@ -72,7 +73,7 @@ pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
 pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const changed = !opts.disabled and common.toggled(f, i);
+    const changed = !opts.disabled and common.toggled(f, id, i);
     if (changed) on.* = !on.*;
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .@"switch", .label = text, .bounds = rect, .disabled = opts.disabled, .checked = on.* });
     const track = markRect(f, rect, 1.8);
@@ -96,7 +97,7 @@ pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 pub fn radio(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, current: anytype, value: @TypeOf(current.*), opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const changed = !opts.disabled and common.toggled(f, i) and !std.meta.eql(current.*, value);
+    const changed = !opts.disabled and common.toggled(f, id, i) and !std.meta.eql(current.*, value);
     if (changed) current.* = value;
     const chosen = std.meta.eql(current.*, value);
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .radio, .label = text, .bounds = rect, .disabled = opts.disabled, .checked = chosen });
@@ -264,4 +265,41 @@ test "radios set the value they stand for; the chosen one is checked" {
     var f = try t.frame(200, 100, 1);
     _ = try choice(&f, 10, "Small", &size, .small);
     try testing.expect(!try choice(&f, 40, "Large", &size, .large));
+}
+
+test "Space held down flips a checkbox once, not on every repeat" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var on = false;
+    var f = try t.frame(200, 100, 1);
+    _ = try tick(&f, "A", &on, .{});
+    t_ui.key(&t.ui, .tab);
+    f = try t.frame(200, 100, 1);
+    _ = try tick(&f, "A", &on, .{});
+    for (0..3) |k| {
+        t.ui.addEvent(.{ .key = .{ .key = .space, .code = 0, .pressed = true, .repeat = k > 0 } });
+        f = try t.frame(200, 100, 1);
+        _ = try tick(&f, "A", &on, .{});
+        try testing.expect(on);
+    }
+}
+
+test "Space then Tab in one frame flips the box focused when Space came" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var a = false;
+    var b = false;
+    for (0..3) |frame| {
+        if (frame == 1) t_ui.key(&t.ui, .tab); // focuses the first
+        if (frame == 2) {
+            t_ui.key(&t.ui, .space);
+            t_ui.key(&t.ui, .tab);
+        }
+        var f = try t.frame(200, 100, 1);
+        _ = try checkbox(&f, @src(), .{ .x = 10, .y = 10, .w = 100, .h = 24 }, "A", &a, .{});
+        _ = try checkbox(&f, @src(), .{ .x = 10, .y = 40, .w = 100, .h = 24 }, "B", &b, .{});
+    }
+    try testing.expect(a and !b);
 }

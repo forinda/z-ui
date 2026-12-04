@@ -184,8 +184,8 @@ test "both presets keep controls readable: text on buttons, on hovered ones, on 
         try testing.expect(Theme.contrast(c.text, c.control) >= 4.5);
         try testing.expect(Theme.contrast(c.text, c.control_hover) >= 4.5);
         try testing.expect(Theme.contrast(c.on_accent, c.accent) >= 4.5);
-        // A switch's knob and a slider's thumb against the accent track.
-        try testing.expect(Theme.contrast(c.on_accent, c.accent) >= 3);
+        // A slider's thumb and fill against its track (non-text, 3:1).
+        try testing.expect(Theme.contrast(c.accent, c.control) >= 3);
     }
 }
 

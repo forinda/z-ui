@@ -37,8 +37,11 @@ pub const Options = struct {
 /// `text` names it for the semantic tree.
 pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, value: *f32, min: f32, max: f32, opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
-    const lo = @min(min, max);
-    const hi = @max(min, max);
+    // NaN or infinite bounds (or a range too wide for f32): empty, at 0.
+    const finite = std.math.isFinite(min) and std.math.isFinite(max) and std.math.isFinite(max - min);
+    const lo = if (finite) @min(min, max) else 0;
+    const hi = if (finite) @max(min, max) else 0;
+    const step: ?f32 = if (opts.step) |s| (if (s > 0 and std.math.isFinite(s)) s else null) else null;
     const i = if (opts.disabled) @import("../core/input.zig").Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
     const r = @round(f.theme.text.body * f.scale / 2);
     const x0 = rect.x + r;
@@ -54,22 +57,24 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     if (px) |x| {
         const t = if (travel > 0) std.math.clamp((x - x0) / travel, 0, 1) else 0;
         v = lo + t * (hi - lo);
-        if (opts.step) |s| v = snap(v, lo, hi, s);
+        if (step) |s| v = snap(v, lo, hi, s);
         moved = true;
     }
-    if (i.focused and !opts.disabled) {
-        const step = opts.step orelse (hi - lo) / 100;
-        for (f.events) |e| if (e == .key and e.key.pressed and !e.key.mods.ctrl and !e.key.mods.alt and !e.key.mods.super) {
+    if (!opts.disabled) {
+        const by = step orelse (hi - lo) / 100;
+        for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
+            const m = e.key.mods;
+            if (m.ctrl or m.alt or m.super) continue;
             v = switch (e.key.key) {
-                .right, .up => v + step,
-                .left, .down => v - step,
-                .page_up => v + 10 * step,
-                .page_down => v - 10 * step,
+                .right, .up => v + by,
+                .left, .down => v - by,
+                .page_up => v + 10 * by,
+                .page_down => v - 10 * by,
                 .home => lo,
                 .end => hi,
                 else => continue,
             };
-            v = clamp(v, lo, hi);
+            v = if (step) |s| snap(v, lo, hi, s) else clamp(v, lo, hi);
             moved = true;
         };
     }
@@ -96,10 +101,24 @@ fn clamp(v: f32, lo: f32, hi: f32) f32 {
     return if (std.math.isNan(v)) lo else std.math.clamp(v, lo, hi);
 }
 
-/// `v` at the nearest step from `lo`, within the range.
+/// `v` at the nearest step from `lo`, within the range. Worked out in
+/// f64 and rounded to the step's decimals, so 9 steps of 0.1 are 0.9,
+/// not 0.90000004.
 fn snap(v: f32, lo: f32, hi: f32, step: f32) f32 {
-    if (!(step > 0)) return v;
-    return clamp(lo + @round((v - lo) / step) * step, lo, hi);
+    const s: f64 = step;
+    const l: f64 = lo;
+    var x = l + @round((@as(f64, v) - l) / s) * s;
+    const scale = std.math.pow(f64, 10, @floatFromInt(decimals(s)));
+    x = @round(x * scale) / scale;
+    return clamp(@floatCast(x), lo, hi);
+}
+
+/// The decimals `step` has (0.25: 2), at most 6.
+fn decimals(step: f64) u8 {
+    var d: u8 = 0;
+    var x = step;
+    while (d < 6 and @abs(x - @round(x)) > 1e-6 * @max(1, @abs(x))) : (d += 1) x *= 10;
+    return d;
 }
 
 pub const ProgressOptions = struct {
@@ -251,4 +270,46 @@ test "a progress bar fills its fraction and says it in percent" {
         };
         try testing.expectApproxEqAbs(c[1], fill, 0.01);
     }
+}
+
+test "a slider with NaN or infinite bounds treats its range as empty: no panic, no NaN written" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const max = std.math.floatMax(f32);
+    for ([_][2]f32{ .{ nan, nan }, .{ -inf, inf }, .{ -max, max }, .{ 0, inf } }) |b| {
+        var v: f32 = 1;
+        for (0..2) |frame| {
+            if (frame == 1) t_ui.click(&t.ui, 50, 20);
+            var f = try t.frame(200, 100, 1);
+            _ = try slider(&f, @src(), at, "Odd", &v, b[0], b[1], .{});
+        }
+        try testing.expect(std.math.isFinite(v));
+    }
+}
+
+fn tenths(f: *Ui.Frame, v: *f32) !bool {
+    return slider(f, @src(), at, "Ten", v, 0, 1, .{ .step = 0.1 });
+}
+
+test "with a step, keys land on the steps from min, without drift" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: f32 = 0.3;
+    var f = try t.frame(200, 100, 1);
+    _ = try tenths(&f, &v);
+    t_ui.key(&t.ui, .tab);
+    f = try t.frame(200, 100, 1);
+    _ = try tenths(&f, &v);
+    v = 0.33; // off the steps: the next key puts it on one
+    for (0..6) |_| {
+        t_ui.key(&t.ui, .right);
+        f = try t.frame(200, 100, 1);
+        _ = try tenths(&f, &v);
+    }
+    try testing.expectEqual(@as(f32, 0.9), v);
+    try testing.expectEqualStrings("0.9", f.semantics.nodes.items[0].value);
 }

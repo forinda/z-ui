@@ -10,14 +10,23 @@ const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const Interaction = @import("../core/input.zig").Interaction;
 const Key = @import("../platform/key.zig").Key;
+const Id = @import("../core/id.zig").Id;
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
 
-/// Whether one of `keys` went down (or repeated) this frame while the
-/// widget is focused, with no Ctrl, Alt or Super held.
-pub fn keyPressed(f: *const Ui.Frame, i: Interaction, keys: []const Key) bool {
-    if (!i.focused) return false;
-    for (f.events) |e| if (e == .key and e.key.pressed) {
+/// Whether event `k` of the frame was sent to widget `id`: it was
+/// focused when the event came (`Frame.targets`). In a frame built by
+/// hand, without targets, whether the widget is focused now (`i`).
+pub fn sentTo(f: *const Ui.Frame, k: usize, id: Id, i: Interaction) bool {
+    if (f.targets.len != f.events.len) return i.focused;
+    return id != .none and f.targets[k] == id;
+}
+
+/// Whether one of `keys` went down this frame, sent to `id` (`sentTo`),
+/// with no Ctrl, Alt or Super held. Repeats of a held key count only
+/// with `repeat`.
+pub fn keyPressed(f: *const Ui.Frame, id: Id, i: Interaction, keys: []const Key, repeat: bool) bool {
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and (repeat or !e.key.repeat) and sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
         for (keys) |k| if (e.key.key == k) return true;
@@ -25,14 +34,16 @@ pub fn keyPressed(f: *const Ui.Frame, i: Interaction, keys: []const Key) bool {
     return false;
 }
 
-/// Clicked, or Space or Enter while focused (WAI-ARIA's button keys).
-pub fn activated(f: *const Ui.Frame, i: Interaction) bool {
-    return i.clicked or keyPressed(f, i, &.{ .space, .enter });
+/// Clicked, or Space or Enter while focused (WAI-ARIA's button keys),
+/// once per press: holding the key doesn't repeat it.
+pub fn activated(f: *const Ui.Frame, id: Id, i: Interaction) bool {
+    return i.clicked or keyPressed(f, id, i, &.{ .space, .enter }, false);
 }
 
-/// Clicked, or Space while focused (a checkbox's, a switch's keys).
-pub fn toggled(f: *const Ui.Frame, i: Interaction) bool {
-    return i.clicked or keyPressed(f, i, &.{.space});
+/// Clicked, or Space while focused (a checkbox's, a switch's keys), once
+/// per press.
+pub fn toggled(f: *const Ui.Frame, id: Id, i: Interaction) bool {
+    return i.clicked or keyPressed(f, id, i, &.{.space}, false);
 }
 
 /// Draws the focus ring: the accent, 2 logical pixels wide, just outside
