@@ -128,4 +128,11 @@ test {
     _ = @import("Editor.zig");
     _ = @import("Document.zig");
     _ = @import("keymap.zig");
+    _ = @import("regex/class.zig");
+    _ = @import("regex/syntax.zig");
+    _ = @import("regex/compile.zig");
+    _ = @import("regex/input.zig");
+    _ = @import("regex/pike.zig");
+    _ = @import("regex/literals.zig");
+    _ = @import("regex/Regex.zig");
 }
