@@ -41,7 +41,7 @@ pub const SplitOptions = struct {
 /// Splits `rect` into two panes, side by side (`.row`) or stacked
 /// (`.column`), the first taking `fraction` of the room, with a divider
 /// between them; returns the panes' rects (whole pixels).
-pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, dir: Dir, fraction: *f32, opts: SplitOptions) error{OutOfMemory}![2]Rect {
+pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, dir: Dir, fraction: *f32, opts: SplitOptions) (error{OutOfMemory} || @import("../core/store.zig").Store.Error)![2]Rect {
     const id = f.id(src, opts.key);
     const row = dir == .row;
     const line = @max(1, @round(f.scale));
@@ -63,9 +63,17 @@ pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
         .{ .x = rect.x, .y = start + old - grab, .w = rect.w, .h = line + 2 * grab };
     const i = try f.interact(id, handle, .{ .click = true, .focus = true });
     if (i.hovered or i.active) f.cursor = if (row) .ew_resize else .ns_resize;
+    // Where on the handle it was grabbed, from the line's start: the
+    // line keeps that distance from the pointer, so a press alone
+    // doesn't move it.
+    const offset = try f.state(f32, id);
+    if (i.pressed) offset.* = (if (row) i.pressed_at.x else i.pressed_at.y) - start - old;
     if (i.active) if (f.pointer) |p| {
-        want = (if (row) p.x else p.y) - start - line / 2;
-        moved = true;
+        const to = (if (row) p.x else p.y) - start - offset.*;
+        if (@round(within(to, lo, hi)) != old) {
+            want = to;
+            moved = true;
+        }
     };
     const step = 16 * f.scale;
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
@@ -155,13 +163,10 @@ pub fn statusBar(f: *Ui.Frame, rect: Rect, left: []const []const u8, right: []co
     const pad = @round(f.theme.spacing.md * f.scale);
     const gap = @round(f.theme.spacing.lg * f.scale);
     const opts: label.Options = .{ .size = f.theme.text.small, .color = c.text_muted };
-    var x = rect.x + pad;
-    for (left) |item| {
-        const w = @ceil(measure.width(f.faces, item, size));
-        try label.draw(f, .{ .x = x, .y = rect.y, .w = w, .h = rect.h }, item, opts);
-        x += w + gap;
-    }
-    x = rect.x + rect.w - pad;
+    try f.add(.{ .push_clip = rect });
+    // The end's items first (the cursor's place matters more than the
+    // branch); the start's get the room left, the last one cut short.
+    var x = rect.x + rect.w - pad;
     var k = right.len;
     while (k > 0) {
         k -= 1;
@@ -170,6 +175,16 @@ pub fn statusBar(f: *Ui.Frame, rect: Rect, left: []const []const u8, right: []co
         try label.draw(f, .{ .x = x, .y = rect.y, .w = w, .h = rect.h }, right[k], opts);
         x -= gap;
     }
+    const end = x;
+    x = rect.x + pad;
+    for (left) |item| {
+        const room = end - x;
+        if (room <= 0) break;
+        const w = @min(@ceil(measure.width(f.faces, item, size)), room);
+        try label.draw(f, .{ .x = x, .y = rect.y, .w = w, .h = rect.h }, item, opts);
+        x += w + gap;
+    }
+    try f.add(.pop_clip);
 }
 
 const testing = std.testing;
@@ -220,7 +235,7 @@ test "dragging the divider moves it with the pointer, each pane kept to its mini
     t.ui.addEvent(.{ .pointer_motion = .{ .x = 140, .y = 50 } });
     f = try t.frame(200, 100, 1);
     var p = try sides(&f, &fr, .{ .min_a = 30, .min_b = 40 });
-    try testing.expectEqual(140, p[0].w);
+    try testing.expectEqual(138, p[0].w); // pressed 2 px right of the line: it stays 2 px left of the pointer
     t.ui.addEvent(.{ .pointer_motion = .{ .x = 199, .y = 50 } });
     f = try t.frame(200, 100, 1);
     p = try sides(&f, &fr, .{ .min_a = 30, .min_b = 40 });
@@ -303,4 +318,45 @@ test "a status bar puts its items at the start and the end, in small muted text"
     const n = f.semantics.nodes.items;
     try testing.expectEqual(.status, n[0].role);
     try testing.expectEqualStrings("main  UTF-8  Ln 1", n[0].label);
+}
+
+test "pressing the divider without moving leaves it, and its fraction, where they were" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fr: f32 = 0.5;
+    const wide: Rect = .{ .x = 0, .y = 0, .w = 400, .h = 200 };
+    for (0..3) |frame| {
+        if (frame == 1) {
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 194, .y = 50 } });
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 194, .y = 50 } });
+        }
+        if (frame == 2) t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 194, .y = 50 } });
+        var f = try t.frame(400, 200, 2);
+        const p = try split(&f, @src(), wide, .row, &fr, .{});
+        try testing.expectEqual(199, p[0].w);
+    }
+    try testing.expectEqual(0.5, fr);
+}
+
+test "a narrow status bar keeps its items inside it, the end's first" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    const bar: Rect = .{ .x = 0, .y = 76, .w = 80, .h = 24 };
+    try statusBar(&f, bar, &.{ "main", "UTF-8", "LF" }, &.{"Ln 12"});
+    const end_x = bar.w - 8 - @ceil(measure.width(&t.faces, "Ln 12", 12)); // where "Ln 12" starts
+    var right_seen = false;
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        try testing.expect(c.glyph.x < bar.x + bar.w);
+        if (c.glyph.x >= end_x - 0.5) right_seen = true;
+    };
+    try testing.expect(right_seen);
+    // The left items end before it, cut short.
+    var left_end: f32 = 0;
+    for (f.list.commands.items) |c| if (c == .glyph and c.glyph.x < end_x - 0.5) {
+        left_end = @max(left_end, c.glyph.x + 6);
+    };
+    try testing.expect(left_end <= end_x);
 }

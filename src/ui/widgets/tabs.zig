@@ -64,8 +64,12 @@ pub fn tabs(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, 
     var x = rect.x;
     for (labels, rects, 0..) |text, *r, k| {
         const w = @ceil((if (f.faces.len > 0) measure.width(f.faces, text, size) else 0) + 2 * pad);
-        r.* = .{ .x = x, .y = rect.y, .w = w, .h = rect.h };
+        // What shows of it: tabs past the strip's end are cut off.
+        const x0 = @min(x, rect.x + rect.w);
+        const x1 = @min(x + w, rect.x + rect.w);
+        r.* = .{ .x = x0, .y = rect.y, .w = @max(0, x1 - x0), .h = rect.h };
         x += w;
+        if (r.w <= 0) continue;
         const tab = try f.interact(f.id(src, k), r.*, .{ .click = true });
         if (tab.clicked) selected.* = k;
     }
@@ -196,5 +200,21 @@ test "tabs wider than their strip are clipped to it; a choice past the end is pu
     try testing.expect(t_ui.first(&f, .push_clip) != null);
     f = try t.frame(300, 100, 1);
     _ = try tabs(&f, @src(), strip, &.{}, &sel, .{});
+    try testing.expectEqual(0, sel);
+}
+
+test "tabs cut off by a narrow strip take no clicks past its end" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    const narrow: Rect = .{ .x = 0, .y = 0, .w = 90, .h = 30 };
+    for (0..2) |frame| {
+        if (frame == 1) t_ui.click(&t.ui, 150, 10); // where tab 2 would be
+        var f = try t.frame(300, 100, 1);
+        _ = try tabs(&f, @src(), narrow, &names, &sel, .{});
+        // Nodes say only what shows.
+        for (f.semantics.nodes.items[1..]) |n| try testing.expect(n.bounds.x + n.bounds.w <= narrow.w);
+    }
     try testing.expectEqual(0, sel);
 }
