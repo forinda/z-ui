@@ -53,7 +53,7 @@ pub const View = struct {
     // ponytail: an offset, not an anchor: an edit during a drag (another
     // author's) shifts what it points at.
     drag_from: ?usize = null,
-    /// The first caret, put by a click at the trailing edge of the
+    /// A caret, put by a click at the trailing edge of the
     /// cluster before it (`zui.hit.Place.trailing`): where the direction
     /// changes, one offset has two places on screen, and the caret shows
     /// on the edge clicked. Dropped by the next command, or an edit.
@@ -374,7 +374,7 @@ pub const View = struct {
             // right-to-left text and still be reordered with some.
             const laid = if (end - start > max_laid + 1)
                 null
-            else if (s0 == start and whole)
+            else if (s0 == start and whole and line.len <= max_laid)
                 try layOutIfRtl(f, v.faces, line, size, digit) // all of it read already
             else
                 try v.laidLine(f, start, size, digit);
@@ -512,6 +512,7 @@ pub const View = struct {
         const sel = try v.editor.selectionsOf(Buffer.local);
         if (mods.alt) {
             try v.run(.{ .add_cursor_at = .{ .at = at } });
+            v.keepEdge(place);
             v.drag_from = null;
         } else {
             const tail = if (mods.shift) v.editor.buffer.offset(sel.list.items[0].tail) else at;
@@ -690,7 +691,9 @@ pub const View = struct {
         const limit = start +| (max_laid + 2);
         const end = if (t.nextLineStartBefore(start, limit)) |n| n - 1 else if (limit >= t.len()) t.len() else return null;
         var text = try t.dupe(f.arena, start, end);
-        if (text.len > 0 and text[text.len - 1] == '\r') text.len -= 1;
+        // A '\r' before the '\n' ends the line with it (as `Lines.text`
+        // reads it); a lone one ending the file is text.
+        if (end < t.len() and text.len > 0 and text[text.len - 1] == '\r') text.len -= 1;
         if (text.len > max_laid) return null;
         return try layOutIfRtl(f, v.faces, text, size, column_w);
     }
@@ -1867,4 +1870,48 @@ test "a click on right-to-left text after a tab lands on the cluster drawn there
     h.click(h.atX(0, 4.8)); // bet's right half: before it
     try h.frame();
     try std.testing.expectEqual(.{ 4, 4 }, h.range(0));
+}
+
+test "a right-to-left line one byte past the layout limit is drawn and clicked by column alike" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    // 4097 bytes in a few clusters: read whole, too long to lay out.
+    try text.appendSlice(gpa, rtl_line ++ "a");
+    while (text.items.len < View.max_laid + 1) try text.appendSlice(gpa, "\u{301}");
+    try std.testing.expectEqual(View.max_laid + 1, text.items.len);
+    var h: Harness = undefined;
+    try h.init(text.items);
+    defer h.deinit();
+    h.click(h.atX(0, 3.2));
+    try h.frame();
+    var buf: [8]zui.DrawList.Rect = undefined;
+    const f = try h.built();
+    const carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(@round(h.colX(3)), carets[0].x);
+}
+
+test "an Alt+click keeps the edge clicked for the cursor it adds" {
+    var h: Harness = undefined;
+    try h.init(rtl_line);
+    defer h.deinit();
+    h.w.inject(.{ .key = .{ .key = .alt_left, .code = 0, .pressed = true } });
+    h.click(h.atX(0, 3.2)); // gimel's left half: after it, on its left edge
+    h.w.inject(.{ .key = .{ .key = .alt_left, .code = 0, .pressed = false } });
+    try h.frame();
+    try std.testing.expectEqual(.{ 9, 9 }, h.range(1));
+    var buf: [8]zui.DrawList.Rect = undefined;
+    const f = try h.built();
+    const carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(2, carets.len);
+    try std.testing.expectEqual(@round(h.colX(3)), carets[1].x);
+}
+
+test "a lone carriage return ending the file stays on its right-to-left line" {
+    var h: Harness = undefined;
+    try h.init(rtl_line ++ "\r");
+    defer h.deinit();
+    h.click(h.atX(0, 20)); // past the line's end
+    try h.frame();
+    try std.testing.expectEqual(.{ rtl_line.len + 1, rtl_line.len + 1 }, h.range(0));
 }
