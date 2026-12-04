@@ -35,8 +35,10 @@ const Regex = @import("regex/Regex.zig");
 
 pub const ProjectPanel = struct {
     open: bool = false,
-    /// The query field takes the focus next frame.
+    /// The query field takes the focus next frame, its text selected.
     focus_query: bool = false,
+    /// The query changed from outside its field: search again.
+    refind: bool = false,
     query: std.ArrayList(u8) = .empty,
     /// Globs, space-separated; `!` in front leaves out.
     files: std.ArrayList(u8) = .empty,
@@ -83,6 +85,24 @@ pub const ProjectPanel = struct {
         p.query.deinit(gpa);
         p.files.deinit(gpa);
         p.with.deinit(gpa);
+    }
+
+    /// Opens the panel with the query's text selected (typing replaces
+    /// it), or `editor`'s selection as the query when that's one line.
+    pub fn show(p: *ProjectPanel, gpa: std.mem.Allocator, editor: *@import("Editor.zig")) !void {
+        p.open = true;
+        p.focus_query = true;
+        const s = try editor.selectionsOf(@import("Buffer.zig").local);
+        const from, const to = s.range(&editor.buffer, 0);
+        if (to > from and to - from <= 1000) {
+            const text = try editor.buffer.text.dupe(gpa, from, to);
+            defer gpa.free(text);
+            if (std.mem.indexOfScalar(u8, text, '\n') == null) {
+                p.query.clearRetainingCapacity();
+                try p.query.appendSlice(gpa, text);
+                p.refind = true;
+            }
+        }
     }
 
     /// Closes the panel, stopping its search; the fields stay, and
@@ -196,6 +216,7 @@ pub const ProjectPanel = struct {
         const query_id = queryId(f);
         if (p.focus_query) {
             f.focus(query_id);
+            try w.textInputSelectAll(f, query_id);
             p.focus_query = false;
         }
 
@@ -228,7 +249,8 @@ pub const ProjectPanel = struct {
         const field_w = @max(0, rect.w - 4 * gap - 3 * (toggle_w + gap) - files_w);
         const row1 = rect.y + gap;
         // Opened again after a close: the fields' search runs again.
-        var again = p.search == null and p.query.items.len > 0 and !p.invalid and p.background != null;
+        var again = p.refind or (p.search == null and p.query.items.len > 0 and !p.invalid and p.background != null);
+        p.refind = false;
         const q = try w.textInput(f, query_src, .{ .x = rect.x + gap, .y = row1, .w = field_w, .h = ch }, gpa, &p.query, .{ .placeholder = "Search the project", .label = "search the project" });
         if (q.changed) again = true;
         var x = rect.x + gap + field_w + gap;

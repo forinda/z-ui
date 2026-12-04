@@ -236,7 +236,8 @@ pub const View = struct {
             },
             .open_project_search => {
                 v.palette_open = false;
-                v.project.open = true;
+                try v.project.show(v.editor.gpa, v.editor);
+                // What's typed after the shortcut goes to the query.
                 f.focusAfter(ProjectPanel.queryId(f), ei);
             },
             .open_palette => {
@@ -2892,7 +2893,7 @@ test "Ctrl+Shift+F searches the project; Enter opens the selected match" {
     try h.frame();
     try std.testing.expect(!h.view.project.open);
     try std.testing.expectEqual(null, h.view.project.search); // stopped
-    try std.testing.expectEqualStrings("cat", h.view.project.query.items); // kept for next time
+    try std.testing.expectEqualStrings("678", h.view.project.query.items); // reopened on the selected match: it's the query
 }
 
 test "search_project and project_results: the same search for agents, as JSON" {
@@ -3078,4 +3079,29 @@ test "search_project with arguments it doesn't take changes nothing" {
     try std.testing.expectError(error.BadArguments, run(&h.view, a, Buffer.local, "search_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"q\", \"regex\": true, \"colour\": 1}", .{})));
     try std.testing.expect(!h.view.project.regex);
     try std.testing.expectEqual(0, h.view.project.query.items.len);
+}
+
+test "Ctrl+Shift+F again: a one-line selection is the query, else the old query is selected" {
+    var h: Harness = undefined;
+    try h.init("0123456789");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    h.key(.escape, .{});
+    try h.frame();
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("dog") });
+    try h.frame();
+    try std.testing.expectEqualStrings("dog", h.view.project.query.items); // typed over, not after
+    h.key(.escape, .{});
+    try h.frame();
+    h.key(.right, .{ .shift = true });
+    h.key(.right, .{ .shift = true });
+    h.key(.f, .{ .ctrl = true, .shift = true });
+    try h.frame();
+    try std.testing.expectEqualStrings("01", h.view.project.query.items);
 }
