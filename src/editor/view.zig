@@ -192,6 +192,10 @@ pub const View = struct {
         v.marks_len = 0;
         v.marks_ops = 0;
         v.walked = 0;
+        // A Ctrl+V still being read was for the editor shown before.
+        v.paste_wanted = false;
+        // An open find bar's query applies to this editor too.
+        v.find_bar.refind = true;
     }
 
     pub fn deinit(v: *View) void {
@@ -2896,6 +2900,26 @@ test "Ctrl+Shift+F searches the project; Enter opens the selected match" {
     try std.testing.expectEqualStrings("678", h.view.project.query.items); // reopened on the selected match: it's the query
 }
 
+test "a folder in the files field (src/) searches the files under it" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"cat\", \"files\": \"src/\"}", .{});
+    _ = try @import("commands.zig").run(&h.view, a, Buffer.local, "search_project", args);
+    try ProjectFixture.settle(&h);
+    const json = (try @import("commands.zig").run(&h.view, a, Buffer.local, "project_results", null)).?;
+    const r = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    const ms = r.object.get("matches").?.array.items;
+    try std.testing.expectEqual(1, ms.len);
+    try std.testing.expectEqualStrings("src/b.zig", ms[0].object.get("path").?.string);
+}
+
 test "search_project and project_results: the same search for agents, as JSON" {
     var h: Harness = undefined;
     try h.init("x");
@@ -2936,6 +2960,38 @@ test "show puts another editor in the view: its text, its selections" {
     h.w.inject(.{ .text = .init("x") });
     try h.frame();
     try expectContents(&h, "xsecond");
+}
+
+test "an open find bar searches the editor show puts in the view" {
+    var h: Harness = undefined;
+    try h.init("cat dog");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    try std.testing.expectEqualStrings("1 of 1", nodeNamed(&h.ui, "matches").?.value);
+    var other = try Editor.init(std.testing.allocator, "cat cat cat");
+    defer other.deinit();
+    try h.view.show(&other, null, null);
+    try h.frame();
+    try std.testing.expectEqualStrings("1 of 3", nodeNamed(&h.ui, "matches").?.value);
+}
+
+test "a paste still being read when another editor is shown goes nowhere" {
+    var h: Harness = undefined;
+    try h.init("ab");
+    defer h.deinit();
+    _ = try h.w.setClipboard("XY");
+    h.w.holdPaste();
+    h.key(.v, .{ .ctrl = true });
+    try h.frame();
+    var other = try Editor.init(std.testing.allocator, "other");
+    defer other.deinit();
+    try h.view.show(&other, null, null);
+    h.w.releasePaste();
+    try h.frame();
+    try expectContents(&h, "other");
 }
 
 test "Ctrl+Alt+Enter in the panel replaces every match it lists; each row previews its change first" {

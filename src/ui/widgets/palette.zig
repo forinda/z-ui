@@ -108,7 +108,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
             .up => move -= 1,
             .page_down => move += page,
             .page_up => move -= page,
-            .enter => enter = !e.key.repeat,
+            .enter => enter = enter or !e.key.repeat, // a repeat after a press keeps it
             else => {},
         }
     };
@@ -354,4 +354,15 @@ test "no matches: Enter chooses nothing" {
     try x.frame();
     try testing.expectEqual(null, x.chosen);
     try testing.expect(x.open);
+}
+
+test "Enter pressed, then held to repeat, in one frame: the press chooses" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    t_ui.key(&x.t.ui, .enter);
+    x.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .repeat = true } });
+    try x.frame();
+    try testing.expectEqual(0, x.chosen.?);
 }

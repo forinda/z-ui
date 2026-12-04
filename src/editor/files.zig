@@ -109,13 +109,7 @@ pub const Files = struct {
         errdefer fs.gpa.destroy(o);
         o.doc = try Document.openCounted(fs.gpa, fs.io, fs.dir, path, fs.wake);
         errdefer o.doc.deinit();
-        o.real = if (fs.dir.realPathFileAlloc(fs.io, path, fs.gpa)) |r| real: {
-            defer fs.gpa.free(r); // with its sentinel
-            break :real try fs.gpa.dupe(u8, r);
-        } else |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => try fs.gpa.dupe(u8, path), // opened, so there; kept as written
-        };
+        o.real = try fs.gpa.dupe(u8, o.doc.target); // resolved when opened
         errdefer fs.gpa.free(o.real);
         // Find (Ctrl+F) searches on a worker thread, waking the frame loop
         // as matches come in.
@@ -156,12 +150,22 @@ pub const Files = struct {
     }
 };
 
-/// `path` relative to the folder `base` (both real paths); null when
-/// it isn't under it.
+/// `path` relative to the folder `base` (both real paths, with the
+/// platform's separators: `\` on Windows too); null when it isn't
+/// under it.
 fn under(base: []const u8, path: []const u8) ?[]const u8 {
-    const b = std.mem.trimEnd(u8, base, "/");
-    if (path.len > b.len and std.mem.startsWith(u8, path, b) and path[b.len] == '/') return path[b.len + 1 ..];
+    var b = base;
+    while (b.len > 0 and std.fs.path.isSep(b[b.len - 1])) b.len -= 1;
+    if (path.len > b.len and std.mem.startsWith(u8, path, b) and std.fs.path.isSep(path[b.len])) return path[b.len + 1 ..];
     return null;
+}
+
+test "a path under a folder, at the platform's separators" {
+    const s = std.fs.path.sep_str;
+    try testing.expectEqualStrings("x" ++ s ++ "y.txt", under(s ++ "a" ++ s ++ "b", s ++ "a" ++ s ++ "b" ++ s ++ "x" ++ s ++ "y.txt").?);
+    try testing.expectEqualStrings("y.txt", under(s ++ "a" ++ s ++ "b" ++ s, s ++ "a" ++ s ++ "b" ++ s ++ "y.txt").?);
+    try testing.expectEqual(null, under(s ++ "a" ++ s ++ "b", s ++ "a" ++ s ++ "bc" ++ s ++ "y.txt"));
+    try testing.expectEqual(null, under(s ++ "a" ++ s ++ "b", s ++ "a" ++ s ++ "b"));
 }
 
 const testing = std.testing;

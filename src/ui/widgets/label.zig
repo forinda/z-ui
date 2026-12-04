@@ -80,7 +80,8 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
         var r = try f.textRun(f.faces, shown, size, dir);
         // Wrapped lines fit already: one measured a little wider here has
         // lost the kerning with the next line's first glyph, not a glyph.
-        if (!opts.wrap and r.width > rect.w + 0.01) r = try truncated(f, r, shown, size, rect.w, dir);
+        const cut = !opts.wrap and r.width > rect.w + 0.01;
+        if (cut) r = try truncated(f, r, shown, size, rect.w, dir);
         const left = rect.x;
         const right = rect.x + rect.w - r.width;
         const x = switch (opts.@"align") {
@@ -91,7 +92,7 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
         const baseline = @round(top + baseline_in_line);
         if (opts.highlight.len > 0 and lines.len == 1) {
             // Cut with an ellipsis: only what's kept is highlighted.
-            const kept: u32 = if (r.len < shown.len) r.len -| @as(u32, ellipsis.len) else r.len;
+            const kept: u32 = if (cut) r.len -| @as(u32, ellipsis.len) else r.len;
             var ranges = try f.arena.alloc(text_run.Colored, opts.highlight.len);
             var n: usize = 0;
             for (opts.highlight) |h| if (h.start < kept) {
@@ -393,5 +394,25 @@ test "highlighted bytes draw in their color, the rest in the label's" {
     };
     try std.testing.expectEqual(2, lit);
     try std.testing.expectEqual(7, other);
+    try f.end();
+}
+
+test "cut to as many bytes as it had, ellipsis and all: the ellipsis isn't highlighted" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 40, 1);
+    const accent = f.theme.colors.accent;
+    // "WWWW" (4 bytes) fits only as "W…" (4 bytes too).
+    const size = f.theme.text.body;
+    const w = measure.width(f.faces, "W", size) + measure.width(f.faces, ellipsis, size) + 0.5;
+    try label(&f, .{ .x = 0, .y = 0, .w = w, .h = 40 }, "WWWW", .{ .highlight = &.{.{ .start = 1, .end = 2, .color = accent }} });
+    var lit: usize = 0;
+    var other: usize = 0;
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        if (std.meta.eql(c.glyph.color, accent)) lit += 1 else other += 1;
+    };
+    try std.testing.expectEqual(0, lit);
+    try std.testing.expectEqual(2, other);
     try f.end();
 }

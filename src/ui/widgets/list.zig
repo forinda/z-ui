@@ -36,6 +36,8 @@ const Store = @import("../core/store.zig").Store;
 const Rect = @import("../render/DrawList.zig").Rect;
 const common = @import("common.zig");
 
+/// How a list is built: which one, what it holds, its rows' height,
+/// and whether it's a tree.
 pub const Options = struct {
     /// Tells apart lists built by the same call (in a loop).
     key: u64 = 0,
@@ -213,7 +215,10 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
 
     var result: Result = .{};
     var press: @FieldType(List, "press") = null;
-    var moved = false;
+    // A selection the caller moved since last frame (keys in a field
+    // above, a folder folded) is brought into view, as keys here do.
+    const seen = try f.state(?usize, Id.of(id, @src(), 1));
+    var moved = seen.* != null and seen.*.? != selected.*;
     // On the press, as list boxes do: where it went down is known only then.
     if (i.pressed and count > 0) {
         const k = index(@floor((@as(f64, i.pressed_at.y - rect.y) + scroll.y) / row_h), count);
@@ -256,7 +261,8 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         if (y + row_h > scroll.y + rect.h) scroll.y = y + row_h - rect.h;
         scroll.y = std.math.clamp(scroll.y, 0, @max(0, bounds.content_h - rect.h));
     }
-    result.changed = selected.* != old and count > 0;
+    result.changed = selected.* != old;
+    seen.* = selected.*;
 
     // ponytail: past 2^53 / row_h rows an f64 offset can't name every
     // row; scrolling there moves in steps of several rows.
@@ -530,4 +536,31 @@ test "rows don't light up under the pointer when something covers the list" {
         for (f.list.commands.items) |c| if (c == .rect and c.rect.rect.y == 2 * test_row_h and std.meta.eql(c.rect.color, control)) return error.TestRowLit;
         try f.end();
     }
+}
+
+test "a selection moved by the caller (a field's keys, a tree folding) is brought into view" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame(1000, .{});
+    x.sel = 500;
+    try x.frame(1000, .{});
+    try testing.expect(std.mem.indexOfScalar(usize, x.built.items, 500) != null);
+    // The wheel still scrolls away from it: only a change brings it back.
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 50 } });
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 200, .source = .finger } });
+    try x.frame(1000, .{});
+    try testing.expect(std.mem.indexOfScalar(usize, x.built.items, 500) == null);
+}
+
+test "a selection pulled back because the list emptied is a change" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.sel = 7;
+    try x.frame(10, .{});
+    try x.frame(0, .{});
+    try testing.expectEqual(0, x.sel);
+    try testing.expect(x.result.changed);
+    try testing.expectEqual(null, x.result.activated);
 }

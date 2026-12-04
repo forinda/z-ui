@@ -356,12 +356,22 @@ pub const Keymap = struct {
                 .save => std.mem.eql(u8, name, "save"),
                 else => false,
             };
-            if (!bound) continue;
+            if (!bound or km.shadowed(b.strokes.slice())) continue;
             var w: std.Io.Writer = .fixed(buf);
             for (b.strokes.slice(), 0..) |st, i| writeStroke(&w, st, i > 0) catch return null;
             return w.buffered();
         }
         return null;
+    }
+
+    /// Whether a longer binding starts with `strokes`: they then wait for
+    /// it (`follow`), so a binding of them alone never runs.
+    fn shadowed(km: *const Keymap, strokes: []const Stroke) bool {
+        for (km.bindings.items) |o| {
+            const os = o.strokes.slice();
+            if (os.len > strokes.len and sameStrokes(os[0..strokes.len], strokes)) return true;
+        }
+        return false;
     }
 
     /// Forgets the chord being typed (the window lost focus).
@@ -731,4 +741,7 @@ test "a command's shortcut, as the palette shows it; none when unbound" {
     try testing.expectEqualStrings("Ctrl+K Ctrl+U", km.shortcut(&buf, "undo").?);
     var small: [4]u8 = undefined;
     try testing.expectEqual(null, km.shortcut(&small, "redo")); // doesn't fit
+    // A longer chord starting with Ctrl+Shift+Z makes it wait: not shown.
+    try km.bind("ctrl+shift+z x", .{ .command = .{ .undo = .{} } });
+    try testing.expectEqualStrings("Ctrl+Y", km.shortcut(&buf, "redo").?);
 }

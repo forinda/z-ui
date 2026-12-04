@@ -18,6 +18,7 @@ const Regex = @import("../regex/Regex.zig");
 const find = @import("../find.zig");
 const Buffer = @import("../Buffer.zig");
 const Files = @import("../files.zig").Files;
+const Document = @import("../Document.zig");
 const search = @import("search.zig");
 
 pub const Outcome = struct {
@@ -68,8 +69,9 @@ pub fn apply(arena: std.mem.Allocator, fs: *Files, root: []const u8, re: *const 
 fn current(fs: *Files, path: []const u8, version: search.Version) ?*Files.Open {
     if (fs.find(path)) |o| return switch (version) {
         .buffer => |ops| if (o.doc.editor.buffer.log.items.len == ops) o else null,
-        // Opened since the search: as read now, if the file is as then.
-        .disk => |d| if (!o.doc.modified() and std.meta.eql(o.doc.disk, d)) o else null,
+        // Opened since the search: as read now, if the file is as then,
+        // both when it was opened and now (its save would be refused).
+        .disk => |d| if (!o.doc.modified() and std.meta.eql(o.doc.disk, d) and stillOnDisk(o, d)) o else null,
     };
     const d = switch (version) {
         .disk => |d| d,
@@ -80,6 +82,12 @@ fn current(fs: *Files, path: []const u8, version: search.Version) ?*Files.Open {
         return null;
     };
     return if (std.meta.eql(o.doc.disk, d)) o else null;
+}
+
+/// Whether `o`'s file is still `d` on disk.
+fn stillOnDisk(o: *const Files.Open, d: Document.Disk) bool {
+    const stat = o.doc.dir.statFile(o.doc.io, o.doc.target, .{}) catch return false;
+    return std.meta.eql(Document.Disk.of(stat), d);
 }
 
 /// Replaces the regex's matches in `e` that are among `matches` (by
@@ -259,4 +267,18 @@ test "a file open by its absolute path is the same file: searched as its buffer,
     try testing.expectEqual(1, f.fs.list.items.len); // not opened twice
     const t = try a.doc.editor.text(f.arena.allocator());
     try testing.expectEqualStrings("a dog\n", t);
+}
+
+test "a file opened after the search, then changed on disk, is refused" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write("a.txt", "cat\n");
+    try f.searchFor(.{ .query = .{ .pattern = "cat" } });
+    const a = try f.open("a.txt"); // as the search read it
+    try f.write("a.txt", "cat, then changed\n");
+    const o = try f.apply("dog");
+    try testing.expectEqual(0, o.files);
+    try testing.expectEqualStrings("a.txt", o.refused[0]);
+    try testing.expect(!a.doc.modified()); // its buffer left alone too
 }

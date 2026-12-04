@@ -179,7 +179,8 @@ pub const Bench = struct {
         // Lines counted (a background thread), so their index is in.
         try waitCounted(b.io, &doc.editor.buffer.text);
         var one = [_]f64{@floatFromInt(counting.in_use)};
-        try b.record(opened, "heap", "bytes", &one);
+        if (b.wants(opened)) try b.record(opened, "heap", "bytes", &one);
+        if (!b.wants(edited)) return;
         // 1000 one-character edits spread over the text.
         var at: usize = 0;
         const step = @max(1, size / 1000);
@@ -226,8 +227,10 @@ pub const Bench = struct {
     }
 
     fn projectSearch(b: *Bench) !void {
-        if (!b.wants("project_search")) return;
         const files: usize, const each: usize = if (b.scale == .tiny) .{ 20, 4 << 10 } else .{ 5000, 20 << 10 };
+        var name_buf: [64]u8 = undefined;
+        const result = try std.fmt.bufPrint(&name_buf, "project_search_{d}_files", .{files});
+        if (!b.wants(result)) return;
         const name = try b.tree(files, each);
         const root = try std.fs.path.join(b.gpa, &.{ b.dir_path, name });
         defer b.gpa.free(root);
@@ -249,8 +252,7 @@ pub const Bench = struct {
             if (got.items.len != files) return error.SearchedTheWrongTree;
             got.clearRetainingCapacity();
         }
-        var name_buf: [64]u8 = undefined;
-        try b.record(try std.fmt.bufPrint(&name_buf, "project_search_{d}_files", .{files}), "done", "ms", samples);
+        try b.record(result, "done", "ms", samples);
     }
 
     fn highlightEdit(b: *Bench) !void {
@@ -546,4 +548,24 @@ test "a filter keeps only the benchmarks it names" {
     defer b.deinit();
     try b.all();
     try testing.expectEqual(2, b.count);
+}
+
+test "every result a filter lets through has its name in it, the full names included" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir_path = tmpPath(&tmp);
+    for ([_][]const u8{ "memory_open_", "memory_edited_", "project_search_20_files" }) |filter| {
+        var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer buf.deinit();
+        var b: Bench = .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .dir_path = &dir_path, .scale = .tiny, .samples = 3, .warmup = 0, .out = &buf.writer, .filter = filter };
+        defer b.deinit();
+        try b.all();
+        try testing.expect(b.count > 0);
+        var lines = std.mem.tokenizeScalar(u8, buf.written(), '\n');
+        while (lines.next()) |line| {
+            const r = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+            defer r.deinit();
+            try testing.expect(std.mem.indexOf(u8, r.value.object.get("name").?.string, filter) != null);
+        }
+    }
 }

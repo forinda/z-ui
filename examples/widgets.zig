@@ -28,7 +28,8 @@ const App = struct {
     menu_open: bool = false,
     picked: []const u8 = "nothing yet",
     clicks: u32 = 0,
-    /// The Files tab: which folders are open, which row is selected.
+    /// The Files tab: which folders are open, which entry of `files` is
+    /// selected (an entry, not a row: rows move as folders open and close).
     open: [files.len]bool = .{ true, true, false, false, false, false, false },
     file: usize = 0,
 
@@ -124,6 +125,16 @@ fn isFolder(k: usize) bool {
     return k + 1 < files.len and files[k + 1].depth > files[k].depth;
 }
 
+/// The row showing entry `k`: its own, or, inside a closed folder, that
+/// folder's (the last row shown before it).
+fn rowOf(rows: []const usize, k: usize) usize {
+    var at: usize = 0;
+    for (rows, 0..) |r, i| if (r <= k) {
+        at = i;
+    };
+    return at;
+}
+
 /// The entries shown: those whose folders are all open, in order.
 fn shown(app: *const App, out: *[files.len]usize) []usize {
     var n: usize = 0;
@@ -144,20 +155,22 @@ fn tree(app: *App, f: *zui.Ui.Frame, body: zui.DrawList.Rect, status_h: f32) !vo
     const w = zui.widgets;
     var buf: [files.len]usize = undefined;
     const rows = shown(app, &buf);
-    var l = try w.beginList(f, @src(), body, rows.len, &app.file, .{ .label = "Files", .tree = true });
+    var sel = rowOf(rows, app.file);
+    var l = try w.beginList(f, @src(), body, rows.len, &sel, .{ .label = "Files", .tree = true });
     while (try l.next()) |row| {
         const k = rows[row.index];
         const content = try row.disclosure(files[k].depth, if (!isFolder(k)) .leaf else if (app.open[k]) .open else .closed);
         try w.label(f, content, files[k].name, .{});
     }
     const res = try l.end();
+    app.file = rows[sel];
     for ([_]?usize{ res.toggle, res.activated }) |at| if (at) |i| if (isFolder(rows[i])) {
         app.open[rows[i]] = !app.open[rows[i]];
     };
     // Right opens a folder, then steps into it; Left closes it, then
     // steps out to its parent.
     if (res.expand) |i| if (isFolder(rows[i])) {
-        if (app.open[rows[i]]) app.file = i + 1 else app.open[rows[i]] = true;
+        if (app.open[rows[i]]) app.file = rows[i + 1] else app.open[rows[i]] = true;
     };
     if (res.collapse) |i| {
         if (isFolder(rows[i]) and app.open[rows[i]]) {
@@ -165,10 +178,10 @@ fn tree(app: *App, f: *zui.Ui.Frame, body: zui.DrawList.Rect, status_h: f32) !vo
         } else {
             var p = i;
             while (p > 0 and files[rows[p - 1]].depth >= files[rows[i]].depth) p -= 1;
-            if (p > 0) app.file = p - 1;
+            if (p > 0) app.file = rows[p - 1];
         }
     }
-    try w.statusBar(f, .{ .x = 0, .y = f.height - status_h, .w = f.width, .h = status_h }, &.{ "zui widgets", files[rows[@min(app.file, rows.len - 1)]].name }, &.{if (app.light) "Light" else "Dark"});
+    try w.statusBar(f, .{ .x = 0, .y = f.height - status_h, .w = f.width, .h = status_h }, &.{ "zui widgets", files[app.file].name }, &.{if (app.light) "Light" else "Dark"});
 }
 
 /// `r` shrunk by `by` on every side.
@@ -324,4 +337,14 @@ test "widgets: the Files tab is a tree; clicks and keys open and close folders" 
     w5.inject(.{ .key = .{ .key = .right, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w5, &app, App.build);
     try testing.expectEqual(2, app.file);
+    // Enter opens "widgets" and Down, in the same frame, selects the row
+    // after it then: "editor", which stays selected as rows move under it.
+    var w6: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w6.close();
+    w6.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w6.inject(.{ .key = .{ .key = .down, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w6, &app, App.build);
+    try testing.expect(app.open[2]);
+    try testing.expectEqualStrings("editor", files[app.file].name);
+    try testing.expect(find(&ui, .label, "editor") != null);
 }

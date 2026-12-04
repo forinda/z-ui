@@ -110,6 +110,8 @@ pub const Search = struct {
     kept_arenas: std.ArrayList(std.heap.ArenaAllocator) = .empty,
     done: bool = false,
     woke: ?std.Io.Timestamp = null,
+    /// Matches came in since the last wake (under `lock`).
+    owed: bool = false,
 
     /// At least this long between wakes of the frame loop.
     const wake_ms = 50;
@@ -139,7 +141,12 @@ pub const Search = struct {
         s.opts.walk.include = try dupeAll(a, opts.walk.include);
         s.opts.walk.exclude = try dupeAll(a, opts.walk.exclude);
         s.open = try a.alloc(Open, open.len);
-        for (open, s.open) |o, *mine| mine.* = .{ .path = try a.dupe(u8, o.path), .text = o.text, .ops = o.ops };
+        for (open, s.open) |o, *mine| {
+            // `/`-separated, as the walk gives paths (Windows gives `\`).
+            const p = try a.dupe(u8, o.path);
+            if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, p, std.fs.path.sep, '/');
+            mine.* = .{ .path = p, .text = o.text, .ops = o.ops };
+        }
         owned = false;
         errdefer for (s.open) |*o| o.text.deinit();
         s.thread = try std.Thread.spawn(.{}, run, .{s});
@@ -248,13 +255,20 @@ pub const Search = struct {
             const path = s.files[k];
             defer _ = s.searched.fetchAdd(1, .monotonic);
             const found, const version = s.searchFile(arena.allocator(), &m, dir, path) catch continue;
-            if (found.len == 0) continue;
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
-            s.pending.append(s.gpa, .{ .path = path, .matches = found, .version = version }) catch continue;
+            if (found.len > 0) {
+                s.pending.append(s.gpa, .{ .path = path, .matches = found, .version = version }) catch continue;
+                s.owed = true;
+            }
+            // At most one wake a window; matches that came inside one get
+            // theirs once it's over (checked after every file), not only
+            // with the next match or the end.
+            if (!s.owed) continue;
             const now: std.Io.Timestamp = .now(s.io, .awake);
             if (s.woke == null or s.woke.?.durationTo(now).toMilliseconds() >= wake_ms) {
                 s.woke = now;
+                s.owed = false;
                 s.wake.call(s.wake.ctx);
             }
         }

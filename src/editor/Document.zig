@@ -16,6 +16,10 @@ io: std.Io,
 /// The directory `path` is relative to.
 dir: std.Io.Dir,
 path: []const u8,
+/// The file saves write: `path` with its links resolved when opened, so
+/// a save through a link changes the file it points to and the link
+/// stays (a rename over `path` would put a file in its place).
+target: []const u8,
 editor: Editor,
 /// The file on disk as last read or written: a save refuses to overwrite
 /// a file that has changed since.
@@ -55,6 +59,14 @@ pub fn openCounted(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []
     const stat = try file.stat(io);
     const owned = try gpa.dupe(u8, path);
     errdefer gpa.free(owned);
+    const target = if (dir.realPathFileAlloc(io, path, gpa)) |r| real: {
+        defer gpa.free(r); // with its sentinel
+        break :real try gpa.dupe(u8, r);
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try gpa.dupe(u8, path), // opened, so there: kept as written
+    };
+    errdefer gpa.free(target);
     var editor: Editor = .fromRope(gpa, try Rope.fromFile(gpa, io, file, .{ .background = counted }));
     errdefer editor.deinit();
     const saved = try editor.buffer.mark(Buffer.local);
@@ -63,6 +75,7 @@ pub fn openCounted(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []
         .io = io,
         .dir = dir,
         .path = owned,
+        .target = target,
         .editor = editor,
         .disk = .of(stat),
         .saved = saved,
@@ -72,6 +85,7 @@ pub fn openCounted(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []
 pub fn deinit(d: *Document) void {
     d.editor.deinit();
     d.gpa.free(d.path);
+    d.gpa.free(d.target);
     d.* = undefined;
 }
 
@@ -123,14 +137,14 @@ pub const PendingSave = struct {
 /// The first half of `save`: checks the file is as last read or saved,
 /// then writes and syncs the text into a temp file beside it.
 pub fn prepareSave(d: *Document) SaveError!PendingSave {
-    const stat = try d.dir.statFile(d.io, d.path, .{});
+    const stat = try d.dir.statFile(d.io, d.target, .{});
     if (!std.meta.eql(Disk.of(stat), d.disk)) return error.ChangedOnDisk;
     const b = &d.editor.buffer;
     b.endTyping(Buffer.local); // typing after the save is a new step
     const mark = try b.mark(Buffer.local);
     if (b.text.truncated()) return error.Truncated;
     return .{
-        .file = try b.text.write(d.io, d.dir, d.path, .{ .permissions = stat.permissions }),
+        .file = try b.text.write(d.io, d.dir, d.target, .{ .permissions = stat.permissions }),
         .mark = mark,
         .disk = d.disk,
     };
@@ -146,7 +160,7 @@ pub fn finishSave(d: *Document, p: *PendingSave) SaveError!void {
     // Reading the text to write it may have found its file cut short
     // (where reads fault: mapped.faults): the temp file holds NULs there.
     if (d.editor.buffer.text.truncated()) return error.Truncated;
-    const stat = try d.dir.statFile(d.io, d.path, .{});
+    const stat = try d.dir.statFile(d.io, d.target, .{});
     if (!std.meta.eql(Disk.of(stat), p.disk)) return error.ChangedOnDisk;
     // The new file's stat comes from the save itself, before the rename:
     // nothing can fail after the file is replaced (but on Windows, see
@@ -349,4 +363,23 @@ test "text already read as cut short isn't saved over the good file either" {
     defer f.close(testing.io);
     _ = try f.readPositionalAll(testing.io, &head, 0);
     try testing.expectEqualStrings("1xxx", &head);
+}
+
+test "saving through a link writes the file it points to; the link stays a link" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // links need privileges there
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "one" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    var d = try Document.open(testing.allocator, testing.io, tmp.dir, "link.txt");
+    defer d.deinit();
+    try d.editor.run(Buffer.local, .{ .insert = .{ .text = "x" } });
+    try d.save();
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("target.txt", buf[0..try tmp.dir.readLink(testing.io, "link.txt", &buf)]);
+    try testing.expectEqualStrings("xone", try tmp.dir.readFile(testing.io, "target.txt", &buf));
+    // Saved again: the file it wrote is the one it checks.
+    try d.editor.run(Buffer.local, .{ .insert = .{ .text = "y" } });
+    try d.save();
+    try testing.expectEqualStrings("xyone", try tmp.dir.readFile(testing.io, "target.txt", &buf));
 }

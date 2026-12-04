@@ -40,7 +40,9 @@ pub const ProjectPanel = struct {
     /// The query changed from outside its field: search again.
     refind: bool = false,
     query: std.ArrayList(u8) = .empty,
-    /// Globs, space-separated; `!` in front leaves out.
+    /// Globs, space-separated, as .gitignore lines are (`*.zig`,
+    /// `src/*.zig`, `**/test`); a folder ending in `/` means the files
+    /// under it; `!` in front leaves out.
     files: std.ArrayList(u8) = .empty,
     case_sensitive: bool = false,
     whole_word: bool = false,
@@ -139,10 +141,16 @@ pub const ProjectPanel = struct {
         defer include.deinit(gpa);
         var exclude: std.ArrayList([]const u8) = .empty;
         defer exclude.deinit(gpa);
+        var globs: std.heap.ArenaAllocator = .init(gpa); // the search copies them
+        defer globs.deinit();
         var it = std.mem.tokenizeScalar(u8, p.files.items, ' ');
         while (it.next()) |g| {
             if (g[0] == '!') {
                 if (g.len > 1) try exclude.append(gpa, g[1..]);
+            } else if (g[g.len - 1] == '/') {
+                // A folder: the files under it (as a gitignore line, "src/"
+                // would match the folder alone, and no file).
+                try include.append(gpa, try std.mem.concat(globs.allocator(), u8, &.{ g, "**" }));
             } else try include.append(gpa, g);
         }
         // Open files are searched as their buffers are (the search frees
@@ -263,7 +271,7 @@ pub const ProjectPanel = struct {
             }
             x += toggle_w + gap;
         }
-        const g = try w.textInput(f, @src(), .{ .x = x, .y = row1, .w = files_w, .h = ch }, gpa, &p.files, .{ .placeholder = "files: *.zig !vendor", .label = "files to search" });
+        const g = try w.textInput(f, @src(), .{ .x = x, .y = row1, .w = files_w, .h = ch }, gpa, &p.files, .{ .placeholder = "files: src/ *.zig !vendor", .label = "files to search" });
         if (g.changed) again = true;
         if (again) try p.restart(v);
         try p.poll(gpa);
@@ -378,7 +386,9 @@ pub const ProjectPanel = struct {
         }
         var out = try replace.apply(arena, fs, p.root, &s.re, p.with.items, p.results.items, author);
         out.unlisted = p.progress.more;
-        try p.restart(v);
+        // The files are changed: what was done is reported even when the
+        // search showing the new state can't start.
+        p.restart(v) catch |e| std.log.scoped(.swala).warn("project search not run again after the replace: {t}", .{e});
         p.note = noteFor(&p.note_buf, out);
         return out;
     }
