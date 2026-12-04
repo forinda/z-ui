@@ -127,7 +127,8 @@ pub fn start(gpa: std.mem.Allocator, io: Io, language: ts.Language, buffer: *con
 
 /// `start` with a `hook` called first in every progress check.
 pub fn startWith(gpa: std.mem.Allocator, io: Io, language: ts.Language, buffer: *const Buffer, done: ?Done, hook: ?ts.Parser.Progress) (error{OutOfMemory} || std.Thread.SpawnError)!*Background {
-    return startOptions(gpa, io, language, buffer, done, .{ .hook = hook });
+    // No budget: a hook may hold a parse as long as it likes.
+    return startOptions(gpa, io, language, buffer, done, .{ .hook = hook, .budget_ms = null });
 }
 
 /// `start` with limits and hooks.
@@ -561,7 +562,7 @@ test "the language's crash flag is up while it's parsed, down after" {
     defer gpa.free(text);
     var b = try Buffer.init(gpa, 1, text);
     defer b.deinit();
-    var tmp = testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var flags: crash.Flags = .init(testing.io, tmp.dir);
     var hold: Hold = .{};
@@ -573,7 +574,14 @@ test "the language's crash flag is up while it's parsed, down after" {
     defer bg.stop();
     defer hold.release.set(testing.io);
     hold.started.waitUncancelable(testing.io);
+    // Seen from a later swala, as if this one were gone.
     var next: crash.Flags = .init(testing.io, tmp.dir);
+    next.pid +%= 1;
+    next.alive = struct {
+        fn gone(_: Io, _: u32) bool {
+            return false;
+        }
+    }.gone;
     try testing.expect(next.crashed("json")); // were swala to die now
     hold.release.set(testing.io);
     var p = try waitPublished(bg);

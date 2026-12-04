@@ -115,7 +115,7 @@ pub fn main(init: std.process.Init) !void {
     // ~/.local/state/swala) isn't run again until the flag is deleted.
     var state_buf: [std.fs.max_path_bytes]u8 = undefined;
     var state_dir: ?std.Io.Dir = if (crash.stateDir(&state_buf, env.get("XDG_STATE_HOME"), env.get("HOME"))) |p|
-        std.Io.Dir.cwd().createDirPathOpen(io, p, .{}) catch |e| blk: {
+        std.Io.Dir.cwd().createDirPathOpen(io, p, .{ .open_options = .{ .iterate = true } }) catch |e| blk: {
             std.log.warn("{s}: {t}; grammars' crash flags not kept", .{ p, e });
             break :blk null;
         }
@@ -123,6 +123,14 @@ pub fn main(init: std.process.Init) !void {
         null;
     defer if (state_dir) |*dir| dir.close(io);
     var flags: crash.Flags = .init(io, state_dir);
+    // Ctrl-C mid-parse isn't a crash: the handler removes our flags.
+    var flag_names: crash.Names = undefined;
+    if (state_dir) |dir| {
+        var names: [languages.all.len][]const u8 = undefined;
+        for (&names, languages.all) |*n, l| n.* = l.names[0];
+        flag_names.init(dir, flags.pid, &names);
+        flag_names.install();
+    }
     if (state_dir != null) flags.path = crash.stateDir(&state_buf, env.get("XDG_STATE_HOME"), env.get("HOME")).?;
     var set = highlight.Set.init(gpa, &theme);
     set.flags = &flags;

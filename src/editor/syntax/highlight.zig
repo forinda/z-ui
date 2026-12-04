@@ -554,7 +554,7 @@ pub const Set = struct {
         const slot = &set.crashed[index(l)];
         if (slot.* == null) {
             slot.* = if (set.flags) |f| f.crashed(l.names[0]) else false;
-            if (slot.*.?) log.warn("{s}: its grammar crashed swala last time; colored by a lexer until {s}/crashed-{s} is deleted", .{ l.names[0], set.flags.?.path, l.names[0] });
+            if (slot.*.?) log.warn("{s}: its grammar crashed swala last time; colored by a lexer until {s}/crashed-{s}-* is deleted", .{ l.names[0], set.flags.?.path, l.names[0] });
         }
         return slot.*.?;
     }
@@ -724,21 +724,32 @@ pub const Highlights = struct {
         return arena.dupe(Span, owned);
     }
 
-    /// Bytes `from..to` of `buffer` colored by the lexer, at most
-    /// `max_lexed` of them (a line of a file with no newlines can be
-    /// the whole file); in `arena`. Cheap, so not cached.
+    /// Bytes `from..to` of `buffer` colored by the lexer, in `arena`.
+    /// Lexed from their line's start (a quote or `//` left of a view
+    /// scrolled right still counts), at most `max_lexed` bytes before
+    /// `from` and after it: a line of a file with no newlines can be the
+    /// whole file. Cheap, so not cached.
     fn lexed(hl: *Highlights, arena: std.mem.Allocator, buffer: *const Buffer, from: usize, to: usize) error{OutOfMemory}![]const Span {
         const text = &buffer.text;
         const end = @min(to, text.len(), from +| max_lexed);
         if (from >= end) return &.{};
-        const bytes = try text.dupe(arena, from, end);
+        const before = from -| max_lexed;
+        var bytes = try text.dupe(arena, before, end);
+        var start = before;
+        if (std.mem.lastIndexOfScalar(u8, bytes[0 .. from - before], '\n')) |nl| {
+            bytes = bytes[nl + 1 ..];
+            start = before + nl + 1;
+        }
         var toks: std.ArrayList(lexer.Token) = .empty;
         try lexer.lex(arena, &hl.language.lexer, bytes, &toks);
         var out: std.ArrayList(Span) = .empty;
         for (toks.items) |t| {
+            const s = @max(start + t.start, from);
+            const e = @min(start + t.end, end);
+            if (s >= e) continue;
             const style = hl.set.theme.resolve(t.name) orelse continue;
             if (style == plain) continue;
-            try out.append(arena, .{ .start = from + t.start, .end = from + t.end, .style = style });
+            try out.append(arena, .{ .start = s, .end = e, .style = style });
         }
         return out.items;
     }
@@ -1165,22 +1176,43 @@ test "when the worker gives up (a text over the cap), follow switches to the lex
 
 test "an embedded language whose grammar crashed swala isn't parsed; one that's fine is, its flag up meanwhile" {
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const doc = "```json\n{\"a\": 1}\n```\n";
     // json crashed last time: the block stays plain.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crashed-json", .data = "" });
+    // (pid 99999999: past Linux's pid_max, so never running.)
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crashed-json-99999999", .data = "" });
     var flags: crash.Flags = .init(testing.io, tmp.dir);
     var set = Set.init(gpa, &Theme.dark);
     set.flags = &flags;
     defer set.deinit();
     try expectSpansIn(&set, &languages.markdown, doc, "```:punctuation json\n:literal ```:punctuation \n:literal");
     // Not any more: parsed, and the flag is down after.
-    try tmp.dir.deleteFile(testing.io, "crashed-json");
+    try tmp.dir.deleteFile(testing.io, "crashed-json-99999999");
     var flags2: crash.Flags = .init(testing.io, tmp.dir);
     var set2 = Set.init(gpa, &Theme.dark);
     set2.flags = &flags2;
     defer set2.deinit();
     try expectSpansIn(&set2, &languages.markdown, doc, "```:punctuation json\n:literal \"a\":property 1:number ```:punctuation \n:literal");
     try testing.expect(!flags2.crashed("json"));
+}
+
+test "lexing part of a line (scrolled right) starts from the line's start" {
+    const gpa = testing.allocator;
+    var set = Set.init(gpa, &Theme.dark);
+    defer set.deinit();
+    const text = "x\nf(\"hello world\") // x\n";
+    var b = try Buffer.init(gpa, 1, text);
+    defer b.deinit();
+    var hl = Highlights.init(gpa, &set, &languages.zig);
+    defer hl.deinit();
+    hl.useLexer();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // From "world": the string started left of it, and "// x" is a comment.
+    const from = std.mem.indexOf(u8, text, "world").?;
+    const spans = try hl.line(arena.allocator(), &b, from, text.len - 1);
+    const got = try describe(gpa, set.theme, text, spans);
+    defer gpa.free(got);
+    try testing.expectEqualStrings("world\":string // x:comment", got);
 }
