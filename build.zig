@@ -101,4 +101,5 @@ fn addTreeSitter(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
         .optimize = optimize,
     });
     m.addImport("tree_sitter_c", api.createModule());
+    m.addAnonymousImport("json_highlights", .{ .root_source_file = b.path("vendor/tree-sitter-json/queries/highlights.scm") });
 }

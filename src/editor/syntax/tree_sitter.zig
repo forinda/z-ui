@@ -2,69 +2,519 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! tree-sitter's C runtime as swala builds it (vendor/tree-sitter, #251):
-//! its C API (`c`, translated from `api.h` at build time) and the
-//! grammars compiled in. The Zig binding over it (`Parser`, `Tree`,
-//! `Node`, `Query`) comes with #252; until then this file only proves the
-//! runtime builds, links and parses on every platform CI runs.
+//! swala's binding to tree-sitter's C runtime (vendor/tree-sitter, #251):
+//! `Parser`, `Tree`, `Node`, `Query`, `QueryCursor`, kept narrow so a
+//! runtime written in Zig (#261) could stand in behind it.
 //!
-//! tree-sitter: https://tree-sitter.github.io/tree-sitter/
+//! Text is read where it lies: a parse asks for bytes at an offset, and
+//! gets the rest of the rope leaf holding it (`leafAt`), never a copy.
+//! Any type with `len()` and `leafAt(pos)` (the rope, `input.Bytes`) can
+//! be parsed. Text is UTF-8 only: tree-sitter's UTF-16 decoders aren't
+//! used. Offsets are 32-bit in tree-sitter, so text past 4 GiB is
+//! refused (`error.TooBig`); the editor falls back to plain text there.
+//!
+//! tree-sitter's memory goes through `memory`, which counts it.
+//!
+//! tree-sitter: https://tree-sitter.github.io/tree-sitter/using-parsers/
 
 const std = @import("std");
+const Rope = @import("../rope.zig").Rope;
+const input = @import("../regex/input.zig");
 
-/// The C API, `vendor/tree-sitter/lib/include/tree_sitter/api.h`.
+/// The C API, `vendor/tree-sitter/lib/include/tree_sitter/api.h`. Use
+/// the binding instead: anything allocated before `memory` is installed
+/// would later be freed through it.
 pub const c = @import("tree_sitter_c");
 
-/// The JSON grammar (vendor/tree-sitter-json).
-pub extern fn tree_sitter_json() ?*const c.TSLanguage;
+extern fn tree_sitter_json() *const c.TSLanguage;
+
+/// JSON's highlight query (vendor/tree-sitter-json/queries).
+pub const highlights_json = @embedFile("json_highlights");
+
+/// A grammar compiled into swala.
+pub const Language = struct {
+    raw: *const c.TSLanguage,
+
+    /// JSON (vendor/tree-sitter-json).
+    pub fn json() Language {
+        return .{ .raw = tree_sitter_json() };
+    }
+};
+
+/// tree-sitter's allocations, counted. Its hooks are process-wide, so
+/// they sit over the C allocator (thread-safe; swala links libc for
+/// tree-sitter anyway) and are installed before the first parser, query
+/// or cursor exists. Each block carries its size in a 16-byte header.
+pub const memory = struct {
+    var in_use: std.atomic.Value(usize) = .init(0);
+    var installed: std.atomic.Value(bool) = .init(false);
+    const header = 16;
+    const gpa = std.heap.c_allocator;
+
+    /// Bytes tree-sitter holds now: trees, parsers, queries, cursors.
+    pub fn inUse() usize {
+        return in_use.load(.monotonic);
+    }
+
+    fn install() void {
+        if (installed.swap(true, .acq_rel)) return;
+        c.ts_set_allocator(malloc, calloc, realloc, free);
+    }
+
+    fn block(ptr: *anyopaque) []align(header) u8 {
+        const base: [*]align(header) u8 = @alignCast(@as([*]u8, @ptrCast(ptr)) - header);
+        const size = std.mem.bytesToValue(usize, base[0..@sizeOf(usize)]);
+        return base[0 .. header + size];
+    }
+
+    /// Like the C runtime's default, which aborts: tree-sitter doesn't
+    /// check for null.
+    fn outOfMemory() noreturn {
+        @panic("tree-sitter: out of memory");
+    }
+
+    fn malloc(size: usize) callconv(.c) ?*anyopaque {
+        const total = std.math.add(usize, size, header) catch outOfMemory();
+        const bytes = gpa.alignedAlloc(u8, .fromByteUnits(header), total) catch outOfMemory();
+        @memcpy(bytes[0..@sizeOf(usize)], std.mem.asBytes(&size));
+        _ = in_use.fetchAdd(size, .monotonic);
+        return bytes.ptr + header;
+    }
+
+    fn calloc(n: usize, size: usize) callconv(.c) ?*anyopaque {
+        const total = std.math.mul(usize, n, size) catch outOfMemory();
+        const ptr = malloc(total).?;
+        @memset(@as([*]u8, @ptrCast(ptr))[0..total], 0);
+        return ptr;
+    }
+
+    fn realloc(ptr: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+        const old = ptr orelse return malloc(size);
+        const new = malloc(size).?;
+        const have = block(old).len - header;
+        @memcpy(@as([*]u8, @ptrCast(new))[0..@min(have, size)], @as([*]const u8, @ptrCast(old))[0..@min(have, size)]);
+        free(old);
+        return new;
+    }
+
+    fn free(ptr: ?*anyopaque) callconv(.c) void {
+        const p = ptr orelse return;
+        const b = block(p);
+        _ = in_use.fetchSub(b.len - header, .monotonic);
+        gpa.free(b);
+    }
+};
+
+/// Parses text in one language, reusing its memory from parse to parse.
+/// Not for two threads at once.
+pub const Parser = struct {
+    raw: *c.TSParser,
+
+    /// A parser for `language`; `error.IncompatibleLanguage` if the
+    /// grammar was generated for an ABI the runtime doesn't take.
+    pub fn init(language: Language) error{IncompatibleLanguage}!Parser {
+        memory.install();
+        const raw = c.ts_parser_new().?; // never null: allocation failure panics
+        if (!c.ts_parser_set_language(raw, language.raw)) {
+            c.ts_parser_delete(raw);
+            return error.IncompatibleLanguage;
+        }
+        return .{ .raw = raw };
+    }
+
+    /// Frees the parser; trees it made live on.
+    pub fn deinit(p: *Parser) void {
+        c.ts_parser_delete(p.raw);
+    }
+
+    /// Parses `text` (a pointer to anything with `len()` and
+    /// `leafAt(pos)`, read in place; it must not change during the
+    /// parse). With `old`, the tree of the text before an edit that has
+    /// been applied to it with `Tree.edit` (#253), unchanged parts are
+    /// reused.
+    pub fn parse(p: *Parser, text: anytype, old: ?*const Tree) error{ TooBig, Cancelled }!Tree {
+        const H = @TypeOf(text.*);
+        if (text.len() > std.math.maxInt(u32)) return error.TooBig;
+        const read = struct {
+            fn read(payload: ?*anyopaque, at: u32, _: c.TSPoint, n: [*c]u32) callconv(.c) [*c]const u8 {
+                const h: *const H = @ptrCast(@alignCast(payload));
+                if (at >= h.len()) {
+                    n.* = 0;
+                    return "";
+                }
+                const leaf, const base = h.leafAt(at);
+                const rest = leaf[at - base ..];
+                n.* = @intCast(rest.len);
+                return rest.ptr;
+            }
+        }.read;
+        const in: c.TSInput = .{
+            .payload = @ptrCast(@constCast(text)),
+            .read = read,
+            .encoding = c.TSInputEncodingUTF8,
+            .decode = null,
+        };
+        // Null only when a parse is cancelled (#254): a language is set.
+        const raw = c.ts_parser_parse(p.raw, if (old) |o| o.raw else null, in) orelse return error.Cancelled;
+        return .{ .raw = raw };
+    }
+};
+
+/// A syntax tree. Immutable once made; `copy` is cheap (shared, counted).
+pub const Tree = struct {
+    raw: *c.TSTree,
+
+    /// Frees this tree (its copies live on).
+    pub fn deinit(t: *Tree) void {
+        c.ts_tree_delete(t.raw);
+    }
+
+    /// Another handle on the same tree, for another thread.
+    pub fn copy(t: *const Tree) Tree {
+        return .{ .raw = c.ts_tree_copy(t.raw).? };
+    }
+
+    /// The root node.
+    pub fn root(t: *const Tree) Node {
+        return .{ .raw = c.ts_tree_root_node(t.raw) };
+    }
+};
+
+/// A node of a tree, valid while its tree is. A plain value: copy it.
+pub const Node = struct {
+    raw: c.TSNode,
+
+    fn of(raw: c.TSNode) ?Node {
+        return if (c.ts_node_is_null(raw)) null else .{ .raw = raw };
+    }
+
+    /// Its grammar's name for it: `object`, `pair`, or the text of an
+    /// unnamed node (`{`).
+    pub fn kind(n: Node) []const u8 {
+        return std.mem.span(c.ts_node_type(n.raw));
+    }
+
+    /// Whether it is a named rule, not punctuation or a keyword.
+    pub fn isNamed(n: Node) bool {
+        return c.ts_node_is_named(n.raw);
+    }
+
+    /// Whether it, or anything in it, is a syntax error.
+    pub fn hasError(n: Node) bool {
+        return c.ts_node_has_error(n.raw);
+    }
+
+    /// Whether it is an `ERROR` node (text the grammar couldn't place).
+    pub fn isError(n: Node) bool {
+        return c.ts_node_is_error(n.raw);
+    }
+
+    /// Whether the parser made it up to recover (a missing `]`): empty.
+    pub fn isMissing(n: Node) bool {
+        return c.ts_node_is_missing(n.raw);
+    }
+
+    /// Byte offset of its start.
+    pub fn start(n: Node) usize {
+        return c.ts_node_start_byte(n.raw);
+    }
+
+    /// Byte offset just past its end.
+    pub fn end(n: Node) usize {
+        return c.ts_node_end_byte(n.raw);
+    }
+
+    /// Children, named or not.
+    pub fn childCount(n: Node) usize {
+        return c.ts_node_child_count(n.raw);
+    }
+
+    /// The `i`-th child, or null past the last.
+    pub fn child(n: Node, i: usize) ?Node {
+        if (i >= n.childCount()) return null;
+        return of(c.ts_node_child(n.raw, @intCast(i)));
+    }
+
+    /// Named children.
+    pub fn namedChildCount(n: Node) usize {
+        return c.ts_node_named_child_count(n.raw);
+    }
+
+    /// The `i`-th named child, or null past the last.
+    pub fn namedChild(n: Node, i: usize) ?Node {
+        if (i >= n.namedChildCount()) return null;
+        return of(c.ts_node_named_child(n.raw, @intCast(i)));
+    }
+
+    /// The child in field `name` (a pair's `key`), or null.
+    pub fn field(n: Node, name: []const u8) ?Node {
+        return of(c.ts_node_child_by_field_name(n.raw, name.ptr, @intCast(name.len)));
+    }
+
+    /// Its parent, or null for the root.
+    pub fn parent(n: Node) ?Node {
+        return of(c.ts_node_parent(n.raw));
+    }
+
+    /// Whether `a` and `b` are the same node of the same tree.
+    pub fn eql(a: Node, b: Node) bool {
+        return c.ts_node_eq(a.raw, b.raw);
+    }
+};
+
+/// A compiled query (`highlights.scm`): patterns over a language's
+/// trees, naming what they capture.
+pub const Query = struct {
+    raw: *c.TSQuery,
+
+    /// Why a query was refused, and where.
+    pub const Diagnostic = struct {
+        /// Byte offset in the query's source.
+        offset: usize = 0,
+        kind: Kind = .none,
+
+        /// What was wrong.
+        pub const Kind = enum { none, syntax, node_type, field, capture, structure, language };
+    };
+
+    /// Compiles `source` for `language`; `error.InvalidQuery` with
+    /// `diag` filled in when it is malformed or names what the grammar
+    /// doesn't have.
+    pub fn init(language: Language, source: []const u8, diag: ?*Diagnostic) error{ InvalidQuery, TooBig }!Query {
+        memory.install();
+        const len = std.math.cast(u32, source.len) orelse return error.TooBig;
+        var offset: u32 = 0;
+        var kind: c.TSQueryError = c.TSQueryErrorNone;
+        const raw = c.ts_query_new(language.raw, source.ptr, len, &offset, &kind) orelse {
+            if (diag) |d| d.* = .{ .offset = offset, .kind = switch (kind) {
+                c.TSQueryErrorSyntax => .syntax,
+                c.TSQueryErrorNodeType => .node_type,
+                c.TSQueryErrorField => .field,
+                c.TSQueryErrorCapture => .capture,
+                c.TSQueryErrorStructure => .structure,
+                c.TSQueryErrorLanguage => .language,
+                else => .none,
+            } };
+            return error.InvalidQuery;
+        };
+        return .{ .raw = raw };
+    }
+
+    /// Frees the query.
+    pub fn deinit(q: *Query) void {
+        c.ts_query_delete(q.raw);
+    }
+
+    /// How many capture names it has (`@string`, `@number`...).
+    pub fn captureCount(q: *const Query) u32 {
+        return c.ts_query_capture_count(q.raw);
+    }
+
+    /// The name of capture `index` (from `Capture.index`).
+    pub fn captureName(q: *const Query, index: u32) []const u8 {
+        var len: u32 = 0;
+        const name = c.ts_query_capture_name_for_id(q.raw, index, &len);
+        return name[0..len];
+    }
+};
+
+/// A node a query captured, and which capture name (`Query.captureName`).
+pub const Capture = struct { node: Node, index: u32 };
+
+/// Runs a query over a tree, one capture at a time, in the order they
+/// appear in the text. Not for two threads at once.
+pub const QueryCursor = struct {
+    raw: *c.TSQueryCursor,
+
+    /// A cursor; reuse it from query to query.
+    pub fn init() error{OutOfMemory}!QueryCursor {
+        memory.install();
+        return .{ .raw = c.ts_query_cursor_new().? }; // allocation failure panics
+    }
+
+    /// Frees the cursor.
+    pub fn deinit(qc: *QueryCursor) void {
+        c.ts_query_cursor_delete(qc.raw);
+    }
+
+    /// Limits the next `exec` to matches that overlap bytes `from..to`
+    /// (what's on screen).
+    pub fn setByteRange(qc: *QueryCursor, from: usize, to: usize) void {
+        const clamp = std.math.maxInt(u32);
+        _ = c.ts_query_cursor_set_byte_range(qc.raw, @intCast(@min(from, clamp)), @intCast(@min(to, clamp)));
+    }
+
+    /// Starts `q` over `node` and what's below it.
+    pub fn exec(qc: *QueryCursor, q: *const Query, node: Node) void {
+        c.ts_query_cursor_exec(qc.raw, q.raw, node.raw);
+    }
+
+    /// The next capture, or null when there are no more.
+    pub fn nextCapture(qc: *QueryCursor) ?Capture {
+        var match: c.TSQueryMatch = undefined;
+        var i: u32 = 0;
+        if (!c.ts_query_cursor_next_capture(qc.raw, &match, &i)) return null;
+        const cap = match.captures[i];
+        return .{ .node = .{ .raw = cap.node }, .index = cap.index };
+    }
+};
 
 const testing = std.testing;
 
-fn kind(n: c.TSNode) []const u8 {
-    return std.mem.span(c.ts_node_type(n));
-}
-
-test "the runtime parses JSON with the vendored grammar" {
-    const p = c.ts_parser_new() orelse return error.OutOfMemory;
-    defer c.ts_parser_delete(p);
-    try testing.expect(c.ts_parser_set_language(p, tree_sitter_json()));
-
-    const text = "{\"a\": [1, true]}";
-    const tree = c.ts_parser_parse_string(p, null, text, text.len) orelse return error.OutOfMemory;
-    defer c.ts_tree_delete(tree);
-    const root = c.ts_tree_root_node(tree);
-    try testing.expectEqualStrings("document", kind(root));
-    try testing.expect(!c.ts_node_has_error(root));
-    const object = c.ts_node_named_child(root, 0);
-    try testing.expectEqualStrings("object", kind(object));
-    try testing.expectEqual(@as(u32, 0), c.ts_node_start_byte(object));
-    try testing.expectEqual(@as(u32, text.len), c.ts_node_end_byte(object));
-}
-
 test "JSON numbers with exponents are one number each (RFC 8259)" {
-    const p = c.ts_parser_new() orelse return error.OutOfMemory;
-    defer c.ts_parser_delete(p);
-    try testing.expect(c.ts_parser_set_language(p, tree_sitter_json()));
+    var p = try Parser.init(.json());
+    defer p.deinit();
     for ([_][]const u8{ "1e2", "1e+2", "1e-2", "-1.5E+10" }) |text| {
-        const tree = c.ts_parser_parse_string(p, null, text.ptr, @intCast(text.len)) orelse return error.OutOfMemory;
-        defer c.ts_tree_delete(tree);
-        const root = c.ts_tree_root_node(tree);
-        errdefer std.debug.print("{s}: {s}\n", .{ text, c.ts_node_string(root) });
-        try testing.expect(!c.ts_node_has_error(root));
-        const number = c.ts_node_named_child(root, 0);
-        try testing.expectEqualStrings("number", kind(number));
-        try testing.expectEqual(@as(u32, @intCast(text.len)), c.ts_node_end_byte(number));
+        var tree = try p.parse(&input.Bytes{ .bytes = text }, null);
+        defer tree.deinit();
+        const root = tree.root();
+        try testing.expect(!root.hasError());
+        const number = root.namedChild(0).?;
+        try testing.expectEqualStrings("number", number.kind());
+        try testing.expectEqual(text.len, number.end());
     }
 }
 
 test "malformed text gives a tree with errors, not a crash" {
-    const p = c.ts_parser_new() orelse return error.OutOfMemory;
-    defer c.ts_parser_delete(p);
-    try testing.expect(c.ts_parser_set_language(p, tree_sitter_json()));
+    var p = try Parser.init(.json());
+    defer p.deinit();
     for ([_][]const u8{ "{\"a\": [1, }", "]]]", "\xff\xfe\x00{", "" }) |text| {
-        const tree = c.ts_parser_parse_string(p, null, text.ptr, @intCast(text.len)) orelse return error.OutOfMemory;
-        defer c.ts_tree_delete(tree);
+        var tree = try p.parse(&input.Bytes{ .bytes = text }, null);
+        defer tree.deinit();
         // Empty text is a valid, empty document: only that it parses.
-        if (text.len > 0) try testing.expect(c.ts_node_has_error(c.ts_tree_root_node(tree)));
+        if (text.len > 0) try testing.expect(tree.root().hasError());
     }
+}
+
+/// Builds a rope of `text` from inserts `n` bytes long, so its leaves
+/// end mid-token and mid-character.
+fn ropeOf(gpa: std.mem.Allocator, text: []const u8, n: usize) !Rope {
+    var rope = try Rope.init(gpa, "");
+    errdefer rope.deinit();
+    var at: usize = 0;
+    while (at < text.len) {
+        const k = @min(n, text.len - at);
+        const next = try rope.replace(at, at, text[at..][0..k]);
+        rope.deinit();
+        rope = next;
+        at += k;
+    }
+    return rope;
+}
+
+/// Every node of `a` and `b`, depth first, has the same kind and range.
+fn expectSameTree(a: Node, b: Node) !void {
+    try testing.expectEqualStrings(a.kind(), b.kind());
+    try testing.expectEqual(a.start(), b.start());
+    try testing.expectEqual(a.end(), b.end());
+    try testing.expectEqual(a.childCount(), b.childCount());
+    for (0..a.childCount()) |i| try expectSameTree(a.child(i).?, b.child(i).?);
+}
+
+test "a parse over a rope's leaves is the parse of the whole text" {
+    const gpa = testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.append(gpa, '[');
+    for (0..2000) |i| try text.print(gpa, "{{\"name\": \"café {d}\", \"n\": {d}e+1, \"ok\": true}},\n", .{ i, i });
+    try text.appendSlice(gpa, "null]");
+    var rope = try ropeOf(gpa, text.items, 777);
+    defer rope.deinit();
+    try testing.expect(rope.leafAt(0)[0].len < text.items.len);
+
+    var p = try Parser.init(.json());
+    defer p.deinit();
+    var from_rope = try p.parse(&rope, null);
+    defer from_rope.deinit();
+    var from_bytes = try p.parse(&input.Bytes{ .bytes = text.items }, null);
+    defer from_bytes.deinit();
+    const root = from_rope.root();
+    try testing.expect(!root.hasError());
+    try testing.expectEqual(@as(usize, text.items.len), root.end());
+    try expectSameTree(root, from_bytes.root());
+}
+
+test "nodes: kinds, children, fields, parents, errors" {
+    var p = try Parser.init(.json());
+    defer p.deinit();
+    const text = "{\"a\": [1, true]}";
+    var tree = try p.parse(&input.Bytes{ .bytes = text }, null);
+    defer tree.deinit();
+    const object = tree.root().namedChild(0).?;
+    try testing.expectEqualStrings("object", object.kind());
+    const pair = object.namedChild(0).?;
+    try testing.expectEqualStrings("pair", pair.kind());
+    const key = pair.field("key").?;
+    try testing.expectEqualStrings("\"a\"", text[key.start()..key.end()]);
+    const value = pair.field("value").?;
+    try testing.expectEqualStrings("array", value.kind());
+    try testing.expectEqual(@as(usize, 2), value.namedChildCount());
+    try testing.expect(value.namedChild(2) == null);
+    try testing.expect(pair.field("nope") == null);
+    try testing.expect(value.parent().?.eql(pair));
+    try testing.expect(tree.root().parent() == null);
+    // Unnamed nodes are the punctuation.
+    try testing.expect(!object.child(0).?.isNamed());
+
+    var bad = try p.parse(&input.Bytes{ .bytes = "[1, }" }, null);
+    defer bad.deinit();
+    try testing.expect(bad.root().hasError());
+}
+
+test "a query's captures, by name, limited to a byte range" {
+    var q = try Query.init(.json(), highlights_json, null);
+    defer q.deinit();
+    var p = try Parser.init(.json());
+    defer p.deinit();
+    const text = "{\"a\": [1, true, \"s\"]}";
+    var tree = try p.parse(&input.Bytes{ .bytes = text }, null);
+    defer tree.deinit();
+
+    var cursor = try QueryCursor.init();
+    defer cursor.deinit();
+    cursor.exec(&q, tree.root());
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    while (cursor.nextCapture()) |cap| try got.print(testing.allocator, "{s}={s} ", .{ q.captureName(cap.index), text[cap.node.start()..cap.node.end()] });
+    try testing.expectEqualStrings("string.special.key=\"a\" string=\"a\" number=1 constant.builtin=true string=\"s\" ", got.items);
+
+    // Only what overlaps bytes 7..12 ("1, tr").
+    cursor.setByteRange(7, 12);
+    cursor.exec(&q, tree.root());
+    got.clearRetainingCapacity();
+    while (cursor.nextCapture()) |cap| try got.print(testing.allocator, "{s} ", .{q.captureName(cap.index)});
+    try testing.expectEqualStrings("number constant.builtin ", got.items);
+}
+
+test "a malformed query says where and why" {
+    var d: Query.Diagnostic = .{};
+    try testing.expectError(error.InvalidQuery, Query.init(.json(), "(pair key: (_) @k", &d));
+    try testing.expectEqual(Query.Diagnostic.Kind.syntax, d.kind);
+    try testing.expectError(error.InvalidQuery, Query.init(.json(), "(no_such_node) @x", &d));
+    try testing.expectEqual(Query.Diagnostic.Kind.node_type, d.kind);
+    try testing.expectEqual(@as(usize, 1), d.offset);
+}
+
+test "text past 4 GiB is refused before anything is read" {
+    const Huge = struct {
+        fn len(_: *const @This()) usize {
+            return @as(usize, std.math.maxInt(u32)) + 1;
+        }
+        fn leafAt(_: *const @This(), _: usize) struct { []const u8, usize } {
+            unreachable;
+        }
+    };
+    var p = try Parser.init(.json());
+    defer p.deinit();
+    try testing.expectError(error.TooBig, p.parse(&Huge{}, null));
+}
+
+test "tree-sitter's memory is counted, and given back" {
+    const before = memory.inUse();
+    var p = try Parser.init(.json());
+    var tree = try p.parse(&input.Bytes{ .bytes = "[1, 2, 3, {\"a\": null}]" }, null);
+    try testing.expect(memory.inUse() > before);
+    tree.deinit();
+    p.deinit();
+    try testing.expectEqual(before, memory.inUse());
 }
