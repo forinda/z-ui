@@ -70,6 +70,8 @@ pub const wrap = @import("text/wrap.zig");
 pub const utf8 = @import("text/utf8.zig");
 /// Grapheme clusters (UAX #29): what a caret steps over.
 pub const grapheme = @import("text/grapheme.zig");
+/// Bidirectional text (UAX #9): embedding levels and visual order.
+pub const bidi = @import("text/bidi.zig");
 /// Line break opportunities (UAX #14): where wrapped text may end a line.
 pub const linebreak = @import("text/linebreak.zig");
 /// Linux windowing. Win32 and Cocoa backends join in M6.
@@ -134,6 +136,7 @@ test {
     _ = @import("font/discovery.zig");
     _ = @import("text/utf8.zig");
     _ = @import("text/grapheme.zig");
+    _ = @import("text/bidi.zig");
     _ = @import("text/linebreak.zig");
     _ = @import("text/case.zig");
     _ = @import("text/measure.zig");

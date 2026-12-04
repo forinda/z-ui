@@ -169,7 +169,7 @@ fn wrapped(text: []const u8, max_width: f32) ![]Line {
     var t: TestFont = .{};
     defer t.deinit();
     const f = try Font.parse(try t.build(false));
-    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, text, 10);
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, text, 10, null);
     defer testing.allocator.free(run.glyphs);
     var out: std.ArrayList(Line) = .empty;
     errdefer out.deinit(testing.allocator);
