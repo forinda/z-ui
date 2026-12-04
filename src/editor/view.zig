@@ -370,7 +370,15 @@ pub const View = struct {
             const whole = s0 + line.len == end or (s0 + line.len + 1 == end and b.text.byteAt(end - 1) == '\r');
             const part: Part = .{ .line = line, .whole = whole, .start = s0, .col = from_mark.col, .last = visible_columns };
             // A line with right-to-left text: laid out whole, if short.
-            const laid = if ((whole and isAscii(line)) or end - start > max_laid + 1) null else try v.laidLine(f, start, size, digit);
+            // Decided from the whole line: the part in view may have no
+            // right-to-left text and still be reordered with some.
+            const laid = if (end - start > max_laid + 1)
+                null
+            else if (s0 == start and whole)
+                try layOutIfRtl(f, v.faces, line, size, digit) // all of it read already
+            else
+                try v.laidLine(f, start, size, digit);
+            if (laid) |ll| v.widest = @max(v.widest, columnsOf(ll.run.width, digit));
             const selection_color = if (f.focused) f.theme.colors.selection else f.theme.colors.selection_unfocused;
             for (0..sel.list.items.len) |k| {
                 const from, const to = sel.range(b, k);
@@ -644,7 +652,7 @@ pub const View = struct {
         if (try v.laidLine(f, start, font_size * g.scale, g.column_w)) |laid| {
             const x = zui.hit.caretAt(&laid.run, laid.text, v.placeOf(caret, start, laid.text.len));
             col = @intFromFloat(std.math.clamp(@floor(x / g.column_w), 0, 1 << 24));
-            v.widest = @max(v.widest, @as(usize, @intFromFloat(std.math.clamp(@ceil(laid.run.width / g.column_w), 0, 1 << 24))));
+            v.widest = @max(v.widest, columnsOf(laid.run.width, g.column_w));
         }
         v.widest = @max(v.widest, col);
         bounds.content_w = @max(bounds.content_w, @as(f64, @floatFromInt(v.widest + 2)) * g.column_w + bounds.bar);
@@ -683,8 +691,8 @@ pub const View = struct {
         const end = if (t.nextLineStartBefore(start, limit)) |n| n - 1 else if (limit >= t.len()) t.len() else return null;
         var text = try t.dupe(f.arena, start, end);
         if (text.len > 0 and text[text.len - 1] == '\r') text.len -= 1;
-        if (text.len > max_laid or !hasRtl(text)) return null;
-        return try layOut(f, v.faces, text, size, column_w);
+        if (text.len > max_laid) return null;
+        return try layOutIfRtl(f, v.faces, text, size, column_w);
     }
 
     /// Draws `line`, which starts at column `col0` of a line whose
@@ -774,6 +782,7 @@ fn layOut(f: *zui.Ui.Frame, faces: []const zui.text.Face, text: []const u8, size
     const stop = try f.arena.alloc(f32, tabs + 1);
     const left = try f.arena.alloc(f32, tabs + 1);
     const tab_at = try f.arena.alloc(usize, tabs);
+    const tab_x = try f.arena.alloc(f32, tabs); // each tab's glyph, in the run
     var column: usize = 0;
     var seg_start: usize = 0;
     var k: usize = 0;
@@ -786,21 +795,32 @@ fn layOut(f: *zui.Ui.Frame, faces: []const zui.text.Face, text: []const u8, size
     };
     stop[k] = @as(f32, @floatFromInt(column)) * column_w;
     @memset(left, std.math.inf(f32));
+    @memset(tab_x, -std.math.inf(f32));
     // Glyphs are in byte order: a glyph's segment is the tabs before it.
     // A tab's glyph is its segment's last, on the right.
     k = 0;
     for (glyphs) |g| {
         while (k < tabs and g.byte > tab_at[k]) k += 1;
         left[k] = @min(left[k], g.x);
+        if (text[g.byte] == '\t') tab_x[k] = g.x;
+    }
+    // Where each segment starts: at its tab stop, or after the tab
+    // ending the one before if that reaches further (glyphs from a
+    // proportional fallback font wider than their columns).
+    const pos = try f.arena.alloc(f32, tabs + 1);
+    pos[0] = 0;
+    for (1..tabs + 1) |j| {
+        const tab_end = tab_x[j - 1] - left[j - 1] + pos[j - 1];
+        pos[j] = @max(stop[j], tab_end);
     }
     k = 0;
     var shown: std.ArrayList(zui.run.Glyph) = .empty;
     var width: f32 = 0;
     for (glyphs) |*g| {
         while (k < tabs and g.byte > tab_at[k]) k += 1;
-        g.x += stop[k] - left[k];
+        g.x += pos[k] - left[k];
         if (text[g.byte] == '\t') {
-            g.advance = @max(0, stop[k + 1] - g.x);
+            g.advance = @max(0, pos[k + 1] - g.x);
         } else try shown.append(f.arena, g.*);
         width = @max(width, g.x + g.advance);
     }
@@ -809,6 +829,16 @@ fn layOut(f: *zui.Ui.Frame, faces: []const zui.text.Face, text: []const u8, size
         .run = .{ .glyphs = glyphs, .width = width, .size = r.size, .len = r.len, .rtl = r.rtl },
         .shown = .{ .glyphs = shown.items, .width = width, .size = r.size, .len = r.len, .rtl = r.rtl },
     };
+}
+
+/// `layOut`, if `text` has right-to-left text; null otherwise.
+fn layOutIfRtl(f: *zui.Ui.Frame, faces: []const zui.text.Face, text: []const u8, size: f32, column_w: f32) error{OutOfMemory}!?Laid {
+    return if (hasRtl(text)) try layOut(f, faces, text, size, column_w) else null;
+}
+
+/// Columns `w` pixels take, rounded up.
+fn columnsOf(w: f32, column_w: f32) usize {
+    return @intFromFloat(std.math.clamp(@ceil(w / column_w), 0, 1 << 24));
 }
 
 /// Whether `text` has anything bidi lays out right to left: what makes
@@ -1791,4 +1821,50 @@ test "a selection past the end of a right-to-left line takes a column for its li
     try std.testing.expectApproxEqAbs(h.colX(8), sel[0].x, 0.01); // "d"
     try std.testing.expectApproxEqAbs(h.colX(9), sel[1].x, 0.01); // the break
     try std.testing.expectApproxEqAbs(h.view.geometry.column_w, sel[1].w, 0.01);
+}
+
+test "a right-to-left line scrolled past its Hebrew is still drawn as laid out, the caret in view" {
+    var h: Harness = undefined;
+    // In view after End: only digits, but they are laid out with the
+    // alef (right to left, around them): digits at columns 11-50, alef
+    // at 52.
+    try h.init("aaaaaaaaaa \u{5d0} 1234567890123456789012345678901234567890");
+    defer h.deinit();
+    h.key(.end, .{});
+    try h.frame();
+    const f = try h.built();
+    try std.testing.expectApproxEqAbs(h.colX(52), glyphAt(&f, 0).?, 0.01); // alef: the missing glyph
+    var buf: [8]zui.DrawList.Rect = undefined;
+    const carets = rectsOf(&f, f.theme.colors.caret, &buf);
+    try std.testing.expectEqual(1, carets.len);
+    try std.testing.expect(carets[0].x >= 0 and carets[0].x < 300);
+}
+
+test "a right-to-left segment wider than its columns pushes the next tab segment along, never over it" {
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var faces: [1]zui.text.Face = undefined;
+    _ = try testView(&ui, &font, &faces);
+    const digit = zui.text.width(&faces, "0", 14);
+    var f = try ui.begin(800, 100, 1);
+    // Columns half a glyph wide: three letters (3 glyphs wide) pass the
+    // tab stop at column 4 (2 glyphs).
+    const text = "\u{5d0}\u{5d1}\u{5d2}\tz";
+    const laid = try layOut(&f, &faces, text, 14, digit / 2);
+    const tab = laid.run.glyphs[3];
+    const z = laid.run.glyphs[4];
+    try std.testing.expectApproxEqAbs(3 * digit, tab.x, 0.01);
+    try std.testing.expect(z.x >= tab.x + tab.advance - 0.01);
+    try std.testing.expect(z.x >= 3 * digit);
+}
+
+test "a click on right-to-left text after a tab lands on the cluster drawn there" {
+    var h: Harness = undefined;
+    // "x", tab, alef, bet: bet at column 4 (the tab stop), alef at 5.
+    try h.init("x\t\u{5d0}\u{5d1}");
+    defer h.deinit();
+    h.click(h.atX(0, 4.8)); // bet's right half: before it
+    try h.frame();
+    try std.testing.expectEqual(.{ 4, 4 }, h.range(0));
 }
