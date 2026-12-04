@@ -6,7 +6,7 @@
 //! command palette's matches, project search's results, a file tree.
 //!
 //!     var l = try zui.widgets.beginList(f, @src(), rect, items.len, &app.selected, .{ .label = "Files" });
-//!     while (l.next()) |row| try zui.widgets.label(f, row.rect, items[row.index], .{});
+//!     while (try l.next()) |row| try zui.widgets.label(f, row.rect, items[row.index], .{});
 //!     const r = try l.end();
 //!     if (r.activated) |i| app.open(items[i]);
 //!
@@ -25,6 +25,8 @@
 //!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/listbox/,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/treeview/
+// ponytail: tree rows are plain `list_item`s in the semantic tree, with
+// no depth or open state; `semantics.State` needs an `expanded` first.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -51,11 +53,13 @@ pub const Result = struct {
     changed: bool = false,
     /// Enter on the selected row.
     activated: ?usize = null,
-    /// Tree: Right on the selected row (open it).
+    /// Tree: Right on the selected row: open it, or, already open, select
+    /// its first child (the caller knows which; treeview's keys).
     expand: ?usize = null,
-    /// Tree: Left on the selected row (close it).
+    /// Tree: Left on the selected row: close it, or, closed or a leaf,
+    /// select its parent.
     collapse: ?usize = null,
-    /// Tree: a row's arrow was clicked.
+    /// Tree: a row's arrow was pressed.
     toggle: ?usize = null,
 };
 
@@ -63,25 +67,25 @@ pub const Result = struct {
 pub const Row = struct {
     list: *List,
     index: usize,
-    /// Where the row's content goes (after `disclosure`, what's left).
+    /// The whole row; a tree row's content goes where `disclosure` says.
     rect: Rect,
     selected: bool,
 
     /// Whether a tree row has children, and if they show.
     pub const Node = enum { leaf, closed, open };
 
-    /// Makes the row a tree node at `depth` (0: a root): indents it, draws
-    /// its arrow (none for a leaf) and leaves `rect` the content's part.
-    /// A click on the arrow is `Result.toggle`.
-    pub fn disclosure(r: *Row, depth: usize, node: Node) void {
+    /// Makes the row a tree node at `depth` (0: a root): indents it and
+    /// draws its arrow (none for a leaf); returns the content's part of
+    /// the row. A press on the arrow is `Result.toggle`.
+    pub fn disclosure(r: Row, depth: usize, node: Node) error{OutOfMemory}!Rect {
         const l = r.list;
         const f = l.f;
         const indent = @as(f32, @floatFromInt(@min(depth, 64))) * @round(16 * f.scale);
         const arrow_w = @round(16 * f.scale);
         const arrow: Rect = .{ .x = r.rect.x + indent, .y = r.rect.y, .w = arrow_w, .h = r.rect.h };
         const content_x = @min(arrow.x + arrow.w, r.rect.x + r.rect.w);
-        r.rect = .{ .x = content_x, .y = r.rect.y, .w = @max(0, r.rect.x + r.rect.w - content_x), .h = r.rect.h };
-        if (node == .leaf) return;
+        const content: Rect = .{ .x = content_x, .y = r.rect.y, .w = @max(0, r.rect.x + r.rect.w - content_x), .h = r.rect.h };
+        if (node == .leaf) return content;
         if (l.press) |p| if (p.row == r.index and p.x >= arrow.x and p.x < arrow.x + arrow.w) {
             l.result.toggle = r.index;
         };
@@ -95,12 +99,13 @@ pub const Row = struct {
             .{ .{ cx - d / 2, cy - d }, .{ cx + d / 2, cy }, .{ cx - d / 2, cy + d } }
         else
             .{ .{ cx - d, cy - d / 2 }, .{ cx, cy + d / 2 }, .{ cx + d, cy - d / 2 } };
-        for (0..2) |k| f.add(.{ .line = .{
+        for (0..2) |k| try f.add(.{ .line = .{
             .from = .{ .x = ends[k][0], .y = ends[k][1] },
             .to = .{ .x = ends[k + 1][0], .y = ends[k + 1][1] },
             .width = width,
             .color = color,
-        } }) catch {};
+        } });
+        return content;
     }
 };
 
@@ -117,6 +122,10 @@ pub const List = struct {
     scroll: Scroll,
     bounds: Scroll.Bounds,
     focused: bool,
+    hovered: bool,
+    /// The first row in view, and how far its top is above the list's.
+    first: usize,
+    offset: f32,
     /// The next row `next` gives, and the end of those in view.
     at: usize,
     last: usize,
@@ -127,7 +136,7 @@ pub const List = struct {
     result: Result = .{},
 
     /// The next row in view, drawn selected or hovered; null after the last.
-    pub fn next(l: *List) ?Row {
+    pub fn next(l: *List) error{OutOfMemory}!?Row {
         const f = l.f;
         if (l.in_row) {
             f.endNode();
@@ -136,20 +145,25 @@ pub const List = struct {
         if (l.at >= l.last) return null;
         const k = l.at;
         l.at += 1;
-        const top = l.rect.y + @as(f32, @floatCast(@as(f64, @floatFromInt(k)) * l.row_h - l.scroll.y));
-        const rect: Rect = .{ .x = l.rect.x, .y = top, .w = l.rect.w, .h = l.row_h };
+        const rect: Rect = .{ .x = l.rect.x, .y = l.top(k), .w = l.rect.w, .h = l.row_h };
         const selected = k == l.selected;
         const c = f.theme.colors;
-        // ponytail: drawing errors (out of memory) end up dropped here, as
-        // `next` returns an optional; the frame's next add fails the same way.
         if (selected) {
-            f.add(.{ .rect = .{ .rect = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } }) catch {};
-        } else if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
-            f.add(.{ .rect = .{ .rect = rect, .color = c.control } }) catch {};
+            try f.add(.{ .rect = .{ .rect = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
+        } else if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
+            try f.add(.{ .rect = .{ .rect = rect, .color = c.control } });
         };
-        f.beginNode(.{ .role = .list_item, .bounds = rect, .checked = selected }) catch {};
+        try f.beginNode(.{ .role = .list_item, .bounds = rect, .checked = selected });
         l.in_row = true;
         return .{ .list = l, .index = k, .rect = rect, .selected = selected };
+    }
+
+    /// Where row `k` (in view, or the selection) starts on screen. Rows
+    /// are placed from the first in view, so even a list too long for an
+    /// f64 to tell its rows apart lays out the ones it shows evenly.
+    fn top(l: *const List, k: usize) f32 {
+        const from_first: f32 = if (k >= l.first) @floatFromInt(@min(k - l.first, 1 << 20)) else -@as(f32, @floatFromInt(@min(l.first - k, 1 << 20)));
+        return l.rect.y + from_first * l.row_h - l.offset;
     }
 
     /// Ends the list: its scrollbar, and what happened.
@@ -160,13 +174,13 @@ pub const List = struct {
             l.in_row = false;
         }
         if (l.focused and l.count > 0) {
-            const top = l.rect.y + @as(f32, @floatCast(@as(f64, @floatFromInt(l.selected)) * l.row_h - l.scroll.y));
+            const y = l.top(l.selected);
             const in = @round(2 * f.scale);
-            try common.focusRing(f, .{ .x = l.rect.x + in, .y = top + in, .w = @max(0, l.rect.w - 2 * in), .h = @max(0, l.row_h - 2 * in) }, f.theme.radii.sm * f.scale);
+            try common.focusRing(f, .{ .x = l.rect.x + in, .y = y + in, .w = @max(0, l.rect.w - 2 * in), .h = @max(0, l.row_h - 2 * in) }, f.theme.radii.sm * f.scale);
         }
         try f.add(.pop_clip);
-        try l.scroll.bars(f, l.scroll_id, l.bounds, f.theme.scrollbar());
         f.endNode();
+        try l.scroll.bars(f, l.scroll_id, l.bounds, f.theme.scrollbar());
         (try f.state(Scroll, l.scroll_id)).* = l.scroll;
         return l.result;
     }
@@ -175,7 +189,8 @@ pub const List = struct {
 /// Starts a list of `count` rows over `rect`; `selected` is the selected
 /// row's index (pulled back inside the list). Takes the keys and clicks
 /// of this frame: the rows `next` gives already show their effect.
-pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, count: usize, selected: *usize, opts: Options) Store.Error!List {
+pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in: Rect, count: usize, selected: *usize, opts: Options) Store.Error!List {
+    const rect: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
     const id = f.id(src, opts.key);
     const scroll_id = Id.of(id, @src(), 0);
     const row_h = @max(1, if (opts.row_h) |h| @round(h * f.scale) else common.controlHeight(f));
@@ -197,9 +212,9 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     var result: Result = .{};
     var press: @FieldType(List, "press") = null;
     var moved = false;
-    if (i.clicked and count > 0) {
-        const y = @as(f64, i.pressed_at.y - rect.y) + scroll.y;
-        const k: usize = @intFromFloat(@max(0, @floor(y / row_h)));
+    // On the press, as list boxes do: where it went down is known only then.
+    if (i.pressed and count > 0) {
+        const k = index(@floor((@as(f64, i.pressed_at.y - rect.y) + scroll.y) / row_h), count);
         if (k < count) {
             selected.* = k;
             press = .{ .row = k, .x = i.pressed_at.x };
@@ -213,32 +228,39 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         switch (e.key.key) {
             .down => selected.* = @min(s + 1, count - 1),
             .up => selected.* = s -| 1,
-            .page_down => selected.* = @min(s + page, count - 1),
+            .page_down => selected.* = s + @min(page, count - 1 - s),
             .page_up => selected.* = s -| page,
             .home => selected.* = 0,
             .end => selected.* = count - 1,
-            .enter => result.activated = s,
-            .right => if (opts.tree) {
+            // Once per press: holding these doesn't repeat them.
+            .enter => if (e.key.repeat) continue else {
+                result.activated = s;
+            },
+            .right => if (!opts.tree or e.key.repeat) continue else {
                 result.expand = s;
             },
-            .left => if (opts.tree) {
+            .left => if (!opts.tree or e.key.repeat) continue else {
                 result.collapse = s;
             },
             else => continue,
         }
         moved = true;
     };
-    // Keys move the view to the selection; a click is on a row in view.
+    // Keys move the view to the selection; a press is on a row in view.
     if (moved) {
-        const top = @as(f64, @floatFromInt(selected.*)) * row_h;
-        if (top < scroll.y) scroll.y = top;
-        if (top + row_h > scroll.y + rect.h) scroll.y = top + row_h - rect.h;
+        const y = @as(f64, @floatFromInt(selected.*)) * row_h;
+        if (y < scroll.y) scroll.y = y;
+        if (y + row_h > scroll.y + rect.h) scroll.y = y + row_h - rect.h;
         scroll.y = std.math.clamp(scroll.y, 0, @max(0, bounds.content_h - rect.h));
     }
     result.changed = selected.* != old and count > 0;
 
-    const first: usize = @intFromFloat(@max(0, @floor(scroll.y / row_h)));
-    const last: usize = @min(count, @as(usize, @intFromFloat(@max(0, @ceil((scroll.y + rect.h) / row_h)))));
+    // ponytail: past 2^53 / row_h rows an f64 offset can't name every
+    // row; scrolling there moves in steps of several rows.
+    const first = index(@floor(scroll.y / row_h), count);
+    const offset: f32 = @floatCast(scroll.y - @as(f64, @floatFromInt(first)) * row_h);
+    const in_view: usize = @intFromFloat(@ceil((rect.h + @max(0, offset)) / row_h));
+    const last = first + @min(in_view, count - first);
     try f.beginNode(.{ .id = id, .role = .list, .label = opts.label, .bounds = rect });
     try f.add(.{ .push_clip = rect });
     return .{
@@ -252,11 +274,21 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         .scroll = scroll,
         .bounds = bounds,
         .focused = i.focused,
-        .at = @min(first, last),
+        .hovered = i.hovered,
+        .first = first,
+        .offset = offset,
+        .at = first,
         .last = last,
         .press = press,
         .result = result,
     };
+}
+
+/// A row index from an f64, at most `count` (none, NaN and below 0: 0).
+fn index(x: f64, count: usize) usize {
+    if (!(x > 0)) return 0;
+    if (x >= @as(f64, @floatFromInt(count))) return count;
+    return @intFromFloat(x);
 }
 
 const testing = std.testing;
@@ -273,7 +305,7 @@ fn build(f: *Ui.Frame, count: usize, sel: *usize, opts: Options, built: *std.Arr
     o.row_h = test_row_h;
     o.label = "Files";
     var l = try beginList(f, @src(), view, count, sel, o);
-    while (l.next()) |row| {
+    while (try l.next()) |row| {
         try built.append(testing.allocator, row.index);
         try testing.expectEqual(test_row_h, row.rect.h);
         try testing.expect(row.rect.y + row.rect.h > view.y and row.rect.y < view.y + view.h);
@@ -392,10 +424,8 @@ test "a tree: rows indented by depth, the arrow toggles, Right and Left open and
         fn frame(tt: *t_ui.TestUi, s: *usize, xs: *[3]f32) !Result {
             var f = try tt.frame(200, 100, 1);
             var l = try beginList(&f, @src(), view, 3, s, .{ .row_h = test_row_h, .tree = true });
-            while (l.next()) |row| {
-                var r = row;
-                r.disclosure(depths[r.index], nodes[r.index]);
-                xs[r.index] = r.rect.x;
+            while (try l.next()) |row| {
+                xs[row.index] = (try row.disclosure(depths[row.index], nodes[row.index])).x;
             }
             const res = try l.end();
             try f.end();
@@ -417,4 +447,78 @@ test "a tree: rows indented by depth, the arrow toggles, Right and Left open and
     t_ui.key(&t.ui, .left);
     result = try S.frame(&t, &sel, &content_x);
     try testing.expectEqual(sel, result.collapse.?);
+}
+
+test "a press selects its row even when the release comes in a later frame" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame(10, .{});
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 65 } });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 65 } });
+    try x.frame(10, .{});
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 65 } });
+    try x.frame(10, .{});
+    try testing.expectEqual(3, x.sel);
+}
+
+test "odd sizes don't panic: a negative height, the most rows there can be" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var f = try t.frame(200, 100, 1);
+    var l = try beginList(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = -5 }, 10, &sel, .{});
+    while (try l.next()) |_| return error.TestUnexpectedRow;
+    _ = try l.end();
+    try f.end();
+    for (0..3) |_| {
+        t_ui.key(&t.ui, .tab);
+        t_ui.key(&t.ui, .end);
+        f = try t.frame(200, 100, 1);
+        l = try beginList(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 100 }, std.math.maxInt(usize), &sel, .{});
+        while (try l.next()) |_| {}
+        _ = try l.end();
+        try f.end();
+    }
+    try testing.expectEqual(std.math.maxInt(usize) - 1, sel);
+}
+
+test "held Enter activates once; Right and Left do nothing in a plain list" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame(100, .{});
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame(100, .{});
+    x.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .repeat = true } });
+    try x.frame(100, .{});
+    try testing.expectEqual(null, x.result.activated);
+    // Scrolled away from the selection: Right and Left leave the view be.
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 50 } });
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 400, .source = .finger } });
+    try x.frame(100, .{});
+    t_ui.key(&x.t.ui, .right);
+    t_ui.key(&x.t.ui, .left);
+    try x.frame(100, .{});
+    try testing.expectEqual(20, x.built.items[0]);
+}
+
+test "rows don't light up under the pointer when something covers the list" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 4; // not the row under the pointer (2)
+    const control = @import("../core/theme.zig").Theme.dark.colors.control;
+    for (0..2) |_| {
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 50 } });
+        var f = try t.frame(200, 100, 1);
+        var l = try beginList(&f, @src(), view, 10, &sel, .{ .row_h = test_row_h });
+        while (try l.next()) |_| {}
+        _ = try l.end();
+        // A cover over the list, as a popup is.
+        _ = try f.interact(f.id(@src(), 0), view, .{ .click = true, .block = true });
+        for (f.list.commands.items) |c| if (c == .rect and c.rect.rect.y == 2 * test_row_h and std.meta.eql(c.rect.color, control)) return error.TestRowLit;
+        try f.end();
+    }
 }

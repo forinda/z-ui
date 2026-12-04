@@ -283,10 +283,8 @@ test "golden: a tree list, a row selected and focused, dark and light" {
             if (n == 1) t_ui.key(&t.ui, .tab);
             var f = try t.frame(200, 130, 1);
             var l = try beginList(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 130 }, names.len, &sel, .{ .label = "Files", .tree = true });
-            while (l.next()) |row| {
-                var r = row;
-                r.disclosure(depths[r.index], nodes[r.index]);
-                try label(&f, r.rect, names[r.index], .{});
+            while (try l.next()) |row| {
+                try label(&f, try row.disclosure(depths[row.index], nodes[row.index]), names[row.index], .{});
             }
             _ = try l.end();
             if (n == 0) {

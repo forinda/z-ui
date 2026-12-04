@@ -145,22 +145,29 @@ fn tree(app: *App, f: *zui.Ui.Frame, body: zui.DrawList.Rect, status_h: f32) !vo
     var buf: [files.len]usize = undefined;
     const rows = shown(app, &buf);
     var l = try w.beginList(f, @src(), body, rows.len, &app.file, .{ .label = "Files", .tree = true });
-    while (l.next()) |row| {
-        var r = row;
-        const k = rows[r.index];
-        r.disclosure(files[k].depth, if (!isFolder(k)) .leaf else if (app.open[k]) .open else .closed);
-        try w.label(f, r.rect, files[k].name, .{});
+    while (try l.next()) |row| {
+        const k = rows[row.index];
+        const content = try row.disclosure(files[k].depth, if (!isFolder(k)) .leaf else if (app.open[k]) .open else .closed);
+        try w.label(f, content, files[k].name, .{});
     }
     const res = try l.end();
     for ([_]?usize{ res.toggle, res.activated }) |at| if (at) |i| if (isFolder(rows[i])) {
         app.open[rows[i]] = !app.open[rows[i]];
     };
+    // Right opens a folder, then steps into it; Left closes it, then
+    // steps out to its parent.
     if (res.expand) |i| if (isFolder(rows[i])) {
-        app.open[rows[i]] = true;
+        if (app.open[rows[i]]) app.file = i + 1 else app.open[rows[i]] = true;
     };
-    if (res.collapse) |i| if (isFolder(rows[i])) {
-        app.open[rows[i]] = false;
-    };
+    if (res.collapse) |i| {
+        if (isFolder(rows[i]) and app.open[rows[i]]) {
+            app.open[rows[i]] = false;
+        } else {
+            var p = i;
+            while (p > 0 and files[rows[p - 1]].depth >= files[rows[i]].depth) p -= 1;
+            if (p > 0) app.file = p - 1;
+        }
+    }
     try w.statusBar(f, .{ .x = 0, .y = f.height - status_h, .w = f.width, .h = status_h }, &.{ "zui widgets", files[rows[@min(app.file, rows.len - 1)]].name }, &.{if (app.light) "Light" else "Dark"});
 }
 
@@ -305,4 +312,16 @@ test "widgets: the Files tab is a tree; clicks and keys open and close folders" 
     w3.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expect(!app.open[2]);
+    // Left again, on a closed folder: up to its parent, "ui".
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    w4.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expectEqual(1, app.file);
+    // Right on an open folder: into its first child.
+    var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w5.close();
+    w5.inject(.{ .key = .{ .key = .right, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w5, &app, App.build);
+    try testing.expectEqual(2, app.file);
 }
