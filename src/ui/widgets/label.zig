@@ -1,0 +1,362 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Label: text that isn't edited, drawn into a rectangle.
+//!
+//!     try zui.widgets.label(f, rect, "Name", .{});
+//!
+//! One line by default: newlines still break it, and a line too wide for
+//! the rectangle ends in an ellipsis ("…"). With `wrap` it breaks between
+//! words (text/wrap.zig, UAX #14) to the rectangle's width. Lines stack
+//! from the top, as a block centered in the rectangle's height when they
+//! fit; when they don't, they start at the top and are clipped to it.
+//! Each line is shaped on its own, in its paragraph's direction
+//! (text/bidi.zig, P2/P3); `start` and `end` follow that direction.
+//!
+//! For layout (core/layout.zig), `content` gives the label's widths and a
+//! height callback: a node with it fits its text, and a wrapping label
+//! grows taller as it gets narrower.
+
+const std = @import("std");
+const Ui = @import("../core/Ui.zig");
+const Rect = @import("../render/DrawList.zig").Rect;
+const Color = @import("../render/color.zig").Color;
+const layout = @import("../core/layout.zig");
+const measure = @import("../text/measure.zig");
+const text_run = @import("../text/run.zig");
+const wrap = @import("../text/wrap.zig");
+const linebreak = @import("../text/linebreak.zig");
+const grapheme = @import("../text/grapheme.zig");
+const bidi = @import("../text/bidi.zig");
+const Face = measure.Face;
+
+/// Where each line goes across the rectangle: `start` is the left in a
+/// left-to-right paragraph, the right in a right-to-left one.
+pub const Align = enum { start, center, end };
+
+pub const Options = struct {
+    /// Text size in logical pixels; null for the theme's body size.
+    size: ?f32 = null,
+    /// Null for the theme's text color.
+    color: ?Color = null,
+    @"align": Align = .start,
+    /// Break lines between words to the rectangle's width.
+    wrap: bool = false,
+};
+
+const ellipsis = "\u{2026}";
+
+/// Draws `text` into `rect` (pixels) and describes it (role `label`).
+/// Draws nothing but the description in a frame without fonts.
+pub fn label(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!void {
+    try f.describe(.{ .role = .label, .label = text, .bounds = rect });
+    try draw(f, rect, text, opts);
+}
+
+/// `label` without describing it: for widgets whose own node says the
+/// text (a button's label).
+pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!void {
+    if (f.faces.len == 0) return;
+    const size = (opts.size orelse f.theme.text.body) * f.scale;
+    const color = opts.color orelse f.theme.colors.text;
+    const lines = try splitLines(f, text, size, if (opts.wrap) rect.w else std.math.inf(f32));
+    const m = measure.lineMetricsFor(f.faces, text, size);
+    const line_h = @ceil(m.height);
+    const total = line_h * @as(f32, @floatFromInt(lines.len));
+    const clip = total > rect.h;
+    if (clip) try f.add(.{ .push_clip = rect });
+    var top = if (clip) rect.y else rect.y + (rect.h - total) / 2;
+    // The glyphs' box in the line, with half the line gap above it.
+    const baseline_in_line = (line_h - m.ascent - m.descent) / 2 + m.ascent;
+    for (lines) |line| {
+        const shown = trimEnd(text[line.start..line.end]);
+        const para = if (std.mem.lastIndexOfScalar(u8, text[0..line.start], '\n')) |nl| nl + 1 else 0;
+        const dir = bidi.paragraphDirection(text[para..]);
+        var r = try f.textRun(f.faces, shown, size, dir);
+        // Wrapped lines fit already: one measured a little wider here has
+        // lost the kerning with the next line's first glyph, not a glyph.
+        if (!opts.wrap and r.width > rect.w + 0.01) r = try truncated(f, r, shown, size, rect.w, dir);
+        const left = rect.x;
+        const right = rect.x + rect.w - r.width;
+        const x = switch (opts.@"align") {
+            .start => if (dir == .rtl) right else left,
+            .center => rect.x + (rect.w - r.width) / 2,
+            .end => if (dir == .rtl) left else right,
+        };
+        try text_run.draw(&f.list, f.arena, r, x, @round(top + baseline_in_line), color);
+        top += line_h;
+    }
+    if (clip) try f.add(.pop_clip);
+}
+
+/// A label's size for layout: its widths (whole pixels, rounded up), and
+/// its height at a width (`layout.Content`). Valid for the frame.
+pub fn content(f: *Ui.Frame, text: []const u8, opts: Options) error{OutOfMemory}!layout.Content {
+    const c = try f.arena.create(Measured);
+    c.* = .{ .f = f, .text = text, .size = (opts.size orelse f.theme.text.body) * f.scale, .wrap = opts.wrap };
+    if (f.faces.len == 0) return .{ .ctx = c, .max_width = 0, .min_width = 0, .height = Measured.height };
+    const lines = try splitLines(f, text, c.size, std.math.inf(f32));
+    var widest: f32 = 0;
+    for (lines) |l| widest = @max(widest, l.width);
+    const min = if (opts.wrap) try longestWord(f, text, c.size) else measure.width(f.faces, ellipsis, c.size);
+    // Whole pixels, rounded up: layout rounds rects to whole pixels, and
+    // text a fraction wider than its rect would be cut short.
+    return .{ .ctx = c, .max_width = @ceil(widest), .min_width = @ceil(@min(min, widest)), .height = Measured.height };
+}
+
+/// What `content`'s height callback needs.
+const Measured = struct {
+    f: *Ui.Frame,
+    text: []const u8,
+    size: f32,
+    wrap: bool,
+
+    fn height(ctx: *const anyopaque, width: f32) f32 {
+        const c: *const Measured = @ptrCast(@alignCast(ctx));
+        if (c.f.faces.len == 0) return 0;
+        const line_h = @ceil(measure.lineMetricsFor(c.f.faces, c.text, c.size).height);
+        // ponytail: out of memory measures as one line; layout callbacks
+        // can't fail. Frames are arena-backed, so it means the arena is.
+        const lines = splitLines(c.f, c.text, c.size, if (c.wrap) width else std.math.inf(f32)) catch return line_h;
+        return line_h * @as(f32, @floatFromInt(lines.len));
+    }
+};
+
+/// `text` cut into lines no wider than `max_width` (newlines always cut).
+fn splitLines(f: *Ui.Frame, text: []const u8, size: f32, max_width: f32) error{OutOfMemory}![]const wrap.Line {
+    const r = try f.textRun(f.faces, text, size, null);
+    var lines: std.ArrayList(wrap.Line) = .empty;
+    try wrap.wrap(f.arena, r, text, max_width, &lines);
+    return lines.items;
+}
+
+/// `s` without the spaces and line ending at its end.
+fn trimEnd(s: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, s, " \t\r\n");
+}
+
+/// The widest piece of `text` with no break opportunity in it.
+fn longestWord(f: *Ui.Frame, text: []const u8, size: f32) error{OutOfMemory}!f32 {
+    const r = try f.textRun(f.faces, text, size, null);
+    const p = try byteAdvances(f.arena, r);
+    var widest: f32 = 0;
+    var start: usize = 0;
+    var it: linebreak.Iterator = .{ .bytes = text };
+    while (it.next()) |b| {
+        const word = trimEnd(text[start..b.at]);
+        widest = @max(widest, p[start + word.len] - p[start]);
+        start = b.at;
+    }
+    return widest;
+}
+
+/// `p[i]`: the advances of the glyphs from the first `i` bytes of `r`'s
+/// text, whatever their visual order; bytes `s` to `e` are `p[e] - p[s]`.
+fn byteAdvances(arena: std.mem.Allocator, r: *const text_run.Run) error{OutOfMemory}![]const f32 {
+    const p = try arena.alloc(f32, r.len + 1);
+    @memset(p, 0);
+    for (r.glyphs) |g| {
+        if (g.byte < r.len) p[g.byte + 1] += g.advance;
+    }
+    for (1..p.len) |i| p[i] += p[i - 1];
+    return p;
+}
+
+/// `text` (shaped as `r`) cut at a grapheme boundary so that it and an
+/// ellipsis fit in `width`, shaped in direction `dir`. At least the
+/// ellipsis. The cut is measured from `r`, then checked once shaped:
+/// the last glyph kept may have kerned with the first one cut.
+fn truncated(f: *Ui.Frame, r: *const text_run.Run, text: []const u8, size: f32, width: f32, dir: bidi.Direction) error{OutOfMemory}!*const text_run.Run {
+    const room = width - measure.width(f.faces, ellipsis, size);
+    const p = try byteAdvances(f.arena, r);
+    var ends: std.ArrayList(usize) = .empty;
+    var it: grapheme.Iterator = .{ .bytes = text };
+    while (it.next()) |_| {
+        if (p[it.i] > room) break;
+        try ends.append(f.arena, it.i);
+    }
+    var n = ends.items.len;
+    while (true) {
+        const kept = trimEnd(text[0..if (n == 0) 0 else ends.items[n - 1]]);
+        const s = try f.arena.alloc(u8, kept.len + ellipsis.len);
+        @memcpy(s[0..kept.len], kept);
+        @memcpy(s[kept.len..], ellipsis);
+        const out = try f.textRun(f.faces, s, size, dir);
+        if (n == 0 or out.width <= width + 0.01) return out;
+        n -= 1;
+    }
+}
+
+const testing = std.testing;
+const t_ui = @import("test_ui.zig");
+
+/// The baselines (glyph y) in `f`'s draw list, in order, each once.
+fn baselines(f: *const Ui.Frame, out: []f32) []f32 {
+    var n: usize = 0;
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        if (n == 0 or out[n - 1] != c.glyph.y) {
+            out[n] = c.glyph.y;
+            n += 1;
+        }
+    };
+    return out[0..n];
+}
+
+test "a label draws its text at the body size, scaled, centered in its height, and says what it is" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 2);
+    const rect: Rect = .{ .x = 10, .y = 20, .w = 150, .h = 60 };
+    try label(&f, rect, "Hi", .{});
+    try testing.expectEqual(2, t_ui.glyphs(&f));
+    const g = t_ui.first(&f, .glyph).?;
+    try testing.expectEqual(28, g.size); // body 14 at scale 2
+    try testing.expectEqual(10, g.x);
+    try testing.expectEqual(f.theme.colors.text, g.color);
+    // Centered: the line box's middle at the rect's.
+    const m = measure.lineMetrics(t.faces[0].font, 28);
+    const top = g.y - m.ascent;
+    try testing.expectApproxEqAbs(rect.y + rect.h / 2, top + (m.ascent + m.descent) / 2, 1);
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(1, n.len);
+    try testing.expectEqual(.label, n[0].role);
+    try testing.expectEqualStrings("Hi", n[0].label);
+    try testing.expectEqual(rect, n[0].bounds);
+}
+
+test "a label aligns its text at the start, center or end" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const w = measure.width(&t.faces, "Hi", 14);
+    for ([_]Align{ .start, .center, .end }, [_]f32{ 0, (100 - w) / 2, 100 - w }) |a, x| {
+        var f = try t.frame(200, 100, 1);
+        try label(&f, .{ .x = 0, .y = 0, .w = 100, .h = 20 }, "Hi", .{ .@"align" = a });
+        try testing.expectApproxEqAbs(x, t_ui.first(&f, .glyph).?.x, 0.5);
+    }
+}
+
+test "text too wide for one line ends in an ellipsis, within the rect" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    try label(&f, .{ .x = 0, .y = 0, .w = 60, .h = 20 }, "A rather long label", .{});
+    var last: ?@FieldType(@import("../render/DrawList.zig").Command, "glyph") = null;
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        last = c.glyph;
+    };
+    try testing.expectEqual(t.sans.glyphIndex(0x2026), last.?.glyph);
+    try testing.expect(last.?.x + measure.width(&t.faces, "\u{2026}", 14) <= 60.5);
+    // What it says is still the whole text.
+    try testing.expectEqualStrings("A rather long label", f.semantics.nodes.items[0].label);
+}
+
+test "a wrapping label breaks between words, line under line; newlines always break" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 200, 1);
+    try label(&f, .{ .x = 0, .y = 0, .w = 50, .h = 200 }, "one two three", .{ .wrap = true });
+    var buf: [8]f32 = undefined;
+    const ys = baselines(&f, &buf);
+    try testing.expectEqual(3, ys.len);
+    try testing.expect(ys[0] < ys[1] and ys[1] < ys[2]);
+    for (f.list.commands.items) |c| if (c == .glyph) try testing.expect(c.glyph.x < 50);
+    var g = try t.frame(200, 200, 1);
+    try label(&g, .{ .x = 0, .y = 0, .w = 200, .h = 200 }, "a\nb", .{});
+    try testing.expectEqual(2, baselines(&g, &buf).len);
+}
+
+test "a label's content: its widths for layout, and its height at a width" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 200, 1);
+    const c = try content(&f, "one two three", .{ .wrap = true });
+    try testing.expectEqual(@ceil(measure.width(&t.faces, "one two three", 14)), c.max_width);
+    try testing.expectEqual(@ceil(measure.width(&t.faces, "three", 14)), c.min_width);
+    const one = c.height(c.ctx, c.max_width);
+    try testing.expect(one > 0);
+    try testing.expectApproxEqAbs(3 * one, c.height(c.ctx, c.min_width), 0.01);
+    // Without wrapping it can shrink to its ellipsis, on one line.
+    const n = try content(&f, "one two three", .{});
+    try testing.expectEqual(@ceil(measure.width(&t.faces, "\u{2026}", 14)), n.min_width);
+    try testing.expectEqual(one, n.height(n.ctx, 1));
+}
+
+test "a label in a frame without fonts draws nothing, and still says what it is" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(100, 100, 1);
+    try label(&f, .{ .x = 0, .y = 0, .w = 100, .h = 20 }, "Hi", .{});
+    try testing.expectEqual(0, f.list.commands.items.len);
+    try testing.expectEqual(1, f.semantics.nodes.items.len);
+}
+
+test "a label sized by its content in a layout shows all of it (whole-pixel rects)" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 100, 1);
+    var l: layout.Layout = .init(f.arena);
+    const row = try l.node(.none, .{ .width = .grow, .height = .grow });
+    const n = try l.node(row, .{ .height = .grow, .content = try content(&f, "Widgets", .{}) });
+    l.solve(.{ .x = 0, .y = 0, .w = 300, .h = 20 }); // 54.3 px of text in a 54 px rect
+    try label(&f, l.rect(n), "Widgets", .{});
+    try testing.expectEqual(7, t_ui.glyphs(&f));
+}
+
+test "a wrapped line never ends in an ellipsis, even where kerning made it measure wider" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const dots = t.sans.glyphIndex(0x2026);
+    var w: f32 = 33;
+    while (w <= 52) : (w += 1) {
+        var f = try t.frame(300, 400, 1);
+        try label(&f, .{ .x = 0, .y = 0, .w = w, .h = 400 }, "AVAVAVAVAVAVAVAVAVAVLTLTLTLTLTLTLT", .{ .wrap = true, .size = 28 });
+        for (f.list.commands.items) |c| if (c == .glyph) try testing.expect(c.glyph.glyph != dots);
+    }
+}
+
+test "text cut short with an ellipsis stays inside its rect, kerning and all" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const dots = t.sans.glyphIndex(0x2026);
+    const dots_w = measure.width(&t.faces, ellipsis, 28);
+    for ([_][]const u8{ "LTLTLTLTLTLTLTLT", "AVAVAVAVAVAVAVAV" }) |s| {
+        var w: f32 = dots_w + 1;
+        while (w < 200) : (w += 0.5) {
+            var f = try t.frame(300, 100, 1);
+            try label(&f, .{ .x = 0, .y = 0, .w = w, .h = 40 }, s, .{ .size = 28 });
+            for (f.list.commands.items) |c| if (c == .glyph and c.glyph.glyph == dots) {
+                try testing.expect(c.glyph.x + dots_w <= w + 0.01);
+            };
+        }
+    }
+}
+
+test "wrapped lines keep their paragraph's direction; start is the right edge in right-to-left text" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const text = "אבגדהו abc.";
+    const w = measure.width(&t.faces, "אבגדהו ", 14) + 1;
+    var f = try t.frame(300, 100, 1);
+    const rect: Rect = .{ .x = 0, .y = 0, .w = w, .h = 100 };
+    try label(&f, rect, text, .{ .wrap = true });
+    var dot: f32 = 0;
+    var a: f32 = 0;
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        if (c.glyph.glyph == t.sans.glyphIndex('.')) dot = c.glyph.x;
+        if (c.glyph.glyph == t.sans.glyphIndex('a')) a = c.glyph.x;
+    };
+    try testing.expect(dot < a); // "abc." in a right-to-left paragraph: ".abc"
+    // Its line ends at the right edge.
+    const line2 = measure.width(&t.faces, "abc.", 14);
+    try testing.expectApproxEqAbs(rect.w - line2, dot, 0.5);
+}

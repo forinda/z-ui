@@ -37,6 +37,10 @@ pub const Sense = @import("core/input.zig").Sense;
 pub const Interaction = @import("core/input.zig").Interaction;
 /// Rows and columns of boxes: build nodes, `solve`, draw at `rect`.
 pub const layout = @import("core/layout.zig");
+/// Widgets: label, icon, image, separator, spacer, button, checkbox,
+/// switch, radio, slider, progress, text input, popup, split, panel,
+/// tabs, status bar (`widgets/widgets.zig`).
+pub const widgets = @import("widgets/widgets.zig");
 /// The semantic tree: what each widget is, says, how it is and where;
 /// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
 pub const semantics = @import("core/semantics.zig");
@@ -146,6 +150,19 @@ test {
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
+    _ = @import("widgets/label.zig");
+    _ = @import("widgets/icon.zig");
+    _ = @import("widgets/image.zig");
+    _ = @import("widgets/separator.zig");
+    _ = @import("widgets/widgets.zig");
+    _ = @import("widgets/common.zig");
+    _ = @import("widgets/button.zig");
+    _ = @import("widgets/check.zig");
+    _ = @import("widgets/slider.zig");
+    _ = @import("widgets/text_input.zig");
+    _ = @import("widgets/popup.zig");
+    _ = @import("widgets/pane.zig");
+    _ = @import("widgets/tabs.zig");
     _ = @import("hash_map.zig");
     _ = @import("render/damage.zig");
 }

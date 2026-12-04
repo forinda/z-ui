@@ -1,0 +1,214 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Button and icon button: return true in the frame they are pressed.
+//!
+//!     if (try zui.widgets.button(f, @src(), rect, "Save", .{ .kind = .primary })) save();
+//!
+//! A button is pressed by a click (press and release over it), or by
+//! Space or Enter while it has focus (a click or Tab gives it focus).
+//! `@src()` and `key` make its ID: buttons built by one call in a loop
+//! need a different `key` each (an index, a record's id).
+//!
+//! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/button/ (keys)
+
+const std = @import("std");
+const Ui = @import("../core/Ui.zig");
+const Rect = @import("../render/DrawList.zig").Rect;
+const layout = @import("../core/layout.zig");
+const label = @import("label.zig");
+const icon = @import("icon.zig");
+const common = @import("common.zig");
+const measure = @import("../text/measure.zig");
+
+/// How much a button stands out.
+pub const Kind = enum {
+    normal,
+    /// The action a dialog or form is for: drawn in the accent.
+    primary,
+};
+
+pub const Options = struct {
+    /// Tells apart widgets built by the same call (in a loop).
+    key: u64 = 0,
+    kind: Kind = .normal,
+    /// Shown, but takes no clicks, keys or focus.
+    disabled: bool = false,
+};
+
+/// A button with `text` centered in `rect` (pixels). True when pressed.
+pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!bool {
+    const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
+    try label.draw(f, rect, text, .{ .@"align" = .center, .color = fg });
+    return pressed;
+}
+
+/// A button showing the glyph `cp`; `text` says what it does (for the
+/// semantic tree, as a tooltip would).
+pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, cp: u21, text: []const u8, opts: Options) error{OutOfMemory}!bool {
+    const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
+    try icon.icon(f, rect, cp, .{ .size = f.theme.text.title, .color = fg });
+    return pressed;
+}
+
+/// The part both buttons share: routing, background, focus ring and the
+/// semantic node. Returns whether it was pressed and the color for what
+/// it shows.
+fn base(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!struct { bool, @import("../render/color.zig").Color } {
+    const i = if (opts.disabled) @import("../core/input.zig").Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
+    try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = text, .bounds = rect, .disabled = opts.disabled });
+    const c = f.theme.colors;
+    const hot = i.hovered or i.active;
+    const bg = if (opts.disabled) c.control else switch (opts.kind) {
+        .normal => if (hot) c.control_hover else c.control,
+        .primary => c.accent,
+    };
+    const radius = f.theme.radii.md * f.scale;
+    try f.add(.{ .rect = .{ .rect = rect, .color = bg, .radius = .all(radius) } });
+    if (i.focused) try common.focusRing(f, rect, radius);
+    const fg = if (opts.disabled) c.text_muted else if (opts.kind == .primary) c.on_accent else c.text;
+    return .{ !opts.disabled and common.activated(f, id, i), fg };
+}
+
+/// A button's size for layout: its label with the theme's large spacing
+/// on each side, a control high (`common.controlHeight`).
+pub fn content(f: *Ui.Frame, text: []const u8) error{OutOfMemory}!layout.Content {
+    const w = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text.body * f.scale) else 0;
+    return common.fixedContent(f, @ceil(w + 2 * f.theme.spacing.lg * f.scale), common.controlHeight(f));
+}
+
+const testing = std.testing;
+const t_ui = @import("test_ui.zig");
+
+const at: Rect = .{ .x = 10, .y = 10, .w = 80, .h = 30 };
+
+fn ok(f: *Ui.Frame, opts: Options) !bool {
+    return button(f, @src(), at, "OK", opts);
+}
+
+test "a press and release over a button clicks it, once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    try testing.expect(!try ok(&f, .{}));
+    t_ui.click(&t.ui, 20, 20);
+    f = try t.frame(200, 100, 1);
+    try testing.expect(try ok(&f, .{}));
+    f = try t.frame(200, 100, 1);
+    try testing.expect(!try ok(&f, .{}));
+    // A press elsewhere is not a click.
+    t_ui.click(&t.ui, 150, 20);
+    f = try t.frame(200, 100, 1);
+    try testing.expect(!try ok(&f, .{}));
+}
+
+test "a focused button is pressed by Space and Enter; Tab focuses it, and its ring shows" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    t_ui.key(&t.ui, .tab);
+    f = try t.frame(200, 100, 1);
+    try testing.expect(!try ok(&f, .{}));
+    try testing.expect(f.semantics.nodes.items[0].state.focused);
+    try testing.expect(t_ui.first(&f, .border) != null); // the focus ring
+    for ([_]@import("../platform/key.zig").Key{ .space, .enter }) |k| {
+        t_ui.key(&t.ui, k);
+        f = try t.frame(200, 100, 1);
+        try testing.expect(try ok(&f, .{}));
+    }
+    t_ui.key(&t.ui, .a);
+    f = try t.frame(200, 100, 1);
+    try testing.expect(!try ok(&f, .{}));
+}
+
+test "a button draws its background and its label centered, and says what it is" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    const bg = t_ui.first(&f, .rect).?;
+    try testing.expectEqual(at, bg.rect);
+    try testing.expectEqual(f.theme.colors.control, bg.color);
+    const g = t_ui.first(&f, .glyph).?;
+    const w = measure.width(&t.faces, "OK", 14);
+    try testing.expectApproxEqAbs(at.x + (at.w - w) / 2, g.x, 0.5);
+    try testing.expectEqual(f.theme.colors.text, g.color);
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(1, n.len); // the label isn't a node of its own
+    try testing.expectEqual(.button, n[0].role);
+    try testing.expectEqualStrings("OK", n[0].label);
+    // Under the pointer it lights up.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+    f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    try testing.expectEqual(f.theme.colors.control_hover, t_ui.first(&f, .rect).?.color);
+}
+
+test "a primary button is drawn in the accent" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{ .kind = .primary });
+    try testing.expectEqual(f.theme.colors.accent, t_ui.first(&f, .rect).?.color);
+    try testing.expectEqual(f.theme.colors.on_accent, t_ui.first(&f, .glyph).?.color);
+}
+
+test "a disabled button takes no clicks or focus, looks muted and says it's disabled" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{ .disabled = true });
+    t_ui.click(&t.ui, 20, 20);
+    t_ui.key(&t.ui, .tab);
+    t_ui.key(&t.ui, .space);
+    f = try t.frame(200, 100, 1);
+    try testing.expect(!try ok(&f, .{ .disabled = true }));
+    try testing.expectEqual(f.theme.colors.text_muted, t_ui.first(&f, .glyph).?.color);
+    const s = f.semantics.nodes.items[0].state;
+    try testing.expect(s.disabled and !s.focused);
+}
+
+test "buttons built by one call in a loop are told apart by their key" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var hits: [2]bool = undefined;
+    for (0..2) |frame| {
+        if (frame == 1) t_ui.click(&t.ui, 20, 60);
+        var f = try t.frame(200, 100, 1);
+        for (0..2) |k| {
+            const r: Rect = .{ .x = 10, .y = 10 + 40 * @as(f32, @floatFromInt(k)), .w = 80, .h = 30 };
+            hits[k] = try button(&f, @src(), r, "Row", .{ .key = k });
+        }
+    }
+    try testing.expectEqual([2]bool{ false, true }, hits);
+}
+
+test "an icon button draws its glyph and is described by its label" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try iconButton(&f, @src(), .{ .x = 0, .y = 0, .w = 30, .h = 30 }, '+', "Add", .{});
+    try testing.expectEqual(t.sans.glyphIndex('+'), t_ui.first(&f, .glyph).?.glyph);
+    try testing.expectEqualStrings("Add", f.semantics.nodes.items[0].label);
+    try testing.expectEqual(.button, f.semantics.nodes.items[0].role);
+}
+
+test "a button's content: its label and padding wide, a control high" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 2);
+    const c = try content(&f, "OK");
+    try testing.expectEqual(@ceil(measure.width(&t.faces, "OK", 28) + 2 * 12 * 2), c.max_width);
+    try testing.expectEqual(c.max_width, c.min_width);
+    try testing.expectEqual(common.controlHeight(&f), c.height(c.ctx, 10));
+}

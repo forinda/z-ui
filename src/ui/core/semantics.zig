@@ -43,6 +43,22 @@ pub const Role = enum {
     list,
     list_item,
     image,
+    /// A line between groups of widgets.
+    separator,
+    /// On or off, applied at once (a toggle).
+    @"switch",
+    /// One choice of several.
+    radio,
+    /// A value in a range, set by dragging or keys.
+    slider,
+    /// How far along a task is.
+    progressbar,
+    /// A row of tabs; its children are `tab`s.
+    tab_list,
+    /// One tab: `checked` when it is the one shown.
+    tab,
+    /// A bar of status messages (a status bar).
+    status,
 };
 
 /// How a widget is, this frame.
@@ -52,6 +68,8 @@ pub const State = struct {
     pressed: bool = false,
     focused: bool = false,
     disabled: bool = false,
+    /// A checkbox or radio that is checked, a switch that is on.
+    checked: bool = false,
 };
 
 /// One widget in the tree.
@@ -80,6 +98,7 @@ pub const Description = struct {
     value: []const u8 = "",
     bounds: Rect,
     disabled: bool = false,
+    checked: bool = false,
 };
 
 /// A frame's nodes, being built.
@@ -130,7 +149,7 @@ pub fn write(nodes: []const Node, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.splatByteAll(' ', 2 * @as(usize, n.depth));
         try w.print("{t} \"{f}\"", .{ n.role, std.zig.fmtString(n.label) });
         if (n.value.len > 0) try w.print(" = \"{f}\"", .{std.zig.fmtString(n.value)});
-        if (n.state.hovered or n.state.pressed or n.state.focused or n.state.disabled) {
+        if (!std.meta.eql(n.state, State{})) {
             var sep: []const u8 = " [";
             inline for (@typeInfo(State).@"struct".field_names) |name| {
                 if (@field(n.state, name)) {

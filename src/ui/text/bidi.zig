@@ -185,6 +185,23 @@ fn resolveParagraph(gpa: std.mem.Allocator, cps: []const u21, base: ?Direction, 
     return para;
 }
 
+/// The direction of the paragraph `text` starts (P2, P3): its first
+/// strong character's, skipping isolates, up to the paragraph's end;
+/// left to right when there is none.
+pub fn paragraphDirection(text: []const u8) Direction {
+    var depth: usize = 0;
+    var it: utf8.Iterator = .{ .bytes = text };
+    while (it.next()) |cp| switch (classOf(cp)) {
+        .lri, .rli, .fsi => depth += 1,
+        .pdi => depth -|= 1,
+        .l => if (depth == 0) return .ltr,
+        .r, .al => if (depth == 0) return .rtl,
+        .b => return .ltr,
+        else => {},
+    };
+    return .ltr;
+}
+
 /// P2, P3: the level of the first strong character in `classes[from..to]`,
 /// skipping isolates; null when there is none.
 fn firstStrong(classes: []const Class, match: []const u32, from: usize, to: usize) ?u8 {
@@ -595,4 +612,13 @@ test "a paragraph separator starts a new paragraph (P1): embeddings and directio
     // left to right.
     _ = try resolve(testing.allocator, &.{ 0x5D0, 0x2029, 'a', 0x5D1 }, null, &levels);
     try testing.expectEqualSlices(u8, &.{ 1, 1, 0, 1 }, &levels);
+}
+
+test "paragraphDirection: the first strong character's, skipping isolates, up to the paragraph's end" {
+    try testing.expectEqual(.ltr, paragraphDirection("123 abc אב"));
+    try testing.expectEqual(.rtl, paragraphDirection("12 אב abc"));
+    try testing.expectEqual(.rtl, paragraphDirection("\u{2067}abc\u{2069} אב")); // abc in an isolate
+    try testing.expectEqual(.ltr, paragraphDirection("123\nאב")); // the next paragraph's
+    try testing.expectEqual(.ltr, paragraphDirection(""));
+    try testing.expectEqual(.ltr, paragraphDirection("\u{2067}\u{2067}אב")); // unclosed
 }
