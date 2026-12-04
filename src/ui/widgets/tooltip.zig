@@ -35,7 +35,7 @@ const State = struct {
 /// it for `delay_ms`; call it after the widget. It takes no input, so
 /// the widget keeps its hover and clicks.
 // ponytail: geometry only: a popup over the widget doesn't hide its
-// tooltip, and the keyboard (focus) doesn't show one.
+// tooltip, and the keyboard (focus) doesn't show one (#340).
 pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) (error{OutOfMemory} || Store.Error)!void {
     const st = try f.state(State, f.id(src, opts.key));
     const over = if (f.pointer) |p| p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h else false;

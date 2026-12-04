@@ -232,7 +232,7 @@ const ContextState = struct { open: bool = false, at: [2]f32 = .{ 0, 0 } };
 /// A menu that a right click in `area` opens at the pointer. Returns the
 /// item chosen, in the frame it is.
 // ponytail: opened by the pointer only; the Menu key and Shift+F10 would
-// open it at the focused widget.
+// open it at the focused widget (#339).
 pub fn contextMenu(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, area: Rect, items: []const Item, opts: Options) !?usize {
     const id = f.id(src, opts.key);
     const st = try f.state(ContextState, id);
@@ -298,8 +298,8 @@ const BarState = struct {
 /// a click opens or closes one; while one is open, pointing at another
 /// title or pressing Left or Right opens that one instead. Returns what
 /// was chosen, in the frame it is.
-// ponytail: no submenus, and no keyboard way into the bar (F10, Alt)
-// until shortcuts are the app's to bind.
+// ponytail: no submenus (#338), and no keyboard way into the bar (F10,
+// Alt) until shortcuts are the app's to bind (#339).
 pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, menus_: []const Menu, opts: Options) !?Choice {
     const id = f.id(src, opts.key);
     const st = try f.state(BarState, id);
