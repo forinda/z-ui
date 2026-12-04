@@ -11,14 +11,12 @@
 //! words (text/wrap.zig, UAX #14) to the rectangle's width. Lines stack
 //! from the top, as a block centered in the rectangle's height when they
 //! fit; when they don't, they start at the top and are clipped to it.
-//! Each line is shaped on its own, so a line's bidi direction comes from
-//! its text (text/bidi.zig).
+//! Each line is shaped on its own, in its paragraph's direction
+//! (text/bidi.zig, P2/P3); `start` and `end` follow that direction.
 //!
 //! For layout (core/layout.zig), `content` gives the label's widths and a
 //! height callback: a node with it fits its text, and a wrapping label
 //! grows taller as it gets narrower.
-// ponytail: `start` is the left for every line, right-to-left ones too;
-// a run that says its paragraph direction would let `start` follow it.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -30,9 +28,11 @@ const text_run = @import("../text/run.zig");
 const wrap = @import("../text/wrap.zig");
 const linebreak = @import("../text/linebreak.zig");
 const grapheme = @import("../text/grapheme.zig");
+const bidi = @import("../text/bidi.zig");
 const Face = measure.Face;
 
-/// Where each line goes across the rectangle.
+/// Where each line goes across the rectangle: `start` is the left in a
+/// left-to-right paragraph, the right in a right-to-left one.
 pub const Align = enum { start, center, end };
 
 pub const Options = struct {
@@ -65,12 +65,18 @@ pub fn label(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Ou
     const baseline_in_line = (line_h - m.ascent - m.descent) / 2 + m.ascent;
     for (lines) |line| {
         const shown = trimEnd(text[line.start..line.end]);
-        var r = try f.textRun(f.faces, shown, size, null);
-        if (r.width > rect.w + 0.01) r = try truncated(f, r, shown, size, rect.w);
+        const para = if (std.mem.lastIndexOfScalar(u8, text[0..line.start], '\n')) |nl| nl + 1 else 0;
+        const dir = bidi.paragraphDirection(text[para..]);
+        var r = try f.textRun(f.faces, shown, size, dir);
+        // Wrapped lines fit already: one measured a little wider here has
+        // lost the kerning with the next line's first glyph, not a glyph.
+        if (!opts.wrap and r.width > rect.w + 0.01) r = try truncated(f, r, shown, size, rect.w, dir);
+        const left = rect.x;
+        const right = rect.x + rect.w - r.width;
         const x = switch (opts.@"align") {
-            .start => rect.x,
+            .start => if (dir == .rtl) right else left,
             .center => rect.x + (rect.w - r.width) / 2,
-            .end => rect.x + rect.w - r.width,
+            .end => if (dir == .rtl) left else right,
         };
         try text_run.draw(&f.list, f.arena, r, x, @round(top + baseline_in_line), color);
         top += line_h;
@@ -127,41 +133,53 @@ fn trimEnd(s: []const u8) []const u8 {
 /// The widest piece of `text` with no break opportunity in it.
 fn longestWord(f: *Ui.Frame, text: []const u8, size: f32) error{OutOfMemory}!f32 {
     const r = try f.textRun(f.faces, text, size, null);
+    const p = try byteAdvances(f.arena, r);
     var widest: f32 = 0;
     var start: usize = 0;
     var it: linebreak.Iterator = .{ .bytes = text };
     while (it.next()) |b| {
         const word = trimEnd(text[start..b.at]);
-        widest = @max(widest, advances(r, start, start + word.len));
+        widest = @max(widest, p[start + word.len] - p[start]);
         start = b.at;
     }
     return widest;
 }
 
-/// The advances of the glyphs from bytes `s` to `e` of `r`'s text.
-fn advances(r: *const text_run.Run, s: usize, e: usize) f32 {
-    var w: f32 = 0;
+/// `p[i]`: the advances of the glyphs from the first `i` bytes of `r`'s
+/// text, whatever their visual order; bytes `s` to `e` are `p[e] - p[s]`.
+fn byteAdvances(arena: std.mem.Allocator, r: *const text_run.Run) error{OutOfMemory}![]const f32 {
+    const p = try arena.alloc(f32, r.len + 1);
+    @memset(p, 0);
     for (r.glyphs) |g| {
-        if (g.byte >= s and g.byte < e) w += g.advance;
+        if (g.byte < r.len) p[g.byte + 1] += g.advance;
     }
-    return w;
+    for (1..p.len) |i| p[i] += p[i - 1];
+    return p;
 }
 
 /// `text` (shaped as `r`) cut at a grapheme boundary so that it and an
-/// ellipsis fit in `width`, shaped. At least the ellipsis.
-fn truncated(f: *Ui.Frame, r: *const text_run.Run, text: []const u8, size: f32, width: f32) error{OutOfMemory}!*const text_run.Run {
+/// ellipsis fit in `width`, shaped in direction `dir`. At least the
+/// ellipsis. The cut is measured from `r`, then checked once shaped:
+/// the last glyph kept may have kerned with the first one cut.
+fn truncated(f: *Ui.Frame, r: *const text_run.Run, text: []const u8, size: f32, width: f32, dir: bidi.Direction) error{OutOfMemory}!*const text_run.Run {
     const room = width - measure.width(f.faces, ellipsis, size);
-    var keep: usize = 0;
+    const p = try byteAdvances(f.arena, r);
+    var ends: std.ArrayList(usize) = .empty;
     var it: grapheme.Iterator = .{ .bytes = text };
     while (it.next()) |_| {
-        if (advances(r, 0, it.i) > room) break;
-        keep = it.i;
+        if (p[it.i] > room) break;
+        try ends.append(f.arena, it.i);
     }
-    const kept = trimEnd(text[0..keep]);
-    const s = try f.arena.alloc(u8, kept.len + ellipsis.len);
-    @memcpy(s[0..kept.len], kept);
-    @memcpy(s[kept.len..], ellipsis);
-    return f.textRun(f.faces, s, size, null);
+    var n = ends.items.len;
+    while (true) {
+        const kept = trimEnd(text[0..if (n == 0) 0 else ends.items[n - 1]]);
+        const s = try f.arena.alloc(u8, kept.len + ellipsis.len);
+        @memcpy(s[0..kept.len], kept);
+        @memcpy(s[kept.len..], ellipsis);
+        const out = try f.textRun(f.faces, s, size, dir);
+        if (n == 0 or out.width <= width + 0.01) return out;
+        n -= 1;
+    }
 }
 
 const testing = std.testing;
@@ -283,4 +301,56 @@ test "a label sized by its content in a layout shows all of it (whole-pixel rect
     l.solve(.{ .x = 0, .y = 0, .w = 300, .h = 20 }); // 54.3 px of text in a 54 px rect
     try label(&f, l.rect(n), "Widgets", .{});
     try testing.expectEqual(7, t_ui.glyphs(&f));
+}
+
+test "a wrapped line never ends in an ellipsis, even where kerning made it measure wider" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const dots = t.sans.glyphIndex(0x2026);
+    var w: f32 = 33;
+    while (w <= 52) : (w += 1) {
+        var f = try t.frame(300, 400, 1);
+        try label(&f, .{ .x = 0, .y = 0, .w = w, .h = 400 }, "AVAVAVAVAVAVAVAVAVAVLTLTLTLTLTLTLT", .{ .wrap = true, .size = 28 });
+        for (f.list.commands.items) |c| if (c == .glyph) try testing.expect(c.glyph.glyph != dots);
+    }
+}
+
+test "text cut short with an ellipsis stays inside its rect, kerning and all" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const dots = t.sans.glyphIndex(0x2026);
+    const dots_w = measure.width(&t.faces, ellipsis, 28);
+    for ([_][]const u8{ "LTLTLTLTLTLTLTLT", "AVAVAVAVAVAVAVAV" }) |s| {
+        var w: f32 = dots_w + 1;
+        while (w < 200) : (w += 0.5) {
+            var f = try t.frame(300, 100, 1);
+            try label(&f, .{ .x = 0, .y = 0, .w = w, .h = 40 }, s, .{ .size = 28 });
+            for (f.list.commands.items) |c| if (c == .glyph and c.glyph.glyph == dots) {
+                try testing.expect(c.glyph.x + dots_w <= w + 0.01);
+            };
+        }
+    }
+}
+
+test "wrapped lines keep their paragraph's direction; start is the right edge in right-to-left text" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const text = "אבגדהו abc.";
+    const w = measure.width(&t.faces, "אבגדהו ", 14) + 1;
+    var f = try t.frame(300, 100, 1);
+    const rect: Rect = .{ .x = 0, .y = 0, .w = w, .h = 100 };
+    try label(&f, rect, text, .{ .wrap = true });
+    var dot: f32 = 0;
+    var a: f32 = 0;
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        if (c.glyph.glyph == t.sans.glyphIndex('.')) dot = c.glyph.x;
+        if (c.glyph.glyph == t.sans.glyphIndex('a')) a = c.glyph.x;
+    };
+    try testing.expect(dot < a); // "abc." in a right-to-left paragraph: ".abc"
+    // Its line ends at the right edge.
+    const line2 = measure.width(&t.faces, "abc.", 14);
+    try testing.expectApproxEqAbs(rect.w - line2, dot, 0.5);
 }
