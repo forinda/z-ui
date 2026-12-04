@@ -62,6 +62,12 @@ pub fn handle(arena: std.mem.Allocator, h: Handler, line: []const u8) error{OutO
     };
     if (req != .object) return try failure(arena, .null, -32600, "not a request object");
     const id: ?std.json.Value = req.object.get("id");
+    // Echoed back as is: only what JSON-RPC allows (a nested array would
+    // be written back recursively, deeper than std.json's writer takes).
+    if (id) |i| switch (i) {
+        .null, .integer, .float, .number_string, .string => {},
+        else => return try failure(arena, .null, -32600, "id: a string, a number or null"),
+    };
     const method = req.object.get("method") orelse return try failure(arena, id orelse .null, -32600, "no method");
     if (method != .string) return try failure(arena, id orelse .null, -32600, "no method");
     const params: ?std.json.Value = req.object.get("params");
@@ -103,6 +109,8 @@ pub const Server = struct {
     handler: Handler,
     thread: std.Thread = undefined,
     quit: std.atomic.Value(bool) = .init(false),
+    /// The socket file made, so `stop` removes it only if it's still ours.
+    inode: ?Io.File.INode = null,
     /// The connection being served, for `stop` to end.
     client_lock: Io.Mutex = .init,
     client: ?net.Stream = null,
@@ -116,8 +124,20 @@ pub const Server = struct {
         if (address.connect(io)) |stream| {
             stream.close(io);
             return error.InUse;
-        } else |_| {}
-        Io.Dir.cwd().deleteFile(io, path) catch {};
+        } else |e| switch (e) {
+            error.FileNotFound => {},
+            // A socket no one listens at: left by a swala that's gone.
+            // Anything else at the path is someone's file: left alone.
+            error.ConnectionRefused => {
+                const st = Io.Dir.cwd().statFile(io, path, .{}) catch return error.Unavailable;
+                if (st.kind != .unix_domain_socket) {
+                    log.warn("remote: {s} is not a socket; not serving", .{path});
+                    return error.Unavailable;
+                }
+                Io.Dir.cwd().deleteFile(io, path) catch return error.Unavailable;
+            },
+            else => return error.Unavailable,
+        }
         const s = try gpa.create(Server);
         errdefer gpa.destroy(s);
         const owned = try gpa.dupe(u8, path);
@@ -127,6 +147,9 @@ pub const Server = struct {
             return error.Unavailable;
         } };
         errdefer s.listener.deinit(io);
+        if (Io.Dir.cwd().statFile(io, path, .{})) |st| {
+            s.inode = st.inode;
+        } else |_| {}
         s.thread = try std.Thread.spawn(.{}, serve, .{s});
         return s;
     }
@@ -138,13 +161,15 @@ pub const Server = struct {
         s.client_lock.lockUncancelable(s.io);
         if (s.client) |c| c.shutdown(s.io, .both) catch {};
         s.client_lock.unlock(s.io);
-        // Wakes accept.
-        if (net.UnixAddress.init(s.path)) |a| {
-            if (a.connect(s.io)) |c| c.close(s.io) else |_| {}
-        } else |_| {}
+        // Wakes accept (SocketNotListening), whatever became of the file.
+        const listening: net.Stream = .{ .socket = s.listener.socket };
+        listening.shutdown(s.io, .both) catch {};
         s.thread.join();
         s.listener.deinit(s.io);
-        Io.Dir.cwd().deleteFile(s.io, s.path) catch {};
+        // Removed or replaced since (another swala's socket): left alone.
+        if (Io.Dir.cwd().statFile(s.io, s.path, .{})) |st| {
+            if (s.inode != null and st.inode == s.inode.?) Io.Dir.cwd().deleteFile(s.io, s.path) catch {};
+        } else |_| {}
         s.gpa.free(s.path);
         s.gpa.destroy(s);
     }
@@ -156,9 +181,15 @@ pub const Server = struct {
         };
         defer s.gpa.free(buf);
         while (!s.quit.load(.acquire)) {
-            const stream = s.listener.accept(s.io) catch |e| {
-                log.warn("remote: accept: {t}", .{e});
-                continue;
+            const stream = s.listener.accept(s.io) catch |e| switch (e) {
+                error.SocketNotListening => return, // `stop`
+                else => {
+                    // Out of fds or memory: the connection waits in the
+                    // backlog; try again in a while, not in a busy loop.
+                    log.warn("remote: accept: {t}", .{e});
+                    s.io.sleep(.fromMilliseconds(500), .awake) catch return;
+                    continue;
+                },
             };
             s.client_lock.lockUncancelable(s.io);
             s.client = stream;
@@ -286,4 +317,41 @@ test "a server answers over its socket; a second one finds it in use; stop is qu
     // The socket is gone: a new server starts.
     const again = try Server.start(testing.allocator, testing.io, path, t.handler());
     again.stop();
+}
+
+test "an id that isn't a string, number or null is refused, however deep (never echoed)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t: TestHandler = .{};
+    defer t.ran.deinit(testing.allocator);
+    const deep = @as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']'));
+    for ([_][]const u8{ "{\"id\":" ++ &deep ++ ",\"method\":\"list_commands\"}", "{\"id\":{\"a\":1},\"method\":\"nope\"}", "{\"id\":true,\"method\":\"list_commands\"}" }) |line| {
+        try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"id: a string, a number or null\"}}", (try handle(arena.allocator(), t.handler(), line)).?);
+    }
+}
+
+test "start never deletes a file that isn't a socket; stop works when the socket file is gone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/notes.txt", .{dir});
+    if (path.len > net.UnixAddress.max_len) return error.SkipZigTest;
+    var t: TestHandler = .{};
+    defer t.ran.deinit(testing.allocator);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "keep me" });
+    try testing.expectError(error.Unavailable, Server.start(testing.allocator, testing.io, path, t.handler()));
+    const kept = try tmp.dir.readFileAlloc(testing.io, "notes.txt", testing.allocator, .limited(64));
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("keep me", kept);
+    const sock = try std.fmt.bufPrint(&path_buf, "{s}/s.sock", .{dir});
+    const s = try Server.start(testing.allocator, testing.io, sock, t.handler());
+    try tmp.dir.deleteFile(testing.io, "s.sock");
+    // Another file at the path since: stop leaves it alone.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.sock", .data = "theirs" });
+    s.stop();
+    const theirs = try tmp.dir.readFileAlloc(testing.io, "s.sock", testing.allocator, .limited(64));
+    defer testing.allocator.free(theirs);
+    try testing.expectEqualStrings("theirs", theirs);
 }
