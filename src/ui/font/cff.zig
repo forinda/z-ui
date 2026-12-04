@@ -27,7 +27,10 @@
 //! keeps the default values); seac accents (`endchar` with four operands,
 //! from old Type 1 conversions) draw nothing extra; a FontMatrix other
 //! than the standard 1/1000 is not applied (OpenType asks for unitsPerEm
-//! to match it).
+//! to match it); the arithmetic and storage operators of CFF charstrings
+//! (12 3..30: and, add, put, get, random...) are error.Unsupported:
+//! implementing them is a small stack machine plus a 32-entry transient
+//! array, worth it once a font needs them.
 //!
 //! Spec: https://learn.microsoft.com/typography/opentype/spec/cff,
 //! .../cff2, .../cff2charstr, Adobe TN 5176 (CFF) and TN 5177 (Type 2
@@ -81,7 +84,7 @@ const Index = struct {
         if (i >= idx.count) return null;
         const a = idx.offset(i);
         const b = idx.offset(i + 1);
-        if (a < 1 or b < a or idx.base + b > idx.table.len) return null;
+        if (a < 1 or b < a or @as(u64, idx.base) + b > idx.table.len) return null;
         return idx.table[idx.base + a .. idx.base + b];
     }
 
@@ -236,7 +239,9 @@ pub const Cff = struct {
     fn private(c: *const Cff, offset: u32, size: u32) Error!struct { Index, u32 } {
         if (@as(u64, offset) + size > c.table.len) return error.InvalidFont;
         const d = try Dict.parse(c.table[offset..][0..size]);
-        const subrs: Index = if (d.subrs) |s| (try Index.parse(c.table, @as(usize, offset) + s, c.cff2))[0] else .{};
+        const subrs_at = @as(u64, offset) + (d.subrs orelse return .{ .{}, d.vsindex });
+        if (subrs_at > c.table.len) return error.InvalidFont;
+        const subrs = (try Index.parse(c.table, @intCast(subrs_at), c.cff2))[0];
         return .{ subrs, d.vsindex };
     }
 
@@ -286,7 +291,9 @@ pub const Cff = struct {
         const count = be(u16, t, at + 6) orelse return error.InvalidFont;
         if (vsindex >= count) return error.InvalidFont;
         const data = be(u32, t, at + 8 + 4 * @as(usize, vsindex)) orelse return error.InvalidFont;
-        return be(u16, t, at + data + 4) orelse error.InvalidFont;
+        const rec = @as(u64, at) + data + 4;
+        if (rec > t.len) return error.InvalidFont;
+        return be(u16, t, @intCast(rec)) orelse error.InvalidFont;
     }
 
     /// Runs glyph `glyph`'s charstring, emitting its contours to `pen`:
@@ -454,7 +461,8 @@ fn Machine(comptime Pen: type) type {
             return false;
         }
 
-        /// The flex family (12 34..37): two curves, drawn as curves.
+        /// The escaped operators: the flex family (12 34..37), two curves drawn
+        /// as curves, and dotsection (12 0).
         fn flex(m: *M, op: u8, s: []const f32) Error!void {
             switch (op) {
                 35 => { // flex: dx1 dy1 ... dx6 dy6 fd
@@ -486,7 +494,11 @@ fn Machine(comptime Pen: type) type {
                         m.curve(.{ s[6], s[7], s[8], s[9], s[10], -dy });
                     } else m.curve(.{ s[6], s[7], s[8], s[9], -dx, s[10] });
                 },
-                else => return error.Unsupported, // retired arithmetic and storage operators
+                0 => if (m.cff.cff2) return error.InvalidFont, // dotsection: deprecated, a no-op
+                // The arithmetic and storage operators (and, add, put,
+                // random...): valid in CFF, gone from CFF2, unused by
+                // fonts made this century.
+                else => return error.Unsupported,
             }
         }
 
@@ -677,7 +689,7 @@ fn opBytes(comptime name: []const u8) []const u8 {
         .{ "vvcurveto", 26 }, .{ "hhcurveto", 27 }, .{ "callgsubr", 29 },  .{ "vhcurveto", 30 },
         .{ "hvcurveto", 31 },
     };
-    const escaped = .{ .{ "hflex", 34 }, .{ "flex", 35 }, .{ "hflex1", 36 }, .{ "flex1", 37 }, .{ "and", 3 } };
+    const escaped = .{ .{ "dotsection", 0 }, .{ "hflex", 34 }, .{ "flex", 35 }, .{ "hflex1", 36 }, .{ "flex1", 37 }, .{ "and", 3 } };
     for (ops) |o| if (std.mem.eql(u8, o[0], name)) return &[_]u8{o[1]};
     for (escaped) |o| if (std.mem.eql(u8, o[0], name)) return &[_]u8{ 12, o[1] };
     @compileError("unknown operator " ++ name);
@@ -732,6 +744,8 @@ const Cff1 = struct {
     lsubrs: []const []const u8 = &.{},
     fds: ?[]const []const []const u8 = null,
     select: []const u8 = &.{},
+    /// FDSelect format: 0 (a font dict per glyph), 3 or 4 (ranges).
+    select_format: u8 = 3,
 
     fn build(s: Cff1) ![]u8 {
         // Offsets are written in the fixed-length form, so the first pass
@@ -771,19 +785,26 @@ const Cff1 = struct {
                 offs[1] = @intCast(b.buf.items.len);
                 try b.index(items[0..fds.len], false);
                 offs[2] = @intCast(b.buf.items.len);
-                // Format 3: a range per run of equal font dicts.
-                try b.bytes(&.{3});
-                var ranges: u16 = 0;
-                for (s.select, 0..) |fd, g| {
-                    if (g == 0 or s.select[g - 1] != fd) ranges += 1;
+                try b.bytes(&.{s.select_format});
+                if (s.select_format == 0) {
+                    try b.bytes(s.select);
+                } else {
+                    // Formats 3 and 4: a range per run of equal font dicts
+                    // (format 4: 32-bit glyphs and counts, 16-bit dicts).
+                    const wide = s.select_format == 4;
+                    var ranges: u32 = 0;
+                    for (s.select, 0..) |fd, g| {
+                        if (g == 0 or s.select[g - 1] != fd) ranges += 1;
+                    }
+                    if (wide) try b.int(u32, ranges) else try b.int(u16, @intCast(ranges));
+                    for (s.select, 0..) |fd, g| {
+                        if (g != 0 and s.select[g - 1] == fd) continue;
+                        if (wide) try b.int(u32, @intCast(g)) else try b.int(u16, @intCast(g));
+                        if (wide) try b.int(u16, fd) else try b.bytes(&.{fd});
+                    }
+                    // Sentinel.
+                    if (wide) try b.int(u32, @intCast(s.select.len)) else try b.int(u16, @intCast(s.select.len));
                 }
-                try b.int(u16, ranges);
-                for (s.select, 0..) |fd, g| {
-                    if (g != 0 and s.select[g - 1] == fd) continue;
-                    try b.int(u16, @intCast(g));
-                    try b.bytes(&.{fd});
-                }
-                try b.int(u16, @intCast(s.select.len)); // sentinel
             } else {
                 offs[1] = @intCast(b.buf.items.len);
                 try b.bytes(&(dictInt(6) ++ [_]u8{19})); // Subrs, right after
@@ -1017,7 +1038,7 @@ test "malformed charstrings are errors" {
             asm_("0 0 rmoveto 5 callsubr endchar"), // no such subr
             asm_("0 0 rmoveto -107 callsubr endchar"), // calls itself forever
             asm_("rmoveto endchar"), // missing operands
-            asm_("1 2 and endchar"), // a retired arithmetic operator
+            asm_("1 2 and endchar"), // an arithmetic operator: not supported
         },
         .lsubrs = &.{asm_("-107 callsubr return")},
     }).build();
@@ -1114,4 +1135,49 @@ test "cubics become quadratics that stay within the tolerance" {
         }
         try testing.expect(worst <= 0.3);
     }
+}
+
+test "dotsection is a no-op" {
+    const t = try (Cff1{ .charstrings = &.{asm_("0 0 rmoveto dotsection 10 hlineto dotsection endchar")} }).build();
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("M0,0 L10,0 Z", try outlineOf(t, 0));
+}
+
+test "FDSelect formats 0 and 4" {
+    for ([_]u8{ 0, 4 }) |format| {
+        const t = try (Cff1{
+            .charstrings = &.{ asm_("endchar"), asm_("0 0 rmoveto -107 callsubr endchar"), asm_("0 0 rmoveto -107 callsubr endchar") },
+            .fds = &.{ &.{asm_("10 hlineto return")}, &.{asm_("20 vlineto return")} },
+            .select = &.{ 0, 1, 0 },
+            .select_format = format,
+        }).build();
+        defer testing.allocator.free(t);
+        try testing.expectEqualStrings("M0,0 L0,20 Z", try outlineOf(t, 1));
+        try testing.expectEqualStrings("M0,0 L10,0 Z", try outlineOf(t, 2));
+    }
+}
+
+test "subroutine biases for 1240 and more subrs" {
+    // 1240 subrs: the bias is 1131. Only the first and last draw.
+    var subrs: [1240][]const u8 = undefined;
+    for (&subrs) |*x| x.* = asm_("return");
+    subrs[0] = asm_("10 hlineto return");
+    subrs[1239] = asm_("20 vlineto return");
+    const t = try (Cff1{ .charstrings = &.{asm_("0 0 rmoveto -1131 callsubr 108 callsubr endchar")}, .lsubrs = &subrs }).build();
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("M0,0 L10,0 L10,20 Z", try outlineOf(t, 0));
+}
+
+test "CFF2: a vsindex past the variation data, or a blend short of operands, is an error" {
+    const t = try (Cff2{
+        .charstrings = &.{
+            asm_("5 vsindex 0 0 rmoveto"),
+            asm_("0 0 rmoveto 10 20 1 2 3 2 blend rlineto"), // two values need 2 + 2 * 2 operands
+        },
+    }).build();
+    defer testing.allocator.free(t);
+    const c = try Cff.parse(t);
+    var path: PathText = .{};
+    try testing.expectError(error.InvalidFont, c.outline(0, &path));
+    try testing.expectError(error.InvalidFont, c.outline(1, &path));
 }

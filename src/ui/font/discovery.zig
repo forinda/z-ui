@@ -34,7 +34,7 @@ pub const Entry = struct {
     face: u32,
     /// The font says it is monospaced (post.isFixedPitch).
     fixed_pitch: bool,
-    /// Has outlines we can draw (TrueType glyf); see Font.hasOutlines.
+    /// Has outlines we can draw (TrueType glyf or CFF); see Font.hasOutlines.
     outlines: bool,
 };
 
