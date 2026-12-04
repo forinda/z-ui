@@ -93,7 +93,14 @@ fn addTreeSitter(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
     m.addCMacro("_BSD_SOURCE", "");
     m.addCMacro("_DARWIN_C_SOURCE", "");
     m.addCSourceFile(.{ .file = b.path("vendor/tree-sitter/lib/src/lib.c"), .flags = flags });
-    for ([_][]const u8{"vendor/tree-sitter-json/src/parser.c"}) |grammar|
+    for ([_][]const u8{
+        "vendor/tree-sitter-json/src/parser.c",
+        "vendor/tree-sitter-zig/src/parser.c",
+        "vendor/tree-sitter-markdown/tree-sitter-markdown/src/parser.c",
+        "vendor/tree-sitter-markdown/tree-sitter-markdown/src/scanner.c",
+        "vendor/tree-sitter-markdown/tree-sitter-markdown-inline/src/parser.c",
+        "vendor/tree-sitter-markdown/tree-sitter-markdown-inline/src/scanner.c",
+    }) |grammar|
         m.addCSourceFile(.{ .file = b.path(grammar), .flags = flags });
     const api = b.addTranslateC(.{
         .root_source_file = b.path("vendor/tree-sitter/lib/include/tree_sitter/api.h"),
@@ -101,5 +108,14 @@ fn addTreeSitter(b: *std.Build, m: *std.Build.Module, target: std.Build.Resolved
         .optimize = optimize,
     });
     m.addImport("tree_sitter_c", api.createModule());
-    m.addAnonymousImport("json_highlights", .{ .root_source_file = b.path("vendor/tree-sitter-json/queries/highlights.scm") });
+    // Queries, by name: "<grammar>_<query>".
+    for ([_][2][]const u8{
+        .{ "json_highlights", "vendor/tree-sitter-json/queries/highlights.scm" },
+        .{ "zig_highlights", "vendor/tree-sitter-zig/queries/highlights.scm" },
+        .{ "zig_injections", "vendor/tree-sitter-zig/queries/injections.scm" },
+        .{ "markdown_highlights", "vendor/tree-sitter-markdown/tree-sitter-markdown/queries/highlights.scm" },
+        .{ "markdown_injections", "vendor/tree-sitter-markdown/tree-sitter-markdown/queries/injections.scm" },
+        .{ "markdown_inline_highlights", "vendor/tree-sitter-markdown/tree-sitter-markdown-inline/queries/highlights.scm" },
+        .{ "markdown_inline_injections", "vendor/tree-sitter-markdown/tree-sitter-markdown-inline/queries/injections.scm" },
+    }) |q| m.addAnonymousImport(q[0], .{ .root_source_file = b.path(q[1]) });
 }

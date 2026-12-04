@@ -1987,9 +1987,10 @@ test "highlighted: typing during a slow parse keeps drawing, and ends in the col
     try h.init(doc.items);
     defer h.deinit();
 
-    var highlighter = try highlight.Highlighter.init(gpa, .json(), syntax.highlights_json);
-    defer highlighter.deinit();
-    var highlights = highlight.Highlights.init(gpa, &highlighter);
+    var set = highlight.Set.init(gpa);
+    defer set.deinit();
+    var highlights = highlight.Highlights.init(gpa, &set, &@import("syntax/languages.zig").json);
+    const highlighter = try set.highlighter(&@import("syntax/languages.zig").json);
     defer highlights.deinit();
     var hold: HoldParse = .{};
     const bg = try Background.startWith(gpa, std.testing.io, .json(), &h.editor.buffer, null, .{ .ctx = &hold, .call = HoldParse.call });
