@@ -101,7 +101,8 @@ widgets. Each lives under `src/ui/<layer>/`.
 
 - **From scratch.** No third-party dependencies. The one exception is tree-sitter, for swala only (decided in #251):
   its C runtime and grammars are vendored in `vendor/` (see its README) and built by `build.zig`, which links libc
-  into swala and nothing else. zui stays dependency-free and libc-free. Linking
+  into swala and nothing else (swala then links the system libc dynamically; zui, compiled into it, must not
+  depend on whether libc is linked: its tests run without it). zui stays dependency-free and libc-free. Linking
   OS-provided interfaces (syscalls, Win32, Cocoa) is fine; C libraries that do the work for us (libwayland, xkbcommon,
   FreeType, HarfBuzz, SDL) are not. Adding any dependency is a deliberate change discussed in an issue first.
 - **zui never imports swala.** Nothing under `src/ui/` imports `src/editor/`. swala moves to its own repo and depends

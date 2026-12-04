@@ -73,6 +73,14 @@ pub fn build(b: *std.Build) void {
 /// for swala only (#251). zui never links it, nor libc. The runtime is
 /// its amalgamation `lib.c`, wasm off; grammars are their generated
 /// `parser.c`. Its C API comes in as the `tree_sitter_c` module.
+/// With libc, swala is linked against the system's libc (on Linux,
+/// glibc, dynamically: no longer a static binary), release builds'
+/// `init.gpa` is malloc, and zui, compiled into swala, sees
+/// `builtin.link_libc` true. zui calls the kernel directly, so that
+/// changes nothing in it today.
+// ponytail: zui's own tests run without libc, so a zui path that ever
+// branches on `link_libc` would be tested only through swala. The
+// upgrade, should one appear, is a second zui test run with libc.
 fn addTreeSitter(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) void {
     m.link_libc = true;
     const flags: []const []const u8 = &.{ "-std=c11", "-fvisibility=hidden" };

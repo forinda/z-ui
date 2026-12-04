@@ -9,6 +9,9 @@ decision made in an issue first ([#251](https://github.com/forinda/z-ui/issues/2
 | `tree-sitter/` | the parsing runtime: `lib/src` (built as the amalgamation `lib.c`, wasm off) and `lib/include` | [tree-sitter/tree-sitter](https://github.com/tree-sitter/tree-sitter) | v0.27.2 (`3fb7be4`) | MIT |
 | `tree-sitter-json/` | JSON grammar: the generated `src/parser.c` and its headers, `queries/` | [tree-sitter/tree-sitter-json](https://github.com/tree-sitter/tree-sitter-json) | v0.24.8 (`ee35a6e`) | MIT |
 
+Building it links libc into swala: on Linux swala uses the system's glibc, dynamically, where it was a static binary
+before, and its release builds allocate with malloc.
+
 Changes from upstream: `tree-sitter/lib/src/wasm-stdlib/` and the `.def` files (Windows DLL exports) are left out;
 swala builds neither wasm support nor a shared library. Nothing else is changed.
 

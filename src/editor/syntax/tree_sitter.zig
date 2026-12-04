@@ -48,6 +48,7 @@ test "malformed text gives a tree with errors, not a crash" {
     for ([_][]const u8{ "{\"a\": [1, }", "]]]", "\xff\xfe\x00{", "" }) |text| {
         const tree = c.ts_parser_parse_string(p, null, text.ptr, @intCast(text.len)) orelse return error.OutOfMemory;
         defer c.ts_tree_delete(tree);
+        // Empty text is a valid, empty document: only that it parses.
         if (text.len > 0) try testing.expect(c.ts_node_has_error(c.ts_tree_root_node(tree)));
     }
 }

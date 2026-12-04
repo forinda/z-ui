@@ -2,7 +2,7 @@
 
 # z-ui
 
-A lean desktop UI framework written from scratch in Zig: no browser engine, no C libraries. It talks to the OS
+A lean desktop UI framework written from scratch in Zig: no browser engine, no C libraries, not even libc. It talks to the OS
 directly, draws its own pixels and reads its own fonts. **swala**, a code editor built on it, drives the work; it
 parses code with tree-sitter, the one third-party dependency, vendored and built from source (swala only).
 
