@@ -1,12 +1,12 @@
 name: Feature request
-description: Suggest a feature or a change to how zui or swala works
+description: Suggest a feature or a change to how zui works
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Some parts of z-ui are fixed on purpose: no third-party dependencies (tree-sitter is the one exception),
-        zui never imports editor code, and we draw everything ourselves. If your idea touches one of these, say why
+        Some parts of z-ui are fixed on purpose: no third-party dependencies,
+        no libc, and we draw everything ourselves. If your idea touches one of these, say why
         it's worth changing. The design lives at https://forinda.github.io/z-ui-website/design.
   - type: textarea
     id: problem
@@ -37,7 +37,6 @@ body:
         - Fonts and text
         - Layout and UI core
         - Widgets
-        - swala (the editor)
         - AI and collaboration
         - Docs and build
         - Other

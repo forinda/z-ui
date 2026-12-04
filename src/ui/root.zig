@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! zui: the UI framework. Must never import editor code: swala moves to
-//! its own repo once ready and zui stays here as a standalone package.
+//! zui: the UI framework, a standalone package. Apps (such as swala, the
+//! editor in forinda/swala) depend on it; it depends on nothing.
 //!
 //! Logging: zui logs through `std.log` with one scope per layer
 //! (`wayland`, `font`, `text`, `render`, `core`) and never picks levels

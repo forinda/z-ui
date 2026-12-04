@@ -1,5 +1,5 @@
 name: Bug report
-description: Something in zui or swala doesn't work as documented
+description: Something in zui doesn't work as documented
 labels: ["bug"]
 body:
   - type: markdown
@@ -35,7 +35,6 @@ body:
         - Rendering (wrong pixels)
         - Fonts and text
         - Layout and widgets
-        - swala (the editor)
         - Build
         - Not sure
     validations:

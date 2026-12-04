@@ -1,6 +1,10 @@
 # Handoff
 
 Where the project stands and how to pick it up. Updated 2026-12-03, when M1 closed.
+
+> **2026-12-05:** swala moved to its own repository, [forinda/swala](https://github.com/forinda/swala) (#322), with
+> its history and open issues; zui's plan is the zui v0.1.0 and v1.0 milestones. What this file says about swala is
+> history.
 Read [AGENTS.md](../AGENTS.md), [Design](https://forinda.github.io/z-ui-website/design), [Roadmap](https://forinda.github.io/z-ui-website/design/roadmap) and
 [How it works](https://forinda.github.io/z-ui-website/how-it-works) first; this file covers what they don't: current state, open threads, and the
 things that bit us.

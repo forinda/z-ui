@@ -72,8 +72,6 @@
         "build.zig",
         "build.zig.zon",
         "src",
-        // tree-sitter for swala, with its licenses (#251).
-        "vendor",
         "LICENSE",
         "README.md",
         // For example...

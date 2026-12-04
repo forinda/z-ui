@@ -13,8 +13,3 @@
 # Test data is compared byte for byte (Unicode test files, keymaps,
 # golden images): never converted.
 **/testdata/** -text
-
-# Third-party code (see vendor/README.md): left out of language stats
-# and collapsed in diffs.
-vendor/** linguist-vendored
-vendor/**/parser.c linguist-generated

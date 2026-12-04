@@ -8,7 +8,7 @@ z-ui one that changes the behavior.
 - [Design](https://forinda.github.io/z-ui-website/design): decisions, why, background and references
 - [Roadmap](https://forinda.github.io/z-ui-website/design/roadmap): epics and milestones
 - [Features](https://forinda.github.io/z-ui-website/design/features): what is built, and what general apps still need
-- [How it works](https://forinda.github.io/z-ui-website/how-it-works): one note per layer, plus swala's editor core and the debug server
+- [How it works](https://forinda.github.io/z-ui-website/how-it-works): one note per layer, plus the debug server
 - [Writing docs](https://forinda.github.io/z-ui-website/guide/writing-docs)
 
 `handoff.md` (here) is the state of work in progress, for whoever picks it up next.
