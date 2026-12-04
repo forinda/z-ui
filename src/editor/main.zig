@@ -431,6 +431,7 @@ test {
     _ = @import("watch.zig");
     _ = @import("commands.zig");
     _ = @import("remote.zig");
+    _ = @import("find.zig");
     _ = @import("syntax/lexer.zig");
     _ = @import("syntax/crash.zig");
     _ = @import("lines.zig");

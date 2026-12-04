@@ -103,6 +103,10 @@ pub const Matcher = struct {
     pub const Options = struct {
         /// Keep groups' spans (`group`); off, only the whole match's.
         captures: bool = true,
+        /// Raised (by another thread), a search in progress ends with no
+        /// match, within a few thousand positions: a stale search over a
+        /// huge text is dropped, not run to its end.
+        stop: ?*const std.atomic.Value(bool) = null,
     };
 
     /// A matcher for `re`, which must outlive it.
@@ -110,6 +114,7 @@ pub const Matcher = struct {
         const width: usize = if (opts.captures) re.prog.slots else 2;
         var vm = try pike.Vm.init(gpa, &re.prog, 2);
         errdefer vm.deinit();
+        vm.stop = opts.stop;
         var caps_vm: ?pike.Vm = if (width > 2) try pike.Vm.init(gpa, &re.prog, width) else null;
         errdefer if (caps_vm) |*c| c.deinit();
         return .{ .re = re, .vm = vm, .caps_vm = caps_vm, .slots = try gpa.alloc(?usize, width) };
@@ -131,6 +136,7 @@ pub const Matcher = struct {
 
     fn findIn(m: *Matcher, cursor: anytype, from: usize) error{OutOfMemory}!?Span {
         if (from > cursor.len) return null;
+        if (m.vm.stopped()) return null;
         if (m.re.required) |r| if (cursor.find(from, r) == null) return null;
         const pre: ?*const literals.Prefilter = if (m.re.prefilter) |*p| p else null;
         if (!try m.vm.exec(cursor, from, m.slots[0..2], pre, false)) return null;
@@ -668,4 +674,19 @@ test "searches a rope across its leaves" {
         try testing.expectEqualStrings("é", text.items[m.group(2).?.start..m.group(2).?.end]);
     }
     try testing.expectEqual(10, count);
+}
+
+test "a search stops when its stop flag is raised: no match, quickly" {
+    var re = try Regex.compile(testing.allocator, "a.*z|q", null);
+    defer re.deinit(testing.allocator);
+    var stop: std.atomic.Value(bool) = .init(true);
+    var m = try Matcher.init(testing.allocator, &re, .{ .stop = &stop });
+    defer m.deinit();
+    const long = @as([100_000]u8, @splat('a')) ++ "z".*;
+    const text: Bytes = .{ .bytes = &long };
+    try testing.expectEqual(null, try m.find(&text, 0));
+    var it = m.iterator(&text, 0);
+    try testing.expectEqual(null, try it.next());
+    stop.store(false, .monotonic);
+    try testing.expectEqual(Span{ .start = 0, .end = 100_001 }, (try m.find(&text, 0)).?);
 }
