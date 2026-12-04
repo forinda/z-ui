@@ -44,7 +44,8 @@ pub const Prefilter = struct {
         if (p.needles.len == 1) return cursor.find(from, p.needles[0]);
         var pos = from;
         while (pos < cursor.len) {
-            const piece = cursor.chunk(pos);
+            if (cursor.stop) |s| if (s.load(.monotonic)) return null; // see Cursor.stop
+            const piece = cursor.scanChunk(pos);
             for (piece, 0..) |b, i| if (p.first[b]) {
                 for (p.needles) |n| if (cursor.startsWith(pos + i, n)) return pos + i;
             };
@@ -76,7 +77,8 @@ pub fn prefilter(gpa: std.mem.Allocator, node: Node) error{OutOfMemory}!?Prefilt
     var first: [256]bool = @splat(false);
     outer: for (seq.items.items) |s| {
         for (needles.items) |n| if (std.mem.eql(u8, n, s)) continue :outer;
-        try needles.append(gpa, try gpa.dupe(u8, s));
+        try needles.ensureUnusedCapacity(gpa, 1);
+        needles.appendAssumeCapacity(try gpa.dupe(u8, s));
         first[s[0]] = true;
     }
     return .{ .needles = try needles.toOwnedSlice(gpa), .first = first };
@@ -247,4 +249,18 @@ test "the required literal is the longest every match has" {
         defer if (got) |g| testing.allocator.free(g);
         if (c[1]) |w| try testing.expectEqualStrings(w, got.?) else try testing.expectEqual(null, got);
     }
+}
+
+test "a stop flag raised mid-scan ends the prefilter within one long piece" {
+    const input = @import("input.zig");
+    const big = try input.testing_long_piece.text();
+    defer testing.allocator.free(big);
+    var p = (try prefixesOf("(?i)needle")).?;
+    defer p.deinit(testing.allocator);
+    try testing.expect(p.needles.len > 1); // the several-needle scan
+    var stop: std.atomic.Value(bool) = .init(false);
+    const h: input.testing_long_piece.Haystack = .{ .text = big, .stop = &stop };
+    var c = input.Cursor(input.testing_long_piece.Haystack).init(&h);
+    c.stop = &stop;
+    try testing.expectEqual(null, p.find(&c, 0));
 }

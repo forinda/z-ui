@@ -82,6 +82,26 @@ pub const Selections = struct {
         s.list.appendAssumeCapacity(sel);
     }
 
+    /// Replaces every selection with one per range (`{tail, head}`,
+    /// sorted, not overlapping); none keeps them as they are.
+    pub fn setAll(s: *Selections, b: *Buffer, ranges: []const [2]usize) error{OutOfMemory}!void {
+        if (ranges.len == 0) return;
+        var fresh: std.ArrayList(Selection) = try .initCapacity(b.gpa, ranges.len);
+        errdefer {
+            for (fresh.items) |sel| drop(b, sel);
+            fresh.deinit(b.gpa);
+        }
+        for (ranges) |r| {
+            const t = try b.addAnchor(r[0], .right);
+            errdefer b.removeAnchor(t);
+            fresh.appendAssumeCapacity(.{ .tail = t, .head = try b.addAnchor(r[1], .right) });
+        }
+        for (s.list.items) |old| drop(b, old);
+        s.list.deinit(b.gpa);
+        s.list = fresh;
+        s.normalize(b);
+    }
+
     /// Moves every caret. `extend` keeps the tails (selecting); otherwise
     /// a selection collapses, and left/right on one goes to its start/end.
     pub fn move(s: *Selections, b: *Buffer, motion: Motion, extend: bool) error{OutOfMemory}!void {

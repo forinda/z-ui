@@ -46,6 +46,10 @@ pub const Action = union(enum) {
     paste,
     /// Set an option (`Options.set`).
     option: struct { name: []const u8, value: std.json.Value },
+    /// Open the find bar, its query field focused.
+    open_find,
+    /// Open the find bar with its replacement field.
+    open_replace,
 };
 
 /// One key with the modifiers held, as bound. Caps Lock and Num Lock
@@ -256,7 +260,7 @@ pub const Keymap = struct {
     fn actionOf(a: std.mem.Allocator, v: std.json.Value) error{ UnknownCommand, BadArguments, UnknownOption }!Action {
         switch (v) {
             .string => |name| {
-                inline for (.{ "save", "copy", "cut", "paste" }) |n| if (std.mem.eql(u8, name, n)) return @field(Action, n);
+                inline for (.{ "save", "copy", "cut", "paste", "open_find", "open_replace" }) |n| if (std.mem.eql(u8, name, n)) return @field(Action, n);
                 return error.UnknownCommand;
             },
             .object => |o| {
@@ -388,6 +392,11 @@ pub const Keymap = struct {
             .{ "ctrl+alt+up", .{ .command = .{ .add_cursor = .{ .up = true } } } },
             .{ "ctrl+alt+down", .{ .command = .{ .add_cursor = .{} } } },
             .{ "ctrl+s", .save },
+            .{ "ctrl+f", .open_find },
+            .{ "ctrl+h", .open_replace },
+            .{ "f3", .{ .command = .{ .find_next = .{} } } },
+            .{ "shift+f3", .{ .command = .{ .find_previous = .{} } } },
+            .{ "ctrl+shift+l", .{ .command = .{ .select_all_matches = .{} } } },
             .{ "ctrl+c", .copy },
             .{ "ctrl+insert", .copy },
             .{ "ctrl+x", .cut },

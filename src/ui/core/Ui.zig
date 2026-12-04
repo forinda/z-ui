@@ -278,6 +278,13 @@ pub const Frame = struct {
         return in.interaction(widget);
     }
 
+    /// Moves keyboard focus to `widget` (a find bar's field opened by a
+    /// shortcut). Events already routed this frame keep their target;
+    /// the next ones go to `widget`, while a frame registers it.
+    pub fn focus(f: *Frame, widget: Id) void {
+        f.input.?.focused = widget;
+    }
+
     /// How `widget` is being interacted with this frame, without
     /// registering it (`interact` does both).
     pub fn interaction(f: *const Frame, widget: Id) routing.Interaction {

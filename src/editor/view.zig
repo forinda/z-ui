@@ -14,11 +14,14 @@ const Rope = @import("rope.zig").Rope;
 const Editor = @import("Editor.zig");
 const Buffer = Editor.Buffer;
 const Document = @import("Document.zig");
-const Keymap = @import("keymap.zig").Keymap;
+const keymap = @import("keymap.zig");
+const Keymap = keymap.Keymap;
 const syntax = @import("syntax/tree_sitter.zig");
 const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
 const config = @import("config.zig");
+const FindBar = @import("find_bar.zig").FindBar;
+const find = @import("find.zig");
 const log = std.log.scoped(.swala);
 
 /// Text size in logical pixels.
@@ -36,6 +39,8 @@ pub const View = struct {
     keymap: Keymap,
     /// Settings that change while swala runs (`set_option`, config.json).
     options: config.Options = .{},
+    /// Find and replace, above the text (Ctrl+F, Ctrl+H).
+    find_bar: FindBar = .{},
     /// Syntax highlighting, when the text's language is known: the
     /// highlights drawn and the worker parsing the text. Plain otherwise.
     syntax: ?Syntax = null,
@@ -148,6 +153,39 @@ pub const View = struct {
 
     pub fn deinit(v: *View) void {
         v.keymap.deinit();
+        v.find_bar.deinit(v.editor.gpa);
+    }
+
+    /// Does what a key bound to `a` asks (key `k`); true when the
+    /// selection moved.
+    fn act(v: *View, f: *zui.Ui.Frame, a: keymap.Action, k: zui.Event.Key) !bool {
+        switch (a) {
+            .command => |cmd| {
+                try v.run(cmd);
+                return true;
+            },
+            .save => if (!k.repeat) v.save(), // holding Ctrl+S saves once
+            .copy => try v.copy(f, false),
+            .cut => {
+                try v.copy(f, true);
+                return true;
+            },
+            .option => |o| {
+                var opts = v.options;
+                // Checked when bound (keymap.json).
+                opts.set(o.name, o.value) catch {};
+                try v.setOptions(opts);
+            },
+            .paste => if (try f.paste()) |text| {
+                try v.run(.{ .insert = .{ .text = text } });
+                return true;
+            } else {
+                v.paste_wanted = true;
+            },
+            .open_find => try v.find_bar.show(v.editor.gpa, v.editor, false),
+            .open_replace => try v.find_bar.show(v.editor.gpa, v.editor, true),
+        }
+        return false;
     }
 
     pub fn build(v: *View, f: *zui.Ui.Frame) !void {
@@ -183,36 +221,28 @@ pub const View = struct {
         for (f.events, 0..) |e, ei| {
             const drop_text = took;
             took = false;
+            // Keys and text for the find bar's fields are theirs, but for
+            // bindings that aren't about editing text (save, find next,
+            // ...): those still run.
+            if (e == .key or e == .text or e == .preedit or e == .paste) if (FindBar.took(f, ei, click_id)) {
+                if (e == .key) {
+                    v.trackMods(e.key);
+                    if (e.key.pressed) switch (v.keymap.press(e.key)) {
+                        .action => |a| if (FindBar.passes(a)) {
+                            if (try v.act(f, a, e.key)) moved = true;
+                        },
+                        else => {},
+                    };
+                }
+                continue;
+            };
             switch (e) {
                 .key => |k| {
                     v.trackMods(k);
                     if (k.pressed) switch (v.keymap.press(k)) {
                         .action => |a| {
                             took = true;
-                            switch (a) {
-                                .command => |cmd| {
-                                    try v.run(cmd);
-                                    moved = true;
-                                },
-                                .save => if (!k.repeat) v.save(), // holding Ctrl+S saves once
-                                .copy => try v.copy(f, false),
-                                .cut => {
-                                    try v.copy(f, true);
-                                    moved = true;
-                                },
-                                .option => |o| {
-                                    var opts = v.options;
-                                    // Checked when bound (keymap.json).
-                                    opts.set(o.name, o.value) catch {};
-                                    try v.setOptions(opts);
-                                },
-                                .paste => if (try f.paste()) |text| {
-                                    try v.run(.{ .insert = .{ .text = text } });
-                                    moved = true;
-                                } else {
-                                    v.paste_wanted = true;
-                                },
-                            }
+                            if (try v.act(f, a, k)) moved = true;
                         },
                         .pending => took = true,
                         .none => {},
@@ -253,6 +283,18 @@ pub const View = struct {
             }
         }
 
+        // A find_next waiting on a search in the background selects its
+        // match once it's in.
+        const waiting = v.editor.find_pending != null;
+        if (try v.editor.syncFind() and waiting and v.editor.find_pending == null) moved = true;
+
+        // The find bar, before the text is measured: what it runs (replace
+        // all) shows in this frame.
+        if (v.find_bar.open) {
+            const bar_rect: zui.DrawList.Rect = .{ .x = 0, .y = 0, .w = f.width, .h = v.find_bar.height(f) };
+            if (try v.find_bar.build(f, bar_rect, v, click_id)) moved = true;
+        }
+
         if (v.document) |d| f.title = try d.title(try f.arena.alloc(u8, d.path.len + 32));
 
         // Until a big file's lines are counted, the count and line starts
@@ -266,10 +308,13 @@ pub const View = struct {
         // A row: the gutter, then the text in the rest. The text scrolls
         // both ways inside its viewport; the gutter follows it vertically
         // only.
+        // The find bar, when open, above both.
         var l: zui.layout.Layout = .init(f.arena);
-        const window = try l.node(.none, .{ .width = .grow, .height = .grow });
-        const gutter = try l.node(window, .{ .width = .fixed(gutter_w), .height = .grow });
-        const text = try l.node(window, .{ .width = .grow, .height = .grow });
+        const window = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow });
+        _ = try l.node(window, .{ .width = .grow, .height = .fixed(v.find_bar.height(f)) });
+        const body = try l.node(window, .{ .width = .grow, .height = .grow });
+        const gutter = try l.node(body, .{ .width = .fixed(gutter_w), .height = .grow });
+        const text = try l.node(body, .{ .width = .grow, .height = .grow });
         l.solve(.{ .x = 0, .y = 0, .w = f.width, .h = f.height });
         const gutter_view = l.rect(gutter);
         const text_view = l.rect(text);
@@ -300,7 +345,9 @@ pub const View = struct {
         // Clicks on the text, registered before the scrollbars (which stay
         // on top). A press places the caret (Shift: extends, Alt: adds a
         // cursor); holding it and moving selects.
-        const click = try f.interact(click_id, text_view, .{ .click = true });
+        // Focusable, so a click on the text takes the keys back from the
+        // find bar; Tab stays the text's (it indents).
+        const click = try f.interact(click_id, text_view, .{ .click = true, .focus = true, .tab = true });
         // A press was taken with the events above; a held one drags.
         if (click.active and !click.pressed) {
             if (v.drag_from) |from| if (f.pointer) |p| {
@@ -317,11 +364,11 @@ pub const View = struct {
             v.geometry.line0_y = text_view.y + pad - scroll.y;
         }
 
-        try f.add(.{ .rect = .{ .rect = l.rect(window), .color = f.theme.colors.background } });
+        try f.add(.{ .rect = .{ .rect = l.rect(body), .color = f.theme.colors.background } });
         if (v.options.line_numbers) try f.add(.{ .rect = .{ .rect = gutter_view, .color = f.theme.colors.surface } });
 
         // Only the visible lines: line i spans pad + i * line_h, scrolled.
-        const range = lines.visible(scroll.y, f.height, pad, line_h, count);
+        const range = lines.visible(scroll.y, text_view.h, pad, line_h, count);
         const sel = try v.editor.selectionsOf(Buffer.local);
         const b = &v.editor.buffer;
         // This frame's edits to the parser; its newest tree, if one is in.
@@ -346,10 +393,12 @@ pub const View = struct {
         try f.beginNode(.{ .id = click_id, .role = .document, .label = "text", .value = shown, .bounds = text_view });
         // Baseline and top of line 0, f64 (far above in a big file); row
         // positions are made from them in f64, then drawn as f32.
-        const top = @round(pad + m.ascent - scroll.y);
+        const top = @round(text_view.y + pad + m.ascent - scroll.y);
         const line0 = @round(text_view.y + pad - scroll.y);
         const text_x = v.geometry.text_x;
         // Numbers only once known: an estimated line number is wrong.
+        // Clipped to the gutter: a row scrolled half under the find bar.
+        try f.add(.{ .push_clip = gutter_view });
         if (known and v.options.line_numbers) for (range.first..range.end) |i| {
             const baseline: f32 = @floatCast(top + @as(f64, @floatFromInt(i)) * line_h);
             var buf: [20]u8 = undefined;
@@ -357,6 +406,7 @@ pub const View = struct {
             const r = try f.textRun(v.faces, label, size, .ltr);
             try zui.run.draw(&f.list, f.arena, r, gutter_view.x + gutter_view.w - digit - r.width, baseline, f.theme.colors.text_muted);
         };
+        try f.add(.pop_clip);
         try scroll.begin(f, text_view);
         // Each line is read to its end or up to the last visible column
         // (`Lines.text`), so short lines cost their length.
@@ -366,6 +416,11 @@ pub const View = struct {
         const first_column: usize = if (digit > 0) @intFromFloat(std.math.clamp(@floor((text_view.x - text_x) / digit), 0, 1 << 24)) else 0;
         const caret_w = @max(1, @round(2 * s));
         var at: ?usize = if (range.end > range.first) v.lines.start(range.first) else null;
+        // Matches of the find query, while its bar is open: the first
+        // that may reach the first line drawn, then onward line by line.
+        const matches: []const find.Span = if (v.find_bar.open) v.editor.finder.matches.items else &.{};
+        var mi: usize = if (at) |a0| firstEndingAfter(matches, a0) else matches.len;
+        const match_color = matchColor(f.theme.*);
         v.rows_first = range.first;
         v.rows_len = 0;
         v.rows_ops = b.log.items.len;
@@ -401,6 +456,31 @@ pub const View = struct {
             else
                 try v.laidLine(f, start, size, digit);
             if (laid) |ll| v.widest = @max(v.widest, columnsOf(ll.run.width, digit));
+            while (mi < matches.len and matches[mi].end <= start) mi += 1;
+            // Only those in view: from the first reaching what was read,
+            // up to the first past it (right of the view).
+            var mj = if (laid == null) @max(mi, firstEndingAfter(matches, s0)) else mi;
+            while (mj < matches.len and matches[mj].start <= end) : (mj += 1) {
+                const from = matches[mj].start;
+                const to = matches[mj].end;
+                if (laid == null and from > s0 + line.len) break;
+                if (laid) |ll| {
+                    const a = @min(from -| start, ll.text.len);
+                    const z = @min(to -| start, ll.text.len);
+                    for (try zui.hit.selection(f.arena, &ll.run, ll.text, a, z)) |span| try f.add(.{ .rect = .{
+                        .rect = .{ .x = text_x + span.x0, .y = line_top, .w = span.x1 - span.x0, .h = line_h },
+                        .color = match_color,
+                    } });
+                    continue;
+                }
+                const c0 = if (from <= start) 0 else part.colOf(from);
+                const c1 = if (to > end) part.colOf(end) else part.colOf(to);
+                if (c1 <= c0) continue;
+                try f.add(.{ .rect = .{
+                    .rect = .{ .x = text_x + @as(f32, @floatFromInt(c0)) * digit, .y = line_top, .w = @as(f32, @floatFromInt(c1 - c0)) * digit, .h = line_h },
+                    .color = match_color,
+                } });
+            }
             const selection_color = if (f.focused) f.theme.colors.selection else f.theme.colors.selection_unfocused;
             for (0..sel.list.items.len) |k| {
                 const from, const to = sel.range(b, k);
@@ -463,6 +543,23 @@ pub const View = struct {
         if (f.focused and f.text_area == null) f.text_area = .{ .x = text_view.x, .y = text_view.y, .w = caret_w, .h = line_h };
         try scroll.end(f);
         try scroll.bars(f, text_id, bounds, f.theme.scrollbar());
+        // Where the matches are in the whole text: ticks on the right edge.
+        // ponytail: placed by byte, not by line (lines may still be being
+        // counted); right for text with lines of even length.
+        // One tick per row of ticks holding a match: a binary search each,
+        // however many matches there are.
+        if (matches.len > 0 and b.len() > 0) {
+            const tick_h = @max(1, @round(2 * s));
+            const rows: usize = @intFromFloat(@max(1, @floor(text_view.h / tick_h)));
+            const len: f64 = @floatFromInt(b.len());
+            for (0..rows) |row| {
+                const r: f64 = @floatFromInt(row);
+                const from: usize = @intFromFloat(@floor(r / @as(f64, @floatFromInt(rows)) * len));
+                const to: usize = @intFromFloat(@floor((r + 1) / @as(f64, @floatFromInt(rows)) * len));
+                if (!v.editor.finder.anyStartingIn(from, to)) continue;
+                try f.add(.{ .rect = .{ .rect = .{ .x = text_view.x + text_view.w - bar, .y = text_view.y + @as(f32, @floatCast(r)) * tick_h, .w = bar, .h = tick_h }, .color = f.theme.colors.accent } });
+            }
+        }
         f.endNode(); // document
         f.endNode(); // window
     }
@@ -484,32 +581,6 @@ pub const View = struct {
         }
     }
 
-    /// Runs a command given as JSON, `{"name": {arguments}}`: the view's
-    /// own (`set_option`: `{"name": "tab_width", "value": 2}`), else the
-    /// editor's (`Editor.runJson`), as the local author.
-    // ponytail: no caller outside tests yet: `swala --remote` (#265)
-    // is where commands will come in from (keys come as `Action`s).
-    pub fn runJson(v: *View, json: []const u8) (Editor.Error || error{InvalidCommand})!void {
-        var arena: std.heap.ArenaAllocator = .init(v.editor.gpa);
-        defer arena.deinit();
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{}) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidCommand,
-        };
-        if (value == .object and value.object.count() == 1) if (value.object.get("set_option")) |args| {
-            if (args != .object) return error.InvalidCommand;
-            const name = args.object.get("name") orelse return error.InvalidCommand;
-            const to = args.object.get("value") orelse return error.InvalidCommand;
-            if (name != .string) return error.InvalidCommand;
-            var o = v.options;
-            o.set(name.string, to) catch return error.InvalidCommand;
-            try v.setOptions(o);
-            return;
-        };
-        v.trailing = null;
-        try v.editor.runJson(Buffer.local, json);
-    }
-
     /// Uses `o` from the next frame.
     pub fn setOptions(v: *View, o: config.Options) error{OutOfMemory}!void {
         const tab_changed = o.tab_width != lines.tabWidth();
@@ -522,7 +593,12 @@ pub const View = struct {
 
     /// Runs `cmd` as the local user. An undo or redo over text someone
     /// else changed since is dropped (and logged).
-    fn run(v: *View, cmd: Editor.Command) !void {
+    /// `run`, for callers outside the view (the command registry).
+    pub fn runLocal(v: *View, cmd: Editor.Command) Editor.Error!void {
+        return v.run(cmd);
+    }
+
+    fn run(v: *View, cmd: Editor.Command) Editor.Error!void {
         v.trailing = null;
         v.editor.run(Buffer.local, cmd) catch |err| switch (err) {
             error.Conflict => log.info("{t}: someone else changed that text since; skipped", .{cmd}),
@@ -548,11 +624,20 @@ pub const View = struct {
     }
 
     fn save(v: *View) void {
-        const d = v.document orelse return;
-        d.save() catch |err| switch (err) {
-            error.ChangedOnDisk => log.warn("{s} changed on disk since it was opened; not saved", .{d.path}),
-            else => log.err("saving {s}: {t}", .{ d.path, err }),
+        _ = v.saveNow();
+    }
+
+    /// Saves the document, if any; false (and logged) when that failed.
+    pub fn saveNow(v: *View) bool {
+        const d = v.document orelse return true;
+        d.save() catch |err| {
+            switch (err) {
+                error.ChangedOnDisk => log.warn("{s} changed on disk since it was opened; not saved", .{d.path}),
+                else => log.err("saving {s}: {t}", .{ d.path, err }),
+            }
+            return false;
         };
+        return true;
     }
 
     fn trackMods(v: *View, k: zui.Event.Key) void {
@@ -931,6 +1016,30 @@ fn layOutIfRtl(f: *zui.Ui.Frame, faces: []const zui.text.Face, text: []const u8,
 }
 
 /// Columns `w` pixels take, rounded up.
+/// What a find match is drawn in: the accent, a third of the way over
+/// the background (opaque, so the text over it keeps its contrast).
+pub fn matchColor(t: zui.Theme) zui.Color {
+    const bg = t.colors.background;
+    const ac = t.colors.accent;
+    const mix = struct {
+        fn of(x: u8, y: u8) u8 {
+            return @intCast((@as(u16, x) * 2 + @as(u16, y)) / 3);
+        }
+    }.of;
+    return .{ .r = mix(bg.r, ac.r), .g = mix(bg.g, ac.g), .b = mix(bg.b, ac.b) };
+}
+
+/// The first of `matches` (sorted) ending after `pos`.
+fn firstEndingAfter(matches: []const find.Span, pos: usize) usize {
+    var lo: usize = 0;
+    var hi = matches.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (matches[mid].end <= pos) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
 fn columnsOf(w: f32, column_w: f32) usize {
     return @intFromFloat(std.math.clamp(@ceil(w / column_w), 0, 1 << 24));
 }
@@ -1129,6 +1238,14 @@ test "swala runs headless: draws a file, and a scroll moves it" {
     try std.testing.expect(!inkInTopRows(w.bitmap(), bg));
 }
 
+/// A command as JSON (`{"name": {arguments}}`) through the registry.
+fn runJsonForTest(v: *View, json: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
+    return @import("commands.zig").run(v, arena.allocator(), Buffer.local, value.object.keys()[0], value.object.values()[0]);
+}
+
 test "set_option changes the view: no line numbers hides the gutter, the tab width moves tab stops" {
     const gpa = std.testing.allocator;
     const font = try zui.Font.parse(zui.fonts.mono);
@@ -1140,18 +1257,18 @@ test "set_option changes the view: no line numbers hides the gutter, the tab wid
     var view = try View.init(gpa, &faces, &editor);
     defer view.deinit();
     defer lines.setTabWidth(4);
-    try view.runJson("{\"set_option\": {\"name\": \"line_numbers\", \"value\": false}}");
-    try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
+    try runJsonForTest(&view, "{\"set_option\": {\"name\": \"line_numbers\", \"value\": false}}");
+    try runJsonForTest(&view, "{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
     try std.testing.expectEqual(2, lines.tabWidth());
     // The scroll range follows a wider tab.
-    try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 16}}");
+    try runJsonForTest(&view, "{\"set_option\": {\"name\": \"tab_width\", \"value\": 16}}");
     try std.testing.expectEqual(17, view.widest);
-    try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
-    try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 99}}"));
-    try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {\"name\": \"nope\", \"value\": 1}}"));
-    try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {}}"));
+    try runJsonForTest(&view, "{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
+    try std.testing.expectError(error.BadArguments, runJsonForTest(&view, "{\"set_option\": {\"name\": \"tab_width\", \"value\": 99}}"));
+    try std.testing.expectError(error.BadArguments, runJsonForTest(&view, "{\"set_option\": {\"name\": \"nope\", \"value\": 1}}"));
+    try std.testing.expectError(error.BadArguments, runJsonForTest(&view, "{\"set_option\": {}}"));
     // Editor commands go on to the editor.
-    try view.runJson("{\"insert\": {\"text\": \"a\"}}");
+    try runJsonForTest(&view, "{\"insert\": {\"text\": \"a\"}}");
     try std.testing.expectEqual(2, view.options.tab_width);
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
@@ -2142,4 +2259,171 @@ test "highlighted: typing during a slow parse keeps drawing, and ends in the col
     };
     try std.testing.expect(got.items.len >= 10);
     try std.testing.expectEqual(@as(u32, 1), bg.cancelled.load(.monotonic));
+}
+
+fn nodeNamed(ui: *const zui.Ui, label: []const u8) ?zui.semantics.Node {
+    for (ui.semantics) |n| if (std.mem.eql(u8, n.label, label)) return n;
+    return null;
+}
+
+test "the find bar: Ctrl+F opens it, typing finds, Enter steps, the count is described, Escape goes back to the text" {
+    var h: Harness = undefined;
+    try h.init("cat dog\ncat\ncat");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    try std.testing.expect(nodeNamed(&h.ui, "find") != null);
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    try std.testing.expectEqual(.{ 0, 3 }, h.range(0));
+    try std.testing.expectEqualStrings("1 of 3", nodeNamed(&h.ui, "matches").?.value);
+    h.key(.enter, .{});
+    try h.frame();
+    try std.testing.expectEqual(.{ 8, 11 }, h.range(0));
+    try std.testing.expectEqualStrings("2 of 3", nodeNamed(&h.ui, "matches").?.value);
+    h.key(.enter, .{ .shift = true });
+    try h.frame();
+    try std.testing.expectEqual(.{ 0, 3 }, h.range(0));
+    // The text didn't take what the bar did.
+    const text = try h.contents();
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("cat dog\ncat\ncat", text);
+    // Matches are drawn: a match color on screen.
+    try std.testing.expect(h.shows(matchColor(zui.Theme.dark)));
+    h.key(.escape, .{});
+    try h.frame();
+    try std.testing.expect(nodeNamed(&h.ui, "find") == null);
+    h.w.inject(.{ .text = .init("!") });
+    try h.frame();
+    const after = try h.contents();
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings("!", after[0..1]);
+}
+
+test "the replace bar: Ctrl+H, replace one, replace all; a bad regex says so" {
+    var h: Harness = undefined;
+    try h.init("a1 b2 c3");
+    defer h.deinit();
+    h.key(.h, .{ .ctrl = true });
+    try h.frame();
+    try std.testing.expect(nodeNamed(&h.ui, "replace with") != null);
+    h.view.find_bar.regex = true;
+    h.w.inject(.{ .text = .init("(\\w)(\\d)") });
+    try h.frame();
+    try std.testing.expectEqualStrings("1 of 3", nodeNamed(&h.ui, "matches").?.value);
+    h.key(.tab, .{}); // to the replace field
+    h.w.inject(.{ .text = .init("$2$1") });
+    try h.frame();
+    h.key(.enter, .{}); // replace this one
+    try h.frame();
+    const one = try h.contents();
+    defer std.testing.allocator.free(one);
+    try std.testing.expectEqualStrings("1a b2 c3", one);
+    h.key(.enter, .{ .ctrl = true, .alt = true }); // replace all
+    try h.frame();
+    const all = try h.contents();
+    defer std.testing.allocator.free(all);
+    try std.testing.expectEqualStrings("1a 2b 3c", all);
+    h.view.find_bar.focus_query = true;
+    try h.frame();
+    h.w.inject(.{ .text = .init("(") });
+    try h.frame();
+    try std.testing.expectEqualStrings("invalid pattern", nodeNamed(&h.ui, "matches").?.value);
+}
+
+test "with the find bar open, the text starts below it: glyphs and highlights on the same rows" {
+    var h: Harness = undefined;
+    try h.init("ab\ncd");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    const f = try h.built();
+    const bar_h = h.view.find_bar.height(&f);
+    try std.testing.expect(bar_h > 0);
+    // The first row's top is under the bar, and every glyph drawn is
+    // inside the rows (none up in the bar).
+    try std.testing.expect(h.view.geometry.line0_y >= bar_h);
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        try std.testing.expect(c.glyph.y >= bar_h);
+    };
+}
+
+test "Ctrl+F with a selection searches for it at once" {
+    var h: Harness = undefined;
+    try h.init("cat dog cat dog");
+    defer h.deinit();
+    try h.view.runLocal(.{ .select = .{ .tail = 4, .head = 7 } });
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    try std.testing.expectEqualStrings("1 of 2", nodeNamed(&h.ui, "matches").?.value);
+    h.key(.enter, .{});
+    try h.frame();
+    try std.testing.expectEqual(.{ 12, 15 }, h.range(0));
+}
+
+test "bindings still work from the find bar's fields" {
+    var h: Harness = undefined;
+    try h.init("cat cat");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.w.inject(.{ .text = .init("cat") });
+    try h.frame();
+    h.key(.h, .{ .ctrl = true }); // the replacement row, from the query field
+    try h.frame();
+    try std.testing.expect(nodeNamed(&h.ui, "replace with") != null);
+    h.key(.l, .{ .ctrl = true, .shift = true }); // every match selected
+    try h.frame();
+    try std.testing.expectEqual(2, (try h.view.editor.selectionsOf(Buffer.local)).list.items.len);
+    // The field's own keys stay the field's: Ctrl+A selects its text, not
+    // the document's.
+    h.key(.a, .{ .ctrl = true });
+    try h.frame();
+    try std.testing.expectEqual(2, (try h.view.editor.selectionsOf(Buffer.local)).list.items.len);
+}
+
+test "replace all from the bar: the frame drawn shows the text after it" {
+    var h: Harness = undefined;
+    try h.init("a\nb\nc\nd");
+    defer h.deinit();
+    h.key(.h, .{ .ctrl = true });
+    try h.frame();
+    h.view.find_bar.regex = true;
+    h.w.inject(.{ .text = .init("\\n") });
+    try h.frame();
+    h.key(.enter, .{ .ctrl = true, .alt = true });
+    try h.frame();
+    const text = try h.contents();
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("abcd", text);
+    // No line number drawn below the first (the gutter is plain there).
+    const g = h.view.geometry;
+    const b = h.w.bitmap();
+    const top: i32 = @intFromFloat(g.line0_y + g.line_h);
+    const plain = b.get(1, top);
+    var y = top;
+    while (y < @min(b.height, @as(i32, @intFromFloat(g.line0_y + 4 * g.line_h)))) : (y += 1) {
+        var x: i32 = 0;
+        while (x < @as(i32, @intFromFloat(g.text_x - g.column_w))) : (x += 1) try std.testing.expectEqual(plain, b.get(x, y));
+    }
+}
+
+test "a long line of matches: those in view are drawn" {
+    var h: Harness = undefined;
+    const line = try std.testing.allocator.alloc(u8, 3 * 5000);
+    defer std.testing.allocator.free(line);
+    for (0..5000) |i| @memcpy(line[3 * i ..][0..3], "ab ");
+    try h.init(line);
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.w.inject(.{ .text = .init("ab") });
+    try h.frame();
+    const f = try h.built();
+    const mc = matchColor(zui.Theme.dark);
+    var n: usize = 0;
+    for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, mc)) {
+        n += 1;
+    };
+    try std.testing.expect(n > 0 and n < 200);
 }
