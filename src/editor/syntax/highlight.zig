@@ -1175,6 +1175,7 @@ test "when the worker gives up (a text over the cap), follow switches to the lex
 }
 
 test "an embedded language whose grammar crashed swala isn't parsed; one that's fine is, its flag up meanwhile" {
+    if (!@import("crash.zig").Flags.supported) return error.SkipZigTest;
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

@@ -17,12 +17,14 @@
 //! process is gone, so a second swala parsing the same language doesn't
 //! turn it off. Ctrl-C and SIGTERM/SIGHUP aren't crashes: their handler
 //! (`Names.install`) removes this process's flags before it ends.
-// ponytail: other deaths mid-parse (SIGKILL, the OOM killer, a panic on
+// ponytail: Linux only (pids from `getpid`, liveness from /proc); on
+// other systems no flags are kept. Other deaths mid-parse (SIGKILL, the OOM killer, a panic on
 // the UI thread) leave a flag too, and turn a good grammar off until
 // the file is deleted; the warning names it. Telling those apart needs
 // a supervisor process.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
@@ -46,7 +48,12 @@ pub const Flags = struct {
     const max_languages = 16;
     const Entry = struct { name: []const u8 = "", count: u32 = 0 };
 
+    /// Whether flags are kept on this system.
+    pub const supported = builtin.os.tag == .linux;
+
+    /// Flags in `dir`; none where not `supported`.
     pub fn init(io: Io, dir: ?Io.Dir) Flags {
+        if (!supported) return .{ .io = io, .dir = null };
         return .{ .io = io, .dir = dir, .pid = @intCast(linux.getpid()) };
     }
 
@@ -158,6 +165,7 @@ pub const Names = struct {
 
     /// Removes them, missing or not. Async-signal-safe: raw syscalls.
     pub fn remove(n: *const Names) void {
+        if (!Flags.supported) return;
         for (n.names[0..n.len]) |*name| _ = linux.unlinkat(n.fd, name, 0);
     }
 
@@ -166,6 +174,7 @@ pub const Names = struct {
     /// On SIGINT, SIGTERM and SIGHUP: removes `n`'s flags, then ends the
     /// process as the signal would have. `n` lives until the process ends.
     pub fn install(n: *const Names) void {
+        if (!Flags.supported) return;
         installed = n;
         const act: posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = posix.sigemptyset(), .flags = posix.SA.RESETHAND };
         for ([_]posix.SIG{ .INT, .TERM, .HUP }) |sig| posix.sigaction(sig, &act, null);
@@ -199,6 +208,7 @@ fn testFlags(dir: Io.Dir, pid: u32) Flags {
 }
 
 test "a flag is there while a language is parsed, and stays if swala dies then" {
+    if (!@import("crash.zig").Flags.supported) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var f = testFlags(tmp.dir, 500);
@@ -222,6 +232,7 @@ test "a flag is there while a language is parsed, and stays if swala dies then" 
 }
 
 test "a flag of a swala still running isn't a crash" {
+    if (!@import("crash.zig").Flags.supported) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var running = testFlags(tmp.dir, 42); // alive
@@ -238,6 +249,7 @@ test "a flag of a swala still running isn't a crash" {
 }
 
 test "on SIGINT or SIGTERM, swala's own flags are removed (Ctrl-C isn't a crash)" {
+    if (!@import("crash.zig").Flags.supported) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var f = testFlags(tmp.dir, 500);

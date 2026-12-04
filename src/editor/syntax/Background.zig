@@ -557,6 +557,7 @@ test "a parse over its time budget is stopped, and the worker gives up" {
 }
 
 test "the language's crash flag is up while it's parsed, down after" {
+    if (!@import("crash.zig").Flags.supported) return error.SkipZigTest;
     const gpa = testing.allocator;
     const text = try bigJson(gpa, 20_000);
     defer gpa.free(text);
