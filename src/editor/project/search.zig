@@ -211,6 +211,13 @@ pub const Search = struct {
 
         const cpus = std.Thread.getCpuCount() catch 1;
         const n = @max(1, @min(if (s.opts.threads > 0) s.opts.threads else cpus, 64, files.len));
+        // A slot per worker's arena now: handing it over can't fail
+        // later, when its matches are already out.
+        {
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            try s.kept_arenas.ensureTotalCapacity(s.gpa, n);
+        }
         var threads: [64]std.Thread = undefined;
         var started: usize = 0;
         defer for (threads[0..started]) |t| t.join();
@@ -227,7 +234,7 @@ pub const Search = struct {
             // The matches live as long as the search: hand the arena's
             // memory over to the search's under the lock.
             s.lock.lockUncancelable(s.io);
-            s.keep(&arena) catch arena.deinit();
+            s.keep(&arena);
             s.lock.unlock(s.io);
         }
         var m = Regex.Matcher.init(s.gpa, &s.re, .{ .captures = false, .stop = &s.quit }) catch return;
@@ -253,9 +260,10 @@ pub const Search = struct {
         }
     }
 
-    /// A worker's arena (its matches), kept until the search is freed.
-    fn keep(s: *Search, arena: *std.heap.ArenaAllocator) !void {
-        try s.kept_arenas.append(s.gpa, arena.*);
+    /// A worker's arena (its matches), kept until the search is freed
+    /// (room made before the workers start).
+    fn keep(s: *Search, arena: *std.heap.ArenaAllocator) void {
+        s.kept_arenas.appendAssumeCapacity(arena.*);
     }
 
     /// `path`'s matches and the version of it searched; none when it
@@ -320,14 +328,16 @@ pub const Search = struct {
         while (to > at and to < c.len and isContinuation(c.byte(to))) to -= 1;
         const text = try a.alloc(u8, to - from);
         for (text, from..) |*b, i| b.* = c.byte(i);
+        // A CRLF line's \r isn't shown; offsets kept inside what is.
+        const shown = std.mem.trimEnd(u8, text, "\r");
         return .{
             .start = at,
             .end = end,
             .line = line,
             .column = at - line_start,
-            .context = std.mem.trimEnd(u8, text, "\r"),
-            .context_start = at - from,
-            .context_end = @min(end, to) - from,
+            .context = shown,
+            .context_start = @min(at - from, shown.len),
+            .context_end = @min(@min(end, to) - from, shown.len),
         };
     }
 
@@ -518,4 +528,22 @@ test "each file's matches say which version was searched: the buffer's ops, or t
     try testing.expectEqual(Version{ .buffer = 7 }, all.items[0].version);
     const stat = try tmp.dir.statFile(testing.io, "b.txt", .{});
     try testing.expectEqual(Version{ .disk = .of(stat) }, all.items[1].version);
+}
+
+test "CRLF lines: the context drops the \r, its offsets stay inside it" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try write(tmp.dir, "a.txt", "foo\r\nbar\r\n");
+    var buf: [128]u8 = undefined;
+    var all: std.ArrayList(FileMatches) = .empty;
+    defer all.deinit(testing.allocator);
+    var waits: Waits = .{};
+    const s = try searchAll(try tmpPath(&tmp, &buf), .{ .query = .{ .pattern = "o\\r|\\s", .regex = true } }, &.{}, &all, &waits);
+    defer s.stop();
+    try testing.expectEqual(1, all.items.len);
+    for (all.items[0].matches) |m| {
+        try testing.expect(m.context_start <= m.context_end);
+        try testing.expect(m.context_end <= m.context.len);
+    }
+    try testing.expectEqualStrings("foo", all.items[0].matches[0].context);
 }

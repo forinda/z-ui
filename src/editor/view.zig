@@ -728,10 +728,19 @@ pub const View = struct {
     /// Opens a project search match: in this file, or through
     /// `open_file`; selects it. False when it couldn't be opened.
     fn openMatch(v: *View, c: ProjectPanel.Choice) !bool {
-        const here = if (v.document) |d| std.mem.eql(u8, std.mem.trimStart(u8, d.path, "./"), c.path) else false;
+        const root = v.project.root;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = if (std.mem.eql(u8, root, ".")) c.path else std.fmt.bufPrint(&buf, "{s}/{s}", .{ root, c.path }) catch return false;
+        const d = v.document;
+        const here = if (v.files) |fs|
+            (if (fs.find(path)) |o| d == &o.doc else false)
+        else if (d) |doc|
+            (if (@import("project_panel.zig").relative(root, doc.path)) |rel| std.mem.eql(u8, rel, c.path) else false)
+        else
+            false;
         if (!here) {
             const o = v.open_file orelse return false;
-            if (!o.call(o.ctx, c.path)) return false;
+            if (!o.call(o.ctx, path)) return false;
         }
         try v.runLocal(.{ .select = .{ .tail = c.start, .head = c.end } });
         return true;
@@ -2872,7 +2881,9 @@ test "Ctrl+Shift+F searches the project; Enter opens the selected match" {
     h.key(.down, .{}); // a.txt's match to src/b.zig's
     h.key(.enter, .{});
     try h.frame();
-    try std.testing.expectEqualStrings("src/b.zig", p.opened.items);
+    // Under the searched folder, as the working folder sees it.
+    var want: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&want, "{s}/src/b.zig", .{h.view.project.root}), p.opened.items);
     try std.testing.expectEqual(.{ 6, 9 }, h.range(0)); // "cat" in "const cat"
     // Escape: the panel closes, the keys are the text's.
     h.key(.f, .{ .ctrl = true, .shift = true });
@@ -2979,7 +2990,7 @@ test "replace_project: the same for agents, after the search is done" {
     try ProjectFixture.settle(&h);
     try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "changed cat\n" }); // since the search
     const json = (try run(&h.view, a, Buffer.local, "replace_project", try parse(a, "{\"with\": \"dog\"}"))).?;
-    try std.testing.expectEqualStrings("{\"files\":1,\"replaced\":1,\"refused\":[\"a.txt\"],\"unsaved\":[]}", json);
+    try std.testing.expectEqualStrings("{\"files\":1,\"replaced\":1,\"refused\":[\"a.txt\"],\"unsaved\":[],\"unlisted\":0}", json);
     const b = try p.read("src/b.zig");
     defer std.testing.allocator.free(b);
     try std.testing.expectEqualStrings("const dog = 1;\n", b);
@@ -3009,4 +3020,62 @@ test "frames keep coming while a search over a big tree runs; results stream in"
     var n: usize = 0;
     for (h.view.project.results.items) |fm| n += fm.matches.len;
     try std.testing.expectEqual(2002, n); // big/ and the fixture's two
+}
+
+test "replace_project edits as the agent that ran it: its undo, not yours" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    try p.withFiles(&h);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = @import("commands.zig").run;
+    const agent: Buffer.Author = 7;
+    _ = try run(&h.view, a, agent, "search_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"cat\"}", .{}));
+    try ProjectFixture.settle(&h);
+    _ = try run(&h.view, a, agent, "replace_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"with\": \"dog\"}", .{}));
+    var path: [160]u8 = undefined;
+    const b = p.files.?.find(try std.fmt.bufPrint(&path, "{s}/src/b.zig", .{h.view.project.root})).?;
+    const e = &b.doc.editor;
+    try e.run(Buffer.local, .{ .undo = .{} }); // yours: nothing of yours to undo
+    try std.testing.expectEqualStrings("const dog = 1;\n", try e.text(a));
+    try e.run(agent, .{ .undo = .{} });
+    try std.testing.expectEqualStrings("const cat = 1;\n", try e.text(a));
+}
+
+test "replace_project says how many matches past the cap weren't replaced" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var p: ProjectFixture = undefined;
+    try p.init(&h);
+    defer p.deinit();
+    try p.withFiles(&h);
+    h.view.project.max_matches = 1;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = @import("commands.zig").run;
+    _ = try run(&h.view, a, Buffer.local, "search_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"cat\"}", .{}));
+    try ProjectFixture.settle(&h);
+    const json = (try run(&h.view, a, Buffer.local, "replace_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"with\": \"dog\"}", .{}))).?;
+    try std.testing.expectEqualStrings("{\"files\":1,\"replaced\":1,\"refused\":[],\"unsaved\":[],\"unlisted\":1}", json);
+    try std.testing.expectEqualStrings("Replaced 1 match in 1 file; 1 past the limit not replaced", h.view.project.note);
+}
+
+test "search_project with arguments it doesn't take changes nothing" {
+    var h: Harness = undefined;
+    try h.init("x");
+    defer h.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = @import("commands.zig").run;
+    try std.testing.expectError(error.BadArguments, run(&h.view, a, Buffer.local, "search_project", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"query\": \"q\", \"regex\": true, \"colour\": 1}", .{})));
+    try std.testing.expect(!h.view.project.regex);
+    try std.testing.expectEqual(0, h.view.project.query.items.len);
 }

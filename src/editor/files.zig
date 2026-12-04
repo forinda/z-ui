@@ -18,6 +18,7 @@ const Config = @import("config.zig").Config;
 const languages = @import("syntax/languages.zig");
 const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
+const search = @import("project/search.zig");
 
 pub const Files = struct {
     gpa: std.mem.Allocator,
@@ -30,12 +31,15 @@ pub const Files = struct {
     set: *highlight.Set,
     /// How documents are parsed (limits, crash flags); `name` is set
     /// per language. Null: no parsing on threads (the lexer colors).
-    parse: ?Background.Options = null,
+    parsing: ?Background.Options = null,
     list: std.ArrayList(*Open) = .empty,
 
     /// One open file.
     pub const Open = struct {
         doc: Document,
+        /// The file's real path (absolute, links resolved): what tells
+        /// two ways of writing a path to one file apart from two files.
+        real: []const u8,
         language: ?*const languages.Language,
         highlights: ?highlight.Highlights,
         background: ?*Background,
@@ -51,26 +55,50 @@ pub const Files = struct {
             return if (o.language) |l| l.names[0] else null;
         }
 
-        fn deinit(o: *Open) void {
+        fn deinit(o: *Open, gpa: std.mem.Allocator) void {
             // The parse reads the buffer: stopped first.
             if (o.background) |bg| bg.stop();
             if (o.highlights) |*h| h.deinit();
             o.doc.deinit();
+            gpa.free(o.real);
         }
     };
 
     pub fn deinit(fs: *Files) void {
         for (fs.list.items) |o| {
-            o.deinit();
+            o.deinit(fs.gpa);
             fs.gpa.destroy(o);
         }
         fs.list.deinit(fs.gpa);
     }
 
-    /// `path`, if it's open.
+    /// `path`, if it's open (by its real path: `./a`, `b/../a` and
+    /// `/home/you/a` are one file).
     pub fn find(fs: *const Files, path: []const u8) ?*Open {
-        for (fs.list.items) |o| if (std.mem.eql(u8, clean(o.doc.path), clean(path))) return o;
+        const real = fs.dir.realPathFileAlloc(fs.io, path, fs.gpa) catch return null;
+        defer fs.gpa.free(real);
+        for (fs.list.items) |o| if (std.mem.eql(u8, o.real, real)) return o;
         return null;
+    }
+
+    /// The open files under `root` (a folder relative to `dir`) as a
+    /// project search takes them: each buffer's text now and its ops,
+    /// paths relative to `root`. The caller frees the slice; the
+    /// search owns the texts.
+    pub fn buffers(fs: *const Files, gpa: std.mem.Allocator, root: []const u8) ![]search.Open {
+        var out: std.ArrayList(search.Open) = .empty;
+        errdefer {
+            for (out.items) |*o| o.text.deinit();
+            out.deinit(gpa);
+        }
+        const base = fs.dir.realPathFileAlloc(fs.io, root, fs.gpa) catch return out.toOwnedSlice(gpa);
+        defer fs.gpa.free(base);
+        for (fs.list.items) |o| {
+            const rel = under(base, o.real) orelse continue;
+            try out.ensureUnusedCapacity(gpa, 1);
+            out.appendAssumeCapacity(.{ .path = rel, .text = o.doc.editor.buffer.snapshot(), .ops = o.doc.editor.buffer.log.items.len });
+        }
+        return out.toOwnedSlice(gpa);
     }
 
     /// `path` open: the one already open, else opened now.
@@ -81,6 +109,14 @@ pub const Files = struct {
         errdefer fs.gpa.destroy(o);
         o.doc = try Document.openCounted(fs.gpa, fs.io, fs.dir, path, fs.wake);
         errdefer o.doc.deinit();
+        o.real = if (fs.dir.realPathFileAlloc(fs.io, path, fs.gpa)) |r| real: {
+            defer fs.gpa.free(r); // with its sentinel
+            break :real try fs.gpa.dupe(u8, r);
+        } else |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try fs.gpa.dupe(u8, path), // opened, so there; kept as written
+        };
+        errdefer fs.gpa.free(o.real);
         // Find (Ctrl+F) searches on a worker thread, waking the frame loop
         // as matches come in.
         o.doc.editor.finder.background = .{ .io = fs.io, .wake = fs.wake };
@@ -94,23 +130,38 @@ pub const Files = struct {
         o.highlights = if (o.language) |l| .init(fs.gpa, fs.set, l) else null;
         errdefer if (o.highlights) |*h| h.deinit();
         o.background = null;
-        if (o.language) |l| {
-            if (fs.parse != null and !fs.set.isCrashed(l)) {
-                var opts = fs.parse.?;
-                opts.name = l.names[0];
-                o.background = try Background.startOptions(fs.gpa, fs.io, l.grammar(), &o.doc.editor.buffer, .{ .ctx = fs.wake.ctx, .call = fs.wake.call }, opts);
-            } else o.highlights.?.useLexer();
-        }
+        if (o.language) |l| if (fs.parsing == null or fs.set.isCrashed(l)) o.highlights.?.useLexer();
         fs.list.appendAssumeCapacity(o);
         return o;
     }
+
+    /// Starts `o`'s parse on a worker thread, if it has a language and
+    /// none runs: done when a file is shown, not when it's opened (a
+    /// replace across files opens many). Without threads, the lexer.
+    pub fn parse(fs: *Files, o: *Open) !void {
+        if (o.background != null) return;
+        const l = o.language orelse return;
+        const h = &(o.highlights orelse return);
+        if (fs.parsing == null or fs.set.isCrashed(l)) return;
+        var opts = fs.parsing.?;
+        opts.name = l.names[0];
+        o.background = Background.startOptions(fs.gpa, fs.io, l.grammar(), &o.doc.editor.buffer, .{ .ctx = fs.wake.ctx, .call = fs.wake.call }, opts) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.scoped(.swala).warn("{s}: not parsed ({t}): colored by the lexer", .{ o.doc.path, e });
+                h.useLexer();
+                return;
+            },
+        };
+    }
 };
 
-/// `path` without leading `./`.
-fn clean(path: []const u8) []const u8 {
-    var p = path;
-    while (std.mem.startsWith(u8, p, "./")) p = p[2..];
-    return p;
+/// `path` relative to the folder `base` (both real paths); null when
+/// it isn't under it.
+fn under(base: []const u8, path: []const u8) ?[]const u8 {
+    const b = std.mem.trimEnd(u8, base, "/");
+    if (path.len > b.len and std.mem.startsWith(u8, path, b) and path[b.len] == '/') return path[b.len + 1 ..];
+    return null;
 }
 
 const testing = std.testing;
@@ -133,7 +184,7 @@ test "a file opens once; each keeps its own text and language" {
         }.call },
         .config = &config,
         .set = &set,
-        .parse = .{},
+        .parsing = .{},
     };
     defer fs.deinit();
     const a = try fs.open("a.txt");
@@ -142,7 +193,12 @@ test "a file opens once; each keeps its own text and language" {
     try testing.expectEqual(a, try fs.open("./a.txt"));
     try testing.expectEqual(null, a.syntax());
     try testing.expectEqualStrings("json", b.languageName().?);
-    try testing.expect(b.syntax().?.background != null);
+    // Parsed once shown, not when opened (a replace opens many).
+    try testing.expectEqual(null, b.syntax().?.background);
+    try fs.parse(b);
+    const bg = b.syntax().?.background.?;
+    try fs.parse(b);
+    try testing.expectEqual(bg, b.syntax().?.background.?);
     try a.doc.editor.run(@import("Buffer.zig").local, .{ .insert = .{ .text = "x" } });
     const again = try fs.open("a.txt");
     const t = try again.doc.editor.text(testing.allocator);
@@ -150,4 +206,27 @@ test "a file opens once; each keeps its own text and language" {
     try testing.expectEqualStrings("xplain", t); // the edit stays
     try testing.expectError(error.FileNotFound, fs.open("missing.txt"));
     try testing.expectEqual(2, fs.list.items.len);
+}
+
+test "one file, however its path is written: relative, absolute, with ./ or .." {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sub");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "x" });
+    var config = try Config.parse(testing.allocator, "{}", "config.json");
+    defer config.deinit();
+    var set = highlight.Set.init(testing.allocator, &@import("theme.zig").Theme.dark);
+    defer set.deinit();
+    var fs: Files = .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .wake = .{ .ctx = &config, .call = struct {
+        fn call(_: *anyopaque) void {}
+    }.call }, .config = &config, .set = &set };
+    defer fs.deinit();
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = abs_buf[0..try tmp.dir.realPathFile(testing.io, "a.txt", &abs_buf)];
+    const a = try fs.open(abs);
+    try testing.expectEqual(a, fs.find("a.txt").?);
+    try testing.expectEqual(a, fs.find("./sub/../a.txt").?);
+    try testing.expectEqual(a, try fs.open("a.txt"));
+    try testing.expectEqual(null, fs.find("missing.txt"));
+    try testing.expectEqual(1, fs.list.items.len);
 }

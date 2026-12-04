@@ -54,6 +54,9 @@ pub const ProjectPanel = struct {
     invalid: bool = false,
     /// The selected row (files and matches, as listed).
     selected: usize = 0,
+    /// Matches listed; past these they're only counted (and a replace
+    /// leaves them alone).
+    max_matches: usize = 10_000,
     /// Tests: searches wait while it's raised (`search.Options.hold`).
     hold: ?*const std.atomic.Value(bool) = null,
     /// What replaces each match.
@@ -122,25 +125,21 @@ pub const ProjectPanel = struct {
                 if (g.len > 1) try exclude.append(gpa, g[1..]);
             } else try include.append(gpa, g);
         }
-        // Open files are searched as their buffers are.
-        var open: std.ArrayList(search.Open) = .empty;
-        defer open.deinit(gpa);
-        errdefer for (open.items) |*o| o.text.deinit();
-        if (v.files) |fs| {
-            for (fs.list.items) |o| if (relative(p.root, o.doc.path)) |rel| try open.append(gpa, .{
-                .path = rel,
-                .text = o.doc.editor.buffer.snapshot(),
-                .ops = o.doc.editor.buffer.log.items.len,
-            });
-        } else if (v.document) |d| if (relative(p.root, d.path)) |rel| {
-            try open.append(gpa, .{ .path = rel, .text = v.editor.buffer.snapshot(), .ops = v.editor.buffer.log.items.len });
+        // Open files are searched as their buffers are (the search frees
+        // their texts, even on failure).
+        const buffers = if (v.files) |fs| try fs.buffers(gpa, p.root) else one: {
+            const d = v.document orelse break :one try gpa.alloc(search.Open, 0);
+            const rel = relative(p.root, d.path) orelse break :one try gpa.alloc(search.Open, 0);
+            const one = try gpa.alloc(search.Open, 1);
+            one[0] = .{ .path = rel, .text = v.editor.buffer.snapshot(), .ops = v.editor.buffer.log.items.len };
+            break :one one;
         };
-        const buffers = try open.toOwnedSlice(gpa); // the search frees their texts, even on failure
         defer gpa.free(buffers);
         p.search = Search.start(gpa, bg.io, p.root, .{
             .query = .{ .pattern = p.query.items, .regex = p.regex, .case_sensitive = p.case_sensitive, .whole_word = p.whole_word },
             .walk = .{ .include = include.items, .exclude = exclude.items },
             .hold = p.hold,
+            .max_matches = p.max_matches,
         }, buffers, bg.wake) catch |e| switch (e) {
             error.InvalidPattern => {
                 p.invalid = true;
@@ -254,7 +253,7 @@ pub const ProjectPanel = struct {
         _ = try w.textInput(f, with_src, .{ .x = rect.x + gap, .y = row_r, .w = with_w, .h = ch }, gpa, &p.with, .{ .placeholder = "Replace", .label = "replace with" });
         if (try w.button(f, @src(), .{ .x = rect.x + 2 * gap + with_w, .y = row_r, .w = button_w, .h = ch }, "Replace all", .{})) replace_all = true;
         if (replace_all) {
-            _ = try p.replaceAll(v, f.arena);
+            _ = try p.replaceAll(v, f.arena, @import("Buffer.zig").local);
             f.focus(query_id);
         }
         const row2 = row_r + ch + gap;
@@ -346,16 +345,17 @@ pub const ProjectPanel = struct {
 
     /// Replaces every match listed (the search must be done), then
     /// searches again; what happened goes in `note` (and is returned,
-    /// in `arena`). Null when there was nothing to replace or no files
-    /// to do it in.
-    pub fn replaceAll(p: *ProjectPanel, v: *View, arena: std.mem.Allocator) !?replace.Outcome {
+    /// in `arena`), as `author`. Null when there was nothing to replace
+    /// or no files to do it in.
+    pub fn replaceAll(p: *ProjectPanel, v: *View, arena: std.mem.Allocator, author: @import("Buffer.zig").Author) !?replace.Outcome {
         const s = p.search orelse return null;
         const fs = v.files orelse return null;
         if (!p.progress.done) {
             p.note = "Wait for the search to finish";
             return null;
         }
-        const out = try replace.apply(arena, fs, p.root, &s.re, p.with.items, p.results.items, @import("Buffer.zig").local);
+        var out = try replace.apply(arena, fs, p.root, &s.re, p.with.items, p.results.items, author);
+        out.unlisted = p.progress.more;
         try p.restart(v);
         p.note = noteFor(&p.note_buf, out);
         return out;
@@ -366,6 +366,7 @@ pub const ProjectPanel = struct {
         b.print("Replaced {d} {s} in {d} {s}", .{ out.replaced, if (out.replaced == 1) "match" else "matches", out.files, if (out.files == 1) "file" else "files" }) catch return b.buffered();
         if (out.refused.len > 0) b.print("; {d} changed since the search, left alone", .{out.refused.len}) catch return b.buffered();
         if (out.unsaved.len > 0) b.print("; {d} not saved (see the log)", .{out.unsaved.len}) catch return b.buffered();
+        if (out.unlisted > 0) b.print("; {d} past the limit not replaced", .{out.unlisted}) catch return b.buffered();
         return b.buffered();
     }
 
@@ -423,8 +424,9 @@ pub const ProjectPanel = struct {
 };
 
 /// `path` relative to `root` ("." or a folder, both relative to the
-/// working folder); null when it isn't under it.
-fn relative(root: []const u8, path: []const u8) ?[]const u8 {
+/// working folder), written alike; null when it isn't under it. With
+/// the files open (`View.files`), real paths are compared instead.
+pub fn relative(root: []const u8, path: []const u8) ?[]const u8 {
     var p = path;
     while (std.mem.startsWith(u8, p, "./")) p = p[2..];
     if (std.mem.eql(u8, root, ".") or root.len == 0) return if (std.fs.path.isAbsolute(p)) null else p;

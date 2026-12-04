@@ -28,6 +28,9 @@ pub const Outcome = struct {
     refused: []const []const u8 = &.{},
     /// Files changed but not saved (the save failed: see the log).
     unsaved: []const []const u8 = &.{},
+    /// Matches the search counted past its cap: not listed, so not
+    /// replaced (set by the caller, who has the search's progress).
+    unlisted: usize = 0,
 };
 
 /// Replaces `results`' matches (found with `re` under `root`, a folder
@@ -156,14 +159,9 @@ const Fixture = struct {
 
     /// Searches the tree for `query`, open documents as buffers.
     fn searchFor(f: *Fixture, query: search.Options) !void {
-        var buffers: std.ArrayList(search.Open) = .empty;
-        defer buffers.deinit(testing.allocator);
-        for (f.fs.list.items) |o| try buffers.append(testing.allocator, .{
-            .path = o.doc.path[f.root.len + 1 ..],
-            .text = o.doc.editor.buffer.snapshot(),
-            .ops = o.doc.editor.buffer.log.items.len,
-        });
-        f.s = try search.Search.start(testing.allocator, testing.io, f.root, query, buffers.items, f.fs.wake);
+        const buffers = try f.fs.buffers(testing.allocator, f.root);
+        defer testing.allocator.free(buffers);
+        f.s = try search.Search.start(testing.allocator, testing.io, f.root, query, buffers, f.fs.wake);
         var tries: usize = 0;
         while (true) : (tries += 1) {
             if (tries > 5000) return error.TestTimeout;
@@ -244,4 +242,21 @@ test "templates fill from each match's groups" {
     try f.searchFor(.{ .query = .{ .pattern = "(\\w)=(\\d)", .regex = true } });
     _ = try f.apply("$2=$1");
     try testing.expectEqualStrings("1=x 2=y\n", try f.read("a.txt"));
+}
+
+test "a file open by its absolute path is the same file: searched as its buffer, replaced there" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.write("a.txt", "cat\n");
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = abs_buf[0..try f.tmp.dir.realPathFile(testing.io, "a.txt", &abs_buf)];
+    const a = try f.fs.open(abs);
+    try a.doc.editor.run(Buffer.local, .{ .insert = .{ .text = "a " } }); // unsaved
+    try f.searchFor(.{ .query = .{ .pattern = "cat" } });
+    const o = try f.apply("dog");
+    try testing.expectEqual(1, o.files);
+    try testing.expectEqual(1, f.fs.list.items.len); // not opened twice
+    const t = try a.doc.editor.text(f.arena.allocator());
+    try testing.expectEqualStrings("a dog\n", t);
 }

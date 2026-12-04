@@ -152,12 +152,7 @@ pub fn run(v: *View, arena: std.mem.Allocator, author: Buffer.Author, name: []co
         const o = given.object;
         const q = o.get("query") orelse return error.BadArguments;
         if (q != .string or q.string.len == 0) return error.BadArguments;
-        var p = &v.project;
-        inline for (.{ "regex", "case_sensitive", "whole_word" }) |flag| {
-            @field(p, flag) = if (o.get(flag)) |b| (if (b == .bool) b.bool else return error.BadArguments) else false;
-        }
-        var files: []const u8 = "";
-        if (o.get("files")) |g| files = if (g == .string) g.string else return error.BadArguments;
+        // Every argument checked before anything changes.
         var it = o.iterator();
         while (it.next()) |kv| {
             const known = for ([_][]const u8{ "query", "regex", "case_sensitive", "whole_word", "files" }) |k| {
@@ -165,6 +160,14 @@ pub fn run(v: *View, arena: std.mem.Allocator, author: Buffer.Author, name: []co
             } else false;
             if (!known) return error.BadArguments;
         }
+        var flags: [3]bool = .{ false, false, false };
+        inline for (.{ "regex", "case_sensitive", "whole_word" }, &flags) |flag, *on| {
+            if (o.get(flag)) |b| on.* = if (b == .bool) b.bool else return error.BadArguments;
+        }
+        var files: []const u8 = "";
+        if (o.get("files")) |g| files = if (g == .string) g.string else return error.BadArguments;
+        var p = &v.project;
+        p.regex, p.case_sensitive, p.whole_word = flags;
         const gpa = v.editor.gpa;
         p.query.clearRetainingCapacity();
         try p.query.appendSlice(gpa, q.string);
@@ -191,7 +194,7 @@ pub fn run(v: *View, arena: std.mem.Allocator, author: Buffer.Author, name: []co
         if (!p.progress.done) return error.Busy;
         p.with.clearRetainingCapacity();
         try p.with.appendSlice(v.editor.gpa, with.string);
-        const ran = p.replaceAll(v, arena) catch |e| switch (e) {
+        const ran = p.replaceAll(v, arena, author) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 std.log.scoped(.swala).warn("replace_project: {t}", .{e});

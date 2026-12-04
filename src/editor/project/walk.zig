@@ -60,7 +60,10 @@ pub fn files(arena: std.mem.Allocator, io: std.Io, root: std.Io.Dir, opts: Optio
         var names: std.ArrayList(struct { name: []const u8, is_dir: bool }) = .empty;
         var it = dir.iterate();
         while (it.next(io) catch null) |e| {
-            const is_dir = switch (e.kind) {
+            // Some file systems (some FUSE and network mounts) don't
+            // say what an entry is: ask.
+            const kind = if (e.kind == .unknown) (dir.statFile(io, e.name, .{ .follow_symlinks = false }) catch continue).kind else e.kind;
+            const is_dir = switch (kind) {
                 .directory => true,
                 .file => false,
                 else => continue, // links (they may loop), devices, sockets

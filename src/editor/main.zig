@@ -209,7 +209,7 @@ pub fn main(init: std.process.Init) !void {
 
     // The files open: the one named, then those project search opens.
     // Documents go after the view and the frame loop (declared before).
-    var files: Files = .{ .gpa = gpa, .io = io, .dir = std.Io.Dir.cwd(), .wake = wake, .config = &config, .set = &set, .parse = .{
+    var files: Files = .{ .gpa = gpa, .io = io, .dir = std.Io.Dir.cwd(), .wake = wake, .config = &config, .set = &set, .parsing = .{
         .max_bytes = envNumber(env, "SWALA_SYNTAX_MAX_MB", Background.default_max_bytes >> 20) << 20,
         .budget_ms = envNumber(env, "SWALA_SYNTAX_BUDGET_MS", Background.default_budget_ms),
         .flags = &flags,
@@ -219,6 +219,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("swala: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         std.process.exit(1);
     };
+    try files.parse(opened);
     var view = try View.init(gpa, faces, &opened.doc.editor);
     defer view.deinit();
     try view.show(&opened.doc.editor, &opened.doc, opened.syntax());
@@ -319,6 +320,7 @@ const App = struct {
             std.log.warn("{s}: not opened: {t}", .{ path, e });
             return false;
         };
+        fs.parse(o) catch |e| std.log.warn("{s}: not parsed: {t}", .{ path, e });
         app.view.show(&o.doc.editor, &o.doc, o.syntax()) catch |e| {
             std.log.warn("{s}: not shown: {t}", .{ path, e });
             return false;
