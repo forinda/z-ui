@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const fold = @import("fold_tables.zig");
 const Category = zui.category.Category;
 
 /// The last Unicode code point.
@@ -80,37 +81,20 @@ pub const Set = struct {
         s.ranges = out;
     }
 
-    /// Adds the simple case mappings of everything in the (canonical)
-    /// set, both ways, until nothing more is added: `k` brings `K` and
-    /// the Kelvin sign, `s` brings `S` and the long s (`ſ`). The result
-    /// is what simple case folding (CaseFolding.txt, statuses C and S)
-    /// puts together, as Rust's regex crate and RE2 do: the dotted
-    /// capital I (U+0130) and dotless small i (U+0131) fold only under
-    /// Turkish rules (T) or full folding (F), so they are left alone.
+    /// Adds every code point that simple case folding (CaseFolding.txt,
+    /// statuses C and S) makes equivalent to one in the (canonical) set:
+    /// `k` brings `K` and the Kelvin sign, `ﬅ` brings `ﬆ`. As in Rust's
+    /// regex crate and RE2, Turkish (T) and full (F) foldings are left
+    /// out: the dotted capital I and dotless small i stay apart from `i`,
+    /// and `ß` doesn't match `ss`.
     pub fn caseClose(s: *Set, gpa: std.mem.Allocator) error{OutOfMemory}!void {
-        for (0..4) |_| { // a chain is at most three steps long
-            const before = s.ranges.items.len;
-            var added = false;
-            for ([_][]const zui.case.Run{ zui.case.upper_runs, zui.case.lower_runs }) |runs| for (runs) |run| {
-                var cp: u32 = run.lo;
-                while (cp <= run.hi) : (cp += run.stride) {
-                    const to: u21 = @intCast(@as(i64, cp) + run.delta);
-                    const from: u21 = @intCast(cp);
-                    if (isTurkishI(from) or isTurkishI(to)) continue;
-                    const has_from = contains(s.ranges.items[0..before], from);
-                    const has_to = contains(s.ranges.items[0..before], to);
-                    if (has_from and !has_to) {
-                        try s.add(gpa, to, to);
-                        added = true;
-                    } else if (has_to and !has_from) {
-                        try s.add(gpa, from, from);
-                        added = true;
-                    }
-                }
-            };
-            s.canonical();
-            if (!added) return;
+        const before = s.ranges.items.len;
+        for (fold.orbits) |o| {
+            if (!contains(s.ranges.items[0..before], o.cp)) continue;
+            var cp = o.next;
+            while (cp != o.cp) : (cp = orbitNext(cp).?) try s.add(gpa, cp, cp);
         }
+        s.canonical();
     }
 
     /// Adds every code point whose category `pick` accepts.
@@ -126,8 +110,15 @@ pub const Set = struct {
     }
 };
 
-fn isTurkishI(cp: u21) bool {
-    return cp == 0x130 or cp == 0x131;
+/// The next code point in `cp`'s case class, or null if it has none.
+pub fn orbitNext(cp: u21) ?u21 {
+    var lo: usize = 0;
+    var hi: usize = fold.orbits.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (fold.orbits[mid].cp < cp) lo = mid + 1 else hi = mid;
+    }
+    return if (lo < fold.orbits.len and fold.orbits[lo].cp == cp) fold.orbits[lo].next else null;
 }
 
 /// Whether canonical `ranges` hold `cp`.
@@ -223,6 +214,16 @@ test "closing under case adds capitals, small letters and the odd ones out" {
     try s.caseClose(testing.allocator);
     for ([_]u21{ 'k', 'K', 0x212A, 's', 'S', 0x17F }) |c| try testing.expect(contains(s.ranges.items, c));
     try testing.expect(!contains(s.ranges.items, 't'));
+}
+
+test "case closing follows simple case folding: ligatures and sharp s too" {
+    var s: Set = .{};
+    defer s.deinit(testing.allocator);
+    try s.add(testing.allocator, 0xFB05, 0xFB05); // ﬅ folds to ﬆ (status S)
+    try s.add(testing.allocator, 0xDF, 0xDF); // ß, which ẞ folds to
+    s.canonical();
+    try s.caseClose(testing.allocator);
+    try expectRanges(&.{ .{ .lo = 0xDF, .hi = 0xDF }, .{ .lo = 0x1E9E, .hi = 0x1E9E }, .{ .lo = 0xFB05, .hi = 0xFB06 } }, s);
 }
 
 test "the Turkish dotted and dotless i stay out of i's case" {

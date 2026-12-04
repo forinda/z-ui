@@ -164,6 +164,11 @@ pub const Matcher = struct {
     /// match the next search starts a code point further on; an empty
     /// match right where the last one ended isn't one (as in Rust's
     /// regex crate: `a*` in "baa" is "", "aa", not a third "").
+    // ponytail: each search may read past its match to rule out a
+    // preferred longer one (`a.*z|a` over a line of `a`s reads to the
+    // end every time), so all matches can take quadratic time, though
+    // one search is linear. The upgrade is a DFA pass that stops at
+    // the earliest match end, as Rust's regex crate does.
     pub fn iterator(m: *Matcher, haystack: anytype, from: usize) Iterator(@TypeOf(haystack.*)) {
         return .{ .m = m, .cursor = .init(haystack), .pos = from };
     }
@@ -217,6 +222,8 @@ const Case = struct {
     want: ?Span,
     /// A group to check, and its span.
     group: ?struct { usize, ?Span } = null,
+    /// The pattern is refused: `compile` must fail.
+    compile_error: bool = false,
 };
 
 fn sp(a: usize, b: usize) ?Span {
@@ -236,7 +243,7 @@ const cases = [_]Case{
     .{ .pattern = "\\w+", .text = "  héllo_1 ", .want = sp(2, 10) },
     .{ .pattern = "\\s+", .text = "a \t\nb", .want = sp(1, 4) },
     .{ .pattern = "\\p{Lu}\\p{Ll}+", .text = "abc Hello", .want = sp(4, 9) },
-    .{ .pattern = "\\p{Greek}?x|\\PL", .text = "ab1", .want = null }, // compile error: skipped below
+    .{ .pattern = "\\p{Greek}?x|\\PL", .text = "ab1", .want = null, .compile_error = true },
     .{ .pattern = "\\PL", .text = "ab1", .want = sp(2, 3) },
     .{ .pattern = "[[:digit:]x]+", .text = "a1x2", .want = sp(1, 4) },
     // Unicode: matching is by code point.
@@ -302,8 +309,27 @@ const cases = [_]Case{
     // (CaseFolding.txt T and F), so not here.
     .{ .pattern = "(?i)i", .text = "\u{131}\u{130}", .want = null },
     .{ .pattern = "(?i)file", .text = "f\u{131}le", .want = null },
+    .{ .pattern = "(?i)\\x{FB05}", .text = "x\u{FB06}", .want = sp(1, 4) },
     // Under (?x), spaces in a class are ignored too.
     .{ .pattern = "(?x)[a b]", .text = " b", .want = sp(1, 2) },
+    // Negated classes are closed under case before they're negated,
+    // inside brackets too.
+    .{ .pattern = "(?i)[\\P{Lu}]", .text = "Aa1", .want = sp(2, 3) },
+    .{ .pattern = "(?i)[[:^lower:]]", .text = "Aa1", .want = sp(2, 3) },
+    // Under (?x), a range may have spaces around its '-'.
+    .{ .pattern = "(?x)[a - z]", .text = "-m", .want = sp(1, 2) },
+    .{ .pattern = "(?x)[a # a comment\n]", .text = "# a", .want = sp(2, 3) },
+    // `[:` with no `:]` right after its name is literal.
+    .{ .pattern = "[[:a]x:]", .text = "ax:]", .want = sp(0, 4) },
+    // Property names are loose (UAX #44 LM3): case, spaces, '-', '_'
+    // and a leading "is" don't count.
+    .{ .pattern = "\\p{Is_Lu}", .text = "aB", .want = sp(1, 2) },
+    .{ .pattern = "\\p{Uppercase\tLetter}", .text = "aB", .want = sp(1, 2) },
+    // A count with nothing before it is refused; `{` not starting one is
+    // a literal.
+    .{ .pattern = "|{2}", .text = "", .want = null, .compile_error = true },
+    .{ .pattern = "{2}", .text = "", .want = null, .compile_error = true },
+    .{ .pattern = "{x", .text = "a{x", .want = sp(1, 3) },
     // Empty pattern.
     .{ .pattern = "", .text = "abc", .want = sp(0, 0) },
 };
@@ -312,11 +338,15 @@ const cases = [_]Case{
 fn check(c: Case, h: anytype) !void {
     var d: Diagnostic = .{};
     var re = compile(testing.allocator, c.pattern, &d) catch |e| {
-        if (e == error.InvalidPattern and c.want == null) return; // an expected refusal
+        if (e == error.InvalidPattern and c.compile_error) return; // an expected refusal
         std.debug.print("{s}: {s}\n", .{ c.pattern, d.message });
         return e;
     };
     defer re.deinit(testing.allocator);
+    if (c.compile_error) {
+        std.debug.print("/{s}/ compiled, but should be refused\n", .{c.pattern});
+        return error.TestUnexpectedResult;
+    }
     var m = try Matcher.init(testing.allocator, &re, .{});
     defer m.deinit();
     const got = try m.find(h, 0);
@@ -393,6 +423,30 @@ test "captures are found over the match only: the search for it copies two slots
     // bytes): every slot.
     const insts = re.prog.insts.len;
     try testing.expect(m.vm.copied + m.caps_vm.?.copied <= 2 * 2 * insts * (n + 1) + re.prog.slots * insts * 42);
+}
+
+test "nested counts of nothing compile at once: copies that add nothing stop" {
+    var re = try compile(testing.allocator, "(?:(?:(?:(?:){1000}){1000}){1000}){1000}x", null);
+    defer re.deinit(testing.allocator);
+    var m = try Matcher.init(testing.allocator, &re, .{});
+    defer m.deinit();
+    try testing.expectEqual(sp(1, 2), try m.find(&Bytes{ .bytes = "ax" }, 0));
+}
+
+test "a search after one that ran out of memory starts clean" {
+    var re = try compile(testing.allocator, "(a|ab)(c|bcd)(d*)", null);
+    defer re.deinit(testing.allocator);
+    const text: Bytes = .{ .bytes = "xabcd" };
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var m = try Matcher.init(failing.allocator(), &re, .{});
+    defer m.deinit();
+    // Fail the stack's first growth, mid-search.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, m.find(&text, 0));
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expectEqual(sp(1, 5), try m.find(&text, 0));
+    try testing.expectEqual(sp(1, 2), m.group(1));
+    try testing.expectEqual(sp(2, 5), m.group(2));
 }
 
 test "a pattern too big once compiled is refused" {

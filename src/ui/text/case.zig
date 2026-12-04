@@ -14,14 +14,6 @@
 const std = @import("std");
 const tables = @import("case_tables.zig");
 
-/// A run of mappings: `lo`..`hi`, every `stride`-th, map to themselves
-/// plus `delta`.
-pub const Run = tables.Range;
-/// Every simple uppercase mapping, as runs (sorted).
-pub const upper_runs: []const Run = &tables.ranges;
-/// Every simple lowercase mapping, as runs (sorted).
-pub const lower_runs: []const Run = &tables.lower_ranges;
-
 /// The capital of `c`; `c` itself when it has none.
 pub fn upper(c: u21) u21 {
     return map(&tables.ranges, c);

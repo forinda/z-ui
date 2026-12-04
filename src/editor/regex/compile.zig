@@ -155,7 +155,13 @@ const Compiler = struct {
     fn repeat(c: *Compiler, body: Node, min: u32, max: ?u32, greedy: bool) Error!void {
         // The required copies: all but the last, which loops when
         // unbounded (`e+`: L: e; split L, out).
-        for (0..min -| 1) |_| try c.node(body);
+        for (0..min -| 1) |_| {
+            const before = c.pc();
+            try c.node(body);
+            // A body that emits nothing (`(?:){1000}`) adds nothing more
+            // in copies; nested, the copies alone would never end.
+            if (c.pc() == before) break;
+        }
         if (max == null) {
             if (min > 0) {
                 const top = c.pc();

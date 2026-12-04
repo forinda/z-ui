@@ -6,7 +6,9 @@
 //! Database's UnicodeData.txt: each code point's General_Category
 //! (field 2).
 //!
-//!   zig run tools/gen_category.zig -- <ucd dir> 17.0.0 > src/ui/text/category_tables.zig
+//!   zig run tools/gen_category.zig -- <ucd dir> 17.0.0 > category_tables.tmp && mv category_tables.tmp src/ui/text/category_tables.zig
+//!
+//! (Through a temporary file, so a failed run leaves the table as it was.)
 //!
 //! UnicodeData.txt: https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt
 //!

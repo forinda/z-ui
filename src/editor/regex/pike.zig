@@ -115,6 +115,8 @@ pub const Vm = struct {
         var clist = &vm.clist;
         var nlist = &vm.nlist;
         clist.n = 0;
+        // A search cut short (out of memory) may have left frames.
+        vm.stack.clearRetainingCapacity();
         var matched = false;
         var pos = from;
         var prev = cursor.unitBefore(pos);

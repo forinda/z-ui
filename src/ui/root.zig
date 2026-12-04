@@ -76,8 +76,6 @@ pub const utf8 = @import("text/utf8.zig");
 pub const grapheme = @import("text/grapheme.zig");
 /// Bidirectional text (UAX #9): embedding levels and visual order.
 pub const bidi = @import("text/bidi.zig");
-/// Simple case mappings: `case.upper`, `case.lower`.
-pub const case = @import("text/case.zig");
 /// General categories of code points (UAX #44): `category.of(cp)`.
 pub const category = @import("text/category.zig");
 /// Line break opportunities (UAX #14): where wrapped text may end a line.

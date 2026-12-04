@@ -300,6 +300,11 @@ const Parser = struct {
             },
             '\\' => return try p.escape(flags.*),
             '*', '+', '?' => return p.fail(start, "nothing to repeat"),
+            '{' => {
+                if (try p.counted() != null) return p.fail(start, "nothing to repeat");
+                p.pos = start;
+                return try p.literal(p.next(), flags.*);
+            },
             else => return try p.literal(p.next(), flags.*),
         }
     }
@@ -307,10 +312,13 @@ const Parser = struct {
     /// A literal code point: under `(?i)`, a class of its cases.
     fn literal(p: *Parser, cp: u21, flags: Flags) Error!Node {
         if (!flags.i) return .{ .char = cp };
+        // Uncased (most of a long literal): one lookup, no set.
+        var at = class.orbitNext(cp) orelse return .{ .char = cp };
         var s: Set = .{};
         try s.add(p.arena, cp, cp);
-        try s.caseClose(p.arena);
-        return if (s.ranges.items.len == 1 and s.ranges.items[0].lo == s.ranges.items[0].hi) .{ .char = cp } else .{ .class = s.ranges.items };
+        while (at != cp) : (at = class.orbitNext(at).?) try s.add(p.arena, at, at);
+        s.canonical();
+        return .{ .class = s.ranges.items };
     }
 
     fn group(p: *Parser, flags: *Flags, depth: usize) Error!?Node {
@@ -389,7 +397,7 @@ const Parser = struct {
             if (!ok) return p.fail(p.pos, "a group name is letters, digits and '_', not starting with a digit");
         } else return p.fail(start, "unclosed group name");
         if (p.pos == start) return p.fail(start, "empty group name");
-        const name = p.src[start..p.pos];
+        const name = try p.arena.dupe(u8, p.src[start..p.pos]);
         p.pos += 1;
         return name;
     }
@@ -474,11 +482,16 @@ const Parser = struct {
             break :name p.src[p.pos - 1 .. p.pos];
         } else return p.fail(start, "'\\p' needs a property: '\\pL' or '\\p{Lu}'");
         var n: usize = 0;
-        for (raw) |c| if (c != ' ' and c != '-' and c != '_') {
+        for (raw) |c| if (!std.ascii.isWhitespace(c) and c != '-' and c != '_') {
             if (n == buf.len) return p.fail(start, "unknown Unicode property; supported: general categories (L, Lu, Letter, Nd...), Any, ASCII");
             buf[n] = std.ascii.toLower(c);
             n += 1;
         };
+        // LM3 also ignores a leading "is": `Is_Lu` is `Lu`.
+        if (n > 2 and std.mem.eql(u8, buf[0..2], "is")) {
+            std.mem.copyForwards(u8, buf[0 .. n - 2], buf[2..n]);
+            n -= 2;
+        }
         return buf[0..n];
     }
 
@@ -538,10 +551,7 @@ const Parser = struct {
         var added: std.ArrayList([*]const Range) = .empty;
         var first = true;
         while (true) {
-            if (flags.x) while (p.peek()) |w| {
-                if (w != ' ' and w != '\t' and w != '\n' and w != '\r') break;
-                p.pos += 1;
-            };
+            p.skipSpace(flags);
             const c = p.peek() orelse return p.fail(start, "unclosed '['");
             if (c == ']' and !first) {
                 p.pos += 1;
@@ -549,9 +559,9 @@ const Parser = struct {
             }
             first = false;
             if (p.startsWith("[:")) {
-                if (try p.posix(&s)) continue;
+                if (try p.posix(&s, flags)) continue;
             }
-            if (c == '\\') if (try p.classEscape(.{})) |ranges| {
+            if (c == '\\') if (try p.classEscape(flags)) |ranges| {
                 for (added.items) |a| {
                     if (a == ranges.ptr) break;
                 } else {
@@ -561,14 +571,20 @@ const Parser = struct {
                 continue;
             };
             const lo = try p.bracketChar();
+            const after_lo = p.pos;
+            p.skipSpace(flags);
             if (p.peek() == '-' and p.pos + 1 < p.src.len and p.src[p.pos + 1] != ']') {
                 p.pos += 1;
+                p.skipSpace(flags);
                 if (p.peek() == '\\' and p.pos + 1 < p.src.len and std.mem.indexOfScalar(u8, "dwsDWSpP", p.src[p.pos + 1]) != null)
                     return p.fail(p.pos, "a range can't end in a class");
                 const hi = try p.bracketChar();
                 if (hi < lo) return p.fail(start, "class range is backwards");
                 try s.add(p.arena, lo, hi);
-            } else try s.add(p.arena, lo, lo);
+            } else {
+                p.pos = after_lo; // the spaces are skipped at the top
+                try s.add(p.arena, lo, lo);
+            }
         }
         s.canonical();
         if (flags.i) try s.caseClose(p.arena);
@@ -581,10 +597,14 @@ const Parser = struct {
         return p.next();
     }
 
-    /// `[:alpha:]` (ASCII) inside a bracket, added to `s`; false (not
-    /// moved) when it isn't one.
-    fn posix(p: *Parser, s: *Set) Error!bool {
-        const close = std.mem.indexOfPos(u8, p.src, p.pos + 2, ":]") orelse return false;
+    /// `[:alpha:]` (ASCII) inside a bracket, added to `s` (closed under
+    /// case for `(?i)` before `[:^..:]` negates it); false (not moved)
+    /// when it isn't one: `:]` must follow the name.
+    fn posix(p: *Parser, s: *Set, flags: Flags) Error!bool {
+        var close = p.pos + 2;
+        if (close < p.src.len and p.src[close] == '^') close += 1;
+        while (close < p.src.len and std.ascii.isAlphabetic(p.src[close])) close += 1;
+        if (!std.mem.startsWith(u8, p.src[close..], ":]")) return false;
         var name = p.src[p.pos + 2 .. close];
         const negated = name.len > 0 and name[0] == '^';
         if (negated) name = name[1..];
@@ -608,6 +628,7 @@ const Parser = struct {
         for (table) |t| if (std.mem.eql(u8, t[0], name)) {
             var one: Set = .{};
             try one.addSet(p.arena, t[1]);
+            if (flags.i) try one.caseClose(p.arena);
             if (negated) try one.negate(p.arena);
             try s.addSet(p.arena, one.ranges.items);
             p.pos = close + 2;
@@ -874,6 +895,15 @@ test "a pattern full of big classes takes little memory: each class is built onc
     defer counting.deinit();
     _ = try parse(counting.allocator(), buf[0..n], null);
     try testing.expect(counting.queryCapacity() < 16 << 20);
+}
+
+test "group names belong to the arena, not the pattern's buffer" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var buf = "(?<name>a)".*;
+    const ast = try parse(a.allocator(), &buf, null);
+    @memset(&buf, 'x');
+    try testing.expectEqualStrings("name", ast.names[0]);
 }
 
 test "nesting is bounded, not a stack overflow" {
