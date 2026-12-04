@@ -106,7 +106,8 @@ pub const memory = struct {
         return new;
     }
 
-    fn free(ptr: ?*anyopaque) callconv(.c) void {
+    /// Frees what tree-sitter allocated and handed over (`ts_node_string`).
+    pub fn free(ptr: ?*anyopaque) callconv(.c) void {
         const p = ptr orelse return;
         const b = block(p);
         _ = in_use.fetchSub(b.len - header, .monotonic);
@@ -118,6 +119,12 @@ pub const memory = struct {
 /// Not for two threads at once.
 pub const Parser = struct {
     raw: *c.TSParser,
+    /// Asked every so often during a parse whether to stop (#254).
+    progress: ?Progress = null,
+
+    /// `call(ctx, at)`, `at` the byte the parse has reached: true stops
+    /// it (`error.Cancelled`). Called on the parsing thread.
+    pub const Progress = struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque, at: usize) bool };
 
     /// `TooBig`: text past 4 GiB. `Cancelled`: the parse was stopped
     /// (#254).
@@ -155,9 +162,23 @@ pub const Parser = struct {
             .encoding = c.TSInputEncodingUTF8,
             .decode = null,
         };
-        // Null only when a parse is cancelled (#254): a language is set.
-        const raw = c.ts_parser_parse(p.raw, if (old) |o| o.raw else null, in) orelse return error.Cancelled;
+        const options: c.TSParseOptions = .{
+            .payload = if (p.progress) |*pr| @ptrCast(pr) else null,
+            .progress_callback = if (p.progress != null) check else null,
+        };
+        // Null only when a parse is cancelled: a language is set.
+        const raw = c.ts_parser_parse_with_options(p.raw, if (old) |o| o.raw else null, in, options) orelse {
+            // A stopped parse would resume on the next call, whatever its
+            // text: start over instead.
+            c.ts_parser_reset(p.raw);
+            return error.Cancelled;
+        };
         return .{ .raw = raw };
+    }
+
+    fn check(state: [*c]c.TSParseState) callconv(.c) bool {
+        const pr: *const Progress = @ptrCast(@alignCast(state.*.payload));
+        return pr.call(pr.ctx, state.*.current_byte_offset);
     }
 };
 
@@ -680,4 +701,44 @@ test "tree-sitter's memory is counted, and given back" {
     tree.deinit();
     p.deinit();
     try testing.expectEqual(before, memory.inUse());
+}
+
+test "a parse stops when its progress check says so, and the parser starts over after" {
+    const gpa = testing.allocator;
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(gpa);
+    try big.append(gpa, '[');
+    for (0..20_000) |i| try big.print(gpa, "{d}, ", .{i});
+    try big.appendSlice(gpa, "0]");
+    var text = input.Bytes{ .bytes = big.items };
+    var p = try Parser.init(.json());
+    defer p.deinit();
+
+    const Count = struct {
+        calls: usize = 0,
+        stop_at: usize,
+        last: usize = 0,
+        fn check(ctx: *anyopaque, at: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(at >= self.last);
+            self.last = at;
+            self.calls += 1;
+            return self.calls >= self.stop_at;
+        }
+    };
+    var stop: Count = .{ .stop_at = 3 };
+    p.progress = .{ .ctx = &stop, .call = Count.check };
+    try testing.expectError(error.Cancelled, p.parse(&text, null));
+    try testing.expectEqual(@as(usize, 3), stop.calls);
+    try testing.expect(stop.last > 0 and stop.last < big.items.len);
+
+    // Other text after a cancelled parse: parsed from the start, not
+    // resumed from where the old one stopped.
+    var go: Count = .{ .stop_at = std.math.maxInt(usize) };
+    p.progress = .{ .ctx = &go, .call = Count.check };
+    var small = input.Bytes{ .bytes = "{\"a\": [true]}" };
+    var t = try p.parse(&small, null);
+    defer t.deinit();
+    try testing.expect(!t.root().hasError());
+    try testing.expectEqualStrings("object", t.root().namedChild(0).?.kind());
 }

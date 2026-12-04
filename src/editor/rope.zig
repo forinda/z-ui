@@ -47,7 +47,8 @@ pub const small_leaf = 1024;
 /// Where leaves' bytes live: owned memory or a mapped file, with the
 /// newline count of each `block_size` block.
 const Backing = struct {
-    refs: u32 = 1,
+    /// Atomic: snapshots are dropped on other threads (#254).
+    refs: std.atomic.Value(u32) = .init(1),
     bytes: []const u8,
     /// Owned bytes, or the mapping to unmap.
     owned: ?[]u8 = null,
@@ -104,8 +105,8 @@ const Backing = struct {
     }
 
     fn release(b: *Backing, gpa: std.mem.Allocator) void {
-        b.refs -= 1;
-        if (b.refs > 0) return;
+        // acq_rel: the last one sees every other holder's reads done.
+        if (b.refs.fetchSub(1, .acq_rel) > 1) return;
         if (b.thread) |t| {
             b.cancel.store(true, .monotonic);
             t.join();
@@ -196,7 +197,8 @@ const Backing = struct {
 };
 
 const Node = struct {
-    refs: u32 = 1,
+    /// Atomic: snapshots are taken and dropped on several threads.
+    refs: std.atomic.Value(u32) = .init(1),
     height: u8,
     bytes: usize,
     /// Newlines in the subtree; `unknown` until its backings are counted,
@@ -317,7 +319,7 @@ pub const Rope = struct {
 
     /// The same text, sharing everything: a snapshot.
     pub fn clone(r: *const Rope) Rope {
-        if (r.root) |n| n.refs += 1;
+        if (r.root) |n| _ = n.refs.fetchAdd(1, .monotonic);
         return r.*;
     }
 
@@ -596,8 +598,7 @@ fn newlines(n: *Node) ?u64 {
 }
 
 fn release(gpa: std.mem.Allocator, n: *Node) void {
-    n.refs -= 1;
-    if (n.refs > 0) return;
+    if (n.refs.fetchSub(1, .acq_rel) > 1) return;
     if (n.backing) |b| b.release(gpa);
     if (n.left) |l| release(gpa, l);
     if (n.right) |r| release(gpa, r);
@@ -605,7 +606,7 @@ fn release(gpa: std.mem.Allocator, n: *Node) void {
 }
 
 fn retain(n: ?*Node) ?*Node {
-    if (n) |x| x.refs += 1;
+    if (n) |x| _ = x.refs.fetchAdd(1, .monotonic);
     return n;
 }
 
@@ -616,7 +617,7 @@ fn height(n: ?*Node) u8 {
 /// A leaf over backing[start..][0..len]; retains the backing.
 fn leaf(gpa: std.mem.Allocator, b: *Backing, start: usize, len: usize) error{OutOfMemory}!*Node {
     const n = try gpa.create(Node);
-    b.refs += 1;
+    _ = b.refs.fetchAdd(1, .monotonic);
     n.* = .{ .height = 1, .bytes = len, .backing = b, .start = start };
     return n;
 }
@@ -625,8 +626,8 @@ fn leaf(gpa: std.mem.Allocator, b: *Backing, start: usize, len: usize) error{Out
 fn node(gpa: std.mem.Allocator, l: *Node, r: *Node) error{OutOfMemory}!*Node {
     const n = try gpa.create(Node);
     n.* = .{ .height = @max(l.height, r.height) + 1, .bytes = l.bytes + r.bytes, .left = l, .right = r };
-    l.refs += 1;
-    r.refs += 1;
+    _ = l.refs.fetchAdd(1, .monotonic);
+    _ = r.refs.fetchAdd(1, .monotonic);
     return n;
 }
 
@@ -1167,4 +1168,26 @@ test "once counted, line scans skip blocks without newlines" {
     try testing.expectEqual(2 * block_size + 8, r.lineStartAt(3 * block_size - 1));
     try testing.expectEqual(0, r.lineStartAt(2 * block_size)); // block 1 skipped back to the start
     try testing.expectEqual(2 * block_size + 7, r.lineEndAt(10));
+}
+
+test "snapshots are taken and dropped from several threads at once" {
+    // Background parsing (#254) drops snapshots on its own thread while
+    // the UI thread takes and drops others: the shared counts must not
+    // lose a change (a leak, or a node freed while still in use).
+    var r = try Rope.init(testing.allocator, "shared text");
+    defer r.deinit();
+    const Churn = struct {
+        fn run(rope: *const Rope) void {
+            for (0..20_000) |_| {
+                var a = rope.clone();
+                var b = a.clone();
+                a.deinit();
+                b.deinit();
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Churn.run, .{&r});
+    for (threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 1), r.root.?.refs.load(.monotonic));
 }

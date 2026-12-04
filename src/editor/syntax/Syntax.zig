@@ -39,8 +39,8 @@ parser: ts.Parser,
 tree: ts.Tree,
 /// The text `tree` is the tree of.
 text: Rope,
-/// How many of the buffer's ops `text` reflects.
-seen: usize,
+/// How many of the buffer's ops `text` reflects (`update`).
+seen: usize = 0,
 /// `tree` isn't the tree of `text`: the text grew past `limit`.
 stale: bool = false,
 /// The longest text parsed: what tree-sitter's 32-bit offsets reach.
@@ -49,12 +49,22 @@ limit: usize = std.math.maxInt(u32),
 
 /// Parses `buffer` as it is now.
 pub fn init(language: ts.Language, buffer: *const Buffer) (error{IncompatibleLanguage} || ts.Parser.Error)!Syntax {
-    var parser = try ts.Parser.init(language);
-    errdefer parser.deinit();
     var text = buffer.snapshot();
     errdefer text.deinit();
+    var s = try fromText(language, text, null);
+    s.seen = buffer.log.items.len;
+    return s;
+}
+
+/// Parses `text`, which it takes on success, asking `progress` whether
+/// to stop (then `error.Cancelled`); `progress` stays for every later
+/// parse. For a parse away from the buffer (#254): see `apply`.
+pub fn fromText(language: ts.Language, text: Rope, progress: ?ts.Parser.Progress) (error{IncompatibleLanguage} || ts.Parser.Error)!Syntax {
+    var parser = try ts.Parser.init(language);
+    errdefer parser.deinit();
+    parser.progress = progress;
     const tree = try parser.parse(&text, null);
-    return .{ .parser = parser, .tree = tree, .text = text, .seen = buffer.log.items.len };
+    return .{ .parser = parser, .tree = tree, .text = text };
 }
 
 /// Frees the tree, the parser and the text held.
@@ -66,26 +76,40 @@ pub fn deinit(s: *Syntax) void {
 
 /// Brings the tree up to date with `buffer`'s ops since the last update
 /// and returns the byte ranges of the new text whose highlights may
-/// differ (sorted, merged; owned by the caller, freed with `gpa`).
+/// differ: `apply` with those ops and the buffer's text.
+pub fn update(s: *Syntax, gpa: std.mem.Allocator, buffer: *const Buffer) (error{OutOfMemory} || ts.Parser.Error)![]ts.Range {
+    if (s.seen == buffer.log.items.len and !s.stale) return &.{};
+    const n = buffer.log.items.len;
+    const out = s.apply(gpa, buffer.log.items[s.seen..], buffer.snapshot()) catch |e| {
+        if (e == error.TooBig) s.seen = n; // the text was taken
+        return e;
+    };
+    s.seen = n;
+    return out;
+}
+
+/// Brings the tree up to date with `ops`, the buffer's ops since the
+/// text last applied, which made `now` (taken, whatever happens). Returns
+/// the byte ranges of `now` whose highlights may differ (sorted, merged;
+/// owned by the caller, freed with `gpa`).
 ///
 /// Text past `limit` (4 GiB) can't be parsed: an op that takes the text
 /// past it, even midway, can't be told to the tree, so the whole text is
 /// parsed again (reported as one range). When even that is too big, the
-/// tree stays the last one that fit, `error.TooBig` is returned, and
-/// every update parses the whole text until it fits again. On other
-/// errors the tree is as it was and the next update tries again.
-pub fn update(s: *Syntax, gpa: std.mem.Allocator, buffer: *const Buffer) (error{OutOfMemory} || ts.Parser.Error)![]ts.Range {
-    if (s.seen == buffer.log.items.len and !s.stale) return &.{};
-    var now = buffer.snapshot();
+/// tree stays the last one that fit, the text is taken, `error.TooBig`
+/// is returned, and every later call parses the whole text until it
+/// fits again. On other errors (`Cancelled`) nothing changed: call
+/// again with these ops and those after.
+pub fn apply(s: *Syntax, gpa: std.mem.Allocator, ops: []const Buffer.Op, now_text: Rope) (error{OutOfMemory} || ts.Parser.Error)![]ts.Range {
+    var now = now_text;
     defer now.deinit(); // swapped with the old text on success
+    if (ops.len == 0 and !s.stale) return &.{};
     if (!s.stale) {
-        if (try s.incremental(gpa, buffer, &now)) |out| return out;
+        if (try s.incremental(gpa, ops, &now)) |out| return out;
     }
 
     if (now.len() > s.limit) {
-        // The text is taken so `seen` can move on; the tree is stale.
         std.mem.swap(Rope, &s.text, &now);
-        s.seen = buffer.log.items.len;
         s.stale = true;
         return error.TooBig;
     }
@@ -95,16 +119,14 @@ pub fn update(s: *Syntax, gpa: std.mem.Allocator, buffer: *const Buffer) (error{
     s.tree.deinit();
     s.tree = tree;
     std.mem.swap(Rope, &s.text, &now);
-    s.seen = buffer.log.items.len;
     s.stale = false;
     return out;
 }
 
-/// The ops since the last update told to a copy of the tree, a reparse
-/// with it, and what changed; null when an op passes `limit` and the
-/// tree can't be edited through it.
-fn incremental(s: *Syntax, gpa: std.mem.Allocator, buffer: *const Buffer, now: *Rope) (error{OutOfMemory} || ts.Parser.Error)!?[]ts.Range {
-    const ops = buffer.log.items[s.seen..];
+/// `ops` told to a copy of the tree, a reparse with it, and what
+/// changed; null when an op passes `limit` and the tree can't be edited
+/// through it.
+fn incremental(s: *Syntax, gpa: std.mem.Allocator, ops: []const Buffer.Op, now: *Rope) (error{OutOfMemory} || ts.Parser.Error)!?[]ts.Range {
     // The edits, on a copy of the tree: the old one stays whole until
     // the reparse is in.
     var edited = s.tree.copy();
@@ -134,7 +156,6 @@ fn incremental(s: *Syntax, gpa: std.mem.Allocator, buffer: *const Buffer, now: *
     s.tree.deinit();
     s.tree = tree;
     std.mem.swap(Rope, &s.text, now);
-    s.seen = buffer.log.items.len;
     return out;
 }
 
@@ -167,6 +188,14 @@ fn advance(p: ts.Point, inserted: []const u8) ts.Point {
     return .{ .row = p.row + lines, .column = inserted.len - last - 1 };
 }
 
+/// Moves `ranges` (offsets in the text before `ops`) to where they are
+/// after them.
+pub fn moveRanges(ranges: []ts.Range, ops: []const Buffer.Op) void {
+    for (ops) |op| for (ranges) |*r| {
+        r.* = moved(r.*, op);
+    };
+}
+
 /// Where range `r` goes through `op` (a range inside removed text
 /// shrinks to where it was).
 fn moved(r: ts.Range, op: Buffer.Op) ts.Range {
@@ -180,7 +209,10 @@ fn movedPos(pos: usize, op: Buffer.Op) usize {
     return op.at + op.inserted.len;
 }
 
-/// `ranges` sorted and merged, in a new slice.
+/// `ranges` sorted (in place) and merged, in a new slice.
+pub const mergeRanges = merge;
+
+/// `ranges` sorted (in place) and merged, in a new slice.
 fn merge(gpa: std.mem.Allocator, ranges: []ts.Range) error{OutOfMemory}![]ts.Range {
     std.mem.sort(ts.Range, ranges, {}, struct {
         fn less(_: void, a: ts.Range, b: ts.Range) bool {

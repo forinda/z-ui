@@ -137,4 +137,5 @@ test {
     _ = @import("regex/Regex.zig");
     _ = @import("syntax/tree_sitter.zig");
     _ = @import("syntax/Syntax.zig");
+    _ = @import("syntax/Background.zig");
 }
