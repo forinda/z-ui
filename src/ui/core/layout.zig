@@ -24,10 +24,13 @@
 //! `Frame.scale`).
 //!
 //! How it works: https://forinda.github.io/z-ui-website/how-it-works/text-and-frames ("Boxes").
-
-// ponytail: no wrapping onto a next line, no percentages, and heights
-// don't depend on widths (no text that reflows): add a pass between the
-// width and height passes when wrapped text needs it, as Clay does.
+//! Heights may depend on widths: a leaf with `Content` (wrapped text)
+//! fits its width to the content, may shrink to the content's minimum,
+//! and between the width and the height passes is asked its height at
+//! the width it got, as Clay does.
+// ponytail: children don't wrap onto a next row (flex-wrap) and sizes
+// aren't percentages of the parent's: both are a pass of their own when
+// a widget needs them (a toolbar that wraps, a split view by fractions).
 
 const std = @import("std");
 const Rect = @import("../render/DrawList.zig").Rect;
@@ -90,6 +93,23 @@ pub const Padding = struct {
     }
 };
 
+/// Content whose height depends on its width, such as text that wraps:
+/// a leaf with content fits its width to the content's, may shrink down
+/// to `min_width`, and then takes the height the content needs at the
+/// width it got.
+pub const Content = struct {
+    /// Passed to `height`.
+    ctx: *const anyopaque,
+    /// Its width with all the room it wants: text on as few lines as its
+    /// newlines allow (CSS's max-content).
+    max_width: f32,
+    /// The narrowest it can go: text's longest unbreakable piece (CSS's
+    /// min-content).
+    min_width: f32,
+    /// Its height at `width` (padding excluded).
+    height: *const fn (ctx: *const anyopaque, width: f32) f32,
+};
+
 /// How a node sizes itself and places its children.
 pub const Style = struct {
     dir: Dir = .row,
@@ -102,6 +122,9 @@ pub const Style = struct {
     main_align: Align = .start,
     /// Where each child goes across `dir`.
     cross_align: Align = .start,
+    /// What a leaf holds, when its height depends on its width (wrapped
+    /// text). A node with children ignores it.
+    content: ?Content = null,
 };
 
 /// A tree of nodes being laid out. Lives in an arena (the frame's): no
@@ -121,6 +144,8 @@ pub const Layout = struct {
         size: [2]f32 = .{ 0, 0 },
         /// The smallest it may shrink to (`Size.min`, or its content's).
         least: [2]f32 = .{ 0, 0 },
+        /// The height its `Content` needs at its solved width.
+        content_height: f32 = 0,
         pos: [2]f32 = .{ 0, 0 },
     };
 
@@ -149,6 +174,7 @@ pub const Layout = struct {
     pub fn solve(l: *Layout, bounds: Rect) void {
         const room = [2]f32{ bounds.w, bounds.h };
         for (0..2) |a| {
+            if (a == 1) l.measure();
             l.fit(a);
             for (l.nodes.items) |*d| {
                 const s = sizeOf(d.style, a);
@@ -158,6 +184,15 @@ pub const Layout = struct {
             l.grow(a);
         }
         l.place(.{ bounds.x, bounds.y });
+    }
+
+    /// Asks each leaf with content its height at its solved width.
+    fn measure(l: *Layout) void {
+        for (l.nodes.items) |*d| {
+            const c = d.style.content orelse continue;
+            if (d.children != 0) continue;
+            d.content_height = c.height(c.ctx, @max(0, d.size[0] - padSum(d.style.padding, 0)));
+        }
     }
 
     /// Fit sizes along axis `a`, children before parents (the list
@@ -176,7 +211,11 @@ pub const Layout = struct {
             const pad = padSum(d.style.padding, a);
             var content: f32 = 0;
             var least: f32 = 0;
-            if (mainAxis(d.style) == a) {
+            if (d.style.content != null and d.children == 0) {
+                const c = d.style.content.?;
+                content = if (a == 0) c.max_width else d.content_height;
+                least = if (a == 0) @min(c.min_width, c.max_width) else d.content_height;
+            } else if (mainAxis(d.style) == a) {
                 content = l.used(d, a);
                 least = content - l.sum(d, a, .size) + l.sum(d, a, .least);
             } else {
@@ -655,4 +694,69 @@ test "a growing root shrinks no further than its children can, unless its min al
     l.solve(.{ .x = 0, .y = 0, .w = 50, .h = 40 });
     try expectRect(&l, root, 0, 0, 100, 40);
     try expectRect(&l, loose, 0, 0, 50, 40); // min 0: it may, and its child overflows
+}
+
+/// Test content: `words` words 10 wide, as many to a line as fit, lines
+/// 10 high.
+const Words = struct {
+    words: u32,
+
+    fn content(w: *const Words) Content {
+        return .{ .ctx = w, .max_width = @floatFromInt(w.words * 10), .min_width = 10, .height = height };
+    }
+
+    fn height(ctx: *const anyopaque, width: f32) f32 {
+        const w: *const Words = @ptrCast(@alignCast(ctx));
+        const per_line = @max(1, @floor(width / 10));
+        return @ceil(@as(f32, @floatFromInt(w.words)) / per_line) * 10;
+    }
+};
+
+test "text reflows to the width it gets, and its height follows" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const words: Words = .{ .words = 10 };
+    // A column 35 wide (plus padding): the text, 100 wide on one line,
+    // narrows to 35, three words a line, four lines; the column fits them.
+    const col = try l.node(.none, .{ .dir = .column, .width = .fixed(45), .padding = .all(5) });
+    const text = try l.node(col, .{ .content = words.content() });
+    l.solve(screen);
+    try expectRect(&l, text, 5, 5, 35, 40);
+    try expectRect(&l, col, 0, 0, 45, 50);
+}
+
+test "text in a row shrinks to the room left, down to its longest word" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const words: Words = .{ .words = 10 };
+    const row = try l.node(.none, .{ .width = .fixed(100) });
+    _ = try l.node(row, .{ .width = .fixed(50), .height = .fixed(5) });
+    const text = try l.node(row, .{ .content = words.content() });
+    l.solve(screen);
+    try expectRect(&l, text, 50, 0, 50, 20); // 5 words a line
+    try testing.expectEqual(20, l.rect(row).h);
+    // No room at all: the text keeps its longest word and overflows.
+    var m: Layout = .init(arena.allocator());
+    const tight = try m.node(.none, .{ .width = .fixed(60) });
+    _ = try m.node(tight, .{ .width = .fixed(60), .height = .fixed(5) });
+    const squeezed = try m.node(tight, .{ .content = words.content() });
+    m.solve(screen);
+    try expectRect(&m, squeezed, 60, 0, 10, 100); // one word a line
+}
+
+test "text with room keeps one line; a fixed height wins over its content" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const words: Words = .{ .words = 3 };
+    const root = try l.node(.none, .{ .dir = .column });
+    const one = try l.node(root, .{ .content = words.content() });
+    const capped = try l.node(root, .{ .width = .fixed(10), .height = .fixed(15), .content = words.content() });
+    const grown = try l.node(root, .{ .width = .grow, .content = words.content() });
+    l.solve(screen);
+    try expectRect(&l, one, 0, 0, 30, 10);
+    try expectRect(&l, capped, 0, 10, 10, 15);
+    try expectRect(&l, grown, 0, 25, 30, 10);
 }
