@@ -318,7 +318,7 @@ pub const View = struct {
             const baseline: f32 = @floatCast(top + @as(f64, @floatFromInt(i)) * line_h);
             var buf: [20]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
-            const r = try f.textRun(v.faces, label, size);
+            const r = try f.textRun(v.faces, label, size, .ltr);
             try zui.run.draw(&f.list, f.arena, r, gutter_view.x + gutter_view.w - digit - r.width, baseline, f.theme.colors.text_muted);
         };
         try scroll.begin(f, text_view);
@@ -401,7 +401,7 @@ pub const View = struct {
     // ponytail: drawn over the line, not pushing the rest of it aside.
     fn drawPreedit(v: *const View, f: *zui.Ui.Frame, caret: zui.DrawList.Rect, baseline: f32, size: f32, caret_w: f32) !void {
         const text = v.preedit.slice();
-        const r = try f.textRun(v.faces, text, size);
+        const r = try f.textRun(v.faces, text, size, .ltr);
         const w = @ceil(r.width);
         const thick = @max(1, @round(caret_w / 2));
         try f.add(.{ .rect = .{ .rect = .{ .x = caret.x, .y = caret.y, .w = w, .h = caret.h }, .color = f.theme.colors.background } });
@@ -606,6 +606,11 @@ pub const View = struct {
 
     /// Draws `line`, which starts at column `col0` of a line whose
     /// column 0 is at `x`.
+    // ponytail: right-to-left text is drawn in visual order within each
+    // segment, but carets, selections and clicks still go by logical
+    // column, so they don't line up on such lines; per-segment levels
+    // also make each tab segment its own paragraph. Issue #272: hit
+    // testing per line with right-to-left text.
     fn drawLine(v: *const View, f: *zui.Ui.Frame, line: []const u8, col0: usize, x: f32, baseline: f32, size: f32, column_w: f32, left: f32, right: f32) !void {
         if (!(column_w > 0)) return; // a font without digit widths: nothing to place
         const most: f64 = @floatFromInt(col0 + line.len * lines.tab_width + 1);
@@ -629,11 +634,11 @@ pub const View = struct {
                 const to = @min(seg.len, (last + 1) -| column);
                 if (from < to) {
                     const pen = x + @as(f32, @floatFromInt(column + from)) * column_w;
-                    try zui.run.draw(&f.list, f.arena, try f.textRun(v.faces, seg[from..to], size), pen, baseline, f.theme.colors.text);
+                    try zui.run.draw(&f.list, f.arena, try f.textRun(v.faces, seg[from..to], size, .ltr), pen, baseline, f.theme.colors.text);
                 }
             } else {
                 const pen = x + @as(f32, @floatFromInt(column)) * column_w;
-                try zui.run.drawSpan(&f.list, f.arena, try f.textRun(v.faces, seg, size), pen, baseline, f.theme.colors.text, left, right);
+                try zui.run.drawSpan(&f.list, f.arena, try f.textRun(v.faces, seg, size, .ltr), pen, baseline, f.theme.colors.text, left, right);
             }
             if (tab == rest.len) break;
             column = ((column + width) / lines.tab_width + 1) * lines.tab_width;

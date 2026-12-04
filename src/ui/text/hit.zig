@@ -17,8 +17,9 @@
 //! a right-to-left cluster's leading edge is its right one. A caret
 //! before a cluster sits at that cluster's leading edge; where the
 //! direction changes, the trailing edge of the cluster before is a second
-//! place for it (`carets`). A selection of consecutive characters can be
-//! several spans on screen.
+//! place for it (`carets`); a click says which one it lands on (`hit`
+//! gives a `Place`, `caretAt` draws it). A selection of consecutive
+//! characters can be several spans on screen.
 // ponytail: caretX and hit walk the clusters from the run's start, O(n)
 // per call, as before bidi; fine for lines, an index per run when a
 // widget hit-tests long paragraphs.
@@ -60,20 +61,37 @@ pub fn carets(run: *const Run, text: []const u8, at: usize) [2]f32 {
     return .{ end, end };
 }
 
-/// The byte offset of the caret nearest `x` (from the run's start): in
-/// the cluster under `x` (or the nearest one), its start when `x` is in
-/// its leading half, its end in the trailing half.
-pub fn hit(run: *const Run, text: []const u8, x: f32) usize {
+/// A caret's place: a byte offset, and which of its two places on screen
+/// (`carets`) it shows at.
+pub const Place = struct {
+    at: usize,
+    /// At the trailing edge of the cluster before `at` (`carets(at)[1]`),
+    /// not the leading edge of the one at `at`. They differ only where
+    /// the direction changes.
+    trailing: bool = false,
+};
+
+/// The x of a caret at `place`: of `carets(place.at)`, the one it shows at.
+pub fn caretAt(run: *const Run, text: []const u8, place: Place) f32 {
+    const c = carets(run, text, place.at);
+    return if (place.trailing) c[1] else c[0];
+}
+
+/// The caret nearest `x` (from the run's start): in the cluster under `x`
+/// (or the nearest one), its start when `x` is in its leading half, its
+/// end in the trailing half. An end is `trailing`, so `caretAt` draws it
+/// on the clicked cluster's edge, where the direction changes too.
+pub fn hit(run: *const Run, text: []const u8, x: f32) Place {
     var it: grapheme.Iterator = .{ .bytes = text };
     var start: usize = 0;
-    var best: usize = 0;
+    var best: Place = .{ .at = 0 };
     var best_distance = std.math.inf(f32);
     while (it.next()) |_| {
         const e = spanOf(run, text, start, it.i);
         const distance = if (x < e.span.x0) e.span.x0 - x else if (x >= e.span.x1) x - e.span.x1 else -1;
         if (distance < best_distance) {
             const left_half = x < (e.span.x0 + e.span.x1) / 2;
-            best = if (left_half != e.rtl) start else it.i;
+            best = if (left_half != e.rtl) .{ .at = start } else .{ .at = it.i, .trailing = true };
             best_distance = distance;
             if (distance < 0) break;
         }
@@ -174,7 +192,7 @@ const shape = @import("run.zig").shape;
 // Test font: 'A' 'B' 'C' advance 6 at 10 px, anything else 5.
 
 fn shaped(f: *const Font, text: []const u8) !Run {
-    return shape(testing.allocator, &.{.{ .font = f, .id = 0 }}, text, 10);
+    return shape(testing.allocator, &.{.{ .font = f, .id = 0 }}, text, 10, null);
 }
 
 test "carets sit at glyph edges; clicks go to the nearest one" {
@@ -184,7 +202,7 @@ test "carets sit at glyph edges; clicks go to the nearest one" {
     const run = try shaped(&f, "ABC");
     defer testing.allocator.free(run.glyphs);
     for ([_]usize{ 0, 1, 2, 3, 9 }, [_]f32{ 0, 6, 12, 18, 18 }) |at, x| try testing.expectEqual(x, caretX(&run, "ABC", at));
-    for ([_]f32{ -5, 2, 3, 4, 14, 15.5, 17, 100 }, [_]usize{ 0, 0, 1, 1, 2, 3, 3, 3 }) |x, at| try testing.expectEqual(at, hit(&run, "ABC", x));
+    for ([_]f32{ -5, 2, 3, 4, 14, 15.5, 17, 100 }, [_]usize{ 0, 0, 1, 1, 2, 3, 3, 3 }) |x, at| try testing.expectEqual(at, hit(&run, "ABC", x).at);
 }
 
 test "a cluster is one place: an accent stays with its letter" {
@@ -198,9 +216,9 @@ test "a cluster is one place: an accent stays with its letter" {
     try testing.expectEqual(6, caretX(&run, text, 1));
     try testing.expectEqual(6, caretX(&run, text, 2)); // inside "é": its start
     try testing.expectEqual(16, caretX(&run, text, 4));
-    try testing.expectEqual(1, hit(&run, text, 10)); // "é" spans 6..16
-    try testing.expectEqual(4, hit(&run, text, 12));
-    try testing.expectEqual(5, hit(&run, text, 21));
+    try testing.expectEqual(1, hit(&run, text, 10).at); // "é" spans 6..16
+    try testing.expectEqual(4, hit(&run, text, 12).at);
+    try testing.expectEqual(5, hit(&run, text, 21).at);
 }
 
 test "a selection spans its two carets, in either order" {
@@ -220,32 +238,32 @@ test "empty and malformed text" {
     const f = try Font.parse(try t.build(false));
     const empty = try shaped(&f, "");
     try testing.expectEqual(0, caretX(&empty, "", 0));
-    try testing.expectEqual(0, hit(&empty, "", 7));
+    try testing.expectEqual(0, hit(&empty, "", 7).at);
     const bad = try shaped(&f, "A\xff\xfeB"); // two bad bytes: a replacement each
     defer testing.allocator.free(bad.glyphs);
     try testing.expectEqual(11, caretX(&bad, "A\xff\xfeB", 2));
-    try testing.expectEqual(3, hit(&bad, "A\xff\xfeB", 15));
+    try testing.expectEqual(3, hit(&bad, "A\xff\xfeB", 15).at);
 }
 
 test "a ligature covering several characters: carets inside it split its width" {
     const sans = try Font.parse(@import("../font/bundled.zig").sans);
     // Inter draws "->" as one glyph.
-    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "->x", 20);
+    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "->x", 20, null);
     defer testing.allocator.free(run.glyphs);
     try testing.expectEqual(2, run.glyphs.len);
     const w = run.glyphs[0].advance;
     try testing.expectEqual(0, caretX(&run, "->x", 0));
     try testing.expectEqual(w / 2, caretX(&run, "->x", 1));
     try testing.expectEqual(w, caretX(&run, "->x", 2));
-    try testing.expectEqual(1, hit(&run, "->x", w / 2 + 0.1));
-    try testing.expectEqual(0, hit(&run, "->x", w / 4 - 0.1));
-    try testing.expectEqual(2, hit(&run, "->x", w * 3 / 4 + 0.1));
+    try testing.expectEqual(1, hit(&run, "->x", w / 2 + 0.1).at);
+    try testing.expectEqual(0, hit(&run, "->x", w / 4 - 0.1).at);
+    try testing.expectEqual(2, hit(&run, "->x", w * 3 / 4 + 0.1).at);
     try expectSpans(&.{.{ .x0 = w / 2, .x1 = w }}, &run, "->x", 1, 2);
 }
 
 test "a ligature at the end of the run" {
     const sans = try Font.parse(@import("../font/bundled.zig").sans);
-    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "x->", 20);
+    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "x->", 20, null);
     defer testing.allocator.free(run.glyphs);
     try testing.expectEqual(2, run.glyphs.len);
     const x0 = run.glyphs[1].x;
@@ -286,7 +304,7 @@ test "right to left: a click lands on the nearer edge, in the character's direct
     const run = try shaped(&f, mixed);
     defer testing.allocator.free(run.glyphs);
     // ב spans 12..17: its left half is its end (6), its right half its start (4).
-    for ([_]f32{ 13, 16, 18, 21, 23, 27, 100, -3 }, [_]usize{ 6, 4, 4, 2, 6, 7, 7, 0 }) |x, at| try testing.expectEqual(at, hit(&run, mixed, x));
+    for ([_]f32{ 13, 16, 18, 21, 23, 27, 100, -3 }, [_]usize{ 6, 4, 4, 2, 6, 7, 7, 0 }) |x, at| try testing.expectEqual(at, hit(&run, mixed, x).at);
 }
 
 test "right to left: a selection is a span per stretch it covers on screen" {
@@ -301,4 +319,18 @@ test "right to left: a selection is a span per stretch it covers on screen" {
     try expectSpans(&.{.{ .x0 = 12, .x1 = 22 }}, &run, mixed, 2, 6);
     // All of it.
     try expectSpans(&.{.{ .x0 = 0, .x1 = 28 }}, &run, mixed, 0, 7);
+}
+
+test "right to left: a click's caret shows where it was clicked (hit and caretAt agree)" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const run = try shaped(&f, mixed);
+    defer testing.allocator.free(run.glyphs);
+    // Clicking ב's left half (13) is its end, byte 6, drawn at ב's
+    // trailing edge (12), not C's leading edge (22).
+    try testing.expectEqual(Place{ .at = 6, .trailing = true }, hit(&run, mixed, 13));
+    for ([_]f32{ 1, 5, 7, 11, 13, 16, 18, 21, 23, 27 }) |x| {
+        try testing.expect(@abs(caretAt(&run, mixed, hit(&run, mixed, x)) - x) <= 3);
+    }
 }

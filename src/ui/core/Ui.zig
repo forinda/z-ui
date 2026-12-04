@@ -24,6 +24,7 @@ const software = @import("../render/software.zig");
 const Damage = @import("../render/damage.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
 const text_run = @import("../text/run.zig");
+const bidi = @import("../text/bidi.zig");
 const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
 const Event = event.Event;
@@ -230,9 +231,10 @@ pub const Frame = struct {
 
     /// `text` at `size` in `faces`, laid out: shaped once and kept while
     /// frames keep asking for it. Valid until the next frame. Draw it
-    /// with `zui.run.draw`.
-    pub fn textRun(f: *Frame, faces: []const Face, text: []const u8, size: f32) error{OutOfMemory}!*const text_run.Run {
-        return f.runs.?.get(faces, text, size);
+    /// with `zui.run.draw`. `base`: the paragraph direction, null to take
+    /// it from the text (see `run.shape`).
+    pub fn textRun(f: *Frame, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction) error{OutOfMemory}!*const text_run.Run {
+        return f.runs.?.get(faces, text, size, base);
     }
 
     /// The state of type `T` for widget `widget`, kept across frames as

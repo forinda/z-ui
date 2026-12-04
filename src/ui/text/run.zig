@@ -27,9 +27,7 @@
 //! in visual order. `glyphs` stays in byte order, so x no longer rises
 //! with it once `rtl` is set.
 // ponytail: no complex scripts (reordering, positioning marks: GPOS mark
-// attachment); shaping proper fills the same `Run` later (E3). The
-// paragraph direction always comes from the text (no caller override yet:
-// add a parameter when a widget needs a fixed one), and marks in
+// attachment); shaping proper fills the same `Run` later (E3). Marks in
 // right-to-left text sit after their base as in left-to-right text.
 
 const std = @import("std");
@@ -69,12 +67,14 @@ pub const Run = struct {
 };
 
 /// Lays `text` out at `size`, each code point in the first face that has
-/// it. The glyphs are allocated with `gpa` (free `run.glyphs`). Only the
-/// first 4 GiB of `text` is laid out.
+/// it. `base` is the paragraph direction, or null to take it from the
+/// text (its first strong character); a code editor passes `.ltr`. The
+/// glyphs are allocated with `gpa` (free `run.glyphs`). Only the first 4
+/// GiB of `text` is laid out.
 // ponytail: byte offsets are u32 to keep glyphs small; text past 4 GiB is
 // cut rather than panicking. A line that long needs a different layout
 // (split into runs) anyway.
-pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32) error{OutOfMemory}!Run {
+pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, base: ?bidi.Direction) error{OutOfMemory}!Run {
     const text = all[0..@min(all.len, std.math.maxInt(u32))];
     var glyphs: std.ArrayList(Glyph) = .empty;
     errdefer glyphs.deinit(gpa);
@@ -82,7 +82,7 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
     defer stretch.deinit(gpa);
 
     // Bidi levels per byte, when the text has anything right to left.
-    const levels = try bidiLevels(gpa, text);
+    const levels = try bidiLevels(gpa, text, base);
     defer if (levels) |l| gpa.free(l);
     const levelAt = struct {
         fn f(ls: ?[]const u8, at: usize) u8 {
@@ -111,18 +111,22 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
         }
         try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures });
         for (stretch.items) |item| {
+            var adv = measure.advance(f.font, item.glyph, size);
             if (glyphs.items.len > 0) {
                 const last = &glyphs.items[glyphs.items.len - 1];
                 // Kerning within one direction only: across a change the
-                // two aren't neighbours on screen.
+                // two aren't neighbours on screen. Pairs are kerned as
+                // they show, and the left one's advance takes it: right
+                // to left, the new glyph shows left of the last.
                 if (last.level == level) {
-                    const k = measure.kern(prev, last.glyph, f, item.glyph, size);
-                    last.advance += k;
-                    pen += k;
+                    if (level & 1 == 0) {
+                        const k = measure.kern(prev, last.glyph, f, item.glyph, size);
+                        last.advance += k;
+                        pen += k;
+                    } else adv += measure.kern(f, item.glyph, prev, last.glyph, size);
                 }
             }
             prev = f;
-            const adv = measure.advance(f.font, item.glyph, size);
             try glyphs.append(gpa, .{ .font = f.id, .glyph = item.glyph, .x = pen, .advance = adv, .byte = item.byte, .level = level });
             pen += adv;
         }
@@ -140,7 +144,7 @@ fn cpAt(cp: u21, level: u8) u21 {
 /// The bidi level of each byte of `text` (its code point's), or null when
 /// nothing in it is right to left. Characters bidi leaves out (embedding
 /// controls) take the level before them.
-fn bidiLevels(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+fn bidiLevels(gpa: std.mem.Allocator, text: []const u8, base: ?bidi.Direction) error{OutOfMemory}!?[]u8 {
     var any = false;
     var n: usize = 0;
     var i: usize = 0;
@@ -152,7 +156,7 @@ fn bidiLevels(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8
             else => {},
         }
     }
-    if (!any) return null;
+    if (!any and base != .rtl) return null;
     const cps = try gpa.alloc(u21, n);
     defer gpa.free(cps);
     i = 0;
@@ -163,7 +167,7 @@ fn bidiLevels(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8
     }
     const cp_levels = try gpa.alloc(u8, n);
     defer gpa.free(cp_levels);
-    const para = try bidi.resolve(gpa, cps, null, cp_levels);
+    const para = try bidi.resolve(gpa, cps, base, cp_levels);
     const out = try gpa.alloc(u8, text.len);
     var last = para;
     i = 0;
@@ -226,6 +230,7 @@ pub fn drawSpan(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32
             if (!base_drawn) continue;
         } else {
             if (at >= right) {
+                base_drawn = false; // nor its marks
                 if (run.rtl) continue; // x doesn't rise with the byte
                 break; // glyphs go left to right
             }
@@ -245,6 +250,7 @@ pub const Cache = struct {
     /// Runs dropped since the table was last rebuilt (`hash_map.compact`).
     removed: usize = 0,
 
+    /// `faces`: a hash of the faces (ids, ligatures) and the direction.
     const Key = struct { text: []const u8, size: u32, faces: u64 };
     const Entry = struct { text: []u8, run: Run, used: bool };
 
@@ -276,11 +282,12 @@ pub const Cache = struct {
         c.gpa.destroy(e);
     }
 
-    /// The run for `text` at `size` in `faces`, shaped on first use. Valid
-    /// until the next `beginFrame`; the cache keeps its own copy of the
-    /// text.
-    pub fn get(c: *Cache, faces: []const Face, text: []const u8, size: f32) error{OutOfMemory}!*const Run {
+    /// The run for `text` at `size` in `faces` (paragraph direction
+    /// `base`, see `shape`), shaped on first use. Valid until the next
+    /// `beginFrame`; the cache keeps its own copy of the text.
+    pub fn get(c: *Cache, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction) error{OutOfMemory}!*const Run {
         var ids = std.hash.Wyhash.init(0);
+        ids.update(&.{if (base) |d| @as(u8, @backingInt(d)) + 1 else 0});
         for (faces) |f| {
             ids.update(std.mem.asBytes(&f.id));
             ids.update(&.{@intFromBool(f.ligatures)});
@@ -297,7 +304,7 @@ pub const Cache = struct {
         errdefer c.gpa.destroy(e);
         const copy = try c.gpa.dupe(u8, text);
         errdefer c.gpa.free(copy);
-        e.* = .{ .text = copy, .run = try shape(c.gpa, faces, text, size), .used = true };
+        e.* = .{ .text = copy, .run = try shape(c.gpa, faces, text, size, base), .used = true };
         // The key points at the cache's copy, not the caller's text.
         slot.key_ptr.text = copy;
         slot.value_ptr.* = e;
@@ -339,7 +346,7 @@ test "a run places each code point's glyph and remembers its byte" {
     var t: TestFont = .{};
     defer t.deinit();
     const f = try Font.parse(try t.build(false));
-    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "A\u{e9}B", 10);
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "A\u{e9}B", 10, null);
     defer testing.allocator.free(run.glyphs);
     try testing.expectEqual(17, run.width);
     try testing.expectEqual(4, run.len);
@@ -351,7 +358,7 @@ test "a run places each code point's glyph and remembers its byte" {
         try testing.expectEqual(glyph, g.glyph);
         try testing.expectEqual(3, g.font);
     }
-    const empty = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "", 10);
+    const empty = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "", 10, null);
     try testing.expectEqual(0, empty.glyphs.len);
     try testing.expectEqual(0, empty.width);
 }
@@ -360,7 +367,7 @@ test "drawSpan draws only the glyphs that reach into the span" {
     var t: TestFont = .{};
     defer t.deinit();
     const f = try Font.parse(try t.build(false));
-    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "A\u{e9}B", 10);
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 3 }}, "A\u{e9}B", 10, null);
     defer testing.allocator.free(run.glyphs);
     // At pen 100: A covers 100..106, é 106..111, B 111..117.
     var list: DrawList = .{};
@@ -385,7 +392,7 @@ test "drawing a run gives the same commands as drawing the text" {
     var direct: DrawList = .{};
     defer direct.deinit(testing.allocator);
     const end = try measure.draw(&direct, testing.allocator, &faces, text, 2.5, 30, 10, Color.hex(0xffffff));
-    const run = try shape(testing.allocator, &faces, text, 10);
+    const run = try shape(testing.allocator, &faces, text, 10, null);
     defer testing.allocator.free(run.glyphs);
     var shaped: DrawList = .{};
     defer shaped.deinit(testing.allocator);
@@ -405,19 +412,19 @@ test "the cache shapes once per text, size and faces, and drops what a frame did
     defer c.deinit();
 
     var buf = "ABC".*;
-    const a = try c.get(&faces, &buf, 10);
-    try testing.expectEqual(a, try c.get(&faces, "ABC", 10)); // same bytes, other memory
+    const a = try c.get(&faces, &buf, 10, null);
+    try testing.expectEqual(a, try c.get(&faces, "ABC", 10, null)); // same bytes, other memory
     try testing.expectEqual(1, c.misses);
     buf[0] = 'C'; // the caller's text changes; the cached run doesn't
     try testing.expectEqual(1, a.glyphs[0].glyph);
-    try testing.expect(a != try c.get(&faces, "ABC", 12)); // another size
-    try testing.expect(a != try c.get(&other, "ABC", 10)); // other faces
-    _ = try c.get(&faces, "AB", 10);
+    try testing.expect(a != try c.get(&faces, "ABC", 12, null)); // another size
+    try testing.expect(a != try c.get(&other, "ABC", 10, null)); // other faces
+    _ = try c.get(&faces, "AB", 10, null);
     try testing.expectEqual(4, c.count());
 
     c.beginFrame(); // all four were used: kept
     try testing.expectEqual(4, c.count());
-    _ = try c.get(&faces, "ABC", 10);
+    _ = try c.get(&faces, "ABC", 10, null);
     c.beginFrame(); // only "ABC" at 10 was asked for
     try testing.expectEqual(1, c.count());
     try testing.expectEqual(4, c.misses);
@@ -438,7 +445,7 @@ test "runs coming and going don't fill the table with tombstones" {
         c.beginFrame();
         for (0..50) |_| {
             var buf: [20]u8 = undefined;
-            _ = try c.get(&faces, try std.fmt.bufPrint(&buf, "{d}", .{next}), 10);
+            _ = try c.get(&faces, try std.fmt.bufPrint(&buf, "{d}", .{next}), 10, null);
             next += 1;
         }
         try testing.expect(@import("../hash_map.zig").freeSlots(c.map) > 0);
@@ -449,7 +456,7 @@ test "runs coming and going don't fill the table with tombstones" {
 test "a kerned pair: the first glyph's advance takes the kerning, so carets and widths agree" {
     const sans = try Font.parse(@import("../font/bundled.zig").sans);
     const faces = [_]Face{.{ .font = &sans, .id = 0 }};
-    const run = try shape(testing.allocator, &faces, "AV", 20);
+    const run = try shape(testing.allocator, &faces, "AV", 20, null);
     defer testing.allocator.free(run.glyphs);
     const k = measure.kern(faces[0], run.glyphs[0].glyph, faces[0], run.glyphs[1].glyph, 20);
     try testing.expect(k < 0);
@@ -460,7 +467,7 @@ test "a kerned pair: the first glyph's advance takes the kerning, so carets and 
 
 test "code ligatures: JetBrains Mono's arrow keeps a glyph per character; off when the face says so" {
     const mono = try Font.parse(@import("../font/bundled.zig").mono);
-    const run = try shape(testing.allocator, &.{.{ .font = &mono, .id = 0 }}, "a->b", 20);
+    const run = try shape(testing.allocator, &.{.{ .font = &mono, .id = 0 }}, "a->b", 20, null);
     defer testing.allocator.free(run.glyphs);
     // Glyphs from hb-shape on the bundled font: a, spacer, arrow, b.
     try testing.expectEqual(4, run.glyphs.len);
@@ -469,7 +476,7 @@ test "code ligatures: JetBrains Mono's arrow keeps a glyph per character; off wh
         try testing.expectEqual(byte, g.byte);
         try testing.expectEqual(12, g.advance); // monospaced, ligature or not
     }
-    const plain = try shape(testing.allocator, &.{.{ .font = &mono, .id = 0, .ligatures = false }}, "->", 20);
+    const plain = try shape(testing.allocator, &.{.{ .font = &mono, .id = 0, .ligatures = false }}, "->", 20, null);
     defer testing.allocator.free(plain.glyphs);
     try testing.expectEqual(mono.glyphIndex('-'), plain.glyphs[0].glyph);
     try testing.expectEqual(mono.glyphIndex('>'), plain.glyphs[1].glyph);
@@ -479,8 +486,8 @@ test "the cache keeps runs with and without ligatures apart" {
     const mono = try Font.parse(@import("../font/bundled.zig").mono);
     var cache: Cache = .init(testing.allocator);
     defer cache.deinit();
-    const on = try cache.get(&.{.{ .font = &mono, .id = 0 }}, "->", 20);
-    const off = try cache.get(&.{.{ .font = &mono, .id = 0, .ligatures = false }}, "->", 20);
+    const on = try cache.get(&.{.{ .font = &mono, .id = 0 }}, "->", 20, null);
+    const off = try cache.get(&.{.{ .font = &mono, .id = 0, .ligatures = false }}, "->", 20, null);
     try testing.expect(on.glyphs[1].glyph != off.glyphs[1].glyph);
 }
 
@@ -490,7 +497,7 @@ test "substitution happens within each face's stretch of text" {
     const test_face = try Font.parse(try t.build(false));
     const mono = try Font.parse(@import("../font/bundled.zig").mono);
     // 'A' comes from the test font, the arrow from JetBrains Mono.
-    const run = try shape(testing.allocator, &.{ .{ .font = &test_face, .id = 1 }, .{ .font = &mono, .id = 2 } }, "A->", 20);
+    const run = try shape(testing.allocator, &.{ .{ .font = &test_face, .id = 1 }, .{ .font = &mono, .id = 2 } }, "A->", 20, null);
     defer testing.allocator.free(run.glyphs);
     try testing.expectEqual(1, run.glyphs[0].font);
     try testing.expectEqual(1742, run.glyphs[1].glyph);
@@ -502,7 +509,7 @@ test "right-to-left text: Hebrew inside Latin is placed right to left, by level"
     defer t.deinit();
     const f = try Font.parse(try t.build(false));
     // A B א ב C: the Hebrew letters (.notdef here, 5 wide) show as ב א.
-    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "AB\u{5D0}\u{5D1}C", 10);
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "AB\u{5D0}\u{5D1}C", 10, null);
     defer testing.allocator.free(run.glyphs);
     try testing.expect(run.rtl);
     for (run.glyphs, [_]f32{ 0, 6, 17, 12, 22 }, [_]u8{ 0, 0, 1, 1, 0 }, [_]u32{ 0, 1, 2, 4, 6 }) |g, x, level, byte| {
@@ -511,7 +518,7 @@ test "right-to-left text: Hebrew inside Latin is placed right to left, by level"
         try testing.expectEqual(byte, g.byte);
     }
     try testing.expectEqual(28, run.width);
-    const ltr = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "ABC", 10);
+    const ltr = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "ABC", 10, null);
     defer testing.allocator.free(ltr.glyphs);
     try testing.expect(!ltr.rtl);
 }
@@ -519,7 +526,7 @@ test "right-to-left text: Hebrew inside Latin is placed right to left, by level"
 test "right-to-left: brackets mirror, marks stay after their base" {
     const sans = try Font.parse(@import("../font/bundled.zig").sans);
     // A right-to-left paragraph: "(" shows as ")".
-    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "\u{5D0}(", 20);
+    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "\u{5D0}(", 20, null);
     defer testing.allocator.free(run.glyphs);
     try testing.expectEqual(sans.glyphIndex(')'), run.glyphs[1].glyph);
     try testing.expect(run.glyphs[1].x < run.glyphs[0].x);
@@ -539,7 +546,7 @@ test "drawSpan draws right-to-left glyphs in the span wherever they are" {
     var t: TestFont = .{};
     defer t.deinit();
     const f = try Font.parse(try t.build(false));
-    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "AB\u{5D0}\u{5D1}C", 10);
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "AB\u{5D0}\u{5D1}C", 10, null);
     defer testing.allocator.free(run.glyphs);
     var list: DrawList = .{};
     defer list.deinit(testing.allocator);
@@ -547,4 +554,54 @@ test "drawSpan draws right-to-left glyphs in the span wherever they are" {
     // the run but sits right of ב.
     try drawSpan(&list, testing.allocator, &run, 0, 0, Color.hex(0xffffff), 13, 21);
     try testing.expectEqual(2, list.commands.items.len);
+}
+
+test "a caller can fix the paragraph direction: code stays left to right" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    // "א A": on its own a right-to-left paragraph (A left of א); fixed
+    // left to right, א stays first.
+    const auto = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "\u{5D0} A", 10, null);
+    defer testing.allocator.free(auto.glyphs);
+    try testing.expect(auto.glyphs[0].x > auto.glyphs[2].x);
+    const ltr = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "\u{5D0} A", 10, .ltr);
+    defer testing.allocator.free(ltr.glyphs);
+    try testing.expectEqual(0, ltr.glyphs[0].x);
+    try testing.expect(ltr.glyphs[2].x > ltr.glyphs[0].x);
+    // The cache keeps the two apart.
+    var cache: Cache = .init(testing.allocator);
+    defer cache.deinit();
+    const a = try cache.get(&.{.{ .font = &f, .id = 0 }}, "\u{5D0} A", 10, null);
+    const b = try cache.get(&.{.{ .font = &f, .id = 0 }}, "\u{5D0} A", 10, .ltr);
+    try testing.expect(a != b);
+}
+
+test "right to left: kerning goes between the pair as they show (the left one's advance)" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    // RLO A V: shown V A. The pair on screen is (V, A); V, on the left,
+    // takes the kerning, and its box ends where A's starts.
+    const run = try shape(testing.allocator, &faces, "\u{202E}AV", 20, null);
+    defer testing.allocator.free(run.glyphs);
+    const a = run.glyphs[run.glyphs.len - 2];
+    const v = run.glyphs[run.glyphs.len - 1];
+    const k = measure.kern(faces[0], v.glyph, faces[0], a.glyph, 20);
+    try testing.expect(k < 0);
+    try testing.expectEqual(measure.advance(&sans, a.glyph, 20), a.advance);
+    try testing.expectEqual(measure.advance(&sans, v.glyph, 20) + k, v.advance);
+    try testing.expectEqual(a.x, v.x + v.advance);
+}
+
+test "drawSpan: right to left, a mark of a base outside the span isn't drawn" {
+    const glyphs = [_]Glyph{
+        .{ .font = 0, .glyph = 1, .x = 0, .advance = 5, .byte = 0, .level = 1 },
+        .{ .font = 0, .glyph = 2, .x = 12, .advance = 5, .byte = 2, .level = 1 },
+        .{ .font = 0, .glyph = 3, .x = 17, .advance = 0, .byte = 4, .level = 1 },
+    };
+    const run: Run = .{ .glyphs = &glyphs, .width = 17, .size = 10, .len = 6, .rtl = true };
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try drawSpan(&list, testing.allocator, &run, 0, 0, Color.hex(0xffffff), 0, 10);
+    try testing.expectEqual(1, list.commands.items.len);
 }
