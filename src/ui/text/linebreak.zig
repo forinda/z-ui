@@ -14,7 +14,8 @@
 //! from the UCD. Conformance: testdata/LineBreakTest.txt, from
 //! https://www.unicode.org/Public/17.0.0/ucd/auxiliary/LineBreakTest.txt
 // ponytail: SA (Thai, Lao, Khmer, Myanmar) resolves to AL as LB1 allows:
-// no breaks inside their words without a dictionary.
+// no breaks inside their words; a word dictionary per script (as ICU
+// has) would give them.
 
 const std = @import("std");
 const utf8 = @import("utf8.zig");
@@ -72,6 +73,14 @@ pub const Iterator = struct {
         return .{ .at = it.bytes.len, .mandatory = true }; // LB3
     }
 };
+
+/// Whether `cp` ends a line wherever it is: a newline (BK, CR, LF, NL).
+pub fn isNewline(cp: u21) bool {
+    return switch (unitOf(cp).class) {
+        .bk, .cr, .lf, .nl => true,
+        else => false,
+    };
+}
 
 /// Line break classes after LB1's resolution (see tools/gen_linebreak.zig,
 /// same order), and `sot` for the start of text.
@@ -183,7 +192,15 @@ const Decision = enum { no, yes, must, absorb };
 /// (LB9), or null at the end of text: the lookahead LB15b, LB15c, LB19a,
 /// LB25 and LB28a need.
 fn peek(rest: []const u8, skip: usize) ?Unit {
+    // First past the marks of the code point before `rest` (LB9): they
+    // are part of it.
     var j: usize = 0;
+    while (j < rest.len) {
+        const d = utf8.decode(rest[j..]);
+        const c = unitOf(d.cp).class;
+        if (c != .cm and c != .zwj) break;
+        j += d.len;
+    }
     var n: usize = 0;
     while (j < rest.len) {
         const d = utf8.decode(rest[j..]);
@@ -452,4 +469,14 @@ test "random bytes: breaks rise, stay inside the text, end at its end" {
         try testing.expectEqual(len, last);
         try testing.expect(n <= len);
     }
+}
+
+test "lookahead skips the marks of the character it looks past" {
+    var buf: [32]usize = undefined;
+    // LB15b: no break before a final quote with a mark, followed by a space.
+    try testing.expectEqualSlices(usize, &.{ 8, 9 }, breaks("a \u{201D}\u{308} b", &buf));
+    // LB25: PR × OP NU, the OP carrying a mark.
+    try testing.expectEqualSlices(usize, &.{5}, breaks("$(\u{308}1", &buf));
+    // LB15c: SP ÷ IS NU, the IS carrying a mark.
+    try testing.expectEqualSlices(usize, &.{ 2, 6 }, breaks("x .\u{308}1", &buf));
 }

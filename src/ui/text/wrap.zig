@@ -13,13 +13,15 @@
 //! Spec: https://www.unicode.org/reports/tr14/tr14-55.html#Introduction
 //! (break opportunities and emergency breaks).
 // ponytail: greedy, not optimal-fit (Knuth-Plass) paragraphs; no
-// hyphenation; a break inside a ligature measures from its first glyph.
+// hyphenation (a dictionary per language); a break inside a ligature
+// counts the whole ligature before it.
 
 const std = @import("std");
 const Run = @import("run.zig").Run;
 const Glyph = @import("run.zig").Glyph;
 const linebreak = @import("linebreak.zig");
 const grapheme = @import("grapheme.zig");
+const utf8 = @import("utf8.zig");
 
 /// One line of wrapped text: `text[start..end]`, its trailing spaces and
 /// newline included, so the lines put together are the text again.
@@ -33,77 +35,127 @@ pub const Line = struct {
 
 /// Cuts `run` (shaped from `text`) into lines at most `max_width` wide,
 /// appended to `out`. Text ending in a newline gets an empty last line,
-/// as an editor shows; empty text is one empty line.
+/// as an editor shows; empty text is one empty line. Widths are sums of
+/// advances, so they hold for right-to-left text too.
 pub fn wrap(gpa: std.mem.Allocator, run: *const Run, text: []const u8, max_width: f32, out: *std.ArrayList(Line)) error{OutOfMemory}!void {
+    // prefix[k]: the advances of the first k glyphs.
+    const prefix = try gpa.alloc(f32, run.glyphs.len + 1);
+    defer gpa.free(prefix);
+    prefix[0] = 0;
+    for (run.glyphs, 0..) |g, k| prefix[k + 1] = prefix[k] + g.advance;
+    const m: Measure = .{ .run = run, .text = text, .prefix = prefix };
+
     var start: usize = 0;
     // The last opportunity that fit on the current line.
     var fit: ?usize = null;
+    // Where what shows of the line so far ends, and how far it was looked
+    // at: each byte is scanned once per line it may end.
+    var shown: usize = 0;
+    var scanned: usize = 0;
     var it: linebreak.Iterator = .{ .bytes = text };
     var pending = it.next();
     while (pending) |b| {
-        if (visibleWidth(run, text, start, b.at) <= max_width) {
+        shown = m.shownEnd(scanned, b.at, shown);
+        scanned = b.at;
+        if (m.width(start, shown) <= max_width) {
             if (b.mandatory) {
-                try out.append(gpa, line(run, text, start, b.at));
+                try out.append(gpa, m.line(start, b.at));
                 start = b.at;
+                shown = b.at;
                 fit = null;
             } else fit = b.at;
             pending = it.next();
             continue;
         }
         // Too wide: end the line at the last fit, or cut the word.
-        const end = fit orelse emergency(run, text, start, b.at, max_width);
-        try out.append(gpa, line(run, text, start, end));
+        const end = fit orelse m.emergency(start, b.at, max_width);
+        try out.append(gpa, m.line(start, end));
         start = end;
         fit = null;
         // `b` is looked at again against the new line, unless the line
         // ended there.
+        shown = start;
+        scanned = start;
         if (end == b.at) pending = it.next();
     }
-    if (start < text.len or text.len == 0 or endsInNewline(text)) try out.append(gpa, line(run, text, start, text.len));
+    if (text.len == 0 or endsInNewline(text)) try out.append(gpa, m.line(text.len, text.len));
 }
 
-fn line(run: *const Run, text: []const u8, start: usize, end: usize) Line {
-    return .{ .start = start, .end = end, .width = visibleWidth(run, text, start, end) };
-}
+const Measure = struct {
+    run: *const Run,
+    text: []const u8,
+    prefix: []const f32,
 
-/// Width of `text[start..end]` without its trailing spaces and newlines.
-fn visibleWidth(run: *const Run, text: []const u8, start: usize, end: usize) f32 {
-    var e = end;
-    while (e > start and isTrailing(text[e - 1])) e -= 1;
-    return xAt(run, e) - xAt(run, start);
-}
+    fn line(m: Measure, start: usize, end: usize) Line {
+        return .{ .start = start, .end = end, .width = m.width(start, m.shownEnd(start, end, start)) };
+    }
 
-fn isTrailing(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0b or c == 0x0c;
+    /// The advances of the glyphs from byte `start` up to byte `end`.
+    fn width(m: Measure, start: usize, end: usize) f32 {
+        return m.prefix[glyphAt(m.run, end)] - m.prefix[glyphAt(m.run, start)];
+    }
+
+    /// Where what shows ends, going on from `shown` over `text[from..to]`:
+    /// past the last code point that isn't a space or a newline.
+    fn shownEnd(m: Measure, from: usize, to: usize, shown: usize) usize {
+        var end = shown;
+        var i = from;
+        while (i < to) {
+            const d = utf8.decode(m.text[i..to]);
+            i += d.len;
+            if (!hangs(d.cp)) end = i;
+        }
+        return end;
+    }
+
+    /// Where to cut `text[start..end]`, too wide for a line: after as
+    /// many grapheme clusters as fit, at least one.
+    fn emergency(m: Measure, start: usize, end: usize, max_width: f32) usize {
+        var g: grapheme.Iterator = .{ .bytes = m.text[0..end], .i = start };
+        _ = g.next();
+        var cut = g.i;
+        var shown = m.shownEnd(start, g.i, start);
+        var at = g.i;
+        while (g.next()) |_| {
+            shown = m.shownEnd(at, g.i, shown);
+            at = g.i;
+            if (m.width(start, shown) > max_width) break;
+            cut = g.i;
+        }
+        return cut;
+    }
+};
+
+/// Characters that hang past a line's end: spaces (Zs, but not the
+/// no-break ones, which never end a line) and newlines.
+fn hangs(cp: u21) bool {
+    return switch (cp) {
+        ' ', '\t', '\n', 0x0B, 0x0C, '\r', 0x85, 0x1680, 0x2000...0x2006, 0x2008...0x200A, 0x2028, 0x2029, 0x205F, 0x3000 => true,
+        else => false,
+    };
 }
 
 fn endsInNewline(text: []const u8) bool {
-    return text.len > 0 and (text[text.len - 1] == '\n' or text[text.len - 1] == '\r');
-}
-
-/// Where to cut `text[start..end]`, too wide for a line: after as many
-/// grapheme clusters as fit, at least one.
-fn emergency(run: *const Run, text: []const u8, start: usize, end: usize, max_width: f32) usize {
-    var g: grapheme.Iterator = .{ .bytes = text[0..end], .i = start };
-    _ = g.next();
-    var cut = g.i;
-    while (g.next()) |_| {
-        if (visibleWidth(run, text, start, g.i) > max_width) break;
-        cut = g.i;
+    var i: usize = 0;
+    var last: u21 = 0;
+    // The last code point; at most 4 bytes back.
+    i = text.len -| 4;
+    while (i < text.len) {
+        const d = utf8.decode(text[i..]);
+        last = d.cp;
+        i += d.len;
     }
-    return cut;
+    return linebreak.isNewline(last);
 }
 
-/// The x of a caret before byte `at`: the first glyph at or after it, the
-/// run's width past the last.
-fn xAt(run: *const Run, at: usize) f32 {
+/// The index of the first glyph at or after byte `at`.
+fn glyphAt(run: *const Run, at: usize) usize {
     const Ctx = struct {
         fn before(b: usize, g: Glyph) std.math.Order {
             return std.math.order(b, g.byte);
         }
     };
-    const i = std.sort.lowerBound(Glyph, run.glyphs, at, Ctx.before);
-    return if (i < run.glyphs.len) run.glyphs[i].x else run.width;
+    return std.sort.lowerBound(Glyph, run.glyphs, at, Ctx.before);
 }
 
 const testing = std.testing;
@@ -199,4 +251,34 @@ test "lines put together are the text" {
         }
         try testing.expectEqual(len, at);
     }
+}
+
+test "other newlines and spaces: U+2028 ends a line, U+3000 hangs" {
+    // "AA" U+2028 "BB": the separator ends the first line and doesn't count.
+    try expectLines(&.{
+        .{ .start = 0, .end = 5, .width = 12 },
+        .{ .start = 5, .end = 7, .width = 12 },
+    }, "AA\u{2028}BB", 100);
+    try expectLines(&.{
+        .{ .start = 0, .end = 5, .width = 12 },
+        .{ .start = 5, .end = 5, .width = 0 },
+    }, "AA\u{2028}", 100);
+    // An ideographic space at a line's end hangs like a space.
+    try expectLines(&.{
+        .{ .start = 0, .end = 5, .width = 12 },
+        .{ .start = 5, .end = 7, .width = 12 },
+    }, "AA\u{3000}BB", 15);
+}
+
+test "a long run of spaces that can't break wraps in linear time" {
+    // "x", 200k spaces, ")": no break before the ")" (LB13), so the run is
+    // cut by emergency breaks; quadratic work would take minutes.
+    const text = try testing.allocator.alloc(u8, 200_002);
+    defer testing.allocator.free(text);
+    @memset(text, ' ');
+    text[0] = 'x';
+    text[text.len - 1] = ')';
+    const got = try wrapped(text, 20);
+    defer testing.allocator.free(got);
+    try testing.expectEqual(text.len, got[got.len - 1].end);
 }
