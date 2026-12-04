@@ -200,6 +200,12 @@ pub const View = struct {
                                     try v.copy(f, true);
                                     moved = true;
                                 },
+                                .option => |o| {
+                                    var opts = v.options;
+                                    // Checked when bound (keymap.json).
+                                    opts.set(o.name, o.value) catch {};
+                                    try v.setOptions(opts);
+                                },
                                 .paste => if (try f.paste()) |text| {
                                     try v.run(.{ .insert = .{ .text = text } });
                                     moved = true;
@@ -481,8 +487,8 @@ pub const View = struct {
     /// Runs a command given as JSON, `{"name": {arguments}}`: the view's
     /// own (`set_option`: `{"name": "tab_width", "value": 2}`), else the
     /// editor's (`Editor.runJson`), as the local author.
-    // ponytail: no caller outside tests yet: keymap.json bindings (#264)
-    // and `swala --remote` (#265) are where commands come in from.
+    // ponytail: no caller outside tests yet: `swala --remote` (#265)
+    // is where commands will come in from (keys come as `Action`s).
     pub fn runJson(v: *View, json: []const u8) (Editor.Error || error{InvalidCommand})!void {
         var arena: std.heap.ArenaAllocator = .init(v.editor.gpa);
         defer arena.deinit();
@@ -1152,6 +1158,26 @@ test "set_option changes the view: no line numbers hides the gutter, the tab wid
     try ui.run(std.testing.io, &w, &view, View.build);
     const bg = zui.Bitmap.pack(zui.Theme.dark.colors.background);
     try std.testing.expectEqual(bg, w.bitmap().get(1, 60)); // no gutter
+}
+
+test "a key bound to set_option in keymap.json changes the option" {
+    const gpa = std.testing.allocator;
+    const font = try zui.Font.parse(zui.fonts.mono);
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    const faces = [_]zui.text.Face{.{ .font = &font, .id = try ui.glyphs.addFont(font) }};
+    var editor = try Editor.init(gpa, "x");
+    defer editor.deinit();
+    var view = try View.init(gpa, &faces, &editor);
+    defer view.deinit();
+    defer lines.setTabWidth(4);
+    try std.testing.expectEqual(0, try view.keymap.apply("{ \"ctrl+l\": { \"set_option\": { \"name\": \"line_numbers\", \"value\": false } } }", "keymap.json"));
+    var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
+    defer w.close();
+    w.inject(.{ .key = .{ .key = .l, .code = 38, .mods = .{ .ctrl = true }, .pressed = true } });
+    try ui.run(std.testing.io, &w, &view, View.build);
+    try std.testing.expect(!view.options.line_numbers);
+    try std.testing.expectEqual(1, editor.buffer.text.len()); // nothing typed
 }
 
 test "swala draws in the Ui's theme: light shows light" {

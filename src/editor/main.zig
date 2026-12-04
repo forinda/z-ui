@@ -20,6 +20,7 @@ const languages = @import("syntax/languages.zig");
 const themeMod = @import("theme.zig");
 const configMod = @import("config.zig");
 const Watch = @import("watch.zig").Watch;
+const Keymap = @import("keymap.zig").Keymap;
 const crash = @import("syntax/crash.zig");
 const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
@@ -192,16 +193,23 @@ pub fn main(init: std.process.Init) !void {
         std.log.info("debug server listening on {s}", .{p});
     }
     defer if (build_options.debug_server) debug.deinit();
+    // keymap.json over the default keys (keymap.zig).
+    view.keymap.deinit();
+    view.keymap = try Keymap.load(gpa, io, config_dir);
     var app: App = .{ .gpa = gpa, .io = io, .view = &view, .config = &config, .dir = config_dir, .language = if (language) |l| l.names[0] else null };
     try app.apply();
-    const watch: ?*Watch = if (config_dir) |dir| try Watch.start(gpa, io, dir, configMod.file_name, 1000, .{ .ctx = &ui, .call = struct {
+    const wake_ui: @import("watch.zig").Done = .{ .ctx = &ui, .call = struct {
         fn call(ctx: *anyopaque) void {
             const u: *zui.Ui = @ptrCast(@alignCast(ctx));
             u.wake();
         }
-    }.call }) else null;
+    }.call };
+    const watch: ?*Watch = if (config_dir) |dir| try Watch.start(gpa, io, dir, configMod.file_name, 1000, wake_ui) else null;
     defer if (watch) |w| w.stop(gpa);
+    const watch_keys: ?*Watch = if (config_dir) |dir| try Watch.start(gpa, io, dir, Keymap.file_name, 1000, wake_ui) else null;
+    defer if (watch_keys) |w| w.stop(gpa);
     app.watch = watch;
+    app.watch_keys = watch_keys;
     try ui.run(io, &window, &app, App.build);
 }
 
@@ -216,6 +224,8 @@ const App = struct {
     /// The document's language, for its tab width.
     language: ?[]const u8,
     watch: ?*Watch = null,
+    /// keymap.json's.
+    watch_keys: ?*Watch = null,
 
     /// Puts the config's options in the view.
     fn apply(app: *App) !void {
@@ -226,6 +236,12 @@ const App = struct {
 
     fn build(app: *App, f: *zui.Ui.Frame) !void {
         if (app.watch) |w| if (w.take()) try app.reload();
+        if (app.watch_keys) |w| if (w.take()) {
+            const keys = try Keymap.load(app.gpa, app.io, app.dir);
+            app.view.keymap.deinit();
+            app.view.keymap = keys;
+            std.log.info("{s}: reloaded", .{Keymap.file_name});
+        };
         try app.view.build(f);
     }
 
