@@ -722,7 +722,7 @@ pub const View = struct {
         const spans = try sy.highlights.line(f.arena, &v.editor.buffer, at, at + len);
         var out: std.ArrayList(zui.run.Colored) = .empty;
         for (spans) |span| {
-            const c = highlight.color(span.style, f.theme) orelse continue;
+            const c = (sy.highlights.set.theme.style(span.style) orelse continue).color;
             try out.append(f.arena, .{ .start = @intCast(span.start - at), .end = @intCast(span.end - at), .color = c });
         }
         return out.items;
@@ -1987,7 +1987,7 @@ test "highlighted: typing during a slow parse keeps drawing, and ends in the col
     try h.init(doc.items);
     defer h.deinit();
 
-    var set = highlight.Set.init(gpa);
+    var set = highlight.Set.init(gpa, &@import("theme.zig").Theme.dark);
     defer set.deinit();
     var highlights = highlight.Highlights.init(gpa, &set, &@import("syntax/languages.zig").json);
     const highlighter = try set.highlighter(&@import("syntax/languages.zig").json);
@@ -2037,8 +2037,8 @@ test "highlighted: typing during a slow parse keeps drawing, and ends in the col
         const col: usize = @intFromFloat(@round((cmd.glyph.x - x0) / h.view.geometry.column_w));
         const style = for (spans.items) |s| {
             if (s.start <= col and col < s.end) break s.style;
-        } else highlight.Style.none;
-        const expect = highlight.color(style, &h.ui.theme) orelse plain;
+        } else highlight.plain;
+        const expect = if (set.theme.style(style)) |ts_style| ts_style.color else plain;
         try std.testing.expectEqual(expect, cmd.glyph.color);
         try got.append(gpa, cmd.glyph.color);
     };

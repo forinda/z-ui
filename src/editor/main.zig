@@ -17,6 +17,7 @@ const log = @import("log.zig");
 const View = @import("view.zig").View;
 const Document = @import("Document.zig");
 const languages = @import("syntax/languages.zig");
+const themeMod = @import("theme.zig");
 const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
 
@@ -77,14 +78,20 @@ pub fn main(init: std.process.Init) !void {
     var loaded = try d.load(gpa, io, sources.items, env.get("HOME"));
     defer loaded.deinit();
 
-    // $SWALA_THEME: dark (the default) or light.
+    // $SWALA_THEME: dark (the default), light, or a theme file's name
+    // (<name>.json in ~/.config/swala/themes; see theme.zig).
     // ponytail: an environment variable until swala has settings, and
     // until zui follows the desktop's choice (see core/theme.zig).
-    if (env.get("SWALA_THEME")) |t| {
-        if (std.mem.eql(u8, t, "light")) {
-            ui.theme = .light;
-        } else if (!std.mem.eql(u8, t, "dark")) std.log.warn("SWALA_THEME={s}: not dark or light; using dark", .{t});
-    }
+    var themes_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var themes_dir: ?std.Io.Dir = if (themeMod.themesDir(&themes_buf, env.get("XDG_CONFIG_HOME"), env.get("HOME"))) |p|
+        std.Io.Dir.cwd().openDir(io, p, .{}) catch null
+    else
+        null;
+    var theme = themeMod.pick(gpa, io, themes_dir, env.get("SWALA_THEME") orelse "dark");
+    defer theme.deinit();
+    if (themes_dir) |*dir| dir.close(io);
+    themes_dir = null;
+    ui.theme = theme.ui;
     const faces = try gpa.alloc(zui.text.Face, loaded.fonts.items.len);
     defer gpa.free(faces);
     for (faces, loaded.fonts.items) |*face, *font| face.* = .{ .font = font, .id = try ui.glyphs.addFont(font.*) };
@@ -100,7 +107,7 @@ pub fn main(init: std.process.Init) !void {
     const first = try text.dupe(gpa, 0, @min(text.len(), 256));
     const language = languages.detect(path, first);
     gpa.free(first);
-    var set = highlight.Set.init(gpa);
+    var set = highlight.Set.init(gpa, &theme);
     defer set.deinit();
     var highlights: ?highlight.Highlights = if (language) |l| .init(gpa, &set, l) else null;
     defer if (highlights) |*h| h.deinit();
@@ -143,6 +150,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("log.zig");
+    _ = @import("theme.zig");
     _ = @import("lines.zig");
     _ = @import("view.zig");
     _ = @import("rope.zig");
