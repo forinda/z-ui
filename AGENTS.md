@@ -32,7 +32,7 @@ Run `zig fmt --check src tools examples build.zig` and `zig build test` before c
 | Path | What |
 |---|---|
 | `build.zig` | module `zui` (`src/ui/root.zig`, exported to package consumers) and executable `swala` (`src/editor/main.zig`, with tree-sitter from `vendor/` and libc: `addTreeSitter`) |
-| `examples/` | small apps on zui, each `zig build <name>` and tested with the rest (`example_names` in `build.zig`): `hello.zig` (a label and a button counting clicks; the getting started guide shows it whole, keep the two in step) |
+| `examples/` | small apps on zui, each `zig build <name>` and tested with the rest (`example_names` in `build.zig`): `hello.zig` (a label and a button counting clicks; the getting started guide shows it whole, keep the two in step), `todo.zig` (text field, Enter/button to add, a checkbox per item, status bar), `widgets.zig` (every widget: split, panels, tabs, popup menu, controls, theme switch); the website's Examples page shows them (screenshots from headless frames) |
 | `src/ui/root.zig` | zui's public surface; its `test {}` block pulls in every file's tests |
 | `src/ui/platform/wayland/wire.zig` | wire format: `Writer` (encode), `Reader` (decode), `Header`, `Fixed` |
 | `src/ui/platform/wayland/Connection.zig` | socket path, connect, `request` (tuple args), `send` with fds, `receive`, `nextMessage`, `takeFd`, object ids |
