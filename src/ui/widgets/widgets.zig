@@ -23,6 +23,9 @@ const label_mod = @import("label.zig");
 const icon_mod = @import("icon.zig");
 const image_mod = @import("image.zig");
 const separator_mod = @import("separator.zig");
+const button_mod = @import("button.zig");
+const check_mod = @import("check.zig");
+const slider_mod = @import("slider.zig");
 
 pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
@@ -41,6 +44,22 @@ pub const separator = separator_mod.separator;
 pub const SeparatorOptions = separator_mod.Options;
 pub const Axis = separator_mod.Axis;
 pub const spacer = separator_mod.spacer;
+
+pub const button = button_mod.button;
+pub const iconButton = button_mod.iconButton;
+pub const buttonContent = button_mod.content;
+pub const ButtonOptions = button_mod.Options;
+pub const ButtonKind = button_mod.Kind;
+
+pub const checkbox = check_mod.checkbox;
+pub const toggle = check_mod.toggle;
+pub const radio = check_mod.radio;
+pub const CheckOptions = check_mod.Options;
+
+pub const slider = slider_mod.slider;
+pub const SliderOptions = slider_mod.Options;
+pub const progress = slider_mod.progress;
+pub const ProgressOptions = slider_mod.ProgressOptions;
 
 test "golden: the basic widgets laid out together, dark and light" {
     const std = @import("std");
@@ -75,4 +94,51 @@ test "golden: the basic widgets laid out together, dark and light" {
         defer std.testing.allocator.free(b.pixels);
         if (k == 0) try golden.expectMatches(b, "widgets_basic_dark") else try golden.expectMatches(b, "widgets_basic_light");
     }
+}
+
+test "golden: the controls, dark and light, the first button focused" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]@import("../core/theme.zig").Theme{ .dark, .light }, 0..) |theme, k| {
+        t.ui.theme = theme;
+        for (0..2) |frame| {
+            if (k == 0 and frame == 1) t_ui.key(&t.ui, .tab); // focus stays for light
+            var f = try t.frame(240, 150, 1);
+            try controls(&f);
+            if (frame == 0) continue;
+            const b = try t.render(&f);
+            defer std.testing.allocator.free(b.pixels);
+            if (k == 0) try golden.expectMatches(b, "widgets_controls_dark") else try golden.expectMatches(b, "widgets_controls_light");
+        }
+    }
+}
+
+fn controls(f: *@import("../core/Ui.zig").Frame) !void {
+    const Rect = @import("../render/DrawList.zig").Rect;
+    const r = struct {
+        fn at(x: f32, y: f32, w: f32, h: f32) Rect {
+            return .{ .x = x, .y = y, .w = w, .h = h };
+        }
+    }.at;
+    _ = try button(f, @src(), r(10, 10, 70, 28), "Cancel", .{});
+    _ = try button(f, @src(), r(88, 10, 70, 28), "Save", .{ .kind = .primary });
+    _ = try iconButton(f, @src(), r(166, 10, 28, 28), '+', "Add", .{});
+    _ = try button(f, @src(), r(200, 10, 30, 28), "No", .{ .disabled = true });
+    var yes = true;
+    var no = false;
+    _ = try checkbox(f, @src(), r(10, 46, 100, 22), "Checked", &yes, .{});
+    _ = try checkbox(f, @src(), r(120, 46, 110, 22), "Unchecked", &no, .{});
+    _ = try toggle(f, @src(), r(10, 72, 100, 22), "On", &yes, .{});
+    _ = try toggle(f, @src(), r(120, 72, 110, 22), "Off", &no, .{});
+    const Size = enum { small, large };
+    var size: Size = .large;
+    _ = try radio(f, @src(), r(10, 98, 100, 22), "Small", &size, .small, .{});
+    _ = try radio(f, @src(), r(120, 98, 110, 22), "Large", &size, .large, .{});
+    var v: f32 = 4;
+    _ = try slider(f, @src(), r(10, 124, 100, 20), "Volume", &v, 0, 10, .{});
+    try progress(f, r(120, 130, 110, 8), 0.6, .{ .label = "Indexing" });
 }

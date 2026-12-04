@@ -60,3 +60,18 @@ pub fn first(f: *const Ui.Frame, comptime tag: std.meta.Tag(DrawList.Command)) ?
     for (f.list.commands.items) |c| if (c == tag) return @field(c, @tagName(tag));
     return null;
 }
+
+const Event = @import("../platform/event.zig").Event;
+const Key = @import("../platform/key.zig").Key;
+
+/// Queues a left click (press and release) at `x`, `y` for the next frame.
+pub fn click(ui: *Ui, x: f32, y: f32) void {
+    ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
+}
+
+/// Queues a key press for the next frame.
+pub fn key(ui: *Ui, k: Key) void {
+    ui.addEvent(.{ .key = .{ .key = k, .code = 0, .pressed = true } });
+}

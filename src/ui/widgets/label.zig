@@ -51,6 +51,12 @@ const ellipsis = "\u{2026}";
 /// Draws nothing but the description in a frame without fonts.
 pub fn label(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!void {
     try f.describe(.{ .role = .label, .label = text, .bounds = rect });
+    try draw(f, rect, text, opts);
+}
+
+/// `label` without describing it: for widgets whose own node says the
+/// text (a button's label).
+pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!void {
     if (f.faces.len == 0) return;
     const size = (opts.size orelse f.theme.text.body) * f.scale;
     const color = opts.color orelse f.theme.colors.text;

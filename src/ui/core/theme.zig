@@ -64,6 +64,13 @@ pub const Theme = struct {
         /// The edges of controls and the lines between groups: a text
         /// field's outline, an unchecked checkbox, a separator.
         border: Color,
+        /// Behind a button, a switch that's off, a slider's track.
+        control: Color,
+        /// Behind a button under the pointer or held.
+        control_hover: Color,
+        /// Text and marks drawn on the accent: a primary button's label,
+        /// a checked box's tick, a switch's knob.
+        on_accent: Color,
         /// Scrollbar thumbs, at rest and under the pointer or dragged;
         /// their tracks are transparent.
         scrollbar: Color,
@@ -91,6 +98,9 @@ pub const Theme = struct {
         .selection = .hex(0x45475a),
         .selection_unfocused = .hex(0x313244),
         .border = .hex(0x7f849c),
+        .control = .hex(0x313244),
+        .control_hover = .hex(0x45475a),
+        .on_accent = .hex(0x11111b),
         .scrollbar = .hexa(0x6c708660),
         .scrollbar_hot = .hexa(0x9399b2a0),
     } };
@@ -109,6 +119,9 @@ pub const Theme = struct {
             .selection = .hex(0xccd0da),
             .selection_unfocused = .hex(0xdce0e8),
             .border = .hex(0x7c7f93),
+            .control = .hex(0xccd0da),
+            .control_hover = .hex(0xc2c6d0), // Latte surface1 0xbcc0cc, lightened to 4.7:1 for text
+            .on_accent = .hex(0xffffff),
             .scrollbar = .hexa(0x7c7f9360),
             .scrollbar_hot = .hexa(0x5c5f77a0),
         },
@@ -163,6 +176,17 @@ test "both presets keep text readable on every background it's drawn on" {
         }
     }
     try testing.expect(Theme.dark.scheme == .dark and Theme.light.scheme == .light);
+}
+
+test "both presets keep controls readable: text on buttons, on hovered ones, on the accent" {
+    for ([_]Theme{ .dark, .light }) |t| {
+        const c = t.colors;
+        try testing.expect(Theme.contrast(c.text, c.control) >= 4.5);
+        try testing.expect(Theme.contrast(c.text, c.control_hover) >= 4.5);
+        try testing.expect(Theme.contrast(c.on_accent, c.accent) >= 4.5);
+        // A switch's knob and a slider's thumb against the accent track.
+        try testing.expect(Theme.contrast(c.on_accent, c.accent) >= 3);
+    }
 }
 
 test "both presets draw control edges visibly: borders at 3:1" {
