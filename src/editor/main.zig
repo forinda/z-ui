@@ -16,6 +16,9 @@ const build_options = @import("build_options");
 const log = @import("log.zig");
 const View = @import("view.zig").View;
 const Document = @import("Document.zig");
+const ts = @import("syntax/tree_sitter.zig");
+const highlight = @import("syntax/highlight.zig");
+const Background = @import("syntax/Background.zig");
 
 /// Every message is compiled in; `log.logFn` filters at run time.
 pub const std_options: std.Options = .{ .log_level = .debug, .logFn = log.logFn };
@@ -89,6 +92,24 @@ pub fn main(init: std.process.Init) !void {
     defer view.deinit();
     view.document = &doc;
 
+    // Syntax highlighting, for the languages swala has grammars for:
+    // parsed on a worker thread, which wakes the frame loop when a tree
+    // is in. Stopped before the document goes (it reads the buffer).
+    // ponytail: by extension, JSON only, until file types (#258).
+    const json = std.mem.endsWith(u8, path, ".json");
+    var highlighter: ?highlight.Highlighter = if (json) try .init(gpa, .json(), ts.highlights_json) else null;
+    defer if (highlighter) |*h| h.deinit();
+    var highlights: ?highlight.Highlights = if (highlighter) |*h| .init(gpa, h) else null;
+    defer if (highlights) |*h| h.deinit();
+    const background: ?*Background = if (json) try Background.start(gpa, io, .json(), &doc.editor.buffer, .{ .ctx = &ui, .call = struct {
+        fn call(ctx: *anyopaque) void {
+            const u: *zui.Ui = @ptrCast(@alignCast(ctx));
+            u.wake();
+        }
+    }.call }) else null;
+    defer if (background) |bg| bg.stop();
+    if (background) |bg| view.syntax = .{ .highlights = &highlights.?, .background = bg };
+
     var socket_buf: [108]u8 = undefined;
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
     var title_buf: [256]u8 = undefined;
@@ -138,4 +159,5 @@ test {
     _ = @import("syntax/tree_sitter.zig");
     _ = @import("syntax/Syntax.zig");
     _ = @import("syntax/Background.zig");
+    _ = @import("syntax/highlight.zig");
 }
