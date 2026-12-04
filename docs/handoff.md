@@ -18,7 +18,7 @@ how-it-works notes per layer (#82), and two untrusted-input fixes (#126 Wayland 
 ## Layers as built
 
 ```
-swala (src/editor/main.zig)       file view: gutter, tabs, theme; $SWALA_FONT fallback list
+swala (src/editor/main.zig)       file view: gutter, tabs, theme; config.json (font fallback list, theme, tab width)
 core/Ui.zig                       Frame (arena + draw list), render, run loop
 text/   utf8, grapheme, measure   never-failing decode, UAX #29, widths, text → glyph commands, font fallback
 render/ DrawList, software        commands in pixels; CPU renderer with clip stack

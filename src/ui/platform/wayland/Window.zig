@@ -2052,6 +2052,9 @@ test "a selection with no text, a cancelled source, and nonsense are no paste, n
     try f.server.request(f.source, 2, .{}); // cancelled: someone else copied
     try w.roundtrip(&globals);
     try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    // The destroy went out while the roundtrip read `cancelled`, after its
+    // sync: one more roundtrip and the compositor has surely read it.
+    try w.roundtrip(&globals);
     try testing.expect(f.find(0, f.source, 1) != null); // wl_data_source.destroy
     w.close();
     f.join();

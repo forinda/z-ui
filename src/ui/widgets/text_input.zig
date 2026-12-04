@@ -781,3 +781,16 @@ test "typing while the button is still held after a press doesn't select what wa
     try testing.expectEqual(2, fd.st().caret);
     try testing.expectEqual(2, fd.st().anchor);
 }
+
+test "focused from code (Frame.focus), the field takes the next keys" {
+    var fd: Field = .{};
+    try fd.t.init();
+    try fd.text.appendSlice(testing.allocator, "");
+    defer fd.deinit();
+    try fd.frame();
+    try fd.typed("x");
+    try testing.expectEqualStrings("", fd.text.items); // not focused
+    fd.f.focus(fd.f.id(here, 0));
+    try fd.typed("y");
+    try testing.expectEqualStrings("y", fd.text.items);
+}

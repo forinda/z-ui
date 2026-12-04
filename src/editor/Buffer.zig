@@ -469,6 +469,15 @@ pub fn followLineStart(b: *const Buffer, pos: usize, since: usize) usize {
     return at;
 }
 
+/// Where `pos`, in the text as it was when the log held `since` ops, is
+/// now; `bias` says which way it goes when text is inserted right at it.
+/// The log length now is the next `since`.
+pub fn follow(b: *const Buffer, pos: usize, bias: Bias, since: usize) usize {
+    var at = pos;
+    for (b.log.items[@min(since, b.log.items.len)..]) |op| at = transform(at, bias, op);
+    return at;
+}
+
 /// Where a position goes through `op`.
 fn transform(pos: usize, bias: Bias, op: Op) usize {
     const end = op.at + op.removed.len;
