@@ -76,6 +76,7 @@ pub fn sub(bytes: []const u8, base: usize, off: usize) ?[]const u8 {
     return bytes[at..];
 }
 
+/// The big-endian `T` at `off` in `bytes`; null when it doesn't fit.
 pub fn be(comptime T: type, bytes: []const u8, off: usize) ?T {
     if (off > bytes.len or bytes.len - off < @sizeOf(T)) return null;
     return std.mem.readInt(T, bytes[off..][0..@sizeOf(T)], .big);

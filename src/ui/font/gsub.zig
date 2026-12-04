@@ -24,12 +24,12 @@
 //!
 //! Spec: https://learn.microsoft.com/typography/opentype/spec/gsub,
 //! .../chapter2 (script, feature and lookup lists, contexts), .../gdef
-// ponytail: one script for the whole text: DFLT, else latn (no script
-// itemization), its default language system; the
-// features are the default horizontal ones HarfBuzz turns on (ccmp,
-// locl, rlig, rclt, calt, clig, liga), with no per-range on/off; alternate
-// (3) and reverse chaining (8) lookups, mark filtering sets and mark
-// attachment classes are not applied. Enough for Latin, Greek, Cyrillic
+// ponytail: one script for the whole text: latn, else DFLT (no script
+// itemization; HarfBuzz's pick for Latin text), its default language
+// system; the features are the default horizontal ones HarfBuzz turns on
+// (ccmp, locl, rlig, rclt, calt, clig, liga), with no per-range on/off;
+// alternate (3) lookups, mark filtering sets and mark attachment classes
+// are not applied. Enough for Latin, Greek, Cyrillic
 // and code ligatures; complex scripts need shaping proper (E3).
 
 const std = @import("std");
@@ -60,26 +60,43 @@ const max_context = 64;
 
 /// Applies `f`'s substitutions to `items` in place.
 pub fn apply(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), options: Options) error{OutOfMemory}!void {
-    const table = f.tables.gsub orelse return;
-    if (items.items.len == 0) return;
+    _ = try applyWork(gpa, f, items, options);
+}
+
+/// `apply`, returning the work it did (subtables, rules and glyphs
+/// tried), which is bounded by the buffer's length and the lookups.
+fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), options: Options) error{OutOfMemory}!u64 {
+    const table = f.tables.gsub orelse return 0;
+    if (items.items.len == 0) return 0;
     var wanted: [max_lookups]u16 = undefined;
     const lookups = chosenLookups(table, options, &wanted);
-    const list = sub(table, 0, be(u16, table, 8) orelse return) orelse return;
+    const list = sub(table, 0, be(u16, table, 8) orelse return 0) orelse return 0;
+    // Real fonts try a handful of subtables and rules per glyph and
+    // lookup; 64 is plenty (JetBrains Mono's 157 lookups match HarfBuzz on
+    // long lines), and a font built to make far more work stops there.
+    const budget: u64 = 4096 + 64 * @as(u64, lookups.len) * items.items.len;
     var c: Ctx = .{
         .gpa = gpa,
         .list = list,
         .classes = if (f.tables.gdef) |g| if (be(u16, g, 4)) |o| if (o != 0) sub(g, 0, o) else null else null else null,
         .items = items,
         .max_len = @max(64, items.items.len * 8),
-        .budget = 1024 + 256 * @as(u32, @intCast(@min(items.items.len, 1 << 20))),
+        .budget = budget,
     };
     for (lookups) |index| {
-        var i: usize = 0;
-        while (i < items.items.len) {
-            if (c.budget == 0) return;
-            i = try c.applyAt(index, i, 0) orelse i + 1;
+        if (c.lookupKind(index) == 8) {
+            // Reverse chaining: right to left, one glyph each.
+            var i = items.items.len;
+            while (i > 0 and c.budget > 0) {
+                i -= 1;
+                _ = try c.applyAt(index, i, 0);
+            }
+            continue;
         }
+        var i: usize = 0;
+        while (i < items.items.len and c.budget > 0) i = try c.applyAt(index, i, 0) orelse i + 1;
     }
+    return budget - c.budget;
 }
 
 /// The lookups of the features we apply, sorted, each once.
@@ -125,13 +142,13 @@ fn wantedFeature(tag: *const [4]u8, options: Options) bool {
     return false;
 }
 
-/// The script table to use: DFLT (or the misspelt dflt some fonts
-/// have), else latn, else none: another script's features are not for
-/// this text.
+/// The script table to use: latn, else DFLT (or the misspelt dflt some
+/// fonts have), else none: another script's features are not for this
+/// text.
 fn pickScript(scripts: []const u8) ?[]const u8 {
     const n = be(u16, scripts, 0) orelse return null;
     var pick: ?usize = null;
-    for ([_]*const [4]u8{ "DFLT", "dflt", "latn" }) |want| {
+    for ([_]*const [4]u8{ "latn", "DFLT", "dflt" }) |want| {
         for (0..n) |i| {
             const rec = 2 + 6 * i;
             if (rec + 6 > scripts.len) break;
@@ -155,8 +172,29 @@ const Ctx = struct {
     items: *std.ArrayList(Item),
     /// The buffer may grow to this many glyphs, no further.
     max_len: usize,
-    /// Lookup applications left.
-    budget: u32,
+    /// Work left: subtables, rules and glyphs tried.
+    budget: u64,
+
+    /// Takes `n` units of work; false when there is no more.
+    fn spend(c: *Ctx, n: u64) bool {
+        if (c.budget < n) {
+            c.budget = 0;
+            return false;
+        }
+        c.budget -= n;
+        return true;
+    }
+
+    /// The lookup's type, an extension's seen through (by its first
+    /// subtable); 0 when unreadable.
+    fn lookupKind(c: *const Ctx, index: u16) u16 {
+        if (index >= (be(u16, c.list, 0) orelse return 0)) return 0;
+        const lookup = sub(c.list, 0, be(u16, c.list, 2 + 2 * @as(usize, index)) orelse return 0) orelse return 0;
+        const kind = be(u16, lookup, 0) orelse return 0;
+        if (kind != 7) return kind;
+        const st = sub(lookup, 0, be(u16, lookup, 6) orelse return 0) orelse return 0;
+        return be(u16, st, 2) orelse 0;
+    }
 
     fn glyphs(c: *Ctx) []Item {
         return c.items.items;
@@ -190,16 +228,17 @@ const Ctx = struct {
     /// Applies lookup `index` at glyph `i` once. Returns where to go on
     /// from (past what it changed), or null when nothing applied.
     fn applyAt(c: *Ctx, index: u16, i: usize, depth: u32) error{OutOfMemory}!?usize {
-        if (depth > max_depth or c.budget == 0) return null;
-        c.budget -= 1;
+        if (depth > max_depth or !c.spend(1)) return null;
         if (index >= (be(u16, c.list, 0) orelse return null)) return null;
         const lookup = sub(c.list, 0, be(u16, c.list, 2 + 2 * @as(usize, index)) orelse return null) orelse return null;
-        var kind = be(u16, lookup, 0) orelse return null;
+        const lookup_kind = be(u16, lookup, 0) orelse return null;
         const flag = be(u16, lookup, 2) orelse return null;
         const count = be(u16, lookup, 4) orelse return null;
         if (i >= c.glyphs().len or c.skips(flag, c.glyphs()[i].glyph)) return null;
         for (0..count) |s| {
+            if (!c.spend(1)) return null;
             var st = sub(lookup, 0, be(u16, lookup, 6 + 2 * s) orelse return null) orelse continue;
+            var kind = lookup_kind;
             if (kind == 7) { // extension: the real type, a 32-bit offset
                 const real = be(u16, st, 2) orelse continue;
                 st = sub(st, 0, be(u32, st, 4) orelse continue) orelse continue;
@@ -212,6 +251,7 @@ const Ctx = struct {
                 4 => c.ligature(st, flag, i),
                 5 => try c.context(st, flag, i, depth, false),
                 6 => try c.context(st, flag, i, depth, true),
+                8 => if (depth == 0) c.reverseChain(st, flag, i) else null,
                 else => null,
             };
             if (done) |n| return n;
@@ -256,6 +296,7 @@ const Ctx = struct {
         var at: [max_context]usize = undefined;
         for (0..n) |l| {
             const lig = sub(set, 0, be(u16, set, 2 + 2 * l) orelse return null) orelse continue;
+            if (!c.spend(1)) return null;
             const glyph = be(u16, lig, 0) orelse continue;
             const parts = be(u16, lig, 2) orelse continue;
             if (parts == 0 or parts > max_context) continue;
@@ -289,6 +330,34 @@ const Ctx = struct {
         return null;
     }
 
+    /// Reverse chaining single substitution (type 8, format 1): one glyph
+    /// replaced when backtrack and lookahead coverages match around it.
+    /// Applied right to left by `apply`, never nested.
+    fn reverseChain(c: *Ctx, st: []const u8, flag: u16, i: usize) ?usize {
+        if (be(u16, st, 0) != 1) return null;
+        const k = otl.coverageIndex(sub(st, 0, be(u16, st, 2) orelse return null) orelse return null, c.glyphs()[i].glyph) orelse return null;
+        const nb = be(u16, st, 4) orelse return null;
+        const ahead_at = 6 + 2 * @as(usize, nb);
+        const na = be(u16, st, ahead_at) orelse return null;
+        const subs_at = ahead_at + 2 + 2 * @as(usize, na);
+        if (nb > max_context or na > max_context or !c.spend(1 + nb + na)) return null;
+        const back: Seq = .{ .kind = .coverage, .data = st, .at = 6, .len = nb, .def = null };
+        const ahead: Seq = .{ .kind = .coverage, .data = st, .at = ahead_at + 2, .len = na, .def = null };
+        var j = i;
+        for (0..nb) |b| {
+            j = c.prev(flag, j) orelse return null;
+            if (!back.matches(b, c.glyphs()[j].glyph)) return null;
+        }
+        j = i;
+        for (0..na) |a| {
+            j = c.next(flag, j) orelse return null;
+            if (!ahead.matches(a, c.glyphs()[j].glyph)) return null;
+        }
+        if (k >= (be(u16, st, subs_at) orelse return null)) return null;
+        c.glyphs()[i].glyph = be(u16, st, subs_at + 2 + 2 * @as(usize, k)) orelse return null;
+        return i + 1;
+    }
+
     /// Contexts (type 5) and chained contexts (type 6), formats 1-3.
     fn context(c: *Ctx, st: []const u8, flag: u16, i: usize, depth: u32, chained: bool) error{OutOfMemory}!?usize {
         const glyph = c.glyphs()[i].glyph;
@@ -300,17 +369,21 @@ const Ctx = struct {
                 var sets_at: usize = 4;
                 if (format == 2) {
                     const nd: usize = if (chained) 3 else 1;
-                    for (0..nd) |d| defs[d] = sub(st, 0, be(u16, st, 4 + 2 * d) orelse return null);
+                    for (0..nd) |d| {
+                        const o = be(u16, st, 4 + 2 * d) orelse return null;
+                        defs[d] = if (o == 0) null else sub(st, 0, o);
+                    }
                     if (!chained) defs = .{ defs[0], defs[0], defs[0] };
                     sets_at = 4 + 2 * nd;
                 }
-                const which: u16 = if (format == 2) otl.classOf(defs[1] orelse return null, glyph) else k;
+                const which: u16 = if (format == 2) classIn(defs[1], glyph) else k;
                 if (which >= (be(u16, st, sets_at) orelse return null)) return null;
                 const set_off = be(u16, st, sets_at + 2 + 2 * @as(usize, which)) orelse return null;
                 if (set_off == 0) return null;
                 const set = sub(st, 0, set_off) orelse return null;
                 const rules = be(u16, set, 0) orelse return null;
                 for (0..rules) |r| {
+                    if (!c.spend(1)) return null;
                     const rule = sub(set, 0, be(u16, set, 2 + 2 * r) orelse return null) orelse continue;
                     const kind: Match = if (format == 2) .class else .glyph;
                     var seqs: [3]Seq = undefined;
@@ -379,6 +452,7 @@ const Ctx = struct {
         const extra: usize = if (first_in_input) 0 else 1;
         const n_input = seqs[1].len + extra;
         if (n_input > max_context or seqs[0].len > max_context or seqs[2].len > max_context) return null;
+        if (!c.spend(n_input + seqs[0].len + seqs[2].len)) return null;
         var at: [max_context]usize = undefined;
         at[0] = i;
         if (first_in_input and !seqs[1].matches(0, c.glyphs()[i].glyph)) return null;
@@ -397,24 +471,49 @@ const Ctx = struct {
             if (!seqs[2].matches(k, c.glyphs()[j].glyph)) return null;
         }
         // Matched: apply each record at its input position. A nested
-        // lookup may change the buffer's length; positions after it move.
-        var end = at[n_input - 1] + 1;
+        // lookup that changes the buffer's length changes the input
+        // sequence too, as in HarfBuzz: glyphs a multiple substitution
+        // adds join it after the position, glyphs a ligature takes leave
+        // it; later records index the sequence as changed.
+        var n = n_input;
+        var end = at[n - 1] + 1;
         for (0..count) |r| {
             const seq_index = be(u16, data, recs + 4 * r) orelse break;
             const lookup = be(u16, data, recs + 4 * r + 2) orelse break;
-            if (seq_index >= n_input) continue;
+            if (seq_index >= n) continue;
             const before = c.glyphs().len;
             _ = try c.applyAt(lookup, at[seq_index], depth + 1);
             const after = c.glyphs().len;
-            if (after != before) {
-                const delta: isize = @as(isize, @intCast(after)) - @as(isize, @intCast(before));
-                for (seq_index + 1..n_input) |k| at[k] = @intCast(@max(@as(isize, @intCast(at[seq_index])), @as(isize, @intCast(at[k])) + delta));
-                end = @intCast(@max(@as(isize, @intCast(at[seq_index])) + 1, @as(isize, @intCast(end)) + delta));
+            if (after == before) continue;
+            if (after > before) {
+                const added = @min(after - before, max_context - n);
+                const shift = after - before;
+                // Later positions move right; the added glyphs follow.
+                var k = n;
+                while (k > seq_index + 1) {
+                    k -= 1;
+                    if (k + added < max_context) at[k + added] = at[k] + shift;
+                }
+                for (1..added + 1) |a| at[seq_index + a] = at[seq_index] + a;
+                n += added;
+                end += shift;
+            } else {
+                const removed = before - after;
+                const gone = @min(removed, n - seq_index - 1);
+                for (seq_index + 1..n - gone) |k| at[k] = at[k + gone] - removed;
+                n -= gone;
+                end -= @min(end - at[seq_index] - 1, removed);
             }
         }
         return @min(@max(end, i + 1), c.glyphs().len);
     }
 };
+
+/// The class of `glyph` in class definition `def`; class 0 for every
+/// glyph when there is none (a null offset).
+fn classIn(def: ?[]const u8, glyph: u16) u16 {
+    return otl.classOf(def orelse return 0, glyph);
+}
 
 const Match = enum { glyph, class, coverage };
 
@@ -431,7 +530,7 @@ const Seq = struct {
         const v = be(u16, s.data, s.at + 2 * k) orelse return false;
         return switch (s.kind) {
             .glyph => v == glyph,
-            .class => otl.classOf(s.def orelse return false, glyph) == v,
+            .class => classIn(s.def, glyph) == v,
             .coverage => otl.coverageIndex(sub(s.data, 0, v) orelse return false, glyph) != null,
         };
     }
@@ -658,25 +757,41 @@ const Feature = struct { tag: *const [4]u8, lookups: []const u16 };
 /// A GSUB table: one script (`script`, default LangSys using every
 /// feature), the features, the lookups.
 fn gsubTable(gpa: std.mem.Allocator, script: *const [4]u8, features: []const Feature, lookups: []const Lookup) ![]const u8 {
+    var all: [8]u16 = undefined;
+    for (0..features.len) |i| all[i] = @intCast(i);
+    return gsubScripts(gpa, &.{.{ .tag = script, .features = all[0..features.len] }}, features, lookups);
+}
+
+/// A script and the features its default LangSys lists (by index), and
+/// its required feature.
+const Script = struct { tag: *const [4]u8, features: []const u16, required: u16 = 0xffff };
+
+/// A GSUB table with several scripts.
+fn gsubScripts(gpa: std.mem.Allocator, scripts: []const Script, features: []const Feature, lookups: []const Lookup) ![]const u8 {
     var b = bytes(gpa);
     try b.u16s(&.{ 1, 0 });
     const sl = try b.offset();
     const fl = try b.offset();
     const ll = try b.offset();
-    // ScriptList → Script → default LangSys with every feature index.
+    // ScriptList → Script → default LangSys.
     {
         var s = bytes(gpa);
-        try s.u16s(&.{1});
-        try s.buf.appendSlice(gpa, script);
-        const so = try s.offset();
-        var sc = bytes(gpa);
-        const lso = try sc.offset();
-        try sc.u16s(&.{0}); // no other language systems
-        var ls = bytes(gpa);
-        try ls.u16s(&.{ 0, 0xffff, @intCast(features.len) });
-        for (0..features.len) |i| try ls.u16s(&.{@intCast(i)});
-        try sc.child(lso, 0, ls.buf.items);
-        try s.child(so, 0, sc.buf.items);
+        try s.u16s(&.{@intCast(scripts.len)});
+        var fields: [8]usize = undefined;
+        for (scripts, 0..) |sp, i| {
+            try s.buf.appendSlice(gpa, sp.tag);
+            fields[i] = try s.offset();
+        }
+        for (scripts, 0..) |sp, i| {
+            var sc = bytes(gpa);
+            const lso = try sc.offset();
+            try sc.u16s(&.{0}); // no other language systems
+            var ls = bytes(gpa);
+            try ls.u16s(&.{ 0, sp.required, @intCast(sp.features.len) });
+            try ls.u16s(sp.features);
+            try sc.child(lso, 0, ls.buf.items);
+            try s.child(fields[i], 0, sc.buf.items);
+        }
         try b.child(sl, 0, s.buf.items);
     }
     {
@@ -978,4 +1093,151 @@ test "truncated and corrupted GSUB tables never crash" {
         const f = try fontWith(gpa, copy, gdef);
         _ = try run(gpa, &f, input, .{}, null);
     }
+}
+
+/// ReverseChainSingleSubst format 1: covered input glyphs → substitutes,
+/// between backtrack and lookahead coverages.
+fn reverse(gpa: std.mem.Allocator, glyphs: []const u16, subs: []const u16, back: []const []const u16, ahead: []const []const u16) ![]const u8 {
+    var b = bytes(gpa);
+    try b.u16s(&.{1});
+    const cov = try b.offset();
+    var fields: [16]usize = undefined;
+    var covs: [16][]const u16 = undefined;
+    var n: usize = 0;
+    for ([_][]const []const u16{ back, ahead }) |part| {
+        try b.u16s(&.{@intCast(part.len)});
+        for (part) |c| {
+            fields[n] = try b.offset();
+            covs[n] = c;
+            n += 1;
+        }
+    }
+    try b.u16s(&.{@intCast(subs.len)});
+    try b.u16s(subs);
+    try b.child(cov, 0, try coverage(gpa, glyphs));
+    for (0..n) |i| try b.child(fields[i], 0, try coverage(gpa, covs[i]));
+    return b.buf.items;
+}
+
+test "an extension lookup's every subtable is unwrapped" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "liga", .lookups = &.{0} }}, &.{
+        .{
+            .kind = 7,
+            .subtables = &.{
+                try extension(gpa, 1, try single1(gpa, &.{5}, 1)),
+                try extension(gpa, 1, try single1(gpa, &.{8}, 2)), // only this one matches 8
+            },
+        },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 6, 10 }, try run(gpa, &f, &.{ 5, 8 }, .{}, null));
+}
+
+test "latn comes before DFLT, as HarfBuzz picks for Latin text; the required feature applies" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const features: []const Feature = &.{ .{ .tag = "liga", .lookups = &.{0} }, .{ .tag = "zzzz", .lookups = &.{1} } };
+    const lookups: []const Lookup = &.{
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{5}, 1)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{8}, 1)} },
+    };
+    // DFLT has nothing; latn has liga, and an unknown feature as its
+    // required one, which applies anyway.
+    const f = try fontWith(gpa, try gsubScripts(gpa, &.{
+        .{ .tag = "DFLT", .features = &.{} },
+        .{ .tag = "latn", .features = &.{0}, .required = 1 },
+    }, features, lookups), null);
+    try testing.expectEqualSlices(u16, &.{ 6, 9 }, try run(gpa, &f, &.{ 5, 8 }, .{}, null));
+}
+
+test "records after a nested lookup that changed the length index the changed input" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        // Input 1 2: glyph 1 becomes 10 11; then input position 1, now the
+        // 11, becomes 99 (HarfBuzz does the same).
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2} }, &.{ .{ .at = 0, .lookup = 1 }, .{ .at = 1, .lookup = 2 } })} },
+        .{ .kind = 2, .subtables = &.{try multiple(gpa, &.{1}, &.{&.{ 10, 11 }})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{ 2, 11 }, &.{ 98, 99 })} },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 10, 99, 2 }, try run(gpa, &f, &.{ 1, 2 }, .{}, null));
+    // A ligature consuming positions 0-1: position 1 is then the old 2.
+    const g = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2}, &.{3} }, &.{ .{ .at = 0, .lookup = 1 }, .{ .at = 1, .lookup = 2 } })} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 12, .components = &.{2} }}})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{ 3, 12 }, &.{ 33, 120 })} },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 12, 33 }, try run(gpa, &g, &.{ 1, 2, 3 }, .{}, null));
+}
+
+test "a null class definition offset reads as class 0 for every glyph" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // ContextSubst format 2 whose ClassDef offset is 0: every glyph is
+    // class 0, so the rule (input: class 0, class 0) matches 5 6 and
+    // applies lookup 1 at its second glyph.
+    var st = bytes(gpa);
+    try st.u16s(&.{2});
+    const cov = try st.offset();
+    try st.u16s(&.{ 0, 1 }); // no ClassDef, one class set
+    const set = try st.offset();
+    try st.child(cov, 0, try coverage(gpa, &.{5}));
+    var cs = bytes(gpa);
+    try cs.u16s(&.{1});
+    const rule = try cs.offset();
+    try cs.child(rule, 0, &.{ 0, 2, 0, 1, 0, 0, 0, 1, 0, 1 }); // 2 glyphs, 1 record, class 0, (1, lookup 1)
+    try st.child(set, 0, cs.buf.items);
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{st.buf.items} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{6}, 1)} },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 5, 7 }, try run(gpa, &f, &.{ 5, 6 }, .{}, null));
+}
+
+test "reverse chaining substitutes right to left" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 5 before a 6 or a 60 becomes 60: right to left, so a whole run of
+    // 5s before a 6 turns over, as long arrows do.
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 8, .subtables = &.{try reverse(gpa, &.{5}, &.{60}, &.{}, &.{&.{ 6, 60 }})} },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 60, 60, 60, 6, 5 }, try run(gpa, &f, &.{ 5, 5, 5, 6, 5 }, .{}, null));
+    // Inside an extension too.
+    const g = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 7, .subtables = &.{try extension(gpa, 8, try reverse(gpa, &.{5}, &.{60}, &.{}, &.{&.{ 6, 60 }}))} },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 60, 60, 6 }, try run(gpa, &g, &.{ 5, 5, 6 }, .{}, null));
+}
+
+test "work is bounded even when offsets are shared to make a table huge" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // A chained-context subtable whose rule set has 1000 offsets to one
+    // rule that fails on its second glyph, 8 times in one lookup: 8000
+    // rules tried per glyph unless the work is bounded.
+    var st = bytes(gpa);
+    try st.u16s(&.{1});
+    const cov = try st.offset();
+    try st.u16s(&.{1});
+    const set = try st.offset();
+    try st.child(cov, 0, try coverage(gpa, &.{5}));
+    var rs = bytes(gpa);
+    try rs.u16s(&.{1000});
+    for (0..1000) |_| try rs.u16s(&.{2 + 2 * 1000});
+    try rs.u16s(&.{ 0, 2, 9, 0, 0 }); // no backtrack, input 5 9, no lookahead, no records
+    try st.child(set, 0, rs.buf.items);
+    var subs: [8][]const u8 = undefined;
+    for (&subs) |*x| x.* = st.buf.items;
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{.{ .kind = 6, .subtables = &subs }}), null);
+    var items: std.ArrayList(Item) = .empty;
+    for (0..200) |i| try items.append(gpa, .{ .glyph = 5, .byte = @intCast(i) });
+    try testing.expect(try applyWork(gpa, &f, &items, .{}) <= 1_000_000);
 }

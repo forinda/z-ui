@@ -164,3 +164,13 @@ test "a ligature covering several characters: carets inside it split its width" 
     try testing.expectEqual(2, hit(&run, "->x", w * 3 / 4 + 0.1));
     try testing.expectEqual(Span{ .x0 = w / 2, .x1 = w }, selection(&run, "->x", 1, 2));
 }
+
+test "a ligature at the end of the run" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "x->", 20);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    const x0 = run.glyphs[1].x;
+    try testing.expectEqual(x0 + (run.width - x0) / 2, caretX(&run, "x->", 2));
+    try testing.expectEqual(run.width, caretX(&run, "x->", 3));
+}
