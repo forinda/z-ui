@@ -331,79 +331,134 @@ fn nodeText(a: std.mem.Allocator, text: *const Rope, n: ts.Node) error{OutOfMemo
     return text.dupe(a, @min(n.start(), end), end);
 }
 
-/// A Lua pattern (nvim queries' `#lua-match?`) as a regex for ours: `%a`
-/// and the other classes, `%` escapes, `-` (lazy `*`); regex syntax Lua
-/// takes literally (`|`, `{`, `}`, `\`) is escaped. `%b` and `%f` have no
+/// A Lua pattern (nvim queries' `#lua-match?`) as a regex for ours, with
+/// Lua's meaning: classes are ASCII (`%d` is `[0-9]`), `.` is any byte,
+/// `-` is a lazy `*`; a quantifier repeats one character class only and
+/// is literal elsewhere (after `)`); in a set, `]` first and `-` next to
+/// a class or an end are literal. Regex syntax Lua takes literally (`|`,
+/// `{`, `}`, `\`) is escaped. `%b`, `%f` and back references have no
 /// regex: `Unsupported`.
 /// Lua patterns: https://www.lua.org/manual/5.4/manual.html#6.4.1
 fn luaToRegex(gpa: std.mem.Allocator, lua: []const u8) error{ OutOfMemory, Unsupported }![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    var in_set = false;
+    // Outside a set: whether the last item was one character class, the
+    // only thing a quantifier repeats.
+    var single = false;
     var i: usize = 0;
     while (i < lua.len) : (i += 1) {
         const ch = lua[i];
+        switch (ch) {
+            '%' => {
+                i += 1;
+                if (i >= lua.len) return error.Unsupported;
+                const k = lua[i];
+                if (std.ascii.isAlphabetic(k)) {
+                    try out.appendSlice(gpa, if (std.ascii.isUpper(k)) "[^" else "[");
+                    try out.appendSlice(gpa, try luaClass(k));
+                    try out.append(gpa, ']');
+                } else if (std.ascii.isDigit(k)) {
+                    return error.Unsupported; // back references
+                } else try escaped(gpa, &out, k);
+                single = true;
+            },
+            '[' => {
+                i = try luaSet(gpa, &out, lua, i);
+                single = true;
+            },
+            '*', '+', '?', '-' => {
+                if (single) {
+                    try out.appendSlice(gpa, if (ch == '-') "*?" else &.{ch});
+                } else try out.appendSlice(gpa, &.{ '\\', ch });
+                single = false;
+            },
+            '.' => {
+                try out.appendSlice(gpa, "(?s:.)");
+                single = true;
+            },
+            '^' => {
+                try out.appendSlice(gpa, if (i == 0) "^" else "\\^");
+                single = i != 0;
+            },
+            '$' => {
+                try out.appendSlice(gpa, if (i == lua.len - 1) "$" else "\\$");
+                single = i != lua.len - 1;
+            },
+            '(', ')' => {
+                try out.append(gpa, ch);
+                single = false;
+            },
+            else => {
+                try escaped(gpa, &out, ch);
+                single = true;
+            },
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// The set opening at `lua[open]` (a `[`), as a regex class; returns the
+/// index of its closing `]`.
+fn luaSet(gpa: std.mem.Allocator, out: *std.ArrayList(u8), lua: []const u8, open: usize) error{ OutOfMemory, Unsupported }!usize {
+    try out.append(gpa, '[');
+    var i = open + 1;
+    if (i < lua.len and lua[i] == '^') {
+        try out.append(gpa, '^');
+        i += 1;
+    }
+    const first = i;
+    // Whether the last item was a class (`%a`): no range from it.
+    var after_class = false;
+    while (i < lua.len) : (i += 1) {
+        const ch = lua[i];
+        if (ch == ']' and i != first) {
+            try out.append(gpa, ']');
+            return i;
+        }
         if (ch == '%') {
             i += 1;
             if (i >= lua.len) return error.Unsupported;
             const k = lua[i];
             if (std.ascii.isAlphabetic(k)) {
-                const inner: []const u8 = switch (std.ascii.toLower(k)) {
-                    'a' => "A-Za-z",
-                    'd' => "0-9",
-                    'l' => "a-z",
-                    'u' => "A-Z",
-                    'w' => "A-Za-z0-9",
-                    'x' => "0-9A-Fa-f",
-                    's' => " \\t\\n\\r\\f\\v",
-                    'p' => "!-/:-@\\[-`{-~",
-                    'c' => "\\x00-\\x1f\\x7f",
-                    else => return error.Unsupported, // %b, %f, %g...
-                };
-                const upper = std.ascii.isUpper(k);
-                if (in_set) {
-                    if (upper) return error.Unsupported;
-                    try out.appendSlice(gpa, if (k == 'd') "\\d" else if (k == 's') "\\s" else inner);
-                } else if (k == 'd' or k == 's' or k == 'D' or k == 'S') {
-                    try out.appendSlice(gpa, &.{ '\\', k });
-                } else {
-                    try out.appendSlice(gpa, if (upper) "[^" else "[");
-                    try out.appendSlice(gpa, inner);
-                    try out.append(gpa, ']');
-                }
-            } else if (std.ascii.isDigit(k)) {
-                return error.Unsupported; // back references
-            } else if (k == '%') {
-                try out.append(gpa, '%');
+                if (std.ascii.isUpper(k)) return error.Unsupported; // a negated class in a set
+                try out.appendSlice(gpa, try luaClass(k));
+                after_class = true;
             } else {
-                try out.appendSlice(gpa, &.{ '\\', k });
+                try escaped(gpa, out, k);
+                after_class = false;
             }
             continue;
         }
-        if (in_set) {
-            if (ch == ']') in_set = false;
-            if (ch == '\\') try out.append(gpa, '\\');
-            try out.append(gpa, ch);
-            continue;
-        }
-        switch (ch) {
-            '[' => {
-                in_set = true;
-                try out.append(gpa, '[');
-                if (i + 1 < lua.len and lua[i + 1] == '^') {
-                    try out.append(gpa, '^');
-                    i += 1;
-                }
-            },
-            '-' => try out.appendSlice(gpa, if (i > 0) "*?" else "-"),
-            '^' => try out.appendSlice(gpa, if (i == 0) "^" else "\\^"),
-            '$' => try out.appendSlice(gpa, if (i == lua.len - 1) "$" else "\\$"),
-            '|', '{', '}', '\\' => try out.appendSlice(gpa, &.{ '\\', ch }),
-            else => try out.append(gpa, ch),
-        }
+        if (ch == '-' and (i == first or after_class or i + 1 >= lua.len or lua[i + 1] == ']')) {
+            try out.appendSlice(gpa, "\\-");
+        } else if (ch == '-') {
+            try out.append(gpa, '-');
+        } else try escaped(gpa, out, ch);
+        after_class = false;
     }
-    if (in_set) return error.Unsupported;
-    return out.toOwnedSlice(gpa);
+    return error.Unsupported; // unclosed
+}
+
+/// Lua class letter `k` (either case) as the inside of a regex class.
+fn luaClass(k: u8) error{Unsupported}![]const u8 {
+    return switch (std.ascii.toLower(k)) {
+        'a' => "A-Za-z",
+        'd' => "0-9",
+        'l' => "a-z",
+        'u' => "A-Z",
+        'w' => "A-Za-z0-9",
+        'x' => "0-9A-Fa-f",
+        's' => " \\t\\n\\r\\f\\v",
+        'p' => "!-/:-@\\[-`{-~",
+        'c' => "\\x00-\\x1f\\x7f",
+        else => error.Unsupported, // %b, %f, %g...
+    };
+}
+
+/// Literal character `ch`, escaped when it means something to our regex.
+fn escaped(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ch: u8) error{OutOfMemory}!void {
+    if (std.mem.indexOfScalar(u8, "\\.^$|?*+()[]{}-", ch) != null) try out.append(gpa, '\\');
+    try out.append(gpa, ch);
 }
 
 /// Another language embedded in a tree: `language` over `ranges`.
@@ -747,10 +802,13 @@ pub const Highlights = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
-            const s = @max(from, inj.ranges[0].start);
-            const e = @min(end, inj.ranges[inj.ranges.len - 1].end);
-            if (s >= e) continue;
-            try hl.paintLayer(a, inner, t, s, paint[s - from .. e - from], depth + 1);
+            // Range by range: the bytes between them are the host's.
+            for (inj.ranges) |r| {
+                const s = @max(from, r.start);
+                const e = @min(end, r.end);
+                if (s >= e) continue;
+                try hl.paintLayer(a, inner, t, s, paint[s - from .. e - from], depth + 1);
+            }
         }
     }
 
@@ -883,17 +941,32 @@ test "Lua patterns (#lua-match?) become regexes" {
     for ([_][2][]const u8{
         .{ "^[A-Z][A-Z_0-9]+$", "^[A-Z][A-Z_0-9]+$" },
         .{ "^//!", "^//!" },
-        .{ "%d+%.%a", "\\d+\\.[A-Za-z]" },
+        .{ "%d+%.%a", "[0-9]+\\.[A-Za-z]" },
         .{ "[%a_][%w_]*", "[A-Za-z_][A-Za-z0-9_]*" },
         .{ "a-b", "a*?b" },
         .{ "100%%", "100%" },
         .{ "x|y{2}\\", "x\\|y\\{2\\}\\\\" },
-        .{ "[^%s]", "[^\\s]" },
+        .{ "[^%s]", "[^ \\t\\n\\r\\f\\v]" },
         .{ "[%]x]", "[\\]x]" },
+        // Lua's `.` is any byte, newlines too.
+        .{ "a.b", "a(?s:.)b" },
+        // `-` after a class in a set, or at either end of it, is literal.
+        .{ "[%w-_]", "[A-Za-z0-9\\-_]" },
+        .{ "[-a]", "[\\-a]" },
+        // `]` first in a set is literal.
+        .{ "[]a-]", "[\\]a\\-]" },
+        .{ "[^]a]", "[^\\]a]" },
+        // Quantifiers repeat one character class only; elsewhere literal.
+        .{ "(ab)*", "(ab)\\*" },
+        .{ "(a)-", "(a)\\-" },
+        .{ "^*", "^\\*" },
+        .{ "(+)", "(\\+)" },
     }) |pair| {
         const got = try luaToRegex(gpa, pair[0]);
         defer gpa.free(got);
         try testing.expectEqualStrings(pair[1], got);
+        var re = try Regex.compile(gpa, got, null);
+        re.deinit(gpa);
     }
     // No regex for balanced pairs or frontiers.
     try testing.expectError(error.Unsupported, luaToRegex(gpa, "%b()"));
@@ -927,6 +1000,14 @@ test "Zig: later patterns win (nvim's queries), #lua-match? patterns work" {
         \\const MAX = 4;
         \\const Point = struct {};
     , "//! Top.:comment const:keyword MAX:constant =:operator 4:number ;:punctuation const:keyword Point:type =:operator struct:keyword {};:punctuation");
+}
+
+test "Markdown: an embedded language doesn't paint the host's bytes it skips (a quote's markers)" {
+    var set = Set.init(testing.allocator);
+    defer set.deinit();
+    // Emphasis over two lines of a quote: the inline parse skips the
+    // second `> `, which stays the block grammar's punctuation.
+    try expectSpansIn(&set, &languages.markdown, "> some *emph\n> asis* text\n", "> :punctuation *:punctuation emph\n:emphasis > :punctuation asis:emphasis *:punctuation");
 }
 
 test "Markdown: inline text and fenced code are highlighted in their own languages (injections)" {
