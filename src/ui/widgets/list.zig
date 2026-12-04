@@ -53,6 +53,8 @@ pub const Result = struct {
     changed: bool = false,
     /// Enter on the selected row.
     activated: ?usize = null,
+    /// The row a press went down on (now selected).
+    pressed: ?usize = null,
     /// Tree: Right on the selected row: open it, or, already open, select
     /// its first child (the caller knows which; treeview's keys).
     expand: ?usize = null,
@@ -218,6 +220,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         if (k < count) {
             selected.* = k;
             press = .{ .row = k, .x = i.pressed_at.x };
+            result.pressed = k;
         }
     }
     const page: usize = @max(1, @as(usize, @intFromFloat(@floor(rect.h / row_h))));
@@ -358,6 +361,12 @@ test "a click selects the row under it" {
     try x.frame(10, .{});
     try testing.expectEqual(2, x.sel);
     try testing.expect(x.result.changed);
+    try testing.expectEqual(2, x.result.pressed.?);
+    // Again: no change, but a press all the same.
+    t_ui.click(&x.t.ui, 50, 45);
+    try x.frame(10, .{});
+    try testing.expect(!x.result.changed);
+    try testing.expectEqual(2, x.result.pressed.?);
 }
 
 test "focused, the keys move the selection and keep it in view; Enter activates" {

@@ -21,6 +21,14 @@ const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
 const config = @import("config.zig");
 const FindBar = @import("find_bar.zig").FindBar;
+const commands = @import("commands.zig");
+
+/// The palette's place in the source, for its ID.
+const palette_src = paletteSrc();
+
+fn paletteSrc() std.builtin.SourceLocation {
+    return @src();
+}
 const find = @import("find.zig");
 const log = std.log.scoped(.swala);
 
@@ -41,6 +49,9 @@ pub const View = struct {
     options: config.Options = .{},
     /// Find and replace, above the text (Ctrl+F, Ctrl+H).
     find_bar: FindBar = .{},
+    /// The command palette (Ctrl+Shift+P): shown, and what's typed in it.
+    palette_open: bool = false,
+    palette_query: std.ArrayList(u8) = .empty,
     /// Syntax highlighting, when the text's language is known: the
     /// highlights drawn and the worker parsing the text. Plain otherwise.
     syntax: ?Syntax = null,
@@ -154,6 +165,7 @@ pub const View = struct {
     pub fn deinit(v: *View) void {
         v.keymap.deinit();
         v.find_bar.deinit(v.editor.gpa);
+        v.palette_query.deinit(v.editor.gpa);
     }
 
     /// Does what a key bound to `a` asks (key `k`); true when the
@@ -188,8 +200,34 @@ pub const View = struct {
                 // What's typed after the shortcut goes to the query.
                 f.focusAfter(FindBar.queryId(f), ei);
             },
+            .open_palette => {
+                v.palette_open = true;
+                f.focusAfter(zui.widgets.paletteFieldId(f, palette_src, 0), ei);
+            },
         }
         return false;
+    }
+
+    /// The command palette, while open: the commands that need no
+    /// arguments, with their shortcuts; true when it ran one.
+    fn buildPalette(v: *View, f: *zui.Ui.Frame) !bool {
+        if (!v.palette_open) {
+            // Built closed too: it gives the focus back when it closes.
+            _ = try zui.widgets.palette(f, palette_src, &v.palette_open, v.editor.gpa, &v.palette_query, &.{}, .{});
+            return false;
+        }
+        const items = try f.arena.alloc(zui.widgets.PaletteItem, commands.no_args.len);
+        for (commands.no_args, items) |c, *it| {
+            const buf = try f.arena.alloc(u8, 48);
+            it.* = .{ .label = c.name, .detail = v.keymap.shortcut(buf, c.name) orelse "" };
+        }
+        const chosen = try zui.widgets.palette(f, palette_src, &v.palette_open, v.editor.gpa, &v.palette_query, items, .{ .placeholder = "Run a command" }) orelse return false;
+        const name = commands.no_args[chosen].name;
+        commands.run(v, f.arena, Buffer.local, name, null) catch |e| {
+            log.warn("command {s}: {t}", .{ name, e });
+            return false;
+        };
+        return true;
     }
 
     pub fn build(v: *View, f: *zui.Ui.Frame) !void {
@@ -236,7 +274,8 @@ pub const View = struct {
                     v.trackMods(e.key);
                     // Escape closes the bar here, so what's typed after
                     // it in this frame goes to the text.
-                    if (e.key.pressed and e.key.key == .escape and v.find_bar.open) {
+                    // With the palette open, Escape is its (it closes).
+                    if (e.key.pressed and e.key.key == .escape and v.find_bar.open and !v.palette_open) {
                         v.find_bar.open = false;
                         f.focusAfter(click_id, ei);
                         continue;
@@ -308,6 +347,9 @@ pub const View = struct {
             const bar_rect: zui.DrawList.Rect = .{ .x = 0, .y = 0, .w = f.width, .h = v.find_bar.height(f) };
             if (try v.find_bar.build(f, bar_rect, v, click_id)) moved = true;
         }
+        // The command palette, over everything (a popup layer); what it
+        // runs shows in this frame.
+        if (try v.buildPalette(f)) moved = true;
 
         if (v.document) |d| f.title = try d.title(try f.arena.alloc(u8, d.path.len + 32));
 
@@ -2609,4 +2651,38 @@ test "the find bar's controls stay inside it however narrow the window, down to 
             };
         };
     }
+}
+
+test "Ctrl+Shift+P opens the command palette; typing filters, Enter runs the command" {
+    var h: Harness = undefined;
+    try h.init("cat dog");
+    defer h.deinit();
+    h.key(.p, .{ .ctrl = true, .shift = true });
+    h.w.inject(.{ .text = .init("selall") }); // right after the shortcut: the palette's
+    try h.frame();
+    try std.testing.expect(h.view.palette_open);
+    try std.testing.expectEqualStrings("selall", h.view.palette_query.items);
+    try expectContents(&h, "cat dog");
+    h.key(.enter, .{});
+    try h.frame();
+    try std.testing.expect(!h.view.palette_open);
+    try std.testing.expectEqual(.{ 0, 7 }, h.range(0)); // select_all ran
+    // The keys are the text's again.
+    h.w.inject(.{ .text = .init("x") });
+    try h.frame();
+    try expectContents(&h, "x");
+}
+
+test "Escape closes the palette and leaves the find bar open" {
+    var h: Harness = undefined;
+    try h.init("cat");
+    defer h.deinit();
+    h.key(.f, .{ .ctrl = true });
+    try h.frame();
+    h.key(.p, .{ .ctrl = true, .shift = true });
+    try h.frame();
+    h.key(.escape, .{});
+    try h.frame();
+    try std.testing.expect(!h.view.palette_open);
+    try std.testing.expect(h.view.find_bar.open);
 }

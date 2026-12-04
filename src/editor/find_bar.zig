@@ -73,7 +73,7 @@ pub const FindBar = struct {
     /// those about editing text, which are the field's own.
     pub fn passes(a: Action) bool {
         return switch (a) {
-            .save, .option, .open_find, .open_replace => true,
+            .save, .option, .open_find, .open_replace, .open_palette => true,
             .copy, .cut, .paste => false,
             .command => |c| switch (c) {
                 .find, .find_next, .find_previous, .select_all_matches, .replace, .replace_all => true,

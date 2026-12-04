@@ -99,6 +99,25 @@ fn enumList(comptime names: []const []const u8) []const u8 {
     return out ++ "]";
 }
 
+/// The commands that run with no arguments (none required), with their
+/// descriptions: what a command palette offers.
+pub const no_args: []const Described = blk: {
+    var out: []const Described = &.{};
+    for (@typeInfo(Editor.Command).@"union".field_names, @typeInfo(Editor.Command).@"union".field_types) |name, T| {
+        const required = for (@typeInfo(T).@"struct".field_attrs) |a| {
+            if (a.default_value_ptr == null) break true;
+        } else false;
+        if (!required) out = out ++ [_]Described{.{ .name = name, .description = @field(editor_descriptions, name) }};
+    }
+    for (view_commands) |c| if (std.mem.indexOf(u8, c.args, "\"required\"") == null) {
+        out = out ++ [_]Described{.{ .name = c.name, .description = c.description }};
+    };
+    break :blk out;
+};
+
+/// A command's name and what it does.
+pub const Described = struct { name: []const u8, description: []const u8 };
+
 pub const Error = Editor.Error || error{
     /// No command has that name.
     UnknownCommand,
@@ -143,6 +162,16 @@ pub fn run(v: *View, arena: std.mem.Allocator, author: Buffer.Author, name: []co
 }
 
 const testing = std.testing;
+
+test "the palette lists the commands that need no arguments" {
+    for ([_][]const u8{ "undo", "redo", "select_all", "find_next", "save", "add_cursor" }) |n| {
+        for (no_args) |c| {
+            if (std.mem.eql(u8, c.name, n)) break;
+        } else return error.TestMissing;
+    }
+    for (no_args) |c| for ([_][]const u8{ "move", "insert", "set_option", "find", "replace_all" }) |n|
+        try testing.expect(!std.mem.eql(u8, c.name, n));
+}
 
 test "the list names every command, with its arguments as a JSON Schema" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

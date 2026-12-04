@@ -31,6 +31,7 @@ const popup_mod = @import("popup.zig");
 const pane_mod = @import("pane.zig");
 const tabs_mod = @import("tabs.zig");
 const list_mod = @import("list.zig");
+const palette_mod = @import("palette.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -94,6 +95,11 @@ pub const List = list_mod.List;
 pub const ListRow = list_mod.Row;
 pub const ListOptions = list_mod.Options;
 pub const ListResult = list_mod.Result;
+
+pub const palette = palette_mod.palette;
+pub const PaletteItem = palette_mod.Item;
+pub const PaletteOptions = palette_mod.Options;
+pub const paletteFieldId = palette_mod.fieldId;
 
 test "golden: the basic widgets laid out together, dark and light" {
     const std = @import("std");
@@ -294,6 +300,40 @@ test "golden: a tree list, a row selected and focused, dark and light" {
             const b = try t.render(&f);
             defer std.testing.allocator.free(b.pixels);
             if (k == 0) try golden.expectMatches(b, "widgets_list_dark") else try golden.expectMatches(b, "widgets_list_light");
+        }
+    }
+}
+
+test "golden: a command palette filtering, dark and light" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const items = [_]PaletteItem{
+        .{ .label = "open_file", .detail = "Ctrl+O" },
+        .{ .label = "save", .detail = "Ctrl+S" },
+        .{ .label = "find_next", .detail = "F3" },
+        .{ .label = "proof" },
+    };
+    for ([_]@import("../core/theme.zig").Theme{ .dark, .light }, 0..) |theme, k| {
+        t.ui.theme = theme;
+        var open = true;
+        var query: std.ArrayList(u8) = .empty;
+        defer query.deinit(std.testing.allocator);
+        // Open, then type: the field focused, two matches, the first selected.
+        for (0..3) |n| {
+            if (n == 1) t_ui.typeText(&t.ui, "of");
+            var f = try t.frame(360, 160, 1);
+            _ = try palette(&f, @src(), &open, std.testing.allocator, &query, &items, .{ .placeholder = "Run a command" });
+            if (n < 2) {
+                try f.end();
+                continue;
+            }
+            const b = try t.render(&f);
+            defer std.testing.allocator.free(b.pixels);
+            if (k == 0) try golden.expectMatches(b, "widgets_palette_dark") else try golden.expectMatches(b, "widgets_palette_light");
         }
     }
 }

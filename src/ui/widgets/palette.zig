@@ -1,0 +1,328 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A command palette: a field over a list, in a popup at the top of the
+//! window. What's typed filters the items by fuzzy match (`fuzzy.zig`),
+//! best first, the matched letters in the accent color.
+//!
+//!     if (try zui.widgets.palette(f, @src(), &app.palette_open, gpa, &app.query, items, .{})) |i| app.run(items[i]);
+//!
+//! Opening it focuses the field (and clears it); closing it gives the
+//! focus back to what had it. Up and Down (Page Up, Page Down) move
+//! through the matches while typing; Enter or a click chooses one and
+//! closes the palette; Escape or a click outside closes it.
+//!
+//! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/combobox/ (a combobox
+//! with a listbox popup, always expanded)
+
+const std = @import("std");
+const Ui = @import("../core/Ui.zig");
+const Id = @import("../core/id.zig").Id;
+const Store = @import("../core/store.zig").Store;
+const Rect = @import("../render/DrawList.zig").Rect;
+const fuzzy = @import("../text/fuzzy.zig");
+const zui_utf8 = @import("../text/utf8.zig");
+const measure = @import("../text/measure.zig");
+const text_run = @import("../text/run.zig");
+const common = @import("common.zig");
+const label = @import("label.zig");
+const list = @import("list.zig");
+const popup = @import("popup.zig");
+const text_input = @import("text_input.zig");
+
+/// One thing to choose.
+pub const Item = struct {
+    /// What's matched and shown.
+    label: []const u8,
+    /// Shown muted after the label (a shortcut, a description).
+    detail: []const u8 = "",
+};
+
+pub const Options = struct {
+    /// Tells apart palettes built by the same call (in a loop).
+    key: u64 = 0,
+    /// What it chooses, for the semantic tree.
+    label: []const u8 = "Command palette",
+    /// Shown in the empty field.
+    placeholder: []const u8 = "",
+    /// Width in logical pixels (narrowed to fit the window).
+    width: f32 = 560,
+    /// Most matches shown at once; the rest scroll.
+    rows: usize = 10,
+};
+
+/// Builds the palette while `open.*`; the index in `items` of the item
+/// chosen this frame (the palette then closes). `query` is the field's
+/// text, allocated with `gpa`.
+pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, gpa: std.mem.Allocator, query: *std.ArrayList(u8), items: []const Item, opts: Options) !?usize {
+    const id = f.id(src, opts.key);
+    const st = try f.state(State, id);
+    if (!open.*) {
+        st.close(f);
+        return null;
+    }
+    if (!st.open) {
+        st.* = .{ .open = true, .focus_before = f.input.?.focused };
+        query.clearRetainingCapacity();
+    }
+    try f.pushId(id);
+    defer f.popId();
+    const field_id = Id.of(id, field_src, 0); // fieldId
+    if (st.focus_field) {
+        f.focus(field_id);
+        st.focus_field = false;
+    }
+
+    const s = f.scale;
+    const gap = @round(f.theme.spacing.sm * s);
+    const pad = gap; // the popup's own padding, beginPopup's
+    const field_h = common.controlHeight(f);
+    const row_h = field_h;
+    // Sized for the matches before this frame's typing (the field reads
+    // it inside the popup); filtered again after, the list scrolls if
+    // more match, and the popup fits them the next frame.
+    var matches = try filter(f.arena, query.items, items);
+    const shown_rows = @max(1, @min(opts.rows, matches.len));
+    const w = @min(opts.width * s, @max(0, f.width - 4 * gap));
+    const h = 2 * pad + field_h + gap + @as(f32, @floatFromInt(shown_rows)) * row_h;
+    const anchor: Rect = .{ .x = @round((f.width - w) / 2), .y = @round(f.height / 8), .w = w, .h = 0 };
+    const in = try popup.beginPopup(f, @src(), open, anchor, w, h, .{ .label = opts.label }) orelse {
+        st.close(f);
+        return null;
+    };
+
+    // Up, Down and the pages typed in the field move the selection.
+    var move: isize = 0;
+    var enter = false;
+    const page: isize = @intCast(@max(1, opts.rows));
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and n < f.targets.len and f.targets[n] == field_id) {
+        const m = e.key.mods;
+        if (m.ctrl or m.alt or m.super) continue;
+        switch (e.key.key) {
+            .down => move += 1,
+            .up => move -= 1,
+            .page_down => move += page,
+            .page_up => move -= page,
+            .enter => enter = !e.key.repeat,
+            else => {},
+        }
+    };
+    const before = query.items.len;
+    const before_hash = std.hash.Wyhash.hash(0, query.items);
+    _ = try text_input.textInput(f, field_src, .{ .x = in.x, .y = in.y, .w = in.w, .h = field_h }, gpa, query, .{ .placeholder = opts.placeholder, .label = opts.label });
+    if (query.items.len != before or std.hash.Wyhash.hash(0, query.items) != before_hash) {
+        st.selected = 0;
+        matches = try filter(f.arena, query.items, items);
+    }
+    if (matches.len > 0) {
+        const last: isize = @intCast(matches.len - 1);
+        st.selected = @intCast(std.math.clamp(@as(isize, @intCast(@min(st.selected, matches.len - 1))) + move, 0, last));
+    } else st.selected = 0;
+
+    var chosen: ?usize = null;
+    if (enter and matches.len > 0) chosen = matches[st.selected];
+
+    const list_rect: Rect = .{ .x = in.x, .y = in.y + field_h + gap, .w = in.w, .h = @max(0, in.y + in.h - (in.y + field_h + gap)) };
+    var sel = st.selected;
+    var l = try list.beginList(f, @src(), list_rect, matches.len, &sel, .{ .label = opts.label, .row_h = row_h / s });
+    const c = f.theme.colors;
+    const pad_x = @round(f.theme.spacing.md * s);
+    while (try l.next()) |row| {
+        const item = items[matches[row.index]];
+        const r: Rect = .{ .x = row.rect.x + pad_x, .y = row.rect.y, .w = @max(0, row.rect.w - 2 * pad_x), .h = row.rect.h };
+        const at = try fuzzy.positions(f.arena, query.items, item.label) orelse &.{};
+        const lit = try f.arena.alloc(text_run.Colored, at.len);
+        for (at, lit) |b, *h_| h_.* = .{ .start = @intCast(b), .end = @intCast(b + zui_utf8.decode(item.label[b..]).len), .color = c.accent };
+        if (item.detail.len > 0) {
+            const dw = @min(r.w / 2, @ceil(measure.width(f.faces, item.detail, f.theme.text.small * s)));
+            try label.label(f, .{ .x = r.x, .y = r.y, .w = @max(0, r.w - dw - pad_x), .h = r.h }, item.label, .{ .highlight = lit });
+            try label.draw(f, .{ .x = r.x + r.w - dw, .y = r.y, .w = dw, .h = r.h }, item.detail, .{ .size = f.theme.text.small, .color = c.text_muted, .@"align" = .end });
+        } else try label.label(f, r, item.label, .{ .highlight = lit });
+    }
+    if (matches.len == 0) try label.draw(f, .{ .x = list_rect.x + pad_x, .y = list_rect.y, .w = @max(0, list_rect.w - 2 * pad_x), .h = row_h }, "No matches", .{ .color = c.text_muted });
+    const res = try l.end();
+    if (matches.len > 0) {
+        st.selected = sel;
+        // A press on a row: that's the choice.
+        if (res.pressed) |k| chosen = matches[k];
+        if (res.activated) |k| chosen = matches[k];
+    }
+    try popup.endPopup(f);
+
+    if (chosen != null) {
+        open.* = false;
+        st.close(f);
+    }
+    return chosen;
+}
+
+/// The ID of the field of the palette built by `src` and `key`: to send
+/// it what's typed right after the shortcut that opens it
+/// (`Frame.focusAfter`).
+pub fn fieldId(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, key: u64) Id {
+    return .of(f.id(src, key), field_src, 0);
+}
+
+/// The field's place in the source, for its ID (`f.id(field_src, 0)`).
+const field_src = fieldSrc();
+
+fn fieldSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+/// Widget state.
+const State = struct {
+    open: bool = false,
+    /// The field takes focus next frame (it registers this one).
+    focus_field: bool = true,
+    /// What had the focus before opening, given back on closing.
+    focus_before: Id = .none,
+    /// The selected match, as an index into the matches.
+    selected: usize = 0,
+
+    fn close(st: *State, f: *Ui.Frame) void {
+        if (!st.open) return;
+        f.focus(st.focus_before);
+        st.* = .{};
+    }
+};
+
+/// The indices of the items `query` matches, best first (ties in the
+/// items' order); in `arena`.
+fn filter(arena: std.mem.Allocator, query: []const u8, items: []const Item) error{OutOfMemory}![]usize {
+    const Scored = struct { index: usize, score: f32 };
+    var scored: std.ArrayList(Scored) = .empty;
+    for (items, 0..) |item, k| if (fuzzy.score(query, item.label)) |sc| try scored.append(arena, .{ .index = k, .score = sc });
+    std.sort.pdq(Scored, scored.items, {}, struct {
+        fn better(_: void, a: Scored, b: Scored) bool {
+            return if (a.score != b.score) a.score > b.score else a.index < b.index;
+        }
+    }.better);
+    const out = try arena.alloc(usize, scored.items.len);
+    for (scored.items, out) |sc, *o| o.* = sc.index;
+    return out;
+}
+
+const testing = std.testing;
+const t_ui = @import("test_ui.zig");
+
+const commands = [_]Item{
+    .{ .label = "save" },
+    .{ .label = "save_as" },
+    .{ .label = "open_file", .detail = "Ctrl+O" },
+    .{ .label = "find_next", .detail = "F3" },
+    .{ .label = "proof" },
+};
+
+const Fixture = struct {
+    t: t_ui.TestUi = undefined,
+    open: bool = true,
+    query: std.ArrayList(u8) = .empty,
+    chosen: ?usize = null,
+    /// The labels shown, in order, last frame.
+    shown: std.ArrayList([]const u8) = .empty,
+    bounds: std.ArrayList(Rect) = .empty,
+
+    fn init(x: *Fixture) !void {
+        x.* = .{};
+        try x.t.init();
+    }
+
+    fn deinit(x: *Fixture) void {
+        x.query.deinit(testing.allocator);
+        x.shown.deinit(testing.allocator);
+        x.bounds.deinit(testing.allocator);
+        x.t.deinit();
+    }
+
+    fn frame(x: *Fixture) !void {
+        var f = try x.t.frame(800, 600, 1);
+        // Something focused before: the palette gives it back on close.
+        _ = try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 560, .w = 800, .h = 40 }, .{ .focus = true });
+        x.chosen = try palette(&f, @src(), &x.open, testing.allocator, &x.query, &commands, .{});
+        x.shown.clearRetainingCapacity();
+        x.bounds.clearRetainingCapacity();
+        for (f.semantics.nodes.items) |n| if (n.role == .label) {
+            for (commands) |c| if (std.mem.eql(u8, c.label, n.label)) {
+                try x.shown.append(testing.allocator, c.label);
+                try x.bounds.append(testing.allocator, n.bounds);
+            };
+        };
+        try f.end();
+    }
+};
+
+test "opened, it lists every item; typing filters and sorts them best first" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    try testing.expectEqual(commands.len, x.shown.items.len);
+    t_ui.typeText(&x.t.ui, "of");
+    try x.frame();
+    try testing.expectEqualStrings("of", x.query.items);
+    try testing.expectEqual(2, x.shown.items.len);
+    try testing.expectEqualStrings("open_file", x.shown.items[0]);
+    try testing.expectEqualStrings("proof", x.shown.items[1]);
+}
+
+test "Down then Enter chooses the second match, closes and gives focus back" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    // Focus on the widget behind first.
+    x.open = false;
+    t_ui.click(&x.t.ui, 10, 580);
+    try x.frame();
+    try x.frame();
+    const behind = x.t.ui.input.focused;
+    x.open = true;
+    try x.frame();
+    t_ui.typeText(&x.t.ui, "s");
+    try x.frame();
+    t_ui.key(&x.t.ui, .down);
+    t_ui.key(&x.t.ui, .enter);
+    try x.frame();
+    try testing.expectEqual(1, x.chosen.?); // save_as, after save
+    try testing.expect(!x.open);
+    try x.frame();
+    try testing.expectEqual(behind, x.t.ui.input.focused);
+}
+
+test "a click on a match chooses it; Escape closes without a choice" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    t_ui.typeText(&x.t.ui, "find");
+    try x.frame();
+    try testing.expectEqualStrings("find_next", x.shown.items[0]);
+    const row = x.bounds.items[0];
+    t_ui.click(&x.t.ui, row.x + 5, row.y + row.h / 2);
+    try x.frame();
+    try testing.expectEqual(3, x.chosen.?);
+    try testing.expect(!x.open);
+
+    x.open = true;
+    try x.frame();
+    try testing.expectEqualStrings("", x.query.items); // cleared on opening
+    t_ui.key(&x.t.ui, .escape);
+    try x.frame();
+    try testing.expectEqual(null, x.chosen);
+    try testing.expect(!x.open);
+}
+
+test "no matches: Enter chooses nothing" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    t_ui.typeText(&x.t.ui, "zzz");
+    try x.frame();
+    try testing.expectEqual(0, x.shown.items.len);
+    t_ui.key(&x.t.ui, .enter);
+    try x.frame();
+    try testing.expectEqual(null, x.chosen);
+    try testing.expect(x.open);
+}
