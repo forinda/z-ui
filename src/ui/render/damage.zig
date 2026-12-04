@@ -56,7 +56,8 @@ pub const Area = struct {
 
 /// A few areas, together what changed. Areas may overlap.
 pub const Region = struct {
-    areas: [max_areas]Area = undefined,
+    /// One spare: an area is added before the cheapest pair merges.
+    areas: [max_areas + 1]Area = undefined,
     len: usize = 0,
 
     /// Most areas kept: more cost a render pass and a request each.
@@ -73,20 +74,10 @@ pub const Region = struct {
     /// Adds `a` (nothing if empty), merging what's cheap to merge.
     pub fn add(r: *Region, a: Area) void {
         if (a.x0 >= a.x1 or a.y0 >= a.y1) return;
-        if (r.len == max_areas) {
-            // Room for one more while merging: fold the new one into the
-            // cheapest partner first.
-            var best: usize = 0;
-            for (r.slice(), 0..) |x, i| if (waste(x, a) < waste(r.areas[best], a)) {
-                best = i;
-            };
-            r.areas[best] = .join(r.areas[best], a);
-        } else {
-            r.areas[r.len] = a;
-            r.len += 1;
-        }
-        // Merge the cheapest pair while it's cheap; merging can make
-        // another pair cheap.
+        r.areas[r.len] = a;
+        r.len += 1;
+        // Merge the cheapest pair while it's cheap, or while over the
+        // cap; merging can make another pair cheap.
         while (r.len > 1) {
             var bi: usize = 0;
             var bj: usize = 1;
@@ -94,7 +85,7 @@ pub const Region = struct {
                 bi = i;
                 bj = j;
             };
-            if (waste(r.areas[bi], r.areas[bj]) > merge_waste) break;
+            if (waste(r.areas[bi], r.areas[bj]) > merge_waste and r.len <= max_areas) break;
             r.areas[bi] = .join(r.areas[bi], r.areas[bj]);
             r.areas[bj] = r.areas[r.len - 1];
             r.len -= 1;
@@ -475,4 +466,21 @@ test "areas that overlap or nearly touch merge; past the cap, the closest pairs 
         try testing.expect(covered);
     }
     try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 1010, .y1 = 1010 }, far.bounds().?);
+}
+
+test "past the cap, the cheapest pair merges, even one the new area isn't in" {
+    var r: Region = .{};
+    // Two close areas, two far ones: the cap is reached.
+    for ([_][2]i32{ .{ 0, 0 }, .{ 500, 0 }, .{ 0, 10000 }, .{ 10000, 0 } }) |at|
+        r.add(.{ .x0 = at[0], .y0 = at[1], .x1 = at[0] + 10, .y1 = at[1] + 10 });
+    try testing.expectEqual(4, r.len);
+    // A fifth, far from all: the two close ones merge, it stays apart.
+    r.add(.{ .x0 = 10000, .y0 = 10000, .x1 = 10010, .y1 = 10010 });
+    var found_new = false;
+    var found_pair = false;
+    for (r.slice()) |a| {
+        if (std.meta.eql(a, Area{ .x0 = 10000, .y0 = 10000, .x1 = 10010, .y1 = 10010 })) found_new = true;
+        if (std.meta.eql(a, Area{ .x0 = 0, .y0 = 0, .x1 = 510, .y1 = 10 })) found_pair = true;
+    }
+    try testing.expect(found_new and found_pair);
 }
