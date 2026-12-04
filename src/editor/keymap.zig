@@ -5,11 +5,32 @@
 //! Key bindings: key strokes, alone or in chords ("ctrl+k ctrl+c"), bound
 //! to actions. An action is an `Editor.Command` (the named commands every
 //! caller uses, the Design page) or something the app does around the editor
-//! (save, copy, cut, paste). `Keymap.press` follows a chord across key presses.
+//! (save, copy, cut, paste) or a setting (`set_option`). `Keymap.press`
+//! follows a chord across key presses.
+//!
+//! keymap.json in swala's config directory (#264) layers bindings over
+//! the defaults, lenient JSON (`jsonc.zig`):
+//!
+//! ```json
+//! {
+//!   "ctrl+d": { "add_cursor": {} },     // an editor command, as JSON
+//!   "ctrl+shift+s": "save",             // save, copy, cut, paste
+//!   "ctrl+k ctrl+l": { "set_option": { "name": "line_numbers", "value": false } },
+//!   "ctrl+y": null                      // unbind
+//! }
+//! ```
+//!
+//! It is untrusted input: bad keys, unknown commands and wrong arguments
+//! are reported by their keys and left out; a binding that can never run
+//! (`ctrl+k` with `ctrl+k ctrl+c` bound) is reported too.
 
 const std = @import("std");
 const zui = @import("zui");
 const Editor = @import("Editor.zig");
+const jsonc = @import("jsonc.zig");
+const Options = @import("config.zig").Options;
+
+const log = std.log.scoped(.swala);
 
 /// What a binding does.
 pub const Action = union(enum) {
@@ -23,6 +44,12 @@ pub const Action = union(enum) {
     cut,
     /// Insert the clipboard's text at each selection.
     paste,
+    /// Set an option (`Options.set`).
+    option: struct { name: []const u8, value: std.json.Value },
+    /// Open the find bar, its query field focused.
+    open_find,
+    /// Open the find bar with its replacement field.
+    open_replace,
 };
 
 /// One key with the modifiers held, as bound. Caps Lock and Num Lock
@@ -90,6 +117,11 @@ fn sameName(field: []const u8, name: []const u8) bool {
 /// Key bindings, and the chord being typed.
 pub const Keymap = struct {
     gpa: std.mem.Allocator,
+    /// Holds the text of bindings read from keymap.json.
+    arena: std.heap.ArenaAllocator,
+    /// False when keymap.json was there but couldn't be read as bindings
+    /// (not JSON, not an object, unreadable): a reload keeps the keys in use.
+    usable: bool = true,
     bindings: std.ArrayList(Binding) = .empty,
     /// Strokes of a chord typed so far.
     pending: Strokes = .{},
@@ -115,12 +147,144 @@ pub const Keymap = struct {
     };
 
     pub fn init(gpa: std.mem.Allocator) Keymap {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .arena = .init(gpa) };
     }
 
     pub fn deinit(km: *Keymap) void {
         km.bindings.deinit(km.gpa);
+        km.arena.deinit();
         km.* = undefined;
+    }
+
+    /// The file's name in the config directory.
+    pub const file_name = "keymap.json";
+
+    /// The defaults with keymap.json in `dir` over them (none, or no
+    /// `dir`: the defaults).
+    pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: ?std.Io.Dir) error{OutOfMemory}!Keymap {
+        var km: Keymap = try .default(gpa);
+        errdefer km.deinit();
+        const d = dir orelse return km;
+        const text = d.readFileAlloc(io, file_name, gpa, .limited(1 << 20)) catch |e| switch (e) {
+            error.FileNotFound => return km,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                log.warn("{s}: {t}; using the default keys", .{ file_name, e });
+                km.usable = false;
+                return km;
+            },
+        };
+        defer gpa.free(text);
+        _ = try km.apply(text, file_name);
+        return km;
+    }
+
+    /// Layers keymap.json's `text` (from `file`, for messages) over the
+    /// bindings; returns how many problems were reported (and left out).
+    pub fn apply(km: *Keymap, text: []const u8, file: []const u8) error{OutOfMemory}!usize {
+        const a = km.arena.allocator();
+        var place: jsonc.Place = undefined;
+        const root = jsonc.parse(a, text, &place) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SyntaxError => {
+                log.warn("{s}:{d}:{d}: not JSON; using the default keys", .{ file, place.line, place.column });
+                km.usable = false;
+                return 1;
+            },
+        };
+        if (root != .object) {
+            log.warn("{s}: not a JSON object of keys to commands; using the default keys", .{file});
+            km.usable = false;
+            return 1;
+        }
+        var problems: usize = 0;
+        // The file's bindings, once each however their keys are spelled.
+        const Mine = struct { keys: []const u8, strokes: Strokes };
+        var mine: std.ArrayList(Mine) = .empty;
+        var it = root.object.iterator();
+        while (it.next()) |e| {
+            const keys = e.key_ptr.*;
+            const strokes = parseKeys(keys) catch {
+                log.warn("{s}: \"{s}\": not keys swala knows (\"ctrl+shift+z\", \"ctrl+k ctrl+c\"); left out", .{ file, keys });
+                problems += 1;
+                continue;
+            };
+            for (mine.items, 0..) |m, i| if (sameStrokes(m.strokes.slice(), strokes.slice())) {
+                _ = mine.orderedRemove(i);
+                break;
+            };
+            if (e.value_ptr.* == .null) {
+                km.unbind(keys) catch unreachable; // parsed above
+                continue;
+            }
+            const action = actionOf(a, e.value_ptr.*) catch |err| {
+                log.warn("{s}: \"{s}\": {s}; left out", .{ file, keys, switch (err) {
+                    error.UnknownCommand => "not a command swala knows",
+                    error.BadArguments => "wrong arguments for its command",
+                    error.UnknownOption => "set_option: not an option (tab_width, line_numbers) or not a value it takes",
+                } });
+                problems += 1;
+                continue;
+            };
+            km.bind(keys, action) catch |err| switch (err) {
+                error.InvalidBinding => unreachable, // parsed above
+                else => |x| return x,
+            };
+            try mine.append(a, .{ .keys = keys, .strokes = strokes });
+        }
+        // A binding that's the start of a longer one never runs (it stays
+        // bound, harmless).
+        for (mine.items) |m| for (km.bindings.items) |b| {
+            const bs = b.strokes.slice();
+            const ms = m.strokes.slice();
+            if (ms.len == bs.len) continue;
+            const short, const long = if (ms.len < bs.len) .{ ms, bs } else .{ bs, ms };
+            if (!sameStrokes(long[0..short.len], short)) continue;
+            if (ms.len < bs.len) {
+                log.warn("{s}: \"{s}\" never runs: a longer binding starts with it", .{ file, m.keys });
+            } else {
+                // Each pair once: from its shorter side when both are the file's.
+                const theirs = for (mine.items) |x| {
+                    if (sameStrokes(x.strokes.slice(), bs)) break true;
+                } else false;
+                if (theirs) continue;
+                log.warn("{s}: \"{s}\" stops the default binding of its first {d} key(s) from running", .{ file, m.keys, bs.len });
+            }
+            problems += 1;
+        };
+        return problems;
+    }
+
+    /// The action `v` names: "save", "copy", "cut", "paste", or a
+    /// command as JSON (`{"insert": {"text": "x"}}`, `{"set_option": ...}`).
+    fn actionOf(a: std.mem.Allocator, v: std.json.Value) error{ UnknownCommand, BadArguments, UnknownOption }!Action {
+        switch (v) {
+            .string => |name| {
+                inline for (.{ "save", "copy", "cut", "paste", "open_find", "open_replace" }) |n| if (std.mem.eql(u8, name, n)) return @field(Action, n);
+                return error.UnknownCommand;
+            },
+            .object => |o| {
+                if (o.count() != 1) return error.UnknownCommand;
+                const name = o.keys()[0];
+                const args = o.values()[0];
+                if (std.mem.eql(u8, name, "set_option")) {
+                    if (args != .object or args.object.count() != 2) return error.BadArguments;
+                    const n = args.object.get("name") orelse return error.BadArguments;
+                    const to = args.object.get("value") orelse return error.BadArguments;
+                    if (n != .string) return error.BadArguments;
+                    var scratch: Options = .{};
+                    scratch.set(n.string, to) catch return error.UnknownOption;
+                    return .{ .option = .{ .name = n.string, .value = to } };
+                }
+                const known = for (std.meta.fieldNames(Editor.Command)) |f| {
+                    if (std.mem.eql(u8, f, name)) break true;
+                } else false;
+                if (!known) return error.UnknownCommand;
+                const cmd = Editor.commandFrom(a, v) catch return error.BadArguments;
+                return .{ .command = cmd };
+            },
+            else => return error.UnknownCommand,
+        }
     }
 
     /// Binds `keys` ("ctrl+z", or a chord "ctrl+k ctrl+c") to `action`,
@@ -192,8 +356,7 @@ pub const Keymap = struct {
         return .{ .action = a };
     }
 
-    /// The bindings swala starts with.
-    // ponytail: no settings file yet to change them from.
+    /// The bindings swala starts with (keymap.json changes them).
     pub fn default(gpa: std.mem.Allocator) error{OutOfMemory}!Keymap {
         var km: Keymap = .init(gpa);
         errdefer km.deinit();
@@ -229,6 +392,11 @@ pub const Keymap = struct {
             .{ "ctrl+alt+up", .{ .command = .{ .add_cursor = .{ .up = true } } } },
             .{ "ctrl+alt+down", .{ .command = .{ .add_cursor = .{} } } },
             .{ "ctrl+s", .save },
+            .{ "ctrl+f", .open_find },
+            .{ "ctrl+h", .open_replace },
+            .{ "f3", .{ .command = .{ .find_next = .{} } } },
+            .{ "shift+f3", .{ .command = .{ .find_previous = .{} } } },
+            .{ "ctrl+shift+l", .{ .command = .{ .select_all_matches = .{} } } },
             .{ "ctrl+c", .copy },
             .{ "ctrl+insert", .copy },
             .{ "ctrl+x", .cut },
@@ -395,4 +563,98 @@ test "defaults: Shift+Tab, Ctrl+Backspace and Ctrl+Delete do what their plain ke
     try testing.expectEqualStrings("\t", km.press(stroke(.tab, .{ .shift = true })).action.command.insert.text);
     try testing.expectEqual(Keymap.Result{ .action = .{ .command = .{ .delete = .{} } } }, km.press(stroke(.backspace, .{ .ctrl = true })));
     try testing.expectEqual(Keymap.Result{ .action = .{ .command = .{ .delete = .{ .forward = true } } } }, km.press(stroke(.delete, .{ .ctrl = true })));
+}
+
+test "keymap.json layers over the defaults: add, override, unbind" {
+    var km: Keymap = try .default(testing.allocator);
+    defer km.deinit();
+    const text =
+        \\{
+        \\  // an editor command, with its arguments
+        \\  "ctrl+d": { "add_cursor": {} },
+        \\  "ctrl+shift+s": "save",
+        \\  "ctrl+k ctrl+l": { "set_option": { "name": "line_numbers", "value": false } },
+        \\  "alt+t": { "insert": { "text": "TODO" } },
+        \\  "ctrl+s": "copy", // overrides save
+        \\  "ctrl+y": null,   // unbinds redo
+        \\}
+    ;
+    try testing.expectEqual(0, try km.apply(text, "keymap.json"));
+    try testing.expectEqual(Keymap.Result{ .action = .{ .command = .{ .add_cursor = .{} } } }, km.press(stroke(.d, .{ .ctrl = true })));
+    try testing.expectEqual(Keymap.Result{ .action = .save }, km.press(stroke(.s, .{ .ctrl = true, .shift = true })));
+    try testing.expectEqual(Keymap.Result{ .action = .copy }, km.press(stroke(.s, .{ .ctrl = true })));
+    try testing.expectEqual(Keymap.Result.none, km.press(stroke(.y, .{ .ctrl = true })));
+    try testing.expectEqual(Keymap.Result.pending, km.press(stroke(.k, .{ .ctrl = true })));
+    const opt = km.press(stroke(.l, .{ .ctrl = true })).action.option;
+    try testing.expectEqualStrings("line_numbers", opt.name);
+    try testing.expectEqual(false, opt.value.bool);
+    const ins = km.press(stroke(.t, .{ .alt = true })).action.command.insert;
+    try testing.expectEqualStrings("TODO", ins.text);
+    // Defaults not named stay.
+    try testing.expectEqual(Keymap.Result{ .action = .{ .command = .{ .undo = .{} } } }, km.press(stroke(.z, .{ .ctrl = true })));
+}
+
+test "keymap.json: mistakes are reported and left out, the rest applies" {
+    var km: Keymap = try .default(testing.allocator);
+    defer km.deinit();
+    const text =
+        \\{
+        \\  "ctrl+bogus": "save",
+        \\  "ctrl+q": "launch_rockets",
+        \\  "ctrl+w": { "move": { "motion": "sideways" } },
+        \\  "ctrl+e": { "set_option": { "name": "colour", "value": 1 } },
+        \\  "ctrl+r": 42,
+        \\  "ctrl+t": { "undo": {}, "redo": {} },
+        \\  "ctrl+k": "save",
+        \\  "ctrl+k ctrl+c": "copy",
+        \\  "ctrl+u": "paste"
+        \\}
+    ;
+    // Six bad bindings, and ctrl+k shadowed by the chord after it.
+    try testing.expectEqual(7, try km.apply(text, "keymap.json"));
+    try testing.expectEqual(Keymap.Result{ .action = .paste }, km.press(stroke(.u, .{ .ctrl = true })));
+    try testing.expectEqual(Keymap.Result.none, km.press(stroke(.q, .{ .ctrl = true })));
+    // Not JSON, or not an object: nothing changes, one problem.
+    for ([_][]const u8{ "{ \"ctrl+u\": \"save\" \"x\": 1 }", "[]", "" }) |bad| {
+        try testing.expectEqual(1, try km.apply(bad, "keymap.json"));
+        try testing.expectEqual(Keymap.Result{ .action = .paste }, km.press(stroke(.u, .{ .ctrl = true })));
+    }
+}
+
+test "load: the defaults with keymap.json from the config directory over them" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var none = try Keymap.load(testing.allocator, testing.io, tmp.dir);
+    defer none.deinit();
+    try testing.expectEqual(Keymap.Result{ .action = .save }, none.press(stroke(.s, .{ .ctrl = true })));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = Keymap.file_name, .data = "{ \"ctrl+s\": null }" });
+    var km = try Keymap.load(testing.allocator, testing.io, tmp.dir);
+    defer km.deinit();
+    try testing.expectEqual(Keymap.Result.none, km.press(stroke(.s, .{ .ctrl = true })));
+}
+
+test "keymap.json: a float for a whole-number argument is a bad binding, not a crash" {
+    var km: Keymap = try .default(testing.allocator);
+    defer km.deinit();
+    try testing.expectEqual(1, try km.apply("{ \"ctrl+q\": { \"add_cursor_at\": { \"at\": 1.8446744073709552e19 } } }", "keymap.json"));
+}
+
+test "load says whether keymap.json was usable, so a reload keeps the keys in use" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = Keymap.file_name, .data = "{ \"ctrl+s\": " });
+    var km = try Keymap.load(testing.allocator, testing.io, tmp.dir);
+    defer km.deinit();
+    try testing.expect(!km.usable);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = Keymap.file_name, .data = "{ \"ctrl+s\": null, \"ctrl+bogus\": \"save\" }" });
+    var ok = try Keymap.load(testing.allocator, testing.io, tmp.dir);
+    defer ok.deinit();
+    try testing.expect(ok.usable); // a bad binding isn't the whole file
+}
+
+test "keymap.json: keys spelled two ways are one binding; set_option takes only name and value" {
+    var km: Keymap = try .default(testing.allocator);
+    defer km.deinit();
+    try testing.expectEqual(0, try km.apply("{ \"ctrl+k\": \"save\", \"Ctrl+K\": null }", "keymap.json"));
+    try testing.expectEqual(1, try km.apply("{ \"ctrl+j\": { \"set_option\": { \"name\": \"line_numbers\", \"value\": true, \"bogus\": 1 } } }", "keymap.json"));
 }
