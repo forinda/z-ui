@@ -193,7 +193,7 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (build_options.debug_server) debug.deinit();
     var app: App = .{ .gpa = gpa, .io = io, .view = &view, .config = &config, .dir = config_dir, .language = if (language) |l| l.names[0] else null };
-    app.apply();
+    try app.apply();
     const watch: ?*Watch = if (config_dir) |dir| try Watch.start(gpa, io, dir, configMod.file_name, 1000, .{ .ctx = &ui, .call = struct {
         fn call(ctx: *anyopaque) void {
             const u: *zui.Ui = @ptrCast(@alignCast(ctx));
@@ -218,10 +218,10 @@ const App = struct {
     watch: ?*Watch = null,
 
     /// Puts the config's options in the view.
-    fn apply(app: *App) void {
+    fn apply(app: *App) !void {
         var o = app.config.options;
         o.tab_width = app.config.tabWidthFor(app.language);
-        app.view.setOptions(o);
+        try app.view.setOptions(o);
     }
 
     fn build(app: *App, f: *zui.Ui.Frame) !void {
@@ -234,12 +234,17 @@ const App = struct {
     // ponytail: font and theme are set up once (glyph cache, highlight
     // styles resolved per theme); applying them live needs both rebuilt.
     fn reload(app: *App) !void {
-        const fresh = try configMod.Config.load(app.gpa, app.io, app.dir);
+        var fresh = try configMod.Config.load(app.gpa, app.io, app.dir);
+        if (!fresh.usable) {
+            fresh.deinit();
+            std.log.warn("{s}: keeping the settings in use", .{configMod.file_name});
+            return;
+        }
         if (!std.mem.eql(u8, fresh.font, app.config.font) or !std.mem.eql(u8, fresh.theme, app.config.theme))
             std.log.info("{s}: the font and theme change when swala starts again", .{configMod.file_name});
         app.config.deinit();
         app.config.* = fresh;
-        app.apply();
+        try app.apply();
         std.log.info("{s}: reloaded", .{configMod.file_name});
     }
 };
@@ -254,12 +259,35 @@ test "the app applies config.json's options for the document's language" {
     var config = try configMod.Config.parse(gpa, "{ \"tab_width\": 8, \"line_numbers\": false, \"languages\": { \"zig\": { \"tab_width\": 3 } } }", "config.json");
     defer config.deinit();
     var app: App = .{ .gpa = gpa, .io = std.testing.io, .view = &view, .config = &config, .dir = null, .language = "zig" };
-    app.apply();
+    try app.apply();
     try std.testing.expectEqual(configMod.Options{ .tab_width = 3, .line_numbers = false }, view.options);
     try std.testing.expectEqual(3, @import("lines.zig").tabWidth());
     app.language = null;
-    app.apply();
+    try app.apply();
     try std.testing.expectEqual(8, view.options.tab_width);
+}
+
+test "a reload of a broken config.json keeps the settings in use" {
+    const gpa = std.testing.allocator;
+    var editor = try @import("Editor.zig").init(gpa, "x");
+    defer editor.deinit();
+    var view = try View.init(gpa, &.{}, &editor);
+    defer view.deinit();
+    defer @import("lines.zig").setTabWidth(4);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = configMod.file_name, .data = "{ \"tab_width\": 3 }" });
+    var config = try configMod.Config.load(gpa, std.testing.io, tmp.dir);
+    defer config.deinit();
+    var app: App = .{ .gpa = gpa, .io = std.testing.io, .view = &view, .config = &config, .dir = tmp.dir, .language = null };
+    try app.apply();
+    // Saved half-written: the 3 stays.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = configMod.file_name, .data = "{ \"tab_width\": " });
+    try app.reload();
+    try std.testing.expectEqual(3, view.options.tab_width);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = configMod.file_name, .data = "{ \"tab_width\": 5 }" });
+    try app.reload();
+    try std.testing.expectEqual(5, view.options.tab_width);
 }
 
 /// Environment variable `name` as a whole number, else `default` (with

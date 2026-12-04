@@ -478,11 +478,11 @@ pub const View = struct {
         }
     }
 
-    /// Runs `cmd` as the local user. An undo or redo over text someone
-    /// else changed since is dropped (and logged).
     /// Runs a command given as JSON, `{"name": {arguments}}`: the view's
     /// own (`set_option`: `{"name": "tab_width", "value": 2}`), else the
     /// editor's (`Editor.runJson`), as the local author.
+    // ponytail: no caller outside tests yet: keymap.json bindings (#264)
+    // and `swala --remote` (#265) are where commands come in from.
     pub fn runJson(v: *View, json: []const u8) (Editor.Error || error{InvalidCommand})!void {
         var arena: std.heap.ArenaAllocator = .init(v.editor.gpa);
         defer arena.deinit();
@@ -497,7 +497,7 @@ pub const View = struct {
             if (name != .string) return error.InvalidCommand;
             var o = v.options;
             o.set(name.string, to) catch return error.InvalidCommand;
-            v.setOptions(o);
+            try v.setOptions(o);
             return;
         };
         v.trailing = null;
@@ -505,11 +505,17 @@ pub const View = struct {
     }
 
     /// Uses `o` from the next frame.
-    pub fn setOptions(v: *View, o: config.Options) void {
+    pub fn setOptions(v: *View, o: config.Options) error{OutOfMemory}!void {
+        const tab_changed = o.tab_width != lines.tabWidth();
         v.options = o;
         lines.setTabWidth(o.tab_width);
+        // Columns of tabbed lines moved: measure again (as `init`).
+        const text = &v.editor.buffer.text;
+        if (tab_changed and text.len() <= measured) v.widest = try lines.widest(v.editor.gpa, text);
     }
 
+    /// Runs `cmd` as the local user. An undo or redo over text someone
+    /// else changed since is dropped (and logged).
     fn run(v: *View, cmd: Editor.Command) !void {
         v.trailing = null;
         v.editor.run(Buffer.local, cmd) catch |err| switch (err) {
@@ -1131,6 +1137,10 @@ test "set_option changes the view: no line numbers hides the gutter, the tab wid
     try view.runJson("{\"set_option\": {\"name\": \"line_numbers\", \"value\": false}}");
     try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
     try std.testing.expectEqual(2, lines.tabWidth());
+    // The scroll range follows a wider tab.
+    try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 16}}");
+    try std.testing.expectEqual(17, view.widest);
+    try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
     try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 99}}"));
     try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {\"name\": \"nope\", \"value\": 1}}"));
     try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {}}"));

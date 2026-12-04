@@ -24,7 +24,8 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, place: *Place) Error!st
     defer scanner.deinit();
     var diagnostics: std.json.Diagnostics = .{};
     scanner.enableDiagnostics(&diagnostics);
-    return std.json.parseFromTokenSourceLeaky(std.json.Value, arena, &scanner, .{}) catch |e| switch (e) {
+    // A key given twice: the last wins, as in other editors' settings.
+    return std.json.parseFromTokenSourceLeaky(std.json.Value, arena, &scanner, .{ .duplicate_field_behavior = .use_last }) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => {
             place.* = .{ .line = diagnostics.getLine(), .column = diagnostics.getColumn() };

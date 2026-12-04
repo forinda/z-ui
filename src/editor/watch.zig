@@ -5,7 +5,8 @@
 //! Watching a settings file (config.json, keymap.json) for changes: a
 //! thread looks at its modification time every `interval_ms` and, when
 //! it moved (or the file came or went), raises a flag and calls `done`
-//! (`Ui.wake`); the frame loop `take`s the flag and reloads.
+//! (`Ui.wake`); the frame loop `take`s the flag and reloads. The
+//! directory must be there when the watch starts.
 // ponytail: polling, not inotify: a stat a second costs nothing, and
 // works on every system and file system; inotify (or kqueue) when
 // several files, or quicker reloads, need it.
@@ -89,6 +90,7 @@ test "a change to the file raises the flag and calls done; stop is quick" {
     };
     var count: Count = .{};
     const w = try Watch.start(testing.allocator, testing.io, tmp.dir, "config.json", 5, .{ .ctx = &count, .call = Count.call });
+    defer w.stop(testing.allocator);
     try testing.expect(!w.take());
     // A new modification time (set, as file systems' clocks can be coarse).
     var f = try tmp.dir.openFile(testing.io, "config.json", .{ .mode = .read_write });
@@ -112,5 +114,4 @@ test "a change to the file raises the flag and calls done; stop is quick" {
     const t0: Io.Timestamp = .now(testing.io, .awake);
     slow.stop(testing.allocator);
     try testing.expect(t0.durationTo(.now(testing.io, .awake)).toNanoseconds() < std.time.ns_per_s);
-    w.stop(testing.allocator);
 }

@@ -20,8 +20,9 @@
 //! The file is untrusted input: a syntax error is reported by line and
 //! column and the defaults are used; a wrong value is reported by its
 //! place (`languages.markdown.tab_width`) and its default kept.
-//! `tab_width` and `line_numbers` are `Options`, which the `set_option`
-//! command changes while swala runs.
+//! `tab_width` and `line_numbers` are `Options`, which can also change
+//! while swala runs: the file is watched and reloaded, and the view's
+//! `set_option` command sets one.
 
 const std = @import("std");
 const Io = std.Io;
@@ -62,7 +63,7 @@ pub const Options = struct {
 pub const Language = struct { name: []const u8, tab_width: ?u8 = null };
 
 /// Files named `pattern` (an extension with its dot, else a whole file
-/// name) are in `language`.
+/// name; `.eslintrc` is both) are in `language`.
 pub const FileType = struct { pattern: []const u8, language: []const u8 };
 
 pub const Config = struct {
@@ -75,6 +76,9 @@ pub const Config = struct {
     options: Options = .{},
     languages: []const Language = &.{},
     file_types: []const FileType = &.{},
+    /// False when the file was there but couldn't be read as settings
+    /// (not JSON, not an object, unreadable): a reload keeps what's in use.
+    usable: bool = true,
 
     pub fn deinit(c: *Config) void {
         if (c.arena) |*a| a.deinit();
@@ -92,11 +96,13 @@ pub const Config = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.SyntaxError => {
                 log.warn("{s}:{d}:{d}: not JSON; using the defaults", .{ file, place.line, place.column });
+                c.usable = false;
                 return c;
             },
         };
         if (root != .object) {
             log.warn("{s}: not a JSON object; using the defaults", .{file});
+            c.usable = false;
             return c;
         }
         var it = root.object.iterator();
@@ -180,11 +186,11 @@ pub const Config = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => {
                 log.warn("{s}: over {d} bytes; using the defaults", .{ file_name, max_size });
-                return .{};
+                return .{ .usable = false };
             },
             else => {
                 log.warn("{s}: {t}; using the defaults", .{ file_name, e });
-                return .{};
+                return .{ .usable = false };
             },
         };
         defer gpa.free(text);
@@ -205,7 +211,7 @@ pub const Config = struct {
         const base = std.fs.path.basename(path);
         for (c.file_types) |t| {
             const hit = if (t.pattern[0] == '.')
-                base.len > t.pattern.len and std.ascii.endsWithIgnoreCase(base, t.pattern)
+                std.ascii.endsWithIgnoreCase(base, t.pattern)
             else
                 std.mem.eql(u8, base, t.pattern);
             if (hit) return languages.byName(t.language);
@@ -319,4 +325,26 @@ test "load reads config.json from the config directory" {
     try testing.expectEqualStrings("/c/swala", configDir(&buf, "/c", "/home/u").?);
     try testing.expectEqualStrings("/home/u/.config/swala", configDir(&buf, null, "/home/u").?);
     try testing.expectEqual(null, configDir(&buf, null, null));
+}
+
+test "a file that can't be read as settings says so, so a reload keeps what's in use" {
+    var bad = try Config.parse(testing.allocator, "{ \"tab_width\": 2,, }", "config.json");
+    defer bad.deinit();
+    try testing.expect(!bad.usable);
+    var good = try Config.parse(testing.allocator, "{ \"tab_width\": 2, \"oops\": 1 }", "config.json");
+    defer good.deinit();
+    try testing.expect(good.usable); // a wrong key isn't the whole file
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var none = try Config.load(testing.allocator, testing.io, tmp.dir);
+    defer none.deinit();
+    try testing.expect(none.usable); // no file: the defaults, on purpose
+}
+
+test "file types: a dotfile pattern also matches the file of that name; duplicate keys: the last wins" {
+    var c = try Config.parse(testing.allocator, "{ \"file_types\": { \".eslintrc\": \"json\" }, \"tab_width\": 2, \"tab_width\": 6 }", "config.json");
+    defer c.deinit();
+    try testing.expectEqual(&languages.json, c.languageFor("/p/.eslintrc").?);
+    try testing.expectEqual(&languages.json, c.languageFor("/p/x.eslintrc").?);
+    try testing.expectEqual(6, c.options.tab_width);
 }
