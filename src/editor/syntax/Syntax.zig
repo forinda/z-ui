@@ -39,8 +39,13 @@ parser: ts.Parser,
 tree: ts.Tree,
 /// The text `tree` is the tree of.
 text: Rope,
-/// How many of the buffer's ops `tree` reflects.
+/// How many of the buffer's ops `text` reflects.
 seen: usize,
+/// `tree` isn't the tree of `text`: the text grew past `limit`.
+stale: bool = false,
+/// The longest text parsed: what tree-sitter's 32-bit offsets reach.
+/// Lowered by tests only.
+limit: usize = std.math.maxInt(u32),
 
 /// Parses `buffer` as it is now.
 pub fn init(language: ts.Language, buffer: *const Buffer) (error{IncompatibleLanguage} || ts.Parser.Error)!Syntax {
@@ -61,12 +66,45 @@ pub fn deinit(s: *Syntax) void {
 
 /// Brings the tree up to date with `buffer`'s ops since the last update
 /// and returns the byte ranges of the new text whose highlights may
-/// differ (sorted, merged; owned by the caller, freed with `gpa`). On an
-/// error the tree is as it was, and the next update tries again.
+/// differ (sorted, merged; owned by the caller, freed with `gpa`).
+///
+/// Text past `limit` (4 GiB) can't be parsed: an op that takes the text
+/// past it, even midway, can't be told to the tree, so the whole text is
+/// parsed again (reported as one range). When even that is too big, the
+/// tree stays the last one that fit, `error.TooBig` is returned, and
+/// every update parses the whole text until it fits again. On other
+/// errors the tree is as it was and the next update tries again.
 pub fn update(s: *Syntax, gpa: std.mem.Allocator, buffer: *const Buffer) (error{OutOfMemory} || ts.Parser.Error)![]ts.Range {
-    const ops = buffer.log.items[s.seen..];
-    if (ops.len == 0) return &.{};
+    if (s.seen == buffer.log.items.len and !s.stale) return &.{};
+    var now = buffer.snapshot();
+    defer now.deinit(); // swapped with the old text on success
+    if (!s.stale) {
+        if (try s.incremental(gpa, buffer, &now)) |out| return out;
+    }
 
+    if (now.len() > s.limit) {
+        // The text is taken so `seen` can move on; the tree is stale.
+        std.mem.swap(Rope, &s.text, &now);
+        s.seen = buffer.log.items.len;
+        s.stale = true;
+        return error.TooBig;
+    }
+    var tree = try s.parser.parse(&now, null);
+    errdefer tree.deinit();
+    const out = try gpa.dupe(ts.Range, &.{.{ .start = 0, .end = now.len() }});
+    s.tree.deinit();
+    s.tree = tree;
+    std.mem.swap(Rope, &s.text, &now);
+    s.seen = buffer.log.items.len;
+    s.stale = false;
+    return out;
+}
+
+/// The ops since the last update told to a copy of the tree, a reparse
+/// with it, and what changed; null when an op passes `limit` and the
+/// tree can't be edited through it.
+fn incremental(s: *Syntax, gpa: std.mem.Allocator, buffer: *const Buffer, now: *Rope) (error{OutOfMemory} || ts.Parser.Error)!?[]ts.Range {
+    const ops = buffer.log.items[s.seen..];
     // The edits, on a copy of the tree: the old one stays whole until
     // the reparse is in.
     var edited = s.tree.copy();
@@ -76,6 +114,8 @@ pub fn update(s: *Syntax, gpa: std.mem.Allocator, buffer: *const Buffer) (error{
     var text = s.text.clone();
     defer text.deinit();
     for (ops) |op| {
+        const longest = @max(op.at + op.removed.len, op.at + op.inserted.len, text.len() - op.removed.len + op.inserted.len);
+        if (longest > s.limit) return null;
         edited.edit(editOf(&text, op));
         // Spans edited before move with this op; this op's is new.
         for (dirty.items) |*r| r.* = moved(r.*, op);
@@ -85,18 +125,15 @@ pub fn update(s: *Syntax, gpa: std.mem.Allocator, buffer: *const Buffer) (error{
         text = next;
     }
 
-    var now = buffer.snapshot();
-    errdefer now.deinit();
     std.debug.assert(now.len() == text.len());
-    var tree = try s.parser.parse(&now, &edited);
+    var tree = try s.parser.parse(now, &edited);
     errdefer tree.deinit();
     try ts.Tree.changedRanges(&edited, &tree, gpa, &dirty);
     const out = try merge(gpa, dirty.items);
 
     s.tree.deinit();
     s.tree = tree;
-    s.text.deinit();
-    s.text = now;
+    std.mem.swap(Rope, &s.text, now);
     s.seen = buffer.log.items.len;
     return out;
 }
@@ -255,7 +292,7 @@ test "undo and redo go through the same path" {
     try testing.expectEqual(@as(usize, 2), s.tree.root().namedChild(0).?.namedChildCount());
 }
 
-test "nodes reused after an edit get rows and columns from the line index" {
+test "after edits across lines the tree matches a fresh parse, rows and columns included" {
     const gpa = testing.allocator;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
@@ -276,6 +313,53 @@ test "nodes reused after an edit get rows and columns from the line index" {
     try expectFresh(gpa, &s);
     try b.edit(Buffer.local, &.{.{ .from = 100, .to = 100, .text = "\n    " }});
     gpa.free(try s.update(gpa, &b));
+    try expectFresh(gpa, &s);
+}
+
+test "an op becomes an edit with points from the line index" {
+    var text = try Rope.init(testing.allocator, "ab\ncd\n");
+    defer text.deinit();
+    // "d\n" at 4 (row 1, column 1) becomes three lines.
+    const e = editOf(&text, .{ .id = .{ .replica = 1, .clock = 1 }, .author = 0, .group = 0, .at = 4, .removed = "d\n", .inserted = "x\ny\nzz" });
+    try testing.expectEqual(@as(usize, 4), e.start);
+    try testing.expectEqual(@as(usize, 6), e.old_end);
+    try testing.expectEqual(@as(usize, 10), e.new_end);
+    try testing.expectEqual(ts.Point{ .row = 1, .column = 1 }, e.start_point.?);
+    try testing.expectEqual(ts.Point{ .row = 2, .column = 0 }, e.old_end_point.?);
+    try testing.expectEqual(ts.Point{ .row = 3, .column = 2 }, e.new_end_point.?);
+    // Inserting on one line moves only the column.
+    const f = editOf(&text, .{ .id = .{ .replica = 1, .clock = 2 }, .author = 0, .group = 0, .at = 1, .removed = "", .inserted = "123" });
+    try testing.expectEqual(ts.Point{ .row = 0, .column = 4 }, f.new_end_point.?);
+    // While lines are being counted, no points.
+    @import("../rope.zig").forgetCounts(&text);
+    try testing.expectEqual(@as(?ts.Point, null), editOf(&text, .{ .id = .{ .replica = 1, .clock = 3 }, .author = 0, .group = 0, .at = 4, .removed = "", .inserted = "" }).start_point);
+}
+
+test "past the size limit: a whole parse when the text fits again, the error until then" {
+    const gpa = testing.allocator;
+    var b = try Buffer.init(gpa, 1, "[1, 2]");
+    defer b.deinit();
+    var s = try Syntax.init(.json(), &b);
+    defer s.deinit();
+    s.limit = 10;
+    // An op passing the limit midway, then one bringing it back: the
+    // tree can't be edited through it, so the whole text is parsed.
+    try b.edit(Buffer.local, &.{.{ .from = 5, .to = 5, .text = ", 3, 4, 5" }});
+    try b.edit(Buffer.local, &.{.{ .from = 5, .to = 14, .text = ", 3" }});
+    const all = try s.update(gpa, &b);
+    defer gpa.free(all);
+    try testing.expectEqualSlices(ts.Range, &.{.{ .start = 0, .end = 9 }}, all);
+    try expectFresh(gpa, &s);
+    // Too big to parse: an error, and the tree that fit stays.
+    try b.edit(Buffer.local, &.{.{ .from = 8, .to = 8, .text = ", 4, 5" }});
+    try testing.expectError(error.TooBig, s.update(gpa, &b));
+    try testing.expectEqual(@as(usize, 3), s.tree.root().namedChild(0).?.namedChildCount());
+    try testing.expectError(error.TooBig, s.update(gpa, &b));
+    // Small again: parsed whole, though the op that shrank it is small.
+    try b.edit(Buffer.local, &.{.{ .from = 8, .to = 14, .text = "" }});
+    const again = try s.update(gpa, &b);
+    defer gpa.free(again);
+    try testing.expectEqualSlices(ts.Range, &.{.{ .start = 0, .end = 9 }}, again);
     try expectFresh(gpa, &s);
 }
 

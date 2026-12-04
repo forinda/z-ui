@@ -253,9 +253,10 @@ pub const Tree = struct {
     /// Tells the tree its text changed, so the next `Parser.parse` with
     /// it reuses what the change didn't touch. Edits on one tree are
     /// applied in the order they were made, each in the offsets of the
-    /// text as it was just before. Offsets fit in 32 bits: `parse`
-    /// refused anything bigger.
+    /// text as it was just before. Offsets must fit in 32 bits, before
+    /// and after the edit: past that, parse the new text whole instead.
     pub fn edit(t: *Tree, e: InputEdit) void {
+        std.debug.assert(@max(e.old_end, e.new_end) <= std.math.maxInt(u32));
         const in: c.TSInputEdit = .{
             .start_byte = @intCast(e.start),
             .old_end_byte = @intCast(e.old_end),
