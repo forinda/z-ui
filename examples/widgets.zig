@@ -33,8 +33,8 @@ const App = struct {
         const w = zui.widgets;
         const Rect = zui.DrawList.Rect;
         f.title = "widgets";
-        // The theme is the frame's: the switch picks it for every widget
-        // built after.
+        // The theme is the frame's, for every widget built in it: the
+        // switch's change shows from the next frame.
         f.theme = if (app.light) &zui.Theme.light else &zui.Theme.dark;
         const s = f.scale;
         const pad = @round(f.theme.spacing.lg * s);
@@ -86,7 +86,9 @@ const App = struct {
         try w.label(f, .{ .x = body.x, .y = text_y, .w = body.w, .h = @max(0, body.y + body.h - text_y) }, text, .{ .wrap = app.wrap, .size = text_size });
 
         // The popup: built last of the main area, drawn above everything.
-        if (try w.beginPopup(f, @src(), &app.menu_open, menu, 160, 3 * h + 2 * gap, .{ .label = "Insert" })) |in| {
+        // Its size is the outside: the items plus the popup's padding.
+        const popup_pad = @round(f.theme.spacing.sm * s);
+        if (try w.beginPopup(f, @src(), &app.menu_open, menu, @round(160 * s), 3 * h + 2 * gap + 2 * popup_pad, .{ .label = "Insert" })) |in| {
             for ([_][]const u8{ "A table", "An image", "A link" }, 0..) |item, i| {
                 const r: Rect = .{ .x = in.x, .y = in.y + @as(f32, @floatFromInt(i)) * (h + gap), .w = in.w, .h = h };
                 if (try w.button(f, @src(), r, item, .{ .key = i })) {
@@ -188,4 +190,26 @@ test "widgets: every kind is there, and they drive each other" {
     try ui.run(testing.io, &w5, &app, App.build);
     try testing.expect(!app.menu_open);
     try testing.expectEqualStrings("A table", app.picked);
+}
+
+test "widgets: the popup's items fit inside it, at any scale" {
+    const gpa = testing.allocator;
+    for ([_]f32{ 1, 2 }) |scale| {
+        var ui = zui.Ui.init(gpa);
+        defer ui.deinit();
+        var sans = try zui.Font.parse(zui.fonts.sans);
+        var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+        ui.faces = &faces;
+        var app: App = .{ .menu_open = true };
+        var w: zui.headless.Window = try .open(gpa, 720, 480, scale);
+        defer w.close();
+        try ui.run(testing.io, &w, &app, App.build);
+        const menu = find(&ui, .group, "Insert") orelse return error.NoPopup;
+        const anchor = find(&ui, .button, "Insert…").?.bounds;
+        try testing.expect(menu.bounds.w >= anchor.w);
+        for ([_][]const u8{ "A table", "An image", "A link" }) |item| {
+            const b = find(&ui, .button, item).?.bounds;
+            try testing.expect(b.y >= menu.bounds.y and b.y + b.h <= menu.bounds.y + menu.bounds.h);
+        }
+    }
 }

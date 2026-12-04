@@ -33,7 +33,9 @@ const App = struct {
     fn add(app: *App) !void {
         const text = std.mem.trim(u8, app.draft.items, " \t");
         if (text.len == 0) return;
-        try app.items.append(app.gpa, .{ .text = try app.gpa.dupe(u8, text) });
+        const owned = try app.gpa.dupe(u8, text);
+        errdefer app.gpa.free(owned);
+        try app.items.append(app.gpa, .{ .text = owned });
         app.draft.clearRetainingCapacity();
     }
 
