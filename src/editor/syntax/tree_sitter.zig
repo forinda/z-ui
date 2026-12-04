@@ -27,9 +27,19 @@ const input = @import("../regex/input.zig");
 pub const c = @import("tree_sitter_c");
 
 extern fn tree_sitter_json() *const c.TSLanguage;
+extern fn tree_sitter_zig() *const c.TSLanguage;
+extern fn tree_sitter_markdown() *const c.TSLanguage;
+extern fn tree_sitter_markdown_inline() *const c.TSLanguage;
 
-/// JSON's highlight query (vendor/tree-sitter-json/queries).
+/// The grammars' queries (vendor/*/queries): what to highlight, and
+/// where other languages are embedded (injections).
 pub const highlights_json = @embedFile("json_highlights");
+pub const highlights_zig = @embedFile("zig_highlights");
+pub const injections_zig = @embedFile("zig_injections");
+pub const highlights_markdown = @embedFile("markdown_highlights");
+pub const injections_markdown = @embedFile("markdown_injections");
+pub const highlights_markdown_inline = @embedFile("markdown_inline_highlights");
+pub const injections_markdown_inline = @embedFile("markdown_inline_injections");
 
 /// A grammar compiled into swala.
 pub const Language = struct {
@@ -38,6 +48,22 @@ pub const Language = struct {
     /// JSON (vendor/tree-sitter-json).
     pub fn json() Language {
         return .{ .raw = tree_sitter_json() };
+    }
+
+    /// Zig (vendor/tree-sitter-zig).
+    pub fn zig() Language {
+        return .{ .raw = tree_sitter_zig() };
+    }
+
+    /// Markdown's block structure: headings, lists, code blocks; the
+    /// text inside them is `inline` nodes, for `markdownInline`.
+    pub fn markdown() Language {
+        return .{ .raw = tree_sitter_markdown() };
+    }
+
+    /// Markdown's inline syntax: emphasis, code spans, links.
+    pub fn markdownInline() Language {
+        return .{ .raw = tree_sitter_markdown_inline() };
     }
 };
 
@@ -140,6 +166,20 @@ pub const Parser = struct {
             return error.IncompatibleLanguage;
         }
         return .{ .raw = raw };
+    }
+
+    /// Limits later parses to `ranges` of the text (sorted, not
+    /// overlapping): a language embedded in another (injections).
+    /// Empty: the whole text again.
+    pub fn setIncludedRanges(p: *Parser, gpa: std.mem.Allocator, ranges: []const Range) error{ OutOfMemory, TooBig }!void {
+        const buf = try gpa.alloc(c.TSRange, ranges.len);
+        defer gpa.free(buf); // tree-sitter keeps a copy
+        for (ranges, buf) |r, *t| {
+            if (r.end > std.math.maxInt(u32)) return error.TooBig;
+            t.* = .{ .start_byte = @intCast(r.start), .end_byte = @intCast(r.end), .start_point = .{ .row = 0, .column = 0 }, .end_point = .{ .row = 0, .column = 0 } };
+        }
+        // False only for ranges unsorted or overlapping: the caller's.
+        std.debug.assert(c.ts_parser_set_included_ranges(p.raw, buf.ptr, @intCast(buf.len)));
     }
 
     /// Frees the parser; trees it made live on.
@@ -827,4 +867,49 @@ test "matches come whole, with their pattern; a pattern's predicates are read as
         }
     }
     try testing.expect(seen[0] and seen[1]);
+}
+
+test "the Zig and Markdown grammars parse; their queries compile" {
+    var p = try Parser.init(.zig());
+    defer p.deinit();
+    var t = try p.parse(&input.Bytes{ .bytes = "const std = @import(\"std\");\npub fn main() void {}\n" }, null);
+    defer t.deinit();
+    try testing.expect(!t.root().hasError());
+    try testing.expectEqualStrings("source_file", t.root().kind());
+
+    var md = try Parser.init(.markdown());
+    defer md.deinit();
+    var m = try md.parse(&input.Bytes{ .bytes = "# Title\n\nSome *text*.\n\n```zig\nconst a = 1;\n```\n" }, null);
+    defer m.deinit();
+    try testing.expect(!m.root().hasError());
+    try testing.expectEqualStrings("document", m.root().kind());
+
+    for ([_]struct { Language, []const u8 }{
+        .{ .zig(), highlights_zig },                        .{ .zig(), injections_zig },
+        .{ .markdown(), highlights_markdown },              .{ .markdown(), injections_markdown },
+        .{ .markdownInline(), highlights_markdown_inline }, .{ .markdownInline(), injections_markdown_inline },
+    }) |pair| {
+        var q = try Query.init(pair[0], pair[1], null);
+        q.deinit();
+    }
+}
+
+test "included ranges: a parse sees only those bytes" {
+    // The inline grammar over the two halves of "*a* | `b`", the middle
+    // left out: emphasis, then a code span, nothing between.
+    const text = "*a* | `b`";
+    var p = try Parser.init(.markdownInline());
+    defer p.deinit();
+    try p.setIncludedRanges(testing.allocator, &.{ .{ .start = 0, .end = 3 }, .{ .start = 6, .end = 9 } });
+    var t = try p.parse(&input.Bytes{ .bytes = text }, null);
+    defer t.deinit();
+    const root = t.root();
+    try testing.expectEqual(@as(usize, 2), root.namedChildCount());
+    try testing.expectEqualStrings("emphasis", root.namedChild(0).?.kind());
+    try testing.expectEqualStrings("code_span", root.namedChild(1).?.kind());
+    try testing.expectEqual(@as(usize, 6), root.namedChild(1).?.start());
+    // Back to the whole text.
+    try p.setIncludedRanges(testing.allocator, &.{});
+    var whole = try p.parse(&input.Bytes{ .bytes = "x" }, null);
+    whole.deinit();
 }

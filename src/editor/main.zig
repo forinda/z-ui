@@ -16,7 +16,7 @@ const build_options = @import("build_options");
 const log = @import("log.zig");
 const View = @import("view.zig").View;
 const Document = @import("Document.zig");
-const ts = @import("syntax/tree_sitter.zig");
+const languages = @import("syntax/languages.zig");
 const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
 
@@ -92,16 +92,19 @@ pub fn main(init: std.process.Init) !void {
     defer view.deinit();
     view.document = &doc;
 
-    // Syntax highlighting, for the languages swala has grammars for:
-    // parsed on a worker thread, which wakes the frame loop when a tree
-    // is in. Stopped before the document goes (it reads the buffer).
-    // ponytail: by extension, JSON only, until file types (#258).
-    const json = std.mem.endsWith(u8, path, ".json");
-    var highlighter: ?highlight.Highlighter = if (json) try .init(gpa, .json(), ts.highlights_json) else null;
-    defer if (highlighter) |*h| h.deinit();
-    var highlights: ?highlight.Highlights = if (highlighter) |*h| .init(gpa, h) else null;
+    // Syntax highlighting, for the languages swala has grammars for
+    // (by the file's extension, else its first line): parsed on a worker
+    // thread, which wakes the frame loop when a tree is in. Stopped
+    // before the document goes (it reads the buffer).
+    const text = &doc.editor.buffer.text;
+    const first = try text.dupe(gpa, 0, @min(text.len(), 256));
+    const language = languages.detect(path, first);
+    gpa.free(first);
+    var set = highlight.Set.init(gpa);
+    defer set.deinit();
+    var highlights: ?highlight.Highlights = if (language) |l| .init(gpa, &set, l) else null;
     defer if (highlights) |*h| h.deinit();
-    const background: ?*Background = if (json) try Background.start(gpa, io, .json(), &doc.editor.buffer, .{ .ctx = &ui, .call = struct {
+    const background: ?*Background = if (language) |l| try Background.start(gpa, io, l.grammar(), &doc.editor.buffer, .{ .ctx = &ui, .call = struct {
         fn call(ctx: *anyopaque) void {
             const u: *zui.Ui = @ptrCast(@alignCast(ctx));
             u.wake();
@@ -160,4 +163,5 @@ test {
     _ = @import("syntax/Syntax.zig");
     _ = @import("syntax/Background.zig");
     _ = @import("syntax/highlight.zig");
+    _ = @import("syntax/languages.zig");
 }

@@ -16,6 +16,7 @@ const input = @import("../regex/input.zig");
 const Buffer = @import("../Buffer.zig");
 const Syntax = @import("Syntax.zig");
 const Background = @import("Background.zig");
+const languages = @import("languages.zig");
 
 const log = std.log.scoped(.syntax);
 
@@ -23,25 +24,34 @@ const log = std.log.scoped(.syntax);
 /// first (`string.special.key`); each maps to the style of its longest
 /// prefix known here (`Style.of`).
 pub const Style = enum(u8) {
+    /// Plain text; `@none` paints it over what's beneath.
     none,
     attribute,
     comment,
     constant,
+    emphasis,
     escape,
     function,
+    heading,
     key,
     keyword,
     label,
+    link,
+    literal,
     number,
     operator,
     property,
     punctuation,
     string,
+    strong,
     tag,
     type,
     variable,
 
+    // Both naming schemes: nvim-treesitter's older `text.*` (the
+    // Markdown queries) and the `markup.*` that replaced it.
     const names = [_]struct { []const u8, Style }{
+        .{ "none", .none },
         .{ "attribute", .attribute },
         .{ "boolean", .constant },
         .{ "comment", .comment },
@@ -51,6 +61,11 @@ pub const Style = enum(u8) {
         .{ "function", .function },
         .{ "keyword", .keyword },
         .{ "label", .label },
+        .{ "markup.heading", .heading },
+        .{ "markup.italic", .emphasis },
+        .{ "markup.link", .link },
+        .{ "markup.raw", .literal },
+        .{ "markup.strong", .strong },
         .{ "module", .type },
         .{ "number", .number },
         .{ "operator", .operator },
@@ -60,15 +75,22 @@ pub const Style = enum(u8) {
         .{ "string.escape", .escape },
         .{ "string.special.key", .key },
         .{ "tag", .tag },
+        .{ "text.emphasis", .emphasis },
+        .{ "text.literal", .literal },
+        .{ "text.reference", .link },
+        .{ "text.strong", .strong },
+        .{ "text.title", .heading },
+        .{ "text.uri", .link },
         .{ "type", .type },
         .{ "variable", .variable },
         .{ "variable.member", .property },
     };
 
     /// The style of capture `name`: its longest known prefix, whole
-    /// components only; `none` when there is none (`_hidden`, `spell`).
-    pub fn of(name: []const u8) Style {
-        var best: Style = .none;
+    /// components only; null when there is none (`_hidden`, `spell`):
+    /// such a capture paints nothing.
+    pub fn of(name: []const u8) ?Style {
+        var best: ?Style = null;
         var best_len: usize = 0;
         for (names) |n| {
             const prefix = n[0];
@@ -84,22 +106,23 @@ pub const Style = enum(u8) {
 /// The color `style` is drawn in, by the theme's scheme; null for the
 /// theme's text color. Dark: Catppuccin Mocha's accents, as the dark
 /// theme; light: Latte's hues darkened to 4.5:1 on its background.
-// ponytail: a palette in code until swala has settings and themes.
+// ponytail: a palette in code until swala has settings and themes;
+// emphasis and strong are colors, until fonts have italic and bold.
 pub fn color(style: Style, scheme: zui.Theme.Scheme) ?zui.Color {
     const dark = scheme == .dark;
     const hex: u24 = switch (style) {
         .none, .variable => return null,
         .keyword, .tag => if (dark) 0xcba6f7 else 0x7a2bd9,
-        .string => if (dark) 0xa6e3a1 else 0x2f7a1f,
+        .string, .literal => if (dark) 0xa6e3a1 else 0x2f7a1f,
         .key, .function => if (dark) 0x89b4fa else 0x1e57d6,
-        .number => if (dark) 0xfab387 else 0xb04a08,
-        .constant => if (dark) 0xf38ba8 else 0xb80d32,
+        .number, .strong => if (dark) 0xfab387 else 0xb04a08,
+        .constant, .heading => if (dark) 0xf38ba8 else 0xb80d32,
         .comment, .punctuation => if (dark) 0x9399b2 else 0x5c5f77,
-        .escape => if (dark) 0xf5c2e7 else 0xa8327f,
+        .escape, .emphasis => if (dark) 0xf5c2e7 else 0xa8327f,
         .type, .attribute => if (dark) 0xf9e2af else 0x8a5a0b,
         .property => if (dark) 0xb4befe else 0x5a4fc4,
         .operator => if (dark) 0x89dceb else 0x0b6e7a,
-        .label => if (dark) 0x74c7ec else 0x166e98,
+        .label, .link => if (dark) 0x74c7ec else 0x166e98,
     };
     return .hex(hex);
 }
@@ -108,7 +131,8 @@ pub fn color(style: Style, scheme: zui.Theme.Scheme) ?zui.Color {
 pub const Span = struct { start: usize, end: usize, style: Style };
 
 /// A predicate of a pattern, on a capture: `#eq?` with a string or
-/// another capture, `#match?`, `#any-of?`; `not` for the `#not-` forms.
+/// another capture, `#match?` (or `#lua-match?`, translated), `#any-of?`;
+/// `not` for the `#not-` forms.
 const Predicate = struct {
     not: bool,
     capture: u32,
@@ -120,54 +144,60 @@ const Predicate = struct {
     },
 };
 
-/// A compiled highlights query.
-pub const Highlighter = struct {
-    gpa: std.mem.Allocator,
+/// What a pattern's `#set!` directives say, for injections.
+const Props = struct {
+    /// `injection.language`: the language embedded, by name.
+    language: ?[]const u8 = null,
+    /// `injection.include-children`: the content's children are parsed
+    /// with it, not left out.
+    include_children: bool = false,
+};
+
+/// A query with its predicates compiled, for this file's evaluation.
+const Compiled = struct {
     query: ts.Query,
-    /// Per capture index.
-    styles: []Style,
     /// Per pattern; null when it is left out.
     predicates: []?[]Predicate,
-    /// Patterns left out: a predicate we don't know (`#lua-match?`) or a
-    /// regex ours doesn't take. Logged when made.
+    props: []Props,
+    /// Patterns left out: a predicate we can't evaluate, or a regex ours
+    /// doesn't take. Logged when made.
     disabled: usize = 0,
 
-    /// Compiles `source` (a highlights.scm) for `language`. A pattern
-    /// with a predicate it can't evaluate is left out, not the query.
-    pub fn init(gpa: std.mem.Allocator, language: ts.Language, source: []const u8) error{ OutOfMemory, InvalidQuery, TooBig }!Highlighter {
+    fn init(gpa: std.mem.Allocator, language: ts.Language, source: []const u8) error{ OutOfMemory, InvalidQuery, TooBig }!Compiled {
         var query = try ts.Query.init(language, source, null);
         errdefer query.deinit();
-        const styles = try gpa.alloc(Style, query.captureCount());
-        errdefer gpa.free(styles);
-        for (styles, 0..) |*st, i| st.* = Style.of(query.captureName(@intCast(i)));
-        const predicates = try gpa.alloc(?[]Predicate, query.patternCount());
+        const n = query.patternCount();
+        const props = try gpa.alloc(Props, n);
+        errdefer gpa.free(props);
+        @memset(props, .{});
+        const predicates = try gpa.alloc(?[]Predicate, n);
         @memset(predicates, &.{});
-        var h: Highlighter = .{ .gpa = gpa, .query = query, .styles = styles, .predicates = predicates };
-        errdefer h.freePredicates();
-        for (predicates, 0..) |*slot, i| {
-            slot.* = h.compile(@intCast(i)) catch |e| switch (e) {
+        var cq: Compiled = .{ .query = query, .predicates = predicates, .props = props };
+        errdefer freePredicates(gpa, predicates);
+        for (predicates, props, 0..) |*slot, *pr, i| {
+            slot.* = compile(gpa, &cq.query, @intCast(i), pr) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Unsupported => blk: {
-                    h.disabled += 1;
+                    cq.disabled += 1;
                     break :blk null;
                 },
             };
         }
-        return h;
+        return cq;
     }
 
-    pub fn deinit(h: *Highlighter) void {
-        h.freePredicates();
-        h.gpa.free(h.styles);
-        h.query.deinit();
+    fn deinit(cq: *Compiled, gpa: std.mem.Allocator) void {
+        freePredicates(gpa, cq.predicates);
+        gpa.free(cq.props);
+        cq.query.deinit();
     }
 
-    fn freePredicates(h: *Highlighter) void {
-        for (h.predicates) |slot| if (slot) |list| {
-            for (list) |p| freePredicate(h.gpa, p);
-            h.gpa.free(list);
+    fn freePredicates(gpa: std.mem.Allocator, predicates: []?[]Predicate) void {
+        for (predicates) |slot| if (slot) |list| {
+            for (list) |p| freePredicate(gpa, p);
+            gpa.free(list);
         };
-        h.gpa.free(h.predicates);
+        gpa.free(predicates);
     }
 
     fn freePredicate(gpa: std.mem.Allocator, p: Predicate) void {
@@ -181,14 +211,14 @@ pub const Highlighter = struct {
         }
     }
 
-    /// Pattern `pattern`'s predicates, or `Unsupported`.
-    fn compile(h: *Highlighter, pattern: u32) error{ OutOfMemory, Unsupported }![]Predicate {
-        const q = &h.query;
+    /// Pattern `pattern`'s predicates (and its directives into `props`),
+    /// or `Unsupported`.
+    fn compile(gpa: std.mem.Allocator, q: *const ts.Query, pattern: u32, props: *Props) error{ OutOfMemory, Unsupported }![]Predicate {
         const steps = q.predicates(pattern);
         var out: std.ArrayList(Predicate) = .empty;
         errdefer {
-            for (out.items) |p| freePredicate(h.gpa, p);
-            out.deinit(h.gpa);
+            for (out.items) |p| freePredicate(gpa, p);
+            out.deinit(gpa);
         }
         var i: usize = 0;
         while (i < steps.len) {
@@ -198,100 +228,68 @@ pub const Highlighter = struct {
             i = end + 1;
             if (args.len == 0 or q.step(args[0]) != .string) return error.Unsupported;
             const name = q.step(args[0]).string;
-            // Directives (`#set!`) carry data for other tools: no effect
-            // on what matches.
-            if (std.mem.endsWith(u8, name, "!")) continue;
+            if (std.mem.eql(u8, name, "set!")) {
+                // Injections' settings; others (`priority`) don't change
+                // what's drawn here.
+                if (args.len >= 2 and q.step(args[1]) == .string) {
+                    const key = q.step(args[1]).string;
+                    if (std.mem.eql(u8, key, "injection.language") and args.len == 3 and q.step(args[2]) == .string)
+                        props.language = q.step(args[2]).string
+                    else if (std.mem.eql(u8, key, "injection.include-children"))
+                        props.include_children = true;
+                }
+                continue;
+            }
+            if (std.mem.endsWith(u8, name, "!")) continue; // other directives
             const not = std.mem.startsWith(u8, name, "not-");
             const base = if (not) name[4..] else name;
-            if (args.len < 3 or q.step(args[1]) != .capture) return unsupported(q, pattern, name);
+            if (args.len < 3 or q.step(args[1]) != .capture) return unsupported(pattern, name);
             const capture = q.step(args[1]).capture;
+            const lua = std.mem.eql(u8, base, "lua-match?");
             const p: Predicate = if (std.mem.eql(u8, base, "eq?") and args.len == 3) .{ .not = not, .capture = capture, .arg = switch (q.step(args[2])) {
                 .capture => |other| .{ .capture = other },
                 .string => |str| .{ .string = str },
                 .done => unreachable,
-            } } else if (std.mem.eql(u8, base, "match?") and args.len == 3 and q.step(args[2]) == .string) blk: {
-                const re = try h.gpa.create(Regex);
-                errdefer h.gpa.destroy(re);
-                re.* = Regex.compile(h.gpa, q.step(args[2]).string, null) catch |e| switch (e) {
+            } } else if ((lua or std.mem.eql(u8, base, "match?")) and args.len == 3 and q.step(args[2]) == .string) blk: {
+                const source = q.step(args[2]).string;
+                const pattern_text = if (lua) luaToRegex(gpa, source) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Unsupported => {
+                        log.warn("highlights pattern {d} left out: Lua pattern {s} has no regex", .{ pattern, source });
+                        return error.Unsupported;
+                    },
+                } else source;
+                defer if (lua) gpa.free(pattern_text);
+                const re = try gpa.create(Regex);
+                errdefer gpa.destroy(re);
+                re.* = Regex.compile(gpa, pattern_text, null) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
-                        log.warn("highlights pattern {d} left out: regex {s}: {t}", .{ pattern, q.step(args[2]).string, e });
+                        log.warn("highlights pattern {d} left out: regex {s}: {t}", .{ pattern, pattern_text, e });
                         return error.Unsupported;
                     },
                 };
                 break :blk .{ .not = not, .capture = capture, .arg = .{ .regex = re } };
             } else if (std.mem.eql(u8, base, "any-of?")) blk: {
-                const list = try h.gpa.alloc([]const u8, args.len - 2);
+                const list = try gpa.alloc([]const u8, args.len - 2);
                 for (args[2..], list) |a, *slot| switch (q.step(a)) {
                     .string => |str| slot.* = str,
                     else => {
-                        h.gpa.free(list);
-                        return unsupported(q, pattern, name);
+                        gpa.free(list);
+                        return unsupported(pattern, name);
                     },
                 };
                 break :blk .{ .not = not, .capture = capture, .arg = .{ .any_of = list } };
-            } else return unsupported(q, pattern, name);
-            errdefer freePredicate(h.gpa, p);
-            try out.append(h.gpa, p);
+            } else return unsupported(pattern, name);
+            errdefer freePredicate(gpa, p);
+            try out.append(gpa, p);
         }
-        return out.toOwnedSlice(h.gpa);
+        return out.toOwnedSlice(gpa);
     }
 
-    fn unsupported(_: *const ts.Query, pattern: u32, name: []const u8) error{Unsupported} {
-        log.warn("highlights pattern {d} left out: #{s} not supported", .{ pattern, name });
+    fn unsupported(pattern: u32, name: []const u8) error{Unsupported} {
+        log.warn("query pattern {d} left out: #{s} not supported", .{ pattern, name });
         return error.Unsupported;
-    }
-
-    /// Appends to `out` the spans of `text` (what `tree` was parsed from)
-    /// within bytes `from..to`: sorted, not overlapping, cut to the
-    /// range. Where captures overlap, the smaller node wins; on the same
-    /// node, the pattern written first.
-    pub fn spans(h: *const Highlighter, gpa: std.mem.Allocator, tree: *const ts.Tree, text: *const Rope, from: usize, to: usize, out: *std.ArrayList(Span)) error{OutOfMemory}!void {
-        const end = @min(to, text.len());
-        if (from >= end) return;
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-
-        const Hit = struct { start: usize, end: usize, style: Style, pattern: u32 };
-        var hits: std.ArrayList(Hit) = .empty;
-        var cursor = ts.QueryCursor.init();
-        defer cursor.deinit();
-        cursor.setByteRange(from, end);
-        cursor.exec(&h.query, tree.root());
-        while (cursor.nextMatch()) |m| {
-            const preds = h.predicates[m.pattern] orelse continue;
-            if (!try holds(a, preds, m, text)) continue;
-            for (0..m.captures.len) |i| {
-                const cap = m.capture(i);
-                const style = h.styles[cap.index];
-                if (style == .none) continue;
-                const s = @max(cap.node.start(), from);
-                const e = @min(cap.node.end(), end);
-                if (s >= e) continue;
-                try hits.append(a, .{ .start = cap.node.start(), .end = cap.node.end(), .style = style, .pattern = m.pattern });
-            }
-        }
-        // Paint larger nodes first, and on one node the later pattern
-        // first: what's painted last wins.
-        std.mem.sort(Hit, hits.items, {}, struct {
-            fn less(_: void, x: Hit, y: Hit) bool {
-                const xl = x.end - x.start;
-                const yl = y.end - y.start;
-                if (xl != yl) return xl > yl;
-                return x.pattern > y.pattern;
-            }
-        }.less);
-        const paint = try a.alloc(Style, end - from);
-        @memset(paint, .none);
-        for (hits.items) |hit| @memset(paint[@max(hit.start, from) - from .. @min(hit.end, end) - from], hit.style);
-        var i: usize = 0;
-        while (i < paint.len) {
-            var j = i + 1;
-            while (j < paint.len and paint[j] == paint[i]) j += 1;
-            if (paint[i] != .none) try out.append(gpa, .{ .start = from + i, .end = from + j, .style = paint[i] });
-            i = j;
-        }
     }
 
     /// Whether every predicate holds for match `m`. A capture quantified
@@ -322,14 +320,329 @@ pub const Highlighter = struct {
         }
         return true;
     }
+};
 
-    // ponytail: a predicate reads its node's text whole, every time; a
-    // capture over a huge node (a 10 MB string) under `#match?` reads it
-    // per frame. Reading only what the regex needs (a rope haystack) or
-    // caching per node would bound it.
-    fn nodeText(a: std.mem.Allocator, text: *const Rope, n: ts.Node) error{OutOfMemory}![]const u8 {
-        const end = @min(n.end(), text.len());
-        return text.dupe(a, @min(n.start(), end), end);
+// ponytail: a predicate reads its node's text whole, every time; a
+// capture over a huge node (a 10 MB string) under `#match?` reads it per
+// frame. Reading only what the regex needs (a rope haystack) or caching
+// per node would bound it.
+fn nodeText(a: std.mem.Allocator, text: *const Rope, n: ts.Node) error{OutOfMemory}![]const u8 {
+    const end = @min(n.end(), text.len());
+    return text.dupe(a, @min(n.start(), end), end);
+}
+
+/// A Lua pattern (nvim queries' `#lua-match?`) as a regex for ours, with
+/// Lua's meaning: classes are ASCII (`%d` is `[0-9]`), `.` is any byte,
+/// `-` is a lazy `*`; a quantifier repeats one character class only and
+/// is literal elsewhere (after `)`); in a set, `]` first and `-` next to
+/// a class or an end are literal. Regex syntax Lua takes literally (`|`,
+/// `{`, `}`, `\`) is escaped. `%b`, `%f` and back references have no
+/// regex: `Unsupported`.
+/// Lua patterns: https://www.lua.org/manual/5.4/manual.html#6.4.1
+fn luaToRegex(gpa: std.mem.Allocator, lua: []const u8) error{ OutOfMemory, Unsupported }![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    // Outside a set: whether the last item was one character class, the
+    // only thing a quantifier repeats.
+    var single = false;
+    var i: usize = 0;
+    while (i < lua.len) : (i += 1) {
+        const ch = lua[i];
+        switch (ch) {
+            '%' => {
+                i += 1;
+                if (i >= lua.len) return error.Unsupported;
+                const k = lua[i];
+                if (std.ascii.isAlphabetic(k)) {
+                    try out.appendSlice(gpa, if (std.ascii.isUpper(k)) "[^" else "[");
+                    try out.appendSlice(gpa, try luaClass(k));
+                    try out.append(gpa, ']');
+                } else if (std.ascii.isDigit(k)) {
+                    return error.Unsupported; // back references
+                } else try escaped(gpa, &out, k);
+                single = true;
+            },
+            '[' => {
+                i = try luaSet(gpa, &out, lua, i);
+                single = true;
+            },
+            '*', '+', '?', '-' => {
+                if (single) {
+                    try out.appendSlice(gpa, if (ch == '-') "*?" else &.{ch});
+                } else try out.appendSlice(gpa, &.{ '\\', ch });
+                single = false;
+            },
+            '.' => {
+                try out.appendSlice(gpa, "(?s:.)");
+                single = true;
+            },
+            '^' => {
+                try out.appendSlice(gpa, if (i == 0) "^" else "\\^");
+                single = i != 0;
+            },
+            '$' => {
+                try out.appendSlice(gpa, if (i == lua.len - 1) "$" else "\\$");
+                single = i != lua.len - 1;
+            },
+            '(', ')' => {
+                try out.append(gpa, ch);
+                single = false;
+            },
+            else => {
+                try escaped(gpa, &out, ch);
+                single = true;
+            },
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// The set opening at `lua[open]` (a `[`), as a regex class; returns the
+/// index of its closing `]`.
+fn luaSet(gpa: std.mem.Allocator, out: *std.ArrayList(u8), lua: []const u8, open: usize) error{ OutOfMemory, Unsupported }!usize {
+    try out.append(gpa, '[');
+    var i = open + 1;
+    if (i < lua.len and lua[i] == '^') {
+        try out.append(gpa, '^');
+        i += 1;
+    }
+    const first = i;
+    // Whether the last item was a class (`%a`): no range from it.
+    var after_class = false;
+    while (i < lua.len) : (i += 1) {
+        const ch = lua[i];
+        if (ch == ']' and i != first) {
+            try out.append(gpa, ']');
+            return i;
+        }
+        if (ch == '%') {
+            i += 1;
+            if (i >= lua.len) return error.Unsupported;
+            const k = lua[i];
+            if (std.ascii.isAlphabetic(k)) {
+                if (std.ascii.isUpper(k)) return error.Unsupported; // a negated class in a set
+                try out.appendSlice(gpa, try luaClass(k));
+                after_class = true;
+            } else {
+                try escaped(gpa, out, k);
+                after_class = false;
+            }
+            continue;
+        }
+        if (ch == '-' and (i == first or after_class or i + 1 >= lua.len or lua[i + 1] == ']')) {
+            try out.appendSlice(gpa, "\\-");
+        } else if (ch == '-') {
+            try out.append(gpa, '-');
+        } else try escaped(gpa, out, ch);
+        after_class = false;
+    }
+    return error.Unsupported; // unclosed
+}
+
+/// Lua class letter `k` (either case) as the inside of a regex class.
+fn luaClass(k: u8) error{Unsupported}![]const u8 {
+    return switch (std.ascii.toLower(k)) {
+        'a' => "A-Za-z",
+        'd' => "0-9",
+        'l' => "a-z",
+        'u' => "A-Z",
+        'w' => "A-Za-z0-9",
+        'x' => "0-9A-Fa-f",
+        's' => " \\t\\n\\r\\f\\v",
+        'p' => "!-/:-@\\[-`{-~",
+        'c' => "\\x00-\\x1f\\x7f",
+        else => error.Unsupported, // %b, %f, %g...
+    };
+}
+
+/// Literal character `ch`, escaped when it means something to our regex.
+fn escaped(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ch: u8) error{OutOfMemory}!void {
+    if (std.mem.indexOfScalar(u8, "\\.^$|?*+()[]{}-", ch) != null) try out.append(gpa, '\\');
+    try out.append(gpa, ch);
+}
+
+/// Another language embedded in a tree: `language` over `ranges`.
+const Injection = struct {
+    language: *const languages.Language,
+    /// The content node's bytes, its named children left out (unless the
+    /// pattern says to include them): sorted, not empty.
+    ranges: []const ts.Range,
+};
+
+/// A language's compiled queries.
+pub const Highlighter = struct {
+    gpa: std.mem.Allocator,
+    highlights: Compiled,
+    /// Per capture index; null paints nothing.
+    styles: []?Style,
+    injections: ?Compiled = null,
+    /// Where several patterns capture one node, the last written wins
+    /// (nvim-treesitter's queries), else the first (tree-sitter's own).
+    later_wins: bool = false,
+    /// Patterns left out of the highlights query.
+    disabled: usize = 0,
+
+    pub const Options = struct { injections: []const u8 = "", later_wins: bool = false };
+
+    /// Compiles `source` (a highlights.scm) for `language`. A pattern
+    /// with a predicate it can't evaluate is left out, not the query.
+    pub fn init(gpa: std.mem.Allocator, language: ts.Language, source: []const u8) error{ OutOfMemory, InvalidQuery, TooBig }!Highlighter {
+        return initWith(gpa, language, source, .{});
+    }
+
+    /// A known language's queries.
+    pub fn of(gpa: std.mem.Allocator, l: *const languages.Language) error{ OutOfMemory, InvalidQuery, TooBig }!Highlighter {
+        return initWith(gpa, l.grammar(), l.highlights, .{ .injections = l.injections, .later_wins = l.later_wins });
+    }
+
+    pub fn initWith(gpa: std.mem.Allocator, language: ts.Language, source: []const u8, options: Options) error{ OutOfMemory, InvalidQuery, TooBig }!Highlighter {
+        var highlights = try Compiled.init(gpa, language, source);
+        errdefer highlights.deinit(gpa);
+        const styles = try gpa.alloc(?Style, highlights.query.captureCount());
+        errdefer gpa.free(styles);
+        for (styles, 0..) |*st, i| st.* = Style.of(highlights.query.captureName(@intCast(i)));
+        const injections: ?Compiled = if (options.injections.len > 0) try Compiled.init(gpa, language, options.injections) else null;
+        return .{ .gpa = gpa, .highlights = highlights, .styles = styles, .injections = injections, .later_wins = options.later_wins, .disabled = highlights.disabled };
+    }
+
+    pub fn deinit(h: *Highlighter) void {
+        h.highlights.deinit(h.gpa);
+        if (h.injections) |*q| q.deinit(h.gpa);
+        h.gpa.free(h.styles);
+    }
+
+    /// Appends to `out` the spans of `text` (what `tree` was parsed from)
+    /// within bytes `from..to`: sorted, not overlapping, cut to the
+    /// range. Where captures overlap, the smaller node wins; on the same
+    /// node, the pattern written first (or last: `later_wins`).
+    pub fn spans(h: *const Highlighter, gpa: std.mem.Allocator, tree: *const ts.Tree, text: *const Rope, from: usize, to: usize, out: *std.ArrayList(Span)) error{OutOfMemory}!void {
+        const end = @min(to, text.len());
+        if (from >= end) return;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const buf = try arena.allocator().alloc(?Style, end - from);
+        @memset(buf, null);
+        try h.paint(arena.allocator(), tree, text, from, buf);
+        try appendSpans(gpa, from, buf, out);
+    }
+
+    /// Paints `tree`'s captures over `paint` (bytes `from..` of `text`):
+    /// smaller nodes over larger ones; a capture styled `none` paints
+    /// plain, one with no style leaves what's there.
+    fn paint(h: *const Highlighter, a: std.mem.Allocator, tree: *const ts.Tree, text: *const Rope, from: usize, paint_: []?Style) error{OutOfMemory}!void {
+        const end = from + paint_.len;
+        const Hit = struct { start: usize, end: usize, style: Style, pattern: u32 };
+        var hits: std.ArrayList(Hit) = .empty;
+        var cursor = ts.QueryCursor.init();
+        defer cursor.deinit();
+        cursor.setByteRange(from, end);
+        cursor.exec(&h.highlights.query, tree.root());
+        while (cursor.nextMatch()) |m| {
+            const preds = h.highlights.predicates[m.pattern] orelse continue;
+            if (!try Compiled.holds(a, preds, m, text)) continue;
+            for (0..m.captures.len) |i| {
+                const cap = m.capture(i);
+                const style = h.styles[cap.index] orelse continue;
+                if (@max(cap.node.start(), from) >= @min(cap.node.end(), end)) continue;
+                try hits.append(a, .{ .start = cap.node.start(), .end = cap.node.end(), .style = style, .pattern = m.pattern });
+            }
+        }
+        // Larger nodes first; on one node, the winning pattern last.
+        const Order = struct {
+            later_wins: bool,
+            fn less(o: @This(), x: Hit, y: Hit) bool {
+                const xl = x.end - x.start;
+                const yl = y.end - y.start;
+                if (xl != yl) return xl > yl;
+                return if (o.later_wins) x.pattern < y.pattern else x.pattern > y.pattern;
+            }
+        };
+        std.mem.sort(Hit, hits.items, Order{ .later_wins = h.later_wins }, Order.less);
+        for (hits.items) |hit| @memset(paint_[@max(hit.start, from) - from .. @min(hit.end, end) - from], hit.style);
+    }
+
+    /// The injections whose content overlaps bytes `from..to`, in `a`.
+    /// Content in a language swala doesn't have is left out.
+    fn injectionsIn(h: *const Highlighter, a: std.mem.Allocator, tree: *const ts.Tree, text: *const Rope, from: usize, to: usize) error{OutOfMemory}![]const Injection {
+        const q = &(h.injections orelse return &.{});
+        var out: std.ArrayList(Injection) = .empty;
+        var cursor = ts.QueryCursor.init();
+        defer cursor.deinit();
+        cursor.setByteRange(from, to);
+        cursor.exec(&q.query, tree.root());
+        while (cursor.nextMatch()) |m| {
+            const preds = q.predicates[m.pattern] orelse continue;
+            if (!try Compiled.holds(a, preds, m, text)) continue;
+            const props = q.props[m.pattern];
+            var name: ?[]const u8 = props.language;
+            var content: ?ts.Node = null;
+            for (0..m.captures.len) |i| {
+                const cap = m.capture(i);
+                const cname = q.query.captureName(cap.index);
+                if (std.mem.eql(u8, cname, "injection.content")) content = cap.node;
+                if (std.mem.eql(u8, cname, "injection.language")) name = try nodeText(a, text, cap.node);
+            }
+            const node = content orelse continue;
+            const language = languages.byName(name orelse continue) orelse continue;
+            var ranges: std.ArrayList(ts.Range) = .empty;
+            var at = node.start();
+            // Named children only: a grammar can also put the content's
+            // own punctuation in as anonymous tokens (Markdown's blocks do).
+            if (!props.include_children) for (0..node.namedChildCount()) |i| {
+                const child = node.namedChild(i).?;
+                if (child.start() > at) try ranges.append(a, .{ .start = at, .end = child.start() });
+                at = @max(at, child.end());
+            };
+            if (node.end() > at) try ranges.append(a, .{ .start = at, .end = node.end() });
+            if (ranges.items.len == 0) continue;
+            try out.append(a, .{ .language = language, .ranges = ranges.items });
+        }
+        return out.items;
+    }
+};
+
+/// Runs of `paint` (bytes `from..`) with a style other than plain.
+fn appendSpans(gpa: std.mem.Allocator, from: usize, paint: []const ?Style, out: *std.ArrayList(Span)) error{OutOfMemory}!void {
+    var i: usize = 0;
+    while (i < paint.len) {
+        var j = i + 1;
+        while (j < paint.len and paint[j] == paint[i]) j += 1;
+        if (paint[i]) |style| if (style != .none) try out.append(gpa, .{ .start = from + i, .end = from + j, .style = style });
+        i = j;
+    }
+}
+
+/// Each known language's highlighter and parser, made when first asked
+/// for: the host language's, and those embedded in it.
+pub const Set = struct {
+    gpa: std.mem.Allocator,
+    highlighters: [languages.all.len]?Highlighter = @splat(null),
+    parsers: [languages.all.len]?ts.Parser = @splat(null),
+
+    pub fn init(gpa: std.mem.Allocator) Set {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(set: *Set) void {
+        for (&set.highlighters) |*h| if (h.*) |*x| x.deinit();
+        for (&set.parsers) |*p| if (p.*) |*x| x.deinit();
+    }
+
+    fn index(l: *const languages.Language) usize {
+        for (languages.all, 0..) |x, i| if (x == l) return i;
+        unreachable; // only languages.all's
+    }
+
+    pub fn highlighter(set: *Set, l: *const languages.Language) error{ OutOfMemory, InvalidQuery, TooBig }!*Highlighter {
+        const slot = &set.highlighters[index(l)];
+        if (slot.* == null) slot.* = try Highlighter.of(set.gpa, l);
+        return &slot.*.?;
+    }
+
+    fn parser(set: *Set, l: *const languages.Language) error{IncompatibleLanguage}!*ts.Parser {
+        const slot = &set.parsers[index(l)];
+        if (slot.* == null) slot.* = try ts.Parser.init(l.grammar());
+        return &slot.*.?;
     }
 };
 
@@ -346,9 +659,18 @@ pub const Highlighter = struct {
 /// followed: a line is looked up in the tree's text through the edits
 /// backwards, and its spans moved forwards, as anchors move. Text typed
 /// since is plain until the tree catches up.
+///
+/// Languages embedded in the text (Markdown's inline text, a fenced code
+/// block) are parsed when a line shows some of them, over just their
+/// bytes (`ts_parser_set_included_ranges`), kept until the next tree,
+/// and painted over the host's highlights.
+// ponytail: embedded parses run on the UI thread, whole (a fenced block
+// of thousands of lines is parsed whole when one of them shows); moving
+// them to the worker, or reusing them across trees, would bound it.
 pub const Highlights = struct {
     gpa: std.mem.Allocator,
-    highlighter: *const Highlighter,
+    set: *Set,
+    language: *const languages.Language,
     tree: ?ts.Tree = null,
     /// What `tree` was parsed from, and the buffer's log length then.
     text: ?Rope = null,
@@ -357,19 +679,27 @@ pub const Highlights = struct {
     cache: std.AutoHashMapUnmanaged(ts.Range, []Span) = .empty,
     /// The buffer's log length the cache is for.
     cache_ops: usize = 0,
+    /// Embedded languages' trees, for `tree`.
+    injected: std.AutoHashMapUnmanaged(InjectedKey, ts.Tree) = .empty,
     /// Bytes queried, all told (tests).
     queried: usize = 0,
 
+    const InjectedKey = struct { language: usize, start: usize, end: usize };
+
     /// Lines kept at most; past it the cache starts over.
     const max_lines = 4096;
+    /// Languages in languages in languages: no deeper.
+    const max_depth = 3;
 
-    pub fn init(gpa: std.mem.Allocator, highlighter: *const Highlighter) Highlights {
-        return .{ .gpa = gpa, .highlighter = highlighter };
+    pub fn init(gpa: std.mem.Allocator, set: *Set, language: *const languages.Language) Highlights {
+        return .{ .gpa = gpa, .set = set, .language = language };
     }
 
     pub fn deinit(hl: *Highlights) void {
         hl.clear();
         hl.cache.deinit(hl.gpa);
+        hl.clearInjected();
+        hl.injected.deinit(hl.gpa);
         if (hl.tree) |*t| t.deinit();
         if (hl.text) |*t| t.deinit();
     }
@@ -378,6 +708,12 @@ pub const Highlights = struct {
         var it = hl.cache.valueIterator();
         while (it.next()) |v| hl.gpa.free(v.*);
         hl.cache.clearRetainingCapacity();
+    }
+
+    fn clearInjected(hl: *Highlights) void {
+        var it = hl.injected.valueIterator();
+        while (it.next()) |t| t.deinit();
+        hl.injected.clearRetainingCapacity();
     }
 
     /// Highlights from `tree`, parsed from `text` when the buffer's log
@@ -389,6 +725,7 @@ pub const Highlights = struct {
         hl.text = text;
         hl.ops = ops;
         hl.clear();
+        hl.clearInjected();
     }
 
     /// Hands `bg` the buffer's new edits and shows its latest tree, if a
@@ -406,6 +743,10 @@ pub const Highlights = struct {
     pub fn line(hl: *Highlights, arena: std.mem.Allocator, buffer: *const Buffer, from: usize, to: usize) error{OutOfMemory}![]const Span {
         const tree = &(hl.tree orelse return &.{});
         const text = &hl.text.?;
+        const host = hl.set.highlighter(hl.language) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return &.{}, // a vendored query that doesn't compile: tests catch it
+        };
         const now = buffer.log.items.len;
         if (now != hl.cache_ops or hl.cache.count() >= max_lines) {
             hl.clear();
@@ -421,8 +762,13 @@ pub const Highlights = struct {
         var found: std.ArrayList(Span) = .empty;
         defer found.deinit(hl.gpa);
         for (try back(arena, from, to, ops)) |piece| {
-            try hl.highlighter.spans(hl.gpa, tree, text, piece.start, piece.end, &found);
-            hl.queried += piece.end - piece.start;
+            const end = @min(piece.end, text.len());
+            if (piece.start >= end) continue;
+            const paint = try arena.alloc(?Style, end - piece.start);
+            @memset(paint, null);
+            try hl.paintLayer(arena, host, tree, piece.start, paint, 0);
+            try appendSpans(hl.gpa, piece.start, paint, &found);
+            hl.queried += end - piece.start;
         }
         // And where its spans are now.
         var out: std.ArrayList(Span) = .empty;
@@ -438,6 +784,45 @@ pub const Highlights = struct {
             return e;
         };
         return arena.dupe(Span, owned);
+    }
+
+    /// Paints `h`'s highlights of `tree` over `paint` (bytes `from..` of
+    /// the text), then the languages embedded there over them.
+    fn paintLayer(hl: *Highlights, a: std.mem.Allocator, h: *const Highlighter, tree: *const ts.Tree, from: usize, paint: []?Style, depth: usize) error{OutOfMemory}!void {
+        const text = &hl.text.?;
+        try h.paint(a, tree, text, from, paint);
+        if (depth + 1 >= max_depth) return;
+        const end = from + paint.len;
+        for (try h.injectionsIn(a, tree, text, from, end)) |inj| {
+            const inner = hl.set.highlighter(inj.language) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            const t = hl.injectedTree(inj) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            // Range by range: the bytes between them are the host's.
+            for (inj.ranges) |r| {
+                const s = @max(from, r.start);
+                const e = @min(end, r.end);
+                if (s >= e) continue;
+                try hl.paintLayer(a, inner, t, s, paint[s - from .. e - from], depth + 1);
+            }
+        }
+    }
+
+    /// `inj`'s tree: parsed now, or kept from before (same tree).
+    fn injectedTree(hl: *Highlights, inj: Injection) (error{ OutOfMemory, TooBig, IncompatibleLanguage } || ts.Parser.Error)!*const ts.Tree {
+        const key: InjectedKey = .{ .language = Set.index(inj.language), .start = inj.ranges[0].start, .end = inj.ranges[inj.ranges.len - 1].end };
+        if (hl.injected.getPtr(key)) |t| return t;
+        const p = try hl.set.parser(inj.language);
+        try p.setIncludedRanges(hl.gpa, inj.ranges);
+        defer p.setIncludedRanges(hl.gpa, &.{}) catch {};
+        var t = try p.parse(&hl.text.?, null);
+        errdefer t.deinit();
+        try hl.injected.put(hl.gpa, key, t);
+        return hl.injected.getPtr(key).?;
     }
 
     /// Where `pos` (before `ops`) is after them. Text inserted right at
@@ -541,7 +926,7 @@ test "predicates: eq, not-eq, match, any-of, between captures and strings" {
 
 test "a pattern with a predicate we don't know, or a bad regex, is left out; the rest work" {
     var h = try Highlighter.init(testing.allocator, .json(),
-        \\((string) @keyword (#lua-match? @keyword "^x"))
+        \\((string) @keyword (#unknown-match? @keyword "^x"))
         \\((string) @function (#match? @function "(unclosed"))
         \\((string) @string (#set! priority 105))
         \\(number) @number
@@ -551,13 +936,110 @@ test "a pattern with a predicate we don't know, or a bad regex, is left out; the
     try expectSpans(&h, "[\"x\", 1]", 0, 8, "\"x\":string 1:number");
 }
 
+test "Lua patterns (#lua-match?) become regexes" {
+    const gpa = testing.allocator;
+    for ([_][2][]const u8{
+        .{ "^[A-Z][A-Z_0-9]+$", "^[A-Z][A-Z_0-9]+$" },
+        .{ "^//!", "^//!" },
+        .{ "%d+%.%a", "[0-9]+\\.[A-Za-z]" },
+        .{ "[%a_][%w_]*", "[A-Za-z_][A-Za-z0-9_]*" },
+        .{ "a-b", "a*?b" },
+        .{ "100%%", "100%" },
+        .{ "x|y{2}\\", "x\\|y\\{2\\}\\\\" },
+        .{ "[^%s]", "[^ \\t\\n\\r\\f\\v]" },
+        .{ "[%]x]", "[\\]x]" },
+        // Lua's `.` is any byte, newlines too.
+        .{ "a.b", "a(?s:.)b" },
+        // `-` after a class in a set, or at either end of it, is literal.
+        .{ "[%w-_]", "[A-Za-z0-9\\-_]" },
+        .{ "[-a]", "[\\-a]" },
+        // `]` first in a set is literal.
+        .{ "[]a-]", "[\\]a\\-]" },
+        .{ "[^]a]", "[^\\]a]" },
+        // Quantifiers repeat one character class only; elsewhere literal.
+        .{ "(ab)*", "(ab)\\*" },
+        .{ "(a)-", "(a)\\-" },
+        .{ "^*", "^\\*" },
+        .{ "(+)", "(\\+)" },
+    }) |pair| {
+        const got = try luaToRegex(gpa, pair[0]);
+        defer gpa.free(got);
+        try testing.expectEqualStrings(pair[1], got);
+        var re = try Regex.compile(gpa, got, null);
+        re.deinit(gpa);
+    }
+    // No regex for balanced pairs or frontiers.
+    try testing.expectError(error.Unsupported, luaToRegex(gpa, "%b()"));
+    try testing.expectError(error.Unsupported, luaToRegex(gpa, "%f[%w]"));
+}
+
+fn expectSpansIn(set: *Set, lang: *const languages.Language, text: []const u8, want: []const u8) !void {
+    const gpa = testing.allocator;
+    var b = try Buffer.init(gpa, 1, text);
+    defer b.deinit();
+    var p = try ts.Parser.init(lang.grammar());
+    defer p.deinit();
+    var rope = b.snapshot();
+    const tree = try p.parse(&rope, null);
+    var hl = Highlights.init(gpa, set, lang);
+    defer hl.deinit();
+    hl.show(tree, rope, b.log.items.len);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const spans = try hl.line(arena.allocator(), &b, 0, text.len);
+    const got = try describe(gpa, text, spans);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "Zig: later patterns win (nvim's queries), #lua-match? patterns work" {
+    var set = Set.init(testing.allocator);
+    defer set.deinit();
+    try expectSpansIn(&set, &languages.zig,
+        \\//! Top.
+        \\const MAX = 4;
+        \\const Point = struct {};
+    , "//! Top.:comment const:keyword MAX:constant =:operator 4:number ;:punctuation const:keyword Point:type =:operator struct:keyword {};:punctuation");
+}
+
+test "Markdown: an embedded language doesn't paint the host's bytes it skips (a quote's markers)" {
+    var set = Set.init(testing.allocator);
+    defer set.deinit();
+    // Emphasis over two lines of a quote: the inline parse skips the
+    // second `> `, which stays the block grammar's punctuation.
+    try expectSpansIn(&set, &languages.markdown, "> some *emph\n> asis* text\n", "> :punctuation *:punctuation emph\n:emphasis > :punctuation asis:emphasis *:punctuation");
+}
+
+test "Markdown: inline text and fenced code are highlighted in their own languages (injections)" {
+    var set = Set.init(testing.allocator);
+    defer set.deinit();
+    try expectSpansIn(&set, &languages.markdown,
+        \\# Title
+        \\
+        \\Some *em* and `x`.
+        \\
+        \\```json
+        \\{"a": 1}
+        \\```
+        \\
+    , "#:punctuation Title:heading *:punctuation em:emphasis *:punctuation `:punctuation x:literal `:punctuation ```:punctuation json\n:literal \"a\":key 1:number ```:punctuation \n:literal");
+}
+
 test "capture names map to styles by their longest known prefix" {
     try testing.expectEqual(Style.key, Style.of("string.special.key"));
     try testing.expectEqual(Style.string, Style.of("string.special"));
     try testing.expectEqual(Style.constant, Style.of("constant.builtin"));
     try testing.expectEqual(Style.function, Style.of("function.method.call"));
-    try testing.expectEqual(Style.none, Style.of("spell"));
-    try testing.expectEqual(Style.none, Style.of("_hidden"));
+    try testing.expectEqual(@as(?Style, null), Style.of("spell"));
+    try testing.expectEqual(@as(?Style, null), Style.of("_hidden"));
+    // `@none` paints plain over what's beneath (Markdown's code block).
+    try testing.expectEqual(Style.none, Style.of("none"));
+    try testing.expectEqual(Style.heading, Style.of("text.title"));
+    try testing.expectEqual(Style.heading, Style.of("markup.heading.1"));
+    try testing.expectEqual(Style.emphasis, Style.of("markup.italic"));
+    try testing.expectEqual(Style.strong, Style.of("text.strong"));
+    try testing.expectEqual(Style.link, Style.of("text.uri"));
+    try testing.expectEqual(Style.literal, Style.of("markup.raw.block"));
 }
 
 /// A JSON document of `n` lines, each `  {"k": <i>, "s": "v"},`.
@@ -594,9 +1076,9 @@ test "scrolling queries only the lines new to the view; the work is bounded by t
     defer b.deinit();
     var s = try Syntax.init(.json(), &b);
     defer s.deinit();
-    var h = try Highlighter.init(gpa, .json(), ts.highlights_json);
-    defer h.deinit();
-    var hl = Highlights.init(gpa, &h);
+    var set = Set.init(gpa);
+    defer set.deinit();
+    var hl = Highlights.init(gpa, &set, &languages.json);
     defer hl.deinit();
     hl.show(s.tree.copy(), s.text.clone(), b.log.items.len);
 
@@ -631,9 +1113,9 @@ test "until the new tree is in, the old highlights move with the edits; typed te
     defer b.deinit();
     var s = try Syntax.init(.json(), &b);
     defer s.deinit();
-    var h = try Highlighter.init(gpa, .json(), ts.highlights_json);
-    defer h.deinit();
-    var hl = Highlights.init(gpa, &h);
+    var set = Set.init(gpa);
+    defer set.deinit();
+    var hl = Highlights.init(gpa, &set, &languages.json);
     defer hl.deinit();
     hl.show(s.tree.copy(), s.text.clone(), b.log.items.len);
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -678,9 +1160,9 @@ test "a line joined over a big deletion the tree hasn't seen costs its own lengt
     defer b.deinit();
     var s = try Syntax.init(.json(), &b);
     defer s.deinit();
-    var h = try Highlighter.init(gpa, .json(), ts.highlights_json);
-    defer h.deinit();
-    var hl = Highlights.init(gpa, &h);
+    var set = Set.init(gpa);
+    defer set.deinit();
+    var hl = Highlights.init(gpa, &set, &languages.json);
     defer hl.deinit();
     hl.show(s.tree.copy(), s.text.clone(), b.log.items.len);
     var arena: std.heap.ArenaAllocator = .init(gpa);
