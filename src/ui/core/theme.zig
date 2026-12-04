@@ -18,7 +18,7 @@
 //!
 //! Code is colored by what each token is (`Syntax`: keyword, string,
 //! comment...), with bold and italic; every color reads at 4.5:1 on the
-//! background.
+//! background (not on a selection: see `syntax`).
 //!
 //! Sizes are logical pixels: the frame's scale turns them into pixels.
 //!
@@ -42,7 +42,11 @@ pub const Theme = struct {
     spacing: Spacing = .{},
     radii: Radii = .{},
     text: TextSizes = .{},
-    /// How code is colored, by what each token is (`Syntax`).
+    /// How code is colored, by what each token is (`Syntax`). The
+    /// presets' colors are held to 4.5:1 on `colors.background` only.
+    // ponytail: selected code keeps its colors, some under 4.5:1 on
+    // `selection` (dark comments 3.2, most light colors 3.5-4.4). Drawing
+    // selected text in `colors.text`, or lighter selections, would fix it.
     syntax: SyntaxStyles,
 
     /// Whether a theme is dark (light text on dark backgrounds) or light.
@@ -101,7 +105,7 @@ pub const Theme = struct {
         keyword,
         function,
         type,
-        /// Plain names; drawn as text.
+        /// Plain names; the presets draw them as text.
         variable,
         constant,
         string,

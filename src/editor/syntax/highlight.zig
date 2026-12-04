@@ -104,12 +104,12 @@ pub const Style = enum(u8) {
 };
 
 /// The color `style` is drawn in: the theme's syntax color for it
-/// (`zui.Theme.syntax`); null for the theme's text color.
+/// (`zui.Theme.syntax`); null for plain text (the theme's text color).
 // ponytail: the styles' bold and italic aren't drawn: swala loads one
 // face. Bold and italic faces (or synthesized ones) come with fonts.
 pub fn color(style: Style, theme: *const zui.Theme) ?zui.Color {
     const role: zui.Theme.Syntax = switch (style) {
-        .none, .variable => return null,
+        .none => return null,
         .key => .property,
         inline else => |s| @field(zui.Theme.Syntax, @tagName(s)),
     };
@@ -1131,9 +1131,10 @@ test "styles are drawn in the theme's syntax colors" {
         try testing.expectEqual(theme.syntax.get(.heading).color, color(.heading, theme).?);
         // Object keys are properties.
         try testing.expectEqual(theme.syntax.get(.property).color, color(.key, theme).?);
-        // Plain text and variables take the theme's text color.
+        // Variables take the theme's variable color (text, in both
+        // presets); plain text the text color.
+        try testing.expectEqual(theme.syntax.get(.variable).color, color(.variable, theme).?);
         try testing.expectEqual(@as(?zui.Color, null), color(.none, theme));
-        try testing.expectEqual(@as(?zui.Color, null), color(.variable, theme));
     }
 }
 
