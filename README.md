@@ -3,12 +3,11 @@
 # z-ui
 
 A lean desktop UI framework written from scratch in Zig: no browser engine, no C libraries, not even libc. It talks to the OS
-directly, draws its own pixels and reads its own fonts. **swala**, a code editor built on it, drives the work. For
-syntax it uses tree-sitter, the one third-party dependency: vendored and built from source, for swala only. swala
-highlights JSON, Zig and Markdown.
+directly, draws its own pixels and reads its own fonts. [**swala**](https://github.com/forinda/swala), a code editor
+built on it in its own repository, drives the work.
 
-> **Pre-alpha.** Nothing is stable yet. Today swala opens, scrolls, edits and saves files on Linux (Wayland); Windows
-> and macOS come later. [Where z-ui stands](https://forinda.github.io/z-ui-website/design/features).
+> **Pre-alpha.** Nothing is stable yet. zui runs on Linux (Wayland) today: v0.1.0 makes it usable there, v1.0 ships
+> apps on Linux, Windows and macOS. [Where z-ui stands](https://forinda.github.io/z-ui-website/design/features).
 
 ## Why
 
@@ -25,8 +24,8 @@ apps, with everything from the window to the glyphs in one small codebase you ca
 Requires Zig 0.17, nothing else.
 
 ```sh
-zig build run -- README.md   # run swala on a file
 zig build hello              # a first zui app (examples/hello.zig)
+zig build widgets            # every widget
 zig build test               # run the tests
 ```
 
@@ -44,4 +43,3 @@ notices must be kept.
 
 The bundled fonts in `src/ui/font/bundled/` (JetBrains Mono, Inter) are third-party works under the
 [SIL Open Font License 1.1](src/ui/font/bundled/JetBrainsMono-OFL.txt), not MPL-2.0; their license texts sit beside them.
-tree-sitter and its grammars in `vendor/` are under their own MIT licenses ([vendor/README.md](vendor/README.md)).

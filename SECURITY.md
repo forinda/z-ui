@@ -28,7 +28,8 @@ publish it with a GitHub security advisory and credit you, unless you'd rather s
 z-ui parses data it didn't create, so these matter most:
 
 - **Font parsing:** a crafted font file that makes the font engine read or write out of bounds, hang, or crash.
-- **Files opened in swala:** crafted text files (huge lines, invalid UTF-8) causing memory corruption or hangs.
+- **Text:** crafted text (huge lines, invalid UTF-8) given to zui's text layout or widgets causing memory corruption
+  or hangs. Problems in swala, the editor, go to [forinda/swala](https://github.com/forinda/swala).
 - **Clipboard and drag-and-drop:** data from other applications handled unsafely.
 - **Platform messages:** malformed messages or file descriptors from the compositor or OS causing memory corruption.
 - **Later:** collaboration and AI agent connections (remote peers or agents running commands they shouldn't).

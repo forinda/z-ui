@@ -9,8 +9,8 @@ design on the website: [Design](https://forinda.github.io/z-ui-website/design). 
 ## Before you start
 
 - **Bugs:** open an issue with what you did, what you expected, what happened, and your OS, compositor and Zig version.
-- **Features and design changes:** open an issue first. Some things are fixed on purpose (no third-party dependencies
-  except tree-sitter, zui never imports editor code, everything drawn by us), and it's better to talk before you write
+- **Features and design changes:** open an issue first. Some things are fixed on purpose (no third-party dependencies,
+  no libc, everything drawn by us), and it's better to talk before you write
   code.
 - **Security problems:** don't open an issue; follow [SECURITY.md](SECURITY.md).
 - **Conduct:** everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md), which also says how to report a
@@ -22,20 +22,20 @@ You need [Zig 0.17](https://ziglang.org/download/). Nothing else: no system libr
 
 ```sh
 zig build test   # all tests
-zig build run    # run swala, the editor
+zig build hello  # run an example (hello, todo, widgets)
 zig fmt src tools examples build.zig
 ```
 
 | Path | What |
 |---|---|
-| `src/ui/` | zui, the framework. Never imports `src/editor/` |
+| `src/ui/` | zui, the framework |
 | `src/ui/platform/wayland/` | Wayland client from scratch: `wire.zig` (wire format), `Connection.zig` (socket, fd passing), `Window.zig` (toplevel window) |
 | `src/ui/render/` | software renderer: colors and sRGB, pixel buffer and blending, coverage rasterizer, draw list, PNG and golden-image tests |
 | `src/ui/font/` | font engine: OpenType parsing, glyph rasterizing and cache, system font discovery, bundled fonts |
 | `src/ui/text/` | UTF-8, grapheme clusters (UAX #29), measuring and drawing text |
 | `src/ui/core/` | frame loop: per-frame arena, draw list, render, present |
 | `tools/` | generators for Unicode tables |
-| `src/editor/` | swala, the editor built on zui; moves to its own repo once ready |
+| `examples/` | small apps on zui, built and tested with everything else |
 | `docs/` | `README.md`: points to the website (https://forinda.github.io/z-ui-website/), where design, roadmap, features and the how-it-works notes live |
 
 [AGENTS.md](AGENTS.md) has the full layout and the rules the code follows. They apply to people as much as to AI tools.
