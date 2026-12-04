@@ -17,104 +17,17 @@ const Buffer = @import("../Buffer.zig");
 const Syntax = @import("Syntax.zig");
 const Background = @import("Background.zig");
 const languages = @import("languages.zig");
+const lexer = @import("lexer.zig");
+const crash = @import("crash.zig");
+const theme_mod = @import("../theme.zig");
+const Theme = theme_mod.Theme;
 
 const log = std.log.scoped(.syntax);
 
-/// What a capture is drawn as. Capture names are dotted, most general
-/// first (`string.special.key`); each maps to the style of its longest
-/// prefix known here (`Style.of`).
-pub const Style = enum(u8) {
-    /// Plain text; `@none` paints it over what's beneath.
-    none,
-    attribute,
-    comment,
-    constant,
-    emphasis,
-    escape,
-    function,
-    heading,
-    key,
-    keyword,
-    label,
-    link,
-    literal,
-    number,
-    operator,
-    property,
-    punctuation,
-    string,
-    strong,
-    tag,
-    type,
-    variable,
-
-    // Both naming schemes: nvim-treesitter's older `text.*` (the
-    // Markdown queries) and the `markup.*` that replaced it.
-    const names = [_]struct { []const u8, Style }{
-        .{ "none", .none },
-        .{ "attribute", .attribute },
-        .{ "boolean", .constant },
-        .{ "comment", .comment },
-        .{ "constant", .constant },
-        .{ "constructor", .type },
-        .{ "escape", .escape },
-        .{ "function", .function },
-        .{ "keyword", .keyword },
-        .{ "label", .label },
-        .{ "markup.heading", .heading },
-        .{ "markup.italic", .emphasis },
-        .{ "markup.link", .link },
-        .{ "markup.raw", .literal },
-        .{ "markup.strong", .strong },
-        .{ "module", .type },
-        .{ "number", .number },
-        .{ "operator", .operator },
-        .{ "property", .property },
-        .{ "punctuation", .punctuation },
-        .{ "string", .string },
-        .{ "string.escape", .escape },
-        .{ "string.special.key", .key },
-        .{ "tag", .tag },
-        .{ "text.emphasis", .emphasis },
-        .{ "text.literal", .literal },
-        .{ "text.reference", .link },
-        .{ "text.strong", .strong },
-        .{ "text.title", .heading },
-        .{ "text.uri", .link },
-        .{ "type", .type },
-        .{ "variable", .variable },
-        .{ "variable.member", .property },
-    };
-
-    /// The style of capture `name`: its longest known prefix, whole
-    /// components only; null when there is none (`_hidden`, `spell`):
-    /// such a capture paints nothing.
-    pub fn of(name: []const u8) ?Style {
-        var best: ?Style = null;
-        var best_len: usize = 0;
-        for (names) |n| {
-            const prefix = n[0];
-            if (prefix.len <= best_len or !std.mem.startsWith(u8, name, prefix)) continue;
-            if (name.len > prefix.len and name[prefix.len] != '.') continue;
-            best = n[1];
-            best_len = prefix.len;
-        }
-        return best;
-    }
-};
-
-/// The color `style` is drawn in: the theme's syntax color for it
-/// (`zui.Theme.syntax`); null for plain text (the theme's text color).
-// ponytail: the styles' bold and italic aren't drawn: swala loads one
-// face. Bold and italic faces (or synthesized ones) come with fonts.
-pub fn color(style: Style, theme: *const zui.Theme) ?zui.Color {
-    const role: zui.Theme.Syntax = switch (style) {
-        .none => return null,
-        .key => .property,
-        inline else => |s| @field(zui.Theme.Syntax, @tagName(s)),
-    };
-    return theme.syntax.get(role).color;
-}
+/// What a capture is drawn as: a style of the theme (`theme.zig`),
+/// found once per capture by its name.
+pub const Style = theme_mod.Style;
+pub const plain = theme_mod.plain;
 
 /// Bytes `start..end` of a text drawn as `style`.
 pub const Span = struct { start: usize, end: usize, style: Style };
@@ -462,8 +375,9 @@ const Injection = struct {
 pub const Highlighter = struct {
     gpa: std.mem.Allocator,
     highlights: Compiled,
-    /// Per capture index; null paints nothing.
+    /// Per capture index, in `theme`'s styles; null paints nothing.
     styles: []?Style,
+    theme: *const Theme,
     injections: ?Compiled = null,
     /// Where several patterns capture one node, the last written wins
     /// (nvim-treesitter's queries), else the first (tree-sitter's own).
@@ -471,7 +385,7 @@ pub const Highlighter = struct {
     /// Patterns left out of the highlights query.
     disabled: usize = 0,
 
-    pub const Options = struct { injections: []const u8 = "", later_wins: bool = false };
+    pub const Options = struct { injections: []const u8 = "", later_wins: bool = false, theme: *const Theme = &Theme.dark };
 
     /// Compiles `source` (a highlights.scm) for `language`. A pattern
     /// with a predicate it can't evaluate is left out, not the query.
@@ -479,9 +393,9 @@ pub const Highlighter = struct {
         return initWith(gpa, language, source, .{});
     }
 
-    /// A known language's queries.
-    pub fn of(gpa: std.mem.Allocator, l: *const languages.Language) error{ OutOfMemory, InvalidQuery, TooBig }!Highlighter {
-        return initWith(gpa, l.grammar(), l.highlights, .{ .injections = l.injections, .later_wins = l.later_wins });
+    /// A known language's queries, its captures styled by `theme`.
+    pub fn of(gpa: std.mem.Allocator, l: *const languages.Language, theme: *const Theme) error{ OutOfMemory, InvalidQuery, TooBig }!Highlighter {
+        return initWith(gpa, l.grammar(), l.highlights, .{ .injections = l.injections, .later_wins = l.later_wins, .theme = theme });
     }
 
     pub fn initWith(gpa: std.mem.Allocator, language: ts.Language, source: []const u8, options: Options) error{ OutOfMemory, InvalidQuery, TooBig }!Highlighter {
@@ -489,9 +403,9 @@ pub const Highlighter = struct {
         errdefer highlights.deinit(gpa);
         const styles = try gpa.alloc(?Style, highlights.query.captureCount());
         errdefer gpa.free(styles);
-        for (styles, 0..) |*st, i| st.* = Style.of(highlights.query.captureName(@intCast(i)));
+        for (styles, 0..) |*st, i| st.* = options.theme.resolve(highlights.query.captureName(@intCast(i)));
         const injections: ?Compiled = if (options.injections.len > 0) try Compiled.init(gpa, language, options.injections) else null;
-        return .{ .gpa = gpa, .highlights = highlights, .styles = styles, .injections = injections, .later_wins = options.later_wins, .disabled = highlights.disabled };
+        return .{ .gpa = gpa, .highlights = highlights, .styles = styles, .theme = options.theme, .injections = injections, .later_wins = options.later_wins, .disabled = highlights.disabled };
     }
 
     pub fn deinit(h: *Highlighter) void {
@@ -596,7 +510,7 @@ fn appendSpans(gpa: std.mem.Allocator, from: usize, paint: []const ?Style, out: 
     while (i < paint.len) {
         var j = i + 1;
         while (j < paint.len and paint[j] == paint[i]) j += 1;
-        if (paint[i]) |style| if (style != .none) try out.append(gpa, .{ .start = from + i, .end = from + j, .style = style });
+        if (paint[i]) |style| if (style != plain) try out.append(gpa, .{ .start = from + i, .end = from + j, .style = style });
         i = j;
     }
 }
@@ -605,11 +519,18 @@ fn appendSpans(gpa: std.mem.Allocator, from: usize, paint: []const ?Style, out: 
 /// for: the host language's, and those embedded in it.
 pub const Set = struct {
     gpa: std.mem.Allocator,
+    /// What captures are drawn as; outlives the set.
+    theme: *const Theme,
+    /// Crash flags (#259): embedded languages are parsed with theirs up,
+    /// and not at all if it was left up; null: none kept.
+    flags: ?*crash.Flags = null,
+    /// Per language: its flag was up when the set first asked.
+    crashed: [languages.all.len]?bool = @splat(null),
     highlighters: [languages.all.len]?Highlighter = @splat(null),
     parsers: [languages.all.len]?ts.Parser = @splat(null),
 
-    pub fn init(gpa: std.mem.Allocator) Set {
-        return .{ .gpa = gpa };
+    pub fn init(gpa: std.mem.Allocator, theme: *const Theme) Set {
+        return .{ .gpa = gpa, .theme = theme };
     }
 
     pub fn deinit(set: *Set) void {
@@ -624,8 +545,18 @@ pub const Set = struct {
 
     pub fn highlighter(set: *Set, l: *const languages.Language) error{ OutOfMemory, InvalidQuery, TooBig }!*Highlighter {
         const slot = &set.highlighters[index(l)];
-        if (slot.* == null) slot.* = try Highlighter.of(set.gpa, l);
+        if (slot.* == null) slot.* = try Highlighter.of(set.gpa, l, set.theme);
         return &slot.*.?;
+    }
+
+    /// Whether `l`'s grammar crashed swala last time it ran (asked once).
+    pub fn isCrashed(set: *Set, l: *const languages.Language) bool {
+        const slot = &set.crashed[index(l)];
+        if (slot.* == null) {
+            slot.* = if (set.flags) |f| f.crashed(l.names[0]) else false;
+            if (slot.*.?) log.warn("{s}: its grammar crashed swala last time; colored by a lexer until {s}/crashed-{s}-* is deleted", .{ l.names[0], set.flags.?.path, l.names[0] });
+        }
+        return slot.*.?;
     }
 
     fn parser(set: *Set, l: *const languages.Language) error{IncompatibleLanguage}!*ts.Parser {
@@ -672,6 +603,8 @@ pub const Highlights = struct {
     injected: std.AutoHashMapUnmanaged(InjectedKey, ts.Tree) = .empty,
     /// Bytes queried, all told (tests).
     queried: usize = 0,
+    /// Colored by the language's lexer instead (`useLexer`).
+    lexing: bool = false,
 
     const InjectedKey = struct { language: usize, start: usize, end: usize };
 
@@ -717,9 +650,24 @@ pub const Highlights = struct {
         hl.clearInjected();
     }
 
+    /// Colors with the language's lexer from now on, not a tree: the
+    /// parser gave up, or isn't to be trusted (#259).
+    pub fn useLexer(hl: *Highlights) void {
+        if (hl.tree) |*t| t.deinit();
+        if (hl.text) |*t| t.deinit();
+        hl.tree = null;
+        hl.text = null;
+        hl.clear();
+        hl.clearInjected();
+        hl.lexing = true;
+    }
+
     /// Hands `bg` the buffer's new edits and shows its latest tree, if a
-    /// new one is in. Call once a frame, before drawing.
+    /// new one is in; once `bg` gives up, the lexer. Call once a frame,
+    /// before drawing.
     pub fn follow(hl: *Highlights, bg: *Background, buffer: *const Buffer) void {
+        if (hl.lexing) return;
+        if (bg.gaveUp() != .no) return hl.useLexer();
         bg.submit(buffer);
         if (bg.take()) |p| {
             hl.gpa.free(p.changed);
@@ -730,6 +678,7 @@ pub const Highlights = struct {
     /// The spans of bytes `from..to` of `buffer`'s text (a line, or the
     /// part of it drawn), in `buffer`'s offsets, sorted; in `arena`.
     pub fn line(hl: *Highlights, arena: std.mem.Allocator, buffer: *const Buffer, from: usize, to: usize) error{OutOfMemory}![]const Span {
+        if (hl.lexing) return hl.lexed(arena, buffer, from, to);
         const tree = &(hl.tree orelse return &.{});
         const text = &hl.text.?;
         const host = hl.set.highlighter(hl.language) catch |e| switch (e) {
@@ -775,6 +724,38 @@ pub const Highlights = struct {
         return arena.dupe(Span, owned);
     }
 
+    /// Bytes `from..to` of `buffer` colored by the lexer, in `arena`.
+    /// Lexed from their line's start (a quote or `//` left of a view
+    /// scrolled right still counts), at most `max_lexed` bytes before
+    /// `from` and after it: a line of a file with no newlines can be the
+    /// whole file. Cheap, so not cached.
+    fn lexed(hl: *Highlights, arena: std.mem.Allocator, buffer: *const Buffer, from: usize, to: usize) error{OutOfMemory}![]const Span {
+        const text = &buffer.text;
+        const end = @min(to, text.len(), from +| max_lexed);
+        if (from >= end) return &.{};
+        const before = from -| max_lexed;
+        var bytes = try text.dupe(arena, before, end);
+        var start = before;
+        if (std.mem.lastIndexOfScalar(u8, bytes[0 .. from - before], '\n')) |nl| {
+            bytes = bytes[nl + 1 ..];
+            start = before + nl + 1;
+        }
+        var toks: std.ArrayList(lexer.Token) = .empty;
+        try lexer.lex(arena, &hl.language.lexer, bytes, &toks);
+        var out: std.ArrayList(Span) = .empty;
+        for (toks.items) |t| {
+            const s = @max(start + t.start, from);
+            const e = @min(start + t.end, end);
+            if (s >= e) continue;
+            const style = hl.set.theme.resolve(t.name) orelse continue;
+            if (style == plain) continue;
+            try out.append(arena, .{ .start = s, .end = e, .style = style });
+        }
+        return out.items;
+    }
+
+    const max_lexed = 64 * 1024;
+
     /// Paints `h`'s highlights of `tree` over `paint` (bytes `from..` of
     /// the text), then the languages embedded there over them.
     fn paintLayer(hl: *Highlights, a: std.mem.Allocator, h: *const Highlighter, tree: *const ts.Tree, from: usize, paint: []?Style, depth: usize) error{OutOfMemory}!void {
@@ -802,13 +783,18 @@ pub const Highlights = struct {
     }
 
     /// `inj`'s tree: parsed now, or kept from before (same tree).
-    fn injectedTree(hl: *Highlights, inj: Injection) (error{ OutOfMemory, TooBig, IncompatibleLanguage } || ts.Parser.Error)!*const ts.Tree {
+    fn injectedTree(hl: *Highlights, inj: Injection) (error{ OutOfMemory, TooBig, IncompatibleLanguage, Crashed } || ts.Parser.Error)!*const ts.Tree {
         const key: InjectedKey = .{ .language = Set.index(inj.language), .start = inj.ranges[0].start, .end = inj.ranges[inj.ranges.len - 1].end };
         if (hl.injected.getPtr(key)) |t| return t;
+        if (hl.set.isCrashed(inj.language)) return error.Crashed;
         const p = try hl.set.parser(inj.language);
         try p.setIncludedRanges(hl.gpa, inj.ranges);
         defer p.setIncludedRanges(hl.gpa, &.{}) catch {};
-        var t = try p.parse(&hl.text.?, null);
+        const name = inj.language.names[0];
+        if (hl.set.flags) |f| f.enter(name);
+        const parsed = p.parse(&hl.text.?, null);
+        if (hl.set.flags) |f| f.leave(name);
+        var t = try parsed;
         errdefer t.deinit();
         try hl.injected.put(hl.gpa, key, t);
         return hl.injected.getPtr(key).?;
@@ -856,6 +842,11 @@ pub const Highlights = struct {
 
 const testing = std.testing;
 
+/// The dark theme's style named `name`.
+fn styleNamed(name: []const u8) Style {
+    return Theme.dark.resolve(name).?;
+}
+
 fn parse(text: []const u8) !struct { tree: ts.Tree, rope: Rope } {
     var p = try ts.Parser.init(.json());
     defer p.deinit();
@@ -865,12 +856,12 @@ fn parse(text: []const u8) !struct { tree: ts.Tree, rope: Rope } {
 }
 
 /// Spans as "text:style" words, for readable expectations.
-fn describe(gpa: std.mem.Allocator, text: []const u8, spans: []const Span) ![]u8 {
+fn describe(gpa: std.mem.Allocator, theme: *const Theme, text: []const u8, spans: []const Span) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     for (spans, 0..) |s, i| {
         if (i > 0) try out.append(gpa, ' ');
-        try out.print(gpa, "{s}:{t}", .{ text[s.start..s.end], s.style });
+        try out.print(gpa, "{s}:{s}", .{ text[s.start..s.end], theme.nameOf(s.style) });
     }
     return out.toOwnedSlice(gpa);
 }
@@ -883,7 +874,7 @@ fn expectSpans(h: *const Highlighter, text: []const u8, from: usize, to: usize, 
     var spans: std.ArrayList(Span) = .empty;
     defer spans.deinit(gpa);
     try h.spans(gpa, &t.tree, &t.rope, from, to, &spans);
-    const got = try describe(gpa, text, spans.items);
+    const got = try describe(gpa, h.theme, text, spans.items);
     defer gpa.free(got);
     try testing.expectEqualStrings(want, got);
 }
@@ -894,7 +885,7 @@ test "JSON: keys, strings, escapes, numbers and constants; the innermost capture
     const text = "{\"a\": [1, true, \"s\\n\", null]}";
     // The key is both @string.special.key and @string: the first pattern
     // wins. The escape is inside the string: the smaller node wins.
-    try expectSpans(&h, text, 0, text.len, "\"a\":key 1:number true:constant \"s:string \\n:escape \":string null:constant");
+    try expectSpans(&h, text, 0, text.len, "\"a\":property 1:number true:constant \"s:string \\n:escape \":string null:constant");
     // Only what overlaps the range, cut to it.
     try expectSpans(&h, text, 8, 12, "tr:constant");
 }
@@ -976,13 +967,13 @@ fn expectSpansIn(set: *Set, lang: *const languages.Language, text: []const u8, w
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const spans = try hl.line(arena.allocator(), &b, 0, text.len);
-    const got = try describe(gpa, text, spans);
+    const got = try describe(gpa, set.theme, text, spans);
     defer gpa.free(got);
     try testing.expectEqualStrings(want, got);
 }
 
 test "Zig: later patterns win (nvim's queries), #lua-match? patterns work" {
-    var set = Set.init(testing.allocator);
+    var set = Set.init(testing.allocator, &Theme.dark);
     defer set.deinit();
     try expectSpansIn(&set, &languages.zig,
         \\//! Top.
@@ -992,7 +983,7 @@ test "Zig: later patterns win (nvim's queries), #lua-match? patterns work" {
 }
 
 test "Markdown: an embedded language doesn't paint the host's bytes it skips (a quote's markers)" {
-    var set = Set.init(testing.allocator);
+    var set = Set.init(testing.allocator, &Theme.dark);
     defer set.deinit();
     // Emphasis over two lines of a quote: the inline parse skips the
     // second `> `, which stays the block grammar's punctuation.
@@ -1000,7 +991,7 @@ test "Markdown: an embedded language doesn't paint the host's bytes it skips (a 
 }
 
 test "Markdown: inline text and fenced code are highlighted in their own languages (injections)" {
-    var set = Set.init(testing.allocator);
+    var set = Set.init(testing.allocator, &Theme.dark);
     defer set.deinit();
     try expectSpansIn(&set, &languages.markdown,
         \\# Title
@@ -1011,24 +1002,19 @@ test "Markdown: inline text and fenced code are highlighted in their own languag
         \\{"a": 1}
         \\```
         \\
-    , "#:punctuation Title:heading *:punctuation em:emphasis *:punctuation `:punctuation x:literal `:punctuation ```:punctuation json\n:literal \"a\":key 1:number ```:punctuation \n:literal");
+    , "#:punctuation Title:heading *:punctuation em:emphasis *:punctuation `:punctuation x:literal `:punctuation ```:punctuation json\n:literal \"a\":property 1:number ```:punctuation \n:literal");
 }
 
-test "capture names map to styles by their longest known prefix" {
-    try testing.expectEqual(Style.key, Style.of("string.special.key"));
-    try testing.expectEqual(Style.string, Style.of("string.special"));
-    try testing.expectEqual(Style.constant, Style.of("constant.builtin"));
-    try testing.expectEqual(Style.function, Style.of("function.method.call"));
-    try testing.expectEqual(@as(?Style, null), Style.of("spell"));
-    try testing.expectEqual(@as(?Style, null), Style.of("_hidden"));
-    // `@none` paints plain over what's beneath (Markdown's code block).
-    try testing.expectEqual(Style.none, Style.of("none"));
-    try testing.expectEqual(Style.heading, Style.of("text.title"));
-    try testing.expectEqual(Style.heading, Style.of("markup.heading.1"));
-    try testing.expectEqual(Style.emphasis, Style.of("markup.italic"));
-    try testing.expectEqual(Style.strong, Style.of("text.strong"));
-    try testing.expectEqual(Style.link, Style.of("text.uri"));
-    try testing.expectEqual(Style.literal, Style.of("markup.raw.block"));
+test "a theme's own capture names change what's drawn: precompiled per theme" {
+    const blue: zui.Theme.TokenStyle = .{ .color = .hex(0x0000ff) };
+    const mine: Theme = .{ .ui = .dark, .rules = &.{.{ .name = "string.special.key", .style = blue }} };
+    var h = try Highlighter.initWith(testing.allocator, .json(), ts.highlights_json, .{ .theme = &mine });
+    defer h.deinit();
+    try expectSpans(&h, "{\"a\": 1}", 0, 8, "\"a\":string.special.key 1:number");
+    // Every capture named so is drawn in the rule's style.
+    for (h.styles, 0..) |st, i| if (std.mem.eql(u8, h.highlights.query.captureName(@intCast(i)), "string.special.key")) {
+        try testing.expectEqual(blue, mine.style(st.?).?);
+    };
 }
 
 /// A JSON document of `n` lines, each `  {"k": <i>, "s": "v"},`.
@@ -1065,7 +1051,7 @@ test "scrolling queries only the lines new to the view; the work is bounded by t
     defer b.deinit();
     var s = try Syntax.init(.json(), &b);
     defer s.deinit();
-    var set = Set.init(gpa);
+    var set = Set.init(gpa, &Theme.dark);
     defer set.deinit();
     var hl = Highlights.init(gpa, &set, &languages.json);
     defer hl.deinit();
@@ -1081,7 +1067,7 @@ test "scrolling queries only the lines new to the view; the work is bounded by t
         const spans = try hl.line(arena.allocator(), &b, r.start, r.end);
         // `  {"k": 4999, "s": "v"},`: key, number, key, string.
         try testing.expectEqual(@as(usize, 4), spans.len);
-        try testing.expectEqual(Style.number, spans[1].style);
+        try testing.expectEqualStrings("number", Theme.dark.nameOf(spans[1].style));
     }
     try testing.expectEqual(bytes, hl.queried);
     // The same lines again: nothing queried.
@@ -1102,7 +1088,7 @@ test "until the new tree is in, the old highlights move with the edits; typed te
     defer b.deinit();
     var s = try Syntax.init(.json(), &b);
     defer s.deinit();
-    var set = Set.init(gpa);
+    var set = Set.init(gpa, &Theme.dark);
     defer set.deinit();
     var hl = Highlights.init(gpa, &set, &languages.json);
     defer hl.deinit();
@@ -1114,28 +1100,17 @@ test "until the new tree is in, the old highlights move with the edits; typed te
     try b.edit(Buffer.local, &.{.{ .from = 1, .to = 1, .text = "true, " }}); // [true, 1,\n "s"]
     const first = try hl.line(arena.allocator(), &b, 0, 10);
     try testing.expectEqual(@as(usize, 1), first.len);
-    try testing.expectEqual(Span{ .start = 7, .end = 8, .style = .number }, first[0]);
+    try testing.expectEqual(Span{ .start = 7, .end = 8, .style = styleNamed("number") }, first[0]);
     const second = try hl.line(arena.allocator(), &b, 10, 15);
-    try testing.expectEqualSlices(Span, &.{.{ .start = 11, .end = 14, .style = .string }}, second);
+    try testing.expectEqualSlices(Span, &.{.{ .start = 11, .end = 14, .style = styleNamed("string") }}, second);
 
     // The new tree: `true` is a constant now.
     gpa.free(try s.update(gpa, &b));
     hl.show(s.tree.copy(), s.text.clone(), b.log.items.len);
     const again = try hl.line(arena.allocator(), &b, 0, 10);
-    try testing.expectEqualSlices(Span, &.{ .{ .start = 1, .end = 5, .style = .constant }, .{ .start = 7, .end = 8, .style = .number } }, again);
-}
-
-test "styles are drawn in the theme's syntax colors" {
-    for ([_]*const zui.Theme{ &.dark, &.light }) |theme| {
-        try testing.expectEqual(theme.syntax.get(.keyword).color, color(.keyword, theme).?);
-        try testing.expectEqual(theme.syntax.get(.heading).color, color(.heading, theme).?);
-        // Object keys are properties.
-        try testing.expectEqual(theme.syntax.get(.property).color, color(.key, theme).?);
-        // Variables take the theme's variable color (text, in both
-        // presets); plain text the text color.
-        try testing.expectEqual(theme.syntax.get(.variable).color, color(.variable, theme).?);
-        try testing.expectEqual(@as(?zui.Color, null), color(.none, theme));
-    }
+    const constant = Theme.dark.resolve("constant").?;
+    const number = Theme.dark.resolve("number").?;
+    try testing.expectEqualSlices(Span, &.{ .{ .start = 1, .end = 5, .style = constant }, .{ .start = 7, .end = 8, .style = number } }, again);
 }
 
 test "a line joined over a big deletion the tree hasn't seen costs its own length, not the deletion's" {
@@ -1146,7 +1121,7 @@ test "a line joined over a big deletion the tree hasn't seen costs its own lengt
     defer b.deinit();
     var s = try Syntax.init(.json(), &b);
     defer s.deinit();
-    var set = Set.init(gpa);
+    var set = Set.init(gpa, &Theme.dark);
     defer set.deinit();
     var hl = Highlights.init(gpa, &set, &languages.json);
     defer hl.deinit();
@@ -1160,4 +1135,85 @@ test "a line joined over a big deletion the tree hasn't seen costs its own lengt
     const line_len = lines[0].end - lines[0].start; // about the same as before
     _ = try hl.line(arena.allocator(), &b, lines[0].start, lines[0].start + line_len);
     try testing.expect(hl.queried <= 4 * line_len);
+}
+
+test "without a parser, lines are colored by the language's lexer" {
+    const gpa = testing.allocator;
+    var set = Set.init(gpa, &Theme.dark);
+    defer set.deinit();
+    var b = try Buffer.init(gpa, 1, "const s = \"hi\"; // 42\n");
+    defer b.deinit();
+    var hl = Highlights.init(gpa, &set, &languages.zig);
+    defer hl.deinit();
+    hl.useLexer();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const spans = try hl.line(arena.allocator(), &b, 0, b.text.len());
+    const got = try describe(gpa, set.theme, "const s = \"hi\"; // 42\n", spans);
+    defer gpa.free(got);
+    try testing.expectEqualStrings("\"hi\":string // 42:comment", got);
+}
+
+test "when the worker gives up (a text over the cap), follow switches to the lexer" {
+    const gpa = testing.allocator;
+    var set = Set.init(gpa, &Theme.dark);
+    defer set.deinit();
+    var b = try Buffer.init(gpa, 1, "[\"a\", 1]");
+    defer b.deinit();
+    const bg = try Background.startOptions(gpa, testing.io, .json(), &b, null, .{ .max_bytes = 4 });
+    defer bg.stop();
+    var hl = Highlights.init(gpa, &set, &languages.json);
+    defer hl.deinit();
+    try bg.waitIdle();
+    hl.follow(bg, &b);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const spans = try hl.line(arena.allocator(), &b, 0, 8);
+    const got = try describe(gpa, set.theme, "[\"a\", 1]", spans);
+    defer gpa.free(got);
+    try testing.expectEqualStrings("\"a\":string 1:number", got);
+}
+
+test "an embedded language whose grammar crashed swala isn't parsed; one that's fine is, its flag up meanwhile" {
+    if (!@import("crash.zig").Flags.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const doc = "```json\n{\"a\": 1}\n```\n";
+    // json crashed last time: the block stays plain.
+    // (pid 99999999: past Linux's pid_max, so never running.)
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crashed-json-99999999", .data = "" });
+    var flags: crash.Flags = .init(testing.io, tmp.dir);
+    var set = Set.init(gpa, &Theme.dark);
+    set.flags = &flags;
+    defer set.deinit();
+    try expectSpansIn(&set, &languages.markdown, doc, "```:punctuation json\n:literal ```:punctuation \n:literal");
+    // Not any more: parsed, and the flag is down after.
+    try tmp.dir.deleteFile(testing.io, "crashed-json-99999999");
+    var flags2: crash.Flags = .init(testing.io, tmp.dir);
+    var set2 = Set.init(gpa, &Theme.dark);
+    set2.flags = &flags2;
+    defer set2.deinit();
+    try expectSpansIn(&set2, &languages.markdown, doc, "```:punctuation json\n:literal \"a\":property 1:number ```:punctuation \n:literal");
+    try testing.expect(!flags2.crashed("json"));
+}
+
+test "lexing part of a line (scrolled right) starts from the line's start" {
+    const gpa = testing.allocator;
+    var set = Set.init(gpa, &Theme.dark);
+    defer set.deinit();
+    const text = "x\nf(\"hello world\") // x\n";
+    var b = try Buffer.init(gpa, 1, text);
+    defer b.deinit();
+    var hl = Highlights.init(gpa, &set, &languages.zig);
+    defer hl.deinit();
+    hl.useLexer();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // From "world": the string started left of it, and "// x" is a comment.
+    const from = std.mem.indexOf(u8, text, "world").?;
+    const spans = try hl.line(arena.allocator(), &b, from, text.len - 1);
+    const got = try describe(gpa, set.theme, text, spans);
+    defer gpa.free(got);
+    try testing.expectEqualStrings("world\":string // x:comment", got);
 }
