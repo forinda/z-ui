@@ -484,32 +484,6 @@ pub const View = struct {
         }
     }
 
-    /// Runs a command given as JSON, `{"name": {arguments}}`: the view's
-    /// own (`set_option`: `{"name": "tab_width", "value": 2}`), else the
-    /// editor's (`Editor.runJson`), as the local author.
-    // ponytail: no caller outside tests yet: `swala --remote` (#265)
-    // is where commands will come in from (keys come as `Action`s).
-    pub fn runJson(v: *View, json: []const u8) (Editor.Error || error{InvalidCommand})!void {
-        var arena: std.heap.ArenaAllocator = .init(v.editor.gpa);
-        defer arena.deinit();
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{}) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidCommand,
-        };
-        if (value == .object and value.object.count() == 1) if (value.object.get("set_option")) |args| {
-            if (args != .object) return error.InvalidCommand;
-            const name = args.object.get("name") orelse return error.InvalidCommand;
-            const to = args.object.get("value") orelse return error.InvalidCommand;
-            if (name != .string) return error.InvalidCommand;
-            var o = v.options;
-            o.set(name.string, to) catch return error.InvalidCommand;
-            try v.setOptions(o);
-            return;
-        };
-        v.trailing = null;
-        try v.editor.runJson(Buffer.local, json);
-    }
-
     /// Uses `o` from the next frame.
     pub fn setOptions(v: *View, o: config.Options) error{OutOfMemory}!void {
         const tab_changed = o.tab_width != lines.tabWidth();
@@ -522,7 +496,12 @@ pub const View = struct {
 
     /// Runs `cmd` as the local user. An undo or redo over text someone
     /// else changed since is dropped (and logged).
-    fn run(v: *View, cmd: Editor.Command) !void {
+    /// `run`, for callers outside the view (the command registry).
+    pub fn runLocal(v: *View, cmd: Editor.Command) Editor.Error!void {
+        return v.run(cmd);
+    }
+
+    fn run(v: *View, cmd: Editor.Command) Editor.Error!void {
         v.trailing = null;
         v.editor.run(Buffer.local, cmd) catch |err| switch (err) {
             error.Conflict => log.info("{t}: someone else changed that text since; skipped", .{cmd}),
@@ -548,11 +527,20 @@ pub const View = struct {
     }
 
     fn save(v: *View) void {
-        const d = v.document orelse return;
-        d.save() catch |err| switch (err) {
-            error.ChangedOnDisk => log.warn("{s} changed on disk since it was opened; not saved", .{d.path}),
-            else => log.err("saving {s}: {t}", .{ d.path, err }),
+        _ = v.saveNow();
+    }
+
+    /// Saves the document, if any; false (and logged) when that failed.
+    pub fn saveNow(v: *View) bool {
+        const d = v.document orelse return true;
+        d.save() catch |err| {
+            switch (err) {
+                error.ChangedOnDisk => log.warn("{s} changed on disk since it was opened; not saved", .{d.path}),
+                else => log.err("saving {s}: {t}", .{ d.path, err }),
+            }
+            return false;
         };
+        return true;
     }
 
     fn trackMods(v: *View, k: zui.Event.Key) void {
@@ -1129,6 +1117,14 @@ test "swala runs headless: draws a file, and a scroll moves it" {
     try std.testing.expect(!inkInTopRows(w.bitmap(), bg));
 }
 
+/// A command as JSON (`{"name": {arguments}}`) through the registry.
+fn runJsonForTest(v: *View, json: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
+    return @import("commands.zig").run(v, arena.allocator(), Buffer.local, value.object.keys()[0], value.object.values()[0]);
+}
+
 test "set_option changes the view: no line numbers hides the gutter, the tab width moves tab stops" {
     const gpa = std.testing.allocator;
     const font = try zui.Font.parse(zui.fonts.mono);
@@ -1140,18 +1136,18 @@ test "set_option changes the view: no line numbers hides the gutter, the tab wid
     var view = try View.init(gpa, &faces, &editor);
     defer view.deinit();
     defer lines.setTabWidth(4);
-    try view.runJson("{\"set_option\": {\"name\": \"line_numbers\", \"value\": false}}");
-    try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
+    try runJsonForTest(&view, "{\"set_option\": {\"name\": \"line_numbers\", \"value\": false}}");
+    try runJsonForTest(&view, "{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
     try std.testing.expectEqual(2, lines.tabWidth());
     // The scroll range follows a wider tab.
-    try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 16}}");
+    try runJsonForTest(&view, "{\"set_option\": {\"name\": \"tab_width\", \"value\": 16}}");
     try std.testing.expectEqual(17, view.widest);
-    try view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
-    try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {\"name\": \"tab_width\", \"value\": 99}}"));
-    try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {\"name\": \"nope\", \"value\": 1}}"));
-    try std.testing.expectError(error.InvalidCommand, view.runJson("{\"set_option\": {}}"));
+    try runJsonForTest(&view, "{\"set_option\": {\"name\": \"tab_width\", \"value\": 2}}");
+    try std.testing.expectError(error.BadArguments, runJsonForTest(&view, "{\"set_option\": {\"name\": \"tab_width\", \"value\": 99}}"));
+    try std.testing.expectError(error.BadArguments, runJsonForTest(&view, "{\"set_option\": {\"name\": \"nope\", \"value\": 1}}"));
+    try std.testing.expectError(error.BadArguments, runJsonForTest(&view, "{\"set_option\": {}}"));
     // Editor commands go on to the editor.
-    try view.runJson("{\"insert\": {\"text\": \"a\"}}");
+    try runJsonForTest(&view, "{\"insert\": {\"text\": \"a\"}}");
     try std.testing.expectEqual(2, view.options.tab_width);
     var w: zui.headless.Window = try .open(gpa, 300, 120, 1);
     defer w.close();
