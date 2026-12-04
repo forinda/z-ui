@@ -31,8 +31,8 @@ const State = struct {
     focus_before: Id = .none,
     /// Give the first control in it the focus, once it's built.
     focus_first: bool = false,
-    /// A popup was open in it last frame: an Escape is that popup's.
-    popup_open: bool = false,
+    /// The app's flag, for `endDialog` (this frame's).
+    open: *bool = undefined,
 };
 
 /// Starts a dialog `w` × `h` pixels in the middle of `Frame.content`,
@@ -42,9 +42,6 @@ const State = struct {
 pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, w: f32, h: f32, opts: Options) (error{OutOfMemory} || Store.Error)!?Rect {
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
-    if (open.* and st.was_open and !st.popup_open) for (f.events) |e| {
-        if (e == .key and e.key.pressed and e.key.key == .escape) open.* = false;
-    };
     if (!open.*) {
         if (st.was_open) {
             st.was_open = false;
@@ -53,12 +50,15 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
         return null;
     }
     if (!st.was_open) st.* = .{ .was_open = true, .focus_before = f.input.?.focused, .focus_first = true };
+    st.open = open;
 
     const s = f.scale;
     const c = f.theme.colors;
     const area = f.content;
     try f.pushLayer(.modal);
     try f.dialogs.append(f.arena, st);
+    // Its content's ids are its own: dialogs from one call in a loop.
+    try f.pushId(id);
     // The backdrop: dims the window and keeps its clicks and its focus.
     try f.add(.{ .rect = .{ .rect = area, .color = .hexa(0x00000080) } });
     _ = try f.interact(id, area, .{ .block = true, .trap = true });
@@ -80,13 +80,19 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     return .{ .x = panel.x + pad, .y = top, .w = @max(0, panel.w - 2 * pad), .h = @max(0, panel.y + panel.h - pad - top) };
 }
 
-/// Ends the dialog `beginDialog` started.
+/// Ends the dialog `beginDialog` started. Escape closes it here, after
+/// its content: a popup or a dialog in it takes the Escape first.
 pub fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
     const st: *State = @ptrCast(@alignCast(f.dialogs.pop() orelse unreachable)); // an endDialog without beginDialog
+    f.popId();
+    if (!f.escape_taken) for (f.events) |e| {
+        if (e == .key and e.key.pressed and e.key.key == .escape) {
+            st.open.* = false;
+            f.escape_taken = true;
+        }
+    };
+    const closed = !st.open.*;
     const layer = f.open_layers.items[f.open_layers.items.len - 1];
-    st.popup_open = for (f.layers.items[layer.index + 1 ..]) |l| {
-        if (l.z == .popup) break true;
-    } else false;
     if (st.focus_first) {
         st.focus_first = false;
         // The layer's own regions: the backdrop, then the content.
@@ -97,6 +103,14 @@ pub fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
     }
     f.endNode();
     try f.popLayer();
+    if (closed) {
+        // Closed now: neither shown nor in the input routing (its trap
+        // would take the focus away again), and the focus goes back now.
+        f.layers.items[layer.index].list = .{};
+        f.layers.items[layer.index].regions = &.{};
+        st.was_open = false;
+        f.focus(st.focus_before);
+    }
 }
 
 const testing = std.testing;
@@ -215,4 +229,68 @@ test "Escape closes a popup in the dialog first, then the dialog" {
     f = try t.frame(400, 300, 1);
     try m.build(&f);
     try testing.expect(!m.open);
+}
+
+test "Escape closes the innermost dialog only, and a popup over a dialog before it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const popup = @import("popup.zig");
+    const Two = struct {
+        outer: bool = true,
+        inner: bool = true,
+        menu: bool = false,
+        fn build(m: *@This(), f: *Ui.Frame) !void {
+            // A popup opened beneath, before the dialog: drawn over it.
+            if (try popup.beginPopup(f, @src(), &m.menu, .{ .x = 0, .y = 0, .w = 10, .h = 10 }, 50, 50, .{ .label = "Beneath" })) |_| try popup.endPopup(f);
+            if (try beginDialog(f, @src(), &m.outer, 300, 200, .{ .title = "Outer" })) |_| {
+                if (try beginDialog(f, @src(), &m.inner, panel_w, panel_h, .{ .title = "Inner" })) |_| try endDialog(f);
+                try endDialog(f);
+            }
+            try f.end();
+        }
+        fn frames(m: *@This(), tu: *t_ui.TestUi, n: usize) !void {
+            for (0..n) |_| {
+                var f = try tu.frame(400, 300, 1);
+                try m.build(&f);
+            }
+        }
+    };
+    var m: Two = .{};
+    try m.frames(&t, 2);
+    t_ui.key(&t.ui, .escape);
+    try m.frames(&t, 1);
+    try testing.expect(!m.inner);
+    try testing.expect(m.outer);
+    t_ui.key(&t.ui, .escape);
+    try m.frames(&t, 1);
+    try testing.expect(!m.outer);
+
+    m = .{ .inner = false, .menu = true };
+    try m.frames(&t, 2);
+    t_ui.key(&t.ui, .escape);
+    try m.frames(&t, 1);
+    try testing.expect(!m.menu);
+    try testing.expect(m.outer);
+}
+
+test "dialogs built by one call in a loop keep their content apart" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var open = [_]bool{ true, true };
+    var f = try t.frame(400, 300, 1);
+    for (&open, 0..) |*o, k| if (try beginDialog(&f, @src(), o, panel_w, panel_h, .{ .key = k, .title = "Same" })) |in| {
+        _ = try button(&f, @src(), in, "OK", .{});
+        try endDialog(&f);
+    };
+    try f.end();
+    var ids: [2]@import("../core/id.zig").Id = undefined;
+    var n: usize = 0;
+    for (f.semantics.nodes.items) |nd| if (nd.role == .button) {
+        ids[n] = nd.id;
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    try testing.expect(ids[0] != ids[1]);
 }

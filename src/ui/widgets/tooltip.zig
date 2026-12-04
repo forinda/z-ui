@@ -47,7 +47,8 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         st.pressed = true;
     };
     if (st.pressed or f.input.?.active != .none) return;
-    const since = st.since orelse f.time_ms;
+    // A clock that went back (a test's, a system clock set) starts over.
+    const since = if (st.since) |at| if (at <= f.time_ms) at else f.time_ms else f.time_ms;
     st.since = since;
     const waited = f.time_ms - since;
     if (waited < opts.delay_ms) {
@@ -157,4 +158,15 @@ test "a tooltip doesn't take the widget's hover or clicks" {
     t_ui.click(&t.ui, 60, 60);
     f = try t.frame(400, 300, 1);
     try testing.expect(try Two.build(&f));
+}
+
+test "a clock that goes back starts the wait over" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try tip(&t, 10_000_000_000);
+    const f = try tip(&t, 0);
+    try testing.expectEqual(null, shown(&f));
+    try testing.expectEqual(500, f.redraw_in.?);
 }

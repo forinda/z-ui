@@ -84,8 +84,11 @@ const Open = struct {
 /// closes it). It takes the keyboard while open and gives it back after.
 fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !Result {
     const st = try f.state(MenuState, id);
+    // The focus went elsewhere (a click on another control, Tab): it
+    // closes, and the focus stays where it went.
+    if (open.* and st.was_open and f.input.?.focused != id and f.input.?.focused != .none) open.* = false;
     if (!open.*) {
-        if (st.was_open) close(f, st, o);
+        if (st.was_open) close(f, id, st, o);
         return .{};
     }
     if (!st.was_open) {
@@ -120,7 +123,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
     try f.pushId(id);
     const in = try popup.beginPopup(f, @src(), open, o.anchor, w, h, .{ .role = .menu, .label = o.label, .value = value }) orelse {
         f.popId();
-        close(f, st, o);
+        close(f, id, st, o);
         return .{};
     };
     // The menu itself takes the keyboard (its items don't).
@@ -166,14 +169,21 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
     };
     if (res.chosen != null) {
         open.* = false;
-        close(f, st, o);
+        close(f, id, st, o);
     }
     return res;
 }
 
-fn close(f: *Ui.Frame, st: *MenuState, o: Open) void {
+fn close(f: *Ui.Frame, id: Id, st: *MenuState, o: Open) void {
     st.was_open = false;
-    f.focus(o.focus_back orelse st.focus_before);
+    giveBack(f, id, o.focus_back orelse st.focus_before);
+}
+
+/// Gives the focus to `to` if the menu `menu` still has it (or nobody
+/// does): a click that closed the menu may have focused something else.
+fn giveBack(f: *Ui.Frame, menu: Id, to: Id) void {
+    const now = f.input.?.focused;
+    if (now == menu or now == .none) f.focus(to);
 }
 
 /// The next item from `from` (none: before the first, or after the last
@@ -251,7 +261,8 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const current = if (options.len > 0) options[selected.*] else "";
     const i = try f.interact(id, rect, .{ .click = true, .focus = true });
     try f.describe(.{ .id = id, .role = .combobox, .label = opts.label, .value = current, .bounds = rect });
-    if (!st.open and (common.activated(f, id, i) or common.keyPressed(f, id, i, &.{.down}, false))) st.open = true;
+    // A click toggles it (the open menu leaves its anchor's clicks alone).
+    if (common.activated(f, id, i) or common.keyPressed(f, id, i, &.{.down}, false)) st.open = !st.open or !i.clicked;
 
     const c = f.theme.colors;
     const s = f.scale;
@@ -321,8 +332,10 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     f.endNode();
     if (was == null and st.open != null) st.focus_before = f.input.?.focused;
     var chosen: ?Choice = null;
+    var was_id: Id = .none;
     for (menus_, titles, 0..) |m, t, k| {
         const mid = f.id(@src(), k);
+        if (was == k) was_id = mid;
         if (st.open != k) {
             (try f.state(MenuState, mid)).was_open = false; // another took over
             continue;
@@ -338,7 +351,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         }
     }
     f.popId();
-    if (was != null and st.open == null and chosen == null) f.focus(st.focus_before);
+    if (was != null and st.open == null and chosen == null) giveBack(f, was_id, st.focus_before);
     return chosen;
 }
 
@@ -520,6 +533,68 @@ test "a dropdown shows its choice; a click opens the choices, the current one ch
     try testing.expectEqual(2, selected);
     f = try t.frame(400, 300, 1);
     try testing.expect(!try size(&f, &selected));
+    try testing.expectEqual(null, node(&f, .menu, "Size"));
+}
+
+fn sizeAndField(f: *Ui.Frame, selected: *usize, text: *std.ArrayList(u8)) !void {
+    _ = try fieldAt(f, text);
+    _ = try size(f, selected);
+}
+
+test "a click on another control while a menu is open closes it and leaves the focus there" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    var selected: usize = 0;
+    var f = try t.frame(400, 300, 1);
+    try sizeAndField(&f, &selected, &text);
+    clickOn(&t, .{ .x = 20, .y = 20, .w = 120, .h = 30 });
+    f = try t.frame(400, 300, 1);
+    try sizeAndField(&f, &selected, &text);
+    try testing.expect(node(&f, .menu, "Size") != null);
+    clickOn(&t, field_rect);
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        try sizeAndField(&f, &selected, &text);
+    }
+    try testing.expectEqual(null, node(&f, .menu, "Size"));
+    for (f.semantics.nodes.items) |n| if (n.role == .text_input) try testing.expect(n.state.focused);
+}
+
+test "Tab closes a menu and moves the focus on; a click on an open dropdown closes it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    var selected: usize = 0;
+    const drop: Rect = .{ .x = 20, .y = 20, .w = 120, .h = 30 };
+    var f = try t.frame(400, 300, 1);
+    try sizeAndField(&f, &selected, &text);
+    clickOn(&t, drop);
+    f = try t.frame(400, 300, 1);
+    try sizeAndField(&f, &selected, &text);
+    try testing.expect(node(&f, .menu, "Size") != null);
+    t_ui.key(&t.ui, .tab);
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        try sizeAndField(&f, &selected, &text);
+    }
+    try testing.expectEqual(null, node(&f, .menu, "Size"));
+    for (f.semantics.nodes.items) |n| if (n.role == .menu) return error.MenuStillOpen;
+    try testing.expect(f.input.?.focused != .none);
+    // Open again, then a click on the dropdown itself closes it.
+    clickOn(&t, drop);
+    f = try t.frame(400, 300, 1);
+    try sizeAndField(&f, &selected, &text);
+    try testing.expect(node(&f, .menu, "Size") != null);
+    clickOn(&t, drop);
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        try sizeAndField(&f, &selected, &text);
+    }
     try testing.expectEqual(null, node(&f, .menu, "Size"));
 }
 

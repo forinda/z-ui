@@ -108,8 +108,9 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     for (f.events) |e| switch (e) {
         // The innermost popup takes Escape: a menu with a submenu open
         // stays.
-        .key => |k| if (k.pressed and k.key == .escape and st.nested_len == 0) {
+        .key => |k| if (k.pressed and k.key == .escape and st.nested_len == 0 and !f.escape_taken) {
             open.* = false;
+            f.escape_taken = true;
         },
         .pointer_button => |b| if (b.pressed and !inside(st, anchor, b.x, b.y)) {
             open.* = false;

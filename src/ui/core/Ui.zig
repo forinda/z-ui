@@ -134,6 +134,9 @@ pub const Frame = struct {
     popups: std.ArrayList(*anyopaque) = .empty,
     /// Dialogs being built (widgets/dialog.zig), innermost last.
     dialogs: std.ArrayList(*anyopaque) = .empty,
+    /// An Escape pressed this frame closed something already (a popup,
+    /// a dialog): the topmost takes it, the rest leave it.
+    escape_taken: bool = false,
     /// Size in pixels, and pixels per logical unit.
     width: f32,
     height: f32,
