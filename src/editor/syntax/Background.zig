@@ -23,6 +23,7 @@ const ts = @import("tree_sitter.zig");
 const Syntax = @import("Syntax.zig");
 const Buffer = @import("../Buffer.zig");
 const Rope = @import("../rope.zig").Rope;
+const crash = @import("crash.zig");
 
 const Background = @This();
 
@@ -52,9 +53,7 @@ gpa: std.mem.Allocator,
 io: Io,
 language: ts.Language,
 done: ?Done,
-/// Called first in every progress check, on the worker (tests: to hold
-/// a parse mid-way).
-hook: ?ts.Parser.Progress,
+options: Options,
 thread: std.Thread = undefined,
 
 /// Held only to swap work in and out, never during a parse.
@@ -84,9 +83,40 @@ inflight_end: usize = 0,
 /// next one reports the whole text, since ranges reported before can't
 /// be moved through what was lost. The worker's.
 lost: bool = false,
+/// Set once parsing is given up; read by the UI thread.
+gave_up: std.atomic.Value(GaveUp) = .init(.no),
+/// When the parse running started, and whether it ran out of time.
+/// The worker's.
+parse_start: Io.Timestamp = undefined,
+timed_out: bool = false,
 /// Parsing (`waitIdle`). Under `mutex`.
 busy: bool = false,
 idle: Io.Condition = .init,
+
+/// Why the worker stopped parsing for good (#259): the text is over the
+/// size cap or past 4 GiB (`too_big`), or a parse ran over its time
+/// budget (`slow`). The view then colors with the lexer.
+// ponytail: given up is for good, even if edits shrink the text back
+// under the cap; reopening the file tries again.
+pub const GaveUp = enum(u8) { no, too_big, slow };
+
+/// Safety limits and hooks.
+pub const Options = struct {
+    /// Called first in every progress check, on the worker (tests: to
+    /// hold a parse mid-way).
+    hook: ?ts.Parser.Progress = null,
+    /// Texts bigger aren't parsed.
+    max_bytes: usize = default_max_bytes,
+    /// A parse taking longer is stopped, and parsing given up; null:
+    /// no limit.
+    budget_ms: ?u64 = default_budget_ms,
+    /// Raised around each parse, as `name` (`crash.zig`).
+    flags: ?*crash.Flags = null,
+    name: []const u8 = "",
+};
+
+pub const default_max_bytes = 16 << 20;
+pub const default_budget_ms = 3000;
 
 /// Starts parsing `buffer` as `language` on a thread of its own; `done`
 /// is called (on that thread) after each publication. `buffer` must
@@ -97,9 +127,14 @@ pub fn start(gpa: std.mem.Allocator, io: Io, language: ts.Language, buffer: *con
 
 /// `start` with a `hook` called first in every progress check.
 pub fn startWith(gpa: std.mem.Allocator, io: Io, language: ts.Language, buffer: *const Buffer, done: ?Done, hook: ?ts.Parser.Progress) (error{OutOfMemory} || std.Thread.SpawnError)!*Background {
+    return startOptions(gpa, io, language, buffer, done, .{ .hook = hook });
+}
+
+/// `start` with limits and hooks.
+pub fn startOptions(gpa: std.mem.Allocator, io: Io, language: ts.Language, buffer: *const Buffer, done: ?Done, options: Options) (error{OutOfMemory} || std.Thread.SpawnError)!*Background {
     const bg = try gpa.create(Background);
     errdefer gpa.destroy(bg);
-    bg.* = .{ .gpa = gpa, .io = io, .language = language, .done = done, .hook = hook };
+    bg.* = .{ .gpa = gpa, .io = io, .language = language, .done = done, .options = options };
     bg.text = buffer.snapshot();
     bg.submitted = buffer.log.items.len;
     bg.inflight_end = bg.submitted;
@@ -156,6 +191,11 @@ pub fn take(bg: *Background) ?Published {
     return p;
 }
 
+/// Whether the worker gave up parsing, and why.
+pub fn gaveUp(bg: *const Background) GaveUp {
+    return bg.gave_up.load(.acquire);
+}
+
 /// Waits until the worker has nothing to do (tests).
 pub fn waitIdle(bg: *Background) Io.Cancelable!void {
     try bg.mutex.lock(bg.io);
@@ -165,7 +205,14 @@ pub fn waitIdle(bg: *Background) Io.Cancelable!void {
 
 fn progress(ctx: *anyopaque, at: usize) bool {
     const bg: *Background = @ptrCast(@alignCast(ctx));
-    if (bg.hook) |h| if (h.call(h.ctx, at)) return true;
+    if (bg.options.hook) |h| if (h.call(h.ctx, at)) return true;
+    if (bg.options.budget_ms) |budget| {
+        const ns = bg.parse_start.durationTo(.now(bg.io, .awake)).toNanoseconds();
+        if (ns >= @as(i96, budget) * std.time.ns_per_ms) {
+            bg.timed_out = true;
+            return true;
+        }
+    }
     return bg.cancel.load(.acquire);
 }
 
@@ -194,6 +241,20 @@ fn run(bg: *Background) void {
         bg.busy = true;
         bg.mutex.unlock(bg.io);
 
+        if (bg.gaveUp() != .no) {
+            // Given up: edits are dropped, nothing is parsed.
+            var t = text;
+            t.deinit();
+            bg.inflight.clearRetainingCapacity();
+            continue;
+        }
+        if (text.len() > bg.options.max_bytes) {
+            log.info("not parsed: {d} bytes, over the cap of {d}; colors from the lexer", .{ text.len(), bg.options.max_bytes });
+            bg.giveUp(.too_big);
+            var t = text;
+            t.deinit();
+            continue;
+        }
         if (dropped or !moved) {
             // Edits lost to allocation failure: the tree can't follow
             // them; parse the whole text.
@@ -205,18 +266,23 @@ fn run(bg: *Background) void {
         if (bg.syntax == null) bg.inflight.clearRetainingCapacity();
         const pr: ts.Parser.Progress = .{ .ctx = bg, .call = progress };
         var changed: []ts.Range = undefined;
+        bg.parse_start = .now(bg.io, .awake);
+        bg.timed_out = false;
+        // The crash flag is up while tree-sitter runs: if it takes swala
+        // down, the next start won't parse this language.
+        if (bg.options.flags) |f| f.enter(bg.options.name);
         if (bg.syntax) |*s| {
-            changed = s.apply(bg.gpa, bg.inflight.items, text) catch |e| switch (e) {
+            const applied = s.apply(bg.gpa, bg.inflight.items, text);
+            if (bg.options.flags) |f| f.leave(bg.options.name);
+            changed = applied catch |e| switch (e) {
                 error.Cancelled => {
-                    _ = bg.cancelled.fetchAdd(1, .monotonic);
+                    if (bg.timed_out) bg.giveUp(.slow) else _ = bg.cancelled.fetchAdd(1, .monotonic);
                     continue;
                 },
                 error.TooBig => {
-                    // The text was taken; the whole text is parsed from
-                    // now on, ops or not, until it fits.
-                    log.warn("not parsed: past 4 GiB", .{});
-                    bg.inflight.clearRetainingCapacity();
-                    bg.lost = true;
+                    // The text was taken.
+                    log.warn("not parsed: past 4 GiB; colors from the lexer", .{});
+                    bg.giveUp(.too_big);
                     continue;
                 },
                 error.OutOfMemory => {
@@ -230,12 +296,21 @@ fn run(bg: *Background) void {
                 },
             };
         } else {
-            bg.syntax = Syntax.fromText(bg.language, text, pr) catch |e| {
+            const parsed = Syntax.fromText(bg.language, text, pr);
+            if (bg.options.flags) |f| f.leave(bg.options.name);
+            bg.syntax = parsed catch |e| {
                 var t = text;
                 t.deinit();
-                if (e == error.Cancelled) {
-                    _ = bg.cancelled.fetchAdd(1, .monotonic);
-                } else log.warn("not parsed: {t}", .{e});
+                switch (e) {
+                    error.Cancelled => if (bg.timed_out) bg.giveUp(.slow) else {
+                        _ = bg.cancelled.fetchAdd(1, .monotonic);
+                    },
+                    error.TooBig => {
+                        log.warn("not parsed: past 4 GiB; colors from the lexer", .{});
+                        bg.giveUp(.too_big);
+                    },
+                    else => log.warn("not parsed: {t}", .{e}),
+                }
                 continue;
             };
             changed = bg.gpa.dupe(ts.Range, &.{.{ .start = 0, .end = bg.syntax.?.text.len() }}) catch {
@@ -252,6 +327,19 @@ fn run(bg: *Background) void {
         };
     }
 }
+
+/// Stops parsing for good: drops the tree; later texts are dropped.
+fn giveUp(bg: *Background, why: GaveUp) void {
+    if (why == .slow) log_syntax.warn("a parse ran over {d} ms: colors from the lexer", .{bg.options.budget_ms.?});
+    if (bg.syntax) |*s| s.deinit();
+    bg.syntax = null;
+    bg.inflight.clearRetainingCapacity();
+    bg.gave_up.store(why, .release);
+    // The UI thread sees it at its next frame.
+    if (bg.done) |d| d.call(d.ctx);
+}
+
+const log_syntax = std.log.scoped(.syntax);
 
 /// Publishes the worker's tree (a copy); one not taken yet is folded in,
 /// its ranges moved through `applied`. Takes `changed`, also on error.
@@ -419,4 +507,77 @@ test "publications not taken fold together, their ranges moved through later edi
     }
     try testing.expect(covers_true and covers_xyz);
     try testing.expect(bg.take() == null);
+}
+
+/// A JSON array of `n` numbers.
+fn bigJson(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var big: std.ArrayList(u8) = .empty;
+    errdefer big.deinit(gpa);
+    try big.append(gpa, '[');
+    for (0..n) |i| try big.print(gpa, "{d}, ", .{i});
+    try big.appendSlice(gpa, "0]");
+    return big.toOwnedSlice(gpa);
+}
+
+test "a text over the size cap isn't parsed: the worker gives up, and says so" {
+    const gpa = testing.allocator;
+    var b = try Buffer.init(gpa, 1, "[1, 2, 3]");
+    defer b.deinit();
+    const bg = try Background.startOptions(gpa, testing.io, .json(), &b, null, .{ .max_bytes = 8 });
+    defer bg.stop();
+    try bg.waitIdle();
+    try testing.expectEqual(GaveUp.too_big, bg.gaveUp());
+    try testing.expect(bg.take() == null);
+    // Edits after are dropped, not parsed.
+    try b.edit(Buffer.local, &.{.{ .from = 1, .to = 2, .text = "" }}); // fits now: still given up
+    bg.submit(&b);
+    try bg.waitIdle();
+    try testing.expect(bg.take() == null);
+}
+
+test "a parse over its time budget is stopped, and the worker gives up" {
+    const gpa = testing.allocator;
+    const text = try bigJson(gpa, 20_000);
+    defer gpa.free(text);
+    var b = try Buffer.init(gpa, 1, text);
+    defer b.deinit();
+    // No time at all: the first progress check is over it.
+    const bg = try Background.startOptions(gpa, testing.io, .json(), &b, null, .{ .budget_ms = 0 });
+    defer bg.stop();
+    try bg.waitIdle();
+    try testing.expectEqual(GaveUp.slow, bg.gaveUp());
+    try testing.expect(bg.take() == null);
+    // Within a budget, it parses.
+    const ok = try Background.startOptions(gpa, testing.io, .json(), &b, null, .{ .budget_ms = 60_000 });
+    defer ok.stop();
+    var p = try waitPublished(ok);
+    p.deinit(gpa);
+    try testing.expectEqual(GaveUp.no, ok.gaveUp());
+}
+
+test "the language's crash flag is up while it's parsed, down after" {
+    const gpa = testing.allocator;
+    const text = try bigJson(gpa, 20_000);
+    defer gpa.free(text);
+    var b = try Buffer.init(gpa, 1, text);
+    defer b.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var flags: crash.Flags = .init(testing.io, tmp.dir);
+    var hold: Hold = .{};
+    const bg = try Background.startOptions(gpa, testing.io, .json(), &b, null, .{
+        .hook = .{ .ctx = &hold, .call = Hold.call },
+        .flags = &flags,
+        .name = "json",
+    });
+    defer bg.stop();
+    defer hold.release.set(testing.io);
+    hold.started.waitUncancelable(testing.io);
+    var next: crash.Flags = .init(testing.io, tmp.dir);
+    try testing.expect(next.crashed("json")); // were swala to die now
+    hold.release.set(testing.io);
+    var p = try waitPublished(bg);
+    p.deinit(gpa);
+    try bg.waitIdle();
+    try testing.expect(!next.crashed("json"));
 }
