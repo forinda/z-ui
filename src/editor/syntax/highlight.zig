@@ -17,6 +17,8 @@ const Buffer = @import("../Buffer.zig");
 const Syntax = @import("Syntax.zig");
 const Background = @import("Background.zig");
 const languages = @import("languages.zig");
+const lexer = @import("lexer.zig");
+const crash = @import("crash.zig");
 const theme_mod = @import("../theme.zig");
 const Theme = theme_mod.Theme;
 
@@ -519,6 +521,11 @@ pub const Set = struct {
     gpa: std.mem.Allocator,
     /// What captures are drawn as; outlives the set.
     theme: *const Theme,
+    /// Crash flags (#259): embedded languages are parsed with theirs up,
+    /// and not at all if it was left up; null: none kept.
+    flags: ?*crash.Flags = null,
+    /// Per language: its flag was up when the set first asked.
+    crashed: [languages.all.len]?bool = @splat(null),
     highlighters: [languages.all.len]?Highlighter = @splat(null),
     parsers: [languages.all.len]?ts.Parser = @splat(null),
 
@@ -540,6 +547,16 @@ pub const Set = struct {
         const slot = &set.highlighters[index(l)];
         if (slot.* == null) slot.* = try Highlighter.of(set.gpa, l, set.theme);
         return &slot.*.?;
+    }
+
+    /// Whether `l`'s grammar crashed swala last time it ran (asked once).
+    pub fn isCrashed(set: *Set, l: *const languages.Language) bool {
+        const slot = &set.crashed[index(l)];
+        if (slot.* == null) {
+            slot.* = if (set.flags) |f| f.crashed(l.names[0]) else false;
+            if (slot.*.?) log.warn("{s}: its grammar crashed swala last time; colored by a lexer until {s}/crashed-{s}-* is deleted", .{ l.names[0], set.flags.?.path, l.names[0] });
+        }
+        return slot.*.?;
     }
 
     fn parser(set: *Set, l: *const languages.Language) error{IncompatibleLanguage}!*ts.Parser {
@@ -586,6 +603,8 @@ pub const Highlights = struct {
     injected: std.AutoHashMapUnmanaged(InjectedKey, ts.Tree) = .empty,
     /// Bytes queried, all told (tests).
     queried: usize = 0,
+    /// Colored by the language's lexer instead (`useLexer`).
+    lexing: bool = false,
 
     const InjectedKey = struct { language: usize, start: usize, end: usize };
 
@@ -631,9 +650,24 @@ pub const Highlights = struct {
         hl.clearInjected();
     }
 
+    /// Colors with the language's lexer from now on, not a tree: the
+    /// parser gave up, or isn't to be trusted (#259).
+    pub fn useLexer(hl: *Highlights) void {
+        if (hl.tree) |*t| t.deinit();
+        if (hl.text) |*t| t.deinit();
+        hl.tree = null;
+        hl.text = null;
+        hl.clear();
+        hl.clearInjected();
+        hl.lexing = true;
+    }
+
     /// Hands `bg` the buffer's new edits and shows its latest tree, if a
-    /// new one is in. Call once a frame, before drawing.
+    /// new one is in; once `bg` gives up, the lexer. Call once a frame,
+    /// before drawing.
     pub fn follow(hl: *Highlights, bg: *Background, buffer: *const Buffer) void {
+        if (hl.lexing) return;
+        if (bg.gaveUp() != .no) return hl.useLexer();
         bg.submit(buffer);
         if (bg.take()) |p| {
             hl.gpa.free(p.changed);
@@ -644,6 +678,7 @@ pub const Highlights = struct {
     /// The spans of bytes `from..to` of `buffer`'s text (a line, or the
     /// part of it drawn), in `buffer`'s offsets, sorted; in `arena`.
     pub fn line(hl: *Highlights, arena: std.mem.Allocator, buffer: *const Buffer, from: usize, to: usize) error{OutOfMemory}![]const Span {
+        if (hl.lexing) return hl.lexed(arena, buffer, from, to);
         const tree = &(hl.tree orelse return &.{});
         const text = &hl.text.?;
         const host = hl.set.highlighter(hl.language) catch |e| switch (e) {
@@ -689,6 +724,38 @@ pub const Highlights = struct {
         return arena.dupe(Span, owned);
     }
 
+    /// Bytes `from..to` of `buffer` colored by the lexer, in `arena`.
+    /// Lexed from their line's start (a quote or `//` left of a view
+    /// scrolled right still counts), at most `max_lexed` bytes before
+    /// `from` and after it: a line of a file with no newlines can be the
+    /// whole file. Cheap, so not cached.
+    fn lexed(hl: *Highlights, arena: std.mem.Allocator, buffer: *const Buffer, from: usize, to: usize) error{OutOfMemory}![]const Span {
+        const text = &buffer.text;
+        const end = @min(to, text.len(), from +| max_lexed);
+        if (from >= end) return &.{};
+        const before = from -| max_lexed;
+        var bytes = try text.dupe(arena, before, end);
+        var start = before;
+        if (std.mem.lastIndexOfScalar(u8, bytes[0 .. from - before], '\n')) |nl| {
+            bytes = bytes[nl + 1 ..];
+            start = before + nl + 1;
+        }
+        var toks: std.ArrayList(lexer.Token) = .empty;
+        try lexer.lex(arena, &hl.language.lexer, bytes, &toks);
+        var out: std.ArrayList(Span) = .empty;
+        for (toks.items) |t| {
+            const s = @max(start + t.start, from);
+            const e = @min(start + t.end, end);
+            if (s >= e) continue;
+            const style = hl.set.theme.resolve(t.name) orelse continue;
+            if (style == plain) continue;
+            try out.append(arena, .{ .start = s, .end = e, .style = style });
+        }
+        return out.items;
+    }
+
+    const max_lexed = 64 * 1024;
+
     /// Paints `h`'s highlights of `tree` over `paint` (bytes `from..` of
     /// the text), then the languages embedded there over them.
     fn paintLayer(hl: *Highlights, a: std.mem.Allocator, h: *const Highlighter, tree: *const ts.Tree, from: usize, paint: []?Style, depth: usize) error{OutOfMemory}!void {
@@ -716,13 +783,18 @@ pub const Highlights = struct {
     }
 
     /// `inj`'s tree: parsed now, or kept from before (same tree).
-    fn injectedTree(hl: *Highlights, inj: Injection) (error{ OutOfMemory, TooBig, IncompatibleLanguage } || ts.Parser.Error)!*const ts.Tree {
+    fn injectedTree(hl: *Highlights, inj: Injection) (error{ OutOfMemory, TooBig, IncompatibleLanguage, Crashed } || ts.Parser.Error)!*const ts.Tree {
         const key: InjectedKey = .{ .language = Set.index(inj.language), .start = inj.ranges[0].start, .end = inj.ranges[inj.ranges.len - 1].end };
         if (hl.injected.getPtr(key)) |t| return t;
+        if (hl.set.isCrashed(inj.language)) return error.Crashed;
         const p = try hl.set.parser(inj.language);
         try p.setIncludedRanges(hl.gpa, inj.ranges);
         defer p.setIncludedRanges(hl.gpa, &.{}) catch {};
-        var t = try p.parse(&hl.text.?, null);
+        const name = inj.language.names[0];
+        if (hl.set.flags) |f| f.enter(name);
+        const parsed = p.parse(&hl.text.?, null);
+        if (hl.set.flags) |f| f.leave(name);
+        var t = try parsed;
         errdefer t.deinit();
         try hl.injected.put(hl.gpa, key, t);
         return hl.injected.getPtr(key).?;
@@ -1063,4 +1135,85 @@ test "a line joined over a big deletion the tree hasn't seen costs its own lengt
     const line_len = lines[0].end - lines[0].start; // about the same as before
     _ = try hl.line(arena.allocator(), &b, lines[0].start, lines[0].start + line_len);
     try testing.expect(hl.queried <= 4 * line_len);
+}
+
+test "without a parser, lines are colored by the language's lexer" {
+    const gpa = testing.allocator;
+    var set = Set.init(gpa, &Theme.dark);
+    defer set.deinit();
+    var b = try Buffer.init(gpa, 1, "const s = \"hi\"; // 42\n");
+    defer b.deinit();
+    var hl = Highlights.init(gpa, &set, &languages.zig);
+    defer hl.deinit();
+    hl.useLexer();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const spans = try hl.line(arena.allocator(), &b, 0, b.text.len());
+    const got = try describe(gpa, set.theme, "const s = \"hi\"; // 42\n", spans);
+    defer gpa.free(got);
+    try testing.expectEqualStrings("\"hi\":string // 42:comment", got);
+}
+
+test "when the worker gives up (a text over the cap), follow switches to the lexer" {
+    const gpa = testing.allocator;
+    var set = Set.init(gpa, &Theme.dark);
+    defer set.deinit();
+    var b = try Buffer.init(gpa, 1, "[\"a\", 1]");
+    defer b.deinit();
+    const bg = try Background.startOptions(gpa, testing.io, .json(), &b, null, .{ .max_bytes = 4 });
+    defer bg.stop();
+    var hl = Highlights.init(gpa, &set, &languages.json);
+    defer hl.deinit();
+    try bg.waitIdle();
+    hl.follow(bg, &b);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const spans = try hl.line(arena.allocator(), &b, 0, 8);
+    const got = try describe(gpa, set.theme, "[\"a\", 1]", spans);
+    defer gpa.free(got);
+    try testing.expectEqualStrings("\"a\":string 1:number", got);
+}
+
+test "an embedded language whose grammar crashed swala isn't parsed; one that's fine is, its flag up meanwhile" {
+    if (!@import("crash.zig").Flags.supported) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const doc = "```json\n{\"a\": 1}\n```\n";
+    // json crashed last time: the block stays plain.
+    // (pid 99999999: past Linux's pid_max, so never running.)
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crashed-json-99999999", .data = "" });
+    var flags: crash.Flags = .init(testing.io, tmp.dir);
+    var set = Set.init(gpa, &Theme.dark);
+    set.flags = &flags;
+    defer set.deinit();
+    try expectSpansIn(&set, &languages.markdown, doc, "```:punctuation json\n:literal ```:punctuation \n:literal");
+    // Not any more: parsed, and the flag is down after.
+    try tmp.dir.deleteFile(testing.io, "crashed-json-99999999");
+    var flags2: crash.Flags = .init(testing.io, tmp.dir);
+    var set2 = Set.init(gpa, &Theme.dark);
+    set2.flags = &flags2;
+    defer set2.deinit();
+    try expectSpansIn(&set2, &languages.markdown, doc, "```:punctuation json\n:literal \"a\":property 1:number ```:punctuation \n:literal");
+    try testing.expect(!flags2.crashed("json"));
+}
+
+test "lexing part of a line (scrolled right) starts from the line's start" {
+    const gpa = testing.allocator;
+    var set = Set.init(gpa, &Theme.dark);
+    defer set.deinit();
+    const text = "x\nf(\"hello world\") // x\n";
+    var b = try Buffer.init(gpa, 1, text);
+    defer b.deinit();
+    var hl = Highlights.init(gpa, &set, &languages.zig);
+    defer hl.deinit();
+    hl.useLexer();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // From "world": the string started left of it, and "// x" is a comment.
+    const from = std.mem.indexOf(u8, text, "world").?;
+    const spans = try hl.line(arena.allocator(), &b, from, text.len - 1);
+    const got = try describe(gpa, set.theme, text, spans);
+    defer gpa.free(got);
+    try testing.expectEqualStrings("world\":string // x:comment", got);
 }

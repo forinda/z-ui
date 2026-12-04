@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const ts = @import("tree_sitter.zig");
+const lexer = @import("lexer.zig");
 
 /// A grammar and its queries.
 pub const Language = struct {
@@ -26,13 +27,24 @@ pub const Language = struct {
     /// capturing one node the last written wins (tree-sitter's own: the
     /// first).
     later_wins: bool = false,
+    /// What colors it without a parser (`lexer.zig`).
+    lexer: lexer.Rules = .{},
 };
 
-pub const json: Language = .{ .names = &.{ "json", "jsonc" }, .extensions = &.{ ".json", ".jsonc" }, .grammar = ts.Language.json, .highlights = ts.highlights_json, .injections = "" };
-pub const zig: Language = .{ .names = &.{"zig"}, .extensions = &.{ ".zig", ".zon" }, .grammar = ts.Language.zig, .highlights = ts.highlights_zig, .injections = ts.injections_zig, .later_wins = true };
-pub const markdown: Language = .{ .names = &.{ "markdown", "md" }, .extensions = &.{ ".md", ".markdown" }, .grammar = ts.Language.markdown, .highlights = ts.highlights_markdown, .injections = ts.injections_markdown, .later_wins = true };
+pub const json: Language = .{ .names = &.{ "json", "jsonc" }, .extensions = &.{ ".json", ".jsonc" }, .grammar = ts.Language.json, .highlights = ts.highlights_json, .injections = "", .lexer = .{
+    .quotes = &.{.{ .char = '"' }},
+    .numbers = true,
+} };
+pub const zig: Language = .{ .names = &.{"zig"}, .extensions = &.{ ".zig", ".zon" }, .grammar = ts.Language.zig, .highlights = ts.highlights_zig, .injections = ts.injections_zig, .later_wins = true, .lexer = .{
+    .line_comments = &.{"//"},
+    .quotes = &.{ .{ .char = '"' }, .{ .char = '\'', .name = "character" } },
+    .line_strings = &.{"\\\\"},
+    .numbers = true,
+} };
+pub const markdown: Language = .{ .names = &.{ "markdown", "md" }, .extensions = &.{ ".md", ".markdown" }, .grammar = ts.Language.markdown, .highlights = ts.highlights_markdown, .injections = ts.injections_markdown, .later_wins = true, .lexer = markdown_lexer };
 /// Only ever embedded: Markdown's `inline` nodes.
-pub const markdown_inline: Language = .{ .names = &.{"markdown_inline"}, .extensions = &.{}, .grammar = ts.Language.markdownInline, .highlights = ts.highlights_markdown_inline, .injections = ts.injections_markdown_inline, .later_wins = true };
+pub const markdown_inline: Language = .{ .names = &.{"markdown_inline"}, .extensions = &.{}, .grammar = ts.Language.markdownInline, .highlights = ts.highlights_markdown_inline, .injections = ts.injections_markdown_inline, .later_wins = true, .lexer = markdown_lexer };
+const markdown_lexer: lexer.Rules = .{ .quotes = &.{.{ .char = '`', .name = "markup.raw" }}, .heading = '#' };
 
 pub const all = [_]*const Language{ &json, &zig, &markdown, &markdown_inline };
 

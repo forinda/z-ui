@@ -94,7 +94,9 @@ pub const View = struct {
     walked: usize = 0,
 
     /// Highlighting for the view (`syntax`): both outlive it.
-    pub const Syntax = struct { highlights: *highlight.Highlights, background: *Background };
+    /// The view's highlights; `background` parses for them (null when
+    /// the language is colored by its lexer).
+    pub const Syntax = struct { highlights: *highlight.Highlights, background: ?*Background };
 
     const max_rows = 512;
     /// A view mark and a caret (or click) mark for every row shown.
@@ -314,7 +316,7 @@ pub const View = struct {
         const sel = try v.editor.selectionsOf(Buffer.local);
         const b = &v.editor.buffer;
         // This frame's edits to the parser; its newest tree, if one is in.
-        if (v.syntax) |sy| sy.highlights.follow(sy.background, b);
+        if (v.syntax) |sy| if (sy.background) |bg| sy.highlights.follow(bg, b);
         const caret = sel.caret(b, 0);
 
         // What it is, for tests, agents and (later) screen readers.

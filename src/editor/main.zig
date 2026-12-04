@@ -18,6 +18,7 @@ const View = @import("view.zig").View;
 const Document = @import("Document.zig");
 const languages = @import("syntax/languages.zig");
 const themeMod = @import("theme.zig");
+const crash = @import("syntax/crash.zig");
 const highlight = @import("syntax/highlight.zig");
 const Background = @import("syntax/Background.zig");
 
@@ -107,18 +108,50 @@ pub fn main(init: std.process.Init) !void {
     const first = try text.dupe(gpa, 0, @min(text.len(), 256));
     const language = languages.detect(path, first);
     gpa.free(first);
+    //
+    // Safety limits (#259): files over $SWALA_SYNTAX_MAX_MB (16) and
+    // parses over $SWALA_SYNTAX_BUDGET_MS (3000) are colored by a small
+    // lexer instead; a grammar that crashed swala (its flag left in
+    // ~/.local/state/swala) isn't run again until the flag is deleted.
+    var state_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var state_dir: ?std.Io.Dir = if (crash.stateDir(&state_buf, env.get("XDG_STATE_HOME"), env.get("HOME"))) |p|
+        std.Io.Dir.cwd().createDirPathOpen(io, p, .{ .open_options = .{ .iterate = true } }) catch |e| blk: {
+            std.log.warn("{s}: {t}; grammars' crash flags not kept", .{ p, e });
+            break :blk null;
+        }
+    else
+        null;
+    defer if (state_dir) |*dir| dir.close(io);
+    var flags: crash.Flags = .init(io, state_dir);
+    // Ctrl-C mid-parse isn't a crash: the handler removes our flags.
+    var flag_names: crash.Names = undefined;
+    if (state_dir) |dir| {
+        var names: [languages.all.len][]const u8 = undefined;
+        for (&names, languages.all) |*n, l| n.* = l.names[0];
+        flag_names.init(dir, flags.pid, &names);
+        flag_names.install();
+    }
+    if (state_dir != null) flags.path = crash.stateDir(&state_buf, env.get("XDG_STATE_HOME"), env.get("HOME")).?;
     var set = highlight.Set.init(gpa, &theme);
+    set.flags = &flags;
     defer set.deinit();
     var highlights: ?highlight.Highlights = if (language) |l| .init(gpa, &set, l) else null;
     defer if (highlights) |*h| h.deinit();
-    const background: ?*Background = if (language) |l| try Background.start(gpa, io, l.grammar(), &doc.editor.buffer, .{ .ctx = &ui, .call = struct {
+    const parse = if (language) |l| !set.isCrashed(l) else false;
+    if (language != null and !parse) highlights.?.useLexer();
+    const background: ?*Background = if (parse) try Background.startOptions(gpa, io, language.?.grammar(), &doc.editor.buffer, .{ .ctx = &ui, .call = struct {
         fn call(ctx: *anyopaque) void {
             const u: *zui.Ui = @ptrCast(@alignCast(ctx));
             u.wake();
         }
-    }.call }) else null;
+    }.call }, .{
+        .max_bytes = envNumber(env, "SWALA_SYNTAX_MAX_MB", Background.default_max_bytes >> 20) << 20,
+        .budget_ms = envNumber(env, "SWALA_SYNTAX_BUDGET_MS", Background.default_budget_ms),
+        .flags = &flags,
+        .name = language.?.names[0],
+    }) else null;
     defer if (background) |bg| bg.stop();
-    if (background) |bg| view.syntax = .{ .highlights = &highlights.?, .background = bg };
+    if (highlights) |*h| view.syntax = .{ .highlights = h, .background = background };
 
     var socket_buf: [108]u8 = undefined;
     const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
@@ -148,9 +181,21 @@ pub fn main(init: std.process.Init) !void {
     try ui.run(io, &window, &view, View.build);
 }
 
+/// Environment variable `name` as a whole number, else `default` (with
+/// a warning when it's set but not one).
+fn envNumber(env: *const std.process.Environ.Map, name: []const u8, default: u64) u64 {
+    const v = env.get(name) orelse return default;
+    return std.fmt.parseInt(u64, v, 10) catch {
+        std.log.warn("{s}={s}: not a whole number; using {d}", .{ name, v, default });
+        return default;
+    };
+}
+
 test {
     _ = @import("log.zig");
     _ = @import("theme.zig");
+    _ = @import("syntax/lexer.zig");
+    _ = @import("syntax/crash.zig");
     _ = @import("lines.zig");
     _ = @import("view.zig");
     _ = @import("rope.zig");
@@ -172,4 +217,14 @@ test {
     _ = @import("syntax/Background.zig");
     _ = @import("syntax/highlight.zig");
     _ = @import("syntax/languages.zig");
+}
+
+test "envNumber: a whole number, else the default" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("A", "42");
+    try env.put("B", "lots");
+    try std.testing.expectEqual(42, envNumber(&env, "A", 7));
+    try std.testing.expectEqual(7, envNumber(&env, "B", 7));
+    try std.testing.expectEqual(7, envNumber(&env, "C", 7));
 }
