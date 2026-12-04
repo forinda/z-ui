@@ -77,9 +77,20 @@ pub const Options = struct {
     label: []const u8 = "",
 };
 
-/// Where the popup was last frame, to tell presses in it from presses
-/// outside.
-const State = struct { rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 } };
+/// Where the popup and the popups open inside it (submenus) were last
+/// frame, to tell presses in them from presses outside.
+const State = struct {
+    rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// Popups opened inside this one last frame, and this frame so far.
+    nested: [max_nested]Rect = undefined,
+    nested_len: u8 = 0,
+    nested_next: [max_nested]Rect = undefined,
+    nested_next_len: u8 = 0,
+
+    // ponytail: popups nested deeper than this inside one count as
+    // outside it (a press there closes it); raise it if menus go deeper.
+    const max_nested = 8;
+};
 
 /// While `open`, starts a popup `w` × `h` (pixels) next to `anchor`
 /// (`place`, in the window) and returns the rect inside its padding for
@@ -89,11 +100,16 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     if (!open.*) return null;
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
+    st.nested = st.nested_next;
+    st.nested_len = st.nested_next_len;
+    st.nested_next_len = 0;
     for (f.events) |e| switch (e) {
-        .key => |k| if (k.pressed and k.key == .escape) {
+        // The innermost popup takes Escape: a menu with a submenu open
+        // stays.
+        .key => |k| if (k.pressed and k.key == .escape and st.nested_len == 0) {
             open.* = false;
         },
-        .pointer_button => |b| if (b.pressed and !contains(st.rect, b.x, b.y) and !contains(anchor, b.x, b.y)) {
+        .pointer_button => |b| if (b.pressed and !inside(st, anchor, b.x, b.y)) {
             open.* = false;
         },
         else => {},
@@ -103,6 +119,14 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     const screen: Rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height };
     const rect = place(anchor, w, h, screen, opts.side, @round(f.theme.spacing.xs * f.scale));
     st.rect = rect;
+    for (f.popups.items) |p| {
+        const outer: *State = @ptrCast(@alignCast(p));
+        if (outer.nested_next_len < State.max_nested) {
+            outer.nested_next[outer.nested_next_len] = rect;
+            outer.nested_next_len += 1;
+        }
+    }
+    try f.popups.append(f.arena, st);
     try f.pushLayer(.popup);
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
@@ -118,8 +142,17 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
 
 /// Ends the popup `beginPopup` started.
 pub fn endPopup(f: *Ui.Frame) error{OutOfMemory}!void {
+    _ = f.popups.pop();
     f.endNode();
     try f.popLayer();
+}
+
+/// Whether `x`, `y` is in the popup, a popup open inside it, or its
+/// anchor (last frame's places).
+fn inside(st: *const State, anchor: Rect, x: f32, y: f32) bool {
+    if (contains(st.rect, x, y) or contains(anchor, x, y)) return true;
+    for (st.nested[0..st.nested_len]) |n| if (contains(n, x, y)) return true;
+    return false;
 }
 
 fn contains(area: Rect, x: f32, y: f32) bool {
@@ -238,4 +271,53 @@ test "Escape closes the popup" {
     t_ui.key(&s.t.ui, .escape);
     try s.frame();
     try testing.expect(!s.open and s.inner == null);
+}
+
+/// A menu with a submenu open beside it, an item in the submenu.
+const Nested = struct {
+    t: t_ui.TestUi = undefined,
+    open: bool = true,
+    sub: bool = true,
+    item: Rect = undefined,
+    item_clicked: bool = false,
+
+    fn frame(n: *Nested) !void {
+        var f = try n.t.frame(300, 200, 1);
+        n.item_clicked = false;
+        if (try beginPopup(&f, @src(), &n.open, r(10, 10, 40, 20), 80, 60, .{})) |in| {
+            const row = r(in.x, in.y, in.w, 20);
+            if (try beginPopup(&f, @src(), &n.sub, row, 80, 60, .{ .side = .right })) |sub_in| {
+                n.item = r(sub_in.x, sub_in.y, sub_in.w, 20);
+                n.item_clicked = (try f.interact(f.id(@src(), 0), n.item, .{ .click = true })).clicked;
+                try endPopup(&f);
+            }
+            try endPopup(&f);
+        }
+        try f.end();
+    }
+};
+
+test "a press in a submenu is inside its menu too: both stay open and the item gets it" {
+    var n: Nested = .{};
+    try n.t.init();
+    defer n.t.deinit();
+    try n.frame();
+    try n.frame();
+    t_ui.click(&n.t.ui, n.item.x + 5, n.item.y + 5);
+    try n.frame();
+    try testing.expect(n.open and n.sub and n.item_clicked);
+}
+
+test "Escape closes the innermost popup only" {
+    var n: Nested = .{};
+    try n.t.init();
+    defer n.t.deinit();
+    try n.frame();
+    try n.frame();
+    t_ui.key(&n.t.ui, .escape);
+    try n.frame();
+    try testing.expect(n.open and !n.sub);
+    t_ui.key(&n.t.ui, .escape);
+    try n.frame();
+    try testing.expect(!n.open);
 }
