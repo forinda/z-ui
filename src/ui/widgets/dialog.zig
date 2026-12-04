@@ -1,0 +1,218 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Modal dialogs: a panel over the dimmed window that keeps the pointer
+//! and the keyboard until it closes. Tab cycles inside it, its first
+//! control has focus when it opens, Escape closes it, and the focus goes
+//! back where it was. Follows the WAI-ARIA dialog pattern:
+//! https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/
+
+const std = @import("std");
+const Ui = @import("../core/Ui.zig");
+const Rect = @import("../render/DrawList.zig").Rect;
+const Id = @import("../core/id.zig").Id;
+const Store = @import("../core/store.zig").Store;
+const common = @import("common.zig");
+const label = @import("label.zig");
+
+/// How a dialog is built.
+pub const Options = struct {
+    /// Tells apart dialogs built by the same call (in a loop).
+    key: u64 = 0,
+    /// Shown at the top, and its name in the semantic tree.
+    title: []const u8 = "",
+};
+
+const State = struct {
+    /// Open last frame.
+    was_open: bool = false,
+    /// Who had the keyboard before it opened.
+    focus_before: Id = .none,
+    /// Give the first control in it the focus, once it's built.
+    focus_first: bool = false,
+    /// A popup was open in it last frame: an Escape is that popup's.
+    popup_open: bool = false,
+};
+
+/// Starts a dialog `w` × `h` pixels in the middle of `Frame.content`,
+/// over the window dimmed, when `open`; returns the rectangle for its
+/// content (below its title), or null when closed. Escape closes it
+/// (`open` false). Build its content, then call `endDialog`.
+pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, w: f32, h: f32, opts: Options) (error{OutOfMemory} || Store.Error)!?Rect {
+    const id = f.id(src, opts.key);
+    const st = try f.state(State, id);
+    if (open.* and st.was_open and !st.popup_open) for (f.events) |e| {
+        if (e == .key and e.key.pressed and e.key.key == .escape) open.* = false;
+    };
+    if (!open.*) {
+        if (st.was_open) {
+            st.was_open = false;
+            f.focus(st.focus_before);
+        }
+        return null;
+    }
+    if (!st.was_open) st.* = .{ .was_open = true, .focus_before = f.input.?.focused, .focus_first = true };
+
+    const s = f.scale;
+    const c = f.theme.colors;
+    const area = f.content;
+    try f.pushLayer(.modal);
+    try f.dialogs.append(f.arena, st);
+    // The backdrop: dims the window and keeps its clicks and its focus.
+    try f.add(.{ .rect = .{ .rect = area, .color = .hexa(0x00000080) } });
+    _ = try f.interact(id, area, .{ .block = true, .trap = true });
+    const pw = @min(w, area.w);
+    const ph = @min(h, area.h);
+    const panel: Rect = .{ .x = @round(area.x + (area.w - pw) / 2), .y = @round(area.y + (area.h - ph) / 2), .w = pw, .h = ph };
+    const radius = f.theme.radii.lg * s;
+    try f.add(.{ .shadow = .{ .rect = .{ .x = panel.x, .y = panel.y + 4 * s, .w = panel.w, .h = panel.h }, .color = .hexa(0x00000080), .blur = 24 * s, .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .rect = panel, .color = c.surface, .radius = .all(radius) } });
+    try f.add(.{ .border = .{ .rect = panel, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    try f.beginNode(.{ .role = .dialog, .label = opts.title, .bounds = panel });
+    const pad = @round(f.theme.spacing.lg * s);
+    var top = panel.y + pad;
+    if (opts.title.len > 0) {
+        const th = common.controlHeight(f);
+        try label.draw(f, .{ .x = panel.x + pad, .y = top, .w = @max(0, panel.w - 2 * pad), .h = th }, opts.title, .{});
+        top += th + @round(f.theme.spacing.sm * s);
+    }
+    return .{ .x = panel.x + pad, .y = top, .w = @max(0, panel.w - 2 * pad), .h = @max(0, panel.y + panel.h - pad - top) };
+}
+
+/// Ends the dialog `beginDialog` started.
+pub fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
+    const st: *State = @ptrCast(@alignCast(f.dialogs.pop() orelse unreachable)); // an endDialog without beginDialog
+    const layer = f.open_layers.items[f.open_layers.items.len - 1];
+    st.popup_open = for (f.layers.items[layer.index + 1 ..]) |l| {
+        if (l.z == .popup) break true;
+    } else false;
+    if (st.focus_first) {
+        st.focus_first = false;
+        // The layer's own regions: the backdrop, then the content.
+        for (f.input.?.next.items[layer.regions_from..]) |r| if (r.sense.focus) {
+            f.focus(r.id);
+            break;
+        };
+    }
+    f.endNode();
+    try f.popLayer();
+}
+
+const testing = std.testing;
+const t_ui = @import("test_ui.zig");
+const button = @import("button.zig").button;
+
+const panel_w = 200;
+const panel_h = 120;
+
+/// What a test app shows: a button filling the window, and a dialog with
+/// two buttons when `open`.
+const App = struct {
+    open: bool = false,
+    beneath: usize = 0,
+    ok: usize = 0,
+    fn build(app: *App, f: *Ui.Frame) !void {
+        if (try button(f, @src(), .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, "Beneath", .{})) app.beneath += 1;
+        if (try beginDialog(f, @src(), &app.open, panel_w, panel_h, .{ .title = "Rename" })) |in| {
+            if (try button(f, @src(), .{ .x = in.x, .y = in.y + in.h - 30, .w = 60, .h = 30 }, "OK", .{})) app.ok += 1;
+            _ = try button(f, @src(), .{ .x = in.x + 70, .y = in.y + in.h - 30, .w = 60, .h = 30 }, "Cancel", .{});
+            try endDialog(f);
+        }
+        try f.end();
+    }
+};
+
+fn frame(t: *t_ui.TestUi, app: *App) !Ui.Frame {
+    var f = try t.frame(400, 300, 1);
+    try app.build(&f);
+    return f;
+}
+
+fn node(f: *const Ui.Frame, name: []const u8) ?@import("../core/semantics.zig").Node {
+    for (f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, name)) return n;
+    return null;
+}
+
+test "a dialog sits in the middle, says its title, and takes the clicks meant for what is beneath" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: App = .{ .open = true };
+    var f = try frame(&t, &app);
+    const d = node(&f, "Rename").?;
+    try testing.expectEqual(.dialog, d.role);
+    try testing.expectEqual(Rect{ .x = 100, .y = 90, .w = panel_w, .h = panel_h }, d.bounds);
+    t_ui.click(&t.ui, 10, 10);
+    f = try frame(&t, &app);
+    try testing.expectEqual(0, app.beneath);
+    const ok = node(&f, "OK").?.bounds;
+    t_ui.click(&t.ui, ok.x + 5, ok.y + 5);
+    f = try frame(&t, &app);
+    try testing.expectEqual(1, app.ok);
+    // Closed, the window is the app's again.
+    app.open = false;
+    f = try frame(&t, &app);
+    t_ui.click(&t.ui, 10, 10);
+    f = try frame(&t, &app);
+    try testing.expectEqual(1, app.beneath);
+    try testing.expectEqual(null, node(&f, "Rename"));
+}
+
+test "opening focuses the dialog's first control; Tab stays inside; closing gives the focus back" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: App = .{};
+    var f = try frame(&t, &app);
+    t_ui.key(&t.ui, .tab); // the button beneath
+    f = try frame(&t, &app);
+    try testing.expect(node(&f, "Beneath").?.state.focused);
+    app.open = true;
+    f = try frame(&t, &app);
+    f = try frame(&t, &app);
+    try testing.expect(node(&f, "OK").?.state.focused);
+    for ([_][]const u8{ "Cancel", "OK", "Cancel" }) |want| {
+        t_ui.key(&t.ui, .tab);
+        f = try frame(&t, &app);
+        try testing.expect(node(&f, want).?.state.focused);
+    }
+    t_ui.key(&t.ui, .escape);
+    f = try frame(&t, &app);
+    try testing.expect(!app.open);
+    f = try frame(&t, &app);
+    try testing.expect(node(&f, "Beneath").?.state.focused);
+}
+
+test "Escape closes a popup in the dialog first, then the dialog" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Menu = struct {
+        open: bool = true,
+        menu: bool = true,
+        fn build(m: *@This(), f: *Ui.Frame) !void {
+            if (try beginDialog(f, @src(), &m.open, panel_w, panel_h, .{ .title = "Rename" })) |in| {
+                if (try @import("popup.zig").beginPopup(f, @src(), &m.menu, in, 50, 50, .{ .label = "Choices" })) |_| {
+                    try @import("popup.zig").endPopup(f);
+                }
+                try endDialog(f);
+            }
+            try f.end();
+        }
+    };
+    var m: Menu = .{};
+    for (0..2) |_| {
+        var f = try t.frame(400, 300, 1);
+        try m.build(&f);
+    }
+    t_ui.key(&t.ui, .escape);
+    var f = try t.frame(400, 300, 1);
+    try m.build(&f);
+    try testing.expect(!m.menu);
+    try testing.expect(m.open);
+    t_ui.key(&t.ui, .escape);
+    f = try t.frame(400, 300, 1);
+    try m.build(&f);
+    try testing.expect(!m.open);
+}

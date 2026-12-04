@@ -32,6 +32,10 @@ const pane_mod = @import("pane.zig");
 const tabs_mod = @import("tabs.zig");
 const list_mod = @import("list.zig");
 const palette_mod = @import("palette.zig");
+const menu_mod = @import("menu.zig");
+const dialog_mod = @import("dialog.zig");
+const tooltip_mod = @import("tooltip.zig");
+const window_mod = @import("window.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -338,3 +342,25 @@ test "golden: a command palette filtering, dark and light" {
         }
     }
 }
+
+pub const contextMenu = menu_mod.contextMenu;
+pub const dropdown = menu_mod.dropdown;
+pub const menuBar = menu_mod.menuBar;
+pub const MenuItem = menu_mod.Item;
+pub const Menu = menu_mod.Menu;
+pub const MenuChoice = menu_mod.Choice;
+pub const MenuOptions = menu_mod.Options;
+
+pub const beginDialog = dialog_mod.beginDialog;
+pub const endDialog = dialog_mod.endDialog;
+pub const DialogOptions = dialog_mod.Options;
+
+pub const tooltip = tooltip_mod.tooltip;
+pub const TooltipOptions = tooltip_mod.Options;
+
+pub const titleBar = window_mod.titleBar;
+pub const titleBarHeight = window_mod.titleBarHeight;
+pub const dragArea = window_mod.dragArea;
+pub const windowControls = window_mod.windowControls;
+pub const resizeBorders = window_mod.resizeBorders;
+pub const WindowOptions = window_mod.Options;

@@ -59,6 +59,19 @@ pub const Role = enum {
     tab,
     /// A bar of status messages (a status bar).
     status,
+    /// A row of menu titles; its children are `menuitem`s.
+    menubar,
+    /// A list of commands or choices in a popup.
+    menu,
+    /// One entry of a menu or menu bar; `checked` when it shows a check.
+    menuitem,
+    /// A control showing one choice of several, opening a list of them
+    /// (a dropdown, or select); its value is the choice.
+    combobox,
+    /// A window inside the window (a modal dialog), with a title.
+    dialog,
+    /// A short description shown while the pointer rests on a widget.
+    tooltip,
 };
 
 /// How a widget is, this frame.

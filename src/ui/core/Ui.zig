@@ -86,6 +86,8 @@ last_frame: FrameTime = .{},
 /// primary first, registered in `glyphs`. Set by the app; widgets draw
 /// no text without them.
 faces: []const Face = &.{},
+/// The time frames are built at (`Frame.time_ms`), in ms; `run` sets it.
+clock_ms: i64 = 0,
 /// Who draws the window's title bar, when the system doesn't (GNOME).
 decorations: Decorations = .auto,
 
@@ -130,12 +132,20 @@ pub const Frame = struct {
     /// The popups being built, innermost last: their state, for
     /// widgets/popup.zig (a submenu tells its menus where it is).
     popups: std.ArrayList(*anyopaque) = .empty,
+    /// Dialogs being built (widgets/dialog.zig), innermost last.
+    dialogs: std.ArrayList(*anyopaque) = .empty,
     /// Size in pixels, and pixels per logical unit.
     width: f32,
     height: f32,
     scale: f32,
     /// Set by the app to get another frame after this one (animation).
     redraw: bool = false,
+    /// Set by the app to get a frame this many milliseconds from now
+    /// (a tooltip's delay, a caret's blink); the soonest asked wins.
+    redraw_in: ?u32 = null,
+    /// When the frame is built, in milliseconds from an arbitrary start
+    /// (`Ui.clock_ms`): a headless window's clock, else the system's.
+    time_ms: i64 = 0,
     /// The colors, spacings, radii and text sizes to draw with
     /// (`Ui.theme`).
     theme: *const Theme = &Theme.dark,
@@ -449,7 +459,14 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     if (@hasField(@TypeOf(window.*), "wake_fd")) window.wake_fd = ui.waker.fd;
     if (@hasDecl(@TypeOf(window.*), "setDecorations")) try window.setDecorations(if (ui.decorations == .app) .client else .server);
     var window_frame = windowFrameOf(window);
+    // When a frame asked to be built next (`Frame.redraw_in`).
+    var deadline: ?i64 = null;
     while (true) {
+        ui.clock_ms = clockMs(io, window);
+        if (deadline) |d| if (ui.clock_ms >= d) {
+            deadline = null;
+            dirty = true;
+        };
         if (ui.waker.take()) dirty = true; // another thread asked for a frame
         if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.pending.len)) {
             dirty = true;
@@ -534,6 +551,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 ui.glyphs.hits - hits,      ui.glyphs.misses - misses,
             });
             dirty = f.redraw;
+            if (f.redraw_in) |later| deadline = @min(deadline orelse std.math.maxInt(i64), ui.clock_ms +| later);
         } else if (dirty) if (ui.debug) |d| if ((d.wantsFrame() and !built_hidden) or d.starved(window, ui.pending.len)) {
             // Compositors send no frame callbacks to hidden windows
             // (minimized, another workspace): a screenshot or wait_idle,
@@ -556,7 +574,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 if (!dirty or built_hidden) try d.idle();
                 busy = d.pending(window, ui.pending.len); // requests held back: handle them first
             }
-            if (!busy) _ = try window.wait(null);
+            const timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
+            if (!busy) _ = try window.wait(timeout);
         }
     }
 }
@@ -564,10 +583,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
 /// Where a layer goes (`Frame.pushLayer`): higher over lower, all over
 /// the base.
 pub const Layer = enum(u8) {
+    /// Modal dialogs: over the window, under the popups opened in them.
+    modal = 1,
     /// Popups, menus, dropdowns.
-    popup = 1,
+    popup = 2,
     /// Tooltips: over everything.
-    tooltip = 2,
+    tooltip = 3,
 };
 
 /// A layer's commands and input regions, kept until `Frame.end`.
@@ -634,6 +655,13 @@ const Shot = struct {
 
 /// Whether `window` is focused: its `activated`, for backends that have
 /// one; otherwise always.
+/// Now, in ms: a headless window's clock (tests step it), else the
+/// system's monotonic clock.
+fn clockMs(io: std.Io, window: anytype) i64 {
+    if (@hasField(@TypeOf(window.*), "clock")) return window.clock;
+    return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
+}
+
 /// The window's frame as `Frame.window` gives it; a window that doesn't
 /// say is decorated by the system.
 fn windowFrameOf(window: anytype) WindowFrame {
@@ -697,6 +725,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .height = height,
         .scale = scale,
         .content = .{ .x = 0, .y = 0, .w = width, .h = height },
+        .time_ms = ui.clock_ms,
         .events = events,
         .pointer = ui.pointer,
         .pointer_before = before,
@@ -1479,4 +1508,27 @@ test "fullscreen, zui's title bar goes: the whole window is content" {
     try ui.run(std.testing.io, &w, &app, FrameSpy.build);
     try testing.expectEqual(DrawList.Rect{ .x = 0, .y = 0, .w = 400, .h = 300 }, app.content);
     try testing.expectEqual(null, nodeLabeled(&ui, "Close"));
+}
+
+test "a frame can ask for another later: built then, not before, with the time" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        times: [8]i64 = undefined,
+        n: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (app.n < app.times.len) app.times[app.n] = f.time_ms;
+            app.n += 1;
+            if (app.n == 1) f.redraw_in = 500;
+        }
+    };
+    var app: App = .{};
+    w.advance(2000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    // The third is the last, for the close at the end of the time given.
+    try testing.expectEqual(3, app.n);
+    try testing.expectEqualSlices(i64, &.{ 0, 500, 2000 }, app.times[0..3]);
 }
