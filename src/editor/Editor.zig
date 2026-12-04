@@ -90,12 +90,43 @@ pub fn run(e: *Editor, author: Buffer.Author, command: Command) Error!void {
 /// (unknown names or fields, missing or mistyped arguments, more than one
 /// command) is `error.InvalidCommand` and changes nothing.
 pub fn runJson(e: *Editor, author: Buffer.Author, json: []const u8) (Error || error{InvalidCommand})!void {
-    const parsed = std.json.parseFromSlice(Command, e.gpa, json, .{}) catch |err| return switch (err) {
+    var arena: std.heap.ArenaAllocator = .init(e.gpa);
+    defer arena.deinit();
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidCommand,
     };
-    defer parsed.deinit();
-    return e.run(author, parsed.value);
+    return e.run(author, try commandFrom(arena.allocator(), value));
+}
+
+/// The command `value` (`{"name": {arguments}}`, untrusted) names, its
+/// strings in `arena`; `InvalidCommand` for anything else. Numbers must
+/// be whole, written without a fraction or exponent: std.json turns
+/// `1.8446744073709552e19` into a float that passes its range check for
+/// a `usize` and then fails the conversion (a panic).
+pub fn commandFrom(arena: std.mem.Allocator, value: std.json.Value) error{ OutOfMemory, InvalidCommand }!Command {
+    if (hasFloat(value)) return error.InvalidCommand;
+    return std.json.parseFromValueLeaky(Command, arena, value, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidCommand,
+    };
+}
+
+/// Whether `v` holds a float; commands are two objects deep, so deeper
+/// values count as floats too (refused either way, without recursing far).
+fn hasFloat(v: std.json.Value) bool {
+    if (v != .object) return v == .float or v == .number_string;
+    for (v.object.values()) |args| {
+        if (args != .object) {
+            if (args == .float or args == .number_string) return true;
+            continue;
+        }
+        for (args.object.values()) |x| switch (x) {
+            .float, .number_string, .object, .array => return true,
+            else => {},
+        };
+    }
+    return false;
 }
 
 /// `author`'s selections; the first time, one cursor at the start.
@@ -235,4 +266,14 @@ test "an editor over a rope it takes" {
     const t = try e.text(testing.allocator);
     defer testing.allocator.free(t);
     try testing.expectEqualStrings("Xab", t);
+}
+
+test "commands from untrusted JSON: a number with a fraction or exponent is refused, never a panic" {
+    var e = try Editor.init(std.testing.allocator, "abc");
+    defer e.deinit();
+    // 2^64 as a float passes std.json's range check and fails @intFromFloat.
+    try std.testing.expectError(error.InvalidCommand, e.runJson(Buffer.local, "{\"add_cursor_at\": {\"at\": 1.8446744073709552e19}}"));
+    try std.testing.expectError(error.InvalidCommand, e.runJson(Buffer.local, "{\"select\": {\"tail\": 0, \"head\": 1.0}}"));
+    try std.testing.expectError(error.InvalidCommand, e.runJson(Buffer.local, "{\"add_cursor_at\": {\"at\": 1e2}}"));
+    try e.runJson(Buffer.local, "{\"add_cursor_at\": {\"at\": 2}}");
 }

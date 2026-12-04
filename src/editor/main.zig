@@ -194,8 +194,9 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (build_options.debug_server) debug.deinit();
     // keymap.json over the default keys (keymap.zig).
+    const keys = try Keymap.load(gpa, io, config_dir);
     view.keymap.deinit();
-    view.keymap = try Keymap.load(gpa, io, config_dir);
+    view.keymap = keys;
     var app: App = .{ .gpa = gpa, .io = io, .view = &view, .config = &config, .dir = config_dir, .language = if (language) |l| l.names[0] else null };
     try app.apply();
     const wake_ui: @import("watch.zig").Done = .{ .ctx = &ui, .call = struct {
@@ -237,7 +238,12 @@ const App = struct {
     fn build(app: *App, f: *zui.Ui.Frame) !void {
         if (app.watch) |w| if (w.take()) try app.reload();
         if (app.watch_keys) |w| if (w.take()) {
-            const keys = try Keymap.load(app.gpa, app.io, app.dir);
+            var keys = try Keymap.load(app.gpa, app.io, app.dir);
+            if (!keys.usable) {
+                keys.deinit();
+                std.log.warn("{s}: keeping the keys in use", .{Keymap.file_name});
+                return app.view.build(f);
+            }
             app.view.keymap.deinit();
             app.view.keymap = keys;
             std.log.info("{s}: reloaded", .{Keymap.file_name});
