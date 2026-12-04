@@ -708,11 +708,11 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
 /// Part of a buffer, in pixels.
 pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
 
-/// Shows `f` in the window: attach its buffer, report `damage` (what
-/// changed since the frame shown before; null for all of it), ask for a
-/// frame callback, commit. The buffer stays busy until the compositor
+/// Shows `f` in the window: attach its buffer, report `damage` (the
+/// areas changed since the frame shown before; null for all of it), ask
+/// for a frame callback, commit. The buffer stays busy until the compositor
 /// releases it; `canDraw` is false until the frame callback fires.
-pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
+pub fn present(w: *Window, f: Frame, damage: ?[]const Area) Error!void {
     const b = &w.buffers[f.buffer];
     const c = &w.conn;
     try w.askFrame();
@@ -729,8 +729,8 @@ pub fn present(w: *Window, f: Frame, damage: ?Area) Error!void {
     w.committed_height = w.height;
     try c.request(w.surface, op.surface_attach, .{ b.id, @as(i32, 0), @as(i32, 0) });
     if (w.compositor_bound >= 4) {
-        const d = damage orelse Area{ .x = 0, .y = 0, .width = f.width, .height = f.height };
-        try c.request(w.surface, op.surface_damage_buffer, .{ d.x, d.y, d.width, d.height });
+        const all = [_]Area{.{ .x = 0, .y = 0, .width = f.width, .height = f.height }};
+        for (damage orelse &all) |d| try c.request(w.surface, op.surface_damage_buffer, .{ d.x, d.y, d.width, d.height });
     } else {
         // wl_surface.damage is in logical units; just damage everything.
         try c.request(w.surface, op.surface_damage, .{ @as(i32, 0), @as(i32, 0), f.width, f.height });
@@ -1878,19 +1878,25 @@ test "a release already waiting cancels a repeat that came due meanwhile" {
     f.join();
 }
 
-test "present reports only the damaged area" {
+test "present reports each damaged area" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
     var w = try Window.open(testing.allocator, f.client, "t");
-    try w.present(try w.frame(), .{ .x = 3, .y = 4, .width = 10, .height = 5 });
+    try w.present(try w.frame(), &.{ .{ .x = 3, .y = 4, .width = 10, .height = 5 }, .{ .x = 50, .y = 60, .width = 7, .height = 2 } });
     w.close();
     f.join();
-    var r = try f.logged(f.find(0, f.surface, 9).?, f.surface, 9); // damage_buffer
+    const first = f.find(0, f.surface, 9).?; // damage_buffer
+    var r = try f.logged(first, f.surface, 9);
     try testing.expectEqual(3, try r.int());
     try testing.expectEqual(4, try r.int());
     try testing.expectEqual(10, try r.int());
     try testing.expectEqual(5, try r.int());
+    var r2 = try f.logged(f.find(first + 1, f.surface, 9).?, f.surface, 9);
+    try testing.expectEqual(50, try r2.int());
+    try testing.expectEqual(60, try r2.int());
+    try testing.expectEqual(7, try r2.int());
+    try testing.expectEqual(2, try r2.int());
 }
 
 test "requestFrame waits for the next frame without showing a buffer" {

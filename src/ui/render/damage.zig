@@ -14,6 +14,12 @@
 //! contents is still seen to change; a direct `diff` hashes both lists
 //! when called, so its caller keeps the old pixels until then.
 //!
+//! Damage is a `Region`: a few rectangles, so two far-apart changes (a
+//! caret and a status bar clock) repaint two small areas, not everything
+//! between them. Rectangles that overlap or nearly touch are merged;
+//! past `Region.max_areas` the pair wasting the fewest pixels is.
+//! wl_surface.damage_buffer takes any number of them.
+//!
 //! `Tracker` adds double buffering: the buffer drawn now last showed the
 //! frame before the previous one, so it also repaints what changed while
 //! the other buffer was on screen.
@@ -48,6 +54,82 @@ pub const Area = struct {
     }
 };
 
+/// A few areas, together what changed. Areas may overlap.
+pub const Region = struct {
+    /// One spare: an area is added before the cheapest pair merges.
+    areas: [max_areas + 1]Area = undefined,
+    len: usize = 0,
+
+    /// Most areas kept: more cost a render pass and a request each.
+    pub const max_areas = 4;
+    /// Two areas merge when that paints at most this many pixels more
+    /// than painting them apart (a 64×64 square).
+    pub const merge_waste = 64 * 64;
+
+    /// The areas.
+    pub fn slice(r: *const Region) []const Area {
+        return r.areas[0..r.len];
+    }
+
+    /// Adds `a` (nothing if empty), merging what's cheap to merge.
+    pub fn add(r: *Region, a: Area) void {
+        if (a.x0 >= a.x1 or a.y0 >= a.y1) return;
+        r.areas[r.len] = a;
+        r.len += 1;
+        // Merge the cheapest pair while it's cheap, or while over the
+        // cap; merging can make another pair cheap.
+        while (r.len > 1) {
+            var bi: usize = 0;
+            var bj: usize = 1;
+            for (0..r.len) |i| for (i + 1..r.len) |j| if (waste(r.areas[i], r.areas[j]) < waste(r.areas[bi], r.areas[bj])) {
+                bi = i;
+                bj = j;
+            };
+            if (waste(r.areas[bi], r.areas[bj]) > merge_waste and r.len <= max_areas) break;
+            r.areas[bi] = .join(r.areas[bi], r.areas[bj]);
+            r.areas[bj] = r.areas[r.len - 1];
+            r.len -= 1;
+        }
+    }
+
+    /// Adds every area of `o`.
+    pub fn addRegion(r: *Region, o: Region) void {
+        for (o.slice()) |a| r.add(a);
+    }
+
+    /// The smallest area holding them all; null when empty.
+    pub fn bounds(r: *const Region) ?Area {
+        var all: ?Area = null;
+        for (r.slice()) |a| all = .join(all, a);
+        return all;
+    }
+
+    /// Pixels painted, overlaps counted twice (for logging).
+    pub fn pixels(r: *const Region) u64 {
+        var n: u64 = 0;
+        for (r.slice()) |a| n += size(a);
+        return n;
+    }
+
+    /// Pixels painted merging `a` and `b` beyond what painting them
+    /// apart would.
+    fn waste(a: Area, b: Area) u64 {
+        const both = size(a) + size(b) - if (a.meet(b)) |m| size(m) else 0;
+        return size(.join(a, b)) -| both;
+    }
+
+    fn size(a: Area) u64 {
+        return @as(u64, @intCast(a.x1 - a.x0)) * @as(u64, @intCast(a.y1 - a.y0));
+    }
+
+    /// A region of one area.
+    pub fn of(a: Area) Region {
+        var r: Region = .{};
+        r.add(a);
+        return r;
+    }
+};
+
 fn pixel(v: f32) i32 {
     return @intFromFloat(std.math.clamp(v, -1e9, 1e9));
 }
@@ -58,39 +140,34 @@ const max_clips = 64;
 /// What changes on `screen` going from `prev` to `cur`: null when they
 /// draw the same. Lists are compared position by position, so a command
 /// inserted early damages everything after it.
-// ponytail: one rectangle around all changes, and no matching of moved
-// or inserted commands; keep a few rectangles, or match by widget, if
-// two far-apart changes (a caret and a status bar) repaint too much.
-pub fn diff(prev: []const Command, cur: []const Command, screen: Area, fonts: []const Font) ?Area {
+// ponytail: no matching of moved or inserted commands; match by widget
+// id once the draw list carries them.
+pub fn diff(prev: []const Command, cur: []const Command, screen: Area, fonts: []const Font) ?Region {
     return diffWith(prev, null, cur, screen, fonts);
 }
 
 /// `diff`, with the image hashes of `prev` worked out before (its pixels
 /// may be gone), or null to hash them now.
-fn diffWith(prev: []const Command, prev_sums: ?[]const u64, cur: []const Command, screen: Area, fonts: []const Font) ?Area {
+fn diffWith(prev: []const Command, prev_sums: ?[]const u64, cur: []const Command, screen: Area, fonts: []const Font) ?Region {
     var old: Clips = .{ .clip = screen };
     var new: Clips = .{ .clip = screen };
-    var damage: ?Area = null;
+    var damage: Region = .{};
     for (0..@max(prev.len, cur.len)) |i| {
         const a: ?Command = if (i < prev.len) prev[i] else null;
         const b: ?Command = if (i < cur.len) cur[i] else null;
         // Each command with the clip it draws under.
         const clip_a = old.clip;
         const clip_b = new.clip;
-        if (a) |c| old.follow(c) catch return screen;
-        if (b) |c| new.follow(c) catch return screen;
+        if (a) |c| old.follow(c) catch return .of(screen);
+        if (b) |c| new.follow(c) catch return .of(screen);
         const same = a != null and b != null and std.meta.eql(clip_a, clip_b) and
             sameCommand(a.?, if (prev_sums) |sums| sums[i] else sum(a.?), b.?);
         if (same) continue;
-        if (a) |c| if (bounds(c, fonts)) |area| if (area.meet(clip_a)) |hit| {
-            damage = .join(damage, hit);
-        };
-        if (b) |c| if (bounds(c, fonts)) |area| if (area.meet(clip_b)) |hit| {
-            damage = .join(damage, hit);
-        };
+        if (a) |c| if (bounds(c, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(hit);
+        if (b) |c| if (bounds(c, fonts)) |area| if (area.meet(clip_b)) |hit| damage.add(hit);
     }
-    if (old.depth != 0 or new.depth != 0) return screen;
-    return damage;
+    if (old.depth != 0 or new.depth != 0) return .of(screen);
+    return if (damage.len == 0) null else damage;
 }
 
 /// Whether `a` (with image hash `a_sum`) draws the same as `b`.
@@ -193,7 +270,7 @@ pub const Tracker = struct {
     width: i32 = -1,
     height: i32 = -1,
     /// What each buffer missed while the other was shown.
-    owed: [2]?Area = .{ null, null },
+    owed: [2]Region = .{ .{}, .{} },
 
     pub fn deinit(t: *Tracker, gpa: std.mem.Allocator) void {
         t.prev.deinit(gpa);
@@ -211,15 +288,15 @@ pub const Tracker = struct {
     /// What to repaint in `buffer` (`width` × `height` pixels) to show
     /// `cmds`, or null when they look like the last frame: nothing to
     /// draw or show. A new size repaints everything.
-    pub fn next(t: *Tracker, gpa: std.mem.Allocator, cmds: []const Command, buffer: u1, width: i32, height: i32, opts: Options) error{OutOfMemory}!?Area {
+    pub fn next(t: *Tracker, gpa: std.mem.Allocator, cmds: []const Command, buffer: u1, width: i32, height: i32, opts: Options) error{OutOfMemory}!?Region {
         const whole: Area = .{ .x0 = 0, .y0 = 0, .x1 = width, .y1 = height };
-        var change: ?Area = null;
+        var change: ?Region = null;
         if (width != t.width or height != t.height or opts.force) {
             // New buffers (the window recreates them): nothing in either.
             t.width = width;
             t.height = height;
-            t.owed = .{ whole, whole };
-            change = whole;
+            t.owed = .{ .of(whole), .of(whole) };
+            change = .of(whole);
         } else change = diffWith(t.prev.items, t.sums.items, cmds, whole, opts.fonts);
         // Room for both first: out of memory, the last frame stays known.
         try t.prev.ensureTotalCapacity(gpa, cmds.len);
@@ -229,9 +306,10 @@ pub const Tracker = struct {
         t.prev.appendSliceAssumeCapacity(cmds);
         for (cmds) |c| t.sums.appendAssumeCapacity(sum(c));
         const c = change orelse return null;
-        const area = Area.join(t.owed[buffer], c);
-        t.owed[buffer] = null;
-        t.owed[1 - buffer] = .join(t.owed[1 - buffer], c);
+        var area = t.owed[buffer];
+        area.addRegion(c);
+        t.owed[buffer] = .{};
+        t.owed[1 - buffer].addRegion(c);
         return area;
     }
 };
@@ -241,6 +319,13 @@ const Color = @import("color.zig").Color;
 
 const test_screen: Area = .{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 };
 const white = Color.hex(0xffffff);
+
+/// The one area of `r`.
+fn one(r: ?Region) !Area {
+    const x = r orelse return error.NoDamage;
+    try testing.expectEqual(1, x.len);
+    return x.areas[0];
+}
 
 fn rect(x: f32, y: f32, w: f32, h: f32) Command {
     return .{ .rect = .{ .rect = .{ .x = x, .y = y, .w = w, .h = h }, .color = white } };
@@ -254,22 +339,22 @@ test "the same list damages nothing" {
 test "a changed command damages where it was and where it is" {
     const before = [_]Command{ rect(0, 0, 100, 80), rect(10, 10, 5, 5) };
     const after = [_]Command{ rect(0, 0, 100, 80), rect(30, 20, 5.5, 5) };
-    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 36, .y1 = 25 }, diff(&before, &after, test_screen, &.{}).?);
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 36, .y1 = 25 }, try one(diff(&before, &after, test_screen, &.{})));
 }
 
 test "added and removed commands damage what they cover, within the screen" {
     const short = [_]Command{rect(0, 0, 100, 80)};
     const long = [_]Command{ rect(0, 0, 100, 80), rect(90, 70, 20, 20) };
-    try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, diff(&short, &long, test_screen, &.{}).?);
-    try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, diff(&long, &short, test_screen, &.{}).?);
+    try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, try one(diff(&short, &long, test_screen, &.{})));
+    try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, try one(diff(&long, &short, test_screen, &.{})));
 }
 
 test "a changed clip damages what draws under it, clipped" {
     const before = [_]Command{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 20, .h = 20 } }, rect(0, 0, 50, 50), .pop_clip };
     const after = [_]Command{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 30, .h = 20 } }, rect(0, 0, 50, 50), .pop_clip };
-    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 30, .y1 = 20 }, diff(&before, &after, test_screen, &.{}).?);
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 30, .y1 = 20 }, try one(diff(&before, &after, test_screen, &.{})));
     // Unbalanced or too deep: everything.
-    try testing.expectEqual(test_screen, diff(&.{}, &.{.pop_clip}, test_screen, &.{}).?);
+    try testing.expectEqual(test_screen, try one(diff(&.{}, &.{.pop_clip}, test_screen, &.{})));
 }
 
 test "bounds reach as far as each command draws" {
@@ -294,18 +379,18 @@ test "each buffer repaints what changed since it was last drawn" {
     const a = [_]Command{ rect(0, 0, 100, 80), rect(10, 10, 5, 5) };
     const b = [_]Command{ rect(0, 0, 100, 80), rect(40, 40, 5, 5) };
     // Both buffers start empty: each is painted whole the first time.
-    try testing.expectEqual(test_screen, (try t.next(testing.allocator, &a, 0, 100, 80, .{})).?);
-    try testing.expectEqual(test_screen, (try t.next(testing.allocator, &b, 1, 100, 80, .{})).?);
+    try testing.expectEqual(test_screen, try one(try t.next(testing.allocator, &a, 0, 100, 80, .{})));
+    try testing.expectEqual(test_screen, try one(try t.next(testing.allocator, &b, 1, 100, 80, .{})));
     // Back to `a` in buffer 0, which already shows `a`: but the test_screen
     // shows `b`, so the change is drawn and shown.
-    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 45, .y1 = 45 }, (try t.next(testing.allocator, &a, 0, 100, 80, .{})).?);
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 45, .y1 = 45 }, try one(try t.next(testing.allocator, &a, 0, 100, 80, .{})));
     // Nothing new: nothing to draw.
     try testing.expectEqual(null, try t.next(testing.allocator, &a, 1, 100, 80, .{}));
     // A change, drawn into buffer 1: it also owes the a → b → a changes
     // it missed while buffer 0 was shown.
-    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 45, .y1 = 45 }, (try t.next(testing.allocator, &b, 1, 100, 80, .{})).?);
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 45, .y1 = 45 }, try one(try t.next(testing.allocator, &b, 1, 100, 80, .{})));
     // A new size repaints everything.
-    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 120, .y1 = 80 }, (try t.next(testing.allocator, &b, 0, 120, 80, .{})).?);
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 120, .y1 = 80 }, try one(try t.next(testing.allocator, &b, 0, 120, 80, .{})));
 }
 
 test "an image redrawn in the same memory with new pixels is damaged" {
@@ -315,9 +400,9 @@ test "an image redrawn in the same memory with new pixels is damaged" {
     const list = [_]Command{.{ .image = .{ .rect = .{ .x = 10, .y = 10, .w = 2, .h = 1 }, .width = 2, .height = 1, .pixels = &pixels } }};
     _ = try t.next(testing.allocator, &list, 0, 100, 80, .{});
     pixels[1] = 0xffffffff; // same slice, new contents
-    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 }, (try t.next(testing.allocator, &list, 1, 100, 80, .{})).?); // buffer 1 was never drawn
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 }, try one(try t.next(testing.allocator, &list, 1, 100, 80, .{}))); // buffer 1 was never drawn
     pixels[0] = 0xffffffff;
-    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 12, .y1 = 11 }, (try t.next(testing.allocator, &list, 0, 100, 80, .{})).?);
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 12, .y1 = 11 }, try one(try t.next(testing.allocator, &list, 0, 100, 80, .{})));
     try testing.expectEqual(null, try t.next(testing.allocator, &list, 1, 100, 80, .{}));
 }
 
@@ -329,7 +414,7 @@ test "a forced frame repaints and shows everything" {
     _ = try t.next(testing.allocator, &list, 1, 100, 80, .{});
     try testing.expectEqual(null, try t.next(testing.allocator, &list, 0, 100, 80, .{}));
     // The window has state to commit (a new scale at the same pixel size).
-    try testing.expectEqual(test_screen, (try t.next(testing.allocator, &list, 0, 100, 80, .{ .force = true })).?);
+    try testing.expectEqual(test_screen, try one(try t.next(testing.allocator, &list, 0, 100, 80, .{ .force = true })));
     // That frame committed the state; nothing changed since: nothing to do.
     try testing.expectEqual(null, try t.next(testing.allocator, &list, 1, 100, 80, .{}));
 }
@@ -346,4 +431,56 @@ test "running out of memory leaves the tracker as it was" {
     try testing.expectError(error.OutOfMemory, t.next(gpa, &b, 1, 100, 80, .{}));
     // Still knows the frame before: `a` again changes nothing.
     try testing.expectEqual(null, try t.next(gpa, &a, 1, 100, 80, .{}));
+}
+
+test "two far-apart changes damage two small areas, not everything between them" {
+    // A caret at the top left, a clock at the bottom right.
+    const before = [_]Command{ rect(0, 0, 100, 80), rect(2, 2, 1, 8), rect(80, 72, 16, 6) };
+    const after = [_]Command{ rect(0, 0, 100, 80), rect(3, 2, 1, 8), rect(80, 72, 17, 6) };
+    const d = diff(&before, &after, test_screen, &.{}).?;
+    try testing.expectEqualSlices(Area, &.{
+        .{ .x0 = 2, .y0 = 2, .x1 = 4, .y1 = 10 },
+        .{ .x0 = 80, .y0 = 72, .x1 = 97, .y1 = 78 },
+    }, d.slice());
+}
+
+test "areas that overlap or nearly touch merge; past the cap, the closest pairs do" {
+    var r: Region = .{};
+    r.add(.{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 10 });
+    r.add(.{ .x0 = 5, .y0 = 5, .x1 = 15, .y1 = 15 }); // overlaps: one area
+    try testing.expectEqualSlices(Area, &.{.{ .x0 = 0, .y0 = 0, .x1 = 15, .y1 = 15 }}, r.slice());
+    r.add(.{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 5 }); // empty: nothing
+    try testing.expectEqual(1, r.slice().len);
+    // Far apart along a diagonal: kept apart up to the cap.
+    var far: Region = .{};
+    for (0..Region.max_areas + 2) |i| {
+        const at: i32 = @intCast(i * 200);
+        far.add(.{ .x0 = at, .y0 = at, .x1 = at + 10, .y1 = at + 10 });
+    }
+    try testing.expectEqual(Region.max_areas, far.slice().len);
+    // Everything added is still covered.
+    for (0..Region.max_areas + 2) |i| {
+        const at: i32 = @intCast(i * 200);
+        var covered = false;
+        for (far.slice()) |a| covered = covered or (a.x0 <= at and a.y0 <= at and a.x1 >= at + 10 and a.y1 >= at + 10);
+        try testing.expect(covered);
+    }
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 1010, .y1 = 1010 }, far.bounds().?);
+}
+
+test "past the cap, the cheapest pair merges, even one the new area isn't in" {
+    var r: Region = .{};
+    // Two close areas, two far ones: the cap is reached.
+    for ([_][2]i32{ .{ 0, 0 }, .{ 500, 0 }, .{ 0, 10000 }, .{ 10000, 0 } }) |at|
+        r.add(.{ .x0 = at[0], .y0 = at[1], .x1 = at[0] + 10, .y1 = at[1] + 10 });
+    try testing.expectEqual(4, r.len);
+    // A fifth, far from all: the two close ones merge, it stays apart.
+    r.add(.{ .x0 = 10000, .y0 = 10000, .x1 = 10010, .y1 = 10010 });
+    var found_new = false;
+    var found_pair = false;
+    for (r.slice()) |a| {
+        if (std.meta.eql(a, Area{ .x0 = 10000, .y0 = 10000, .x1 = 10010, .y1 = 10010 })) found_new = true;
+        if (std.meta.eql(a, Area{ .x0 = 0, .y0 = 0, .x1 = 510, .y1 = 10 })) found_pair = true;
+    }
+    try testing.expect(found_new and found_pair);
 }

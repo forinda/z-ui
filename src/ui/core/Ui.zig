@@ -430,21 +430,23 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 .force = window.needsCommit(),
                 .fonts = ui.glyphs.fonts.items,
             });
-            if (area) |a| {
+            if (area) |region| {
                 var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
-                try ui.renderArea(&f, &b, a);
+                for (region.slice()) |a| try ui.renderArea(&f, &b, a);
             }
             const t2: std.Io.Timestamp = .now(io, .awake);
-            if (area) |a| {
-                try window.present(px, .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 });
+            if (area) |region| {
+                const WindowArea = @TypeOf(window.*).Area;
+                var shown: [Damage.Region.max_areas]WindowArea = undefined;
+                for (region.slice(), 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
+                try window.present(px, shown[0..region.len]);
             } else if (f.redraw) try window.requestFrame();
             const t3: std.Io.Timestamp = .now(io, .awake);
-            const d = area orelse Damage.Area{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 };
-            log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms ({d}x{d} damaged), present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
-                px.width,              px.height,                 px.scale,
-                ms(t0, t1),            ms(t1, t2),                d.x1 - d.x0,
-                d.y1 - d.y0,           ms(t2, t3),                f.list.commands.items.len,
-                ui.glyphs.hits - hits, ui.glyphs.misses - misses,
+            log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms ({d} px damaged in {d} areas), present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
+                px.width,                   px.height,                 px.scale,
+                ms(t0, t1),                 ms(t1, t2),                if (area) |r| r.pixels() else 0,
+                if (area) |r| r.len else 0, ms(t2, t3),                f.list.commands.items.len,
+                ui.glyphs.hits - hits,      ui.glyphs.misses - misses,
             });
             dirty = f.redraw;
         } else if (dirty) if (ui.debug) |d| if ((d.wantsFrame() and !built_hidden) or d.starved(window, ui.pending.len)) {
@@ -882,6 +884,38 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     const b = w.bitmap();
     try testing.expectEqual(0xffffffff, b.get(1, 3));
     try testing.expectEqual(0xff000000, b.get(2, 0));
+}
+
+test "two far-apart changes are drawn and shown as two small areas" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        clicks: f32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed) {
+                app.clicks += 1;
+            };
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            // A caret at the top left and a clock at the bottom right,
+            // both moved by a click.
+            try f.add(.{ .rect = .{ .rect = .{ .x = 10 + app.clicks, .y = 10, .w = 1, .h = 16 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .rect = .{ .x = 350, .y = 280, .w = 30 + app.clicks, .h = 10 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &w, &app, App.build);
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    const Area = Headless.Area;
+    try testing.expectEqualSlices(Area, &.{
+        .{ .x = 10, .y = 10, .width = 2, .height = 16 },
+        .{ .x = 350, .y = 280, .width = 31, .height = 10 },
+    }, w.damaged().?);
+    try testing.expectEqual(0xffffffff, w.bitmap().get(11, 12));
+    try testing.expectEqual(0xffffffff, w.bitmap().get(380, 285));
 }
 
 test "a headless resize to the same pixel size repaints everything" {
