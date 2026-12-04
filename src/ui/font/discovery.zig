@@ -34,7 +34,7 @@ pub const Entry = struct {
     face: u32,
     /// The font says it is monospaced (post.isFixedPitch).
     fixed_pitch: bool,
-    /// Has outlines we can draw (TrueType glyf); see Font.hasOutlines.
+    /// Has outlines we can draw (TrueType glyf or CFF); see Font.hasOutlines.
     outlines: bool,
 };
 
@@ -203,6 +203,7 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
     var post: ?[2]u32 = null;
     var glyf = false;
     var loca = false;
+    var cff = false; // CFF or CFF2; load checks it parses
     for (0..n) |i| {
         const rec = dir[16 * i ..][0..16];
         const where: [2]u32 = .{ std.mem.readInt(u32, rec[8..12], .big), std.mem.readInt(u32, rec[12..16], .big) };
@@ -210,6 +211,7 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
         if (std.mem.eql(u8, rec[0..4], "post")) post = where;
         if (std.mem.eql(u8, rec[0..4], "glyf")) glyf = true;
         if (std.mem.eql(u8, rec[0..4], "loca")) loca = true;
+        if (std.mem.eql(u8, rec[0..4], "CFF ") or std.mem.eql(u8, rec[0..4], "CFF2")) cff = true;
     }
     const name_rec = name orelse return null;
     const name_data = try gpa.alloc(u8, @min(name_rec[1], max_name_table));
@@ -222,7 +224,7 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
         if (p[1] >= 16 and (file.readPositionalAll(io, &pb, p[0]) catch 0) == 16)
             fixed_pitch = std.mem.readInt(u32, pb[12..16], .big) != 0;
     }
-    return .{ .name = name_data[0..got], .fixed_pitch = fixed_pitch, .outlines = glyf and loca };
+    return .{ .name = name_data[0..got], .fixed_pitch = fixed_pitch, .outlines = (glyf and loca) or cff };
 }
 
 /// Appends the sources named by `setting` to `out`, in order, then
@@ -307,7 +309,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, sources: []const Source, home: ?
                 continue;
             };
             if (!font.hasOutlines()) {
-                log.warn("{s}: no TrueType outlines (CFF fonts are not supported yet)", .{path});
+                log.warn("{s}: no drawable outlines", .{path});
                 gpa.free(data);
                 continue;
             }
@@ -509,4 +511,19 @@ test "load reads each source, skips unreadable ones, expands ~" {
     try testing.expectEqualStrings("Test Sans", names.family(fonts[0].tables.name.?, &nb).?);
     try testing.expectEqualStrings("Mono Pair", names.family(fonts[1].tables.name.?, &nb).?);
     try testing.expectEqualStrings("JetBrains Mono", names.family(fonts[2].tables.name.?, &nb).?);
+}
+
+test "scan sees CFF (.otf) fonts as drawable, so families find them" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t: test_font.TestFont = .{ .cff = true, .family = "Otf Sans" };
+    defer t.deinit();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Otf.otf", .data = try t.build(false) });
+    var buf: [256]u8 = undefined;
+    const root = try tmpPath(&tmp, "", &buf);
+    var cat = try scan(testing.allocator, testing.io, &.{root});
+    defer cat.deinit();
+    try testing.expectEqual(1, cat.entries.items.len);
+    try testing.expect(cat.entries.items[0].outlines);
+    try testing.expect(findFamily(&cat, "Otf Sans") != null);
 }
