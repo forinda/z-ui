@@ -34,8 +34,12 @@ pub const Options = struct {
     max_file_size: usize = 64 << 20,
     /// Worker threads; 0 for one per CPU.
     threads: usize = 0,
-    /// Tests: workers wait while this is raised (a search held mid-way).
+    /// Tests: workers wait while this is raised (a search held mid-way),
+    /// before the file numbered `hold_from` (in walk order) and after.
     hold: ?*const std.atomic.Value(bool) = null,
+    hold_from: usize = 0,
+    /// The UI is woken at most once in this many ms while matches come.
+    wake_ms: u32 = 50,
 };
 
 /// A file open in the editor: searched as its buffer is, not as on disk.
@@ -112,9 +116,10 @@ pub const Search = struct {
     woke: ?std.Io.Timestamp = null,
     /// Matches came in since the last wake (under `lock`).
     owed: bool = false,
+    /// Workers still searching (the coordinator wakes the UI meanwhile).
+    working: std.atomic.Value(usize) = .init(0),
 
     /// At least this long between wakes of the frame loop.
-    const wake_ms = 50;
     /// Bytes looked at for a NUL to call a file binary.
     const binary_probe = 8 << 10;
     /// Most bytes of context before the match.
@@ -229,13 +234,28 @@ pub const Search = struct {
         var started: usize = 0;
         defer for (threads[0..started]) |t| t.join();
         for (0..n) |_| {
-            threads[started] = std.Thread.spawn(.{}, work, .{ s, dir }) catch break;
+            _ = s.working.fetchAdd(1, .acq_rel);
+            threads[started] = std.Thread.spawn(.{}, work, .{ s, dir }) catch {
+                _ = s.working.fetchSub(1, .acq_rel);
+                break;
+            };
             started += 1;
         }
-        if (started == 0) s.work(dir); // no threads to be had: this one
+        if (started == 0) {
+            _ = s.working.fetchAdd(1, .acq_rel);
+            return s.work(dir); // no threads to be had: this one
+        }
+        // The wake timer, while the workers search.
+        while (s.working.load(.acquire) > 0) {
+            s.io.sleep(.fromMilliseconds(2), .awake) catch break;
+            s.lock.lockUncancelable(s.io);
+            defer s.lock.unlock(s.io);
+            s.wakeIfDue();
+        }
     }
 
     fn work(s: *Search, dir: std.Io.Dir) void {
+        defer _ = s.working.fetchSub(1, .acq_rel);
         var arena: std.heap.ArenaAllocator = .init(s.gpa);
         defer {
             // The matches live as long as the search: hand the arena's
@@ -246,12 +266,12 @@ pub const Search = struct {
         }
         var m = Regex.Matcher.init(s.gpa, &s.re, .{ .captures = false, .stop = &s.quit }) catch return;
         defer m.deinit();
-        if (s.opts.hold) |h| while (h.load(.monotonic) and !s.quit.load(.monotonic)) {
-            s.io.sleep(.fromMilliseconds(1), .awake) catch break;
-        };
         while (!s.quit.load(.monotonic)) {
             const k = s.next_file.fetchAdd(1, .monotonic);
             if (k >= s.files.len) break;
+            if (k >= s.opts.hold_from) if (s.opts.hold) |h| while (h.load(.monotonic) and !s.quit.load(.monotonic)) {
+                s.io.sleep(.fromMilliseconds(1), .awake) catch break;
+            };
             const path = s.files[k];
             defer _ = s.searched.fetchAdd(1, .monotonic);
             const found, const version = s.searchFile(arena.allocator(), &m, dir, path) catch continue;
@@ -261,16 +281,21 @@ pub const Search = struct {
                 s.pending.append(s.gpa, .{ .path = path, .matches = found, .version = version }) catch continue;
                 s.owed = true;
             }
-            // At most one wake a window; matches that came inside one get
-            // theirs once it's over (checked after every file), not only
-            // with the next match or the end.
-            if (!s.owed) continue;
-            const now: std.Io.Timestamp = .now(s.io, .awake);
-            if (s.woke == null or s.woke.?.durationTo(now).toMilliseconds() >= wake_ms) {
-                s.woke = now;
-                s.owed = false;
-                s.wake.call(s.wake.ctx);
-            }
+            s.wakeIfDue();
+        }
+    }
+
+    /// Wakes the UI if matches came since the last wake and a window has
+    /// passed: at most one wake a window. Called under `lock`, by workers
+    /// after each file and by the coordinator's timer (a worker can spend
+    /// long on one file).
+    fn wakeIfDue(s: *Search) void {
+        if (!s.owed) return;
+        const now: std.Io.Timestamp = .now(s.io, .awake);
+        if (s.woke == null or s.woke.?.durationTo(now).toMilliseconds() >= s.opts.wake_ms) {
+            s.woke = now;
+            s.owed = false;
+            s.wake.call(s.wake.ctx);
         }
     }
 
@@ -430,6 +455,38 @@ test "matches in every file the walk keeps, with line, column and context; binar
     try testing.expectEqualStrings("cat", a[2].context[a[2].context_start..a[2].context_end]);
     try testing.expectEqualStrings("src/b.zig", all.items[1].path);
     try testing.expect(waits.count.load(.monotonic) > 0);
+}
+
+test "matches owed a wake get it after the window, even while every worker is busy" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try write(tmp.dir, "a.txt", "cat\n");
+    try write(tmp.dir, "b.txt", "cat\n");
+    try write(tmp.dir, "c.txt", "cat\n");
+    var buf: [128]u8 = undefined;
+    var waits: Waits = .{};
+    var held: std.atomic.Value(bool) = .init(true);
+    // One worker: a.txt wakes the UI, b.txt comes inside the window,
+    // then the worker is held on c.txt (a long file) past the window.
+    const s = try Search.start(testing.allocator, testing.io, try tmpPath(&tmp, &buf), .{ .query = .{ .pattern = "cat" }, .threads = 1, .hold = &held, .hold_from = 2, .wake_ms = 200 }, &.{}, waits.done());
+    defer s.stop();
+    defer held.store(false, .monotonic);
+    var tries: usize = 0;
+    while (s.searched.load(.monotonic) < 2) : (tries += 1) {
+        if (tries > 5000) return error.TestTimeout;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const before = waits.count.load(.monotonic);
+    tries = 0;
+    while (waits.count.load(.monotonic) == before) : (tries += 1) {
+        if (tries > 2000) return error.TestTimeout; // b.txt's matches never shown
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var got: std.ArrayList(FileMatches) = .empty;
+    defer got.deinit(testing.allocator);
+    const p = try s.poll(testing.allocator, &got);
+    try testing.expect(!p.done); // still held
+    try testing.expectEqual(2, got.items.len);
 }
 
 test "an open buffer is searched instead of its file; matches past the cap are counted" {
