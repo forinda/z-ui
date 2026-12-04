@@ -484,3 +484,41 @@ test "random bytes as patterns are errors or regexes, never crashes" {
         _ = try m.find(&Bytes{ .bytes = "ab\n\xff{}x" }, 0);
     }
 }
+
+test "searches a rope across its leaves" {
+    const gpa = testing.allocator;
+    const Rope = @import("../rope.zig").Rope;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (0..20_000) |i| try text.print(gpa, "line {d} café\n", .{i});
+    // Built from inserts 777 bytes long: leaf ends fall mid-line, some
+    // inside an "é".
+    var rope = try Rope.init(gpa, "");
+    var at: usize = 0;
+    var split_e = false;
+    while (at < text.items.len) {
+        const n = @min(777, text.items.len - at);
+        const next = try rope.replace(at, at, text.items[at..][0..n]);
+        rope.deinit();
+        rope = next;
+        at += n;
+        if (at < text.items.len and text.items[at] & 0xC0 == 0x80) split_e = true;
+    }
+    defer rope.deinit();
+    try testing.expect(split_e);
+    try testing.expect(rope.leafAt(0)[0].len < text.items.len);
+    var re = try compile(gpa, "(?m)^line (1999\\d) caf(é)$", null);
+    defer re.deinit(gpa);
+    var m = try Matcher.init(gpa, &re, .{});
+    defer m.deinit();
+    var it = m.iterator(&rope, 0);
+    var count: usize = 0;
+    while (try it.next()) |span| : (count += 1) {
+        const got = try rope.dupe(gpa, span.start, span.end);
+        defer gpa.free(got);
+        const want = std.mem.indexOf(u8, text.items, got).?;
+        try testing.expectEqual(want, span.start);
+        try testing.expectEqualStrings("é", text.items[m.group(2).?.start..m.group(2).?.end]);
+    }
+    try testing.expectEqual(10, count);
+}
