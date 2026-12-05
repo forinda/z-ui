@@ -18,8 +18,11 @@ notes by hand.
 
    It is rewritten (force-pushed) on every push to main, so it always covers everything merged since the last
    release, and edits to its branch or description don't last.
-2. **Reading it.** Each line comes from a change file or a pull request title, so fix a wrong line there (the file on
-   main, the title on GitHub), then let the next push to main rewrite the release pull request. A note about the whole release goes under
+2. **Reading it.** Each line comes from a change file or a pull request title. A title is read from its merge commit,
+   so it has to be right **before** the pull request merges (the Changes check runs again on every title edit);
+   renaming a merged pull request on GitHub changes nothing here. A wrong line from a change file is fixed by editing
+   that file on main; a wrong title line, by a note under `[Unreleased]` on main. The next push to main rewrites the
+   release pull request. A note about the whole release goes under
    `## [Unreleased]` on main; it ends up at the top of the section. Titles go in as plain text: an `@name` mentions
    nobody, and links and HTML are escaped.
 3. **Merging it.** On that push, `tools/release.sh publish` sees a version in `build.zig.zon` with no release. It

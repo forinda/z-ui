@@ -46,6 +46,24 @@ version_in_zon() {
     sed -n 's/^ *\.version = "\([^"]*\)",$/\1/p' build.zig.zon
 }
 
+# The version in build.zig.zon at commit $1.
+version_at() {
+    git show "$1:build.zig.zon" 2>/dev/null | sed -n 's/^ *\.version = "\([^"]*\)",$/\1/p'
+}
+
+# The commit on main's first-parent line where .version became $1: the
+# release pull request's merge, not a commit on its branch, nor a later
+# edit to another field of the zon.
+version_commit() {
+    git rev-list --first-parent HEAD >"$scratch/line"
+    found=""
+    while read -r c; do
+        if [ "$(version_at "$c")" != "$1" ]; then break; fi
+        found=$c
+    done <"$scratch/line"
+    echo "$found"
+}
+
 publish() {
     version=$(version_in_zon)
     tag="v$version"
@@ -62,9 +80,10 @@ publish() {
     else
         # The commit that set the version: the release PR's merge, even
         # when this run is for a later push (runs waiting are replaced).
-        commit=$(git log -1 --format=%H -- build.zig.zon)
-        # The package builds for an app, as the guide says, before it ships.
-        test/consumer/check.sh
+        commit=$(version_commit "$version")
+        # The package builds for an app, as the guide says, before it
+        # ships: the package at the commit the tag will point at.
+        test/consumer/check.sh "$commit"
         run git tag -a "$tag" -m "zui $tag" "$commit"
         run git push origin "$tag"
     fi
@@ -128,7 +147,7 @@ propose() {
     {
         echo "Merging this releases **zui v$version**: the release workflow tags \`v$version\` and publishes the GitHub release with these notes."
         echo
-        echo "This pull request is rewritten on every push to main, from the pull requests merged since $last: edits to this branch or this description don't last. A line is a pull request's change file (\`.changes/*.md\`) or else its title: fix it there, on main or on GitHub. A note on the whole release goes under \`## [Unreleased]\` on main."
+        echo "This pull request is rewritten on every push to main, from the pull requests merged since $last: edits to this branch or this description don't last. A line is a pull request's change file (\`.changes/*.md\`; fix it by editing the file on main) or else its title as merged (renaming the pull request now changes nothing; add a note under \`## [Unreleased]\` on main instead)."
         echo
         echo "---"
         echo

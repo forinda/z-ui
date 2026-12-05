@@ -33,8 +33,8 @@
 //! app authors and are left out, unless breaking. A title that isn't a
 //! conventional commit goes under Other: never dropped (under Changed if a
 //! `!` before its colon or a footer says it breaks something). Titles are
-//! written as plain text: "@" mentions nobody, "[", "]" and "<" are
-//! escaped.
+//! written as plain text, scope included: "@" mentions nobody, "[", "]",
+//! "<" and "\\" are escaped.
 //!
 //! The version (https://semver.org/spec/v2.0.0.html): a breaking change
 //! bumps the major version (the minor one before 1.0), a feature the
@@ -84,7 +84,7 @@ pub fn parse(subject: []const u8, body: []const u8) ?Entry {
 /// Whether a pull request titled `title` breaks apps: a `!` before its
 /// colon. Such a pull request has to bring a change file.
 pub fn isBreaking(title: []const u8) bool {
-    return parse(title, "").?.breaking;
+    return classify(title, "").entry.breaking;
 }
 
 /// A commit's entry, and whether it's kept without a change file (left
@@ -281,7 +281,11 @@ pub fn release(gpa: std.mem.Allocator, changelog: []const u8, zon: []const u8, l
             if (e.note.len > 0) {
                 try writeNote(w, e.note);
             } else {
-                if (e.scope.len > 0) try w.print("**{s}:** ", .{e.scope});
+                if (e.scope.len > 0) {
+                    try w.writeAll("**");
+                    try writeText(w, e.scope);
+                    try w.writeAll(":** ");
+                }
                 try writeText(w, e.text);
             }
             if (e.pr) |n| try w.print(" ([#{d}]({s}/pull/{d}))", .{ n, base, n });
@@ -305,11 +309,12 @@ pub fn release(gpa: std.mem.Allocator, changelog: []const u8, zon: []const u8, l
 }
 
 /// Writes a title as plain text: no mention of anyone (a zero-width
-/// space after "@"), no links, images or HTML ("[", "]", "<" escaped).
+/// space after "@"), no links, images or HTML ("[", "]", "<" escaped, and
+/// "\\" itself, so a title's own backslashes can't undo that).
 fn writeText(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     for (text) |b| switch (b) {
         '@' => try w.writeAll("@\u{200B}"),
-        '[', ']', '<' => try w.print("\\{c}", .{b}),
+        '[', ']', '<', '\\' => try w.print("\\{c}", .{b}),
         '\r', '\n' => try w.writeByte(' '),
         else => try w.writeByte(b),
     };
@@ -659,4 +664,16 @@ test "whether a title is a breaking change, for the pull request check" {
     try testing.expect(isBreaking("Feat!: x"));
     try testing.expect(!isBreaking("feat(widgets): text area"));
     try testing.expect(!isBreaking(""));
+    // Titles of types left out of the changelog have an answer too.
+    try testing.expect(!isBreaking("build: changelog and release notes from pull request titles"));
+    try testing.expect(isBreaking("build!: zig 0.18"));
+    try testing.expect(!isBreaking("Merge pull request #1 from a/b"));
+}
+
+test "the scope and backslashes are plain text too" {
+    const log = comptime record("Merge pull request #8 from a/b", "fix(@someone): a \\[click\\](http://x)\n");
+    const r = (try release(testing.allocator, test_changelog, test_zon, log, "d")).?;
+    defer testing.allocator.free(r.changelog);
+    defer testing.allocator.free(r.zon);
+    try testing.expect(std.mem.indexOf(u8, r.changelog, "- **@\u{200B}someone:** a \\\\\\[click\\\\\\](http://x) ([#8]") != null);
 }
