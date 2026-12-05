@@ -110,7 +110,7 @@ pub const max_damage = 16;
 pub const max_pixels = 16383;
 
 /// What the headless window's calls fail with.
-pub const Error = error{ OutOfMemory, InvalidAppId };
+pub const Error = error{OutOfMemory};
 
 /// A buffer to draw the next frame into; the same fields as a Wayland
 /// window's frame.
@@ -246,7 +246,7 @@ pub fn setTitle(w: *Window, t: []const u8) Error!void {
 
 /// Keeps the app id; one that isn't a reverse DNS name is
 /// `error.InvalidAppId`, as on Wayland (`app_id.valid`).
-pub fn setAppId(w: *Window, id: []const u8) Error!void {
+pub fn setAppId(w: *Window, id: []const u8) error{InvalidAppId}!void {
     if (!app_id.valid(id)) return error.InvalidAppId;
     @memcpy(w.app_id_buf[0..id.len], id);
     w.app_id_len = id.len;

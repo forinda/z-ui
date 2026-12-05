@@ -263,7 +263,7 @@ frame_callback: u32 = 0,
 
 /// `SystemResources`: the system refused a resource other than memory
 /// for the buffer pool (a file descriptor limit, say).
-pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory, SystemResources, InvalidAppId };
+pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory, SystemResources };
 
 /// Shared memory holding both buffers at the current window size.
 pub const Pool = struct {
@@ -556,8 +556,9 @@ pub const max_title = 1024;
 /// `<id>.desktop`, and group the window with its launcher. A reverse DNS
 /// name (`io.github.forinda.swala`); anything else is
 /// `error.InvalidAppId` and isn't sent (`app_id.valid`). Set it before
-/// the first frame is shown, so it's there when the window maps.
-pub fn setAppId(w: *Window, id: []const u8) Error!void {
+/// the first frame is shown, so it's there when the window maps; it can
+/// change later too (it needs no commit).
+pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void {
     if (!app_id.valid(id)) return error.InvalidAppId;
     try w.conn.request(w.toplevel, op.toplevel_set_app_id, .{id});
 }

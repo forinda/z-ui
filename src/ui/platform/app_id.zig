@@ -11,7 +11,8 @@
 
 const std = @import("std");
 
-/// Longest id: the spec's limit on a D-Bus well-known name.
+/// Longest id: the D-Bus limit on a well-known name, which the spec's
+/// rules are.
 pub const max_len = 255;
 
 /// Whether `id` is a reverse DNS name the Desktop Entry spec allows: at
@@ -35,6 +36,8 @@ test "reverse DNS names are app ids" {
     try testing.expect(valid("io.github.forinda.swala"));
     try testing.expect(valid("org.example.My_App-2"));
     try testing.expect(valid("a.b"));
+    const longest: [max_len - 2]u8 = @splat('b');
+    try testing.expect(valid("a." ++ longest));
 }
 
 test "anything else isn't" {
