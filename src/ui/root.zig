@@ -77,6 +77,12 @@ pub const fonts = struct {
 /// runs, hit testing, wrapping, and Unicode (`utf8`, `grapheme`, `bidi`,
 /// `linebreak`, `category`), fuzzy matching.
 pub const text = @import("text/text.zig");
+/// Decoders for what apps open: compressed streams (`inflate`), and,
+/// to come, images and documents.
+pub const media = struct {
+    /// DEFLATE and zlib streams, decompressed within a size limit.
+    pub const inflate = @import("media/inflate.zig");
+};
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
 pub const headless = struct {
@@ -130,6 +136,7 @@ test {
     _ = @import("core/wake.zig");
     _ = @import("core/stats.zig");
     _ = @import("widgets/table.zig");
+    _ = @import("media/inflate.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");
