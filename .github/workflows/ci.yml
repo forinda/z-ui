@@ -26,6 +26,19 @@ jobs:
           version: 0.17.0
       - name: Format
         if: matrix.os == 'ubuntu-latest'
-        run: zig fmt --check src tools examples build.zig
+        run: zig fmt --check src tools examples test build.zig
       - name: Test
         run: zig build test --summary all
+
+  package:
+    # A fresh app built against zui fetched as a package, the way the
+    # getting started guide says: a release can't ship a broken
+    # build.zig.zon.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Build an app against the package
+        run: test/consumer/check.sh

@@ -1,0 +1,66 @@
+# Changelog
+
+What changed in each release of zui. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version (0.2.0)
+may break the API, and a patch version (0.1.1) doesn't.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-05
+
+The first release: zui is usable on Linux (Wayland). Pre-1.0, so the API will change. Windows and macOS come with
+v1.0.
+
+### Added
+
+- **Window:** `zui.Window` on Wayland, spoken over its socket with no libwayland.
+  - `openFromEnv` opens on the display the environment names.
+  - HiDPI with fractional scale.
+  - Server-side decorations where the compositor offers them. Elsewhere (GNOME) zui draws a title bar and resize borders, or the app draws its own (`Ui.title_bar`).
+  - Clipboard.
+  - Input methods (`text-input-v3`).
+  - Keyboard layouts from the compositor's XKB keymap, with dead keys and Compose.
+  - Cursor shapes.
+- **Headless window:** frames drawn into memory, input injected, a clock stepped by the test. It's how zui and its apps are tested.
+- **Rendering:** a CPU renderer.
+  - Linear-light blending.
+  - Rounded rectangles, borders, shadows, lines, images, clipping.
+  - Only changed areas are redrawn and shown (damage tracking).
+- **Fonts:** an OpenType/TrueType engine.
+  - Outlines: TrueType and CFF/CFF2.
+  - `.ttc` collections.
+  - Kerning (GPOS and `kern`).
+  - Ligatures and contextual alternates (GSUB).
+  - A glyph cache.
+  - System font discovery with fallback.
+  - JetBrains Mono and Inter bundled.
+- **Text:** shaped runs; hit testing at grapheme cluster boundaries; wrapping; fuzzy matching. Each Unicode algorithm is checked against Unicode's own test data:
+  - grapheme clusters (UAX #29)
+  - bidirectional text (UAX #9)
+  - line breaking (UAX #14)
+  - general categories and case mapping (Unicode 17)
+- **UI core:** immediate mode with widget state kept by stable ids.
+  - Input routing: hover, press, focus, Tab order, focus traps.
+  - Layers: modal, popup, tooltip.
+  - A flexbox subset for layout.
+  - Themes (dark and light, WCAG contrast tested).
+  - A semantic tree for accessibility and agents.
+  - A debug server and `zui-mcp` for driving an app from tests and agents.
+- **Widgets:**
+  - **Text and images:** label, icon, image, separator.
+  - **Controls:** button, checkbox, switch, radio, slider, progress bar.
+  - **Text entry:** text field; multi-line text area with undo.
+  - **Containers:** split, panel, tabs, status bar, virtualized list and tree.
+  - **Overlays:** command palette, popup, context menu, dropdown, menu bar, dialog, tooltip.
+  - **Window:** title bar and window controls.
+
+### Changed
+
+For apps that followed zui's main branch before this release:
+
+- **Text modules:** `zui.run`, `zui.hit`, `zui.wrap`, `zui.utf8`, `zui.grapheme`, `zui.bidi`, `zui.linebreak`, `zui.category` and `zui.fuzzy` are now under `zui.text` (`zui.text.run`…).
+- **Opening a window:** `zui.Window.openFromEnv(gpa, init.environ_map, title)` replaces `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three remain for apps that connect some other way.
+- **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
+
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/forinda/z-ui/releases/tag/v0.1.0

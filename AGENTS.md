@@ -20,11 +20,11 @@ Zig 0.17 only. No other tools or system libraries.
 ```sh
 zig build test                        # all tests (zui and the examples)
 zig build hello                       # run an example (examples/<name>.zig)
-zig fmt src tools examples build.zig  # format; CI checks with --check
+zig fmt src tools examples test build.zig  # format; CI checks with --check
 zig build docs                        # API reference (autodoc) in zig-out/docs; published at https://forinda.github.io/z-ui/
 ```
 
-Run `zig fmt --check src tools examples build.zig` and `zig build test` before calling work done.
+Run `zig fmt --check src tools examples test build.zig` and `zig build test` before calling work done.
 
 ## Layout
 
@@ -90,7 +90,9 @@ Run `zig fmt --check src tools examples build.zig` and `zig build test` before c
 | `tools/gen_bidi.zig` | regenerates `text/bidi_tables.zig` from the UCD's `DerivedBidiClass.txt`, `BidiBrackets.txt` and `BidiMirroring.txt` (URLs in its header) |
 | `tools/gen_category.zig` | regenerates `text/category_tables.zig` from the UCD's `UnicodeData.txt` (URL in its header) |
 | `tools/gen_linebreak.zig` | regenerates `text/linebreak_tables.zig` from the UCD's `LineBreak.txt`, `EastAsianWidth.txt`, `emoji-data.txt` and `UnicodeData.txt` (URLs in its header) |
-| `docs/` | `README.md` (points to the website, where the docs live), `handoff.md` (committed); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
+| `test/consumer/` | an app built against zui as a package: `check.sh` (`zig init`, `zig fetch --save` of `git archive HEAD`, the guide's `build.zig`, `examples/hello.zig`; CI job `package`) |
+| `CHANGELOG.md` | what changed per release (Keep a Changelog); entries go under `[Unreleased]` |
+| `docs/` | `README.md` (points to the website, where the docs live), `handoff.md` (committed), `releasing.md` (how to cut a release); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
 Planned layers (see the [Design](https://forinda.github.io/z-ui-website/design) page): platform → software renderer + draw list → font engine → text layout → UI core →
@@ -116,6 +118,8 @@ widgets. Each lives under `src/ui/<layer>/`.
 - **Docs change with the code.** The docs live in [forinda/z-ui-website](https://github.com/forinda/z-ui-website)
   ([Writing docs](https://forinda.github.io/z-ui-website/guide/writing-docs)). A change to behavior, a design decision or what is built (the Features
   page) comes with a website pull request; the two link each other.
+- **Changelog.** A change an app author would notice (added, changed, fixed, removed) adds a line under
+  `[Unreleased]` in `CHANGELOG.md`; a breaking one says what to write instead. Releases: `docs/releasing.md`.
 - **Explain as you go.** This codebase is also for learning: every file starts with a `//!` header saying what it does
   and linking the spec it follows (Wayland protocol, OpenType, Unicode annexes). Public declarations get `///` docs.
 - **Logging.** zui logs through `std.log.scoped(.<layer>)` (`wayland`, `font`, `text`, `render`, `core`) and picks
