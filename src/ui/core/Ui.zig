@@ -403,6 +403,12 @@ pub const Frame = struct {
         return f.runs.?.get(faces, text, size, base);
     }
 
+    /// `shaped` (from `textRun`) cut into lines no wider than `width`, kept
+    /// with the run: wrapped again only when the width changes.
+    pub fn wrapped(f: *Frame, shaped: *const text_run.Run, width: f32) error{OutOfMemory}![]const @import("../text/wrap.zig").Line {
+        return f.runs.?.wrapped(shaped, width);
+    }
+
     /// The state of type `T` for widget `widget`, kept across frames as
     /// long as it is asked for every frame (see `Store.get`).
     pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {

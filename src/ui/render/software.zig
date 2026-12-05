@@ -69,6 +69,8 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
         .rect => |c| {
             if (c.radius.isZero() and isWhole(c.rect)) {
                 fillAligned(&view, clip, c.rect, c.color);
+            } else if (try cornersOnly(gpa, r, &view, clip, c.rect, c.radius, null, c.color)) {
+                // Filled inside, rasterized at the corners.
             } else {
                 var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .bounds = c.rect };
                 try shape.begin();
@@ -77,9 +79,7 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             }
         },
         .border => |c| {
-            // ponytail: rasterizes the whole rect area (~1.5 ms for a
-            // window-sized border); split into edge and corner strips if
-            // big borders show up in profiles.
+            if (try cornersOnly(gpa, r, &view, clip, c.rect, c.radius, c.width, c.color)) continue;
             var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .bounds = c.rect };
             try shape.begin();
             roundedRect(&shape, c.rect, c.radius, false);
@@ -148,6 +148,10 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             } else drawScaled(&view, clip, c.rect, c.width, c.height, c.pixels, c.filter);
         },
         .glyph => |c| {
+            // Off the clip (a line scrolled out, outside the damage):
+            // not even looked up.
+            const box = damage.bounds(cmd, glyphs.fonts.items) orelse continue;
+            if (box.x1 <= clip.x0 or box.x0 >= clip.x1 or box.y1 <= clip.y0 or box.y0 >= clip.y1) continue;
             const p = try glyphs.get(c.font, c.glyph, c.size, c.x) orelse continue;
             const top = toPixel(c.y) - p.mask.top;
             view.blendMask(p.x - clip.x0, top - clip.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color);
@@ -325,6 +329,81 @@ fn fillAligned(view: *Bitmap, clip: Clip, rc: DrawList.Rect, color: Color) void 
     const x1 = @min(clip.x1, toPixel(rc.x + rc.w)) - clip.x0;
     const y1 = @min(clip.y1, toPixel(rc.y + rc.h)) - clip.y0;
     view.fillRect(x0, y0, x1, y1, color);
+}
+
+/// A big rounded rect (or its border, `width` wide) with whole-pixel
+/// edges, drawn as the rasterizer would but only rasterized in its
+/// corner squares: the straight parts between them are whole pixels,
+/// filled directly. A window-sized rect costs its corners, not its area.
+/// False, drawing nothing, when it doesn't qualify (small, fractional
+/// edges, corner squares that meet): then it's rasterized whole.
+fn cornersOnly(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, rc: DrawList.Rect, radius: DrawList.Radii, width: ?f32, color: Color) error{OutOfMemory}!bool {
+    if (!isWhole(rc) or rc.w * rc.h < 64 * 64) return false;
+    const bw = width orelse 0;
+    if (width != null and (!(bw >= 1) or @round(bw) != bw or !(rc.w > 2 * bw and rc.h > 2 * bw))) return false;
+    const fr = fitRadii(rc, radius);
+    // Each corner's square: its radius, and the border's width, rounded up.
+    const size = struct {
+        fn f(v: f32, w: f32) i32 {
+            return @intFromFloat(@ceil(@max(v, w)));
+        }
+    }.f;
+    const tl = size(fr.top_left, bw);
+    const tr = size(fr.top_right, bw);
+    const br = size(fr.bottom_right, bw);
+    const bl = size(fr.bottom_left, bw);
+    const x0 = toPixel(rc.x);
+    const y0 = toPixel(rc.y);
+    const x1 = toPixel(rc.x + rc.w);
+    const y1 = toPixel(rc.y + rc.h);
+    const w = x1 - x0;
+    const h = y1 - y0;
+    if (tl + tr >= w or bl + br >= w or tl + bl >= h or tr + br >= h) return false;
+    const squares = [4]Clip{
+        .{ .x0 = x0, .y0 = y0, .x1 = x0 + tl, .y1 = y0 + tl },
+        .{ .x0 = x1 - tr, .y0 = y0, .x1 = x1, .y1 = y0 + tr },
+        .{ .x0 = x1 - br, .y0 = y1 - br, .x1 = x1, .y1 = y1 },
+        .{ .x0 = x0, .y0 = y1 - bl, .x1 = x0 + bl, .y1 = y1 },
+    };
+    for (squares) |q| {
+        const sub: Clip = .{ .x0 = @max(clip.x0, q.x0), .y0 = @max(clip.y0, q.y0), .x1 = @min(clip.x1, q.x1), .y1 = @min(clip.y1, q.y1) };
+        if (sub.x1 <= sub.x0 or sub.y1 <= sub.y0) continue;
+        // The whole outline, on a canvas the size of the square.
+        var sub_view = view.view(sub.x0 - clip.x0, sub.y0 - clip.y0, sub.x1 - clip.x0, sub.y1 - clip.y0);
+        var shape: Shape = .{ .gpa = gpa, .r = r, .view = &sub_view, .clip = sub, .bounds = rc };
+        try shape.begin();
+        roundedRect(&shape, rc, radius, false);
+        if (width) |bwid| {
+            const in: DrawList.Rect = .{ .x = rc.x + bwid, .y = rc.y + bwid, .w = rc.w - 2 * bwid, .h = rc.h - 2 * bwid };
+            roundedRect(&shape, in, innerRadii(rc, radius, bwid), true);
+        }
+        shape.fill(color);
+    }
+    const fill = struct {
+        fn f(v: *Bitmap, c: Clip, ax: i32, ay: i32, bx: i32, by: i32, col: Color) void {
+            if (bx <= ax or by <= ay) return;
+            fillAligned(v, c, .{ .x = @floatFromInt(ax), .y = @floatFromInt(ay), .w = @floatFromInt(bx - ax), .h = @floatFromInt(by - ay) }, col);
+        }
+    }.f;
+    if (width != null) {
+        // The four straight sides between the corner squares.
+        const b: i32 = @intFromFloat(bw);
+        fill(view, clip, x0 + tl, y0, x1 - tr, y0 + b, color);
+        fill(view, clip, x0 + bl, y1 - b, x1 - br, y1, color);
+        fill(view, clip, x0, y0 + tl, x0 + b, y1 - bl, color);
+        fill(view, clip, x1 - b, y0 + tr, x1, y1 - br, color);
+        return true;
+    }
+    // Everything but the corner squares, in bands between their edges.
+    var ys = [_]i32{ y0, y0 + tl, y0 + tr, y1 - bl, y1 - br, y1 };
+    std.mem.sort(i32, &ys, {}, std.sort.asc(i32));
+    for (ys[0 .. ys.len - 1], ys[1..]) |ya, yb| {
+        if (yb <= ya) continue;
+        const left = if (yb <= y0 + tl) tl else if (ya >= y1 - bl) bl else 0;
+        const right = if (yb <= y0 + tr) tr else if (ya >= y1 - br) br else 0;
+        fill(view, clip, x0 + left, ya, x1 - right, yb, color);
+    }
+    return true;
 }
 
 /// One filled outline: rasterized on a canvas covering its bounds
@@ -543,6 +622,84 @@ test "rounded rect has soft, symmetric corners" {
     try testing.expectEqual(at(px, 6, 0), at(px, 1, 0));
 }
 
+/// Draws `cmd` into a w × h bitmap (dark gray, so blends show) both as
+/// `render` does and as one shape rasterized whole, and checks the two
+/// match; returns the canvas size `render` rasterized at most.
+fn sameAsWhole(cmd: DrawList.Command, w: usize, h: usize, clip: ?DrawList.Rect) !usize {
+    const gpa = testing.allocator;
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const a = try gpa.alloc(u32, w * h);
+    defer gpa.free(a);
+    const b = try gpa.alloc(u32, w * h);
+    defer gpa.free(b);
+    var ba: Bitmap = .{ .pixels = a, .width = @intCast(w), .height = @intCast(h), .stride = w };
+    var bb: Bitmap = .{ .pixels = b, .width = @intCast(w), .height = @intCast(h), .stride = w };
+    ba.clear(.hex(0x202020));
+    bb.clear(.hex(0x202020));
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cmds: [3]DrawList.Command = undefined;
+    var n: usize = 0;
+    if (clip) |c| {
+        cmds[n] = .{ .push_clip = c };
+        n += 1;
+    }
+    cmds[n] = cmd;
+    n += 1;
+    if (clip != null) {
+        cmds[n] = .pop_clip;
+        n += 1;
+    }
+    try render(gpa, cmds[0..n], &ba, &r, &cache);
+    const most = r.width * r.height;
+    // The reference: the whole outline on one canvas.
+    var view = bb.view(0, 0, @intCast(w), @intCast(h));
+    var cl: Clip = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(w), .y1 = @intCast(h) };
+    if (clip) |c| cl = .{ .x0 = toPixel(c.x), .y0 = toPixel(c.y), .x1 = toPixel(c.x + c.w), .y1 = toPixel(c.y + c.h) };
+    view = bb.view(cl.x0, cl.y0, cl.x1, cl.y1);
+    switch (cmd) {
+        .rect => |c| {
+            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .bounds = c.rect };
+            try shape.begin();
+            roundedRect(&shape, c.rect, c.radius, false);
+            shape.fill(c.color);
+        },
+        .border => |c| {
+            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .bounds = c.rect };
+            try shape.begin();
+            roundedRect(&shape, c.rect, c.radius, false);
+            const in: DrawList.Rect = .{ .x = c.rect.x + c.width, .y = c.rect.y + c.width, .w = c.rect.w - 2 * c.width, .h = c.rect.h - 2 * c.width };
+            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, innerRadii(c.rect, c.radius, c.width), true);
+            shape.fill(c.color);
+        },
+        else => unreachable,
+    }
+    for (a, b, 0..) |x, y, k| if (x != y) {
+        std.debug.print("pixel {d},{d}: {x} drawn, {x} whole\n", .{ k % w, k / w, x, y });
+        return error.TestExpectedEqual;
+    };
+    return most;
+}
+
+test "big rounded rects and borders: the inside filled, only the corners rasterized, the same pixels" {
+    const red: Color = .hex(0xe04040);
+    const glass: Color = .hexa(0x40a0e080);
+    for ([_]Color{ red, glass }) |color| {
+        for ([_]DrawList.Radii{ .all(12), .{ .top_left = 30, .top_right = 0, .bottom_right = 7.5, .bottom_left = 2 }, .all(0.5) }) |radius| {
+            const rc: DrawList.Rect = .{ .x = 10, .y = 6, .w = 300, .h = 200 };
+            for ([_]?DrawList.Rect{ null, .{ .x = 0, .y = 50, .w = 120, .h = 300 } }) |clip| {
+                const most = try sameAsWhole(.{ .rect = .{ .rect = rc, .color = color, .radius = radius } }, 330, 220, clip);
+                try testing.expect(most <= 32 * 32);
+                const most_b = try sameAsWhole(.{ .border = .{ .rect = rc, .color = color, .radius = radius, .width = 2 } }, 330, 220, clip);
+                try testing.expect(most_b <= 32 * 32);
+            }
+        }
+    }
+    // A pill: its corners meet, so it's rasterized whole, as before.
+    _ = try sameAsWhole(.{ .rect = .{ .rect = .{ .x = 10, .y = 10, .w = 200, .h = 40 }, .color = red, .radius = .all(20) } }, 220, 60, null);
+}
+
 test "border leaves the inside alone" {
     const px = try draw(&.{.{ .border = .{ .rect = .{ .x = 1, .y = 1, .w = 6, .h = 6 }, .color = white, .width = 1 } }});
     try testing.expectEqualStrings(
@@ -638,6 +795,44 @@ test "glyph lands on the pen and baseline" {
     var lit: usize = 0;
     for (px) |p| lit += @intFromBool(p != black);
     try testing.expectEqual(1, lit);
+}
+
+test "glyphs far outside the clip aren't looked up; those near its edge draw clipped" {
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var t: TestFont = .{};
+    defer t.deinit();
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    _ = try cache.addFont(try Font.parse(try t.build(false)));
+    var px: [W * W]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
+    const cmds = [_]DrawList.Command{
+        .{ .push_clip = .{ .x = 2, .y = 2, .w = 4, .h = 4 } },
+        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = 3, .y = 5, .color = white } },
+        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = 3, .y = 500, .color = white } },
+        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = -400, .y = 5, .color = white } },
+        .pop_clip,
+    };
+    try render(testing.allocator, &cmds, &b, &r, &cache);
+    try testing.expectEqual(1, cache.hits + cache.misses);
+    try testing.expectEqual(0xffffffff, at(px, 3, 4));
+}
+
+test "a mask partly off the bitmap draws its inside part, as pixel by pixel" {
+    const mask = [_]u8{ 255, 128, 0, 64, 255, 255, 32, 0, 200, 10, 20, 30 }; // 4 × 3
+    for ([_][2]i32{ .{ -2, -1 }, .{ 6, 6 }, .{ 0, 0 }, .{ -10, 0 }, .{ 3, -2 } }) |at_| {
+        var a: [8 * 8]u32 = @splat(0xff102030);
+        var b: [8 * 8]u32 = @splat(0xff102030);
+        var ba: Bitmap = .{ .pixels = &a, .width = 8, .height = 8, .stride = 8 };
+        var bb: Bitmap = .{ .pixels = &b, .width = 8, .height = 8, .stride = 8 };
+        ba.blendMask(at_[0], at_[1], 4, 3, &mask, .hex(0xc0ffee));
+        for (0..3) |my| for (0..4) |mx| {
+            const cov = mask[my * 4 + mx];
+            if (cov != 0) bb.blend(at_[0] + @as(i32, @intCast(mx)), at_[1] + @as(i32, @intCast(my)), .hex(0xc0ffee), cov);
+        };
+        try testing.expectEqualSlices(u32, &b, &a);
+    }
 }
 
 test "golden: one of every command" {

@@ -98,10 +98,18 @@ pub fn fillRect(b: *Bitmap, x0: i32, y0: i32, x1: i32, y1: i32, c: Color) void {
 /// Draws a width × height coverage mask (a glyph) in color `c` with its
 /// top-left at (x, y). Parts outside the bitmap are clipped.
 pub fn blendMask(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color) void {
-    for (0..height) |my| {
-        for (0..width) |mx| {
-            const cov = mask[my * width + mx];
-            if (cov != 0) b.blend(x + @as(i32, @intCast(mx)), y + @as(i32, @intCast(my)), c, cov);
+    // The mask's rows and columns inside the bitmap, found once.
+    const w: i64 = @intCast(width);
+    const h: i64 = @intCast(height);
+    const mx0: usize = @intCast(std.math.clamp(-@as(i64, x), 0, w));
+    const my0: usize = @intCast(std.math.clamp(-@as(i64, y), 0, h));
+    const mx1: usize = @intCast(std.math.clamp(@as(i64, b.width) - x, @as(i64, @intCast(mx0)), w));
+    const my1: usize = @intCast(std.math.clamp(@as(i64, b.height) - y, @as(i64, @intCast(my0)), h));
+    if (mx1 == mx0) return;
+    for (my0..my1) |my| {
+        const row = b.pixels[@as(usize, @intCast(y + @as(i32, @intCast(my)))) * b.stride + @as(usize, @intCast(x + @as(i32, @intCast(mx0)))) ..][0 .. mx1 - mx0];
+        for (mask[my * width + mx0 .. my * width + mx1], row) |cov, *p| {
+            if (cov != 0) p.* = over(p.*, c, mul(c.a, cov));
         }
     }
 }

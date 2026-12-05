@@ -29,10 +29,10 @@
 //!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/textbox/ (a textbox,
 //! multiline).
-// ponytail: wraps the whole text every frame (shaping is cached per
-// text, so only an edit reshapes): fine for messages and notes, not
-// megabytes (swala's rope); a layout kept across frames when an app
-// needs more. Arrows move in logical order, as the text field's. No
+// ponytail: lays out every paragraph every frame, each shaped and
+// wrapped once and then cached (an edit reshapes its paragraph): fine
+// for notes and pages of text, not megabytes (swala's rope); lines in
+// view only when an app needs more. Arrows move in logical order, as the text field's. No
 // double-click word selection or Shift+click.
 
 const std = @import("std");
@@ -178,7 +178,6 @@ const Layout = struct {
 fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout {
     const size = f.theme.text.body * f.scale;
     var lines: std.ArrayList(Line) = .empty;
-    var wrapped: std.ArrayList(wrap.Line) = .empty;
     // The faces the text's glyphs come from, for the line height.
     var used: std.bit_set.Integer(64) = .empty;
     var start: usize = 0;
@@ -189,11 +188,10 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout 
         const dir = bidi.paragraphDirection(para);
         const pr = try f.textRun(f.faces, para, size, dir);
         for (pr.glyphs) |g| used.set(g.font % 64);
-        wrapped.clearRetainingCapacity();
-        try wrap.wrap(f.arena, pr, para, width, &wrapped);
-        if (wrapped.items.len == 0) try wrapped.append(f.arena, .{ .start = 0, .end = 0, .width = 0 });
-        for (wrapped.items, 0..) |w, k| {
-            const last = k + 1 == wrapped.items.len;
+        const kept = try f.wrapped(pr, width);
+        const wrapped: []const wrap.Line = if (kept.len == 0) &.{.{ .start = 0, .end = 0, .width = 0 }} else kept;
+        for (wrapped, 0..) |w, k| {
+            const last = k + 1 == wrapped.len;
             // A line's run is its own text: the paragraph's, when it's
             // all one line.
             const r = if (w.start == 0 and w.end == para.len) pr else try f.textRun(f.faces, para[w.start..w.end], size, dir);
