@@ -6,8 +6,9 @@ A lean desktop UI framework written from scratch in Zig: no browser engine, no C
 directly, draws its own pixels and reads its own fonts. [**swala**](https://github.com/forinda/swala), a code editor
 built on it in its own repository, drives the work.
 
-> **Pre-alpha.** Nothing is stable yet. zui runs on Linux (Wayland) today: v0.1.0 makes it usable there, v1.0 ships
-> apps on Linux, Windows and macOS. [Where z-ui stands](https://forinda.github.io/z-ui-website/design/features).
+> **Pre-1.0.** zui v0.1.0 is usable for apps on Linux (Wayland); v1.0 ships apps on Linux, Windows and macOS. The API
+> can still change between 0.x releases ([CHANGELOG.md](CHANGELOG.md) says how).
+> [Where z-ui stands](https://forinda.github.io/z-ui-website/design/features).
 
 ## Why
 

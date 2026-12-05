@@ -11,7 +11,7 @@ the Objective-C runtime. Pixels come from our own software renderer; text from o
 Docs live on the website, https://forinda.github.io/z-ui-website/ (repo [forinda/z-ui-website](https://github.com/forinda/z-ui-website)):
 [Design](https://forinda.github.io/z-ui-website/design). Plan: [Roadmap](https://forinda.github.io/z-ui-website/design/roadmap) and the GitHub milestones; [Features](https://forinda.github.io/z-ui-website/design/features) says
 what is built.
-Status: pre-alpha, nothing stable.
+Status: pre-1.0. v0.1.0 is the first release (Linux); the API can change between 0.x releases (CHANGELOG.md).
 
 ## Commands
 
