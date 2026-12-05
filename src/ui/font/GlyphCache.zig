@@ -38,9 +38,10 @@ misses: u64 = 0,
 /// logged; later ones aren't, so a bad frame doesn't flood the log.
 warned_bad_number: bool = false,
 
-/// Largest size `get` takes, in pixels: what a `Key` holds in 1/64 px.
-/// Sizes below it can still be too large to rasterize (`GlyphTooLarge`).
-const max_size: f32 = @floatFromInt(std.math.maxInt(u32) / 64);
+/// Largest size `get` takes, in pixels: 2^24, which f32 holds exactly
+/// and a `Key` holds in 1/64 px with room to spare. Sizes below it can
+/// still be too large to rasterize (`GlyphTooLarge`).
+const max_size: f32 = 1 << 24;
 /// Farthest pen position `get` takes, in pixels either way, as the
 /// renderer clamps the rest of a frame's positions.
 const max_pen: f32 = 1e9;
@@ -263,7 +264,7 @@ test "a position or size that isn't a finite number draws nothing" {
     defer c.deinit();
     const nan = std.math.nan(f32);
     const inf = std.math.inf(f32);
-    for ([_][2]f32{ .{ 10, nan }, .{ nan, 0 }, .{ inf, 0 }, .{ 10, -inf }, .{ 10, 1e30 }, .{ -10, 0 } }) |sp| {
+    for ([_][2]f32{ .{ 10, nan }, .{ nan, 0 }, .{ inf, 0 }, .{ 10, -inf }, .{ 10, 1e30 }, .{ -10, 0 }, .{ max_size * 2, 0 } }) |sp| {
         try testing.expectEqual(null, try c.get(id, 1, sp[0], sp[1]));
     }
     try testing.expect((try c.get(id, 1, 10, 0)) != null);
@@ -275,5 +276,7 @@ test "a glyph too large to rasterize draws nothing; the frame goes on" {
     var c, const id = try testCache(&t, 1 << 20);
     defer c.deinit();
     try testing.expectEqual(null, try c.get(id, 1, 1e7, 0));
+    // The largest size taken is still converted safely, then too large.
+    try testing.expectEqual(null, try c.get(id, 1, max_size, 0));
     try testing.expect((try c.get(id, 1, 10, 0)) != null);
 }
