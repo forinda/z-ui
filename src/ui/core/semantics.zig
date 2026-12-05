@@ -83,6 +83,11 @@ pub const State = struct {
     disabled: bool = false,
     /// A checkbox or radio that is checked, a switch that is on.
     checked: bool = false,
+    /// A text input taking several lines (aria-multiline).
+    multiline: bool = false,
+    /// A text input that can be read and selected, not edited
+    /// (aria-readonly).
+    read_only: bool = false,
 };
 
 /// One widget in the tree.
@@ -112,6 +117,8 @@ pub const Description = struct {
     bounds: Rect,
     disabled: bool = false,
     checked: bool = false,
+    multiline: bool = false,
+    read_only: bool = false,
 };
 
 /// A frame's nodes, being built.

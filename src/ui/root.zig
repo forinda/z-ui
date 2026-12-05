@@ -38,7 +38,7 @@ pub const Interaction = @import("core/input.zig").Interaction;
 /// Rows and columns of boxes: build nodes, `solve`, draw at `rect`.
 pub const layout = @import("core/layout.zig");
 /// Widgets: label, icon, image, separator, spacer, button, checkbox,
-/// switch, radio, slider, progress, text input, popup, menus (context,
+/// switch, radio, slider, progress, text input, text area, popup, menus (context,
 /// dropdown, menu bar), dialog, tooltip, split, panel, tabs, status bar,
 /// list, palette, the window's title bar (`widgets/widgets.zig`).
 pub const widgets = @import("widgets/widgets.zig");
@@ -177,6 +177,8 @@ test {
     _ = @import("widgets/menu.zig");
     _ = @import("widgets/dialog.zig");
     _ = @import("widgets/tooltip.zig");
+    _ = @import("widgets/edit.zig");
+    _ = @import("widgets/text_area.zig");
     _ = @import("hash_map.zig");
     _ = @import("render/damage.zig");
 }

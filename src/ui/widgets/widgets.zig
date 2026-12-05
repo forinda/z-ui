@@ -27,6 +27,8 @@ const button_mod = @import("button.zig");
 const check_mod = @import("check.zig");
 const slider_mod = @import("slider.zig");
 const text_input_mod = @import("text_input.zig");
+const text_area_mod = @import("text_area.zig");
+const edit_mod = @import("edit.zig");
 const popup_mod = @import("popup.zig");
 const pane_mod = @import("pane.zig");
 const tabs_mod = @import("tabs.zig");
@@ -79,6 +81,11 @@ pub const textInput = text_input_mod.textInput;
 pub const TextInputOptions = text_input_mod.Options;
 pub const TextInputResult = text_input_mod.Result;
 pub const textInputSelectAll = text_input_mod.selectAll;
+
+pub const textArea = text_area_mod.textArea;
+pub const TextAreaOptions = text_area_mod.Options;
+pub const TextAreaResult = text_area_mod.Result;
+pub const TextHistory = edit_mod.TextHistory;
 
 pub const beginPopup = popup_mod.beginPopup;
 pub const endPopup = popup_mod.endPopup;
