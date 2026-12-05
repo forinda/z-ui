@@ -91,7 +91,10 @@ Run `zig fmt --check src tools examples test build.zig` and `zig build test` bef
 | `tools/gen_category.zig` | regenerates `text/category_tables.zig` from the UCD's `UnicodeData.txt` (URL in its header) |
 | `tools/gen_linebreak.zig` | regenerates `text/linebreak_tables.zig` from the UCD's `LineBreak.txt`, `EastAsianWidth.txt`, `emoji-data.txt` and `UnicodeData.txt` (URLs in its header) |
 | `test/consumer/` | an app built against zui as a package: `check.sh` (`zig init`, `zig fetch --save` of `git archive HEAD`, the guide's `build.zig`, `examples/hello.zig`; CI job `package`) |
-| `CHANGELOG.md` | what changed per release (Keep a Changelog); entries go under `[Unreleased]` |
+| `CHANGELOG.md` | what changed per release (Keep a Changelog), generated from PR titles by the release PR |
+| `tools/changelog.zig` | the changelog from the commits: `next` (main's first-parent log since the last tag → the next version's section in CHANGELOG.md, the version in build.zig.zon), `notes` (a version's section: release notes); tested in `zig build test` |
+| `tools/release.sh`, `.github/workflows/release.yml`, `changes.yml` | on every push to main: `publish` (tag and release the zon's version if unreleased, after `test/consumer/check.sh`), `propose` (the release PR on `release/next`, in a worktree, with the change files gathered and deleted); on PRs: `check-pr` (a `!` title brings a change file); runs for real only in CI, `RELEASE_DRY_RUN=1` elsewhere |
+| `.changes/` | change files: a PR's changelog text in place of its title (`README.md` says how) |
 | `docs/` | `README.md` (points to the website, where the docs live), `handoff.md` (committed), `releasing.md` (how to cut a release); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
@@ -118,8 +121,11 @@ widgets. Each lives under `src/ui/<layer>/`.
 - **Docs change with the code.** The docs live in [forinda/z-ui-website](https://github.com/forinda/z-ui-website)
   ([Writing docs](https://forinda.github.io/z-ui-website/guide/writing-docs)). A change to behavior, a design decision or what is built (the Features
   page) comes with a website pull request; the two link each other.
-- **Changelog.** A change an app author would notice (added, changed, fixed, removed) adds a line under
-  `[Unreleased]` in `CHANGELOG.md`; a breaking one says what to write instead. Releases: `docs/releasing.md`.
+- **Changelog.** A PR's line in the changelog is its change file (`.changes/<name>.md`, optional) or else its
+  title, gathered at release (`tools/changelog.zig`). Titles are conventional commits written for app authors; one
+  that breaks apps has a `!` and must add a change file saying what to write instead (CI: `changes.yml`). Nothing
+  to add to `CHANGELOG.md` by hand; a note on a whole release can go under `[Unreleased]`. Releases:
+  `docs/releasing.md`.
 - **Explain as you go.** This codebase is also for learning: every file starts with a `//!` header saying what it does
   and linking the spec it follows (Wayland protocol, OpenType, Unicode annexes). Public declarations get `///` docs.
 - **Logging.** zui logs through `std.log.scoped(.<layer>)` (`wayland`, `font`, `text`, `render`, `core`) and picks

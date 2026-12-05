@@ -1,0 +1,42 @@
+name: Release
+
+# On every push to main: publish the version in build.zig.zon if it has
+# no tag yet (a release pull request was merged), then open or update the
+# release pull request for what's merged since. docs/releasing.md.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # This job can push and publish: actions are pinned to commits, and
+    # only the steps that need the token get it.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # tags and history: the changelog reads them
+          persist-credentials: false # not in .git/config, where every step could read it
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+      - name: Identity for tags
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Publish a merged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh auth setup-git && tools/release.sh publish
+      - name: Open or update the release pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh auth setup-git && tools/release.sh propose
