@@ -15,6 +15,7 @@ const Rasterizer = @import("Rasterizer.zig");
 const damage = @import("damage.zig");
 const DrawList = @import("DrawList.zig");
 const Color = @import("color.zig").Color;
+const srgb = @import("color.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
 
 const raster = @import("../font/rasterize.zig");
@@ -169,10 +170,13 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
 }
 
 /// Draws an image scaled into `rect`: each target pixel whose center is
-/// inside samples the image at the matching point.
-// ponytail: filters the stored (sRGB, premultiplied) values, not linear
-// light, and shrinking by more than 2× skips pixels (aliasing); add
-// mipmaps if large images get drawn small.
+/// inside samples the image at the matching point (`linear`: between
+/// the four nearest pixels), or, shrunk by more than 2×, averages every
+/// image pixel it covers, so none is skipped. Pixels are mixed in linear
+/// light, as the renderer blends.
+// ponytail: the average reads every covered pixel each time it's drawn:
+// a large image drawn small costs its whole size per redraw. A mip chain
+// cached per image (hashed, as damage does) if that shows.
 fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, height: usize, pixels: []const u32, filter: DrawList.Filter) void {
     if (!(rect.w > 0 and rect.h > 0)) return;
     const w: f32 = @floatFromInt(width);
@@ -186,8 +190,18 @@ fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, heig
     const sy = h / rect.h;
     // A rect so thin the scale overflows covers no pixel center anyway.
     if (!std.math.isFinite(sx) or !std.math.isFinite(sy)) return;
+    const average = filter == .linear and (sx > 2 or sy > 2);
     var y = y0;
     while (y < y1) : (y += 1) {
+        if (average) {
+            const top = (@as(f32, @floatFromInt(y)) - rect.y) * sy;
+            var x = x0;
+            while (x < x1) : (x += 1) {
+                const left = (@as(f32, @floatFromInt(x)) - rect.x) * sx;
+                view.blendPremultiplied(x - clip.x0, y - clip.y0, averaged(pixels, width, height, left, top, sx, sy));
+            }
+            continue;
+        }
         // Where the pixel center falls in the image, in image pixels.
         const v = (@as(f32, @floatFromInt(y)) + 0.5 - rect.y) * sy;
         var x = x0;
@@ -222,17 +236,76 @@ fn bilinear(pixels: []const u32, width: usize, height: usize, u: f32, v: f32) u3
     const xb: usize = @min(width - 1, @as(usize, @intFromFloat(std.math.clamp(fu + 1, 0, last_x))));
     const ya: usize = @min(height - 1, @as(usize, @intFromFloat(std.math.clamp(fv, 0, last_y))));
     const yb: usize = @min(height - 1, @as(usize, @intFromFloat(std.math.clamp(fv + 1, 0, last_y))));
-    const p = [4]u32{ pixels[ya * width + xa], pixels[ya * width + xb], pixels[yb * width + xa], pixels[yb * width + xb] };
-    const wt = [4]f32{ (1 - tu) * (1 - tv), tu * (1 - tv), (1 - tu) * tv, tu * tv };
-    var out: u32 = 0;
-    for (0..4) |ch| {
-        const shift: u5 = @intCast(ch * 8);
-        var sum: f32 = 0;
-        for (p, wt) |px, k| sum += @as(f32, @floatFromInt((px >> shift) & 0xff)) * k;
-        out |= @as(u32, @intFromFloat(std.math.clamp(@round(sum), 0, 255))) << shift;
-    }
-    return out;
+    var m: Mix = .{};
+    m.add(pixels[ya * width + xa], (1 - tu) * (1 - tv));
+    m.add(pixels[ya * width + xb], tu * (1 - tv));
+    m.add(pixels[yb * width + xa], (1 - tu) * tv);
+    m.add(pixels[yb * width + xb], tu * tv);
+    return m.pixel();
 }
+
+/// The average of the image over [`left`, `left` + `w`) × [`top`, `top`
+/// + `h`) (image pixels; clamped to the image), each pixel weighted by
+/// how much of it is inside.
+fn averaged(pixels: []const u32, width: usize, height: usize, left: f32, top: f32, w: f32, h: f32) u32 {
+    const fw: f32 = @floatFromInt(width);
+    const fh: f32 = @floatFromInt(height);
+    const from_u = std.math.clamp(left, 0, fw);
+    const to_u = std.math.clamp(left + w, from_u, fw);
+    const from_v = std.math.clamp(top, 0, fh);
+    const to_v = std.math.clamp(top + h, from_v, fh);
+    const ia: usize = @min(width - 1, @as(usize, @intFromFloat(@floor(from_u))));
+    const ib: usize = @min(width, @as(usize, @intFromFloat(@ceil(to_u))));
+    const ja: usize = @min(height - 1, @as(usize, @intFromFloat(@floor(from_v))));
+    const jb: usize = @min(height, @as(usize, @intFromFloat(@ceil(to_v))));
+    var m: Mix = .{};
+    for (ja..@max(ja + 1, jb)) |j| {
+        const fj: f32 = @floatFromInt(j);
+        const wy = @max(0, @min(to_v, fj + 1) - @max(from_v, fj));
+        for (ia..@max(ia + 1, ib)) |i| {
+            const fi: f32 = @floatFromInt(i);
+            const wx = @max(0, @min(to_u, fi + 1) - @max(from_u, fi));
+            m.add(pixels[j * width + i], wx * wy);
+        }
+    }
+    return m.pixel();
+}
+
+/// Premultiplied sRGB pixels mixed by weight in linear light: colors
+/// decoded to light and weighted by their alpha, so transparent pixels
+/// add no color and dark ones don't darken their neighbors' mix.
+const Mix = struct {
+    light: [3]f32 = .{ 0, 0, 0 },
+    alpha: f32 = 0,
+    weight: f32 = 0,
+
+    fn add(m: *Mix, px: u32, weight: f32) void {
+        m.weight += weight;
+        const a: u32 = px >> 24;
+        if (a == 0 or !(weight > 0)) return;
+        const af: f32 = @floatFromInt(a);
+        m.alpha += af * weight;
+        for (0..3) |ch| {
+            const shift: u5 = @intCast(16 - 8 * ch);
+            const v = (px >> shift) & 0xff;
+            const straight: u8 = @intCast(@min(255, (v * 255 + a / 2) / a));
+            m.light[ch] += @as(f32, @floatFromInt(srgb.decode(straight))) * af * weight;
+        }
+    }
+
+    fn pixel(m: Mix) u32 {
+        if (!(m.alpha > 0 and m.weight > 0)) return 0;
+        const a = std.math.clamp(m.alpha / m.weight, 0, 255);
+        var out: u32 = @as(u32, @intFromFloat(@round(a))) << 24;
+        for (0..3) |ch| {
+            const shift: u5 = @intCast(16 - 8 * ch);
+            const light = std.math.clamp(@round(m.light[ch] / m.alpha), 0, @as(f32, @floatFromInt(srgb.linear_max)));
+            const s: f32 = @floatFromInt(srgb.encode(@intFromFloat(light)));
+            out |= @as(u32, @intFromFloat(@round(s * a / 255))) << shift;
+        }
+        return out;
+    }
+};
 
 /// Draws a blurred rounded rect: the rect's coverage convolved with a
 /// Gaussian of `sigma`, worked out per pixel instead of blurring pixels.
@@ -1009,20 +1082,20 @@ test "images scale: nearest repeats pixels, linear blends between them" {
         &rows(big),
     );
     // Sample points 0, 0.25, 0.75 and 1 of the way from black to white
-    // (edges clamp), in the pixels' own (sRGB, premultiplied) values.
+    // (edges clamp), mixed in linear light.
     const smooth = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 1 }, .width = 2, .height = 1, .pixels = &gray_ramp } }});
     try testing.expectEqual(0x00, green(smooth, 0, 0));
-    try testing.expectEqual(0x40, green(smooth, 1, 0));
-    try testing.expectEqual(0xbf, green(smooth, 2, 0));
+    try testing.expectEqual(lightFraction(0.25), green(smooth, 1, 0));
+    try testing.expectEqual(lightFraction(0.75), green(smooth, 2, 0));
     try testing.expectEqual(0xff, green(smooth, 3, 0));
 }
 
 test "images shrink, and draw only the pixels whose centers they cover" {
     const four = [_]u32{ 0xffffffff, 0xff000000, 0xff000000, 0xffffffff };
-    // 4 × 1 into 2 × 1: each pixel samples between its two sources.
+    // 4 × 1 into 2 × 1: each pixel half white, half black, in light.
     const half = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .width = 4, .height = 1, .pixels = &four } }});
-    try testing.expectEqual(0x80, green(half, 0, 0));
-    try testing.expectEqual(0x80, green(half, 1, 0));
+    try testing.expectEqual(lightFraction(0.5), green(half, 0, 0));
+    try testing.expectEqual(lightFraction(0.5), green(half, 1, 0));
     // A rect from 1.6 to 4.4 covers the centers of pixels 2 and 3 only.
     const white_px = [_]u32{0xffffffff};
     const frac = try draw(&.{.{ .image = .{ .rect = .{ .x = 1.6, .y = 0, .w = 2.8, .h = 1 }, .width = 1, .height = 1, .pixels = &white_px } }});
@@ -1030,6 +1103,34 @@ test "images shrink, and draw only the pixels whose centers they cover" {
     // Empty images draw nothing.
     const none = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .width = 0, .height = 0, .pixels = &.{} } }});
     try testing.expectEqual(black, at(none, 0, 0));
+}
+
+/// The sRGB value of white light at `fraction` of full.
+fn lightFraction(fraction: f32) u8 {
+    return srgb.encode(@intFromFloat(@round(fraction * @as(f32, @floatFromInt(srgb.linear_max)))));
+}
+
+test "a 4× shrink averages every source pixel, in linear light; transparent ones add no color" {
+    const w_ = 0xffffffff;
+    const b_ = 0xff000000;
+    // Each half has one white pixel of four, where sampling points would
+    // land on the black ones.
+    const row = [_]u32{ w_, b_, b_, b_, b_, b_, b_, w_ };
+    const quarter = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .width = 8, .height = 1, .pixels = &row } }});
+    try testing.expectEqual(lightFraction(0.25), green(quarter, 0, 0));
+    try testing.expectEqual(lightFraction(0.25), green(quarter, 1, 0));
+    // Both ways: 8 × 8 into 2 × 2, one white pixel of sixteen.
+    var block: [64]u32 = @splat(b_);
+    block[0] = w_;
+    block[63] = w_;
+    const square = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .width = 8, .height = 8, .pixels = &block } }});
+    try testing.expectEqual(lightFraction(1.0 / 16.0), green(square, 0, 0));
+    try testing.expectEqual(lightFraction(1.0 / 16.0), green(square, 1, 1));
+    try testing.expectEqual(black, at(square, 1, 0));
+    // Half white, half transparent: white at half alpha over black.
+    const holes = [_]u32{ w_, 0, w_, 0, 0, w_, 0, w_ };
+    const thin = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .width = 8, .height = 1, .pixels = &holes } }});
+    try testing.expectEqual(lightFraction(0.5), green(thin, 0, 0));
 }
 
 test "rendering an area leaves the pixels outside it alone" {
