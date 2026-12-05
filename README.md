@@ -27,7 +27,7 @@ zui is a Zig package. In your project:
 zig fetch --save git+https://github.com/forinda/z-ui#v0.1.0
 ```
 
-then import its `zui` module in `build.zig`:
+then import its `zui` module into your executable in `build.zig`:
 
 ```zig
 const zui = b.dependency("z_ui", .{ .target = target, .optimize = optimize }).module("zui");

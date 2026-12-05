@@ -34,11 +34,9 @@ v1.0.
   - A glyph cache.
   - System font discovery with fallback.
   - JetBrains Mono and Inter bundled.
-- **Text:** shaped runs; hit testing at grapheme cluster boundaries; wrapping; fuzzy matching. Each Unicode algorithm is checked against Unicode's own test data:
-  - grapheme clusters (UAX #29)
-  - bidirectional text (UAX #9)
-  - line breaking (UAX #14)
-  - general categories and case mapping (Unicode 17)
+- **Text:** shaped runs; hit testing at grapheme cluster boundaries; wrapping; fuzzy matching. Unicode 17 throughout:
+  - grapheme clusters (UAX #29), bidirectional text (UAX #9) and line breaking (UAX #14), each checked against Unicode's own test files
+  - general categories and simple case mapping, built from the Unicode Character Database
 - **UI core:** immediate mode with widget state kept by stable ids.
   - Input routing: hover, press, focus, Tab order, focus traps.
   - Layers: modal, popup, tooltip.
@@ -59,7 +57,7 @@ v1.0.
 For apps that followed zui's main branch before this release:
 
 - **Text modules:** `zui.run`, `zui.hit`, `zui.wrap`, `zui.utf8`, `zui.grapheme`, `zui.bidi`, `zui.linebreak`, `zui.category` and `zui.fuzzy` are now under `zui.text` (`zui.text.run`…).
-- **Opening a window:** `zui.Window.openFromEnv(gpa, init.environ_map, title)` replaces `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three remain for apps that connect some other way.
+- **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
 [Unreleased]: https://github.com/forinda/z-ui/compare/v0.1.0...HEAD

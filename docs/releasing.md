@@ -20,7 +20,9 @@ How to cut a release, using v0.1.0 as the example.
 4. **Create the GitHub release from the tag**, with that version's changelog section as its notes:
 
    ```sh
-   gh release create v0.1.0 --title "zui v0.1.0" --notes-file <(sed -n '/^## \[0.1.0\]/,/^## \[/p' CHANGELOG.md | sed '$d')
+   # The section from its heading to the next one, or to the links at the end.
+   sed -n '/^## \[0.1.0\]/,/^\(## \[\|\[Unreleased\]:\)/p' CHANGELOG.md | sed '$d' > notes.md
+   gh release create v0.1.0 --title "zui v0.1.0" --notes-file notes.md && rm notes.md
    ```
 
 5. **Check the install line in a fresh directory.** Follow the getting started guide with
