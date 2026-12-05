@@ -31,10 +31,19 @@ const App = struct {
     clicks: u32 = 0,
     /// The About dialog (File › About).
     about_open: bool = false,
+    /// The Notes tab: its text and the edits to undo, grown with `gpa`.
+    gpa: std.mem.Allocator = std.heap.page_allocator,
+    notes: std.ArrayList(u8) = .empty,
+    history: ?zui.widgets.TextHistory = null,
     /// The Files tab: which folders are open, which entry of `files` is
     /// selected (an entry, not a row: rows move as folders open and close).
     open: [files.len]bool = .{ true, true, false, false, false, false, false },
     file: usize = 0,
+
+    pub fn deinit(app: *App) void {
+        app.notes.deinit(app.gpa);
+        if (app.history) |*h| h.deinit();
+    }
 
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         const w = zui.widgets;
@@ -102,9 +111,16 @@ const App = struct {
         // The main area: tabs over a panel, a menu button opening a popup.
         const main_area = inset(panes[1], pad / 2);
         const strip: Rect = .{ .x = main_area.x, .y = main_area.y, .w = main_area.w, .h = h };
-        _ = try w.tabs(f, @src(), strip, &.{ "Preview", "About", "Files" }, &app.tab, .{ .label = "Views" });
+        _ = try w.tabs(f, @src(), strip, &.{ "Preview", "About", "Files", "Notes" }, &app.tab, .{ .label = "Views" });
         const body = try w.panel(f, .{ .x = main_area.x, .y = strip.y + h + gap, .w = main_area.w, .h = @max(0, main_area.h - h - gap) }, .{});
         if (app.tab == 2) return tree(app, f, body, status_h);
+        if (app.tab == 3) {
+            // A text area: wrapped lines, undo with Ctrl+Z.
+            if (app.history == null) app.history = .init(app.gpa);
+            _ = try w.textArea(f, @src(), body, app.gpa, &app.notes, .{ .placeholder = "Write a note", .history = &app.history.? });
+            const count = try std.fmt.allocPrint(f.arena, "{d} bytes", .{app.notes.items.len});
+            return w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", count }, &.{if (app.light) "Light" else "Dark"});
+        }
         const menu: Rect = .{ .x = body.x, .y = body.y, .w = @round(110 * s), .h = h };
         if (try w.button(f, @src(), menu, "Insert…", .{})) app.menu_open = !app.menu_open;
         const text_size: f32 = switch (app.size) {
@@ -237,7 +253,8 @@ pub fn main(init: std.process.Init) !void {
     var window = try zui.wayland.Window.open(gpa, try zui.wayland.Connection.connect(socket), "widgets");
     defer window.close();
 
-    var app: App = .{};
+    var app: App = .{ .gpa = gpa };
+    defer app.deinit();
     try ui.run(init.io, &window, &app, App.build);
 }
 
@@ -340,6 +357,35 @@ test "widgets: File › About opens a dialog; Close closes it" {
     // (no dimmed window left until the next event).
     const bg = zui.Theme.dark.colors.background;
     try testing.expectEqual(@as(u32, 0xff000000) | @as(u32, bg.r) << 16 | @as(u32, bg.g) << 8 | bg.b, w4.bitmap().pixels[0]);
+}
+
+test "widgets: the Notes tab is a text area; typing and Ctrl+Z" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .tab = 3, .gpa = gpa };
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const area = (find(&ui, .text_input, "Write a note") orelse return error.NoTextArea).bounds;
+    try testing.expect(find(&ui, .text_input, "Write a note").?.state.multiline);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, area);
+    w2.inject(.{ .text = .init("first") });
+    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .text = .init("second") });
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqualStrings("first\nsecond", app.notes.items);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    w3.inject(.{ .key = .{ .key = .z, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expectEqualStrings("first\n", app.notes.items);
 }
 
 test "widgets: the popup's items fit inside it, at any scale" {

@@ -43,9 +43,9 @@ const Interaction = @import("../core/input.zig").Interaction;
 const measure = @import("../text/measure.zig");
 const text_run = @import("../text/run.zig");
 const hit = @import("../text/hit.zig");
-const grapheme = @import("../text/grapheme.zig");
 const label = @import("label.zig");
 const common = @import("common.zig");
+const edit = @import("edit.zig");
 
 pub const Options = struct {
     /// Tells apart widgets built by the same call (in a loop).
@@ -329,72 +329,14 @@ const Editor = struct {
 /// `s` without control characters: newlines (also "\r\n") and tabs
 /// become spaces, a lone "\r" (Enter typed as text) and the rest go.
 fn clean(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]u8 {
-    const out = try arena.alloc(u8, s.len);
-    var n: usize = 0;
-    for (s, 0..) |b, k| {
-        if (b == '\n' or b == '\t') {
-            out[n] = ' ';
-            n += 1;
-        } else if (b >= 0x20 and b != 0x7f) {
-            out[n] = b;
-            n += 1;
-        } else if (b == '\r' and k + 1 < s.len and s[k + 1] == '\n') {
-            // the "\n" after it makes the space
-        }
-    }
-    return out[0..n];
+    return edit.clean(arena, s, .spaces);
 }
 
-/// `at` within `text`, moved back to the start of the character it is
-/// inside of.
-fn boundary(text: []const u8, at: usize) usize {
-    var i = @min(at, text.len);
-    while (i > 0 and i < text.len and text[i] & 0xc0 == 0x80) i -= 1;
-    return i;
-}
-
-/// The grapheme cluster boundary before `at` (0 at the start).
-// ponytail: walks from the text's start; fine for a line of a field.
-fn prevCluster(text: []const u8, at: usize) usize {
-    var it: grapheme.Iterator = .{ .bytes = text };
-    var last: usize = 0;
-    while (it.next()) |_| {
-        if (it.i >= at) break;
-        last = it.i;
-    }
-    return last;
-}
-
-/// The grapheme cluster boundary after `at` (the end at the end).
-fn nextCluster(text: []const u8, at: usize) usize {
-    var it: grapheme.Iterator = .{ .bytes = text, .i = at };
-    _ = it.next() orelse return at;
-    return it.i;
-}
-
-/// Whether `b` is part of a word: ASCII letters, digits and '_', and
-/// every byte of a non-ASCII character.
-// ponytail: not UAX #29 word boundaries: non-ASCII punctuation counts as
-// word, as in swala's word moves.
-fn isWord(b: u8) bool {
-    return std.ascii.isAlphanumeric(b) or b == '_' or b >= 0x80;
-}
-
-/// The end of the next word after `at`.
-fn wordRight(text: []const u8, at: usize) usize {
-    var i = at;
-    while (i < text.len and !isWord(text[i])) i += 1;
-    while (i < text.len and isWord(text[i])) i += 1;
-    return i;
-}
-
-/// The start of the word before `at`.
-fn wordLeft(text: []const u8, at: usize) usize {
-    var i = at;
-    while (i > 0 and !isWord(text[i - 1])) i -= 1;
-    while (i > 0 and isWord(text[i - 1])) i -= 1;
-    return i;
-}
+const boundary = edit.boundary;
+const prevCluster = edit.prevCluster;
+const nextCluster = edit.nextCluster;
+const wordLeft = edit.wordLeft;
+const wordRight = edit.wordRight;
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");

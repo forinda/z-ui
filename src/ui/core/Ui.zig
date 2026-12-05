@@ -254,7 +254,7 @@ pub const Frame = struct {
     }
 
     fn addNode(f: *Frame, d: Semantics.Description) error{OutOfMemory}!u32 {
-        var how: Semantics.State = .{ .disabled = d.disabled, .checked = d.checked };
+        var how: Semantics.State = .{ .disabled = d.disabled, .checked = d.checked, .multiline = d.multiline, .read_only = d.read_only };
         if (f.input) |in| if (d.id != .none) {
             const i = in.interaction(d.id);
             how.hovered = i.hovered;
