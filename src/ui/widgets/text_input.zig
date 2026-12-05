@@ -100,6 +100,14 @@ pub fn selectAll(f: *Ui.Frame, id: Id) !void {
     st.caret = std.math.maxInt(usize); // the end: clamped to the text next frame
 }
 
+/// Puts field `id`'s caret at the end of its text, nothing selected: for
+/// a field whose text was just replaced (a number field stepped).
+pub fn caretToEnd(f: *Ui.Frame, id: Id) !void {
+    const st = try f.state(State, id);
+    st.anchor = std.math.maxInt(usize);
+    st.caret = std.math.maxInt(usize); // the end: clamped to the text next frame
+}
+
 /// The caret nearest `x` (from the text's start) in `text` as it is now.
 fn caretAt(f: *Ui.Frame, text: []const u8, size: f32, x: f32) error{OutOfMemory}!usize {
     const r = try f.textRun(f.faces, text, size, .ltr);

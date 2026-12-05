@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Number field: a text field holding a number. Typed digits set it,
-//! Up/Down and the wheel step it, and it stays within min and max.
+//! Up/Down and the wheel (whole notches, while focused: a page's scroll
+//! passes over it) step it onto the step's grid, and it stays within min and max.
 //! Text that isn't a number is kept, marked invalid, until it's fixed;
 //! the value keeps its last good number meanwhile. Off the keyboard
 //! (blur, Enter) the text shows the value formatted.
@@ -28,7 +29,7 @@ pub const Options = struct {
     max: f64 = std.math.inf(f64),
     /// What Up/Down and a notch of the wheel add or take away.
     step: f64 = 1,
-    /// Digits shown after the point.
+    /// Digits shown after the point (at most 17).
     decimals: u8 = 0,
     /// Shown, but takes no focus, keys or wheel.
     disabled: bool = false,
@@ -38,11 +39,13 @@ pub const Options = struct {
 const max_len = 63;
 
 const State = struct {
-    buf: [max_len + 1]u8 = undefined,
+    buf: [max_len]u8 = undefined,
     len: usize = 0,
     /// The text is the user's (being typed, or kept because it isn't a
     /// number), not the value formatted.
     editing: bool = false,
+    /// Wheel notches not stepped yet (a high-resolution wheel's parts).
+    notches: f32 = 0,
 };
 
 /// A field holding `value.*`; true when the field changed it this frame.
@@ -72,8 +75,12 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
                 if (k.key == .up) steps += 1;
                 if (k.key == .down) steps -= 1;
             },
-            .scroll => |sc| if (n < f.targets.len and f.targets[n] == tid and sc.y != 0) {
-                steps += if (sc.y < 0) 1 else -1;
+            // Whole notches only: a touchpad's pixels have none.
+            .scroll => |sc| if (n < f.targets.len and f.targets[n] == tid) {
+                st.notches -= sc.steps_y; // up: more
+                const whole = @trunc(st.notches);
+                steps += whole;
+                st.notches -= whole;
             },
             else => {},
         };
@@ -81,9 +88,12 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         var k: f64 = 0;
         while (k < @abs(steps)) : (k += 1) {
             const from = if (std.math.isFinite(value.*)) value.* else 0;
-            value.* = clamp(from + std.math.sign(steps) * opts.step, opts);
+            value.* = clamp(onGrid(from + std.math.sign(steps) * opts.step, opts), opts);
         }
-        if (steps != 0) st.editing = false;
+        if (steps != 0) {
+            st.editing = false;
+            try text_input.caretToEnd(f, tid);
+        }
     }
     // Off the keyboard: a number shows formatted; other text stays.
     if (st.editing and !i.focused and parse(st.buf[0..st.len]) != null) st.editing = false;
@@ -93,7 +103,7 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // past it, so it never allocates.
     var text: std.ArrayList(u8) = .initBuffer(&st.buf);
     text.items.len = st.len;
-    const r = try text_input.textInput(f, field_src, rect, std.mem.Allocator.failing, &text, .{ .label = opts.label, .max_len = max_len, .disabled = opts.disabled, .scroll = true });
+    const r = try text_input.textInput(f, field_src, rect, std.mem.Allocator.failing, &text, .{ .label = opts.label, .max_len = max_len, .disabled = opts.disabled, .scroll = !opts.disabled and i.focused });
     st.len = text.items.len;
     f.popId();
 
@@ -116,6 +126,18 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     return value.* != before and !(std.math.isNan(value.*) and std.math.isNan(before));
 }
 
+/// `v` on the step's grid (from `min`, or 0 when it has none): repeated
+/// steps of 0.1 don't drift.
+fn onGrid(v: f64, opts: Options) f64 {
+    if (!(opts.step > 0) or !std.math.isFinite(opts.step) or !std.math.isFinite(v)) return v;
+    const base = if (std.math.isFinite(opts.min)) opts.min else 0;
+    const snapped = base + @round((v - base) / opts.step) * opts.step;
+    // The grid's float error, rounded off at the field's precision.
+    const scale = std.math.pow(f64, 10, max_decimals);
+    const r = @round(snapped * scale) / scale;
+    return if (std.math.isFinite(r)) r else snapped;
+}
+
 /// `v` within the field's range.
 fn clamp(v: f64, opts: Options) f64 {
     return @min(@max(v, opts.min), opts.max);
@@ -130,9 +152,15 @@ fn parse(s: []const u8) ?f64 {
     return if (std.math.isFinite(v)) v else null;
 }
 
-/// Puts `v`, `decimals` after the point, in the state's text.
+/// Most digits shown after the point: past them an f64 has none left.
+const max_decimals = 17;
+
+/// Puts `v`, `decimals` (at most 17) after the point, in the state's
+/// text; exponent form when that doesn't fit. -0 shows as 0.
 fn setText(st: *State, v: f64, decimals: u8) void {
-    const out = std.fmt.bufPrint(&st.buf, "{[v]d:.[p]}", .{ .v = v, .p = decimals }) catch st.buf[0..0];
+    const x = if (v == 0) 0 else v;
+    const out = std.fmt.bufPrint(&st.buf, "{[v]d:.[p]}", .{ .v = x, .p = @min(decimals, max_decimals) }) catch
+        std.fmt.bufPrint(&st.buf, "{e}", .{x}) catch st.buf[0..0];
     st.len = out.len;
 }
 
@@ -227,19 +255,66 @@ test "Up and Down step it by step within min and max; the text follows" {
     try testing.expectEqualStrings("0.00", x.text());
 }
 
-test "the wheel over it steps it, focused or not" {
+test "the wheel steps it by notches while it's focused; a touchpad, or the field unfocused, doesn't" {
     var x: Fixture = .{};
     try x.init();
     defer x.deinit();
     try x.frame();
     x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 40, .y = 30 } });
-    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = -10 } }); // up: more
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = -10, .steps_y = -1, .source = .wheel } });
+    try x.frame();
+    try testing.expectEqual(5, x.value); // not focused: the page's scroll
+    try x.focus();
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = -10, .steps_y = -1, .source = .wheel } });
     try x.frame();
     try testing.expectEqual(6, x.value);
-    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 10 } });
-    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 10 } });
+    // Half notches add up; a touchpad's pixels don't step it.
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 5, .steps_y = 0.5, .source = .wheel } });
     try x.frame();
-    try testing.expectEqual(4, x.value);
+    try testing.expectEqual(6, x.value);
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 5, .steps_y = 0.5, .source = .wheel } });
+    for (0..20) |_| x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 3, .source = .finger } });
+    try x.frame();
+    try testing.expectEqual(5, x.value);
+}
+
+test "steps land on the step's grid: no drift, no -0" {
+    var x: Fixture = .{ .opts = .{ .min = -1, .max = 1, .step = 0.1, .decimals = 1 } };
+    try x.init();
+    defer x.deinit();
+    x.value = 0.3;
+    try x.focus();
+    for (0..3) |_| t_ui.key(&x.t.ui, .down);
+    try x.frame();
+    try testing.expectEqual(0, x.value);
+    try testing.expectEqualStrings("0.0", x.text());
+}
+
+test "a step puts the caret at the end of the new text" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    x.value = 9;
+    try x.focus();
+    t_ui.key(&x.t.ui, .up);
+    try x.frame();
+    t_ui.typeText(&x.t.ui, "5");
+    try x.frame();
+    try testing.expectEqual(100, x.value); // 105, clamped
+    try testing.expectEqualStrings("105", x.text());
+}
+
+test "a number too long for the field shows in exponent form; decimals are capped" {
+    var x: Fixture = .{ .opts = .{ .decimals = 255 } };
+    try x.init();
+    defer x.deinit();
+    x.value = 1e70;
+    try x.frame();
+    try testing.expect(x.text().len > 0 and x.text().len <= max_len);
+    try testing.expectEqual(1e70, try std.fmt.parseFloat(f64, x.text()));
+    x.value = 5;
+    try x.frame();
+    try testing.expect(x.text().len > 0 and x.text().len <= max_len);
 }
 
 test "text that isn't a number is kept and marked; the value waits until it's fixed" {
