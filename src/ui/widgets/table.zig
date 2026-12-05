@@ -31,7 +31,8 @@
 // ponytail: rows are what the keys move through, not cells; titles are
 // clicked, not focused (no sorting from the keyboard); widths share
 // what's left in one pass, so a grow column held at its least or most
-// doesn't give the difference to the others.
+// doesn't give the difference to the others; the wheel scrolls over
+// the rows, not the header.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -522,4 +523,12 @@ test "rows select as the list's: a click, keys, Shift for a range; Enter activat
     t_ui.key(&x.t.ui, .enter);
     try x.frame();
     try testing.expectEqual(4, x.result.activated.?);
+    try testing.expectEqual(Selection{ .at = 4, .anchor = 2 }, x.sel); // Enter keeps the range
+    try testing.expect(!x.result.changed);
+    // A plain click on the range's end leaves one row: a change.
+    const end_ = x.cellOf(4, 0).?;
+    t_ui.click(&x.t.ui, end_.x + 5, end_.y + 5);
+    try x.frame();
+    try testing.expectEqual(Selection{ .at = 4, .anchor = 4 }, x.sel);
+    try testing.expect(x.result.changed);
 }

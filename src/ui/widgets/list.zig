@@ -63,7 +63,7 @@ pub const Options = struct {
 
 /// What happened to the list this frame.
 pub const Result = struct {
-    /// The selection moved.
+    /// The selection moved (or, with an anchor, its range changed).
     changed: bool = false,
     /// Enter on the selected row.
     activated: ?usize = null,
@@ -221,6 +221,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const scroll_id = Id.of(id, @src(), 0);
     const row_h = @max(1, if (opts.row_h) |h| @round(h * f.scale) else common.controlHeight(f));
     const old = selected.*;
+    const old_anchor = if (opts.anchor) |a| a.* else 0;
     selected.* = @min(selected.*, count -| 1);
     var scroll = (try f.state(Scroll, scroll_id)).*;
     const bounds: Scroll.Bounds = .{
@@ -278,7 +279,13 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
             else => continue,
         }
         moved = true;
-        if (opts.anchor) |a| if (!m.shift) {
+        // A move without Shift starts the range over; Enter and the
+        // tree's keys leave it.
+        const moves = switch (e.key.key) {
+            .enter, .right, .left => false,
+            else => true,
+        };
+        if (opts.anchor) |a| if (moves and !m.shift) {
             a.* = selected.*;
         };
     };
@@ -290,6 +297,9 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         scroll.y = std.math.clamp(scroll.y, 0, @max(0, bounds.content_h - rect.h));
     }
     result.changed = selected.* != old;
+    if (opts.anchor) |a| if (@min(a.*, count -| 1) != old_anchor) {
+        result.changed = true;
+    };
     seen.* = selected.*;
     const anchor = if (opts.anchor) |a| blk: {
         a.* = @min(a.*, count -| 1);
