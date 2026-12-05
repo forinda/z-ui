@@ -49,10 +49,11 @@ the section and the version bump; the file only gives the text.
 
 - **Repository setting.** The workflow's token has to be allowed to open pull requests: Settings → Actions →
   General → "Allow GitHub Actions to create and approve pull requests".
-- **No CI on the release pull request.** Pull requests opened with the workflow's token don't trigger other
-  workflows, so the release pull request shows no CI checks. It only changes `CHANGELOG.md` and `build.zig.zon`,
-  and `publish` runs the package check before it tags. If main ever requires status checks to merge, the release
-  pull request needs them run another way (a token of a GitHub App, or re-running CI on it by hand).
+- **CI on the release pull request waits for approval.** Its workflows (CI, Changes, API reference) start, but
+  GitHub holds them as "action required" because the workflow's bot opened it: the pull request shows as unstable
+  until someone presses "Approve and run workflows" on it. Merging without them is fine, since it only changes
+  `CHANGELOG.md` and `build.zig.zon` and `publish` runs the package check before it tags. If main ever requires
+  status checks to merge, approve the runs first.
 - **Merge commits.** The changelog reads GitHub's "Merge pull request #N" commits (their body is the title) and
   squash merges ("title (#N)"). Rebase merges would put every commit on main and list each one.
 
