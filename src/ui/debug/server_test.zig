@@ -461,6 +461,8 @@ test "stats: frame times with percentiles, cache sizes and hit rates, and what t
     const r = (try s.reply(arena)).object.get("result").?.object;
     const frames = r.get("frames").?.object;
     try testing.expect(frames.get("shown").?.integer >= 3);
+    // Every frame shown is timed (fewer than the 240 kept).
+    try testing.expectEqual(frames.get("shown").?.integer, frames.get("kept").?.integer);
     const total = frames.get("total_us").?.object;
     for ([_][]const u8{ "p50", "p95", "p99", "max" }) |name| try testing.expect(total.get(name).?.integer >= 0);
     try testing.expect(total.get("max").?.integer >= total.get("p50").?.integer);

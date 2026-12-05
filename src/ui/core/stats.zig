@@ -146,9 +146,9 @@ test "a counting allocator: bytes in use, the peak, allocations made" {
     a.free(x);
     try testing.expectEqual(50, c.in_use);
     try testing.expectEqual(150, c.peak);
-    const z = try a.realloc(y, 80);
-    try testing.expectEqual(80, c.in_use);
+    try testing.expectEqual(2, c.allocations);
+    const z = try a.realloc(y, 20); // shrinking: in place
+    try testing.expectEqual(20, c.in_use);
     a.free(z);
     try testing.expectEqual(0, c.in_use);
-    try testing.expectEqual(2, c.allocations);
 }
