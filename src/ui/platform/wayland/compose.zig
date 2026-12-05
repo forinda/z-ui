@@ -29,6 +29,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const keys = @import("../key.zig");
+const files = @import("files.zig");
 
 const log = std.log.scoped(.wayland);
 
@@ -294,32 +295,9 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
-/// The whole file at `path`, or null when it can't be read.
-// ponytail: blocking reads on first use of Compose (a few hundred KiB).
+/// The whole file at `path` (up to `max_file`), or null.
 fn readFile(gpa: std.mem.Allocator, path: [:0]const u8) error{OutOfMemory}!?[]u8 {
-    // Compose files are an X11/Wayland thing: elsewhere there are none
-    // (and these are Linux syscalls).
-    if (builtin.os.tag != .linux) return null;
-    // Non-blocking: a FIFO with no writer reads as empty, never hangs.
-    const rc = linux.open(path, .{ .CLOEXEC = true, .NONBLOCK = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return null;
-    const fd: linux.fd_t = @intCast(rc);
-    defer _ = linux.close(fd);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var buf: [16 << 10]u8 = undefined;
-    while (out.items.len < max_file) {
-        const n = linux.read(fd, &buf, @min(buf.len, max_file - out.items.len));
-        switch (linux.errno(n)) {
-            .SUCCESS => if (n == 0) break else try out.appendSlice(gpa, buf[0..n]),
-            .INTR => {},
-            else => {
-                out.deinit(gpa);
-                return null;
-            },
-        }
-    }
-    return try out.toOwnedSlice(gpa);
+    return files.read(gpa, path, max_file);
 }
 
 const testing = std.testing;

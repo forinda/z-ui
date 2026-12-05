@@ -33,6 +33,7 @@ const TextInput = @import("text_input.zig").TextInput;
 const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
+const xcursor = @import("xcursor.zig");
 const WindowFrame = @import("../frame.zig");
 const app_id = @import("../app_id.zig");
 const Keyboard = @import("keyboard.zig").Keyboard;
@@ -69,6 +70,7 @@ const op = struct {
     const keyboard_repeat_info = 5; // since v4
     const seat_release = 3; // since v5
     const seat_capabilities = 0; // event
+    const pointer_set_cursor = 0;
     const pointer_release = 1; // since v3
     const pointer_enter = 0; // events from here on
     const pointer_leave = 1;
@@ -239,6 +241,16 @@ cursor: Cursor = .default,
 enter_serial: u32 = 0,
 /// Shape value last sent since that enter; 0 = none yet.
 cursor_sent: u32 = 0,
+/// Without cursor-shape-v1: where the cursor theme is (`setCursorEnv`;
+/// its strings in `cursor_env_mem`, ours).
+cursor_env: xcursor.Env = .{},
+cursor_env_mem: []u8 = &.{},
+/// The cursor surface the theme's images go on, and the buffer on it.
+cursor_surface: u32 = 0,
+cursor_buffer: u32 = 0,
+/// Theme images loaded so far, per shape, at `cursor_scale`.
+cursor_images: std.EnumArray(Cursor, CursorSlot) = .initFill(.untried),
+cursor_scale: u32 = 0,
 /// Pointer position in logical units (scaled when an event is queued,
 /// so a scale change between motion and a click is honored).
 pointer_x: f32 = 0,
@@ -264,6 +276,10 @@ frame_callback: u32 = 0,
 /// `SystemResources`: the system refused a resource other than memory
 /// for the buffer pool (a file descriptor limit, say).
 pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory, SystemResources };
+
+/// A shape's theme image: not looked for yet, looked for and missing,
+/// or loaded.
+const CursorSlot = union(enum) { untried, missing, image: xcursor.Loaded };
 
 /// Shared memory holding both buffers at the current window size.
 pub const Pool = struct {
@@ -325,7 +341,17 @@ pub const default_height = 600;
 pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8) (Error || error{ NoRuntimeDir, NameTooLong })!Window {
     var buf: [108]u8 = undefined;
     const path = try Connection.socketPath(&buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
-    return open(gpa, try Connection.connect(path), title);
+    var w = try open(gpa, try Connection.connect(path), title);
+    errdefer w.close();
+    try w.setCursorEnv(.{
+        .theme = env.get("XCURSOR_THEME"),
+        .size = env.get("XCURSOR_SIZE"),
+        .path = env.get("XCURSOR_PATH"),
+        .home = env.get("HOME"),
+        .xdg_data_home = env.get("XDG_DATA_HOME"),
+        .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
+    });
+    return w;
 }
 
 /// Creates a top-level window on `conn`, which it takes ownership of
@@ -416,6 +442,10 @@ pub fn close(w: *Window) void {
     w.clipboard.deinit(c);
     w.text_input.deinit(c, w.keys.gpa);
     if (w.cursor_device != 0) c.request(w.cursor_device, op.cursor_shape_device_destroy, .{}) catch {};
+    if (w.cursor_buffer != 0) c.request(w.cursor_buffer, op.buffer_destroy, .{}) catch {};
+    if (w.cursor_surface != 0) c.request(w.cursor_surface, op.surface_destroy, .{}) catch {};
+    w.dropCursorImages();
+    w.keys.gpa.free(w.cursor_env_mem);
     if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
     if (w.keyboard != 0 and w.seat_bound >= 3) c.request(w.keyboard, op.keyboard_release, .{}) catch {};
@@ -467,10 +497,10 @@ fn pixelSize(w: *const Window, logical: i32) i32 {
 }
 
 /// Shows `c` while the pointer is over the window (now, if it is, and on
-/// every enter after). Without cursor-shape-v1 the compositor keeps
-/// whatever cursor it had.
-// ponytail: no fallback without cursor-shape-v1 (themed XCursor files
-// drawn onto a cursor surface); the compositor's cursor stays.
+/// every enter after). Without cursor-shape-v1 it's drawn from the
+/// cursor theme (`setCursorEnv`) on a cursor surface; with no theme
+/// file for it, the compositor keeps whatever cursor it had.
+// ponytail: an animated cursor (wait, progress) shows its first frame.
 pub fn setCursor(w: *Window, c: Cursor) Error!void {
     w.cursor = c;
     try w.applyCursor();
@@ -563,14 +593,107 @@ pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void 
     try w.conn.request(w.toplevel, op.toplevel_set_app_id, .{id});
 }
 
-/// Sends the wanted cursor, if the pointer is inside and the compositor
-/// takes shapes. Shapes newer than the bound version become `default`.
+/// Says where the cursor theme is, for compositors without
+/// cursor-shape-v1 (`openFromEnv` passes the environment's); the
+/// strings are copied. Images already loaded are dropped.
+pub fn setCursorEnv(w: *Window, env: xcursor.Env) error{OutOfMemory}!void {
+    const gpa = w.keys.gpa;
+    const fields = .{ "theme", "size", "path", "home", "xdg_data_home", "xdg_data_dirs" };
+    var len: usize = 0;
+    inline for (fields) |name| if (@field(env, name)) |v| {
+        len += v.len;
+    };
+    const mem = try gpa.alloc(u8, len);
+    var copy: xcursor.Env = .{};
+    var at: usize = 0;
+    inline for (fields) |name| if (@field(env, name)) |v| {
+        @memcpy(mem[at..][0..v.len], v);
+        @field(copy, name) = mem[at..][0..v.len];
+        at += v.len;
+    };
+    gpa.free(w.cursor_env_mem);
+    w.cursor_env_mem = mem;
+    w.cursor_env = copy;
+    w.dropCursorImages();
+    w.cursor_sent = 0;
+}
+
+fn dropCursorImages(w: *Window) void {
+    for (&w.cursor_images.values) |*slot| {
+        if (slot.* == .image) slot.image.deinit(w.keys.gpa);
+        slot.* = .untried;
+    }
+}
+
+/// Sends the wanted cursor, if the pointer is inside: a shape when the
+/// compositor takes them (shapes newer than the bound version become
+/// `default`), else the theme's image.
 fn applyCursor(w: *Window) Error!void {
-    if (w.cursor_device == 0 or !w.pointer_inside) return;
+    if (!w.pointer_inside) return;
+    if (w.cursor_device == 0) return w.applyThemedCursor();
     const v2_shapes = @backingInt(Cursor.dnd_ask);
     const shape: Cursor = if (@backingInt(w.cursor) >= v2_shapes and w.cursor_shape_bound < 2) .default else w.cursor;
     if (@backingInt(shape) == w.cursor_sent) return;
     try w.conn.request(w.cursor_device, op.cursor_shape_device_set_shape, .{ w.enter_serial, @backingInt(shape) });
+    w.cursor_sent = @backingInt(shape);
+}
+
+/// The theme's image of the wanted cursor on the cursor surface, made
+/// the pointer's (`wl_pointer.set_cursor`). Sized for the window's scale
+/// (rounded up), drawn at that buffer scale when it divides evenly.
+fn applyThemedCursor(w: *Window) Error!void {
+    if (w.pointer == 0) return;
+    const scale = @max(1, (w.scale120 + 119) / 120);
+    if (scale != w.cursor_scale) {
+        w.dropCursorImages();
+        w.cursor_scale = scale;
+        w.cursor_sent = 0;
+    }
+    const shape = w.cursor;
+    if (@backingInt(shape) == w.cursor_sent) return;
+    const slot = w.cursor_images.getPtr(shape);
+    if (slot.* == .untried) {
+        const px = xcursor.size(w.cursor_env) * scale;
+        slot.* = if (try xcursor.load(w.keys.gpa, w.cursor_env, shape, px)) |l| .{ .image = l } else .missing;
+        if (slot.* == .missing) log.info("no themed cursor for {t}: the compositor's stays", .{shape});
+    }
+    const im = switch (slot.*) {
+        .image => |*l| l,
+        else => return,
+    };
+    const c = &w.conn;
+    if (w.cursor_surface == 0) {
+        w.cursor_surface = try c.newObject(.wl_surface);
+        try c.request(w.compositor, op.compositor_create_surface, .{w.cursor_surface});
+    }
+    // The pixels in a memfd of their own, a pool just for this buffer.
+    const width: i32 = @intCast(im.width);
+    const height: i32 = @intCast(im.height);
+    const pool_id = try c.newObject(.wl_shm_pool);
+    const buffer = try c.newObject(.wl_buffer);
+    const fd: linux.fd_t = @intCast(try sys(linux.memfd_create("z-ui-cursor", linux.MFD.CLOEXEC)));
+    defer _ = linux.close(fd);
+    var done: usize = 0;
+    while (done < im.pixels.len) {
+        const n = linux.write(fd, im.pixels[done..].ptr, im.pixels.len - done);
+        switch (linux.errno(n)) {
+            .SUCCESS => done += n,
+            .INTR => {},
+            else => return error.SystemResources,
+        }
+    }
+    try c.request(w.shm, op.shm_create_pool, .{ pool_id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(im.pixels.len)) });
+    try c.request(pool_id, op.shm_pool_create_buffer, .{ buffer, @as(i32, 0), width, height, width * 4, @as(u32, 0) });
+    try c.request(pool_id, op.shm_pool_destroy, .{});
+    // A buffer scale must divide the buffer's size.
+    const bs: u32 = if (im.width % scale == 0 and im.height % scale == 0) scale else 1;
+    if (w.compositor_bound >= 3) try c.request(w.cursor_surface, op.surface_set_buffer_scale, .{@as(i32, @intCast(bs))});
+    try c.request(w.cursor_surface, op.surface_attach, .{ buffer, @as(i32, 0), @as(i32, 0) });
+    try c.request(w.cursor_surface, op.surface_damage, .{ @as(i32, 0), @as(i32, 0), width, height });
+    try c.request(w.cursor_surface, op.surface_commit, .{});
+    if (w.cursor_buffer != 0) try c.request(w.cursor_buffer, op.buffer_destroy, .{});
+    w.cursor_buffer = buffer;
+    try c.request(w.pointer, op.pointer_set_cursor, .{ w.enter_serial, w.cursor_surface, @as(i32, @intCast(im.xhot / bs)), @as(i32, @intCast(im.yhot / bs)) });
     w.cursor_sent = @backingInt(shape);
 }
 
@@ -1010,12 +1133,14 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
         w.scale120 = clampScale(try r.uint());
         w.noteSize();
+        try w.applyCursor(); // a themed cursor at the new size
     } else if (obj == w.surface and opcode == op.surface_preferred_buffer_scale) {
         // Integer fallback; fractional scale wins when available. The
         // event is v6; from an older wl_compositor, and with no
         // set_buffer_scale (v3) to answer it, it is ignored.
         if (w.fractional == 0 and w.compositor_bound >= 6) w.scale120 = clampScale(@as(u64, @intCast(@max(1, try r.int()))) * 120);
         w.noteSize();
+        try w.applyCursor();
     } else if (obj == w.frame_callback and opcode == op.callback_done) {
         w.frame_callback = 0;
     } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
@@ -2007,15 +2132,78 @@ test "losing the pointer destroys its shape device first" {
     try testing.expect(destroyed < released);
 }
 
-test "without cursor-shape-v1 setting a cursor is a no-op" {
+test "without cursor-shape-v1 nor a cursor theme, setting a cursor sends nothing" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
     var w = try openWithPointer(&f);
+    try w.setCursorEnv(.{ .path = "/nonexistent" });
     try testing.expectEqual(0, w.cursor_device);
     try f.server.request(w.pointer, 0, .{ @as(u32, 5), w.surface, fx(1), fx(1) }); // enter
     try expectEvents(&w, &.{.{ .pointer_enter = .{ .x = 1, .y = 1 } }});
     try w.setCursor(.text);
+    const pointer = w.pointer;
     w.close();
     f.join();
+    try testing.expectEqual(null, f.find(0, pointer, 0)); // no wl_pointer.set_cursor
+}
+
+/// An XCursor file of one `w`×`h` image with its hotspot.
+fn cursorFile(w: u32, h: u32, xhot: u32, yhot: u32) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    try out.appendSlice(testing.allocator, "Xcur");
+    for ([_]u32{ 16, 0x10000, 1, 0xfffd0002, 24, 28, 36, 0xfffd0002, 24, 1, w, h, xhot, yhot, 0 }) |v| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        try out.appendSlice(testing.allocator, &b);
+    }
+    try out.appendNTimes(testing.allocator, 0xff, 4 * w * h);
+    return out.toOwnedSlice(testing.allocator);
+}
+
+test "without cursor-shape-v1 the theme's cursor goes on a cursor surface: set on enter and when it changes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "icons/t/cursors");
+    const def = try cursorFile(3, 3, 1, 1);
+    defer testing.allocator.free(def);
+    const text = try cursorFile(2, 4, 0, 2);
+    defer testing.allocator.free(text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "icons/t/cursors/left_ptr", .data = def });
+    try tmp.dir.writeFile(io, .{ .sub_path = "icons/t/cursors/xterm", .data = text });
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/icons", .{tmp.sub_path});
+
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    var w = try openWithPointer(&f);
+    try w.setCursorEnv(.{ .theme = "t", .path = path });
+    try f.server.request(w.pointer, 0, .{ @as(u32, 5), w.surface, fx(1), fx(1) }); // enter
+    try expectEvents(&w, &.{.{ .pointer_enter = .{ .x = 1, .y = 1 } }});
+    try w.setCursor(.text);
+    try w.setCursor(.text); // unchanged: nothing sent
+    const pointer = w.pointer;
+    const surface = w.cursor_surface;
+    try testing.expect(surface != 0);
+    w.close();
+    f.join();
+    // wl_pointer.set_cursor(serial, surface, hotspot x, y): the default
+    // on enter, then text.
+    const first = f.find(0, pointer, 0).?;
+    var r = try f.logged(first, pointer, 0);
+    try testing.expectEqual(5, try r.uint());
+    try testing.expectEqual(surface, try r.uint());
+    try testing.expectEqual(1, try r.int());
+    try testing.expectEqual(1, try r.int());
+    const second = f.find(first + 1, pointer, 0).?;
+    r = try f.logged(second, pointer, 0);
+    try testing.expectEqual(5, try r.uint());
+    try testing.expectEqual(surface, try r.uint());
+    try testing.expectEqual(0, try r.int());
+    try testing.expectEqual(2, try r.int());
+    try testing.expectEqual(null, f.find(second + 1, pointer, 0));
+    // The surface got buffers and commits (wl_surface.attach, commit).
+    try testing.expect(f.find(0, surface, 1) != null);
+    try testing.expect(f.find(0, surface, 6) != null);
 }
 
 fn openWithKeyboard(f: *Fake) !Window {
