@@ -29,11 +29,11 @@
 //!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/textbox/ (a textbox,
 //! multiline).
-// ponytail: lays the whole text out each frame it changes (shaping is
-// cached per line text): fine for messages and notes, not megabytes
-// (swala's rope). Arrows move in logical order, as the text field's.
-// A caret at a wrapped line's end shows at the next line's start (no
-// caret affinity). No double-click word selection or Shift+click.
+// ponytail: wraps the whole text every frame (shaping is cached per
+// text, so only an edit reshapes): fine for messages and notes, not
+// megabytes (swala's rope); a layout kept across frames when an app
+// needs more. Arrows move in logical order, as the text field's. No
+// double-click word selection or Shift+click.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -83,6 +83,9 @@ const State = struct {
     anchor: usize = 0,
     /// The x Up and Down aim for: where the caret was when they began.
     goal_x: ?f32 = null,
+    /// The caret is at the end of a wrapped line, not at the start of the
+    /// next (the same byte): after End, or a click past a line's end.
+    upstream: bool = false,
     scroll: Scroll = .{},
     preedit: Event.Preedit = .{},
     paste_pending: bool = false,
@@ -105,6 +108,10 @@ const Line = struct {
     run: *const text_run.Run,
 };
 
+/// A caret place: the byte, and whether it ends the line above (a wrap
+/// point, `State.upstream`).
+const Place = struct { at: usize, up: bool = false };
+
 const Layout = struct {
     lines: []const Line,
     line_h: f32,
@@ -118,41 +125,45 @@ const Layout = struct {
         return l.line_h * @as(f32, @floatFromInt(l.lines.len));
     }
 
-    /// The line holding byte `at`: a wrap point is the next line's.
-    fn lineOf(l: Layout, at: usize) usize {
+    /// The line holding the caret at `p`: a wrap point is the next
+    /// line's, unless the caret ends the line above.
+    fn lineOf(l: Layout, p: Place) usize {
         var k: usize = 0;
-        while (k + 1 < l.lines.len and l.lines[k + 1].start <= at) k += 1;
+        while (k + 1 < l.lines.len and l.lines[k + 1].start <= p.at) k += 1;
+        if (p.up and k > 0 and l.lines[k - 1].soft and l.lines[k - 1].end == p.at) k -= 1;
         return k;
     }
 
-    /// The last place the caret can be on line `k`: before a newline,
-    /// before the spaces a wrap leaves (or the last cluster of a cut
-    /// word), the text's end.
-    fn lastOf(l: Layout, text: []const u8, k: usize) usize {
+    /// The last place the caret can be on line `k`: before a newline or
+    /// the spaces a wrap leaves; at the wrap point, ending this line,
+    /// when there are none (a break after a hyphen, a cut word); the
+    /// text's end.
+    fn lastOf(l: Layout, text: []const u8, k: usize) Place {
         const ln = l.lines[k];
-        if (!ln.soft) return ln.end;
+        if (!ln.soft) return .{ .at = ln.end };
         var e = ln.end;
         while (e > ln.start and text[e - 1] == ' ') e -= 1;
-        return if (e < ln.end) e else @max(ln.start, edit.prevCluster(text, ln.end));
+        return if (e < ln.end) .{ .at = e } else .{ .at = ln.end, .up = true };
     }
 
-    /// Where the caret before byte `at` is, from the text's top left.
-    fn caretOf(l: Layout, text: []const u8, at: usize) struct { x: f32, k: usize } {
-        const k = l.lineOf(at);
+    /// Where the caret at `p` is, from the text's top left.
+    fn caretOf(l: Layout, text: []const u8, p: Place) struct { x: f32, k: usize } {
+        const k = l.lineOf(p);
         const ln = l.lines[k];
-        const in = @min(at -| ln.start, ln.end - ln.start);
+        const in = @min(p.at -| ln.start, ln.end - ln.start);
         return .{ .x = ln.x + hit.caretX(ln.run, text[ln.start..ln.end], in), .k = k };
     }
 
     /// The caret nearest `x` on line `k`.
-    fn onLine(l: Layout, text: []const u8, k: usize, x: f32) usize {
+    fn onLine(l: Layout, text: []const u8, k: usize, x: f32) Place {
         const ln = l.lines[k];
         const at = ln.start + hit.hit(ln.run, text[ln.start..ln.end], x - ln.x).at;
-        return @min(at, l.lastOf(text, k));
+        const last = l.lastOf(text, k);
+        return if (at >= last.at) last else .{ .at = at };
     }
 
     /// The caret nearest the point (`x`, `y`) from the text's top left.
-    fn pointed(l: Layout, text: []const u8, x: f32, y: f32) usize {
+    fn pointed(l: Layout, text: []const u8, x: f32, y: f32) Place {
         const n: f32 = @floatFromInt(l.lines.len);
         const k: usize = @intFromFloat(std.math.clamp(@floor(y / l.line_h), 0, n - 1));
         return l.onLine(text, k, x);
@@ -169,11 +180,14 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout 
     var wrapped: std.ArrayList(wrap.Line) = .empty;
     try wrap.wrap(f.arena, try f.textRun(f.faces, text, size, null), text, width, &wrapped);
     const lines = try f.arena.alloc(Line, wrapped.items.len);
+    // Each paragraph's direction, found once at its first line.
+    var dir: bidi.Direction = .ltr;
+    var para_starts = true;
     for (wrapped.items, lines, 0..) |w, *ln, k| {
         const nl = w.end > w.start and text[w.end - 1] == '\n';
         const end = if (nl) w.end - 1 else w.end;
-        const para = if (std.mem.lastIndexOfScalar(u8, text[0..w.start], '\n')) |i| i + 1 else 0;
-        const dir = bidi.paragraphDirection(text[para..]);
+        if (para_starts) dir = bidi.paragraphDirection(text[w.start..]);
+        para_starts = nl;
         const r = try f.textRun(f.faces, text[w.start..end], size, dir);
         ln.* = .{
             .start = w.start,
@@ -216,15 +230,12 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         .pointer_button => |b| if (b.button == .left) {
             const on_area = if (f.targets.len == f.events.len) f.targets[n] == id and id != .none else i.pressed;
             if (b.pressed and on_area) {
-                st.caret = try ed.pointAt(inner, b.x, b.y);
-                st.anchor = st.caret;
+                ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
                 st.dragging = true;
-                ed.moved();
             } else if (!b.pressed) st.dragging = false;
         },
         .pointer_motion => |m| if (st.dragging) {
-            st.caret = try ed.pointAt(inner, m.x, m.y);
-            ed.follow = true;
+            ed.moveTo(try ed.pointAt(inner, m.x, m.y), true);
         },
         .pointer_leave => st.dragging = false,
         else => if (!opts.disabled and common.sentTo(f, n, id, i)) switch (e) {
@@ -233,8 +244,9 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
             },
             .preedit => |p| if (!opts.read_only) {
                 st.preedit = p;
+                ed.follow = true;
             },
-            .paste => if (st.paste_pending) {
+            .paste => if (st.paste_pending and !opts.read_only) {
                 st.paste_pending = false;
                 if (try f.paste()) |s| {
                     if (try ed.insert(s)) ed.result.changed = true;
@@ -245,7 +257,7 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         },
     };
     if (!i.active) st.dragging = false;
-    if (!i.focused) {
+    if (!i.focused or opts.read_only) {
         st.preedit = .{};
         st.paste_pending = false;
     }
@@ -285,7 +297,7 @@ const Editor = struct {
     }
 
     /// The caret nearest a point on screen.
-    fn pointAt(ed: *Editor, inner: Rect, x: f32, y: f32) error{OutOfMemory}!usize {
+    fn pointAt(ed: *Editor, inner: Rect, x: f32, y: f32) error{OutOfMemory}!Place {
         const s = ed.st.scroll;
         return (try ed.lines()).pointed(ed.text.items, x - inner.x + @as(f32, @floatCast(s.x)), y - inner.y + @as(f32, @floatCast(s.y)));
     }
@@ -297,8 +309,13 @@ const Editor = struct {
     }
 
     fn move(ed: *Editor, to: usize, extend: bool) void {
-        ed.st.caret = to;
-        if (!extend) ed.st.anchor = to;
+        ed.moveTo(.{ .at = to }, extend);
+    }
+
+    fn moveTo(ed: *Editor, p: Place, extend: bool) void {
+        ed.st.caret = p.at;
+        ed.st.upstream = p.up;
+        if (!extend) ed.st.anchor = p.at;
         ed.moved();
     }
 
@@ -310,12 +327,12 @@ const Editor = struct {
     fn vertical(ed: *Editor, by: isize, extend: bool) error{OutOfMemory}!void {
         const l = try ed.lines();
         const t = ed.text.items;
-        const c = l.caretOf(t, ed.st.caret);
+        const c = l.caretOf(t, .{ .at = ed.st.caret, .up = ed.st.upstream });
         const goal = ed.st.goal_x orelse c.x;
         const k: isize = @as(isize, @intCast(c.k)) + by;
         const last: isize = @intCast(l.lines.len - 1);
-        const to = if (k < 0) 0 else if (k > last) t.len else l.onLine(t, @intCast(k), goal);
-        ed.move(to, extend);
+        const to: Place = if (k < 0) .{ .at = 0 } else if (k > last) .{ .at = t.len } else l.onLine(t, @intCast(k), goal);
+        ed.moveTo(to, extend);
         ed.st.goal_x = goal;
     }
 
@@ -354,14 +371,15 @@ const Editor = struct {
                 try ed.vertical(by, m.shift);
             },
             .home, .end => {
-                const to = if (m.ctrl) (if (k.key == .home) 0 else t.len) else blk: {
+                const to: Place = if (m.ctrl) .{ .at = if (k.key == .home) 0 else t.len } else blk: {
                     const l = try ed.lines();
-                    const line = l.lineOf(st.caret);
-                    break :blk if (k.key == .home) l.lines[line].start else l.lastOf(t, line);
+                    const line = l.lineOf(.{ .at = st.caret, .up = st.upstream });
+                    break :blk if (k.key == .home) .{ .at = l.lines[line].start } else l.lastOf(t, line);
                 };
-                ed.move(to, m.shift);
+                ed.moveTo(to, m.shift);
             },
             .backspace, .delete => if (editable) {
+                const before: edit.TextHistory.Caret = .{ .caret = st.caret, .anchor = st.anchor };
                 if (!has_sel) {
                     const back = k.key == .backspace;
                     st.anchor = if (back)
@@ -369,7 +387,7 @@ const Editor = struct {
                     else
                         (if (m.ctrl) edit.wordRight(t, st.caret) else edit.nextCluster(t, st.caret));
                 }
-                if (try ed.replace("")) ed.result.changed = true;
+                if (try ed.replaceFrom("", before)) ed.result.changed = true;
             },
             .enter => if (m.ctrl) {
                 ed.result.submitted = true;
@@ -377,8 +395,8 @@ const Editor = struct {
                 ed.result.changed = true;
             },
             .a => if (m.ctrl) {
-                st.anchor = 0;
-                st.caret = t.len;
+                ed.move(0, false);
+                ed.move(t.len, true);
             },
             .c => if (m.ctrl and has_sel) {
                 _ = try ed.f.copy(ed.selected());
@@ -410,13 +428,22 @@ const Editor = struct {
     /// Puts `s` over the selection, noting it in the history; true when
     /// the text changed.
     fn replace(ed: *Editor, s: []const u8) error{OutOfMemory}!bool {
+        return ed.replaceFrom(s, .{ .caret = ed.st.caret, .anchor = ed.st.anchor });
+    }
+
+    /// `replace`, the caret before it being `before` for undo (a
+    /// Backspace's, before it selected what it deletes).
+    fn replaceFrom(ed: *Editor, s: []const u8, before: edit.TextHistory.Caret) error{OutOfMemory}!bool {
         const lo = @min(ed.st.caret, ed.st.anchor);
         const hi = @max(ed.st.caret, ed.st.anchor);
         if (lo == hi and s.len == 0) return false;
-        if (ed.opts.history) |h| try h.record(lo, ed.text.items[lo..hi], s, .{ .caret = ed.st.caret, .anchor = ed.st.anchor });
-        try ed.text.replaceRange(ed.gpa, lo, hi - lo, s);
+        // Room first: the history never notes an edit the text didn't get.
+        try ed.text.ensureUnusedCapacity(ed.gpa, s.len -| (hi - lo));
+        if (ed.opts.history) |h| try h.record(lo, ed.text.items[lo..hi], s, before);
+        ed.text.replaceRangeAssumeCapacity(lo, hi - lo, s);
         ed.st.caret = lo + s.len;
         ed.st.anchor = ed.st.caret;
+        ed.st.upstream = false;
         ed.lay = null;
         ed.follow = true;
         return true;
@@ -468,10 +495,10 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         .bar = barWidth(f),
     };
     try st.scroll.update(f, scroll_id, bounds);
-    const cp = l.caretOf(shown, caret_at);
+    const cp = l.caretOf(shown, .{ .at = caret_at, .up = st.upstream and pre.len == 0 });
     const cy: f64 = l.lines[cp.k].y;
     const cy32: f32 = l.lines[cp.k].y;
-    if (ed.follow or pre.len > 0) {
+    if (ed.follow) {
         if (cy < st.scroll.y) st.scroll.y = cy;
         if (cy + l.line_h > st.scroll.y + inner.h) st.scroll.y = cy + l.line_h - inner.h;
         st.scroll.y = @max(0, st.scroll.y);
@@ -793,4 +820,84 @@ test "a right-to-left line starts at the area's right edge" {
     const inner = innerOf(&a.f, box);
     try testing.expect(l.lines[0].x > 0);
     try testing.expectApproxEqAbs(inner.w, l.lines[0].x + l.lines[0].run.width, 0.5);
+}
+
+test "End on a line wrapped after a hyphen goes after it, and the caret stays on that line" {
+    var a: Area = undefined;
+    try a.init("xxxxxxxxxxxxxxx-yyyyyyyyyyyyyyyyyyyy");
+    defer a.deinit();
+    const l = try a.lines();
+    try testing.expect(l.lines[0].soft);
+    try testing.expectEqual('-', a.text.items[l.lines[0].end - 1]);
+    try a.key(.end);
+    try testing.expectEqual(l.lines[0].end, a.caret());
+    const inner = innerOf(&a.f, box);
+    try testing.expect(a.f.text_area.?.y < inner.y + l.line_h); // drawn on the first line
+    try a.typed("z");
+    try testing.expectEqualStrings("xxxxxxxxxxxxxxx-z", a.text.items[0..17]);
+}
+
+test "a paste that comes after the area turned read-only doesn't go in" {
+    var a: Area = undefined;
+    try a.init("ab");
+    defer a.deinit();
+    a.clip.pending = true;
+    try a.keyWith(.v, .{ .ctrl = true });
+    a.opts.read_only = true;
+    a.clip.pending = false;
+    try a.clip.text.appendSlice(testing.allocator, "late");
+    a.t.ui.addEvent(.paste);
+    try a.frame();
+    try testing.expectEqualStrings("ab", a.text.items);
+}
+
+test "undoing a Backspace puts the caret back, with nothing selected" {
+    var a: Area = undefined;
+    try a.init("abc");
+    defer a.deinit();
+    try a.keyWith(.end, .{ .ctrl = true });
+    try a.key(.backspace);
+    try a.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("abc", a.text.items);
+    try testing.expectEqual(3, a.caret());
+    try testing.expectEqual(3, a.st().anchor);
+}
+
+test "Ctrl+A shows the caret at the text's end" {
+    var a: Area = undefined;
+    try a.init("");
+    defer a.deinit();
+    for (0..30) |_| try a.text.appendSlice(testing.allocator, "line\n");
+    try a.frame();
+    try a.keyWith(.a, .{ .ctrl = true });
+    try testing.expect(a.st().scroll.y > 0);
+}
+
+test "the wheel scrolls while an input method composes" {
+    var a: Area = undefined;
+    try a.init("");
+    defer a.deinit();
+    for (0..30) |_| try a.text.appendSlice(testing.allocator, "line\n");
+    try a.frame();
+    a.t.ui.addEvent(.{ .preedit = .init("ka", null) });
+    try a.frame();
+    const view = innerOf(&a.f, box);
+    a.t.ui.addEvent(.{ .pointer_motion = .{ .x = view.x + 5, .y = view.y + 5 } });
+    a.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 45, .steps_y = 3, .source = .wheel } });
+    try a.frame();
+    try testing.expect(a.st().scroll.y > 0);
+}
+
+test "an edit that runs out of memory leaves the text and its history as they were" {
+    var a: Area = undefined;
+    try a.init("ab");
+    defer a.deinit();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    a.text.clearAndFree(testing.allocator);
+    try a.text.ensureTotalCapacityPrecise(testing.allocator, 2);
+    a.text.appendSliceAssumeCapacity("ab");
+    var ed: Editor = .{ .f = &a.f, .gpa = failing.allocator(), .text = &a.text, .st = a.st(), .opts = .{ .history = &a.history }, .width = 100, .view_h = 100 };
+    try testing.expectError(error.OutOfMemory, ed.insert("cdefgh"));
+    try testing.expectEqualStrings("ab", a.text.items);
+    try testing.expectEqual(0, a.history.edits.items.len);
 }

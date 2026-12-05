@@ -21,21 +21,24 @@ pub const Breaks = enum {
     lines,
 };
 
-/// `s` without control characters: line breaks as `breaks` says, a
-/// lone "\r" (Enter typed as text, which the Enter key handles) and the
+/// `s` without control characters: line breaks as `breaks` says (a
+/// lone "\r", an old Mac line end, is one with `.lines`; with `.spaces`
+/// it is Enter typed as text, which the Enter key handles: dropped), the
 /// rest dropped.
 pub fn clean(arena: std.mem.Allocator, s: []const u8, breaks: Breaks) error{OutOfMemory}![]u8 {
     const out = try arena.alloc(u8, s.len);
     var n: usize = 0;
-    for (s) |b| {
+    for (s, 0..) |b, k| {
         const keep: ?u8 = switch (b) {
             '\n' => if (breaks == .lines) '\n' else ' ',
             '\t' => ' ',
-            0...8, 0x0b...0x1f, 0x7f => null, // "\r" too: before a "\n", that one counts
+            // Before a "\n", that one counts.
+            '\r' => if (breaks == .lines and (k + 1 == s.len or s[k + 1] != '\n')) '\n' else null,
+            0...8, 0x0b...0x0c, 0x0e...0x1f, 0x7f => null,
             else => b,
         };
-        if (keep) |k| {
-            out[n] = k;
+        if (keep) |kept| {
+            out[n] = kept;
             n += 1;
         }
     }
@@ -74,10 +77,12 @@ pub const TextHistory = struct {
         before: Caret,
     };
 
+    /// An empty history growing with `gpa`.
     pub fn init(gpa: std.mem.Allocator) TextHistory {
         return .{ .gpa = gpa };
     }
 
+    /// Frees the edits.
     pub fn deinit(h: *TextHistory) void {
         h.edits.deinit(h.gpa);
         h.bytes.deinit(h.gpa);
@@ -277,5 +282,8 @@ test "clean keeps or flattens line breaks" {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings("a b c d", try clean(a, "a\r\nb\tc\nd\r", .spaces));
-    try testing.expectEqualStrings("a\nb c\nd", try clean(a, "a\r\nb\tc\nd\r", .lines));
+    try testing.expectEqualStrings("a\nb c\nd\n", try clean(a, "a\r\nb\tc\nd\r", .lines));
+    // Old Mac line ends: a lone "\r" is a line break in text that keeps them.
+    try testing.expectEqualStrings("a\nb", try clean(a, "a\rb", .lines));
+    try testing.expectEqualStrings("ab", try clean(a, "a\rb", .spaces));
 }
