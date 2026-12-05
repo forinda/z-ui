@@ -1,23 +1,25 @@
 # Releasing zui
 
-Releases are made from the commits: each pull request's title is its line in the changelog. Nobody writes
-release notes by hand.
+Releases are made from what was merged: each pull request is a line in the changelog, its change file's text
+(`.changes/<name>.md`, see `.changes/README.md`) or else its title. Nobody edits `CHANGELOG.md` or writes release
+notes by hand.
 
 ## How a release happens
 
 1. **Merging to main.** Every push to main (a merged pull request, mostly) runs `.github/workflows/release.yml`. That runs
-   `tools/release.sh propose`, which reads the titles of the pull requests merged since the last `v*` tag
-   (`tools/changelog.zig next`). If any of them matter to app authors (`feat`, `fix`, `refactor`, `perf`, a `!`, or
-   a title that isn't a conventional commit), it keeps one pull request open from `release/next`, titled
-   `chore(release): vX.Y.Z`. That pull request:
+   `tools/release.sh propose`, which reads the pull requests merged since the last `v*` tag: their titles and the
+   change files each added (`tools/changelog.zig next`). If any of them matter to app authors (`feat`, `fix`,
+   `refactor`, `perf`, a `!`, a title that isn't a conventional commit, or a change file), it keeps one pull request
+   open from `release/next`, titled `chore(release): vX.Y.Z`. That pull request:
    - sets `.version` in `build.zig.zon` to the next version (a breaking change bumps the minor version before 1.0,
      the major after; a feature the minor; anything else the patch);
-   - puts that version's section in `CHANGELOG.md`, under `[Unreleased]`, with the links updated.
+   - puts that version's section in `CHANGELOG.md`, under `[Unreleased]`, with the links updated;
+   - deletes the change files it used.
 
    It is rewritten (force-pushed) on every push to main, so it always covers everything merged since the last
    release, and edits to its branch or description don't last.
-2. **Reading it.** Each line comes from a pull request title, so fix a wrong line by fixing that title on GitHub,
-   then let the next push to main rewrite the release pull request. A note about the whole release goes under
+2. **Reading it.** Each line comes from a change file or a pull request title, so fix a wrong line there (the file on
+   main, the title on GitHub), then let the next push to main rewrite the release pull request. A note about the whole release goes under
    `## [Unreleased]` on main; it ends up at the top of the section. Titles go in as plain text: an `@name` mentions
    nobody, and links and HTML are escaped.
 3. **Merging it.** On that push, `tools/release.sh publish` sees a version in `build.zig.zon` with no release. It
@@ -32,6 +34,13 @@ release notes by hand.
    website if it names the version (the guide's install line, the Features page), and close the milestone.
 
 A tag is never moved once pushed: a fix ships as the next patch version.
+
+## Change files
+
+A pull request titled as a breaking change (`!` before the colon) must add a change file saying what apps write
+instead: `.github/workflows/changes.yml` runs `tools/release.sh check-pr` on every pull request, and again when its
+title is edited. For anything else a change file is optional, for when the title isn't enough. The title still decides
+the section and the version bump; the file only gives the text.
 
 ## Setup and limits
 

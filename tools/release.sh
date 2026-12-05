@@ -10,7 +10,11 @@
 #                              if it has no tag yet (a release PR merged)
 #   tools/release.sh propose   open or update the release PR: the next
 #                              version and its changelog section, from the
-#                              pull requests merged since the last tag
+#                              pull requests merged since the last tag and
+#                              their change files (.changes/*.md)
+#   tools/release.sh check-pr  a pull request titled as a breaking change
+#                              (PR_TITLE) brings a change file since
+#                              BASE_SHA (.github/workflows/changes.yml)
 #
 # RELEASE_DRY_RUN=1 prints what would be pushed or published instead;
 # outside CI (CI=true), that's the only way it runs.
@@ -67,17 +71,53 @@ publish() {
     run gh release create "$tag" --verify-tag --title "zui $tag" --notes-file "$notes"
 }
 
+# The change files a commit added (.changes/*.md but the README), into
+# $scratch/added.
+changes_added() {
+    git diff --name-only --diff-filter=A "$1" "$2" -- .changes/ >"$scratch/diff"
+    grep -E '^\.changes/[^/]+\.md$' "$scratch/diff" | grep -v '^\.changes/README\.md$' >"$scratch/added" || true
+}
+
+# The log tools/changelog.zig reads: each commit on main's first-parent
+# line since $last, with the change files it added; the files that are
+# still there go into $scratch/files, for the release commit to remove.
+# Each step writes a file first: a failing git command stops the script
+# instead of reading as nothing to release.
+build_log() {
+    git rev-list --first-parent "$last..HEAD" >"$scratch/commits"
+    : >"$scratch/log"
+    : >"$scratch/files"
+    while read -r c; do
+        git log -1 --format='%s%x1f%b%x1f' "$c" >>"$scratch/log"
+        changes_added "$c^1" "$c"
+        while read -r f; do
+            # The file as main has it now (fixed after its pull request), or
+            # as it came if it's gone since.
+            if git cat-file -e "HEAD:$f" 2>/dev/null; then
+                git show "HEAD:$f" >>"$scratch/log"
+                echo "$f" >>"$scratch/files"
+            else
+                git show "$c:$f" >>"$scratch/log"
+            fi
+            printf '\035' >>"$scratch/log"
+        done <"$scratch/added"
+        printf '\036\n' >>"$scratch/log"
+    done <"$scratch/commits"
+}
+
 propose() {
     last=$(git describe --tags --abbrev=0 --match 'v*')
-    # The log first, in a file: a failing git log stops here instead of
-    # reading as nothing to release.
-    git log --first-parent --format='%s%x1f%b%x1e' "$last..HEAD" >"$scratch/log"
+    build_log
     # The release commit is made in a worktree of its own, on top of
     # HEAD: the checkout it runs in stays as it was.
     tree="$scratch/tree"
     git worktree add -q --detach "$tree" HEAD
     cd "$tree"
     version=$(zig run "$root/tools/changelog.zig" -- next "$(date -u +%F)" <"$scratch/log")
+    # The change files are in the changelog now.
+    if [ -n "$version" ]; then
+        while read -r f; do git rm -q -- "$f"; done <"$scratch/files"
+    fi
     open=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')
     if [ -z "$version" ]; then
         echo "nothing to release since $last"
@@ -88,7 +128,7 @@ propose() {
     {
         echo "Merging this releases **zui v$version**: the release workflow tags \`v$version\` and publishes the GitHub release with these notes."
         echo
-        echo "This pull request is rewritten on every push to main, from the titles of the pull requests merged since $last: edits to this branch or this description don't last. Fix a line by fixing that pull request's title; a note on the whole release goes under \`## [Unreleased]\` on main. A breaking change needs \`!\` in its title."
+        echo "This pull request is rewritten on every push to main, from the pull requests merged since $last: edits to this branch or this description don't last. A line is a pull request's change file (\`.changes/*.md\`) or else its title: fix it there, on main or on GitHub. A note on the whole release goes under \`## [Unreleased]\` on main."
         echo
         echo "---"
         echo
@@ -105,11 +145,28 @@ propose() {
     fi
 }
 
+check_pr() {
+    answer=$(zig run tools/changelog.zig -- breaking "$PR_TITLE")
+    if [ "$answer" != breaking ]; then
+        echo "not a breaking change: a change file is optional"
+        return
+    fi
+    changes_added "$BASE_SHA" HEAD
+    if [ -s "$scratch/added" ]; then
+        echo "breaking change, with $(wc -l <"$scratch/added") change file(s)"
+        return
+    fi
+    echo "This pull request is titled as a breaking change (a ! before the colon), so it needs a change file:" >&2
+    echo "add .changes/<name>.md saying what changed and what apps write instead (.changes/README.md)." >&2
+    exit 1
+}
+
 case "${1:-}" in
 publish) publish ;;
 propose) propose ;;
+check-pr) check_pr ;;
 *)
-    echo "usage: tools/release.sh publish|propose" >&2
+    echo "usage: tools/release.sh publish|propose|check-pr" >&2
     exit 2
     ;;
 esac

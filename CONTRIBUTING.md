@@ -57,8 +57,10 @@ zig fmt src tools examples test build.zig
    **Its title is its line in the changelog** (`tools/changelog.zig` reads it when the next release is made). Write
    it as a conventional commit, for app authors: `feat(widgets): multi-line text area with undo`, not
    `feat: text_area.zig`. `feat` lands under Added, `fix` under Fixed, `refactor` and `perf` under Changed; `docs`,
-   `test`, `build`, `ci`, `chore` and `style` are left out. A change that breaks apps gets a `!`
-   (`refactor(api)!: zui.text holds all of text`), and its description says what to write instead.
+   `test`, `build`, `ci`, `chore` and `style` are left out. When a line isn't enough, add a change file,
+   `.changes/<name>.md`, whose text replaces the title's ([.changes/README.md](.changes/README.md)). A change that
+   breaks apps gets a `!` (`refactor(api)!: zui.text holds all of text`) **and** a change file saying what to write
+   instead; CI checks.
 
 ## Code style
 
@@ -117,7 +119,7 @@ an OS feature are gated in `src/ui/root.zig`; everything else runs on Linux, Win
 - [ ] `zig fmt --check src tools examples test build.zig` is clean
 - [ ] Public declarations have `///` doc comments; new files have a `//!` header and the MPL header
 - [ ] Docs updated on the website if behavior or a design decision changed: linked z-ui-website PR
-- [ ] The title reads as a changelog line, with `!` if it breaks apps
+- [ ] The title reads as a changelog line; `!` and a change file in `.changes/` if it breaks apps
 
 ## License
 

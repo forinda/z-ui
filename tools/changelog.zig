@@ -6,9 +6,9 @@
 //! release, one entry per pull request, grouped the Keep a Changelog way,
 //! and the version that follows from it.
 //!
-//!   git log --first-parent --format='%s%x1f%b%x1e' v0.1.0..HEAD |
-//!       zig run tools/changelog.zig -- next 2026-12-06
+//!   zig run tools/changelog.zig -- next 2026-12-06 < log  # tools/release.sh
 //!   zig run tools/changelog.zig -- notes 0.2.0
+//!   zig run tools/changelog.zig -- breaking "refactor(api)!: …"  # "breaking"
 //!
 //! `next` reads that log on stdin and, when it holds something for app
 //! authors, writes the next version's section into CHANGELOG.md and the
@@ -16,9 +16,16 @@
 //! and prints nothing when there's nothing to release. `notes` prints a
 //! version's section, the release notes.
 //!
-//! An entry is a pull request's title (the body of GitHub's merge commit,
-//! "Merge pull request #N from …"), or a commit's subject pushed to main
-//! itself. Titles are conventional commits
+//! A pull request can bring change files, `.changes/<name>.md`: each one's
+//! text is a line of the changelog in place of the title (which still
+//! says the section, and whether it breaks apps). A breaking change has
+//! to bring one. The log's records carry them: subject 0x1f body 0x1f
+//! each file's text ended by 0x1d, the record ended by 0x1e
+//! (tools/release.sh builds it).
+//!
+//! Otherwise an entry is a pull request's title (the body of GitHub's
+//! merge commit, "Merge pull request #N from …"), or a commit's subject
+//! pushed to main itself. Titles are conventional commits
 //! (https://www.conventionalcommits.org/en/v1.0.0/): `feat` is Added,
 //! `fix` Fixed, `refactor` and `perf` Changed; a `!` after the type, or a
 //! `BREAKING CHANGE:` footer, marks a breaking change, listed first under
@@ -62,11 +69,46 @@ pub const Entry = struct {
     text: []const u8,
     /// The pull request it came in, if it came in one.
     pr: ?u32 = null,
+    /// A change file's text (`.changes/*.md`), written in place of `text`
+    /// (and the scope) when there is one.
+    note: []const u8 = "",
 };
 
 /// The entry for a commit on main's first-parent line (`subject`, `body`
 /// as git gives them), or null for one left out.
 pub fn parse(subject: []const u8, body: []const u8) ?Entry {
+    const r = classify(subject, body);
+    return if (r.kept) r.entry else null;
+}
+
+/// Whether a pull request titled `title` breaks apps: a `!` before its
+/// colon. Such a pull request has to bring a change file.
+pub fn isBreaking(title: []const u8) bool {
+    return parse(title, "").?.breaking;
+}
+
+/// A commit's entry, and whether it's kept without a change file (left
+/// out: docs, tests, build, …; then the entry goes under Other).
+fn classify(subject: []const u8, body: []const u8) struct { entry: Entry, kept: bool = true } {
+    const e = classifyTitle(subject, body);
+    return if (e) |entry| .{ .entry = entry } else .{ .entry = .{ .kind = .other, .text = "", .pr = prOf(subject) }, .kept = false };
+}
+
+/// The pull request number in a merge commit's or a squash merge's
+/// subject.
+fn prOf(subject: []const u8) ?u32 {
+    const merge = "Merge pull request #";
+    if (std.mem.startsWith(u8, subject, merge)) {
+        const num = subject[merge.len..];
+        return std.fmt.parseInt(u32, num[0 .. std.mem.indexOfScalar(u8, num, ' ') orelse num.len], 10) catch null;
+    }
+    const t = std.mem.trimEnd(u8, subject, " \t\r\n");
+    if (!std.mem.endsWith(u8, t, ")")) return null;
+    const i = std.mem.lastIndexOf(u8, t, " (#") orelse return null;
+    return std.fmt.parseInt(u32, t[i + 3 .. t.len - 1], 10) catch null;
+}
+
+fn classifyTitle(subject: []const u8, body: []const u8) ?Entry {
     var title = std.mem.trim(u8, subject, " \t\r\n");
     var pr: ?u32 = null;
     const merge = "Merge pull request #";
@@ -184,13 +226,28 @@ pub fn release(gpa: std.mem.Allocator, changelog: []const u8, zon: []const u8, l
 
     var entries: std.ArrayList(Entry) = .empty;
     defer entries.deinit(gpa);
+    // Records of subject 0x1f body 0x1f change files (each ended by
+    // 0x1d), each ended by 0x1e.
     var records = std.mem.splitScalar(u8, log, 0x1e);
     while (records.next()) |raw| {
         const rec = std.mem.trimStart(u8, raw, "\n");
         if (rec.len == 0) continue;
-        const sep = std.mem.indexOfScalar(u8, rec, 0x1f) orelse rec.len;
-        const body = if (sep < rec.len) rec[sep + 1 ..] else "";
-        if (parse(rec[0..sep], body)) |e| try entries.append(gpa, e);
+        var fields = std.mem.splitScalar(u8, rec, 0x1f);
+        const subject = fields.first();
+        const body = fields.next() orelse "";
+        const files = fields.rest();
+        const c = classify(subject, body);
+        var noted = false;
+        var it = std.mem.splitScalar(u8, files, 0x1d);
+        while (it.next()) |file| {
+            const note = std.mem.trim(u8, file, " \t\r\n");
+            if (note.len == 0) continue;
+            var e = c.entry;
+            e.note = note;
+            try entries.append(gpa, e);
+            noted = true;
+        }
+        if (!noted and c.kept) try entries.append(gpa, c.entry);
     }
     if (entries.items.len == 0) return null;
     const next = try now.next(entries.items);
@@ -221,8 +278,12 @@ pub fn release(gpa: std.mem.Allocator, changelog: []const u8, zon: []const u8, l
             any = true;
             try w.writeAll("- ");
             if (e.breaking) try w.writeAll("**Breaking:** ");
-            if (e.scope.len > 0) try w.print("**{s}:** ", .{e.scope});
-            try writeText(w, e.text);
+            if (e.note.len > 0) {
+                try writeNote(w, e.note);
+            } else {
+                if (e.scope.len > 0) try w.print("**{s}:** ", .{e.scope});
+                try writeText(w, e.text);
+            }
             if (e.pr) |n| try w.print(" ([#{d}]({s}/pull/{d}))", .{ n, base, n });
             try w.writeAll("\n");
         };
@@ -252,6 +313,21 @@ fn writeText(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
         '\r', '\n' => try w.writeByte(' '),
         else => try w.writeByte(b),
     };
+}
+
+/// Writes a change file's text as a list item: its markdown kept (it was
+/// reviewed in its pull request), lines after the first indented under
+/// the item, blank lines dropped (one item), "@" mentioning nobody.
+fn writeNote(w: *std.Io.Writer, note: []const u8) std.Io.Writer.Error!void {
+    var lines = std.mem.splitScalar(u8, note, '\n');
+    var first = true;
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (!first) try w.writeAll("\n  ");
+        first = false;
+        for (line) |b| if (b == '@') try w.writeAll("@\u{200B}") else try w.writeByte(b);
+    }
 }
 
 /// The section for `version` in `changelog` without its heading: the
@@ -293,12 +369,16 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const args = init.minimal.args.vector;
-    const usage = "usage: changelog next <date> < log | changelog notes <version>\n";
+    const usage = "usage: changelog next <date> < log | changelog notes <version> | changelog breaking <title>\n";
     const cwd = std.Io.Dir.cwd();
     const limit: std.Io.Limit = .limited(16 << 20);
     if (args.len != 3) return fail(io, usage);
     const mode = std.mem.span(args[1]);
     const arg = std.mem.span(args[2]);
+    if (std.mem.eql(u8, mode, "breaking")) {
+        try std.Io.File.stdout().writeStreamingAll(io, if (isBreaking(arg)) "breaking\n" else "not breaking\n");
+        return;
+    }
 
     const changelog = try cwd.readFileAlloc(io, "CHANGELOG.md", gpa, limit);
     defer gpa.free(changelog);
@@ -528,4 +608,55 @@ test "titles can't mention people or add links and markup to the notes" {
     defer testing.allocator.free(r.changelog);
     defer testing.allocator.free(r.zon);
     try testing.expect(std.mem.indexOf(u8, r.changelog, "- thanks @\u{200B}someone, see \\[this\\](http://x) \\<b> ([#7]") != null);
+}
+
+fn change(comptime subject: []const u8, comptime body: []const u8, comptime notes_: []const []const u8) []const u8 {
+    var out: []const u8 = subject ++ "\x1f" ++ body ++ "\x1f";
+    for (notes_) |n| out = out ++ n ++ "\x1d";
+    return out ++ "\x1e";
+}
+
+test "a change file's text replaces the title's; the title still says where it goes" {
+    const log = comptime change("Merge pull request #341 from a/b", "feat(widgets): multi-line text area with undo\n", &.{
+        "**Text area:** a multi-line field: wrapped lines,\nUp and Down keep the column.\n",
+    }) ++ "\n" ++ change("Merge pull request #342 from a/c", "refactor(api)!: review the public API\n", &.{
+        "Text APIs moved under `zui.text` (`zui.run` → `zui.text.run`); thanks @someone.",
+    });
+    const r = (try release(testing.allocator, test_changelog, test_zon, log, "d")).?;
+    defer testing.allocator.free(r.changelog);
+    defer testing.allocator.free(r.zon);
+    const want =
+        \\### Added
+        \\
+        \\- **Text area:** a multi-line field: wrapped lines,
+        \\  Up and Down keep the column. ([#341](https://github.com/forinda/z-ui/pull/341))
+        \\
+        \\### Changed
+        \\
+        \\- **Breaking:** Text APIs moved under `zui.text` (`zui.run` → `zui.text.run`); thanks @
+    ++ "\u{200B}" ++
+        \\someone. ([#342](https://github.com/forinda/z-ui/pull/342))
+        \\
+    ;
+    try testing.expect(std.mem.indexOf(u8, r.changelog, want) != null);
+}
+
+test "each change file in a pull request is a line; one in a pull request left out still counts" {
+    const log = comptime change("Merge pull request #9 from a/b", "fix(text): two fixes\n", &.{ "First.", "Second." }) ++
+        change("Merge pull request #10 from a/c", "docs: a guide\n", &.{"A new guide to themes."});
+    const r = (try release(testing.allocator, test_changelog, test_zon, log, "d")).?;
+    defer testing.allocator.free(r.changelog);
+    defer testing.allocator.free(r.zon);
+    try testing.expect(std.mem.indexOf(u8, r.changelog, "- First. ([#9]") != null);
+    try testing.expect(std.mem.indexOf(u8, r.changelog, "- Second. ([#9]") != null);
+    try testing.expect(std.mem.indexOf(u8, r.changelog, "### Other\n\n- A new guide to themes. ([#10]") != null);
+    // A change file alone doesn't make a breaking change or a feature: a patch.
+    try testing.expectEqual(Version{ .major = 0, .minor = 1, .patch = 1 }, r.version);
+}
+
+test "whether a title is a breaking change, for the pull request check" {
+    try testing.expect(isBreaking("refactor(api)!: zui.text"));
+    try testing.expect(isBreaking("Feat!: x"));
+    try testing.expect(!isBreaking("feat(widgets): text area"));
+    try testing.expect(!isBreaking(""));
 }
