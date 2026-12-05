@@ -17,6 +17,13 @@ const std = @import("std");
 const gcb_names = [_][]const u8{ "Other", "CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator", "Prepend", "SpacingMark", "L", "V", "T", "LV", "LVT" };
 const incb_names = [_][]const u8{ "None", "Linker", "Consonant", "Extend" };
 
+/// `names` as Zig string literals, comma separated, for the output.
+fn quoted(comptime names: []const []const u8) []const u8 {
+    comptime var s: []const u8 = "";
+    inline for (names, 0..) |n, i| s = s ++ (if (i == 0) "" else ", ") ++ "\"" ++ n ++ "\"";
+    return s;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -61,12 +68,19 @@ pub fn main(init: std.process.Init) !void {
         \\
         \\pub const unicode_version = "{s}";
         \\
+        \\/// Grapheme_Cluster_Break values in the order props numbers them
+        \\/// (bits 0-3): grapheme.zig's `Gcb` must list the same.
+        \\pub const gcb_names = [_][]const u8{{ {s} }};
+        \\/// Indic_Conjunct_Break values in the order props numbers them
+        \\/// (bits 5-6): grapheme.zig's `Incb` must list the same.
+        \\pub const incb_names = [_][]const u8{{ {s} }};
+        \\
         \\pub const Range = struct {{ lo: u21, hi: u21, props: u8 }};
         \\
         \\/// Sorted, non-overlapping; code points not listed have props 0.
         \\pub const ranges = [_]Range{{
         \\
-    , .{ version, version });
+    , .{ version, version, quoted(&gcb_names), quoted(&incb_names) });
     var lo: u32 = 0;
     var n: usize = 0;
     for (1..0x110001) |cp| {

@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Text measurement for layout, and placing text into a draw list.
+//! Text measurement (widths and line metrics, for widgets and layout's
+//! text leaves), and placing text into a draw list at a pen position the
+//! caller gives.
 //!
 //! A run of text is laid out by advancing a pen by each glyph's advance
 //! width (hmtx), scaled from font units to pixels by size / units_per_em,
@@ -139,9 +141,13 @@ fn scale(font: *const Font, size: f32) f32 {
 const testing = std.testing;
 const TestFont = @import("../font/test_font.zig").TestFont;
 
-// Test font: units per em 1000, ascender 800, descender -200, line gap 90;
-// 'A' 'B' 'C' are glyphs 1-3 advancing 600, anything else is .notdef
-// advancing 500.
+// TestFont.build(false), the text font most tests use: units per em
+// 1000, ascender 800, descender -200, line gap 90; 'A' 'B' 'C' are glyphs
+// 1-3 and α β glyphs 7 and 5, advancing 600; anything else is .notdef
+// advancing 500. TestFont.build(true), the emoji font the fallback tests
+// add beside it, is the same font with only U+1F600..1F601 mapped
+// (glyphs 3-4, advancing 600); the line height test makes it taller
+// through TestFont's metric fields.
 
 test "line metrics scale with size" {
     var t: TestFont = .{};
