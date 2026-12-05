@@ -34,6 +34,17 @@ budget: usize,
 oversize: ?raster.GlyphBitmap = null,
 hits: u64 = 0,
 misses: u64 = 0,
+/// A glyph with a size or position out of range was asked for and
+/// logged; later ones aren't, so a bad frame doesn't flood the log.
+warned_bad_number: bool = false,
+
+/// Largest size `get` takes, in pixels: 2^24, which f32 holds exactly
+/// and a `Key` holds in 1/64 px with room to spare. Sizes below it can
+/// still be too large to rasterize (`GlyphTooLarge`).
+const max_size: f32 = 1 << 24;
+/// Farthest pen position `get` takes, in pixels either way, as the
+/// renderer clamps the rest of a frame's positions.
+const max_pen: f32 = 1e9;
 
 const Key = struct {
     font: FontId,
@@ -76,8 +87,16 @@ pub fn count(c: *const GlyphCache) usize {
 }
 
 /// The glyph's mask at `size_px` for a pen at `pen_x` pixels, or null for
-/// glyphs without ink. Rasterizes on first use.
+/// glyphs without ink. Rasterizes on first use. A size or position that
+/// isn't a finite number in range (a NaN from a hand-made rect), or a
+/// glyph too large to rasterize, draws nothing: one bad glyph never fails
+/// a frame.
 pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) raster.Error!?Placed {
+    if (!(size_px > 0 and size_px <= max_size and @abs(pen_x) <= max_pen)) {
+        if (!c.warned_bad_number) log.warn("glyph {d} of font {d} at {d} px, pen {d}: not a size and position; drawn as nothing", .{ glyph, font, size_px, pen_x });
+        c.warned_bad_number = true;
+        return null;
+    }
     // Quarter-pixel subpixel position; .9 rounds up onto the next pixel.
     const quarters: i64 = @intFromFloat(@round(pen_x * 4));
     const whole: i32 = @intCast(@divFloor(quarters, 4));
@@ -96,7 +115,7 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     // run) has no ink, and is cached so: one bad glyph doesn't stop the
     // rest of a frame from drawing.
     var bitmap = raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, size_px, @as(f32, @floatFromInt(quarter)) / 4) catch |err| switch (err) {
-        error.InvalidFont, error.Unsupported => blk: {
+        error.InvalidFont, error.Unsupported, error.GlyphTooLarge => blk: {
             log.warn("glyph {d} of font {d}: {s}; drawn as nothing", .{ glyph, font, @errorName(err) });
             break :blk null;
         },
@@ -235,5 +254,29 @@ test "a glyph the font can't draw has no ink; others still draw" {
     defer c.deinit();
     // Glyph 2 runs an arithmetic operator (error.Unsupported).
     try testing.expectEqual(null, try c.get(id, 2, 10, 0));
+    try testing.expect((try c.get(id, 1, 10, 0)) != null);
+}
+
+test "a position or size that isn't a finite number draws nothing" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    for ([_][2]f32{ .{ 10, nan }, .{ nan, 0 }, .{ inf, 0 }, .{ 10, -inf }, .{ 10, 1e30 }, .{ -10, 0 }, .{ max_size * 2, 0 } }) |sp| {
+        try testing.expectEqual(null, try c.get(id, 1, sp[0], sp[1]));
+    }
+    try testing.expect((try c.get(id, 1, 10, 0)) != null);
+}
+
+test "a glyph too large to rasterize draws nothing; the frame goes on" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    try testing.expectEqual(null, try c.get(id, 1, 1e7, 0));
+    // The largest size taken is still converted safely, then too large.
+    try testing.expectEqual(null, try c.get(id, 1, max_size, 0));
     try testing.expect((try c.get(id, 1, 10, 0)) != null);
 }
