@@ -51,14 +51,19 @@ const State = struct {
 /// interactive, "over it" means hovering it (a popup on top hides the
 /// tooltip), and its semantic node gets `text` as its description. A
 /// rect no widget has (a picture) falls back to the pointer's position.
+// ponytail: the widget is found by its rect: a disabled widget (no
+// region) gets the pointer's position and no description, and a picture
+// exactly the size of an interactive region built before it binds to it.
+// A widget id argument would end the guessing.
 pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) (error{OutOfMemory} || Store.Error)!void {
     const st = try f.state(State, f.id(src, opts.key));
     const in = f.input.?;
     const widget = widgetAt(in, rect);
     if (widget != .none) try f.describeBy(widget, text);
     const over = if (widget != .none) in.hovered == widget else if (f.pointer) |p| p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h else false;
-    const keyed = widget != .none and in.focused == widget and in.focus_by_key;
-    if (!keyed) st.dismissed = false;
+    const keyed = widget != .none and in.focused == widget and in.focus_by_key and !covered(in, widget);
+    // Dismissed until the keyboard focus leaves; then it starts over.
+    if (!keyed and st.dismissed) st.* = .{};
     if (keyed) for (f.events, 0..) |e, i| {
         if (e != .key or !e.key.pressed or e.key.key != .escape) continue;
         if (i < f.targets.len and f.targets[i] != widget) continue;
@@ -66,7 +71,11 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         // dialog stays open); one still waiting is quietly cancelled.
         if (st.shown and !f.escape_taken) f.escape_taken = true;
         st.dismissed = true;
+        st.shown = false;
     };
+    // Escape hid it: the pointer resting on the widget doesn't bring it
+    // back (nor would it take the next Escape).
+    if (st.dismissed) return;
     if (!over and !(keyed and !st.dismissed)) {
         st.* = .{ .dismissed = st.dismissed };
         return;
@@ -103,6 +112,21 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     try f.describe(.{ .role = .tooltip, .label = text, .bounds = box });
     try f.popLayer();
     st.shown = true;
+}
+
+/// Whether a region that blocks what's beneath (a popup, a dialog's
+/// backdrop) lay over `widget` last frame: its tooltip stays hidden.
+fn covered(in: *const Input, widget: Id) bool {
+    const regions = in.regions.items;
+    const at = for (regions, 0..) |r, i| {
+        if (r.id == widget) break i;
+    } else return false;
+    const w = regions[at].rect;
+    for (regions[at + 1 ..]) |r| {
+        if (!r.sense.block) continue;
+        if (r.rect.x < w.x + w.w and w.x < r.rect.x + r.rect.w and r.rect.y < w.y + w.h and w.y < r.rect.y + r.rect.h) return true;
+    }
+    return false;
 }
 
 /// The widget built with `rect` most recently this frame, or none.
@@ -296,6 +320,41 @@ test "a popup over the widget hides its tooltip, though the pointer is over the 
     defer Keyed.cover = false;
     _ = try Keyed.build(&t, 0);
     t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } }); // under the popup
+    _ = try Keyed.build(&t, 100);
+    const f = try Keyed.build(&t, 5000);
+    try testing.expectEqual(null, shown(&f));
+}
+
+test "Escape hides a keyboard-focus tooltip though the pointer is on the widget; the next Escape goes on (a dialog closes)" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = false;
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try Keyed.build(&t, 0);
+    t_ui.key(&t.ui, .tab);
+    var f = try Keyed.build(&t, 100);
+    f = try Keyed.build(&t, 700);
+    try testing.expect(shown(&f) != null);
+    t_ui.key(&t.ui, .escape);
+    f = try Keyed.build(&t, 800);
+    try testing.expectEqual(null, shown(&f));
+    try testing.expect(f.escape_taken);
+    f = try Keyed.build(&t, 3000);
+    try testing.expectEqual(null, shown(&f));
+    t_ui.key(&t.ui, .escape);
+    f = try Keyed.build(&t, 3100);
+    try testing.expect(!f.escape_taken);
+}
+
+test "a popup over a keyboard-focused widget hides its tooltip too" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = true;
+    defer Keyed.cover = false;
+    _ = try Keyed.build(&t, 0);
+    t_ui.key(&t.ui, .tab);
     _ = try Keyed.build(&t, 100);
     const f = try Keyed.build(&t, 5000);
     try testing.expectEqual(null, shown(&f));
