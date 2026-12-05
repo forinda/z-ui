@@ -10,6 +10,13 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
+### Added
+
+- **build:** the notices apps ship for what zui compiles in ([#351](https://github.com/forinda/z-ui/pull/351))
+- **wayland:** Window.setAppId, the app's name and icon on the desktop ([#350](https://github.com/forinda/z-ui/pull/350))
+
 ## [0.1.0] - 2026-12-05
 
 The first release: zui is usable on Linux (Wayland). Pre-1.0, so the API will change. Windows and macOS come with
@@ -64,5 +71,6 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/forinda/z-ui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/forinda/z-ui/releases/tag/v0.1.0
