@@ -148,23 +148,51 @@ pub fn diff(prev: []const Command, cur: []const Command, screen: Area, fonts: []
 
 /// `diff`, with the image hashes of `prev` worked out before (its pixels
 /// may be gone), or null to hash them now.
+///
+/// The common head of the two lists is skipped; the rest is lined up
+/// from the end, so commands put in or taken out (a glyph typed) damage
+/// only themselves, not every command after them: they're taken to be
+/// where the heads part.
 fn diffWith(prev: []const Command, prev_sums: ?[]const u64, cur: []const Command, screen: Area, fonts: []const Font) ?Region {
     var old: Clips = .{ .clip = screen };
     var new: Clips = .{ .clip = screen };
     var damage: Region = .{};
-    for (0..@max(prev.len, cur.len)) |i| {
-        const a: ?Command = if (i < prev.len) prev[i] else null;
-        const b: ?Command = if (i < cur.len) cur[i] else null;
-        // Each command with the clip it draws under.
+    const same_at = struct {
+        fn f(p: []const Command, sums: ?[]const u64, c: []const Command, i: usize, j: usize) bool {
+            return sameCommand(p[i], if (sums) |x| x[i] else sum(p[i]), c[j]);
+        }
+    }.f;
+    // The common head: the same commands under the same clips.
+    var head: usize = 0;
+    while (head < prev.len and head < cur.len and same_at(prev, prev_sums, cur, head, head)) : (head += 1) {
+        old.follow(prev[head]) catch return .of(screen);
+        new.follow(cur[head]) catch return .of(screen);
+    }
+    // The rest lined up from the end: the longer list's extra commands
+    // are the ones put in (or taken out) where the heads part, damaged
+    // where they draw; the others are compared pair by pair.
+    const extra_prev = (prev.len - head) -| (cur.len - head);
+    const extra_cur = (cur.len - head) -| (prev.len - head);
+    for (prev[head..][0..extra_prev]) |c| {
+        const clip = old.clip;
+        old.follow(c) catch return .of(screen);
+        if (bounds(c, fonts)) |area| if (area.meet(clip)) |hit| damage.add(hit);
+    }
+    for (cur[head..][0..extra_cur]) |c| {
+        const clip = new.clip;
+        new.follow(c) catch return .of(screen);
+        if (bounds(c, fonts)) |area| if (area.meet(clip)) |hit| damage.add(hit);
+    }
+    const from_prev = head + extra_prev;
+    const from_cur = head + extra_cur;
+    for (prev[from_prev..], cur[from_cur..], from_prev..) |a, b, i| {
         const clip_a = old.clip;
         const clip_b = new.clip;
-        if (a) |c| old.follow(c) catch return .of(screen);
-        if (b) |c| new.follow(c) catch return .of(screen);
-        const same = a != null and b != null and std.meta.eql(clip_a, clip_b) and
-            sameCommand(a.?, if (prev_sums) |sums| sums[i] else sum(a.?), b.?);
-        if (same) continue;
-        if (a) |c| if (bounds(c, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(hit);
-        if (b) |c| if (bounds(c, fonts)) |area| if (area.meet(clip_b)) |hit| damage.add(hit);
+        old.follow(a) catch return .of(screen);
+        new.follow(b) catch return .of(screen);
+        if (std.meta.eql(clip_a, clip_b) and sameCommand(a, if (prev_sums) |x| x[i] else sum(a), b)) continue;
+        if (bounds(a, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(hit);
+        if (bounds(b, fonts)) |area| if (area.meet(clip_b)) |hit| damage.add(hit);
     }
     if (old.depth != 0 or new.depth != 0) return .of(screen);
     return if (damage.len == 0) null else damage;
@@ -349,6 +377,36 @@ test "added and removed commands damage what they cover, within the screen" {
     const long = [_]Command{ rect(0, 0, 100, 80), rect(90, 70, 20, 20) };
     try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, try one(diff(&short, &long, test_screen, &.{})));
     try testing.expectEqual(Area{ .x0 = 90, .y0 = 70, .x1 = 100, .y1 = 80 }, try one(diff(&long, &short, test_screen, &.{})));
+}
+
+test "a command put in or taken out damages only it, not every command after it" {
+    var before: [40]Command = undefined;
+    for (&before, 0..) |*c, k| c.* = rect(@floatFromInt(k * 2), @floatFromInt(k * 2), 1, 1);
+    var after: [41]Command = undefined;
+    @memcpy(after[0..20], before[0..20]);
+    after[20] = rect(5, 70, 1, 1); // a glyph typed in a line
+    @memcpy(after[21..], before[20..]);
+    try testing.expectEqual(Area{ .x0 = 5, .y0 = 70, .x1 = 6, .y1 = 71 }, try one(diff(&before, &after, test_screen, &.{})));
+    try testing.expectEqual(Area{ .x0 = 5, .y0 = 70, .x1 = 6, .y1 = 71 }, try one(diff(&after, &before, test_screen, &.{})));
+}
+
+test "a glyph typed and the caret drawn after the text moved: only the two damaged" {
+    var before: [40]Command = undefined;
+    for (before[0..39], 0..) |*c, k| c.* = rect(@floatFromInt(k * 2), @floatFromInt(k * 2), 1, 1);
+    before[39] = rect(50, 10, 1, 5); // the caret
+    var after: [41]Command = undefined;
+    @memcpy(after[0..20], before[0..20]);
+    after[20] = rect(52, 10, 1, 1); // the glyph typed
+    @memcpy(after[21..40], before[20..39]);
+    after[40] = rect(54, 10, 1, 5); // the caret, moved on
+    try testing.expectEqual(Area{ .x0 = 50, .y0 = 10, .x1 = 55, .y1 = 15 }, (diff(&before, &after, test_screen, &.{}) orelse return error.NoDamage).bounds());
+}
+
+test "commands after a clip put in are damaged where they draw differently" {
+    const before = [_]Command{ rect(0, 0, 1, 1), rect(10, 10, 5, 5), rect(40, 40, 5, 5) };
+    // The same commands, the last two now under a clip.
+    const after = [_]Command{ rect(0, 0, 1, 1), .{ .push_clip = .{ .x = 0, .y = 0, .w = 12, .h = 100 } }, rect(10, 10, 5, 5), rect(40, 40, 5, 5), .pop_clip };
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 45, .y1 = 45 }, (diff(&before, &after, test_screen, &.{}) orelse return error.NoDamage).bounds());
 }
 
 test "a changed clip damages what draws under it, clipped" {
