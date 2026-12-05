@@ -399,7 +399,8 @@ pub fn contextMenu(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, area:
         .pointer_button => |b| if (b.button == .right and b.pressed and n < f.targets.len and f.targets[n] == id) {
             st.* = .{ .open = true, .anchor = .{ .x = b.x, .y = b.y, .w = 1, .h = 1 } };
         },
-        .key => |k| if (opts.keys and k.pressed and !k.repeat and !st.open and isMenuKey(k)) {
+        // Not when a modal dialog is over the area (its backdrop traps).
+        .key => |k| if (opts.keys and k.pressed and !k.repeat and !st.open and isMenuKey(k) and f.input.?.inTrap(id)) {
             // The widget the key went to, where it was last frame.
             const to = if (n < f.targets.len) f.targets[n] else f.input.?.focused;
             if (regionOf(f, to)) |r| if (inside(r, area)) {
@@ -527,7 +528,9 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     if (st.keyed) |k| if (st.open == null and f.input.?.focused != tids[k]) {
         st.keyed = null;
     };
-    if (opts.keys and menus_.len > 0) for (f.events, 0..) |e, n| switch (e) {
+    // A modal dialog over the bar keeps the keyboard: its keys are off.
+    const reachable = menus_.len > 0 and f.input.?.inTrap(tids[0]);
+    if (opts.keys and reachable) for (f.events, 0..) |e, n| switch (e) {
         .key => |k| {
             if (k.key == .alt_left or k.key == .alt_right) {
                 if (k.pressed and !k.repeat) {
@@ -578,6 +581,11 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         .pointer_button => |b| if (b.pressed) {
             st.alt_alone = false;
         },
+        // Alt may be released elsewhere (Alt+Tab): forget it.
+        .keyboard_enter, .keyboard_leave => {
+            st.alt_down = false;
+            st.alt_alone = false;
+        },
         else => {},
     };
     const was = st.open;
@@ -597,7 +605,13 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             st.by_keys = false;
             st.keyed = null;
             st.start = null;
-        } else if (i.hovered and moved and st.open != null) st.open = k;
+        } else if (i.hovered and moved and st.open != null and st.open != k) {
+            st.open = k;
+            // Opened by keys: the menu pointed at is now the keyboard's,
+            // its first item not highlighted (the pointer's to choose).
+            if (st.by_keys) st.keyed = k;
+            st.start = null;
+        }
         const keyed = st.keyed == k and st.open == null;
         const lit = st.open == k or i.hovered or keyed;
         const radius = f.theme.radii.md * s;
@@ -1685,4 +1699,89 @@ test "the Menu key with the focus outside a context menu's area opens nothing" {
         try Ctx.build(&f, &text);
     }
     try testing.expectEqual(null, node(&f, .menu, "Edit"));
+}
+
+test "with a modal dialog up, the menu bar's keys and the Menu key open nothing beneath it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Modal = struct {
+        var open = true;
+        fn build(f: *Ui.Frame) !void {
+            _ = try menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 400, .h = 30 }, &mnemonic_menus, .{});
+            _ = try contextMenu(f, @src(), whole, &edit, .{ .label = "Ctx" });
+            const dialog = @import("dialog.zig");
+            if (try dialog.beginDialog(f, @src(), &open, 200, 120, .{ .title = "Rename" })) |r| {
+                _ = try @import("button.zig").button(f, @src(), .{ .x = r.x, .y = r.y, .w = 60, .h = 30 }, "OK", .{});
+                try dialog.endDialog(f);
+            }
+            try f.end();
+        }
+    };
+    var f = try t.frame(400, 300, 1);
+    try Modal.build(&f);
+    f = try t.frame(400, 300, 1);
+    try Modal.build(&f);
+    const in_dialog = f.input.?.focused;
+    try testing.expect(in_dialog != .none);
+    t_ui.keyWith(&t.ui, .e, .{ .alt = true });
+    t_ui.key(&t.ui, .f10);
+    t_ui.key(&t.ui, .menu);
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        try Modal.build(&f);
+    }
+    try testing.expectEqual(null, node(&f, .menu, "Edit"));
+    try testing.expectEqual(null, node(&f, .menu, "Ctx"));
+    try testing.expectEqual(in_dialog, f.input.?.focused);
+}
+
+test "Alt held as the keyboard leaves the window: its release later doesn't toggle the bar" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    KeyBar.keys_on = true;
+    KeyBar.menus_ = &bar_menus;
+    const field = try keyBarStart(&t, &text);
+    t_ui.key(&t.ui, .alt_left);
+    t.ui.addEvent(.keyboard_leave);
+    t.ui.addEvent(.keyboard_enter);
+    release(&t, .alt_left);
+    var f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expectEqual(field, f.input.?.focused);
+}
+
+test "pointing at another title while a keyed menu is open: a choice there gives the keyboard back" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    KeyBar.keys_on = true;
+    KeyBar.menus_ = &bar_menus;
+    const field = try keyBarStart(&t, &text);
+    t_ui.key(&t.ui, .f10);
+    t_ui.key(&t.ui, .enter);
+    var f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    const help = node(&f, .menuitem, "Help").?;
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = help.x + help.w / 2, .y = help.y + help.h / 2 } });
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        _ = try KeyBar.build(&f, &text);
+    }
+    try testing.expect(node(&f, .menu, "Help") != null);
+    clickOn(&t, node(&f, .menuitem, "About").?);
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqual(Choice{ .menu = 1, .item = 0 }, (try KeyBar.build(&f, &text)).?);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expectEqual(field, f.input.?.focused);
 }
