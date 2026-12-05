@@ -12,6 +12,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // The notices for the third-party data zui compiles into an app, in one
+    // folder for the app to install with its binary, in
+    // share/licenses/<app> (`dep.namedLazyPath("licenses")`,
+    // licenses/README.md): licenses/*.txt and every bundled font's.
+    const notices = b.addWriteFiles();
+    _ = notices.addCopyDirectory(b.path("licenses"), "", .{ .include_extensions = &.{".txt"} });
+    _ = notices.addCopyDirectory(b.path("src/ui/font/bundled"), "", .{ .include_extensions = &.{".txt"} });
+    b.addNamedLazyPath("licenses", notices.getDirectory());
+
     // zui-mcp: the debug server as MCP tools, for agents (stdio). Linux
     // only, as the debug server is.
     if (target.result.os.tag == .linux) {

@@ -30,7 +30,7 @@ Run `zig fmt --check src tools examples test build.zig` and `zig build test` bef
 
 | Path | What |
 |---|---|
-| `build.zig` | module `zui` (`src/ui/root.zig`, exported to package consumers: `.z_ui` in an app's `build.zig.zon`, `b.dependency("z_ui", ...).module("zui")`), the examples, `zui-mcp`, `docs` |
+| `build.zig` | module `zui` (`src/ui/root.zig`, exported to package consumers: `.z_ui` in an app's `build.zig.zon`, `b.dependency("z_ui", ...).module("zui")`), the examples, `zui-mcp`, `docs`, the named path `licenses` (the notices apps ship) |
 | `examples/` | small apps on zui, each `zig build <name>` and tested with the rest (`example_names` in `build.zig`): `hello.zig` (a label and a button counting clicks; the getting started guide shows it whole, keep the two in step), `todo.zig` (text field, Enter/button to add, a checkbox per item, status bar), `widgets.zig` (every widget: split, panels, tabs, popup menu, controls, theme switch, a file tree list); the website's Examples page shows them (screenshots from headless frames) |
 | `src/ui/root.zig` | zui's public surface (`Window`: the system's, Wayland on Linux; `text`, `widgets`, `layout`…); its `test {}` block pulls in every file's tests |
 | `src/ui/platform/wayland/wire.zig` | wire format: `Writer` (encode), `Reader` (decode), `Header`, `Fixed` |
@@ -90,7 +90,8 @@ Run `zig fmt --check src tools examples test build.zig` and `zig build test` bef
 | `tools/gen_bidi.zig` | regenerates `text/bidi_tables.zig` from the UCD's `DerivedBidiClass.txt`, `BidiBrackets.txt` and `BidiMirroring.txt` (URLs in its header) |
 | `tools/gen_category.zig` | regenerates `text/category_tables.zig` from the UCD's `UnicodeData.txt` (URL in its header) |
 | `tools/gen_linebreak.zig` | regenerates `text/linebreak_tables.zig` from the UCD's `LineBreak.txt`, `EastAsianWidth.txt`, `emoji-data.txt` and `UnicodeData.txt` (URLs in its header) |
-| `test/consumer/` | an app built against zui as a package: `check.sh` (`zig init`, `zig fetch --save` of `git archive HEAD`, the guide's `build.zig`, `examples/hello.zig`; CI job `package`) |
+| `licenses/` | notices for the third-party data zui compiles in (Unicode, X11 keysyms); `build.zig` gathers them with the fonts' as the named path `licenses` for apps to install (`README.md`) |
+| `test/consumer/` | an app built against zui as a package: `check.sh` (`zig init`, `zig fetch --save` of `git archive HEAD`, the guide's `build.zig`, `examples/hello.zig`, zui's notices installed from the named path `licenses` and checked; CI job `package`) |
 | `CHANGELOG.md` | what changed per release (Keep a Changelog), generated from PR titles by the release PR |
 | `tools/changelog.zig` | the changelog from the commits: `next` (main's first-parent log since the last tag → the next version's section in CHANGELOG.md, the version in build.zig.zon), `notes` (a version's section: release notes); tested in `zig build test` |
 | `tools/release.sh`, `.github/workflows/release.yml`, `changes.yml` | on every push to main: `publish` (tag and release the zon's version if unreleased, after `test/consumer/check.sh`), `propose` (the release PR on `release/next`, in a worktree, with the change files gathered and deleted); on PRs: `check-pr` (a `!` title brings a change file); runs for real only in CI, `RELEASE_DRY_RUN=1` elsewhere |

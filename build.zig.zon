@@ -72,6 +72,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "licenses",
         "LICENSE",
         "README.md",
         "CHANGELOG.md",

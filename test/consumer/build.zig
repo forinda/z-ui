@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! An app's build.zig, as the getting started guide gives it, plus a test
-//! step: CI builds a fresh project with it against zui fetched as a
+//! step and zui's notices installed (the guide's "Shipping your app"): CI builds a fresh project with it against zui fetched as a
 //! package (see `.github/workflows/ci.yml`, job `package`), so a release
 //! can't ship a broken build.zig.zon. Keep the exe part in step with the
 //! guide (https://forinda.github.io/z-ui-website/guide/getting-started).
@@ -13,7 +13,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const zui = b.dependency("z_ui", .{ .target = target, .optimize = optimize }).module("zui");
+    const zui_dep = b.dependency("z_ui", .{ .target = target, .optimize = optimize });
+    const zui = zui_dep.module("zui");
 
     const exe = b.addExecutable(.{
         .name = "hello",
@@ -25,6 +26,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
+    // The notices for what zui compiles into the app, shipped with it.
+    b.installDirectory(.{ .source_dir = zui_dep.namedLazyPath("licenses"), .install_dir = .prefix, .install_subdir = "share/licenses/hello" });
     const run = b.addRunArtifact(exe);
     b.step("run", "Run the app").dependOn(&run.step);
 
