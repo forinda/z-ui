@@ -40,6 +40,9 @@ pub const Sense = @import("core/input.zig").Sense;
 /// How a widget is being interacted with this frame (`Ui.Frame.interact`).
 pub const Interaction = @import("core/input.zig").Interaction;
 /// Rows and columns of boxes: build nodes, `solve`, draw at `rect`.
+/// Drag and drop: payloads, drops, and `uris` for dropped files
+/// (`Frame.dragSource`, `Frame.dropTarget`).
+pub const drag = @import("core/drag.zig");
 pub const layout = @import("core/layout.zig");
 /// Widgets: label, icon, image, separator, spacer, button, checkbox,
 /// switch, radio, slider, progress, text input, text area, popup, menus (context,

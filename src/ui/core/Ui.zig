@@ -41,6 +41,7 @@ const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const routing = @import("input.zig");
 const drag = @import("drag.zig");
+const log = std.log.scoped(.core);
 const Semantics = @import("semantics.zig");
 const Cursor = @import("../platform/cursor.zig").Cursor;
 
@@ -345,7 +346,8 @@ pub const Frame = struct {
         // when the button comes up (the targets saw the drop).
         if (f.drags) |d| if (d.active != null) {
             if (f.cursor == .default) f.cursor = if (d.over) .grabbing else .no_drop;
-            for (f.events) |e| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) {
+            if (d.active.?.outside) d.accepted = if (d.over) d.active.?.kind else null;
+            for (f.events) |e| if (releases(e) != null) {
                 d.stop();
                 break;
             };
@@ -465,11 +467,10 @@ pub const Frame = struct {
                 return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
             }
         }.at;
-        for (f.events) |e| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) {
-            const b = e.pointer_button;
+        for (f.events) |e| if (releases(e)) |b| {
             if (!inside(rect, b.x, b.y)) return null;
             d.over = true;
-            return .{ .payload = p, .at = .{ .x = b.x, .y = b.y }, .dropped = true };
+            return .{ .payload = p, .at = b, .dropped = true };
         };
         const at = f.pointer orelse return null;
         if (!inside(rect, at.x, at.y)) return null;
@@ -540,22 +541,42 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
     f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
+    // A drop from another app: its data, read by the window, is the
+    // drag's payload.
+    if (@hasDecl(@TypeOf(window.*), "dropData")) for (f.events) |e| if (e == .drop) {
+        if (window.dropData()) |d| try ui.drags.dropData(d);
+        break;
+    };
     try build(ctx, &f);
     // The window's frame goes over the app's, taking presses first.
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
     try window_widgets.resizeBorders(&f);
     try f.end();
+    // The other app sees whether its drag would be taken here.
+    if (@hasDecl(@TypeOf(window.*), "acceptDrag")) window.acceptDrag(ui.drags.accepted) catch |err| {
+        log.warn("drag and drop: telling the other app failed: {t}", .{err});
+    };
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
     return f;
 }
 
+/// Where `e` lets a drag go: the left button up, or a drop from another
+/// app; null for other events.
+fn releases(e: Event) ?Event.Point {
+    return switch (e) {
+        .pointer_button => |b| if (b.button == .left and !b.pressed) .{ .x = b.x, .y = b.y } else null,
+        .drop => |p| p,
+        else => null,
+    };
+}
+
 /// Whether `events` hold input widgets act on (presses, keys, text,
 /// scrolls, pastes), which can change the app's state mid-build.
 fn actsOn(events: []const Event) bool {
     for (events) |e| switch (e) {
-        .pointer_button, .scroll, .key, .text, .preedit, .paste => return true,
+        .pointer_button, .scroll, .key, .text, .preedit, .paste, .drop => return true,
         else => {},
     };
     return false;
@@ -608,7 +629,6 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// with their methods (`nextEvent`, `frame`, `present`, `wait`, ...)
 /// works, checked at compile time.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
-    const log = std.log.scoped(.core);
     var dirty = true;
     // A frame was built off screen (for the debug server) since the last
     // input: it has seen everything, so the app is idle.
@@ -889,8 +909,14 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         trackPointer(&ui.pointer, &ui.scale, e.*);
     }
     ui.input.beginFrame(targets, events, before, scale_before, scale);
-    // Escape cancels a drag, and is spent on it.
+    // Drags from other apps start and end as the platform says.
     ui.drags.over = false;
+    for (events) |e| switch (e) {
+        .drag_enter => |d| try ui.drags.startOutside(if (d.uris) "text/uri-list" else "text/plain"),
+        .drag_leave => if (ui.drags.active) |a| if (a.outside) ui.drags.stop(),
+        else => {},
+    };
+    // Escape cancels a drag, and is spent on it.
     var escape_taken = false;
     if (ui.drags.active != null) for (events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) {
         ui.drags.stop();
@@ -930,7 +956,9 @@ pub fn trackPointer(pointer: *?Event.Point, scale: *f32, e: Event) void {
     switch (e) {
         .pointer_enter, .pointer_motion => |p| pointer.* = p,
         .pointer_button => |b| pointer.* = .{ .x = b.x, .y = b.y },
-        .pointer_leave => pointer.* = null,
+        .pointer_leave, .drag_leave => pointer.* = null,
+        .drag_motion, .drop => |p| pointer.* = p,
+        .drag_enter => |d| pointer.* = .{ .x = d.x, .y = d.y },
         .resize => |r| {
             if (pointer.*) |*p| if (scale.* != 0 and r.scale != scale.*) {
                 p.x *= r.scale / scale.*;
@@ -1262,6 +1290,35 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     const b = w.bitmap();
     try testing.expectEqual(0xffffffff, b.get(1, 3));
     try testing.expectEqual(0xff000000, b.get(2, 0));
+}
+
+test "a drag from another app: the window is told what would be taken; the drop's data reaches the target" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        got: [32]u8 = undefined,
+        got_len: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.dropTarget(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, &.{"text/uri-list"})) |d| if (d.dropped) {
+                @memcpy(app.got[0..d.payload.data.len], d.payload.data);
+                app.got_len = d.payload.data.len;
+            };
+        }
+    };
+    var app: App = .{};
+    ui.addEvent(.{ .drag_enter = .{ .x = 6, .y = 1, .uris = true } }); // beside the target
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqual(null, w.acceptedDrag());
+    ui.addEvent(.{ .drag_motion = .{ .x = 1, .y = 1 } });
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqualStrings("text/uri-list", w.acceptedDrag().?);
+    try w.dropFrom("file:///a\r\n", 1, 1);
+    while (w.nextEvent()) |e| ui.addEvent(e); // its resize, then the drop
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqualStrings("file:///a\r\n", app.got[0..app.got_len]);
 }
 
 test "a frame that changed nothing isn't counted as shown" {
