@@ -47,6 +47,18 @@ pub const Options = struct {
     row_h: ?f32 = null,
     /// Right and Left open and close rows (`Result.expand`, `.collapse`).
     tree: bool = false,
+    /// Where a range of rows starts: with one, Shift+click and Shift with
+    /// the keys select the rows from it to the selected one; a click or
+    /// key without Shift moves it to the selection. Null: one row.
+    anchor: ?*usize = null,
+    /// How wide the rows are, in logical pixels; wider than the list,
+    /// they scroll sideways. Null: as wide as the list.
+    content_w: ?f32 = null,
+    /// Room left at the top for a header the caller draws (a table's),
+    /// in logical pixels: rows start below it.
+    header_h: f32 = 0,
+    /// Described as a `grid` of `row`s (a table), not a `list`.
+    grid: bool = false,
 };
 
 /// What happened to the list this frame.
@@ -122,6 +134,12 @@ pub const List = struct {
     rect: Rect,
     count: usize,
     selected: usize,
+    grid: bool,
+    /// How wide each row is (pixels).
+    row_w: f32,
+    /// The rows selected: from `low` to `high`, both in.
+    low: usize,
+    high: usize,
     row_h: f32,
     scroll: Scroll,
     bounds: Scroll.Bounds,
@@ -149,15 +167,15 @@ pub const List = struct {
         if (l.at >= l.last) return null;
         const k = l.at;
         l.at += 1;
-        const rect: Rect = .{ .x = l.rect.x, .y = l.top(k), .w = l.rect.w, .h = l.row_h };
-        const selected = k == l.selected;
+        const rect: Rect = .{ .x = l.rect.x - @as(f32, @floatCast(l.scroll.x)), .y = l.top(k), .w = l.row_w, .h = l.row_h };
+        const selected = k >= l.low and k <= l.high;
         const c = f.theme.colors;
         if (selected) {
             try f.add(.{ .rect = .{ .rect = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
         } else if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
             try f.add(.{ .rect = .{ .rect = rect, .color = c.control } });
         };
-        try f.beginNode(.{ .role = .list_item, .bounds = rect, .checked = selected });
+        try f.beginNode(.{ .role = if (l.grid) .row else .list_item, .bounds = rect, .checked = selected });
         l.in_row = true;
         return .{ .list = l, .index = k, .rect = rect, .selected = selected };
     }
@@ -194,7 +212,11 @@ pub const List = struct {
 /// row's index (pulled back inside the list). Takes the keys and clicks
 /// of this frame: the rows `next` gives already show their effect.
 pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in: Rect, count: usize, selected: *usize, opts: Options) Store.Error!List {
-    const rect: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
+    const whole: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
+    // The rows' part: below the header, if any.
+    const header = @min(whole.h, @max(0, @round(opts.header_h * f.scale)));
+    const rect: Rect = .{ .x = whole.x, .y = whole.y + header, .w = whole.w, .h = whole.h - header };
+    const row_w = if (opts.content_w) |w| @max(rect.w, @round(w * f.scale)) else rect.w;
     const id = f.id(src, opts.key);
     const scroll_id = Id.of(id, @src(), 0);
     const row_h = @max(1, if (opts.row_h) |h| @round(h * f.scale) else common.controlHeight(f));
@@ -204,7 +226,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const bounds: Scroll.Bounds = .{
         .hit = rect,
         .view = rect,
-        .content_w = rect.w,
+        .content_w = row_w,
         .content_h = @as(f64, @floatFromInt(count)) * row_h,
         .step = 3 * row_h,
         .bar = @round(10 * f.scale),
@@ -226,6 +248,9 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
             selected.* = k;
             press = .{ .row = k, .x = i.pressed_at.x };
             result.pressed = k;
+            if (opts.anchor) |a| if (!pressShift(f)) {
+                a.* = k;
+            };
         }
     }
     const page: usize = @max(1, @as(usize, @intFromFloat(@floor(rect.h / row_h))));
@@ -253,6 +278,9 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
             else => continue,
         }
         moved = true;
+        if (opts.anchor) |a| if (!m.shift) {
+            a.* = selected.*;
+        };
     };
     // Keys move the view to the selection; a press is on a row in view.
     if (moved) {
@@ -263,6 +291,10 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     }
     result.changed = selected.* != old;
     seen.* = selected.*;
+    const anchor = if (opts.anchor) |a| blk: {
+        a.* = @min(a.*, count -| 1);
+        break :blk a.*;
+    } else selected.*;
 
     // ponytail: past 2^53 / row_h rows an f64 offset can't name every
     // row; scrolling there moves in steps of several rows.
@@ -270,7 +302,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const offset: f32 = @floatCast(scroll.y - @as(f64, @floatFromInt(first)) * row_h);
     const in_view: usize = @intFromFloat(@ceil((rect.h + @max(0, offset)) / row_h));
     const last = first + @min(in_view, count - first);
-    try f.beginNode(.{ .id = id, .role = .list, .label = opts.label, .bounds = rect });
+    try f.beginNode(.{ .id = id, .role = if (opts.grid) .grid else .list, .label = opts.label, .bounds = whole });
     try f.add(.{ .push_clip = rect });
     return .{
         .f = f,
@@ -279,6 +311,10 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         .rect = rect,
         .count = count,
         .selected = selected.*,
+        .grid = opts.grid,
+        .row_w = row_w,
+        .low = @min(anchor, selected.*),
+        .high = @max(anchor, selected.*),
         .row_h = row_h,
         .scroll = scroll,
         .bounds = bounds,
@@ -291,6 +327,15 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         .press = press,
         .result = result,
     };
+}
+
+/// Whether Shift was held for this frame's left press.
+fn pressShift(f: *const Ui.Frame) bool {
+    var shift = false;
+    for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed and e.pointer_button.button == .left) {
+        shift = e.pointer_button.mods.shift;
+    };
+    return shift;
 }
 
 /// A row index from an f64, at most `count` (none, NaN and below 0: 0).
@@ -563,4 +608,51 @@ test "a selection pulled back because the list emptied is a change" {
     try testing.expectEqual(0, x.sel);
     try testing.expect(x.result.changed);
     try testing.expectEqual(null, x.result.activated);
+}
+
+test "with an anchor, Shift+click and Shift+arrows select a range; a plain move starts over" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var anchor: usize = 0;
+    var picked: std.ArrayList(usize) = .empty;
+    defer picked.deinit(testing.allocator);
+    const B = struct {
+        fn build(f: *Ui.Frame, s: *usize, a: *usize, out: *std.ArrayList(usize)) !void {
+            out.clearRetainingCapacity();
+            var l = try beginList(f, @src(), view, 10, s, .{ .row_h = test_row_h, .anchor = a });
+            while (try l.next()) |row| if (row.selected) try out.append(testing.allocator, row.index);
+            _ = try l.end();
+            try f.end();
+        }
+    };
+    var f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    t_ui.click(&t.ui, 50, 25); // row 1
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 65, .mods = .{ .shift = true } } }); // row 3
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 65, .mods = .{ .shift = true } } });
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    try testing.expectEqualSlices(usize, &.{ 1, 2, 3 }, picked.items);
+    try testing.expectEqual(1, anchor);
+    try testing.expectEqual(3, sel);
+    t_ui.keyWith(&t.ui, .down, .{ .shift = true });
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    try testing.expectEqualSlices(usize, &.{ 1, 2, 3, 4 }, picked.items);
+    t_ui.keyWith(&t.ui, .up, .{ .shift = true });
+    t_ui.keyWith(&t.ui, .up, .{ .shift = true });
+    t_ui.keyWith(&t.ui, .up, .{ .shift = true });
+    t_ui.keyWith(&t.ui, .up, .{ .shift = true }); // past the anchor: the range turns over
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    try testing.expectEqualSlices(usize, &.{ 0, 1 }, picked.items);
+    t_ui.key(&t.ui, .down);
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    try testing.expectEqualSlices(usize, &.{1}, picked.items);
+    try testing.expectEqual(1, anchor);
 }
