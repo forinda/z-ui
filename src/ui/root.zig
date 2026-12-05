@@ -98,7 +98,18 @@ pub const wayland = struct {
 /// (`Window.openFromEnv`). Win32 and Cocoa come with zui v1.0.
 pub const Window = switch (@import("builtin").os.tag) {
     .linux => wayland.Window,
-    else => @compileError("zui has no window for this system yet: Linux (Wayland) only until zui v1.0"),
+    else => NoWindow,
+};
+
+/// `Window` on systems zui has no backend for yet: opening one is a
+/// compile error in the app that does, while zui's other parts (text,
+/// layout, the headless window) still build there.
+const NoWindow = struct {
+    /// Never returns: a compile error where it's called.
+    pub fn openFromEnv(gpa: anytype, env: anytype, title: []const u8) noreturn {
+        _ = .{ gpa, env, title };
+        @compileError("zui has no window for this system yet: Linux (Wayland) only until zui v1.0");
+    }
 };
 
 test {
