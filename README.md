@@ -19,6 +19,24 @@ apps, with everything from the window to the glyphs in one small codebase you ca
 - **Text:** its own font engine (TrueType/OpenType) and text layout
 - **UI:** immediate-style API, state kept by stable ID, flexbox-like layout
 
+## Use it
+
+zui is a Zig package. In your project:
+
+```sh
+zig fetch --save git+https://github.com/forinda/z-ui#v0.1.0
+```
+
+then import its `zui` module into your executable in `build.zig`:
+
+```zig
+const zui = b.dependency("z_ui", .{ .target = target, .optimize = optimize }).module("zui");
+exe.root_module.addImport("zui", zui);
+```
+
+[Getting started](https://forinda.github.io/z-ui-website/guide/getting-started) walks through a first app. What
+changed in each release: [CHANGELOG.md](CHANGELOG.md).
+
 ## Try it
 
 Requires Zig 0.17, nothing else.
