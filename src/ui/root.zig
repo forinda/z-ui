@@ -140,6 +140,7 @@ test {
     _ = @import("widgets/table.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/png.zig");
+    _ = @import("core/drag.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");

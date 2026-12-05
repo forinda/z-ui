@@ -40,6 +40,7 @@ pub const Theme = @import("theme.zig").Theme;
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const routing = @import("input.zig");
+const drag = @import("drag.zig");
 const Semantics = @import("semantics.zig");
 const Cursor = @import("../platform/cursor.zig").Cursor;
 
@@ -75,6 +76,8 @@ title: std.ArrayList(u8) = .empty,
 debug: ?*DebugServer = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
+/// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
+drags: drag.Drags,
 /// The theme frames are built with (`Frame.theme`): set it to switch.
 theme: Theme = .dark,
 /// The text area last sent to the window (`Frame.text_area`).
@@ -212,6 +215,8 @@ pub const Frame = struct {
     /// Where input routing lives; null only in frames built by hand
     /// (tests), which can't use `interact`.
     input: ?*routing.Input = null,
+    /// The app's drag in progress (`dragSource`, `dropTarget`).
+    drags: ?*drag.Drags = null,
     /// Where shaped runs are kept; null only in frames built by hand
     /// (tests), where `textRun` asserts.
     runs: ?*text_run.Cache = null,
@@ -336,6 +341,15 @@ pub const Frame = struct {
     /// rendering a frame built by hand that has layers.
     pub fn end(f: *Frame) error{OutOfMemory}!void {
         std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
+        // A drag shows whether the target under it takes it, and ends
+        // when the button comes up (the targets saw the drop).
+        if (f.drags) |d| if (d.active != null) {
+            if (f.cursor == .default) f.cursor = if (d.over) .grabbing else .no_drop;
+            for (f.events) |e| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) {
+                d.stop();
+                break;
+            };
+        };
         for (std.enums.values(Layer)) |z| for (f.layers.items) |layer| if (layer.z == z) {
             try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
             if (f.input) |in| try in.next.appendSlice(in.gpa, layer.regions);
@@ -411,6 +425,58 @@ pub const Frame = struct {
         return f.runs.?.wrapped(shaped, width);
     }
 
+    /// Makes `widget` a drag source: held (`i`, its interaction) and moved
+    /// past `drag.threshold`, it starts a drag carrying `payload` (copied).
+    /// True while a drag it started is in progress.
+    pub fn dragSource(f: *Frame, widget: Id, i: routing.Interaction, payload: drag.Payload) error{OutOfMemory}!bool {
+        const d = f.drags orelse return false;
+        if (d.active) |a| return a.source == widget;
+        if (i.pressed) d.armed = .{ .id = widget, .at = i.pressed_at };
+        const arm = d.armed orelse return false;
+        if (arm.id != widget) return false;
+        if (!i.active) {
+            d.armed = null;
+            return false;
+        }
+        const p = f.pointer orelse return false;
+        const reach = drag.threshold * f.scale;
+        if (@abs(p.x - arm.at.x) < reach and @abs(p.y - arm.at.y) < reach) return false;
+        try d.start(widget, payload);
+        return true;
+    }
+
+    /// What a drag in progress carries, if any.
+    pub fn dragged(f: *const Frame) ?drag.Payload {
+        const d = f.drags orelse return null;
+        return d.payload();
+    }
+
+    /// A drop target over `rect` taking payloads of `kinds`: the drag
+    /// when one it takes is over it (show where it would land), with
+    /// `dropped` when its button came up here; null otherwise.
+    pub fn dropTarget(f: *Frame, rect: DrawList.Rect, kinds: []const []const u8) ?drag.Drop {
+        const d = f.drags orelse return null;
+        const p = d.payload() orelse return null;
+        for (kinds) |k| {
+            if (std.mem.eql(u8, k, p.kind)) break;
+        } else return null;
+        const inside = struct {
+            fn at(r: DrawList.Rect, x: f32, y: f32) bool {
+                return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
+            }
+        }.at;
+        for (f.events) |e| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) {
+            const b = e.pointer_button;
+            if (!inside(rect, b.x, b.y)) return null;
+            d.over = true;
+            return .{ .payload = p, .at = .{ .x = b.x, .y = b.y }, .dropped = true };
+        };
+        const at = f.pointer orelse return null;
+        if (!inside(rect, at.x, at.y)) return null;
+        d.over = true;
+        return .{ .payload = p, .at = at };
+    }
+
     /// The state of type `T` for widget `widget`, kept across frames as
     /// long as it is asked for every frame (see `Store.get`).
     pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {
@@ -459,7 +525,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init() };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .drags = .init(gpa) };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -510,6 +576,7 @@ pub fn deinit(ui: *Ui) void {
     ui.runs.deinit();
     ui.store.deinit();
     ui.input.deinit();
+    ui.drags.deinit();
     ui.damage.deinit(ui.gpa);
     ui.title.deinit(ui.gpa);
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
@@ -822,6 +889,14 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         trackPointer(&ui.pointer, &ui.scale, e.*);
     }
     ui.input.beginFrame(targets, events, before, scale_before, scale);
+    // Escape cancels a drag, and is spent on it.
+    ui.drags.over = false;
+    var escape_taken = false;
+    if (ui.drags.active != null) for (events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) {
+        ui.drags.stop();
+        escape_taken = true;
+        break;
+    };
     // Only a frame that will be built counts (state unused for a frame
     // is dropped).
     ui.store.beginFrame();
@@ -840,6 +915,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .theme = &ui.theme,
         .store = &ui.store,
         .input = &ui.input,
+        .drags = &ui.drags,
+        .escape_taken = escape_taken,
         .runs = &ui.runs,
         .targets = targets,
         .faces = ui.faces,
