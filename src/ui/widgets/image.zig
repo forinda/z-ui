@@ -26,6 +26,7 @@ pub const Pixels = struct { pixels: []const u32, width: usize, height: usize };
 /// How the image is sized into its rectangle.
 pub const Fit = enum { contain, cover, fill };
 
+/// How an image is drawn.
 pub const Options = struct {
     fit: Fit = .contain,
     filter: DrawList.Filter = .linear,

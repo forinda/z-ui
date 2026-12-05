@@ -43,6 +43,7 @@ pub fn init() Waker {
     return .{ .fd = @intCast(rc) };
 }
 
+/// Closes the eventfd.
 pub fn deinit(w: *Waker) void {
     if (w.fd >= 0) _ = linux.close(w.fd);
     w.fd = -1;

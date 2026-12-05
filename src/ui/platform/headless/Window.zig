@@ -105,6 +105,7 @@ pub const max_damage = 16;
 /// Largest side in pixels, as on Wayland.
 pub const max_pixels = 16383;
 
+/// What the headless window's calls fail with.
 pub const Error = error{OutOfMemory};
 
 /// A buffer to draw the next frame into; the same fields as a Wayland
@@ -131,6 +132,7 @@ pub fn open(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!W
     return w;
 }
 
+/// Frees the window's memory.
 pub fn close(w: *Window) void {
     w.gpa.free(w.pixels);
     if (w.clip) |c| w.gpa.free(c);
@@ -309,6 +311,7 @@ pub fn clipboard(w: *const Window) ?[]const u8 {
     return w.clip;
 }
 
+/// Sets the cursor shape (recorded: `cursor`).
 pub fn setCursor(w: *Window, c: Cursor) Error!void {
     w.cursor = c;
 }

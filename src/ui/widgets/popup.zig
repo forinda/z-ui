@@ -68,6 +68,7 @@ fn within(v: f32, lo: f32, hi: f32) f32 {
     return if (v > hi) @max(lo, hi) else v;
 }
 
+/// How a popup is built.
 pub const Options = struct {
     /// Tells apart popups built by the same call (in a loop).
     key: u64 = 0,

@@ -38,6 +38,7 @@ fds: [max_fds * 4]linux.fd_t = undefined,
 fd_start: usize = 0,
 fd_end: usize = 0,
 
+/// What a connection's calls fail with.
 pub const Error = error{ Disconnected, WouldBlock, Unexpected, Malformed, OutOfIds };
 
 /// The highest client object id; 0xFF000000 and up are the server's.

@@ -27,6 +27,7 @@ const measure = @import("../text/measure.zig");
 const label = @import("label.zig");
 const common = @import("common.zig");
 
+/// How a split is built.
 pub const SplitOptions = struct {
     /// Tells apart splits built by the same call (in a loop).
     key: u64 = 0,
@@ -122,6 +123,7 @@ fn place(a: f32, total: f32) f32 {
     return within(a, 0, total);
 }
 
+/// How a panel is built.
 pub const PanelOptions = struct {
     /// Shown at the top; empty for none.
     title: []const u8 = "",

@@ -18,7 +18,7 @@
 const std = @import("std");
 const DrawList = @import("../render/DrawList.zig");
 const platform_frame = @import("../platform/frame.zig");
-/// zui's title bar and resize borders (`decorations`): a widget the
+/// zui's title bar and resize borders (`title_bar`): a widget the
 /// frame loop draws itself.
 const window_widgets = @import("../widgets/window.zig");
 const Bitmap = @import("../render/Bitmap.zig");
@@ -88,12 +88,15 @@ last_frame: FrameTime = .{},
 faces: []const Face = &.{},
 /// The time frames are built at (`Frame.time_ms`), in ms; `run` sets it.
 clock_ms: i64 = 0,
-/// Who draws the window's title bar, when the system doesn't (GNOME).
-decorations: Decorations = .auto,
+/// Who draws the window's title bar when the system doesn't (GNOME):
+/// zui or the app (`TitleBar`).
+title_bar: TitleBar = .auto,
 
 /// Who draws the title bar when the system leaves it to the app
-/// (`Ui.decorations`).
-pub const Decorations = enum {
+/// (`Ui.title_bar`). `run` asks the system for its own decorations
+/// with `.auto`, for none with `.app`; what it gave is
+/// `Frame.window.decorations`.
+pub const TitleBar = enum {
     /// The system's when it offers them (KDE, Sway), zui's otherwise:
     /// a title bar above `Frame.content`, and resize borders.
     auto,
@@ -106,7 +109,9 @@ pub const Decorations = enum {
     app,
 };
 
-/// Who draws the title bar (`Frame.window`, `Ui.decorations`).
+/// The window's frame as the system reports it: who draws the title bar
+/// (`Ui.title_bar`), the window's state and what it can do
+/// (`Frame.window`).
 pub const WindowFrame = struct {
     /// `.server` in frames built by hand: no title bar of zui's.
     decorations: platform_frame.Decorations = .server,
@@ -166,7 +171,7 @@ pub const Frame = struct {
     /// carets and selection colors show it.
     focused: bool = true,
     /// Where the app's content goes, in pixels: the whole window, less
-    /// zui's title bar when zui draws one (`Ui.decorations`).
+    /// zui's title bar when zui draws one (`Ui.title_bar`).
     content: DrawList.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     /// The window's frame as the system reports it: who draws the title
     /// bar and borders, maximized or tiled, which controls it supports.
@@ -216,6 +221,7 @@ pub const Frame = struct {
     /// The fonts widgets draw text with (`Ui.faces`).
     faces: []const Face = &.{},
 
+    /// Appends a draw command to the frame's list (the current layer's).
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
     }
@@ -270,6 +276,7 @@ pub const Frame = struct {
         try f.semantics.openNode(f.arena, try f.addNode(d));
     }
 
+    /// Ends the node `beginNode` started.
     pub fn endNode(f: *Frame) void {
         f.semantics.close();
     }
@@ -319,6 +326,7 @@ pub const Frame = struct {
         try f.scopes.append(f.arena, parent);
     }
 
+    /// Ends the scope `pushId` started.
     pub fn popId(f: *Frame) void {
         std.debug.assert(f.scopes.items.len > 0); // a popId without pushId
         _ = f.scopes.pop();
@@ -365,7 +373,7 @@ pub const Frame = struct {
 
     /// `text` at `size` in `faces`, laid out: shaped once and kept while
     /// frames keep asking for it. Valid until the next frame. Draw it
-    /// with `zui.run.draw`. `base`: the paragraph direction, null to take
+    /// with `zui.text.run.draw`. `base`: the paragraph direction, null to take
     /// it from the text (see `run.shape`).
     pub fn textRun(f: *Frame, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction) error{OutOfMemory}!*const text_run.Run {
         return f.runs.?.get(faces, text, size, base);
@@ -378,6 +386,7 @@ pub const Frame = struct {
     }
 };
 
+/// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
     return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init() };
 }
@@ -391,7 +400,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.focused = focused;
     f.clipboard = .of(window);
     f.window = windowFrameOf(window);
-    const own_bar = ui.decorations == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
+    const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
     f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
     try build(ctx, &f);
@@ -422,6 +431,7 @@ pub fn wake(ui: *Ui) void {
     ui.waker.wake();
 }
 
+/// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
     ui.waker.deinit();
     ui.arena.deinit();
@@ -470,7 +480,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         window.watch_fd = d.epoll; // a request wakes the loop
     };
     if (@hasField(@TypeOf(window.*), "wake_fd")) window.wake_fd = ui.waker.fd;
-    if (@hasDecl(@TypeOf(window.*), "setDecorations")) try window.setDecorations(if (ui.decorations == .app) .client else .server);
+    if (@hasDecl(@TypeOf(window.*), "setDecorations")) try window.setDecorations(if (ui.title_bar == .app) .client else .server);
     var window_frame = windowFrameOf(window);
     // When a frame asked to be built next (`Frame.redraw_in`).
     var deadline: ?i64 = null;
@@ -709,6 +719,7 @@ pub const FrameTime = struct {
     /// Handing the buffer to the window.
     present_ns: u64 = 0,
 
+    /// Build, render and present time together, in ns.
     pub fn total(t: FrameTime) u64 {
         return t.build_ns + t.render_ns + t.present_ns;
     }
@@ -1484,7 +1495,7 @@ test "an app with its own title bar keeps the decorations and the whole window" 
     defer ui.deinit();
     try spyFaces(&ui);
     defer freeFaces(&ui);
-    ui.decorations = .app;
+    ui.title_bar = .app;
     var app: FrameSpy = .{};
     try ui.run(std.testing.io, &w, &app, FrameSpy.build);
     try testing.expectEqual(.client, w.decorations); // asked for

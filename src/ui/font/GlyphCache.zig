@@ -51,10 +51,12 @@ pub const Placed = struct {
     x: i32,
 };
 
+/// An empty cache holding at most `budget_bytes` of masks.
 pub fn init(gpa: std.mem.Allocator, budget_bytes: usize) GlyphCache {
     return .{ .gpa = gpa, .budget = budget_bytes };
 }
 
+/// Frees the masks and fonts.
 pub fn deinit(c: *GlyphCache) void {
     c.clear();
     c.map.deinit(c.gpa);
@@ -62,6 +64,7 @@ pub fn deinit(c: *GlyphCache) void {
     if (c.rasterizer) |*r| r.deinit(c.gpa);
 }
 
+/// Adds `font` to the cache: its id for `text.Face`.
 pub fn addFont(c: *GlyphCache, font: Font) error{OutOfMemory}!FontId {
     try c.fonts.append(c.gpa, font);
     return @intCast(c.fonts.items.len - 1);

@@ -9,7 +9,7 @@
 //! `Frame.window_request` (platform/frame.zig), which `Ui.run` sends.
 //!
 //! `Ui.run` draws zui's title bar and borders itself when the window is
-//! the app's to decorate; an app with its own title bar (`Ui.decorations
+//! the app's to decorate; an app with its own title bar (`Ui.title_bar
 //! = .app`) builds one from `dragArea` and `windowControls`, or calls
 //! `titleBar` where it wants it.
 

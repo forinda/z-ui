@@ -1,0 +1,62 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Text, as `zui.text`: measuring and drawing a string in a list of
+//! faces (`Face`, `width`, `lineMetrics`, from measure.zig) at the top,
+//! and the layers under them:
+//!
+//! - `run`: shaped runs, glyphs placed once and drawn;
+//! - `hit`: carets and selections on a run;
+//! - `wrap`: a run cut into lines;
+//! - `utf8`, `grapheme`, `bidi`, `linebreak`, `category`: Unicode, from
+//!   decoding to the annexes (UAX #29, #9, #14, #44);
+//! - `fuzzy`: fuzzy matching, for palettes and finders.
+//!
+//! Spec: https://www.unicode.org/reports/ (the annexes each file follows).
+
+const measure = @import("measure.zig");
+
+/// A font to draw with and its id in the glyph cache; a list of them is
+/// a fallback list (`pick`).
+pub const Face = measure.Face;
+/// Ascent, descent and line height of a font at a size.
+pub const LineMetrics = measure.LineMetrics;
+/// `font`'s line metrics at `size` pixels.
+pub const lineMetrics = measure.lineMetrics;
+/// The line metrics of `text` drawn with `faces`: the tallest of the
+/// faces it uses.
+pub const lineMetricsFor = measure.lineMetricsFor;
+/// How wide `text` is in `faces` at `size` pixels, kerned.
+pub const width = measure.width;
+/// Puts `text` into a draw list as glyphs, unshaped (`run` shapes).
+pub const draw = measure.draw;
+/// The first face with a glyph for `cp`, and the glyph; the first face
+/// and glyph 0 (.notdef) when none has one.
+pub const pick = measure.pick;
+/// A glyph's advance at `size` pixels.
+pub const advance = measure.advance;
+/// The kerning between two glyphs at `size` pixels: 0 across faces and
+/// in fixed-pitch fonts.
+pub const kern = measure.kern;
+
+/// Shaped runs: glyphs with positions and source bytes, drawn with
+/// `run.draw`, cached across frames by `Frame.textRun`.
+pub const run = @import("run.zig");
+/// Hit testing on a run: caret x for a byte, byte for a click,
+/// selection spans; at grapheme cluster boundaries.
+pub const hit = @import("hit.zig");
+/// Wrapping a shaped run into lines no wider than a width.
+pub const wrap = @import("wrap.zig");
+/// Never-failing UTF-8 decoding, the way text is drawn.
+pub const utf8 = @import("utf8.zig");
+/// Grapheme clusters (UAX #29): what a caret steps over.
+pub const grapheme = @import("grapheme.zig");
+/// Bidirectional text (UAX #9): embedding levels and visual order.
+pub const bidi = @import("bidi.zig");
+/// Line break opportunities (UAX #14): where wrapped text may end a line.
+pub const linebreak = @import("linebreak.zig");
+/// General categories of code points: `category.of(cp)`.
+pub const category = @import("category.zig");
+/// Fuzzy matching: subsequence scores and match positions.
+pub const fuzzy = @import("fuzzy.zig");

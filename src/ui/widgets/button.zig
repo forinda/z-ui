@@ -29,6 +29,7 @@ pub const Kind = enum {
     primary,
 };
 
+/// How a button is built.
 pub const Options = struct {
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,

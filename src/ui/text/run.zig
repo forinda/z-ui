@@ -277,21 +277,25 @@ pub const Cache = struct {
     const Entry = struct { text: []u8, run: Run, used: bool };
 
     const KeyContext = struct {
+        /// Hashes a cache key.
         pub fn hash(_: KeyContext, k: Key) u64 {
             var h = std.hash.Wyhash.init(k.faces);
             h.update(std.mem.asBytes(&k.size));
             h.update(k.text);
             return h.final();
         }
+        /// Whether two cache keys are the same.
         pub fn eql(_: KeyContext, a: Key, b: Key) bool {
             return a.size == b.size and a.faces == b.faces and std.mem.eql(u8, a.text, b.text);
         }
     };
 
+    /// An empty cache.
     pub fn init(gpa: std.mem.Allocator) Cache {
         return .{ .gpa = gpa };
     }
 
+    /// Frees the cached runs.
     pub fn deinit(c: *Cache) void {
         var it = c.map.valueIterator();
         while (it.next()) |e| c.free(e.*);

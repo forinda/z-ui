@@ -240,7 +240,6 @@ fn inset(r: zui.DrawList.Rect, by: f32) zui.DrawList.Rect {
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
-    const env = init.environ_map;
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
@@ -248,9 +247,7 @@ pub fn main(init: std.process.Init) !void {
     var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
     ui.faces = &faces;
 
-    var socket_buf: [108]u8 = undefined;
-    const socket = try zui.wayland.Connection.socketPath(&socket_buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
-    var window = try zui.wayland.Window.open(gpa, try zui.wayland.Connection.connect(socket), "widgets");
+    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "widgets");
     defer window.close();
 
     var app: App = .{ .gpa = gpa };

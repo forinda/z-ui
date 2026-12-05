@@ -18,6 +18,7 @@ const layout = @import("../core/layout.zig");
 /// Which way the line runs.
 pub const Axis = enum { horizontal, vertical };
 
+/// How a separator is drawn.
 pub const Options = struct {
     axis: Axis = .horizontal,
     /// Logical pixels; drawn at least one whole pixel thick.

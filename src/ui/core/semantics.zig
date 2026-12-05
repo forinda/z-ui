@@ -151,6 +151,7 @@ pub const Tree = struct {
         try t.open.append(arena, index);
     }
 
+    /// Ends the innermost open node (`open`).
     pub fn close(t: *Tree) void {
         std.debug.assert(t.open.items.len > 0); // a close without open
         _ = t.open.pop();

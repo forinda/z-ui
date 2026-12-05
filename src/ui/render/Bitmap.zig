@@ -35,6 +35,7 @@ pub fn clear(b: *Bitmap, c: Color) void {
     }
 }
 
+/// The pixel at (`x`, `y`), which must be inside the bitmap.
 pub fn get(b: *const Bitmap, x: i32, y: i32) u32 {
     return b.pixels[@as(usize, @intCast(y)) * b.stride + @as(usize, @intCast(x))];
 }

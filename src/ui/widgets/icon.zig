@@ -20,6 +20,7 @@ const Color = @import("../render/color.zig").Color;
 const measure = @import("../text/measure.zig");
 const text_run = @import("../text/run.zig");
 
+/// How an icon is drawn.
 pub const Options = struct {
     /// Size in logical pixels; null for the rectangle's height.
     size: ?f32 = null,

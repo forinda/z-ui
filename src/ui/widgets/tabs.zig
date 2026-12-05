@@ -23,6 +23,7 @@ const measure = @import("../text/measure.zig");
 const label = @import("label.zig");
 const common = @import("common.zig");
 
+/// How a tab strip is built.
 pub const Options = struct {
     /// Tells apart strips built by the same call (in a loop).
     key: u64 = 0,

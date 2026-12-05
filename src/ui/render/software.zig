@@ -19,6 +19,7 @@ const GlyphCache = @import("../font/GlyphCache.zig");
 
 const raster = @import("../font/rasterize.zig");
 
+/// What rendering fails with.
 pub const Error = raster.Error || error{UnbalancedClip};
 
 /// Deepest clip nesting; a UI nests far less.

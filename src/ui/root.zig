@@ -19,13 +19,17 @@
 //!
 //! or filter at run time in its own `logFn`, as swala does.
 
+/// The UI: a frame loop over a window (`run`), a frame per build (`Frame`), widget state, fonts, the semantic tree.
 pub const Ui = @import("core/Ui.zig");
+/// An input or window event (pointer, key, text, resize, close, paste), in pixels.
 pub const Event = @import("platform/event.zig").Event;
+/// Mouse cursor shapes (`Frame.cursor`).
 pub const Cursor = @import("platform/cursor.zig").Cursor;
 /// A named key (`Event.key.key`).
 pub const Key = @import("platform/key.zig").Key;
 /// Modifiers held with a key (`Event.key.mods`).
 pub const Mods = @import("platform/key.zig").Mods;
+/// Scroll offset of a scroll view, with its scrollbars (`core/scroll.zig`).
 pub const Scroll = @import("core/scroll.zig").Scroll;
 /// Theme tokens: colors by role, spacing, radii, text sizes; `Theme.dark`, `Theme.light`.
 pub const Theme = @import("core/theme.zig").Theme;
@@ -45,11 +49,14 @@ pub const widgets = @import("widgets/widgets.zig");
 /// The semantic tree: what each widget is, says, how it is and where;
 /// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
 pub const semantics = @import("core/semantics.zig");
+/// Draw commands (rects, borders, shadows, lines, images, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
+/// A color: straight sRGB with alpha (`Color.hex`, `Color.hexa`).
 pub const Color = @import("render/color.zig").Color;
 /// CPU pixel buffer, premultiplied ARGB8888 (`pack` turns a `Color` into
 /// a pixel); what a headless window's frames are drawn into.
 pub const Bitmap = @import("render/Bitmap.zig");
+/// An OpenType/TrueType font parsed from its bytes (`Font.parse`).
 pub const Font = @import("font/Font.zig");
 /// Bundled fonts, system font discovery and font names.
 pub const fonts = struct {
@@ -58,35 +65,19 @@ pub const fonts = struct {
     pub const mono = bundled.mono;
     /// Inter Regular, OFL 1.1.
     pub const sans = bundled.sans;
+    /// System fonts: scan, catalog, a font setting to a fallback list.
     pub const discovery = @import("font/discovery.zig");
+    /// Family and style names from a font's `name` table.
     pub const names = @import("font/names.zig");
 };
-/// Text measurement and placing text into a draw list.
-pub const text = @import("text/measure.zig");
-/// Shaped runs: text laid out once (glyphs with positions and bytes),
-/// drawn with `run.draw`, cached across frames by `Frame.textRun`.
-pub const run = @import("text/run.zig");
-/// Hit testing on a run: caret x for a byte, byte for a click, selection
-/// spans; places at grapheme cluster boundaries.
-pub const hit = @import("text/hit.zig");
-/// Wrapping a shaped run into lines no wider than a width.
-pub const wrap = @import("text/wrap.zig");
-/// Never-failing UTF-8 decoding, the way text is drawn.
-pub const utf8 = @import("text/utf8.zig");
-/// Grapheme clusters (UAX #29): what a caret steps over.
-pub const grapheme = @import("text/grapheme.zig");
-/// Bidirectional text (UAX #9): embedding levels and visual order.
-pub const bidi = @import("text/bidi.zig");
-/// General categories of code points (UAX #44): `category.of(cp)`.
-pub const category = @import("text/category.zig");
-/// Line break opportunities (UAX #14): where wrapped text may end a line.
-pub const linebreak = @import("text/linebreak.zig");
-/// Fuzzy matching: subsequence scores and match positions (palettes, finders).
-pub const fuzzy = @import("text/fuzzy.zig");
-/// Linux windowing. Win32 and Cocoa backends join in M6.
+/// Text: measuring and drawing (`Face`, `width`, `lineMetrics`), shaped
+/// runs, hit testing, wrapping, and Unicode (`utf8`, `grapheme`, `bidi`,
+/// `linebreak`, `category`), fuzzy matching.
+pub const text = @import("text/text.zig");
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
 pub const headless = struct {
+    /// The headless window (platform/headless/Window.zig).
     pub const Window = @import("platform/headless/Window.zig");
 };
 
@@ -94,9 +85,20 @@ pub const headless = struct {
 /// (set `Ui.debug`).
 pub const DebugServer = @import("debug/Server.zig");
 
+/// The Wayland backend, for apps that connect themselves (a socket of
+/// their own, a test compositor); most use `Window`.
 pub const wayland = struct {
+    /// A connection to a compositor: the wire protocol over its socket.
     pub const Connection = @import("platform/wayland/Connection.zig");
+    /// A top-level window on a Wayland compositor.
     pub const Window = @import("platform/wayland/Window.zig");
+};
+
+/// The system's window, what `Ui.run` draws into: Wayland on Linux
+/// (`Window.openFromEnv`). Win32 and Cocoa come with zui v1.0.
+pub const Window = switch (@import("builtin").os.tag) {
+    .linux => wayland.Window,
+    else => @compileError("zui has no window for this system yet: Linux (Wayland) only until zui v1.0"),
 };
 
 test {

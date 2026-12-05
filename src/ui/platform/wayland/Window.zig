@@ -41,7 +41,9 @@ const Window = @This();
 
 /// Highest versions we speak. We bind min(ours, advertised).
 pub const compositor_version = 6;
+/// xdg_wm_base version asked for.
 pub const wm_base_version = 6;
+/// wl_shm version asked for.
 pub const shm_version = 1;
 /// wl_seat (and wl_pointer) version: 5 groups events into frames, 8 adds
 /// high-resolution wheel steps (axis_value120).
@@ -269,6 +271,7 @@ pub const Pool = struct {
     height: i32 = 0,
 };
 
+/// One of the two shared memory buffers frames are drawn into.
 pub const Buffer = struct {
     id: u32 = 0,
     /// Byte offset of this buffer in the pool.
@@ -304,8 +307,24 @@ fn clampScale(scale120: u64) u32 {
     return @intCast(std.math.clamp(scale120, 30, 960));
 }
 
+/// Width a window opens at until the compositor says (logical pixels).
 pub const default_width = 800;
+/// Height a window opens at until the compositor says (logical pixels).
 pub const default_height = 600;
+
+/// Opens a window titled `title` on the compositor the environment names:
+/// `$WAYLAND_DISPLAY` (default `wayland-0`) in `$XDG_RUNTIME_DIR`, as
+/// every Wayland client finds it; an absolute `$WAYLAND_DISPLAY` is the
+/// socket's path itself. `env` is the process's
+/// (`std.process.Init.environ_map`). Fails with `NoRuntimeDir` when
+/// neither says where the socket is, `NameTooLong` for a path too long
+/// for a socket, `Disconnected` when no compositor listens there, else
+/// as `open`.
+pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8) (Error || error{ NoRuntimeDir, NameTooLong })!Window {
+    var buf: [108]u8 = undefined;
+    const path = try Connection.socketPath(&buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
+    return open(gpa, try Connection.connect(path), title);
+}
 
 /// Creates a top-level window on `conn`, which it takes ownership of
 /// (closed by `close`, or here on error). Returns after the first
@@ -1297,6 +1316,19 @@ const Fake = struct {
         return null;
     }
 };
+
+test "openFromEnv finds the compositor's socket in the environment, or says why not" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectError(error.NoRuntimeDir, openFromEnv(testing.allocator, &env, "t"));
+    try env.put("XDG_RUNTIME_DIR", "/nonexistent-zui-test");
+    // No socket there: nothing to connect to.
+    try testing.expectError(error.Disconnected, openFromEnv(testing.allocator, &env, "t"));
+    // A display name too long for a socket path.
+    const long: [200]u8 = @splat('w');
+    try env.put("WAYLAND_DISPLAY", &long);
+    try testing.expectError(error.NameTooLong, openFromEnv(testing.allocator, &env, "t"));
+}
 
 test "open binds globals, assigns roles and acks the first configure" {
     var f: Fake = .{ .server = undefined, .client = undefined };

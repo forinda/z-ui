@@ -55,6 +55,7 @@ pub const Iterator = struct {
     /// Byte offset of the next code point.
     i: usize = 0,
 
+    /// The next code point (U+FFFD for each maximal malformed subpart), or null at the end.
     pub fn next(it: *Iterator) ?u21 {
         if (it.i >= it.bytes.len) return null;
         const d = decode(it.bytes[it.i..]);
