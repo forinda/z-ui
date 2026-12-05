@@ -143,9 +143,11 @@ const TestFont = @import("../font/test_font.zig").TestFont;
 
 // TestFont.build(false), the text font most tests use: units per em
 // 1000, ascender 800, descender -200, line gap 90; 'A' 'B' 'C' are glyphs
-// 1-3 advancing 600, anything else is .notdef advancing 500.
-// TestFont.build(true) is the emoji font the fallback tests add beside it
-// (U+1F600..1F601), with metrics of its own.
+// 1-3 and α β glyphs 7 and 5, advancing 600; anything else is .notdef
+// advancing 500. TestFont.build(true), the emoji font the fallback tests
+// add beside it, is the same font with only U+1F600..1F601 mapped
+// (glyphs 3-4, advancing 600); the line height test makes it taller
+// through TestFont's metric fields.
 
 test "line metrics scale with size" {
     var t: TestFont = .{};

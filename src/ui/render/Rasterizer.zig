@@ -141,8 +141,9 @@ pub fn quad(r: *Rasterizer, p0: Point, p1: Point, p2: Point) void {
 // a hole drawn the other way sums to 0 and stays empty. It differs only
 // in a pixel where regions of different winding meet: their partial
 // areas add up before the clamp (+1 and -1 halves cancel to empty where
-// non-zero would show both). Exact edge pixels there need per-region
-// coverage, a scanline rasterizer.
+// non-zero would show both; winding 2 beside 0 over-covers). Exact edge
+// pixels there need the winding per sub-pixel sample (supersampled
+// coverage), not one area sum per pixel.
 pub fn coverage(r: *const Rasterizer, out: []u8) void {
     var sum: f32 = 0;
     for (r.acc[0 .. r.width * r.height], out[0 .. r.width * r.height]) |a, *o| {

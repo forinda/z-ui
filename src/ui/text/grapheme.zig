@@ -17,9 +17,9 @@ const utf8 = @import("utf8.zig");
 const tables = @import("grapheme_tables.zig");
 
 /// Splits text into grapheme clusters. Never fails: each invalid UTF-8
-/// byte decodes to U+FFFD and breaks like it (Grapheme_Cluster_Break
-/// Other), so it starts a cluster, and a combining mark after it joins
-/// that cluster.
+/// sequence (a maximal subpart, see utf8.zig) decodes to one U+FFFD and
+/// breaks like it (Grapheme_Cluster_Break Other): a combining mark after
+/// it joins its cluster.
 pub const Iterator = struct {
     bytes: []const u8,
     /// Byte offset where the next cluster starts.
@@ -170,9 +170,9 @@ test "common clusters" {
     }
 }
 
-test "invalid UTF-8 still splits, byte by byte" {
-    var it: Iterator = .{ .bytes = "a\xFF\x80b" };
-    for ([_][]const u8{ "a", "\xFF", "\x80", "b" }) |want| try testing.expectEqualStrings(want, it.next().?);
+test "invalid UTF-8 still splits, a U+FFFD per maximal subpart" {
+    var it: Iterator = .{ .bytes = "a\xFF\x80b\xE2\x82c" };
+    for ([_][]const u8{ "a", "\xFF", "\x80", "b", "\xE2\x82", "c" }) |want| try testing.expectEqualStrings(want, it.next().?);
     try testing.expectEqual(null, it.next());
 }
 
