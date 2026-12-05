@@ -194,11 +194,11 @@ fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, heig
     var y = y0;
     while (y < y1) : (y += 1) {
         if (average) {
-            const top = (@as(f32, @floatFromInt(y)) - rect.y) * sy;
+            const down: Taps = .init((@as(f32, @floatFromInt(y)) - rect.y) * sy, sy, height);
             var x = x0;
             while (x < x1) : (x += 1) {
-                const left = (@as(f32, @floatFromInt(x)) - rect.x) * sx;
-                view.blendPremultiplied(x - clip.x0, y - clip.y0, averaged(pixels, width, height, left, top, sx, sy));
+                const across: Taps = .init((@as(f32, @floatFromInt(x)) - rect.x) * sx, sx, width);
+                view.blendPremultiplied(x - clip.x0, y - clip.y0, averaged(pixels, width, across, down));
             }
             continue;
         }
@@ -244,52 +244,79 @@ fn bilinear(pixels: []const u32, width: usize, height: usize, u: f32, v: f32) u3
     return m.pixel();
 }
 
-/// The average of the image over [`left`, `left` + `w`) × [`top`, `top`
-/// + `h`) (image pixels; clamped to the image), each pixel weighted by
-/// how much of it is inside.
-fn averaged(pixels: []const u32, width: usize, height: usize, left: f32, top: f32, w: f32, h: f32) u32 {
-    const fw: f32 = @floatFromInt(width);
-    const fh: f32 = @floatFromInt(height);
-    const from_u = std.math.clamp(left, 0, fw);
-    const to_u = std.math.clamp(left + w, from_u, fw);
-    const from_v = std.math.clamp(top, 0, fh);
-    const to_v = std.math.clamp(top + h, from_v, fh);
-    const ia: usize = @min(width - 1, @as(usize, @intFromFloat(@floor(from_u))));
-    const ib: usize = @min(width, @as(usize, @intFromFloat(@ceil(to_u))));
-    const ja: usize = @min(height - 1, @as(usize, @intFromFloat(@floor(from_v))));
-    const jb: usize = @min(height, @as(usize, @intFromFloat(@ceil(to_v))));
-    var m: Mix = .{};
-    for (ja..@max(ja + 1, jb)) |j| {
-        const fj: f32 = @floatFromInt(j);
-        const wy = @max(0, @min(to_v, fj + 1) - @max(from_v, fj));
-        for (ia..@max(ia + 1, ib)) |i| {
-            const fi: f32 = @floatFromInt(i);
-            const wx = @max(0, @min(to_u, fi + 1) - @max(from_u, fi));
-            m.add(pixels[j * width + i], wx * wy);
+/// The image pixels one target pixel reads along one axis, with their
+/// weights: shrunk by more than 2×, all those its footprint covers
+/// (weighted by how much of each is inside); else the two nearest its
+/// center (bilinear), edges repeating.
+const Taps = struct {
+    box: bool,
+    from: f32 = 0,
+    to: f32 = 0,
+    at: usize,
+    end: usize,
+    pair: [2]usize = .{ 0, 0 },
+    pair_w: [2]f32 = .{ 0, 0 },
+
+    const Tap = struct { i: usize, w: f32 };
+
+    /// For a target pixel starting at `start` (image pixels) and `scale`
+    /// image pixels wide, in a row or column of `n`.
+    fn init(start: f32, scale: f32, n: usize) Taps {
+        const len: f32 = @floatFromInt(n);
+        if (scale > 2) {
+            const from = std.math.clamp(start, 0, len);
+            const to = std.math.clamp(start + scale, from, len);
+            const first = index(from, n);
+            return .{ .box = true, .from = from, .to = to, .at = first, .end = @max(first + 1, @min(n, @as(usize, @intFromFloat(@ceil(to))))) };
         }
+        const c = start + scale / 2 - 0.5; // the center, pixel centers at whole numbers
+        const f = @floor(c);
+        const t = std.math.clamp(c - f, 0, 1);
+        return .{ .box = false, .at = 0, .end = 2, .pair = .{ index(f, n), index(f + 1, n) }, .pair_w = .{ 1 - t, t } };
+    }
+
+    fn next(t: *Taps) ?Tap {
+        if (t.at >= t.end) return null;
+        defer t.at += 1;
+        if (!t.box) return .{ .i = t.pair[t.at], .w = t.pair_w[t.at] };
+        const fi: f32 = @floatFromInt(t.at);
+        return .{ .i = t.at, .w = @max(0, @min(t.to, fi + 1) - @max(t.from, fi)) };
+    }
+};
+
+/// The image filtered at one target pixel: the taps across times the
+/// taps down.
+fn averaged(pixels: []const u32, width: usize, across: Taps, down: Taps) u32 {
+    var m: Mix = .{};
+    var ys = down;
+    while (ys.next()) |y| {
+        var xs = across;
+        while (xs.next()) |x| m.add(pixels[y.i * width + x.i], x.w * y.w);
     }
     return m.pixel();
 }
 
-/// Premultiplied sRGB pixels mixed by weight in linear light: colors
+/// Premultiplied sRGB pixels mixed by weight in linear light (sums in
+/// f64: a huge shrink adds millions of them): colors
 /// decoded to light and weighted by their alpha, so transparent pixels
 /// add no color and dark ones don't darken their neighbors' mix.
 const Mix = struct {
-    light: [3]f32 = .{ 0, 0, 0 },
-    alpha: f32 = 0,
-    weight: f32 = 0,
+    light: [3]f64 = .{ 0, 0, 0 },
+    alpha: f64 = 0,
+    weight: f64 = 0,
 
     fn add(m: *Mix, px: u32, weight: f32) void {
-        m.weight += weight;
+        const wt: f64 = weight;
+        m.weight += wt;
         const a: u32 = px >> 24;
         if (a == 0 or !(weight > 0)) return;
-        const af: f32 = @floatFromInt(a);
-        m.alpha += af * weight;
+        const af: f64 = @floatFromInt(a);
+        m.alpha += af * wt;
         for (0..3) |ch| {
             const shift: u5 = @intCast(16 - 8 * ch);
             const v = (px >> shift) & 0xff;
             const straight: u8 = @intCast(@min(255, (v * 255 + a / 2) / a));
-            m.light[ch] += @as(f32, @floatFromInt(srgb.decode(straight))) * af * weight;
+            m.light[ch] += @as(f64, @floatFromInt(srgb.decode(straight))) * af * wt;
         }
     }
 
@@ -299,8 +326,8 @@ const Mix = struct {
         var out: u32 = @as(u32, @intFromFloat(@round(a))) << 24;
         for (0..3) |ch| {
             const shift: u5 = @intCast(16 - 8 * ch);
-            const light = std.math.clamp(@round(m.light[ch] / m.alpha), 0, @as(f32, @floatFromInt(srgb.linear_max)));
-            const s: f32 = @floatFromInt(srgb.encode(@intFromFloat(light)));
+            const light = std.math.clamp(@round(m.light[ch] / m.alpha), 0, @as(f64, @floatFromInt(srgb.linear_max)));
+            const s: f64 = @floatFromInt(srgb.encode(@intFromFloat(light)));
             out |= @as(u32, @intFromFloat(@round(s * a / 255))) << shift;
         }
         return out;
@@ -1131,6 +1158,29 @@ test "a 4× shrink averages every source pixel, in linear light; transparent one
     const holes = [_]u32{ w_, 0, w_, 0, 0, w_, 0, w_ };
     const thin = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .width = 8, .height = 1, .pixels = &holes } }});
     try testing.expectEqual(lightFraction(0.5), green(thin, 0, 0));
+}
+
+test "shrunk one way and stretched the other: averaged across, smooth along" {
+    // 16 × 2, rows uniform, into 2 × 8: x shrinks 8×, y stretches 4×.
+    // Rows uniform, the x average is the row's pixel: the same as the
+    // 2 × 2 image stretched both ways.
+    var wide: [32]u32 = undefined;
+    @memset(wide[0..16], 0xff000000);
+    @memset(wide[16..], 0xffffffff);
+    const small = [_]u32{ 0xff000000, 0xff000000, 0xffffffff, 0xffffffff };
+    const a = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 8 }, .width = 16, .height = 2, .pixels = &wide } }});
+    const b = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 8 }, .width = 2, .height = 2, .pixels = &small } }});
+    try testing.expectEqualSlices(u32, &b, &a);
+    try testing.expect(green(a, 0, 2) > 0 and green(a, 0, 2) < 0xff); // smooth, not a step
+}
+
+test "a huge shrink keeps its color: sums don't lose precision" {
+    const n = 2048;
+    const big = try testing.allocator.alloc(u32, n * n);
+    defer testing.allocator.free(big);
+    @memset(big, 0xff808080);
+    const px = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .width = n, .height = n, .pixels = big } }});
+    try testing.expectEqual(0xff808080, at(px, 0, 0));
 }
 
 test "rendering an area leaves the pixels outside it alone" {
