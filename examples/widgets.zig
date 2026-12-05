@@ -4,7 +4,8 @@
 
 //! A tour of zui's widgets in one window: a sidebar of controls
 //! (buttons, a checkbox, a switch, radios, a slider) beside a panel
-//! showing what they set, with tabs, a popup menu, a progress bar and a
+//! showing what they set, with a menu bar, a dialog, a context menu, a
+//! tooltip, tabs, a popup menu, a progress bar and a
 //! status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
@@ -28,6 +29,8 @@ const App = struct {
     menu_open: bool = false,
     picked: []const u8 = "nothing yet",
     clicks: u32 = 0,
+    /// The About dialog (File › About).
+    about_open: bool = false,
     /// The Files tab: which folders are open, which entry of `files` is
     /// selected (an entry, not a row: rows move as folders open and close).
     open: [files.len]bool = .{ true, true, false, false, false, false, false },
@@ -37,8 +40,9 @@ const App = struct {
         const w = zui.widgets;
         const Rect = zui.DrawList.Rect;
         f.title = "widgets";
-        // The theme is the frame's, for every widget built in it: the
-        // switch's change shows from the next frame.
+        // The theme is the frame's, for every widget built in it. The
+        // switch below changes it after it was used: zui builds a frame
+        // that took input again before showing it, so it shows at once.
         f.theme = if (app.light) &zui.Theme.light else &zui.Theme.dark;
         const s = f.scale;
         const pad = @round(f.theme.spacing.lg * s);
@@ -47,10 +51,31 @@ const App = struct {
         const status_h = @round(f.theme.text.small * s * 2);
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
-        // Sidebar and main area, with a divider to drag.
         // The window less its title bar, when zui draws one.
         const c = f.content;
-        const panes = try w.split(f, @src(), .{ .x = c.x, .y = c.y, .w = c.w, .h = c.h - status_h }, .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
+        // A menu bar along the top: each title opens its menu.
+        const view = [_]w.MenuItem{ .{ .label = "Light theme", .checked = app.light }, .{ .label = "Wrap text", .checked = app.wrap } };
+        const menus = [_]w.Menu{
+            .{ .label = "File", .items = &.{.{ .label = "About…" }} },
+            .{ .label = "View", .items = &view },
+        };
+        if (try w.menuBar(f, @src(), .{ .x = c.x, .y = c.y, .w = c.w, .h = h }, &menus, .{ .label = "Menu" })) |choice| switch (choice.menu) {
+            0 => app.about_open = true,
+            else => if (choice.item == 0) {
+                app.light = !app.light;
+            } else {
+                app.wrap = !app.wrap;
+            },
+        };
+        // A modal dialog: the rest of the window waits until it closes.
+        if (try w.beginDialog(f, @src(), &app.about_open, @round(320 * s), @round(160 * s), .{ .title = "About" })) |in| {
+            try w.label(f, .{ .x = in.x, .y = in.y, .w = in.w, .h = @max(0, in.h - h - gap) }, "Every widget zui has, in one window.", .{ .wrap = true });
+            if (try w.button(f, @src(), .{ .x = in.x + in.w - @round(80 * s), .y = in.y + in.h - h, .w = @round(80 * s), .h = h }, "Close", .{ .kind = .primary })) app.about_open = false;
+            try w.endDialog(f);
+        }
+
+        // Sidebar and main area, with a divider to drag.
+        const panes = try w.split(f, @src(), .{ .x = c.x, .y = c.y + h, .w = c.w, .h = c.h - h - status_h }, .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
 
         // The sidebar: one control per row.
         const side = try w.panel(f, inset(panes[0], pad / 2), .{ .title = "Controls" });
@@ -63,7 +88,9 @@ const App = struct {
         }.next;
         const half = @round((side.w - gap) / 2);
         const buttons = row(side, &y, h, gap);
-        if (try w.button(f, @src(), .{ .x = buttons.x, .y = buttons.y, .w = half, .h = h }, "Press me", .{})) app.clicks += 1;
+        const press: Rect = .{ .x = buttons.x, .y = buttons.y, .w = half, .h = h };
+        if (try w.button(f, @src(), press, "Press me", .{})) app.clicks += 1;
+        try w.tooltip(f, @src(), press, "Counts the presses", .{});
         _ = try w.button(f, @src(), .{ .x = buttons.x + half + gap, .y = buttons.y, .w = half, .h = h }, "Disabled", .{ .disabled = true });
         _ = try w.checkbox(f, @src(), row(side, &y, h, gap), "Wrap text", &app.wrap, .{});
         _ = try w.toggle(f, @src(), row(side, &y, h, gap), "Light theme", &app.light, .{});
@@ -91,6 +118,10 @@ const App = struct {
             "Every widget here is a function: it draws into a rectangle and returns what happened. The app keeps the values they change.";
         const text_y = menu.y + h + gap;
         try w.label(f, .{ .x = body.x, .y = text_y, .w = body.w, .h = @max(0, body.y + body.h - text_y) }, text, .{ .wrap = app.wrap, .size = text_size });
+        // A right click in the panel inserts too.
+        const inserts = [_][]const u8{ "A table", "An image", "A link" };
+        const context = [_]w.MenuItem{ .{ .label = inserts[0] }, .{ .label = inserts[1] }, .{ .label = inserts[2] } };
+        if (try w.contextMenu(f, @src(), body, &context, .{ .label = "Insert" })) |i| app.picked = inserts[i];
 
         // The popup: built last of the main area, drawn above everything.
         // Its size is the outside: the items plus the popup's padding.
@@ -251,6 +282,11 @@ test "widgets: every kind is there, and they drive each other" {
     click(&w2, light);
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expect(app.light);
+    // The theme was set before the switch changed it: the frame shown is
+    // light all the same, without another event.
+    const bg = zui.Theme.light.colors.background;
+    const px = w2.bitmap().pixels[0];
+    try testing.expectEqual(@as(u32, 0xff000000) | @as(u32, bg.r) << 16 | @as(u32, bg.g) << 8 | bg.b, px);
     const large = find(&ui, .radio, "Large").?.bounds;
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
@@ -272,6 +308,38 @@ test "widgets: every kind is there, and they drive each other" {
     try ui.run(testing.io, &w5, &app, App.build);
     try testing.expect(!app.menu_open);
     try testing.expectEqualStrings("A table", app.picked);
+}
+
+test "widgets: File › About opens a dialog; Close closes it" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{};
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .menuitem, "File").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    click(&w3, (find(&ui, .menuitem, "About…") orelse return error.NoMenu).bounds);
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expect(app.about_open);
+    try testing.expect(find(&ui, .dialog, "About") != null);
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    click(&w4, find(&ui, .button, "Close").?.bounds);
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expect(!app.about_open);
+    // Closed in the frame that drew it: the frame shown has no dialog
+    // (no dimmed window left until the next event).
+    const bg = zui.Theme.dark.colors.background;
+    try testing.expectEqual(@as(u32, 0xff000000) | @as(u32, bg.r) << 16 | @as(u32, bg.g) << 8 | bg.b, w4.bitmap().pixels[0]);
 }
 
 test "widgets: the popup's items fit inside it, at any scale" {

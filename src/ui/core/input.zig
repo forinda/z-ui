@@ -48,6 +48,13 @@ pub const Sense = struct {
     /// Without it, a region passes what it doesn't sense to the regions
     /// beneath (a wheel over a button in a scroll view scrolls the view).
     block: bool = false,
+    /// Keeps keyboard focus among the regions above it: Tab cycles only
+    /// there, and a widget beneath loses focus (a modal dialog's
+    /// backdrop).
+    trap: bool = false,
+    /// Takes right presses (a context menu's area). A region that takes
+    /// nothing else isn't hovered and leaves clicks to those beneath.
+    context: bool = false,
 };
 
 /// An interactive widget's area, in pixels.
@@ -116,6 +123,7 @@ pub const Input = struct {
         // A widget that wasn't built can't be held or take keys.
         if (!in.has(in.active)) in.active = .none;
         if (!in.has(in.focused)) in.focused = .none;
+        if (in.focused != .none and !in.inTrap(in.focused)) in.focused = .none;
 
         var pointer = pointer_before;
         var pointer_scale = scale_before;
@@ -124,7 +132,9 @@ pub const Input = struct {
             target.* = .none;
             const at = in.inRegions(pointer, pointer_scale);
             switch (e) {
-                .pointer_button => |b| if (b.button == .left) {
+                .pointer_button => |b| if (b.button == .right) {
+                    if (b.pressed) target.* = in.topmost(at, .context);
+                } else if (b.button == .left) {
                     if (b.pressed) {
                         in.active = in.topmost(at, .click);
                         in.pressed = in.active;
@@ -163,6 +173,29 @@ pub const Input = struct {
         }
         in.hovered = in.topmost(in.inRegions(pointer, pointer_scale), null);
         if (in.active != .none and in.hovered != in.active) in.hovered = .none;
+    }
+
+    /// Index of the first region focus may go to: above the topmost
+    /// trap, or 0.
+    fn trapStart(in: *const Input) usize {
+        var i = in.regions.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (in.regions.items[i].sense.trap) return i + 1;
+        }
+        return 0;
+    }
+
+    /// The topmost region that traps focus (a modal dialog's backdrop)
+    /// last frame, or none.
+    pub fn topTrap(in: *const Input) Id {
+        const start = in.trapStart();
+        return if (start > 0) in.regions.items[start - 1].id else .none;
+    }
+
+    fn inTrap(in: *const Input, id: Id) bool {
+        for (in.regions.items[in.trapStart()..]) |r| if (r.id == id) return true;
+        return false;
     }
 
     fn keepsTab(in: *const Input) bool {
@@ -215,7 +248,7 @@ pub const Input = struct {
             if (!contains(r.rect, q)) continue;
             const senses = if (sense) |which| switch (which) {
                 inline else => |field| @field(r.sense, @tagName(field)),
-            } else true;
+            } else !std.meta.eql(r.sense, Sense{ .context = true });
             if (senses) return r.id;
             if (r.sense.block) return .none;
         }
@@ -230,7 +263,7 @@ pub const Input = struct {
         var before: Id = .none; // the focusable region before the focused one
         var after: Id = .none; // and after it
         var seen = false;
-        for (in.regions.items) |r| {
+        for (in.regions.items[in.trapStart()..]) |r| {
             if (!r.sense.focus) continue;
             if (first == .none) first = r.id;
             last = r.id;
@@ -550,4 +583,28 @@ test "scroll and focus pass down through nested regions that lack them" {
     const targets = try step(&in, arena.allocator(), &regions, &.{ wheel, press(60, 10), release(60, 10) }, .{ .x = 60, .y = 10 });
     try testing.expectEqualSlices(Id, &.{ list.id, field.id, .none }, targets); // the press: the field, under its label
     try testing.expectEqual(field.id, in.focused); // pressed on its label
+}
+
+test "a trap keeps focus among the regions above it: Tab cycles there, and focus beneath is dropped" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const backdrop: Region = .{ .id = testId(20), .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .sense = .{ .block = true, .trap = true } };
+    const beneath = [_]Region{ focusable(11, 0), focusable(12, 20) };
+    _ = try step(&in, arena.allocator(), &beneath, &.{}, null);
+    _ = try step(&in, arena.allocator(), &beneath, &.{plain_tab}, null);
+    try testing.expectEqual(testId(11), in.focused);
+    // A dialog opens over them.
+    const with_dialog = beneath ++ [_]Region{ backdrop, focusable(21, 40), focusable(22, 60) };
+    _ = try step(&in, arena.allocator(), &with_dialog, &.{}, null);
+    const targets = try step(&in, arena.allocator(), &with_dialog, &.{.{ .text = .init("x") }}, null);
+    try testing.expectEqual(Id.none, targets[0]); // not to the widget beneath
+    try testing.expectEqual(Id.none, in.focused);
+    _ = try step(&in, arena.allocator(), &with_dialog, &.{plain_tab}, null);
+    try testing.expectEqual(testId(21), in.focused);
+    _ = try step(&in, arena.allocator(), &with_dialog, &.{ plain_tab, plain_tab }, null);
+    try testing.expectEqual(testId(21), in.focused); // wrapped, never beneath
+    _ = try step(&in, arena.allocator(), &with_dialog, &.{shift_tab}, null);
+    try testing.expectEqual(testId(22), in.focused);
 }

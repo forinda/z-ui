@@ -72,9 +72,11 @@ pub const Options = struct {
     /// Tells apart popups built by the same call (in a loop).
     key: u64 = 0,
     side: Side = .below,
-    /// What it is for the semantic tree (a menu, a listbox: #60).
+    /// What it is for the semantic tree (a menu, a listbox).
     role: Role = .group,
     label: []const u8 = "",
+    /// Its value in the semantic tree (a menu's highlighted item).
+    value: []const u8 = "",
 };
 
 /// Where the popup and the popups open inside it (submenus) were last
@@ -106,8 +108,9 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     for (f.events) |e| switch (e) {
         // The innermost popup takes Escape: a menu with a submenu open
         // stays.
-        .key => |k| if (k.pressed and k.key == .escape and st.nested_len == 0) {
+        .key => |k| if (k.pressed and k.key == .escape and st.nested_len == 0 and !f.escape_taken) {
             open.* = false;
+            f.escape_taken = true;
         },
         .pointer_button => |b| if (b.pressed and !inside(st, anchor, b.x, b.y)) {
             open.* = false;
@@ -135,7 +138,7 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     // Takes nothing itself, but nothing passes through it.
     _ = try f.interact(id, rect, .{ .block = true });
-    try f.beginNode(.{ .id = id, .role = opts.role, .label = opts.label, .bounds = rect });
+    try f.beginNode(.{ .id = id, .role = opts.role, .label = opts.label, .value = opts.value, .bounds = rect });
     const pad = @round(f.theme.spacing.sm * f.scale);
     return .{ .x = rect.x + pad, .y = rect.y + pad, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.h - 2 * pad) };
 }
