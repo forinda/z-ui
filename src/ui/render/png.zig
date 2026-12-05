@@ -14,7 +14,6 @@
 //! byte. We write 8-bit RGBA (color type 6), straight (not premultiplied)
 //! alpha as PNG requires, filter 0 (none) and DEFLATE "stored" blocks:
 //! no compression, so no compressor to write. Any image viewer opens it.
-//!
 
 const std = @import("std");
 const Bitmap = @import("Bitmap.zig");

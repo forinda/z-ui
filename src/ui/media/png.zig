@@ -91,6 +91,11 @@ const Header = struct {
         return (w * h.channels() * h.depth + 7) / 8;
     }
 
+    /// The bits a sample has.
+    fn sampleMask(h: Header) u16 {
+        return @intCast((@as(u32, 1) << h.depth) - 1);
+    }
+
     /// Bytes to the pixel to the left, for the filters (at least 1).
     fn pixelBytes(h: Header) usize {
         return @max(1, @as(usize, h.channels()) * h.depth / 8);
@@ -159,14 +164,16 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
                     if (palette_len == 0 or len > palette_len) return error.Malformed;
                     for (data, 0..) |a, k| palette[k][3] = a;
                 },
+                // Below 16 bits only the low bits count (PNG §11.3.2.1).
                 .gray => {
                     if (len != 2) return error.Malformed;
-                    const g = std.mem.readInt(u16, data[0..2], .big);
+                    const g = std.mem.readInt(u16, data[0..2], .big) & h.sampleMask();
                     key = .{ g, g, g };
                 },
                 .rgb => {
                     if (len != 6) return error.Malformed;
-                    key = .{ std.mem.readInt(u16, data[0..2], .big), std.mem.readInt(u16, data[2..4], .big), std.mem.readInt(u16, data[4..6], .big) };
+                    const m = h.sampleMask();
+                    key = .{ std.mem.readInt(u16, data[0..2], .big) & m, std.mem.readInt(u16, data[2..4], .big) & m, std.mem.readInt(u16, data[4..6], .big) & m };
                 },
                 // Alpha already: tRNS isn't allowed.
                 else => return error.Malformed,
@@ -237,7 +244,7 @@ fn readHeader(data: []const u8, opts: Options) Error!Header {
     if (data.len != 13) return error.Malformed;
     const width = std.mem.readInt(u32, data[0..4], .big);
     const height = std.mem.readInt(u32, data[4..8], .big);
-    if (width == 0 or height == 0 or width > 1 << 31 or height > 1 << 31) return error.Malformed;
+    if (width == 0 or height == 0 or width >= 1 << 31 or height >= 1 << 31) return error.Malformed;
     if (@as(u64, width) * height > opts.max_pixels) return error.TooLarge;
     const depth = data[8];
     const kind = std.enums.fromInt(Kind, data[9]) orelse return error.Malformed;
@@ -407,22 +414,43 @@ fn chunk(out: *std.ArrayList(u8), kind: *const [4]u8, data: []const u8) !void {
     try out.appendSlice(testing.allocator, &crc);
 }
 
+/// Adam7 as PNG §8.2 tabulates it, kept apart from the decoder's.
+const adam7 = [7]struct { x: usize, y: usize, dx: usize, dy: usize }{
+    .{ .x = 0, .y = 0, .dx = 8, .dy = 8 }, .{ .x = 4, .y = 0, .dx = 8, .dy = 8 },
+    .{ .x = 0, .y = 4, .dx = 4, .dy = 8 }, .{ .x = 2, .y = 0, .dx = 4, .dy = 4 },
+    .{ .x = 0, .y = 2, .dx = 2, .dy = 4 }, .{ .x = 1, .y = 0, .dx = 2, .dy = 2 },
+    .{ .x = 0, .y = 1, .dx = 1, .dy = 2 },
+};
+
 /// Encodes `s` as a PNG: rows packed, each with the next of the five
 /// filters in turn, compressed by the standard library, the stream in
-/// two IDATs. Written apart from the decoder, as the spec says.
+/// two IDATs. Written from the spec, apart from the decoder: its own
+/// Adam7 table, row sizes and pixel strides.
 fn build(s: Spec) ![]u8 {
     const al = testing.allocator;
-    const hd: Header = .{ .width = @intCast(s.w), .height = @intCast(s.h), .depth = s.depth, .kind = s.kind, .interlaced = s.interlaced };
-    const n = hd.channels();
+    const n: usize = switch (s.kind) {
+        .gray, .indexed => 1,
+        .gray_alpha => 2,
+        .rgb => 3,
+        .rgba => 4,
+    };
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(al);
     var row_no: usize = 0;
-    const all = [1][4]u8{.{ 0, 0, 1, 1 }};
-    const ps: []const [4]u8 = if (s.interlaced) &passes else &all;
+    const all = [1]@TypeOf(adam7[0]){.{ .x = 0, .y = 0, .dx = 1, .dy = 1 }};
+    const ps: []const @TypeOf(adam7[0]) = if (s.interlaced) &adam7 else &all;
     for (ps) |p| {
-        const size = passSize(p, s.w, s.h);
+        // The pass's pixels: those at x ≡ p.x (mod p.dx), y likewise.
+        var cols: usize = 0;
+        var x_: usize = p.x;
+        while (x_ < s.w) : (x_ += p.dx) cols += 1;
+        var rows_: usize = 0;
+        var y_: usize = p.y;
+        while (y_ < s.h) : (y_ += p.dy) rows_ += 1;
+        const size = [2]usize{ cols, rows_ };
         if (size[0] == 0 or size[1] == 0) continue;
-        const nb = hd.rowBytes(size[0]);
+        const bits = size[0] * n * s.depth;
+        const nb = bits / 8 + @intFromBool(bits % 8 != 0);
         const prev = try al.alloc(u8, nb);
         defer al.free(prev);
         @memset(prev, 0);
@@ -431,8 +459,8 @@ fn build(s: Spec) ![]u8 {
         for (0..size[1]) |py| {
             @memset(cur, 0);
             for (0..size[0]) |px| for (0..n) |ch| {
-                const x = p[0] + px * p[2];
-                const y = p[1] + py * p[3];
+                const x = p.x + px * p.dx;
+                const y = p.y + py * p.dy;
                 const v = s.samples[(y * s.w + x) * n + ch];
                 const k = px * n + ch;
                 switch (s.depth) {
@@ -444,7 +472,7 @@ fn build(s: Spec) ![]u8 {
             const f: u8 = @intCast(row_no % 5);
             row_no += 1;
             try raw.append(al, f);
-            const bpp = hd.pixelBytes();
+            const bpp = if (s.depth >= 8) n * s.depth / 8 else 1;
             for (0..nb) |i| {
                 const a: i16 = if (i >= bpp) cur[i - bpp] else 0;
                 const b: i16 = if (py > 0) prev[i] else 0;
@@ -524,12 +552,12 @@ fn expected(s: Spec, x: usize, y: usize) u32 {
         },
         .gray => {
             const g = to8(max, v[0]);
-            const keyed = s.trns.len == 2 and std.mem.readInt(u16, s.trns[0..2], .big) == v[0];
+            const keyed = s.trns.len == 2 and std.mem.readInt(u16, s.trns[0..2], .big) & max == v[0];
             c = .{ g, g, g, if (keyed) 0 else 255 };
         },
         .gray_alpha => c = .{ to8(max, v[0]), to8(max, v[0]), to8(max, v[0]), to8(max, v[1]) },
         .rgb => {
-            const keyed = s.trns.len == 6 and std.mem.readInt(u16, s.trns[0..2], .big) == v[0] and std.mem.readInt(u16, s.trns[2..4], .big) == v[1] and std.mem.readInt(u16, s.trns[4..6], .big) == v[2];
+            const keyed = s.trns.len == 6 and std.mem.readInt(u16, s.trns[0..2], .big) & max == v[0] and std.mem.readInt(u16, s.trns[2..4], .big) & max == v[1] and std.mem.readInt(u16, s.trns[4..6], .big) & max == v[2];
             c = .{ to8(max, v[0]), to8(max, v[1]), to8(max, v[2]), if (keyed) 0 else 255 };
         },
         .rgba => c = .{ to8(max, v[0]), to8(max, v[1]), to8(max, v[2]), to8(max, v[3]) },
@@ -575,6 +603,19 @@ test "transparency: palette alpha, a gray key, an RGB key at 16 bits" {
     try expectDecodes(.{ .kind = .indexed, .depth = 8, .w = 3, .h = 1, .samples = &.{ 0, 1, 2 }, .plte = &plte, .trns = &.{ 0, 128 } });
     try expectDecodes(.{ .kind = .gray, .depth = 4, .w = 3, .h = 1, .samples = &.{ 5, 7, 15 }, .trns = &.{ 0, 7 } });
     try expectDecodes(.{ .kind = .rgb, .depth = 16, .w = 2, .h = 1, .samples = &.{ 1, 2, 3, 1, 2, 4 }, .trns = &.{ 0, 1, 0, 2, 0, 3 } });
+}
+
+test "a transparent key's unused high bits are masked off (PNG §11.3.2.1)" {
+    const gray = try build(.{ .kind = .gray, .depth = 8, .w = 1, .h = 1, .samples = &.{7}, .trns = &.{ 1, 7 } });
+    defer testing.allocator.free(gray);
+    const a = try decode(testing.allocator, gray, .{});
+    defer a.deinit(testing.allocator);
+    try testing.expectEqual(0, a.pixels[0]);
+    const rgb = try build(.{ .kind = .rgb, .depth = 8, .w = 1, .h = 1, .samples = &.{ 1, 2, 3 }, .trns = &.{ 0xff, 1, 0x80, 2, 0x01, 3 } });
+    defer testing.allocator.free(rgb);
+    const b = try decode(testing.allocator, rgb, .{});
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(0, b.pixels[0]);
 }
 
 test "gAMA: linear samples brought to sRGB; an sRGB chunk wins" {
