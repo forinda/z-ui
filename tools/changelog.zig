@@ -24,7 +24,10 @@
 //! `BREAKING CHANGE:` footer, marks a breaking change, listed first under
 //! Changed. `docs`, `test`, `build`, `ci`, `chore` and `style` aren't for
 //! app authors and are left out, unless breaking. A title that isn't a
-//! conventional commit goes under Other: never dropped.
+//! conventional commit goes under Other: never dropped (under Changed if a
+//! `!` before its colon or a footer says it breaks something). Titles are
+//! written as plain text: "@" mentions nobody, "[", "]" and "<" are
+//! escaped.
 //!
 //! The version (https://semver.org/spec/v2.0.0.html): a breaking change
 //! bumps the major version (the minor one before 1.0), a feature the
@@ -90,14 +93,18 @@ pub fn parse(subject: []const u8, body: []const u8) ?Entry {
     }
     const footer = std.mem.indexOf(u8, body, "BREAKING CHANGE:") != null or
         std.mem.indexOf(u8, body, "BREAKING-CHANGE:") != null;
-    const other: Entry = .{ .kind = .other, .breaking = footer, .text = title, .pr = pr };
+    // A ! before the colon marks a breaking change, even when the rest
+    // isn't a conventional commit: never a patch release by mistake.
+    const colon = std.mem.indexOf(u8, title, ": ") orelse std.mem.indexOfScalar(u8, title, ':');
+    const bang = if (colon) |at| std.mem.indexOfScalar(u8, title[0..at], '!') != null else false;
+    const other: Entry = .{ .kind = if (bang or footer) .changed else .other, .breaking = bang or footer, .text = title, .pr = pr };
 
     // type(scope)!: description
-    const colon = std.mem.indexOf(u8, title, ": ") orelse return other;
-    var head = title[0..colon];
-    const text = std.mem.trim(u8, title[colon + 2 ..], " \t");
-    const bang = std.mem.endsWith(u8, head, "!");
-    if (bang) head = head[0 .. head.len - 1];
+    const c = colon orelse return other;
+    if (c + 2 > title.len or title[c + 1] != ' ') return other;
+    var head = title[0..c];
+    const text = std.mem.trim(u8, title[c + 2 ..], " \t");
+    if (std.mem.endsWith(u8, head, "!")) head = head[0 .. head.len - 1];
     var scope: []const u8 = "";
     if (std.mem.indexOfScalar(u8, head, '(')) |open| {
         if (!std.mem.endsWith(u8, head, ")")) return other;
@@ -105,7 +112,7 @@ pub fn parse(subject: []const u8, body: []const u8) ?Entry {
         head = head[0..open];
     }
     if (head.len == 0 or text.len == 0) return other;
-    for (head) |c| if (!std.ascii.isLower(c)) return other;
+    for (head) |b| if (!std.ascii.isLower(b)) return other;
 
     const breaking = bang or footer;
     const Type = enum { feat, fix, refactor, perf, docs, @"test", build, ci, chore, style };
@@ -135,16 +142,17 @@ pub const Version = struct {
     }
 
     /// The version after `v` for `entries`.
-    pub fn next(v: Version, entries: []const Entry) Version {
+    pub fn next(v: Version, entries: []const Entry) error{Overflow}!Version {
         var breaking = false;
         var added = false;
         for (entries) |e| {
             breaking = breaking or e.breaking;
             added = added or e.kind == .added;
         }
-        if (breaking and v.major > 0) return .{ .major = v.major + 1, .minor = 0, .patch = 0 };
-        if (breaking or added) return .{ .major = v.major, .minor = v.minor + 1, .patch = 0 };
-        return .{ .major = v.major, .minor = v.minor, .patch = v.patch + 1 };
+        const add = std.math.add;
+        if (breaking and v.major > 0) return .{ .major = try add(u32, v.major, 1), .minor = 0, .patch = 0 };
+        if (breaking or added) return .{ .major = v.major, .minor = try add(u32, v.minor, 1), .patch = 0 };
+        return .{ .major = v.major, .minor = v.minor, .patch = try add(u32, v.patch, 1) };
     }
 
     /// Writes "major.minor.patch".
@@ -161,7 +169,7 @@ pub const Release = struct {
 };
 
 /// Errors from files that aren't laid out as expected.
-pub const Error = error{ NoVersion, NoUnreleased, NoLinks, OutOfMemory, WriteFailed };
+pub const Error = error{ NoVersion, NoUnreleased, NoLinks, Overflow, OutOfMemory, WriteFailed };
 
 /// The release `log` (records of subject 0x1f body, each ended by 0x1e)
 /// makes on top of `changelog` and `zon`, dated `date`; null when the log
@@ -185,14 +193,15 @@ pub fn release(gpa: std.mem.Allocator, changelog: []const u8, zon: []const u8, l
         if (parse(rec[0..sep], body)) |e| try entries.append(gpa, e);
     }
     if (entries.items.len == 0) return null;
-    const next = now.next(entries.items);
+    const next = try now.next(entries.items);
 
     // Where the new section goes: under "## [Unreleased]", taking what
     // was written there.
     const heading = lineStarting(changelog, "## [Unreleased]") orelse return error.NoUnreleased;
     const after = lineEnd(changelog, heading);
-    const links = lineStarting(changelog, "[Unreleased]: ") orelse return error.NoLinks;
-    const unreleased_end = if (lineStartingFrom(changelog, after, "## [")) |h| h else links;
+    // The links come after the heading; a section after them ends it.
+    const links = lineStartingFrom(changelog, after, "[Unreleased]: ") orelse return error.NoLinks;
+    const unreleased_end = @min(lineStartingFrom(changelog, after, "## [") orelse links, links);
     const written = std.mem.trim(u8, changelog[after..unreleased_end], " \t\r\n");
     const url = changelog[links + "[Unreleased]: ".len .. lineEnd(changelog, links)];
     const base = url[0 .. std.mem.indexOf(u8, url, "/compare/") orelse return error.NoLinks];
@@ -213,7 +222,7 @@ pub fn release(gpa: std.mem.Allocator, changelog: []const u8, zon: []const u8, l
             try w.writeAll("- ");
             if (e.breaking) try w.writeAll("**Breaking:** ");
             if (e.scope.len > 0) try w.print("**{s}:** ", .{e.scope});
-            try w.writeAll(e.text);
+            try writeText(w, e.text);
             if (e.pr) |n| try w.print(" ([#{d}]({s}/pull/{d}))", .{ n, base, n });
             try w.writeAll("\n");
         };
@@ -232,6 +241,17 @@ pub fn release(gpa: std.mem.Allocator, changelog: []const u8, zon: []const u8, l
     const new_changelog = try out.toOwnedSlice();
     errdefer gpa.free(new_changelog);
     return .{ .version = next, .changelog = new_changelog, .zon = try new_zon.toOwnedSlice() };
+}
+
+/// Writes a title as plain text: no mention of anyone (a zero-width
+/// space after "@"), no links, images or HTML ("[", "]", "<" escaped).
+fn writeText(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    for (text) |b| switch (b) {
+        '@' => try w.writeAll("@\u{200B}"),
+        '[', ']', '<' => try w.print("\\{c}", .{b}),
+        '\r', '\n' => try w.writeByte(' '),
+        else => try w.writeByte(b),
+    };
 }
 
 /// The section for `version` in `changelog` without its heading: the
@@ -361,12 +381,12 @@ test "the version follows from the entries" {
     const fix: Entry = .{ .kind = .fixed, .text = "x" };
     const feat: Entry = .{ .kind = .added, .text = "x" };
     const breaking: Entry = .{ .kind = .changed, .breaking = true, .text = "x" };
-    try testing.expectEqual(Version{ .major = 0, .minor = 1, .patch = 1 }, v.next(&.{fix}));
-    try testing.expectEqual(Version{ .major = 0, .minor = 2, .patch = 0 }, v.next(&.{ fix, feat }));
-    try testing.expectEqual(Version{ .major = 0, .minor = 2, .patch = 0 }, v.next(&.{breaking}));
+    try testing.expectEqual(Version{ .major = 0, .minor = 1, .patch = 1 }, try v.next(&.{fix}));
+    try testing.expectEqual(Version{ .major = 0, .minor = 2, .patch = 0 }, try v.next(&.{ fix, feat }));
+    try testing.expectEqual(Version{ .major = 0, .minor = 2, .patch = 0 }, try v.next(&.{breaking}));
     const one = Version.parse("1.4.2").?;
-    try testing.expectEqual(Version{ .major = 2, .minor = 0, .patch = 0 }, one.next(&.{ feat, breaking }));
-    try testing.expectEqual(Version{ .major = 1, .minor = 5, .patch = 0 }, one.next(&.{feat}));
+    try testing.expectEqual(Version{ .major = 2, .minor = 0, .patch = 0 }, try one.next(&.{ feat, breaking }));
+    try testing.expectEqual(Version{ .major = 1, .minor = 5, .patch = 0 }, try one.next(&.{feat}));
     try testing.expectEqual(null, Version.parse("1.2"));
     try testing.expectEqual(null, Version.parse("1.2.x"));
 }
@@ -462,4 +482,50 @@ test "a version's notes are its section, up to the next one or the links" {
     try testing.expectEqualStrings("The first release.", notes(test_changelog, "0.1.0").?);
     try testing.expectEqualStrings("A word on this release.", notes(test_changelog, "Unreleased").?);
     try testing.expectEqual(null, notes(test_changelog, "9.9.9"));
+}
+
+test "a ! marks a breaking change even in a title that isn't otherwise conventional; it goes under Changed" {
+    for ([_][]const u8{ "Feat!: x", "feature!: x", "fix!(api): x", "feat!: " }) |t| {
+        const e = parse(t, "").?;
+        try testing.expect(e.breaking);
+        try testing.expectEqual(Kind.changed, e.kind);
+    }
+    const footer = parse("Make it faster", "BREAKING CHANGE: no more x\n").?;
+    try testing.expectEqual(Kind.changed, footer.kind);
+    // Only a ! before the colon counts.
+    try testing.expect(!parse("Make it faster: really!", "").?.breaking);
+}
+
+test "a version that would overflow is an error, not a crash" {
+    const big = Version.parse("4294967295.4294967295.4294967295").?;
+    const breaking: Entry = .{ .kind = .changed, .breaking = true, .text = "x" };
+    try testing.expectError(error.Overflow, big.next(&.{breaking}));
+}
+
+test "headings and links out of order are errors, not crashes" {
+    const log = comptime record("fix: x", "");
+    const links_first =
+        \\[Unreleased]: https://x/compare/v0.1.0...HEAD
+        \\## [Unreleased]
+        \\
+    ;
+    try testing.expectError(error.NoLinks, release(testing.allocator, links_first, test_zon, log, "d"));
+    const heading_after_links =
+        \\## [Unreleased]
+        \\
+        \\[Unreleased]: https://x/compare/v0.1.0...HEAD
+        \\## [0.0.1]
+        \\
+    ;
+    const r = (try release(testing.allocator, heading_after_links, test_zon, log, "d")).?;
+    defer testing.allocator.free(r.changelog);
+    defer testing.allocator.free(r.zon);
+}
+
+test "titles can't mention people or add links and markup to the notes" {
+    const log = comptime record("Merge pull request #7 from a/b", "fix: thanks @someone, see [this](http://x) <b>\n");
+    const r = (try release(testing.allocator, test_changelog, test_zon, log, "d")).?;
+    defer testing.allocator.free(r.changelog);
+    defer testing.allocator.free(r.zon);
+    try testing.expect(std.mem.indexOf(u8, r.changelog, "- thanks @\u{200B}someone, see \\[this\\](http://x) \\<b> ([#7]") != null);
 }
