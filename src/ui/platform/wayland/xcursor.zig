@@ -33,8 +33,6 @@ pub const image_type: u32 = 0xfffd0002;
 const max_dim = 0x7fff;
 /// Largest cursor file read.
 const max_file = 8 << 20;
-/// Deepest chain of inherited themes followed.
-const max_depth = 8;
 
 /// One image of a cursor file: its pixels are premultiplied ARGB,
 /// 4 bytes each, little-endian, row after row; they point into the file.
@@ -200,17 +198,19 @@ pub const Loaded = struct {
     }
 };
 
-/// Cursor `c` from `env`'s theme (or a theme it inherits, then the
-/// "default" theme), the image nearest `px` pixels; the default cursor
-/// when the theme has no such shape; null when there's none at all.
+/// Cursor `c` from `env`'s theme, the themes it inherits, then the
+/// "default" theme and its, the image nearest `px` pixels; when none
+/// has that shape, the default cursor the same way; null when there's
+/// none at all.
 pub fn load(gpa: std.mem.Allocator, env: Env, c: Cursor, px: u32) error{OutOfMemory}!?Loaded {
     var path_buf: [4096]u8 = undefined;
     const search = searchPath(&path_buf, env) catch return null;
-    const theme = nonEmpty(env.theme) orelse "default";
-    const themes = [_][]const u8{ theme, "default" };
-    for (themes[0..if (std.mem.eql(u8, theme, "default")) 1 else 2]) |t| {
-        for ([_][]const []const u8{ names(c), names(.default) }) |list| for (list) |name| {
-            const file = try find(gpa, search, t, name, 0) orelse continue;
+    var chain: Chain = .{};
+    try chain.resolve(gpa, search, nonEmpty(env.theme) orelse "default");
+    try chain.resolve(gpa, search, "default");
+    for ([_][]const []const u8{ names(c), names(.default) }) |list| {
+        for (0..chain.len) |k| for (list) |name| {
+            const file = try fileIn(gpa, search, chain.get(k), name) orelse continue;
             defer gpa.free(file);
             const im = pick(file, px) catch continue;
             return .{ .width = im.width, .height = im.height, .xhot = im.xhot, .yhot = im.yhot, .pixels = try gpa.dupe(u8, im.pixels) };
@@ -219,35 +219,65 @@ pub fn load(gpa: std.mem.Allocator, env: Env, c: Cursor, px: u32) error{OutOfMem
     return null;
 }
 
-/// The file of cursor `name` in `theme` or the themes it inherits, in
-/// the folders of `search`; null when none has it.
-fn find(gpa: std.mem.Allocator, search: []const u8, theme: []const u8, name: []const u8, depth: u32) error{OutOfMemory}!?[]u8 {
-    // A name from index.theme is untrusted: no climbing out of the folder.
-    if (depth > max_depth or !plain(theme)) return null;
+/// Themes to search, in order: a theme, then what it inherits, breadth
+/// first, each once. Bounded: a theme's `index.theme` is untrusted and
+/// may list hundreds of parents, or itself.
+pub const Chain = struct {
+    names: [max_themes][max_name]u8 = undefined,
+    lens: [max_themes]u8 = undefined,
+    len: usize = 0,
+
+    const max_themes = 16;
+    const max_name = 64;
+
+    /// Theme `k`'s name.
+    pub fn get(ch: *const Chain, k: usize) []const u8 {
+        return ch.names[k][0..ch.lens[k]];
+    }
+
+    /// Adds `theme` and the themes it inherits, as far as they go or
+    /// there's room, reading each one's `index.theme` (the first found
+    /// in `search`) once.
+    pub fn resolve(ch: *Chain, gpa: std.mem.Allocator, search: []const u8, theme: []const u8) error{OutOfMemory}!void {
+        var k = ch.len;
+        ch.add(theme);
+        while (k < ch.len) : (k += 1) {
+            var buf: [4096]u8 = undefined;
+            var dirs = std.mem.tokenizeScalar(u8, search, ':');
+            while (dirs.next()) |d| {
+                const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}/index.theme", .{ d, ch.get(k) }, 0) catch continue;
+                const index = try files.read(gpa, path, 64 << 10) orelse continue;
+                defer gpa.free(index);
+                var lines = std.mem.tokenizeAny(u8, index, "\r\n");
+                while (lines.next()) |line| {
+                    const rest = if (std.mem.startsWith(u8, line, "Inherits")) std.mem.trimStart(u8, line["Inherits".len..], " \t") else continue;
+                    if (rest.len == 0 or rest[0] != '=') continue;
+                    var parents = std.mem.tokenizeAny(u8, rest[1..], ",;");
+                    while (parents.next()) |raw| ch.add(std.mem.trim(u8, raw, " \t"));
+                }
+                break;
+            }
+        }
+    }
+
+    /// Adds `theme` unless it's there, unusable or there's no room.
+    fn add(ch: *Chain, theme: []const u8) void {
+        if (ch.len == max_themes or theme.len > max_name or !plain(theme)) return;
+        for (0..ch.len) |k| if (std.mem.eql(u8, ch.get(k), theme)) return;
+        @memcpy(ch.names[ch.len][0..theme.len], theme);
+        ch.lens[ch.len] = @intCast(theme.len);
+        ch.len += 1;
+    }
+};
+
+/// The file of cursor `name` in `theme` (the first of `search`'s
+/// folders that has it), or null.
+fn fileIn(gpa: std.mem.Allocator, search: []const u8, theme: []const u8, name: []const u8) error{OutOfMemory}!?[]u8 {
     var buf: [4096]u8 = undefined;
     var dirs = std.mem.tokenizeScalar(u8, search, ':');
     while (dirs.next()) |d| {
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}/cursors/{s}", .{ d, theme, name }, 0) catch continue;
         if (try files.read(gpa, path, max_file)) |file| return file;
-    }
-    // Not here: the first index.theme found says what it inherits.
-    dirs.reset();
-    while (dirs.next()) |d| {
-        const path = std.fmt.bufPrintSentinel(&buf, "{s}/{s}/index.theme", .{ d, theme }, 0) catch continue;
-        const index = try files.read(gpa, path, 64 << 10) orelse continue;
-        defer gpa.free(index);
-        var lines = std.mem.tokenizeAny(u8, index, "\r\n");
-        while (lines.next()) |line| {
-            const rest = if (std.mem.startsWith(u8, line, "Inherits")) std.mem.trimStart(u8, line["Inherits".len..], " \t") else continue;
-            if (rest.len == 0 or rest[0] != '=') continue;
-            var parents = std.mem.tokenizeAny(u8, rest[1..], ",;");
-            while (parents.next()) |raw| {
-                const parent = std.mem.trim(u8, raw, " \t");
-                if (parent.len == 0 or std.mem.eql(u8, parent, theme)) continue;
-                if (try find(gpa, search, parent, name, depth + 1)) |file| return file;
-            }
-        }
-        return null;
     }
     return null;
 }
@@ -399,4 +429,47 @@ test "the icon folders: XCURSOR_PATH, else the XDG ones" {
     try testing.expectEqualStrings("/a:/b", try searchPath(&buf, .{ .path = "/a:/b", .home = "/h" }));
     try testing.expectEqualStrings("/h/.local/share/icons:/h/.icons:/usr/local/share/icons:/usr/share/icons:/usr/share/pixmaps", try searchPath(&buf, .{ .home = "/h" }));
     try testing.expectEqualStrings("/d/icons:/h/.icons:/x/icons:/y/icons:/usr/share/pixmaps", try searchPath(&buf, .{ .home = "/h", .xdg_data_home = "/d", .xdg_data_dirs = "/x:/y" }));
+}
+
+test "the theme chain: each theme once, breadth first, bounded; a hostile index.theme costs little" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    for ([_][]const u8{ "i/a", "i/b", "i/c" }) |d| try tmp.dir.createDirPath(io, d);
+    // a and b inherit each other hundreds of times over: without a list
+    // of themes seen, finding c this way takes 300^8 steps.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "[Icon Theme]\nInherits=");
+    for (0..300) |_| try text.appendSlice(testing.allocator, "b,a,");
+    try text.appendSlice(testing.allocator, "c\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/a/index.theme", .data = text.items });
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/b/index.theme", .data = "[Icon Theme]\nInherits=a,a,a,a\n" });
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/i", .{tmp.sub_path});
+    var chain: Chain = .{};
+    try chain.resolve(testing.allocator, path, "a");
+    try testing.expectEqual(3, chain.len);
+    try testing.expectEqualStrings("a", chain.get(0));
+    try testing.expectEqualStrings("b", chain.get(1));
+    try testing.expectEqualStrings("c", chain.get(2));
+}
+
+test "load: every theme is searched for the shape before falling back to the arrow" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "i/mine/cursors");
+    try tmp.dir.createDirPath(io, "i/default/cursors");
+    const arrow = try testFile(&.{.{ .size = 24, .w = 3, .h = 3 }});
+    defer testing.allocator.free(arrow);
+    const beam = try testFile(&.{.{ .size = 24, .w = 1, .h = 5 }});
+    defer testing.allocator.free(beam);
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/mine/cursors/left_ptr", .data = arrow });
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/default/cursors/xterm", .data = beam });
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/i", .{tmp.sub_path});
+    var l = (try load(testing.allocator, .{ .theme = "mine", .path = path }, .text, 24)).?;
+    defer l.deinit(testing.allocator);
+    try testing.expectEqual(1, l.width); // the default theme's text cursor, not mine's arrow
 }

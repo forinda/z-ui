@@ -654,7 +654,10 @@ fn applyThemedCursor(w: *Window) Error!void {
     const slot = w.cursor_images.getPtr(shape);
     if (slot.* == .untried) {
         const px = xcursor.size(w.cursor_env) * scale;
-        slot.* = if (try xcursor.load(w.keys.gpa, w.cursor_env, shape, px)) |l| .{ .image = l } else .missing;
+        // A cursor is cosmetic: failing to load one keeps the
+        // compositor's, it never stops the window.
+        const loaded = xcursor.load(w.keys.gpa, w.cursor_env, shape, px) catch null;
+        slot.* = if (loaded) |l| .{ .image = l } else .missing;
         if (slot.* == .missing) log.info("no themed cursor for {t}: the compositor's stays", .{shape});
     }
     const im = switch (slot.*) {
@@ -666,27 +669,24 @@ fn applyThemedCursor(w: *Window) Error!void {
         w.cursor_surface = try c.newObject(.wl_surface);
         try c.request(w.compositor, op.compositor_create_surface, .{w.cursor_surface});
     }
-    // The pixels in a memfd of their own, a pool just for this buffer.
+    // The pixels in a memfd of their own, a pool just for this buffer;
+    // ids only once it's written (a skipped id kills the connection).
     const width: i32 = @intCast(im.width);
     const height: i32 = @intCast(im.height);
+    const fd = cursorMemfd(im.pixels) orelse {
+        log.warn("no memory for the {t} cursor: the compositor's stays", .{shape});
+        slot.image.deinit(w.keys.gpa);
+        slot.* = .missing;
+        return;
+    };
+    defer _ = linux.close(fd);
     const pool_id = try c.newObject(.wl_shm_pool);
     const buffer = try c.newObject(.wl_buffer);
-    const fd: linux.fd_t = @intCast(try sys(linux.memfd_create("z-ui-cursor", linux.MFD.CLOEXEC)));
-    defer _ = linux.close(fd);
-    var done: usize = 0;
-    while (done < im.pixels.len) {
-        const n = linux.write(fd, im.pixels[done..].ptr, im.pixels.len - done);
-        switch (linux.errno(n)) {
-            .SUCCESS => done += n,
-            .INTR => {},
-            else => return error.SystemResources,
-        }
-    }
     try c.request(w.shm, op.shm_create_pool, .{ pool_id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(im.pixels.len)) });
     try c.request(pool_id, op.shm_pool_create_buffer, .{ buffer, @as(i32, 0), width, height, width * 4, @as(u32, 0) });
     try c.request(pool_id, op.shm_pool_destroy, .{});
-    // A buffer scale must divide the buffer's size.
-    const bs: u32 = if (im.width % scale == 0 and im.height % scale == 0) scale else 1;
+    // A buffer scale (wl_surface v3) must divide the buffer's size.
+    const bs: u32 = if (w.compositor_bound >= 3 and im.width % scale == 0 and im.height % scale == 0) scale else 1;
     if (w.compositor_bound >= 3) try c.request(w.cursor_surface, op.surface_set_buffer_scale, .{@as(i32, @intCast(bs))});
     try c.request(w.cursor_surface, op.surface_attach, .{ buffer, @as(i32, 0), @as(i32, 0) });
     try c.request(w.cursor_surface, op.surface_damage, .{ @as(i32, 0), @as(i32, 0), width, height });
@@ -695,6 +695,26 @@ fn applyThemedCursor(w: *Window) Error!void {
     w.cursor_buffer = buffer;
     try c.request(w.pointer, op.pointer_set_cursor, .{ w.enter_serial, w.cursor_surface, @as(i32, @intCast(im.xhot / bs)), @as(i32, @intCast(im.yhot / bs)) });
     w.cursor_sent = @backingInt(shape);
+}
+
+/// A memfd holding `pixels`, or null when one can't be made or filled.
+fn cursorMemfd(pixels: []const u8) ?linux.fd_t {
+    const rc = linux.memfd_create("z-ui-cursor", linux.MFD.CLOEXEC);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(rc);
+    var done: usize = 0;
+    while (done < pixels.len) {
+        const n = linux.write(fd, pixels[done..].ptr, pixels.len - done);
+        switch (linux.errno(n)) {
+            .SUCCESS => done += n,
+            .INTR => {},
+            else => {
+                _ = linux.close(fd);
+                return null;
+            },
+        }
+    }
+    return fd;
 }
 
 /// Queues `e` as if the compositor had sent it: tests and the debug
