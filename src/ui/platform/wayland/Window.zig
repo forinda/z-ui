@@ -875,7 +875,7 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const code = try r.uint();
             const pressed = (try r.uint()) == 1;
             if (pressed) w.input_serial = serial;
-            w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale, .time = time } });
+            w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale, .time = time, .mods = w.keys.currentMods() } });
         },
         op.pointer_axis => {
             _ = try r.uint(); // time
@@ -2365,6 +2365,29 @@ test "keys arrive named, with their text and modifiers" {
         .{ .text = .init("!") },
         .{ .key = .{ .key = .@"1", .code = 2, .mods = .{ .shift = true }, .pressed = false } },
         .keyboard_leave,
+    });
+    w.close();
+    f.join();
+}
+
+test "a button comes with the modifiers held (Shift+click)" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try openWithKeyboard(&f);
+    var tries: usize = 0;
+    while (w.pointer == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    const k = w.keyboard;
+    const p = w.pointer;
+    try sendKeymap(&f, k, 1, test_keymap, test_keymap.len);
+    try sendKeyboardEnter(&f, k, w.surface);
+    try f.server.request(k, 4, .{ @as(u32, 3), @as(u32, 1), @as(u32, 0), @as(u32, 0), @as(u32, 0) }); // Shift
+    try f.server.request(p, 0, .{ @as(u32, 4), w.surface, fx(10), fx(20) }); // enter
+    try f.server.request(p, 3, .{ @as(u32, 5), @as(u32, 6), @as(u32, 0x110), @as(u32, 1) }); // left down
+    try f.server.request(p, 5, .{});
+    try expectEvents(&w, &.{
+        .keyboard_enter,
+        .{ .pointer_enter = .{ .x = 10, .y = 20 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 10, .y = 20, .time = 6, .mods = .{ .shift = true } } },
     });
     w.close();
     f.join();

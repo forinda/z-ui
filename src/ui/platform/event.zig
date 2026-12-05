@@ -59,6 +59,9 @@ pub const Event = union(enum) {
         /// When it happened, in milliseconds from an arbitrary start (the
         /// system's clock): for double clicks. 0 when unknown.
         time: u32 = 0,
+        /// Modifiers held when it happened (Shift+click extends a
+        /// selection).
+        mods: keys.Mods = .{},
     };
 
     /// Which pointer button.

@@ -140,6 +140,12 @@ pub const Keyboard = struct {
         return true;
     }
 
+    /// The modifiers held now, as key events carry them: for pointer
+    /// buttons, which come without.
+    pub fn currentMods(kb: *const Keyboard) keys.Mods {
+        return if (kb.keymap) |*m| m.modsOf(kb.mods) else standardMods(kb.mods);
+    }
+
     /// Pushes the key event for `code`, and on a press its text.
     fn emit(kb: *Keyboard, q: *event.Queue, code: u32, pressed: bool, repeat: bool) void {
         const keycode = code +| 8; // XKB keycodes are evdev's plus 8
