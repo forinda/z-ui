@@ -28,6 +28,7 @@ const check_mod = @import("check.zig");
 const slider_mod = @import("slider.zig");
 const text_input_mod = @import("text_input.zig");
 const number_mod = @import("number.zig");
+const toast_mod = @import("toast.zig");
 const text_area_mod = @import("text_area.zig");
 const edit_mod = @import("edit.zig");
 const popup_mod = @import("popup.zig");
@@ -84,6 +85,9 @@ pub const TextInputResult = text_input_mod.Result;
 pub const textInputSelectAll = text_input_mod.selectAll;
 pub const numberField = number_mod.numberField;
 pub const NumberOptions = number_mod.Options;
+pub const toasts = toast_mod.toasts;
+pub const Toasts = toast_mod.Toasts;
+pub const ToastOptions = toast_mod.ShowOptions;
 
 pub const textArea = text_area_mod.textArea;
 pub const TextAreaOptions = text_area_mod.Options;
