@@ -61,6 +61,9 @@ pub const Options = struct {
     max_len: usize = std.math.maxInt(usize),
     /// Shown, but takes no focus or edits.
     disabled: bool = false,
+    /// Takes the wheel's scrolls over it (routed to it as its events),
+    /// for a field that does something with them (a number field steps).
+    scroll: bool = false,
 };
 
 /// What happened to the field this frame.
@@ -69,6 +72,8 @@ pub const Result = struct {
     changed: bool = false,
     /// Enter was pressed.
     submitted: bool = false,
+    /// The field's widget id (its keys, scrolls and focus).
+    id: Id = .none,
 };
 
 /// Widget state: caret, selection, scroll and what the input method is
@@ -105,7 +110,7 @@ fn caretAt(f: *Ui.Frame, text: []const u8, size: f32, x: f32) error{OutOfMemory}
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
-    const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true });
+    const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .scroll = opts.scroll });
     if (i.hovered or i.active) f.cursor = .text;
     st.caret = boundary(text.items, st.caret);
     st.anchor = boundary(text.items, st.anchor);
@@ -163,6 +168,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         .disabled = opts.disabled,
     });
     try draw(f, rect, i, st, text.items, opts);
+    ed.result.id = id;
     return ed.result;
 }
 

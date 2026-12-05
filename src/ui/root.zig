@@ -184,6 +184,7 @@ test {
     _ = @import("widgets/check.zig");
     _ = @import("widgets/slider.zig");
     _ = @import("widgets/text_input.zig");
+    _ = @import("widgets/number.zig");
     _ = @import("widgets/popup.zig");
     _ = @import("widgets/pane.zig");
     _ = @import("widgets/tabs.zig");
