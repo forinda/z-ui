@@ -356,6 +356,7 @@ pub const menuBar = menu_mod.menuBar;
 pub const MenuItem = menu_mod.Item;
 pub const Menu = menu_mod.Menu;
 pub const MenuChoice = menu_mod.Choice;
+pub const MenuPick = menu_mod.Pick;
 pub const MenuOptions = menu_mod.Options;
 
 pub const beginDialog = dialog_mod.beginDialog;

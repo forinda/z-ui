@@ -137,7 +137,7 @@ const App = struct {
         // A right click in the panel inserts too.
         const inserts = [_][]const u8{ "A table", "An image", "A link" };
         const context = [_]w.MenuItem{ .{ .label = inserts[0] }, .{ .label = inserts[1] }, .{ .label = inserts[2] } };
-        if (try w.contextMenu(f, @src(), body, &context, .{ .label = "Insert" })) |i| app.picked = inserts[i];
+        if (try w.contextMenu(f, @src(), body, &context, .{ .label = "Insert" })) |p| app.picked = inserts[p.item];
 
         // The popup: built last of the main area, drawn above everything.
         // Its size is the outside: the items plus the popup's padding.
