@@ -47,6 +47,7 @@ const tools = [_]Tool{
     .{ .name = "type", .description = "Types text, as the keyboard would.", .schema = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}" },
     .{ .name = "key", .description = "Presses and releases a key (names like enter, escape, tab, left, page_down, a, f5) with modifiers. Types no text: use type for that.", .schema = "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"mods\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"ctrl\",\"shift\",\"alt\",\"super\"]}}},\"required\":[\"key\"]}" },
     .{ .name = "scroll", .description = "Moves the pointer to (x, y) and scrolls by (dx, dy) pixels; positive dy scrolls down.", .schema = "{\"type\":\"object\",\"properties\":{" ++ point ++ ",\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}" },
+    .{ .name = "stats", .description = "Performance numbers: frames shown and the p50/p95/p99/max of the last ones' build, render, present and total times in microseconds; glyph and text run caches (entries, hits, misses); what the app adds under app.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
     .{ .name = "wait_idle", .description = "Waits until the app has handled all input and drawn its last frame.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
 };
 

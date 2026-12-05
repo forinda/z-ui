@@ -21,11 +21,15 @@ const App = struct {
     typed_len: usize = 0,
     keys: u32 = 0,
     scrolls: u32 = 0,
-    /// Always another frame: never idle.
+    /// Always another frame, each different: never idle.
     animate: bool = false,
+    tick: u8 = 0,
 
     fn build(app: *App, f: *Ui.Frame) !void {
-        if (app.animate) f.redraw = true;
+        if (app.animate) {
+            f.redraw = true;
+            app.tick +%= 1;
+        }
         const id = f.id(@src(), 0);
         try f.describe(.{ .id = id, .role = .button, .label = "OK", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
         if ((try f.interact(id, .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .click = true })).clicked) app.clicks += 1;
@@ -40,7 +44,7 @@ const App = struct {
             .scroll => app.scrolls += 1,
             else => {},
         };
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .color = .hex(0xff0000) } });
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .color = .hex(0xff0000 | @as(u24, app.tick)) } });
     }
 };
 
@@ -372,7 +376,7 @@ fn drain(s: *Setup, out: *std.ArrayList(u8), want: usize) !void {
     var buf: [64 << 10]u8 = undefined;
     for (0..5000) |_| {
         if (std.mem.count(u8, out.items, "\n") >= want) return;
-        _ = try s.server.poll(&s.w, &.{}, 0);
+        _ = try s.server.poll(&s.w, &.{}, .{}, 0);
         var pfd = [_]linux.pollfd{.{ .fd = s.client, .events = linux.POLL.IN, .revents = 0 }};
         if (linux.poll(&pfd, 1, 1) == 0) continue;
         const n = linux.read(s.client, &buf, buf.len);
@@ -427,4 +431,46 @@ test "a client done sending, its reply waiting for room, leaves nothing pending:
     defer out.deinit(testing.allocator);
     try drain(&s, &out, 1);
     try testing.expect(std.mem.indexOf(u8, out.items, "\"png\"") != null);
+}
+
+test "stats: frame times with percentiles, cache sizes and hit rates, and what the app adds" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Extra = struct {
+        parses: u32 = 7,
+        fn write(ctx: *anyopaque, w: *std.json.Stringify) std.json.Stringify.Error!void {
+            const e: *@This() = @ptrCast(@alignCast(ctx));
+            try w.objectField("parse_count");
+            try w.write(e.parses);
+        }
+    };
+    var extra: Extra = .{};
+    s.ui.stats_hook = .{ .ctx = &extra, .write = Extra.write };
+    s.app.animate = true; // frames to time
+    for (0..3) |_| {
+        s.w.advance(20);
+        try s.ui.run(testing.io, &s.w, &s.app, App.build);
+    }
+    s.app.animate = false;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"stats\"}");
+    try s.run();
+    const r = (try s.reply(arena)).object.get("result").?.object;
+    const frames = r.get("frames").?.object;
+    try testing.expect(frames.get("shown").?.integer >= 3);
+    const total = frames.get("total_us").?.object;
+    for ([_][]const u8{ "p50", "p95", "p99", "max" }) |name| try testing.expect(total.get(name).?.integer >= 0);
+    try testing.expect(total.get("max").?.integer >= total.get("p50").?.integer);
+    for ([_][]const u8{ "build_us", "render_us", "present_us" }) |name| try testing.expect(frames.get(name) != null);
+    const caches = r.get("caches").?.object;
+    for ([_][]const u8{ "glyphs", "runs" }) |name| {
+        const c = caches.get(name).?.object;
+        for ([_][]const u8{ "entries", "hits", "misses" }) |field| try testing.expect(c.get(field).?.integer >= 0);
+    }
+    try testing.expect(caches.get("glyphs").?.object.get("bytes") != null);
+    try testing.expect(caches.get("widget_state").?.object.get("entries") != null);
+    try testing.expectEqual(7, r.get("app").?.object.get("parse_count").?.integer);
 }

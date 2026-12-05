@@ -267,7 +267,9 @@ fn colorAt(ranges: []const Colored, byte: u32, color: Color) Color {
 pub const Cache = struct {
     gpa: std.mem.Allocator,
     map: std.HashMapUnmanaged(Key, *Entry, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
-    /// Shaped runs (cache misses), for tests and the debug log.
+    /// Runs found cached, and shaped (cache misses): for tests, the
+    /// debug log and `stats`.
+    hits: u64 = 0,
     misses: u64 = 0,
     /// Runs dropped since the table was last rebuilt (`hash_map.compact`).
     removed: usize = 0,
@@ -321,6 +323,7 @@ pub const Cache = struct {
         const key: Key = .{ .text = text, .size = @bitCast(size), .faces = ids.final() };
         const slot = try c.map.getOrPut(c.gpa, key);
         if (slot.found_existing) {
+            c.hits += 1;
             slot.value_ptr.*.used = true;
             return &slot.value_ptr.*.run;
         }
@@ -464,6 +467,7 @@ test "the cache shapes once per text, size and faces, and drops what a frame did
     const a = try c.get(&faces, &buf, 10, null);
     try testing.expectEqual(a, try c.get(&faces, "ABC", 10, null)); // same bytes, other memory
     try testing.expectEqual(1, c.misses);
+    try testing.expectEqual(1, c.hits);
     buf[0] = 'C'; // the caller's text changes; the cached run doesn't
     try testing.expectEqual(1, a.glyphs[0].glyph);
     try testing.expect(a != try c.get(&faces, "ABC", 12, null)); // another size
