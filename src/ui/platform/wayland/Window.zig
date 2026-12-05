@@ -34,6 +34,7 @@ const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
 const WindowFrame = @import("../frame.zig");
+const app_id = @import("../app_id.zig");
 const Keyboard = @import("keyboard.zig").Keyboard;
 const linux = std.os.linux;
 
@@ -116,6 +117,7 @@ const op = struct {
     const xdg_surface_configure = 0; // event
     const toplevel_destroy = 0;
     const toplevel_set_title = 2;
+    const toplevel_set_app_id = 3;
     const toplevel_show_window_menu = 4;
     const toplevel_move = 5;
     const toplevel_resize = 6;
@@ -548,6 +550,18 @@ pub fn setTitle(w: *Window, title: []const u8) Error!void {
 
 /// Longest title sent.
 pub const max_title = 1024;
+
+/// Says which app the window belongs to (xdg_toplevel.set_app_id):
+/// desktops show the name and icon of the `.desktop` file named
+/// `<id>.desktop`, and group the window with its launcher. A reverse DNS
+/// name (`io.github.forinda.swala`); anything else is
+/// `error.InvalidAppId` and isn't sent (`app_id.valid`). Set it before
+/// the first frame is shown, so it's there when the window maps; it can
+/// change later too (it needs no commit).
+pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void {
+    if (!app_id.valid(id)) return error.InvalidAppId;
+    try w.conn.request(w.toplevel, op.toplevel_set_app_id, .{id});
+}
 
 /// Sends the wanted cursor, if the pointer is inside and the compositor
 /// takes shapes. Shapes newer than the bound version become `default`.
@@ -2234,6 +2248,27 @@ test "setTitle sends xdg_toplevel.set_title" {
     f.join();
     var r = try f.logged(f.find(9, w.toplevel, op.toplevel_set_title).?, w.toplevel, op.toplevel_set_title);
     try testing.expectEqualStrings("● a.txt - swala", (try r.string()).?);
+}
+
+test "setAppId sends xdg_toplevel.set_app_id" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try w.setAppId("io.github.forinda.swala");
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(9, w.toplevel, op.toplevel_set_app_id).?, w.toplevel, op.toplevel_set_app_id);
+    try testing.expectEqualStrings("io.github.forinda.swala", (try r.string()).?);
+}
+
+test "an app id that isn't a reverse DNS name is refused, and not sent" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t");
+    try testing.expectError(error.InvalidAppId, w.setAppId("swala"));
+    w.close();
+    f.join();
+    try testing.expectEqual(null, f.find(9, w.toplevel, op.toplevel_set_app_id));
 }
 
 test "a title too long for one message is cut, at a UTF-8 boundary" {

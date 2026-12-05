@@ -25,6 +25,7 @@ const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
 const WindowFrame = @import("../frame.zig");
+const app_id = @import("../app_id.zig");
 const Bitmap = @import("../../render/Bitmap.zig");
 
 const Window = @This();
@@ -64,6 +65,9 @@ request_len: usize = 0,
 title_buf: [256]u8 = undefined,
 title_len: usize = 0,
 titles_set: u32 = 0,
+/// The app id set (`appId()`).
+app_id_buf: [app_id.max_len]u8 = undefined,
+app_id_len: ?usize = null,
 /// Where the app said text is typed (`setTextInput`), and how often it
 /// said so.
 text_area: ?Event.Area = null,
@@ -238,6 +242,19 @@ pub fn setTitle(w: *Window, t: []const u8) Error!void {
     w.title_len = @min(t.len, w.title_buf.len);
     @memcpy(w.title_buf[0..w.title_len], t[0..w.title_len]);
     w.titles_set += 1;
+}
+
+/// Keeps the app id; one that isn't a reverse DNS name is
+/// `error.InvalidAppId`, as on Wayland (`app_id.valid`).
+pub fn setAppId(w: *Window, id: []const u8) error{InvalidAppId}!void {
+    if (!app_id.valid(id)) return error.InvalidAppId;
+    @memcpy(w.app_id_buf[0..id.len], id);
+    w.app_id_len = id.len;
+}
+
+/// The app id set, if any.
+pub fn appId(w: *const Window) ?[]const u8 {
+    return w.app_id_buf[0 .. w.app_id_len orelse return null];
 }
 
 /// The window draws the title bar if it offers to (`offers_decorations`)
@@ -502,6 +519,16 @@ test "decorations: the app's, unless the window offers to draw them and is asked
     try testing.expectEqual(.server, w.decorations);
     try w.setDecorations(.client);
     try testing.expectEqual(.client, w.decorations);
+}
+
+test "the app id is kept; one that isn't a reverse DNS name is refused" {
+    var w = try Window.open(testing.allocator, 10, 10, 1);
+    defer w.close();
+    try testing.expectEqual(null, w.appId());
+    try w.setAppId("io.github.forinda.swala");
+    try testing.expectEqualStrings("io.github.forinda.swala", w.appId().?);
+    try testing.expectError(error.InvalidAppId, w.setAppId("swala"));
+    try testing.expectEqualStrings("io.github.forinda.swala", w.appId().?);
 }
 
 test "requests are recorded; maximize and close act at once" {
