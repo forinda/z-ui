@@ -18,13 +18,14 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
+    # This job can push and publish: actions are pinned to commits, and
+    # only the steps that need the token get it.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # tags and history: the changelog reads them
-      - uses: mlugg/setup-zig@v2
+          persist-credentials: true # tools/release.sh pushes the tag and release/next
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
       - name: Identity for tags
@@ -32,6 +33,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Publish a merged release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: tools/release.sh publish
       - name: Open or update the release pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: tools/release.sh propose
