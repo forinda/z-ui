@@ -129,6 +129,7 @@ test {
     _ = @import("platform/app_id.zig");
     _ = @import("core/wake.zig");
     _ = @import("core/stats.zig");
+    _ = @import("widgets/table.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");

@@ -5,8 +5,8 @@
 //! A tour of zui's widgets in one window: a sidebar of controls
 //! (buttons, a checkbox, a switch, radios, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
-//! tooltip, tabs, a popup menu, a progress bar and a
-//! status bar. Drag the divider, press Tab to walk the focus, switch
+//! tooltip, tabs, a popup menu, a progress bar, a tree, a text area, a
+//! sortable table and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
 //! `zig build widgets` runs it (Linux, Wayland).
@@ -39,10 +39,17 @@ const App = struct {
     /// selected (an entry, not a row: rows move as folders open and close).
     open: [files.len]bool = .{ true, true, false, false, false, false, false },
     file: usize = 0,
+    /// The Table tab: the rows selected, how they're sorted, and their
+    /// order (indices into the made-up files, sorted when a title is
+    /// clicked).
+    selection: zui.widgets.Selection = .{},
+    sort: ?zui.widgets.Sort = null,
+    order: ?[]usize = null,
 
     pub fn deinit(app: *App) void {
         app.notes.deinit(app.gpa);
         if (app.history) |*h| h.deinit();
+        if (app.order) |o| app.gpa.free(o);
     }
 
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
@@ -111,9 +118,10 @@ const App = struct {
         // The main area: tabs over a panel, a menu button opening a popup.
         const main_area = inset(panes[1], pad / 2);
         const strip: Rect = .{ .x = main_area.x, .y = main_area.y, .w = main_area.w, .h = h };
-        _ = try w.tabs(f, @src(), strip, &.{ "Preview", "About", "Files", "Notes" }, &app.tab, .{ .label = "Views" });
+        _ = try w.tabs(f, @src(), strip, &.{ "Preview", "About", "Files", "Notes", "Table" }, &app.tab, .{ .label = "Views" });
         const body = try w.panel(f, .{ .x = main_area.x, .y = strip.y + h + gap, .w = main_area.w, .h = @max(0, main_area.h - h - gap) }, .{});
         if (app.tab == 2) return tree(app, f, body, status_h);
+        if (app.tab == 4) return table(app, f, body, status_h);
         if (app.tab == 3) {
             // A text area: wrapped lines, undo with Ctrl+Z.
             if (app.history == null) app.history = .init(app.gpa);
@@ -157,6 +165,58 @@ const App = struct {
         try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", clicks }, &.{if (app.light) "Light" else "Dark"});
     }
 };
+
+/// The Table tab's rows: made up from their index.
+const table_rows = 10_000;
+const kinds = [_][]const u8{ "file", "folder", "link" };
+
+fn rowSize(k: usize) usize {
+    return (k * 7919) % 100_000;
+}
+
+/// The Table tab: ten thousand rows, sorted by a click on a title.
+fn table(app: *App, f: *zui.Ui.Frame, body: zui.DrawList.Rect, status_h: f32) !void {
+    const w = zui.widgets;
+    if (app.order == null) {
+        const o = try app.gpa.alloc(usize, table_rows);
+        for (o, 0..) |*v, k| v.* = k;
+        app.order = o;
+    }
+    const order = app.order.?;
+    const columns = [_]w.Column{
+        .{ .label = "Name", .width = .{ .grow = 1 }, .min = 80 },
+        .{ .label = "Size", .width = .{ .fixed = 90 } },
+        .{ .label = "Kind", .width = .{ .fixed = 80 } },
+    };
+    var t = try w.beginTable(f, @src(), body, &columns, order.len, &app.selection, &app.sort, .{ .label = "Files" });
+    while (try t.next()) |row| {
+        const k = order[row.index];
+        try w.label(f, try row.cell(0), try std.fmt.allocPrint(f.arena, "file {d}", .{k}), .{});
+        try w.label(f, try row.cell(1), try std.fmt.allocPrint(f.arena, "{d} KB", .{rowSize(k)}), .{});
+        try w.label(f, try row.cell(2), kinds[k % kinds.len], .{});
+    }
+    const r = try t.end();
+    if (r.sorted) if (app.sort) |s| {
+        const By = struct {
+            fn less(by: zui.widgets.Sort, a: usize, b: usize) bool {
+                const lt = switch (by.column) {
+                    1 => rowSize(a) < rowSize(b),
+                    2 => a % kinds.len < b % kinds.len or (a % kinds.len == b % kinds.len and a < b),
+                    else => a < b,
+                };
+                const gt = switch (by.column) {
+                    1 => rowSize(a) > rowSize(b),
+                    2 => a % kinds.len > b % kinds.len or (a % kinds.len == b % kinds.len and a > b),
+                    else => a > b,
+                };
+                return if (by.descending) gt else lt;
+            }
+        };
+        std.sort.pdq(usize, order, s, By.less);
+    };
+    const picked = try std.fmt.allocPrint(f.arena, "{d} selected", .{@max(app.selection.at, app.selection.anchor) - @min(app.selection.at, app.selection.anchor) + 1});
+    try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", picked }, &.{if (app.light) "Light" else "Dark"});
+}
 
 /// The Files tab's tree: each entry's depth; a folder holds the deeper
 /// entries after it.
@@ -460,4 +520,27 @@ test "widgets: the Files tab is a tree; clicks and keys open and close folders" 
     try testing.expect(app.open[2]);
     try testing.expectEqualStrings("editor", files[app.file].name);
     try testing.expect(find(&ui, .label, "editor") != null);
+}
+
+test "widgets: the Table tab: a grid; a click on Size sorts the rows by it" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .tab = 4, .gpa = gpa };
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .grid, "Files") != null);
+    try testing.expect(find(&ui, .label, "file 0") != null);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .columnheader, "Size").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqualStrings("ascending", find(&ui, .columnheader, "Size").?.value);
+    try testing.expect(find(&ui, .label, "0 KB") != null); // file 0, the smallest
+    try testing.expect(find(&ui, .label, "file 1") == null); // 7919 KB, far down now
 }

@@ -74,6 +74,15 @@ pub const Role = enum {
     tooltip,
     /// A number in a range, typed or stepped (a number field).
     spinbutton,
+    /// Rows of cells under a header row (a table); its children are
+    /// `row`s.
+    grid,
+    /// A row of a grid: `columnheader`s or `gridcell`s.
+    row,
+    /// A column's title; its value says how the grid is sorted by it.
+    columnheader,
+    /// One cell of a grid's row.
+    gridcell,
 };
 
 /// How a widget is, this frame.
