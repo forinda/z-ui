@@ -405,6 +405,16 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     return f;
 }
 
+/// Whether `events` hold input widgets act on (presses, keys, text,
+/// scrolls, pastes), which can change the app's state mid-build.
+fn actsOn(events: []const Event) bool {
+    for (events) |e| switch (e) {
+        .pointer_button, .scroll, .key, .text, .preedit, .paste => return true,
+        else => {},
+    };
+    return false;
+}
+
 /// Asks `run` for a new frame: from any thread (a background job that
 /// finished), any number of times; never blocks. A sleeping loop wakes
 /// at once (Linux; elsewhere at the next event, see core/wake.zig).
@@ -512,6 +522,17 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const px = try window.frame();
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
+            if (actsOn(f.events)) {
+                // Input may change what was drawn before the widget that
+                // took it (a theme switch, a dialog's own Close): build
+                // again without the events and show that, so a frame
+                // never shows the state before its own input.
+                // ponytail: two builds per input frame; build is cheap
+                // next to rendering, measure if an app's isn't.
+                const asked = f.window_request;
+                f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
+                if (f.window_request == null) f.window_request = asked;
+            }
             if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
             try window.setCursor(f.cursor);
             if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
@@ -1014,6 +1035,29 @@ test "a layer's regions take input before the base's beneath them" {
     }
 }
 
+test "a frame that took input is built again before it is shown: what the input changed is drawn, even above it" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        white: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            // Drawn from the state before the press below changes it.
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
+            for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed) {
+                app.white = true;
+            };
+        }
+    };
+    var app: App = .{};
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, w.presented);
+    try testing.expectEqual(0xffffffff, w.bitmap().pixels[0]);
+}
+
 test "run drives a headless window: injected clicks change what's drawn, then it closes" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -1047,7 +1091,7 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expect(app.closed);
     try testing.expectEqual(2, app.clicks);
-    try testing.expectEqual(2, app.frames); // the events' frame, then the closing one
+    try testing.expectEqual(3, app.frames); // the events' frame, again without them (what they changed), then the closing one
     try testing.expectEqual(1, w.presented); // the closing frame isn't shown
     // Its timing is kept: one frame shown, its parts measured.
     try testing.expectEqual(1, ui.frames_shown);

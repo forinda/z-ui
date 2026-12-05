@@ -40,8 +40,9 @@ const App = struct {
         const w = zui.widgets;
         const Rect = zui.DrawList.Rect;
         f.title = "widgets";
-        // The theme is the frame's, for every widget built in it: the
-        // switch's change shows from the next frame.
+        // The theme is the frame's, for every widget built in it. The
+        // switch below changes it after it was used: zui builds a frame
+        // that took input again before showing it, so it shows at once.
         f.theme = if (app.light) &zui.Theme.light else &zui.Theme.dark;
         const s = f.scale;
         const pad = @round(f.theme.spacing.lg * s);
@@ -281,6 +282,11 @@ test "widgets: every kind is there, and they drive each other" {
     click(&w2, light);
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expect(app.light);
+    // The theme was set before the switch changed it: the frame shown is
+    // light all the same, without another event.
+    const bg = zui.Theme.light.colors.background;
+    const px = w2.bitmap().pixels[0];
+    try testing.expectEqual(@as(u32, 0xff000000) | @as(u32, bg.r) << 16 | @as(u32, bg.g) << 8 | bg.b, px);
     const large = find(&ui, .radio, "Large").?.bounds;
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
@@ -330,6 +336,10 @@ test "widgets: File › About opens a dialog; Close closes it" {
     click(&w4, find(&ui, .button, "Close").?.bounds);
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expect(!app.about_open);
+    // Closed in the frame that drew it: the frame shown has no dialog
+    // (no dimmed window left until the next event).
+    const bg = zui.Theme.dark.colors.background;
+    try testing.expectEqual(@as(u32, 0xff000000) | @as(u32, bg.r) << 16 | @as(u32, bg.g) << 8 | bg.b, w4.bitmap().pixels[0]);
 }
 
 test "widgets: the popup's items fit inside it, at any scale" {
