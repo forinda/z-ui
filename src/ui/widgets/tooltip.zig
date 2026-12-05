@@ -3,9 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Tooltips: a short text shown below a widget once the pointer has
-//! rested on it a moment, gone when it leaves or presses. The wait asks
-//! the frame loop for a frame when it's over (`Frame.redraw_in`), so an
-//! idle window stays idle. WAI-ARIA tooltip pattern:
+//! rested on it a moment, or once the keyboard (Tab) has focused it;
+//! gone when the pointer leaves or presses, the focus moves on, or Escape
+//! is pressed. The widget's semantic node is described by the text, so a
+//! screen reader reads it with the widget. The wait asks the frame loop
+//! for a frame when it's over (`Frame.redraw_in`), so an idle window
+//! stays idle. WAI-ARIA tooltip pattern:
 //! https://www.w3.org/WAI/ARIA/apg/patterns/tooltip/
 
 const std = @import("std");
@@ -15,6 +18,8 @@ const Store = @import("../core/store.zig").Store;
 const measure = @import("../text/measure.zig");
 const label = @import("label.zig");
 const popup = @import("popup.zig");
+const Input = @import("../core/input.zig").Input;
+const Id = @import("../core/id.zig").Id;
 
 /// How a tooltip behaves.
 pub const Options = struct {
@@ -25,28 +30,52 @@ pub const Options = struct {
 };
 
 const State = struct {
-    /// When the pointer came to rest on the widget (`Frame.time_ms`).
+    /// When the pointer came to rest on the widget, or the keyboard
+    /// focused it (`Frame.time_ms`).
     since: ?i64 = null,
     /// Pressed since: hidden until the pointer leaves.
     pressed: bool = false,
+    /// Escape pressed since the keyboard focused the widget: hidden until
+    /// the focus leaves it.
+    dismissed: bool = false,
+    /// Shown last frame (Escape then hides it, and goes no further).
+    shown: bool = false,
 };
 
 /// Shows `text` below `rect` (a widget's) once the pointer has been over
-/// it for `delay_ms`; call it after the widget. It takes no input, so
-/// the widget keeps its hover and clicks.
-// ponytail: geometry only: a popup over the widget doesn't hide its
-// tooltip, and the keyboard (focus) doesn't show one (#340).
+/// it, or the keyboard has focused it, for `delay_ms`; call it right
+/// after the widget, with the widget's rect. It takes no input, so the
+/// widget keeps its hover and clicks.
+///
+/// The widget is the one built with that rect just before; when it is
+/// interactive, "over it" means hovering it (a popup on top hides the
+/// tooltip), and its semantic node gets `text` as its description. A
+/// rect no widget has (a picture) falls back to the pointer's position.
 pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) (error{OutOfMemory} || Store.Error)!void {
     const st = try f.state(State, f.id(src, opts.key));
-    const over = if (f.pointer) |p| p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h else false;
-    if (!over) {
-        st.* = .{};
+    const in = f.input.?;
+    const widget = widgetAt(in, rect);
+    if (widget != .none) try f.describeBy(widget, text);
+    const over = if (widget != .none) in.hovered == widget else if (f.pointer) |p| p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h else false;
+    const keyed = widget != .none and in.focused == widget and in.focus_by_key;
+    if (!keyed) st.dismissed = false;
+    if (keyed) for (f.events, 0..) |e, i| {
+        if (e != .key or !e.key.pressed or e.key.key != .escape) continue;
+        if (i < f.targets.len and f.targets[i] != widget) continue;
+        // Escape hides a tooltip that's showing and goes no further (a
+        // dialog stays open); one still waiting is quietly cancelled.
+        if (st.shown and !f.escape_taken) f.escape_taken = true;
+        st.dismissed = true;
+    };
+    if (!over and !(keyed and !st.dismissed)) {
+        st.* = .{ .dismissed = st.dismissed };
         return;
     }
-    for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed) {
+    if (over) for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed) {
         st.pressed = true;
     };
-    if (st.pressed or f.input.?.active != .none) return;
+    st.shown = false;
+    if ((over and st.pressed and !keyed) or in.active != .none) return;
     // A clock that went back (a test's, a system clock set) starts over.
     const since = if (st.since) |at| if (at <= f.time_ms) at else f.time_ms else f.time_ms;
     st.since = since;
@@ -73,6 +102,18 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     try label.draw(f, box, text, .{ .size = f.theme.text.small, .color = c.background, .@"align" = .center });
     try f.describe(.{ .role = .tooltip, .label = text, .bounds = box });
     try f.popLayer();
+    st.shown = true;
+}
+
+/// The widget built with `rect` most recently this frame, or none.
+fn widgetAt(in: *const Input, rect: Rect) Id {
+    var i = in.next.items.len;
+    while (i > 0) {
+        i -= 1;
+        const r = in.next.items[i];
+        if (std.meta.eql(r.rect, rect)) return r.id;
+    }
+    return .none;
 }
 
 const testing = std.testing;
@@ -169,4 +210,93 @@ test "a clock that goes back starts the wait over" {
     const f = try tip(&t, 0);
     try testing.expectEqual(null, shown(&f));
     try testing.expectEqual(500, f.redraw_in.?);
+}
+
+/// A button at `target` with its tooltip, and a second button to Tab to;
+/// a popup over the first when `cover` is set.
+const Keyed = struct {
+    var cover: bool = false;
+    fn build(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+        const button = @import("button.zig").button;
+        t.ui.clock_ms = now;
+        var f = try t.frame(400, 300, 1);
+        _ = try button(&f, @src(), target, "Save", .{});
+        try tooltip(&f, @src(), target, "Save the file", .{});
+        _ = try button(&f, @src(), .{ .x = 200, .y = 50, .w = 80, .h = 30 }, "Open", .{});
+        if (cover) {
+            var open = true;
+            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+        }
+        try f.end();
+        return f;
+    }
+};
+
+fn described(f: *const Ui.Frame) []const u8 {
+    for (f.semantics.nodes.items) |n| if (n.role == .button and std.mem.eql(u8, n.label, "Save")) return n.description;
+    return "";
+}
+
+test "Tab to the widget shows its tooltip after the delay; Escape or leaving hides it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = false;
+    _ = try Keyed.build(&t, 0);
+    t_ui.key(&t.ui, .tab); // focuses Save
+    var f = try Keyed.build(&t, 100);
+    try testing.expectEqual(null, shown(&f));
+    try testing.expectEqual(500, f.redraw_in.?);
+    f = try Keyed.build(&t, 600);
+    try testing.expect(shown(&f) != null);
+    // Escape hides it, and it stays hidden while the focus stays.
+    t_ui.key(&t.ui, .escape);
+    f = try Keyed.build(&t, 700);
+    try testing.expectEqual(null, shown(&f));
+    f = try Keyed.build(&t, 2000);
+    try testing.expectEqual(null, shown(&f));
+    // Away and back: the wait starts over.
+    t_ui.key(&t.ui, .tab);
+    f = try Keyed.build(&t, 2100);
+    try testing.expectEqual(null, shown(&f));
+    t_ui.keyWith(&t.ui, .tab, .{ .shift = true });
+    f = try Keyed.build(&t, 2200);
+    try testing.expectEqual(null, shown(&f));
+    f = try Keyed.build(&t, 2700);
+    try testing.expect(shown(&f) != null);
+}
+
+test "focus from a click doesn't show it: that's the pointer's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = false;
+    _ = try Keyed.build(&t, 0);
+    t_ui.click(&t.ui, 210, 60); // focuses Open; the pointer stays there
+    _ = try Keyed.build(&t, 100);
+    const f = try Keyed.build(&t, 5000);
+    try testing.expectEqual(null, shown(&f));
+}
+
+test "the widget's semantic node is described by the tooltip's text, shown or not" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = false;
+    const f = try Keyed.build(&t, 0);
+    try testing.expectEqual(null, shown(&f));
+    try testing.expectEqualStrings("Save the file", described(&f));
+}
+
+test "a popup over the widget hides its tooltip, though the pointer is over the widget's rect" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = true;
+    defer Keyed.cover = false;
+    _ = try Keyed.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } }); // under the popup
+    _ = try Keyed.build(&t, 100);
+    const f = try Keyed.build(&t, 5000);
+    try testing.expectEqual(null, shown(&f));
 }

@@ -95,6 +95,9 @@ pub const Input = struct {
     /// Where `pressed` went down, in the frame's scale.
     pressed_at: Event.Point = .{ .x = 0, .y = 0 },
     focused: Id = .none,
+    /// The focus came with the keyboard (Tab, Shift+Tab), not a press
+    /// or the app: a focused widget's tooltip shows (WAI-ARIA tooltip).
+    focus_by_key: bool = false,
 
     /// Routing with no regions yet.
     pub fn init(gpa: std.mem.Allocator) Input {
@@ -149,7 +152,10 @@ pub const Input = struct {
                         // clears it, a widget that isn't (a toolbar
                         // button) leaves it.
                         const focus = in.topmost(at, .focus);
-                        if (focus != .none or in.topmost(at, null) == .none) in.focused = focus;
+                        if (focus != .none or in.topmost(at, null) == .none) {
+                            in.focused = focus;
+                            in.focus_by_key = false;
+                        }
                     } else {
                         if (in.active != .none and in.topmost(at, .click) == in.active) in.clicked = in.active;
                         in.active = .none;
@@ -165,6 +171,7 @@ pub const Input = struct {
                     target.* = in.focused;
                     if (k.key == .tab and k.pressed and !k.mods.ctrl and !k.mods.alt and !in.keepsTab()) {
                         in.cycleFocus(k.mods.shift);
+                        in.focus_by_key = true;
                     }
                 },
                 // To the widget focused when it came: a Tab before it in
