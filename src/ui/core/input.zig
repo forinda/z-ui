@@ -52,6 +52,9 @@ pub const Sense = struct {
     /// there, and a widget beneath loses focus (a modal dialog's
     /// backdrop).
     trap: bool = false,
+    /// Takes right presses (a context menu's area). A region that takes
+    /// nothing else isn't hovered and leaves clicks to those beneath.
+    context: bool = false,
 };
 
 /// An interactive widget's area, in pixels.
@@ -129,7 +132,9 @@ pub const Input = struct {
             target.* = .none;
             const at = in.inRegions(pointer, pointer_scale);
             switch (e) {
-                .pointer_button => |b| if (b.button == .left) {
+                .pointer_button => |b| if (b.button == .right) {
+                    if (b.pressed) target.* = in.topmost(at, .context);
+                } else if (b.button == .left) {
                     if (b.pressed) {
                         in.active = in.topmost(at, .click);
                         in.pressed = in.active;
@@ -179,6 +184,13 @@ pub const Input = struct {
             if (in.regions.items[i].sense.trap) return i + 1;
         }
         return 0;
+    }
+
+    /// The topmost region that traps focus (a modal dialog's backdrop)
+    /// last frame, or none.
+    pub fn topTrap(in: *const Input) Id {
+        const start = in.trapStart();
+        return if (start > 0) in.regions.items[start - 1].id else .none;
     }
 
     fn inTrap(in: *const Input, id: Id) bool {
@@ -236,7 +248,7 @@ pub const Input = struct {
             if (!contains(r.rect, q)) continue;
             const senses = if (sense) |which| switch (which) {
                 inline else => |field| @field(r.sense, @tagName(field)),
-            } else true;
+            } else !std.meta.eql(r.sense, Sense{ .context = true });
             if (senses) return r.id;
             if (r.sense.block) return .none;
         }

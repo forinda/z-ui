@@ -82,6 +82,9 @@ const Open = struct {
 /// The menu `id` while `open`: a popup with `items`, highlighted by the
 /// pointer or Up/Down/Home/End, chosen by a click or Enter/Space (which
 /// closes it). It takes the keyboard while open and gives it back after.
+// ponytail: no scrolling: a menu taller than the window has rows past its
+// edge. A scroll view in the popup, keeping the highlight in view, when
+// menus that long show up.
 fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !Result {
     const st = try f.state(MenuState, id);
     // The focus went elsewhere (a click on another control, Tab): it
@@ -96,7 +99,9 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
         f.focus(id);
     }
     var res: Result = .{};
+    // The item highlighted when Enter came: keys after it move on.
     var enter = false;
+    var enter_at: ?usize = null;
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, f.interaction(id))) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
@@ -105,7 +110,10 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
             .up => st.highlight = step(items, st.highlight, -1),
             .home => st.highlight = step(items, null, 1),
             .end => st.highlight = step(items, null, -1),
-            .enter, .space => enter = enter or !e.key.repeat,
+            .enter, .space => if (!enter and !e.key.repeat) {
+                enter = true;
+                enter_at = st.highlight;
+            },
             .left => res.move = -1,
             .right => res.move = 1,
             else => {},
@@ -164,7 +172,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
     }
     try popup.endPopup(f);
     f.popId();
-    if (enter) if (st.highlight) |k| if (k < items.len and !items[k].disabled and !items[k].separator) {
+    if (enter) if (enter_at) |k| if (k < items.len and !items[k].disabled and !items[k].separator) {
         res.chosen = k;
     };
     if (res.chosen != null) {
@@ -236,16 +244,15 @@ const ContextState = struct { open: bool = false, at: [2]f32 = .{ 0, 0 } };
 pub fn contextMenu(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, area: Rect, items: []const Item, opts: Options) !?usize {
     const id = f.id(src, opts.key);
     const st = try f.state(ContextState, id);
-    for (f.events) |e| if (e == .pointer_button) {
+    // Right presses routed here: not those on an overlay (a dialog, a
+    // popup) over the area.
+    _ = try f.interact(id, area, .{ .context = true });
+    for (f.events, 0..) |e, n| if (e == .pointer_button) {
         const b = e.pointer_button;
-        if (b.button == .right and b.pressed and contains(area, b.x, b.y)) st.* = .{ .open = true, .at = .{ b.x, b.y } };
+        if (b.button == .right and b.pressed and n < f.targets.len and f.targets[n] == id) st.* = .{ .open = true, .at = .{ b.x, b.y } };
     };
     const anchor: Rect = .{ .x = st.at[0], .y = st.at[1], .w = 1, .h = 1 };
     return (try menuPopup(f, Id.of(id, @src(), 0), &st.open, items, .{ .anchor = anchor, .label = opts.label })).chosen;
-}
-
-fn contains(r: Rect, x: f32, y: f32) bool {
-    return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
 }
 
 const DropState = struct { open: bool = false };
@@ -348,6 +355,8 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         } else if (r.move != 0 and menus_.len > 0) {
             const n: isize = @intCast(menus_.len);
             st.open = @intCast(@mod(@as(isize, @intCast(k)) + r.move, n));
+            f.redraw = true; // the menu beside may come before: the next frame builds it
+
         }
     }
     f.popId();
@@ -440,6 +449,56 @@ test "keys: Down and Up skip separators and disabled items and wrap, Enter choos
     t_ui.key(&t.ui, .enter);
     f = try t.frame(400, 300, 1);
     try testing.expectEqual(4, (try ctx(&f)).?);
+}
+
+test "Enter chooses the item highlighted when it came, not after keys behind it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try openContext(&t);
+    t_ui.key(&t.ui, .down); // Cut
+    var f = try t.frame(400, 300, 1);
+    _ = try ctx(&f);
+    t_ui.key(&t.ui, .enter);
+    t_ui.key(&t.ui, .down);
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqual(0, (try ctx(&f)).?);
+}
+
+test "a dialog over a context menu's area keeps its right clicks; a button beneath keeps its hover" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const dialog = @import("dialog.zig");
+    const button = @import("button.zig").button;
+    const App = struct {
+        open: bool = false,
+        fn build(app: *@This(), f: *Ui.Frame) !?usize {
+            _ = try button(f, @src(), .{ .x = 10, .y = 10, .w = 60, .h = 30 }, "Beneath", .{});
+            const r = try contextMenu(f, @src(), whole, &edit, .{ .label = "Edit" });
+            if (try dialog.beginDialog(f, @src(), &app.open, 200, 120, .{ .title = "Rename" })) |_| try dialog.endDialog(f);
+            try f.end();
+            return r;
+        }
+    };
+    var app: App = .{};
+    var f = try t.frame(400, 300, 1);
+    _ = try app.build(&f);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+    f = try t.frame(400, 300, 1);
+    _ = try app.build(&f);
+    for (f.semantics.nodes.items) |n| if (n.role == .button) try testing.expect(n.state.hovered);
+    app.open = true;
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        _ = try app.build(&f);
+    }
+    rightClick(&t, 50, 40); // on the dimmed window, outside the dialog
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        _ = try app.build(&f);
+    }
+    try testing.expectEqual(null, node(&f, .menu, "Edit"));
 }
 
 /// Which item is highlighted: the menu says it as its value, the item's
@@ -671,6 +730,25 @@ test "a menu bar: titles left to right; a click opens its menu below; a choice s
     f = try t.frame(400, 300, 1);
     _ = try fileBar(&f);
     try testing.expectEqual(null, node(&f, .menu, "File"));
+}
+
+test "a menu bar asks for a frame when Left or Right switches menus" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    clickOn(&t, node(&f, .menuitem, "File").?);
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    try testing.expect(node(&f, .menu, "File") != null);
+    t_ui.key(&t.ui, .left); // wraps to Help, built after File: this frame
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    t_ui.key(&t.ui, .right); // back to File, already passed: the next
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    try testing.expect(f.redraw);
 }
 
 test "a menu bar: with a menu open, hovering a title opens it; Left and Right move between menus" {

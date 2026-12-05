@@ -33,6 +33,9 @@ const State = struct {
     focus_first: bool = false,
     /// The app's flag, for `endDialog` (this frame's).
     open: *bool = undefined,
+    id: Id = .none,
+    /// Its first node in the semantic tree, this frame.
+    nodes_from: usize = 0,
 };
 
 /// Starts a dialog `w` × `h` pixels in the middle of `Frame.content`,
@@ -51,6 +54,7 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     }
     if (!st.was_open) st.* = .{ .was_open = true, .focus_before = f.input.?.focused, .focus_first = true };
     st.open = open;
+    st.id = id;
 
     const s = f.scale;
     const c = f.theme.colors;
@@ -69,6 +73,7 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     try f.add(.{ .shadow = .{ .rect = .{ .x = panel.x, .y = panel.y + 4 * s, .w = panel.w, .h = panel.h }, .color = .hexa(0x00000080), .blur = 24 * s, .radius = .all(radius) } });
     try f.add(.{ .rect = .{ .rect = panel, .color = c.surface, .radius = .all(radius) } });
     try f.add(.{ .border = .{ .rect = panel, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    st.nodes_from = f.semantics.nodes.items.len;
     try f.beginNode(.{ .role = .dialog, .label = opts.title, .bounds = panel });
     const pad = @round(f.theme.spacing.lg * s);
     var top = panel.y + pad;
@@ -85,7 +90,9 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
 pub fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
     const st: *State = @ptrCast(@alignCast(f.dialogs.pop() orelse unreachable)); // an endDialog without beginDialog
     f.popId();
-    if (!f.escape_taken) for (f.events) |e| {
+    // Escape is the dialog's on top (its backdrop the topmost trap), when
+    // no popup over it took it.
+    if (!f.escape_taken and f.input.?.topTrap() == st.id) for (f.events) |e| {
         if (e == .key and e.key.pressed and e.key.key == .escape) {
             st.open.* = false;
             f.escape_taken = true;
@@ -95,6 +102,11 @@ pub fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
     const layer = f.open_layers.items[f.open_layers.items.len - 1];
     if (st.focus_first) {
         st.focus_first = false;
+        // A dialog opened in it at the same time has the focus.
+        if (f.dialogs.items.len > 0) {
+            const outer: *State = @ptrCast(@alignCast(f.dialogs.items[f.dialogs.items.len - 1]));
+            outer.focus_first = false;
+        }
         // The layer's own regions: the backdrop, then the content.
         for (f.input.?.next.items[layer.regions_from..]) |r| if (r.sense.focus) {
             f.focus(r.id);
@@ -108,6 +120,7 @@ pub fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
         // would take the focus away again), and the focus goes back now.
         f.layers.items[layer.index].list = .{};
         f.layers.items[layer.index].regions = &.{};
+        f.semantics.nodes.shrinkRetainingCapacity(st.nodes_from);
         st.was_open = false;
         f.focus(st.focus_before);
     }
@@ -293,4 +306,63 @@ test "dialogs built by one call in a loop keep their content apart" {
     };
     try testing.expectEqual(2, n);
     try testing.expect(ids[0] != ids[1]);
+}
+
+test "of two dialogs side by side, Escape closes the one on top" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var open = [_]bool{ true, true };
+    for (0..3) |frame_n| {
+        if (frame_n == 2) t_ui.key(&t.ui, .escape);
+        var f = try t.frame(400, 300, 1);
+        for (&open, 0..) |*o, k| if (try beginDialog(&f, @src(), o, panel_w, panel_h, .{ .key = k })) |_| try endDialog(&f);
+        try f.end();
+    }
+    try testing.expect(open[0]);
+    try testing.expect(!open[1]);
+}
+
+const Nested = struct {
+    outer: bool = true,
+    inner: bool = true,
+    fn build(n: *Nested, f: *Ui.Frame) !void {
+        if (try beginDialog(f, @src(), &n.outer, 300, 200, .{ .title = "Outer" })) |in| {
+            _ = try button(f, @src(), .{ .x = in.x, .y = in.y, .w = 60, .h = 30 }, "Outer button", .{});
+            if (try beginDialog(f, @src(), &n.inner, panel_w, panel_h, .{ .title = "Inner" })) |in2| {
+                _ = try button(f, @src(), .{ .x = in2.x, .y = in2.y, .w = 60, .h = 30 }, "Inner button", .{});
+                try endDialog(f);
+            }
+            try endDialog(f);
+        }
+        try f.end();
+    }
+};
+
+test "a dialog opened inside another, both at once, has the focus" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var n: Nested = .{};
+    var f: Ui.Frame = undefined;
+    for (0..3) |_| {
+        f = try t.frame(400, 300, 1);
+        try n.build(&f);
+    }
+    try testing.expect(node(&f, "Inner button").?.state.focused);
+}
+
+test "a dialog closed by Escape leaves the semantic tree in that frame" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var n: Nested = .{ .inner = false };
+    var f = try t.frame(400, 300, 1);
+    try n.build(&f);
+    t_ui.key(&t.ui, .escape);
+    f = try t.frame(400, 300, 1);
+    try n.build(&f);
+    try testing.expect(!n.outer);
+    try testing.expectEqual(null, node(&f, "Outer"));
+    try testing.expectEqual(null, node(&f, "Outer button"));
 }
