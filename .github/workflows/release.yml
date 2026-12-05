@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # tags and history: the changelog reads them
-          persist-credentials: true # tools/release.sh pushes the tag and release/next
+          persist-credentials: false # not in .git/config, where every step could read it
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.0
@@ -35,8 +35,8 @@ jobs:
       - name: Publish a merged release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: tools/release.sh publish
+        run: gh auth setup-git && tools/release.sh publish
       - name: Open or update the release pull request
         env:
           GH_TOKEN: ${{ github.token }}
-        run: tools/release.sh propose
+        run: gh auth setup-git && tools/release.sh propose
