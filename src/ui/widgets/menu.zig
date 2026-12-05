@@ -102,6 +102,10 @@ const Open = struct {
     focus_back: ?Id = null,
     /// Which side of the anchor: a submenu goes right of its item.
     side: popup.Side = .below,
+    /// A submenu: its items open no submenus, it takes the keyboard only
+    /// when opened by keys (`openSub`), and its menu (`focus_back`)
+    /// having the keyboard keeps it open.
+    nested: bool = false,
 };
 
 /// The menu `id` while `open`: a popup with `items`, highlighted by the
@@ -117,15 +121,17 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
     // is still its own.
     const focused = f.input.?.focused;
     const in_sub = if (st.sub) |k| focused == subId(id, k) else false;
-    if (open.* and st.was_open and focused != id and focused != .none and !in_sub) open.* = false;
+    const in_parent = o.nested and focused == o.focus_back;
+    if (open.* and st.was_open and focused != id and focused != .none and !in_sub and !in_parent) open.* = false;
     if (!open.*) {
         if (st.was_open) try close(f, id, st, o);
         return .{};
     }
     if (!st.was_open) {
         st.* = .{ .was_open = true, .highlight = o.start, .focus_before = f.input.?.focused };
-        f.focus(id);
+        if (!o.nested) f.focus(id);
     }
+    const subs = !o.nested;
     var res: Result = .{};
     // The item highlighted when Enter came: keys after it move on.
     var enter = false;
@@ -139,22 +145,24 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
             .home => st.highlight = step(items, null, 1),
             .end => st.highlight = step(items, null, -1),
             .enter, .space => if (!e.key.repeat) {
-                if (subOf(items, st.highlight)) |k| {
-                    try openSub(f, id, st, k, step(items[k].items, null, 1));
+                if (subOf(subs, items, st.highlight)) |k| {
+                    try openSub(f, id, st, k, step(items[k].items, null, 1), true);
                 } else if (!enter) {
                     enter = true;
                     enter_at = st.highlight;
                 }
             },
             .left => res.move = -1,
-            .right => if (subOf(items, st.highlight)) |k| {
-                try openSub(f, id, st, k, step(items[k].items, null, 1));
+            .right => if (subOf(subs, items, st.highlight)) |k| {
+                try openSub(f, id, st, k, step(items[k].items, null, 1), true);
             } else {
                 res.move = 1;
             },
             else => {},
         }
     };
+    // Keys moved off the item whose submenu is open: it closes.
+    if (st.sub) |k| if (st.highlight != k) try closeSub(f, id, st);
 
     const s = f.scale;
     const pad = @round(f.theme.spacing.sm * s); // beginPopup's
@@ -179,6 +187,15 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
     const c = f.theme.colors;
     const gap = @round(f.theme.spacing.md * s);
     const check_w = if (checks) row_h else gap;
+    // Pointing at an item highlights it and opens its submenu, or closes
+    // the one open, before any is built: no stale submenu this frame.
+    if (moved) for (items, 0..) |it, k| {
+        if (it.separator or it.disabled or !f.interaction(itemId(f, k)).hovered) continue;
+        st.highlight = k;
+        if (subs and it.items.len > 0) {
+            try openSub(f, id, st, k, null, false);
+        } else try closeSub(f, id, st);
+    };
     var y = in.y;
     for (items, 0..) |it, k| {
         if (it.separator) {
@@ -190,20 +207,14 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
         }
         const row: Rect = .{ .x = in.x, .y = y, .w = in.w, .h = row_h };
         y += row_h;
-        const item_id = f.id(@src(), k);
+        const item_id = itemId(f, k);
         const i = try f.interact(item_id, row, .{ .click = !it.disabled });
-        const has_sub = it.items.len > 0;
-        if (i.hovered and moved and !it.disabled) {
-            st.highlight = k;
-            if (!has_sub) {
-                try closeSub(f, id, st);
-            } else if (st.sub != k) try openSub(f, id, st, k, null);
-        }
+        const has_sub = subs and it.items.len > 0;
         const sub_shown = st.sub == k and st.sub_open;
         try f.describe(.{ .id = if (it.disabled) .none else item_id, .role = .menuitem, .label = it.label, .bounds = row, .disabled = it.disabled, .checked = it.checked orelse false, .expanded = sub_shown });
         if (i.clicked and !it.disabled) {
             if (has_sub) {
-                if (st.sub != k) try openSub(f, id, st, k, null);
+                try openSub(f, id, st, k, null, false);
             } else res.chosen = k;
         }
         const lit = st.highlight == k and !it.disabled;
@@ -222,7 +233,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
         // Its submenu, inside this popup: a press in it keeps this open.
         if (st.sub == k and !it.disabled and has_sub) {
             const sid = subId(id, k);
-            const r = try menuPopup(f, sid, &st.sub_open, it.items, .{ .anchor = row, .label = it.label, .start = st.sub_start, .focus_back = id, .side = .right });
+            const r = try menuPopup(f, sid, &st.sub_open, it.items, .{ .anchor = row, .label = it.label, .start = st.sub_start, .focus_back = id, .side = .right, .nested = true });
             if (r.chosen) |c_| {
                 res.chosen = k;
                 res.sub = c_;
@@ -257,21 +268,38 @@ fn subId(id: Id, k: usize) Id {
     return Id.of(id, @src(), k);
 }
 
-/// The highlighted item when it has a submenu.
-fn subOf(items: []const Item, highlight: ?usize) ?usize {
+/// The id of item `k` of the menu whose id scope is pushed.
+fn itemId(f: *Ui.Frame, k: usize) Id {
+    return f.id(@src(), k);
+}
+
+/// The highlighted item when it has a submenu (and `subs`, the menu
+/// opens them).
+fn subOf(subs: bool, items: []const Item, highlight: ?usize) ?usize {
+    if (!subs) return null;
     const k = highlight orelse return null;
     return if (k < items.len and items[k].items.len > 0 and !items[k].disabled) k else null;
 }
 
 /// Opens item `k`'s submenu (closing another), highlighting `start`.
-fn openSub(f: *Ui.Frame, id: Id, st: *MenuState, k: usize, start: ?usize) !void {
-    if (st.sub == k and st.sub_open) return;
+/// Opened by keys (`keyed`), it takes the keyboard; by the pointer, the
+/// keyboard stays with the menu (WAI-ARIA, as GTK and Qt menus do).
+fn openSub(f: *Ui.Frame, id: Id, st: *MenuState, k: usize, start: ?usize, keyed: bool) !void {
+    const sid = subId(id, k);
+    if (st.sub == k and st.sub_open) {
+        if (keyed) {
+            const sub = try f.state(MenuState, sid);
+            if (sub.highlight == null) sub.highlight = start;
+            f.focus(sid);
+        }
+        return;
+    }
     try closeSub(f, id, st);
-    // Built fresh: it takes the keyboard when it's built.
-    (try f.state(MenuState, subId(id, k))).* = .{};
+    (try f.state(MenuState, sid)).* = .{}; // built fresh
     st.sub = k;
     st.sub_open = true;
     st.sub_start = start;
+    if (keyed) f.focus(sid);
 }
 
 /// Closes the open submenu, if any; the keyboard comes back to menu `id`
@@ -453,7 +481,11 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         const mid = f.id(@src(), k);
         if (was == k) was_id = mid;
         if (st.open != k) {
-            (try f.state(MenuState, mid)).was_open = false; // another took over
+            // Closed, or another took over: the keyboard comes back from
+            // its submenu first, so it can be given back.
+            const ms = try f.state(MenuState, mid);
+            try closeSub(f, mid, ms);
+            ms.was_open = false;
             continue;
         }
         var open = true;
@@ -944,11 +976,8 @@ test "hovering an item with items opens its submenu beside it; a click there cho
     try testing.expect(sub.x >= shape.x + shape.w); // beside it, on the right
     try testing.expectApproxEqAbs(shape.y, sub.y, 8);
     try testing.expect(expanded(&f, "Shape"));
-    // Pointing at another item closes it (built after the submenu: gone
-    // in the next build, the one `Ui.run` shows).
+    // Pointing at another item closes it, in that same frame.
     hover(&t, node(&f, .menuitem, "Image").?);
-    f = try t.frame(400, 300, 1);
-    _ = try insertCtx(&f);
     f = try t.frame(400, 300, 1);
     _ = try insertCtx(&f);
     try testing.expectEqual(null, node(&f, .menu, "Shape"));
@@ -1067,4 +1096,129 @@ test "a menu bar: a choice in a submenu says menu, item and sub; Right there mov
     try testing.expect(node(&f, .menu, "Help") != null);
     try testing.expectEqual(null, node(&f, .menu, "File"));
     try testing.expectEqual(null, node(&f, .menu, "Shape"));
+}
+
+test "pointing at a later item closes the submenu at once; the next Escape closes the menu" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try openInsert(&t, 50, 40);
+    hover(&t, node(&f, .menuitem, "Shape").?);
+    f = try t.frame(400, 300, 1);
+    _ = try insertCtx(&f);
+    hover(&t, node(&f, .menuitem, "Image").?);
+    f = try t.frame(400, 300, 1);
+    _ = try insertCtx(&f);
+    try testing.expectEqual(null, node(&f, .menu, "Shape"));
+    try testing.expect(!expanded(&f, "Shape"));
+    t_ui.key(&t.ui, .escape);
+    f = try t.frame(400, 300, 1);
+    _ = try insertCtx(&f);
+    try testing.expectEqual(null, node(&f, .menu, "Insert"));
+}
+
+test "a submenu opened by pointing leaves the keys with its menu; a click on its item keeps it open" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try openInsert(&t, 50, 40);
+    const shape = node(&f, .menuitem, "Shape").?;
+    hover(&t, shape);
+    f = try t.frame(400, 300, 1);
+    _ = try insertCtx(&f);
+    clickOn(&t, shape);
+    f = try t.frame(400, 300, 1);
+    _ = try insertCtx(&f);
+    f = try t.frame(400, 300, 1);
+    _ = try insertCtx(&f);
+    try testing.expect(node(&f, .menu, "Shape") != null);
+    // Down moves in the menu, off Shape: its submenu closes.
+    t_ui.key(&t.ui, .down);
+    f = try t.frame(400, 300, 1);
+    _ = try insertCtx(&f);
+    try testing.expectEqual(2, highlightedIn(&f, "Insert").?);
+    try testing.expectEqual(null, node(&f, .menu, "Shape"));
+}
+
+const deep = [_]Item{
+    .{ .label = "Outer", .items = &.{ .{ .label = "Plain" }, .{ .label = "Inner", .items = &.{.{ .label = "Y" }} } } },
+};
+
+fn deepCtx(f: *Ui.Frame) !?Pick {
+    const r = try contextMenu(f, @src(), whole, &deep, .{ .label = "Deep" });
+    try f.end();
+    return r;
+}
+
+test "a submenu's items don't open submenus of their own: such an item is chosen like any" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    _ = try deepCtx(&f);
+    rightClick(&t, 50, 40);
+    f = try t.frame(400, 300, 1);
+    _ = try deepCtx(&f);
+    t_ui.key(&t.ui, .down);
+    t_ui.key(&t.ui, .right); // Outer's submenu, at Plain
+    f = try t.frame(400, 300, 1);
+    _ = try deepCtx(&f);
+    t_ui.key(&t.ui, .down); // Inner
+    t_ui.key(&t.ui, .right); // nothing to open: a menu bar would move on
+    f = try t.frame(400, 300, 1);
+    _ = try deepCtx(&f);
+    try testing.expectEqual(null, node(&f, .menu, "Inner"));
+    f = try t.frame(400, 300, 1);
+    _ = try deepCtx(&f);
+    hover(&t, node(&f, .menuitem, "Outer").?);
+    f = try t.frame(400, 300, 1);
+    _ = try deepCtx(&f);
+    hover(&t, node(&f, .menuitem, "Inner").?);
+    f = try t.frame(400, 300, 1);
+    _ = try deepCtx(&f);
+    try testing.expectEqual(null, node(&f, .menu, "Inner"));
+    clickOn(&t, node(&f, .menuitem, "Inner").?);
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqual(Pick{ .item = 0, .sub = 1 }, (try deepCtx(&f)).?);
+}
+
+test "a menu bar: closing a menu by its title while its submenu has the keys gives them back" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    const Bar = struct {
+        fn build(f: *Ui.Frame, txt: *std.ArrayList(u8)) !void {
+            _ = try fieldAt(f, txt);
+            _ = try menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 400, .h = 30 }, &bar_menus, .{});
+            try f.end();
+        }
+    };
+    var f = try t.frame(400, 300, 1);
+    try Bar.build(&f, &text);
+    clickOn(&t, field_rect);
+    f = try t.frame(400, 300, 1);
+    try Bar.build(&f, &text);
+    const field_id = f.input.?.focused;
+    try testing.expect(field_id != .none);
+    const file = node(&f, .menuitem, "File").?;
+    clickOn(&t, file);
+    f = try t.frame(400, 300, 1);
+    try Bar.build(&f, &text);
+    t_ui.key(&t.ui, .down);
+    t_ui.key(&t.ui, .down);
+    t_ui.key(&t.ui, .right); // Shape's submenu takes the keys
+    f = try t.frame(400, 300, 1);
+    try Bar.build(&f, &text);
+    f = try t.frame(400, 300, 1);
+    try Bar.build(&f, &text);
+    try testing.expect(node(&f, .menu, "Shape") != null);
+    clickOn(&t, file);
+    f = try t.frame(400, 300, 1);
+    try Bar.build(&f, &text);
+    f = try t.frame(400, 300, 1);
+    try Bar.build(&f, &text);
+    try testing.expectEqual(null, node(&f, .menu, "File"));
+    try testing.expectEqual(field_id, f.input.?.focused);
 }
