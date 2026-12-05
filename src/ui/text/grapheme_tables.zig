@@ -8,6 +8,13 @@
 
 pub const unicode_version = "17.0.0";
 
+/// Grapheme_Cluster_Break values in the order props numbers them
+/// (bits 0-3): grapheme.zig's `Gcb` must list the same.
+pub const gcb_names = [_][]const u8{ "Other", "CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator", "Prepend", "SpacingMark", "L", "V", "T", "LV", "LVT" };
+/// Indic_Conjunct_Break values in the order props numbers them
+/// (bits 5-6): grapheme.zig's `Incb` must list the same.
+pub const incb_names = [_][]const u8{ "None", "Linker", "Consonant", "Extend" };
+
 pub const Range = struct { lo: u21, hi: u21, props: u8 };
 
 /// Sorted, non-overlapping; code points not listed have props 0.

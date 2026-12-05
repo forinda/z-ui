@@ -136,9 +136,13 @@ pub fn quad(r: *Rasterizer, p0: Point, p1: Point, p2: Point) void {
 }
 
 /// Writes per-pixel coverage (0..255) into `out` (width × height).
-// ponytail: |winding| clamped to 1 approximates the non-zero rule. Exact
-// for glyphs and simple shapes; contours of opposite direction that
-// overlap (holes drawn over fills) would need a real winding count.
+// ponytail: min(|accumulated area|, 1) stands in for the non-zero rule.
+// Inside one region it is the rule: any winding, +2 or -1, fills, and
+// a hole drawn the other way sums to 0 and stays empty. It differs only
+// in a pixel where regions of different winding meet: their partial
+// areas add up before the clamp (+1 and -1 halves cancel to empty where
+// non-zero would show both). Exact edge pixels there need per-region
+// coverage, a scanline rasterizer.
 pub fn coverage(r: *const Rasterizer, out: []u8) void {
     var sum: f32 = 0;
     for (r.acc[0 .. r.width * r.height], out[0 .. r.width * r.height]) |a, *o| {

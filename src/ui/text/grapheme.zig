@@ -5,7 +5,8 @@
 //! Grapheme clusters: what a user thinks of as one character. "é" written
 //! as e + combining accent, a flag (two regional indicators), a family
 //! emoji joined with ZWJ, or a Devanagari conjunct are each one cluster.
-//! The cursor moves and deletes by clusters.
+//! Text fields move the caret and delete by clusters
+//! (widgets/edit.zig), and hit testing places carets between them.
 //!
 //! Spec: UAX #29, Unicode Text Segmentation, extended grapheme clusters
 //! (rules GB3-GB999): https://www.unicode.org/reports/tr29/
@@ -15,8 +16,10 @@ const std = @import("std");
 const utf8 = @import("utf8.zig");
 const tables = @import("grapheme_tables.zig");
 
-/// Splits text into grapheme clusters. Never fails: invalid UTF-8 bytes
-/// decode to U+FFFD and form clusters of their own.
+/// Splits text into grapheme clusters. Never fails: each invalid UTF-8
+/// byte decodes to U+FFFD and breaks like it (Grapheme_Cluster_Break
+/// Other), so it starts a cluster, and a combining mark after it joins
+/// that cluster.
 pub const Iterator = struct {
     bytes: []const u8,
     /// Byte offset where the next cluster starts.
@@ -43,10 +46,42 @@ pub const Iterator = struct {
     }
 };
 
-/// Grapheme_Cluster_Break values, in generator order.
+/// Grapheme_Cluster_Break values, numbered as the tables number them
+/// (checked against `tables.gcb_names` below).
 const Gcb = enum(u4) { other, cr, lf, control, extend, zwj, regional_indicator, prepend, spacing_mark, l, v, t, lv, lvt, _ };
-/// Indic_Conjunct_Break values, in generator order.
+/// Indic_Conjunct_Break values, numbered as the tables number them
+/// (checked against `tables.incb_names`).
 const Incb = enum(u2) { none, linker, consonant, extend };
+
+// The tables store each value as its index in the generator's list of
+// names: each enum must list the same values in the same order.
+comptime {
+    checkNames(Gcb, &tables.gcb_names);
+    checkNames(Incb, &tables.incb_names);
+}
+
+/// A compile error unless `E`'s fields are `names` in order, compared as
+/// UCD names: "SpacingMark" and "Regional_Indicator" are `spacing_mark`
+/// and `regional_indicator`.
+fn checkNames(comptime E: type, comptime names: []const []const u8) void {
+    const fields = std.meta.fieldNames(E);
+    if (fields.len != names.len) @compileError(@typeName(E) ++ ": the tables have a different number of values");
+    for (fields, names) |f, n| if (!sameName(f, n)) @compileError(@typeName(E) ++ "." ++ f ++ " is " ++ n ++ " in the tables");
+}
+
+/// Case and underscores aside, the same name.
+fn sameName(comptime a: []const u8, comptime b: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (true) {
+        while (i < a.len and a[i] == '_') i += 1;
+        while (j < b.len and b[j] == '_') j += 1;
+        if (i == a.len or j == b.len) return i == a.len and j == b.len;
+        if (std.ascii.toLower(a[i]) != std.ascii.toLower(b[j])) return false;
+        i += 1;
+        j += 1;
+    }
+}
 
 const Props = struct {
     gcb: Gcb,
@@ -138,6 +173,12 @@ test "common clusters" {
 test "invalid UTF-8 still splits, byte by byte" {
     var it: Iterator = .{ .bytes = "a\xFF\x80b" };
     for ([_][]const u8{ "a", "\xFF", "\x80", "b" }) |want| try testing.expectEqualStrings(want, it.next().?);
+    try testing.expectEqual(null, it.next());
+}
+
+test "a combining mark after an invalid byte joins it, as after any U+FFFD" {
+    var it: Iterator = .{ .bytes = "\xFF\u{301}b" };
+    for ([_][]const u8{ "\xFF\u{301}", "b" }) |want| try testing.expectEqualStrings(want, it.next().?);
     try testing.expectEqual(null, it.next());
 }
 
