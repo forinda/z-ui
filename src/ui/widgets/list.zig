@@ -323,7 +323,10 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     var gap: ?usize = null;
     if (opts.reorder and count > 0) {
         const mine: RowDrag = .{ .list = @backingInt(id), .row = selected.* };
-        _ = try f.dragSource(id, i, .{ .kind = row_kind, .data = std.mem.asBytes(&mine) });
+        // Only a press on a row arms a drag (not one below the last).
+        var held = i;
+        if (press == null) held.pressed = false;
+        _ = try f.dragSource(id, held, .{ .kind = row_kind, .data = std.mem.asBytes(&mine) });
         if (f.dropTarget(rect, &.{row_kind})) |d| if (d.payload.data.len == @sizeOf(RowDrag)) {
             const r = std.mem.bytesToValue(RowDrag, d.payload.data);
             if (r.list == @backingInt(id) and r.row < count) {
@@ -743,5 +746,22 @@ test "reorder: a row dragged between two others says where it moves; a gap line 
     try x.frame(10, .{ .reorder = true });
     x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 75 } });
     try x.frame(10, .{ .reorder = true });
+    try testing.expectEqual(null, x.result.moved);
+}
+
+test "reorder: a press below the last row drags nothing" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame(3, .{ .reorder = true }); // rows 0..2 at y 0..60; row 0 selected
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 90 } }); // empty
+    try x.frame(3, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 40 } });
+    var f = try x.t.frame(200, 100, 1);
+    x.result = try build(&f, 3, &x.sel, .{ .reorder = true }, &x.built);
+    try testing.expectEqual(null, f.dragged());
+    try f.end();
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 40 } });
+    try x.frame(3, .{ .reorder = true });
     try testing.expectEqual(null, x.result.moved);
 }

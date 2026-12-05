@@ -347,7 +347,7 @@ pub const Frame = struct {
         if (f.drags) |d| if (d.active != null) {
             if (f.cursor == .default) f.cursor = if (d.over) .grabbing else .no_drop;
             if (d.active.?.outside) d.accepted = if (d.over) d.active.?.kind else null;
-            for (f.events) |e| if (releases(e) != null) {
+            for (f.events) |e| if (releases(e, d.active.?.outside) != null) {
                 d.stop();
                 break;
             };
@@ -467,7 +467,7 @@ pub const Frame = struct {
                 return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
             }
         }.at;
-        for (f.events) |e| if (releases(e)) |b| {
+        for (f.events) |e| if (releases(e, d.active.?.outside)) |b| {
             if (!inside(rect, b.x, b.y)) return null;
             d.over = true;
             return .{ .payload = p, .at = b, .dropped = true };
@@ -562,12 +562,13 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     return f;
 }
 
-/// Where `e` lets a drag go: the left button up, or a drop from another
-/// app; null for other events.
-fn releases(e: Event) ?Event.Point {
+/// Where `e` lets a drag go: the left button up for the app's own, the
+/// drop for another app's (a click while its data is read isn't it);
+/// null for other events.
+fn releases(e: Event, outside: bool) ?Event.Point {
     return switch (e) {
-        .pointer_button => |b| if (b.button == .left and !b.pressed) .{ .x = b.x, .y = b.y } else null,
-        .drop => |p| p,
+        .pointer_button => |b| if (!outside and b.button == .left and !b.pressed) .{ .x = b.x, .y = b.y } else null,
+        .drop => |p| if (outside) p else null,
         else => null,
     };
 }
@@ -914,6 +915,12 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     for (events) |e| switch (e) {
         .drag_enter => |d| try ui.drags.startOutside(if (d.uris) "text/uri-list" else "text/plain"),
         .drag_leave => if (ui.drags.active) |a| if (a.outside) ui.drags.stop(),
+        // The press ended elsewhere (a grab broke): no release follows.
+        .pointer_leave => if (ui.drags.active) |a| {
+            if (!a.outside) ui.drags.stop();
+        } else {
+            ui.drags.armed = null;
+        },
         else => {},
     };
     // Escape cancels a drag, and is spent on it.

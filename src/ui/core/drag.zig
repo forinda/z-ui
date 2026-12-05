@@ -166,7 +166,7 @@ fn filePath(uri: []const u8, buf: []u8) ?[]const u8 {
         if (n >= buf.len) return null;
         var c = enc[i];
         if (c == '%') {
-            if (enc.len - i < 3) return null;
+            if (enc.len - i < 3 or !std.ascii.isHex(enc[i + 1]) or !std.ascii.isHex(enc[i + 2])) return null;
             c = std.fmt.parseInt(u8, enc[i + 1 .. i + 3], 16) catch return null;
             i += 3;
         } else i += 1;
@@ -323,4 +323,50 @@ test "uri lists: comments and blank lines skipped, file URIs to paths, percent-d
     try testing.expectEqualStrings("/etc/hosts", (try it.next(&buf)).?.path.?);
     try testing.expectEqual(null, (try it.next(&buf)).?.path); // bad escape: no path
     try testing.expectEqual(null, try it.next(&buf));
+}
+
+test "a drag whose release never comes (the pointer left: a grab broke) ends; the next click drops nothing" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    const text = [_][]const u8{"text/plain"};
+    _ = try frame(&ui, &text, &got);
+    button(&ui, true, 10, 10);
+    _ = try frame(&ui, &text, &got);
+    ui.addEvent(.{ .pointer_motion = .{ .x = 120, .y = 10 } });
+    try testing.expect((try frame(&ui, &text, &got)).dragging);
+    ui.addEvent(.pointer_leave);
+    try testing.expect(!(try frame(&ui, &text, &got)).dragging);
+    ui.addEvent(.{ .pointer_enter = .{ .x = 120, .y = 10 } });
+    button(&ui, true, 120, 10);
+    button(&ui, false, 120, 10);
+    const click = try frame(&ui, &text, &got);
+    try testing.expectEqual(null, click.drop);
+    try testing.expectEqual(0, got.items.len);
+}
+
+test "while another app's drop is read, a click isn't its drop; the drop event is" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    const text = [_][]const u8{"text/plain"};
+    ui.addEvent(.{ .drag_enter = .{ .x = 120, .y = 10, .text = true } });
+    _ = try frame(&ui, &text, &got);
+    button(&ui, true, 120, 10);
+    button(&ui, false, 120, 10);
+    const click = try frame(&ui, &text, &got);
+    try testing.expect(click.drop == null or !click.drop.?.dropped);
+    ui.addEvent(.{ .drop = .{ .x = 120, .y = 10 } });
+    try ui.drags.dropData("dropped");
+    try testing.expect((try frame(&ui, &text, &got)).drop.?.dropped);
+    try testing.expectEqualStrings("dropped", got.items);
+}
+
+test "uri escapes take two hex digits, no sign" {
+    var buf: [64]u8 = undefined;
+    var it = uris("file:///a%+f\nfile:///b%2F\n");
+    try testing.expectEqual(null, (try it.next(&buf)).?.path);
+    try testing.expectEqualStrings("/b/", (try it.next(&buf)).?.path.?);
 }
