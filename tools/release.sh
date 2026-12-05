@@ -33,7 +33,8 @@ branch=release/next
 scratch=$(mktemp -d)
 tree=""
 cleanup() {
-    if [ -n "$tree" ]; then git -C "$root" worktree remove --force "$tree"; fi
+    # Never stops the cleanup: the scratch folder goes either way.
+    if [ -n "$tree" ]; then git -C "$root" worktree remove --force "$tree" || true; fi
     rm -rf "$scratch"
 }
 trap cleanup EXIT
@@ -129,8 +130,8 @@ propose() {
     build_log
     # The release commit is made in a worktree of its own, on top of
     # HEAD: the checkout it runs in stays as it was.
+    git worktree add -q --detach "$scratch/tree" HEAD
     tree="$scratch/tree"
-    git worktree add -q --detach "$tree" HEAD
     cd "$tree"
     version=$(zig run "$root/tools/changelog.zig" -- next "$(date -u +%F)" <"$scratch/log")
     # The change files are in the changelog now.
