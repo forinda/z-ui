@@ -404,7 +404,9 @@ pub const Frame = struct {
     }
 
     /// `shaped` (from `textRun`) cut into lines no wider than `width`, kept
-    /// with the run: wrapped again only when the width changes.
+    /// with the run: wrapped again only when the width changes. Valid
+    /// until the frame ends or the same text is wrapped at another width
+    /// (see `text_run.Cache.wrapped`).
     pub fn wrapped(f: *Frame, shaped: *const text_run.Run, width: f32) error{OutOfMemory}![]const @import("../text/wrap.zig").Line {
         return f.runs.?.wrapped(shaped, width);
     }

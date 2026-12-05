@@ -138,10 +138,13 @@ fn pixel(v: f32) i32 {
 const max_clips = 64;
 
 /// What changes on `screen` going from `prev` to `cur`: null when they
-/// draw the same. Lists are compared position by position, so a command
-/// inserted early damages everything after it.
-// ponytail: no matching of moved or inserted commands; match by widget
-// id once the draw list carries them.
+/// draw the same. The common head is skipped and the rest lined up from
+/// the end, so commands put in or taken out in one place (a glyph typed)
+/// damage only themselves; the rest is compared pair by pair, clips
+/// included.
+// ponytail: commands put in at one place and taken out at another, or
+// moved, damage everything between; match by widget id once the draw
+// list carries them.
 pub fn diff(prev: []const Command, cur: []const Command, screen: Area, fonts: []const Font) ?Region {
     return diffWith(prev, null, cur, screen, fonts);
 }

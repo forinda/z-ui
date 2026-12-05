@@ -150,8 +150,16 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
         .glyph => |c| {
             // Off the clip (a line scrolled out, outside the damage):
             // not even looked up.
-            const box = damage.bounds(cmd, glyphs.fonts.items) orelse continue;
-            if (box.x1 <= clip.x0 or box.x0 >= clip.x1 or box.y1 <= clip.y0 or box.y0 >= clip.y1) continue;
+            // Far off the clip (a line scrolled away): not looked up. The
+            // reach is the font's em, not its stored glyph boxes, which
+            // can be wrong; ink past 4 em of the origin isn't drawn when
+            // its origin is off the clip.
+            const s4 = 4 * @max(0, c.size);
+            const cx0: f32 = @floatFromInt(clip.x0);
+            const cy0: f32 = @floatFromInt(clip.y0);
+            const cx1: f32 = @floatFromInt(clip.x1);
+            const cy1: f32 = @floatFromInt(clip.y1);
+            if (!(c.x + s4 + c.size > cx0 and c.x - s4 < cx1 and c.y + s4 > cy0 and c.y - s4 < cy1)) continue;
             const p = try glyphs.get(c.font, c.glyph, c.size, c.x) orelse continue;
             const top = toPixel(c.y) - p.mask.top;
             view.blendMask(p.x - clip.x0, top - clip.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color);
@@ -358,7 +366,10 @@ fn cornersOnly(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip
     const y1 = toPixel(rc.y + rc.h);
     const w = x1 - x0;
     const h = y1 - y0;
-    if (tl + tr >= w or bl + br >= w or tl + bl >= h or tr + br >= h) return false;
+    // No two corner squares may meet, opposite ones included, or the
+    // pixels they share would be blended twice.
+    const side = @min(w, h);
+    if (tl + tr >= w or bl + br >= w or tl + bl >= h or tr + br >= h or tl + br >= side or tr + bl >= side) return false;
     const squares = [4]Clip{
         .{ .x0 = x0, .y0 = y0, .x1 = x0 + tl, .y1 = y0 + tl },
         .{ .x0 = x1 - tr, .y0 = y0, .x1 = x1, .y1 = y0 + tr },
@@ -698,6 +709,12 @@ test "big rounded rects and borders: the inside filled, only the corners rasteri
     }
     // A pill: its corners meet, so it's rasterized whole, as before.
     _ = try sameAsWhole(.{ .rect = .{ .rect = .{ .x = 10, .y = 10, .w = 200, .h = 40 }, .color = red, .radius = .all(20) } }, 220, 60, null);
+    // Opposite corners whose squares overlap, translucent: each pixel
+    // blended once.
+    const diagonal: DrawList.Radii = .{ .top_left = 60, .bottom_right = 60 };
+    const sea: Color = .hexa(0x40a0e080);
+    _ = try sameAsWhole(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .color = sea, .radius = diagonal } }, 110, 110, null);
+    _ = try sameAsWhole(.{ .border = .{ .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .color = sea, .radius = diagonal, .width = 30 } }, 110, 110, null);
 }
 
 test "border leaves the inside alone" {
@@ -817,6 +834,39 @@ test "glyphs far outside the clip aren't looked up; those near its edge draw cli
     try render(testing.allocator, &cmds, &b, &r, &cache);
     try testing.expectEqual(1, cache.hits + cache.misses);
     try testing.expectEqual(0xffffffff, at(px, 3, 4));
+}
+
+test "a glyph whose stored box is wrong still draws where its outline reaches the clip" {
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var pixels: [2][W * W]u32 = undefined;
+    for (0..2) |k| {
+        var t: TestFont = .{};
+        defer t.deinit();
+        const bytes = try t.build(false);
+        if (k == 1) { // the glyf header's box zeroed, as bad tooling leaves it
+            const f = try Font.parse(bytes);
+            const box = f.glyphBox(1).?;
+            var want: [8]u8 = undefined;
+            for ([_]i16{ box.x_min, box.y_min, box.x_max, box.y_max }, 0..) |v, j| std.mem.writeInt(i16, want[2 * j ..][0..2], v, .big);
+            const glyf = f.tables.glyf.?;
+            const at_ = @intFromPtr(glyf.ptr) - @intFromPtr(bytes.ptr) + std.mem.indexOf(u8, glyf, &want).?;
+            @memset(bytes[at_ .. at_ + 8], 0);
+        }
+        var cache = GlyphCache.init(testing.allocator, 1 << 20);
+        defer cache.deinit();
+        _ = try cache.addFont(try Font.parse(bytes));
+        pixels[k] = @splat(black);
+        var b: Bitmap = .{ .pixels = &pixels[k], .width = W, .height = W, .stride = W };
+        const cmds = [_]DrawList.Command{
+            .{ .push_clip = .{ .x = 2, .y = 2, .w = 4, .h = 4 } },
+            .{ .glyph = .{ .font = 0, .glyph = 1, .size = 100, .x = -2, .y = 5, .color = white } }, // ink 10 px wide
+            .pop_clip,
+        };
+        try render(testing.allocator, &cmds, &b, &r, &cache);
+    }
+    try testing.expect(std.mem.indexOfNone(u32, &pixels[0], &.{black}) != null);
+    try testing.expectEqualSlices(u32, &pixels[0], &pixels[1]);
 }
 
 test "a mask partly off the bitmap draws its inside part, as pixel by pixel" {

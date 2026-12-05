@@ -349,7 +349,9 @@ pub const Cache = struct {
 
     /// `run`'s lines no wider than `width` (`wrap.wrap`), kept with it:
     /// wrapped again only when the width changes. `run` must come from
-    /// this cache (`get`); the lines live as long as it.
+    /// this cache (`get`). The lines are valid until the run is dropped
+    /// (`beginFrame`) or wrapped at another width: one width is kept per
+    /// text, so copy them before wrapping the same text twice.
     pub fn wrapped(c: *Cache, run: *const Run, width: f32) error{OutOfMemory}![]const wrap.Line {
         const e: *Entry = @alignCast(@fieldParentPtr("run", @constCast(run)));
         if (e.lines_width == width) return e.lines;
