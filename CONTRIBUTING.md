@@ -54,6 +54,11 @@ zig fmt src tools examples test build.zig
 5. Commit with [Conventional Commits](https://www.conventionalcommits.org) and a scope: `feat(wayland):`,
    `fix(font):`, `docs:`, `test:`, `build:`, `chore:`.
 6. Open a pull request that says `Closes #<issue>`, what changed, why, and how you tested it. One story per PR.
+   **Its title is its line in the changelog** (`tools/changelog.zig` reads it when the next release is made). Write
+   it as a conventional commit, for app authors: `feat(widgets): multi-line text area with undo`, not
+   `feat: text_area.zig`. `feat` lands under Added, `fix` under Fixed, `refactor` and `perf` under Changed; `docs`,
+   `test`, `build`, `ci`, `chore` and `style` are left out. A change that breaks apps gets a `!`
+   (`refactor(api)!: zui.text holds all of text`), and its description says what to write instead.
 
 ## Code style
 
@@ -112,6 +117,7 @@ an OS feature are gated in `src/ui/root.zig`; everything else runs on Linux, Win
 - [ ] `zig fmt --check src tools examples test build.zig` is clean
 - [ ] Public declarations have `///` doc comments; new files have a `//!` header and the MPL header
 - [ ] Docs updated on the website if behavior or a design decision changed: linked z-ui-website PR
+- [ ] The title reads as a changelog line, with `!` if it breaks apps
 
 ## License
 

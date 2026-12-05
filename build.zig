@@ -60,6 +60,9 @@ pub fn build(b: *std.Build) void {
         run_tests.setCwd(b.path("."));
         test_step.dependOn(&run_tests.step);
     }
+    // Tools that run in CI are tested with everything else.
+    const changelog = b.createModule(.{ .root_source_file = b.path("tools/changelog.zig"), .target = target, .optimize = optimize });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = changelog })).step);
 }
 
 /// The apps in examples/, by file name.
