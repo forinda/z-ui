@@ -47,6 +47,7 @@ const label = @import("label.zig");
 const common = @import("common.zig");
 const edit = @import("edit.zig");
 
+/// How a text field is built.
 pub const Options = struct {
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,

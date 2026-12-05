@@ -29,6 +29,7 @@ const Interaction = @import("../core/input.zig").Interaction;
 const label = @import("label.zig");
 const common = @import("common.zig");
 
+/// How a checkbox, switch or radio is built.
 pub const Options = struct {
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,

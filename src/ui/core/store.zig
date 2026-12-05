@@ -32,16 +32,19 @@ pub const Store = struct {
     /// Largest alignment a state type may have.
     pub const max_align = 16;
 
+    /// What getting state fails with.
     pub const Error = error{
         OutOfMemory,
         /// The ID already holds a value of another type.
         StateTypeMismatch,
     };
 
+    /// An empty store.
     pub fn init(gpa: std.mem.Allocator) Store {
         return .{ .gpa = gpa };
     }
 
+    /// Frees every widget's state.
     pub fn deinit(s: *Store) void {
         var it = s.entries.valueIterator();
         while (it.next()) |e| s.gpa.free(e.bytes);

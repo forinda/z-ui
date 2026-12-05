@@ -21,6 +21,7 @@ pub const Color = struct {
     b: u8,
     a: u8 = 255,
 
+    /// Fully transparent.
     pub const transparent: Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
 
     /// Opaque color from 0xRRGGBB, the way CSS and themes write it.
@@ -37,6 +38,7 @@ pub const Color = struct {
 /// Linear light is stored as 0..linear_max (16 bits). Eight bits are not
 /// enough: dark sRGB values are closer together than 1/255 in linear.
 pub const Linear = u16;
+/// The largest linear value (1.0).
 pub const linear_max: Linear = std.math.maxInt(Linear);
 
 /// sRGB-encoded 0..255 to linear light.

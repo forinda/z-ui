@@ -56,6 +56,7 @@ pub const Size = struct {
     min: ?f32 = null,
     max: f32 = std.math.inf(f32),
 
+    /// How a node is sized along an axis.
     pub const Kind = enum {
         /// Exactly `value`.
         fixed,

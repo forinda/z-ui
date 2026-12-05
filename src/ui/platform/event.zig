@@ -46,8 +46,10 @@ pub const Event = union(enum) {
     /// app, in the background): paste again to take it.
     paste,
 
+    /// A point in pixels.
     pub const Point = struct { x: f32, y: f32 };
 
+    /// A pointer button pressed or released at a point.
     pub const Button = struct {
         button: MouseButton,
         pressed: bool,
@@ -59,8 +61,10 @@ pub const Event = union(enum) {
         time: u32 = 0,
     };
 
+    /// Which pointer button.
     pub const MouseButton = enum { left, right, middle, back, forward, other };
 
+    /// Scrolling: pixels moved and, for wheels, notches.
     pub const Scroll = struct {
         /// Distance in pixels; positive y scrolls down, positive x right.
         x: f32,
@@ -71,9 +75,11 @@ pub const Event = union(enum) {
         steps_y: f32 = 0,
         source: Source = .unknown,
 
+        /// What scrolled: a wheel, fingers on a touchpad, a knob.
         pub const Source = enum { unknown, wheel, finger, continuous, wheel_tilt };
     };
 
+    /// A key pressed or released, with the modifiers held.
     pub const Key = struct {
         /// Which key, by what the layout puts on it (see `key.zig`).
         key: keys.Key = .unknown,
@@ -86,6 +92,7 @@ pub const Event = union(enum) {
         repeat: bool = false,
     };
 
+    /// Text typed, as UTF-8 (one key's or an input method's commit).
     pub const Text = struct {
         /// Zero past `len`, so equal texts are equal events.
         bytes: [max_text]u8 = @splat(0),
@@ -109,11 +116,13 @@ pub const Event = union(enum) {
             return t;
         }
 
+        /// The text's bytes.
         pub fn slice(t: *const Text) []const u8 {
             return t.bytes[0..t.len];
         }
     };
 
+    /// Text an input method is composing, shown at the caret until committed.
     pub const Preedit = struct {
         /// Zero past `len`, so equal preedits are equal events.
         bytes: [max_preedit]u8 = @splat(0),
@@ -121,6 +130,7 @@ pub const Event = union(enum) {
         /// The caret, as a byte offset into the text; null to hide it.
         cursor: ?u8 = null,
 
+        /// Most bytes of a preedit; longer ones are cut on a character boundary.
         pub const max_preedit = 125;
 
         /// Preedit holding `s`, cut at `max_preedit` bytes (on a UTF-8
@@ -139,11 +149,13 @@ pub const Event = union(enum) {
             return p;
         }
 
+        /// The preedit's bytes.
         pub fn slice(p: *const Preedit) []const u8 {
             return p.bytes[0..p.len];
         }
     };
 
+    /// A window's size in pixels and its scale.
     pub const Size = struct { width: i32, height: i32, scale: f32 };
 
     /// Where text is being typed (the caret), in pixels: input methods
@@ -183,6 +195,7 @@ pub const Queue = struct {
     /// Events dropped because the queue was full.
     dropped: usize = 0,
 
+    /// Most events a queue holds; a full queue drops its oldest (`dropped`).
     pub const capacity = 256;
 
     /// Adds `e` at the end. Motion right after motion (with nothing

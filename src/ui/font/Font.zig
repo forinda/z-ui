@@ -48,6 +48,7 @@ cmap: Cmap,
 /// Tables later stages read; null when absent.
 tables: Tables,
 
+/// Where each table the font uses sits in its bytes.
 pub const Tables = struct {
     glyf: ?[]const u8 = null,
     loca: ?[]const u8 = null,
@@ -68,6 +69,7 @@ const Cmap = union(enum) {
     format12: []const u8,
 };
 
+/// A glyph's horizontal metrics, in font units.
 pub const HMetric = struct { advance: u16, lsb: i16 };
 
 /// A point in font units, y up.
@@ -82,6 +84,7 @@ const max_depth = 8;
 /// cannot loop or explode.
 const max_components = 1024;
 
+/// Why a font couldn't be parsed or a glyph read.
 pub const Error = error{ InvalidFont, Unsupported };
 
 /// Parses the font in `data` (an .otf, .ttf, or the first face of a
@@ -673,15 +676,19 @@ const PathText = struct {
         const out = std.fmt.bufPrint(p.buf[p.len..], fmt, args) catch unreachable;
         p.len += out.len;
     }
+    /// Starts a new contour at `a`.
     pub fn moveTo(p: *PathText, a: Point) void {
         p.put("M{d},{d} ", .{ a.x, a.y });
     }
+    /// A line to `a`.
     pub fn lineTo(p: *PathText, a: Point) void {
         p.put("L{d},{d} ", .{ a.x, a.y });
     }
+    /// A quadratic curve through control `c` to `a`.
     pub fn quadTo(p: *PathText, c: Point, a: Point) void {
         p.put("Q{d},{d},{d},{d} ", .{ c.x, c.y, a.x, a.y });
     }
+    /// Closes the contour.
     pub fn close(p: *PathText) void {
         p.put("Z ", .{});
     }

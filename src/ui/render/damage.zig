@@ -272,11 +272,13 @@ pub const Tracker = struct {
     /// What each buffer missed while the other was shown.
     owed: [2]Region = .{ .{}, .{} },
 
+    /// Frees the tracker's lists.
     pub fn deinit(t: *Tracker, gpa: std.mem.Allocator) void {
         t.prev.deinit(gpa);
         t.sums.deinit(gpa);
     }
 
+    /// How damage is worked out.
     pub const Options = struct {
         /// Repaint and show everything (the window has state to commit,
         /// like a new scale at the same pixel size).

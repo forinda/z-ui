@@ -43,6 +43,7 @@ pub const Catalog = struct {
     arena: std.heap.ArenaAllocator,
     entries: std.ArrayList(Entry) = .empty,
 
+    /// Frees the catalog.
     pub fn deinit(c: *Catalog) void {
         c.arena.deinit();
     }
@@ -267,6 +268,7 @@ pub const Loaded = struct {
     fonts: std.ArrayList(Font) = .empty,
     files: std.ArrayList([]u8) = .empty,
 
+    /// Frees the loaded fonts.
     pub fn deinit(l: *Loaded) void {
         for (l.files.items) |f| l.gpa.free(f);
         l.files.deinit(l.gpa);

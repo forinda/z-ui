@@ -96,10 +96,12 @@ pub const Input = struct {
     pressed_at: Event.Point = .{ .x = 0, .y = 0 },
     focused: Id = .none,
 
+    /// Routing with no regions yet.
     pub fn init(gpa: std.mem.Allocator) Input {
         return .{ .gpa = gpa };
     }
 
+    /// Frees the regions.
     pub fn deinit(in: *Input) void {
         in.regions.deinit(in.gpa);
         in.next.deinit(in.gpa);

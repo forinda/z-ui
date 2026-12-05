@@ -39,6 +39,7 @@ pub const Item = struct {
     detail: []const u8 = "",
 };
 
+/// How a palette is built.
 pub const Options = struct {
     /// Tells apart palettes built by the same call (in a loop).
     key: u64 = 0,

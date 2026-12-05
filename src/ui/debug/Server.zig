@@ -108,6 +108,7 @@ const Waiting = struct {
     what: enum { screenshot, idle },
 };
 
+/// Why `listen` failed.
 pub const ListenError = error{ NameTooLong, SystemResources, AddressInUse, AccessDenied, OutOfMemory, Unexpected };
 
 /// Listens at `path`, a new Unix socket file. A socket already there that
@@ -519,6 +520,7 @@ fn string(params: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
 const Tree = struct {
     nodes: []const semantics.Node,
 
+    /// Writes the tree as JSON.
     pub fn jsonStringify(t: Tree, w: *std.json.Stringify) std.json.Stringify.Error!void {
         try w.beginArray();
         for (t.nodes) |n| {

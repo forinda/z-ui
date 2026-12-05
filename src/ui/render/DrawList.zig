@@ -14,7 +14,9 @@ const Color = @import("color.zig").Color;
 
 const DrawList = @This();
 
+/// A point in pixels.
 pub const Point = struct { x: f32, y: f32 };
+/// A rectangle in pixels: top left corner and size.
 pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
 
 /// How a scaled image picks its colors.
@@ -45,6 +47,7 @@ pub const Radii = struct {
     }
 };
 
+/// One thing to draw.
 pub const Command = union(enum) {
     /// Filled rectangle, its corners rounded by `radius`.
     rect: struct { rect: Rect, color: Color, radius: Radii = .{} },
@@ -74,10 +77,12 @@ pub const Command = union(enum) {
 
 commands: std.ArrayList(Command) = .empty,
 
+/// Frees the commands.
 pub fn deinit(l: *DrawList, gpa: std.mem.Allocator) void {
     l.commands.deinit(gpa);
 }
 
+/// Appends a command.
 pub fn add(l: *DrawList, gpa: std.mem.Allocator, c: Command) error{OutOfMemory}!void {
     try l.commands.append(gpa, c);
 }

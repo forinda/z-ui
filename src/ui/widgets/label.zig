@@ -35,6 +35,7 @@ const Face = measure.Face;
 /// left-to-right paragraph, the right in a right-to-left one.
 pub const Align = enum { start, center, end };
 
+/// How a label is drawn.
 pub const Options = struct {
     /// Text size in logical pixels; null for the theme's body size.
     size: ?f32 = null,

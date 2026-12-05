@@ -22,6 +22,7 @@ const Color = @import("color.zig").Color;
 
 const Rasterizer = @This();
 
+/// A point in pixels.
 pub const Point = struct { x: f32, y: f32 };
 
 width: usize,
@@ -32,12 +33,14 @@ height: usize,
 /// and every closed outline sums to zero on each row.
 acc: []f32,
 
+/// A rasterizer for paths within `width` × `height` pixels.
 pub fn init(gpa: std.mem.Allocator, width: usize, height: usize) error{OutOfMemory}!Rasterizer {
     const acc = try gpa.alloc(f32, width * height + 2);
     @memset(acc, 0);
     return .{ .width = width, .height = height, .acc = acc };
 }
 
+/// Frees the coverage buffers.
 pub fn deinit(r: *Rasterizer, gpa: std.mem.Allocator) void {
     gpa.free(r.acc);
 }

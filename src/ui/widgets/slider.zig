@@ -21,6 +21,7 @@ const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const common = @import("common.zig");
 
+/// How a slider is built.
 pub const Options = struct {
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
@@ -121,6 +122,7 @@ fn decimals(step: f64) u8 {
     return d;
 }
 
+/// How a progress bar is built.
 pub const ProgressOptions = struct {
     /// What is in progress, for the semantic tree.
     label: []const u8 = "",
