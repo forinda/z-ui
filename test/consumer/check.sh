@@ -28,5 +28,9 @@ git -C "$root" show "$rev:test/consumer/build.zig" >build.zig
 mkdir -p src
 git -C "$root" show "$rev:examples/hello.zig" >src/main.zig
 zig build
+# zui's notices (the named path "licenses"), installed as the guide says.
+for f in unicode.txt x11-keysyms.txt Inter-OFL.txt JetBrainsMono-OFL.txt; do
+    test -s "zig-out/share/licenses/hello/$f" || { echo "missing: share/licenses/hello/$f" >&2; exit 1; }
+done
 zig build test --summary all
 echo "package ok"
