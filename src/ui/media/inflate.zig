@@ -214,6 +214,29 @@ const dist_extra = [30]u4{ 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
 /// The order code length code lengths come in (RFC 1951 §3.2.7).
 const clen_order = [19]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
 
+/// The fixed block's codes (RFC 1951 §3.2.6), built once at compile
+/// time: rebuilt per block, a stream of empty fixed blocks (10 bits
+/// each) would cost far more to read than its size.
+const fixed_codes = blk: {
+    @setEvalBranchQuota(100_000);
+    var lengths: [288 + 30]u8 = undefined;
+    @memset(lengths[0..144], 8);
+    @memset(lengths[144..256], 9);
+    @memset(lengths[256..280], 7);
+    @memset(lengths[280..288], 8);
+    @memset(lengths[288..], 5);
+    var l: Huffman = undefined;
+    var d: Huffman = undefined;
+    l.init(lengths[0..288]) catch unreachable;
+    d.init(lengths[288..]) catch unreachable;
+    const done_lit = l;
+    const done_dist = d;
+    break :blk struct {
+        const lit = done_lit;
+        const dist = done_dist;
+    };
+};
+
 /// Inflates blocks until the last one.
 fn run(gpa: std.mem.Allocator, in: *Bits, out: *std.ArrayList(u8), limit: usize) Error!void {
     var lit: Huffman = undefined;
@@ -222,17 +245,7 @@ fn run(gpa: std.mem.Allocator, in: *Bits, out: *std.ArrayList(u8), limit: usize)
         const last = try in.take(1) == 1;
         switch (try in.take(2)) {
             0 => try stored(gpa, in, out, limit),
-            1 => {
-                var lengths: [288 + 30]u8 = undefined;
-                @memset(lengths[0..144], 8);
-                @memset(lengths[144..256], 9);
-                @memset(lengths[256..280], 7);
-                @memset(lengths[280..288], 8);
-                @memset(lengths[288..], 5);
-                try lit.init(lengths[0..288]);
-                try dist.init(lengths[288..]);
-                try codes(gpa, in, out, limit, &lit, &dist);
-            },
+            1 => try codes(gpa, in, out, limit, &fixed_codes.lit, &fixed_codes.dist),
             2 => {
                 try dynamic(in, &lit, &dist);
                 try codes(gpa, in, out, limit, &lit, &dist);
@@ -487,4 +500,31 @@ test "mutated streams, many times over: an error or bytes, never a crash" {
         if (zlib(testing.allocator, work[0..n], 1 << 15)) |out| testing.allocator.free(out) else |_| {}
         if (n >= 2) if (inflate(testing.allocator, work[2..n], 1 << 15)) |out| testing.allocator.free(out) else |_| {};
     }
+}
+
+test "many empty fixed blocks cost little: the fixed codes aren't rebuilt per block" {
+    // 100,000 empty fixed blocks (3 header bits and the 7-bit end code
+    // each: 10 bits), then a final one. Slow, it was a CPU bomb.
+    const blocks = 100_000;
+    const bytes = try testing.allocator.alloc(u8, (blocks + 1) * 10 / 8 + 2);
+    defer testing.allocator.free(bytes);
+    @memset(bytes, 0);
+    for (0..blocks + 1) |k| {
+        // BFINAL on the last; BTYPE 01 is bit 1 set; then 0000000.
+        const bit = k * 10;
+        if (k == blocks) bytes[bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
+        bytes[(bit + 1) / 8] |= @as(u8, 1) << @intCast((bit + 1) % 8);
+    }
+    const start = nowNs();
+    const out = try inflate(testing.allocator, bytes, 10);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(0, out.len);
+    try testing.expect(nowNs() - start < 500 * std.time.ns_per_ms);
+}
+
+/// A monotonic clock in nanoseconds (tests only; Linux).
+fn nowNs() i128 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
