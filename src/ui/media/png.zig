@@ -1,0 +1,700 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! PNG decoding: any PNG file to premultiplied pixels.
+//!
+//! Spec: PNG (Third Edition), https://www.w3.org/TR/png-3/
+//!
+//! A PNG is an 8-byte signature and chunks (length, type, data, CRC-32).
+//! IHDR says the size and how pixels are stored: grayscale, RGB, a
+//! palette index (PLTE holds the colors, tRNS their alpha), gray or RGB
+//! with alpha, at 1 to 16 bits a sample. IDAT chunks together are one
+//! zlib stream (`inflate`) of rows, each led by a filter byte saying how
+//! it was predicted from the pixels left of and above it. Interlaced
+//! images (Adam7) store seven smaller images, a coarse one first. tRNS
+//! can also name one gray or RGB color as transparent. gAMA gives the
+//! samples' gamma when they aren't sRGB.
+//!
+//! Untrusted input: every length and value is checked; a malformed file
+//! is an error, never a crash, and the image size is capped before any
+//! pixel memory is taken.
+// ponytail: colors are taken as sRGB unless gAMA says otherwise; iCCP
+// profiles and cHRM are not applied (sRGB output only). 16-bit samples
+// are rounded to 8. APNG frames are not read (the first image is).
+
+const std = @import("std");
+const inflate = @import("inflate.zig");
+const srgb = @import("../render/color.zig");
+const Bitmap = @import("../render/Bitmap.zig");
+
+/// Why a PNG couldn't be decoded.
+pub const Error = error{
+    /// Not a PNG, or one broken: a bad chunk, CRC, header, palette,
+    /// filter or stream.
+    Malformed,
+    /// Valid, but uses what this decoder doesn't (an unknown critical
+    /// chunk, a zlib dictionary).
+    Unsupported,
+    /// Bigger than the caller allows (`Options.max_pixels`).
+    TooLarge,
+} || std.mem.Allocator.Error;
+
+/// A decoded image, pixels in Bitmap layout: premultiplied 0xAARRGGBB,
+/// rows `width` apart.
+pub const Image = struct {
+    width: u32,
+    height: u32,
+    pixels: []u32,
+
+    /// Frees the pixels.
+    pub fn deinit(img: Image, gpa: std.mem.Allocator) void {
+        gpa.free(img.pixels);
+    }
+
+    /// The pixels as a Bitmap sharing the same memory.
+    pub fn bitmap(img: Image) Bitmap {
+        return .{ .pixels = img.pixels, .width = @intCast(img.width), .height = @intCast(img.height), .stride = img.width };
+    }
+};
+
+/// How much `decode` takes on.
+pub const Options = struct {
+    /// The most pixels an image may have (64 Mi: 8192 × 8192).
+    max_pixels: u64 = 1 << 26,
+};
+
+/// The bytes every PNG starts with.
+pub const signature = "\x89PNG\r\n\x1a\n";
+
+/// How samples are stored (IHDR's color type).
+const Kind = enum(u8) { gray = 0, rgb = 2, indexed = 3, gray_alpha = 4, rgba = 6 };
+
+const Header = struct {
+    width: u32,
+    height: u32,
+    depth: u5,
+    kind: Kind,
+    interlaced: bool,
+
+    fn channels(h: Header) u3 {
+        return switch (h.kind) {
+            .gray, .indexed => 1,
+            .gray_alpha => 2,
+            .rgb => 3,
+            .rgba => 4,
+        };
+    }
+
+    /// Bytes of one row `w` pixels wide, its filter byte left out.
+    fn rowBytes(h: Header, w: usize) usize {
+        return (w * h.channels() * h.depth + 7) / 8;
+    }
+
+    /// Bytes to the pixel to the left, for the filters (at least 1).
+    fn pixelBytes(h: Header) usize {
+        return @max(1, @as(usize, h.channels()) * h.depth / 8);
+    }
+};
+
+/// The seven Adam7 passes: where each starts and its steps.
+const passes = [7][4]u8{ .{ 0, 0, 8, 8 }, .{ 4, 0, 8, 8 }, .{ 0, 4, 4, 8 }, .{ 2, 0, 4, 4 }, .{ 0, 2, 2, 4 }, .{ 1, 0, 2, 2 }, .{ 0, 1, 1, 2 } };
+
+/// A pass's size: how many columns and rows of the image it holds.
+fn passSize(p: [4]u8, w: usize, h: usize) [2]usize {
+    const pw = if (w > p[0]) (w - p[0] + p[2] - 1) / p[2] else 0;
+    const ph = if (h > p[1]) (h - p[1] + p[3] - 1) / p[3] else 0;
+    return .{ pw, ph };
+}
+
+/// Decodes a PNG file. The caller frees the result with `Image.deinit`.
+pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Image {
+    if (bytes.len < signature.len or !std.mem.eql(u8, bytes[0..signature.len], signature)) return error.Malformed;
+    var header: ?Header = null;
+    var palette: [256][4]u8 = undefined;
+    var palette_len: usize = 0;
+    // tRNS for gray and RGB: the one color that is transparent.
+    var key: ?[3]u16 = null;
+    var gamma: ?u32 = null;
+    var is_srgb = false;
+    var idat: std.ArrayList(u8) = .empty;
+    defer idat.deinit(gpa);
+    var seen_idat = false;
+
+    var pos: usize = signature.len;
+    while (true) {
+        if (bytes.len - pos < 12) return error.Malformed;
+        const len = std.mem.readInt(u32, bytes[pos..][0..4], .big);
+        if (len > bytes.len - pos - 12) return error.Malformed;
+        const kind = bytes[pos + 4 ..][0..4];
+        const data = bytes[pos + 8 ..][0..len];
+        const crc = std.mem.readInt(u32, bytes[pos + 8 + len ..][0..4], .big);
+        if (crc != std.hash.Crc32.hash(bytes[pos + 4 .. pos + 8 + len])) return error.Malformed;
+        pos += 12 + len;
+
+        const is = struct {
+            fn f(k: *const [4]u8, name: *const [4]u8) bool {
+                return std.mem.eql(u8, k, name);
+            }
+        }.f;
+        if (header == null) {
+            if (!is(kind, "IHDR")) return error.Malformed;
+            header = try readHeader(data, opts);
+            continue;
+        }
+        const h = header.?;
+        if (is(kind, "IHDR")) return error.Malformed;
+        if (is(kind, "IEND")) break;
+        if (is(kind, "IDAT")) {
+            seen_idat = true;
+            try idat.appendSlice(gpa, data);
+        } else if (is(kind, "PLTE")) {
+            if (seen_idat or palette_len != 0 or len % 3 != 0 or len == 0 or len / 3 > 256) return error.Malformed;
+            if (h.kind == .gray or h.kind == .gray_alpha) return error.Malformed;
+            palette_len = len / 3;
+            for (0..palette_len) |k| palette[k] = .{ data[3 * k], data[3 * k + 1], data[3 * k + 2], 255 };
+        } else if (is(kind, "tRNS")) {
+            switch (h.kind) {
+                .indexed => {
+                    if (palette_len == 0 or len > palette_len) return error.Malformed;
+                    for (data, 0..) |a, k| palette[k][3] = a;
+                },
+                .gray => {
+                    if (len != 2) return error.Malformed;
+                    const g = std.mem.readInt(u16, data[0..2], .big);
+                    key = .{ g, g, g };
+                },
+                .rgb => {
+                    if (len != 6) return error.Malformed;
+                    key = .{ std.mem.readInt(u16, data[0..2], .big), std.mem.readInt(u16, data[2..4], .big), std.mem.readInt(u16, data[4..6], .big) };
+                },
+                // Alpha already: tRNS isn't allowed.
+                else => return error.Malformed,
+            }
+        } else if (is(kind, "gAMA")) {
+            if (len != 4) return error.Malformed;
+            gamma = std.mem.readInt(u32, data[0..4], .big);
+        } else if (is(kind, "sRGB") or is(kind, "iCCP")) {
+            is_srgb = true;
+        } else if (kind[0] & 0x20 == 0) {
+            return error.Unsupported; // an unknown critical chunk
+        }
+    }
+    const h = header orelse return error.Malformed;
+    if (h.kind == .indexed and palette_len == 0) return error.Malformed;
+
+    // The rows, filter bytes and all: exactly this long.
+    const w: usize = h.width;
+    const ht: usize = h.height;
+    var raw_len: usize = 0;
+    if (h.interlaced) {
+        for (passes) |p| {
+            const s = passSize(p, w, ht);
+            if (s[0] > 0) raw_len += s[1] * (1 + h.rowBytes(s[0]));
+        }
+    } else raw_len = ht * (1 + h.rowBytes(w));
+    const raw = inflate.zlib(gpa, idat.items, raw_len) catch |e| return switch (e) {
+        error.TooLarge, error.Truncated => error.Malformed,
+        error.Malformed => error.Malformed,
+        error.Unsupported => error.Unsupported,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    defer gpa.free(raw);
+    if (raw.len != raw_len) return error.Malformed;
+
+    const pixels = try gpa.alloc(u32, w * ht);
+    errdefer gpa.free(pixels);
+    const levels = gammaTable(if (is_srgb) null else gamma);
+    const ctx: Convert = .{ .h = h, .palette = palette[0..palette_len], .key = key, .levels = &levels };
+    var at: usize = 0;
+    if (h.interlaced) {
+        for (passes) |p| {
+            const s = passSize(p, w, ht);
+            if (s[0] == 0 or s[1] == 0) continue;
+            const n = s[1] * (1 + h.rowBytes(s[0]));
+            try unfilter(h, raw[at..][0..n], s[0], s[1]);
+            for (0..s[1]) |py| {
+                const row = raw[at + py * (1 + h.rowBytes(s[0])) + 1 ..][0..h.rowBytes(s[0])];
+                for (0..s[0]) |px| {
+                    const x = p[0] + px * p[2];
+                    const y = p[1] + py * p[3];
+                    pixels[y * w + x] = try ctx.pixel(row, px);
+                }
+            }
+            at += n;
+        }
+    } else {
+        try unfilter(h, raw, w, ht);
+        for (0..ht) |y| {
+            const row = raw[y * (1 + h.rowBytes(w)) + 1 ..][0..h.rowBytes(w)];
+            for (0..w) |x| pixels[y * w + x] = try ctx.pixel(row, x);
+        }
+    }
+    return .{ .width = h.width, .height = h.height, .pixels = pixels };
+}
+
+fn readHeader(data: []const u8, opts: Options) Error!Header {
+    if (data.len != 13) return error.Malformed;
+    const width = std.mem.readInt(u32, data[0..4], .big);
+    const height = std.mem.readInt(u32, data[4..8], .big);
+    if (width == 0 or height == 0 or width > 1 << 31 or height > 1 << 31) return error.Malformed;
+    if (@as(u64, width) * height > opts.max_pixels) return error.TooLarge;
+    const depth = data[8];
+    const kind = std.enums.fromInt(Kind, data[9]) orelse return error.Malformed;
+    const ok = switch (kind) {
+        .gray => depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16,
+        .indexed => depth == 1 or depth == 2 or depth == 4 or depth == 8,
+        .rgb, .gray_alpha, .rgba => depth == 8 or depth == 16,
+    };
+    if (!ok) return error.Malformed;
+    if (data[10] != 0 or data[11] != 0 or data[12] > 1) return error.Malformed; // compression, filter, interlace methods
+    return .{ .width = width, .height = height, .depth = @intCast(depth), .kind = kind, .interlaced = data[12] == 1 };
+}
+
+/// Undoes each row's filter in place (PNG §7.3, §9): `rows` is `height`
+/// rows of a filter byte and `rowBytes(width)` bytes.
+fn unfilter(h: Header, rows: []u8, width: usize, height: usize) Error!void {
+    const n = h.rowBytes(width);
+    const bpp = h.pixelBytes();
+    for (0..height) |y| {
+        const line = rows[y * (1 + n) ..][0 .. 1 + n];
+        const cur = line[1..];
+        const prev: ?[]const u8 = if (y > 0) rows[(y - 1) * (1 + n) + 1 ..][0..n] else null;
+        switch (line[0]) {
+            0 => {},
+            1 => for (bpp..n) |i| {
+                cur[i] +%= cur[i - bpp];
+            },
+            2 => if (prev) |p| for (cur, p) |*c, u| {
+                c.* +%= u;
+            },
+            3 => for (0..n) |i| {
+                const left: u16 = if (i >= bpp) cur[i - bpp] else 0;
+                const up: u16 = if (prev) |p| p[i] else 0;
+                cur[i] +%= @intCast((left + up) / 2);
+            },
+            4 => for (0..n) |i| {
+                const left: u8 = if (i >= bpp) cur[i - bpp] else 0;
+                const up: u8 = if (prev) |p| p[i] else 0;
+                const corner: u8 = if (i >= bpp) if (prev) |p| p[i - bpp] else 0 else 0;
+                cur[i] +%= paeth(left, up, corner);
+            },
+            else => return error.Malformed,
+        }
+    }
+}
+
+/// The neighbor nearest left + up - corner (PNG §9.4).
+fn paeth(a: u8, b: u8, c: u8) u8 {
+    const p = @as(i16, a) + b - c;
+    const pa = @abs(p - a);
+    const pb = @abs(p - b);
+    const pc = @abs(p - c);
+    if (pa <= pb and pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+}
+
+/// 8-bit samples to sRGB: as they are (null: sRGB already, or no gAMA),
+/// or from the file's gamma (gAMA, 1/100000ths: 45455 is sRGB's ~1/2.2).
+fn gammaTable(gamma: ?u32) [256]u8 {
+    var t: [256]u8 = undefined;
+    for (&t, 0..) |*v, k| v.* = @intCast(k);
+    const g = gamma orelse return t;
+    // Close to sRGB's own: left alone, as viewers do.
+    if (g == 0 or (g > 45000 and g < 46000)) return t;
+    const exp = 100000.0 / @as(f64, @floatFromInt(g));
+    for (&t, 0..) |*v, k| {
+        const light = std.math.pow(f64, @as(f64, @floatFromInt(k)) / 255, exp);
+        v.* = srgb.encode(@intFromFloat(@round(light * srgb.linear_max)));
+    }
+    return t;
+}
+
+/// Turns stored samples into pixels.
+const Convert = struct {
+    h: Header,
+    palette: []const [4]u8,
+    key: ?[3]u16,
+    levels: *const [256]u8,
+
+    /// Sample `k` of a row (bit-packed below 8 bits, big-endian at 16).
+    fn sample(c: *const Convert, row: []const u8, k: usize) u16 {
+        return switch (c.h.depth) {
+            16 => std.mem.readInt(u16, row[2 * k ..][0..2], .big),
+            8 => row[k],
+            else => blk: {
+                const d: u4 = @intCast(c.h.depth);
+                const bit = k * d;
+                const shift: u3 = @intCast(8 - d - bit % 8);
+                break :blk (row[bit / 8] >> shift) & ((@as(u8, 1) << @intCast(d)) - 1);
+            },
+        };
+    }
+
+    /// A sample scaled to 8 bits.
+    fn to8(c: *const Convert, v: u16) u8 {
+        return switch (c.h.depth) {
+            16 => @intCast((@as(u32, v) * 255 + 32767) / 65535),
+            8 => @intCast(v),
+            else => @intCast(v * 255 / ((@as(u16, 1) << @intCast(c.h.depth)) - 1)),
+        };
+    }
+
+    fn pixel(c: *const Convert, row: []const u8, x: usize) Error!u32 {
+        const n = c.h.channels();
+        const s = struct {
+            fn at(cv: *const Convert, r: []const u8, xx: usize, nn: usize, ch: usize) u16 {
+                return cv.sample(r, xx * nn + ch);
+            }
+        }.at;
+        var rgba: [4]u8 = undefined;
+        switch (c.h.kind) {
+            .indexed => {
+                const i = s(c, row, x, n, 0);
+                if (i >= c.palette.len) return error.Malformed;
+                const p = c.palette[i];
+                rgba = .{ c.levels[p[0]], c.levels[p[1]], c.levels[p[2]], p[3] };
+            },
+            .gray => {
+                const v = s(c, row, x, n, 0);
+                const g = c.levels[c.to8(v)];
+                const clear = if (c.key) |k| k[0] == v else false;
+                rgba = .{ g, g, g, if (clear) 0 else 255 };
+            },
+            .gray_alpha => {
+                const g = c.levels[c.to8(s(c, row, x, n, 0))];
+                rgba = .{ g, g, g, c.to8(s(c, row, x, n, 1)) };
+            },
+            .rgb => {
+                const v = [3]u16{ s(c, row, x, n, 0), s(c, row, x, n, 1), s(c, row, x, n, 2) };
+                const clear = if (c.key) |k| std.mem.eql(u16, &k, &v) else false;
+                rgba = .{ c.levels[c.to8(v[0])], c.levels[c.to8(v[1])], c.levels[c.to8(v[2])], if (clear) 0 else 255 };
+            },
+            .rgba => rgba = .{ c.levels[c.to8(s(c, row, x, n, 0))], c.levels[c.to8(s(c, row, x, n, 1))], c.levels[c.to8(s(c, row, x, n, 2))], c.to8(s(c, row, x, n, 3)) },
+        }
+        return Bitmap.pack(.{ .r = rgba[0], .g = rgba[1], .b = rgba[2], .a = rgba[3] });
+    }
+};
+
+const testing = std.testing;
+const flate = std.compress.flate;
+
+/// A PNG to build for a test: its samples (`channels` per pixel, in the
+/// stored depth's range), and the chunks around them.
+const Spec = struct {
+    kind: Kind,
+    depth: u5,
+    interlaced: bool = false,
+    w: usize,
+    h: usize,
+    samples: []const u16,
+    plte: []const [3]u8 = &.{},
+    trns: []const u8 = &.{},
+    gama: ?u32 = null,
+    srgb_chunk: bool = false,
+};
+
+fn chunk(out: *std.ArrayList(u8), kind: *const [4]u8, data: []const u8) !void {
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(data.len), .big);
+    try out.appendSlice(testing.allocator, &len);
+    const start = out.items.len;
+    try out.appendSlice(testing.allocator, kind);
+    try out.appendSlice(testing.allocator, data);
+    var crc: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc, std.hash.Crc32.hash(out.items[start..]), .big);
+    try out.appendSlice(testing.allocator, &crc);
+}
+
+/// Encodes `s` as a PNG: rows packed, each with the next of the five
+/// filters in turn, compressed by the standard library, the stream in
+/// two IDATs. Written apart from the decoder, as the spec says.
+fn build(s: Spec) ![]u8 {
+    const al = testing.allocator;
+    const hd: Header = .{ .width = @intCast(s.w), .height = @intCast(s.h), .depth = s.depth, .kind = s.kind, .interlaced = s.interlaced };
+    const n = hd.channels();
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(al);
+    var row_no: usize = 0;
+    const all = [1][4]u8{.{ 0, 0, 1, 1 }};
+    const ps: []const [4]u8 = if (s.interlaced) &passes else &all;
+    for (ps) |p| {
+        const size = passSize(p, s.w, s.h);
+        if (size[0] == 0 or size[1] == 0) continue;
+        const nb = hd.rowBytes(size[0]);
+        const prev = try al.alloc(u8, nb);
+        defer al.free(prev);
+        @memset(prev, 0);
+        const cur = try al.alloc(u8, nb);
+        defer al.free(cur);
+        for (0..size[1]) |py| {
+            @memset(cur, 0);
+            for (0..size[0]) |px| for (0..n) |ch| {
+                const x = p[0] + px * p[2];
+                const y = p[1] + py * p[3];
+                const v = s.samples[(y * s.w + x) * n + ch];
+                const k = px * n + ch;
+                switch (s.depth) {
+                    16 => std.mem.writeInt(u16, cur[2 * k ..][0..2], v, .big),
+                    8 => cur[k] = @intCast(v),
+                    else => cur[k * s.depth / 8] |= @as(u8, @intCast(v)) << @intCast(8 - s.depth - (k * s.depth) % 8),
+                }
+            };
+            const f: u8 = @intCast(row_no % 5);
+            row_no += 1;
+            try raw.append(al, f);
+            const bpp = hd.pixelBytes();
+            for (0..nb) |i| {
+                const a: i16 = if (i >= bpp) cur[i - bpp] else 0;
+                const b: i16 = if (py > 0) prev[i] else 0;
+                const c: i16 = if (i >= bpp and py > 0) prev[i - bpp] else 0;
+                const pred: i16 = switch (f) {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => @divFloor(a + b, 2),
+                    else => blk: {
+                        const pp = a + b - c;
+                        const pa = @abs(pp - a);
+                        const pb = @abs(pp - b);
+                        const pc = @abs(pp - c);
+                        break :blk if (pa <= pb and pa <= pc) a else if (pb <= pc) b else c;
+                    },
+                };
+                try raw.append(al, cur[i] -% @as(u8, @intCast(pred & 0xff)));
+            }
+            @memcpy(prev, cur);
+        }
+    }
+    var z: std.Io.Writer.Allocating = try .initCapacity(al, 64);
+    defer z.deinit();
+    var window: [flate.max_window_len]u8 = undefined;
+    var c = try flate.Compress.init(&z.writer, &window, .zlib, .default);
+    try c.writer.writeAll(raw.items);
+    try c.finish();
+    const zs = z.written();
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(al);
+    try out.appendSlice(al, signature);
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], @intCast(s.w), .big);
+    std.mem.writeInt(u32, ihdr[4..8], @intCast(s.h), .big);
+    ihdr[8] = s.depth;
+    ihdr[9] = @backingInt(s.kind);
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = @intFromBool(s.interlaced);
+    try chunk(&out, "IHDR", &ihdr);
+    if (s.gama) |g| {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, g, .big);
+        try chunk(&out, "gAMA", &b);
+    }
+    if (s.srgb_chunk) try chunk(&out, "sRGB", &.{0});
+    try chunk(&out, "teXt", "Comment\x00skipped"); // ancillary: skipped
+    if (s.plte.len > 0) try chunk(&out, "PLTE", std.mem.sliceAsBytes(s.plte));
+    if (s.trns.len > 0) try chunk(&out, "tRNS", s.trns);
+    try chunk(&out, "IDAT", zs[0 .. zs.len / 2]);
+    try chunk(&out, "IDAT", zs[zs.len / 2 ..]);
+    try chunk(&out, "IEND", "");
+    return out.toOwnedSlice(al);
+}
+
+/// Pixel (x, y) of `s` as it should decode, worked out plainly.
+fn expected(s: Spec, x: usize, y: usize) u32 {
+    const n: usize = switch (s.kind) {
+        .gray, .indexed => 1,
+        .gray_alpha => 2,
+        .rgb => 3,
+        .rgba => 4,
+    };
+    const v = s.samples[(y * s.w + x) * n ..][0..n];
+    const max: u32 = (@as(u32, 1) << s.depth) - 1;
+    const to8 = struct {
+        fn f(m: u32, sample: u16) u8 {
+            return @intCast((@as(u32, sample) * 255 + m / 2) / m);
+        }
+    }.f;
+    var c: [4]u8 = .{ 0, 0, 0, 255 };
+    switch (s.kind) {
+        .indexed => {
+            c = .{ s.plte[v[0]][0], s.plte[v[0]][1], s.plte[v[0]][2], if (v[0] < s.trns.len) s.trns[v[0]] else 255 };
+        },
+        .gray => {
+            const g = to8(max, v[0]);
+            const keyed = s.trns.len == 2 and std.mem.readInt(u16, s.trns[0..2], .big) == v[0];
+            c = .{ g, g, g, if (keyed) 0 else 255 };
+        },
+        .gray_alpha => c = .{ to8(max, v[0]), to8(max, v[0]), to8(max, v[0]), to8(max, v[1]) },
+        .rgb => {
+            const keyed = s.trns.len == 6 and std.mem.readInt(u16, s.trns[0..2], .big) == v[0] and std.mem.readInt(u16, s.trns[2..4], .big) == v[1] and std.mem.readInt(u16, s.trns[4..6], .big) == v[2];
+            c = .{ to8(max, v[0]), to8(max, v[1]), to8(max, v[2]), if (keyed) 0 else 255 };
+        },
+        .rgba => c = .{ to8(max, v[0]), to8(max, v[1]), to8(max, v[2]), to8(max, v[3]) },
+    }
+    return Bitmap.pack(.{ .r = c[0], .g = c[1], .b = c[2], .a = c[3] });
+}
+
+fn expectDecodes(s: Spec) !void {
+    const file = try build(s);
+    defer testing.allocator.free(file);
+    const img = try decode(testing.allocator, file, .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(s.w, img.width);
+    try testing.expectEqual(s.h, img.height);
+    for (0..s.h) |y| for (0..s.w) |x| {
+        if (expected(s, x, y) != img.pixels[y * s.w + x]) {
+            std.debug.print("{t} depth {d} interlaced {}: pixel ({d}, {d})\n", .{ s.kind, s.depth, s.interlaced, x, y });
+            return error.TestExpectedEqual;
+        }
+    };
+}
+
+test "every color type and bit depth, plain and interlaced, every filter" {
+    var prng: std.Random.DefaultPrng = .init(234);
+    const r = prng.random();
+    var samples: [13 * 11 * 4]u16 = undefined;
+    var plte: [256][3]u8 = undefined;
+    for (&plte) |*p| p.* = .{ r.int(u8), r.int(u8), r.int(u8) };
+    const cases = [_]struct { Kind, u5 }{
+        .{ .gray, 1 },    .{ .gray, 2 },       .{ .gray, 4 },        .{ .gray, 8 },    .{ .gray, 16 },
+        .{ .indexed, 1 }, .{ .indexed, 2 },    .{ .indexed, 4 },     .{ .indexed, 8 }, .{ .rgb, 8 },
+        .{ .rgb, 16 },    .{ .gray_alpha, 8 }, .{ .gray_alpha, 16 }, .{ .rgba, 8 },    .{ .rgba, 16 },
+    };
+    for (cases) |cs| for ([_]bool{ false, true }) |interlaced| for ([_][2]usize{ .{ 13, 11 }, .{ 1, 1 }, .{ 3, 9 } }) |size| {
+        const max: u32 = (@as(u32, 1) << cs[1]) - 1;
+        for (&samples) |*v| v.* = @intCast(r.uintAtMost(u32, max));
+        try expectDecodes(.{ .kind = cs[0], .depth = cs[1], .interlaced = interlaced, .w = size[0], .h = size[1], .samples = &samples, .plte = if (cs[0] == .indexed) plte[0..@min(256, max + 1)] else &.{} });
+    };
+}
+
+test "transparency: palette alpha, a gray key, an RGB key at 16 bits" {
+    const plte = [_][3]u8{ .{ 255, 0, 0 }, .{ 0, 255, 0 }, .{ 0, 0, 255 } };
+    try expectDecodes(.{ .kind = .indexed, .depth = 8, .w = 3, .h = 1, .samples = &.{ 0, 1, 2 }, .plte = &plte, .trns = &.{ 0, 128 } });
+    try expectDecodes(.{ .kind = .gray, .depth = 4, .w = 3, .h = 1, .samples = &.{ 5, 7, 15 }, .trns = &.{ 0, 7 } });
+    try expectDecodes(.{ .kind = .rgb, .depth = 16, .w = 2, .h = 1, .samples = &.{ 1, 2, 3, 1, 2, 4 }, .trns = &.{ 0, 1, 0, 2, 0, 3 } });
+}
+
+test "gAMA: linear samples brought to sRGB; an sRGB chunk wins" {
+    const linear = try build(.{ .kind = .gray, .depth = 8, .w = 1, .h = 1, .samples = &.{128}, .gama = 100000 });
+    defer testing.allocator.free(linear);
+    const a = try decode(testing.allocator, linear, .{});
+    defer a.deinit(testing.allocator);
+    const want = srgb.encode(@intFromFloat(@round(128.0 / 255.0 * @as(f64, srgb.linear_max))));
+    try testing.expectEqual(Bitmap.pack(.{ .r = want, .g = want, .b = want, .a = 255 }), a.pixels[0]);
+    const tagged = try build(.{ .kind = .gray, .depth = 8, .w = 1, .h = 1, .samples = &.{128}, .gama = 100000, .srgb_chunk = true });
+    defer testing.allocator.free(tagged);
+    const b = try decode(testing.allocator, tagged, .{});
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(0xff808080, b.pixels[0]);
+}
+
+test "malformed files are errors: signature, CRC, header, palette, filter, size, chunks" {
+    const al = testing.allocator;
+    const good = try build(.{ .kind = .indexed, .depth = 8, .w = 2, .h = 2, .samples = &.{ 0, 1, 1, 0 }, .plte = &.{ .{ 1, 2, 3 }, .{ 4, 5, 6 } } });
+    defer al.free(good);
+    const img = try decode(al, good, .{});
+    img.deinit(al);
+    var bad = try al.dupe(u8, good);
+    defer al.free(bad);
+    bad[0] = 0;
+    try testing.expectError(error.Malformed, decode(al, bad, .{})); // signature
+    @memcpy(bad, good);
+    bad[20] ^= 1; // inside IHDR: its CRC fails
+    try testing.expectError(error.Malformed, decode(al, bad, .{}));
+    try testing.expectError(error.TooLarge, decode(al, good, .{ .max_pixels = 3 }));
+    // An index past the palette.
+    const past = try build(.{ .kind = .indexed, .depth = 8, .w = 1, .h = 1, .samples = &.{5}, .plte = &.{.{ 1, 2, 3 }} });
+    defer al.free(past);
+    try testing.expectError(error.Malformed, decode(al, past, .{}));
+    // No IEND: the file ends early.
+    try testing.expectError(error.Malformed, decode(al, good[0 .. good.len - 12], .{}));
+    // Bad depth for the color type, an unknown critical chunk.
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(al);
+    try hdr.appendSlice(al, signature);
+    try chunk(&hdr, "IHDR", &.{ 0, 0, 0, 1, 0, 0, 0, 1, 4, 2, 0, 0, 0 });
+    try chunk(&hdr, "IEND", "");
+    try testing.expectError(error.Malformed, decode(al, hdr.items, .{}));
+    hdr.clearRetainingCapacity();
+    try hdr.appendSlice(al, signature);
+    try chunk(&hdr, "IHDR", &.{ 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0 });
+    try chunk(&hdr, "ABCD", "x");
+    try chunk(&hdr, "IEND", "");
+    try testing.expectError(error.Unsupported, decode(al, hdr.items, .{}));
+}
+
+test "a filter byte past 4 is an error" {
+    const al = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(al);
+    try out.appendSlice(al, signature);
+    try chunk(&out, "IHDR", &.{ 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0 });
+    // zlib of the row {5, 0}: stored block.
+    const row = [_]u8{ 5, 0 };
+    var z: [2 + 5 + 2 + 4]u8 = .{ 0x78, 0x01, 0x01, 2, 0, 0xfd, 0xff, 5, 0, 0, 0, 0, 0 };
+    var a: u32 = 1;
+    var b: u32 = 0;
+    for (row) |c| {
+        a = (a + c) % 65521;
+        b = (b + a) % 65521;
+    }
+    std.mem.writeInt(u32, z[9..13], b << 16 | a, .big);
+    try chunk(&out, "IDAT", &z);
+    try chunk(&out, "IEND", "");
+    try testing.expectError(error.Malformed, decode(al, out.items, .{}));
+}
+
+test "every prefix and thousands of mutations: an image or an error, never a crash" {
+    const al = testing.allocator;
+    var samples: [9 * 7 * 4]u16 = undefined;
+    for (&samples, 0..) |*v, k| v.* = @intCast(k * 37 % 256);
+    var quads: [64]u16 = undefined;
+    for (&quads, 0..) |*v, k| v.* = @intCast(k % 4);
+    const seeds = [_][]u8{
+        try build(.{ .kind = .rgba, .depth = 8, .w = 9, .h = 7, .samples = &samples }),
+        try build(.{ .kind = .indexed, .depth = 2, .interlaced = true, .w = 9, .h = 7, .samples = &quads, .plte = &.{ .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 3, 3, 3 }, .{ 4, 4, 4 } }, .trns = &.{ 0, 9 } }),
+    };
+    defer for (seeds) |s| al.free(s);
+    for (seeds) |s| for (0..s.len) |n| {
+        if (decode(al, s[0..n], .{})) |img| {
+            img.deinit(al);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    };
+    var prng: std.Random.DefaultPrng = .init(2340);
+    const r = prng.random();
+    var work: [4096]u8 = undefined;
+    for (0..3000) |_| {
+        const seed = seeds[r.uintLessThan(usize, seeds.len)];
+        @memcpy(work[0..seed.len], seed);
+        for (0..1 + r.uintLessThan(usize, 3)) |_| work[r.uintLessThan(usize, seed.len)] ^= @as(u8, 1) << r.int(u3);
+        // Fix the CRCs up now and then, so the mutation reaches the
+        // decoder past them.
+        if (r.boolean()) fixCrcs(work[0..seed.len]);
+        if (decode(al, work[0..seed.len], .{})) |img| img.deinit(al) else |_| {}
+    }
+}
+
+/// Rewrites every chunk's CRC to match (where the chunk fits).
+fn fixCrcs(file: []u8) void {
+    var pos: usize = signature.len;
+    while (file.len - pos >= 12) {
+        const len = std.mem.readInt(u32, file[pos..][0..4], .big);
+        if (len > file.len - pos - 12) return;
+        std.mem.writeInt(u32, file[pos + 8 + len ..][0..4], std.hash.Crc32.hash(file[pos + 4 .. pos + 8 + len]), .big);
+        pos += 12 + len;
+    }
+}
+
+test "fuzz: any bytes decode or fail" {
+    try testing.fuzz({}, struct {
+        fn one(_: void, smith: *testing.Smith) anyerror!void {
+            var in: [4096]u8 = undefined;
+            const n = smith.slice(&in);
+            if (decode(testing.allocator, in[0..n], .{ .max_pixels = 1 << 16 })) |img| img.deinit(testing.allocator) else |_| {}
+        }
+    }.one, .{});
+}

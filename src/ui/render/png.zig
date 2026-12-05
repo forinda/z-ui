@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! PNG for golden images: write a Bitmap as a PNG, read it back.
+//! PNG for golden images: write a Bitmap as a PNG; read any back (the
+//! decoder is `media/png.zig`).
 //!
 //! Spec: PNG (Third Edition), https://www.w3.org/TR/png-3/; zlib, RFC 1950;
 //! DEFLATE stored blocks, RFC 1951 §3.2.4.
@@ -14,30 +15,15 @@
 //! alpha as PNG requires, filter 0 (none) and DEFLATE "stored" blocks:
 //! no compression, so no compressor to write. Any image viewer opens it.
 //!
-//! The reader is untrusted-input safe: every length is checked and a
-//! malformed file returns an error.
 
 const std = @import("std");
 const Bitmap = @import("Bitmap.zig");
+const media_png = @import("../media/png.zig");
 
 pub const Error = error{ Malformed, Unsupported, TooLarge } || std.mem.Allocator.Error;
 
-/// A decoded image, pixels in Bitmap layout: premultiplied 0xAARRGGBB,
-/// rows `width` apart.
-pub const Image = struct {
-    width: u32,
-    height: u32,
-    pixels: []u32,
-
-    pub fn deinit(img: Image, gpa: std.mem.Allocator) void {
-        gpa.free(img.pixels);
-    }
-
-    /// The pixels as a Bitmap sharing the same memory.
-    pub fn bitmap(img: Image) Bitmap {
-        return .{ .pixels = img.pixels, .width = @intCast(img.width), .height = @intCast(img.height), .stride = img.width };
-    }
-};
+/// A decoded image (`media/png.zig`'s).
+pub const Image = media_png.Image;
 
 const signature = "\x89PNG\r\n\x1a\n";
 
@@ -149,94 +135,10 @@ fn appendU16le(out: *std.ArrayList(u8), v: u16) void {
     out.appendSliceAssumeCapacity(&b);
 }
 
-/// Decodes a PNG written by `encode`. Caller frees with `Image.deinit`.
-///
-/// ponytail: reads only what `encode` writes: 8-bit RGBA, no interlace,
-/// filter 0 on every row and stored (uncompressed) DEFLATE blocks. A
-/// golden re-saved by another tool is `error.Unsupported`; teach `inflate`
-/// Huffman blocks and `unfilter` the other four filters if that matters.
+/// Decodes a PNG (any, see `media/png.zig`); goldens are what
+/// `encode` wrote. Caller frees with `Image.deinit`.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) Error!Image {
-    if (bytes.len < signature.len or !std.mem.eql(u8, bytes[0..signature.len], signature)) return error.Malformed;
-
-    var width: u32 = 0;
-    var height: u32 = 0;
-    var idat: std.ArrayList(u8) = .empty;
-    defer idat.deinit(gpa);
-
-    var pos: usize = signature.len;
-    var first = true;
-    while (true) {
-        if (bytes.len - pos < 12) return error.Malformed;
-        const len = std.mem.readInt(u32, bytes[pos..][0..4], .big);
-        if (len > bytes.len - pos - 12) return error.Malformed;
-        const kind = bytes[pos + 4 ..][0..4];
-        const data = bytes[pos + 8 ..][0..len];
-        const crc = std.mem.readInt(u32, bytes[pos + 8 + len ..][0..4], .big);
-        if (crc != std.hash.Crc32.hash(bytes[pos + 4 .. pos + 8 + len])) return error.Malformed;
-        pos += 12 + len;
-
-        if (first != std.mem.eql(u8, kind, "IHDR")) return error.Malformed;
-        if (first) {
-            first = false;
-            if (len != 13) return error.Malformed;
-            width = std.mem.readInt(u32, data[0..4], .big);
-            height = std.mem.readInt(u32, data[4..8], .big);
-            if (width == 0 or height == 0 or width > 1 << 31 or height > 1 << 31) return error.Malformed;
-            if (@as(u64, width) * height > max_pixels) return error.TooLarge;
-            if (data[10] != 0 or data[11] != 0) return error.Malformed; // compression, filter method
-            if (data[8] != 8 or data[9] != 6 or data[12] != 0) return error.Unsupported;
-        } else if (std.mem.eql(u8, kind, "IDAT")) {
-            try idat.appendSlice(gpa, data);
-        } else if (std.mem.eql(u8, kind, "IEND")) {
-            break;
-        } else if (kind[0] & 0x20 == 0) {
-            return error.Unsupported; // unknown critical chunk
-        }
-    }
-
-    const w: usize = width;
-    const h: usize = height;
-    const raw = try gpa.alloc(u8, h * (1 + 4 * w));
-    defer gpa.free(raw);
-    try inflateStored(idat.items, raw);
-
-    const pixels = try gpa.alloc(u32, w * h);
-    errdefer gpa.free(pixels);
-    for (0..h) |y| {
-        const row = raw[y * (1 + 4 * w) ..][0 .. 1 + 4 * w];
-        if (row[0] != 0) return error.Unsupported;
-        for (0..w) |x| pixels[y * w + x] = toPremultiplied(row[1 + 4 * x ..][0..4].*);
-    }
-    return .{ .width = width, .height = height, .pixels = pixels };
-}
-
-/// Unpacks a zlib stream (RFC 1950) of stored DEFLATE blocks into `out`,
-/// which must come out exactly full.
-fn inflateStored(z: []const u8, out: []u8) Error!void {
-    if (z.len < 2) return error.Malformed;
-    const cmf = z[0];
-    const flg = z[1];
-    if (cmf & 0x0f != 8 or cmf >> 4 > 7 or (@as(u16, cmf) << 8 | flg) % 31 != 0) return error.Malformed;
-    if (flg & 0x20 != 0) return error.Unsupported; // preset dictionary
-    var pos: usize = 2;
-    var n: usize = 0;
-    while (true) {
-        if (pos >= z.len) return error.Malformed;
-        const head = z[pos];
-        if ((head >> 1) & 3 != 0) return error.Unsupported; // compressed block
-        if (z.len - pos < 5) return error.Malformed;
-        const len = std.mem.readInt(u16, z[pos + 1 ..][0..2], .little);
-        const nlen = std.mem.readInt(u16, z[pos + 3 ..][0..2], .little);
-        if (len != ~nlen) return error.Malformed;
-        pos += 5;
-        if (z.len - pos < len or out.len - n < len) return error.Malformed;
-        @memcpy(out[n..][0..len], z[pos..][0..len]);
-        n += len;
-        pos += len;
-        if (head & 1 != 0) break;
-    }
-    if (n != out.len or z.len - pos != 4) return error.Malformed;
-    if (std.mem.readInt(u32, z[pos..][0..4], .big) != std.hash.Adler32.hash(out)) return error.Malformed;
+    return media_png.decode(gpa, bytes, .{ .max_pixels = max_pixels });
 }
 
 /// Premultiplied ARGB to straight RGBA bytes.
@@ -251,7 +153,6 @@ fn toStraight(p: u32) [4]u8 {
     return .{ un(p >> 16, a), un(p >> 8, a), un(p, a), @intCast(a) };
 }
 
-/// Straight RGBA bytes to premultiplied ARGB.
 fn toPremultiplied(rgba: [4]u8) u32 {
     return Bitmap.pack(.{ .r = rgba[0], .g = rgba[1], .b = rgba[2], .a = rgba[3] });
 }
@@ -346,14 +247,15 @@ test "a flipped byte anywhere is caught" {
     }
 }
 
-test "compressed or non-RGBA files are unsupported" {
+test "any PNG decodes; one whose rows don't fit its header is malformed" {
     var px: [6]u32 = undefined;
     const png = try encode(testing.allocator, sample(&px));
     defer testing.allocator.free(png);
-    // Same file claiming color type 2 (RGB), CRC fixed up.
+    // Same file claiming color type 2 (RGB), CRC fixed up: its rows are
+    // a byte a pixel too long.
     png[8 + 8 + 9] = 2;
     std.mem.writeInt(u32, png[29..33], std.hash.Crc32.hash(png[12..29]), .big);
-    try testing.expectError(error.Unsupported, decode(testing.allocator, png));
+    try testing.expectError(error.Malformed, decode(testing.allocator, png));
 }
 
 test "empty bitmaps cannot be encoded" {

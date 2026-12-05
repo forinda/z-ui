@@ -82,6 +82,8 @@ pub const text = @import("text/text.zig");
 pub const media = struct {
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
+    /// PNG files decoded to premultiplied pixels (`png.decode`).
+    pub const png = @import("media/png.zig");
 };
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -137,6 +139,7 @@ test {
     _ = @import("core/stats.zig");
     _ = @import("widgets/table.zig");
     _ = @import("media/inflate.zig");
+    _ = @import("media/png.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");
