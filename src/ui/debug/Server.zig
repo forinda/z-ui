@@ -22,6 +22,9 @@
 //!   (dx, dy) pixels.
 //! - `wait_idle`: answers once the app has handled everything (no events
 //!   left, no frame to draw).
+//! - `stats` → performance numbers (`Ui.Stats`): frames shown and the
+//!   percentiles of the last ones' times (µs), the caches' sizes and
+//!   hits, and what the app adds under `app`.
 //!
 //! Input goes into the window's event queue, as real input does: the app
 //! can't tell them apart (the Design page, "Input as data"). A request
@@ -169,8 +172,9 @@ pub fn deinit(s: *Server) void {
 /// into `window` (`inject`), `tree` reads `nodes`. `queued` is how many
 /// events the app holds already, not yet in a frame: input waits while
 /// the two queues lack room for it. True when something asks for a frame
-/// (input injected, a screenshot wanted).
-pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, queued: usize) error{OutOfMemory}!bool {
+/// (input injected, a screenshot wanted). `stats` answers `stats`:
+/// anything `std.json` writes (`Ui.Stats`).
+pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: anytype, queued: usize) error{OutOfMemory}!bool {
     s.accept();
     var redraw = false;
     clients: for (&s.clients, 0..) |*slot, i| {
@@ -192,7 +196,7 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, queued: 
             const line = std.mem.trim(u8, c.buf.items[done..end], " \t\r");
             done = end + 1;
             if (line.len == 0) continue;
-            if (try s.handle(i, window, nodes, line)) redraw = true;
+            if (try s.handle(i, window, nodes, stats, line)) redraw = true;
             if (slot.* == null) continue :clients; // dropped while replying
         }
         const c = &slot.*.?;
@@ -406,7 +410,7 @@ fn drop(s: *Server, slot: *?Client) void {
 }
 
 /// Handles one request line; true when it injected input.
-fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.Node, line: []const u8) error{OutOfMemory}!bool {
+fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.Node, stats: anytype, line: []const u8) error{OutOfMemory}!bool {
     var arena_state = std.heap.ArenaAllocator.init(s.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -437,6 +441,10 @@ fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.N
 
     if (std.mem.eql(u8, m, "tree")) {
         try s.replyResult(client, id, Tree{ .nodes = nodes });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "stats")) {
+        try s.replyResult(client, id, stats);
         return false;
     }
     if (std.mem.eql(u8, m, "screenshot") or std.mem.eql(u8, m, "wait_idle")) {

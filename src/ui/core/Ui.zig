@@ -34,6 +34,7 @@ const event = @import("../platform/event.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
 const Waker = @import("wake.zig");
+const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
 pub const Theme = @import("theme.zig").Theme;
 const Id = @import("id.zig").Id;
@@ -82,6 +83,10 @@ text_area: ?Event.Area = null,
 /// benchmarks and the numbers an app reports about itself.
 frames_shown: u64 = 0,
 last_frame: FrameTime = .{},
+/// The times of the last frames shown, for `stats`.
+frame_times: stats_.FrameTimes = .{},
+/// What the app adds to `stats` (its caches, its background jobs).
+stats_hook: ?stats_.Hook = null,
 /// The fonts widgets draw text with (`Frame.faces`): a fallback chain,
 /// primary first, registered in `glyphs`. Set by the app; widgets draw
 /// no text without them.
@@ -405,6 +410,45 @@ pub const Frame = struct {
     }
 };
 
+/// What the debug server's `stats` answers (`Ui.stats`): frames shown
+/// and the percentiles of their last times, the caches' sizes and hit
+/// counts, and what the app's `stats_hook` adds under `app`.
+pub const Stats = struct {
+    ui: *const Ui,
+
+    /// Writes the numbers as one JSON object.
+    pub fn jsonStringify(s: Stats, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        const ui = s.ui;
+        const t = &ui.frame_times;
+        try w.beginObject();
+        try w.objectField("frames");
+        try w.write(.{
+            .shown = ui.frames_shown,
+            .kept = t.len,
+            .build_us = t.summary(.build),
+            .render_us = t.summary(.render),
+            .present_us = t.summary(.present),
+            .total_us = t.summary(.total),
+        });
+        try w.objectField("caches");
+        try w.write(.{
+            .glyphs = .{ .entries = ui.glyphs.count(), .bytes = ui.glyphs.bytes, .budget = ui.glyphs.budget, .hits = ui.glyphs.hits, .misses = ui.glyphs.misses },
+            .runs = .{ .entries = ui.runs.count(), .hits = ui.runs.hits, .misses = ui.runs.misses },
+            .widget_state = .{ .entries = ui.store.entries.count() },
+        });
+        try w.objectField("app");
+        try w.beginObject();
+        if (ui.stats_hook) |h| try h.write(h.ctx, w);
+        try w.endObject();
+        try w.endObject();
+    }
+};
+
+/// The numbers `stats` reports, read now.
+pub fn stats(ui: *const Ui) Stats {
+    return .{ .ui = ui };
+}
+
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
     return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init() };
@@ -510,7 +554,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             dirty = true;
         };
         if (ui.waker.take()) dirty = true; // another thread asked for a frame
-        if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.pending.len)) {
+        if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.stats(), ui.pending.len)) {
             dirty = true;
             built_hidden = false;
         };
@@ -596,6 +640,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (area != null) { // shown: a frame that changed nothing wasn't
                 ui.frames_shown += 1;
                 ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3) };
+                ui.frame_times.add(ui.last_frame);
             }
             log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms ({d} px damaged in {d} areas), present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
                 px.width,                   px.height,                 px.scale,

@@ -53,7 +53,7 @@ test "tools/list describes every debug method with an input schema" {
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
     const tools = r.object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqual(7, tools.len);
+    try testing.expectEqual(8, tools.len);
     for (tools) |t| {
         try testing.expect(t.object.get("description").?.string.len > 0);
         try testing.expectEqualStrings("object", t.object.get("inputSchema").?.object.get("type").?.string);

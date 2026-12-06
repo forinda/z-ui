@@ -49,6 +49,9 @@ pub const widgets = @import("widgets/widgets.zig");
 /// The semantic tree: what each widget is, says, how it is and where;
 /// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
 pub const semantics = @import("core/semantics.zig");
+/// Performance numbers for the debug server's `stats`: frame times, a
+/// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
+pub const stats = @import("core/stats.zig");
 /// Draw commands (rects, borders, shadows, lines, images, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
 /// A color: straight sRGB with alpha (`Color.hex`, `Color.hexa`).
@@ -125,6 +128,7 @@ test {
     _ = @import("platform/frame.zig");
     _ = @import("platform/app_id.zig");
     _ = @import("core/wake.zig");
+    _ = @import("core/stats.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");
