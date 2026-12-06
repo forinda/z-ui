@@ -147,6 +147,9 @@ pub const Frame = struct {
     height: f32,
     scale: f32,
     /// Set by the app to get another frame after this one (animation).
+    /// The next frame is still paced by the window: it's built when the
+    /// compositor's frame callback says one can be shown (vsync), not at
+    /// once.
     redraw: bool = false,
     /// Set by the app to get a frame this many milliseconds from now
     /// (a tooltip's delay, a caret's blink); the soonest asked wins.
