@@ -40,6 +40,8 @@ pub const Theme = @import("theme.zig").Theme;
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const routing = @import("input.zig");
+const drag = @import("drag.zig");
+const log = std.log.scoped(.core);
 const Semantics = @import("semantics.zig");
 const Cursor = @import("../platform/cursor.zig").Cursor;
 
@@ -75,6 +77,8 @@ title: std.ArrayList(u8) = .empty,
 debug: ?*DebugServer = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
+/// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
+drags: drag.Drags,
 /// The theme frames are built with (`Frame.theme`): set it to switch.
 theme: Theme = .dark,
 /// The text area last sent to the window (`Frame.text_area`).
@@ -212,6 +216,8 @@ pub const Frame = struct {
     /// Where input routing lives; null only in frames built by hand
     /// (tests), which can't use `interact`.
     input: ?*routing.Input = null,
+    /// The app's drag in progress (`dragSource`, `dropTarget`).
+    drags: ?*drag.Drags = null,
     /// Where shaped runs are kept; null only in frames built by hand
     /// (tests), where `textRun` asserts.
     runs: ?*text_run.Cache = null,
@@ -336,6 +342,16 @@ pub const Frame = struct {
     /// rendering a frame built by hand that has layers.
     pub fn end(f: *Frame) error{OutOfMemory}!void {
         std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
+        // A drag shows whether the target under it takes it, and ends
+        // when the button comes up (the targets saw the drop).
+        if (f.drags) |d| if (d.active != null) {
+            if (f.cursor == .default) f.cursor = if (d.over) .grabbing else .no_drop;
+            if (d.active.?.outside) d.accepted = if (d.over) d.chosen else null;
+            for (f.events) |e| if (releases(e, d.active.?.outside) != null) {
+                d.stop();
+                break;
+            };
+        };
         for (std.enums.values(Layer)) |z| for (f.layers.items) |layer| if (layer.z == z) {
             try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
             if (f.input) |in| try in.next.appendSlice(in.gpa, layer.regions);
@@ -411,6 +427,60 @@ pub const Frame = struct {
         return f.runs.?.wrapped(shaped, width);
     }
 
+    /// Makes `widget` a drag source: held (`i`, its interaction) and moved
+    /// past `drag.threshold`, it starts a drag carrying `payload` (copied).
+    /// True while a drag it started is in progress.
+    pub fn dragSource(f: *Frame, widget: Id, i: routing.Interaction, payload: drag.Payload) error{OutOfMemory}!bool {
+        const d = f.drags orelse return false;
+        if (d.active) |a| return a.source == widget;
+        // Where the press was, in logical pixels: the scale may change
+        // before the pointer moves.
+        if (i.pressed) d.armed = .{ .id = widget, .at = .{ .x = i.pressed_at.x / f.scale, .y = i.pressed_at.y / f.scale } };
+        const arm = d.armed orelse return false;
+        if (arm.id != widget) return false;
+        if (!i.active) {
+            d.armed = null;
+            return false;
+        }
+        const p = f.pointer orelse return false;
+        const reach = drag.threshold;
+        if (@abs(p.x / f.scale - arm.at.x) < reach and @abs(p.y / f.scale - arm.at.y) < reach) return false;
+        try d.start(widget, payload);
+        return true;
+    }
+
+    /// What a drag in progress carries, if any.
+    pub fn dragged(f: *const Frame) ?drag.Payload {
+        const d = f.drags orelse return null;
+        return d.payload();
+    }
+
+    /// A drop target over `rect` taking payloads of `kinds`: the drag
+    /// when one it takes is over it (show where it would land), with
+    /// `dropped` when its button came up here; null otherwise.
+    pub fn dropTarget(f: *Frame, rect: DrawList.Rect, kinds: []const []const u8) ?drag.Drop {
+        const d = f.drags orelse return null;
+        const kind = d.kindFor(kinds) orelse return null;
+        var p = d.payload() orelse return null;
+        p.kind = kind;
+        const inside = struct {
+            fn at(r: DrawList.Rect, x: f32, y: f32) bool {
+                return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
+            }
+        }.at;
+        for (f.events) |e| if (releases(e, d.active.?.outside)) |b| {
+            if (!inside(rect, b.x, b.y)) return null;
+            d.over = true;
+            d.chosen = kind;
+            return .{ .payload = p, .at = b, .dropped = true };
+        };
+        const at = f.pointer orelse return null;
+        if (!inside(rect, at.x, at.y)) return null;
+        d.over = true;
+        d.chosen = kind;
+        return .{ .payload = p, .at = at };
+    }
+
     /// The state of type `T` for widget `widget`, kept across frames as
     /// long as it is asked for every frame (see `Store.get`).
     pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {
@@ -459,7 +529,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init() };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .drags = .init(gpa) };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -474,22 +544,43 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
     f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
+    // A drop from another app: its data, read by the window, is the
+    // drag's payload.
+    if (@hasDecl(@TypeOf(window.*), "dropData")) for (f.events) |e| if (e == .drop) {
+        if (window.dropData()) |d| try ui.drags.dropData(d);
+        break;
+    };
     try build(ctx, &f);
     // The window's frame goes over the app's, taking presses first.
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
     try window_widgets.resizeBorders(&f);
     try f.end();
+    // The other app sees whether its drag would be taken here.
+    if (@hasDecl(@TypeOf(window.*), "acceptDrag")) window.acceptDrag(ui.drags.accepted) catch |err| {
+        log.warn("drag and drop: telling the other app failed: {t}", .{err});
+    };
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
     return f;
 }
 
+/// Where `e` lets a drag go: the left button up for the app's own, the
+/// drop for another app's (a click while its data is read isn't it);
+/// null for other events.
+fn releases(e: Event, outside: bool) ?Event.Point {
+    return switch (e) {
+        .pointer_button => |b| if (!outside and b.button == .left and !b.pressed) .{ .x = b.x, .y = b.y } else null,
+        .drop => |p| if (outside) p else null,
+        else => null,
+    };
+}
+
 /// Whether `events` hold input widgets act on (presses, keys, text,
 /// scrolls, pastes), which can change the app's state mid-build.
 fn actsOn(events: []const Event) bool {
     for (events) |e| switch (e) {
-        .pointer_button, .scroll, .key, .text, .preedit, .paste => return true,
+        .pointer_button, .scroll, .key, .text, .preedit, .paste, .drop => return true,
         else => {},
     };
     return false;
@@ -510,6 +601,7 @@ pub fn deinit(ui: *Ui) void {
     ui.runs.deinit();
     ui.store.deinit();
     ui.input.deinit();
+    ui.drags.deinit();
     ui.damage.deinit(ui.gpa);
     ui.title.deinit(ui.gpa);
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
@@ -541,7 +633,6 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// with their methods (`nextEvent`, `frame`, `present`, `wait`, ...)
 /// works, checked at compile time.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
-    const log = std.log.scoped(.core);
     var dirty = true;
     // A frame was built off screen (for the debug server) since the last
     // input: it has seen everything, so the app is idle.
@@ -822,6 +913,32 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         trackPointer(&ui.pointer, &ui.scale, e.*);
     }
     ui.input.beginFrame(targets, events, before, scale_before, scale);
+    // Drags from other apps start and end as the platform says.
+    ui.drags.over = false;
+    ui.drags.chosen = null;
+    var released = false;
+    for (events) |e| switch (e) {
+        .drag_enter => |d| try ui.drags.startOutside(d.text, d.uris),
+        .drag_leave => if (ui.drags.active) |a| if (a.outside) ui.drags.stop(),
+        .pointer_button => |b| if (b.button == .left and !b.pressed) {
+            released = true;
+        },
+        // The press ended elsewhere (a grab broke): no release follows.
+        // One that came before it ends the drag (on a target) instead.
+        .pointer_leave => if (ui.drags.active) |a| {
+            if (!a.outside and !released) ui.drags.stop();
+        } else {
+            ui.drags.armed = null;
+        },
+        else => {},
+    };
+    // Escape cancels a drag, and is spent on it.
+    var escape_taken = false;
+    if (ui.drags.active != null) for (events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) {
+        ui.drags.stop();
+        escape_taken = true;
+        break;
+    };
     // Only a frame that will be built counts (state unused for a frame
     // is dropped).
     ui.store.beginFrame();
@@ -840,6 +957,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .theme = &ui.theme,
         .store = &ui.store,
         .input = &ui.input,
+        .drags = &ui.drags,
+        .escape_taken = escape_taken,
         .runs = &ui.runs,
         .targets = targets,
         .faces = ui.faces,
@@ -853,7 +972,9 @@ pub fn trackPointer(pointer: *?Event.Point, scale: *f32, e: Event) void {
     switch (e) {
         .pointer_enter, .pointer_motion => |p| pointer.* = p,
         .pointer_button => |b| pointer.* = .{ .x = b.x, .y = b.y },
-        .pointer_leave => pointer.* = null,
+        .pointer_leave, .drag_leave => pointer.* = null,
+        .drag_motion, .drop => |p| pointer.* = p,
+        .drag_enter => |d| pointer.* = .{ .x = d.x, .y = d.y },
         .resize => |r| {
             if (pointer.*) |*p| if (scale.* != 0 and r.scale != scale.*) {
                 p.x *= r.scale / scale.*;
@@ -1185,6 +1306,35 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     const b = w.bitmap();
     try testing.expectEqual(0xffffffff, b.get(1, 3));
     try testing.expectEqual(0xff000000, b.get(2, 0));
+}
+
+test "a drag from another app: the window is told what would be taken; the drop's data reaches the target" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        got: [32]u8 = undefined,
+        got_len: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.dropTarget(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, &.{"text/uri-list"})) |d| if (d.dropped) {
+                @memcpy(app.got[0..d.payload.data.len], d.payload.data);
+                app.got_len = d.payload.data.len;
+            };
+        }
+    };
+    var app: App = .{};
+    ui.addEvent(.{ .drag_enter = .{ .x = 6, .y = 1, .uris = true } }); // beside the target
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqual(null, w.acceptedDrag());
+    ui.addEvent(.{ .drag_motion = .{ .x = 1, .y = 1 } });
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqualStrings("text/uri-list", w.acceptedDrag().?);
+    try w.dropFrom("file:///a\r\n", 1, 1);
+    while (w.nextEvent()) |e| ui.addEvent(e); // its resize, then the drop
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqualStrings("file:///a\r\n", app.got[0..app.got_len]);
 }
 
 test "a frame that changed nothing isn't counted as shown" {

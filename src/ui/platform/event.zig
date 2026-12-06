@@ -45,9 +45,22 @@ pub const Event = union(enum) {
     /// The clipboard text a paste asked for has been read (from another
     /// app, in the background): paste again to take it.
     paste,
+    /// A drag from another app came over the window, at a point, offering
+    /// text, a list of URIs (files), or both.
+    drag_enter: DragEnter,
+    /// It moved, still over the window.
+    drag_motion: Point,
+    /// It left, or was cancelled.
+    drag_leave,
+    /// It was dropped at a point, and its data has been read (the app
+    /// gets it through its drop target).
+    drop: Point,
 
     /// A point in pixels.
     pub const Point = struct { x: f32, y: f32 };
+
+    /// Where a drag from another app came in, and what it offers.
+    pub const DragEnter = struct { x: f32, y: f32, text: bool = false, uris: bool = false };
 
     /// A pointer button pressed or released at a point.
     pub const Button = struct {
