@@ -515,16 +515,9 @@ test "many empty fixed blocks cost little: the fixed codes aren't rebuilt per bl
         if (k == blocks) bytes[bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
         bytes[(bit + 1) / 8] |= @as(u8, 1) << @intCast((bit + 1) % 8);
     }
-    const start = nowNs();
+    const start: std.Io.Timestamp = .now(testing.io, .awake);
     const out = try inflate(testing.allocator, bytes, 10);
     defer testing.allocator.free(out);
     try testing.expectEqual(0, out.len);
-    try testing.expect(nowNs() - start < 500 * std.time.ns_per_ms);
-}
-
-/// A monotonic clock in nanoseconds (tests only; Linux).
-fn nowNs() i128 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 500 * std.time.ns_per_ms);
 }
