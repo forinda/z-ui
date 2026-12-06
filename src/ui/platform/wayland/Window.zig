@@ -671,9 +671,11 @@ fn applyThemedCursor(w: *Window) Error!void {
     }
     // The pixels in a memfd of their own, a pool just for this buffer;
     // ids only once it's written (a skipped id kills the connection).
-    const width: i32 = @intCast(im.width);
-    const height: i32 = @intCast(im.height);
-    const fd = cursorMemfd(im.pixels) orelse {
+    const b = try cursorBuffer(w.keys.gpa, im, scale, w.compositor_bound >= 3);
+    defer w.keys.gpa.free(b.pixels);
+    const width: i32 = @intCast(b.width);
+    const height: i32 = @intCast(b.height);
+    const fd = cursorMemfd(b.pixels) orelse {
         log.warn("no memory for the {t} cursor: the compositor's stays", .{shape});
         slot.image.deinit(w.keys.gpa);
         slot.* = .missing;
@@ -682,11 +684,10 @@ fn applyThemedCursor(w: *Window) Error!void {
     defer _ = linux.close(fd);
     const pool_id = try c.newObject(.wl_shm_pool);
     const buffer = try c.newObject(.wl_buffer);
-    try c.request(w.shm, op.shm_create_pool, .{ pool_id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(im.pixels.len)) });
+    try c.request(w.shm, op.shm_create_pool, .{ pool_id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(b.pixels.len)) });
     try c.request(pool_id, op.shm_pool_create_buffer, .{ buffer, @as(i32, 0), width, height, width * 4, @as(u32, 0) });
     try c.request(pool_id, op.shm_pool_destroy, .{});
-    // A buffer scale (wl_surface v3) must divide the buffer's size.
-    const bs: u32 = if (w.compositor_bound >= 3 and im.width % scale == 0 and im.height % scale == 0) scale else 1;
+    const bs = b.scale;
     if (w.compositor_bound >= 3) try c.request(w.cursor_surface, op.surface_set_buffer_scale, .{@as(i32, @intCast(bs))});
     try c.request(w.cursor_surface, op.surface_attach, .{ buffer, @as(i32, 0), @as(i32, 0) });
     try c.request(w.cursor_surface, op.surface_damage, .{ @as(i32, 0), @as(i32, 0), width, height });
@@ -695,6 +696,23 @@ fn applyThemedCursor(w: *Window) Error!void {
     w.cursor_buffer = buffer;
     try c.request(w.pointer, op.pointer_set_cursor, .{ w.enter_serial, w.cursor_surface, @as(i32, @intCast(im.xhot / bs)), @as(i32, @intCast(im.yhot / bs)) });
     w.cursor_sent = @backingInt(shape);
+}
+
+/// A cursor image as a buffer: drawn at buffer scale `scale` when the
+/// surface can take one (`can_scale`), padded with clear pixels to a
+/// size `scale` divides (a buffer scale must divide the buffer's size);
+/// else as it is, at 1. The pixels are the caller's.
+fn cursorBuffer(gpa: std.mem.Allocator, im: *const xcursor.Loaded, scale: u32, can_scale: bool) error{OutOfMemory}!struct { pixels: []u8, width: u32, height: u32, scale: u32 } {
+    if (!can_scale or scale <= 1) return .{ .pixels = try gpa.dupe(u8, im.pixels), .width = im.width, .height = im.height, .scale = 1 };
+    const w = std.mem.alignForward(u32, im.width, scale);
+    const h = std.mem.alignForward(u32, im.height, scale);
+    const pixels = try gpa.alloc(u8, @as(usize, w) * h * 4);
+    @memset(pixels, 0);
+    for (0..im.height) |y| {
+        const row = im.pixels[y * im.width * 4 ..][0 .. im.width * 4];
+        @memcpy(pixels[y * w * 4 ..][0..row.len], row);
+    }
+    return .{ .pixels = pixels, .width = w, .height = h, .scale = scale };
 }
 
 /// A memfd holding `pixels`, or null when one can't be made or filled.
@@ -2178,6 +2196,25 @@ fn cursorFile(w: u32, h: u32, xhot: u32, yhot: u32) ![]u8 {
     }
     try out.appendNTimes(testing.allocator, 0xff, 4 * w * h);
     return out.toOwnedSlice(testing.allocator);
+}
+
+test "a cursor image whose size the scale doesn't divide is padded to it, not shown unscaled" {
+    var px: [3 * 3 * 4]u8 = @splat(0xff);
+    const im: xcursor.Loaded = .{ .width = 3, .height = 3, .xhot = 2, .yhot = 1, .pixels = &px };
+    const b = try cursorBuffer(testing.allocator, &im, 2, true);
+    defer testing.allocator.free(b.pixels);
+    try testing.expectEqual(4, b.width);
+    try testing.expectEqual(4, b.height);
+    try testing.expectEqual(2, b.scale);
+    try testing.expectEqual(4 * 4 * 4, b.pixels.len);
+    try testing.expectEqual(0xff, b.pixels[(2 * 4 + 2) * 4]); // inside: the image
+    try testing.expectEqual(0, b.pixels[(0 * 4 + 3) * 4]); // the padding: clear
+    try testing.expectEqual(0, b.pixels[(3 * 4 + 0) * 4]);
+    // No buffer scale (wl_surface before v3): as it is, at 1.
+    const plain = try cursorBuffer(testing.allocator, &im, 2, false);
+    defer testing.allocator.free(plain.pixels);
+    try testing.expectEqual(3, plain.width);
+    try testing.expectEqual(1, plain.scale);
 }
 
 test "without cursor-shape-v1 the theme's cursor goes on a cursor surface: set on enter and when it changes" {

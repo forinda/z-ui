@@ -24,6 +24,7 @@
 //! Themes: https://specifications.freedesktop.org/icon-theme-spec/latest/
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Cursor = @import("../cursor.zig").Cursor;
 const files = @import("files.zig");
 
@@ -103,7 +104,7 @@ fn distance(a: u32, b: u32) u32 {
 pub fn names(c: Cursor) []const []const u8 {
     return switch (c) {
         .default => &.{ "default", "left_ptr" },
-        .context_menu => &.{ "context-menu", "left_ptr" },
+        .context_menu => &.{"context-menu"}, // else the arrow, after every theme
         .help => &.{ "help", "question_arrow", "whats_this" },
         .pointer => &.{ "pointer", "hand2", "hand1" },
         .progress => &.{ "progress", "left_ptr_watch", "half-busy" },
@@ -206,8 +207,9 @@ pub fn load(gpa: std.mem.Allocator, env: Env, c: Cursor, px: u32) error{OutOfMem
     var path_buf: [4096]u8 = undefined;
     const search = searchPath(&path_buf, env) catch return null;
     var chain: Chain = .{};
-    try chain.resolve(gpa, search, nonEmpty(env.theme) orelse "default");
-    try chain.resolve(gpa, search, "default");
+    // A slot kept for "default", whatever the theme inherits.
+    try chain.resolve(gpa, search, nonEmpty(env.theme) orelse "default", 1);
+    try chain.resolve(gpa, search, "default", 0);
     for ([_][]const []const u8{ names(c), names(.default) }) |list| {
         for (0..chain.len) |k| for (list) |name| {
             const file = try fileIn(gpa, search, chain.get(k), name) orelse continue;
@@ -236,11 +238,11 @@ pub const Chain = struct {
     }
 
     /// Adds `theme` and the themes it inherits, as far as they go or
-    /// there's room, reading each one's `index.theme` (the first found
-    /// in `search`) once.
-    pub fn resolve(ch: *Chain, gpa: std.mem.Allocator, search: []const u8, theme: []const u8) error{OutOfMemory}!void {
+    /// there's room (leaving `keep` slots free), reading each one's
+    /// `index.theme` (the first found in `search`) once.
+    pub fn resolve(ch: *Chain, gpa: std.mem.Allocator, search: []const u8, theme: []const u8, keep: usize) error{OutOfMemory}!void {
         var k = ch.len;
-        ch.add(theme);
+        ch.add(theme, keep);
         while (k < ch.len) : (k += 1) {
             var buf: [4096]u8 = undefined;
             var dirs = std.mem.tokenizeScalar(u8, search, ':');
@@ -253,16 +255,17 @@ pub const Chain = struct {
                     const rest = if (std.mem.startsWith(u8, line, "Inherits")) std.mem.trimStart(u8, line["Inherits".len..], " \t") else continue;
                     if (rest.len == 0 or rest[0] != '=') continue;
                     var parents = std.mem.tokenizeAny(u8, rest[1..], ",;");
-                    while (parents.next()) |raw| ch.add(std.mem.trim(u8, raw, " \t"));
+                    while (parents.next()) |raw| ch.add(std.mem.trim(u8, raw, " \t"), keep);
                 }
                 break;
             }
         }
     }
 
-    /// Adds `theme` unless it's there, unusable or there's no room.
-    fn add(ch: *Chain, theme: []const u8) void {
-        if (ch.len == max_themes or theme.len > max_name or !plain(theme)) return;
+    /// Adds `theme` unless it's there, unusable or there's no room past
+    /// the `keep` slots.
+    fn add(ch: *Chain, theme: []const u8, keep: usize) void {
+        if (ch.len + keep >= max_themes or theme.len > max_name or !plain(theme)) return;
         for (0..ch.len) |k| if (std.mem.eql(u8, ch.get(k), theme)) return;
         @memcpy(ch.names[ch.len][0..theme.len], theme);
         ch.lens[ch.len] = @intCast(theme.len);
@@ -388,6 +391,7 @@ test "the size from XCURSOR_SIZE, else 24; nonsense is 24" {
 }
 
 test "load: the theme's file, else an inherited theme's, by any of the cursor's names" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // files are read on Linux only
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -432,6 +436,7 @@ test "the icon folders: XCURSOR_PATH, else the XDG ones" {
 }
 
 test "the theme chain: each theme once, breadth first, bounded; a hostile index.theme costs little" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // files are read on Linux only
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -448,7 +453,7 @@ test "the theme chain: each theme once, breadth first, bounded; a hostile index.
     var buf: [256]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/i", .{tmp.sub_path});
     var chain: Chain = .{};
-    try chain.resolve(testing.allocator, path, "a");
+    try chain.resolve(testing.allocator, path, "a", 0);
     try testing.expectEqual(3, chain.len);
     try testing.expectEqualStrings("a", chain.get(0));
     try testing.expectEqualStrings("b", chain.get(1));
@@ -456,6 +461,7 @@ test "the theme chain: each theme once, breadth first, bounded; a hostile index.
 }
 
 test "load: every theme is searched for the shape before falling back to the arrow" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // files are read on Linux only
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -472,4 +478,48 @@ test "load: every theme is searched for the shape before falling back to the arr
     var l = (try load(testing.allocator, .{ .theme = "mine", .path = path }, .text, 24)).?;
     defer l.deinit(testing.allocator);
     try testing.expectEqual(1, l.width); // the default theme's text cursor, not mine's arrow
+}
+
+test "load: an inherited theme's context-menu cursor before the theme's arrow" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // files are read on Linux only
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "i/mine/cursors");
+    try tmp.dir.createDirPath(io, "i/base/cursors");
+    const arrow = try testFile(&.{.{ .size = 24, .w = 3, .h = 3 }});
+    defer testing.allocator.free(arrow);
+    const menu = try testFile(&.{.{ .size = 24, .w = 5, .h = 5 }});
+    defer testing.allocator.free(menu);
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/mine/cursors/left_ptr", .data = arrow });
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/mine/index.theme", .data = "[Icon Theme]\nInherits=base\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/base/cursors/context-menu", .data = menu });
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/i", .{tmp.sub_path});
+    var l = (try load(testing.allocator, .{ .theme = "mine", .path = path }, .context_menu, 24)).?;
+    defer l.deinit(testing.allocator);
+    try testing.expectEqual(5, l.width);
+}
+
+test "load: a theme naming more parents than the chain holds still falls back to the default theme" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // files are read on Linux only
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "i/many");
+    try tmp.dir.createDirPath(io, "i/default/cursors");
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "[Icon Theme]\nInherits=");
+    for (0..30) |k| try text.print(testing.allocator, "p{d},", .{k});
+    try text.appendSlice(testing.allocator, "\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/many/index.theme", .data = text.items });
+    const beam = try testFile(&.{.{ .size = 24, .w = 1, .h = 5 }});
+    defer testing.allocator.free(beam);
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/default/cursors/xterm", .data = beam });
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/i", .{tmp.sub_path});
+    var l = (try load(testing.allocator, .{ .theme = "many", .path = path }, .text, 24)).?;
+    defer l.deinit(testing.allocator);
+    try testing.expectEqual(1, l.width);
 }

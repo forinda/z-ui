@@ -43,6 +43,7 @@ pub fn read(gpa: std.mem.Allocator, path: [:0]const u8, max: usize) error{OutOfM
 const testing = std.testing;
 
 test "a missing file or a directory is null; a file is read up to the limit" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // read only on Linux
     try testing.expectEqual(null, try read(testing.allocator, "/nonexistent/zui", 10));
     try testing.expectEqual(null, try read(testing.allocator, "/", 10));
     var tmp = testing.tmpDir(.{});
