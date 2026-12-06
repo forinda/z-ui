@@ -204,7 +204,10 @@ pub const Row = struct {
 
 /// Where a drag on a column's edge started: the pointer's x and the
 /// column's width then (pixels).
-const Grab = struct { x: f32 = 0, w: f32 = 0 };
+/// Where a resize's press was, the column's width then, and whether the
+/// edge is still held (a release in a frame's events clears `active`
+/// before the widget sees the last motion: `held` takes it once more).
+const Grab = struct { x: f32 = 0, w: f32 = 0, held: bool = false };
 
 /// Starts a table of `columns` over `count` rows in `rect`; `selection`
 /// and `sort` are the caller's, changed by clicks and keys this frame
@@ -224,12 +227,13 @@ pub fn beginTable(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     for (columns, 0..) |col, k| {
         const i = f.interaction(edgeId(id, k, 0));
         const grab = try f.state(Grab, edgeId(id, k, 2));
-        if (i.pressed) grab.* = .{ .x = i.pressed_at.x, .w = places[k].w };
-        if (i.active) if (f.pointer) |p| {
+        if (i.pressed) grab.* = .{ .x = i.pressed_at.x, .w = places[k].w, .held = true };
+        if (i.active or grab.held) if (f.pointer) |p| {
             const w = std.math.clamp(grab.w + p.x - grab.x, col.min * f.scale, @max(col.min, col.max) * f.scale);
             dragged[k].* = w / f.scale;
             result.resized = k;
         };
+        if (!i.active) grab.held = false;
     }
     if (result.resized != null) places = try solve(f, columns, dragged, rect.w);
     var content: f32 = 0;
@@ -531,4 +535,25 @@ test "rows select as the list's: a click, keys, Shift for a range; Enter activat
     try x.frame();
     try testing.expectEqual(Selection{ .at = 4, .anchor = 4 }, x.sel);
     try testing.expect(x.result.changed);
+}
+
+test "a resize whose last motion and release come in one batch lands where it was let go" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    const size = x.header("Size");
+    const edge = size.x + size.w - 1;
+    const y = size.y + size.h / 2;
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge, .y = y } });
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = edge, .y = y } });
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge + 40, .y = y } });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = edge + 40, .y = y } });
+    try x.frame();
+    try testing.expectEqual(120, x.header("Size").w);
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge + 90, .y = y } }); // let go: no more
+    try x.frame();
+    try testing.expectEqual(120, x.header("Size").w);
 }
