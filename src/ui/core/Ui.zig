@@ -262,6 +262,21 @@ pub const Frame = struct {
         _ = try f.addNode(d);
     }
 
+    /// Gives `text` as the description of `widget`'s node, the last
+    /// one described this frame (a tooltip describes the widget it's
+    /// for). Nothing when the widget has no node.
+    pub fn describeBy(f: *Frame, widget: Id, text: []const u8) error{OutOfMemory}!void {
+        var i = f.semantics.nodes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const n = &f.semantics.nodes.items[i];
+            if (n.id == widget) {
+                n.description = try f.arena.dupe(u8, text);
+                return;
+            }
+        }
+    }
+
     fn addNode(f: *Frame, d: Semantics.Description) error{OutOfMemory}!u32 {
         var how: Semantics.State = .{ .disabled = d.disabled, .checked = d.checked, .multiline = d.multiline, .read_only = d.read_only };
         if (f.input) |in| if (d.id != .none) {
@@ -349,6 +364,7 @@ pub const Frame = struct {
     /// the next ones go to `widget`, while a frame registers it.
     pub fn focus(f: *Frame, widget: Id) void {
         f.input.?.focused = widget;
+        f.input.?.focus_by_key = false;
     }
 
     /// `focus`, from event `k` on: keys, text and pastes after it that

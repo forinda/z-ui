@@ -531,6 +531,8 @@ const Tree = struct {
             try w.write(n.label);
             try w.objectField("value");
             try w.write(n.value);
+            try w.objectField("description");
+            try w.write(n.description);
             try w.objectField("state");
             try w.write(n.state);
             try w.objectField("bounds");

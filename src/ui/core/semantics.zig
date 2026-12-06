@@ -99,6 +99,9 @@ pub const Node = struct {
     label: []const u8,
     /// What it holds now: a field's text, a scrollbar's position.
     value: []const u8,
+    /// More about it, read after its name: its tooltip's text
+    /// (aria-describedby). Empty when there's none.
+    description: []const u8 = "",
     state: State,
     bounds: Rect,
     /// Index of the parent node; null for roots.
@@ -170,6 +173,7 @@ pub fn write(nodes: []const Node, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.splatByteAll(' ', 2 * @as(usize, n.depth));
         try w.print("{t} \"{f}\"", .{ n.role, std.zig.fmtString(n.label) });
         if (n.value.len > 0) try w.print(" = \"{f}\"", .{std.zig.fmtString(n.value)});
+        if (n.description.len > 0) try w.print(" ({f})", .{std.zig.fmtString(n.description)});
         if (!std.meta.eql(n.state, State{})) {
             var sep: []const u8 = " [";
             inline for (@typeInfo(State).@"struct".field_names) |name| {
