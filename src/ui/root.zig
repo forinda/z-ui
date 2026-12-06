@@ -133,6 +133,8 @@ test {
     _ = @import("platform/key.zig");
     _ = @import("platform/wayland/xkb.zig");
     _ = @import("platform/wayland/keyboard.zig");
+    _ = @import("platform/wayland/files.zig");
+    _ = @import("platform/wayland/xcursor.zig");
     _ = @import("platform/wayland/dead_keys.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
