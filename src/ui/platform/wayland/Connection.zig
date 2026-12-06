@@ -164,7 +164,7 @@ pub fn request(c: *Connection, object: u32, opcode: u16, args: anytype) Error!vo
                 fds[n_fds] = arg.fd;
                 n_fds += 1;
             },
-            []const u8, []u8 => w.string(arg),
+            []const u8, []u8, ?[]const u8 => w.string(arg), // null: the null string
             else => if (comptime isStringLiteral(T)) w.string(arg) else @compileError("unsupported argument type " ++ @typeName(T)),
         }
     }

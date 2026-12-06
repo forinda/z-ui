@@ -108,6 +108,9 @@ pub const Keyboard = struct {
         kb.repeating = null;
         kb.dead = null;
         kb.composing = null;
+        // Released elsewhere, maybe: a button on the way back mustn't
+        // carry them before the compositor says again.
+        kb.mods = 0;
         q.push(.keyboard_leave);
     }
 
@@ -138,6 +141,12 @@ pub const Keyboard = struct {
         // One repeat however late: no burst after a slow frame.
         kb.next_repeat = now + @max(1, @divTrunc(1000, kb.rate));
         return true;
+    }
+
+    /// The modifiers held now, as key events carry them: for pointer
+    /// buttons, which come without.
+    pub fn currentMods(kb: *const Keyboard) keys.Mods {
+        return if (kb.keymap) |*m| m.modsOf(kb.mods) else standardMods(kb.mods);
     }
 
     /// Pushes the key event for `code`, and on a press its text.
@@ -351,6 +360,16 @@ test "modifiers don't repeat; a new key takes over; rate 0 turns repeat off" {
     try testing.expectEqual(500, kb.timeout(200));
     kb.repeatInfo(0, 600);
     try testing.expectEqual(null, kb.timeout(200));
+}
+
+test "leaving forgets the modifiers held: a click after coming back has none" {
+    var kb = keyboard();
+    defer kb.deinit();
+    var q: event.Queue = .{};
+    kb.modifiers(1, 0, 0, 0); // Shift
+    try testing.expect(kb.currentMods().shift);
+    kb.leave(&q);
+    try testing.expect(!kb.currentMods().shift);
 }
 
 test "focus: enter and leave are events; leaving stops repeat" {

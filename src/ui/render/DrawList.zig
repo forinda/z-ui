@@ -21,7 +21,9 @@ pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
 
 /// How a scaled image picks its colors.
 pub const Filter = enum {
-    /// Blends the four nearest pixels (bilinear): smooth photos and icons.
+    /// Blends the four nearest pixels (bilinear), or, along an axis shrunk
+    /// past 2×, averages every pixel covered; in linear light: smooth
+    /// photos, icons and thumbnails.
     linear,
     /// Takes the nearest pixel: sharp pixel art.
     nearest,
