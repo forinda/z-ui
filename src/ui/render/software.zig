@@ -620,6 +620,16 @@ test "image draws premultiplied pixels and skips transparent ones" {
     );
 }
 
+test "a glyph with a NaN position or an enormous size draws nothing; the rest of the frame draws" {
+    const nan = std.math.nan(f32);
+    const px = try draw(&.{
+        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = nan, .y = 5, .color = white } },
+        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 1e7, .x = 0, .y = 5, .color = white } },
+        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = 3, .y = 5, .color = white } },
+    });
+    try testing.expectEqual(0xffffffff, at(px, 3, 4));
+}
+
 test "glyph lands on the pen and baseline" {
     // Test font glyph 1: a 100-unit square, units per em 1000; at 10 px
     // it fills the one pixel above the baseline, right of the pen.

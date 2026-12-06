@@ -47,31 +47,41 @@ pub fn glyph(gpa: std.mem.Allocator, r: *Rasterizer, font: *const Font, id: u16,
     // curves always fit).
     var bounds: Bounds = .{};
     try font.outline(gpa, id, &bounds);
-    if (!bounds.any) return null;
-    const x0 = @floor(bounds.min_x * scale + subpixel_x);
-    const x1 = @ceil(bounds.max_x * scale + subpixel_x);
-    const y_top = @ceil(bounds.max_y * scale);
-    const y_bottom = @floor(bounds.min_y * scale);
+    const c = try canvas(bounds, scale, subpixel_x) orelse return null;
+
+    // Pass 2: rasterize into a canvas exactly that size.
+    try r.reset(gpa, c.width, c.height);
+    var sink: Sink = .{ .r = r, .scale = scale, .dx = subpixel_x - @as(f32, @floatFromInt(c.left)), .top = @floatFromInt(c.top) };
+    try font.outline(gpa, id, &sink);
+    const coverage = try gpa.alloc(u8, c.width * c.height);
+    r.coverage(coverage);
+    return .{ .width = c.width, .height = c.height, .left = c.left, .top = c.top, .coverage = coverage };
+}
+
+/// Where a glyph's canvas goes and how big it is, in whole pixels.
+const Canvas = struct { width: usize, height: usize, left: i32, top: i32 };
+
+/// Farthest a glyph's edge may lie from its pen and baseline, in pixels:
+/// within it, a pen anywhere the glyph cache takes (±1e9) plus the edge
+/// still fits an i32.
+const max_offset = 1e8;
+
+/// The canvas for outline `b` at `scale` font units to pixels, shifted
+/// right by `subpixel_x`; null when there's no ink. Too many pixels, or an
+/// edge farther than `max_offset` (a hostile font: a hairline far from the
+/// origin at a huge size), is `GlyphTooLarge`.
+fn canvas(b: Bounds, scale: f32, subpixel_x: f32) error{GlyphTooLarge}!?Canvas {
+    if (!b.any) return null;
+    const x0 = @floor(b.min_x * scale + subpixel_x);
+    const x1 = @ceil(b.max_x * scale + subpixel_x);
+    const y_top = @ceil(b.max_y * scale);
+    const y_bottom = @floor(b.min_y * scale);
+    for ([_]f32{ x0, x1, y_top, y_bottom }) |v| if (!(@abs(v) <= max_offset)) return error.GlyphTooLarge;
     const w = x1 - x0;
     const h = y_top - y_bottom;
     if (w <= 0 or h <= 0) return null;
     if (w * h > max_pixels) return error.GlyphTooLarge;
-    const width: usize = @intFromFloat(w);
-    const height: usize = @intFromFloat(h);
-
-    // Pass 2: rasterize into a canvas exactly that size.
-    try r.reset(gpa, width, height);
-    var sink: Sink = .{ .r = r, .scale = scale, .dx = subpixel_x - x0, .top = y_top };
-    try font.outline(gpa, id, &sink);
-    const coverage = try gpa.alloc(u8, width * height);
-    r.coverage(coverage);
-    return .{
-        .width = width,
-        .height = height,
-        .left = @intFromFloat(x0),
-        .top = @intFromFloat(y_top),
-        .coverage = coverage,
-    };
+    return .{ .width = @intFromFloat(w), .height = @intFromFloat(h), .left = @intFromFloat(x0), .top = @intFromFloat(y_top) };
 }
 
 /// Outline sink that only measures.
@@ -188,4 +198,15 @@ test "empty glyphs have no bitmap" {
 
 test "absurd sizes are refused instead of allocating huge canvases" {
     try testing.expectError(error.GlyphTooLarge, render(1e7, 1, 0));
+}
+
+test "a thin glyph far from the origin is refused too: its place must fit the pixel grid" {
+    // A hairline at x = 1000 units, 3 units tall, units per em 16: a small
+    // canvas, but at 6.7e7 px per em its left edge is past any i32.
+    const far: Bounds = .{ .any = true, .min_x = 1000, .max_x = 1000, .min_y = 0, .max_y = 3 };
+    try testing.expectError(error.GlyphTooLarge, canvas(far, 6.7e7 / 16.0, 0.25));
+    // The same at 10 px is an ordinary 1-pixel-wide canvas.
+    const c = (try canvas(far, 10.0 / 16.0, 0.25)).?;
+    try testing.expectEqual(1, c.width);
+    try testing.expectEqual(625, c.left);
 }
