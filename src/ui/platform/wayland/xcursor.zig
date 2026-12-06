@@ -207,8 +207,9 @@ pub fn load(gpa: std.mem.Allocator, env: Env, c: Cursor, px: u32) error{OutOfMem
     var path_buf: [4096]u8 = undefined;
     const search = searchPath(&path_buf, env) catch return null;
     var chain: Chain = .{};
-    // A slot kept for "default", whatever the theme inherits.
-    try chain.resolve(gpa, search, nonEmpty(env.theme) orelse "default", 1);
+    // A slot kept for "default", whatever another theme inherits.
+    const theme = nonEmpty(env.theme) orelse "default";
+    try chain.resolve(gpa, search, theme, if (std.mem.eql(u8, theme, "default")) 0 else 1);
     try chain.resolve(gpa, search, "default", 0);
     for ([_][]const []const u8{ names(c), names(.default) }) |list| {
         for (0..chain.len) |k| for (list) |name| {
@@ -520,6 +521,24 @@ test "load: a theme naming more parents than the chain holds still falls back to
     var buf: [256]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/i", .{tmp.sub_path});
     var l = (try load(testing.allocator, .{ .theme = "many", .path = path }, .text, 24)).?;
+    defer l.deinit(testing.allocator);
+    try testing.expectEqual(1, l.width);
+}
+
+test "load: with no theme set, default's own parents all fit: no slot kept" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // files are read on Linux only
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "i/default");
+    try tmp.dir.createDirPath(io, "i/p14/cursors");
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/default/index.theme", .data = "[Icon Theme]\nInherits=p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14\n" });
+    const beam = try testFile(&.{.{ .size = 24, .w = 1, .h = 5 }});
+    defer testing.allocator.free(beam);
+    try tmp.dir.writeFile(io, .{ .sub_path = "i/p14/cursors/xterm", .data = beam });
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/i", .{tmp.sub_path});
+    var l = (try load(testing.allocator, .{ .path = path }, .text, 24)).?;
     defer l.deinit(testing.allocator);
     try testing.expectEqual(1, l.width);
 }

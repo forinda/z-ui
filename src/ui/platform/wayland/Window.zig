@@ -671,7 +671,12 @@ fn applyThemedCursor(w: *Window) Error!void {
     }
     // The pixels in a memfd of their own, a pool just for this buffer;
     // ids only once it's written (a skipped id kills the connection).
-    const b = try cursorBuffer(w.keys.gpa, im, scale, w.compositor_bound >= 3);
+    // No memory now: the cursor there stays, and the next apply tries
+    // again (nothing was sent).
+    const b = cursorBuffer(w.keys.gpa, im, scale, w.compositor_bound >= 3) catch {
+        log.warn("no memory for the {t} cursor's buffer: the current one stays", .{shape});
+        return;
+    };
     defer w.keys.gpa.free(b.pixels);
     const width: i32 = @intCast(b.width);
     const height: i32 = @intCast(b.height);
@@ -704,8 +709,8 @@ fn applyThemedCursor(w: *Window) Error!void {
 /// else as it is, at 1. The pixels are the caller's.
 fn cursorBuffer(gpa: std.mem.Allocator, im: *const xcursor.Loaded, scale: u32, can_scale: bool) error{OutOfMemory}!struct { pixels: []u8, width: u32, height: u32, scale: u32 } {
     if (!can_scale or scale <= 1) return .{ .pixels = try gpa.dupe(u8, im.pixels), .width = im.width, .height = im.height, .scale = 1 };
-    const w = std.mem.alignForward(u32, im.width, scale);
-    const h = std.mem.alignForward(u32, im.height, scale);
+    const w = std.mem.alignForwardAnyAlign(u32, im.width, scale);
+    const h = std.mem.alignForwardAnyAlign(u32, im.height, scale);
     const pixels = try gpa.alloc(u8, @as(usize, w) * h * 4);
     @memset(pixels, 0);
     for (0..im.height) |y| {
@@ -2198,6 +2203,45 @@ fn cursorFile(w: u32, h: u32, xhot: u32, yhot: u32) ![]u8 {
     return out.toOwnedSlice(testing.allocator);
 }
 
+test "no memory for a cursor's buffer keeps the cursor there, never fails the window; the next try sends it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "icons/t/cursors");
+    const def = try cursorFile(3, 3, 1, 1);
+    defer testing.allocator.free(def);
+    const text = try cursorFile(2, 4, 0, 2);
+    defer testing.allocator.free(text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "icons/t/cursors/left_ptr", .data = def });
+    try tmp.dir.writeFile(io, .{ .sub_path = "icons/t/cursors/xterm", .data = text });
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/icons", .{tmp.sub_path});
+
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    try f.init();
+    var w = try Window.open(failing.allocator(), f.client, "t");
+    var tries: usize = 0;
+    while (w.pointer == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try w.setCursorEnv(.{ .theme = "t", .path = path });
+    try f.server.request(w.pointer, 0, .{ @as(u32, 5), w.surface, fx(1), fx(1) }); // enter
+    for (0..10) |_| _ = try w.wait(20);
+    try w.setCursor(.text); // loaded and shown
+    try w.setCursor(.default); // both loaded now
+    failing.fail_index = failing.alloc_index; // the next allocation fails
+    try w.setCursor(.text); // no buffer: not an error
+    failing.fail_index = std.math.maxInt(usize);
+    try w.setCursor(.text); // tried again
+    const pointer = w.pointer;
+    w.close();
+    f.join();
+    // set_cursor: enter (default), text, default, then text once more.
+    var n: usize = 0;
+    var at: usize = 0;
+    while (f.find(at, pointer, 0)) |i| : (at = i + 1) n += 1;
+    try testing.expectEqual(4, n);
+}
+
 test "a cursor image whose size the scale doesn't divide is padded to it, not shown unscaled" {
     var px: [3 * 3 * 4]u8 = @splat(0xff);
     const im: xcursor.Loaded = .{ .width = 3, .height = 3, .xhot = 2, .yhot = 1, .pixels = &px };
@@ -2215,6 +2259,14 @@ test "a cursor image whose size the scale doesn't divide is padded to it, not sh
     defer testing.allocator.free(plain.pixels);
     try testing.expectEqual(3, plain.width);
     try testing.expectEqual(1, plain.scale);
+    // Scales that aren't powers of two pad too.
+    var wide: [5 * 3 * 4]u8 = @splat(0xff);
+    const im3: xcursor.Loaded = .{ .width = 5, .height = 3, .xhot = 0, .yhot = 0, .pixels = &wide };
+    const b3 = try cursorBuffer(testing.allocator, &im3, 3, true);
+    defer testing.allocator.free(b3.pixels);
+    try testing.expectEqual(6, b3.width);
+    try testing.expectEqual(3, b3.height);
+    try testing.expectEqual(3, b3.scale);
 }
 
 test "without cursor-shape-v1 the theme's cursor goes on a cursor surface: set on enter and when it changes" {
