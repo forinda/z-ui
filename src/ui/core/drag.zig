@@ -70,7 +70,9 @@ pub const Drags = struct {
     /// `source` is `.none` for a drag from another app, whose data comes
     /// when it is dropped (`dropData`), and which offers text, a URI
     /// list or both (`kind` empty: a target picks, `kindFor`).
-    pub const Active = struct { source: Id, kind: []u8, data: []u8, outside: bool = false, text: bool = false, uris: bool = false };
+    /// `received`: the kind another app's data was read as, once it's
+    /// in; only targets taking that kind get it.
+    pub const Active = struct { source: Id, kind: []u8, data: []u8, outside: bool = false, text: bool = false, uris: bool = false, received: ?[]const u8 = null };
 
     /// The kinds a drag from another app comes as.
     pub const uri_kind = "text/uri-list";
@@ -112,7 +114,9 @@ pub const Drags = struct {
     pub fn kindFor(d: *const Drags, kinds: []const []const u8) ?[]const u8 {
         const a = d.active orelse return null;
         for (kinds) |k| {
-            if (!a.outside) {
+            if (a.received) |r| {
+                if (std.mem.eql(u8, k, r)) return r;
+            } else if (!a.outside) {
                 if (std.mem.eql(u8, k, a.kind)) return a.kind;
             } else if (a.uris and std.mem.eql(u8, k, uri_kind)) {
                 return uri_kind;
@@ -123,13 +127,15 @@ pub const Drags = struct {
         return null;
     }
 
-    /// The data of a drag from another app, read once it was dropped.
-    pub fn dropData(d: *Drags, data: []const u8) error{OutOfMemory}!void {
+    /// The data of a drag from another app, read as `kind` once it was
+    /// dropped: from then on, only targets taking `kind` get it.
+    pub fn dropData(d: *Drags, kind: []const u8, data: []const u8) error{OutOfMemory}!void {
         const a = if (d.active) |*p| p else return;
         if (!a.outside) return;
         const copy = try d.gpa.dupe(u8, data);
         d.gpa.free(a.data);
         a.data = copy;
+        a.received = if (std.mem.eql(u8, kind, uri_kind)) uri_kind else if (std.mem.eql(u8, kind, text_kind)) text_kind else "";
     }
 
     /// Ends the drag in progress, if any.
@@ -146,7 +152,7 @@ pub const Drags = struct {
     /// The payload of the drag in progress.
     pub fn payload(d: *const Drags) ?Payload {
         const a = d.active orelse return null;
-        const kind: []const u8 = if (!a.outside) a.kind else if (a.uris) uri_kind else text_kind;
+        const kind: []const u8 = if (!a.outside) a.kind else a.received orelse if (a.uris) uri_kind else text_kind;
         return .{ .kind = kind, .data = a.data };
     }
 };
@@ -187,7 +193,10 @@ fn filePath(uri: []const u8, buf: []u8) ?[]const u8 {
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
     const host = rest[0..slash];
     if (host.len != 0 and !std.ascii.eqlIgnoreCase(host, "localhost")) return null;
-    const enc = rest[slash..];
+    // The path ends at a fragment or a query (an escaped `%23` is a `#`
+    // in the name).
+    const path = rest[slash..];
+    const enc = path[0 .. std.mem.indexOfAny(u8, path, "#?") orelse path.len];
     var n: usize = 0;
     var i: usize = 0;
     while (i < enc.len) : (n += 1) {
@@ -318,7 +327,7 @@ test "a drag from another app: entering, over a target that takes its kind, drop
     // The platform is told which kind the app would take.
     try testing.expectEqualStrings("text/uri-list", ui.drags.accepted.?);
     ui.addEvent(.{ .drop = .{ .x = 120, .y = 10 } });
-    try ui.drags.dropData("file:///tmp/a%20b.txt\r\n");
+    try ui.drags.dropData("text/uri-list", "file:///tmp/a%20b.txt\r\n");
     const dropped = try frame(&ui, &files, &got);
     try testing.expect(dropped.drop.?.dropped);
     try testing.expectEqualStrings("file:///tmp/a%20b.txt\r\n", got.items);
@@ -387,7 +396,7 @@ test "while another app's drop is read, a click isn't its drop; the drop event i
     const click = try frame(&ui, &text, &got);
     try testing.expect(click.drop == null or !click.drop.?.dropped);
     ui.addEvent(.{ .drop = .{ .x = 120, .y = 10 } });
-    try ui.drags.dropData("dropped");
+    try ui.drags.dropData("text/plain", "dropped");
     try testing.expect((try frame(&ui, &text, &got)).drop.?.dropped);
     try testing.expectEqualStrings("dropped", got.items);
 }
@@ -449,4 +458,49 @@ test "a release over the target then the pointer leaving, in one frame: it drops
     ui.addEvent(.pointer_leave);
     _ = try frame(&ui, &text, &got);
     try testing.expectEqualStrings("hello", got.items);
+}
+
+test "a file URI's fragment and query aren't part of its path; an escaped # is" {
+    var buf: [64]u8 = undefined;
+    var it = uris("file:///tmp/report.txt#page=2\nfile:///tmp/a?x=1\nfile:///tmp/b%23c\n");
+    try testing.expectEqualStrings("/tmp/report.txt", (try it.next(&buf)).?.path.?);
+    try testing.expectEqualStrings("/tmp/a", (try it.next(&buf)).?.path.?);
+    try testing.expectEqualStrings("/tmp/b#c", (try it.next(&buf)).?.path.?);
+}
+
+test "moved past the threshold and let go in one batch, a source still drops" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    const text = [_][]const u8{"text/plain"};
+    _ = try frame(&ui, &text, &got);
+    button(&ui, true, 10, 10);
+    _ = try frame(&ui, &text, &got);
+    ui.addEvent(.{ .pointer_motion = .{ .x = 120, .y = 10 } });
+    button(&ui, false, 120, 10);
+    _ = try frame(&ui, &text, &got);
+    try testing.expectEqualStrings("hello", got.items);
+}
+
+test "a release over the target then Escape, in one batch: it drops; Escape first cancels" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    const text = [_][]const u8{"text/plain"};
+    const escape: Event = .{ .key = .{ .key = .escape, .code = 1, .pressed = true } };
+    for ([_]bool{ true, false }) |release_first| {
+        got.clearRetainingCapacity();
+        _ = try frame(&ui, &text, &got);
+        button(&ui, true, 10, 10);
+        _ = try frame(&ui, &text, &got);
+        ui.addEvent(.{ .pointer_motion = .{ .x = 120, .y = 10 } });
+        _ = try frame(&ui, &text, &got);
+        if (!release_first) ui.addEvent(escape);
+        button(&ui, false, 120, 10);
+        if (release_first) ui.addEvent(escape);
+        _ = try frame(&ui, &text, &got);
+        try testing.expectEqualStrings(if (release_first) "hello" else "", got.items);
+    }
 }

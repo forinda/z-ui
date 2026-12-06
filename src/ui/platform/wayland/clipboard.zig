@@ -46,7 +46,8 @@ const std = @import("std");
 const linux = std.os.linux;
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
-const Queue = @import("../event.zig").Queue;
+const event = @import("../event.zig");
+const Queue = event.Queue;
 const Event = @import("../event.zig").Event;
 
 const log = std.log.scoped(.wayland);
@@ -168,6 +169,10 @@ pub const Clipboard = struct {
     /// A drag from another client in progress, and its drop's data.
     drag: Drag = .{},
     drop: Read = .{},
+    /// Drops read in full, oldest first, until the app takes each
+    /// (`takeDrop`): a new drag doesn't lose one the app hasn't seen.
+    drops: [event.max_drops]Done = undefined,
+    drops_len: usize = 0,
     /// The connection, for finishing a drop when its data is in (set by
     /// `handle`).
     conn: *Connection = undefined,
@@ -197,6 +202,7 @@ pub const Clipboard = struct {
         for (&cb.writes) |*w| cb.endWrite(w);
         cb.endRead(&cb.read);
         cb.endRead(&cb.drop);
+        for (cb.drops[0..cb.drops_len]) |d| cb.gpa.free(d.data);
         for (cb.offers[0..cb.offers_len]) |o| c.request(o.id, op.offer_destroy, .{}) catch {};
         if (cb.device != 0 and cb.device_version >= 2) c.request(cb.device, op.device_release, .{}) catch {};
         cb.* = undefined;
@@ -301,6 +307,14 @@ pub const Clipboard = struct {
         }
         if (!rd.done or rd.announced) return false;
         rd.announced = true;
+        // Kept apart from the read, with the kind it was asked for.
+        const data: []u8 = rd.bytes.toOwnedSlice(cb.gpa) catch blk: {
+            log.warn("drag and drop: out of memory keeping a drop; dropping nothing", .{});
+            break :blk &[0]u8{};
+        };
+        if (cb.drops_len == cb.drops.len) cb.takeDrop(); // ponytail: the oldest goes
+        cb.drops[cb.drops_len] = .{ .kind = event.dropKind(cb.drag.accepted orelse ""), .data = data };
+        cb.drops_len += 1;
         events.push(.{ .drop = cb.drag.at });
         if (cb.drag.offer != 0) {
             if (cb.device_version >= 3) cb.conn.request(cb.drag.offer, op.offer_finish, .{}) catch {};
@@ -545,10 +559,22 @@ pub const Clipboard = struct {
         try c.request(cb.drag.offer, op.offer_accept, .{ cb.drag.serial, mime });
     }
 
-    /// What was dropped, once its data is in.
-    pub fn dropData(cb: *const Clipboard) ?[]const u8 {
-        return if (cb.drop.done) cb.drop.bytes.items else null;
+    /// The oldest drop the app hasn't taken.
+    pub fn dropData(cb: *const Clipboard) ?event.Dropped {
+        if (cb.drops_len == 0) return null;
+        return .{ .kind = cb.drops[0].kind, .data = cb.drops[0].data };
     }
+
+    /// Forgets the oldest drop: the app has it.
+    pub fn takeDrop(cb: *Clipboard) void {
+        if (cb.drops_len == 0) return;
+        cb.gpa.free(cb.drops[0].data);
+        std.mem.copyForwards(Done, cb.drops[0 .. cb.drops_len - 1], cb.drops[1..cb.drops_len]);
+        cb.drops_len -= 1;
+    }
+
+    /// A drop read in full: its kind (`event.dropKind`) and data.
+    const Done = struct { kind: []const u8, data: []u8 };
 
     /// Ends the drag in progress, unless dropped: its offer destroyed,
     /// a `drag_leave` event.

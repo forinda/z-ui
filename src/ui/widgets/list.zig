@@ -61,6 +61,9 @@ pub const Options = struct {
     grid: bool = false,
     /// Rows are dragged to new places (`Result.moved`; the caller moves
     /// them): a row held and moved drags, a line shows where it lands.
+    /// The drag holds the row by its index: keep the rows' order (and
+    /// count) as it is while a drag is on (`Frame.dragged`), or `moved`
+    /// may name another row.
     reorder: bool = false,
 };
 

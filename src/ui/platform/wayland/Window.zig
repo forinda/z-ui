@@ -526,10 +526,15 @@ pub fn acceptDrag(w: *Window, kind: ?[]const u8) Error!void {
     return w.clipboard.acceptDrag(&w.conn, kind);
 }
 
-/// What was dropped on the window by another app, once the `drop` event
-/// came; kept until the next drag comes in.
-pub fn dropData(w: *const Window) ?[]const u8 {
+/// The oldest drop on the window by another app the app hasn't taken
+/// (`takeDrop`), once its `drop` event came.
+pub fn dropData(w: *const Window) ?event.Dropped {
     return w.clipboard.dropData();
+}
+
+/// Forgets the oldest drop: the app has it.
+pub fn takeDrop(w: *Window) void {
+    w.clipboard.takeDrop();
 }
 
 /// Says which environment variables pick the Compose file
@@ -2818,7 +2823,8 @@ test "a drag from another client: enter, motion, accepted by the app, dropped: i
     try f.server.request(f.data_device_id, 4, .{}); // drop
     try w.roundtrip(&globals);
     try waitFor(&w, .drop);
-    try testing.expectEqualStrings("file:///tmp/a.txt\r\n", w.dropData().?);
+    try testing.expectEqualStrings("file:///tmp/a.txt\r\n", w.dropData().?.data);
+    try testing.expectEqualStrings("text/uri-list", w.dropData().?.kind);
     try w.roundtrip(&globals);
     const finish = f.find(0, offer, 3).?; // finish, then destroy
     try testing.expect(f.find(finish, offer, 2) != null);
@@ -2910,7 +2916,43 @@ test "a drag that comes in while the last drop is still read doesn't lose that d
     _ = linux.write(f.held_fd, "first", 5);
     _ = linux.close(f.held_fd);
     try waitFor(&w, .drop);
-    try testing.expectEqualStrings("first", w.dropData().?);
+    try testing.expectEqualStrings("first", w.dropData().?.data);
+    w.close();
+    f.join();
+}
+
+test "a drop read in full and a new drag entering before the app takes it: the drop keeps its data" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    f.paste_text = "first";
+    const first: u32 = 0xff00_0009;
+    try f.server.request(f.data_device_id, 0, .{first});
+    try f.server.request(first, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 1), f.surface, fx(1), fx(1), first });
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try w.acceptDrag("text/plain");
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try w.roundtrip(&globals);
+    // Read, its event waiting (the app isn't drawing).
+    const queued = struct {
+        fn drop(win: *const Window) bool {
+            for (0..win.events.len) |k| if (win.events.items[(win.events.head + k) % event.Queue.capacity] == .drop) return true;
+            return false;
+        }
+    }.drop;
+    for (0..500) |_| {
+        if (queued(&w)) break;
+        _ = try w.wait(10);
+    }
+    try testing.expect(queued(&w));
+    const second: u32 = 0xff00_000a;
+    try f.server.request(f.data_device_id, 0, .{second});
+    try f.server.request(second, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 2), f.surface, fx(1), fx(1), second });
+    try w.roundtrip(&globals);
+    try waitFor(&w, .drop);
+    try testing.expectEqualStrings("first", w.dropData().?.data);
     w.close();
     f.join();
 }

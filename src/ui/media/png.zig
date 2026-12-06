@@ -86,9 +86,18 @@ const Header = struct {
         };
     }
 
-    /// Bytes of one row `w` pixels wide, its filter byte left out.
+    /// Bytes of one row `w` pixels wide, its filter byte left out (one
+    /// that fits: the whole image's were checked, `fits`).
     fn rowBytes(h: Header, w: usize) usize {
-        return (w * h.channels() * h.depth + 7) / 8;
+        return h.fits(w).?;
+    }
+
+    /// Bytes of one row `w` pixels wide, if `usize` holds them (no bit
+    /// count past it on the way: a 32-bit target holds less).
+    fn fits(h: Header, w: usize) ?usize {
+        if (h.depth >= 8) return std.math.mul(usize, w, @as(usize, h.channels()) * (h.depth / 8)) catch null;
+        const per = 8 / @as(usize, h.depth); // one channel below 8 bits
+        return w / per + @intFromBool(w % per != 0);
     }
 
     /// The bits a sample has.
@@ -181,8 +190,10 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
         } else if (is(kind, "gAMA")) {
             if (len != 4) return error.Malformed;
             gamma = std.mem.readInt(u32, data[0..4], .big);
-        } else if (is(kind, "sRGB") or is(kind, "iCCP")) {
+        } else if (is(kind, "sRGB")) {
             is_srgb = true;
+            // iCCP: its profile isn't applied, so gAMA stays in effect
+            // (PNG §11.3.3.3: decoders without ICC support use gAMA).
         } else if (kind[0] & 0x20 == 0) {
             return error.Unsupported; // an unknown critical chunk
         }
@@ -193,13 +204,20 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     // The rows, filter bytes and all: exactly this long.
     const w: usize = h.width;
     const ht: usize = h.height;
+    // Checked: a caller may allow sizes memory can't count.
+    const total = struct {
+        fn f(hd: Header, cols: usize, rows: usize) ?usize {
+            const row = hd.fits(cols) orelse return null;
+            return std.math.mul(usize, rows, std.math.add(usize, row, 1) catch return null) catch null;
+        }
+    }.f;
     var raw_len: usize = 0;
     if (h.interlaced) {
         for (passes) |p| {
             const s = passSize(p, w, ht);
-            if (s[0] > 0) raw_len += s[1] * (1 + h.rowBytes(s[0]));
+            if (s[0] > 0) raw_len = std.math.add(usize, raw_len, total(h, s[0], s[1]) orelse return error.TooLarge) catch return error.TooLarge;
         }
-    } else raw_len = ht * (1 + h.rowBytes(w));
+    } else raw_len = total(h, w, ht) orelse return error.TooLarge;
     const raw = inflate.zlib(gpa, idat.items, raw_len) catch |e| return switch (e) {
         error.TooLarge, error.Truncated => error.Malformed,
         error.Malformed => error.Malformed,
@@ -209,10 +227,13 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     defer gpa.free(raw);
     if (raw.len != raw_len) return error.Malformed;
 
-    const pixels = try gpa.alloc(u32, w * ht);
+    const pixels = try gpa.alloc(u32, std.math.mul(usize, w, ht) catch return error.TooLarge);
     errdefer gpa.free(pixels);
     const levels = gammaTable(if (is_srgb) null else gamma);
-    const ctx: Convert = .{ .h = h, .palette = palette[0..palette_len], .key = key, .levels = &levels };
+    // 16-bit samples get their gamma before they're cut to 8 bits (dark
+    // linear ones would all be 0).
+    const wide = if (h.depth == 16) gammaTable16(if (is_srgb) null else gamma) else null;
+    const ctx: Convert = .{ .h = h, .palette = palette[0..palette_len], .key = key, .levels = &levels, .levels16 = if (wide) |*t| t else null };
     var at: usize = 0;
     if (h.interlaced) {
         for (passes) |p| {
@@ -307,15 +328,32 @@ fn paeth(a: u8, b: u8, c: u8) u8 {
 fn gammaTable(gamma: ?u32) [256]u8 {
     var t: [256]u8 = undefined;
     for (&t, 0..) |*v, k| v.* = @intCast(k);
-    const g = gamma orelse return t;
-    // Close to sRGB's own: left alone, as viewers do.
-    if (g == 0 or (g > 45000 and g < 46000)) return t;
-    const exp = 100000.0 / @as(f64, @floatFromInt(g));
-    for (&t, 0..) |*v, k| {
-        const light = std.math.pow(f64, @as(f64, @floatFromInt(k)) / 255, exp);
-        v.* = srgb.encode(@intFromFloat(@round(light * srgb.linear_max)));
-    }
+    const exp = exponent(gamma) orelse return t;
+    for (&t, 0..) |*v, k| v.* = encoded(@as(f64, @floatFromInt(k)) / 255, exp);
     return t;
+}
+
+/// The same for 16-bit samples, by their top 12 bits; null when no
+/// gamma applies.
+fn gammaTable16(gamma: ?u32) ?[4096]u8 {
+    const exp = exponent(gamma) orelse return null;
+    var t: [4096]u8 = undefined;
+    for (&t, 0..) |*v, k| v.* = encoded(@as(f64, @floatFromInt(k)) / 4095, exp);
+    return t;
+}
+
+/// The exponent taking a sample to light under gAMA `gamma`; null when
+/// there's none to apply: no gAMA, or close to sRGB's own (left alone,
+/// as viewers do).
+fn exponent(gamma: ?u32) ?f64 {
+    const g = gamma orelse return null;
+    if (g == 0 or (g > 45000 and g < 46000)) return null;
+    return 100000.0 / @as(f64, @floatFromInt(g));
+}
+
+/// A sample (0..1) under `exp`, encoded as sRGB.
+fn encoded(v: f64, exp: f64) u8 {
+    return srgb.encode(@intFromFloat(@round(std.math.pow(f64, v, exp) * srgb.linear_max)));
 }
 
 /// Turns stored samples into pixels.
@@ -324,6 +362,8 @@ const Convert = struct {
     palette: []const [4]u8,
     key: ?[3]u16,
     levels: *const [256]u8,
+    /// 16-bit samples with a gamma: by their top 12 bits.
+    levels16: ?*const [4096]u8 = null,
 
     /// Sample `k` of a row (bit-packed below 8 bits, big-endian at 16).
     fn sample(c: *const Convert, row: []const u8, k: usize) u16 {
@@ -337,6 +377,12 @@ const Convert = struct {
                 break :blk (row[bit / 8] >> shift) & ((@as(u8, 1) << @intCast(d)) - 1);
             },
         };
+    }
+
+    /// A color sample as an 8-bit sRGB level (gamma applied).
+    fn color(c: *const Convert, v: u16) u8 {
+        if (c.levels16) |t| return t[v >> 4];
+        return c.levels[c.to8(v)];
     }
 
     /// A sample scaled to 8 bits.
@@ -365,20 +411,20 @@ const Convert = struct {
             },
             .gray => {
                 const v = s(c, row, x, n, 0);
-                const g = c.levels[c.to8(v)];
+                const g = c.color(v);
                 const clear = if (c.key) |k| k[0] == v else false;
                 rgba = .{ g, g, g, if (clear) 0 else 255 };
             },
             .gray_alpha => {
-                const g = c.levels[c.to8(s(c, row, x, n, 0))];
+                const g = c.color(s(c, row, x, n, 0));
                 rgba = .{ g, g, g, c.to8(s(c, row, x, n, 1)) };
             },
             .rgb => {
                 const v = [3]u16{ s(c, row, x, n, 0), s(c, row, x, n, 1), s(c, row, x, n, 2) };
                 const clear = if (c.key) |k| std.mem.eql(u16, &k, &v) else false;
-                rgba = .{ c.levels[c.to8(v[0])], c.levels[c.to8(v[1])], c.levels[c.to8(v[2])], if (clear) 0 else 255 };
+                rgba = .{ c.color(v[0]), c.color(v[1]), c.color(v[2]), if (clear) 0 else 255 };
             },
-            .rgba => rgba = .{ c.levels[c.to8(s(c, row, x, n, 0))], c.levels[c.to8(s(c, row, x, n, 1))], c.levels[c.to8(s(c, row, x, n, 2))], c.to8(s(c, row, x, n, 3)) },
+            .rgba => rgba = .{ c.color(s(c, row, x, n, 0)), c.color(s(c, row, x, n, 1)), c.color(s(c, row, x, n, 2)), c.to8(s(c, row, x, n, 3)) },
         }
         return Bitmap.pack(.{ .r = rgba[0], .g = rgba[1], .b = rgba[2], .a = rgba[3] });
     }
@@ -400,6 +446,8 @@ const Spec = struct {
     trns: []const u8 = &.{},
     gama: ?u32 = null,
     srgb_chunk: bool = false,
+    /// An iCCP chunk (its profile isn't applied).
+    iccp_chunk: bool = false,
 };
 
 fn chunk(out: *std.ArrayList(u8), kind: *const [4]u8, data: []const u8) !void {
@@ -521,6 +569,7 @@ fn build(s: Spec) ![]u8 {
         try chunk(&out, "gAMA", &b);
     }
     if (s.srgb_chunk) try chunk(&out, "sRGB", &.{0});
+    if (s.iccp_chunk) try chunk(&out, "iCCP", "p\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x01");
     try chunk(&out, "teXt", "Comment\x00skipped"); // ancillary: skipped
     if (s.plte.len > 0) try chunk(&out, "PLTE", std.mem.sliceAsBytes(s.plte));
     if (s.trns.len > 0) try chunk(&out, "tRNS", s.trns);
@@ -738,4 +787,33 @@ test "fuzz: any bytes decode or fail" {
             if (decode(testing.allocator, in[0..n], .{ .max_pixels = 1 << 16 })) |img| img.deinit(testing.allocator) else |_| {}
         }
     }.one, .{});
+}
+
+test "an iCCP profile isn't applied: gAMA still is" {
+    const bytes = try build(.{ .kind = .gray, .depth = 8, .w = 1, .h = 1, .samples = &.{128}, .gama = 100000, .iccp_chunk = true });
+    defer testing.allocator.free(bytes);
+    const img = try decode(testing.allocator, bytes, .{});
+    defer img.deinit(testing.allocator);
+    const want = srgb.encode(@intFromFloat(@round(128.0 / 255.0 * @as(f64, srgb.linear_max))));
+    try testing.expectEqual(Bitmap.pack(.{ .r = want, .g = want, .b = want, .a = 255 }), img.pixels[0]);
+}
+
+test "16-bit samples get their gamma before they're cut to 8 bits" {
+    const bytes = try build(.{ .kind = .gray, .depth = 16, .w = 1, .h = 1, .samples = &.{128}, .gama = 100000 });
+    defer testing.allocator.free(bytes);
+    const img = try decode(testing.allocator, bytes, .{});
+    defer img.deinit(testing.allocator);
+    const want = srgb.encode(@intFromFloat(@round(128.0 / 65535.0 * @as(f64, srgb.linear_max))));
+    try testing.expect(want > 0);
+    try testing.expectEqual(Bitmap.pack(.{ .r = want, .g = want, .b = want, .a = 255 }), img.pixels[0]);
+}
+
+test "sizes past what memory can count are too large, never an overflow" {
+    const bytes = try build(.{ .kind = .rgba, .depth = 16, .w = 1, .h = 1, .samples = &.{ 1, 2, 3, 4 } });
+    defer testing.allocator.free(bytes);
+    // The header said the largest image PNG allows.
+    std.mem.writeInt(u32, bytes[16..20], (1 << 31) - 1, .big);
+    std.mem.writeInt(u32, bytes[20..24], (1 << 31) - 1, .big);
+    std.mem.writeInt(u32, bytes[29..33], std.hash.Crc32.hash(bytes[12..29]), .big);
+    try testing.expectError(error.TooLarge, decode(testing.allocator, bytes, .{ .max_pixels = std.math.maxInt(u64) }));
 }

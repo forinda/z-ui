@@ -227,12 +227,22 @@ pub fn beginTable(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     for (columns, 0..) |col, k| {
         const i = f.interaction(edgeId(id, k, 0));
         const grab = try f.state(Grab, edgeId(id, k, 2));
-        if (i.pressed) grab.* = .{ .x = i.pressed_at.x, .w = places[k].w, .held = true };
-        if (i.active or grab.held) if (f.pointer) |p| {
-            const w = std.math.clamp(grab.w + p.x - grab.x, col.min * f.scale, @max(col.min, col.max) * f.scale);
+        if (i.pressed) {
+            grab.* = .{ .x = i.pressed_at.x, .w = places[k].w, .held = true };
+            // The growing columns before it keep their widths: else they
+            // would give up what it takes, and its edge wouldn't move.
+            for (columns[0..k], places[0..k], dragged[0..k]) |c, p, d| if (c.width == .grow and d.* == null) {
+                d.* = p.w / f.scale;
+            };
+        }
+        // Let go: where the release was (motion after it doesn't count).
+        const now: ?f32 = if (f.pointer) |p| p.x else null;
+        const at: ?f32 = if (i.active) now else if (grab.held) released(f.events) orelse now else null;
+        if (at) |px| {
+            const w = std.math.clamp(grab.w + px - grab.x, col.min * f.scale, @max(col.min, col.max) * f.scale);
             dragged[k].* = w / f.scale;
             result.resized = k;
-        };
+        }
         if (!i.active) grab.held = false;
     }
     if (result.resized != null) places = try solve(f, columns, dragged, rect.w);
@@ -297,6 +307,12 @@ fn edgeId(table: Id, k: usize, part: u64) Id {
 fn edgeHot(f: *const Ui.Frame, table: Id, k: usize) bool {
     const i = f.interaction(edgeId(table, k, 0));
     return i.hovered or i.active;
+}
+
+/// Where the left button came up in `events`, if it did (x).
+fn released(events: []const @import("../platform/event.zig").Event) ?f32 {
+    for (events) |e| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) return e.pointer_button.x;
+    return null;
 }
 
 /// `r` cut to `within`'s left and right edges.
@@ -556,4 +572,40 @@ test "a resize whose last motion and release come in one batch lands where it wa
     x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge + 90, .y = y } }); // let go: no more
     try x.frame();
     try testing.expectEqual(120, x.header("Size").w);
+}
+
+test "a resize let go then followed by motion in one batch lands where it was let go" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    const size = x.header("Size");
+    const edge = size.x + size.w - 1;
+    const y = size.y + size.h / 2;
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge, .y = y } });
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = edge, .y = y } });
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = edge + 40, .y = y } });
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge + 90, .y = y } });
+    try x.frame();
+    try testing.expectEqual(size.w + 40, x.header("Size").w);
+}
+
+test "a dragged edge follows the pointer, a growing column before it left as it was" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    const size = x.header("Size");
+    const edge = size.x + size.w - 1;
+    const y = size.y + size.h / 2;
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge, .y = y } });
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = edge, .y = y } });
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge + 40, .y = y } });
+    try x.frame();
+    const now = x.header("Size");
+    try testing.expectEqual(size.x + size.w + 40, now.x + now.w);
 }

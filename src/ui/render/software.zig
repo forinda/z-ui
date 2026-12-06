@@ -495,8 +495,15 @@ fn cornersOnly(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip
     }
     const fill = struct {
         fn f(v: *Bitmap, c: Clip, ax: i32, ay: i32, bx: i32, by: i32, col: Color) void {
-            if (bx <= ax or by <= ay) return;
-            fillAligned(v, c, .{ .x = @floatFromInt(ax), .y = @floatFromInt(ay), .w = @floatFromInt(bx - ax), .h = @floatFromInt(by - ay) }, col);
+            // Cut to the clip while whole: far off the canvas, an f32
+            // can't hold every edge exactly (the band would overlap a
+            // corner).
+            const lx = @max(ax, c.x0);
+            const ly = @max(ay, c.y0);
+            const hx = @min(bx, c.x1);
+            const hy = @min(by, c.y1);
+            if (hx <= lx or hy <= ly) return;
+            fillAligned(v, c, .{ .x = @floatFromInt(lx), .y = @floatFromInt(ly), .w = @floatFromInt(hx - lx), .h = @floatFromInt(hy - ly) }, col);
         }
     }.f;
     if (width != null) {
@@ -1299,4 +1306,12 @@ test "a huge rounded rect far off the canvas, its radii past i32, draws nothing 
         .{ .border = .{ .rect = huge, .color = white, .radius = .all(3e9), .width = 2 } },
     });
     for (px) |p| try testing.expect(p != 0xffffffff);
+}
+
+test "a rounded rect reaching from far off the canvas: its straight band stops at the corner" {
+    const tint = Color.hexa(0xffffff80);
+    const far = try draw64(&.{.{ .rect = .{ .rect = .{ .x = -33554432, .y = 0, .w = 33554432 + 64, .h = 64 }, .color = tint, .radius = .all(1) } }});
+    const near = try draw64(&.{.{ .rect = .{ .rect = .{ .x = -64, .y = 0, .w = 128, .h = 64 }, .color = tint, .radius = .all(1) } }});
+    try testing.expectEqual(near[63], far[63]);
+    try testing.expectEqual(near[62], far[62]);
 }

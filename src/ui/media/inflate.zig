@@ -502,9 +502,11 @@ test "mutated streams, many times over: an error or bytes, never a crash" {
     }
 }
 
-test "many empty fixed blocks cost little: the fixed codes aren't rebuilt per block" {
+test "many empty fixed blocks decode to nothing" {
     // 100,000 empty fixed blocks (3 header bits and the 7-bit end code
-    // each: 10 bits), then a final one. Slow, it was a CPU bomb.
+    // each: 10 bits), then a final one. It was a CPU bomb while the
+    // fixed codes were built per block; they're built at compile time
+    // now (`fixed_codes`), so no time is measured here.
     const blocks = 100_000;
     const bytes = try testing.allocator.alloc(u8, (blocks + 1) * 10 / 8 + 2);
     defer testing.allocator.free(bytes);
@@ -515,9 +517,7 @@ test "many empty fixed blocks cost little: the fixed codes aren't rebuilt per bl
         if (k == blocks) bytes[bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
         bytes[(bit + 1) / 8] |= @as(u8, 1) << @intCast((bit + 1) % 8);
     }
-    const start: std.Io.Timestamp = .now(testing.io, .awake);
     const out = try inflate(testing.allocator, bytes, 10);
     defer testing.allocator.free(out);
     try testing.expectEqual(0, out.len);
-    try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 500 * std.time.ns_per_ms);
 }
