@@ -29,10 +29,10 @@
 //!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/textbox/ (a textbox,
 //! multiline).
-// ponytail: wraps the whole text every frame (shaping is cached per
-// text, so only an edit reshapes): fine for messages and notes, not
-// megabytes (swala's rope); a layout kept across frames when an app
-// needs more. Arrows move in logical order, as the text field's. No
+// ponytail: lays out every paragraph every frame, each shaped and
+// wrapped once and then cached (an edit reshapes its paragraph): fine
+// for notes and pages of text, not megabytes (swala's rope); lines in
+// view only when an app needs more. Arrows move in logical order, as the text field's. No
 // double-click word selection or Shift+click.
 
 const std = @import("std");
@@ -43,6 +43,7 @@ const Event = @import("../platform/event.zig").Event;
 const Interaction = @import("../core/input.zig").Interaction;
 const Scroll = @import("../core/scroll.zig").Scroll;
 const measure = @import("../text/measure.zig");
+const Face = measure.Face;
 const text_run = @import("../text/run.zig");
 const wrap = @import("../text/wrap.zig");
 const bidi = @import("../text/bidi.zig");
@@ -171,36 +172,69 @@ const Layout = struct {
     }
 };
 
-/// The text's lines at `width`, in the body text size.
+/// The text's lines at `width`, in the body text size. Each paragraph
+/// is shaped on its own (cached by its text), so an edit reshapes only
+/// the paragraph it's in.
 fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout {
     const size = f.theme.text.body * f.scale;
-    const m = measure.lineMetricsFor(f.faces, text, size);
+    var lines: std.ArrayList(Line) = .empty;
+    // The faces the text's glyphs come from, for the line height.
+    var used: std.ArrayList(u16) = .empty;
+    var last_font: ?u16 = null;
+    var start: usize = 0;
+    while (true) {
+        const nl = std.mem.indexOfScalarPos(u8, text, start, '\n');
+        // CRLF ends a paragraph as LF does (text the app set may have it).
+        const end = if (nl) |i| (if (i > start and text[i - 1] == '\r') i - 1 else i) else text.len;
+        const para = text[start..end];
+        const dir = bidi.paragraphDirection(para);
+        const pr = try f.textRun(f.faces, para, size, dir);
+        for (pr.glyphs) |g| if (g.font != last_font) {
+            last_font = g.font;
+            if (std.mem.indexOfScalar(u16, used.items, g.font) == null) try used.append(f.arena, g.font);
+        };
+        const kept = try f.wrapped(pr, width);
+        const wrapped: []const wrap.Line = if (kept.len == 0) &.{.{ .start = 0, .end = 0, .width = 0 }} else kept;
+        for (wrapped, 0..) |w, k| {
+            const last = k + 1 == wrapped.len;
+            // A line's run is its own text: the paragraph's, when it's
+            // all one line.
+            const r = if (w.start == 0 and w.end == para.len) pr else try f.textRun(f.faces, para[w.start..w.end], size, dir);
+            try lines.append(f.arena, .{
+                .start = start + w.start,
+                .end = start + w.end,
+                .soft = !last,
+                .x = if (dir == .rtl) width - r.width else 0,
+                .y = 0,
+                .width = w.width,
+                .run = r,
+            });
+        }
+        start = (nl orelse break) + 1;
+    }
+    const m = metricsOf(f.faces, used.items, size);
     const line_h = @max(1, @ceil(m.height));
     const glyph_h = @ceil(m.ascent + m.descent);
     const glyph_top = @round((line_h - glyph_h) / 2);
-    var wrapped: std.ArrayList(wrap.Line) = .empty;
-    try wrap.wrap(f.arena, try f.textRun(f.faces, text, size, null), text, width, &wrapped);
-    const lines = try f.arena.alloc(Line, wrapped.items.len);
-    // Each paragraph's direction, found once at its first line.
-    var dir: bidi.Direction = .ltr;
-    var para_starts = true;
-    for (wrapped.items, lines, 0..) |w, *ln, k| {
-        const nl = w.end > w.start and text[w.end - 1] == '\n';
-        const end = if (nl) w.end - 1 else w.end;
-        if (para_starts) dir = bidi.paragraphDirection(text[w.start..]);
-        para_starts = nl;
-        const r = try f.textRun(f.faces, text[w.start..end], size, dir);
-        ln.* = .{
-            .start = w.start,
-            .end = end,
-            .soft = !nl and k + 1 < wrapped.items.len,
-            .x = if (dir == .rtl) width - r.width else 0,
-            .y = line_h * @as(f32, @floatFromInt(k)),
-            .width = w.width,
-            .run = r,
-        };
+    for (lines.items, 0..) |*ln, k| ln.y = line_h * @as(f32, @floatFromInt(k));
+    return .{ .lines = lines.items, .line_h = line_h, .glyph_top = glyph_top, .baseline = glyph_top + @round(m.ascent), .glyph_h = glyph_h };
+}
+
+/// Line metrics of the primary face and every other face in `used` (by
+/// `Face.id`): what `measure.lineMetricsFor` finds by scanning the
+/// text, read off its shaped glyphs instead.
+fn metricsOf(faces: []const Face, used: []const u16, size: f32) measure.LineMetrics {
+    var m = measure.lineMetrics(faces[0].font, size);
+    var gap = m.height - m.ascent - m.descent;
+    for (faces[1..]) |face| {
+        if (std.mem.indexOfScalar(u16, used, face.id) == null or face.font == faces[0].font) continue;
+        const o = measure.lineMetrics(face.font, size);
+        m.ascent = @max(m.ascent, o.ascent);
+        m.descent = @max(m.descent, o.descent);
+        gap = @max(gap, o.height - o.ascent - o.descent);
     }
-    return .{ .lines = lines, .line_h = line_h, .glyph_top = glyph_top, .baseline = glyph_top + @round(m.ascent), .glyph_h = glyph_h };
+    m.height = m.ascent + m.descent + gap;
+    return m;
 }
 
 /// Where the text goes in `rect`: inside the padding, left of the
@@ -548,6 +582,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
+const Font = @import("../font/Font.zig");
 const Key = @import("../platform/key.zig").Key;
 const Mods = @import("../platform/key.zig").Mods;
 
@@ -656,6 +691,36 @@ test "long lines wrap at the area's width, between words" {
     for (l.lines) |line| try testing.expect(line.width <= innerOf(&a.f, box).w);
     // Lines follow each other, each a line height lower.
     try testing.expectEqual(l.line_h, l.lines[1].y - l.lines[0].y);
+}
+
+test "typing reshapes only the paragraph typed in, not the whole text" {
+    var a: Area = undefined;
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    for (0..40) |k| try long.print(testing.allocator, "line {d}\n", .{k});
+    try a.init(long.items);
+    defer a.deinit();
+    try a.typed("x"); // a first frame shapes all
+    const before = a.t.ui.runs.misses;
+    try a.typed("y");
+    // The paragraph typed in, its one line shaped with it: not the
+    // whole text again.
+    try testing.expectEqual(1, a.t.ui.runs.misses - before);
+}
+
+test "a paragraph wraps with the lines around it in place, empty ones included" {
+    var a: Area = undefined;
+    try a.init("one\n\nthe quick brown fox jumps over the lazy dog and keeps running far away\nend\n");
+    defer a.deinit();
+    const l = try a.lines();
+    try testing.expect(l.lines.len > 5);
+    try testing.expectEqualStrings("one", a.text.items[l.lines[0].start..l.lines[0].end]);
+    try testing.expectEqual(l.lines[1].start, l.lines[1].end); // the empty paragraph
+    try testing.expect(!l.lines[0].soft and !l.lines[1].soft and l.lines[2].soft);
+    const last = l.lines[l.lines.len - 1];
+    try testing.expectEqual(a.text.items.len, last.start); // after the final newline
+    try testing.expectEqualStrings("end", a.text.items[l.lines[l.lines.len - 2].start..l.lines[l.lines.len - 2].end]);
+    for (l.lines, 0..) |ln, k| try testing.expectEqual(l.line_h * @as(f32, @floatFromInt(k)), ln.y);
 }
 
 test "Up and Down keep the column the caret had, across shorter lines" {
@@ -901,4 +966,27 @@ test "an edit that runs out of memory leaves the text and its history as they we
     try testing.expectError(error.OutOfMemory, ed.insert("cdefgh"));
     try testing.expectEqualStrings("ab", a.text.items);
     try testing.expectEqual(0, a.history.edits.items.len);
+}
+
+test "CRLF ends a paragraph as LF does: no empty line between" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    const l = try layout(&f, "A\r\nB", 1000);
+    try testing.expectEqual(2, l.lines.len);
+    try testing.expectEqual(1, l.lines[0].end);
+    try testing.expectEqual(3, l.lines[1].start);
+    try f.end();
+}
+
+test "line metrics count the faces used, by their whole id" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const faces = [_]Face{ .{ .font = &sans, .id = 0 }, .{ .font = &mono, .id = 64 } };
+    const m = metricsOf(&faces, &.{0}, 20);
+    const own = measure.lineMetrics(&sans, 20);
+    try testing.expectEqual(own.ascent, m.ascent);
+    try testing.expectEqual(own.descent, m.descent);
+    try testing.expect(measure.lineMetrics(&mono, 20).ascent != own.ascent or measure.lineMetrics(&mono, 20).descent != own.descent);
 }

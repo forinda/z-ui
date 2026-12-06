@@ -47,11 +47,39 @@ pub const Options = struct {
     row_h: ?f32 = null,
     /// Right and Left open and close rows (`Result.expand`, `.collapse`).
     tree: bool = false,
+    /// Where a range of rows starts: with one, Shift+click and Shift with
+    /// the keys select the rows from it to the selected one; a click or
+    /// key without Shift moves it to the selection. Null: one row.
+    anchor: ?*usize = null,
+    /// How wide the rows are, in logical pixels; wider than the list,
+    /// they scroll sideways. Null: as wide as the list.
+    content_w: ?f32 = null,
+    /// Room left at the top for a header the caller draws (a table's),
+    /// in logical pixels: rows start below it.
+    header_h: f32 = 0,
+    /// Described as a `grid` of `row`s (a table), not a `list`.
+    grid: bool = false,
+    /// Rows are dragged to new places (`Result.moved`; the caller moves
+    /// them): a row held and moved drags, a line shows where it lands.
+    /// The drag holds the row by its index: keep the rows' order (and
+    /// count) as it is while a drag is on (`Frame.dragged`), or `moved`
+    /// may name another row.
+    reorder: bool = false,
 };
+
+/// A row dragged to a new place: `from` is its index now, `to` its
+/// index once moved (the rows between shift by one).
+pub const Move = struct { from: usize, to: usize };
+
+/// The drag kind of a list's rows: only lists take it, each its own.
+const row_kind = "zui/list-row";
+
+/// What a row drag carries: which list, which row.
+const RowDrag = extern struct { list: u64, row: u64 };
 
 /// What happened to the list this frame.
 pub const Result = struct {
-    /// The selection moved.
+    /// The selection moved (or, with an anchor, its range changed).
     changed: bool = false,
     /// Enter on the selected row.
     activated: ?usize = null,
@@ -65,6 +93,8 @@ pub const Result = struct {
     collapse: ?usize = null,
     /// Tree: a row's arrow was pressed.
     toggle: ?usize = null,
+    /// Reorder: a row was dropped in a new place.
+    moved: ?Move = null,
 };
 
 /// A row being built.
@@ -122,6 +152,12 @@ pub const List = struct {
     rect: Rect,
     count: usize,
     selected: usize,
+    grid: bool,
+    /// How wide each row is (pixels).
+    row_w: f32,
+    /// The rows selected: from `low` to `high`, both in.
+    low: usize,
+    high: usize,
     row_h: f32,
     scroll: Scroll,
     bounds: Scroll.Bounds,
@@ -137,6 +173,8 @@ pub const List = struct {
     press: ?struct { row: usize, x: f32 } = null,
     /// A row's node is open in the semantic tree.
     in_row: bool = false,
+    /// Reorder: the gap (0 to `count`) a dragged row would land in.
+    gap: ?usize = null,
     result: Result = .{},
 
     /// The next row in view, drawn selected or hovered; null after the last.
@@ -149,15 +187,15 @@ pub const List = struct {
         if (l.at >= l.last) return null;
         const k = l.at;
         l.at += 1;
-        const rect: Rect = .{ .x = l.rect.x, .y = l.top(k), .w = l.rect.w, .h = l.row_h };
-        const selected = k == l.selected;
+        const rect: Rect = .{ .x = l.rect.x - @as(f32, @floatCast(l.scroll.x)), .y = l.top(k), .w = l.row_w, .h = l.row_h };
+        const selected = k >= l.low and k <= l.high;
         const c = f.theme.colors;
         if (selected) {
             try f.add(.{ .rect = .{ .rect = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
         } else if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
             try f.add(.{ .rect = .{ .rect = rect, .color = c.control } });
         };
-        try f.beginNode(.{ .role = .list_item, .bounds = rect, .checked = selected });
+        try f.beginNode(.{ .role = if (l.grid) .row else .list_item, .bounds = rect, .checked = selected });
         l.in_row = true;
         return .{ .list = l, .index = k, .rect = rect, .selected = selected };
     }
@@ -177,6 +215,11 @@ pub const List = struct {
             f.endNode();
             l.in_row = false;
         }
+        if (l.gap) |g| {
+            const y = if (g < l.count) l.top(g) else l.top(l.count - 1) + l.row_h;
+            const thick = @max(2, @round(2 * f.scale));
+            try f.add(.{ .rect = .{ .rect = .{ .x = l.rect.x, .y = @round(y - thick / 2), .w = l.rect.w, .h = thick }, .color = f.theme.colors.accent } });
+        }
         if (l.focused and l.count > 0) {
             const y = l.top(l.selected);
             const in = @round(2 * f.scale);
@@ -194,17 +237,22 @@ pub const List = struct {
 /// row's index (pulled back inside the list). Takes the keys and clicks
 /// of this frame: the rows `next` gives already show their effect.
 pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in: Rect, count: usize, selected: *usize, opts: Options) Store.Error!List {
-    const rect: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
+    const whole: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
+    // The rows' part: below the header, if any.
+    const header = @min(whole.h, @max(0, @round(opts.header_h * f.scale)));
+    const rect: Rect = .{ .x = whole.x, .y = whole.y + header, .w = whole.w, .h = whole.h - header };
+    const row_w = if (opts.content_w) |w| @max(rect.w, @round(w * f.scale)) else rect.w;
     const id = f.id(src, opts.key);
     const scroll_id = Id.of(id, @src(), 0);
     const row_h = @max(1, if (opts.row_h) |h| @round(h * f.scale) else common.controlHeight(f));
     const old = selected.*;
+    const old_anchor = if (opts.anchor) |a| a.* else 0;
     selected.* = @min(selected.*, count -| 1);
     var scroll = (try f.state(Scroll, scroll_id)).*;
     const bounds: Scroll.Bounds = .{
         .hit = rect,
         .view = rect,
-        .content_w = rect.w,
+        .content_w = row_w,
         .content_h = @as(f64, @floatFromInt(count)) * row_h,
         .step = 3 * row_h,
         .bar = @round(10 * f.scale),
@@ -226,6 +274,9 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
             selected.* = k;
             press = .{ .row = k, .x = i.pressed_at.x };
             result.pressed = k;
+            if (opts.anchor) |a| if (!pressShift(f)) {
+                a.* = k;
+            };
         }
     }
     const page: usize = @max(1, @as(usize, @intFromFloat(@floor(rect.h / row_h))));
@@ -253,6 +304,15 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
             else => continue,
         }
         moved = true;
+        // A move without Shift starts the range over; Enter and the
+        // tree's keys leave it.
+        const moves = switch (e.key.key) {
+            .enter, .right, .left => false,
+            else => true,
+        };
+        if (opts.anchor) |a| if (moves and !m.shift) {
+            a.* = selected.*;
+        };
     };
     // Keys move the view to the selection; a press is on a row in view.
     if (moved) {
@@ -261,8 +321,48 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         if (y + row_h > scroll.y + rect.h) scroll.y = y + row_h - rect.h;
         scroll.y = std.math.clamp(scroll.y, 0, @max(0, bounds.content_h - rect.h));
     }
+    // Reorder: the row pressed drags (kept from the press: keys may move
+    // the selection before the drag begins); the list takes its own
+    // rows' drags, between two rows.
+    var gap: ?usize = null;
+    if (opts.reorder and count > 0) {
+        const held_row = try f.state(?usize, Id.of(id, @src(), 2));
+        if (press) |p| held_row.* = p.row;
+        const row = @min(held_row.* orelse selected.*, count - 1);
+        const mine: RowDrag = .{ .list = @backingInt(id), .row = row };
+        // Only a press on a row arms a drag (not one below the last).
+        var held = i;
+        if (press == null) held.pressed = false;
+        _ = try f.dragSource(id, held, .{ .kind = row_kind, .data = std.mem.asBytes(&mine) });
+        // Another list's rows aren't taken: not even shown as taken.
+        const ours = if (f.dragged()) |p| p.data.len == @sizeOf(RowDrag) and std.mem.eql(u8, p.kind, row_kind) and std.mem.bytesToValue(RowDrag, p.data).list == @backingInt(id) else false;
+        if (ours) if (f.dropTarget(rect, &.{row_kind})) |d| {
+            const r = std.mem.bytesToValue(RowDrag, d.payload.data);
+            if (r.row < count) {
+                const g = index(@round((@as(f64, d.at.y - rect.y) + scroll.y) / row_h), count);
+                gap = g;
+                if (d.dropped) {
+                    gap = null;
+                    const from: usize = @intCast(r.row);
+                    const to = if (g > from) g - 1 else g;
+                    if (to != from) {
+                        result.moved = .{ .from = from, .to = to };
+                        selected.* = to;
+                        if (opts.anchor) |a| a.* = to;
+                    }
+                }
+            }
+        };
+    }
     result.changed = selected.* != old;
+    if (opts.anchor) |a| if (@min(a.*, count -| 1) != old_anchor) {
+        result.changed = true;
+    };
     seen.* = selected.*;
+    const anchor = if (opts.anchor) |a| blk: {
+        a.* = @min(a.*, count -| 1);
+        break :blk a.*;
+    } else selected.*;
 
     // ponytail: past 2^53 / row_h rows an f64 offset can't name every
     // row; scrolling there moves in steps of several rows.
@@ -270,7 +370,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const offset: f32 = @floatCast(scroll.y - @as(f64, @floatFromInt(first)) * row_h);
     const in_view: usize = @intFromFloat(@ceil((rect.h + @max(0, offset)) / row_h));
     const last = first + @min(in_view, count - first);
-    try f.beginNode(.{ .id = id, .role = .list, .label = opts.label, .bounds = rect });
+    try f.beginNode(.{ .id = id, .role = if (opts.grid) .grid else .list, .label = opts.label, .bounds = whole });
     try f.add(.{ .push_clip = rect });
     return .{
         .f = f,
@@ -279,6 +379,10 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         .rect = rect,
         .count = count,
         .selected = selected.*,
+        .grid = opts.grid,
+        .row_w = row_w,
+        .low = @min(anchor, selected.*),
+        .high = @max(anchor, selected.*),
         .row_h = row_h,
         .scroll = scroll,
         .bounds = bounds,
@@ -289,8 +393,18 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         .at = first,
         .last = last,
         .press = press,
+        .gap = gap,
         .result = result,
     };
+}
+
+/// Whether Shift was held for this frame's left press.
+fn pressShift(f: *const Ui.Frame) bool {
+    var shift = false;
+    for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed and e.pointer_button.button == .left) {
+        shift = e.pointer_button.mods.shift;
+    };
+    return shift;
 }
 
 /// A row index from an f64, at most `count` (none, NaN and below 0: 0).
@@ -563,4 +677,160 @@ test "a selection pulled back because the list emptied is a change" {
     try testing.expectEqual(0, x.sel);
     try testing.expect(x.result.changed);
     try testing.expectEqual(null, x.result.activated);
+}
+
+test "with an anchor, Shift+click and Shift+arrows select a range; a plain move starts over" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var anchor: usize = 0;
+    var picked: std.ArrayList(usize) = .empty;
+    defer picked.deinit(testing.allocator);
+    const B = struct {
+        fn build(f: *Ui.Frame, s: *usize, a: *usize, out: *std.ArrayList(usize)) !void {
+            out.clearRetainingCapacity();
+            var l = try beginList(f, @src(), view, 10, s, .{ .row_h = test_row_h, .anchor = a });
+            while (try l.next()) |row| if (row.selected) try out.append(testing.allocator, row.index);
+            _ = try l.end();
+            try f.end();
+        }
+    };
+    var f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    t_ui.click(&t.ui, 50, 25); // row 1
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 65, .mods = .{ .shift = true } } }); // row 3
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 65, .mods = .{ .shift = true } } });
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    try testing.expectEqualSlices(usize, &.{ 1, 2, 3 }, picked.items);
+    try testing.expectEqual(1, anchor);
+    try testing.expectEqual(3, sel);
+    t_ui.keyWith(&t.ui, .down, .{ .shift = true });
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    try testing.expectEqualSlices(usize, &.{ 1, 2, 3, 4 }, picked.items);
+    t_ui.keyWith(&t.ui, .up, .{ .shift = true });
+    t_ui.keyWith(&t.ui, .up, .{ .shift = true });
+    t_ui.keyWith(&t.ui, .up, .{ .shift = true });
+    t_ui.keyWith(&t.ui, .up, .{ .shift = true }); // past the anchor: the range turns over
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    try testing.expectEqualSlices(usize, &.{ 0, 1 }, picked.items);
+    t_ui.key(&t.ui, .down);
+    f = try t.frame(200, 100, 1);
+    try B.build(&f, &sel, &anchor, &picked);
+    try testing.expectEqualSlices(usize, &.{1}, picked.items);
+    try testing.expectEqual(1, anchor);
+}
+
+test "reorder: a row dragged between two others says where it moves; a gap line shows where" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame(10, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 25 } }); // row 1
+    try x.frame(10, .{ .reorder = true });
+    try testing.expectEqual(1, x.sel);
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 78 } }); // near the gap above row 4
+    var f = try x.t.frame(200, 100, 1);
+    x.result = try build(&f, 10, &x.sel, .{ .reorder = true }, &x.built);
+    try testing.expect(f.dragged() != null);
+    var line_y: ?f32 = null;
+    for (f.list.commands.items) |c| if (c == .rect and c.rect.rect.h <= 2 and c.rect.rect.w == view.w) {
+        line_y = c.rect.rect.y;
+    };
+    try f.end();
+    try testing.expect(line_y != null and @abs(line_y.? - 80) <= 2);
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 78 } });
+    try x.frame(10, .{ .reorder = true });
+    try testing.expectEqual(@as(?Move, .{ .from = 1, .to = 3 }), x.result.moved);
+    try testing.expectEqual(3, x.sel); // the selection follows the row
+    // Dropped where it was: no move.
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 65 } }); // row 3
+    try x.frame(10, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 75 } });
+    try x.frame(10, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 75 } });
+    try x.frame(10, .{ .reorder = true });
+    try testing.expectEqual(null, x.result.moved);
+}
+
+test "reorder: a press below the last row drags nothing" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame(3, .{ .reorder = true }); // rows 0..2 at y 0..60; row 0 selected
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 90 } }); // empty
+    try x.frame(3, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 40 } });
+    var f = try x.t.frame(200, 100, 1);
+    x.result = try build(&f, 3, &x.sel, .{ .reorder = true }, &x.built);
+    try testing.expectEqual(null, f.dragged());
+    try f.end();
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 40 } });
+    try x.frame(3, .{ .reorder = true });
+    try testing.expectEqual(null, x.result.moved);
+}
+
+test "reorder: the row pressed drags, though keys moved the selection before the drag began" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame(10, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 25 } }); // row 1
+    try x.frame(10, .{ .reorder = true });
+    t_ui.key(&x.t.ui, .down); // selection: row 2
+    try x.frame(10, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 78 } });
+    try x.frame(10, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 78 } });
+    try x.frame(10, .{ .reorder = true });
+    try testing.expectEqual(@as(?Move, .{ .from = 1, .to = 3 }), x.result.moved);
+}
+
+test "reorder: another list's row over this one isn't taken (the cursor says no)" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sa: usize = 0;
+    var sb: usize = 0;
+    const Two = struct {
+        fn build(f: *Ui.Frame, a: *usize, b: *usize) !void {
+            var la = try beginList(f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 100 }, 5, a, .{ .row_h = test_row_h, .reorder = true, .key = 1 });
+            while (try la.next()) |_| {}
+            _ = try la.end();
+            var lb = try beginList(f, @src(), .{ .x = 100, .y = 0, .w = 100, .h = 100 }, 5, b, .{ .row_h = test_row_h, .reorder = true, .key = 2 });
+            while (try lb.next()) |_| {}
+            _ = try lb.end();
+        }
+    };
+    var f = try t.frame(200, 100, 1);
+    try Two.build(&f, &sa, &sb);
+    try f.end();
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 25 } });
+    f = try t.frame(200, 100, 1);
+    try Two.build(&f, &sa, &sb);
+    try f.end();
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 150, .y = 25 } });
+    f = try t.frame(200, 100, 1);
+    try Two.build(&f, &sa, &sb);
+    try f.end();
+    try testing.expect(f.dragged() != null);
+    try testing.expectEqual(.no_drop, f.cursor);
+}
+
+test "reorder: the gap after the last row of the longest list a usize counts" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    const n = std.math.maxInt(usize);
+    x.sel = n - 1;
+    try x.frame(n, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 5 } });
+    try x.frame(n, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 40 } });
+    try x.frame(n, .{ .reorder = true });
 }

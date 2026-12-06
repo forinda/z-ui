@@ -31,6 +31,7 @@
 // right-to-left text sit after their base as in left-to-right text.
 
 const std = @import("std");
+const wrap = @import("wrap.zig");
 const DrawList = @import("../render/DrawList.zig");
 const Color = @import("../render/color.zig").Color;
 const measure = @import("measure.zig");
@@ -271,12 +272,16 @@ pub const Cache = struct {
     /// debug log and `stats`.
     hits: u64 = 0,
     misses: u64 = 0,
+    /// Runs wrapped (`wrapped` not answered from the cache).
+    wraps: u64 = 0,
     /// Runs dropped since the table was last rebuilt (`hash_map.compact`).
     removed: usize = 0,
 
     /// `faces`: a hash of the faces (ids, ligatures) and the direction.
     const Key = struct { text: []const u8, size: u32, faces: u64 };
-    const Entry = struct { text: []u8, run: Run, used: bool };
+    /// A cached run, its text, and its lines at the width last asked for
+    /// (`wrapped`).
+    const Entry = struct { text: []u8, run: Run, used: bool, lines: []wrap.Line = &.{}, lines_width: f32 = -1 };
 
     const KeyContext = struct {
         /// Hashes a cache key.
@@ -305,6 +310,7 @@ pub const Cache = struct {
     }
 
     fn free(c: *Cache, e: *Entry) void {
+        c.gpa.free(e.lines);
         c.gpa.free(e.run.glyphs);
         c.gpa.free(e.text);
         c.gpa.destroy(e);
@@ -339,6 +345,25 @@ pub const Cache = struct {
         slot.value_ptr.* = e;
         c.misses += 1;
         return &e.run;
+    }
+
+    /// `run`'s lines no wider than `width` (`wrap.wrap`), kept with it:
+    /// wrapped again only when the width changes. `run` must come from
+    /// this cache (`get`). The lines are valid until the run is dropped
+    /// (`beginFrame`) or wrapped at another width: one width is kept per
+    /// text, so copy them before wrapping the same text twice.
+    pub fn wrapped(c: *Cache, run: *const Run, width: f32) error{OutOfMemory}![]const wrap.Line {
+        const e: *Entry = @alignCast(@fieldParentPtr("run", @constCast(run)));
+        if (e.lines_width == width) return e.lines;
+        var lines: std.ArrayList(wrap.Line) = .empty;
+        defer lines.deinit(c.gpa);
+        try wrap.wrap(c.gpa, run, e.text, width, &lines);
+        const kept = try lines.toOwnedSlice(c.gpa);
+        c.gpa.free(e.lines);
+        e.lines = kept;
+        e.lines_width = width;
+        c.wraps += 1;
+        return kept;
     }
 
     /// Starts a frame: drops the runs the last frame didn't ask for, and
@@ -533,6 +558,27 @@ test "code ligatures: JetBrains Mono's arrow keeps a glyph per character; off wh
     defer testing.allocator.free(plain.glyphs);
     try testing.expectEqual(mono.glyphIndex('-'), plain.glyphs[0].glyph);
     try testing.expectEqual(mono.glyphIndex('>'), plain.glyphs[1].glyph);
+}
+
+test "the cache keeps a run's lines at a width: wrapped once until the width changes" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    var c: Cache = .init(testing.allocator);
+    defer c.deinit();
+    const r = try c.get(&faces, "AB CA BC", 10, null);
+    const lines = try c.wrapped(r, 12);
+    try testing.expect(lines.len > 1);
+    try testing.expectEqual(1, c.wraps);
+    try testing.expectEqual(lines.ptr, (try c.wrapped(r, 12)).ptr); // kept
+    try testing.expectEqual(1, c.wraps);
+    const wide = try c.wrapped(r, 1000);
+    try testing.expectEqual(1, wide.len);
+    try testing.expectEqual(2, c.wraps);
+    c.beginFrame(); // still used: kept, lines and all
+    try testing.expectEqual(1, (try c.wrapped(try c.get(&faces, "AB CA BC", 10, null), 1000)).len);
+    try testing.expectEqual(2, c.wraps);
 }
 
 test "the cache keeps runs with and without ligatures apart" {

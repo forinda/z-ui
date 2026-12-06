@@ -519,6 +519,24 @@ pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
     return w.clipboard.paste(&w.conn, gpa, now());
 }
 
+/// Tells the app dragging over the window whether its drop would be
+/// taken, and as what kind (`text/uri-list` or `text/plain`); null for
+/// not here. Sent only when it changes.
+pub fn acceptDrag(w: *Window, kind: ?[]const u8) Error!void {
+    return w.clipboard.acceptDrag(&w.conn, kind);
+}
+
+/// The oldest drop on the window by another app the app hasn't taken
+/// (`takeDrop`), once its `drop` event came.
+pub fn dropData(w: *const Window) ?event.Dropped {
+    return w.clipboard.dropData();
+}
+
+/// Forgets the oldest drop: the app has it.
+pub fn takeDrop(w: *Window) void {
+    w.clipboard.takeDrop();
+}
+
 /// Says which environment variables pick the Compose file
 /// (`XCOMPOSEFILE`, `HOME`, `LC_ALL`, `LC_CTYPE`, `LANG`); the strings
 /// must outlive the window. Without it, the en_US one is read.
@@ -875,7 +893,7 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const code = try r.uint();
             const pressed = (try r.uint()) == 1;
             if (pressed) w.input_serial = serial;
-            w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale, .time = time } });
+            w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale, .time = time, .mods = w.keys.currentMods() } });
         },
         op.pointer_axis => {
             _ = try r.uint(); // time
@@ -958,11 +976,11 @@ pub fn canDraw(w: *const Window) bool {
 /// animation) as the timeout.
 /// Also wakes for `watch_fd` and `wake_fd`.
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
-    var fds: [3 + 1 + data_device.max_writes]linux.pollfd = undefined;
+    var fds: [3 + data_device.poll_len]linux.pollfd = undefined;
     fds[0] = .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 };
     fds[1] = .{ .fd = w.watch_fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
     fds[2] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
-    fds[3..].* = w.clipboard.pollFds(); // pastes being read and written
+    fds[3..].* = w.clipboard.pollFds(); // pastes and drops being read, pastes written
     // A held key's next repeat, or a paste's source given up on, cuts
     // the wait short.
     var timeout: i32 = timeout_ms orelse -1;
@@ -1239,7 +1257,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.configure_uncommitted = true;
         w.configured = true;
         w.noteSize();
-    } else if (try w.clipboard.handle(&w.conn, obj, opcode, &r)) {
+    } else if (try w.clipboard.handle(&w.conn, obj, opcode, &r, &w.events, @as(f32, @floatFromInt(w.scale120)) / 120, now())) {
         // a clipboard object's event: handled
     } else if (try w.text_input.handle(&w.conn, w.keys.gpa, obj, opcode, &r, &w.events)) {
         // the input method's: handled
@@ -1329,6 +1347,9 @@ const Fake = struct {
     text_input_id: u32 = 0,
     /// What a paste from another client gives (wl_data_offer.receive).
     paste_text: []const u8 = "",
+    /// Keep a receive's fd instead of writing it (a slow source).
+    hold_receive: bool = false,
+    held_fd: linux.fd_t = -1,
     data_device_manager: u32 = 0,
     data_device_id: u32 = 0,
     /// The client's latest wl_data_source.
@@ -1461,8 +1482,12 @@ const Fake = struct {
                 f.data_device_id = try r.uint();
             } else if (obj >= 0xff00_0000 and opcode == 1) { // wl_data_offer.receive(mime, fd)
                 const fd = f.server.takeFd().?;
-                _ = linux.write(fd, f.paste_text.ptr, f.paste_text.len);
-                _ = linux.close(fd);
+                if (f.hold_receive) {
+                    f.held_fd = fd;
+                } else {
+                    _ = linux.write(fd, f.paste_text.ptr, f.paste_text.len);
+                    _ = linux.close(fd);
+                }
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
                 f.configure_sent = true;
                 if (f.wm_capabilities) |caps| try f.server.request(f.toplevel, 3, .{Connection.Array{ .bytes = std.mem.sliceAsBytes(caps) }});
@@ -2370,6 +2395,29 @@ test "keys arrive named, with their text and modifiers" {
     f.join();
 }
 
+test "a button comes with the modifiers held (Shift+click)" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try openWithKeyboard(&f);
+    var tries: usize = 0;
+    while (w.pointer == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    const k = w.keyboard;
+    const p = w.pointer;
+    try sendKeymap(&f, k, 1, test_keymap, test_keymap.len);
+    try sendKeyboardEnter(&f, k, w.surface);
+    try f.server.request(k, 4, .{ @as(u32, 3), @as(u32, 1), @as(u32, 0), @as(u32, 0), @as(u32, 0) }); // Shift
+    try f.server.request(p, 0, .{ @as(u32, 4), w.surface, fx(10), fx(20) }); // enter
+    try f.server.request(p, 3, .{ @as(u32, 5), @as(u32, 6), @as(u32, 0x110), @as(u32, 1) }); // left down
+    try f.server.request(p, 5, .{});
+    try expectEvents(&w, &.{
+        .keyboard_enter,
+        .{ .pointer_enter = .{ .x = 10, .y = 20 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 10, .y = 20, .time = 6, .mods = .{ .shift = true } } },
+    });
+    w.close();
+    f.join();
+}
+
 test "a held key repeats while the window waits" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
     defer f.closePool();
@@ -2750,6 +2798,163 @@ fn imeWindow(f: *Fake) !Window {
     try f.server.request(f.text_input_id, 0, .{w.surface}); // enter
     try w.roundtrip(&globals);
     return w;
+}
+
+test "a drag from another client: enter, motion, accepted by the app, dropped: its data read" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    f.paste_text = "file:///tmp/a.txt\r\n";
+    const offer: u32 = 0xff00_0003;
+    try f.server.request(f.data_device_id, 0, .{offer}); // data_offer
+    try f.server.request(offer, 0, .{"text/uri-list"});
+    try f.server.request(offer, 0, .{"text/plain;charset=utf-8"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 9), f.surface, fx(10), fx(20.5), offer }); // enter
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    const in = nextOf(&w, .drag_enter).?;
+    try testing.expectEqual(Event.DragEnter{ .x = 10, .y = 20.5, .text = true, .uris = true }, in);
+    try w.roundtrip(&globals);
+    try testing.expect(f.find(0, offer, 4) != null); // set_actions: copy
+    try w.acceptDrag("text/uri-list");
+    try f.server.request(f.data_device_id, 3, .{ @as(u32, 0), fx(30), fx(40) }); // motion
+    try w.roundtrip(&globals);
+    try testing.expectEqual(Event.Point{ .x = 30, .y = 40 }, nextOf(&w, .drag_motion).?);
+    try testing.expect(f.find(0, offer, 0) != null); // accept(serial, mime)
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try w.roundtrip(&globals);
+    try waitFor(&w, .drop);
+    try testing.expectEqualStrings("file:///tmp/a.txt\r\n", w.dropData().?.data);
+    try testing.expectEqualStrings("text/uri-list", w.dropData().?.kind);
+    try w.roundtrip(&globals);
+    const finish = f.find(0, offer, 3).?; // finish, then destroy
+    try testing.expect(f.find(finish, offer, 2) != null);
+    w.close();
+    f.join();
+}
+
+test "a drag that leaves, or is dropped where nothing takes it, is no drop; nonsense is ignored" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    var globals: Globals = .{};
+    try f.server.request(f.data_device_id, 3, .{ @as(u32, 0), fx(1), fx(1) }); // motion with no drag
+    try f.server.request(f.data_device_id, 4, .{}); // drop with no drag
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 1), f.surface, fx(1), fx(1), @as(u32, 0xff00_0077) }); // never announced
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, nextOf(&w, .drag_enter));
+    try testing.expectEqual(null, nextOf(&w, .drop));
+
+    const offer: u32 = 0xff00_0004;
+    try f.server.request(f.data_device_id, 0, .{offer});
+    try f.server.request(offer, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 2), f.surface, fx(1), fx(1), offer });
+    try f.server.request(f.data_device_id, 2, .{}); // leave
+    try w.roundtrip(&globals);
+    try testing.expect(nextOf(&w, .drag_enter) != null);
+    try testing.expect(nextOf(&w, .drag_leave) != null);
+    try w.roundtrip(&globals);
+    try testing.expect(f.find(0, offer, 2) != null); // destroyed
+
+    const other: u32 = 0xff00_0005;
+    try f.server.request(f.data_device_id, 0, .{other});
+    try f.server.request(other, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 3), f.surface, fx(1), fx(1), other });
+    try f.server.request(f.data_device_id, 4, .{}); // dropped, never accepted
+    try w.roundtrip(&globals);
+    try testing.expect(nextOf(&w, .drag_enter) != null);
+    try testing.expect(nextOf(&w, .drag_leave) != null);
+    try testing.expectEqual(null, w.dropData());
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, f.find(0, other, 1)); // nothing received
+    w.close();
+    f.join();
+}
+
+test "a drop lands where the pointer is at the scale it's dropped at" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    f.paste_text = "x";
+    const offer: u32 = 0xff00_0006;
+    try f.server.request(f.data_device_id, 0, .{offer});
+    try f.server.request(offer, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 9), f.surface, fx(10), fx(10), offer });
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try w.acceptDrag("text/plain");
+    w.scale120 = 240; // as a preferred-scale event would
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try w.roundtrip(&globals);
+    var at: ?Event.Point = null;
+    for (0..500) |_| {
+        at = nextOf(&w, .drop);
+        if (at != null) break;
+        _ = try w.wait(10);
+    }
+    try testing.expectEqual(Event.Point{ .x = 20, .y = 20 }, at.?);
+    w.close();
+    f.join();
+}
+
+test "a drag that comes in while the last drop is still read doesn't lose that drop" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    f.hold_receive = true;
+    const first: u32 = 0xff00_0007;
+    try f.server.request(f.data_device_id, 0, .{first});
+    try f.server.request(first, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 1), f.surface, fx(1), fx(1), first });
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try w.acceptDrag("text/plain");
+    try f.server.request(f.data_device_id, 4, .{}); // drop: read starts
+    try w.roundtrip(&globals);
+    const second: u32 = 0xff00_0008;
+    try f.server.request(f.data_device_id, 0, .{second});
+    try f.server.request(second, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 2), f.surface, fx(1), fx(1), second });
+    try w.roundtrip(&globals);
+    try testing.expect(f.held_fd >= 0);
+    _ = linux.write(f.held_fd, "first", 5);
+    _ = linux.close(f.held_fd);
+    try waitFor(&w, .drop);
+    try testing.expectEqualStrings("first", w.dropData().?.data);
+    w.close();
+    f.join();
+}
+
+test "a drop read in full and a new drag entering before the app takes it: the drop keeps its data" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    f.paste_text = "first";
+    const first: u32 = 0xff00_0009;
+    try f.server.request(f.data_device_id, 0, .{first});
+    try f.server.request(first, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 1), f.surface, fx(1), fx(1), first });
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try w.acceptDrag("text/plain");
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try w.roundtrip(&globals);
+    // Read, its event waiting (the app isn't drawing).
+    const queued = struct {
+        fn drop(win: *const Window) bool {
+            for (0..win.events.len) |k| if (win.events.items[(win.events.head + k) % event.Queue.capacity] == .drop) return true;
+            return false;
+        }
+    }.drop;
+    for (0..500) |_| {
+        if (queued(&w)) break;
+        _ = try w.wait(10);
+    }
+    try testing.expect(queued(&w));
+    const second: u32 = 0xff00_000a;
+    try f.server.request(f.data_device_id, 0, .{second});
+    try f.server.request(second, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 2), f.surface, fx(1), fx(1), second });
+    try w.roundtrip(&globals);
+    try waitFor(&w, .drop);
+    try testing.expectEqualStrings("first", w.dropData().?.data);
+    w.close();
+    f.join();
 }
 
 /// Waits (up to 5 s) until an event `tag` arrives.

@@ -45,9 +45,22 @@ pub const Event = union(enum) {
     /// The clipboard text a paste asked for has been read (from another
     /// app, in the background): paste again to take it.
     paste,
+    /// A drag from another app came over the window, at a point, offering
+    /// text, a list of URIs (files), or both.
+    drag_enter: DragEnter,
+    /// It moved, still over the window.
+    drag_motion: Point,
+    /// It left, or was cancelled.
+    drag_leave,
+    /// It was dropped at a point, and its data has been read (the app
+    /// gets it through its drop target).
+    drop: Point,
 
     /// A point in pixels.
     pub const Point = struct { x: f32, y: f32 };
+
+    /// Where a drag from another app came in, and what it offers.
+    pub const DragEnter = struct { x: f32, y: f32, text: bool = false, uris: bool = false };
 
     /// A pointer button pressed or released at a point.
     pub const Button = struct {
@@ -59,6 +72,9 @@ pub const Event = union(enum) {
         /// When it happened, in milliseconds from an arbitrary start (the
         /// system's clock): for double clicks. 0 when unknown.
         time: u32 = 0,
+        /// Modifiers held when it happened (Shift+click extends a
+        /// selection).
+        mods: keys.Mods = .{},
     };
 
     /// Which pointer button.
@@ -185,6 +201,23 @@ pub const Event = union(enum) {
         }
     }
 };
+
+/// What another app dropped on the window: its data, read as `kind`
+/// (`text/uri-list` or `text/plain`). A window keeps the drops whose
+/// `drop` event it gave until the app takes each (`takeDrop`), oldest
+/// first.
+pub const Dropped = struct { kind: []const u8, data: []const u8 };
+
+/// The kind a drop was read as, from the MIME type asked for: a URI
+/// list, or text (of any of its types); "" for anything else.
+pub fn dropKind(mime: []const u8) []const u8 {
+    if (std.mem.eql(u8, mime, "text/uri-list")) return "text/uri-list";
+    if (std.mem.startsWith(u8, mime, "text/plain") or std.mem.eql(u8, mime, "UTF8_STRING")) return "text/plain";
+    return "";
+}
+
+/// Most drops a window keeps for the app; past that the oldest goes.
+pub const max_drops = 4;
 
 /// Events waiting to be handled, oldest first. Fixed size: a window that
 /// isn't read for a long time drops its oldest events, never allocates.

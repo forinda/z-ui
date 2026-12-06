@@ -102,6 +102,15 @@ presented: u64 = 0,
 damage_buf: [max_damage]Area = undefined,
 damage_len: ?usize = null,
 
+/// What the app would take from a drag (`acceptDrag`), and what was
+/// dropped (`dropFrom`), oldest first, until the app takes it.
+accepted_buf: [64]u8 = undefined,
+accepted_len: ?usize = null,
+drops: [event.max_drops]Dropped = undefined,
+drops_len: usize = 0,
+
+const Dropped = struct { kind: []const u8, data: []u8 };
+
 /// Most areas `damaged` keeps; past that, the window counts as all
 /// damaged (as a compositor might).
 pub const max_damage = 16;
@@ -140,6 +149,7 @@ pub fn open(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!W
 pub fn close(w: *Window) void {
     w.gpa.free(w.pixels);
     if (w.clip) |c| w.gpa.free(c);
+    for (w.drops[0..w.drops_len]) |d| w.gpa.free(d.data);
     w.* = undefined;
 }
 
@@ -321,6 +331,48 @@ pub fn holdPaste(w: *Window) void {
 pub fn releasePaste(w: *Window) void {
     w.paste_held = false;
     w.inject(.paste);
+}
+
+/// Records what the app would take from a drag from another app, as
+/// the Wayland window tells the other app.
+pub fn acceptDrag(w: *Window, kind: ?[]const u8) Error!void {
+    const k = kind orelse {
+        w.accepted_len = null;
+        return;
+    };
+    const n = @min(k.len, w.accepted_buf.len);
+    @memcpy(w.accepted_buf[0..n], k[0..n]);
+    w.accepted_len = n;
+}
+
+/// The kind the app last said it would take from a drag (`acceptDrag`).
+pub fn acceptedDrag(w: *const Window) ?[]const u8 {
+    return w.accepted_buf[0 .. w.accepted_len orelse return null];
+}
+
+/// Drops `data` from another app at (`x`, `y`) pixels, read as the
+/// kind the app last said it would take (`acceptDrag`), as on Wayland:
+/// kept for `dropData`, and a `drop` event.
+pub fn dropFrom(w: *Window, data: []const u8, x: f32, y: f32) Error!void {
+    const copy = try w.gpa.dupe(u8, data);
+    if (w.drops_len == w.drops.len) w.takeDrop(); // ponytail: the oldest goes
+    w.drops[w.drops_len] = .{ .kind = event.dropKind(w.acceptedDrag() orelse ""), .data = copy };
+    w.drops_len += 1;
+    w.inject(.{ .drop = .{ .x = x, .y = y } });
+}
+
+/// The oldest drop the app hasn't taken (`takeDrop`).
+pub fn dropData(w: *const Window) ?event.Dropped {
+    if (w.drops_len == 0) return null;
+    return .{ .kind = w.drops[0].kind, .data = w.drops[0].data };
+}
+
+/// Forgets the oldest drop: the app has it.
+pub fn takeDrop(w: *Window) void {
+    if (w.drops_len == 0) return;
+    w.gpa.free(w.drops[0].data);
+    std.mem.copyForwards(Dropped, w.drops[0 .. w.drops_len - 1], w.drops[1..w.drops_len]);
+    w.drops_len -= 1;
 }
 
 /// The clipboard's text, as a test sees it.
