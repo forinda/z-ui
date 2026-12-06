@@ -17,6 +17,8 @@ const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const common = @import("common.zig");
 const text_input = @import("text_input.zig");
+const Id = @import("../core/id.zig").Id;
+const Interaction = @import("../core/input.zig").Interaction;
 
 /// How a number field is built.
 pub const Options = struct {
@@ -67,33 +69,14 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const field_src = @src();
     const tid = f.id(field_src, 0);
     const i = f.interaction(tid);
-    if (!opts.disabled) {
-        // Steps: Up/Down sent to the field, and the wheel over it.
-        var steps: f64 = 0;
-        for (f.events, 0..) |e, n| switch (e) {
-            .key => |k| if (k.pressed and !k.mods.ctrl and !k.mods.alt and !k.mods.super and common.sentTo(f, n, tid, i)) {
-                if (k.key == .up) steps += 1;
-                if (k.key == .down) steps -= 1;
-            },
-            // Whole notches only: a touchpad's pixels have none.
-            .scroll => |sc| if (n < f.targets.len and f.targets[n] == tid) {
-                st.notches -= sc.steps_y; // up: more
-                const whole = @trunc(st.notches);
-                steps += whole;
-                st.notches -= whole;
-            },
-            else => {},
-        };
-        // One step at a time: each clamped, as pressing them one by one.
-        var k: f64 = 0;
-        while (k < @abs(steps)) : (k += 1) {
-            const from = if (std.math.isFinite(value.*)) value.* else 0;
-            value.* = clamp(onGrid(from + std.math.sign(steps) * opts.step, opts), opts);
-        }
-        if (steps != 0) {
-            st.editing = false;
-            try text_input.caretToEnd(f, tid);
-        }
+    // Steps in the order they came: those before the first edit sent
+    // to the field are taken now, the rest after the field has taken
+    // the edits.
+    // ponytail: steps between two edits in one frame go after both.
+    const first_edit = firstEdit(f, tid, i);
+    if (!opts.disabled and try stepAll(f, st, tid, i, value, opts, 0, first_edit)) {
+        st.editing = false;
+        try text_input.caretToEnd(f, tid);
     }
     // Off the keyboard: a number shows formatted; other text stays.
     if (st.editing and !i.focused and parse(st.buf[0..st.len]) != null) st.editing = false;
@@ -113,6 +96,11 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     }
     // Enter: a number shows formatted from the next frame.
     if (r.submitted and parse(st.buf[0..st.len]) != null) st.editing = false;
+    if (!opts.disabled and first_edit < f.events.len and try stepAll(f, st, tid, i, value, opts, first_edit, f.events.len)) {
+        st.editing = false;
+        setText(st, value.*, opts.decimals);
+        try text_input.caretToEnd(f, tid);
+    }
     const invalid = st.editing and parse(st.buf[0..st.len]) == null;
 
     const n = &f.semantics.nodes.items[node];
@@ -126,14 +114,70 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     return value.* != before and !(std.math.isNan(value.*) and std.math.isNan(before));
 }
 
+/// The index of the first event that edits the field's text (text,
+/// a paste, a key other than Up/Down sent to it); `f.events.len` for none.
+fn firstEdit(f: *const Ui.Frame, tid: Id, i: Interaction) usize {
+    for (f.events, 0..) |e, n| switch (e) {
+        .text, .preedit, .paste => if (common.sentTo(f, n, tid, i)) return n,
+        .key => |k| if (k.pressed and k.key != .up and k.key != .down and k.key != .tab and common.sentTo(f, n, tid, i)) return n,
+        else => {},
+    };
+    return f.events.len;
+}
+
+/// Takes the steps among events `from`..`to`, in order, each clamped as
+/// pressing them one by one: Up/Down sent to the field, and whole wheel
+/// notches over it while it was focused (not after a Tab or a press
+/// elsewhere took focus). True when there was one.
+fn stepAll(f: *const Ui.Frame, st: *State, tid: Id, i: Interaction, value: *f64, opts: Options, from: usize, to: usize) !bool {
+    var stepped = false;
+    var away = false;
+    for (f.events[0..to], 0..) |e, n| {
+        var dir: f64 = 0;
+        switch (e) {
+            .key => |k| if (k.pressed and !k.mods.ctrl and !k.mods.alt and !k.mods.super and common.sentTo(f, n, tid, i)) {
+                if (k.key == .tab) away = true;
+                if (k.key == .up) dir = 1;
+                if (k.key == .down) dir = -1;
+            },
+            .pointer_button => |b| if (b.pressed and b.button == .left and n < f.targets.len and f.targets[n] != tid) {
+                away = true;
+            },
+            // Whole notches only: a touchpad's pixels have none.
+            .scroll => |sc| if (!away and n >= from and n < f.targets.len and f.targets[n] == tid) {
+                st.notches -= sc.steps_y; // up: more
+                const whole = @trunc(st.notches);
+                st.notches -= whole;
+                var k: f64 = 0;
+                while (k < @abs(whole)) : (k += 1) step(value, std.math.sign(whole), opts);
+                stepped = stepped or whole != 0;
+            },
+            else => {},
+        }
+        if (n >= from and dir != 0) {
+            step(value, dir, opts);
+            stepped = true;
+        }
+    }
+    return stepped;
+}
+
+/// One step up (`dir` 1) or down (-1), clamped.
+fn step(value: *f64, dir: f64, opts: Options) void {
+    const from = if (std.math.isFinite(value.*)) value.* else 0;
+    value.* = clamp(onGrid(from + dir * opts.step, opts), opts);
+}
+
 /// `v` on the step's grid (from `min`, or 0 when it has none): repeated
 /// steps of 0.1 don't drift.
 fn onGrid(v: f64, opts: Options) f64 {
     if (!(opts.step > 0) or !std.math.isFinite(opts.step) or !std.math.isFinite(v)) return v;
     const base = if (std.math.isFinite(opts.min)) opts.min else 0;
     const snapped = base + @round((v - base) / opts.step) * opts.step;
-    // The grid's float error, rounded off at the field's precision.
-    const scale = std.math.pow(f64, 10, max_decimals);
+    if (!std.math.isFinite(snapped)) return v; // the grid overflows here
+    // The grid's float error, rounded off a few digits below the step.
+    const digits = @max(0, @ceil(-std.math.log10(opts.step))) + 3;
+    const scale = std.math.pow(f64, 10, digits);
     const r = @round(snapped * scale) / scale;
     return if (std.math.isFinite(r)) r else snapped;
 }
@@ -352,4 +396,62 @@ test "a value the app changes shows when the field isn't being edited" {
     try x.frame();
     try testing.expect(!x.changed);
     try testing.expectEqual(1e9, x.value);
+}
+
+test "a digit typed then Up in one frame: the edit first, then the step (in order)" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    try x.focus(); // "5", caret at the end
+    t_ui.typeText(&x.t.ui, "2");
+    t_ui.key(&x.t.ui, .up);
+    try x.frame();
+    try testing.expectEqual(53, x.value);
+    // Up then a digit: the step first.
+    t_ui.key(&x.t.ui, .up);
+    t_ui.typeText(&x.t.ui, "1");
+    try x.frame();
+    try testing.expectEqual(100, x.value); // 54 then "541", clamped
+    try testing.expectEqualStrings("541", x.text());
+}
+
+test "Up then Down in one frame at the top: each step clamped in turn" {
+    var x: Fixture = .{ .opts = .{ .min = 0, .max = 1, .step = 0.25, .decimals = 2 } };
+    try x.init();
+    defer x.deinit();
+    x.value = 1;
+    try x.focus();
+    t_ui.key(&x.t.ui, .up);
+    t_ui.key(&x.t.ui, .down);
+    try x.frame();
+    try testing.expectEqual(0.75, x.value);
+}
+
+test "a wheel notch after Tab took focus away doesn't step it; one before does" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    try x.focus();
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 40, .y = 30 } });
+    t_ui.key(&x.t.ui, .tab);
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = -10, .steps_y = -1, .source = .wheel } });
+    try x.frame();
+    try testing.expectEqual(5, x.value);
+    try x.focus();
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = -10, .steps_y = -1, .source = .wheel } });
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    try testing.expectEqual(6, x.value);
+}
+
+test "tiny steps step; huge values don't overflow to infinity" {
+    var x: Fixture = .{ .opts = .{ .min = 0, .max = 1, .step = 1e-18 } };
+    try x.init();
+    defer x.deinit();
+    x.value = 0;
+    try x.focus();
+    t_ui.key(&x.t.ui, .up);
+    try x.frame();
+    try testing.expectEqual(1e-18, x.value);
+    try testing.expect(std.math.isFinite(onGrid(1e300 + 1e-308, .{ .step = 1e-308 })));
 }

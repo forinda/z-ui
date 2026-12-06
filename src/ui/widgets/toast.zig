@@ -64,10 +64,10 @@ pub const Toasts = struct {
     /// Shows `message` (and an action button) from the next `toasts`
     /// call; returns its id. The oldest goes when all are taken.
     pub fn show(t: *Toasts, message: []const u8, opts: ShowOptions) u32 {
-        if (t.len == max_toasts) t.remove(0);
         const id = t.next_id;
         t.next_id +%= 1;
         if (t.next_id == 0) t.next_id = 1;
+        // Copied before the oldest goes: the texts may be one of ours.
         var e: Entry = .{ .id = id, .ms = opts.ms };
         const m = cut(message, e.text_buf.len);
         @memcpy(e.text_buf[0..m.len], m);
@@ -75,6 +75,7 @@ pub const Toasts = struct {
         const a = cut(opts.action, e.action_buf.len);
         @memcpy(e.action_buf[0..a.len], a);
         e.action_len = @intCast(a.len);
+        if (t.len == max_toasts) t.remove(0);
         t.entries[t.len] = e;
         t.len += 1;
         return id;
@@ -146,7 +147,10 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
     for (list.entries[0..list.len], 0..) |e, n| {
         const below: f32 = @floatFromInt(list.len - 1 - n);
         const text_w = @ceil(measure.width(f.faces, e.text(), size));
-        const act_w = if (e.action_len > 0) @ceil(measure.width(f.faces, e.action(), size)) + 2 * pad else 0;
+        // The button takes at most half the toast (its label cut short),
+        // the message the rest.
+        const act_full = if (e.action_len > 0) @ceil(measure.width(f.faces, e.action(), size)) + 2 * pad else 0;
+        const act_w = @min(act_full, @max(0, (most_w - gap) / 2 - gap));
         const w = @min(most_w, text_w + 2 * pad + (if (act_w > 0) act_w + gap else 0));
         const box: Rect = .{ .x = area.x + area.w - margin - w, .y = bottom - h - below * (h + gap), .w = w, .h = h };
         // Nothing beneath takes a press on it.
@@ -271,4 +275,29 @@ test "more toasts than it holds drop the oldest; long text is cut between charac
     const kept = list.entries[list.len - 1].text();
     try testing.expect(kept.len < long.len and kept.len > 0);
     try testing.expect(std.unicode.utf8ValidateSlice(kept));
+}
+
+test "showing an entry's own text when full adds that text, not the next one's" {
+    var list: Toasts = .{};
+    for ([_][]const u8{ "A", "B", "C", "D" }) |m| _ = list.show(m, .{});
+    _ = list.show(list.entries[0].text(), .{ .action = list.entries[0].text() });
+    try testing.expectEqualStrings("A", list.entries[3].text());
+    try testing.expectEqualStrings("A", list.entries[3].action());
+}
+
+test "a long action label stays within the toast, leaving room for the message" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var list: Toasts = .{};
+    _ = list.show("Saved the document to a folder far away from here", .{ .action = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW" });
+    const f, _ = try tray(&t, &list, 0);
+    var boxes: [1]Rect = undefined;
+    _ = statuses(&f, &boxes);
+    const box = boxes[0];
+    try testing.expect(box.x >= 0 and box.x + box.w <= 400);
+    for (f.semantics.nodes.items) |n| if (n.role == .button) {
+        try testing.expect(n.bounds.x >= box.x and n.bounds.x + n.bounds.w <= box.x + box.w);
+        try testing.expect(n.bounds.x - box.x >= box.w / 3); // the message keeps a share
+    };
 }
