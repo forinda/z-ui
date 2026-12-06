@@ -85,6 +85,10 @@ pub const Theme = struct {
         /// their tracks are transparent.
         scrollbar: Color,
         scrollbar_hot: Color,
+        /// What is wrong: the outline of a field holding text it can't
+        /// take, an error's message. At 4.5:1 on the background in the
+        /// presets; a theme of its own picks one to match.
+        invalid: Color = .hex(0xd20f39),
     };
 
     /// Space between and inside things, smallest to largest.
@@ -161,6 +165,7 @@ pub const Theme = struct {
             .on_accent = .hex(0x11111b),
             .scrollbar = .hexa(0x6c708660),
             .scrollbar_hot = .hexa(0x9399b2a0),
+            .invalid = .hex(0xf38ba8), // Mocha red
         },
         .syntax = .init(.{
             .keyword = .{ .color = .hex(0xcba6f7) }, // mauve
@@ -208,6 +213,7 @@ pub const Theme = struct {
             .on_accent = .hex(0xffffff),
             .scrollbar = .hexa(0x7c7f9360),
             .scrollbar_hot = .hexa(0x5c5f77a0),
+            .invalid = .hex(0xb80d32), // Latte red 0xd20f39, darkened to 4.5:1 on surface
         },
         // Latte's hues, darkened where needed to 4.5:1 on the background.
         .syntax = .init(.{
@@ -296,6 +302,14 @@ test "both presets keep controls readable: text on buttons, on hovered ones, on 
         try testing.expect(Theme.contrast(c.on_accent, c.accent) >= 4.5);
         // A slider's thumb and fill against its track (non-text, 3:1).
         try testing.expect(Theme.contrast(c.accent, c.control) >= 3);
+    }
+}
+
+test "both presets show what's invalid readably: 4.5:1 on the background and surface" {
+    for ([_]Theme{ .dark, .light }) |t| {
+        for ([_]Color{ t.colors.background, t.colors.surface }) |back| {
+            try testing.expect(Theme.contrast(t.colors.invalid, back) >= 4.5);
+        }
     }
 }
 

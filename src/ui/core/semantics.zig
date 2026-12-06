@@ -72,6 +72,8 @@ pub const Role = enum {
     dialog,
     /// A short description shown while the pointer rests on a widget.
     tooltip,
+    /// A number in a range, typed or stepped (a number field).
+    spinbutton,
 };
 
 /// How a widget is, this frame.
@@ -90,6 +92,9 @@ pub const State = struct {
     read_only: bool = false,
     /// A menu item whose submenu is open (aria-expanded).
     expanded: bool = false,
+    /// What it holds isn't valid (aria-invalid): text that isn't a
+    /// number in a number field.
+    invalid: bool = false,
 };
 
 /// One widget in the tree.
@@ -125,6 +130,7 @@ pub const Description = struct {
     multiline: bool = false,
     read_only: bool = false,
     expanded: bool = false,
+    invalid: bool = false,
 };
 
 /// A frame's nodes, being built.
