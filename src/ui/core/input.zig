@@ -202,7 +202,9 @@ pub const Input = struct {
         return if (start > 0) in.regions.items[start - 1].id else .none;
     }
 
-    fn inTrap(in: *const Input, id: Id) bool {
+    /// Whether widget `id` (as of last frame) is above the topmost trap,
+    /// where the keyboard may go: everywhere when there's no trap.
+    pub fn inTrap(in: *const Input, id: Id) bool {
         for (in.regions.items[in.trapStart()..]) |r| if (r.id == id) return true;
         return false;
     }
