@@ -25,10 +25,20 @@
 //! selection changes. When the selection is our own source, the text
 //! comes straight from memory.
 //!
+//! Drops from other clients come through the same device: `enter` names
+//! the drag's offer (text, a `text/uri-list`, or both), `motion` moves
+//! it, `leave` ends it; each is an event for the app. The app's drop
+//! targets say whether they would take it (`acceptDrag`: `accept` with
+//! the MIME type, copy as the only action); on `drop` its data is read
+//! through a pipe like a paste, then a `drop` event says it is in
+//! (`dropData`) and the offer is finished.
+//!
 //! Everything from the compositor is untrusted: unknown ids, missing fds
-//! and odd MIME types are ignored, and pasted text is cut at `max_paste`.
-// ponytail: drag and drop isn't taken: offers announced for a drag are
-// destroyed on enter. Each paste in progress holds its own copy of the
+//! and odd MIME types are ignored, and pasted or dropped data is cut at
+//! `max_paste`.
+// ponytail: drags from this app to others aren't offered (no
+// `start_drag`), and only copy is asked for (no move). Each paste in
+// progress holds its own copy of the
 // text (at most `max_writes` at once; more are refused, and a paster that
 // takes nothing for `write_timeout_ms` is given up on).
 
@@ -37,6 +47,7 @@ const linux = std.os.linux;
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
 const Queue = @import("../event.zig").Queue;
+const Event = @import("../event.zig").Event;
 
 const log = std.log.scoped(.wayland);
 
@@ -55,7 +66,14 @@ const op = struct {
     const device_release = 2; // since v2
     const device_data_offer = 0; // event
     const device_enter = 1; // event
+    const device_leave = 2; // event
+    const device_motion = 3; // event
+    const device_drop = 4; // event
     const device_selection = 5; // event
+    const offer_accept = 0;
+    const offer_finish = 3; // since v3
+    const offer_set_actions = 4; // since v3
+    const action_copy = 1;
     const offer_receive = 1;
     const offer_destroy = 2;
     const offer_offer = 0; // event
@@ -71,11 +89,32 @@ pub const max_paste = 64 << 20;
 const paste_timeout_ms = 2000;
 /// Most pastes of our text in progress at once.
 pub const max_writes = 4;
+/// How many fds `pollFds` gives: a paste, a drop, the writes.
+pub const poll_len = 2 + max_writes;
 
 pub const Error = Connection.Error || wire.Reader.Error || error{ OutOfMemory, SystemResources };
 
-/// An offer announced by the compositor, and the best text type it has.
-const Offer = struct { id: u32, text: ?u8 = null };
+/// An offer announced by the compositor, the best text type it has, and
+/// whether it has a list of URIs (files).
+const Offer = struct { id: u32, text: ?u8 = null, uris: bool = false };
+
+/// The MIME type of a list of URIs (RFC 2483).
+const uri_list = "text/uri-list";
+
+/// A drag from another client over our surface.
+const Drag = struct {
+    /// Its offer; 0 for none.
+    offer: u32 = 0,
+    /// The enter's serial, for `accept`.
+    serial: u32 = 0,
+    /// Where the pointer is, in surface units (logical); in pixels once
+    /// dropped (at the scale then).
+    at: Event.Point = .{ .x = 0, .y = 0 },
+    /// The MIME type we said we'd take; null for none.
+    accepted: ?[]const u8 = null,
+    /// It was dropped: its data is being read.
+    dropped: bool = false,
+};
 
 /// Our text being written to a paster.
 const Write = struct {
@@ -126,6 +165,12 @@ pub const Clipboard = struct {
     dead_next: usize = 0,
     writes: [max_writes]Write = @splat(.{}),
     read: Read = .{},
+    /// A drag from another client in progress, and its drop's data.
+    drag: Drag = .{},
+    drop: Read = .{},
+    /// The connection, for finishing a drop when its data is in (set by
+    /// `handle`).
+    conn: *Connection = undefined,
     /// How long a paster may take nothing before its write is given up
     /// on (ms): one that never reads would hold its slot for good.
     write_timeout_ms: i64 = 10_000,
@@ -150,7 +195,8 @@ pub const Clipboard = struct {
     pub fn deinit(cb: *Clipboard, c: *Connection) void {
         cb.dropSource(c);
         for (&cb.writes) |*w| cb.endWrite(w);
-        cb.endRead();
+        cb.endRead(&cb.read);
+        cb.endRead(&cb.drop);
         for (cb.offers[0..cb.offers_len]) |o| c.request(o.id, op.offer_destroy, .{}) catch {};
         if (cb.device != 0 and cb.device_version >= 2) c.request(cb.device, op.device_release, .{}) catch {};
         cb.* = undefined;
@@ -187,7 +233,7 @@ pub const Clipboard = struct {
         const offer = cb.find(cb.selection) orelse return null;
         const t = offer.text orelse return null;
         if (cb.read.offer == offer.id) return if (cb.read.done) try gpa.dupe(u8, cb.read.bytes.items) else null;
-        cb.endRead();
+        cb.endRead(&cb.read);
         var p: [2]linux.fd_t = undefined;
         if (linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.SystemResources;
         c.request(offer.id, op.offer_receive, .{ text_types[t], Connection.Fd{ .fd = p[1] } }) catch |err| {
@@ -202,10 +248,11 @@ pub const Clipboard = struct {
 
     /// What `pump` waits for: the read in progress and the writes, as
     /// poll entries (fd -1, ignored by poll, where there is none).
-    pub fn pollFds(cb: *const Clipboard) [1 + max_writes]linux.pollfd {
-        var fds: [1 + max_writes]linux.pollfd = undefined;
+    pub fn pollFds(cb: *const Clipboard) [poll_len]linux.pollfd {
+        var fds: [poll_len]linux.pollfd = undefined;
         fds[0] = .{ .fd = cb.read.fd, .events = linux.POLL.IN, .revents = 0 };
-        for (cb.writes, fds[1..]) |w, *f| f.* = .{ .fd = w.fd, .events = linux.POLL.OUT, .revents = 0 };
+        fds[1] = .{ .fd = cb.drop.fd, .events = linux.POLL.IN, .revents = 0 };
+        for (cb.writes, fds[2..]) |w, *f| f.* = .{ .fd = w.fd, .events = linux.POLL.OUT, .revents = 0 };
         return fds;
     }
 
@@ -213,6 +260,7 @@ pub const Clipboard = struct {
     /// if one is.
     pub fn timeout(cb: *const Clipboard, now: i64) ?i64 {
         var due: ?i64 = if (cb.read.fd >= 0) cb.read.deadline else null;
+        if (cb.drop.fd >= 0) due = if (due) |d| @min(d, cb.drop.deadline) else cb.drop.deadline;
         for (cb.writes) |w| if (w.fd >= 0) {
             due = if (due) |d| @min(d, w.deadline) else w.deadline;
         };
@@ -223,37 +271,58 @@ pub const Clipboard = struct {
     /// say are ready, and gives up on reads and writes past their
     /// deadlines. A read finished queues a `paste` event; true then.
     pub fn pump(cb: *Clipboard, fds: []const linux.pollfd, now: i64, events: *Queue) bool {
-        for (&cb.writes, fds[1..]) |*w, f| {
+        for (&cb.writes, fds[2..]) |*w, f| {
             if (w.fd >= 0 and f.fd == w.fd and f.revents != 0) cb.writeSome(w, now);
             if (w.fd >= 0 and now >= w.deadline) {
                 log.info("clipboard: a paster took nothing for {d} ms; giving up on it", .{cb.write_timeout_ms});
                 cb.endWrite(w);
             }
         }
-        if (cb.read.fd >= 0 and fds[0].fd == cb.read.fd and fds[0].revents != 0) cb.readSome(now);
+        if (cb.read.fd >= 0 and fds[0].fd == cb.read.fd and fds[0].revents != 0) cb.readSome(&cb.read, now);
         if (cb.read.fd >= 0 and now >= cb.read.deadline) {
             log.warn("clipboard: the source sent nothing for {d} ms; pasting what came", .{paste_timeout_ms});
-            cb.finishRead();
+            finishRead(&cb.read);
         }
-        if (!cb.read.done or cb.read.announced) return false;
+        const dropped = cb.pumpDrop(fds[1], now, events);
+        if (!cb.read.done or cb.read.announced) return dropped;
         cb.read.announced = true;
         events.push(.paste);
         return true;
     }
 
+    /// Goes on with reading a drop's data; when it is in, the `drop`
+    /// event says so, and the offer is finished.
+    fn pumpDrop(cb: *Clipboard, fd: linux.pollfd, now: i64, events: *Queue) bool {
+        const rd = &cb.drop;
+        if (rd.fd >= 0 and fd.fd == rd.fd and fd.revents != 0) cb.readSome(rd, now);
+        if (rd.fd >= 0 and now >= rd.deadline) {
+            log.warn("drag and drop: the source sent nothing for {d} ms; dropping what came", .{paste_timeout_ms});
+            finishRead(rd);
+        }
+        if (!rd.done or rd.announced) return false;
+        rd.announced = true;
+        events.push(.{ .drop = cb.drag.at });
+        if (cb.drag.offer != 0) {
+            if (cb.device_version >= 3) cb.conn.request(cb.drag.offer, op.offer_finish, .{}) catch {};
+            cb.forget(cb.conn, cb.drag.offer);
+        }
+        cb.drag = .{};
+        return true;
+    }
+
     /// Reads what the source has written, until the pipe is empty.
-    fn readSome(cb: *Clipboard, now: i64) void {
+    fn readSome(cb: *Clipboard, rd: *Read, now: i64) void {
         var buf: [16 << 10]u8 = undefined;
-        while (cb.read.bytes.items.len < max_paste) {
-            const n = linux.read(cb.read.fd, &buf, @min(buf.len, max_paste - cb.read.bytes.items.len));
+        while (rd.bytes.items.len < max_paste) {
+            const n = linux.read(rd.fd, &buf, @min(buf.len, max_paste - rd.bytes.items.len));
             switch (linux.errno(n)) {
                 .SUCCESS => {
                     if (n == 0) break;
-                    cb.read.bytes.appendSlice(cb.gpa, buf[0..n]) catch {
+                    rd.bytes.appendSlice(cb.gpa, buf[0..n]) catch {
                         log.warn("clipboard: out of memory pasting; pasting what came", .{});
                         break;
                     };
-                    cb.read.deadline = now + paste_timeout_ms;
+                    rd.deadline = now + paste_timeout_ms;
                 },
                 .INTR => {},
                 .AGAIN => return,
@@ -263,20 +332,20 @@ pub const Clipboard = struct {
                 },
             }
         }
-        cb.finishRead();
+        finishRead(rd);
     }
 
-    fn finishRead(cb: *Clipboard) void {
-        _ = linux.close(cb.read.fd);
-        cb.read.fd = -1;
-        cb.read.done = true;
+    fn finishRead(rd: *Read) void {
+        _ = linux.close(rd.fd);
+        rd.fd = -1;
+        rd.done = true;
     }
 
-    /// Forgets the read, in progress or done.
-    fn endRead(cb: *Clipboard) void {
-        if (cb.read.fd >= 0) _ = linux.close(cb.read.fd);
-        cb.read.bytes.deinit(cb.gpa);
-        cb.read = .{};
+    /// Forgets a read, in progress or done.
+    fn endRead(cb: *Clipboard, rd: *Read) void {
+        if (rd.fd >= 0) _ = linux.close(rd.fd);
+        rd.bytes.deinit(cb.gpa);
+        rd.* = .{};
     }
 
     /// Starts writing our text to `fd` (a paster's), taking it.
@@ -342,18 +411,68 @@ pub const Clipboard = struct {
 
     /// Handles an event for one of the clipboard's objects; false when
     /// `obj` isn't one.
-    pub fn handle(cb: *Clipboard, c: *Connection, obj: u32, opcode: u16, r: *wire.Reader) Error!bool {
+    /// Handles an event for one of the data device's objects; false when
+    /// `obj` isn't one. Drags come out as events in `events`, their
+    /// points in pixels at `scale`; `now` is the time in ms.
+    pub fn handle(cb: *Clipboard, c: *Connection, obj: u32, opcode: u16, r: *wire.Reader, events: *Queue, scale: f32, now: i64) Error!bool {
         if (obj == 0) return false;
+        cb.conn = c;
         if (obj == cb.device) {
             switch (opcode) {
                 op.device_data_offer => try cb.announce(c, try r.uint()),
-                op.device_enter => { // a drag: not taken
-                    _ = try r.uint(); // serial
-                    _ = try r.uint(); // surface
-                    _ = try r.int(); // x
-                    _ = try r.int(); // y
+                op.device_enter => {
+                    const serial = try r.uint();
+                    _ = try r.uint(); // surface: we have one
+                    const x: f32 = @floatCast((try r.fixed()).toFloat());
+                    const y: f32 = @floatCast((try r.fixed()).toFloat());
                     const id = try r.uint();
-                    if (cb.find(id) != null) cb.forget(c, id);
+                    // A drop still being read keeps its drag: a new one
+                    // waits (it isn't taken).
+                    if (cb.drag.dropped) {
+                        if (cb.find(id) != null) cb.forget(c, id);
+                        return true;
+                    }
+                    cb.endDrag(c, events);
+                    const o = cb.find(id) orelse return true; // no data, or not announced
+                    if (o.text == null and !o.uris) {
+                        cb.forget(c, id); // nothing we take
+                        return true;
+                    }
+                    cb.endRead(&cb.drop);
+                    cb.drag = .{ .offer = id, .serial = serial, .at = .{ .x = x, .y = y } };
+                    if (cb.device_version >= 3) try c.request(id, op.offer_set_actions, .{ @as(u32, op.action_copy), @as(u32, op.action_copy) });
+                    events.push(.{ .drag_enter = .{ .x = x * scale, .y = y * scale, .text = o.text != null, .uris = o.uris } });
+                },
+                op.device_motion => {
+                    _ = try r.uint(); // time
+                    const x: f32 = @floatCast((try r.fixed()).toFloat());
+                    const y: f32 = @floatCast((try r.fixed()).toFloat());
+                    if (cb.drag.offer == 0 or cb.drag.dropped) return true;
+                    cb.drag.at = .{ .x = x, .y = y };
+                    events.push(.{ .drag_motion = .{ .x = x * scale, .y = y * scale } });
+                },
+                op.device_leave => if (!cb.drag.dropped) cb.endDrag(c, events),
+                op.device_drop => {
+                    if (cb.drag.offer == 0 or cb.drag.dropped) return true;
+                    const mime = cb.drag.accepted orelse { // nothing here takes it
+                        cb.endDrag(c, events);
+                        return true;
+                    };
+                    var p: [2]linux.fd_t = undefined;
+                    if (linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) {
+                        log.warn("drag and drop: no pipe for the drop's data; dropping nothing", .{});
+                        cb.endDrag(c, events);
+                        return true;
+                    }
+                    c.request(cb.drag.offer, op.offer_receive, .{ mime, Connection.Fd{ .fd = p[1] } }) catch |err| {
+                        _ = linux.close(p[0]);
+                        _ = linux.close(p[1]);
+                        return err;
+                    };
+                    _ = linux.close(p[1]);
+                    cb.drag.dropped = true;
+                    cb.drag.at = .{ .x = cb.drag.at.x * scale, .y = cb.drag.at.y * scale };
+                    cb.drop = .{ .fd = p[0], .offer = cb.drag.offer, .deadline = now + paste_timeout_ms };
                 },
                 op.device_selection => {
                     const id = try r.uint();
@@ -403,22 +522,53 @@ pub const Clipboard = struct {
                 for (text_types, 0..) |t, i| if (std.mem.eql(u8, mime, t)) {
                     if (o.text == null or i < o.text.?) o.text = @intCast(i);
                 };
+                if (std.mem.eql(u8, mime, uri_list)) o.uris = true;
             }
             return true;
         }
         return false;
     }
 
+    /// Says whether a drop of the drag in progress would be taken, and
+    /// as what: `text/uri-list` or `text/plain` (the offer's best text
+    /// type); null for no. Sends `accept` only when it changes.
+    pub fn acceptDrag(cb: *Clipboard, c: *Connection, kind: ?[]const u8) Error!void {
+        if (cb.drag.offer == 0 or cb.drag.dropped) return;
+        const o = cb.find(cb.drag.offer) orelse return;
+        const mime: ?[]const u8 = if (kind) |k|
+            (if (std.mem.eql(u8, k, uri_list) and o.uris) uri_list else if (std.mem.eql(u8, k, "text/plain") and o.text != null) text_types[o.text.?] else null)
+        else
+            null;
+        const same = if (mime) |m| (if (cb.drag.accepted) |a| std.mem.eql(u8, a, m) else false) else cb.drag.accepted == null;
+        if (same) return;
+        cb.drag.accepted = mime;
+        try c.request(cb.drag.offer, op.offer_accept, .{ cb.drag.serial, mime });
+    }
+
+    /// What was dropped, once its data is in.
+    pub fn dropData(cb: *const Clipboard) ?[]const u8 {
+        return if (cb.drop.done) cb.drop.bytes.items else null;
+    }
+
+    /// Ends the drag in progress, unless dropped: its offer destroyed,
+    /// a `drag_leave` event.
+    fn endDrag(cb: *Clipboard, c: *Connection, events: *Queue) void {
+        if (cb.drag.offer == 0 or cb.drag.dropped) return;
+        cb.forget(c, cb.drag.offer);
+        cb.drag = .{};
+        events.push(.drag_leave);
+    }
+
     fn announce(cb: *Clipboard, c: *Connection, id: u32) Error!void {
         if (id < server_ids) return; // not an id the server may create
         // Full: the oldest that isn't the selection goes.
         if (cb.offers_len == max_offers) {
-            for (cb.offers[0..cb.offers_len]) |o| if (o.id != cb.selection) {
+            for (cb.offers[0..cb.offers_len]) |o| if (o.id != cb.selection and o.id != cb.drag.offer) {
                 cb.forget(c, o.id);
                 break;
             };
         }
-        if (cb.offers_len == max_offers) return; // can't happen: one at most is the selection
+        if (cb.offers_len == max_offers) return; // can't happen: the selection and a drag are two
         c.objects.put(id, .wl_data_offer);
         cb.offers[cb.offers_len] = .{ .id = id };
         cb.offers_len += 1;
@@ -434,7 +584,8 @@ pub const Clipboard = struct {
     fn forget(cb: *Clipboard, c: *Connection, id: u32) void {
         for (cb.offers[0..cb.offers_len], 0..) |o, i| if (o.id == id) {
             c.request(id, op.offer_destroy, .{}) catch {};
-            if (cb.read.offer == id) cb.endRead();
+            if (cb.read.offer == id) cb.endRead(&cb.read);
+            if (cb.drag.offer == id and !cb.drag.dropped) cb.drag = .{};
             cb.offers[i] = cb.offers[cb.offers_len - 1];
             cb.offers_len -= 1;
             if (cb.selection == id) cb.selection = 0;
