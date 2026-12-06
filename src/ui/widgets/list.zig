@@ -318,19 +318,25 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         if (y + row_h > scroll.y + rect.h) scroll.y = y + row_h - rect.h;
         scroll.y = std.math.clamp(scroll.y, 0, @max(0, bounds.content_h - rect.h));
     }
-    // Reorder: the selected row (a press selected it) drags; the list
-    // takes its own rows' drags, between two rows.
+    // Reorder: the row pressed drags (kept from the press: keys may move
+    // the selection before the drag begins); the list takes its own
+    // rows' drags, between two rows.
     var gap: ?usize = null;
     if (opts.reorder and count > 0) {
-        const mine: RowDrag = .{ .list = @backingInt(id), .row = selected.* };
+        const held_row = try f.state(?usize, Id.of(id, @src(), 2));
+        if (press) |p| held_row.* = p.row;
+        const row = @min(held_row.* orelse selected.*, count - 1);
+        const mine: RowDrag = .{ .list = @backingInt(id), .row = row };
         // Only a press on a row arms a drag (not one below the last).
         var held = i;
         if (press == null) held.pressed = false;
         _ = try f.dragSource(id, held, .{ .kind = row_kind, .data = std.mem.asBytes(&mine) });
-        if (f.dropTarget(rect, &.{row_kind})) |d| if (d.payload.data.len == @sizeOf(RowDrag)) {
+        // Another list's rows aren't taken: not even shown as taken.
+        const ours = if (f.dragged()) |p| p.data.len == @sizeOf(RowDrag) and std.mem.eql(u8, p.kind, row_kind) and std.mem.bytesToValue(RowDrag, p.data).list == @backingInt(id) else false;
+        if (ours) if (f.dropTarget(rect, &.{row_kind})) |d| {
             const r = std.mem.bytesToValue(RowDrag, d.payload.data);
-            if (r.list == @backingInt(id) and r.row < count) {
-                const g = @min(count, index(@round((@as(f64, d.at.y - rect.y) + scroll.y) / row_h), count + 1));
+            if (r.row < count) {
+                const g = index(@round((@as(f64, d.at.y - rect.y) + scroll.y) / row_h), count);
                 gap = g;
                 if (d.dropped) {
                     gap = null;
@@ -764,4 +770,64 @@ test "reorder: a press below the last row drags nothing" {
     x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 40 } });
     try x.frame(3, .{ .reorder = true });
     try testing.expectEqual(null, x.result.moved);
+}
+
+test "reorder: the row pressed drags, though keys moved the selection before the drag began" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame(10, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 25 } }); // row 1
+    try x.frame(10, .{ .reorder = true });
+    t_ui.key(&x.t.ui, .down); // selection: row 2
+    try x.frame(10, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 78 } });
+    try x.frame(10, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 78 } });
+    try x.frame(10, .{ .reorder = true });
+    try testing.expectEqual(@as(?Move, .{ .from = 1, .to = 3 }), x.result.moved);
+}
+
+test "reorder: another list's row over this one isn't taken (the cursor says no)" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sa: usize = 0;
+    var sb: usize = 0;
+    const Two = struct {
+        fn build(f: *Ui.Frame, a: *usize, b: *usize) !void {
+            var la = try beginList(f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 100 }, 5, a, .{ .row_h = test_row_h, .reorder = true, .key = 1 });
+            while (try la.next()) |_| {}
+            _ = try la.end();
+            var lb = try beginList(f, @src(), .{ .x = 100, .y = 0, .w = 100, .h = 100 }, 5, b, .{ .row_h = test_row_h, .reorder = true, .key = 2 });
+            while (try lb.next()) |_| {}
+            _ = try lb.end();
+        }
+    };
+    var f = try t.frame(200, 100, 1);
+    try Two.build(&f, &sa, &sb);
+    try f.end();
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 25 } });
+    f = try t.frame(200, 100, 1);
+    try Two.build(&f, &sa, &sb);
+    try f.end();
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 150, .y = 25 } });
+    f = try t.frame(200, 100, 1);
+    try Two.build(&f, &sa, &sb);
+    try f.end();
+    try testing.expect(f.dragged() != null);
+    try testing.expectEqual(.no_drop, f.cursor);
+}
+
+test "reorder: the gap after the last row of the longest list a usize counts" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    const n = std.math.maxInt(usize);
+    x.sel = n - 1;
+    try x.frame(n, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 5 } });
+    try x.frame(n, .{ .reorder = true });
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 40 } });
+    try x.frame(n, .{ .reorder = true });
 }

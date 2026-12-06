@@ -107,7 +107,8 @@ const Drag = struct {
     offer: u32 = 0,
     /// The enter's serial, for `accept`.
     serial: u32 = 0,
-    /// Where the pointer is (pixels).
+    /// Where the pointer is, in surface units (logical); in pixels once
+    /// dropped (at the scale then).
     at: Event.Point = .{ .x = 0, .y = 0 },
     /// The MIME type we said we'd take; null for none.
     accepted: ?[]const u8 = null,
@@ -425,6 +426,12 @@ pub const Clipboard = struct {
                     const x: f32 = @floatCast((try r.fixed()).toFloat());
                     const y: f32 = @floatCast((try r.fixed()).toFloat());
                     const id = try r.uint();
+                    // A drop still being read keeps its drag: a new one
+                    // waits (it isn't taken).
+                    if (cb.drag.dropped) {
+                        if (cb.find(id) != null) cb.forget(c, id);
+                        return true;
+                    }
                     cb.endDrag(c, events);
                     const o = cb.find(id) orelse return true; // no data, or not announced
                     if (o.text == null and !o.uris) {
@@ -432,17 +439,17 @@ pub const Clipboard = struct {
                         return true;
                     }
                     cb.endRead(&cb.drop);
-                    cb.drag = .{ .offer = id, .serial = serial, .at = .{ .x = x * scale, .y = y * scale } };
+                    cb.drag = .{ .offer = id, .serial = serial, .at = .{ .x = x, .y = y } };
                     if (cb.device_version >= 3) try c.request(id, op.offer_set_actions, .{ @as(u32, op.action_copy), @as(u32, op.action_copy) });
-                    events.push(.{ .drag_enter = .{ .x = cb.drag.at.x, .y = cb.drag.at.y, .text = o.text != null, .uris = o.uris } });
+                    events.push(.{ .drag_enter = .{ .x = x * scale, .y = y * scale, .text = o.text != null, .uris = o.uris } });
                 },
                 op.device_motion => {
                     _ = try r.uint(); // time
                     const x: f32 = @floatCast((try r.fixed()).toFloat());
                     const y: f32 = @floatCast((try r.fixed()).toFloat());
                     if (cb.drag.offer == 0 or cb.drag.dropped) return true;
-                    cb.drag.at = .{ .x = x * scale, .y = y * scale };
-                    events.push(.{ .drag_motion = cb.drag.at });
+                    cb.drag.at = .{ .x = x, .y = y };
+                    events.push(.{ .drag_motion = .{ .x = x * scale, .y = y * scale } });
                 },
                 op.device_leave => if (!cb.drag.dropped) cb.endDrag(c, events),
                 op.device_drop => {
@@ -464,6 +471,7 @@ pub const Clipboard = struct {
                     };
                     _ = linux.close(p[1]);
                     cb.drag.dropped = true;
+                    cb.drag.at = .{ .x = cb.drag.at.x * scale, .y = cb.drag.at.y * scale };
                     cb.drop = .{ .fd = p[0], .offer = cb.drag.offer, .deadline = now + paste_timeout_ms };
                 },
                 op.device_selection => {

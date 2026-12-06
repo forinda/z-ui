@@ -346,7 +346,7 @@ pub const Frame = struct {
         // when the button comes up (the targets saw the drop).
         if (f.drags) |d| if (d.active != null) {
             if (f.cursor == .default) f.cursor = if (d.over) .grabbing else .no_drop;
-            if (d.active.?.outside) d.accepted = if (d.over) d.active.?.kind else null;
+            if (d.active.?.outside) d.accepted = if (d.over) d.chosen else null;
             for (f.events) |e| if (releases(e, d.active.?.outside) != null) {
                 d.stop();
                 break;
@@ -433,7 +433,9 @@ pub const Frame = struct {
     pub fn dragSource(f: *Frame, widget: Id, i: routing.Interaction, payload: drag.Payload) error{OutOfMemory}!bool {
         const d = f.drags orelse return false;
         if (d.active) |a| return a.source == widget;
-        if (i.pressed) d.armed = .{ .id = widget, .at = i.pressed_at };
+        // Where the press was, in logical pixels: the scale may change
+        // before the pointer moves.
+        if (i.pressed) d.armed = .{ .id = widget, .at = .{ .x = i.pressed_at.x / f.scale, .y = i.pressed_at.y / f.scale } };
         const arm = d.armed orelse return false;
         if (arm.id != widget) return false;
         if (!i.active) {
@@ -441,8 +443,8 @@ pub const Frame = struct {
             return false;
         }
         const p = f.pointer orelse return false;
-        const reach = drag.threshold * f.scale;
-        if (@abs(p.x - arm.at.x) < reach and @abs(p.y - arm.at.y) < reach) return false;
+        const reach = drag.threshold;
+        if (@abs(p.x / f.scale - arm.at.x) < reach and @abs(p.y / f.scale - arm.at.y) < reach) return false;
         try d.start(widget, payload);
         return true;
     }
@@ -458,10 +460,9 @@ pub const Frame = struct {
     /// `dropped` when its button came up here; null otherwise.
     pub fn dropTarget(f: *Frame, rect: DrawList.Rect, kinds: []const []const u8) ?drag.Drop {
         const d = f.drags orelse return null;
-        const p = d.payload() orelse return null;
-        for (kinds) |k| {
-            if (std.mem.eql(u8, k, p.kind)) break;
-        } else return null;
+        const kind = d.kindFor(kinds) orelse return null;
+        var p = d.payload() orelse return null;
+        p.kind = kind;
         const inside = struct {
             fn at(r: DrawList.Rect, x: f32, y: f32) bool {
                 return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
@@ -470,11 +471,13 @@ pub const Frame = struct {
         for (f.events) |e| if (releases(e, d.active.?.outside)) |b| {
             if (!inside(rect, b.x, b.y)) return null;
             d.over = true;
+            d.chosen = kind;
             return .{ .payload = p, .at = b, .dropped = true };
         };
         const at = f.pointer orelse return null;
         if (!inside(rect, at.x, at.y)) return null;
         d.over = true;
+        d.chosen = kind;
         return .{ .payload = p, .at = at };
     }
 
@@ -912,12 +915,18 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     ui.input.beginFrame(targets, events, before, scale_before, scale);
     // Drags from other apps start and end as the platform says.
     ui.drags.over = false;
+    ui.drags.chosen = null;
+    var released = false;
     for (events) |e| switch (e) {
-        .drag_enter => |d| try ui.drags.startOutside(if (d.uris) "text/uri-list" else "text/plain"),
+        .drag_enter => |d| try ui.drags.startOutside(d.text, d.uris),
         .drag_leave => if (ui.drags.active) |a| if (a.outside) ui.drags.stop(),
+        .pointer_button => |b| if (b.button == .left and !b.pressed) {
+            released = true;
+        },
         // The press ended elsewhere (a grab broke): no release follows.
+        // One that came before it ends the drag (on a target) instead.
         .pointer_leave => if (ui.drags.active) |a| {
-            if (!a.outside) ui.drags.stop();
+            if (!a.outside and !released) ui.drags.stop();
         } else {
             ui.drags.armed = null;
         },

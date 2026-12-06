@@ -1342,6 +1342,9 @@ const Fake = struct {
     text_input_id: u32 = 0,
     /// What a paste from another client gives (wl_data_offer.receive).
     paste_text: []const u8 = "",
+    /// Keep a receive's fd instead of writing it (a slow source).
+    hold_receive: bool = false,
+    held_fd: linux.fd_t = -1,
     data_device_manager: u32 = 0,
     data_device_id: u32 = 0,
     /// The client's latest wl_data_source.
@@ -1474,8 +1477,12 @@ const Fake = struct {
                 f.data_device_id = try r.uint();
             } else if (obj >= 0xff00_0000 and opcode == 1) { // wl_data_offer.receive(mime, fd)
                 const fd = f.server.takeFd().?;
-                _ = linux.write(fd, f.paste_text.ptr, f.paste_text.len);
-                _ = linux.close(fd);
+                if (f.hold_receive) {
+                    f.held_fd = fd;
+                } else {
+                    _ = linux.write(fd, f.paste_text.ptr, f.paste_text.len);
+                    _ = linux.close(fd);
+                }
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
                 f.configure_sent = true;
                 if (f.wm_capabilities) |caps| try f.server.request(f.toplevel, 3, .{Connection.Array{ .bytes = std.mem.sliceAsBytes(caps) }});
@@ -2852,6 +2859,58 @@ test "a drag that leaves, or is dropped where nothing takes it, is no drop; nons
     try testing.expectEqual(null, w.dropData());
     try w.roundtrip(&globals);
     try testing.expectEqual(null, f.find(0, other, 1)); // nothing received
+    w.close();
+    f.join();
+}
+
+test "a drop lands where the pointer is at the scale it's dropped at" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    f.paste_text = "x";
+    const offer: u32 = 0xff00_0006;
+    try f.server.request(f.data_device_id, 0, .{offer});
+    try f.server.request(offer, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 9), f.surface, fx(10), fx(10), offer });
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try w.acceptDrag("text/plain");
+    w.scale120 = 240; // as a preferred-scale event would
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try w.roundtrip(&globals);
+    var at: ?Event.Point = null;
+    for (0..500) |_| {
+        at = nextOf(&w, .drop);
+        if (at != null) break;
+        _ = try w.wait(10);
+    }
+    try testing.expectEqual(Event.Point{ .x = 20, .y = 20 }, at.?);
+    w.close();
+    f.join();
+}
+
+test "a drag that comes in while the last drop is still read doesn't lose that drop" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    f.hold_receive = true;
+    const first: u32 = 0xff00_0007;
+    try f.server.request(f.data_device_id, 0, .{first});
+    try f.server.request(first, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 1), f.surface, fx(1), fx(1), first });
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try w.acceptDrag("text/plain");
+    try f.server.request(f.data_device_id, 4, .{}); // drop: read starts
+    try w.roundtrip(&globals);
+    const second: u32 = 0xff00_0008;
+    try f.server.request(f.data_device_id, 0, .{second});
+    try f.server.request(second, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 2), f.surface, fx(1), fx(1), second });
+    try w.roundtrip(&globals);
+    try testing.expect(f.held_fd >= 0);
+    _ = linux.write(f.held_fd, "first", 5);
+    _ = linux.close(f.held_fd);
+    try waitFor(&w, .drop);
+    try testing.expectEqualStrings("first", w.dropData().?);
     w.close();
     f.join();
 }

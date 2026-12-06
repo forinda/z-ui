@@ -60,15 +60,21 @@ pub const Drags = struct {
     /// A press on a source, not yet moved far enough.
     armed: ?struct { id: Id, at: Event.Point } = null,
     active: ?Active = null,
-    /// A target took the drag in the frame being built.
+    /// A target took the drag in the frame being built, as `chosen`.
     over: bool = false,
+    chosen: ?[]const u8 = null,
     /// A drag from another app: the kind a target under it would take
     /// (the platform tells the other app), or null.
     accepted: ?[]const u8 = null,
 
     /// `source` is `.none` for a drag from another app, whose data comes
-    /// when it is dropped (`dropData`).
-    pub const Active = struct { source: Id, kind: []u8, data: []u8, outside: bool = false };
+    /// when it is dropped (`dropData`), and which offers text, a URI
+    /// list or both (`kind` empty: a target picks, `kindFor`).
+    pub const Active = struct { source: Id, kind: []u8, data: []u8, outside: bool = false, text: bool = false, uris: bool = false };
+
+    /// The kinds a drag from another app comes as.
+    pub const uri_kind = "text/uri-list";
+    pub const text_kind = "text/plain";
 
     /// No drag yet.
     pub fn init(gpa: std.mem.Allocator) Drags {
@@ -91,14 +97,35 @@ pub const Drags = struct {
 
     /// Starts a drag from another app offering `kind` (its data comes
     /// at the drop).
-    pub fn startOutside(d: *Drags, kind: []const u8) error{OutOfMemory}!void {
-        try d.start(.none, .{ .kind = kind, .data = "" });
-        d.active.?.outside = true;
+    pub fn startOutside(d: *Drags, text: bool, uri_list: bool) error{OutOfMemory}!void {
+        try d.start(.none, .{ .kind = "", .data = "" });
+        const a = &d.active.?;
+        a.outside = true;
+        a.text = text;
+        a.uris = uri_list;
+    }
+
+    /// The kind of `kinds` (a target's) the drag in progress comes as,
+    /// if any: the app's own drag's kind, or the first of `text/uri-list`
+    /// and `text/plain` another app's offers (it holds both until a
+    /// target picks).
+    pub fn kindFor(d: *const Drags, kinds: []const []const u8) ?[]const u8 {
+        const a = d.active orelse return null;
+        for (kinds) |k| {
+            if (!a.outside) {
+                if (std.mem.eql(u8, k, a.kind)) return a.kind;
+            } else if (a.uris and std.mem.eql(u8, k, uri_kind)) {
+                return uri_kind;
+            } else if (a.text and std.mem.eql(u8, k, text_kind)) {
+                return text_kind;
+            }
+        }
+        return null;
     }
 
     /// The data of a drag from another app, read once it was dropped.
     pub fn dropData(d: *Drags, data: []const u8) error{OutOfMemory}!void {
-        const a = &(d.active orelse return);
+        const a = if (d.active) |*p| p else return;
         if (!a.outside) return;
         const copy = try d.gpa.dupe(u8, data);
         d.gpa.free(a.data);
@@ -119,7 +146,8 @@ pub const Drags = struct {
     /// The payload of the drag in progress.
     pub fn payload(d: *const Drags) ?Payload {
         const a = d.active orelse return null;
-        return .{ .kind = a.kind, .data = a.data };
+        const kind: []const u8 = if (!a.outside) a.kind else if (a.uris) uri_kind else text_kind;
+        return .{ .kind = kind, .data = a.data };
     }
 };
 
@@ -369,4 +397,56 @@ test "uri escapes take two hex digits, no sign" {
     var it = uris("file:///a%+f\nfile:///b%2F\n");
     try testing.expectEqual(null, (try it.next(&buf)).?.path);
     try testing.expectEqualStrings("/b/", (try it.next(&buf)).?.path.?);
+}
+
+test "a press then a scale change, the pointer unmoved: no drag" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const S = struct {
+        fn source(u: *Ui, w: f32, h: f32, scale: f32) !bool {
+            var f = try u.begin(w, h, scale);
+            const id = f.id(@src(), 0);
+            const i = try f.interact(id, .{ .x = 0, .y = 0, .w = 50 * scale, .h = 50 * scale }, .{ .click = true });
+            const dragging = try f.dragSource(id, i, .{ .kind = "text/plain", .data = "hello" });
+            try f.end();
+            return dragging;
+        }
+    };
+    _ = try S.source(&ui, 200, 100, 1);
+    button(&ui, true, 10, 10);
+    try testing.expect(!try S.source(&ui, 200, 100, 1));
+    ui.addEvent(.{ .resize = .{ .width = 400, .height = 200, .scale = 2 } });
+    try testing.expect(!try S.source(&ui, 400, 200, 2));
+}
+
+test "another app offering files and text: a target taking text gets text" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    const text = [_][]const u8{"text/plain"};
+    ui.addEvent(.{ .drag_enter = .{ .x = 120, .y = 10, .text = true, .uris = true } });
+    const over = try frame(&ui, &text, &got);
+    try testing.expectEqualStrings("text/plain", over.drop.?.payload.kind);
+    try testing.expectEqualStrings("text/plain", ui.drags.accepted.?);
+    const files = [_][]const u8{"text/uri-list"};
+    _ = try frame(&ui, &files, &got);
+    try testing.expectEqualStrings("text/uri-list", ui.drags.accepted.?);
+}
+
+test "a release over the target then the pointer leaving, in one frame: it drops" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    const text = [_][]const u8{"text/plain"};
+    _ = try frame(&ui, &text, &got);
+    button(&ui, true, 10, 10);
+    _ = try frame(&ui, &text, &got);
+    ui.addEvent(.{ .pointer_motion = .{ .x = 120, .y = 10 } });
+    _ = try frame(&ui, &text, &got);
+    button(&ui, false, 120, 10);
+    ui.addEvent(.pointer_leave);
+    _ = try frame(&ui, &text, &got);
+    try testing.expectEqualStrings("hello", got.items);
 }
