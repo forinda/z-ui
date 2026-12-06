@@ -88,6 +88,8 @@ pub const State = struct {
     /// A text input that can be read and selected, not edited
     /// (aria-readonly).
     read_only: bool = false,
+    /// A menu item whose submenu is open (aria-expanded).
+    expanded: bool = false,
 };
 
 /// One widget in the tree.
@@ -122,6 +124,7 @@ pub const Description = struct {
     checked: bool = false,
     multiline: bool = false,
     read_only: bool = false,
+    expanded: bool = false,
 };
 
 /// A frame's nodes, being built.
