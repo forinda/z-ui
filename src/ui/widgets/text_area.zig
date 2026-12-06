@@ -179,15 +179,20 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout 
     const size = f.theme.text.body * f.scale;
     var lines: std.ArrayList(Line) = .empty;
     // The faces the text's glyphs come from, for the line height.
-    var used: std.bit_set.Integer(64) = .empty;
+    var used: std.ArrayList(u16) = .empty;
+    var last_font: ?u16 = null;
     var start: usize = 0;
     while (true) {
         const nl = std.mem.indexOfScalarPos(u8, text, start, '\n');
-        const end = nl orelse text.len;
+        // CRLF ends a paragraph as LF does (text the app set may have it).
+        const end = if (nl) |i| (if (i > start and text[i - 1] == '\r') i - 1 else i) else text.len;
         const para = text[start..end];
         const dir = bidi.paragraphDirection(para);
         const pr = try f.textRun(f.faces, para, size, dir);
-        for (pr.glyphs) |g| used.set(g.font % 64);
+        for (pr.glyphs) |g| if (g.font != last_font) {
+            last_font = g.font;
+            if (std.mem.indexOfScalar(u16, used.items, g.font) == null) try used.append(f.arena, g.font);
+        };
         const kept = try f.wrapped(pr, width);
         const wrapped: []const wrap.Line = if (kept.len == 0) &.{.{ .start = 0, .end = 0, .width = 0 }} else kept;
         for (wrapped, 0..) |w, k| {
@@ -207,7 +212,7 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout 
         }
         start = (nl orelse break) + 1;
     }
-    const m = metricsOf(f.faces, used, size);
+    const m = metricsOf(f.faces, used.items, size);
     const line_h = @max(1, @ceil(m.height));
     const glyph_h = @ceil(m.ascent + m.descent);
     const glyph_top = @round((line_h - glyph_h) / 2);
@@ -216,13 +221,13 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout 
 }
 
 /// Line metrics of the primary face and every other face in `used` (by
-/// `Face.id`, modulo 64): what `measure.lineMetricsFor` finds by
-/// scanning the text, read off its shaped glyphs instead.
-fn metricsOf(faces: []const Face, used: std.bit_set.Integer(64), size: f32) measure.LineMetrics {
+/// `Face.id`): what `measure.lineMetricsFor` finds by scanning the
+/// text, read off its shaped glyphs instead.
+fn metricsOf(faces: []const Face, used: []const u16, size: f32) measure.LineMetrics {
     var m = measure.lineMetrics(faces[0].font, size);
     var gap = m.height - m.ascent - m.descent;
     for (faces[1..]) |face| {
-        if (!used.isSet(face.id % 64) or face.font == faces[0].font) continue;
+        if (std.mem.indexOfScalar(u16, used, face.id) == null or face.font == faces[0].font) continue;
         const o = measure.lineMetrics(face.font, size);
         m.ascent = @max(m.ascent, o.ascent);
         m.descent = @max(m.descent, o.descent);
@@ -577,6 +582,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
+const Font = @import("../font/Font.zig");
 const Key = @import("../platform/key.zig").Key;
 const Mods = @import("../platform/key.zig").Mods;
 
@@ -960,4 +966,27 @@ test "an edit that runs out of memory leaves the text and its history as they we
     try testing.expectError(error.OutOfMemory, ed.insert("cdefgh"));
     try testing.expectEqualStrings("ab", a.text.items);
     try testing.expectEqual(0, a.history.edits.items.len);
+}
+
+test "CRLF ends a paragraph as LF does: no empty line between" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    const l = try layout(&f, "A\r\nB", 1000);
+    try testing.expectEqual(2, l.lines.len);
+    try testing.expectEqual(1, l.lines[0].end);
+    try testing.expectEqual(3, l.lines[1].start);
+    try f.end();
+}
+
+test "line metrics count the faces used, by their whole id" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const faces = [_]Face{ .{ .font = &sans, .id = 0 }, .{ .font = &mono, .id = 64 } };
+    const m = metricsOf(&faces, &.{0}, 20);
+    const own = measure.lineMetrics(&sans, 20);
+    try testing.expectEqual(own.ascent, m.ascent);
+    try testing.expectEqual(own.descent, m.descent);
+    try testing.expect(measure.lineMetrics(&mono, 20).ascent != own.ascent or measure.lineMetrics(&mono, 20).descent != own.descent);
 }

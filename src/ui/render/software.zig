@@ -350,6 +350,9 @@ fn cornersOnly(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip
     const bw = width orelse 0;
     if (width != null and (!(bw >= 1) or @round(bw) != bw or !(rc.w > 2 * bw and rc.h > 2 * bw))) return false;
     const fr = fitRadii(rc, radius);
+    // Corners past any canvas: the whole-shape path (no i32 overflow).
+    const most: f32 = 1 << 20;
+    if (!(bw <= most and fr.top_left <= most and fr.top_right <= most and fr.bottom_right <= most and fr.bottom_left <= most)) return false;
     // Each corner's square: its radius, and the border's width, rounded up.
     const size = struct {
         fn f(v: f32, w: f32) i32 {
@@ -1136,4 +1139,13 @@ test "no command changes a pixel outside its damage bounds" {
             }
         };
     }
+}
+
+test "a huge rounded rect far off the canvas, its radii past i32, draws nothing and never panics" {
+    const huge: DrawList.Rect = .{ .x = -1e10, .y = -1e10, .w = 1e10, .h = 1e10 };
+    const px = try draw(&.{
+        .{ .rect = .{ .rect = huge, .color = white, .radius = .all(3e9) } },
+        .{ .border = .{ .rect = huge, .color = white, .radius = .all(3e9), .width = 2 } },
+    });
+    for (px) |p| try testing.expect(p != 0xffffffff);
 }
