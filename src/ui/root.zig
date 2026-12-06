@@ -40,6 +40,9 @@ pub const Sense = @import("core/input.zig").Sense;
 /// How a widget is being interacted with this frame (`Ui.Frame.interact`).
 pub const Interaction = @import("core/input.zig").Interaction;
 /// Rows and columns of boxes: build nodes, `solve`, draw at `rect`.
+/// Drag and drop: payloads, drops, and `uris` for dropped files
+/// (`Frame.dragSource`, `Frame.dropTarget`).
+pub const drag = @import("core/drag.zig");
 pub const layout = @import("core/layout.zig");
 /// Widgets: label, icon, image, separator, spacer, button, checkbox,
 /// switch, radio, slider, progress, text input, text area, popup, menus (context,
@@ -82,6 +85,8 @@ pub const text = @import("text/text.zig");
 pub const media = struct {
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
+    /// PNG files decoded to premultiplied pixels (`png.decode`).
+    pub const png = @import("media/png.zig");
 };
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -137,6 +142,8 @@ test {
     _ = @import("core/stats.zig");
     _ = @import("widgets/table.zig");
     _ = @import("media/inflate.zig");
+    _ = @import("media/png.zig");
+    _ = @import("core/drag.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");

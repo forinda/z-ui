@@ -115,6 +115,7 @@ pub const List = list_mod.List;
 pub const ListRow = list_mod.Row;
 pub const ListOptions = list_mod.Options;
 pub const ListResult = list_mod.Result;
+pub const ListMove = list_mod.Move;
 pub const beginTable = table_mod.beginTable;
 pub const Table = table_mod.Table;
 pub const TableRow = table_mod.Row;
