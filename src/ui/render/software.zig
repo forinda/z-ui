@@ -39,7 +39,12 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
 /// from `damage.diff`): everything draws clipped to it.
 pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
     var stack: [max_clips]Clip = undefined;
+    // Which entries of `stack` a group pushed (pop_group's), not a clip.
+    var grouped: [max_clips]bool = undefined;
     var depth: usize = 0;
+    var groups: [max_groups]Group = undefined;
+    var ng: usize = 0;
+    defer for (groups[0..ng]) |g| gpa.free(g.pixels);
     var clip: Clip = .{
         .x0 = std.math.clamp(area.x0, 0, target.width),
         .y0 = std.math.clamp(area.y0, 0, target.height),
@@ -48,11 +53,14 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
     };
     clip.x1 = @max(clip.x0, clip.x1);
     clip.y1 = @max(clip.y0, clip.y1);
-    var view = target.view(clip.x0, clip.y0, clip.x1, clip.y1);
+    // Where commands draw: the target, or a group's layer.
+    var surface: Surface = .{ .bmp = target.*, .ox = 0, .oy = 0 };
+    var view = surface.view(clip);
     for (cmds) |cmd| switch (cmd) {
         .push_clip => |rc| {
             if (depth == max_clips) return error.UnbalancedClip;
             stack[depth] = clip;
+            grouped[depth] = false;
             depth += 1;
             // ponytail: clips round to whole pixels; soft (anti-aliased)
             // clip edges would need a coverage mask per clip.
@@ -62,13 +70,46 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
                 .x1 = @min(clip.x1, toPixel(rc.x + rc.w)),
                 .y1 = @min(clip.y1, toPixel(rc.y + rc.h)),
             };
-            view = target.view(clip.x0, clip.y0, clip.x1, clip.y1);
+            view = surface.view(clip);
         },
         .pop_clip => {
-            if (depth == 0) return error.UnbalancedClip;
+            if (depth == 0 or grouped[depth - 1]) return error.UnbalancedClip;
             depth -= 1;
             clip = stack[depth];
-            view = target.view(clip.x0, clip.y0, clip.x1, clip.y1);
+            view = surface.view(clip);
+        },
+        .push_group => |g| {
+            if (depth == max_clips or ng == max_groups) return error.UnbalancedClip;
+            stack[depth] = clip;
+            grouped[depth] = true;
+            depth += 1;
+            clip = .{
+                .x0 = @max(clip.x0, toPixel(g.rect.x)),
+                .y0 = @max(clip.y0, toPixel(g.rect.y)),
+                .x1 = @min(clip.x1, toPixel(g.rect.x + g.rect.w)),
+                .y1 = @min(clip.y1, toPixel(g.rect.y + g.rect.h)),
+            };
+            clip.x1 = @max(clip.x0, clip.x1);
+            clip.y1 = @max(clip.y0, clip.y1);
+            const w: usize = @intCast(clip.x1 - clip.x0);
+            const h: usize = @intCast(clip.y1 - clip.y0);
+            const px = try gpa.alloc(u32, w * h);
+            @memset(px, 0);
+            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .opacity = g.opacity, .clip = g.clip };
+            ng += 1;
+            surface = .{ .bmp = .{ .pixels = px, .width = @intCast(w), .height = @intCast(h), .stride = w }, .ox = clip.x0, .oy = clip.y0 };
+            view = surface.view(clip);
+        },
+        .pop_group => {
+            if (depth == 0 or !grouped[depth - 1]) return error.UnbalancedClip;
+            ng -= 1;
+            const g = groups[ng];
+            defer gpa.free(g.pixels);
+            surface = g.prev;
+            depth -= 1;
+            clip = stack[depth];
+            view = surface.view(clip);
+            try composite(gpa, r, surface, g);
         },
         .rect => |c| {
             if (c.radius.isZero() and isWhole(c.rect)) {
@@ -177,20 +218,43 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
 /// covered pixel painted with its color or gradient. A path too complex
 /// to draw (`path.Error.TooComplex`) is left out, with a warning.
 fn drawPath(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, c: path.Path) Error!void {
-    const box = path.bounds(c) orelse return;
+    const cov = try pathCoverage(gpa, r, view, clip, c) orelse return;
+    defer gpa.free(cov.a);
+    const inverse = c.transform.inverse() orelse path.Transform.identity;
+    const dx = cov.ox - clip.x0;
+    const dy = cov.oy - clip.y0;
+    for (0..cov.h) |cy| for (0..cov.w) |cx| {
+        const a = cov.a[cy * cov.w + cx];
+        if (a == 0) continue;
+        const px = cov.ox + @as(i32, @intCast(cx));
+        const py = cov.oy + @as(i32, @intCast(cy));
+        const color = switch (c.paint) {
+            .solid => |s| s,
+            else => path.paintAt(c.paint, inverse, @as(f32, @floatFromInt(px)) + 0.5, @as(f32, @floatFromInt(py)) + 0.5),
+        };
+        view.blend(dx + @as(i32, @intCast(cx)), dy + @as(i32, @intCast(cy)), color, a);
+    };
+}
+
+/// A path's coverage within `clip`: `w` × `h` values from (`ox`, `oy`)
+/// in target pixels. Null when it covers nothing there.
+const Coverage = struct { ox: i32, oy: i32, w: usize, h: usize, a: []u8 };
+
+fn pathCoverage(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, c: path.Path) Error!?Coverage {
+    const box = path.bounds(c) orelse return null;
     var o: path.Outline = .{};
     defer o.deinit(gpa);
     path.outline(gpa, c, &o) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooComplex => {
             log.warn("a path too complex to draw ({d} points or more) was left out", .{path.max_points});
-            return;
+            return null;
         },
     };
-    if (o.ends.items.len == 0) return;
+    if (o.ends.items.len == 0) return null;
     var shape: Shape = .{ .gpa = gpa, .r = r, .view = view, .clip = clip, .bounds = box };
     try shape.begin();
-    if (shape.empty) return;
+    if (shape.empty) return null;
     var from: usize = 0;
     for (o.ends.items) |e| {
         const poly = o.points.items[from..e];
@@ -202,22 +266,8 @@ fn drawPath(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, c
     const w = r.width;
     const h = r.height;
     const cov = try gpa.alloc(u8, w * h);
-    defer gpa.free(cov);
     r.coverageRule(cov, c.stroke == null and c.rule == .even_odd);
-    const inverse = c.transform.inverse() orelse path.Transform.identity;
-    const dx = shape.ox - clip.x0;
-    const dy = shape.oy - clip.y0;
-    for (0..h) |cy| for (0..w) |cx| {
-        const a = cov[cy * w + cx];
-        if (a == 0) continue;
-        const px = shape.ox + @as(i32, @intCast(cx));
-        const py = shape.oy + @as(i32, @intCast(cy));
-        const color = switch (c.paint) {
-            .solid => |s| s,
-            else => path.paintAt(c.paint, inverse, @as(f32, @floatFromInt(px)) + 0.5, @as(f32, @floatFromInt(py)) + 0.5),
-        };
-        view.blend(dx + @as(i32, @intCast(cx)), dy + @as(i32, @intCast(cy)), color, a);
-    };
+    return .{ .ox = shape.ox, .oy = shape.oy, .w = w, .h = h, .a = cov };
 }
 
 /// Draws an image scaled into `rect`: each target pixel whose center is
@@ -472,6 +522,62 @@ fn erf(x: f32) f32 {
 
 /// Current clip in target pixels, [x0, x1) × [y0, y1).
 const Clip = struct { x0: i32, y0: i32, x1: i32, y1: i32 };
+
+/// Most groups open at once.
+const max_groups = 16;
+
+/// Pixels drawn into, and where they sit in the target.
+const Surface = struct {
+    bmp: Bitmap,
+    ox: i32,
+    oy: i32,
+
+    /// The part of it inside `c` (target pixels).
+    fn view(s: Surface, c: Clip) Bitmap {
+        return s.bmp.view(c.x0 - s.ox, c.y0 - s.oy, c.x1 - s.ox, c.y1 - s.oy);
+    }
+};
+
+/// An open group: its layer (premultiplied, `area`'s size) and what was
+/// drawn into before it.
+const Group = struct {
+    prev: Surface,
+    pixels: []u32,
+    area: Clip,
+    opacity: u8,
+    clip: ?path.Path,
+};
+
+/// Puts a group's layer on `dst`: each pixel at the group's opacity,
+/// times the clip path's coverage there.
+fn composite(gpa: std.mem.Allocator, r: *Rasterizer, dst: Surface, g: Group) Error!void {
+    const w: usize = @intCast(g.area.x1 - g.area.x0);
+    const h: usize = @intCast(g.area.y1 - g.area.y0);
+    if (w == 0 or h == 0 or g.opacity == 0) return;
+    var view = dst.view(g.area);
+    var cov: ?Coverage = null;
+    defer if (cov) |c| gpa.free(c.a);
+    if (g.clip) |cp| cov = try pathCoverage(gpa, r, &view, g.area, cp) orelse return;
+    for (0..h) |y| for (0..w) |x| {
+        const src = g.pixels[y * w + x];
+        const a: u8 = @intCast(src >> 24);
+        if (a == 0) continue;
+        var m: u32 = g.opacity;
+        if (cov) |c| {
+            const px = g.area.x0 + @as(i32, @intCast(x)) - c.ox;
+            const py = g.area.y0 + @as(i32, @intCast(y)) - c.oy;
+            if (px < 0 or py < 0 or px >= c.w or py >= c.h) continue;
+            m = (m * c.a[@as(usize, @intCast(py)) * c.w + @as(usize, @intCast(px))] + 127) / 255;
+        }
+        if (m == 0) continue;
+        const un = struct {
+            fn f(v: u32, alpha: u8) u8 {
+                return @intCast(@min(255, ((v & 0xff) * 255 + alpha / 2) / alpha));
+            }
+        }.f;
+        view.blend(@intCast(x), @intCast(y), .{ .r = un(src >> 16, a), .g = un(src >> 8, a), .b = un(src, a), .a = a }, @intCast(m));
+    };
+}
 
 fn toPixel(v: f32) i32 {
     return @intFromFloat(std.math.clamp(@round(v), -1e9, 1e9));
@@ -1451,4 +1557,54 @@ test "random paths render without a panic (fuzz)" {
         const stroke: ?path.Stroke = if (rnd.boolean()) null else .{ .width = v(rnd), .join = rnd.enumValue(path.Join), .cap = rnd.enumValue(path.Cap) };
         _ = try draw(&.{.{ .path = .{ .segments = segs[0..n], .paint = paint, .stroke = stroke, .rule = rnd.enumValue(path.FillRule), .transform = .{ .a = v(rnd), .d = v(rnd), .b = rnd.float(f32) } } }});
     }
+}
+
+test "a group at half opacity: shapes overlapping inside it don't add up" {
+    const px = try draw(&.{
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .opacity = 128 } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } },
+        .{ .rect = .{ .rect = .{ .x = 2, .y = 0, .w = 4, .h = 8 }, .color = white } },
+        .pop_group,
+    });
+    const alone = try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 6, .h = 8 }, .color = Color.hexa(0xffffff80) } }});
+    try testing.expectEqualSlices(u32, &alone, &px);
+}
+
+test "a group clipped by a path shows what's inside through the path's coverage" {
+    var b: path.Builder = .init(testing.allocator);
+    defer b.deinit();
+    try b.ellipse(.{ .x = 4, .y = 4 }, 3, 2.5);
+    const circle: path.Path = .{ .segments = b.segments.items, .paint = .{ .solid = white } };
+    const px = try draw(&.{
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .clip = circle } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .pop_group,
+    });
+    const direct = try draw(&.{.{ .path = circle }});
+    try testing.expectEqualSlices(u32, &direct, &px);
+    try testing.expectEqual(black, at(px, 0, 0));
+}
+
+test "a group clips like push_clip, and clips inside it work" {
+    const px = try draw(&.{
+        .{ .push_group = .{ .rect = .{ .x = 1, .y = 1, .w = 6, .h = 6 } } },
+        .{ .push_clip = .{ .x = 0, .y = 0, .w = 4, .h = 4 } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .pop_clip,
+        .pop_group,
+    });
+    const want = try draw(&.{
+        .{ .push_clip = .{ .x = 1, .y = 1, .w = 3, .h = 3 } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .pop_clip,
+    });
+    try testing.expectEqualSlices(u32, &want, &px);
+}
+
+test "groups and clips must nest" {
+    const g: DrawList.Command = .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 } } };
+    try testing.expectError(error.UnbalancedClip, draw(&.{.pop_group}));
+    try testing.expectError(error.UnbalancedClip, draw(&.{g}));
+    try testing.expectError(error.UnbalancedClip, draw(&.{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 1, .h = 1 } }, .pop_group }));
+    try testing.expectError(error.UnbalancedClip, draw(&.{ g, .pop_clip }));
 }
