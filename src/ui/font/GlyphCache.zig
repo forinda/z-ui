@@ -13,6 +13,7 @@ const std = @import("std");
 const Font = @import("Font.zig");
 const Rasterizer = @import("../render/Rasterizer.zig");
 const raster = @import("rasterize.zig");
+const TextContrast = @import("../render/TextContrast.zig");
 
 const log = std.log.scoped(.font);
 const GlyphCache = @This();
@@ -34,6 +35,13 @@ budget: usize,
 oversize: ?raster.GlyphBitmap = null,
 hits: u64 = 0,
 misses: u64 = 0,
+/// The coverage tables the renderer draws these glyphs through, so dark
+/// text on light weighs as much as light on dark. Set to
+/// `TextContrast.init(...)` to tune, `.off` for plain linear light;
+/// a change shows where the window is drawn next.
+// ponytail: contrast only; light vertical autohinting (snapping x-height
+// and baselines at small sizes, #409's second half) comes next.
+contrast: TextContrast = .default,
 /// A glyph with a size or position out of range was asked for and
 /// logged; later ones aren't, so a bad frame doesn't flood the log.
 warned_bad_number: bool = false,

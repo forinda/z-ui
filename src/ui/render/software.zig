@@ -208,7 +208,7 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             if (!(c.x + s4 + c.size > cx0 and c.x - s4 < cx1 and c.y + s4 > cy0 and c.y - s4 < cy1)) continue;
             const p = try glyphs.get(c.font, c.glyph, c.size, c.x) orelse continue;
             const top = toPixel(c.y) - p.mask.top;
-            view.blendMask(p.x - clip.x0, top - clip.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color);
+            view.blendMask(p.x - clip.x0, top - clip.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color, glyphs.contrast.table(c.color));
         },
     };
     if (depth != 0) return error.UnbalancedClip;
@@ -1151,7 +1151,7 @@ test "a mask partly off the bitmap draws its inside part, as pixel by pixel" {
         var b: [8 * 8]u32 = @splat(0xff102030);
         var ba: Bitmap = .{ .pixels = &a, .width = 8, .height = 8, .stride = 8 };
         var bb: Bitmap = .{ .pixels = &b, .width = 8, .height = 8, .stride = 8 };
-        ba.blendMask(at_[0], at_[1], 4, 3, &mask, .hex(0xc0ffee));
+        ba.blendMask(at_[0], at_[1], 4, 3, &mask, .hex(0xc0ffee), null);
         for (0..3) |my| for (0..4) |mx| {
             const cov = mask[my * 4 + mx];
             if (cov != 0) bb.blend(at_[0] + @as(i32, @intCast(mx)), at_[1] + @as(i32, @intCast(my)), .hex(0xc0ffee), cov);
