@@ -48,7 +48,8 @@ pub const Options = struct {
     max_pixels: u64 = 1 << 26,
     /// The most pixels all frames, the canvas and its saved copy may have
     /// together (each is the whole canvas): 4 bytes each, so 512 MiB by
-    /// default.
+    /// default. Also the most indices all frames may decode together
+    /// (each frame's own rectangle, on the canvas or not).
     max_total_pixels: u64 = 1 << 27,
 };
 
@@ -66,7 +67,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!An
     const w: usize = std.mem.readInt(u16, bytes[6..8], .little);
     const h: usize = std.mem.readInt(u16, bytes[8..10], .little);
     if (w == 0 or h == 0) return error.Malformed;
-    if (@as(u64, w) * h > opts.max_pixels) return error.TooLarge;
+    // The canvas and at least one frame, checked before either is made.
+    if (@as(u64, w) * h > opts.max_pixels or 2 * @as(u64, w) * h > opts.max_total_pixels) return error.TooLarge;
     var pos: usize = 13;
     var global: ?[]const u8 = null;
     if (bytes[10] & 0x80 != 0) {
@@ -85,6 +87,10 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!An
     errdefer for (frames.items) |f| gpa.free(f.pixels);
     var control: Control = .{};
     var plays: ?u32 = 1;
+    // Indices decoded, all frames told: LZW expands each frame to its own
+    // rectangle however much of it is off the canvas, so the work is
+    // capped like the memory.
+    var work: u64 = 0;
     blocks: while (pos < bytes.len) {
         switch (bytes[pos]) {
             0x3b => break,
@@ -137,6 +143,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!An
                 // The frames, the canvas, and its saved copy for disposal 3.
                 const copies = frames.items.len + 2 + @intFromBool(saved != null or control.disposal == 3);
                 if (@as(u64, copies) * w * h > opts.max_total_pixels) return error.TooLarge;
+                work += @as(u64, fw) * fh;
+                if (work > opts.max_total_pixels) return error.TooLarge;
                 if (control.disposal == 3) {
                     if (saved == null) saved = try gpa.alloc(u32, w * h);
                     @memcpy(saved.?, canvas);
@@ -621,4 +629,25 @@ test "the canvas and its saved copy count toward the memory cap" {
     defer testing.allocator.free(bytes);
     try testing.expectError(error.TooLarge, decode(testing.allocator, bytes, .{ .max_total_pixels = 47 }));
     (try decode(testing.allocator, bytes, .{ .max_total_pixels = 48 })).deinit(testing.allocator);
+}
+
+test "review of #369: the canvas is held to the cap before it's allocated, even with no image" {
+    const bytes = try build(.{ .width = 4, .height = 4, .palette = &.{ red, green }, .frames = &.{} });
+    defer testing.allocator.free(bytes);
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    try testing.expectError(error.TooLarge, decode(counting.allocator(), bytes, .{ .max_total_pixels = 15 }));
+    try testing.expectEqual(0, counting.allocated_bytes);
+}
+
+test "review of #369: a frame far bigger than the canvas is held to the cap before it's decoded" {
+    const big = try testing.allocator.alloc(u8, 100 * 100);
+    defer testing.allocator.free(big);
+    @memset(big, 1);
+    const bytes = try build(.{ .width = 4, .height = 4, .palette = &.{ red, green }, .frames = &.{.{ .w = 100, .h = 100, .indices = big }} });
+    defer testing.allocator.free(bytes);
+    try testing.expectError(error.TooLarge, decode(testing.allocator, bytes, .{ .max_total_pixels = 1000 }));
+    // Within the cap, it's still cut to the canvas.
+    const a = try decode(testing.allocator, bytes, .{});
+    defer a.deinit(testing.allocator);
+    try testing.expectEqual(argb(green), a.frames[0].pixels[15]);
 }
