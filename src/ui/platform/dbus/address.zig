@@ -9,7 +9,7 @@
 //! `unix:path=/run/user/1000/bus;unix:abstract=/tmp/dbus-x,guid=...`.
 //! Values are escaped like URIs, only simpler: every byte outside
 //! `[-0-9A-Za-z_/.\*]` must be written `%xx`. A client tries the entries
-//! in order; we take the first one we can connect to, a Unix socket by
+//! in order; we take the first one we can connect to (`connectAddress`), a Unix socket by
 //! `path` or (Linux only) by `abstract` name. `tmpdir`, `dir` and
 //! `runtime` are for servers to listen on, and the other transports
 //! (`tcp`, `nonce-tcp`, `unixexec`, `launchd`, `systemd`, `autolaunch`)
@@ -50,22 +50,71 @@ pub const ConnectError = error{ NameTooLong, Disconnected, Unexpected };
 
 /// Resolves `address` to the first entry a client can connect to, as the
 /// bytes of `sockaddr_un.path`: a filesystem path, or for an abstract
-/// socket a nul byte followed by its name. Pass the result to `connect`.
-/// The whole address is checked, not just the entry taken. The result is
-/// in `buf`; a path takes at most 107 bytes (room for its nul), an
-/// abstract name 108 with its leading nul; longer is `NameTooLong`.
+/// socket a nul byte followed by its name. Pass the result to `connect`,
+/// or let `connectAddress` try every entry. The whole address is checked,
+/// not just the entry taken. The result is in `buf`; a path takes at most
+/// 107 bytes (room for its nul), an abstract name 108 with its leading
+/// nul. Longer entries are skipped; when all are, `NameTooLong`.
 pub fn parse(buf: *[max_len]u8, address: []const u8) Error![]const u8 {
-    var found: ?[]const u8 = null;
+    try checkSyntax(address);
     var entries = std.mem.splitScalar(u8, address, ';');
+    var last: Error = error.NoUsableAddress;
     while (entries.next()) |entry| {
-        // Empty entries (`a;;b`, a trailing `;`) are skipped, as sd-bus does.
         if (entry.len == 0) continue;
-        // Later entries are checked for syntax only: their names aren't
-        // unescaped, so a long one there isn't NameTooLong.
-        const name = try parseEntry(entry, if (found == null) buf else null);
-        if (found == null) found = name;
+        const name = parseEntry(entry, buf) catch |e| {
+            last = e; // NameTooLong: Malformed was ruled out above
+            continue;
+        } orelse continue;
+        return name;
     }
-    return found orelse error.NoUsableAddress;
+    return last;
+}
+
+/// Connects to the first entry of `address` that answers, trying them in
+/// order as the spec says: an entry too long for `sockaddr_un` or with
+/// nobody listening is skipped. Returns a socket as `connect` does; when
+/// every entry fails, the last failure (`NoUsableAddress` when none was
+/// usable). The whole address is checked first (`Malformed`).
+pub fn connectAddress(address: []const u8) (Error || ConnectError)!linux.fd_t {
+    try checkSyntax(address);
+    var buf: [max_len]u8 = undefined;
+    var entries = std.mem.splitScalar(u8, address, ';');
+    var last: (Error || ConnectError) = error.NoUsableAddress;
+    while (entries.next()) |entry| {
+        if (entry.len == 0) continue;
+        const name = parseEntry(entry, &buf) catch |e| {
+            last = e;
+            continue;
+        } orelse continue;
+        return connect(name) catch |e| switch (e) {
+            error.NameTooLong, error.Disconnected => {
+                last = e;
+                continue;
+            },
+            else => return e,
+        };
+    }
+    return last;
+}
+
+/// Connects to the session bus: `connectAddress` of `env_address` (the
+/// value of `DBUS_SESSION_BUS_ADDRESS`), else the socket
+/// `$XDG_RUNTIME_DIR/bus`, with the rules of `session`.
+pub fn connectSession(env_address: ?[]const u8, runtime_dir: ?[]const u8) (Error || ConnectError)!linux.fd_t {
+    if (env_address) |a| {
+        if (a.len > 0 and !std.mem.eql(u8, a, "autolaunch:")) return connectAddress(a);
+    }
+    var buf: [max_len]u8 = undefined;
+    return connect(try session(&buf, null, runtime_dir));
+}
+
+/// Checks every entry's syntax (`Malformed`), unescaping nothing.
+fn checkSyntax(address: []const u8) Error!void {
+    var entries = std.mem.splitScalar(u8, address, ';');
+    // Empty entries (`a;;b`, a trailing `;`) are skipped, as sd-bus does.
+    while (entries.next()) |entry| {
+        if (entry.len > 0) _ = try parseEntry(entry, null);
+    }
 }
 
 /// Where the session bus is: `parse` of `env_address` (the value of
@@ -368,4 +417,38 @@ test "connect to nobody is Disconnected, too long is NameTooLong" {
     @memset(&long, 'a');
     long[0] = '/';
     try testing.expectError(error.NameTooLong, connect(&long));
+}
+
+test "review of #475: a too-long first entry falls through to the next usable one" {
+    var long: [150]u8 = undefined;
+    @memset(&long, 'a');
+    var addr: [220]u8 = undefined;
+    try expectParse("/run/user/1000/bus", try std.fmt.bufPrint(&addr, "unix:path=/{s};unix:path=/run/user/1000/bus", .{&long}));
+    // All of them too long: the error says why.
+    try expectParseError(error.NameTooLong, try std.fmt.bufPrint(&addr, "unix:path=/{s}", .{&long}));
+}
+
+test "review of #475: connecting tries each entry until one answers" {
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "\x00zui-dbus-address-fallback-{d}", .{linux.getpid()});
+    const listener = try listenOn(name);
+    defer _ = linux.close(listener);
+    var long: [150]u8 = undefined;
+    @memset(&long, 'a');
+    var addr: [300]u8 = undefined;
+    const list = try std.fmt.bufPrint(&addr, "unix:path=/nonexistent/zui;unix:path=/{s};tcp:host=a,port=1;unix:abstract={s}", .{ &long, name[1..] });
+    const fd = try connectAddress(list);
+    defer _ = linux.close(fd);
+    const peer: linux.fd_t = @intCast(linux.accept4(listener, null, null, linux.SOCK.CLOEXEC));
+    _ = linux.close(peer);
+    // Nobody answers anywhere: the last failure.
+    try testing.expectError(error.Disconnected, connectAddress("unix:path=/nonexistent/a;unix:abstract=zui-nobody-listens"));
+    try testing.expectError(error.NoUsableAddress, connectAddress("tcp:host=a,port=1"));
+    try testing.expectError(error.Malformed, connectAddress("unix:path=/nonexistent/a;bad"));
+    // The session bus: its env address, tried the same way.
+    const session_fd = try connectSession(list, "/run/user/1000");
+    _ = linux.close(session_fd);
+    const peer2: linux.fd_t = @intCast(linux.accept4(listener, null, null, linux.SOCK.CLOEXEC));
+    _ = linux.close(peer2);
+    try testing.expectError(error.NoSessionBus, connectSession(null, null));
 }
