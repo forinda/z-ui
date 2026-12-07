@@ -58,6 +58,7 @@ pub const image = image_mod.image;
 pub const ImageOptions = image_mod.Options;
 pub const Pixels = image_mod.Pixels;
 pub const Fit = image_mod.Fit;
+pub const animation = image_mod.animation;
 
 pub const separator = separator_mod.separator;
 pub const SeparatorOptions = separator_mod.Options;

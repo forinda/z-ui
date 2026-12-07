@@ -22,6 +22,9 @@ pub const TestFont = struct {
     /// PostScript outlines: an OpenType font with `cff_table` instead of
     /// glyf/loca.
     cff: bool = false,
+    /// The cmap encoding record's (platform, encoding); null: Windows
+    /// Unicode (BMP, or full with format 12).
+    cmap_id: ?[2]u16 = null,
 
     fn u16be(t: *TestFont, v: u16) !void {
         try t.buf.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
@@ -90,8 +93,9 @@ pub const TestFont = struct {
             if (std.mem.eql(u8, tag, "cmap")) {
                 try t.u16be(0);
                 try t.u16be(1); // one encoding record
-                try t.u16be(3); // platform: Windows
-                try t.u16be(if (format12) 10 else 1); // full Unicode or BMP
+                const id: [2]u16 = t.cmap_id orelse .{ 3, if (format12) 10 else 1 }; // Windows: full Unicode or BMP
+                try t.u16be(id[0]);
+                try t.u16be(id[1]);
                 try t.u32be(12); // subtable right after the record
                 if (format12) try t.cmap12() else try t.cmap4();
             } else if (std.mem.eql(u8, tag, "head")) {
