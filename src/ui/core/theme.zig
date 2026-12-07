@@ -155,14 +155,16 @@ pub const Theme = struct {
     /// A style for every `Syntax`.
     pub const SyntaxStyles = std.EnumArray(Syntax, TokenStyle);
 
-    /// Catppuccin Mocha, text_muted raised to Overlay 2 for 4.5:1.
+    /// Catppuccin Mocha, text_muted raised past Overlay 2 (0x9399b2) to
+    /// 4.5:1 on control, the scrollbar thumb at rest made more opaque for
+    /// 3:1.
     pub const dark: Theme = .{
         .scheme = .dark,
         .colors = .{
             .background = .hex(0x1e1e2e),
             .surface = .hex(0x181825),
             .text = .hex(0xcdd6f4),
-            .text_muted = .hex(0x9399b2),
+            .text_muted = .hex(0x959bb3), // Overlay 2 0x9399b2, raised to 4.5:1 on control
             .accent = .hex(0x89b4fa),
             .caret = .hex(0xf5e0dc),
             .selection = .hex(0x45475a),
@@ -171,7 +173,7 @@ pub const Theme = struct {
             .control = .hex(0x313244),
             .control_hover = .hex(0x45475a),
             .on_accent = .hex(0x11111b),
-            .scrollbar = .hexa(0x6c708660),
+            .scrollbar = .hexa(0x6c7086d9), // was 0x60 alpha: raised to 3:1
             .scrollbar_hot = .hexa(0x9399b2a0),
             .invalid = .hex(0xf38ba8), // Mocha red
         },
@@ -200,25 +202,18 @@ pub const Theme = struct {
             .link = .{ .color = .hex(0x74c7ec) }, // sapphire
             .literal = .{ .color = .hex(0xa6e3a1) }, // green
         }),
-        // ponytail: muted text on a hovered tab or palette row is 4.45:1
-        // (one control color under both). A slightly lighter text_muted
-        // or darker control lifts it; exempt until the palette is tuned.
-        .exempt = &.{
-            .{ .fg = .{ .color = .text_muted }, .bg = .control },
-            .{ .fg = .{ .color = .text_muted }, .bg = .selection_unfocused },
-        },
     };
 
-    /// Catppuccin Latte, text_muted (Subtext 1), accent, caret (Text) and
-    /// selections adjusted for contrast.
+    /// Catppuccin Latte, text_muted (Subtext 1), accent, caret (Text),
+    /// selections and the scrollbar thumbs adjusted for contrast.
     pub const light: Theme = .{
         .scheme = .light,
         .colors = .{
             .background = .hex(0xeff1f5),
             .surface = .hex(0xe6e9ef),
             .text = .hex(0x4c4f69),
-            .text_muted = .hex(0x5c5f77),
-            .accent = .hex(0x1a5fe0), // Latte blue 0x1e66f5, darkened to 4.6:1 for links
+            .text_muted = .hex(0x56586f), // Subtext 1 0x5c5f77, darkened to 4.5:1 on control
+            .accent = .hex(0x1752c2), // Latte blue 0x1e66f5, darkened to 4.5:1 on control (matched letters)
             .caret = .hex(0x4c4f69),
             .selection = .hex(0xccd0da),
             .selection_unfocused = .hex(0xdce0e8),
@@ -226,8 +221,8 @@ pub const Theme = struct {
             .control = .hex(0xccd0da),
             .control_hover = .hex(0xc2c6d0), // Latte surface1 0xbcc0cc, lightened to 4.7:1 for text
             .on_accent = .hex(0xffffff),
-            .scrollbar = .hexa(0x7c7f9360),
-            .scrollbar_hot = .hexa(0x5c5f77a0),
+            .scrollbar = .hexa(0x7c7f93f6), // was 0x60 alpha: raised to 3:1
+            .scrollbar_hot = .hexa(0x5c5f77ff), // was 0xa0: opaque, to stay darker than at rest
             .invalid = .hex(0xb80d32), // Latte red 0xd20f39, darkened to 4.5:1 on surface
         },
         // Latte's hues, darkened where needed to 4.5:1 on the background.
@@ -256,16 +251,6 @@ pub const Theme = struct {
             .link = .{ .color = .hex(0x166e98) }, // sapphire
             .literal = .{ .color = .hex(0x2f7a1f) }, // green
         }),
-        // ponytail: on a hovered tab or palette row, muted text is 4.0:1
-        // and the palette's matched letters 3.6:1 (4.2:1 on the chosen
-        // row). A darker accent and text_muted, or lighter control and
-        // selection_unfocused, lift them; exempt until the palette is
-        // tuned.
-        .exempt = &.{
-            .{ .fg = .{ .color = .text_muted }, .bg = .control },
-            .{ .fg = .{ .color = .accent }, .bg = .control },
-            .{ .fg = .{ .color = .accent }, .bg = .selection_unfocused },
-        },
     };
 
     /// WCAG contrast ratio of two opaque colors: 1 (same) to 21 (black on
@@ -342,7 +327,8 @@ pub const Theme = struct {
     /// Findings `audit` can return at most: one per pair.
     pub const max_findings = pair_table.len;
 
-    /// Checks every pair in `pairs` that `t.exempt` doesn't list, and
+    /// Checks every pair in `pairs` that `t.exempt` doesn't list (a
+    /// translucent foreground as it shows over its background), and
     /// writes those under their minimum into `buf`, in table order.
     /// Returns the part of `buf` written; stops when `buf` is full
     /// (`max_findings` always holds them all). Works at comptime.
@@ -351,7 +337,7 @@ pub const Theme = struct {
         for (pairs) |p| {
             if (n == buf.len) break;
             if (t.exempts(p)) continue;
-            const ratio = contrast(t.inkColor(p.fg), t.roleColor(p.bg));
+            const ratio = contrastOver(t.inkColor(p.fg), t.roleColor(p.bg));
             if (ratio < p.min) {
                 buf[n] = .{ .pair = p, .ratio = ratio };
                 n += 1;
@@ -482,6 +468,11 @@ const pair_table = blk: {
         // Control edges: fields, unchecked boxes, panels, separators.
         markPair(.border, .background),
         markPair(.border, .surface),
+        // Scrollbar thumbs, translucent: seen over what they scroll.
+        markPair(.scrollbar, .background),
+        markPair(.scrollbar, .surface),
+        markPair(.scrollbar_hot, .background),
+        markPair(.scrollbar_hot, .surface),
     };
     const kinds = std.enums.values(Theme.Syntax);
     var all: [base.len + kinds.len]Theme.Pair = undefined;
@@ -490,6 +481,16 @@ const pair_table = blk: {
     const final = all;
     break :blk final;
 };
+
+/// `Theme.contrast` of `fg` as it shows over an opaque `bg`: mixed by
+/// its alpha in linear light, as the renderer blends, so the mix's
+/// luminance is the luminances mixed.
+fn contrastOver(fg: Color, bg: Color) f32 {
+    const a = @as(f32, @floatFromInt(fg.a)) / 255;
+    const lb = luminance(bg);
+    const lf = a * luminance(fg) + (1 - a) * lb;
+    return (@max(lf, lb) + 0.05) / (@min(lf, lb) + 0.05);
+}
 
 /// Relative luminance: linear-light channels weighted by how bright the
 /// eye sees each.
@@ -564,6 +565,16 @@ test "audit checks every syntax color on the background" {
     t.syntax.set(.comment, .{ .color = .hex(0xa0a0a0) });
     var buf: [Theme.max_findings]Theme.Finding = undefined;
     try testing.expect(findingFor(Theme.audit(&t, &buf), .{ .syntax = .comment }, .background) != null);
+}
+
+test "audit sees a translucent scrollbar thumb as it shows over the background" {
+    var t = onWhite();
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    t.colors.scrollbar = .hexa(0x00000020); // black, but faint: 1.4:1
+    const x = findingFor(Theme.audit(&t, &buf), .{ .color = .scrollbar }, .background) orelse return error.TestUnexpectedResult;
+    try testing.expect(x.ratio < 1.5);
+    t.colors.scrollbar = .hexa(0x000000c0); // 3/4 black in linear light: 3.5:1
+    try testing.expect(findingFor(Theme.audit(&t, &buf), .{ .color = .scrollbar }, .background) == null);
 }
 
 test "both presets pass the audit" {
