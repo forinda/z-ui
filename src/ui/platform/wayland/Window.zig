@@ -330,18 +330,32 @@ pub const default_width = 800;
 /// Height a window opens at until the compositor says (logical pixels).
 pub const default_height = 600;
 
+/// What `open` and `openFromEnv` say about why they failed, beyond the
+/// error.
+pub const Diagnostics = struct {
+    /// With `MissingGlobal`: the interface the compositor lacks, such as
+    /// "xdg_wm_base".
+    missing_global: ?[]const u8 = null,
+};
+
 /// Opens a window titled `title` on the compositor the environment names:
-/// `$WAYLAND_DISPLAY` (default `wayland-0`) in `$XDG_RUNTIME_DIR`, as
-/// every Wayland client finds it; an absolute `$WAYLAND_DISPLAY` is the
-/// socket's path itself. `env` is the process's
-/// (`std.process.Init.environ_map`). Fails with `NoRuntimeDir` when
-/// neither says where the socket is, `NameTooLong` for a path too long
-/// for a socket, `Disconnected` when no compositor listens there, else
-/// as `open`.
-pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8) (Error || error{ NoRuntimeDir, NameTooLong })!Window {
+/// `$WAYLAND_DISPLAY` in `$XDG_RUNTIME_DIR`, as every Wayland client
+/// finds it; an absolute `$WAYLAND_DISPLAY` is the socket's path itself. `env` is the process's
+/// (`std.process.Init.environ_map`). `diag`, if given, says more about
+/// a failure (`Diagnostics`). Fails with:
+/// - `NoDisplay`: no `$WAYLAND_DISPLAY`, or no `$XDG_RUNTIME_DIR` for a
+///   relative one: not in a Wayland session (an X11 one, a TTY, SSH);
+/// - `ConnectionRefused`: no socket at that path, or nothing listening
+///   on it (refused or reset): the compositor isn't running there;
+/// - `NameTooLong`: a path too long for a socket;
+/// - `MissingGlobal`: the compositor lacks a global zui needs
+///   (`wl_compositor`, `wl_shm`, `xdg_wm_base`), named in
+///   `diag.missing_global` and logged;
+/// - else as `open`.
+pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) (Error || error{ NoDisplay, NameTooLong, ConnectionRefused })!Window {
     var buf: [108]u8 = undefined;
     const path = try Connection.socketPath(&buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
-    var w = try open(gpa, try Connection.connect(path), title);
+    var w = try open(gpa, try Connection.connect(path), title, diag);
     errdefer w.close();
     try w.setCursorEnv(.{
         .theme = env.get("XCURSOR_THEME"),
@@ -357,7 +371,9 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
 /// Creates a top-level window on `conn`, which it takes ownership of
 /// (closed by `close`, or here on error). Returns after the first
 /// configure has been acked, so `width`/`height` are known.
-pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!Window {
+/// `MissingGlobal` when the compositor lacks `wl_compositor`, `wl_shm`
+/// or `xdg_wm_base`, named in `diag.missing_global` if `diag` is given.
+pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?*Diagnostics) Error!Window {
     var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa), .clipboard = .init(gpa) };
     errdefer w.conn.close();
     errdefer w.keys.deinit();
@@ -369,9 +385,9 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     w.registry = try c.newObject(.wl_registry);
     try c.request(display_id, op.display_get_registry, .{w.registry});
     try w.roundtrip(&globals);
-    const comp = globals.compositor orelse return error.MissingGlobal;
-    const wm = globals.wm_base orelse return error.MissingGlobal;
-    const shm = globals.shm orelse return error.MissingGlobal;
+    const comp = globals.compositor orelse return missing(diag, "wl_compositor");
+    const wm = globals.wm_base orelse return missing(diag, "xdg_wm_base");
+    const shm = globals.shm orelse return missing(diag, "wl_shm");
 
     w.compositor = try w.bind(comp, "wl_compositor", compositor_version);
     w.compositor_bound = @min(comp.version, compositor_version);
@@ -432,6 +448,14 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
 
     while (!w.configured) try w.dispatchWith(&globals);
     return w;
+}
+
+/// `MissingGlobal` for `interface`, named in `diag` and the log.
+fn missing(diag: ?*Diagnostics, interface: []const u8) error{MissingGlobal} {
+    // warn, not err: the caller gets the error and decides.
+    log.warn("the compositor has no {s}, which zui needs", .{interface});
+    if (diag) |d| d.missing_global = interface;
+    return error.MissingGlobal;
 }
 
 /// Destroys the window's objects and closes the connection.
@@ -1533,20 +1557,29 @@ const Fake = struct {
 test "openFromEnv finds the compositor's socket in the environment, or says why not" {
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
-    try testing.expectError(error.NoRuntimeDir, openFromEnv(testing.allocator, &env, "t"));
+    // No WAYLAND_DISPLAY: no Wayland session (an X11 one, a TTY, SSH).
+    try testing.expectError(error.NoDisplay, openFromEnv(testing.allocator, &env, "t", null));
     try env.put("XDG_RUNTIME_DIR", "/nonexistent-zui-test");
+    try testing.expectError(error.NoDisplay, openFromEnv(testing.allocator, &env, "t", null));
+    // A relative name with nowhere to look for it.
+    _ = env.swapRemove("XDG_RUNTIME_DIR");
+    try env.put("WAYLAND_DISPLAY", "wayland-0");
+    try testing.expectError(error.NoDisplay, openFromEnv(testing.allocator, &env, "t", null));
     // No socket there: nothing to connect to.
-    try testing.expectError(error.Disconnected, openFromEnv(testing.allocator, &env, "t"));
+    try env.put("XDG_RUNTIME_DIR", "/nonexistent-zui-test");
+    try testing.expectError(error.ConnectionRefused, openFromEnv(testing.allocator, &env, "t", null));
+    try env.put("WAYLAND_DISPLAY", "/nonexistent-zui-test/wayland-1");
+    try testing.expectError(error.ConnectionRefused, openFromEnv(testing.allocator, &env, "t", null));
     // A display name too long for a socket path.
     const long: [200]u8 = @splat('w');
     try env.put("WAYLAND_DISPLAY", &long);
-    try testing.expectError(error.NameTooLong, openFromEnv(testing.allocator, &env, "t"));
+    try testing.expectError(error.NameTooLong, openFromEnv(testing.allocator, &env, "t", null));
 }
 
 test "open binds globals, assigns roles and acks the first configure" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "hello");
+    var w = try Window.open(testing.allocator, f.client, "hello", null);
     try testing.expectEqual(64, w.width);
     try testing.expectEqual(32, w.height);
     w.close();
@@ -1580,7 +1613,7 @@ test "open binds globals, assigns roles and acks the first configure" {
 test "ping is answered with pong" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try f.server.request(5, 0, .{@as(u32, 99)}); // xdg_wm_base.ping
     try w.dispatch();
     w.close();
@@ -1592,7 +1625,7 @@ test "ping is answered with pong" {
 test "toplevel close is an event; the window stays open" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expect(w.nextEvent().? == .resize);
     try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
     try w.dispatch();
@@ -1601,17 +1634,19 @@ test "toplevel close is an event; the window stays open" {
     f.join();
 }
 
-test "missing xdg_wm_base is an error" {
+test "missing xdg_wm_base is an error naming it" {
     var f: Fake = .{ .server = undefined, .client = undefined, .with_wm_base = false };
     try f.init();
-    try testing.expectError(error.MissingGlobal, Window.open(testing.allocator, f.client, "t"));
+    var diag: Diagnostics = .{};
+    try testing.expectError(error.MissingGlobal, Window.open(testing.allocator, f.client, "t", &diag));
     f.join();
+    try testing.expectEqualStrings("xdg_wm_base", diag.missing_global orelse return error.TestNoName);
 }
 
 test "wl_display.error becomes ProtocolError" {
     var f: Fake = .{ .server = undefined, .client = undefined, .error_on_registry = true };
     try f.init();
-    try testing.expectError(error.ProtocolError, Window.open(testing.allocator, f.client, "t"));
+    try testing.expectError(error.ProtocolError, Window.open(testing.allocator, f.client, "t", null));
     f.join();
 }
 
@@ -1619,7 +1654,7 @@ test "present shares the frame's pixels and commits them" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     const fr = try w.frame();
     try testing.expectEqual(64, fr.width);
     try testing.expectEqual(32, fr.height);
@@ -1656,7 +1691,7 @@ test "present shares the frame's pixels and commits them" {
 test "frames alternate buffers and reuse one once released" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     defer {
         w.close();
         f.join();
@@ -1675,7 +1710,7 @@ test "frames alternate buffers and reuse one once released" {
 test "present asks for a frame callback; canDraw waits for it" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expect(w.canDraw());
     const fr = try w.frame();
     try w.present(fr, null);
@@ -1698,7 +1733,7 @@ test "present asks for a frame callback; canDraw waits for it" {
 test "wait times out when the compositor is quiet" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expect(!try w.wait(10));
     try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
     try testing.expect(try w.wait(1000));
@@ -1712,7 +1747,7 @@ test "fractional scale draws a larger buffer and maps it back with a viewport" {
     var f: Fake = .{ .server = undefined, .client = undefined, .fractional_scale = 180 }; // 1.5x
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(64, w.width); // logical size is unchanged
     const fr = try w.frame();
     try testing.expectEqual(96, fr.width);
@@ -1734,7 +1769,7 @@ test "integer buffer scale doubles the buffer and sets buffer scale" {
     var f: Fake = .{ .server = undefined, .client = undefined, .buffer_scale = 2 };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     const fr = try w.frame();
     try testing.expectEqual(128, fr.width);
     try testing.expectEqual(64, fr.height);
@@ -1753,7 +1788,7 @@ test "an old compositor gets no buffer scale it can't take" {
     var f: Fake = .{ .server = undefined, .client = undefined, .buffer_scale = 2, .compositor_version = 2 };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     const fr = try w.frame();
     try testing.expectEqual(64, fr.width);
     try testing.expectEqual(1.0, fr.scale);
@@ -1774,7 +1809,7 @@ test "a new configure size resizes the next frame" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try w.present(try w.frame(), null);
     try f.configure(100, 50, &.{}, 43);
     while (w.width != 100) _ = try w.wait(1000);
@@ -1790,7 +1825,7 @@ test "the first configure, a resize and close arrive as events" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(Event.Size{ .width = 64, .height = 32, .scale = 1 }, w.nextEvent().?.resize);
     try testing.expectEqual(null, w.nextEvent());
     try f.configure(100, 50, &.{}, 43);
@@ -1807,7 +1842,7 @@ test "configure states: activated while the compositor says so" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expect(!w.activated); // the first configure has no states
     try f.configure(100, 50, &.{ 1, 4 }, 43); // maximized, activated
     while (w.events.len < 2) _ = try w.wait(1000);
@@ -1822,7 +1857,7 @@ test "configure states: maximized, fullscreen and tiled sides" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(WindowFrame.State{}, w.state);
     try f.configure(100, 50, &.{ 1, 5, 8 }, 43); // maximized, tiled left and bottom
     while (!w.state.maximized) _ = try w.wait(1000);
@@ -1837,7 +1872,7 @@ test "configure states: maximized, fullscreen and tiled sides" {
 test "wm_capabilities hides the controls the compositor lacks" {
     var f: Fake = .{ .server = undefined, .client = undefined, .wm_capabilities = &.{ 1, 4, 99 } };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(WindowFrame.Capabilities{ .window_menu = true, .minimize = true, .maximize = false, .fullscreen = false }, w.capabilities);
     w.close();
     f.join();
@@ -1846,7 +1881,7 @@ test "wm_capabilities hides the controls the compositor lacks" {
 test "without wm_capabilities every control is there" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(WindowFrame.Capabilities{}, w.capabilities);
     w.close();
     f.join();
@@ -1855,7 +1890,7 @@ test "without wm_capabilities every control is there" {
 test "server-side decorations are asked for when offered" {
     var f: Fake = .{ .server = undefined, .client = undefined, .decoration = true };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(.server, w.decorations);
     // Asked before the first commit, as xdg-decoration requires.
     const set_mode = f.find(0, f.decoration_id, 1).?;
@@ -1870,7 +1905,7 @@ test "server-side decorations are asked for when offered" {
 test "a compositor that answers client-side gets zui's decorations" {
     var f: Fake = .{ .server = undefined, .client = undefined, .decoration = true, .decoration_answer = 1 };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(.client, w.decorations);
     w.close();
     f.join();
@@ -1880,7 +1915,7 @@ test "an app that draws its own title bar asks for client-side" {
     var f: Fake = .{ .server = undefined, .client = undefined, .decoration = true };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try w.setDecorations(.client);
     while (w.decorations != .client) _ = try w.wait(1000);
     try w.setDecorations(.server);
@@ -1892,7 +1927,7 @@ test "an app that draws its own title bar asks for client-side" {
 test "without xdg-decoration the window is the app's to decorate" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(.client, w.decorations);
     try w.setDecorations(.server); // nothing to ask
     try testing.expectEqual(.client, w.decorations);
@@ -1904,7 +1939,7 @@ test "window requests go to xdg_toplevel with the seat and the press's serial" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .fractional_scale = 240 };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     w.input_serial = 77;
     try w.request(.move);
     try w.request(.{ .resize = .{ .bottom = true, .right = true } });
@@ -1934,7 +1969,7 @@ test "window requests go to xdg_toplevel with the seat and the press's serial" {
 test "a close request is a close event, as the compositor's" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     while (w.nextEvent()) |_| {} // the first configure's resize
     try w.request(.close);
     try testing.expectEqual(.close, std.meta.activeTag(w.nextEvent().?));
@@ -1946,7 +1981,7 @@ test "a fractional scale reports the size in pixels" {
     var f: Fake = .{ .server = undefined, .client = undefined, .fractional_scale = 180 };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(Event.Size{ .width = 96, .height = 48, .scale = 1.5 }, w.nextEvent().?.resize);
     try testing.expectEqual(null, w.nextEvent());
     w.close();
@@ -1956,7 +1991,7 @@ test "a fractional scale reports the size in pixels" {
 test "injected events queue with the compositor's, in order" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     w.inject(.{ .key = .{ .code = 30, .pressed = true } });
     try f.server.request(f.toplevel, 1, .{}); // xdg_toplevel.close
     while (w.events.len < 3) _ = try w.wait(1000);
@@ -1970,7 +2005,7 @@ test "injected events queue with the compositor's, in order" {
 test "a 0x0 configure gets the default size, reported once" {
     var f: Fake = .{ .server = undefined, .client = undefined, .configure_size = .{ 0, 0 } };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(Event.Size{ .width = default_width, .height = default_height, .scale = 1 }, w.nextEvent().?.resize);
     try testing.expectEqual(null, w.nextEvent());
     w.close();
@@ -1990,7 +2025,7 @@ fn expectEvents(w: *Window, want: []const Event) !void {
 /// the first resize event already taken.
 fn openWithPointer(f: *Fake) !Window {
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     var tries: usize = 0;
     while (w.pointer == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
     try testing.expect(w.pointer != 0);
@@ -2056,7 +2091,7 @@ test "scroll gathers a frame's axis events into one event" {
 test "no pointer capability, no pointer" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 2 };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     var globals: Globals = .{};
     try w.roundtrip(&globals); // the capabilities event has been handled
     try testing.expect(w.seat != 0);
@@ -2068,14 +2103,14 @@ test "no pointer capability, no pointer" {
 test "absurd sizes and scales from the compositor are clamped" {
     var f: Fake = .{ .server = undefined, .client = undefined, .configure_size = .{ 1 << 30, 1 << 30 }, .fractional_scale = 0xffff_ffff };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectEqual(Event.Size{ .width = max_pixels, .height = max_pixels, .scale = 8 }, w.nextEvent().?.resize);
     w.close();
     f.join();
 
     var g: Fake = .{ .server = undefined, .client = undefined, .buffer_scale = std.math.maxInt(i32) };
     try g.init();
-    var v = try Window.open(testing.allocator, g.client, "t");
+    var v = try Window.open(testing.allocator, g.client, "t", null);
     try testing.expectEqual(Event.Size{ .width = 64 * 8, .height = 32 * 8, .scale = 8 }, v.nextEvent().?.resize);
     v.close();
     g.join();
@@ -2251,7 +2286,7 @@ test "no memory for a cursor's buffer keeps the cursor there, never fails the wi
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
     try f.init();
-    var w = try Window.open(failing.allocator(), f.client, "t");
+    var w = try Window.open(failing.allocator(), f.client, "t", null);
     var tries: usize = 0;
     while (w.pointer == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
     try w.setCursorEnv(.{ .theme = "t", .path = path });
@@ -2348,7 +2383,7 @@ test "without cursor-shape-v1 the theme's cursor goes on a cursor surface: set o
 
 fn openWithKeyboard(f: *Fake) !Window {
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     var tries: usize = 0;
     while (w.keyboard == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
     try testing.expect(w.keyboard != 0);
@@ -2537,7 +2572,7 @@ test "present reports each damaged area" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try w.present(try w.frame(), &.{ .{ .x = 3, .y = 4, .width = 10, .height = 5 }, .{ .x = 50, .y = 60, .width = 7, .height = 2 } });
     w.close();
     f.join();
@@ -2558,7 +2593,7 @@ test "requestFrame waits for the next frame without showing a buffer" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try w.requestFrame();
     try testing.expect(!w.canDraw());
     try w.requestFrame(); // already waiting: nothing more
@@ -2578,7 +2613,7 @@ test "state waits for a commit after a configure, until present" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     defer f.closePool();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expect(w.needsCommit()); // the first configure, acked, nothing shown yet
     try w.present(try w.frame(), null);
     try testing.expect(!w.needsCommit());
@@ -2593,7 +2628,7 @@ test "state waits for a commit after a configure, until present" {
 test "setTitle sends xdg_toplevel.set_title" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try w.setTitle("● a.txt - swala");
     w.close();
     f.join();
@@ -2604,7 +2639,7 @@ test "setTitle sends xdg_toplevel.set_title" {
 test "setAppId sends xdg_toplevel.set_app_id" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try w.setAppId("io.github.forinda.swala");
     w.close();
     f.join();
@@ -2615,7 +2650,7 @@ test "setAppId sends xdg_toplevel.set_app_id" {
 test "an app id that isn't a reverse DNS name is refused, and not sent" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     try testing.expectError(error.InvalidAppId, w.setAppId("swala"));
     w.close();
     f.join();
@@ -2625,7 +2660,7 @@ test "an app id that isn't a reverse DNS name is refused, and not sent" {
 test "a title too long for one message is cut, at a UTF-8 boundary" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     var long: [8000]u8 = undefined;
     for (&long, 0..) |*c, i| c.* = if (i % 3 == 0) 0xe2 else if (i % 3 == 1) 0x97 else 0x8f; // "●" × 2666
     try w.setTitle(&long);
@@ -2642,7 +2677,7 @@ test "a title too long for one message is cut, at a UTF-8 boundary" {
 fn clipboardWindow(f: *Fake) !Window {
     f.* = .{ .server = undefined, .client = undefined, .seat_caps = 2, .data_device = true };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     errdefer w.close();
     var globals: Globals = .{};
     try w.roundtrip(&globals); // capabilities handled: the keyboard exists
@@ -2765,7 +2800,7 @@ test "a send for a source already replaced gets its fd closed, not the next one'
 test "copying before any input keeps the text in the window: no selection without a serial" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 2, .data_device = true };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     var globals: Globals = .{};
     try w.roundtrip(&globals);
     try testing.expect(!try w.setClipboard("early")); // not published
@@ -2796,7 +2831,7 @@ test "copying before any input keeps the text in the window: no selection withou
 fn imeWindow(f: *Fake) !Window {
     f.* = .{ .server = undefined, .client = undefined, .seat_caps = 2, .text_input = true };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     errdefer w.close();
     var globals: Globals = .{};
     try w.roundtrip(&globals);
@@ -3072,7 +3107,7 @@ test "an input method batch that changes nothing queues nothing; a commit comes 
 test "wait wakes when a watched fd is readable (a debug request, a screen reader's call)" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     var pipes: [2][2]linux.fd_t = undefined;
     for (&pipes) |*p| try testing.expectEqual(0, linux.pipe2(p, .{ .CLOEXEC = true }));
     defer for (pipes) |p| {
@@ -3096,7 +3131,7 @@ test "wait wakes when a watched fd is readable (a debug request, a screen reader
 test "wait wakes when the wake fd is readable (another thread asked for a frame)" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
-    var w = try Window.open(testing.allocator, f.client, "t");
+    var w = try Window.open(testing.allocator, f.client, "t", null);
     var p: [2]linux.fd_t = undefined;
     try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
     defer _ = linux.close(p[0]);

@@ -84,7 +84,7 @@ pub fn main(init: std.process.Init) !void {
     var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
     ui.faces = &faces;
 
-    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "todo");
+    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "todo", null);
     defer window.close();
 
     var app: App = .{ .gpa = gpa };

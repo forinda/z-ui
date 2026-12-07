@@ -56,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
 
     // The system's window (Wayland on Linux), on the display the
     // environment names.
-    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "hello");
+    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "hello", null);
     defer window.close();
 
     // Builds a frame whenever something changed, until the window closes.

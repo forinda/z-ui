@@ -162,8 +162,8 @@ pub const Window = switch (@import("builtin").os.tag) {
 /// layout, the headless window) still build there.
 const NoWindow = struct {
     /// Never returns: a compile error where it's called.
-    pub fn openFromEnv(gpa: anytype, env: anytype, title: []const u8) noreturn {
-        _ = .{ gpa, env, title };
+    pub fn openFromEnv(gpa: anytype, env: anytype, title: []const u8, diag: anytype) noreturn {
+        _ = .{ gpa, env, title, diag };
         @compileError("zui has no window for this system yet: Linux (Wayland) only until zui v1.0");
     }
 };
