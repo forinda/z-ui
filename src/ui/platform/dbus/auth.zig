@@ -19,7 +19,7 @@
 //! first message may already sit in the same read as its last line.
 //! `Auth` is that script as a state machine: fed received bytes, it says
 //! what to send, so it is tested without sockets. `handshake` drives it
-//! over a blocking socket.
+//! over a socket, by a deadline.
 //!
 //! Spec: https://dbus.freedesktop.org/doc/dbus-specification.html
 //! ("Authentication Protocol", its client state diagram).
@@ -128,22 +128,23 @@ pub const Result = struct {
     rest: []u8,
 };
 
-/// Authenticates over `fd`, a blocking connected socket, as this
-/// process's effective uid: the bus checks it against the socket's peer
-/// credentials, which the kernel fills from the euid. Reads go into `buf`; whatever followed the server's
-/// last line comes back as `rest`, at the start of `buf`. A closed
-/// socket is `Disconnected`.
-pub fn handshake(fd: linux.fd_t, negotiate_fds: bool, buf: []u8) (Error || IoError)!Result {
+/// Authenticates over `fd`, a connected socket (blocking or not), as
+/// this process's effective uid: the bus checks it against the socket's
+/// peer credentials, which the kernel fills from the euid. Reads go into
+/// `buf`; whatever followed the server's last line comes back as `rest`,
+/// at the start of `buf`. A closed socket is `Disconnected`; a server
+/// still not done at `deadline_ms` (`nowMs`) is `Timeout`.
+pub fn handshake(fd: linux.fd_t, negotiate_fds: bool, buf: []u8, deadline_ms: i64) (Error || IoError)!Result {
     std.debug.assert(buf.len > 0);
     var a: Auth = .init(linux.geteuid(), negotiate_fds);
-    try writeAll(fd, a.start());
+    try writeAll(fd, a.start(), deadline_ms);
     while (true) {
-        const n = try readSome(fd, buf);
+        const n = try readSome(fd, buf, deadline_ms);
         var used: usize = 0;
         while (used < n) {
             const step = try a.feed(buf[used..n]);
             used += step.consumed;
-            try writeAll(fd, step.send);
+            try writeAll(fd, step.send, deadline_ms);
             if (step.done) {
                 std.mem.copyForwards(u8, buf, buf[used..n]);
                 return .{ .guid = a.guid, .unix_fds = a.unix_fds, .rest = buf[0 .. n - used] };
@@ -153,8 +154,32 @@ pub fn handshake(fd: linux.fd_t, negotiate_fds: bool, buf: []u8) (Error || IoErr
 }
 
 /// What `handshake`'s reads and writes fail with: `Disconnected` when
-/// the server hangs up.
-pub const IoError = error{ Disconnected, Unexpected };
+/// the server hangs up, `Timeout` when it's too slow.
+pub const IoError = error{ Disconnected, Timeout, Unexpected };
+
+/// Monotonic milliseconds: the clock `handshake`'s deadline is on.
+pub fn nowMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
+
+/// Waits until `fd` is ready for `events` or `deadline_ms` passes
+/// (`Timeout`). A hang-up or error counts as ready: the read or write
+/// that follows says which.
+fn waitFor(fd: linux.fd_t, events: i16, deadline_ms: i64) IoError!void {
+    while (true) {
+        const left = deadline_ms - nowMs();
+        if (left <= 0) return error.Timeout;
+        var fds = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+        const rc = linux.poll(&fds, 1, @intCast(@min(left, std.math.maxInt(i32))));
+        switch (linux.errno(rc)) {
+            .SUCCESS => if (rc > 0) return,
+            .INTR => {},
+            else => return error.Unexpected,
+        }
+    }
+}
 
 /// Answers one complete server line (without its `\r\n`).
 fn reply(a: *Auth, line: []const u8) Error!Step {
@@ -197,25 +222,27 @@ fn finish(a: *Auth) Step {
     return .{ .consumed = 0, .send = "BEGIN\r\n", .done = true };
 }
 
-fn readSome(fd: linux.fd_t, buf: []u8) IoError!usize {
+fn readSome(fd: linux.fd_t, buf: []u8, deadline_ms: i64) IoError!usize {
     while (true) {
+        try waitFor(fd, linux.POLL.IN, deadline_ms);
         const rc = linux.read(fd, buf.ptr, buf.len);
         switch (linux.errno(rc)) {
             .SUCCESS => return if (rc == 0) error.Disconnected else rc,
-            .INTR => continue,
+            .INTR, .AGAIN => continue,
             .CONNRESET => return error.Disconnected,
             else => return error.Unexpected,
         }
     }
 }
 
-fn writeAll(fd: linux.fd_t, bytes: []const u8) IoError!void {
+fn writeAll(fd: linux.fd_t, bytes: []const u8, deadline_ms: i64) IoError!void {
     var sent: usize = 0;
     while (sent < bytes.len) {
+        try waitFor(fd, linux.POLL.OUT, deadline_ms);
         const rc = linux.sendto(fd, bytes[sent..].ptr, bytes.len - sent, linux.MSG.NOSIGNAL, null, 0);
         switch (linux.errno(rc)) {
             .SUCCESS => sent += rc,
-            .INTR => continue,
+            .INTR, .AGAIN => continue,
             .PIPE, .CONNRESET => return error.Disconnected,
             else => return error.Unexpected,
         }
@@ -396,7 +423,7 @@ test "handshake over a socket gives back the guid, fds and the rest" {
     const server = "OK " ++ test_guid ++ "\r\nAGREE_UNIX_FD\r\nl\x01\x00\x01";
     try testing.expectEqual(server.len, linux.sendto(sp[1], server, server.len, 0, null, 0));
     var buf: [256]u8 = undefined;
-    const result = try handshake(sp[0], true, &buf);
+    const result = try handshake(sp[0], true, &buf, nowMs() + 2000);
     try testing.expectEqualStrings(test_guid, &result.guid);
     try testing.expect(result.unix_fds);
     try testing.expectEqualStrings("l\x01\x00\x01", result.rest);
@@ -420,7 +447,7 @@ test "handshake fails when the server hangs up or rejects" {
     try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
     _ = linux.close(sp[1]);
     var buf: [64]u8 = undefined;
-    try testing.expectError(error.Disconnected, handshake(sp[0], false, &buf));
+    try testing.expectError(error.Disconnected, handshake(sp[0], false, &buf, nowMs() + 2000));
     _ = linux.close(sp[0]);
 
     try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
@@ -429,5 +456,5 @@ test "handshake fails when the server hangs up or rejects" {
     const server = "OK " ++ test_guid; // and then nothing
     try testing.expectEqual(server.len, linux.sendto(sp[1], server, server.len, 0, null, 0));
     try testing.expectEqual(0, linux.shutdown(sp[1], linux.SHUT.WR));
-    try testing.expectError(error.Disconnected, handshake(sp[0], false, &buf));
+    try testing.expectError(error.Disconnected, handshake(sp[0], false, &buf, nowMs() + 2000));
 }

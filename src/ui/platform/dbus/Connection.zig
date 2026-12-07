@@ -201,41 +201,44 @@ pub const RequestNameReply = enum(u32) { primary_owner = 1, in_queue = 2, exists
 
 /// Connects to the session bus named by `env` (`DBUS_SESSION_BUS_ADDRESS`,
 /// each entry tried in turn, else `$XDG_RUNTIME_DIR/bus`), authenticates
-/// and says Hello, waiting up to `default_timeout_ms`. Caller `deinit`s.
-pub fn openSession(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) OpenError!Connection {
+/// and says Hello, all within `timeout_ms` (`default_timeout_ms` if you
+/// have no other; a bus that doesn't answer is `Timeout`). Caller
+/// `deinit`s.
+pub fn openSession(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, timeout_ms: u32) OpenError!Connection {
     const fd = try address.connectSession(env.get("DBUS_SESSION_BUS_ADDRESS"), env.get("XDG_RUNTIME_DIR"));
-    return fromFd(gpa, fd, default_timeout_ms);
+    return fromFd(gpa, fd, timeout_ms);
 }
 
 /// Connects to the bus at `bus_address` (a D-Bus address, each entry tried
 /// in turn: `unix:path=/run/user/1000/at-spi/bus,guid=...`),
-/// authenticates and says Hello, waiting up to `default_timeout_ms`.
-/// For buses other than the session's: the accessibility bus. Caller
-/// `deinit`s.
-pub fn openAddress(gpa: std.mem.Allocator, bus_address: []const u8) OpenError!Connection {
-    return fromFd(gpa, try address.connectAddress(bus_address), default_timeout_ms);
+/// authenticates and says Hello, all within `timeout_ms` (a bus that
+/// doesn't answer is `Timeout`). For buses other than the session's:
+/// the accessibility bus. Caller `deinit`s.
+pub fn openAddress(gpa: std.mem.Allocator, bus_address: []const u8, timeout_ms: u32) OpenError!Connection {
+    return fromFd(gpa, try address.connectAddress(bus_address), timeout_ms);
 }
 
-/// Takes `fd`, a blocking stream socket connected to a bus: authenticates
-/// (asking to pass fds), makes it nonblocking and says Hello, waiting up
-/// to `timeout_ms` for the unique name. Closes `fd` on failure.
-// ponytail: the handshake blocks with no timeout; a local bus answers at
-// once. Poll the handshake too if a stuck bus ever hangs startup.
+/// Takes `fd`, a stream socket connected to a bus: makes it nonblocking,
+/// authenticates (asking to pass fds) and says Hello, all within
+/// `timeout_ms` (else `Timeout`). Closes `fd` on failure.
 pub fn fromFd(gpa: std.mem.Allocator, fd: linux.fd_t, timeout_ms: u32) OpenError!Connection {
+    const deadline = nowMs() + timeout_ms;
+    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+    const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+    if (linux.errno(flags) != .SUCCESS or linux.errno(linux.fcntl(fd, linux.F.SETFL, flags | nonblock)) != .SUCCESS) {
+        closeFd(fd);
+        return error.Unexpected;
+    }
     var buf: [4096]u8 = undefined;
-    const result = auth.handshake(fd, true, &buf) catch |e| {
+    const result = auth.handshake(fd, true, &buf, deadline) catch |e| {
         closeFd(fd);
         return e;
     };
     var c: Connection = .{ .gpa = gpa, .fd = fd, .unix_fds = result.unix_fds, .guid = result.guid };
     errdefer c.deinit();
-    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
-    if (linux.errno(flags) != .SUCCESS) return error.Unexpected;
-    const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
-    if (linux.errno(linux.fcntl(fd, linux.F.SETFL, flags | nonblock)) != .SUCCESS) return error.Unexpected;
     try c.in.appendSlice(gpa, result.rest);
 
-    var reply_msg = try c.callWait(busMethod("Hello"), .{}, timeout_ms);
+    var reply_msg = try c.callWait(busMethod("Hello"), .{}, @intCast(@max(0, deadline - nowMs())));
     defer reply_msg.deinit(gpa);
     var r = reply_msg.message.reader();
     const name = r.string() catch return error.UnexpectedReply;
@@ -814,11 +817,7 @@ fn closeFd(fd: linux.fd_t) void {
 }
 
 /// Monotonic milliseconds, for timeouts.
-fn nowMs() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
-}
+const nowMs = auth.nowMs;
 
 fn cmsgLen(n_fds: usize) usize {
     return std.mem.alignForward(usize, @sizeOf(linux.cmsghdr), linux.cmsg_align) + n_fds * @sizeOf(linux.fd_t);
@@ -938,11 +937,11 @@ test "opening runs the handshake and Hello and keeps the unique name" {
 test "opening the session bus needs an address or a runtime dir with a bus" {
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
-    try testing.expectError(error.NoSessionBus, openSession(testing.allocator, &env));
+    try testing.expectError(error.NoSessionBus, openSession(testing.allocator, &env, default_timeout_ms));
     try env.put("XDG_RUNTIME_DIR", "/nonexistent-zui-test");
-    try testing.expectError(error.Disconnected, openSession(testing.allocator, &env));
+    try testing.expectError(error.Disconnected, openSession(testing.allocator, &env, default_timeout_ms));
     try env.put("DBUS_SESSION_BUS_ADDRESS", "tcp:host=localhost,port=1");
-    try testing.expectError(error.NoUsableAddress, openSession(testing.allocator, &env));
+    try testing.expectError(error.NoUsableAddress, openSession(testing.allocator, &env, default_timeout_ms));
 }
 
 /// Accepts one client on `listener` and plays the bus for it until it
@@ -963,11 +962,72 @@ test "opening an address connects to its first usable entry and says Hello" {
     defer thread.join();
     var addr_buf: [128]u8 = undefined;
     const addr = try std.fmt.bufPrint(&addr_buf, "tcp:host=localhost,port=1;unix:abstract={s},guid=" ++ Fake.guid, .{name});
-    var c = try openAddress(testing.allocator, addr);
+    var c = try openAddress(testing.allocator, addr, default_timeout_ms);
     defer c.deinit();
     try testing.expectEqualStrings(":1.42", c.uniqueName());
-    try testing.expectError(error.Malformed, openAddress(testing.allocator, "unix:path"));
-    try testing.expectError(error.NoUsableAddress, openAddress(testing.allocator, "tcp:host=localhost,port=1"));
+    try testing.expectError(error.Malformed, openAddress(testing.allocator, "unix:path", default_timeout_ms));
+    try testing.expectError(error.NoUsableAddress, openAddress(testing.allocator, "tcp:host=localhost,port=1", default_timeout_ms));
+}
+
+/// Opens `addr` with a 200 ms timeout on a thread, so a test sees a hang
+/// as a failure rather than hanging itself.
+const SilentOpen = struct {
+    addr: []const u8,
+    result: ?OpenError!void = null,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(o: *SilentOpen) void {
+        if (openTimed(o.addr)) |c| {
+            var conn = c;
+            conn.deinit();
+            o.result = {};
+        } else |e| o.result = e;
+        o.done.store(true, .release);
+    }
+
+    fn openTimed(addr: []const u8) OpenError!Connection {
+        return openAddress(testing.allocator, addr, 200);
+    }
+
+    /// Whether the open ended within 2 s.
+    fn ended(o: *SilentOpen) bool {
+        const deadline = nowMs() + 2000;
+        while (!o.done.load(.acquire) and nowMs() < deadline) std.Thread.yield() catch {};
+        return o.done.load(.acquire);
+    }
+};
+
+/// Accepts one client and holds it, silent, until `release` is set.
+const Mute = struct {
+    listener: linux.fd_t,
+    release: std.atomic.Value(bool) = .init(false),
+
+    fn run(m: *Mute) void {
+        const fd = test_bus.accept(m.listener) catch return;
+        defer closeFd(fd);
+        while (!m.release.load(.acquire)) std.Thread.yield() catch {};
+    }
+};
+
+test "review of #480: a bus that never answers the handshake times out" {
+    for ([_]bool{ false, true }) |accepts| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-silent-{d}-{}", .{ linux.getpid(), accepts });
+        const listener = try test_bus.listenAbstract(name);
+        var addr_buf: [96]u8 = undefined;
+        var mute: Mute = .{ .listener = listener };
+        const mute_thread = if (accepts) try std.Thread.spawn(.{}, Mute.run, .{&mute}) else null;
+        var o: SilentOpen = .{ .addr = try std.fmt.bufPrint(&addr_buf, "unix:abstract={s}", .{name}) };
+        const thread = try std.Thread.spawn(.{}, SilentOpen.run, .{&o});
+        const ended = o.ended();
+        // Free a hung open: hang up on it.
+        mute.release.store(true, .release);
+        if (mute_thread) |t| t.join();
+        closeFd(listener);
+        thread.join();
+        try testing.expect(ended);
+        try testing.expectError(error.Timeout, o.result.?);
+    }
 }
 
 test "serials count up from 1 and skip 0 when they wrap" {
@@ -1513,7 +1573,7 @@ test "live: the session bus answers GetId and ListNames (ZUI_DBUS_LIVE=1)" {
     const gpa = testing.allocator;
     var env = try testing.environ.createMap(gpa);
     defer env.deinit();
-    var c = try openSession(gpa, &env);
+    var c = try openSession(gpa, &env, default_timeout_ms);
     defer c.deinit();
     std.debug.print("\ndbus live: unique name {s}, fds {}, guid {s}\n", .{ c.uniqueName(), c.unix_fds, &c.guid });
     var id = try c.callWait(busMethod("GetId"), .{}, 5000);

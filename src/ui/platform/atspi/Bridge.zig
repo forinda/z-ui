@@ -109,7 +109,8 @@ const null_path = "/org/a11y/atspi/null";
 const cache_path = "/org/a11y/atspi/cache";
 const max_path = path_prefix.len + 16 + max_steps * 11;
 const max_locale = 64;
-/// How long `open` waits for each answer from the buses.
+/// How long `open` waits for each step: connecting to a bus (handshake
+/// and Hello) or an answer from one.
 const call_timeout_ms = 2000;
 
 const accessible_iface = "org.a11y.atspi.Accessible";
@@ -138,10 +139,12 @@ pub const View = struct {
 /// (`DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`) and the locale
 /// (`LC_ALL`, `LC_MESSAGES`, `LANG`). Null when there's no accessibility
 /// bus or it doesn't answer: a normal state (logged at info), the app
-/// runs without. Blocks up to a few seconds for the buses' answers.
+/// runs without. Blocks while the buses answer: at most
+/// `call_timeout_ms` for each of its four steps (the session bus, its
+/// answer, the accessibility bus, the registry's), 8 s in all.
 /// Caller `deinit`s; set `Ui.accessibility` to it.
 pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, app_name: []const u8) error{OutOfMemory}!?Bridge {
-    var session = Connection.openSession(gpa, env) catch |e| return noBus("no session bus", e);
+    var session = Connection.openSession(gpa, env, call_timeout_ms) catch |e| return noBus("no session bus", e);
     defer session.deinit();
     var reply = session.callWait(.{
         .destination = "org.a11y.Bus",
@@ -152,7 +155,7 @@ pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, app_nam
     defer reply.deinit(gpa);
     var r = reply.message.reader();
     const bus_address = r.string() catch |e| return noBus("no accessibility bus", e);
-    const conn = Connection.openAddress(gpa, bus_address) catch |e| return noBus("the accessibility bus didn't answer", e);
+    const conn = Connection.openAddress(gpa, bus_address, call_timeout_ms) catch |e| return noBus("the accessibility bus didn't answer", e);
     return embed(gpa, conn, app_name, localeOf(env)) catch |e| return noBus("the registry didn't take us", e);
 }
 
