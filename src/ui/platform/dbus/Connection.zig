@@ -123,7 +123,8 @@ pub const Error = error{
     CallFailed,
     /// A reply that isn't what the method returns.
     UnexpectedReply,
-    /// Over 32 MiB wait to be sent: the bus isn't reading.
+    /// Over 32 MiB wait to be sent, or too many fds sent and not yet
+    /// read (`flush`): the bus isn't reading.
     OutputFull,
     /// A name, path or signature the spec forbids, a body that doesn't
     /// match its signature, or more than `max_fds` fds.
@@ -331,6 +332,14 @@ pub fn wantsWrite(c: *const Connection) bool {
 pub fn flush(c: *Connection) Error!void {
     if (c.hung_up) return error.Disconnected;
     var sent: usize = 0;
+    // What went out leaves the buffer however this returns: an error after
+    // some was sent mustn't send it again. A hang-up has emptied it.
+    defer if (!c.hung_up) {
+        const rest = c.out.items[sent..];
+        std.mem.copyForwards(u8, c.out.items, rest);
+        c.out.shrinkRetainingCapacity(rest.len);
+        for (c.fds_out.items) |*f| f.at -= sent;
+    };
     while (sent < c.out.items.len) {
         // Send up to the next message with fds, or from it with its fds
         // up to the one after: fds go with the first byte of theirs.
@@ -355,10 +364,6 @@ pub fn flush(c: *Connection) Error!void {
         }
         sent += n;
     }
-    const rest = c.out.items[sent..];
-    std.mem.copyForwards(u8, c.out.items, rest);
-    c.out.shrinkRetainingCapacity(rest.len);
-    for (c.fds_out.items) |*f| f.at -= sent;
 }
 
 // Receiving
@@ -537,11 +542,14 @@ fn takeSerial(c: *Connection) u32 {
 }
 
 /// Encodes `header` with `body` onto the out buffer (fds duplicated) and
-/// sends what the socket takes.
+/// sends what the socket takes. Once queued, the message goes out: a
+/// sending error other than a hang-up (logged) is left for the next
+/// `flush` to meet again, not returned for a message that will still be
+/// sent.
 fn send(c: *Connection, header: wire.Header, body: Body) Error!void {
     if (c.hung_up) return error.Disconnected;
     try c.queue(header, body);
-    try c.flush();
+    c.flush() catch |e| if (e == error.Disconnected) return e;
 }
 
 fn queue(c: *Connection, header: wire.Header, body: Body) Error!void {
@@ -746,6 +754,12 @@ fn sendSome(fd: linux.fd_t, bytes: []const u8, fds: []const linux.fd_t) Error!us
             .INTR => continue,
             .AGAIN => return 0,
             .PIPE, .CONNRESET => return error.Disconnected,
+            // Over RLIMIT_NOFILE fds sent and not yet read: wait for the
+            // bus to read them, as for a full socket.
+            .TOOMANYREFS => {
+                log.warn("too many fds in flight: the bus isn't reading them", .{});
+                return error.OutputFull;
+            },
             else => |e| return unexpected(e),
         }
     }
@@ -1325,6 +1339,68 @@ test "review of #477: a message without fds then one with fds, read in one go" {
     defer closeFd(fd);
     var buf: [8]u8 = undefined;
     try testing.expectEqualStrings("fd", try readAll(fd, &buf));
+}
+
+/// Waits for the test's go, then reads calls until `End` and reports
+/// their serials in a signal `Report`, "2,3,".
+fn serialsScript(f: *Fake, bus: *Connection) !void {
+    f.waitForGo();
+    var report: [256]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        var m = try waitMessage(bus);
+        defer m.deinit(bus.gpa);
+        len += (try std.fmt.bufPrint(report[len..], "{d},", .{m.message.header.serial})).len;
+        if (std.mem.eql(u8, m.message.header.fields.member orelse "", "End")) break;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(bus.gpa);
+    try bus.signal("/r", "org.example.Fake", "Report", try stringBody(&out, report[0..len]));
+    try waitForHangUp(undefined, bus);
+}
+
+test "review of #477: a flush that fails partway sends each message once" {
+    var f: Fake = .{ .script = serialsScript };
+    try f.start();
+    defer f.join();
+    var c = try f.open();
+    defer c.deinit();
+    var pipe: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&pipe, .{ .CLOEXEC = true }));
+    defer closeFd(pipe[0]);
+    defer closeFd(pipe[1]);
+    // 759 fds in flight, the bus not reading yet (serials 2, 3, 4).
+    var many: [max_fds]linux.fd_t = undefined;
+    @memset(&many, pipe[0]);
+    for (0..3) |_| _ = try c.call(.{ .path = "/a", .member = "Fds" }, .{ .fds = &many });
+    try testing.expect(!c.wantsWrite());
+
+    // Past RLIMIT_NOFILE in flight, Linux refuses to send more fds
+    // (ETOOMANYREFS) unless we're privileged; then nothing fails here and
+    // the test checks only the order.
+    var old: linux.rlimit = undefined;
+    try testing.expectEqual(0, linux.getrlimit(.NOFILE, &old));
+    var low = old;
+    low.cur = @min(old.cur, 100);
+    try testing.expectEqual(0, linux.setrlimit(.NOFILE, &low));
+    var restored = false;
+    defer if (!restored) {
+        _ = linux.setrlimit(.NOFILE, &old);
+    };
+    // X goes out; Y, with an fd, is refused in the same flush and stays queued.
+    try c.queue(.{ .kind = .method_call, .serial = c.takeSerial(), .fields = .{ .path = "/x", .member = "X" } }, .{});
+    const y = c.call(.{ .path = "/y", .member = "Y" }, .{ .fds = &.{pipe[0]} });
+    try testing.expectEqual(0, linux.setrlimit(.NOFILE, &old));
+    restored = true;
+
+    try c.flush();
+    _ = try c.call(.{ .path = "/end", .member = "End" }, .{});
+    f.go.store(true, .release);
+    var m = try nextWait(&c);
+    defer m.deinit(testing.allocator);
+    try testing.expectEqualStrings("2,3,4,5,6,7,", try firstString(m.message));
+    // Queued, so it went out: not an error.
+    try testing.expectEqual(6, try y);
 }
 
 fn garbageScript(_: *Fake, bus: *Connection) !void {
