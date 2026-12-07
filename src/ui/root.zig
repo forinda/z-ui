@@ -65,6 +65,8 @@ pub const Color = @import("render/color.zig").Color;
 /// CPU pixel buffer, premultiplied ARGB8888 (`pack` turns a `Color` into
 /// a pixel); what a headless window's frames are drawn into.
 pub const Bitmap = @import("render/Bitmap.zig");
+/// Contrast and gamma for glyph coverage (`Ui.glyphs.contrast`): text as heavy dark on light as light on dark.
+pub const TextContrast = @import("render/TextContrast.zig");
 /// An OpenType/TrueType font parsed from its bytes (`Font.parse`).
 pub const Font = @import("font/Font.zig");
 /// Bundled fonts, system font discovery and font names.
@@ -214,6 +216,7 @@ test {
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
+    _ = @import("render/TextContrast.zig");
     _ = @import("render/Rasterizer.zig");
     _ = @import("render/DrawList.zig");
     _ = @import("render/path.zig");

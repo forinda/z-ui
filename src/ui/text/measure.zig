@@ -289,3 +289,117 @@ test "kerning pulls pairs in, within one face, never in fixed-pitch fonts" {
     const k: Face = .{ .font = &kerned, .id = 0 };
     try testing.expectEqual(0, kern(k, A, k, V, 20));
 }
+
+/// Test-only: draws `sample` in Inter at `size` px, `fg` on `bg`, into
+/// `b` (cleared to `bg` first) with `cache`'s contrast and gamma.
+fn drawSample(b: *@import("../render/Bitmap.zig"), cache: *@import("../font/GlyphCache.zig"), sans: *const Font, id: u16, size: f32, fg: Color, bg: Color) !void {
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const software = @import("../render/software.zig");
+    b.clear(bg);
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    _ = try draw(&list, testing.allocator, &.{.{ .font = sans, .id = id }}, sample, 2, @round(size * 1.2), size, fg);
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    try software.render(testing.allocator, list.commands.items, b, &r, cache);
+}
+
+const sample = "The quick brown fox jumps over the lazy dog";
+
+/// Test-only: how much ink `b` shows: per pixel, its luma's distance from
+/// the background's over the text's, summed. Luma is Rec. 709 weights on
+/// sRGB-encoded values, close to how light a pixel looks.
+fn apparentInk(b: @import("../render/Bitmap.zig"), fg: Color, bg: Color) f64 {
+    const luma = struct {
+        fn f(r: u32, g: u32, bl: u32) f64 {
+            return 0.2126 * @as(f64, @floatFromInt(r)) + 0.7152 * @as(f64, @floatFromInt(g)) + 0.0722 * @as(f64, @floatFromInt(bl));
+        }
+    }.f;
+    const lb = luma(bg.r, bg.g, bg.b);
+    const span = luma(fg.r, fg.g, fg.b) - lb;
+    var ink: f64 = 0;
+    for (0..@intCast(b.height)) |y| for (0..@intCast(b.width)) |x| {
+        const p = b.get(@intCast(x), @intCast(y));
+        ink += (luma(p >> 16 & 0xff, p >> 8 & 0xff, p & 0xff) - lb) / span;
+    };
+    return ink;
+}
+
+test "dark text on light and light text on dark carry the same ink" {
+    // The light and dark themes' text on their surfaces. Blending glyph
+    // coverage in plain linear light makes the first about 30% lighter
+    // than the second; the contrast and gamma tables bring them together.
+    const Bitmap = @import("../render/Bitmap.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(sans);
+    const light: [2]Color = .{ .hex(0x4c4f69), .hex(0xe6e9ef) };
+    const dark: [2]Color = .{ .hex(0xcdd6f4), .hex(0x181825) };
+    const w = 320;
+    const h = 24;
+    var px: [w * h]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    for ([_]f32{ 11, 12, 13, 14 }) |size| {
+        try drawSample(&b, &cache, &sans, id, size, light[0], light[1]);
+        const on_light = apparentInk(b, light[0], light[1]);
+        try drawSample(&b, &cache, &sans, id, size, dark[0], dark[1]);
+        const on_dark = apparentInk(b, dark[0], dark[1]);
+        // Measured with the defaults: 0.97–0.98 at every size (0.60–0.65
+        // without them). What's left comes from each table guessing the
+        // background as the text's opposite and from luminance buckets;
+        // 5% is less than a pixel's worth of stem on this line.
+        try testing.expectApproxEqRel(on_dark, on_light, 0.05);
+    }
+}
+
+test "golden: Inter at 11–14 px, dark on light and light on dark, with and without text contrast" {
+    const Bitmap = @import("../render/Bitmap.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const TextContrast = @import("../render/TextContrast.zig");
+    const golden = @import("../render/golden.zig");
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(sans);
+    const w = 300;
+    const h = 20;
+    var px: [2 * w * 4 * h]u32 = undefined;
+    const whole: Bitmap = .{ .pixels = &px, .width = 2 * w, .height = 4 * h, .stride = 2 * w };
+    inline for (.{ TextContrast.off, TextContrast.default }, .{ "text_contrast_off", "text_contrast_on" }) |tc, name| {
+        cache.contrast = tc;
+        cache.hint_max_px = 0; // contrast alone; hinting has its own goldens
+        for ([_]f32{ 11, 12, 13, 14 }, 0..) |size, row| {
+            var left = whole.view(0, @intCast(row * h), w, @intCast((row + 1) * h));
+            try drawSample(&left, &cache, &sans, id, size, .hex(0x4c4f69), .hex(0xe6e9ef));
+            var right = whole.view(w, @intCast(row * h), 2 * w, @intCast((row + 1) * h));
+            try drawSample(&right, &cache, &sans, id, size, .hex(0xcdd6f4), .hex(0x181825));
+        }
+        try golden.expectMatches(whole, name);
+    }
+}
+
+test "golden: Inter at 11–14 px, dark on light and light on dark, with and without autohinting" {
+    const Bitmap = @import("../render/Bitmap.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const golden = @import("../render/golden.zig");
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(sans);
+    const w = 300;
+    const h = 20;
+    var px: [2 * w * 4 * h]u32 = undefined;
+    const whole: Bitmap = .{ .pixels = &px, .width = 2 * w, .height = 4 * h, .stride = 2 * w };
+    inline for (.{ 0, 20 }, .{ "text_hint_off", "text_hint_on" }) |max, name| {
+        cache.hint_max_px = max;
+        for ([_]f32{ 11, 12, 13, 14 }, 0..) |size, row| {
+            var left = whole.view(0, @intCast(row * h), w, @intCast((row + 1) * h));
+            try drawSample(&left, &cache, &sans, id, size, .hex(0x4c4f69), .hex(0xe6e9ef));
+            var right = whole.view(w, @intCast(row * h), 2 * w, @intCast((row + 1) * h));
+            try drawSample(&right, &cache, &sans, id, size, .hex(0xcdd6f4), .hex(0x181825));
+        }
+        try golden.expectMatches(whole, name);
+    }
+}

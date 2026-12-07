@@ -208,7 +208,7 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             if (!(c.x + s4 + c.size > cx0 and c.x - s4 < cx1 and c.y + s4 > cy0 and c.y - s4 < cy1)) continue;
             const p = try glyphs.get(c.font, c.glyph, c.size, c.x) orelse continue;
             const top = toPixel(c.y) - p.mask.top;
-            view.blendMask(p.x - clip.x0, top - clip.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color);
+            view.blendMaskRamp(p.x - clip.x0, top - clip.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color, glyphs.contrast.table(c.color));
         },
     };
     if (depth != 0) return error.UnbalancedClip;

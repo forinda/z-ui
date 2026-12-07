@@ -27,6 +27,7 @@ const Color = @import("../render/color.zig").Color;
 const software = @import("../render/software.zig");
 const Damage = @import("../render/damage.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
+const TextContrast = @import("../render/TextContrast.zig");
 const text_run = @import("../text/run.zig");
 const bidi = @import("../text/bidi.zig");
 const Face = @import("../text/measure.zig").Face;
@@ -69,6 +70,10 @@ store: Store,
 input: routing.Input,
 /// What changed since the frames in the window's two buffers.
 damage: Damage.Tracker = .{},
+/// The glyph settings (`glyphs.contrast`, `glyphs.hint_max_px`) the
+/// buffers were drawn with: when they change, the same glyph commands
+/// draw differently, so `run` repaints everything.
+drawn_glyphs: ?DrawnGlyphs = null,
 /// The semantic tree of the last frame `run` built: what each widget is,
 /// says, how it is and where. Valid until the next `begin`.
 semantics: []const Semantics.Node = &.{},
@@ -750,8 +755,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const t1: std.Io.Timestamp = .now(io, .awake);
             // Only what changed is drawn and shown; a frame that changed
             // nothing just waits for the next one.
+            const glyphs_now: DrawnGlyphs = .{ .contrast = ui.glyphs.contrast, .hint_max_px = ui.glyphs.hint_max_px };
+            const glyphs_changed = if (ui.drawn_glyphs) |d| !d.eql(glyphs_now) else false;
+            ui.drawn_glyphs = glyphs_now;
             const area = try ui.damage.next(ui.gpa, f.list.commands.items, px.buffer, px.width, px.height, .{
-                .force = window.needsCommit(),
+                .force = window.needsCommit() or glyphs_changed,
                 .fonts = ui.glyphs.fonts.items,
             });
             if (area) |region| {
@@ -915,6 +923,16 @@ fn isFocused(window: anytype) bool {
     const W = @TypeOf(window.*);
     return if (@hasField(W, "activated")) window.activated else true;
 }
+
+/// What `Ui.drawn_glyphs` keeps: the settings glyphs were drawn with.
+const DrawnGlyphs = struct {
+    contrast: TextContrast,
+    hint_max_px: f32,
+
+    fn eql(a: DrawnGlyphs, b: DrawnGlyphs) bool {
+        return a.hint_max_px == b.hint_max_px and std.mem.eql(u8, std.mem.asBytes(&a.contrast), std.mem.asBytes(&b.contrast));
+    }
+};
 
 /// Where a shown frame's time went, in nanoseconds.
 pub const FrameTime = struct {
@@ -1460,6 +1478,65 @@ test "a headless resize to the same pixel size repaints everything" {
     try w.resize(8, 4, 2); // new scale, same pixels: the same draw list
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(0xffffffff, w.bitmap().get(1, 1));
+}
+
+test "a change of glyph settings redraws text whose commands are the same" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 40, 30, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    const App = struct {
+        id: u16,
+        glyph: u16,
+        fn build(app: *@This(), f: *Frame) !void {
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .glyph = .{ .font = app.id, .glyph = app.glyph, .size = 11.6, .x = 10, .y = 20, .color = Color.hex(0x000000) } });
+        }
+    };
+    var app: App = .{ .id = ui.faces[0].id, .glyph = ui.faces[0].font.glyphIndex('x') };
+    try ui.run(std.testing.io, &w, &app, App.build);
+    const before = try testing.allocator.dupe(u32, w.bitmap().pixels);
+    defer testing.allocator.free(before);
+    ui.glyphs.contrast = .off;
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(!std.mem.eql(u32, before, w.bitmap().pixels));
+    const plain = try testing.allocator.dupe(u32, w.bitmap().pixels);
+    defer testing.allocator.free(plain);
+    ui.glyphs.hint_max_px = 0;
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(!std.mem.eql(u32, plain, w.bitmap().pixels));
+}
+
+test "a hinted glyph taken away leaves nothing behind" {
+    const Headless = @import("../platform/headless/Window.zig");
+    const App = struct {
+        id: u16,
+        glyph: u16,
+        shown: bool,
+        fn build(app: *@This(), f: *Frame) !void {
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
+            // Box drawing, stretched a row above its unhinted box.
+            if (app.shown) try f.add(.{ .glyph = .{ .font = app.id, .glyph = app.glyph, .size = 11.6, .x = 10, .y = 40, .color = Color.hex(0x000000) } });
+        }
+    };
+    var pixels: [2][]u32 = undefined;
+    for (0..2) |k| {
+        var w: Headless = try .open(testing.allocator, 30, 50, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        const mono = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").mono);
+        var app: App = .{ .id = try ui.glyphs.addFont(mono), .glyph = mono.glyphIndex(0x2569), .shown = k == 0 };
+        try ui.run(std.testing.io, &w, &app, App.build);
+        app.shown = false;
+        try ui.run(std.testing.io, &w, &app, App.build);
+        pixels[k] = try testing.allocator.dupe(u32, w.bitmap().pixels);
+    }
+    defer for (pixels) |p| testing.allocator.free(p);
+    try testing.expectEqualSlices(u32, pixels[1], pixels[0]);
 }
 
 test "described widgets get their state from input routing, nested under open nodes" {

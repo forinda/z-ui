@@ -25,6 +25,9 @@ pub const TestFont = struct {
     /// The cmap encoding record's (platform, encoding); null: Windows
     /// Unicode (BMP, or full with format 12).
     cmap_id: ?[2]u16 = null,
+    /// An OS/2 table with these bytes, as given (`os2Table` builds one);
+    /// null: none.
+    os2: ?[]const u8 = null,
 
     fn u16be(t: *TestFont, v: u16) !void {
         try t.buf.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
@@ -75,10 +78,14 @@ pub const TestFont = struct {
 
     /// A whole font: 8 glyphs, 2 hmtx long metrics, units per em 1000.
     pub fn build(t: *TestFont, format12: bool) ![]u8 {
-        const tags: []const *const [4]u8 = if (t.cff)
+        const base: []const *const [4]u8 = if (t.cff)
             &.{ "CFF ", "cmap", "head", "hhea", "hmtx", "maxp", "name", "post" }
         else
             &.{ "cmap", "head", "hhea", "hmtx", "maxp", "name", "post", "glyf", "loca" };
+        var tag_buf: [10]*const [4]u8 = undefined;
+        @memcpy(tag_buf[0..base.len], base);
+        if (t.os2 != null) tag_buf[base.len] = "OS/2";
+        const tags = tag_buf[0 .. base.len + @intFromBool(t.os2 != null)];
         var glyf: TestFont = .{};
         defer glyf.deinit();
         var loca: [9]u32 = undefined;
@@ -145,6 +152,8 @@ pub const TestFont = struct {
                 try t.buf.appendSlice(testing.allocator, glyf.buf.items);
             } else if (std.mem.eql(u8, tag, "CFF ")) {
                 try t.buf.appendSlice(testing.allocator, &cff_table);
+            } else if (std.mem.eql(u8, tag, "OS/2")) {
+                try t.buf.appendSlice(testing.allocator, t.os2.?);
             } else if (std.mem.eql(u8, tag, "loca")) {
                 for (loca) |o| try t.u32be(o);
             }
@@ -248,6 +257,15 @@ pub const TestFont = struct {
         t.buf.deinit(testing.allocator);
     }
 };
+
+/// An OS/2 table, version 4 (96 bytes), all zeros but its version and
+/// `sxHeight` (at byte 86), in font units.
+pub fn os2Table(x_height: i16) [96]u8 {
+    var b: [96]u8 = @splat(0);
+    std.mem.writeInt(u16, b[0..2], 4, .big);
+    std.mem.writeInt(i16, b[86..88], x_height, .big);
+    return b;
+}
 
 /// A CFF table, byte by byte: glyph 0 is empty; glyph 1 goes right 100,
 /// up 100 along a straight cubic, and back left.
