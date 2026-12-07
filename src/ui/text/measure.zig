@@ -369,6 +369,31 @@ test "golden: Inter at 11–14 px, dark on light and light on dark, with and wit
     const whole: Bitmap = .{ .pixels = &px, .width = 2 * w, .height = 4 * h, .stride = 2 * w };
     inline for (.{ TextContrast.off, TextContrast.default }, .{ "text_contrast_off", "text_contrast_on" }) |tc, name| {
         cache.contrast = tc;
+        cache.hint_max_px = 0; // contrast alone; hinting has its own goldens
+        for ([_]f32{ 11, 12, 13, 14 }, 0..) |size, row| {
+            var left = whole.view(0, @intCast(row * h), w, @intCast((row + 1) * h));
+            try drawSample(&left, &cache, &sans, id, size, .hex(0x4c4f69), .hex(0xe6e9ef));
+            var right = whole.view(w, @intCast(row * h), 2 * w, @intCast((row + 1) * h));
+            try drawSample(&right, &cache, &sans, id, size, .hex(0xcdd6f4), .hex(0x181825));
+        }
+        try golden.expectMatches(whole, name);
+    }
+}
+
+test "golden: Inter at 11–14 px, dark on light and light on dark, with and without autohinting" {
+    const Bitmap = @import("../render/Bitmap.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const golden = @import("../render/golden.zig");
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(sans);
+    const w = 300;
+    const h = 20;
+    var px: [2 * w * 4 * h]u32 = undefined;
+    const whole: Bitmap = .{ .pixels = &px, .width = 2 * w, .height = 4 * h, .stride = 2 * w };
+    inline for (.{ 0, 20 }, .{ "text_hint_off", "text_hint_on" }) |max, name| {
+        cache.hint_max_px = max;
         for ([_]f32{ 11, 12, 13, 14 }, 0..) |size, row| {
             var left = whole.view(0, @intCast(row * h), w, @intCast((row + 1) * h));
             try drawSample(&left, &cache, &sans, id, size, .hex(0x4c4f69), .hex(0xe6e9ef));

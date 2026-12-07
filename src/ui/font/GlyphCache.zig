@@ -5,9 +5,9 @@
 //! Rasterized glyphs, kept so each one is drawn once instead of every
 //! frame.
 //!
-//! A glyph is cached per (font, glyph, size, subpixel position). Pen
-//! positions are quantized to quarter pixels: four variants per glyph and
-//! size keep text spacing smooth without rasterizing every fraction.
+//! A glyph is cached per (font, glyph, size, subpixel position, hinted).
+//! Pen positions are quantized to quarter pixels: four variants per glyph
+//! and size keep text spacing smooth without rasterizing every fraction.
 
 const std = @import("std");
 const Font = @import("Font.zig");
@@ -39,9 +39,16 @@ misses: u64 = 0,
 /// text on light weighs as much as light on dark. Set to
 /// `TextContrast.init(...)` to tune, `.off` for plain linear light;
 /// a change shows where the window is drawn next.
-// ponytail: contrast only; light vertical autohinting (snapping x-height
-// and baselines at small sizes, #409's second half) comes next.
 contrast: TextContrast = .default,
+/// Glyphs at sizes up to this many pixels get light vertical autohinting
+/// (`rasterize.zig`): the font's x-height snapped to a whole pixel, so
+/// small lowercase text has crisp tops instead of half-covered rows.
+/// Nothing moves sideways: advances, positions and widths are the same
+/// either way. 0 turns it off. Above 20 px stems and bowls span several
+/// pixels, so a soft top row matters less, while the stretch (up to
+/// 5% at 20 px, against x-height rounding of 6–7% at 12 px) starts to
+/// show as letters out of proportion with unhinted larger text.
+hint_max_px: f32 = 20,
 /// A glyph with a size or position out of range was asked for and
 /// logged; later ones aren't, so a bad frame doesn't flood the log.
 warned_bad_number: bool = false,
@@ -61,6 +68,8 @@ const Key = struct {
     size: u32,
     /// Subpixel x offset in quarter pixels, 0..3.
     quarter: u2,
+    /// Drawn with its x-height snapped (`hint_max_px`).
+    hinted: bool,
 };
 
 /// A cached mask and the pixel column its left edge goes at.
@@ -83,9 +92,13 @@ pub fn deinit(c: *GlyphCache) void {
     if (c.rasterizer) |*r| r.deinit(c.gpa);
 }
 
-/// Adds `font` to the cache: its id for `text.Face`.
+/// Adds `font` to the cache: its id for `text.Face`. A font without an
+/// x-height in its OS/2 table gets one measured from its 'x', for
+/// hinting.
 pub fn addFont(c: *GlyphCache, font: Font) error{OutOfMemory}!FontId {
-    try c.fonts.append(c.gpa, font);
+    var f = font;
+    if (f.x_height == null) f.x_height = raster.measureXHeight(c.gpa, &f);
+    try c.fonts.append(c.gpa, f);
     return @intCast(c.fonts.items.len - 1);
 }
 
@@ -109,7 +122,8 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     const quarters: i64 = @intFromFloat(@round(pen_x * 4));
     const whole: i32 = @intCast(@divFloor(quarters, 4));
     const quarter: u2 = @intCast(@mod(quarters, 4));
-    const key: Key = .{ .font = font, .glyph = glyph, .size = @intFromFloat(@round(size_px * 64)), .quarter = quarter };
+    const hinted = size_px <= c.hint_max_px;
+    const key: Key = .{ .font = font, .glyph = glyph, .size = @intFromFloat(@round(size_px * 64)), .quarter = quarter, .hinted = hinted };
 
     if (c.map.getPtr(key)) |entry| {
         c.hits += 1;
@@ -122,7 +136,7 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     // A glyph the font can't give us (malformed, or an operator we don't
     // run) has no ink, and is cached so: one bad glyph doesn't stop the
     // rest of a frame from drawing.
-    var bitmap = raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, size_px, @as(f32, @floatFromInt(quarter)) / 4) catch |err| switch (err) {
+    var bitmap = raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, size_px, @as(f32, @floatFromInt(quarter)) / 4, hinted) catch |err| switch (err) {
         error.InvalidFont, error.Unsupported, error.GlyphTooLarge => blk: {
             log.warn("glyph {d} of font {d}: {s}; drawn as nothing", .{ glyph, font, @errorName(err) });
             break :blk null;
@@ -287,4 +301,51 @@ test "a glyph too large to rasterize draws nothing; the frame goes on" {
     // The largest size taken is still converted safely, then too large.
     try testing.expectEqual(null, try c.get(id, 1, max_size, 0));
     try testing.expect((try c.get(id, 1, 10, 0)) != null);
+}
+
+test "hinting is part of the key: turning it off never serves a hinted mask" {
+    const os2 = @import("test_font.zig").os2Table(200);
+    var t: TestFont = .{ .os2 = &os2 };
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    // Glyph 1 is a square half the x-height tall: 1.1 px at 11 px, 1 px
+    // with the x-height (2.2 px) snapped.
+    try testing.expectEqual(1, (try c.get(id, 1, 11, 0)).?.mask.height);
+    c.hint_max_px = 0;
+    try testing.expectEqual(2, (try c.get(id, 1, 11, 0)).?.mask.height);
+    c.hint_max_px = 20;
+    try testing.expectEqual(1, (try c.get(id, 1, 11, 0)).?.mask.height);
+    try testing.expectEqual(2, c.misses);
+    // Above the threshold: not hinted.
+    c.hint_max_px = 10;
+    try testing.expectEqual(2, (try c.get(id, 1, 11, 0)).?.mask.height);
+}
+
+test "hinting moves nothing sideways: masks' columns and places stay" {
+    var hinted = GlyphCache.init(testing.allocator, 1 << 20);
+    defer hinted.deinit();
+    var plain = GlyphCache.init(testing.allocator, 1 << 20);
+    defer plain.deinit();
+    plain.hint_max_px = 0;
+    const sans = try Font.parse(@import("bundled.zig").sans);
+    const h = try hinted.addFont(sans);
+    const p = try plain.addFont(sans);
+    for ([_]f32{ 11, 12, 13, 14 }) |size| for (0x21..0x7f) |ch| for ([_]f32{ 3, 3.25, 3.5, 3.75 }) |pen| {
+        const g = sans.glyphIndex(@intCast(ch));
+        const a = (try hinted.get(h, g, size, pen)).?;
+        const b = (try plain.get(p, g, size, pen)).?;
+        try testing.expectEqual(b.x, a.x);
+        try testing.expectEqual(b.mask.left, a.mask.left);
+        try testing.expectEqual(b.mask.width, a.mask.width);
+    };
+}
+
+test "a font added without sxHeight gets its x-height measured from 'x'" {
+    var c = GlyphCache.init(testing.allocator, 1 << 20);
+    defer c.deinit();
+    var sans = try Font.parse(@import("bundled.zig").sans);
+    sans.x_height = null;
+    const id = try c.addFont(sans);
+    try testing.expect(c.fonts.items[id].x_height != null);
 }
