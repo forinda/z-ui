@@ -20,8 +20,10 @@
 // ponytail: screen readers read the tree over AT-SPI (platform/atspi),
 // and hear its changes from a diff of each frame's tree against the last
 // (atspi/events.zig: by path, nothing core-side yet; UIA and
-// NSAccessibility will want it here, #466). No actions or relations, no
-// selected state (#465). Every new widget must describe itself.
+// NSAccessibility will want it here, #466). Actions are clicks the
+// bridge makes from the node's bounds; values in a range and a field's
+// caret are here (`range`, `caret`). No relations, no selected state
+// (#465). Every new widget must describe itself.
 
 const std = @import("std");
 const Id = @import("id.zig").Id;
@@ -135,6 +137,36 @@ pub const Node = struct {
     /// is drawn over one of a lower; 0 is the base. Within a layer, later
     /// nodes are drawn over earlier ones.
     layer: u32 = 0,
+    /// The numbers behind `value` for a widget holding a value in a range
+    /// (slider, progress bar, number field, scrollbar); null for others.
+    range: ?Range = null,
+    /// Where the caret and selection are in `value`, for a text field;
+    /// null for others.
+    caret: ?Caret = null,
+};
+
+/// A value in a range: what a screen reader reads and sets (AT-SPI's
+/// Value interface, aria-valuemin/max/now).
+pub const Range = struct {
+    min: f64,
+    max: f64,
+    value: f64,
+    /// The least a value changes by; 0 when it's continuous.
+    step: f64 = 0,
+};
+
+/// A text field's caret and the selection's other end, byte offsets into
+/// its value; selected is what lies between them.
+pub const Caret = struct {
+    at: u32,
+    anchor: u32,
+
+    /// The caret of an editor whose offsets are `caret` and `anchor`
+    /// (`usize`, maybe past the text: clamped to `len` bytes).
+    pub fn of(caret: usize, anchor: usize, len: usize) Caret {
+        const end = @min(len, std.math.maxInt(u32));
+        return .{ .at = @intCast(@min(caret, end)), .anchor = @intCast(@min(anchor, end)) };
+    }
 };
 
 /// What a widget says about itself (`Frame.describe`). Its state comes
@@ -151,6 +183,8 @@ pub const Description = struct {
     read_only: bool = false,
     expanded: bool = false,
     invalid: bool = false,
+    range: ?Range = null,
+    caret: ?Caret = null,
 };
 
 /// A frame's nodes, being built.
@@ -173,6 +207,8 @@ pub const Tree = struct {
             .bounds = d.bounds,
             .parent = parent,
             .depth = depth,
+            .range = d.range,
+            .caret = d.caret,
         });
         return @intCast(t.nodes.items.len - 1);
     }

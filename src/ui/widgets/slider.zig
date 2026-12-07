@@ -61,6 +61,12 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (step) |s| v = snap(v, lo, hi, s);
         moved = true;
     }
+    // A screen reader setting it: as if dragged there.
+    if (!opts.disabled) if (f.requestedValue(id)) |want| {
+        v = @floatCast(std.math.clamp(want, @as(f64, lo), @as(f64, hi)));
+        if (step) |s| v = snap(v, lo, hi, s);
+        moved = true;
+    };
     if (!opts.disabled) {
         const by = step orelse (hi - lo) / 100;
         for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
@@ -81,7 +87,15 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     }
     const changed = moved and v != old;
     if (changed) value.* = v;
-    try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .slider, .label = text, .value = try std.fmt.allocPrint(f.arena, "{d}", .{v}), .bounds = rect, .disabled = opts.disabled });
+    try f.describe(.{
+        .id = if (opts.disabled) .none else id,
+        .role = .slider,
+        .label = text,
+        .value = try std.fmt.allocPrint(f.arena, "{d}", .{v}),
+        .bounds = rect,
+        .disabled = opts.disabled,
+        .range = .{ .min = lo, .max = hi, .value = v, .step = step orelse 0 },
+    });
 
     const c = f.theme.colors;
     const th = @max(2, @round(4 * f.scale));
@@ -132,7 +146,7 @@ pub const ProgressOptions = struct {
 pub fn progress(f: *Ui.Frame, rect: Rect, fraction: f32, opts: ProgressOptions) error{OutOfMemory}!void {
     const t = clamp(fraction, 0, 1);
     const percent: u8 = @intFromFloat(@round(t * 100));
-    try f.describe(.{ .role = .progressbar, .label = opts.label, .value = try std.fmt.allocPrint(f.arena, "{d}%", .{percent}), .bounds = rect });
+    try f.describe(.{ .role = .progressbar, .label = opts.label, .value = try std.fmt.allocPrint(f.arena, "{d}%", .{percent}), .bounds = rect, .range = .{ .min = 0, .max = 100, .value = 100 * t } });
     const c = f.theme.colors;
     const radius: @import("../render/DrawList.zig").Radii = .all(@min(rect.h / 2, f.theme.radii.md * f.scale));
     try f.add(.{ .rect = .{ .rect = rect, .color = c.control, .radius = radius } });
