@@ -61,9 +61,20 @@ pub const max_nesting = 16;
 /// Most pages read.
 pub const max_pages = 1 << 20;
 
+/// Where an object is: at an offset (with its generation), packed in an
+/// object stream (generation 0), or freed by the newest section listing it.
 const Entry = union(enum) {
-    offset: usize,
+    offset: struct { at: usize, gen: u16 = 0 },
     packed_obj: struct { stream: u32, index: u32 },
+    free,
+
+    fn gen(e: Entry) ?u16 {
+        return switch (e) {
+            .offset => |o| o.gen,
+            .packed_obj => 0,
+            .free => null,
+        };
+    }
 };
 
 const ObjStm = struct { data: []const u8, first: usize, pairs: []const [2]u64 };
@@ -91,12 +102,14 @@ nesting: u8 = 0,
 pub fn open(a: std.mem.Allocator, bytes: []const u8, opts: Options) Error!File {
     const header = std.mem.indexOf(u8, bytes[0..@min(bytes.len, 1024)], "%PDF-") orelse return error.NotPdf;
     var f: File = .{ .a = a, .bytes = bytes, .opts = opts, .header = header, .kept_left = opts.max_kept };
-    f.readXrefs() catch |e| switch (e) {
+    // A section that won't load leaves the index incomplete (an older
+    // revision's objects missing): rebuilt then, even with a catalog.
+    const complete = if (f.readXrefs()) true else |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => {},
+        else => false,
     };
     if (f.trailer.get("Encrypt") != null) return error.Encrypted;
-    if (!try f.usable()) {
+    if (!complete or !try f.usable()) {
         try f.rebuild();
         if (f.trailer.get("Encrypt") != null) return error.Encrypted;
         if (!try f.usable()) return error.Malformed;
@@ -172,7 +185,10 @@ fn section(f: *File, off_in: u64) Error!Dict {
                 const kind = try p.token();
                 if (o != .integer or g != .integer or kind != .keyword) return error.Malformed;
                 const num = std.math.cast(u32, t.integer + @as(i64, @intCast(k))) orelse return error.Malformed;
-                if (std.mem.eql(u8, kind.keyword, "n") and o.integer > 0) try f.put(num, .{ .offset = @intCast(o.integer) });
+                if (std.mem.eql(u8, kind.keyword, "n") and o.integer > 0) {
+                    const gen = std.math.cast(u16, g.integer) orelse continue;
+                    try f.put(num, .{ .offset = .{ .at = @intCast(o.integer), .gen = gen } });
+                } else if (std.mem.eql(u8, kind.keyword, "f")) try f.put(num, .free);
             }
         }
     }
@@ -209,7 +225,8 @@ fn section(f: *File, off_in: u64) Error!Dict {
             const typ = if (w[0] == 0) 1 else fields[0];
             const num = std.math.cast(u32, start + @as(i64, @intCast(j))) orelse return error.Malformed;
             switch (typ) {
-                1 => if (fields[1] > 0) try f.put(num, .{ .offset = @intCast(@min(fields[1], f.bytes.len)) }),
+                0 => try f.put(num, .free),
+                1 => if (fields[1] > 0) try f.put(num, .{ .offset = .{ .at = @intCast(@min(fields[1], f.bytes.len)), .gen = std.math.cast(u16, fields[2]) orelse continue } }),
                 2 => try f.put(num, .{ .packed_obj = .{ .stream = std.math.cast(u32, fields[1]) orelse continue, .index = std.math.cast(u32, fields[2]) orelse continue } }),
                 else => {},
             }
@@ -240,15 +257,25 @@ fn lookup(f: *File) syntax.Lookup {
     }.length };
 }
 
-/// Object `ref` (null if missing or broken).
+/// A reference to object `num` at the generation the index has.
+fn refTo(f: *File, num: u32) Ref {
+    const e = f.entries.get(num) orelse return .{ .num = num, .gen = 0 };
+    return .{ .num = num, .gen = e.gen() orelse 0 };
+}
+
+/// Object `ref` (null if missing, freed, of another generation, or broken).
 pub fn get(f: *File, ref: Ref) Error!Object {
+    // The generation must be the entry's: a reused number's old
+    // references find nothing, as do freed objects.
+    const e = f.entries.get(ref.num) orelse return .null;
+    if (e.gen() != ref.gen) return .null;
     if (f.cache.get(ref.num)) |o| return o;
     if (f.nesting >= max_nesting) return .null;
     f.nesting += 1;
     defer f.nesting -= 1;
-    const e = f.entries.get(ref.num) orelse return .null;
     const o: Object = switch (e) {
-        .offset => |off| f.readAt(off, ref.num) catch |err| switch (err) {
+        .free => unreachable,
+        .offset => |off| f.readAt(off.at, ref) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => .null,
         },
@@ -261,7 +288,7 @@ pub fn get(f: *File, ref: Ref) Error!Object {
     return o;
 }
 
-fn readAt(f: *File, off: usize, num: u32) Error!Object {
+fn readAt(f: *File, off: usize, ref: Ref) Error!Object {
     for ([_]usize{ off, off + f.header }) |at| {
         if (at >= f.bytes.len) continue;
         var p: syntax.Parser = .{ .s = f.bytes, .i = at, .a = f.a };
@@ -269,7 +296,7 @@ fn readAt(f: *File, off: usize, num: u32) Error!Object {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
-        if (r.ref.num == num) return r.object;
+        if (r.ref.num == ref.num and r.ref.gen == ref.gen) return r.object;
         if (f.header == 0) break;
     }
     return error.Malformed;
@@ -379,7 +406,7 @@ fn rebuild(f: *File) Error!void {
     f.cache.clearRetainingCapacity();
     f.objstms.clearRetainingCapacity();
     f.trailer = .{};
-    var found: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    var found: std.AutoHashMapUnmanaged(u32, struct { at: usize, gen: u16 }) = .empty;
     var from: usize = 0;
     const b = f.bytes;
     while (std.mem.indexOfPos(u8, b, from, "obj")) |at| {
@@ -399,22 +426,26 @@ fn rebuild(f: *File) Error!void {
                 return j.* < s0;
             }
         };
-        if (!back.spaces(b, &i) or !back.digits(b, &i) or !back.spaces(b, &i)) continue;
+        if (!back.spaces(b, &i)) continue;
+        const gen_end = i;
+        if (!back.digits(b, &i)) continue;
+        const gen = std.fmt.parseInt(u16, b[i..gen_end], 10) catch continue;
+        if (!back.spaces(b, &i)) continue;
         const num_end = i;
         if (!back.digits(b, &i)) continue;
         if (i > 0 and !syntax.Parser.isSpaceByte(b[i - 1]) and b[i - 1] != '>' and b[i - 1] != ')' and b[i - 1] != ']') continue;
         const num = std.fmt.parseInt(u32, b[i..num_end], 10) catch continue;
         if (found.count() >= f.opts.max_objects) break;
-        try found.put(f.a, num, i);
+        try found.put(f.a, num, .{ .at = i, .gen = gen });
     }
     var it = found.iterator();
-    while (it.next()) |e| try f.entries.put(f.a, e.key_ptr.*, .{ .offset = e.value_ptr.* });
+    while (it.next()) |e| try f.entries.put(f.a, e.key_ptr.*, .{ .offset = .{ .at = e.value_ptr.at, .gen = e.value_ptr.gen } });
     // Objects packed in object streams, unless found directly.
     var nums: std.ArrayList(u32) = .empty;
     var kit = found.keyIterator();
     while (kit.next()) |k| try nums.append(f.a, k.*);
     for (nums.items) |num| {
-        const o = try f.get(.{ .num = num, .gen = 0 });
+        const o = try f.get(f.refTo(num));
         if (o != .stream) continue;
         const t = o.stream.dict.get("Type") orelse continue;
         if (t != .name or !std.mem.eql(u8, t.name, "ObjStm")) continue;
@@ -441,7 +472,7 @@ fn rebuild(f: *File) Error!void {
     if (try f.usable()) return;
     // Else a catalog among the objects (an xref stream's trailer is gone).
     for (nums.items) |num| {
-        const o = try f.get(.{ .num = num, .gen = 0 });
+        const o = try f.get(f.refTo(num));
         const d: Dict = switch (o) {
             .dict => |d| d,
             .stream => |s| s.dict,
@@ -454,7 +485,7 @@ fn rebuild(f: *File) Error!void {
         const t = d.get("Type") orelse continue;
         if (t == .name and std.mem.eql(u8, t.name, "Catalog")) {
             const keys = try f.a.dupe([]const u8, &.{"Root"});
-            const values = try f.a.dupe(Object, &.{.{ .ref = .{ .num = num, .gen = 0 } }});
+            const values = try f.a.dupe(Object, &.{.{ .ref = f.refTo(num) }});
             f.trailer = .{ .keys = keys, .values = values };
             return;
         }
@@ -647,10 +678,13 @@ test "loops are cut: a page tree containing itself, a /Prev chain, references to
     } });
     try testing.expectEqual(1, (try f.pages()).len);
     try testing.expectEqual(Object.null, try f.resolve(.{ .ref = .{ .num = 4, .gen = 0 } }));
-    // An xref whose /Prev is itself.
+    // An xref whose /Prev is itself (its real offset, not the header's).
     const bytes = try test_pdf.build(arena.allocator(), .{ .objects = &three_pages });
-    const loop = try std.mem.replaceOwned(u8, arena.allocator(), bytes, "trailer\n<< /Size", "trailer\n<< /Prev 0 /Size");
-    _ = try open(arena.allocator(), loop, .{});
+    const xref_at = std.mem.lastIndexOf(u8, bytes, "xref\n0 ").?;
+    const prev = try std.fmt.allocPrint(arena.allocator(), "trailer\n<< /Prev {d} /Size", .{xref_at});
+    const loop = try std.mem.replaceOwned(u8, arena.allocator(), bytes, "trailer\n<< /Size", prev);
+    var g = try open(arena.allocator(), loop, .{});
+    try testing.expectEqual(2, (try g.pages()).len);
 }
 
 test "not PDF, encrypted, or garbage: errors" {
@@ -725,4 +759,52 @@ test "review of #369: a rebuilt xref drops streams read before their packed /Len
     for (0..10) |_| try objs.append(a, "15");
     var f = try testFile(&arena, .{ .objects = objs.items, .xref_stream = true, .object_stream = true, .broken_xref = true });
     for (3..13) |num| try testing.expectEqualStrings("AB\nendstream\nCD", (try f.get(.{ .num = @intCast(num), .gen = 0 })).stream.data);
+}
+
+test "review of #369: an older xref section that won't load means the index is rebuilt" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try test_pdf.build(a, .{ .objects = &three_pages, .update = &.{.{ .num = 1, .body = three_pages[0] }} });
+    // The update's /Prev points at nothing.
+    const at = std.mem.lastIndexOf(u8, bytes, "/Prev ").? + "/Prev ".len;
+    const end = std.mem.indexOfScalarPos(u8, bytes, at, ' ').?;
+    @memset(bytes[at..end], '9');
+    var f = try open(a, bytes, .{});
+    try testing.expectEqual(2, (try f.pages()).len);
+}
+
+test "review of #369: an object freed by an update stays freed; one made later is found" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try test_pdf.build(a, .{ .objects = &three_pages, .update = &.{.{ .num = 10, .body = "(new)" }} });
+    // The update also frees object 7 (generation 1 next).
+    const x2 = std.mem.lastIndexOf(u8, bytes, "\nxref\n").? + "\nxref\n".len;
+    const freed = try std.mem.concat(a, u8, &.{ bytes[0..x2], "7 1\n0000000000 00001 f \n", bytes[x2..] });
+    var f = try open(a, freed, .{});
+    try testing.expectEqual(Object.null, try f.get(.{ .num = 7, .gen = 0 }));
+    try testing.expectEqualStrings("new", (try f.get(.{ .num = 10, .gen = 0 })).string);
+}
+
+test "review of #369: a reference names its generation: 7 0 R isn't 7 1 obj" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try test_pdf.build(a, .{ .objects = &three_pages, .update = &.{.{ .num = 7, .body = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>" }} });
+    const obj = std.mem.lastIndexOf(u8, bytes, "7 0 obj").?;
+    bytes[obj + 2] = '1';
+    const row = std.mem.lastIndexOf(u8, bytes, " 00000 n").?;
+    bytes[row + 5] = '1';
+    var f = try open(a, bytes, .{});
+    try testing.expectEqual(Object.null, try f.get(.{ .num = 7, .gen = 0 }));
+    try testing.expectEqualStrings("Courier", (try f.get(.{ .num = 7, .gen = 1 })).dict.get("BaseFont").?.name);
+    try testing.expect((try f.get(.{ .num = 2, .gen = 0 })) == .dict);
+    try testing.expectEqual(Object.null, try f.get(.{ .num = 2, .gen = 3 }));
+}
+
+test "review of #369: a broken xref with an update breaks the last startxref" {
+    const bytes = try test_pdf.build(testing.allocator, .{ .objects = &three_pages, .update = &.{.{ .num = 7, .body = "<< >>" }}, .broken_xref = true });
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.endsWith(u8, bytes, "startxref\n999999\n%%EOF\n"));
 }

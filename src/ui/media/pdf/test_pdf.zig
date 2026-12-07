@@ -92,7 +92,8 @@ pub fn build(gpa: std.mem.Allocator, o: Options) ![]u8 {
         }
         try out.print(gpa, "trailer\n<< /Size {d} /Root {d} 0 R >>\n", .{ size, o.root });
     }
-    try out.print(gpa, "startxref\n{d}\n%%EOF\n", .{if (o.broken_xref) 999999 else xref_at});
+    // The fault goes in the last startxref, the one a reader starts from.
+    try out.print(gpa, "startxref\n{d}\n%%EOF\n", .{if (o.broken_xref and o.update.len == 0) 999999 else xref_at});
     if (o.update.len > 0) {
         var at = try gpa.alloc(usize, o.update.len);
         defer gpa.free(at);
@@ -103,7 +104,7 @@ pub fn build(gpa: std.mem.Allocator, o: Options) ![]u8 {
         const x2 = out.items.len;
         try out.appendSlice(gpa, "xref\n");
         for (o.update, 0..) |u, i| try out.print(gpa, "{d} 1\n{d:0>10} 00000 n \n", .{ u.num, at[i] });
-        try out.print(gpa, "trailer\n<< /Size {d} /Root {d} 0 R /Prev {d} >>\nstartxref\n{d}\n%%EOF\n", .{ size, o.root, xref_at, x2 });
+        try out.print(gpa, "trailer\n<< /Size {d} /Root {d} 0 R /Prev {d} >>\nstartxref\n{d}\n%%EOF\n", .{ size, o.root, xref_at, if (o.broken_xref) 999999 else x2 });
     }
     return out.toOwnedSlice(gpa);
 }
