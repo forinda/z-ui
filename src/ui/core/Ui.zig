@@ -2927,6 +2927,9 @@ const CloseAsker = struct {
             app.asked += 1;
             if (app.asked == 2) f.closeWindow();
         }
+        // The "save changes?" dialog, once asked: a white window.
+        const shade = if (app.asked > 0) Color.hex(0xffffff) else Color.hex(0x000000);
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
     }
 };
 
@@ -2945,7 +2948,7 @@ test "confirm_close: a close is asked, the window stays; asked again and answere
     // close the app is asked about.
     try testing.expectEqual(1, app.asked);
     try testing.expectEqual(1000, w.clock);
-    try testing.expect(w.presented > 0);
+    try testing.expectEqual(0xffffffff, w.bitmap().get(1, 1)); // the dialog shown
     w.advance(1000);
     w.inject(.close); // a second close arrives as the first did
     try ui.run(std.testing.io, &w, &app, CloseAsker.build);
