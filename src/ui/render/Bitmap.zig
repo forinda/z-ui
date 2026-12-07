@@ -96,10 +96,14 @@ pub fn fillRect(b: *Bitmap, x0: i32, y0: i32, x1: i32, y1: i32, c: Color) void {
 }
 
 /// Draws a width × height coverage mask (a glyph) in color `c` with its
-/// top-left at (x, y), each coverage first looked up in `ramp` (a
-/// `TextContrast` table; `null` uses it as it is). Parts outside the
-/// bitmap are clipped.
-pub fn blendMask(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color, ramp: ?*const [256]u8) void {
+/// top-left at (x, y). Parts outside the bitmap are clipped.
+pub fn blendMask(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color) void {
+    b.blendMaskRamp(x, y, width, height, mask, c, null);
+}
+
+/// `blendMask` with each coverage first looked up in `ramp` (a
+/// `TextContrast` table; `null` uses it as it is): how glyphs are drawn.
+pub fn blendMaskRamp(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color, ramp: ?*const [256]u8) void {
     // The mask's rows and columns inside the bitmap, found once.
     const w: i64 = @intCast(width);
     const h: i64 = @intCast(height);
@@ -215,9 +219,9 @@ test "out of bounds blends are ignored" {
 test "blendMask draws a coverage mask in a color" {
     var px = [_]u32{ 0xff000000, 0xff000000, 0xff000000 };
     var b: Bitmap = .{ .pixels = &px, .width = 3, .height = 1, .stride = 3 };
-    b.blendMask(1, 0, 2, 1, &.{ 255, 128 }, Color.hex(0xffffff), null);
+    b.blendMask(1, 0, 2, 1, &.{ 255, 128 }, Color.hex(0xffffff));
     try std.testing.expectEqualSlices(u32, &.{ 0xff000000, 0xffffffff, 0xffbcbcbc }, &px);
-    b.blendMask(2, 0, 2, 1, &.{ 0, 255 }, Color.hex(0xff0000), null); // clipped on the right
+    b.blendMask(2, 0, 2, 1, &.{ 0, 255 }, Color.hex(0xff0000)); // clipped on the right
     try std.testing.expectEqual(0xffbcbcbc, px[2]);
 }
 
