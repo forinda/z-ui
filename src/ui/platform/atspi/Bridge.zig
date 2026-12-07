@@ -65,6 +65,7 @@ const semantics = @import("../../core/semantics.zig");
 const Id = @import("../../core/id.zig").Id;
 const roles = @import("roles.zig");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
 const log = std.log.scoped(.atspi);
 
 const Bridge = @This();
@@ -354,6 +355,7 @@ fn rawIndex(nodes: []const semantics.Node, i: u32) u32 {
     var count: u32 = 0;
     var j: u32 = if (p) |q| q + 1 else 0;
     while (j < i) : (j += 1) {
+        if (builtin.is_test) test_scanned += 1;
         if (nodes[j].parent == p) count += 1;
     }
     return count;
@@ -381,6 +383,10 @@ const Kids = struct {
     all: bool = false,
     /// The application's: just the window.
     window: bool = false,
+    /// Children seen so far, all of them: the next one's index.
+    raw: u32 = 0,
+    /// The index among all the children of the last node given.
+    last_raw: u32 = 0,
 
     fn of(obj: Object, nodes: []const semantics.Node) Kids {
         return switch (obj) {
@@ -405,7 +411,13 @@ const Kids = struct {
             // A node's children come right after it, deeper than it.
             if (k.parent) |p| if (n.depth <= k.nodes[p].depth) return null;
             k.at += 1;
-            if (n.parent == k.parent and (k.all or exported(k.nodes, j))) return j;
+            if (n.parent != k.parent) continue;
+            const raw = k.raw;
+            k.raw += 1;
+            if (k.all or exported(k.nodes, j)) {
+                k.last_raw = raw;
+                return j;
+            }
         }
         return null;
     }
@@ -451,6 +463,8 @@ const Fail = error{
     UnknownInterface,
     UnknownProperty,
     PropertyReadOnly,
+    /// The reply would be over `max_reply` bytes.
+    TooBig,
     /// Not a method we answer: `replyDefault` does (Peer, else UnknownMethod).
     Unhandled,
 };
@@ -463,6 +477,7 @@ fn errorName(e: CallError) []const u8 {
         error.UnknownInterface => "org.freedesktop.DBus.Error.UnknownInterface",
         error.UnknownProperty => "org.freedesktop.DBus.Error.UnknownProperty",
         error.PropertyReadOnly => "org.freedesktop.DBus.Error.PropertyReadOnly",
+        error.TooBig => "org.freedesktop.DBus.Error.LimitsExceeded",
         error.OutOfMemory => "org.freedesktop.DBus.Error.NoMemory",
         error.Invalid, error.Unhandled => "org.freedesktop.DBus.Error.Failed",
     };
@@ -545,8 +560,19 @@ const Call = struct {
         if (eql(member, "GetChildren")) {
             try c.expect("");
             const a = try c.w.beginArray('(');
+            // Each id-less child's path is ours and its index, counted
+            // as the children go by: linear in them, not quadratic.
+            var buf: [max_path]u8 = undefined;
+            const base: []const u8 = switch (c.obj) {
+                .root => "",
+                .window => path_prefix ++ "x",
+                .node => pathOf(c.obj, nodes, &buf).?, // it resolved
+            };
             var kids: Kids = .of(c.obj, nodes);
-            while (kids.next()) |kid| try c.ref(kid);
+            while (kids.next()) |kid| {
+                try c.refAt(kid, base, kids.last_raw);
+                if (c.w.out.items.len > max_reply) return c.tooBig(); // no use writing the rest
+            }
             try c.w.endArray(a);
             return "a(so)";
         }
@@ -740,6 +766,11 @@ const Call = struct {
         return error.UnknownInterface;
     }
 
+    fn tooBig(c: *Call) CallError {
+        c.why = "The reply is too big";
+        return error.TooBig;
+    }
+
     fn unknownProperty(c: *Call) CallError {
         c.why = "No such property";
         return error.UnknownProperty;
@@ -826,12 +857,32 @@ const Call = struct {
 
     /// Writes `obj`'s reference: our bus name and its path.
     fn ref(c: *Call, obj: Object) CallError!void {
+        if (builtin.is_test) test_refs += 1;
         var buf: [max_path]u8 = undefined;
         try c.w.structure();
         try c.w.string(c.b.conn.uniqueName());
         // Every object a reference is written for has a path: `Kids`
         // and `parentOf` give only those.
         try c.w.objectPath(pathOf(obj, c.view.nodes, &buf).?);
+    }
+
+    /// Writes the reference of `kid`, a child of the object whose path is
+    /// `base`, at index `raw` among all its children: what `ref` writes,
+    /// without walking up for the path.
+    fn refAt(c: *Call, kid: Object, base: []const u8, raw: u32) CallError!void {
+        const i = switch (kid) {
+            .node => |i| i,
+            else => return c.ref(kid),
+        };
+        if (c.view.nodes[i].id != .none) return c.ref(kid);
+        if (builtin.is_test) test_refs += 1;
+        var buf: [max_path]u8 = undefined;
+        // Fits: an exported id-less node's path has at most `max_steps`
+        // steps, and this is that path (`pathOf`).
+        const path = std.fmt.bufPrint(&buf, "{s}_{d}", .{ base, raw }) catch unreachable;
+        try c.w.structure();
+        try c.w.string(c.b.conn.uniqueName());
+        try c.w.objectPath(path);
     }
 
     /// Writes `s` as a string, bytes that aren't UTF-8 (or are nul) as
@@ -997,6 +1048,10 @@ const introspect_root = introspect_head ++ "  <interface name=\"org.a11y.atspi.A
 const introspect_node = introspect_head ++ "  <interface name=\"org.a11y.atspi.Component\"/>\n" ++ introspect_tail;
 
 const testing = std.testing;
+/// Nodes `rawIndex` looked at: the work a call costs, in tests.
+var test_scanned: usize = 0;
+/// References written, in tests.
+var test_refs: usize = 0;
 const test_bus = @import("../dbus/test_bus.zig");
 const Received = Connection.Received;
 const Rect = @import("../../render/DrawList.zig").Rect;
@@ -1741,4 +1796,41 @@ test "Ui.run answers screen readers from the last frame's tree" {
     var reader = r.message.reader();
     var v = try reader.variant();
     try testing.expectEqual(2, try v.int32());
+}
+
+test "review of #480: GetChildren is linear in the children, and stops past max_reply" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const n = 2_000;
+    const many = try testing.allocator.alloc(semantics.Node, n);
+    defer testing.allocator.free(many);
+    // Id-less roots, and under the last of them as many id-less children.
+    for (many, 0..) |*nd, i| nd.* = .{
+        .id = .none,
+        .role = .label,
+        .label = "",
+        .value = "",
+        .state = .{},
+        .bounds = rect(0, 0, 1, 1),
+        .parent = if (i < n / 2) null else n / 2 - 1,
+        .depth = if (i < n / 2) 0 else 1,
+    };
+    for ([_][]const u8{ window_path, path_prefix ++ "x_999" }) |path| {
+        test_scanned = 0;
+        var r = try h.ok(.{ .nodes = many }, path, accessible_iface, "GetChildren", "", .{});
+        defer r.deinit();
+        var kids = try r.reader.array();
+        var count: usize = 0;
+        while (kids.peek() != null) : (count += 1) _ = try refOf(&kids);
+        try testing.expectEqual(n / 2, count);
+        try testing.expect(test_scanned <= 2 * n);
+    }
+
+    // 40,000 roots with ids: past a megabyte long before the last.
+    const big = try testing.allocator.alloc(semantics.Node, 40_000);
+    defer testing.allocator.free(big);
+    for (big, 1..) |*nd, i| nd.* = .{ .id = @fromBackingInt(@intCast(i)), .role = .button, .label = "", .value = "", .state = .{}, .bounds = rect(0, 0, 1, 1), .parent = null, .depth = 0 };
+    test_refs = 0;
+    try h.fails(.{ .nodes = big }, window_path, accessible_iface, "GetChildren", "", .{}, "org.freedesktop.DBus.Error.LimitsExceeded");
+    try testing.expect(test_refs < big.len);
 }
