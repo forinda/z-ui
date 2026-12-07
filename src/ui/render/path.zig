@@ -85,15 +85,30 @@ pub const Transform = struct {
     }
 
     /// The transform that undoes `t`, or null when `t` flattens the
-    /// plane (to a line or a point) or isn't finite.
+    /// plane (to a line or a point), isn't finite, or its inverse isn't
+    /// (stretches past what f32 holds).
     pub fn inverse(t: Transform) ?Transform {
-        const det = t.a * t.d - t.b * t.c;
-        if (!(@abs(det) > 1e-30) or !std.math.isFinite(det)) return null;
-        const ia = t.d / det;
-        const ib = -t.b / det;
-        const ic = -t.c / det;
-        const id = t.a / det;
-        return .{ .a = ia, .b = ib, .c = ic, .d = id, .e = -(ia * t.e + ic * t.f), .f = -(ib * t.e + id * t.f) };
+        // In f64: a determinant of f32 values can overflow or underflow
+        // f32 while the inverse itself fits.
+        const a: f64 = t.a;
+        const b: f64 = t.b;
+        const c: f64 = t.c;
+        const d: f64 = t.d;
+        const det = a * d - b * c;
+        if (det == 0 or !std.math.isFinite(det)) return null;
+        const ia = d / det;
+        const ib = -b / det;
+        const ic = -c / det;
+        const id = a / det;
+        const e: f64 = t.e;
+        const f: f64 = t.f;
+        const r: [6]f64 = .{ ia, ib, ic, id, -(ia * e + ic * f), -(ib * e + id * f) };
+        var out: [6]f32 = undefined;
+        for (r, &out) |v, *o| {
+            o.* = @floatCast(v);
+            if (!std.math.isFinite(o.*)) return null;
+        }
+        return .{ .a = out[0], .b = out[1], .c = out[2], .d = out[3], .e = out[4], .f = out[5] };
     }
 
     /// At least how much `t` stretches any length (the Frobenius norm,
@@ -163,8 +178,9 @@ pub const Spread = enum {
 /// path's (SVG's `gradientTransform`).
 pub const Gradient = struct { stops: []const Stop, spread: Spread = .pad, transform: Transform = .identity };
 
-/// What a path is filled or stroked with. Points are in the path's
-/// space (before its `transform`).
+/// What a path is filled or stroked with. Points are in the gradient's
+/// space, which its `Gradient.transform` maps into the path's (before the
+/// path's own `transform`); with no gradient transform the two are one.
 pub const Paint = union(enum) {
     solid: Color,
     /// The first stop at `from`, the last at `to`, the same color along
@@ -367,8 +383,7 @@ pub fn outline(gpa: std.mem.Allocator, p: Path, out: *Outline) Error!void {
         if (!(st.width > 0) or !std.math.isFinite(st.width)) return;
         var em: Emit = .{ .gpa = gpa, .out = out, .t = t, .hw = st.width / 2, .tol = flat.tol };
         defer em.deinit();
-        var dashes_buf: [64]f32 = undefined;
-        const dashes = dashPattern(st.dashes, &dashes_buf);
+        const dashes = dashPattern(st.dashes);
         for (flat.subs.items) |sub| {
             const pts = flat.points.items[sub.from..sub.to];
             if (dashes) |d| {
@@ -512,19 +527,27 @@ fn len(x: f32, y: f32) f32 {
     return @sqrt(x * x + y * y);
 }
 
-/// The dashes to draw with: doubled when odd; null for a solid line.
-fn dashPattern(d: []const f32, buf: *[64]f32) ?[]const f32 {
-    if (d.len == 0 or d.len > buf.len / 2) return null;
+/// A dash list as drawn: an odd list goes twice, so the pattern's
+/// `period` lengths alternate dash, gap, dash...
+const Dashes = struct {
+    d: []const f32,
+    period: usize,
+
+    fn at(p: Dashes, k: usize) f32 {
+        return p.d[k % p.d.len];
+    }
+};
+
+/// The dashes to draw with, or null for a solid line.
+fn dashPattern(d: []const f32) ?Dashes {
+    if (d.len == 0) return null;
     var total: f32 = 0;
     for (d) |v| {
         if (!(v >= 0) or !std.math.isFinite(v)) return null;
         total += v;
     }
     if (!(total > 0)) return null;
-    @memcpy(buf[0..d.len], d);
-    if (d.len % 2 == 0) return buf[0..d.len];
-    @memcpy(buf[d.len..][0..d.len], d);
-    return buf[0 .. 2 * d.len];
+    return .{ .d = d, .period = if (d.len % 2 == 0) d.len else 2 * d.len };
 }
 
 /// Writes a stroke's polygons: one per straight piece, one per join and
@@ -552,10 +575,13 @@ const Emit = struct {
         const from = e.out.points.items.len;
         for (pts) |q| try add(e.gpa, e.out, e.t.apply(q));
         const mine = e.out.points.items[from..];
+        // Relative to the first point: far from the origin, products of
+        // absolute coordinates would round a thin polygon's area away.
         var area: f32 = 0;
+        const o = mine[0];
         for (mine, 0..) |q, i| {
             const r = mine[(i + 1) % mine.len];
-            area += q.x * r.y - r.x * q.y;
+            area += (q.x - o.x) * (r.y - o.y) - (r.x - o.x) * (q.y - o.y);
         }
         if (area < 0) std.mem.reverse(Point, mine);
         try endPolygon(e.gpa, e.out);
@@ -658,26 +684,26 @@ const Emit = struct {
 
     /// Strokes the dashes along `in`: each on length is its own open
     /// stroke.
-    fn dashed(e: *Emit, in: []const Point, closed: bool, pattern: []const f32, st: Stroke) Error!void {
+    fn dashed(e: *Emit, in: []const Point, closed: bool, pattern: Dashes, st: Stroke) Error!void {
         if (in.len < 2) return e.stroke(in, closed, st);
         var total: f32 = 0;
-        for (pattern) |v| total += v;
+        for (0..pattern.period) |k| total += pattern.at(k);
         var length: f32 = 0;
         const n = in.len;
         const segs = if (closed) n else n - 1;
         for (0..segs) |i| length += len(in[(i + 1) % n].x - in[i].x, in[(i + 1) % n].y - in[i].y);
-        if (!(length / total * @as(f32, @floatFromInt(pattern.len)) <= max_points / 4)) return error.TooComplex;
+        if (!(length / total * @as(f32, @floatFromInt(pattern.period)) <= max_points / 4)) return error.TooComplex;
         // Where the offset puts us in the pattern.
         var k: usize = 0;
         var off = @mod(st.dash_offset, total);
         if (!std.math.isFinite(off)) off = 0;
         // Past each length used up; a zero-length dash right at the
         // start stays (a dotted line's first dot).
-        while (off > pattern[k] or (off == pattern[k] and pattern[k] > 0)) {
-            off -= pattern[k];
-            k = (k + 1) % pattern.len;
+        while (off > pattern.at(k) or (off == pattern.at(k) and pattern.at(k) > 0)) {
+            off -= pattern.at(k);
+            k = (k + 1) % pattern.period;
         }
-        var left = pattern[k] - off; // of the current dash or gap
+        var left = pattern.at(k) - off; // of the current dash or gap
         var dash: std.ArrayList(Point) = .empty;
         defer dash.deinit(e.gpa);
         if (k % 2 == 0) try dash.append(e.gpa, in[0]);
@@ -695,8 +721,8 @@ const Emit = struct {
                 } else try dash.append(e.gpa, q);
                 seg -= left;
                 a = q;
-                k = (k + 1) % pattern.len;
-                left = pattern[k];
+                k = (k + 1) % pattern.period;
+                left = pattern.at(k);
             }
             left -= seg;
             if (k % 2 == 0) try dash.append(e.gpa, b);
@@ -779,8 +805,18 @@ pub fn bounds(p: Path) ?Rect {
         },
     };
     if (!any) return null;
-    const r: Rect = .{ .x = x0 - reach, .y = y0 - reach, .w = x1 - x0 + 2 * reach, .h = y1 - y0 + 2 * reach };
+    var r: Rect = .{ .x = x0 - reach, .y = y0 - reach, .w = x1 - x0 + 2 * reach, .h = y1 - y0 + 2 * reach };
     if (!std.math.isFinite(r.x + r.y + r.w + r.h)) return null;
+    // Rounding can leave x + w short of the far edge when the two edges
+    // are far apart; grow the size until it holds it.
+    for (0..8) |_| {
+        if (r.x + r.w >= x1 + reach) break;
+        r.w = std.math.nextAfter(f32, r.w, std.math.inf(f32)) + @abs(r.x + r.w - (x1 + reach));
+    }
+    for (0..8) |_| {
+        if (r.y + r.h >= y1 + reach) break;
+        r.h = std.math.nextAfter(f32, r.h, std.math.inf(f32)) + @abs(r.y + r.h - (y1 + reach));
+    }
     return r;
 }
 
@@ -793,6 +829,9 @@ pub fn hash(p: Path) u64 {
             hh.update(std.mem.asBytes(&v));
         }
     }.f;
+    // Each list's length goes first, so where one ends and the next
+    // begins is part of the hash.
+    put(&h, p.segments.len);
     for (p.segments) |s| {
         put(&h, @backingInt(s));
         switch (s) {
@@ -819,6 +858,7 @@ pub fn hash(p: Path) u64 {
         },
     };
     if (grad) |g| {
+        put(&h, g.stops.len);
         for (g.stops) |st| {
             put(&h, st.offset);
             put(&h, [4]u8{ st.color.r, st.color.g, st.color.b, st.color.a });
@@ -830,6 +870,7 @@ pub fn hash(p: Path) u64 {
     if (p.stroke) |st| {
         put(&h, [3]f32{ st.width, st.miter_limit, st.dash_offset });
         put(&h, [2]u8{ @backingInt(st.join), @backingInt(st.cap) });
+        put(&h, st.dashes.len);
         for (st.dashes) |d| put(&h, d);
     }
     put(&h, transformFloats(p.transform));
@@ -858,10 +899,11 @@ pub fn paintAt(paint: Paint, inverse: Transform, x: f32, y: f32) Color {
         .radial => |r| blk: {
             const g = gradientPoint(r.gradient, q) orelse break :blk lastStop(r.gradient);
             if (!(r.radius > 0)) break :blk lastStop(r.gradient);
-            // The focus, pulled inside the circle if it's out.
+            // The focus, pulled inside the circle if it's on or past it
+            // (a focus on the circle leaves no growing circles to read).
             var f = r.focus orelse r.center;
             const fd = len(f.x - r.center.x, f.y - r.center.y);
-            if (fd > 0.99 * r.radius) {
+            if (fd >= r.radius) {
                 const k = 0.99 * r.radius / fd;
                 f = .{ .x = r.center.x + (f.x - r.center.x) * k, .y = r.center.y + (f.y - r.center.y) * k };
             }
@@ -1243,4 +1285,67 @@ test "a piece too short to have a direction is skipped, not the whole stroke" {
     var o = try outlineOf(.{ .segments = &line, .paint = .{ .solid = white }, .stroke = .{ .width = 2 } });
     defer o.deinit(testing.allocator);
     try testing.expect(o.points.items.len > 0);
+}
+
+test "review of #369: long dash lists are dashes, not a solid line" {
+    const line = [_]Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 20, .y = 0 } } };
+    const even: [34]f32 = @splat(2);
+    var o = try outlineOf(.{ .segments = &line, .paint = .{ .solid = red }, .stroke = .{ .width = 2, .dashes = &even } });
+    defer o.deinit(testing.allocator);
+    try testing.expectEqual(5, o.ends.items.len); // 0-2, 4-6, 8-10, 12-14, 16-18
+    const odd: [33]f32 = @splat(2);
+    var p = try outlineOf(.{ .segments = &line, .paint = .{ .solid = red }, .stroke = .{ .width = 2, .dashes = &odd } });
+    defer p.deinit(testing.allocator);
+    try testing.expectEqual(5, p.ends.items.len);
+}
+
+test "review of #369: a stroke's polygons all turn the same way far from the origin" {
+    for ([_]f32{ 4096, 30000, 1e6 }) |at| for (0..4) |dirs| {
+        const h: [2]f32 = if (dirs & 1 == 0) .{ at, at + 1 } else .{ at + 1, at };
+        const v: [2]f32 = if (dirs & 2 == 0) .{ at, at + 1 } else .{ at + 1, at };
+        const cross = [_]Segment{
+            .{ .move = .{ .x = h[0], .y = at + 0.5 } }, .{ .line = .{ .x = h[1], .y = at + 0.5 } },
+            .{ .move = .{ .x = at + 0.5, .y = v[0] } }, .{ .line = .{ .x = at + 0.5, .y = v[1] } },
+        };
+        var o = try outlineOf(.{ .segments = &cross, .paint = .{ .solid = red }, .stroke = .{ .width = 1 } });
+        defer o.deinit(testing.allocator);
+        var from: usize = 0;
+        var sign: f64 = 0;
+        for (o.ends.items) |e| {
+            const poly = o.points.items[from..e];
+            from = e;
+            var area: f64 = 0; // exact enough in f64, relative to the first point
+            for (poly, 0..) |q, i| {
+                const r = poly[(i + 1) % poly.len];
+                const qx = @as(f64, q.x) - poly[0].x;
+                const qy = @as(f64, q.y) - poly[0].y;
+                area += qx * (@as(f64, r.y) - poly[0].y) - (@as(f64, r.x) - poly[0].x) * qy;
+            }
+            if (area == 0) continue;
+            if (sign == 0) sign = std.math.sign(area);
+            try testing.expectEqual(sign, std.math.sign(area));
+        }
+    };
+}
+
+test "review of #369: bounds hold the near edge when the far one is huge" {
+    const tri = [_]Segment{ .{ .move = .{ .x = -1e9, .y = 0 } }, .{ .line = .{ .x = 10, .y = 0 } }, .{ .line = .{ .x = 10, .y = 10 } }, .close };
+    const b = bounds(.{ .segments = &tri, .paint = .{ .solid = red } }).?;
+    try testing.expect(b.x + b.w >= 10);
+    try testing.expect(b.y + b.h >= 10);
+}
+
+test "review of #369: a radial focus inside the circle stays where it is" {
+    const stops = [_]Stop{ .{ .offset = 0, .color = red }, .{ .offset = 1, .color = blue } };
+    const f: Paint = .{ .radial = .{ .center = .{ .x = 0, .y = 0 }, .radius = 100, .focus = .{ .x = 99.5, .y = 0 }, .gradient = .{ .stops = &stops } } };
+    try testing.expectEqual(red, paintAt(f, .identity, 99.5, 0));
+}
+
+test "review of #369: transforms with huge or tiny scales still have inverses" {
+    const big = Transform.scaling(1e20, 1e20).inverse().?;
+    const p = big.apply(.{ .x = 4e20, .y = 8e20 });
+    try testing.expect(near(p.x, 4, 1e-4) and near(p.y, 8, 1e-4));
+    const tiny = Transform.scaling(1e-16, 1e-16).inverse().?;
+    const q = tiny.apply(.{ .x = 3e-16, .y = 0 });
+    try testing.expect(near(q.x, 3, 1e-4));
 }

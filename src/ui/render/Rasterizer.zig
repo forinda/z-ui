@@ -167,6 +167,11 @@ pub fn fill(r: *const Rasterizer, b: *Bitmap, x: i32, y: i32, color: Color) void
 /// Writes per-pixel coverage like `coverage`, by the even-odd rule when
 /// `even_odd` (where outlines overlap an even number of times, nothing):
 /// the area sum folded into 0..1 (a sum of 1.5 is half covered).
+// ponytail: the area sum only knows how much of a pixel is covered, not
+// by how many outlines, so even-odd is exact inside shapes but not in a
+// pixel where two outlines' edges overlap (two equal rects with
+// fractional edges leave faint edges); exact needs per-sample winding
+// (sparse scanlines or supersampling). Tracked in #376.
 pub fn coverageRule(r: *const Rasterizer, out: []u8, even_odd: bool) void {
     if (!even_odd) return r.coverage(out);
     var sum: f32 = 0;

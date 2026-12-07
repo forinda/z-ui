@@ -218,9 +218,11 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
 /// covered pixel painted with its color or gradient. A path too complex
 /// to draw (`path.Error.TooComplex`) is left out, with a warning.
 fn drawPath(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, c: path.Path) Error!void {
+    // Gradients are read in the path's space: without an inverse there
+    // is none to read them in (a flattened path draws nothing anyway).
+    const inverse: path.Transform = if (c.paint == .solid) .identity else c.transform.inverse() orelse return;
     const cov = try pathCoverage(gpa, r, view, clip, c) orelse return;
     defer gpa.free(cov.a);
-    const inverse = c.transform.inverse() orelse path.Transform.identity;
     const dx = cov.ox - clip.x0;
     const dy = cov.oy - clip.y0;
     for (0..cov.h) |cy| for (0..cov.w) |cx| {
@@ -242,6 +244,12 @@ const Coverage = struct { ox: i32, oy: i32, w: usize, h: usize, a: []u8 };
 
 fn pathCoverage(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, c: path.Path) Error!?Coverage {
     const box = path.bounds(c) orelse return null;
+    // Off the clip (outside the damage): no outline built at all.
+    const cx0: f32 = @floatFromInt(clip.x0);
+    const cy0: f32 = @floatFromInt(clip.y0);
+    const cx1: f32 = @floatFromInt(clip.x1);
+    const cy1: f32 = @floatFromInt(clip.y1);
+    if (!(box.x < cx1 and box.x + box.w > cx0 and box.y < cy1 and box.y + box.h > cy0)) return null;
     var o: path.Outline = .{};
     defer o.deinit(gpa);
     path.outline(gpa, c, &o) catch |err| switch (err) {
