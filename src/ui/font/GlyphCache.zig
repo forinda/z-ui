@@ -38,7 +38,7 @@ misses: u64 = 0,
 /// The coverage tables the renderer draws these glyphs through, so dark
 /// text on light weighs as much as light on dark. Set to
 /// `TextContrast.init(...)` to tune, `.off` for plain linear light;
-/// a change shows where the window is drawn next.
+/// a change repaints the whole window at `Ui.run`'s next frame.
 contrast: TextContrast = .default,
 /// Glyphs at sizes up to this many pixels get light vertical autohinting
 /// (`rasterize.zig`): the font's x-height snapped to a whole pixel, so
@@ -47,7 +47,8 @@ contrast: TextContrast = .default,
 /// either way. 0 turns it off. Above 20 px stems and bowls span several
 /// pixels, so a soft top row matters less, while the stretch (up to
 /// 5% at 20 px, against x-height rounding of 6–7% at 12 px) starts to
-/// show as letters out of proportion with unhinted larger text.
+/// show as letters out of proportion with unhinted larger text. A
+/// change repaints the whole window at `Ui.run`'s next frame.
 hint_max_px: f32 = 20,
 /// A glyph with a size or position out of range was asked for and
 /// logged; later ones aren't, so a bad frame doesn't flood the log.
