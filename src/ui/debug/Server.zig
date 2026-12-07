@@ -63,7 +63,7 @@ gpa: std.mem.Allocator,
 listener: linux.fd_t,
 path: [:0]u8,
 /// Readable when the listener or a client is: windows that wait on fds
-/// watch it (`Window.watch_fd`), so a request wakes the frame loop.
+/// watch it (`Window.watch_fds`), so a request wakes the frame loop.
 epoll: linux.fd_t,
 clients: [max_clients]?Client = @splat(null),
 /// Requests waiting for a frame (`screenshot`) or for idle (`wait_idle`).

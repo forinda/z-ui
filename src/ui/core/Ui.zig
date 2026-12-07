@@ -16,6 +16,7 @@
 //! Design: https://forinda.github.io/z-ui-website/design (UI model: hybrid, per-frame arena).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const DrawList = @import("../render/DrawList.zig");
 const platform_frame = @import("../platform/frame.zig");
 /// zui's title bar and resize borders (`title_bar`): a widget the
@@ -34,6 +35,11 @@ const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
+/// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
+/// and NSAccessibility: #331, #332), and Linux's isn't compiled.
+const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
+    pub const retry_ms = 10;
+};
 const Waker = @import("wake.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
@@ -77,11 +83,18 @@ drawn_glyphs: ?DrawnGlyphs = null,
 /// The semantic tree of the last frame `run` built: what each widget is,
 /// says, how it is and where. Valid until the next `begin`.
 semantics: []const Semantics.Node = &.{},
+/// The size (pixels) and scale `semantics` was built at: what its
+/// bounds are in, until the next frame's tree replaces it.
+semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
 /// The title last sent to the window (`Frame.title`).
 title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
 /// requests (see `debug/Server.zig`).
 debug: ?*DebugServer = null,
+/// The AT-SPI bridge, when the app opened one (`zui.atspi.Bridge.open`):
+/// `run` answers screen readers from the last frame's tree and sends
+/// them what each frame shown changed (`Bridge.frame`). Linux only.
+accessibility: ?*Bridge = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
@@ -153,6 +166,9 @@ pub const Frame = struct {
     layers: std.ArrayList(Layered) = .empty,
     /// Layers being built, innermost last.
     open_layers: std.ArrayList(OpenLayer) = .empty,
+    /// The clips pushed (`push_clip`) and not yet popped, each cut to the
+    /// ones before it in its layer: what's drawn now is cut to the last.
+    clips: std.ArrayList(DrawList.Rect) = .empty,
     /// The popups being built, innermost last: their state, for
     /// widgets/popup.zig (a submenu tells its menus where it is).
     popups: std.ArrayList(*anyopaque) = .empty,
@@ -248,6 +264,20 @@ pub const Frame = struct {
     /// Appends a draw command to the frame's list (the current layer's).
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
+        switch (c) {
+            .push_clip => |r| try f.clips.append(f.arena, if (f.clip()) |outer| cut(outer, r) else r),
+            .pop_clip => if (f.clip() != null) {
+                _ = f.clips.pop();
+            },
+            else => {},
+        }
+    }
+
+    /// What's drawn now is cut to; null when nothing is (a layer starts
+    /// unclipped).
+    fn clip(f: *const Frame) ?DrawList.Rect {
+        const from = if (f.open_layers.items.len > 0) f.open_layers.items[f.open_layers.items.len - 1].clips_from else 0;
+        return if (f.clips.items.len > from) f.clips.items[f.clips.items.len - 1] else null;
     }
 
     /// Puts `text` on the clipboard. A platform failure is logged, not
@@ -300,13 +330,20 @@ pub const Frame = struct {
 
     fn addNode(f: *Frame, d: Semantics.Description) error{OutOfMemory}!u32 {
         var how: Semantics.State = .{ .disabled = d.disabled, .checked = d.checked, .multiline = d.multiline, .read_only = d.read_only, .expanded = d.expanded, .invalid = d.invalid };
+        if (f.clip()) |c| how.clipped = !overlaps(c, d.bounds);
         if (f.input) |in| if (d.id != .none) {
             const i = in.interaction(d.id);
             how.hovered = i.hovered;
             how.pressed = i.active;
             how.focused = i.focused;
         };
-        return f.semantics.add(f.arena, d, how);
+        const i = try f.semantics.add(f.arena, d, how);
+        // Layers are painted by z, then in the order pushed (`end`).
+        if (f.open_layers.items.len > 0) {
+            const at = f.open_layers.items[f.open_layers.items.len - 1].index;
+            f.semantics.nodes.items[i].layer = @as(u32, @backingInt(f.layers.items[at].z)) << 16 | @as(u32, @intCast(@min(at + 1, 0xffff)));
+        }
+        return i;
     }
 
     /// Like `describe`, and the nodes described until `endNode` are its
@@ -331,6 +368,7 @@ pub const Frame = struct {
             .index = f.layers.items.len - 1,
             .outer = f.list,
             .regions_from = if (f.input) |in| in.next.items.len else 0,
+            .clips_from = f.clips.items.len,
         });
         f.list = .{};
     }
@@ -341,6 +379,7 @@ pub const Frame = struct {
         const layer = &f.layers.items[open.index];
         layer.list = f.list;
         f.list = open.outer;
+        f.clips.shrinkRetainingCapacity(open.clips_from);
         if (f.input) |in| {
             layer.regions = try f.arena.dupe(routing.Region, in.next.items[open.regions_from..]);
             in.next.shrinkRetainingCapacity(open.regions_from);
@@ -576,6 +615,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
+    ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
 }
 
@@ -671,14 +711,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     // input: it has seen everything, so the app is idle.
     var built_hidden = false;
     var focused = isFocused(window);
-    if (ui.debug) |d| if (@hasField(@TypeOf(window.*), "watch_fd")) {
-        window.watch_fd = d.epoll; // a request wakes the loop
-    };
     if (@hasField(@TypeOf(window.*), "wake_fd")) window.wake_fd = ui.waker.fd;
     if (@hasDecl(@TypeOf(window.*), "setDecorations")) try window.setDecorations(if (ui.title_bar == .app) .client else .server);
     var window_frame = windowFrameOf(window);
     // When a frame asked to be built next (`Frame.redraw_in`).
     var deadline: ?i64 = null;
+    // The accessibility bridge left calls or replies for the next turn.
+    var a11y_busy = false;
     while (true) {
         ui.clock_ms = clockMs(io, window);
         if (deadline) |d| if (ui.clock_ms >= d) {
@@ -689,6 +728,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.stats(), ui.pending.len)) {
             dirty = true;
             built_hidden = false;
+        };
+        // Screen readers ask about the frame shown, whose tree this is.
+        a11y_busy = false; // the app may have taken the bridge away
+        if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+            a11y_busy = try a.poll(accessibleView(ui, focused));
         };
         // Every event gets a frame for now (resize included); widgets
         // will say whether an event changed anything once they exist.
@@ -773,6 +817,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 for (region.slice(), 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
                 try window.present(px, shown[0..region.len]);
             } else if (f.redraw) try window.requestFrame();
+            // Screen readers hear what this frame changed.
+            if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+                if (try a.frame(accessibleView(ui, focused))) a11y_busy = true;
+            };
             const t3: std.Io.Timestamp = .now(io, .awake);
             if (area != null) { // shown: a frame that changed nothing wasn't
                 ui.frames_shown += 1;
@@ -812,7 +860,14 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 if (!dirty or built_hidden) try d.idle();
                 busy = d.pending(window, ui.pending.len); // requests held back: handle them first
             }
-            const timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
+            var timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
+            if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            // A debug request or a screen reader's call wakes the loop.
+            if (@hasField(@TypeOf(window.*), "watch_fds")) {
+                window.watch_fds[0] = if (ui.debug) |d| d.epoll else -1;
+                window.watch_fds[1] = if (ui.accessibility) |a| a.fd() else -1;
+            }
+            if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
         }
     }
@@ -837,12 +892,29 @@ const Layered = struct {
 };
 
 /// A layer being built: where it is in `layers`, the list it replaced
-/// in `Frame.list`, and where its regions start.
+/// in `Frame.list`, and where its regions and clips start.
 const OpenLayer = struct {
     index: usize,
     outer: DrawList,
     regions_from: usize,
+    clips_from: usize,
 };
+
+/// The part of `b` inside `a` (empty, at `b`'s corner, when none is).
+fn cut(a: DrawList.Rect, b: DrawList.Rect) DrawList.Rect {
+    const x0 = @max(a.x, b.x);
+    const y0 = @max(a.y, b.y);
+    const x1 = @max(x0, @min(a.x + a.w, b.x + b.w));
+    const y1 = @max(y0, @min(a.y + a.h, b.y + b.h));
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// Whether `b` has any part inside `a` (never when either is empty:
+/// disjoint clips cut down to nothing).
+fn overlaps(a: DrawList.Rect, b: DrawList.Rect) bool {
+    if (a.w <= 0 or a.h <= 0 or b.w <= 0 or b.h <= 0) return false;
+    return b.x < a.x + a.w and b.x + b.w > a.x and b.y < a.y + a.h and b.y + b.h > a.y;
+}
 
 /// A window's clipboard, for frames: the window and its methods
 /// (`setClipboard`, `readClipboard`) with platform errors logged.
@@ -917,6 +989,20 @@ fn windowFrameOf(window: anytype) WindowFrame {
     const W = @TypeOf(window.*);
     if (!@hasField(W, "decorations")) return .{};
     return .{ .decorations = window.decorations, .state = window.state, .capabilities = window.capabilities };
+}
+
+/// What the accessibility bridge answers from: the last frame's tree and
+/// the window it is in, at the size and scale the tree was built at.
+fn accessibleView(ui: *const Ui, focused: bool) Bridge.View {
+    const size = ui.semantics_size;
+    return .{
+        .nodes = ui.semantics,
+        .title = ui.title.items,
+        .width = size.width,
+        .height = size.height,
+        .scale = if (size.scale > 0) size.scale else 1,
+        .active = focused,
+    };
 }
 
 fn isFocused(window: anytype) bool {
@@ -1057,6 +1143,8 @@ pub fn trackPointer(pointer: *?Event.Point, scale: *f32, e: Event) void {
 }
 
 const testing = std.testing;
+/// Test-only: how many times `run` waited on the window.
+var test_waits: usize = 0;
 
 test "the pointer is rescaled when the scale changes" {
     var ui = Ui.init(testing.allocator);
@@ -1577,6 +1665,59 @@ test "run keeps the last built frame's semantic tree" {
     try testing.expectEqual(1, ui.semantics.len);
     try testing.expectEqualStrings("hello", ui.semantics[0].label);
     try testing.expectEqual(8, ui.semantics[0].bounds.w);
+}
+
+test "review of #480: screen readers get the scale the tree was built at, not a newer one" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 40, 20, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: void, f: *Frame) !void {
+            try f.describe(.{ .role = .button, .bounds = .{ .x = 10, .y = 0, .w = 10, .h = 10 } });
+        }
+    };
+    _ = try ui.buildFrame(&w, true, 40, 20, 1, {}, App.build);
+    // The scale changes before the next frame is built: the bounds are
+    // still at 1.
+    try w.resize(80, 40, 2);
+    const v = accessibleView(&ui, true);
+    try testing.expectEqual(1, v.scale);
+    try testing.expectEqual(40, v.width);
+    try testing.expectEqual(20, v.height);
+}
+
+test "review of #480: a bridge the app takes away leaves no retries behind" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var bridge: Bridge = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') } };
+    defer bridge.deinit();
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    // More calls than a poll answers: the first poll leaves work.
+    for (0..Bridge.max_messages + 1) |_| _ = try bus.call(.{ .path = Bridge.root_path, .interface = "org.freedesktop.DBus.Peer", .member = "Ping" }, .{});
+
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.advance(1000);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.accessibility = &bridge;
+    const App = struct {
+        fn build(u: *Ui, _: *Frame) !void {
+            u.accessibility = null;
+        }
+    };
+    test_waits = 0;
+    try ui.run(std.testing.io, &w, &ui, App.build);
+    // A frame, its callback, the end; not a wait every `retry_ms`.
+    try testing.expect(test_waits < 10);
 }
 
 test "an animation on a headless window draws one frame per frame_ms of time given" {

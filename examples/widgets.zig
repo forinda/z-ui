@@ -309,6 +309,10 @@ pub fn main(init: std.process.Init) !void {
 
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "widgets");
     defer window.close();
+    // Screen readers (Orca) read the widgets when the accessibility bus is there.
+    var a11y = try zui.atspi.Bridge.open(gpa, init.environ_map, "widgets");
+    defer if (a11y) |*b| b.deinit();
+    ui.accessibility = if (a11y) |*b| b else null;
 
     var app: App = .{ .gpa = gpa };
     defer app.deinit();

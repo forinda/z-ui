@@ -17,10 +17,11 @@
 //!
 //! Roles follow WAI-ARIA's (https://www.w3.org/TR/wai-aria-1.2/#role_definitions),
 //! the vocabulary every platform accessibility API maps from.
-// ponytail: only tests and the debug server read the tree; screen readers
-// come with AT-SPI (#330), after its changes become events (#466). No
-// actions or relations, no selected state (#465). Every new widget must
-// describe itself.
+// ponytail: screen readers read the tree over AT-SPI (platform/atspi),
+// and hear its changes from a diff of each frame's tree against the last
+// (atspi/events.zig: by path, nothing core-side yet; UIA and
+// NSAccessibility will want it here, #466). No actions or relations, no
+// selected state (#465). Every new widget must describe itself.
 
 const std = @import("std");
 const Id = @import("id.zig").Id;
@@ -93,18 +94,23 @@ pub const State = struct {
     pressed: bool = false,
     focused: bool = false,
     disabled: bool = false,
-    /// A checkbox or radio that is checked, a switch that is on.
+    /// A checkbox or radio that is checked, a switch that is on; the tab
+    /// shown, a list or table row selected.
     checked: bool = false,
     /// A text input taking several lines (aria-multiline).
     multiline: bool = false,
     /// A text input that can be read and selected, not edited
     /// (aria-readonly).
     read_only: bool = false,
-    /// A menu item whose submenu is open (aria-expanded).
+    /// A menu item whose submenu is open, a combobox whose choices are
+    /// (aria-expanded).
     expanded: bool = false,
     /// What it holds isn't valid (aria-invalid): text that isn't a
     /// number in a number field.
     invalid: bool = false,
+    /// Wholly outside the clip it was described in (a cell scrolled out
+    /// of its table): in the tree, but not on screen. Set by the frame.
+    clipped: bool = false,
 };
 
 /// One widget in the tree.
@@ -125,6 +131,10 @@ pub const Node = struct {
     parent: ?u32,
     /// 0 for roots.
     depth: u16,
+    /// Where it is painted (`Frame.pushLayer`): a node of a higher layer
+    /// is drawn over one of a lower; 0 is the base. Within a layer, later
+    /// nodes are drawn over earlier ones.
+    layer: u32 = 0,
 };
 
 /// What a widget says about itself (`Frame.describe`). Its state comes

@@ -46,6 +46,7 @@
 //! Linux only (raw syscalls via std.os.linux).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const wire = @import("wire.zig");
 const address = @import("address.zig");
@@ -67,6 +68,8 @@ name_len: u8 = 0,
 next_serial: u32 = 1,
 /// The bus hung up, or we did on a stream we couldn't trust.
 hung_up: bool = false,
+/// Tests only: how long reading what came in takes (a slow read).
+test_read_delay_ms: i64 = 0,
 
 /// Received bytes; `in.items[in_start..]` not yet taken by `next`.
 in: std.ArrayList(u8) = .empty,
@@ -201,32 +204,52 @@ pub const RequestNameReply = enum(u32) { primary_owner = 1, in_queue = 2, exists
 
 /// Connects to the session bus named by `env` (`DBUS_SESSION_BUS_ADDRESS`,
 /// each entry tried in turn, else `$XDG_RUNTIME_DIR/bus`), authenticates
-/// and says Hello, waiting up to `default_timeout_ms`. Caller `deinit`s.
-pub fn openSession(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) OpenError!Connection {
-    const fd = try address.connectSession(env.get("DBUS_SESSION_BUS_ADDRESS"), env.get("XDG_RUNTIME_DIR"));
-    return fromFd(gpa, fd, default_timeout_ms);
+/// and says Hello, all within `timeout_ms` (`default_timeout_ms` if you
+/// have no other; a bus that doesn't answer is `Timeout`). Caller
+/// `deinit`s.
+pub fn openSession(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, timeout_ms: u32) OpenError!Connection {
+    const deadline = nowMs() + timeout_ms;
+    const fd = try address.connectSession(env.get("DBUS_SESSION_BUS_ADDRESS"), env.get("XDG_RUNTIME_DIR"), timeout_ms);
+    return openFd(gpa, fd, deadline);
 }
 
-/// Takes `fd`, a blocking stream socket connected to a bus: authenticates
-/// (asking to pass fds), makes it nonblocking and says Hello, waiting up
-/// to `timeout_ms` for the unique name. Closes `fd` on failure.
-// ponytail: the handshake blocks with no timeout; a local bus answers at
-// once. Poll the handshake too if a stuck bus ever hangs startup.
+/// Connects to the bus at `bus_address` (a D-Bus address, each entry tried
+/// in turn: `unix:path=/run/user/1000/at-spi/bus,guid=...`),
+/// authenticates and says Hello, all within `timeout_ms` (a bus that
+/// doesn't answer is `Timeout`). For buses other than the session's:
+/// the accessibility bus. Caller `deinit`s.
+pub fn openAddress(gpa: std.mem.Allocator, bus_address: []const u8, timeout_ms: u32) OpenError!Connection {
+    const deadline = nowMs() + timeout_ms;
+    return openFd(gpa, try address.connectAddress(bus_address, timeout_ms), deadline);
+}
+
+/// Takes `fd`, a stream socket connected to a bus: makes it nonblocking,
+/// authenticates (asking to pass fds) and says Hello, all within
+/// `timeout_ms` (else `Timeout`). Closes `fd` on failure.
 pub fn fromFd(gpa: std.mem.Allocator, fd: linux.fd_t, timeout_ms: u32) OpenError!Connection {
+    return openFd(gpa, fd, nowMs() + timeout_ms);
+}
+
+/// `fromFd`, done by `deadline` (`nowMs`): what is left of the open's
+/// time after connecting.
+fn openFd(gpa: std.mem.Allocator, fd: linux.fd_t, deadline: i64) OpenError!Connection {
+    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+    const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
+    if (linux.errno(flags) != .SUCCESS or linux.errno(linux.fcntl(fd, linux.F.SETFL, flags | nonblock)) != .SUCCESS) {
+        closeFd(fd);
+        return error.Unexpected;
+    }
     var buf: [4096]u8 = undefined;
-    const result = auth.handshake(fd, true, &buf) catch |e| {
+    const result = auth.handshake(fd, true, &buf, deadline) catch |e| {
         closeFd(fd);
         return e;
     };
     var c: Connection = .{ .gpa = gpa, .fd = fd, .unix_fds = result.unix_fds, .guid = result.guid };
     errdefer c.deinit();
-    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
-    if (linux.errno(flags) != .SUCCESS) return error.Unexpected;
-    const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
-    if (linux.errno(linux.fcntl(fd, linux.F.SETFL, flags | nonblock)) != .SUCCESS) return error.Unexpected;
     try c.in.appendSlice(gpa, result.rest);
 
-    var reply_msg = try c.callWait(busMethod("Hello"), .{}, timeout_ms);
+    if (nowMs() >= deadline) return error.Timeout;
+    var reply_msg = try c.callUntil(busMethod("Hello"), .{}, deadline);
     defer reply_msg.deinit(gpa);
     var r = reply_msg.message.reader();
     const name = r.string() catch return error.UnexpectedReply;
@@ -452,9 +475,13 @@ pub fn next(c: *Connection) Error!?Received {
 // uses `call` and `next`. Pending messages past the caps are dropped;
 // stop reading instead if a flood during startup ever matters.
 pub fn callWait(c: *Connection, method: Method, body: Body, timeout_ms: u32) Error!Received {
+    return c.callUntil(method, body, nowMs() + timeout_ms);
+}
+
+/// `callWait` with a deadline (`nowMs`) in place of a timeout.
+fn callUntil(c: *Connection, method: Method, body: Body, deadline: i64) Error!Received {
     std.debug.assert(!method.flags.no_reply_expected);
     const serial = try c.call(method, body);
-    const deadline = nowMs() + timeout_ms;
     while (true) {
         while (try c.nextFromStream()) |m| {
             var r = m;
@@ -463,6 +490,12 @@ pub fn callWait(c: *Connection, method: Method, body: Body, timeout_ms: u32) Err
             if (!answers) {
                 c.keep(r);
                 continue;
+            }
+            // Checked as the answer is taken: one read, or got to, past the
+            // deadline came too late (it stays for `next`).
+            if (nowMs() >= deadline) {
+                c.keep(r);
+                return error.Timeout;
             }
             if (h.kind == .method_return) return r;
             c.keepError(r.message);
@@ -668,8 +701,13 @@ fn pollOnce(c: *Connection, timeout_ms: i32) Error!void {
     // Read first: a bus that answered and hung up fails the write, and
     // what it sent before must still be read. A hang-up isn't returned
     // here: messages already read come first, then `next` says it.
-    if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0)
+    if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0) {
         c.receive() catch |e| if (e != error.Disconnected) return e;
+        if (builtin.is_test and c.test_read_delay_ms > 0) {
+            const until = nowMs() + c.test_read_delay_ms;
+            while (nowMs() < until) std.Thread.yield() catch {};
+        }
+    }
     if (fds[0].revents & linux.POLL.OUT != 0 and !c.hung_up)
         c.flush() catch |e| if (e != error.Disconnected) return e;
 }
@@ -805,11 +843,7 @@ fn closeFd(fd: linux.fd_t) void {
 }
 
 /// Monotonic milliseconds, for timeouts.
-fn nowMs() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
-}
+const nowMs = auth.nowMs;
 
 fn cmsgLen(n_fds: usize) usize {
     return std.mem.alignForward(usize, @sizeOf(linux.cmsghdr), linux.cmsg_align) + n_fds * @sizeOf(linux.fd_t);
@@ -821,13 +855,17 @@ fn cmsgSpace(n_fds: usize) usize {
 
 const testing = std.testing;
 
+const test_bus = @import("test_bus.zig");
+const waitMessage = test_bus.waitMessage;
+const writeAll = test_bus.writeAll;
+
 /// A bus on the other end of a socket pair, on its own thread: the
-/// server side of SASL, Hello answered with `:1.42`, then `script`. Its
-/// end is a `Connection` too (blocking, no handshake), so a script reads
-/// with `waitMessage` and writes with the same calls an app makes. A
-/// script checks nothing itself: it tells the client what it saw, in
-/// messages, and the test checks those. When the script returns, the bus
-/// hangs up.
+/// server side of SASL, Hello answered with `:1.42` (`test_bus.serve`),
+/// then `script`. Its end is a `Connection` too (blocking, no handshake),
+/// so a script reads with `waitMessage` and writes with the same calls an
+/// app makes. A script checks nothing itself: it tells the client what it
+/// saw, in messages, and the test checks those. When the script returns,
+/// the bus hangs up.
 const Fake = struct {
     agree_fds: bool = true,
     script: *const fn (*Fake, *Connection) anyerror!void = waitForHangUp,
@@ -839,7 +877,7 @@ const Fake = struct {
     server_fd: linux.fd_t = -1,
     thread: std.Thread = undefined,
 
-    const guid = "0123456789abcdef0123456789abcdef";
+    const guid = test_bus.guid;
 
     fn start(f: *Fake) !void {
         var sp: [2]linux.fd_t = undefined;
@@ -861,46 +899,9 @@ const Fake = struct {
     }
 
     fn serve(f: *Fake) void {
-        f.sasl() catch {
-            closeFd(f.server_fd);
-            return;
-        };
-        var bus: Connection = .{ .gpa = testing.allocator, .fd = f.server_fd, .unix_fds = f.agree_fds, .guid = guid.* };
+        var bus = test_bus.serve(testing.allocator, f.server_fd, f.agree_fds) catch return;
         defer bus.deinit();
-        var hello = waitMessage(&bus) catch return;
-        defer hello.deinit(bus.gpa);
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(bus.gpa);
-        var w: wire.Writer = .init(bus.gpa, &body);
-        w.string(":1.42") catch return;
-        bus.reply(hello.message, .{ .signature = "s", .bytes = body.items }) catch return;
         f.script(f, &bus) catch {};
-    }
-
-    /// The server's side of SASL EXTERNAL, a byte at a time so nothing
-    /// past BEGIN is read.
-    fn sasl(f: *Fake) !void {
-        if (try readByte(f.server_fd) != 0) return error.TestBadAuth;
-        var line: [256]u8 = undefined;
-        var len: usize = 0;
-        while (true) {
-            const byte = try readByte(f.server_fd);
-            if (byte != '\n') {
-                if (len == line.len) return error.TestBadAuth;
-                line[len] = byte;
-                len += 1;
-                continue;
-            }
-            const text = std.mem.trimEnd(u8, line[0..len], "\r");
-            len = 0;
-            if (std.mem.startsWith(u8, text, "AUTH EXTERNAL ")) {
-                try writeAll(f.server_fd, "OK " ++ guid ++ "\r\n");
-            } else if (std.mem.eql(u8, text, "NEGOTIATE_UNIX_FD")) {
-                try writeAll(f.server_fd, if (f.agree_fds) "AGREE_UNIX_FD\r\n" else "ERROR\r\n");
-            } else if (std.mem.eql(u8, text, "BEGIN")) {
-                return;
-            } else return error.TestBadAuth;
-        }
     }
 
     fn waitForGo(f: *Fake) void {
@@ -912,14 +913,6 @@ const Fake = struct {
     }
 };
 
-/// The next message on a blocking connection (the fake bus's end).
-fn waitMessage(c: *Connection) !Received {
-    while (true) {
-        if (try c.next()) |m| return m;
-        try c.receive();
-    }
-}
-
 /// The next message on the client's end, polling up to 2 s.
 fn nextWait(c: *Connection) !Received {
     const deadline = nowMs() + 2000;
@@ -927,22 +920,6 @@ fn nextWait(c: *Connection) !Received {
         if (try c.next()) |m| return m;
         if (nowMs() > deadline) return error.TestTimeout;
         try c.pollOnce(100);
-    }
-}
-
-fn readByte(fd: linux.fd_t) !u8 {
-    var b: [1]u8 = undefined;
-    const rc = linux.read(fd, &b, 1);
-    if (linux.errno(rc) != .SUCCESS or rc == 0) return error.TestHungUp;
-    return b[0];
-}
-
-fn writeAll(fd: linux.fd_t, bytes: []const u8) !void {
-    var sent: usize = 0;
-    while (sent < bytes.len) {
-        const rc = linux.write(fd, bytes[sent..].ptr, bytes.len - sent);
-        if (linux.errno(rc) != .SUCCESS) return error.TestHungUp;
-        sent += rc;
     }
 }
 
@@ -986,11 +963,224 @@ test "opening runs the handshake and Hello and keeps the unique name" {
 test "opening the session bus needs an address or a runtime dir with a bus" {
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
-    try testing.expectError(error.NoSessionBus, openSession(testing.allocator, &env));
+    try testing.expectError(error.NoSessionBus, openSession(testing.allocator, &env, default_timeout_ms));
     try env.put("XDG_RUNTIME_DIR", "/nonexistent-zui-test");
-    try testing.expectError(error.Disconnected, openSession(testing.allocator, &env));
+    try testing.expectError(error.Disconnected, openSession(testing.allocator, &env, default_timeout_ms));
     try env.put("DBUS_SESSION_BUS_ADDRESS", "tcp:host=localhost,port=1");
-    try testing.expectError(error.NoUsableAddress, openSession(testing.allocator, &env));
+    try testing.expectError(error.NoUsableAddress, openSession(testing.allocator, &env, default_timeout_ms));
+}
+
+/// Accepts one client on `listener` and plays the bus for it until it
+/// hangs up.
+fn serveListener(listener: linux.fd_t) void {
+    const fd = test_bus.accept(listener) catch return;
+    var bus = test_bus.serve(testing.allocator, fd, true) catch return;
+    defer bus.deinit();
+    waitForHangUp(undefined, &bus) catch {};
+}
+
+test "opening an address connects to its first usable entry and says Hello" {
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-test-{d}", .{linux.getpid()});
+    const listener = try test_bus.listenAbstract(name);
+    defer closeFd(listener);
+    const thread = try std.Thread.spawn(.{}, serveListener, .{listener});
+    defer thread.join();
+    var addr_buf: [128]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&addr_buf, "tcp:host=localhost,port=1;unix:abstract={s},guid=" ++ Fake.guid, .{name});
+    var c = try openAddress(testing.allocator, addr, default_timeout_ms);
+    defer c.deinit();
+    try testing.expectEqualStrings(":1.42", c.uniqueName());
+    try testing.expectError(error.Malformed, openAddress(testing.allocator, "unix:path", default_timeout_ms));
+    try testing.expectError(error.NoUsableAddress, openAddress(testing.allocator, "tcp:host=localhost,port=1", default_timeout_ms));
+}
+
+/// Opens `addr` with a 200 ms timeout on a thread, so a test sees a hang
+/// as a failure rather than hanging itself.
+const SilentOpen = struct {
+    addr: []const u8,
+    result: ?OpenError!void = null,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(o: *SilentOpen) void {
+        if (openTimed(o.addr)) |c| {
+            var conn = c;
+            conn.deinit();
+            o.result = {};
+        } else |e| o.result = e;
+        o.done.store(true, .release);
+    }
+
+    fn openTimed(addr: []const u8) OpenError!Connection {
+        return openAddress(testing.allocator, addr, 200);
+    }
+
+    /// Whether the open ended within 2 s.
+    fn ended(o: *SilentOpen) bool {
+        const deadline = nowMs() + 2000;
+        while (!o.done.load(.acquire) and nowMs() < deadline) std.Thread.yield() catch {};
+        return o.done.load(.acquire);
+    }
+};
+
+/// Accepts one client and holds it, silent, until `release` is set.
+const Mute = struct {
+    listener: linux.fd_t,
+    release: std.atomic.Value(bool) = .init(false),
+
+    fn run(m: *Mute) void {
+        const fd = test_bus.accept(m.listener) catch return;
+        defer closeFd(fd);
+        while (!m.release.load(.acquire)) std.Thread.yield() catch {};
+    }
+};
+
+test "review of #480: a bus that never answers the handshake times out" {
+    for ([_]bool{ false, true }) |accepts| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-silent-{d}-{}", .{ linux.getpid(), accepts });
+        const listener = try test_bus.listenAbstract(name);
+        var addr_buf: [96]u8 = undefined;
+        var mute: Mute = .{ .listener = listener };
+        const mute_thread = if (accepts) try std.Thread.spawn(.{}, Mute.run, .{&mute}) else null;
+        var o: SilentOpen = .{ .addr = try std.fmt.bufPrint(&addr_buf, "unix:abstract={s}", .{name}) };
+        const thread = try std.Thread.spawn(.{}, SilentOpen.run, .{&o});
+        const ended = o.ended();
+        // Free a hung open: hang up on it.
+        mute.release.store(true, .release);
+        if (mute_thread) |t| t.join();
+        closeFd(listener);
+        thread.join();
+        try testing.expect(ended);
+        try testing.expectError(error.Timeout, o.result.?);
+    }
+}
+
+test "review of #480: connecting to a bus whose backlog is full times out" {
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-backlog-{d}", .{linux.getpid()});
+    const listener = try test_bus.listenAbstract(name);
+    // Fill its backlog: nobody accepts.
+    var queued: [16]linux.fd_t = undefined;
+    var n: usize = 0;
+    defer for (queued[0..n]) |fd| closeFd(fd);
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[1..][0..name.len], name);
+    const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
+    while (n < queued.len) {
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        try testing.expectEqual(.SUCCESS, linux.errno(rc));
+        const fd: linux.fd_t = @intCast(rc);
+        if (linux.errno(linux.connect(fd, &addr, len)) != .SUCCESS) {
+            closeFd(fd);
+            break;
+        }
+        queued[n] = fd;
+        n += 1;
+    }
+    try testing.expect(n < queued.len); // full
+    var addr_buf: [96]u8 = undefined;
+    var o: SilentOpen = .{ .addr = try std.fmt.bufPrint(&addr_buf, "unix:abstract={s}", .{name}) };
+    const thread = try std.Thread.spawn(.{}, SilentOpen.run, .{&o});
+    const ended = o.ended();
+    closeFd(listener); // frees a connect that hangs
+    thread.join();
+    try testing.expect(ended);
+    try testing.expectError(error.Timeout, o.result.?);
+}
+
+test "review of #480: a backlogged entry falls through to the next one" {
+    var name_buf: [64]u8 = undefined;
+    const full = try std.fmt.bufPrint(&name_buf, "zui-dbus-full-{d}", .{linux.getpid()});
+    const listener = try test_bus.listenAbstract(full);
+    defer closeFd(listener);
+    var queued: [16]linux.fd_t = undefined;
+    var n: usize = 0;
+    defer for (queued[0..n]) |fd| closeFd(fd);
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[1..][0..full.len], full);
+    const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + full.len);
+    while (n < queued.len) {
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        try testing.expectEqual(.SUCCESS, linux.errno(rc));
+        const fd: linux.fd_t = @intCast(rc);
+        if (linux.errno(linux.connect(fd, &addr, len)) != .SUCCESS) {
+            closeFd(fd);
+            break;
+        }
+        queued[n] = fd;
+        n += 1;
+    }
+    try testing.expect(n < queued.len); // full
+    var ok_buf: [64]u8 = undefined;
+    const ok = try std.fmt.bufPrint(&ok_buf, "zui-dbus-ok-{d}", .{linux.getpid()});
+    const healthy = try test_bus.listenAbstract(ok);
+    defer closeFd(healthy);
+    var addr_buf: [160]u8 = undefined;
+    const both = try std.fmt.bufPrint(&addr_buf, "unix:abstract={s};unix:abstract={s}", .{ full, ok });
+    const fd = try address.connectAddress(both, 100);
+    closeFd(fd);
+}
+
+test "review of #480: several backlogged entries share one deadline" {
+    var names: [2][64]u8 = undefined;
+    var listeners: [2]linux.fd_t = undefined;
+    var queued: [2][16]linux.fd_t = undefined;
+    var counts: [2]usize = .{ 0, 0 };
+    // Listeners opened so far: only those are closed.
+    var opened: usize = 0;
+    defer for (listeners[0..opened], counts[0..opened], queued[0..opened]) |l, n, q| {
+        for (q[0..n]) |fd| closeFd(fd);
+        closeFd(l);
+    };
+    var addr_buf: [192]u8 = undefined;
+    var spelled: []const u8 = "";
+    for (0..2) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "zui-dbus-shared-{d}-{d}", .{ linux.getpid(), i });
+        listeners[i] = try test_bus.listenAbstract(name);
+        opened += 1;
+        counts[i] = try fillBacklog(name, &queued[i]);
+        spelled = if (i == 0)
+            try std.fmt.bufPrint(&addr_buf, "unix:abstract={s}", .{name})
+        else
+            try std.fmt.bufPrint(addr_buf[spelled.len..], "{s};unix:abstract={s}", .{ addr_buf[0..spelled.len], name });
+    }
+    const before = nowMs();
+    try testing.expectError(error.Timeout, address.connectAddress(spelled, 300));
+    // One deadline for both, not 300 ms each.
+    try testing.expect(nowMs() - before < 450);
+}
+
+/// Connects to the abstract socket `name` without anyone accepting until
+/// its backlog is full; the sockets are in `queued[0..count]`.
+fn fillBacklog(name: []const u8, queued: *[16]linux.fd_t) !usize {
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[1..][0..name.len], name);
+    const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
+    var n: usize = 0;
+    // Until they're returned, the sockets are ours to close.
+    errdefer for (queued[0..n]) |fd| closeFd(fd);
+    while (n < queued.len) {
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        try testing.expectEqual(.SUCCESS, linux.errno(rc));
+        const fd: linux.fd_t = @intCast(rc);
+        if (linux.errno(linux.connect(fd, &addr, len)) != .SUCCESS) {
+            closeFd(fd);
+            break;
+        }
+        queued[n] = fd;
+        n += 1;
+    }
+    try testing.expect(n < queued.len); // full
+    return n;
+}
+
+test "review of #480: a listener worker whose client never comes ends" {
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-nobody-{d}", .{linux.getpid()});
+    const listener = try test_bus.listenAbstract(name);
+    defer closeFd(listener);
+    try testing.expectError(error.TestTimeout, test_bus.accept(listener));
 }
 
 test "serials count up from 1 and skip 0 when they wrap" {
@@ -1109,6 +1299,31 @@ test "messages that come during callWait come out of next in order" {
         try testing.expectEqualStrings(member, m.message.header.fields.member.?);
     }
     try testing.expectEqual(0, c.pending.items.len);
+}
+
+/// Answers two calls at once, then waits for the client to go.
+fn answerTwiceScript(_: *Fake, bus: *Connection) !void {
+    for (0..2) |_| {
+        var m = try waitMessage(bus);
+        defer m.deinit(bus.gpa);
+        try bus.reply(m.message, .{});
+    }
+    try waitForHangUp(undefined, bus);
+}
+
+test "review of #480: a reply read in time is taken, one read past the deadline is not" {
+    var f: Fake = .{ .script = answerTwiceScript };
+    try f.start();
+    defer f.join();
+    var c = try f.open();
+    defer c.deinit();
+    const ask: Method = .{ .path = "/a", .member = "Ask" };
+    // In budget: taken.
+    var r = try c.callWait(ask, .{}, 2000);
+    r.deinit(testing.allocator);
+    // The reply comes at once, but reading it ends past the deadline.
+    c.test_read_delay_ms = 100;
+    try testing.expectError(error.Timeout, c.callWait(ask, .{}, 50));
 }
 
 test "callWait gives up after its timeout" {
@@ -1536,7 +1751,7 @@ test "live: the session bus answers GetId and ListNames (ZUI_DBUS_LIVE=1)" {
     const gpa = testing.allocator;
     var env = try testing.environ.createMap(gpa);
     defer env.deinit();
-    var c = try openSession(gpa, &env);
+    var c = try openSession(gpa, &env, default_timeout_ms);
     defer c.deinit();
     std.debug.print("\ndbus live: unique name {s}, fds {}, guid {s}\n", .{ c.uniqueName(), c.unix_fds, &c.guid });
     var id = try c.callWait(busMethod("GetId"), .{}, 5000);

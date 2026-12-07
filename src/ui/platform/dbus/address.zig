@@ -25,6 +25,7 @@
 //! Linux only (raw syscalls via std.os.linux).
 
 const std = @import("std");
+const nowMs = @import("auth.zig").nowMs;
 const linux = std.os.linux;
 
 /// The size of `sockaddr_un.path`: what `parse` and `session` write.
@@ -46,7 +47,8 @@ pub const Error = error{
 };
 
 /// What `connect` fails with.
-pub const ConnectError = error{ NameTooLong, Disconnected, Unexpected };
+/// `Timeout`: the listener's backlog stayed full past the timeout.
+pub const ConnectError = error{ NameTooLong, Disconnected, Timeout, Unexpected };
 
 /// Resolves `address` to the first entry a client can connect to, as the
 /// bytes of `sockaddr_un.path`: a filesystem path, or for an abstract
@@ -72,22 +74,32 @@ pub fn parse(buf: *[max_len]u8, address: []const u8) Error![]const u8 {
 
 /// Connects to the first entry of `address` that answers, trying them in
 /// order as the spec says: an entry too long for `sockaddr_un` or with
-/// nobody listening is skipped. Returns a socket as `connect` does; when
-/// every entry fails, the last failure (`NoUsableAddress` when none was
-/// usable). The whole address is checked first (`Malformed`).
-pub fn connectAddress(address: []const u8) (Error || ConnectError)!linux.fd_t {
+/// nobody listening, or not taking connections within `timeout_ms`, is
+/// skipped. Returns a socket as `connect` does; when every entry fails,
+/// the last failure (`NoUsableAddress` when none was usable). The whole
+/// address is checked first (`Malformed`). All entries share one
+/// `timeout_ms`: each connect gets an even share of what is left among
+/// the entries not yet tried, so a backlogged entry can't take the time a
+/// later one needs, and none left is `Timeout`.
+pub fn connectAddress(address: []const u8, timeout_ms: u32) (Error || ConnectError)!linux.fd_t {
     try checkSyntax(address);
+    const deadline = nowMs() + timeout_ms;
+    var untried: i64 = @intCast(std.mem.count(u8, address, ";") + 1);
     var buf: [max_len]u8 = undefined;
     var entries = std.mem.splitScalar(u8, address, ';');
     var last: (Error || ConnectError) = error.NoUsableAddress;
     while (entries.next()) |entry| {
+        defer untried -= 1; // this one, whether tried or skipped
         if (entry.len == 0) continue;
         const name = parseEntry(entry, &buf) catch |e| {
             last = e;
             continue;
         } orelse continue;
-        return connect(name) catch |e| switch (e) {
-            error.NameTooLong, error.Disconnected => {
+        const left = deadline - nowMs();
+        if (left <= 0) return error.Timeout;
+        const share = @divTrunc(left, @max(1, untried));
+        return connect(name, @intCast(@max(1, share))) catch |e| switch (e) {
+            error.NameTooLong, error.Disconnected, error.Timeout => {
                 last = e;
                 continue;
             },
@@ -99,13 +111,14 @@ pub fn connectAddress(address: []const u8) (Error || ConnectError)!linux.fd_t {
 
 /// Connects to the session bus: `connectAddress` of `env_address` (the
 /// value of `DBUS_SESSION_BUS_ADDRESS`), else the socket
-/// `$XDG_RUNTIME_DIR/bus`, with the rules of `session`.
-pub fn connectSession(env_address: ?[]const u8, runtime_dir: ?[]const u8) (Error || ConnectError)!linux.fd_t {
+/// `$XDG_RUNTIME_DIR/bus`, with the rules of `session`; a connect waits
+/// at most `timeout_ms`.
+pub fn connectSession(env_address: ?[]const u8, runtime_dir: ?[]const u8, timeout_ms: u32) (Error || ConnectError)!linux.fd_t {
     if (env_address) |a| {
-        if (a.len > 0 and !std.mem.eql(u8, a, "autolaunch:")) return connectAddress(a);
+        if (a.len > 0 and !std.mem.eql(u8, a, "autolaunch:")) return connectAddress(a, timeout_ms);
     }
     var buf: [max_len]u8 = undefined;
-    return connect(try session(&buf, null, runtime_dir));
+    return connect(try session(&buf, null, runtime_dir), timeout_ms);
 }
 
 /// Checks every entry's syntax (`Malformed`), unescaping nothing.
@@ -135,8 +148,9 @@ pub fn session(buf: *[max_len]u8, env_address: ?[]const u8, runtime_dir: ?[]cons
 /// `name` (from `parse`: a path, or a nul and an abstract name). Blocking
 /// so the auth handshake can read and write it plainly; the connection
 /// layer turns on O_NONBLOCK once authenticated. Caller closes the fd.
-/// Nobody listening (no such path, refused) is `Disconnected`.
-pub fn connect(name: []const u8) ConnectError!linux.fd_t {
+/// Nobody listening (no such path, refused) is `Disconnected`; a
+/// listener whose backlog stays full for `timeout_ms` is `Timeout`.
+pub fn connect(name: []const u8, timeout_ms: u32) ConnectError!linux.fd_t {
     std.debug.assert(name.len > 0);
     const limit: usize = if (name[0] == 0) max_len else max_len - 1;
     if (name.len > limit) return error.NameTooLong;
@@ -148,9 +162,12 @@ pub fn connect(name: []const u8) ConnectError!linux.fd_t {
     // The length covers the name only, as libdbus does: an abstract
     // name's trailing zeros would otherwise be part of it.
     const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + name.len);
-    // ponytail: no EINTR retry; a Unix connect only blocks while the
-    // listener's backlog is full. Poll for completion if that shows up.
+    // A Unix connect blocks while the listener's backlog is full, as long
+    // as the send timeout says (then EAGAIN: `Timeout`); 0 is forever.
+    // ponytail: no EINTR retry; the app's signals would interrupt it.
+    try sendTimeout(fd, @max(1, timeout_ms));
     _ = try check(linux.connect(fd, &addr, len));
+    try sendTimeout(fd, 0); // blocking writes wait as long as they need
     return fd;
 }
 
@@ -239,10 +256,16 @@ fn optionallyEscaped(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "-_/.\\*", byte) != null;
 }
 
+fn sendTimeout(fd: linux.fd_t, ms: u32) ConnectError!void {
+    const tv: linux.timeval = .{ .sec = ms / 1000, .usec = ms % 1000 * 1000 };
+    _ = try check(linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(linux.timeval)));
+}
+
 fn check(rc: usize) ConnectError!usize {
     return switch (linux.errno(rc)) {
         .SUCCESS => rc,
         .NOENT, .CONNREFUSED => error.Disconnected,
+        .AGAIN => error.Timeout,
         else => |e| {
             std.log.scoped(.dbus).err("syscall failed: {s}", .{@tagName(e)});
             return error.Unexpected;
@@ -379,7 +402,7 @@ fn listenOn(name: []const u8) !linux.fd_t {
 }
 
 fn expectConnects(listener: linux.fd_t, name: []const u8) !void {
-    const fd = try connect(name);
+    const fd = try connect(name, 1000);
     defer _ = linux.close(fd);
     // Blocking and close-on-exec, as documented.
     try testing.expectEqual(0, linux.fcntl(fd, linux.F.GETFL, 0) & linux.SOCK.NONBLOCK);
@@ -411,12 +434,12 @@ test "connect reaches a socket by abstract name" {
 }
 
 test "connect to nobody is Disconnected, too long is NameTooLong" {
-    try testing.expectError(error.Disconnected, connect("/nonexistent/zui-dbus-address-test"));
-    try testing.expectError(error.Disconnected, connect("\x00zui-dbus-address-test-nobody-listens"));
+    try testing.expectError(error.Disconnected, connect("/nonexistent/zui-dbus-address-test", 1000));
+    try testing.expectError(error.Disconnected, connect("\x00zui-dbus-address-test-nobody-listens", 1000));
     var long: [max_len]u8 = undefined;
     @memset(&long, 'a');
     long[0] = '/';
-    try testing.expectError(error.NameTooLong, connect(&long));
+    try testing.expectError(error.NameTooLong, connect(&long, 1000));
 }
 
 test "review of #475: a too-long first entry falls through to the next usable one" {
@@ -437,18 +460,18 @@ test "review of #475: connecting tries each entry until one answers" {
     @memset(&long, 'a');
     var addr: [300]u8 = undefined;
     const list = try std.fmt.bufPrint(&addr, "unix:path=/nonexistent/zui;unix:path=/{s};tcp:host=a,port=1;unix:abstract={s}", .{ &long, name[1..] });
-    const fd = try connectAddress(list);
+    const fd = try connectAddress(list, 1000);
     defer _ = linux.close(fd);
     const peer: linux.fd_t = @intCast(linux.accept4(listener, null, null, linux.SOCK.CLOEXEC));
     _ = linux.close(peer);
     // Nobody answers anywhere: the last failure.
-    try testing.expectError(error.Disconnected, connectAddress("unix:path=/nonexistent/a;unix:abstract=zui-nobody-listens"));
-    try testing.expectError(error.NoUsableAddress, connectAddress("tcp:host=a,port=1"));
-    try testing.expectError(error.Malformed, connectAddress("unix:path=/nonexistent/a;bad"));
+    try testing.expectError(error.Disconnected, connectAddress("unix:path=/nonexistent/a;unix:abstract=zui-nobody-listens", 1000));
+    try testing.expectError(error.NoUsableAddress, connectAddress("tcp:host=a,port=1", 1000));
+    try testing.expectError(error.Malformed, connectAddress("unix:path=/nonexistent/a;bad", 1000));
     // The session bus: its env address, tried the same way.
-    const session_fd = try connectSession(list, "/run/user/1000");
+    const session_fd = try connectSession(list, "/run/user/1000", 1000);
     _ = linux.close(session_fd);
     const peer2: linux.fd_t = @intCast(linux.accept4(listener, null, null, linux.SOCK.CLOEXEC));
     _ = linux.close(peer2);
-    try testing.expectError(error.NoSessionBus, connectSession(null, null));
+    try testing.expectError(error.NoSessionBus, connectSession(null, null, 1000));
 }
