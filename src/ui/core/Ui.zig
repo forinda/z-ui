@@ -334,19 +334,47 @@ pub const Frame = struct {
     /// one described this frame (a tooltip describes the widget it's
     /// for). Nothing when the widget has no node.
     pub fn describeBy(f: *Frame, widget: Id, text: []const u8) error{OutOfMemory}!void {
+        const n = f.lastNode(widget) orelse return;
+        n.description = try f.arena.dupe(u8, text);
+    }
+
+    /// Points the node of `from`, the last one described this frame, at
+    /// the node of `to` by `relation` (a tooltip shown describes its
+    /// widget). Nothing when `from` has no node; `to`'s may come later in
+    /// the frame.
+    pub fn relate(f: *Frame, from: Id, relation: Semantics.Relation, to: Id) void {
+        const n = f.lastNode(from) orelse return;
+        switch (relation) {
+            inline else => |r| @field(n, @tagName(r)) = to,
+        }
+    }
+
+    /// The last node described this frame with `id`; null for none.
+    fn lastNode(f: *Frame, which: Id) ?*Semantics.Node {
+        if (which == .none) return null;
         var i = f.semantics.nodes.items.len;
         while (i > 0) {
             i -= 1;
             const n = &f.semantics.nodes.items[i];
-            if (n.id == widget) {
-                n.description = try f.arena.dupe(u8, text);
-                return;
-            }
+            if (n.id == which) return n;
         }
+        return null;
     }
 
     fn addNode(f: *Frame, d: Semantics.Description) error{OutOfMemory}!u32 {
-        var how: Semantics.State = .{ .disabled = d.disabled, .checked = d.checked, .multiline = d.multiline, .read_only = d.read_only, .expanded = d.expanded, .invalid = d.invalid };
+        var how: Semantics.State = .{
+            .disabled = d.disabled,
+            .checked = d.checked,
+            .checkable = d.checkable,
+            .selected = d.selected,
+            .multiline = d.multiline,
+            .read_only = d.read_only,
+            .expanded = d.expanded,
+            .expandable = d.expandable,
+            .has_popup = d.has_popup,
+            .busy = d.busy,
+            .invalid = d.invalid,
+        };
         if (f.clip()) |c| how.clipped = !overlaps(c, d.bounds);
         if (f.input) |in| if (d.id != .none) {
             const i = in.interaction(d.id);
@@ -1691,6 +1719,28 @@ test "described widgets get their state from input routing, nested under open no
     try testing.expectEqual(Semantics.State{ .hovered = true, .pressed = true }, n[1].state);
     try testing.expectEqual(Semantics.State{ .disabled = true }, n[2].state);
     try testing.expectEqual(0, n[2].parent.?);
+}
+
+test "described states and relations reach the node; relate adds one later" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 0, .y = 0, .w = 10, .h = 10 };
+    var f = try ui.begin(100, 100, 1);
+    const tab = widgetId(&f, 0);
+    const panel = widgetId(&f, 1);
+    try f.describe(.{ .id = tab, .role = .tab, .bounds = rect, .selected = true, .controls = panel });
+    try f.describe(.{ .id = widgetId(&f, 2), .role = .menuitem, .bounds = rect, .checkable = true, .has_popup = true, .expandable = true, .busy = true });
+    try f.beginNode(.{ .id = panel, .role = .tab_panel, .bounds = rect, .labelled_by = tab });
+    f.endNode();
+    f.relate(tab, .described_by, panel);
+    f.relate(widgetId(&f, 9), .controls, tab); // no such node: nothing
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(Semantics.State{ .selected = true }, n[0].state);
+    try testing.expectEqual(panel, n[0].controls);
+    try testing.expectEqual(panel, n[0].described_by);
+    try testing.expectEqual(Semantics.State{ .checkable = true, .has_popup = true, .expandable = true, .busy = true }, n[1].state);
+    try testing.expectEqual(tab, n[2].labelled_by);
+    try testing.expectEqual(Id.none, n[2].controls);
 }
 
 test "run keeps the last built frame's semantic tree" {
