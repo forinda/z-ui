@@ -122,6 +122,9 @@ pub const Document = struct {
     /// `sink`, anything with `add(DrawList.Command) !void` (a
     /// `DrawList` through a small adapter, or a frame). The commands
     /// borrow the document's memory: keep it until they're rendered.
+    /// They open at most `max_groups` (8) groups and `max_groups + 1`
+    /// clips at once (the renderer allows 16 and 64, the caller's own
+    /// included): call it with no more than 8 groups open.
     pub fn draw(d: *const Document, rect: DrawList.Rect, sink: anytype) !void {
         const v = d.transformFor(rect);
         try sink.add(.{ .push_clip = rect });
@@ -284,13 +287,15 @@ fn sheet(a: Allocator, text: []const u8) Allocator.Error![]const Rule {
     while (i < s.len and rules.items.len < max_rules) {
         while (i < s.len and std.ascii.isWhitespace(s[i])) i += 1;
         if (i >= s.len) break;
-        const open = std.mem.indexOfScalarPos(u8, s, i, '{') orelse break;
+        // An at-rule: to its semicolon, or past its block; its prelude
+        // scanned once.
+        const at_end = if (s[i] == '@') std.mem.indexOfAnyPos(u8, s, i, ";{") orelse break else null;
+        if (at_end) |e| if (s[e] == ';') {
+            i = e + 1;
+            continue;
+        };
+        const open = at_end orelse std.mem.indexOfScalarPos(u8, s, i, '{') orelse break;
         if (s[i] == '@') {
-            // An at-rule: to its semicolon, or past its block.
-            if (std.mem.indexOfScalar(u8, s[i..open], ';')) |semi| {
-                i += semi + 1;
-                continue;
-            }
             var depth: usize = 0;
             var j = open;
             while (j < s.len) : (j += 1) switch (s[j]) {
@@ -398,8 +403,9 @@ const Own = struct {
     stop_opacity: f32 = 1,
 };
 
-/// Most groups (opacity, clip paths) nested in the draw list.
-const max_groups = 8;
+/// Most groups (opacity, clip paths) nested in the draw list: half the
+/// renderer's 16, the rest left to the caller (`Document.draw`).
+pub const max_groups = 8;
 /// Most `use` elements drawing inside each other.
 const max_uses = 8;
 
@@ -702,7 +708,7 @@ const Walker = struct {
         const vh = w.vb.h;
         const Shape = enum { path, rect, circle, ellipse, line, polyline, polygon };
         switch (std.meta.stringToEnum(Shape, name) orelse return &.{}) {
-            .path => try pathData(&b, n.attr("d") orelse ""),
+            .path => try pathData(&b, n.attr("d") orelse "", w.opts.max_segments -| w.segments),
             .rect => {
                 const x = w.num(n, "x", vw);
                 const y = w.num(n, "y", vh);
@@ -748,6 +754,7 @@ const Walker = struct {
                 var first = true;
                 while (sc.number()) |px| {
                     const py = sc.number() orelse break;
+                    if (w.segments + b.segments.items.len >= w.opts.max_segments) return error.TooLarge;
                     if (first) try b.moveTo(.{ .x = px, .y = py }) else try b.lineTo(.{ .x = px, .y = py });
                     first = false;
                 }
@@ -1191,6 +1198,9 @@ fn paintOf(s: []const u8) ?Paint {
     if (std.mem.startsWith(u8, t, "url(")) {
         const id = urlId(t) orelse return null;
         const rest = trim(t[(std.mem.indexOfScalar(u8, t, ')') orelse return null) + 1 ..]);
+        // A fallback is a plain paint: another url() isn't one, rejected
+        // before it's read (so a chain of them can't recurse).
+        if (std.mem.startsWith(u8, rest, "url(")) return null;
         const fallback: Paint.Fallback = if (rest.len == 0) .none else switch (paintOf(rest) orelse return null) {
             .none => .none,
             .current => .current,
@@ -1463,13 +1473,16 @@ fn transformOf(s: []const u8) Transform {
 
 /// Path data (`d`) into `b`. A mistake ends the path there, keeping
 /// what came before (SVG's error handling).
-fn pathData(b: *path.Builder, d: []const u8) Allocator.Error!void {
+/// Path data into `b`; past `limit` segments (checked per command, so
+/// before an outline is built whole), `TooLarge`.
+fn pathData(b: *path.Builder, d: []const u8, limit: usize) Error!void {
     var sc: Scan = .{ .s = d };
     var cmd: u8 = 0;
     // The last curve's control point, for S and T.
     var last: enum { other, cubic, quad } = .other;
     var ctrl: Point = .{ .x = 0, .y = 0 };
     while (!sc.done()) {
+        if (b.segments.items.len > limit) return error.TooLarge;
         const c = sc.s[sc.i];
         if (std.ascii.isAlphabetic(c)) {
             if (std.mem.indexOfScalar(u8, "MmLlHhVvCcSsQqTtAaZz", c) == null) return;
@@ -1646,7 +1659,7 @@ test "path data: every command, relative and absolute, implicit repeats, packed 
     const al = testing.allocator;
     var b: path.Builder = .init(al);
     defer b.deinit();
-    try pathData(&b, "M1 2L3,4h1v-1zm.5.5l1e1-2 3 4H0V0C1 1 2 2 3 3S5 5 6 6Q1 1 2 2T4 4A1 1 0 0110 10");
+    try pathData(&b, "M1 2L3,4h1v-1zm.5.5l1e1-2 3 4H0V0C1 1 2 2 3 3S5 5 6 6Q1 1 2 2T4 4A1 1 0 0110 10", std.math.maxInt(usize));
     const s = b.segments.items;
     try testing.expectEqual(path.Segment{ .move = .{ .x = 1, .y = 2 } }, s[0]);
     try testing.expectEqual(path.Segment{ .line = .{ .x = 3, .y = 4 } }, s[1]);
@@ -1668,10 +1681,10 @@ test "path data: every command, relative and absolute, implicit repeats, packed 
     try testing.expectEqual(path.Point{ .x = 10, .y = 10 }, s[s.len - 1].cubic.to);
     // An error stops the path there; what came before stays.
     b.segments.clearRetainingCapacity();
-    try pathData(&b, "M1 1L2 2L3 x L4 4");
+    try pathData(&b, "M1 1L2 2L3 x L4 4", std.math.maxInt(usize));
     try testing.expectEqual(2, b.segments.items.len);
     b.segments.clearRetainingCapacity();
-    try pathData(&b, "L1 1"); // must start with M
+    try pathData(&b, "L1 1", std.math.maxInt(usize)); // must start with M
     try testing.expectEqual(0, b.segments.items.len);
 }
 
@@ -2044,4 +2057,51 @@ test "every prefix and thousands of mutations: a document or an error, never a c
         try doc.draw(.{ .x = 0, .y = 0, .w = 16, .h = 16 }, ListSink{ .list = &list });
         try software.render(al, list.commands.items, &bmp, &ras, &cache);
     }
+}
+
+test "review of #369: a long fallback chain of url() paints is no paint, without recursing" {
+    const al = testing.allocator;
+    var fill: std.ArrayList(u8) = .empty;
+    defer fill.deinit(al);
+    for (0..200_000) |_| try fill.appendSlice(al, "url(#a) ");
+    try testing.expectEqual(null, paintOf(fill.items));
+    const ok = paintOf("url(#g) red").?;
+    try testing.expectEqualStrings("g", ok.url.id);
+    try testing.expectEqual(null, paintOf("url(#g) url(#h)"));
+}
+
+test "review of #369: an outline stops at the segment budget before it's built" {
+    const al = testing.allocator;
+    var points: std.ArrayList(u8) = .empty;
+    defer points.deinit(al);
+    var d: std.ArrayList(u8) = .empty;
+    defer d.deinit(al);
+    try d.appendSlice(al, "M0 0");
+    for (0..20_000) |_| {
+        try points.appendSlice(al, "1 1 ");
+        try d.appendSlice(al, "L1 1");
+    }
+    for ([_][]const u8{ "<polyline points='{s}'/>", "<path d='{s}'/>", "<clipPath id='c'><path d='{s}'/></clipPath><rect width='1' height='1' clip-path='url(#c)'/>" }, 0..) |shape, k| {
+        const body = if (k == 0) points.items else d.items;
+        const inner = try std.mem.replaceOwned(u8, al, shape, "{s}", body);
+        defer al.free(inner);
+        const src = try std.mem.concat(al, u8, &.{ "<svg viewBox='0 0 4 4'>", inner, "</svg>" });
+        defer al.free(src);
+        var counting = std.testing.FailingAllocator.init(al, .{});
+        try testing.expectError(error.TooLarge, parse(counting.allocator(), src, .{ .max_segments = 10 }));
+        // The source and the XML tree, not 20,000 segments.
+        try testing.expect(counting.allocated_bytes < 6 * src.len + (64 << 10));
+    }
+}
+
+test "review of #369: statement at-rules are skipped in one pass" {
+    const al = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(al);
+    try src.appendSlice(al, "<svg viewBox='0 0 1 1'><style>");
+    for (0..20_000) |_| try src.appendSlice(al, "@import url(x.css);");
+    try src.appendSlice(al, "@charset 'x';@media x{a{b:c}}rect{fill:#0f0}</style><rect width='1' height='1'/></svg>");
+    var doc = try parse(al, src.items, .{});
+    defer doc.deinit();
+    try testing.expectEqual(Color.hex(0x00ff00), doc.items[0].shape.paint.solid);
 }
