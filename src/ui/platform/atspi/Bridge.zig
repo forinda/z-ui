@@ -192,6 +192,15 @@ pub fn poll(b: *Bridge, view: View) error{OutOfMemory}!bool {
     };
     var handled: usize = 0;
     while (handled < max_messages) {
+        // A bus that isn't reading gets no more replies queued: the calls
+        // wait, unread, until it drains.
+        if (b.conn.wantsWrite()) {
+            b.conn.flush() catch |e| switch (e) {
+                error.Disconnected => return b.lose(e),
+                else => {},
+            };
+            if (b.conn.wantsWrite()) break;
+        }
         var m = (b.conn.next() catch |e| return b.lose(e)) orelse break;
         defer m.deinit(b.gpa);
         handled += 1;
@@ -1944,4 +1953,38 @@ test "review of #480: a node clipped out of view is visible but not showing" {
         var buf: [64]u8 = undefined;
         try testing.expectEqual(want, try showing(&h, view, try std.fmt.bufPrint(&buf, path_prefix ++ "{s}", .{p})));
     }
+}
+
+test "review of #480: a bus that stops reading gets no more replies queued than the socket takes" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const big = try testing.allocator.alloc(u8, 600_000);
+    defer testing.allocator.free(big);
+    @memset(big, 'a');
+    const nodes = [_]semantics.Node{.{ .id = @fromBackingInt(1), .role = .label, .label = big, .value = "", .state = .{}, .bounds = rect(0, 0, 1, 1), .parent = null, .depth = 0 }};
+    const view: View = .{ .nodes = &nodes };
+    var args: std.ArrayList(u8) = .empty;
+    defer args.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &args);
+    try w.string(accessible_iface);
+    try w.string("Name");
+    const calls = 8;
+    for (0..calls) |_| _ = try h.bus.call(.{ .path = path_prefix ++ "0000000000000001", .interface = properties_iface, .member = "Get" }, .{ .signature = "ss", .bytes = args.items });
+    // The bus reads nothing: the first reply fills the socket, and the
+    // bridge takes no more calls until it drains.
+    try testing.expect(try h.bridge.poll(view));
+    try testing.expect(h.bridge.conn.out.items.len < 2 * big.len);
+    // Every call is answered once the bus reads.
+    var got: usize = 0;
+    const deadline = nowMs() + 5000;
+    while (got < calls and nowMs() < deadline) {
+        _ = try h.bridge.poll(view);
+        while (try h.bus.next()) |m| {
+            var r = m;
+            r.deinit(testing.allocator);
+            got += 1;
+        }
+        if (try readable(h.bus.fd, 10)) try h.bus.receive();
+    }
+    try testing.expectEqual(calls, got);
 }
