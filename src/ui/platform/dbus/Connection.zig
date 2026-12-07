@@ -192,12 +192,11 @@ pub const NameFlags = packed struct(u32) {
 pub const RequestNameReply = enum(u32) { primary_owner = 1, in_queue = 2, exists = 3, already_owner = 4, _ };
 
 /// Connects to the session bus named by `env` (`DBUS_SESSION_BUS_ADDRESS`,
-/// else `$XDG_RUNTIME_DIR/bus`), authenticates and says Hello, waiting up
-/// to `default_timeout_ms`. Caller `deinit`s.
+/// each entry tried in turn, else `$XDG_RUNTIME_DIR/bus`), authenticates
+/// and says Hello, waiting up to `default_timeout_ms`. Caller `deinit`s.
 pub fn openSession(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) OpenError!Connection {
-    var buf: [address.max_len]u8 = undefined;
-    const name = try address.session(&buf, env.get("DBUS_SESSION_BUS_ADDRESS"), env.get("XDG_RUNTIME_DIR"));
-    return fromFd(gpa, try address.connect(name), default_timeout_ms);
+    const fd = try address.connectSession(env.get("DBUS_SESSION_BUS_ADDRESS"), env.get("XDG_RUNTIME_DIR"));
+    return fromFd(gpa, fd, default_timeout_ms);
 }
 
 /// Takes `fd`, a blocking stream socket connected to a bus: authenticates
