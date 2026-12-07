@@ -6,7 +6,9 @@
 //! and a status bar.
 //!
 //!     const sides = try zui.widgets.split(f, @src(), rect, .row, &app.sidebar, .{ .min_a = 120 });
-//!     const files = try zui.widgets.panel(f, sides[0], .{ .title = "Files" });
+//!     const files = try zui.widgets.beginPanel(f, sides[0], .{ .title = "Files" });
+//!     // ... the widgets in it: its children in the semantic tree
+//!     zui.widgets.endPanel(f);
 //!     try zui.widgets.statusBar(f, bar, &.{ "main", "UTF-8" }, &.{"Ln 12, Col 4"});
 //!
 //! A split's divider is a focusable window splitter (WAI-ARIA): dragged
@@ -26,6 +28,8 @@ const Interaction = @import("../core/input.zig").Interaction;
 const measure = @import("../text/measure.zig");
 const label = @import("label.zig");
 const common = @import("common.zig");
+const Id = @import("../core/id.zig").Id;
+const semantics = @import("../core/semantics.zig");
 
 /// How a split is built.
 pub const SplitOptions = struct {
@@ -125,14 +129,35 @@ fn place(a: f32, total: f32) f32 {
 
 /// How a panel is built.
 pub const PanelOptions = struct {
-    /// Shown at the top; empty for none.
+    /// Shown at the top; empty for none. Its name in the semantic tree.
     title: []const u8 = "",
+    /// Its node's id, for relations to it (a tab controls its panel:
+    /// `TabsOptions.panel`); `.none` for none.
+    id: Id = .none,
+    /// What it is in the semantic tree: a `group`, or the `tab_panel` a
+    /// tab strip shows, or a `toolbar`.
+    role: semantics.Role = .group,
 };
 
 /// A panel: the theme's surface with a border and, with a title, a
-/// header. Returns the rect for its content, inside its padding.
+/// header. Returns the rect for its content, inside its padding. Its
+/// node holds nothing: `beginPanel` for one that holds its widgets.
 pub fn panel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!Rect {
-    try f.describe(.{ .role = .group, .label = opts.title, .bounds = rect });
+    const inner = try beginPanel(f, rect, opts);
+    endPanel(f);
+    return inner;
+}
+
+/// Ends the panel `beginPanel` started: the widgets built since are its
+/// children in the semantic tree.
+pub fn endPanel(f: *Ui.Frame) void {
+    f.endNode();
+}
+
+/// Like `panel`, and the widgets built until `endPanel` are its children
+/// in the semantic tree (a screen reader reads them as its).
+pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!Rect {
+    try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     try f.add(.{ .rect = .{ .rect = rect, .color = c.surface, .radius = .all(radius) } });
@@ -298,6 +323,30 @@ test "a panel draws its surface and title, and gives the room below the title" {
     const plain = try panel(&f, area, .{});
     const pad = f.theme.spacing.md;
     try testing.expectEqual(Rect{ .x = pad, .y = pad, .w = 200 - 2 * pad, .h = 100 - 2 * pad }, plain);
+}
+
+test "#465: a panel begun holds what is built until it ends; a tab panel is labelled" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    const id = f.id(@src(), 0);
+    const inner = try beginPanel(&f, area, .{ .title = "Controls", .id = id, .role = .tab_panel });
+    try label.label(&f, inner, "inside", .{});
+    endPanel(&f);
+    try label.label(&f, inner, "after", .{});
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(3, n.len);
+    try testing.expectEqual(.tab_panel, n[0].role);
+    try testing.expectEqual(id, n[0].id);
+    try testing.expectEqualStrings("Controls", n[0].label);
+    try testing.expectEqual(0, n[1].parent.?);
+    try testing.expectEqual(null, n[2].parent);
+    // `panel` is the same panel, holding nothing.
+    f = try t.frame(200, 100, 1);
+    try testing.expectEqual(inner, try panel(&f, area, .{ .title = "Controls" }));
+    try label.label(&f, inner, "after", .{});
+    try testing.expectEqual(null, f.semantics.nodes.items[1].parent);
 }
 
 test "a status bar puts its items at the start and the end, in small muted text" {
