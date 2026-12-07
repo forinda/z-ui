@@ -491,6 +491,12 @@ fn callUntil(c: *Connection, method: Method, body: Body, deadline: i64) Error!Re
                 c.keep(r);
                 continue;
             }
+            // Checked as the answer is taken: one read, or got to, past the
+            // deadline came too late (it stays for `next`).
+            if (nowMs() >= deadline) {
+                c.keep(r);
+                return error.Timeout;
+            }
             if (h.kind == .method_return) return r;
             c.keepError(r.message);
             r.deinit(c.gpa);
@@ -499,8 +505,6 @@ fn callUntil(c: *Connection, method: Method, body: Body, deadline: i64) Error!Re
         const left = deadline - nowMs();
         if (left <= 0) return error.Timeout;
         try c.pollOnce(@intCast(@min(left, std.math.maxInt(i32))));
-        // A reply read past the deadline came too late (it stays for `next`).
-        if (nowMs() >= deadline) return error.Timeout;
     }
 }
 
