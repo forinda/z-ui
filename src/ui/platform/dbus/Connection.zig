@@ -649,7 +649,9 @@ fn keepError(c: *Connection, m: wire.Message) void {
     c.error_text_len = @intCast(n);
 }
 
-/// Waits up to `timeout_ms` for the socket, then reads and writes what it can.
+/// Waits up to `timeout_ms` for the socket, then reads and writes what it
+/// can. A hang-up shows in `nextFromStream` once what came before it is
+/// taken.
 fn pollOnce(c: *Connection, timeout_ms: i32) Error!void {
     if (c.hung_up) return error.Disconnected;
     var fds = [_]linux.pollfd{.{
@@ -663,8 +665,13 @@ fn pollOnce(c: *Connection, timeout_ms: i32) Error!void {
         .INTR => return,
         else => |e| return unexpected(e),
     }
-    if (fds[0].revents & linux.POLL.OUT != 0) try c.flush();
-    if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0) try c.receive();
+    // Read first: a bus that answered and hung up fails the write, and
+    // what it sent before must still be read. A hang-up isn't returned
+    // here: messages already read come first, then `next` says it.
+    if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0)
+        c.receive() catch |e| if (e != error.Disconnected) return e;
+    if (fds[0].revents & linux.POLL.OUT != 0 and !c.hung_up)
+        c.flush() catch |e| if (e != error.Disconnected) return e;
 }
 
 fn busStringCall(c: *Connection, member: []const u8, arg: []const u8, timeout_ms: u32) Error!void {
@@ -1401,6 +1408,46 @@ test "review of #477: a flush that fails partway sends each message once" {
     try testing.expectEqualStrings("2,3,4,5,6,7,", try firstString(m.message));
     // Queued, so it went out: not an error.
     try testing.expectEqual(6, try y);
+}
+
+/// Reads one call and, on the test's go, answers it and hangs up without
+/// reading the rest.
+fn replyAndCloseScript(f: *Fake, bus: *Connection) !void {
+    var m = try waitMessage(bus);
+    defer m.deinit(bus.gpa);
+    f.waitForGo();
+    try bus.reply(m.message, .{});
+    // Closed, not shut down: what it didn't read is freed, so the
+    // client's socket polls writable and its write fails.
+    closeFd(bus.fd);
+    bus.fd = -1;
+    f.done.store(true, .release);
+}
+
+test "review of #477: a reply the bus sent before hanging up is read, with output still queued" {
+    const gpa = testing.allocator;
+    var f: Fake = .{ .script = replyAndCloseScript };
+    try f.start();
+    defer f.join();
+    var c = try f.open();
+    defer c.deinit();
+    const small: i32 = 4096;
+    try testing.expectEqual(0, linux.setsockopt(c.fd, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(i32)));
+    const serial = try c.call(.{ .path = "/a", .member = "Ask" }, .{});
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const n = 256 << 10;
+    std.mem.writeInt(u32, try out.addManyAsArray(gpa, 4), n, .little);
+    try out.appendNTimes(gpa, 'z', n);
+    _ = try c.call(.{ .path = "/big", .member = "Take" }, .{ .signature = "ay", .bytes = out.items });
+    try testing.expect(c.wantsWrite());
+    f.go.store(true, .release);
+    f.waitForDone();
+
+    var m = try nextWait(&c);
+    defer m.deinit(gpa);
+    try testing.expectEqual(serial, m.message.header.fields.reply_serial.?);
+    try testing.expectError(error.Disconnected, nextWait(&c));
 }
 
 fn garbageScript(_: *Fake, bus: *Connection) !void {
