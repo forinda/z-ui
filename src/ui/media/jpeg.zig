@@ -931,27 +931,6 @@ test "files from another encoder decode as its decoder shows them" {
     try expectNear("g420", 0.3, 2);
 }
 
-/// An Exif APP1 segment saying `orientation`, in either byte order.
-fn exif(buf: []u8, orientation: u16, big: bool) []const u8 {
-    const tiff_len = 8 + 2 + 12 + 4;
-    const len = 2 + 6 + tiff_len;
-    var w: std.Io.Writer = .fixed(buf);
-    const e: std.builtin.Endian = if (big) .big else .little;
-    w.writeAll(&.{ 0xff, 0xe1 }) catch unreachable;
-    w.writeInt(u16, len, .big) catch unreachable;
-    w.writeAll("Exif\x00\x00") catch unreachable;
-    w.writeAll(if (big) "MM\x00\x2a" else "II\x2a\x00") catch unreachable;
-    w.writeInt(u32, 8, e) catch unreachable;
-    w.writeInt(u16, 1, e) catch unreachable;
-    w.writeInt(u16, 0x0112, e) catch unreachable;
-    w.writeInt(u16, 3, e) catch unreachable;
-    w.writeInt(u32, 1, e) catch unreachable;
-    w.writeInt(u16, orientation, e) catch unreachable;
-    w.writeInt(u16, 0, e) catch unreachable;
-    w.writeInt(u32, 0, e) catch unreachable;
-    return w.buffered();
-}
-
 test "Exif orientation: the picture turned or mirrored to how it was taken" {
     // 24×16 stored: blocks of gray 0, 1, 2 over 3, 4, 5 (times 40).
     var c: [6 * 64]i16 = @splat(0);
@@ -969,7 +948,7 @@ test "Exif orientation: the picture turned or mirrored to how it was taken" {
     };
     var buf: [64]u8 = undefined;
     for (1..9) |o| for ([_]bool{ false, true }) |big| {
-        const bytes = try enc.encode(testing.allocator, .{ .width = 24, .height = 16, .comps = &.{.{ .id = 1 }}, .qt = &.{@splat(1)}, .coefs = &.{&c}, .prefix = exif(&buf, @intCast(o), big) });
+        const bytes = try enc.encode(testing.allocator, .{ .width = 24, .height = 16, .comps = &.{.{ .id = 1 }}, .qt = &.{@splat(1)}, .coefs = &.{&c}, .prefix = enc.exif(&buf, @intCast(o), big) });
         defer testing.allocator.free(bytes);
         const img = try decode(testing.allocator, bytes, .{});
         defer img.deinit(testing.allocator);
@@ -1107,7 +1086,7 @@ test "out of memory anywhere is an error, nothing leaked or freed twice" {
     for (0..6) |b| c[b * 64] = @intCast(b * 100);
     c[1] = 5;
     var buf: [64]u8 = undefined;
-    const bytes = try enc.encode(testing.allocator, .{ .width = 24, .height = 16, .comps = &.{.{ .id = 1 }}, .qt = &.{@splat(1)}, .coefs = &.{&c}, .prefix = exif(&buf, 6, false), .scans = enc.simpleProgression(1) });
+    const bytes = try enc.encode(testing.allocator, .{ .width = 24, .height = 16, .comps = &.{.{ .id = 1 }}, .qt = &.{@splat(1)}, .coefs = &.{&c}, .prefix = enc.exif(&buf, 6, false), .scans = enc.simpleProgression(1) });
     defer testing.allocator.free(bytes);
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn one(al: std.mem.Allocator, b: []const u8) !void {

@@ -363,3 +363,24 @@ pub fn simpleProgression(ncomps: usize) []const Scan {
         .{ .comps = &.{0}, .ss = 1, .se = 63, .ah = 1, .al = 0 },
     };
 }
+
+/// An Exif APP1 segment saying `orientation`, in either byte order.
+pub fn exif(buf: []u8, orientation: u16, big: bool) []const u8 {
+    const tiff_len = 8 + 2 + 12 + 4;
+    const len = 2 + 6 + tiff_len;
+    var w: std.Io.Writer = .fixed(buf);
+    const e: std.builtin.Endian = if (big) .big else .little;
+    w.writeAll(&.{ 0xff, 0xe1 }) catch unreachable;
+    w.writeInt(u16, len, .big) catch unreachable;
+    w.writeAll("Exif\x00\x00") catch unreachable;
+    w.writeAll(if (big) "MM\x00\x2a" else "II\x2a\x00") catch unreachable;
+    w.writeInt(u32, 8, e) catch unreachable;
+    w.writeInt(u16, 1, e) catch unreachable;
+    w.writeInt(u16, 0x0112, e) catch unreachable;
+    w.writeInt(u16, 3, e) catch unreachable;
+    w.writeInt(u32, 1, e) catch unreachable;
+    w.writeInt(u16, orientation, e) catch unreachable;
+    w.writeInt(u16, 0, e) catch unreachable;
+    w.writeInt(u32, 0, e) catch unreachable;
+    return w.buffered();
+}

@@ -25,8 +25,9 @@ pub const Space = union(enum) {
     gray,
     rgb,
     cmyk,
-    /// CIE L*a*b* with its white point (X, Y, Z).
-    lab: [3]f32,
+    /// CIE L*a*b*: its white point (X, Y, Z) and the a* and b* ranges
+    /// (amin, amax, bmin, bmax).
+    lab: Lab,
     /// Colors 0 to `hival` from a palette of `base` colors.
     indexed: struct { base: *const Space, hival: u8, lookup: []const u8 },
     /// Separation (one ink) or DeviceN (`n` inks): tints through
@@ -64,7 +65,7 @@ pub const Space = union(enum) {
             .gray => rgbColor(v[0], v[0], v[0]),
             .rgb => rgbColor(v[0], v[1], v[2]),
             .cmyk => rgbColor((1 - v[0]) * (1 - v[3]), (1 - v[1]) * (1 - v[3]), (1 - v[2]) * (1 - v[3])),
-            .lab => |w| lab(w, v[0], v[1], v[2]),
+            .lab => |l| lab(l.white, v[0], v[1], v[2]),
             .indexed => |ix| {
                 const i: usize = @intFromFloat(std.math.clamp(@round(finite(v[0])), 0, @as(f32, @floatFromInt(ix.hival))));
                 const n = ix.base.components();
@@ -74,10 +75,11 @@ pub const Space = union(enum) {
                     b[k] = if (at < ix.lookup.len) @as(f32, @floatFromInt(ix.lookup[at])) / 255 else 0;
                 }
                 if (ix.base.* == .lab) {
-                    // Lab palettes hold L 0-100 and a, b -128-127 as bytes.
+                    // Lab palettes hold L 0-100 and a, b over their ranges as bytes.
+                    const r = ix.base.lab.range;
                     b[0] *= 100;
-                    b[1] = b[1] * 255 - 128;
-                    b[2] = b[2] * 255 - 128;
+                    b[1] = r[0] + b[1] * (r[1] - r[0]);
+                    b[2] = r[2] + b[2] * (r[3] - r[2]);
                 }
                 return ix.base.color(b[0..n]);
             },
@@ -89,6 +91,12 @@ pub const Space = union(enum) {
             .pattern => |b| if (b) |x| x.color(c) else rgbColor(0, 0, 0),
         };
     }
+};
+
+/// A Lab space's white point and a*, b* ranges.
+pub const Lab = struct {
+    white: [3]f32 = .{ 0.9505, 1, 1.089 },
+    range: [4]f32 = .{ -100, 100, -100, 100 },
 };
 
 fn finite(x: f32) f32 {
@@ -163,14 +171,19 @@ fn parseDepth(file: *File, a: std.mem.Allocator, o_in: syntax.Object, resources:
         return .{ .pattern = null };
     }
     if (eql(name, &.{"Lab"})) {
-        var w: [3]f32 = .{ 0.9505, 1, 1.089 };
+        var l: Lab = .{};
         if (args.len > 0) if (try file.dictOf(args[0])) |d| {
             const wp = try file.resolve(d.get("WhitePoint") orelse .null);
-            if (wp == .array and wp.array.len == 3) for (&w, wp.array) |*x, e| {
+            if (wp == .array and wp.array.len == 3) for (&l.white, wp.array) |*x, e| {
                 x.* = @floatCast((try file.resolve(e)).number() orelse 1);
             };
+            const rg = try file.resolve(d.get("Range") orelse .null);
+            if (rg == .array and rg.array.len == 4) for (&l.range, rg.array) |*x, e| {
+                const v = (try file.resolve(e)).number() orelse continue;
+                if (std.math.isFinite(v) and @abs(v) < 1e6) x.* = @floatCast(v);
+            };
         };
-        return .{ .lab = w };
+        return .{ .lab = l };
     }
     if (eql(name, &.{"ICCBased"})) {
         if (args.len == 0) return null;
@@ -278,4 +291,14 @@ test "named spaces from resources; a space that names itself is cut off" {
     const res: syntax.Dict = .{ .keys = &.{"ColorSpace"}, .values = &.{.{ .ref = .{ .num = 2, .gen = 0 } }} };
     try testing.expectEqual(4, (try spaceOf(file, "/CS1", res)).?.components());
     try testing.expectEqual(null, try spaceOf(file, "/CS0", res));
+}
+
+test "review of #369: an Indexed Lab palette spans the Lab space's Range" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const file = try testFile(&arena, &.{"<< >>"});
+    const ranged = "<< /WhitePoint [0.9505 1 1.089] /Range [-50 50 -25 25] >>";
+    const idx = (try spaceOf(file, "[/Indexed [/Lab " ++ ranged ++ "] 0 <ffff80>]", null)).?;
+    const lab_space = (try spaceOf(file, "[/Lab " ++ ranged ++ "]", null)).?;
+    try testing.expectEqual(lab_space.color(&.{ 100, 50, -25 + 128.0 / 255.0 * 50 }), idx.color(&.{0}));
 }

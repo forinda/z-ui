@@ -72,7 +72,8 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     if (space == .pattern) return null;
     const n = space.components();
     const row = (@as(u64, w) * n * bpc + 7) / 8;
-    const decoded = file.decode(a, s, @intCast(row * h + 64)) catch |e| switch (e) {
+    // A PNG predictor adds a tag byte to each row.
+    const decoded = file.decode(a, s, @intCast((row + 1) * h + 64)) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -81,13 +82,24 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     var pixels: []u32 = undefined;
     if (decoded.image) |img| {
         if (!std.mem.eql(u8, img.name, "DCTDecode")) return null;
-        const j = jpeg.decode(a, decoded.data, .{ .max_pixels = @min(opts.max_pixels, file.page_left / 4) }) catch |e| switch (e) {
+        // Placed as stored: Exif orientation isn't part of PDF's image model.
+        const j = jpeg.decode(a, decoded.data, .{ .max_pixels = @min(opts.max_pixels, file.page_left / 4), .orient = false }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
         file.page_left -|= j.pixels.len * 4;
         if (j.width != w or j.height != h) return .{ .width = j.width, .height = j.height, .pixels = j.pixels };
         pixels = j.pixels;
+        if (n == 1) {
+            // Gray: through the Decode array (the decoder's gray is in
+            // each channel).
+            const dec = (try decodeArray(file, d, 1, space, 255))[0];
+            if (dec[0] != 0 or dec[1] != 1) for (pixels) |*p| {
+                const v = dec[0] + @as(f32, @floatFromInt(p.* & 0xff)) / 255 * (dec[1] - dec[0]);
+                const g: u32 = byteOf(v);
+                p.* = 0xff000000 | g << 16 | g << 8 | g;
+            };
+        }
         if (alpha_only) for (pixels) |*p| {
             p.* &= 0xff;
         };
@@ -131,17 +143,28 @@ fn read(data: []const u8, at: u64, bits: u8) u32 {
     return (data[@intCast(i)] >> shift) & ((@as(u32, 1) << @intCast(bits)) - 1);
 }
 
-fn samples(file: *File, d: Dict, data: []const u8, w: u32, h: u32, n: usize, bpc: u8, space: colorspace.Space, stencil: bool, fill: Color, alpha_only: bool, pixels: []u32) File.Error!void {
-    const maxv: f32 = @floatFromInt((@as(u32, 1) << @intCast(bpc)) - 1);
-    // The Decode array: each component's [min, max].
-    var dec: [colorspace.max_components][2]f32 = undefined;
-    for (0..n) |k| dec[k] = if (space == .indexed) .{ 0, maxv } else .{ 0, 1 };
+/// The Decode array: each component's [min, max], by default the
+/// space's own (indices 0 to `maxv`, Lab's L* 0–100 and a*, b* ranges,
+/// else 0–1).
+fn decodeArray(file: *File, d: Dict, n: usize, space: colorspace.Space, maxv: f32) File.Error![colorspace.max_components][2]f32 {
+    var dec: [colorspace.max_components][2]f32 = @splat(.{ 0, 1 });
+    switch (space) {
+        .indexed => dec[0] = .{ 0, maxv },
+        .lab => |l| dec[0..3].* = .{ .{ 0, 100 }, .{ l.range[0], l.range[1] }, .{ l.range[2], l.range[3] } },
+        else => {},
+    }
     const arr = try file.resolve(d.get("Decode") orelse .null);
     if (arr == .array and arr.array.len >= 2 * n) for (0..n) |k| {
         for (0..2) |j| if ((try file.resolve(arr.array[2 * k + j])).number()) |v| if (std.math.isFinite(v)) {
             dec[k][j] = @floatCast(v);
         };
     };
+    return dec;
+}
+
+fn samples(file: *File, d: Dict, data: []const u8, w: u32, h: u32, n: usize, bpc: u8, space: colorspace.Space, stencil: bool, fill: Color, alpha_only: bool, pixels: []u32) File.Error!void {
+    const maxv: f32 = @floatFromInt((@as(u32, 1) << @intCast(bpc)) - 1);
+    const dec = try decodeArray(file, d, n, space, maxv);
     // One component of at most 8 bits: a table of every value's pixel.
     var table: ?[256]u32 = null;
     if (n == 1 and bpc <= 8) {
@@ -346,4 +369,62 @@ test "review of #369: pixels are held to the page's budget before they're alloca
     const img = (try decode(&file, page.allocator(), raw, null, red, .{})).?;
     try testing.expectEqual(100 * 100, img.pixels.len);
     try testing.expectEqual((1 << 20) - 100 * 100 * 4, file.page_left); // charged as allocated
+}
+
+const test_jpeg = @import("../test_jpeg.zig");
+
+/// A gray 24×16 JPEG: blocks of gray 0, 40, 80 over 120, 160, 200;
+/// `prefix` put after SOI.
+fn grayJpeg(prefix: []const u8) ![]u8 {
+    var c: [6 * 64]i16 = @splat(0);
+    for (0..6) |b| c[b * 64] = 8 * (@as(i16, @intCast(b)) * 40 - 128);
+    return test_jpeg.encode(testing.allocator, .{ .width = 24, .height = 16, .comps = &.{.{ .id = 1 }}, .qt = &.{@splat(1)}, .coefs = &.{&c}, .prefix = prefix });
+}
+
+test "review of #369: a JPEG is placed as stored; its Exif orientation isn't PDF's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [64]u8 = undefined;
+    const bytes = try grayJpeg(test_jpeg.exif(&buf, 6, false));
+    defer testing.allocator.free(bytes);
+    const img = (try testImage(&arena, &.{try imageStream(a, "/Width 24 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode", bytes)}, red)).?;
+    try testing.expectEqual(24, img.width);
+    try testing.expectEqual(0xff000000, img.pixels[0]); // block 0, top left
+}
+
+test "review of #369: a gray JPEG takes its Decode array" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try grayJpeg("");
+    defer testing.allocator.free(bytes);
+    const img = (try testImage(&arena, &.{try imageStream(a, "/Width 24 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Decode [1 0]", bytes)}, red)).?;
+    try testing.expectEqual(0xffffffff, img.pixels[0]); // black, inverted
+    try testing.expectEqual(0xff373737, img.pixels[16 * 24 - 1]); // 200 inverted
+}
+
+test "review of #369: a Lab image's samples span its Range by default" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const img = (try testImage(&arena, &.{try imageStream(a, "/Width 1 /Height 1 /ColorSpace [/Lab << /WhitePoint [0.9505 1 1.089] /Range [0 100 0 100] >>] /BitsPerComponent 8", "\xff\x00\x00")}, red)).?;
+    try testing.expectEqual(0xffffffff, img.pixels[0]); // L 100, a 0, b 0: white
+}
+
+test "review of #369: a PNG predictor's row tags fit in what an image may inflate to" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 1×100 gray, each row a None tag and its sample, in a stored zlib block.
+    var raw: [200]u8 = undefined;
+    for (0..100) |y| raw[2 * y ..][0..2].* = .{ 0, 0xff };
+    var z: std.ArrayList(u8) = .empty;
+    try z.appendSlice(a, &.{ 0x78, 0x01, 1, 200, 0, 55, 255 });
+    try z.appendSlice(a, &raw);
+    var adler: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler, std.hash.Adler32.hash(&raw), .big);
+    try z.appendSlice(a, &adler);
+    const img = (try testImage(&arena, &.{try imageStream(a, "/Width 1 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns 1 >>", z.items)}, red)).?;
+    try testing.expectEqual(0xffffffff, img.pixels[99]);
 }
