@@ -190,12 +190,15 @@ test {
     _ = @import("platform/wayland/files.zig");
     _ = @import("platform/wayland/xcursor.zig");
     _ = @import("platform/wayland/dead_keys.zig");
+    _ = @import("platform/dbus/wire.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
         _ = @import("debug/mcp_test.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/Window.zig");
+        _ = @import("platform/dbus/address.zig");
+        _ = @import("platform/dbus/auth.zig");
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
