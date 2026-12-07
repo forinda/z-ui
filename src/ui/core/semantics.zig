@@ -18,9 +18,10 @@
 //! Roles follow WAI-ARIA's (https://www.w3.org/TR/wai-aria-1.2/#role_definitions),
 //! the vocabulary every platform accessibility API maps from.
 // ponytail: screen readers read the tree over AT-SPI (platform/atspi),
-// asking for it; its changes aren't events yet (#466), so they don't hear
-// what changes. No actions or relations, no selected state (#465). Every
-// new widget must describe itself.
+// and hear its changes from a diff of each frame's tree against the last
+// (atspi/events.zig: by path, nothing core-side yet; UIA and
+// NSAccessibility will want it here, #466). No actions or relations, no
+// selected state (#465). Every new widget must describe itself.
 
 const std = @import("std");
 const Id = @import("id.zig").Id;
