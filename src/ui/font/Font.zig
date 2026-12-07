@@ -205,22 +205,27 @@ pub fn glyphIndex(f: *const Font, cp: u21) u16 {
 }
 
 /// Glyph for a byte code through the font's symbol cmap subtable (3,0),
-/// as the code or 0xF000 + code, else its Macintosh one (1,0); 0 when
-/// neither has it. PDF's symbolic TrueType fonts are read this way.
+/// as 0xF000, 0xF100 or 0xF200 + code or the code itself, else its
+/// Macintosh one (1,0); 0 when neither has it. PDF's symbolic TrueType
+/// fonts are read this way.
 pub fn symbolGlyph(f: *const Font, code: u8) u16 {
     const cmap = f.tables.cmap orelse return 0;
     for ([_][2]u16{ .{ 3, 0 }, .{ 1, 0 } }) |want| {
         const sub = subtable(cmap, want) orelse continue;
-        const codes: []const u21 = if (want[0] == 3) &.{ 0xf000 + @as(u21, code), code } else &.{code};
+        const codes: []const u21 = if (want[0] == 3) &.{ 0xf000 + @as(u21, code), 0xf100 + @as(u21, code), 0xf200 + @as(u21, code), code } else &.{code};
         for (codes) |cp| {
             const g: u32 = switch (be(u16, sub, 0) orelse continue) {
                 0 => if (be(u16, sub, 2)) |len| if (len >= 262 and len <= sub.len and cp < 256) sub[6 + cp] else 0 else 0,
                 4 => if (validFormat4(sub)) |t| format4Lookup(t, cp) else 0,
                 6 => format6: {
-                    const first = be(u16, sub, 6) orelse break :format6 0;
-                    const count = be(u16, sub, 8) orelse break :format6 0;
-                    if (cp < first or cp - first >= count) break :format6 0;
-                    break :format6 be(u16, sub, 10 + 2 * @as(usize, cp - first)) orelse 0;
+                    // Within its own length, which must hold its glyphs.
+                    const len = be(u16, sub, 2) orelse break :format6 0;
+                    if (len > sub.len) break :format6 0;
+                    const own = sub[0..len];
+                    const first = be(u16, own, 6) orelse break :format6 0;
+                    const count = be(u16, own, 8) orelse break :format6 0;
+                    if (10 + 2 * @as(usize, count) > len or cp < first or cp - first >= count) break :format6 0;
+                    break :format6 be(u16, own, 10 + 2 * @as(usize, cp - first)) orelse 0;
                 },
                 else => 0,
             };
@@ -920,4 +925,30 @@ test "glyf without loca: CFF outlines are used, for the box too" {
     try testing.expect(f.hasOutlines());
     try testing.expectEqualStrings("M0,0 L100,0 Q100,49.25,100,100 L0,100 Z", try outlineText(&f, 1));
     try testing.expect(f.glyphBox(1) != null);
+}
+
+/// A cmap table with one (3,0) subtable, for symbolGlyph tests.
+fn symbolCmap(comptime sub: []const u8) []const u8 {
+    return &[_]u8{ 0, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0, 12 } ++ sub;
+}
+
+test "review of #369: a format 6 subtable is read within its own length" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var f = try parse(try t.build(false));
+    // Length 10: no room for its one glyph; the 4 after it is another table's.
+    f.tables.cmap = symbolCmap(&.{ 0, 6, 0, 10, 0, 0, 0, 0x41, 0, 1, 0, 3 });
+    try testing.expectEqual(0, f.symbolGlyph('A'));
+    f.tables.cmap = symbolCmap(&.{ 0, 6, 0, 12, 0, 0, 0, 0x41, 0, 1, 0, 3 });
+    try testing.expectEqual(3, f.symbolGlyph('A'));
+}
+
+test "review of #369: symbol fonts are read at 0xF100 and 0xF200 too" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var f = try parse(try t.build(false));
+    f.tables.cmap = symbolCmap(&.{ 0, 6, 0, 12, 0, 0, 0xf1, 0x41, 0, 1, 0, 2 });
+    try testing.expectEqual(2, f.symbolGlyph('A'));
+    f.tables.cmap = symbolCmap(&.{ 0, 6, 0, 12, 0, 0, 0xf2, 0x41, 0, 1, 0, 2 });
+    try testing.expectEqual(2, f.symbolGlyph('A'));
 }

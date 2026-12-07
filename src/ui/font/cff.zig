@@ -319,6 +319,12 @@ pub const Cff = struct {
         return null;
     }
 
+    /// `g` if the CharStrings INDEX has it (an encoding may name more
+    /// glyphs than there are), else null.
+    fn glyphIn(c: *const Cff, g: usize) ?u16 {
+        return if (g < c.charstrings.count) @intCast(g) else null;
+    }
+
     /// The glyph the font's built-in encoding gives `code`.
     /// ponytail: Expert Encoding (predefined encoding 1) gives nothing;
     /// only old expert fonts use it.
@@ -339,7 +345,7 @@ pub const Cff = struct {
         var sups_at: usize = undefined;
         switch (format & 0x7f) {
             0 => {
-                for (0..n) |i| if ((byte(t, at + 2 + i) orelse return null) == code) return @intCast(i + 1);
+                for (0..n) |i| if ((byte(t, at + 2 + i) orelse return null) == code) return c.glyphIn(i + 1);
                 sups_at = at + 2 + n;
             },
             1 => {
@@ -347,7 +353,7 @@ pub const Cff = struct {
                 for (0..n) |i| {
                     const first = byte(t, at + 2 + 2 * i) orelse return null;
                     const left = byte(t, at + 3 + 2 * i) orelse return null;
-                    if (code >= first and code <= @as(u16, first) + left) return @intCast(glyph + code - first);
+                    if (code >= first and code <= @as(u16, first) + left) return c.glyphIn(glyph + code - first);
                     glyph += @as(usize, left) + 1;
                 }
                 sups_at = at + 2 + 2 * @as(usize, n);
@@ -1532,4 +1538,21 @@ test "charsets and encodings that run off the table: nothing, no crash" {
     try testing.expectEqual(null, c.glyphNamed("A"));
     try testing.expectEqual(null, c.glyphName(2));
     try testing.expectEqual(null, c.glyphForCode('A'));
+}
+
+test "review of #369: an encoding's glyph past the CharStrings is no glyph" {
+    const glyphs = [_][]const u8{ asm_("endchar"), asm_("endchar") };
+    const charset = [_]u8{ 0, 0, 34 };
+    // Format 0: codes 'A', 'B' for glyphs 1, 2; only 0 and 1 exist.
+    const t0 = try (Cff1{ .charstrings = &glyphs, .charset = &charset, .encoding = &.{ 0, 2, 'A', 'B' } }).build();
+    defer testing.allocator.free(t0);
+    const c0 = try Cff.parse(t0);
+    try testing.expectEqual(1, c0.glyphForCode('A'));
+    try testing.expectEqual(null, c0.glyphForCode('B'));
+    // Format 1: a range from 'x' for three glyphs.
+    const t1 = try (Cff1{ .charstrings = &glyphs, .charset = &charset, .encoding = &.{ 1, 1, 'x', 2 } }).build();
+    defer testing.allocator.free(t1);
+    const c1 = try Cff.parse(t1);
+    try testing.expectEqual(1, c1.glyphForCode('x'));
+    try testing.expectEqual(null, c1.glyphForCode('y'));
 }
