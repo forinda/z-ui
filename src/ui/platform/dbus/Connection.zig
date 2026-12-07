@@ -46,6 +46,7 @@
 //! Linux only (raw syscalls via std.os.linux).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const wire = @import("wire.zig");
 const address = @import("address.zig");
@@ -67,6 +68,8 @@ name_len: u8 = 0,
 next_serial: u32 = 1,
 /// The bus hung up, or we did on a stream we couldn't trust.
 hung_up: bool = false,
+/// Tests only: how long reading what came in takes (a slow read).
+test_read_delay_ms: i64 = 0,
 
 /// Received bytes; `in.items[in_start..]` not yet taken by `next`.
 in: std.ArrayList(u8) = .empty,
@@ -496,6 +499,8 @@ fn callUntil(c: *Connection, method: Method, body: Body, deadline: i64) Error!Re
         const left = deadline - nowMs();
         if (left <= 0) return error.Timeout;
         try c.pollOnce(@intCast(@min(left, std.math.maxInt(i32))));
+        // A reply read past the deadline came too late (it stays for `next`).
+        if (nowMs() >= deadline) return error.Timeout;
     }
 }
 
@@ -692,8 +697,13 @@ fn pollOnce(c: *Connection, timeout_ms: i32) Error!void {
     // Read first: a bus that answered and hung up fails the write, and
     // what it sent before must still be read. A hang-up isn't returned
     // here: messages already read come first, then `next` says it.
-    if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0)
+    if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0) {
         c.receive() catch |e| if (e != error.Disconnected) return e;
+        if (builtin.is_test and c.test_read_delay_ms > 0) {
+            const until = nowMs() + c.test_read_delay_ms;
+            while (nowMs() < until) std.Thread.yield() catch {};
+        }
+    }
     if (fds[0].revents & linux.POLL.OUT != 0 and !c.hung_up)
         c.flush() catch |e| if (e != error.Disconnected) return e;
 }
@@ -1108,6 +1118,54 @@ test "review of #480: a backlogged entry falls through to the next one" {
     closeFd(fd);
 }
 
+test "review of #480: several backlogged entries share one deadline" {
+    var names: [2][64]u8 = undefined;
+    var listeners: [2]linux.fd_t = undefined;
+    var queued: [2][16]linux.fd_t = undefined;
+    var counts: [2]usize = .{ 0, 0 };
+    defer for (listeners, counts, queued) |l, n, q| {
+        for (q[0..n]) |fd| closeFd(fd);
+        closeFd(l);
+    };
+    var addr_buf: [192]u8 = undefined;
+    var spelled: []const u8 = "";
+    for (0..2) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "zui-dbus-shared-{d}-{d}", .{ linux.getpid(), i });
+        listeners[i] = try test_bus.listenAbstract(name);
+        counts[i] = try fillBacklog(name, &queued[i]);
+        spelled = if (i == 0)
+            try std.fmt.bufPrint(&addr_buf, "unix:abstract={s}", .{name})
+        else
+            try std.fmt.bufPrint(addr_buf[spelled.len..], "{s};unix:abstract={s}", .{ addr_buf[0..spelled.len], name });
+    }
+    const before = nowMs();
+    try testing.expectError(error.Timeout, address.connectAddress(spelled, 300));
+    // One deadline for both, not 300 ms each.
+    try testing.expect(nowMs() - before < 450);
+}
+
+/// Connects to the abstract socket `name` without anyone accepting until
+/// its backlog is full; the sockets are in `queued[0..count]`.
+fn fillBacklog(name: []const u8, queued: *[16]linux.fd_t) !usize {
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[1..][0..name.len], name);
+    const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
+    var n: usize = 0;
+    while (n < queued.len) {
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        try testing.expectEqual(.SUCCESS, linux.errno(rc));
+        const fd: linux.fd_t = @intCast(rc);
+        if (linux.errno(linux.connect(fd, &addr, len)) != .SUCCESS) {
+            closeFd(fd);
+            break;
+        }
+        queued[n] = fd;
+        n += 1;
+    }
+    try testing.expect(n < queued.len); // full
+    return n;
+}
+
 test "review of #480: a listener worker whose client never comes ends" {
     var name_buf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-nobody-{d}", .{linux.getpid()});
@@ -1232,6 +1290,31 @@ test "messages that come during callWait come out of next in order" {
         try testing.expectEqualStrings(member, m.message.header.fields.member.?);
     }
     try testing.expectEqual(0, c.pending.items.len);
+}
+
+/// Answers two calls at once, then waits for the client to go.
+fn answerTwiceScript(_: *Fake, bus: *Connection) !void {
+    for (0..2) |_| {
+        var m = try waitMessage(bus);
+        defer m.deinit(bus.gpa);
+        try bus.reply(m.message, .{});
+    }
+    try waitForHangUp(undefined, bus);
+}
+
+test "review of #480: a reply read in time is taken, one read past the deadline is not" {
+    var f: Fake = .{ .script = answerTwiceScript };
+    try f.start();
+    defer f.join();
+    var c = try f.open();
+    defer c.deinit();
+    const ask: Method = .{ .path = "/a", .member = "Ask" };
+    // In budget: taken.
+    var r = try c.callWait(ask, .{}, 2000);
+    r.deinit(testing.allocator);
+    // The reply comes at once, but reading it ends past the deadline.
+    c.test_read_delay_ms = 100;
+    try testing.expectError(error.Timeout, c.callWait(ask, .{}, 50));
 }
 
 test "callWait gives up after its timeout" {

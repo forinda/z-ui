@@ -25,6 +25,7 @@
 //! Linux only (raw syscalls via std.os.linux).
 
 const std = @import("std");
+const nowMs = @import("auth.zig").nowMs;
 const linux = std.os.linux;
 
 /// The size of `sockaddr_un.path`: what `parse` and `session` write.
@@ -76,22 +77,28 @@ pub fn parse(buf: *[max_len]u8, address: []const u8) Error![]const u8 {
 /// nobody listening, or not taking connections within `timeout_ms`, is
 /// skipped. Returns a socket as `connect` does; when every entry fails,
 /// the last failure (`NoUsableAddress` when none was usable). The whole
-/// address is checked first (`Malformed`). Each entry's connect waits at
-/// most `timeout_ms` (`connect`).
-// ponytail: each entry gets the whole timeout, so k backlogged entries
-// wait k times it; share one deadline if addresses that long show up.
+/// address is checked first (`Malformed`). All entries share one
+/// `timeout_ms`: each connect gets an even share of what is left among
+/// the entries not yet tried, so a backlogged entry can't take the time a
+/// later one needs, and none left is `Timeout`.
 pub fn connectAddress(address: []const u8, timeout_ms: u32) (Error || ConnectError)!linux.fd_t {
     try checkSyntax(address);
+    const deadline = nowMs() + timeout_ms;
+    var untried: i64 = @intCast(std.mem.count(u8, address, ";") + 1);
     var buf: [max_len]u8 = undefined;
     var entries = std.mem.splitScalar(u8, address, ';');
     var last: (Error || ConnectError) = error.NoUsableAddress;
     while (entries.next()) |entry| {
+        defer untried -= 1; // this one, whether tried or skipped
         if (entry.len == 0) continue;
         const name = parseEntry(entry, &buf) catch |e| {
             last = e;
             continue;
         } orelse continue;
-        return connect(name, timeout_ms) catch |e| switch (e) {
+        const left = deadline - nowMs();
+        if (left <= 0) return error.Timeout;
+        const share = @divTrunc(left, @max(1, untried));
+        return connect(name, @intCast(@max(1, share))) catch |e| switch (e) {
             error.NameTooLong, error.Disconnected, error.Timeout => {
                 last = e;
                 continue;
