@@ -407,7 +407,7 @@ const Interp = struct {
         const o = it.operands.items;
         if (ink.space == .pattern) {
             const pname = it.name() orelse return;
-            ink.pattern = try it.pattern(res, pname, o[0 .. o.len - 1]);
+            ink.pattern = try it.pattern(res, pname, o[0 .. o.len - 1], ink.space.pattern);
             return;
         }
         if (o.len < n) return;
@@ -418,7 +418,9 @@ const Interp = struct {
         ink.pattern = null;
     }
 
-    fn pattern(it: *Interp, res: Dict, pname: []const u8, comps: []const Object) IErr!?Pattern {
+    /// `base`: the color space under the ink's Pattern space (an
+    /// uncolored tiling pattern's colors are in it).
+    fn pattern(it: *Interp, res: Dict, pname: []const u8, comps: []const Object, base_space: ?*const colorspace.Space) IErr!?Pattern {
         const pobj = try it.resource(res, "Pattern", pname) orelse return null;
         const d = try it.file.dictOf(pobj) orelse return null;
         const m = try matrixOf(it.file, d.get("Matrix")) orelse Transform.identity;
@@ -431,7 +433,7 @@ const Interp = struct {
         // ponytail: a tiling pattern fills flat: its color if uncolored,
         // else a middle gray.
         var c: Color = .{ .r = 128, .g = 128, .b = 128 };
-        if (it.gs.fill.space.pattern) |base| if (comps.len >= base.components()) {
+        if (base_space) |base| if (comps.len >= base.components()) {
             var v: [colorspace.max_components]f32 = @splat(0);
             for (0..base.components()) |k| v[k] = @floatCast(comps[k].number() orelse 0);
             c = base.color(v[0..base.components()]);
@@ -526,13 +528,14 @@ const Interp = struct {
     }
 
     fn glyphOutline(it: *Interp, f: *const font_mod.Font, g: u16) IErr![]const path.Segment {
-        const gop = try it.cache.glyphs.getOrPut(it.file.a, .{ .font = @intFromPtr(f), .glyph = g });
-        if (!gop.found_existing) {
-            var segs: std.ArrayList(path.Segment) = .empty;
-            try f.outline(it.file.a, g, &segs);
-            gop.value_ptr.* = segs.items;
-        }
-        return gop.value_ptr.*;
+        // Put in the cache only once made: a failed outline leaves no
+        // entry without a value for a later page to read.
+        const key: GlyphKey = .{ .font = @intFromPtr(f), .glyph = g };
+        if (it.cache.glyphs.get(key)) |segs| return segs;
+        var segs: std.ArrayList(path.Segment) = .empty;
+        try f.outline(it.file.a, g, &segs);
+        try it.cache.glyphs.put(it.file.a, key, segs.items);
+        return segs.items;
     }
 
     /// Shows `s`, adding its text to `text`.
@@ -1471,4 +1474,12 @@ test "broken content: missing operands, unknown operators, unbalanced Q, deep q,
         for (0..1 + k % 5) |_| work[r.uintLessThan(usize, work.len)] = "qQ()<>[]/ 019.-cmTJfWnBIDE"[r.uintLessThan(usize, 27)];
         _ = testRun(&arena, work[0..r.uintLessThan(usize, work.len + 1)], &objects) catch {};
     }
+}
+
+test "review of #369: an uncolored tiling pattern for strokes takes the stroke's base space" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRun(&arena, "/PS CS 0 1 0 /P0 SCN 0 0 m 1 1 l S", &.{"<< /ColorSpace << /PS [/Pattern /DeviceRGB] >> /Pattern << /P0 << /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Length 0 >> >> >>"});
+    try expectTags(&.{.shape}, out);
+    try testing.expectEqual(Color{ .r = 0, .g = 255, .b = 0 }, out.items.items[0].shape.paint.solid);
 }

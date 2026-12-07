@@ -369,7 +369,7 @@ pub fn load(file: *File, d: Dict) Error!Font {
                 .integer => |v| code = v,
                 .name => |n| {
                     if (code >= 0 and code < 256) names[@intCast(code)] = n;
-                    code += 1;
+                    code +|= 1; // a code at the top of i64 can't overflow
                 },
                 else => {},
             };

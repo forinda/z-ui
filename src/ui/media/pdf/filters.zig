@@ -48,8 +48,20 @@ fn canonical(name: []const u8) []const u8 {
 
 /// Undoes `filters` on `data`, in order. Allocates with `a` (an arena).
 pub fn decode(a: std.mem.Allocator, data: []const u8, filters: []const Filter, limit: usize) Error!Decoded {
+    var budget: usize = std.math.maxInt(usize);
+    return decodeBudgeted(a, data, filters, limit, &budget);
+}
+
+/// `decode`, charging `budget` for every buffer a filter makes, kept or
+/// not (a chain's middle stages, a stage that stopped at its limit), and
+/// holding each stage to what's left of it.
+pub fn decodeBudgeted(a: std.mem.Allocator, data: []const u8, filters: []const Filter, limit_in: usize, budget: *usize) Error!Decoded {
     var cur = data;
+    if (filters.len == 0 and data.len > limit_in) return error.TooLarge;
     for (filters, 0..) |f, i| {
+        const limit = @min(limit_in, budget.*);
+        const before = cur;
+        errdefer budget.* -|= limit; // stopped at its limit: at most that much made
         const name = canonical(f.name);
         if (std.mem.eql(u8, name, "FlateDecode")) {
             const raw = inflate.zlib(a, cur, limit) catch |e| switch (e) {
@@ -67,7 +79,7 @@ pub fn decode(a: std.mem.Allocator, data: []const u8, filters: []const Filter, l
             const early = if (f.parms.get("EarlyChange")) |e| (e.number() orelse 1) != 0 else true;
             cur = try predict(a, try lzw(a, cur, early, limit), f.parms);
         } else if (std.mem.eql(u8, name, "ASCIIHexDecode")) {
-            cur = try asciiHex(a, cur);
+            cur = try asciiHex(a, cur, limit);
         } else if (std.mem.eql(u8, name, "ASCII85Decode")) {
             cur = try ascii85(a, cur, limit);
         } else if (std.mem.eql(u8, name, "RunLengthDecode")) {
@@ -75,6 +87,7 @@ pub fn decode(a: std.mem.Allocator, data: []const u8, filters: []const Filter, l
         } else if (i == filters.len - 1 and isImage(name)) {
             return .{ .data = cur, .image = .{ .name = name, .parms = f.parms } };
         } else return error.Unsupported;
+        if (cur.ptr != before.ptr) budget.* -|= cur.len;
         if (cur.len > limit) return error.TooLarge;
     }
     return .{ .data = cur };
@@ -222,20 +235,25 @@ fn lzw(a: std.mem.Allocator, data: []const u8, early: bool, limit: usize) Error!
     return out.items;
 }
 
-fn asciiHex(a: std.mem.Allocator, data: []const u8) Error![]const u8 {
+fn asciiHex(a: std.mem.Allocator, data: []const u8, limit: usize) Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(a, data.len / 2 + 1);
+    // At most what the limit allows, however long the input's tail.
+    try out.ensureTotalCapacity(a, @min(data.len / 2 + 1, limit));
     var half: ?u8 = null;
     for (data) |c| {
         if (c == '>') break;
         if (syntax.Parser.isSpaceByte(c)) continue;
         const v = std.fmt.charToDigit(c, 16) catch return error.Malformed;
         if (half) |h| {
-            out.appendAssumeCapacity(h << 4 | v);
+            if (out.items.len >= limit) return error.TooLarge;
+            try out.append(a, h << 4 | v);
             half = null;
         } else half = v;
     }
-    if (half) |h| out.appendAssumeCapacity(h << 4);
+    if (half) |h| {
+        if (out.items.len >= limit) return error.TooLarge;
+        try out.append(a, h << 4);
+    }
     return out.items;
 }
 
@@ -360,4 +378,18 @@ test "bombs and garbage: limits held, errors not crashes" {
         const n = r.uintLessThan(usize, buf.len);
         _ = decode(a, buf[0..n], &.{.{ .name = names[r.uintLessThan(usize, names.len)] }}, 4096) catch {};
     }
+}
+
+test "review of #369: ASCIIHex stops at its limit, and reserves nothing for an unused tail" {
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var arena: std.heap.ArenaAllocator = .init(counting.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = try a.alloc(u8, 1 << 20);
+    @memset(input, ' ');
+    @memcpy(input[0..5], "4142>");
+    const before = counting.allocated_bytes;
+    try testing.expectEqualStrings("AB", (try decode(a, input, &.{.{ .name = "AHx" }}, 100)).data);
+    try testing.expect(counting.allocated_bytes - before < 64 << 10);
+    try testing.expectError(error.TooLarge, decode(a, "41424344>", &.{.{ .name = "AHx" }}, 2));
 }

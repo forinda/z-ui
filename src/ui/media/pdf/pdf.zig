@@ -147,8 +147,13 @@ pub const Document = struct {
         // What the page decodes is budgeted, all told.
         d.file.beginPage(d.opts.limits.max_decoded);
         defer d.file.endPage();
-        // Contents: a stream, or an array of them read as one.
+        // Contents: a stream, or an array of them read as one. A stream
+        // with no filters is the file's own bytes and cost nothing to
+        // decode, so joining it (a copy) is charged to the page's budget:
+        // one stream listed many times can't multiply past it. A lone
+        // stream is used as it is.
         var data: std.ArrayList(u8) = .empty;
+        var single: ?[]const u8 = null;
         const c = try d.file.resolve(pg.dict.get("Contents") orelse .null);
         const parts: []const syntax.Object = switch (c) {
             .array => |arr| arr,
@@ -162,11 +167,21 @@ pub const Document = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
+            if (parts.len == 1) {
+                single = decoded.data;
+                break;
+            }
+            const borrowed = @intFromPtr(decoded.data.ptr) >= @intFromPtr(d.file.bytes.ptr) and
+                @intFromPtr(decoded.data.ptr) < @intFromPtr(d.file.bytes.ptr) + d.file.bytes.len;
+            if (borrowed) {
+                if (decoded.data.len + 1 > d.file.page_left) continue;
+                d.file.page_left -= decoded.data.len + 1;
+            }
             try data.appendSlice(a, decoded.data);
             try data.append(a, '\n');
         }
         var out: content.Output = .{};
-        try content.run(d.file, d.cache, a, pg.resources, data.items, .identity, &out, d.opts.limits);
+        try content.run(d.file, d.cache, a, pg.resources, single orelse data.items, .identity, &out, d.opts.limits);
         // Images turned to how they're shown, so drawing needn't.
         const screen = p.shown.screen();
         for (out.items.items) |*it| if (it.* == .image) {
@@ -284,15 +299,17 @@ pub const Page = struct {
 
     /// The page's text, in reading order: lines from the top, each line's
     /// spans from the left, a space between words apart and a newline
-    /// between lines. Allocated with `a`.
+    /// between lines. The caller owns it (free with `a`).
     pub fn text(p: *const Page, a: std.mem.Allocator) error{OutOfMemory}![]u8 {
         const spans = try a.dupe(content.Span, p.spans);
+        defer a.free(spans);
         std.sort.pdq(content.Span, spans, {}, struct {
             fn lessThan(_: void, x: content.Span, y: content.Span) bool {
                 return if (x.y != y.y) x.y > y.y else x.x < y.x;
             }
         }.lessThan);
         var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
         var start: usize = 0;
         while (start < spans.len) {
             // A line: spans whose baselines are within half a size of the first's.
@@ -318,7 +335,7 @@ pub const Page = struct {
             }
             start = end;
         }
-        return out.items;
+        return out.toOwnedSlice(a);
     }
 };
 
@@ -468,4 +485,61 @@ test "not a PDF, broken, encrypted: errors; a page past the end too" {
     try testing.expectError(error.NoSuchPage, d.page(testing.allocator, 1));
     var p = try d.page(testing.allocator, 0); // contents as an array of streams
     p.deinit();
+}
+
+test "review of #369: text is an owned slice the caller frees, nothing else left behind" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 50 100 Td (Hello) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const t = try p.text(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("Hello", t);
+}
+
+test "review of #369: one unfiltered stream listed many times in Contents is held to the page budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const square = "0 0 1 1 re f" ++ @as([588]u8, @splat(' ')); // 600 bytes
+    var kids: std.ArrayList(u8) = .empty;
+    for (0..100) |_| try kids.appendSlice(a, "5 0 R ");
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 10 10] >>",
+        try std.fmt.allocPrint(a, "<< /Type /Page /Parent 2 0 R /Contents [{s}] >>", .{kids.items}),
+        "<< >>",
+        try std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ square.len, square }),
+    });
+    defer d.deinit();
+    d.opts.limits.max_decoded = 1500;
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    try testing.expect(p.items.len <= 2);
+}
+
+test "review of #369: a Differences code at the top of i64 is skipped, not an overflow" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 50 100 Td (AB) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [9223372036854775807 /A /B 65 /B] >> >>",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    try testing.expectEqual(1, p.spans.len);
 }

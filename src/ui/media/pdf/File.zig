@@ -365,10 +365,10 @@ pub fn decode(f: *File, a: std.mem.Allocator, s: syntax.Stream, limit: usize) Er
     }
     const kept = a.ptr == f.a.ptr and a.vtable == f.a.vtable;
     const left = if (kept) &f.kept_left else &f.page_left;
-    const d = try filters.decode(a, s.data, list.items, @min(limit, left.*));
-    // Data with no filters is the file's own bytes: it costs nothing.
-    if (list.items.len > 0) left.* -|= d.data.len;
-    return d;
+    // Every buffer the filters make is charged, the middle stages' and a
+    // failed stage's too. Data with no filters is the file's own bytes:
+    // held to `limit`, it costs nothing.
+    return filters.decodeBudgeted(a, s.data, list.items, limit, left);
 }
 
 /// Finds every object by scanning for `N G obj`, the last of each
@@ -690,4 +690,21 @@ test "every prefix and thousands of mutations: a file or an error" {
             };
         }
     }
+}
+
+test "review of #369: a stream is held to the caller's limit, filtered or not; a failed decode still costs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var f = try testFile(&arena, .{ .objects = &.{
+        "<< /Type /Catalog /Pages 4 0 R >>",
+        "<< /Length 4 >>\nstream\nABCD\nendstream",
+        "<< /Filter /ASCIIHexDecode /Length 9 >>\nstream\n41424344>\nendstream",
+    } });
+    const raw = (try f.get(.{ .num = 2, .gen = 0 })).stream;
+    try testing.expectError(error.TooLarge, f.decode(f.a, raw, 3));
+    try testing.expectEqualStrings("ABCD", (try f.decode(f.a, raw, 4)).data);
+    f.kept_left = 2;
+    const hex = (try f.get(.{ .num = 3, .gen = 0 })).stream;
+    try testing.expectError(error.TooLarge, f.decode(f.a, hex, 1 << 20));
+    try testing.expect(f.kept_left < 2); // what it decoded before stopping is charged
 }
