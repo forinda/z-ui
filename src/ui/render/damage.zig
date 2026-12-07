@@ -25,6 +25,7 @@
 //! the other buffer was on screen.
 
 const std = @import("std");
+const path = @import("path.zig");
 const DrawList = @import("DrawList.zig");
 const Command = DrawList.Command;
 const Font = @import("../font/Font.zig");
@@ -149,25 +150,35 @@ pub fn diff(prev: []const Command, cur: []const Command, screen: Area, fonts: []
     return diffWith(prev, null, cur, screen, fonts);
 }
 
-/// `diff`, with the image hashes of `prev` worked out before (its pixels
-/// may be gone), or null to hash them now.
+/// What a tracker keeps of a command it drew: its image or path hash and
+/// the area it may draw, worked out while its borrowed pixels and
+/// segments were alive.
+const Kept = struct { sum: u64, area: ?Area };
+
+/// `diff`, with what was kept of `prev` (its pixels and segments may be
+/// gone), or null to work it out now.
 ///
 /// The common head of the two lists is skipped; the rest is lined up
 /// from the end, so commands put in or taken out (a glyph typed) damage
 /// only themselves, not every command after them: they're taken to be
 /// where the heads part.
-fn diffWith(prev: []const Command, prev_sums: ?[]const u64, cur: []const Command, screen: Area, fonts: []const Font) ?Region {
+fn diffWith(prev: []const Command, prev_kept: ?[]const Kept, cur: []const Command, screen: Area, fonts: []const Font) ?Region {
     var old: Clips = .{ .clip = screen };
     var new: Clips = .{ .clip = screen };
     var damage: Region = .{};
     const same_at = struct {
-        fn f(p: []const Command, sums: ?[]const u64, c: []const Command, i: usize, j: usize) bool {
-            return sameCommand(p[i], if (sums) |x| x[i] else sum(p[i]), c[j]);
+        fn f(p: []const Command, kept: ?[]const Kept, c: []const Command, i: usize, j: usize) bool {
+            return sameCommand(p[i], if (kept) |x| x[i].sum else sum(p[i]), c[j]);
+        }
+    }.f;
+    const prev_area = struct {
+        fn f(p: []const Command, kept: ?[]const Kept, i: usize, fs: []const Font) ?Area {
+            return if (kept) |x| x[i].area else bounds(p[i], fs);
         }
     }.f;
     // The common head: the same commands under the same clips.
     var head: usize = 0;
-    while (head < prev.len and head < cur.len and same_at(prev, prev_sums, cur, head, head)) : (head += 1) {
+    while (head < prev.len and head < cur.len and same_at(prev, prev_kept, cur, head, head)) : (head += 1) {
         old.follow(prev[head]) catch return .of(screen);
         new.follow(cur[head]) catch return .of(screen);
     }
@@ -176,10 +187,10 @@ fn diffWith(prev: []const Command, prev_sums: ?[]const u64, cur: []const Command
     // where they draw; the others are compared pair by pair.
     const extra_prev = (prev.len - head) -| (cur.len - head);
     const extra_cur = (cur.len - head) -| (prev.len - head);
-    for (prev[head..][0..extra_prev]) |c| {
+    for (prev[head..][0..extra_prev], head..) |c, i| {
         const clip = old.clip;
         old.follow(c) catch return .of(screen);
-        if (bounds(c, fonts)) |area| if (area.meet(clip)) |hit| damage.add(hit);
+        if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip)) |hit| damage.add(hit);
     }
     for (cur[head..][0..extra_cur]) |c| {
         const clip = new.clip;
@@ -193,16 +204,19 @@ fn diffWith(prev: []const Command, prev_sums: ?[]const u64, cur: []const Command
         const clip_b = new.clip;
         old.follow(a) catch return .of(screen);
         new.follow(b) catch return .of(screen);
-        if (std.meta.eql(clip_a, clip_b) and sameCommand(a, if (prev_sums) |x| x[i] else sum(a), b)) continue;
-        if (bounds(a, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(hit);
+        if (std.meta.eql(clip_a, clip_b) and sameCommand(a, if (prev_kept) |x| x[i].sum else sum(a), b)) continue;
+        if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(hit);
         if (bounds(b, fonts)) |area| if (area.meet(clip_b)) |hit| damage.add(hit);
     }
     if (old.depth != 0 or new.depth != 0) return .of(screen);
     return if (damage.len == 0) null else damage;
 }
 
-/// Whether `a` (with image hash `a_sum`) draws the same as `b`.
+/// Whether `a` (with image or path hash `a_sum`) draws the same as `b`.
+/// A path is compared by its hash alone: its slices may be gone.
 fn sameCommand(a: Command, a_sum: u64, b: Command) bool {
+    if (a == .path or b == .path) return a == .path and b == .path and a_sum == sum(b);
+    if (a == .push_group or b == .push_group) return a == .push_group and b == .push_group and a_sum == sum(b);
     if (a == .image and b == .image) {
         const x = a.image;
         const y = b.image;
@@ -212,8 +226,18 @@ fn sameCommand(a: Command, a_sum: u64, b: Command) bool {
     return std.meta.eql(a, b);
 }
 
-/// A hash of an image command's pixels; 0 for other commands.
+/// A hash of an image command's pixels, or of all a path draws; 0 for
+/// other commands.
 fn sum(cmd: Command) u64 {
+    if (cmd == .path) return path.hash(cmd.path);
+    if (cmd == .push_group) {
+        const g = cmd.push_group;
+        var h = std.hash.Wyhash.init(0x6a);
+        h.update(std.mem.asBytes(&[4]f32{ g.rect.x, g.rect.y, g.rect.w, g.rect.h }));
+        h.update(&.{ g.opacity, @intFromBool(g.clip != null) });
+        if (g.clip) |c| h.update(std.mem.asBytes(&path.hash(c)));
+        return h.final();
+    }
     if (cmd != .image) return 0;
     const c = cmd.image;
     const n = @min(c.pixels.len, c.width * c.height);
@@ -236,7 +260,8 @@ const Clips = struct {
                 const r: Area = .{ .x0 = round(rc.x), .y0 = round(rc.y), .x1 = round(rc.x + rc.w), .y1 = round(rc.y + rc.h) };
                 c.clip = .{ .x0 = @max(c.clip.x0, r.x0), .y0 = @max(c.clip.y0, r.y0), .x1 = @min(c.clip.x1, r.x1), .y1 = @min(c.clip.y1, r.y1) };
             },
-            .pop_clip => {
+            .push_group => |g| try c.follow(.{ .push_clip = g.rect }),
+            .pop_clip, .pop_group => {
                 if (c.depth == 0) return error.UnbalancedClip;
                 c.depth -= 1;
                 c.clip = c.stack[c.depth];
@@ -270,8 +295,11 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
             });
         },
         .image => |c| .around(c.rect),
+        .path => |c| if (path.bounds(c)) |r| .around(r) else null,
         .glyph => |c| glyphBounds(c.font, c.glyph, c.size, c.x, c.y, fonts),
-        .push_clip, .pop_clip => null,
+        // A group changed (its opacity, its clip) changes all it draws.
+        .push_group => |g| .around(g.rect),
+        .push_clip, .pop_clip, .pop_group => null,
     };
 }
 
@@ -294,10 +322,10 @@ fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, fonts: []const 
 
 /// Damage across frames for a window with two buffers.
 pub const Tracker = struct {
-    /// The last frame's commands, and their image hashes (their pixels
-    /// may be gone by the next frame).
+    /// The last frame's commands, and what was kept of each (`Kept`:
+    /// their pixels and segments may be gone by the next frame).
     prev: std.ArrayList(Command) = .empty,
-    sums: std.ArrayList(u64) = .empty,
+    kept: std.ArrayList(Kept) = .empty,
     width: i32 = -1,
     height: i32 = -1,
     /// What each buffer missed while the other was shown.
@@ -306,7 +334,7 @@ pub const Tracker = struct {
     /// Frees the tracker's lists.
     pub fn deinit(t: *Tracker, gpa: std.mem.Allocator) void {
         t.prev.deinit(gpa);
-        t.sums.deinit(gpa);
+        t.kept.deinit(gpa);
     }
 
     /// How damage is worked out.
@@ -330,14 +358,14 @@ pub const Tracker = struct {
             t.height = height;
             t.owed = .{ .of(whole), .of(whole) };
             change = .of(whole);
-        } else change = diffWith(t.prev.items, t.sums.items, cmds, whole, opts.fonts);
+        } else change = diffWith(t.prev.items, t.kept.items, cmds, whole, opts.fonts);
         // Room for both first: out of memory, the last frame stays known.
         try t.prev.ensureTotalCapacity(gpa, cmds.len);
-        try t.sums.ensureTotalCapacity(gpa, cmds.len);
+        try t.kept.ensureTotalCapacity(gpa, cmds.len);
         t.prev.clearRetainingCapacity();
-        t.sums.clearRetainingCapacity();
+        t.kept.clearRetainingCapacity();
         t.prev.appendSliceAssumeCapacity(cmds);
-        for (cmds) |c| t.sums.appendAssumeCapacity(sum(c));
+        for (cmds) |c| t.kept.appendAssumeCapacity(.{ .sum = sum(c), .area = bounds(c, opts.fonts) });
         const c = change orelse return null;
         var area = t.owed[buffer];
         area.addRegion(c);
@@ -483,17 +511,22 @@ test "a forced frame repaints and shows everything" {
 }
 
 test "running out of memory leaves the tracker as it was" {
-    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 3 });
-    const gpa = failing.allocator();
-    var t: Tracker = .{};
-    defer t.deinit(gpa);
     const a = [_]Command{rect(0, 0, 100, 80)};
     const b: [20]Command = @splat(rect(1, 1, 2, 2)); // more than the first lists' capacity
-    _ = try t.next(gpa, &a, 0, 100, 80, .{}); // allocations 0 and 1
-    // Room for `b`'s commands (allocation 2), then not for its hashes.
-    try testing.expectError(error.OutOfMemory, t.next(gpa, &b, 1, 100, 80, .{}));
-    // Still knows the frame before: `a` again changes nothing.
-    try testing.expectEqual(null, try t.next(gpa, &a, 1, 100, 80, .{}));
+    // Each allocation in turn fails; whenever `b` fails, the frame
+    // before is still known: `a` again changes nothing.
+    var failed_b: usize = 0;
+    for (0..8) |i| {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        const gpa = failing.allocator();
+        var t: Tracker = .{};
+        defer t.deinit(gpa);
+        _ = t.next(gpa, &a, 0, 100, 80, .{}) catch continue;
+        if (t.next(gpa, &b, 1, 100, 80, .{})) |_| continue else |err| try testing.expectEqual(error.OutOfMemory, err);
+        failed_b += 1;
+        try testing.expectEqual(null, try t.next(gpa, &a, 1, 100, 80, .{}));
+    }
+    try testing.expect(failed_b > 0);
 }
 
 test "two far-apart changes damage two small areas, not everything between them" {
@@ -546,4 +579,47 @@ test "past the cap, the cheapest pair merges, even one the new area isn't in" {
         if (std.meta.eql(a, Area{ .x0 = 0, .y0 = 0, .x1 = 510, .y1 = 10 })) found_pair = true;
     }
     try testing.expect(found_new and found_pair);
+}
+
+test "a path damages where its outline (stroke and all) may draw" {
+    const line = [_]path.Segment{ .{ .move = .{ .x = 10, .y = 10 } }, .{ .line = .{ .x = 30, .y = 10 } } };
+    const before = [_]Command{rect(0, 0, 1, 1)};
+    const after = [_]Command{ rect(0, 0, 1, 1), .{ .path = .{ .segments = &line, .paint = .{ .solid = white }, .stroke = .{ .width = 4, .join = .bevel } } } };
+    const a = try one(diff(&before, &after, test_screen, &.{}));
+    try testing.expect(a.x0 <= 8 and a.y0 <= 8 and a.x1 >= 32 and a.y1 >= 12);
+    try testing.expectEqual(null, diff(&after, &after, test_screen, &.{}));
+}
+
+test "a tracked path is remembered by its hash and area once its segments are gone" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    const segs = try testing.allocator.alloc(path.Segment, 2);
+    segs[0] = .{ .move = .{ .x = 10, .y = 10 } };
+    segs[1] = .{ .line = .{ .x = 20, .y = 20 } };
+    const drawn = [_]Command{.{ .path = .{ .segments = segs, .paint = .{ .solid = white }, .stroke = .{ .width = 2, .join = .bevel } } }};
+    _ = try t.next(testing.allocator, &drawn, 0, 100, 80, .{}); // buffer 1 owes the whole screen
+    try testing.expectEqual(null, try t.next(testing.allocator, &drawn, 0, 100, 80, .{}));
+    @memset(std.mem.sliceAsBytes(segs), 0xaa); // gone: whatever is there now
+    testing.allocator.free(segs);
+    const empty = [_]Command{};
+    const r = (try t.next(testing.allocator, &empty, 0, 100, 80, .{})).?;
+    const a = r.bounds().?;
+    try testing.expect(a.x0 <= 9 and a.y0 <= 9 and a.x1 >= 21 and a.y1 >= 21 and a.x1 < 40);
+}
+
+test "a group damages its rect; a tracked one is remembered by its hash once its clip path is gone" {
+    const g: Command = .{ .push_group = .{ .rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .opacity = 100 } };
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 30, .y1 = 30 }, bounds(g, &.{}).?);
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    const segs = try testing.allocator.alloc(path.Segment, 2);
+    segs[0] = .{ .move = .{ .x = 10, .y = 10 } };
+    segs[1] = .{ .line = .{ .x = 20, .y = 20 } };
+    const drawn = [_]Command{ .{ .push_group = .{ .rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .clip = .{ .segments = segs, .paint = .{ .solid = white } } } }, .pop_group };
+    _ = try t.next(testing.allocator, &drawn, 0, 100, 80, .{});
+    try testing.expectEqual(null, try t.next(testing.allocator, &drawn, 0, 100, 80, .{}));
+    @memset(std.mem.sliceAsBytes(segs), 0xaa);
+    testing.allocator.free(segs);
+    const r = (try t.next(testing.allocator, &.{}, 0, 100, 80, .{})).?;
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 30, .y1 = 30 }, r.bounds().?);
 }

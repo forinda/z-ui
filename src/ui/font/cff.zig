@@ -38,6 +38,7 @@
 
 const std = @import("std");
 const Point = @import("Font.zig").Point;
+const cff_strings = @import("cff_strings.zig");
 
 /// `InvalidFont`: the table or a charstring is malformed (bad offsets,
 /// stack overflow, a CFF glyph without `endchar`, too many steps).
@@ -112,6 +113,9 @@ const Dict = struct {
     vstore: ?u32 = null,
     vsindex: u32 = 0,
     charstring_type: i32 = 2,
+    charset: u32 = 0,
+    encoding: u32 = 0,
+    ros: bool = false,
 
     fn parse(d: []const u8) Error!Dict {
         var out: Dict = .{};
@@ -134,6 +138,9 @@ const Dict = struct {
                     19 => out.subrs = try unsigned(top, 1),
                     22 => out.vsindex = try unsigned(top, 1),
                     24 => out.vstore = try unsigned(top, 1),
+                    15 => out.charset = try unsigned(top, 1),
+                    16 => out.encoding = try unsigned(top, 1),
+                    1230 => out.ros = true,
                     1206 => out.charstring_type = @intFromFloat(try last(top, 1)),
                     1236 => out.fd_array = try unsigned(top, 1),
                     1237 => out.fd_select = try unsigned(top, 1),
@@ -199,6 +206,16 @@ pub const Cff = struct {
     fd_select: ?u32 = null,
     /// CFF2: the VariationStore's offset, for the region counts `blend` needs.
     vstore: ?u32 = null,
+    /// The String INDEX: the strings of SIDs from 391 on.
+    strings: Index = .{},
+    /// The charset (glyph → SID, or CID): 0 is ISOAdobe, 1 and 2 the
+    /// expert charsets, else an offset.
+    charset: u32 = 0,
+    /// The built-in encoding (code → glyph): 0 is Standard Encoding, 1
+    /// Expert Encoding, else an offset. CID-keyed fonts have none.
+    encoding: u32 = 0,
+    /// CID-keyed (the Top DICT has a ROS): the charset maps glyphs to CIDs.
+    cid: bool = false,
 
     /// Parses a `CFF ` (version 1) or `CFF2` table.
     pub fn parse(table: []const u8) Error!Cff {
@@ -206,12 +223,13 @@ pub const Cff = struct {
         const hdr_size = byte(table, 2) orelse return error.InvalidFont;
         var top: []const u8 = undefined;
         var gsubrs_at: usize = undefined;
+        var strings: Index = .{};
         switch (major) {
             1 => {
                 _, const top_at = try Index.parse(table, hdr_size, false); // Name INDEX
                 const tops, const strings_at = try Index.parse(table, top_at, false);
                 top = tops.get(0) orelse return error.InvalidFont; // OpenType: one font
-                _, gsubrs_at = try Index.parse(table, strings_at, false); // String INDEX
+                strings, gsubrs_at = try Index.parse(table, strings_at, false); // String INDEX
             },
             2 => {
                 const len = be(u16, table, 3) orelse return error.InvalidFont;
@@ -231,6 +249,10 @@ pub const Cff = struct {
             .charstrings = (try Index.parse(table, dict.charstrings orelse return error.InvalidFont, cff2))[0],
             .fd_select = dict.fd_select,
             .vstore = dict.vstore,
+            .strings = strings,
+            .charset = dict.charset,
+            .encoding = dict.encoding,
+            .cid = dict.ros,
         };
         if (dict.fd_array) |at| {
             c.fd_array = (try Index.parse(table, at, cff2))[0];
@@ -241,6 +263,162 @@ pub const Cff = struct {
         }
         return c;
     }
+
+    /// The string with SID `sid`: a standard string or the font's own.
+    pub fn string(c: *const Cff, sid: u32) ?[]const u8 {
+        if (sid < cff_strings.count) return cff_strings.strings[sid];
+        return c.strings.get(sid - cff_strings.count);
+    }
+
+    /// Glyph `glyph`'s name (not in CID-keyed fonts).
+    pub fn glyphName(c: *const Cff, glyph: u32) ?[]const u8 {
+        if (c.cid) return null;
+        var it = c.charsetIds();
+        while (it.next()) |e| if (e[0] == glyph) return c.string(e[1]);
+        return null;
+    }
+
+    /// The glyph named `name`, if the charset has it.
+    pub fn glyphNamed(c: *const Cff, name: []const u8) ?u16 {
+        if (c.cid) return null;
+        var it = c.charsetIds();
+        while (it.next()) |e| if (std.mem.eql(u8, c.string(e[1]) orelse continue, name)) return @intCast(e[0]);
+        return null;
+    }
+
+    /// The glyph with CID `cid` (CID-keyed fonts).
+    pub fn glyphForCid(c: *const Cff, cid: u32) ?u16 {
+        if (!c.cid) return null;
+        var it = c.charsetIds();
+        while (it.next()) |e| if (e[1] == cid) return @intCast(e[0]);
+        return null;
+    }
+
+    /// Each CID's glyph (0: none), for CIDs up to the charset's largest
+    /// below 65536, allocated with `a`; empty unless the font is
+    /// CID-keyed. For lookups per glyph: `glyphForCid` walks the charset.
+    pub fn cidTable(c: *const Cff, a: std.mem.Allocator) error{OutOfMemory}![]u16 {
+        if (!c.cid) return &.{};
+        var top: u32 = 0;
+        var it = c.charsetIds();
+        while (it.next()) |e| if (e[1] < 1 << 16) {
+            top = @max(top, e[1]);
+        };
+        const t = try a.alloc(u16, top + 1);
+        @memset(t, 0);
+        it = c.charsetIds();
+        while (it.next()) |e| if (e[1] < t.len and t[e[1]] == 0) {
+            t[e[1]] = @intCast(e[0]);
+        };
+        return t;
+    }
+
+    fn glyphForSid(c: *const Cff, sid: u32) ?u16 {
+        var it = c.charsetIds();
+        while (it.next()) |e| if (e[1] == sid) return @intCast(e[0]);
+        return null;
+    }
+
+    /// `g` if the CharStrings INDEX has it (an encoding may name more
+    /// glyphs than there are), else null.
+    fn glyphIn(c: *const Cff, g: usize) ?u16 {
+        return if (g < c.charstrings.count) @intCast(g) else null;
+    }
+
+    /// The glyph the font's built-in encoding gives `code`.
+    /// ponytail: Expert Encoding (predefined encoding 1) gives nothing;
+    /// only old expert fonts use it.
+    pub fn glyphForCode(c: *const Cff, code: u8) ?u16 {
+        if (c.cid or c.cff2) return null;
+        switch (c.encoding) {
+            0 => {
+                const sid = cff_strings.standard_encoding[code];
+                return if (sid == 0) null else c.glyphForSid(sid);
+            },
+            1 => return null,
+            else => {},
+        }
+        const t = c.table;
+        const at: usize = c.encoding;
+        const format = byte(t, at) orelse return null;
+        const n = byte(t, at + 1) orelse return null;
+        var sups_at: usize = undefined;
+        switch (format & 0x7f) {
+            0 => {
+                for (0..n) |i| if ((byte(t, at + 2 + i) orelse return null) == code) return c.glyphIn(i + 1);
+                sups_at = at + 2 + n;
+            },
+            1 => {
+                var glyph: usize = 1;
+                for (0..n) |i| {
+                    const first = byte(t, at + 2 + 2 * i) orelse return null;
+                    const left = byte(t, at + 3 + 2 * i) orelse return null;
+                    if (code >= first and code <= @as(u16, first) + left) return c.glyphIn(glyph + code - first);
+                    glyph += @as(usize, left) + 1;
+                }
+                sups_at = at + 2 + 2 * @as(usize, n);
+            },
+            else => return null,
+        }
+        if (format & 0x80 == 0) return null;
+        // Supplements: more codes, each for a glyph by its SID.
+        const sups = byte(t, sups_at) orelse return null;
+        for (0..sups) |i| {
+            const rec = sups_at + 1 + 3 * i;
+            if ((byte(t, rec) orelse return null) != code) continue;
+            return c.glyphForSid(be(u16, t, rec + 1) orelse return null);
+        }
+        return null;
+    }
+
+    /// Each glyph's SID (or CID) in the charset, from glyph 0.
+    fn charsetIds(c: *const Cff) CharsetIds {
+        const format: u8 = if (c.charset > 2) byte(c.table, c.charset) orelse 0xff else 0;
+        return .{ .c = c, .format = format, .i = @as(usize, c.charset) + 1 };
+    }
+
+    const CharsetIds = struct {
+        c: *const Cff,
+        format: u8,
+        /// Where the next entry is read.
+        i: usize,
+        glyph: u32 = 0,
+        /// In a range: the next id, and how many are left.
+        id: u32 = 0,
+        left: u32 = 0,
+
+        fn next(it: *CharsetIds) ?struct { u32, u32 } {
+            const g = it.glyph;
+            if (g >= it.c.charstrings.count or it.c.cff2) return null;
+            it.glyph += 1;
+            if (g == 0) return .{ 0, 0 }; // .notdef
+            const t = it.c.table;
+            switch (it.c.charset) {
+                0 => return .{ g, g }, // ISOAdobe: glyph i is SID i
+                1, 2 => return null, // ponytail: the expert charsets, for old expert fonts
+                else => {},
+            }
+            switch (it.format) {
+                0 => {
+                    const id = be(u16, t, it.i) orelse return null;
+                    it.i += 2;
+                    return .{ g, id };
+                },
+                1, 2 => {
+                    if (it.left == 0) {
+                        it.id = be(u16, t, it.i) orelse return null;
+                        const n: u32 = if (it.format == 1) byte(t, it.i + 2) orelse return null else be(u16, t, it.i + 2) orelse return null;
+                        it.left = n + 1;
+                        it.i += if (it.format == 1) 3 else 4;
+                    }
+                    it.left -= 1;
+                    it.id += 1;
+                    return .{ g, it.id - 1 };
+                },
+                else => return null,
+            }
+        }
+    };
 
     /// The subrs and vsindex of the Private DICT at `offset`.
     fn private(c: *const Cff, offset: u32, size: u32) Error!struct { Index, u32 } {
@@ -768,11 +946,17 @@ const Cff1 = struct {
     select: []const u8 = &.{},
     /// FDSelect format: 0 (a font dict per glyph), 3 or 4 (ranges).
     select_format: u8 = 3,
+    /// The String INDEX: SIDs from 391 on.
+    strings: []const []const u8 = &.{},
+    /// A charset's bytes (format first); none: the ISOAdobe charset.
+    charset: []const u8 = &.{},
+    /// An encoding's bytes (format first); none: Standard Encoding.
+    encoding: []const u8 = &.{},
 
     fn build(s: Cff1) ![]u8 {
         // Offsets are written in the fixed-length form, so the first pass
         // finds them and the second writes them.
-        var offs: [3]i32 = .{ 0, 0, 0 }; // CharStrings, Private or FDArray, FDSelect
+        var offs: [5]i32 = .{ 0, 0, 0, 0, 0 }; // CharStrings, Private or FDArray, FDSelect, charset, Encoding
         for (0..2) |pass| {
             var b: Builder = .{};
             errdefer b.deinit();
@@ -781,11 +965,14 @@ const Cff1 = struct {
             const cid = dictInt(0) ++ dictInt(0) ++ dictInt(0) ++ [_]u8{ 12, 30 } ++ // ROS
                 dictInt(offs[1]) ++ [_]u8{ 12, 36 } ++ // FDArray
                 dictInt(offs[2]) ++ [_]u8{ 12, 37 } ++ // FDSelect
-                dictInt(offs[0]) ++ [_]u8{17}; // CharStrings
+                dictInt(offs[0]) ++ [_]u8{17} ++ // CharStrings
+                dictInt(offs[3]) ++ [_]u8{15}; // charset
             const plain = dictInt(6) ++ dictInt(offs[1]) ++ [_]u8{18} ++ // Private
-                dictInt(offs[0]) ++ [_]u8{17}; // CharStrings
+                dictInt(offs[0]) ++ [_]u8{17} ++ // CharStrings
+                dictInt(offs[3]) ++ [_]u8{15} ++ // charset
+                dictInt(offs[4]) ++ [_]u8{16}; // Encoding
             try b.index(&.{if (s.fds != null) &cid else &plain}, false);
-            try b.index(&.{}, false); // strings
+            try b.index(s.strings, false);
             try b.index(s.gsubrs, false);
             offs[0] = @intCast(b.buf.items.len);
             try b.index(s.charstrings, false);
@@ -831,6 +1018,14 @@ const Cff1 = struct {
                 offs[1] = @intCast(b.buf.items.len);
                 try b.bytes(&(dictInt(6) ++ [_]u8{19})); // Subrs, right after
                 try b.index(s.lsubrs, false);
+            }
+            if (s.charset.len > 0) {
+                offs[3] = @intCast(b.buf.items.len);
+                try b.bytes(s.charset);
+            }
+            if (s.encoding.len > 0) {
+                offs[4] = @intCast(b.buf.items.len);
+                try b.bytes(s.encoding);
             }
             if (pass == 1) return b.buf.toOwnedSlice(testing.allocator);
             b.deinit();
@@ -1246,4 +1441,118 @@ test "CFF2: region counts come from inside the declared variation store" {
     const c = try Cff.parse(t);
     var path: PathText = .{};
     try testing.expectError(error.InvalidFont, c.outline(0, &path));
+}
+
+test "standard strings and Standard Encoding match the spec's landmarks" {
+    try testing.expectEqualStrings(".notdef", cff_strings.strings[0]);
+    try testing.expectEqualStrings("parenleft", cff_strings.strings[9]);
+    try testing.expectEqualStrings("exclamdown", cff_strings.strings[96]);
+    try testing.expectEqualStrings("exclamsmall", cff_strings.strings[229]);
+    try testing.expectEqualStrings("001.000", cff_strings.strings[379]);
+    try testing.expectEqualStrings("Semibold", cff_strings.strings[390]);
+    try testing.expectEqualStrings("quoteright", cff_strings.strings[cff_strings.standard_encoding[39]]);
+    try testing.expectEqualStrings("germandbls", cff_strings.strings[cff_strings.standard_encoding[251]]);
+    try testing.expectEqual(0, cff_strings.standard_encoding[176]);
+}
+
+test "charsets name glyphs: formats 0, 1 and 2, standard and custom strings" {
+    const glyphs = [_][]const u8{ asm_("endchar"), asm_("endchar"), asm_("endchar"), asm_("endchar") };
+    // Format 0: a SID per glyph after .notdef: A, the font's "my.glyph", a.
+    const t0 = try (Cff1{ .charstrings = &glyphs, .strings = &.{"my.glyph"}, .charset = &.{ 0, 0, 34, 1, 135, 0, 66 } }).build();
+    defer testing.allocator.free(t0);
+    const c0 = try Cff.parse(t0);
+    try testing.expectEqual(1, c0.glyphNamed("A"));
+    try testing.expectEqual(2, c0.glyphNamed("my.glyph"));
+    try testing.expectEqual(3, c0.glyphNamed("a"));
+    try testing.expectEqual(0, c0.glyphNamed(".notdef"));
+    try testing.expectEqual(null, c0.glyphNamed("B"));
+    try testing.expectEqualStrings("my.glyph", c0.glyphName(2).?);
+    try testing.expectEqual(null, c0.glyphName(9));
+    // Format 1 (u8 counts) and 2 (u16): ranges of SIDs: A, B, C.
+    for ([_][]const u8{ &.{ 1, 0, 34, 2 }, &.{ 2, 0, 34, 0, 2 } }) |cs| {
+        const t = try (Cff1{ .charstrings = &glyphs, .charset = cs }).build();
+        defer testing.allocator.free(t);
+        const c = try Cff.parse(t);
+        try testing.expectEqual(3, c.glyphNamed("C"));
+        try testing.expectEqualStrings("B", c.glyphName(2).?);
+    }
+    // No charset: ISOAdobe, glyph i is SID i.
+    const ti = try (Cff1{ .charstrings = &glyphs }).build();
+    defer testing.allocator.free(ti);
+    try testing.expectEqual(3, (try Cff.parse(ti)).glyphNamed("quotedbl"));
+}
+
+test "built-in encodings: formats 0 and 1, supplements, Standard Encoding" {
+    const glyphs = [_][]const u8{ asm_("endchar"), asm_("endchar"), asm_("endchar"), asm_("endchar") };
+    const charset = [_]u8{ 0, 0, 34, 0, 35, 0, 66 }; // A, B, a
+    // Format 0: codes 0x41, 0x42 for glyphs 1, 2; a supplement: 200 is "a".
+    const t0 = try (Cff1{ .charstrings = &glyphs, .charset = &charset, .encoding = &.{ 0x80, 2, 0x41, 0x42, 1, 200, 0, 66 } }).build();
+    defer testing.allocator.free(t0);
+    const c0 = try Cff.parse(t0);
+    try testing.expectEqual(1, c0.glyphForCode(0x41));
+    try testing.expectEqual(2, c0.glyphForCode(0x42));
+    try testing.expectEqual(3, c0.glyphForCode(200));
+    try testing.expectEqual(null, c0.glyphForCode(0x43));
+    // Format 1: a range from 'x' for three glyphs.
+    const t1 = try (Cff1{ .charstrings = &glyphs, .charset = &charset, .encoding = &.{ 1, 1, 'x', 2 } }).build();
+    defer testing.allocator.free(t1);
+    const c1 = try Cff.parse(t1);
+    try testing.expectEqual(1, c1.glyphForCode('x'));
+    try testing.expectEqual(3, c1.glyphForCode('z'));
+    // Standard Encoding: through the glyphs' names.
+    const ts = try (Cff1{ .charstrings = &glyphs, .charset = &charset }).build();
+    defer testing.allocator.free(ts);
+    const cs = try Cff.parse(ts);
+    try testing.expectEqual(2, cs.glyphForCode('B'));
+    try testing.expectEqual(3, cs.glyphForCode('a'));
+    try testing.expectEqual(null, cs.glyphForCode('b'));
+}
+
+test "CID-keyed fonts: glyphs by CID through the charset" {
+    const t = try (Cff1{
+        .charstrings = &.{ asm_("endchar"), asm_("endchar"), asm_("endchar") },
+        .fds = &.{&.{}},
+        .select = &.{ 0, 0, 0 },
+        .charset = &.{ 2, 0x03, 0xe8, 0, 1 }, // format 2: CIDs 1000, 1001
+    }).build();
+    defer testing.allocator.free(t);
+    const c = try Cff.parse(t);
+    try testing.expect(c.cid);
+    try testing.expectEqual(2, c.glyphForCid(1001));
+    try testing.expectEqual(0, c.glyphForCid(0));
+    try testing.expectEqual(null, c.glyphForCid(5));
+    // The same as a table, built once: 0 where no glyph has the CID.
+    const table = try c.cidTable(testing.allocator);
+    defer testing.allocator.free(table);
+    try testing.expectEqual(1002, table.len);
+    try testing.expectEqual(1, table[1000]);
+    try testing.expectEqual(2, table[1001]);
+    try testing.expectEqual(0, table[5]);
+}
+
+test "charsets and encodings that run off the table: nothing, no crash" {
+    const glyphs = [_][]const u8{ asm_("endchar"), asm_("endchar"), asm_("endchar") };
+    const t = try (Cff1{ .charstrings = &glyphs, .charset = &.{ 0, 0 }, .encoding = &.{ 1, 200 } }).build();
+    defer testing.allocator.free(t);
+    const c = try Cff.parse(t);
+    try testing.expectEqual(null, c.glyphNamed("A"));
+    try testing.expectEqual(null, c.glyphName(2));
+    try testing.expectEqual(null, c.glyphForCode('A'));
+}
+
+test "review of #369: an encoding's glyph past the CharStrings is no glyph" {
+    const glyphs = [_][]const u8{ asm_("endchar"), asm_("endchar") };
+    const charset = [_]u8{ 0, 0, 34 };
+    // Format 0: codes 'A', 'B' for glyphs 1, 2; only 0 and 1 exist.
+    const t0 = try (Cff1{ .charstrings = &glyphs, .charset = &charset, .encoding = &.{ 0, 2, 'A', 'B' } }).build();
+    defer testing.allocator.free(t0);
+    const c0 = try Cff.parse(t0);
+    try testing.expectEqual(1, c0.glyphForCode('A'));
+    try testing.expectEqual(null, c0.glyphForCode('B'));
+    // Format 1: a range from 'x' for three glyphs.
+    const t1 = try (Cff1{ .charstrings = &glyphs, .charset = &charset, .encoding = &.{ 1, 1, 'x', 2 } }).build();
+    defer testing.allocator.free(t1);
+    const c1 = try Cff.parse(t1);
+    try testing.expectEqual(1, c1.glyphForCode('x'));
+    try testing.expectEqual(null, c1.glyphForCode('y'));
 }

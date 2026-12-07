@@ -55,8 +55,11 @@ pub const semantics = @import("core/semantics.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
 pub const stats = @import("core/stats.zig");
-/// Draw commands (rects, borders, shadows, lines, images, glyphs, clips): what widgets make and renderers draw.
+/// Draw commands (rects, borders, shadows, lines, images, paths, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
+/// Vector paths for the draw list's `path` command: segments (`Builder`:
+/// lines, curves, arcs), fills, strokes, gradients, transforms.
+pub const path = @import("render/path.zig");
 /// A color: straight sRGB with alpha (`Color.hex`, `Color.hexa`).
 pub const Color = @import("render/color.zig").Color;
 /// CPU pixel buffer, premultiplied ARGB8888 (`pack` turns a `Color` into
@@ -80,13 +83,29 @@ pub const fonts = struct {
 /// runs, hit testing, wrapping, and Unicode (`utf8`, `grapheme`, `bidi`,
 /// `linebreak`, `category`), fuzzy matching.
 pub const text = @import("text/text.zig");
-/// Decoders for what apps open: compressed streams (`inflate`), and,
-/// to come, images and documents.
+/// Decoders for what apps open: compressed streams (`inflate`), images
+/// (`png`, `jpeg`, `gif`, `svg`) and documents (`pdf`).
 pub const media = struct {
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
     /// PNG files decoded to premultiplied pixels (`png.decode`).
     pub const png = @import("media/png.zig");
+    /// JPEG files (baseline and progressive) decoded to pixels, turned
+    /// as their Exif orientation says (`jpeg.decode`).
+    pub const jpeg = @import("media/jpeg.zig");
+    /// GIF files, still or animated, decoded to whole frames.
+    pub const gif = @import("media/gif.zig");
+    /// An animated image: whole frames with delays (`Animation.at`), as
+    /// `gif.decode` gives and `widgets.animation` plays.
+    pub const Animation = @import("media/animation.zig").Animation;
+    /// A small XML reader: elements, attributes and text as a tree.
+    pub const xml = @import("media/xml.zig");
+    /// SVG documents drawn as vector paths, sharp at any size
+    /// (`svg.parse`, `Document.draw`).
+    pub const svg = @import("media/svg.zig");
+    /// PDF documents: pages drawn as vector paths at any zoom, and their
+    /// text (`pdf.Document.open`, `page`, `Page.draw`, `Page.text`).
+    pub const pdf = @import("media/pdf/pdf.zig");
 };
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -143,6 +162,22 @@ test {
     _ = @import("widgets/table.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/png.zig");
+    _ = @import("media/jpeg.zig");
+    _ = @import("media/animation.zig");
+    _ = @import("media/gif.zig");
+    _ = @import("media/xml.zig");
+    _ = @import("media/svg.zig");
+    _ = @import("media/pdf/syntax.zig");
+    _ = @import("media/pdf/filters.zig");
+    _ = @import("media/pdf/File.zig");
+    _ = @import("media/pdf/encodings.zig");
+    _ = @import("media/pdf/cmap.zig");
+    _ = @import("media/pdf/font.zig");
+    _ = @import("media/pdf/function.zig");
+    _ = @import("media/pdf/colorspace.zig");
+    _ = @import("media/pdf/image.zig");
+    _ = @import("media/pdf/content.zig");
+    _ = @import("media/pdf/pdf.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
@@ -166,6 +201,7 @@ test {
     _ = @import("render/Bitmap.zig");
     _ = @import("render/Rasterizer.zig");
     _ = @import("render/DrawList.zig");
+    _ = @import("render/path.zig");
     _ = @import("render/software.zig");
     _ = @import("render/png.zig");
     _ = @import("render/golden.zig");

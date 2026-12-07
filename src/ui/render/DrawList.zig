@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const Color = @import("color.zig").Color;
+const path = @import("path.zig");
 
 const DrawList = @This();
 
@@ -68,6 +69,11 @@ pub const Command = union(enum) {
     /// scaled to fill `rect`: it draws the pixels whose centers `rect`
     /// covers. Borrowed: must stay alive until the list is rendered.
     image: struct { rect: Rect, width: usize, height: usize, pixels: []const u32, filter: Filter = .linear },
+    /// A vector path: lines and curves filled or stroked with a color or
+    /// gradient, through a transform (`path.zig`; build one with
+    /// `path.Builder`). Borrowed: its segments, stops and dashes must
+    /// stay alive until the list is rendered.
+    path: path.Path,
     /// One glyph, pen at x on the baseline y. Font ids come from the
     /// renderer's GlyphCache.
     glyph: struct { font: u16, glyph: u16, size: f32, x: f32, y: f32, color: Color },
@@ -75,6 +81,14 @@ pub const Command = union(enum) {
     /// current clip) until the matching pop_clip.
     push_clip: Rect,
     pop_clip,
+    /// Draws the commands up to the matching pop_group on a layer of its
+    /// own, then puts that on what's beneath through `clip` (a path's
+    /// coverage, if set) at `opacity`: SVG's clip-path and group opacity.
+    /// It also clips to `rect` (the area the group may draw in), as
+    /// push_clip does. Borrowed: the clip path's slices must stay alive
+    /// until the list is rendered.
+    push_group: struct { rect: Rect, clip: ?path.Path = null, opacity: u8 = 255 },
+    pop_group,
 };
 
 commands: std.ArrayList(Command) = .empty,

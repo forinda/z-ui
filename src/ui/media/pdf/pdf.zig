@@ -1,0 +1,579 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! `zui.media.pdf`: reads PDF documents and draws their pages. Open a
+//! document, ask its pages' sizes, run a page into a `Page` (what it
+//! draws and the text it shows), and draw that into any rectangle as
+//! draw list commands, at any zoom: pages are paths, not pixels.
+//!
+//! The layers below: `syntax` (objects), `filters` (stream encodings),
+//! `File` (cross-references, objects, the page tree), `font`, `cmap`,
+//! `encodings`, `function`, `colorspace`, `image`, `content` (the
+//! operators).
+//!
+//! Spec: ISO 32000-1 (PDF 1.7); https://pdfa.org/resource/iso-32000-pdf/
+//! (ISO 32000-2, PDF 2.0, reads the same for what is drawn here).
+//!
+//! ponytail: encrypted documents are refused (`error.Encrypted`);
+//! annotations (form fields, links' looks), optional content (layers
+//! drawn as if on), blend modes and soft-mask groups aren't drawn
+//! (transparency group forms are, at their alpha);
+//! the limits of each layer are in its file.
+
+const std = @import("std");
+const File = @import("File.zig");
+const content = @import("content.zig");
+const syntax = @import("syntax.zig");
+const DrawList = @import("../../render/DrawList.zig");
+const path = @import("../../render/path.zig");
+const test_pdf = @import("test_pdf.zig");
+const testing = std.testing;
+
+const Transform = path.Transform;
+
+/// Why a document or page couldn't be read.
+pub const Error = File.Error || error{NoSuchPage};
+
+/// What `open` and `page` take on.
+pub const Options = struct {
+    file: File.Options = .{},
+    limits: content.Limits = .{},
+};
+
+/// A page's size as shown, in points (1/72 inch).
+pub const Size = struct { w: f32, h: f32 };
+
+const Shown = struct {
+    /// The crop box (x0, y0, x1, y1), and its clockwise turn.
+    box: [4]f32,
+    rotate: u16,
+
+    fn size(s: Shown) Size {
+        const w = s.box[2] - s.box[0];
+        const h = s.box[3] - s.box[1];
+        return if (s.rotate % 180 == 90) .{ .w = h, .h = w } else .{ .w = w, .h = h };
+    }
+
+    /// Page space to screen space (y down) at one pixel a point, the
+    /// page turned, its top left corner at the origin.
+    fn screen(s: Shown) Transform {
+        const w = s.box[2] - s.box[0];
+        const h = s.box[3] - s.box[1];
+        const flip: Transform = .{ .d = -1, .e = -s.box[0], .f = s.box[3] };
+        const turn: Transform = switch (s.rotate) {
+            90 => .{ .a = 0, .b = 1, .c = -1, .d = 0, .e = h },
+            180 => .{ .a = -1, .d = -1, .e = w, .f = h },
+            270 => .{ .a = 0, .b = -1, .c = 1, .d = 0, .f = w },
+            else => .identity,
+        };
+        return flip.then(turn);
+    }
+
+    /// Page space into `rect`: the page scaled to fit, centered.
+    fn transformFor(s: Shown, rect: DrawList.Rect) Transform {
+        const sz = s.size();
+        if (!(sz.w > 0 and sz.h > 0)) return .translation(rect.x, rect.y);
+        const k = @min(rect.w / sz.w, rect.h / sz.h);
+        const fit: Transform = .{ .a = k, .d = k, .e = rect.x + (rect.w - sz.w * k) / 2, .f = rect.y + (rect.h - sz.h * k) / 2 };
+        return s.screen().then(fit);
+    }
+};
+
+fn shownOf(p: File.Page) Shown {
+    return .{ .box = .{ @floatCast(p.crop[0]), @floatCast(p.crop[1]), @floatCast(p.crop[2]), @floatCast(p.crop[3]) }, .rotate = p.rotate };
+}
+
+/// An open document. The bytes it was opened from must outlive it.
+pub const Document = struct {
+    gpa: std.mem.Allocator,
+    /// The file's objects, fonts and glyph outlines, kept until deinit.
+    arena: *std.heap.ArenaAllocator,
+    file: *File,
+    cache: *content.Cache,
+    pages: []const File.Page,
+    opts: Options,
+    /// Bytes `deinit` frees with `gpa`, if the document was given them.
+    owned: ?[]const u8 = null,
+
+    /// Opens the document in `bytes`.
+    pub fn open(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Document {
+        const arena = try gpa.create(std.heap.ArenaAllocator);
+        arena.* = .init(gpa);
+        errdefer {
+            arena.deinit();
+            gpa.destroy(arena);
+        }
+        const a = arena.allocator();
+        const file = try a.create(File);
+        file.* = try File.open(a, bytes, opts.file);
+        const cache = try a.create(content.Cache);
+        cache.* = .{};
+        return .{ .gpa = gpa, .arena = arena, .file = file, .cache = cache, .pages = try file.pages(), .opts = opts };
+    }
+
+    /// Frees the document (and the pages' fonts, which it keeps).
+    pub fn deinit(d: *Document) void {
+        if (d.owned) |b| d.gpa.free(b);
+        d.arena.deinit();
+        d.gpa.destroy(d.arena);
+    }
+
+    /// How many pages it has.
+    pub fn pageCount(d: *const Document) usize {
+        return d.pages.len;
+    }
+
+    /// Page `i` (below `pageCount`)'s size as shown: its crop box,
+    /// turned by its Rotate.
+    pub fn pageSize(d: *const Document, i: usize) Size {
+        return shownOf(d.pages[i]).size();
+    }
+
+    /// Page `i` (below `pageCount`)'s space into `rect` (pixels, y down):
+    /// the page scaled to fit, centered.
+    pub fn transformFor(d: *const Document, i: usize, rect: DrawList.Rect) Transform {
+        return shownOf(d.pages[i]).transformFor(rect);
+    }
+
+    /// Runs page `i`: what it draws and the text it shows, allocated with
+    /// `gpa` (freed by `Page.deinit`).
+    pub fn page(d: *Document, gpa: std.mem.Allocator, i: usize) Error!Page {
+        if (i >= d.pages.len) return error.NoSuchPage;
+        const pg = d.pages[i];
+        var p: Page = .{ .arena = .init(gpa), .shown = shownOf(pg) };
+        errdefer p.arena.deinit();
+        const a = p.arena.allocator();
+        // What the page decodes is budgeted, all told.
+        d.file.beginPage(d.opts.limits.max_decoded);
+        defer d.file.endPage();
+        // Contents: a stream, or an array of them read as one. A stream
+        // with no filters is the file's own bytes and cost nothing to
+        // decode, so joining it (a copy) is charged to the page's budget:
+        // one stream listed many times can't multiply past it. A lone
+        // stream is used as it is.
+        var data: std.ArrayList(u8) = .empty;
+        var single: ?[]const u8 = null;
+        const c = try d.file.resolve(pg.dict.get("Contents") orelse .null);
+        const parts: []const syntax.Object = switch (c) {
+            .array => |arr| arr,
+            .stream => &.{c},
+            else => &.{},
+        };
+        for (parts) |part| {
+            const s = try d.file.resolve(part);
+            if (s != .stream) continue;
+            const decoded = d.file.decode(a, s.stream, 64 << 20) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (parts.len == 1) {
+                single = decoded.data;
+                break;
+            }
+            const borrowed = @intFromPtr(decoded.data.ptr) >= @intFromPtr(d.file.bytes.ptr) and
+                @intFromPtr(decoded.data.ptr) < @intFromPtr(d.file.bytes.ptr) + d.file.bytes.len;
+            if (borrowed) {
+                if (decoded.data.len + 1 > d.file.page_left) continue;
+                d.file.page_left -= decoded.data.len + 1;
+            }
+            try data.appendSlice(a, decoded.data);
+            try data.append(a, '\n');
+        }
+        var out: content.Output = .{};
+        try content.run(d.file, d.cache, a, pg.resources, single orelse data.items, .identity, &out, d.opts.limits);
+        // Images turned to how they're shown, so drawing needn't.
+        const screen = p.shown.screen();
+        for (out.items.items) |*it| if (it.* == .image) {
+            const img = &it.image;
+            const o = try orient(a, img.pixels, img.width, img.height, img.transform.then(screen));
+            img.pixels = o.pixels;
+            img.width = o.w;
+            img.height = o.h;
+        };
+        p.items = out.items.items;
+        p.spans = out.spans.items;
+        return p;
+    }
+};
+
+const Oriented = struct { pixels: []const u32, w: u32, h: u32 };
+
+/// The pixels as they lie on the screen: row 0 at the top, column 0 at
+/// the left, for an image under `m` (unit square to screen). Turns other
+/// than quarter turns keep the pixels as they are.
+fn orient(a: std.mem.Allocator, px: []const u32, w: u32, h: u32, m: Transform) error{OutOfMemory}!Oriented {
+    const straight = @abs(m.b) <= 1e-6 * @abs(m.a) and @abs(m.c) <= 1e-6 * @abs(m.d);
+    const turned = @abs(m.a) <= 1e-6 * @abs(m.b) and @abs(m.d) <= 1e-6 * @abs(m.c);
+    if (straight) {
+        // Rows run down the screen as v falls (m.d < 0): as stored.
+        const flip_x = m.a < 0;
+        const flip_y = m.d > 0;
+        if (!flip_x and !flip_y) return .{ .pixels = px, .w = w, .h = h };
+        const out = try a.alloc(u32, px.len);
+        for (0..h) |y| for (0..w) |x| {
+            const sx = if (flip_x) w - 1 - x else x;
+            const sy = if (flip_y) h - 1 - y else y;
+            out[y * w + x] = px[sy * w + sx];
+        };
+        return .{ .pixels = out, .w = w, .h = h };
+    }
+    if (!turned) return .{ .pixels = px, .w = w, .h = h };
+    // Screen x follows v (m.c), screen y follows u (m.b).
+    const out = try a.alloc(u32, px.len);
+    for (0..w) |y| for (0..h) |x| {
+        const col = if (m.b > 0) y else w - 1 - y;
+        const row = if (m.c > 0) h - 1 - x else x;
+        out[y * h + x] = px[row * w + col];
+    };
+    return .{ .pixels = out, .w = h, .h = w };
+}
+
+/// A page, run: what it draws (in page space) and the text it shows.
+/// Its own memory is freed by `deinit`; the glyph outlines it draws are
+/// the `Document`'s, kept across pages, so it must not outlive it.
+pub const Page = struct {
+    arena: std.heap.ArenaAllocator,
+    shown: Shown,
+    items: []const content.Item = &.{},
+    spans: []const content.Span = &.{},
+
+    /// Frees the page.
+    pub fn deinit(p: *Page) void {
+        p.arena.deinit();
+    }
+
+    /// Page space into `rect` (pixels, y down).
+    pub fn transformFor(p: *const Page, rect: DrawList.Rect) Transform {
+        return p.shown.transformFor(rect);
+    }
+
+    /// Adds the commands that draw the page into `rect` to `sink`
+    /// (anything with `add(DrawList.Command) !void`): white paper, then
+    /// what the page draws. The commands borrow the page's memory.
+    pub fn draw(p: *const Page, rect: DrawList.Rect, sink: anytype) !void {
+        const v = p.transformFor(rect);
+        const b = p.shown.box;
+        const paper = boxOn(v, .{ .x = b[0], .y = b[1], .w = b[2] - b[0], .h = b[3] - b[1] });
+        try sink.add(.{ .push_clip = paper });
+        try sink.add(.{ .rect = .{ .rect = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
+        for (p.items) |it| switch (it) {
+            .shape => |s| {
+                var q = s;
+                q.transform = s.transform.then(v);
+                try sink.add(.{ .path = q });
+            },
+            .clip => |c| try sink.add(.{ .push_clip = boxOn(v, c) }),
+            .end_clip => try sink.add(.pop_clip),
+            .group => |g| {
+                var clip = g.clip;
+                if (clip) |*c| c.transform = c.transform.then(v);
+                // A pixel more each way, within the paper.
+                const r = boxOn(v, g.box);
+                const x0 = @max(paper.x, r.x - 1);
+                const y0 = @max(paper.y, r.y - 1);
+                const x1 = @min(paper.x + paper.w, r.x + r.w + 1);
+                const y1 = @min(paper.y + paper.h, r.y + r.h + 1);
+                try sink.add(.{ .push_group = .{ .rect = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) }, .clip = clip, .opacity = g.opacity } });
+            },
+            .end_group => try sink.add(.pop_group),
+            .image => |img| {
+                // ponytail: the draw list's images are axis-aligned, so a
+                // turned (`orient`: quarter turns, mirrors) image is exact
+                // but one sheared or turned at another angle fills its
+                // bounding box, stretched. Exact needs an image command
+                // with a transform (the renderer sampling through its
+                // inverse): #382.
+                const t = img.transform.then(v);
+                const corners = [4]path.Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
+                var r: DrawList.Rect = .{ .x = corners[0].x, .y = corners[0].y, .w = 0, .h = 0 };
+                var x1 = r.x;
+                var y1 = r.y;
+                for (corners[1..]) |c| {
+                    r.x = @min(r.x, c.x);
+                    r.y = @min(r.y, c.y);
+                    x1 = @max(x1, c.x);
+                    y1 = @max(y1, c.y);
+                }
+                r.w = x1 - r.x;
+                r.h = y1 - r.y;
+                try sink.add(.{ .image = .{ .rect = r, .width = img.width, .height = img.height, .pixels = img.pixels } });
+            },
+        };
+        try sink.add(.pop_clip);
+    }
+
+    /// The page's text, in reading order as the page is shown (turned
+    /// by its Rotate): lines from the top, each line's spans from the left, a space between words apart and a newline
+    /// between lines. The caller owns it (free with `a`).
+    pub fn text(p: *const Page, a: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        // Each span where it's shown (the page turned, y down): its
+        // baseline's height and its left and right ends.
+        const Placed = struct { text: []const u8, y: f32, left: f32, right: f32, size: f32 };
+        const screen = p.shown.screen();
+        const spans = try a.alloc(Placed, p.spans.len);
+        defer a.free(spans);
+        for (spans, p.spans) |*s, sp| {
+            const from = screen.apply(.{ .x = sp.x, .y = sp.y });
+            const to = screen.apply(.{ .x = sp.x + sp.width, .y = sp.y });
+            s.* = .{ .text = sp.text, .y = from.y, .left = @min(from.x, to.x), .right = @max(from.x, to.x), .size = sp.size };
+        }
+        std.sort.pdq(Placed, spans, {}, struct {
+            fn lessThan(_: void, x: Placed, y: Placed) bool {
+                return if (x.y != y.y) x.y < y.y else x.left < y.left;
+            }
+        }.lessThan);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        var start: usize = 0;
+        while (start < spans.len) {
+            // A line: spans whose baselines are within half a size of the first's.
+            const y = spans[start].y;
+            const tol = 0.5 * @max(spans[start].size, 1);
+            var end = start + 1;
+            while (end < spans.len and @abs(spans[end].y - y) <= tol) end += 1;
+            const line = spans[start..end];
+            std.sort.pdq(Placed, line, {}, struct {
+                fn lessThan(_: void, x: Placed, z: Placed) bool {
+                    return x.left < z.left;
+                }
+            }.lessThan);
+            if (out.items.len > 0) try out.append(a, '\n');
+            var right: ?f32 = null;
+            for (line) |s| {
+                if (s.text.len == 0) continue;
+                if (right) |r| if (s.left - r > 0.15 * s.size and out.items.len > 0 and out.items[out.items.len - 1] != ' ' and s.text[0] != ' ') {
+                    try out.append(a, ' ');
+                };
+                try out.appendSlice(a, s.text);
+                right = s.right;
+            }
+            start = end;
+        }
+        return out.toOwnedSlice(a);
+    }
+};
+
+fn boxOn(t: Transform, b: content.Box) DrawList.Rect {
+    const p = t.apply(.{ .x = b.x, .y = b.y });
+    const q = t.apply(.{ .x = b.x + b.w, .y = b.y + b.h });
+    return .{ .x = @min(p.x, q.x), .y = @min(p.y, q.y), .w = @abs(q.x - p.x), .h = @abs(q.y - p.y) };
+}
+
+fn testDoc(objects: []const []const u8) !Document {
+    const bytes = try test_pdf.build(testing.allocator, .{ .objects = objects });
+    errdefer testing.allocator.free(bytes);
+    var d = try Document.open(testing.allocator, bytes, .{});
+    d.owned = bytes;
+    return d;
+}
+
+fn contents(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ s.len, s });
+}
+
+test "pages: count, sizes as shown (CropBox, Rotate), the transform into a rectangle" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 100] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Rotate 90 /CropBox [10 0 110 100] >>",
+    });
+    defer d.deinit();
+    try testing.expectEqual(2, d.pageCount());
+    try testing.expectEqual(Size{ .w = 200, .h = 100 }, d.pageSize(0));
+    try testing.expectEqual(Size{ .w = 100, .h = 100 }, d.pageSize(1));
+    // The page's top left corner lands at the rectangle's, scaled to fit.
+    const t = d.transformFor(0, .{ .x = 10, .y = 20, .w = 400, .h = 400 });
+    try testing.expectEqual(path.Point{ .x = 10, .y = 120 }, t.apply(.{ .x = 0, .y = 100 }));
+    try testing.expectEqual(path.Point{ .x = 410, .y = 320 }, t.apply(.{ .x = 200, .y = 0 }));
+    // Turned a quarter clockwise: the crop's top left goes to the top right.
+    const r = d.transformFor(1, .{ .x = 0, .y = 0, .w = 100, .h = 100 });
+    try testing.expectEqual(path.Point{ .x = 100, .y = 0 }, r.apply(.{ .x = 10, .y = 100 }));
+    try testing.expectEqual(path.Point{ .x = 0, .y = 0 }, r.apply(.{ .x = 10, .y = 0 }));
+}
+
+test "a page's text, in reading order: lines top down, spans left to right" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 50 100 Td (Next) Tj ET BT /F1 10 Tf 100 200 Td (World) Tj -60 0 Td (Hello) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    try testing.expectEqual(3, p.spans.len);
+    const text = try p.text(a);
+    try testing.expectEqualStrings("Hello World\nNext", text);
+}
+
+const ListSink = struct {
+    list: *DrawList,
+    pub fn add(s: ListSink, c: DrawList.Command) !void {
+        try s.list.add(testing.allocator, c);
+    }
+};
+
+test "drawn: white paper, a red square where the page puts it, at any size" {
+    const Bitmap = @import("../../render/Bitmap.zig");
+    const Rasterizer = @import("../../render/Rasterizer.zig");
+    const GlyphCache = @import("../../font/GlyphCache.zig");
+    const software = @import("../../render/software.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R >>",
+        // A red square in the top left quarter, clipped to its left half.
+        try contents(a, "q 0 0 10 40 re W n 1 0 0 rg 0 20 20 20 re f Q"),
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    for ([_]usize{ 8, 16 }) |size| {
+        var list: DrawList = .{};
+        defer list.deinit(testing.allocator);
+        const s: f32 = @floatFromInt(size);
+        try p.draw(.{ .x = 0, .y = 0, .w = s, .h = s }, ListSink{ .list = &list });
+        const px = try testing.allocator.alloc(u32, size * size);
+        defer testing.allocator.free(px);
+        @memset(px, 0xff000000);
+        var b: Bitmap = .{ .pixels = px, .width = @intCast(size), .height = @intCast(size), .stride = size };
+        var r = try Rasterizer.init(testing.allocator, 1, 1);
+        defer r.deinit(testing.allocator);
+        var cache = GlyphCache.init(testing.allocator, 1 << 16);
+        defer cache.deinit();
+        try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+        const q = size / 4;
+        try testing.expectEqual(0xffff0000, px[(q / 2) * size + q / 2]); // red, top left
+        try testing.expectEqual(0xffffffff, px[(q / 2) * size + q + q / 2]); // clipped: paper
+        try testing.expectEqual(0xffffffff, px[(size - 1) * size + size - 1]); // paper
+    }
+}
+
+test "a page's decoding is budgeted: forms decoded once, contents within the budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const square = "0 0 1 1 re f" ++ @as([588]u8, @splat(' ')); // 600 bytes
+    // In hex: decoded, so it counts (a stream with no filter costs nothing).
+    const hex = try std.fmt.allocPrint(a, "<< /Filter /ASCIIHexDecode /Length {d} >>\nstream\n{x}>\nendstream", .{ square.len * 2 + 1, square });
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 10 10] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /XObject << /X 6 0 R >> >> >>",
+        "<< /Type /Page /Parent 2 0 R /Contents [7 0 R 7 0 R 7 0 R] >>",
+        try contents(a, "/X Do /X Do /X Do /X Do /X Do /X Do /X Do /X Do /X Do /X Do"),
+        try std.fmt.allocPrint(a, "<< /Type /XObject /Subtype /Form /Filter /ASCIIHexDecode /Length {d} >>\nstream\n{x}>\nendstream", .{ square.len * 2 + 1, square }),
+        hex,
+    });
+    defer d.deinit();
+    d.opts.limits.max_decoded = 1500;
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    var shapes: usize = 0;
+    for (p.items) |it| shapes += @intFromBool(it == .shape);
+    try testing.expectEqual(10, shapes);
+    var q = try d.page(testing.allocator, 1);
+    defer q.deinit();
+    try testing.expectEqual(2, q.items.len); // the third part is over budget
+}
+
+test "not a PDF, broken, encrypted: errors; a page past the end too" {
+    try testing.expectError(error.NotPdf, Document.open(testing.allocator, "GIF89a", .{}));
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /Contents [4 0 R 4 0 R] >>",
+        "<< /Length 3 >>\nstream\n0 g\nendstream",
+    });
+    defer d.deinit();
+    try testing.expectError(error.NoSuchPage, d.page(testing.allocator, 1));
+    var p = try d.page(testing.allocator, 0); // contents as an array of streams
+    p.deinit();
+}
+
+test "review of #369: text is an owned slice the caller frees, nothing else left behind" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 50 100 Td (Hello) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const t = try p.text(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("Hello", t);
+}
+
+test "review of #369: one unfiltered stream listed many times in Contents is held to the page budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const square = "0 0 1 1 re f" ++ @as([588]u8, @splat(' ')); // 600 bytes
+    var kids: std.ArrayList(u8) = .empty;
+    for (0..100) |_| try kids.appendSlice(a, "5 0 R ");
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 10 10] >>",
+        try std.fmt.allocPrint(a, "<< /Type /Page /Parent 2 0 R /Contents [{s}] >>", .{kids.items}),
+        "<< >>",
+        try std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ square.len, square }),
+    });
+    defer d.deinit();
+    d.opts.limits.max_decoded = 1500;
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    try testing.expect(p.items.len <= 2);
+}
+
+test "review of #369: a Differences code at the top of i64 is skipped, not an overflow" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 50 100 Td (AB) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [9223372036854775807 /A /B 65 /B] >> >>",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    try testing.expectEqual(1, p.spans.len);
+}
+
+test "review of #369: text is read in the order a turned page shows it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Rotate 180 /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 50 250 Td (Bottom) Tj ET BT /F1 10 Tf 250 50 Td (Top) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const t = try p.text(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("Top\nBottom", t);
+}
