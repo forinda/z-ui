@@ -477,7 +477,8 @@ pub const Reader = struct {
     pub fn variant(r: *Reader) Error!Reader {
         try r.expect('v');
         const before = r.pos;
-        _ = try r.value("v", 0, r.depth);
+        var ends: Ends = .{};
+        _ = try r.value("v", 0, r.depth, &ends);
         // Checked by `value`: a length byte, the signature, its nul.
         const len = r.data[before];
         return .{
@@ -498,12 +499,13 @@ pub const Reader = struct {
     /// Checks the next value and moves past it; returns its type, taken
     /// off the signature.
     fn take(r: *Reader) Error![]const u8 {
+        var ends: Ends = .{};
         if (r.elem.len != 0) {
             if (r.pos >= r.end) return error.Malformed;
-            _ = try r.value(r.elem, 0, r.depth);
+            _ = try r.value(r.elem, 0, r.depth, &ends);
             return r.elem;
         }
-        const n = try r.value(r.sig, 0, r.depth);
+        const n = try r.value(r.sig, 0, r.depth, &ends);
         defer r.sig = r.sig[n..];
         return r.sig[0..n];
     }
@@ -519,7 +521,7 @@ pub const Reader = struct {
     /// past it and returns where the type ends: members are stepped
     /// through as they are read, so the signature is walked once a value.
     /// Recursion is bounded by `max_total_depth`.
-    fn value(r: *Reader, sig: []const u8, i: usize, depth: u8) Error!usize {
+    fn value(r: *Reader, sig: []const u8, i: usize, depth: u8, ends: *Ends) Error!usize {
         if (builtin.is_test) type_steps += 1;
         if (i >= sig.len) return error.Malformed;
         switch (sig[i]) {
@@ -535,7 +537,8 @@ pub const Reader = struct {
                 if (depth >= max_total_depth) return error.Malformed;
                 const inner = try r.text(u8);
                 if (inner.len == 0 or completeType(inner) != inner.len) return error.Malformed;
-                _ = try r.value(inner, 0, depth + 1);
+                var inner_ends: Ends = .{};
+                _ = try r.value(inner, 0, depth + 1, &inner_ends);
             },
             'a' => {
                 if (depth >= max_total_depth) return error.Malformed;
@@ -550,18 +553,15 @@ pub const Reader = struct {
                     r.pos = end;
                     return elem + 1;
                 }
-                // No element to step through: walk the type alone.
-                // ponytail: once per empty array, so many empty arrays of a
-                // long element type cost bytes × type length; keep a table
-                // of type ends per signature if that shows.
-                if (len == 0) return typeEnd(sig, i, 0, 0) orelse error.Malformed;
+                // No element to step through: the type's end, walked once.
+                if (len == 0) return ends.of(sig, i);
                 // Elements are read within the array, so the last one
                 // ends exactly at its length or the read fails.
                 const outer = r.end;
                 r.end = end;
                 defer r.end = outer;
                 var after = elem;
-                while (r.pos < end) after = try r.value(sig, elem, depth + 1);
+                while (r.pos < end) after = try r.value(sig, elem, depth + 1, ends);
                 return after;
             },
             '(', '{' => {
@@ -569,7 +569,7 @@ pub const Reader = struct {
                 try r.pad(8);
                 const close: u8 = if (sig[i] == '(') ')' else '}';
                 var j = i + 1;
-                while (j < sig.len and sig[j] != close) j = try r.value(sig, j, depth + 1);
+                while (j < sig.len and sig[j] != close) j = try r.value(sig, j, depth + 1, ends);
                 if (j >= sig.len) return error.Malformed;
                 return j + 1;
             },
@@ -577,6 +577,23 @@ pub const Reader = struct {
         }
         return i + 1;
     }
+
+    /// Where the types of one signature end, found as needed: an empty
+    /// array's type is walked once, not once per array.
+    const Ends = struct {
+        known: std.StaticBitSet(max_signature_len) = .empty,
+        at: [max_signature_len]u8 = undefined,
+
+        /// End of the complete type starting at `sig[i]`.
+        fn of(e: *Ends, sig: []const u8, i: usize) Error!usize {
+            if (sig.len > max_signature_len) return typeEnd(sig, i, 0, 0) orelse error.Malformed;
+            if (!e.known.isSet(i)) {
+                e.at[i] = @intCast(typeEnd(sig, i, 0, 0) orelse return error.Malformed);
+                e.known.set(i);
+            }
+            return e.at[i];
+        }
+    };
 
     /// Skips zero padding up to `alignment`.
     fn pad(r: *Reader, alignment: usize) Error!void {
@@ -1367,6 +1384,35 @@ test "review of #475: a 255-byte signature reads without overflow" {
     var st = try v.structure();
     for (0..sig.len - 2) |_| try testing.expectEqual(7, try st.byte());
     try testing.expectEqual(null, st.peek());
+}
+
+test "review of #475: empty arrays skip their element type in constant time" {
+    // 10000 empty arrays of a 252-code struct against 10000 of bytes: each
+    // takes about one step, not a walk of its element type.
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var long: [254]u8 = @splat('y');
+    @memcpy(long[0..3], "aa(");
+    long[long.len - 1] = ')';
+    var steps: [2]usize = undefined;
+    for (&steps, [_][]const u8{ &long, "aay" }) |*s, sig| {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        var w: Writer = .init(gpa, &body);
+        const a = try w.beginArray('a');
+        for (0..10000) |_| try w.endArray(try w.beginArray(sig[2]));
+        try w.endArray(a);
+        out.clearRetainingCapacity();
+        try encode(gpa, &out, .{ .header = .{ .kind = .signal, .serial = 1, .fields = .{ .path = "/a", .interface = "a.b", .member = "C", .signature = sig } }, .body = body.items });
+        type_steps = 0;
+        _ = try decode(out.items);
+        s.* = type_steps;
+    }
+    if (steps[0] > 2 * steps[1]) {
+        std.debug.print("long: {d} steps, bytes: {d}\n", .{ steps[0], steps[1] });
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "huge array lengths are rejected" {
