@@ -168,13 +168,14 @@ pub const States = struct {
 };
 
 /// The states of a node of role `role` in state `state`, `bounds` wide
-/// and tall (orientation of sliders and bars): visible and showing (only
-/// what is drawn is in the tree), enabled and sensitive unless disabled,
-/// focusable for controls, and what `state` says in AT-SPI's words.
+/// and tall (orientation of sliders and bars): visible (only what is
+/// built is in the tree), showing unless clipped out of view, enabled
+/// and sensitive unless disabled, focusable for controls, and what
+/// `state` says in AT-SPI's words.
 pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) States {
     var set: States = .{};
     set.add(.visible);
-    set.add(.showing);
+    if (!state.clipped) set.add(.showing);
     if (!state.disabled) {
         set.add(.enabled);
         set.add(.sensitive);

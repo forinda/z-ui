@@ -1005,8 +1005,8 @@ const Call = struct {
     }
 
     /// The deepest, topmost node under `obj` at (x, y) in window
-    /// coordinates: the last in build order, which draws over the ones
-    /// before it.
+    /// coordinates: of the highest layer, then the last in build order,
+    /// which draws over the ones before it in its layer.
     fn atPoint(c: *const Call, x: i32, y: i32) ?Object {
         const nodes = c.view.nodes;
         var start: usize = 0;
@@ -1020,10 +1020,14 @@ const Call = struct {
             },
         }
         var hit: ?Object = null;
+        var top: u32 = 0;
         for (nodes[start..], start..) |n, j| {
             if (depth) |d| if (n.depth <= d) break;
             const obj: Object = .{ .node = @intCast(j) };
-            if (exported(nodes, @intCast(j)) and c.extents(obj).contains(x, y)) hit = obj;
+            if (n.layer >= top and exported(nodes, @intCast(j)) and c.extents(obj).contains(x, y)) {
+                hit = obj;
+                top = n.layer;
+            }
         }
         return hit;
     }
@@ -1878,4 +1882,66 @@ test "review of #480: every exported node is among its parent's children" {
         try testing.expect(listed);
     }
     try testing.expectEqual(max_steps + 4, shown); // all but 17
+}
+
+test "review of #480: the node at a point is the one painted on top, whatever the build order" {
+    const Ui = @import("../../core/Ui.zig");
+    var h = try Harness.init();
+    defer h.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(400, 320, 2);
+    const all = rect(0, 0, 100, 100);
+    // A modal with a popup opened in it, built before the base under them.
+    try f.pushLayer(.modal);
+    try f.describe(.{ .role = .button, .label = "modal", .bounds = all }); // x_0
+    try f.pushLayer(.popup);
+    try f.describe(.{ .role = .menuitem, .label = "popup", .bounds = all }); // x_1
+    try f.popLayer();
+    try f.describe(.{ .role = .button, .label = "modal, later", .bounds = all }); // x_2
+    try f.popLayer();
+    try f.describe(.{ .role = .button, .label = "base", .bounds = all }); // x_3
+    try f.end();
+    const view: View = .{ .nodes = f.semantics.nodes.items, .width = 400, .height = 320, .scale = 2 };
+    var hit = try h.ok(view, window_path, component_iface, "GetAccessibleAtPoint", "iiu", .{ @as(i32, 10), @as(i32, 10), @as(u32, 1) });
+    defer hit.deinit();
+    try testing.expectEqualStrings(path_prefix ++ "x_1", try hit.ref());
+}
+
+fn showing(h: *Harness, view: View, path: []const u8) !bool {
+    var s = try h.ok(view, path, accessible_iface, "GetState", "", .{});
+    defer s.deinit();
+    var list = try s.reader.array();
+    var set: roles.States = .{};
+    set.words = .{ try list.uint32(), try list.uint32() };
+    try testing.expect(set.has(.visible)); // drawn, or would be if not clipped
+    return set.has(.showing);
+}
+
+test "review of #480: a node clipped out of view is visible but not showing" {
+    const Ui = @import("../../core/Ui.zig");
+    var h = try Harness.init();
+    defer h.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(400, 320, 1);
+    // A scrolled view 100 px square, and a cell clipped within it.
+    try f.add(.{ .push_clip = rect(0, 0, 100, 100) });
+    try f.describe(.{ .role = .label, .label = "in", .bounds = rect(50, 50, 10, 10) }); // x_0
+    try f.describe(.{ .role = .label, .label = "scrolled off", .bounds = rect(150, 0, 10, 10) }); // x_1
+    try f.add(.{ .push_clip = rect(90, 0, 50, 100) });
+    try f.describe(.{ .role = .label, .label = "in the cell, off the view", .bounds = rect(110, 0, 10, 10) }); // x_2
+    try f.add(.pop_clip);
+    // A layer starts unclipped.
+    try f.pushLayer(.popup);
+    try f.describe(.{ .role = .label, .label = "popup", .bounds = rect(200, 200, 10, 10) }); // x_3
+    try f.popLayer();
+    try f.add(.pop_clip);
+    try f.describe(.{ .role = .label, .label = "after", .bounds = rect(300, 0, 10, 10) }); // x_4
+    try f.end();
+    const view: View = .{ .nodes = f.semantics.nodes.items, .width = 400, .height = 320 };
+    for ([_][]const u8{ "x_0", "x_1", "x_2", "x_3", "x_4" }, [_]bool{ true, false, false, true, true }) |p, want| {
+        var buf: [64]u8 = undefined;
+        try testing.expectEqual(want, try showing(&h, view, try std.fmt.bufPrint(&buf, path_prefix ++ "{s}", .{p})));
+    }
 }

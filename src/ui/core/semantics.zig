@@ -107,6 +107,9 @@ pub const State = struct {
     /// What it holds isn't valid (aria-invalid): text that isn't a
     /// number in a number field.
     invalid: bool = false,
+    /// Wholly outside the clip it was described in (a cell scrolled out
+    /// of its table): in the tree, but not on screen. Set by the frame.
+    clipped: bool = false,
 };
 
 /// One widget in the tree.
@@ -127,6 +130,10 @@ pub const Node = struct {
     parent: ?u32,
     /// 0 for roots.
     depth: u16,
+    /// Where it is painted (`Frame.pushLayer`): a node of a higher layer
+    /// is drawn over one of a lower; 0 is the base. Within a layer, later
+    /// nodes are drawn over earlier ones.
+    layer: u32 = 0,
 };
 
 /// What a widget says about itself (`Frame.describe`). Its state comes

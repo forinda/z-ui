@@ -153,6 +153,9 @@ pub const Frame = struct {
     layers: std.ArrayList(Layered) = .empty,
     /// Layers being built, innermost last.
     open_layers: std.ArrayList(OpenLayer) = .empty,
+    /// The clips pushed (`push_clip`) and not yet popped, each cut to the
+    /// ones before it in its layer: what's drawn now is cut to the last.
+    clips: std.ArrayList(DrawList.Rect) = .empty,
     /// The popups being built, innermost last: their state, for
     /// widgets/popup.zig (a submenu tells its menus where it is).
     popups: std.ArrayList(*anyopaque) = .empty,
@@ -248,6 +251,20 @@ pub const Frame = struct {
     /// Appends a draw command to the frame's list (the current layer's).
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
+        switch (c) {
+            .push_clip => |r| try f.clips.append(f.arena, if (f.clip()) |outer| cut(outer, r) else r),
+            .pop_clip => if (f.clip() != null) {
+                _ = f.clips.pop();
+            },
+            else => {},
+        }
+    }
+
+    /// What's drawn now is cut to; null when nothing is (a layer starts
+    /// unclipped).
+    fn clip(f: *const Frame) ?DrawList.Rect {
+        const from = if (f.open_layers.items.len > 0) f.open_layers.items[f.open_layers.items.len - 1].clips_from else 0;
+        return if (f.clips.items.len > from) f.clips.items[f.clips.items.len - 1] else null;
     }
 
     /// Puts `text` on the clipboard. A platform failure is logged, not
@@ -300,13 +317,20 @@ pub const Frame = struct {
 
     fn addNode(f: *Frame, d: Semantics.Description) error{OutOfMemory}!u32 {
         var how: Semantics.State = .{ .disabled = d.disabled, .checked = d.checked, .multiline = d.multiline, .read_only = d.read_only, .expanded = d.expanded, .invalid = d.invalid };
+        if (f.clip()) |c| how.clipped = !overlaps(c, d.bounds);
         if (f.input) |in| if (d.id != .none) {
             const i = in.interaction(d.id);
             how.hovered = i.hovered;
             how.pressed = i.active;
             how.focused = i.focused;
         };
-        return f.semantics.add(f.arena, d, how);
+        const i = try f.semantics.add(f.arena, d, how);
+        // Layers are painted by z, then in the order pushed (`end`).
+        if (f.open_layers.items.len > 0) {
+            const at = f.open_layers.items[f.open_layers.items.len - 1].index;
+            f.semantics.nodes.items[i].layer = @as(u32, @backingInt(f.layers.items[at].z)) << 16 | @as(u32, @intCast(@min(at + 1, 0xffff)));
+        }
+        return i;
     }
 
     /// Like `describe`, and the nodes described until `endNode` are its
@@ -331,6 +355,7 @@ pub const Frame = struct {
             .index = f.layers.items.len - 1,
             .outer = f.list,
             .regions_from = if (f.input) |in| in.next.items.len else 0,
+            .clips_from = f.clips.items.len,
         });
         f.list = .{};
     }
@@ -341,6 +366,7 @@ pub const Frame = struct {
         const layer = &f.layers.items[open.index];
         layer.list = f.list;
         f.list = open.outer;
+        f.clips.shrinkRetainingCapacity(open.clips_from);
         if (f.input) |in| {
             layer.regions = try f.arena.dupe(routing.Region, in.next.items[open.regions_from..]);
             in.next.shrinkRetainingCapacity(open.regions_from);
@@ -846,12 +872,27 @@ const Layered = struct {
 };
 
 /// A layer being built: where it is in `layers`, the list it replaced
-/// in `Frame.list`, and where its regions start.
+/// in `Frame.list`, and where its regions and clips start.
 const OpenLayer = struct {
     index: usize,
     outer: DrawList,
     regions_from: usize,
+    clips_from: usize,
 };
+
+/// The part of `b` inside `a` (empty, at `b`'s corner, when none is).
+fn cut(a: DrawList.Rect, b: DrawList.Rect) DrawList.Rect {
+    const x0 = @max(a.x, b.x);
+    const y0 = @max(a.y, b.y);
+    const x1 = @max(x0, @min(a.x + a.w, b.x + b.w));
+    const y1 = @max(y0, @min(a.y + a.h, b.y + b.h));
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// Whether `b` has any part inside `a`.
+fn overlaps(a: DrawList.Rect, b: DrawList.Rect) bool {
+    return b.x < a.x + a.w and b.x + b.w > a.x and b.y < a.y + a.h and b.y + b.h > a.y;
+}
 
 /// A window's clipboard, for frames: the window and its methods
 /// (`setClipboard`, `readClipboard`) with platform errors logged.
