@@ -494,13 +494,45 @@ const Interp = struct {
             x.* = @floatCast(v);
         }
         const n_stops = 17;
+        if (typ == 2) {
+            // Past an end it doesn't extend, an axial shading paints
+            // nothing. The line runs a length further each way, its own
+            // stops in the middle third, and each end's stops beyond are
+            // its color (extended) or transparent from a hard edge.
+            var extend: [2]bool = .{ false, false };
+            const ex = try it.file.resolve(d.get("Extend") orelse .null);
+            if (ex == .array and ex.array.len == 2) for (&extend, ex.array) |*x, e| {
+                const v = try it.file.resolve(e);
+                x.* = v == .boolean and v.boolean;
+            };
+            const stops = try it.a.alloc(path.Stop, n_stops + 4);
+            for (stops[2..][0..n_stops], 0..) |*st, k| {
+                const u = @as(f32, @floatFromInt(k)) / (n_stops - 1);
+                st.* = .{ .offset = (1 + u) / 3, .color = colorAt(space, fns[0..nfns], domain[0] + u * (domain[1] - domain[0])) };
+            }
+            const first = stops[2].color;
+            const last = stops[n_stops + 1].color;
+            const clear: Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+            stops[0] = .{ .offset = 0, .color = if (extend[0]) first else clear };
+            stops[1] = .{ .offset = 1.0 / 3.0, .color = stops[0].color };
+            stops[n_stops + 2] = .{ .offset = 2.0 / 3.0, .color = if (extend[1]) last else clear };
+            stops[n_stops + 3] = .{ .offset = 1, .color = stops[n_stops + 2].color };
+            const dx = cv[2] - cv[0];
+            const dy = cv[3] - cv[1];
+            return .{ .linear = .{
+                .from = .{ .x = cv[0] - dx, .y = cv[1] - dy },
+                .to = .{ .x = cv[2] + dx, .y = cv[3] + dy },
+                .gradient = .{ .stops = stops },
+            } };
+        }
+        // ponytail: a radial shading paints past its circles as if
+        // extended (Extend is read only for axial ones).
         const stops = try it.a.alloc(path.Stop, n_stops);
         for (stops, 0..) |*st, k| {
             const u = @as(f32, @floatFromInt(k)) / (n_stops - 1);
             st.* = .{ .offset = u, .color = colorAt(space, fns[0..nfns], domain[0] + u * (domain[1] - domain[0])) };
         }
         const g: path.Gradient = .{ .stops = stops };
-        if (typ == 2) return .{ .linear = .{ .from = .{ .x = cv[0], .y = cv[1] }, .to = .{ .x = cv[2], .y = cv[3] }, .gradient = g } };
         return .{ .radial = .{ .center = .{ .x = cv[3], .y = cv[4] }, .radius = cv[5], .focus = .{ .x = cv[0], .y = cv[1] }, .gradient = g } };
     }
 
@@ -1464,10 +1496,10 @@ test "shadings: sh and shading patterns as gradients" {
     const out = try testRun(&arena, "q 0 0 5 5 re W n /Sh0 sh Q /Pattern cs /P0 scn 0 0 10 10 re f", &objects);
     try expectTags(&.{ .clip, .shape, .end_clip, .shape }, out);
     const lin = out.items.items[1].shape.paint.linear;
-    try testing.expectEqual(Point{ .x = 10, .y = 0 }, lin.to);
-    const stops = lin.gradient.stops;
-    try testing.expectEqual(Color{ .r = 255, .g = 0, .b = 0 }, stops[0].color);
-    try testing.expectEqual(Color{ .r = 0, .g = 0, .b = 255 }, stops[stops.len - 1].color);
+    // The line a length further each way, the shading's colors in its middle third.
+    try testing.expectEqual(Point{ .x = 20, .y = 0 }, lin.to);
+    try testing.expectEqual(Color{ .r = 255, .g = 0, .b = 0 }, path.paintAt(.{ .linear = lin }, .identity, 0.01, 0));
+    try testing.expectEqual(Color{ .r = 0, .g = 0, .b = 255 }, path.paintAt(.{ .linear = lin }, .identity, 9.99, 0));
     try testing.expectEqual(Transform{ .a = 2, .d = 2 }, out.items.items[3].shape.paint.linear.gradient.transform);
 }
 
@@ -1527,4 +1559,24 @@ test "review of #369: an unfiltered inline image runs to its size, whatever its 
     const out = try testRun(&arena, "BI /W 16 /H 1 /BPC 8 /CS /G ID  EI 0 0 1 1 re f EI", &.{"<< >>"});
     try expectTags(&.{.image}, out);
     try testing.expectEqual(0xff202020, out.items.items[0].image.pixels[0]); // ' '
+}
+
+test "review of #369: an axial shading leaves its ends unpainted unless it extends them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const sh = "/ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 0 20 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>";
+    const objects = [_][]const u8{
+        "<< /Shading << /A 3 0 R /B 4 0 R >> >>",
+        "<< " ++ sh ++ " >>",
+        "<< " ++ sh ++ " /Extend [true false] >>",
+    };
+    const out = try testRun(&arena, "/A sh /B sh", &objects);
+    const none = out.items.items[0].shape.paint;
+    const start = out.items.items[1].shape.paint;
+    try testing.expectEqual(0, path.paintAt(none, .identity, 5, 0).a);
+    try testing.expectEqual(Color{ .r = 255, .g = 0, .b = 0 }, path.paintAt(none, .identity, 10.01, 0));
+    try testing.expectEqual(Color{ .r = 0, .g = 0, .b = 255 }, path.paintAt(none, .identity, 19.99, 0));
+    try testing.expectEqual(0, path.paintAt(none, .identity, 25, 0).a);
+    try testing.expectEqual(Color{ .r = 255, .g = 0, .b = 0 }, path.paintAt(start, .identity, -100, 0));
+    try testing.expectEqual(0, path.paintAt(start, .identity, 25, 0).a);
 }
