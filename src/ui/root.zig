@@ -90,6 +90,9 @@ pub const media = struct {
     pub const inflate = @import("media/inflate.zig");
     /// PNG files decoded to premultiplied pixels (`png.decode`).
     pub const png = @import("media/png.zig");
+    /// JPEG files (baseline and progressive) decoded to pixels, turned
+    /// as their Exif orientation says (`jpeg.decode`).
+    pub const jpeg = @import("media/jpeg.zig");
 };
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -146,6 +149,7 @@ test {
     _ = @import("widgets/table.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/png.zig");
+    _ = @import("media/jpeg.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
