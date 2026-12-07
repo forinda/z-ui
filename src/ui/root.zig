@@ -181,6 +181,15 @@ pub const paths = @import("platform/paths.zig");
 /// read with budgets, saved atomically (`Settings.load`, `save`).
 pub const Settings = @import("core/Settings.zig");
 
+/// A window's size and maximized state saved in a `Settings` store and
+/// given back at the next launch (`WindowState.load`, `apply`, `of`,
+/// `save`).
+pub const WindowState = @import("core/WindowState.zig");
+
+/// The smallest and largest size an app allows its window
+/// (`Window.setLimits`).
+pub const WindowLimits = @import("platform/frame.zig").Limits;
+
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
 pub const System = Ui.System;
@@ -214,6 +223,7 @@ test {
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/cursor.zig");
     _ = @import("platform/frame.zig");
+    _ = @import("core/WindowState.zig");
     _ = @import("platform/app_id.zig");
     _ = @import("core/wake.zig");
     _ = @import("core/stats.zig");

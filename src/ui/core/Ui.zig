@@ -216,6 +216,9 @@ pub const WindowFrame = struct {
     decorations: platform_frame.Decorations = .server,
     state: platform_frame.State = .{},
     capabilities: platform_frame.Capabilities = .{},
+    /// The size limits the app set on the window (`setLimits`): zui's
+    /// resize borders leave out the sides that can't change.
+    limits: platform_frame.Limits = .{},
 };
 
 /// Glyph cache memory budget.
@@ -1321,7 +1324,8 @@ fn clockMs(io: std.Io, window: anytype) i64 {
 fn windowFrameOf(window: anytype) WindowFrame {
     const W = @TypeOf(window.*);
     if (!@hasField(W, "decorations")) return .{};
-    return .{ .decorations = window.decorations, .state = window.state, .capabilities = window.capabilities };
+    const limits: platform_frame.Limits = if (@hasField(W, "limits")) window.limits else .{};
+    return .{ .decorations = window.decorations, .state = window.state, .capabilities = window.capabilities, .limits = limits };
 }
 
 /// What the accessibility bridge answers from: the last frame's tree and
@@ -2695,6 +2699,22 @@ test "an app with its own title bar keeps the decorations and the whole window" 
     w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 150 } });
     try ui.run(std.testing.io, &w, &app, FrameSpy.build);
     try testing.expectEqualSlices(platform_frame.Request, &.{.{ .resize = .{ .left = true } }}, w.requests());
+}
+
+test "the app's initial size and limits: the first frame has them" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    try w.setLimits(.{ .min_width = 500, .max_width = 500 });
+    try w.setSize(640, 480);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqual(DrawList.Rect{ .x = 0, .y = 0, .w = 500, .h = 480 }, app.content);
+    try testing.expectEqual(platform_frame.Limits{ .min_width = 500, .max_width = 500 }, app.window.limits);
 }
 
 test "zui's close button closes the window: the app sees close and run returns" {
