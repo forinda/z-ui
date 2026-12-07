@@ -65,6 +65,9 @@ request_len: usize = 0,
 title_buf: [256]u8 = undefined,
 title_len: usize = 0,
 titles_set: u32 = 0,
+/// The activation token last given (`activationToken`).
+token_buf: [256]u8 = undefined,
+token_len: usize = 0,
 /// The app id set (`appId()`).
 app_id_buf: [app_id.max_len]u8 = undefined,
 app_id_len: ?usize = null,
@@ -260,6 +263,18 @@ pub fn setAppId(w: *Window, id: []const u8) error{InvalidAppId}!void {
     if (!app_id.valid(id)) return error.InvalidAppId;
     @memcpy(w.app_id_buf[0..id.len], id);
     w.app_id_len = id.len;
+}
+
+/// Keeps `token`, as a Wayland window would pass it to the compositor
+/// to come to the front (`activationToken`); cut at 256 bytes.
+pub fn activate(w: *Window, token: []const u8) Error!void {
+    w.token_len = @min(token.len, w.token_buf.len);
+    @memcpy(w.token_buf[0..w.token_len], token[0..w.token_len]);
+}
+
+/// The token last given to `activate`, if any.
+pub fn activationToken(w: *const Window) ?[]const u8 {
+    return if (w.token_len == 0) null else w.token_buf[0..w.token_len];
 }
 
 /// The app id set, if any.

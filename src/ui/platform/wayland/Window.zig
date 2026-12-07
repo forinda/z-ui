@@ -142,6 +142,8 @@ const op = struct {
     const capability_maximize = 2;
     const capability_fullscreen = 3;
     const capability_minimize = 4;
+    const activation_destroy = 0;
+    const activation_activate = 2;
     const decoration_manager_destroy = 0;
     const decoration_manager_get_toplevel_decoration = 1;
     const decoration_destroy = 0;
@@ -190,6 +192,8 @@ pending_decorations: WindowFrame.Decorations = .client,
 decoration_manager: u32 = 0,
 /// zxdg_toplevel_decoration_v1 of the toplevel.
 decoration: u32 = 0,
+/// xdg_activation_v1, when the compositor has it (`activate`).
+activation: u32 = 0,
 
 /// Preferred scale in 120ths (120 = 1.0, 180 = 1.5), from
 /// wp_fractional_scale_v1 or 120 × wl_surface.preferred_buffer_scale.
@@ -420,6 +424,8 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
         try w.text_input.start(c, manager, w.seat);
     };
 
+    if (globals.activation) |g| w.activation = try w.bind(g, "xdg_activation_v1", 1);
+
     if (w.fractional_manager == 0 and w.compositor_bound < 6) {
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
     }
@@ -484,6 +490,7 @@ pub fn close(w: *Window) void {
     if (w.fractional_manager != 0) c.request(w.fractional_manager, op.fractional_manager_destroy, .{}) catch {};
     if (w.decoration != 0) c.request(w.decoration, op.decoration_destroy, .{}) catch {};
     if (w.decoration_manager != 0) c.request(w.decoration_manager, op.decoration_manager_destroy, .{}) catch {};
+    if (w.activation != 0) c.request(w.activation, op.activation_destroy, .{}) catch {};
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
     if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
@@ -621,6 +628,16 @@ pub fn setTitle(w: *Window, title: []const u8) Error!void {
     var n = @min(title.len, max_title);
     while (n > 0 and n < title.len and title[n] & 0xc0 == 0x80) n -= 1;
     try w.conn.request(w.toplevel, op.toplevel_set_title, .{title[0..n]});
+}
+
+/// Asks the compositor to bring the window to the front and focus it
+/// (xdg_activation_v1.activate) with `token`, one the compositor gave
+/// another client: the launcher's, passed on by a second launch
+/// (`Ui.singleInstance`). The compositor decides; without
+/// xdg-activation nothing is sent.
+pub fn activate(w: *Window, token: []const u8) Error!void {
+    if (w.activation == 0) return;
+    try w.conn.request(w.activation, op.activation_activate, .{ token, w.surface });
 }
 
 /// Longest title sent.
@@ -1172,6 +1189,7 @@ const Globals = struct {
     data_device_manager: ?Global = null,
     text_input_manager: ?Global = null,
     decoration_manager: ?Global = null,
+    activation: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -1222,6 +1240,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wl_data_device_manager")) globals.data_device_manager = g;
         if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) globals.text_input_manager = g;
         if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) globals.decoration_manager = g;
+        if (std.mem.eql(u8, interface, "xdg_activation_v1")) globals.activation = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
@@ -1374,6 +1393,9 @@ const Fake = struct {
     /// Send xdg_toplevel.wm_capabilities with these before the first
     /// configure. null = don't (an xdg_wm_base before v5).
     wm_capabilities: ?[]const u32 = null,
+    /// Advertise xdg_activation_v1.
+    activation: bool = false,
+    activation_id: u32 = 0,
     /// Advertise zwp_text_input_manager_v3.
     text_input: bool = false,
     text_input_manager: u32 = 0,
@@ -1456,6 +1478,7 @@ const Fake = struct {
                 if (f.data_device) try f.server.request(registry, 0, .{ @as(u32, 9), "wl_data_device_manager", 3 });
                 if (f.text_input) try f.server.request(registry, 0, .{ @as(u32, 10), "zwp_text_input_manager_v3", 1 });
                 if (f.decoration) try f.server.request(registry, 0, .{ @as(u32, 11), "zxdg_decoration_manager_v1", 1 });
+                if (f.activation) try f.server.request(registry, 0, .{ @as(u32, 12), "xdg_activation_v1", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
                 if (f.fractional_scale != 0) {
@@ -1477,6 +1500,7 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "wl_data_device_manager")) f.data_device_manager = id;
                 if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) f.text_input_manager = id;
                 if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) f.decoration_manager = id;
+                if (std.mem.eql(u8, interface, "xdg_activation_v1")) f.activation_id = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
                     if (f.seat_caps != 0) try f.server.request(id, 0, .{f.seat_caps}); // capabilities
@@ -2648,6 +2672,29 @@ test "setAppId sends xdg_toplevel.set_app_id" {
     f.join();
     var r = try f.logged(f.find(9, w.toplevel, op.toplevel_set_app_id).?, w.toplevel, op.toplevel_set_app_id);
     try testing.expectEqualStrings("io.github.forinda.swala", (try r.string()).?);
+}
+
+test "activate passes the token with the surface to xdg_activation_v1" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .activation = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.activate("launcher-token");
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(0, f.activation_id, op.activation_activate).?, f.activation_id, op.activation_activate);
+    try testing.expectEqualStrings("launcher-token", (try r.string()).?);
+    try testing.expectEqual(f.surface, try r.uint());
+    try testing.expect(f.find(0, f.activation_id, op.activation_destroy) != null);
+}
+
+test "without xdg-activation, activate sends nothing" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.activate("launcher-token");
+    w.close();
+    f.join();
+    try testing.expectEqual(0, f.activation_id);
 }
 
 test "an app id that isn't a reverse DNS name is refused, and not sent" {
