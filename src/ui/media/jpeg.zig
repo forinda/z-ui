@@ -437,6 +437,14 @@ const Decoder = struct {
                     const col = if (one) x else x * c.h + bx;
                     const blk = c.coefs[(row * c.bw + col) * 64 ..][0..64];
                     d.visited += 1;
+                    // A block read into the padding past the data's end
+                    // is put back as it was: only real bits count.
+                    const was = blk.*;
+                    const was_pred = pred[i];
+                    defer if (r.starved) {
+                        blk.* = was;
+                        pred[i] = was_pred;
+                    };
                     if (!d.progressive) {
                         try dcFirst(&r, dc[i].?, &pred[i], blk, 0);
                         var none: u32 = 0;
@@ -1143,4 +1151,26 @@ test "in a baseline file, a zero-size symbol other than ZRL ends just its block"
     const dht = std.mem.lastIndexOf(u8, bad, "\xff\xc4").?;
     bad[std.mem.indexOfScalarPos(u8, bad, dht + 21, 0x00).?] = 0x10;
     try decodeEqual(bytes, bad);
+}
+
+test "review of #369: coefficients from padding past the data's end aren't kept" {
+    // Eight blocks whose DC steps by ±1 (×64): every DC code is category
+    // 1, so the padding's zero bits would read as a step of -1.
+    var c: [8 * 64]i16 = @splat(0);
+    for (0..8) |b| c[b * 64] = @intCast(b % 2);
+    var qt: [64]u16 = @splat(1);
+    qt[0] = 64;
+    const bytes = try enc.encode(testing.allocator, .{ .width = 64, .height = 8, .comps = &.{.{ .id = 1 }}, .qt = &.{qt}, .coefs = &.{&c} });
+    defer testing.allocator.free(bytes);
+    const sos = std.mem.indexOf(u8, bytes, &.{ 0xff, 0xda }).?;
+    const data = sos + 2 + std.mem.readInt(u16, bytes[sos + 2 ..][0..2], .big);
+    const cut = try std.mem.concat(testing.allocator, u8, &.{ bytes[0 .. data + 1], &.{ 0xff, 0xd9 } });
+    defer testing.allocator.free(cut);
+    const img = try decode(testing.allocator, cut, .{});
+    defer img.deinit(testing.allocator);
+    for (0..8) |b| {
+        const v = img.pixels[4 * 64 + b * 8 + 4] & 0xff;
+        const want: u32 = if (b % 2 == 1) 136 else 128;
+        try testing.expect(v == want or v == 128);
+    }
 }
