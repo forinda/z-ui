@@ -5,7 +5,8 @@
 //! Rasterized glyphs, kept so each one is drawn once instead of every
 //! frame.
 //!
-//! A glyph is cached per (font, glyph, size, subpixel position, hinted).
+//! A glyph is cached per (font, glyph, size, subpixel position, hinted),
+//! and drawn at the size its key holds (1/64 px).
 //! Pen positions are quantized to quarter pixels: four variants per glyph
 //! and size keep text spacing smooth without rasterizing every fraction.
 
@@ -123,8 +124,12 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     const quarters: i64 = @intFromFloat(@round(pen_x * 4));
     const whole: i32 = @intCast(@divFloor(quarters, 4));
     const quarter: u2 = @intCast(@mod(quarters, 4));
-    const hinted = size_px <= c.hint_max_px;
-    const key: Key = .{ .font = font, .glyph = glyph, .size = @intFromFloat(@round(size_px * 64)), .quarter = quarter, .hinted = hinted };
+    // Drawn at the size the key holds, so two sizes sharing a key never
+    // snap their x-heights to different pixels.
+    const size_64: u32 = @intFromFloat(@round(size_px * 64));
+    const drawn_px: f32 = @as(f32, @floatFromInt(size_64)) / 64;
+    const hinted = drawn_px <= c.hint_max_px;
+    const key: Key = .{ .font = font, .glyph = glyph, .size = size_64, .quarter = quarter, .hinted = hinted };
 
     if (c.map.getPtr(key)) |entry| {
         c.hits += 1;
@@ -137,7 +142,7 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     // A glyph the font can't give us (malformed, or an operator we don't
     // run) has no ink, and is cached so: one bad glyph doesn't stop the
     // rest of a frame from drawing.
-    var bitmap = raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, size_px, @as(f32, @floatFromInt(quarter)) / 4, hinted) catch |err| switch (err) {
+    var bitmap = raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, drawn_px, @as(f32, @floatFromInt(quarter)) / 4, hinted) catch |err| switch (err) {
         error.InvalidFont, error.Unsupported, error.GlyphTooLarge => blk: {
             log.warn("glyph {d} of font {d}: {s}; drawn as nothing", .{ glyph, font, @errorName(err) });
             break :blk null;
@@ -148,7 +153,7 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     const size = if (bitmap) |b| b.coverage.len else 0;
     // ponytail: clears everything when full; a re-fill costs one frame of
     // rasterizing. Switch to LRU eviction if profiles show thrashing.
-    log.debug("rasterized glyph {d} of font {d} at {d:.2} px ({d} bytes)", .{ glyph, font, size_px, size });
+    log.debug("rasterized glyph {d} of font {d} at {d:.2} px ({d} bytes)", .{ glyph, font, drawn_px, size });
     if (size > c.budget) {
         c.oversize = bitmap;
         return .{ .mask = &c.oversize.?, .x = whole + c.oversize.?.left };
@@ -321,6 +326,26 @@ test "hinting is part of the key: turning it off never serves a hinted mask" {
     // Above the threshold: not hinted.
     c.hint_max_px = 10;
     try testing.expectEqual(2, (try c.get(id, 1, 11, 0)).?.mask.height);
+}
+
+test "two sizes with one key give one mask whichever comes first: hinted at the key's size" {
+    const os2 = @import("test_font.zig").os2Table(500);
+    var t: TestFont = .{ .os2 = &os2 };
+    defer t.deinit();
+    // Both are 816/64 px; their x-heights (6.3745 and 6.3755 px) would
+    // snap to 6 and 7 px.
+    const sizes = [2]f32{ 12.7490234375, 12.7509765625 };
+    var masks: [2][]u8 = undefined;
+    for (0..2) |first| {
+        var c, const id = try testCache(&t, 1 << 20);
+        defer c.deinit();
+        _ = try c.get(id, 1, sizes[first], 0);
+        const other = (try c.get(id, 1, sizes[1 - first], 0)).?;
+        try testing.expectEqual(1, c.hits);
+        masks[first] = try testing.allocator.dupe(u8, other.mask.coverage);
+    }
+    defer for (masks) |m| testing.allocator.free(m);
+    try testing.expectEqualSlices(u8, masks[0], masks[1]);
 }
 
 test "hinting moves nothing sideways: masks' columns and places stay" {
