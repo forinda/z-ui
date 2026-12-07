@@ -26,6 +26,7 @@
 //! Spec: https://dbus.freedesktop.org/doc/dbus-specification.html#message-protocol
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Longest signature, in bytes.
 pub const max_signature_len = 255;
@@ -70,6 +71,7 @@ fn isBasic(code: u8) bool {
 /// End of the complete type starting at `sig[i]`, given how many arrays
 /// and structs enclose it. Recursion is bounded by `max_depth` of each.
 fn typeEnd(sig: []const u8, i: usize, arrays: u8, structs: u8) ?usize {
+    if (builtin.is_test) type_steps += 1;
     if (i >= sig.len) return null;
     switch (sig[i]) {
         'y', 'b', 'n', 'q', 'i', 'u', 'x', 't', 'd', 's', 'o', 'g', 'h', 'v' => return i + 1,
@@ -324,9 +326,10 @@ pub const Writer = struct {
 /// wrong type leaves the reader as it was; after other errors, drop it.
 /// Slices point into the data.
 ///
-/// ponytail: opening a container checks it whole, so reading nested
-/// containers costs O(bytes × depth) (depth ≤ 64); track the end of each
-/// level instead if deep bodies show in profiles.
+/// ponytail: opening a container checks it whole, so opening nested
+/// containers one by one costs O(bytes × depth) (depth ≤ 64); `skip` and
+/// `decode` check each value once. Track the end of each level instead if
+/// deep reads show in profiles.
 pub const Reader = struct {
     data: []const u8,
     /// Next byte to read; alignment counts from `data[0]`.
@@ -442,8 +445,9 @@ pub const Reader = struct {
 
     /// Reads an array of bytes (ay) as one slice.
     pub fn bytes(r: *Reader) Error![]const u8 {
-        const next = if (r.elem.len != 0) r.elem else r.sig[0 .. completeType(r.sig) orelse 0];
-        if (!std.mem.eql(u8, next, "ay")) return error.Malformed;
+        // A complete type starting "ay" is "ay".
+        const next = if (r.elem.len != 0) r.elem else r.sig;
+        if (!std.mem.startsWith(u8, next, "ay")) return error.Malformed;
         const a = try r.array();
         return a.data[a.pos..a.end];
     }
@@ -451,9 +455,8 @@ pub const Reader = struct {
     /// Opens an array: a reader whose `peek` is null after the last element.
     pub fn array(r: *Reader) Error!Reader {
         if (r.peek() != 'a') return error.Malformed;
-        const t = try r.takeType();
         const before = r.pos;
-        try r.value(t, r.depth);
+        const t = try r.take();
         // Checked by `value`: the length and the padding are there.
         const len_at = std.mem.alignForward(usize, before, 4);
         const len = std.mem.readInt(u32, r.data[len_at..][0..4], r.endian);
@@ -464,9 +467,8 @@ pub const Reader = struct {
     /// Opens a struct or a dict entry: a reader of its members.
     pub fn structure(r: *Reader) Error!Reader {
         if (r.peek() != '(' and r.peek() != '{') return error.Malformed;
-        const t = try r.takeType();
         const before = r.pos;
-        try r.value(t, r.depth);
+        const t = try r.take();
         const first = std.mem.alignForward(usize, before, 8);
         return .{ .data = r.data, .pos = first, .end = r.pos, .endian = r.endian, .sig = t[1 .. t.len - 1], .depth = r.depth + 1 };
     }
@@ -475,7 +477,7 @@ pub const Reader = struct {
     pub fn variant(r: *Reader) Error!Reader {
         try r.expect('v');
         const before = r.pos;
-        try r.value("v", r.depth);
+        _ = try r.value("v", 0, r.depth);
         // Checked by `value`: a length byte, the signature, its nul.
         const len = r.data[before];
         return .{
@@ -490,27 +492,37 @@ pub const Reader = struct {
 
     /// Checks and moves past the next value, of any type.
     pub fn skip(r: *Reader) Error!void {
-        try r.value(try r.takeType(), r.depth);
+        _ = try r.take();
     }
 
-    /// The next complete type, taken off the signature.
-    fn takeType(r: *Reader) Error![]const u8 {
-        if (r.elem.len != 0) return if (r.pos < r.end) r.elem else error.Malformed;
-        const n = completeType(r.sig) orelse return error.Malformed;
+    /// Checks the next value and moves past it; returns its type, taken
+    /// off the signature.
+    fn take(r: *Reader) Error![]const u8 {
+        if (r.elem.len != 0) {
+            if (r.pos >= r.end) return error.Malformed;
+            _ = try r.value(r.elem, 0, r.depth);
+            return r.elem;
+        }
+        const n = try r.value(r.sig, 0, r.depth);
         defer r.sig = r.sig[n..];
         return r.sig[0..n];
     }
 
-    /// Takes the next type if it is `code`; a mismatch leaves it in place.
+    /// Takes the next type if it is `code`, a single type code; a mismatch
+    /// leaves it in place.
     fn expect(r: *Reader, code: u8) Error!void {
         if (r.peek() != code) return error.Malformed;
-        _ = try r.takeType();
+        if (r.elem.len == 0) r.sig = r.sig[1..];
     }
 
-    /// Checks the value of the complete type `t` and moves past it.
+    /// Checks the value of the complete type starting at `sig[i]`, moves
+    /// past it and returns where the type ends: members are stepped
+    /// through as they are read, so the signature is walked once a value.
     /// Recursion is bounded by `max_total_depth`.
-    fn value(r: *Reader, t: []const u8, depth: u8) Error!void {
-        switch (t[0]) {
+    fn value(r: *Reader, sig: []const u8, i: usize, depth: u8) Error!usize {
+        if (builtin.is_test) type_steps += 1;
+        if (i >= sig.len) return error.Malformed;
+        switch (sig[i]) {
             'y' => _ = try r.int(u8),
             'b' => if (try r.int(u32) > 1) return error.Malformed,
             'n', 'q' => _ = try r.int(u16),
@@ -523,40 +535,47 @@ pub const Reader = struct {
                 if (depth >= max_total_depth) return error.Malformed;
                 const inner = try r.text(u8);
                 if (inner.len == 0 or completeType(inner) != inner.len) return error.Malformed;
-                try r.value(inner, depth + 1);
+                _ = try r.value(inner, 0, depth + 1);
             },
             'a' => {
                 if (depth >= max_total_depth) return error.Malformed;
                 const len = try r.int(u32);
                 if (len > max_array_len) return error.Malformed;
-                const elem = t[1..];
-                try r.pad(typeAlign(elem[0]));
+                const elem = i + 1;
+                if (elem >= sig.len) return error.Malformed;
+                try r.pad(typeAlign(sig[elem]));
                 if (len > r.end - r.pos) return error.Malformed;
                 const end = r.pos + len;
-                if (elem[0] == 'y') {
+                if (sig[elem] == 'y') {
                     r.pos = end;
-                    return;
+                    return elem + 1;
                 }
+                // No element to step through: walk the type alone.
+                // ponytail: once per empty array, so many empty arrays of a
+                // long element type cost bytes × type length; keep a table
+                // of type ends per signature if that shows.
+                if (len == 0) return typeEnd(sig, i, 0, 0) orelse error.Malformed;
                 // Elements are read within the array, so the last one
                 // ends exactly at its length or the read fails.
                 const outer = r.end;
                 r.end = end;
                 defer r.end = outer;
-                while (r.pos < end) try r.value(elem, depth + 1);
+                var after = elem;
+                while (r.pos < end) after = try r.value(sig, elem, depth + 1);
+                return after;
             },
             '(', '{' => {
                 if (depth >= max_total_depth) return error.Malformed;
                 try r.pad(8);
-                var rest = t[1 .. t.len - 1];
-                while (rest.len > 0) {
-                    // `t` is a complete type, so its members are too.
-                    const n = completeType(rest).?;
-                    try r.value(rest[0..n], depth + 1);
-                    rest = rest[n..];
-                }
+                const close: u8 = if (sig[i] == '(') ')' else '}';
+                var j = i + 1;
+                while (j < sig.len and sig[j] != close) j = try r.value(sig, j, depth + 1);
+                if (j >= sig.len) return error.Malformed;
+                return j + 1;
             },
             else => return error.Malformed,
         }
+        return i + 1;
     }
 
     /// Skips zero padding up to `alignment`.
@@ -799,6 +818,10 @@ fn bodyValid(m: Message) bool {
 }
 
 const testing = std.testing;
+
+/// Test-only: type codes visited while walking signatures and values, to
+/// count the work a check does without timing it.
+var type_steps: usize = 0;
 
 /// The `Hello` call every client sends first, built by hand from the spec:
 /// fixed header, then the fields array a(yv) (path, interface, member,
@@ -1265,6 +1288,51 @@ test "arrays nested through variants past the depth limit are rejected" {
     }
     var r: Reader = .init(out.items, "v", .little);
     try testing.expectError(error.Malformed, r.skip());
+}
+
+/// A signal whose body is `elems` elements of `depth` structs nested
+/// around `members` bytes: a((...(yy...y)...)).
+fn nestedStructs(gpa: std.mem.Allocator, out: *std.ArrayList(u8), depth: usize, members: usize, elems: usize) !void {
+    var sig: std.ArrayList(u8) = .empty;
+    defer sig.deinit(gpa);
+    try sig.append(gpa, 'a');
+    try sig.appendNTimes(gpa, '(', depth);
+    try sig.appendNTimes(gpa, 'y', members);
+    try sig.appendNTimes(gpa, ')', depth);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    var w: Writer = .init(gpa, &body);
+    const a = try w.beginArray('(');
+    for (0..elems) |_| {
+        for (0..depth) |_| try w.structure();
+        for (0..members) |_| try w.byte(1);
+    }
+    try w.endArray(a);
+    try encode(gpa, out, .{
+        .header = .{ .kind = .signal, .serial = 1, .fields = .{ .path = "/a", .interface = "a.b", .member = "C", .signature = sig.items } },
+        .body = body.items,
+    });
+}
+
+test "review of #475: deeply nested structs cost no more to check than flat ones" {
+    // 32 structs around a byte against one struct of 32 bytes: as many
+    // type codes per element, so as many steps, not one walk of the rest
+    // of the signature per member at every level.
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var steps: [2]usize = undefined;
+    for (&steps, [_]usize{ max_depth, 1 }, [_]usize{ 1, max_depth }) |*s, depth, members| {
+        out.clearRetainingCapacity();
+        try nestedStructs(gpa, &out, depth, members, 1000);
+        type_steps = 0;
+        _ = try decode(out.items);
+        s.* = type_steps;
+    }
+    if (steps[0] > 2 * steps[1]) {
+        std.debug.print("nested: {d} steps, flat: {d}\n", .{ steps[0], steps[1] });
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "huge array lengths are rejected" {
