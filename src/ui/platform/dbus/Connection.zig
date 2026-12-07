@@ -1075,6 +1075,14 @@ test "review of #480: connecting to a bus whose backlog is full times out" {
     try testing.expectError(error.Timeout, o.result.?);
 }
 
+test "review of #480: a listener worker whose client never comes ends" {
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-nobody-{d}", .{linux.getpid()});
+    const listener = try test_bus.listenAbstract(name);
+    defer closeFd(listener);
+    try testing.expectError(error.TestTimeout, test_bus.accept(listener));
+}
+
 test "serials count up from 1 and skip 0 when they wrap" {
     var c: Connection = .{ .gpa = testing.allocator, .fd = -1, .unix_fds = false, .guid = undefined };
     try testing.expectEqual(1, c.takeSerial());

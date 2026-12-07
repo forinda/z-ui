@@ -21,8 +21,8 @@ pub const guid = "0123456789abcdef0123456789abcdef";
 
 /// Plays the bus on `fd`, a blocking stream socket a client is opening a
 /// connection on: SASL (fds agreed if `agree_fds`), then Hello answered
-/// with `:1.42`. The result owns `fd` (`deinit` closes it); on failure
-/// `fd` is closed.
+/// with `:1.42` (any other first call is `TestNotHello`). The result owns
+/// `fd` (`deinit` closes it); on failure `fd` is closed.
 pub fn serve(gpa: std.mem.Allocator, fd: linux.fd_t, agree_fds: bool) !Connection {
     sasl(fd, agree_fds) catch |e| {
         _ = linux.close(fd);
@@ -32,12 +32,23 @@ pub fn serve(gpa: std.mem.Allocator, fd: linux.fd_t, agree_fds: bool) !Connectio
     errdefer bus.deinit();
     var hello = try waitMessage(&bus);
     defer hello.deinit(gpa);
+    if (!isHello(hello.message)) return error.TestNotHello;
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     var w: wire.Writer = .init(gpa, &body);
     try w.string(":1.42");
     try bus.reply(hello.message, .{ .signature = "s", .bytes = body.items });
     return bus;
+}
+
+fn isHello(m: wire.Message) bool {
+    const f = m.header.fields;
+    return m.header.kind == .method_call and
+        std.mem.eql(u8, f.destination orelse "", "org.freedesktop.DBus") and
+        std.mem.eql(u8, f.path orelse "", "/org/freedesktop/DBus") and
+        std.mem.eql(u8, f.interface orelse "", "org.freedesktop.DBus") and
+        std.mem.eql(u8, f.member orelse "", "Hello") and
+        f.signature.len == 0;
 }
 
 /// The next message on a blocking connection (the fake bus's end).
@@ -64,8 +75,13 @@ pub fn listenAbstract(name: []const u8) !linux.fd_t {
     return fd;
 }
 
-/// Accepts one client on `listener` (blocking); the caller closes it.
+/// Accepts one client on `listener`, waiting at most 2 s: a worker whose
+/// client never comes ends (`TestTimeout`). The caller closes the result.
 pub fn accept(listener: linux.fd_t) !linux.fd_t {
+    var fds = [_]linux.pollfd{.{ .fd = listener, .events = linux.POLL.IN, .revents = 0 }};
+    const ready = linux.poll(&fds, 1, 2000);
+    if (linux.errno(ready) != .SUCCESS) return error.TestSocket;
+    if (ready == 0) return error.TestTimeout;
     const rc = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
     if (linux.errno(rc) != .SUCCESS) return error.TestSocket;
     return @intCast(rc);

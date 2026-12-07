@@ -1450,22 +1450,25 @@ test "open finds the accessibility bus through the session bus, and the registry
     defer _ = linux.close(session.listener);
     var a11y: A11yBus = .{ .listener = try test_bus.listenAbstract(a11y_name) };
     defer _ = linux.close(a11y.listener);
-    const session_thread = try std.Thread.spawn(.{}, Session.run, .{&session});
-    const a11y_thread = try std.Thread.spawn(.{}, A11yBus.run, .{&a11y});
-
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
     var session_addr_buf: [96]u8 = undefined;
     try env.put("DBUS_SESSION_BUS_ADDRESS", try std.fmt.bufPrint(&session_addr_buf, "unix:abstract={s}", .{session_name}));
     try env.put("LANG", "sw_KE.UTF-8");
-    var b = (try open(gpa, &env, "widgets")).?;
-    session_thread.join(); // open hung up on the session bus
-    try testing.expect(session.ok);
 
-    const deadline = nowMs() + 2000;
-    while (!a11y.done.load(.acquire) and nowMs() < deadline) _ = try b.poll(.{});
-    b.deinit();
-    a11y_thread.join();
+    // However it ends, the bridge hangs up before the buses are joined,
+    // and a bus nobody came to ends by itself (`test_bus.accept`).
+    {
+        const session_thread = try std.Thread.spawn(.{}, Session.run, .{&session});
+        defer session_thread.join();
+        const a11y_thread = try std.Thread.spawn(.{}, A11yBus.run, .{&a11y});
+        defer a11y_thread.join();
+        var b = (try open(gpa, &env, "widgets")) orelse return error.TestNoBridge;
+        defer b.deinit();
+        const deadline = nowMs() + 2000;
+        while (!a11y.done.load(.acquire) and nowMs() < deadline) _ = try b.poll(.{});
+    }
+    try testing.expect(session.ok);
     try testing.expect(a11y.embed_ok);
     try testing.expect(a11y.set_ok);
     try testing.expectEqual(7, a11y.id);
