@@ -10,8 +10,8 @@
 //!
 //! An icon with a label says what it is (role `image`); one without is
 //! decoration, beside text that says it, and isn't in the semantic tree.
-// ponytail: icons are glyphs only; vector icons (SVG) come with vector
-// paths in the draw list (#237, #238).
+// ponytail: icons are glyphs only; vector icons (Lucide, any Iconify set)
+// generated into Zig at build time come with #418.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");

@@ -1,6 +1,6 @@
 # Handoff
 
-Where the project stands and how to pick it up. Updated 2026-12-07, with the media stack (#369 → #373) open.
+Where the project stands and how to pick it up. Updated 2026-12-07, after the media stack merged and the audit that planned v0.4.0 and v1.0.
 
 Read [AGENTS.md](../AGENTS.md) first: its layout table says what every file does and is kept current, so this file
 doesn't repeat it. Then the website's [Design](https://forinda.github.io/z-ui-website/design),
@@ -23,33 +23,30 @@ name; the two PRs link each other. Editor issues go to forinda/swala. zui's `doc
 ## State
 
 **zui.** Releases v0.1.0 and v0.2.0 are tagged (2026-12-05). The release PR #368 (`chore(release): v0.3.0`) is open
-and is rewritten on every push to main; merging it tags and publishes v0.3.0 (`docs/releasing.md`). Milestones M1–M5
-are history (M5 keeps #231 docking and #232 detaching panels). The plan now is **zui v1.0**: Windows (#70–#73,
-#228), macOS (#75–#79, #229), screen readers (#329 D-Bus from scratch, #330 AT-SPI, #331 UI Automation, #332
-NSAccessibility), several windows per app (#230), API stability (#333).
+and is rewritten on every push to main; merging it tags and publishes v0.3.0 (`docs/releasing.md`). Milestones M1–M6
+and zui v0.2.0 are closed. The plan, from an audit of the code against other toolkits (2026-12-07):
+
+- **zui v0.4.0, complete on Linux** (heavy on purpose): the D-Bus client (#329) and what it carries: AT-SPI screen
+  readers (#330) and desktop portals (E23 #383: settings, file chooser, notifications, single instance, tray); the
+  app framework (E24 #391: several windows #230, native popups, actions, timers and fds in the loop); scripts beyond
+  Latin, colour emoji, bold and italic (E25 #400, part); motion (E26 #410); styles and icons (E27 #415, icons as
+  generated Zig from Lucide and any Iconify set, #418); widgets II (E28 #420); clipboard formats and dragging out
+  (E30 #435); layout II (E32 #443); editing building blocks (E34 #452); renderer speed and zui's own benchmarks
+  (#461–#464); a fuller semantic tree (#465, #466). Start with #329: E23 and #330 wait on it.
+- **zui v1.0, stable and on three systems**: Windows (E8: #70–#73, #228, #467), macOS (E9: #75–#79, #229, #468), UI
+  Automation and NSAccessibility (#331, #332), packaging (E14: #469–#471), every shortcut decided (E22), Indic
+  shaping, COLRv1 and variable fonts (#404, #406, #407), API stability (#333).
+- **Later** (label `later`, no milestone): docking (E29 #433, with #231, #232), languages and locales (E31 #439),
+  media II (E33 #447), touch and pen (E35 #458), GPU and WebAssembly spikes (#472, #473), #240 image and PDF viewers,
+  #382 images through any transform. X11 has no epic: XWayland runs zui apps.
 
 Built since M1, in short: input (pointer, XKB keyboard from scratch, IME, Compose, clipboard, drag and drop),
 layout, widget ids and state, input routing and focus, a full widget set (AGENTS.md lists them), shaping (GSUB,
 kerning, CFF), bidi, line breaking, wrapping, hit testing, dirty rectangles, the headless backend (the platform
 seam: `Ui.run` takes `window: anytype`), the semantic tree, the debug server and `zui-mcp`, frame stats, themes,
-PNG and inflate, image scaling, examples, the package consumer check and release automation.
+PNG, JPEG, GIF, SVG and PDF (epic #241), inflate, vector paths, image scaling, examples, the package consumer check and release automation.
 
-**Open media stack (epic #241), each a story stacked on the one before, each with a website PR:**
-
-| zui PR | Story | Branch (base) | Website PR |
-|---|---|---|---|
-| #369 | #237 vector paths: fills, strokes, dashes, gradients, transforms | `237-vector-paths` (main) | #53 |
-| #370 | #235 JPEG: baseline, progressive, subsampling, Exif orientation | `235-jpeg` (`237-vector-paths`) | #54 |
-| #371 | #236 GIF with animation; `widgets.animation` | `236-gif` (`235-jpeg`) | #55 |
-| #372 | #238 SVG (static subset); draw-list groups for opacity and clip paths | `238-svg` (`236-gif`) | #56 |
-| #373 | #239 PDF: pages as vector paths, and their text | `239-pdf` (`238-svg`) | #57 |
-
-Merge in that order, each with its website PR. All pass CI. Left in the epic after them: #240 image view and PDF
-view widgets. PDF limits (encryption, annotations, blend modes, soft-mask groups, tiling patterns, Type 1 programs)
-are listed in #373.
-
-**Website PRs whose zui side already landed:** #40 (zui v0.2.0 is out) and #42 (submenus, zui #357). Merge or
-close them.
+**Website PR whose zui side already landed:** #40 (zui v0.2.0 is out). Merge or close it.
 
 **swala.** Its own milestone `swala v0.1.0` has 11 open issues (e.g. #36 desktop entry and icons, #37 a message when
 there's no Wayland display, #24 diff view). Release automation mirrors zui's (#30, #31: changelog, Linux binaries
@@ -75,7 +72,7 @@ approval) are open.
 
 Marked `ponytail:` in the code with the limit and the upgrade path: `git grep -n "ponytail:" -- src tools`. Tracked
 in epic #374, one story per layer (#375–#381, milestone zui v1.0): each is lifted or kept on purpose before 1.0.
-A PR adding a shortcut adds its line to that layer's story; the media stack's (~24) join #376 once it merges.
+A PR adding a shortcut adds its line to that layer's story; the media stack's are in #376.
 
 ## Zig 0.17 gotchas we hit
 

@@ -26,7 +26,7 @@
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/listbox/,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/treeview/
 // ponytail: tree rows are plain `list_item`s in the semantic tree, with
-// no depth or open state; `semantics.State` needs an `expanded` first.
+// no `treeitem` role or open state; tree roles come with #465.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
