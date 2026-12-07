@@ -668,9 +668,10 @@ pub fn messageLength(prefix: []const u8, max: usize) Error!?usize {
     const body_len = std.mem.readInt(u32, prefix[4..8], endian);
     const fields_len = std.mem.readInt(u32, prefix[12..16], endian);
     if (fields_len > max_array_len) return error.Malformed;
-    const total = std.mem.alignForward(usize, 16 + @as(usize, fields_len), 8) + body_len;
+    // In u64: a 32-bit usize would overflow on a hostile body length.
+    const total = std.mem.alignForward(u64, 16 + @as(u64, fields_len), 8) + body_len;
     if (total > max or total > max_message_len) return error.Malformed;
-    return total;
+    return @intCast(total);
 }
 
 /// Decodes one whole message, `bytes` exactly (see `messageLength`),
@@ -1174,6 +1175,11 @@ test "messageLength waits for 16 bytes and rejects bad endianness, version and s
     bad = hello_vector[0..16].*;
     std.mem.writeInt(u32, bad[4..8], 0xffff_ffff, .little);
     try testing.expectError(error.Malformed, messageLength(&bad, max_message_len));
+}
+
+test "review of #475: a huge body length is Malformed, not an overflow on 32-bit targets" {
+    const prefix = "l\x01\x00\x01" ++ "\xff\xff\xff\xff" ++ "\x01\x00\x00\x00" ++ "\x00\x00\x00\x04";
+    try testing.expectError(error.Malformed, messageLength(prefix, default_max_message_len));
 }
 
 test "every truncated prefix of a message is rejected" {
