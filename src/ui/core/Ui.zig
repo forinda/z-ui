@@ -57,6 +57,8 @@ pub const System = @import("../platform/portal/settings.zig").System;
 const open_uri = @import("../platform/portal/open_uri.zig");
 /// How an open went (`Frame.opened`).
 pub const Opened = open_uri.Opened;
+/// What a frame keeps the session from doing (`Frame.keepAwake`).
+pub const Inhibit = @import("../platform/portal/inhibit.zig").Inhibit;
 const Waker = @import("wake.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
@@ -263,6 +265,11 @@ pub const Frame = struct {
     opened: []const Opened = &.{},
     /// The desktop portals, when `Ui.connectDesktop` reached them.
     desktop: ?*Desktop = null,
+    /// What this frame asked to hold off (`keepAwake`), all its calls
+    /// joined.
+    keep_awake: Inhibit = .{},
+    /// The first reason given to `keepAwake` (in the arena).
+    awake_reason: []const u8 = "",
     /// Where the pointer is (pixels), or null when it isn't over the
     /// window, after this frame's events.
     pointer: ?Event.Point = null,
@@ -381,6 +388,24 @@ pub const Frame = struct {
         if (builtin.os.tag != .linux) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.openDirectory(path);
+    }
+
+    /// Keeps the session from what `what` says (`idle`: the screen stays
+    /// on; `sleep`: no suspend; `logout`, `user_switch`) while frames
+    /// keep asking, for `reason` (shown by the desktop: "Exporting
+    /// video"). Call it in every frame while the work goes on, as a
+    /// widget is drawn every frame: the first frame `run` builds without
+    /// it lets the session go again, so nothing stays held after the
+    /// work or the app. Calls in one frame are joined, the first reason
+    /// kept. Through the Inhibit portal (`Ui.connectDesktop`); without
+    /// one, or off Linux, nothing is held.
+    // ponytail: the portal only; a compositor whose portal has no
+    // Inhibit (wlroots' doesn't) won't hold idle off. Wayland's
+    // idle-inhibit-unstable-v1 on the window's surface would, while the
+    // window shows.
+    pub fn keepAwake(f: *Frame, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
+        if (f.awake_reason.len == 0) f.awake_reason = try f.arena.dupe(u8, reason);
+        f.keep_awake = f.keep_awake.with(what);
     }
 
     /// The ID of the widget created at `src` (pass `@src()`) with `key`
@@ -719,6 +744,8 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.value_request = if (ui.hold_events) null else ui.value_request;
     try build(ctx, &f);
     if (!ui.hold_events) ui.value_request = null;
+    // Held while frames ask (`keepAwake`), let go when one doesn't.
+    if (builtin.os.tag == .linux) if (ui.desktop) |*d| try d.inhibit(f.keep_awake, f.awake_reason);
     // The window's frame goes over the app's, taking presses first.
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
     try window_widgets.resizeBorders(&f);
@@ -776,7 +803,8 @@ fn actsOn(events: []const Event) bool {
 
 /// Connects to the desktop's portals over the session bus named in
 /// `env`, reads its settings into `system` and follows them from then
-/// on (`run` polls; `theme` follows unless `follow_system` is off).
+/// on (`run` polls; `theme` follows unless `follow_system` is off), and
+/// is what `Frame.openUri` and `Frame.keepAwake` go through.
 /// Without a session bus or a portal the app runs on its own settings
 /// (logged at info). Blocks up to 3 s while the bus answers, usually a
 /// few ms. Does nothing off Linux.
@@ -2113,6 +2141,80 @@ test "a link opened from a frame: the portal's answer wakes the loop and the nex
     try testing.expectEqual(2, app.frames); // the first, then the close
     try testing.expectEqual(0, app.heard[0].len);
     try testing.expectEqualSlices(Opened, &.{.{ .id = app.id, .result = .opened }}, app.heard[1]);
+}
+
+test "kept awake while frames ask: Inhibit after the first, its Request closed after the first that doesn't" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    const handle = "/org/freedesktop/portal/desktop/request/1_1/t";
+    const App = struct {
+        bus: *Connection,
+        frames: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            switch (app.frames) {
+                1 => {
+                    var reason: [16]u8 = undefined; // the app's own buffer, gone after
+                    try f.keepAwake(.{ .idle = true }, try std.fmt.bufPrint(&reason, "Playing {d}", .{1}));
+                    try f.keepAwake(.{ .sleep = true }, "Downloading"); // joined; the first reason
+                    f.redraw_in = 100;
+                },
+                2 => { // not asked: released once the portal answers
+                    var call = try test_bus.waitMessage(app.bus);
+                    defer call.deinit(testing.allocator);
+                    try testing.expectEqualStrings("Inhibit", call.message.header.fields.member.?);
+                    var r = call.message.reader();
+                    _ = try r.string();
+                    try testing.expectEqual(12, try r.uint32());
+                    var options = try r.array();
+                    var entry = try options.structure();
+                    _ = try entry.string();
+                    var v = try entry.variant();
+                    try testing.expectEqualStrings("Playing 1", try v.string());
+                    var body: std.ArrayList(u8) = .empty;
+                    defer body.deinit(testing.allocator);
+                    var w: wire.Writer = .init(testing.allocator, &body);
+                    try w.objectPath(handle);
+                    try app.bus.reply(call.message, .{ .signature = "o", .bytes = body.items });
+                },
+                else => {},
+            }
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(3, app.frames); // the close's too
+    var close = try test_bus.waitMessage(&bus);
+    defer close.deinit(testing.allocator);
+    try testing.expectEqualStrings("Close", close.message.header.fields.member.?);
+    try testing.expectEqualStrings(handle, close.message.header.fields.path.?);
+}
+
+test "keeping awake without a desktop does nothing" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try f.keepAwake(.{ .idle = true }, "x");
+    try testing.expect(f.keep_awake.idle);
 }
 
 test "without a desktop, opening says there's no portal" {

@@ -5,9 +5,11 @@
 //! The app's line to the desktop portals (xdg-desktop-portal): one
 //! session bus connection, owned by `Ui` (`Ui.desktop`) and polled by
 //! `Ui.run`, that every portal zui talks to goes over (`call` sends to
-//! the portal's object). Today it carries the Settings portal: the
-//! desktop's color scheme, accent, contrast, reduced motion, caret blink
-//! and double-click time, read once and then followed as they change.
+//! the portal's object). It carries the Settings portal (the desktop's
+//! color scheme, accent, contrast, reduced motion, caret blink and
+//! double-click time, read once and then followed as they change), the
+//! OpenURI portal (`openUri`, `openFile`, `openDirectory`) and the
+//! Inhibit portal (`inhibit`: the screen kept on, sleep held off).
 //!
 //! Nothing blocks the frame loop. `open` connects and sends AddMatch
 //! (for `SettingChanged`) then `ReadAll`, in that order so no change
@@ -19,7 +21,14 @@
 //! directly. No bus, no portal, or a bus that hangs up or sends garbage
 //! is a normal state (logged at info): the settings stay as they were.
 //!
+//! Inhibiting: one `Inhibit` call for what the app wants held, whose
+//! Request object is closed (`Request.Close`) when that changes; a
+//! Request whose call is still on its way is closed as soon as its reply
+//! names it. Nothing outlives the connection: the portal drops every
+//! inhibition of a caller that leaves the bus.
+//!
 //! Spec: https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html;
+//! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Inhibit.html;
 //! https://dbus.freedesktop.org/doc/dbus-specification.html (match rules).
 //!
 //! Linux only (the D-Bus client is).
@@ -30,6 +39,7 @@ const Connection = @import("../dbus/Connection.zig");
 const wire = @import("../dbus/wire.zig");
 const settings = @import("settings.zig");
 const open_uri = @import("open_uri.zig");
+const Inhibit = @import("inhibit.zig").Inhibit;
 const System = settings.System;
 const log = std.log.scoped(.portal);
 
@@ -59,6 +69,21 @@ opened: std.ArrayList(open_uri.Opened) = .empty,
 next_id: u32 = 1,
 /// The AddMatch for `Request.Response` was sent (with the first open).
 watching_requests: bool = false,
+/// What the app last asked to hold off (`inhibit`).
+awake: Inhibit = .{},
+/// Inhibit calls whose Request is (or will be) open: at most one live,
+/// the last; the others `stale`, closed once their reply names them.
+inhibits: std.ArrayList(Inhibitor) = .empty,
+
+/// An Inhibit call: its serial until the portal answers with its Request
+/// object (`handle`).
+const Inhibitor = struct {
+    serial: u32,
+    /// Owned; empty until the call's reply.
+    handle: []u8 = &.{},
+    /// No longer wanted: closed as soon as `handle` is known.
+    stale: bool = false,
+};
 
 /// An open on its way: the call's serial until the portal answers with
 /// its Request object (`handle`), then that object's `Response`, which
@@ -78,6 +103,7 @@ pub const bus_name = "org.freedesktop.portal.Desktop";
 pub const object_path = "/org/freedesktop/portal/desktop";
 const settings_iface = "org.freedesktop.portal.Settings";
 const open_uri_iface = "org.freedesktop.portal.OpenURI";
+const inhibit_iface = "org.freedesktop.portal.Inhibit";
 const request_iface = "org.freedesktop.portal.Request";
 const request_match = "type='signal',sender='" ++ bus_name ++ "',interface='" ++ request_iface ++ "',member='Response'";
 const match_rule = "type='signal',sender='" ++ bus_name ++ "',path='" ++ object_path ++ "',interface='" ++ settings_iface ++ "',member='SettingChanged'";
@@ -141,6 +167,8 @@ pub fn start(gpa: std.mem.Allocator, conn: Connection) Connection.Error!Desktop 
 pub fn deinit(d: *Desktop) void {
     for (d.opens.items) |o| d.freeOpen(o);
     d.opens.deinit(d.gpa);
+    for (d.inhibits.items) |i| d.gpa.free(i.handle);
+    d.inhibits.deinit(d.gpa);
     d.opened.deinit(d.gpa);
     d.conn.deinit();
     d.* = undefined;
@@ -258,6 +286,91 @@ fn sendAddMatch(d: *Desktop, rule: []const u8) Connection.Error!void {
     }, .{ .signature = "s", .bytes = body.items });
 }
 
+/// Holds off what `what` says (`Inhibit`: idle, sleep, logout, user
+/// switch) for `reason` (shown to the user; one that isn't a D-Bus
+/// string is left out), releasing what was held before; none releases
+/// it all. The same as last time sends nothing, whatever the reason.
+/// The portal answers later (`poll`); a refusal is logged at info.
+// ponytail: a new reason alone isn't sent; send it again if apps show
+// progress in it.
+pub fn inhibit(d: *Desktop, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
+    if (what == d.awake) return;
+    d.awake = what;
+    if (d.gone) return;
+    var i: usize = 0;
+    while (i < d.inhibits.items.len) {
+        const held = &d.inhibits.items[i];
+        if (held.handle.len == 0) {
+            held.stale = true;
+            i += 1;
+        } else if (!try d.release(i)) return;
+    }
+    if (what.none()) return;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    writeInhibit(&w, what, reason) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => {
+            body.clearRetainingCapacity();
+            writeInhibit(&w, what, "") catch return error.OutOfMemory;
+        },
+    };
+    try d.inhibits.ensureUnusedCapacity(d.gpa, 1);
+    const serial = d.call(inhibit_iface, "Inhibit", .{ .signature = "sua{sv}", .bytes = body.items }) catch |e| {
+        _ = try d.lose(e);
+        return;
+    };
+    d.inhibits.appendAssumeCapacity(.{ .serial = serial });
+}
+
+/// Inhibit's body: the parent window, the flags, the reason.
+fn writeInhibit(w: *wire.Writer, what: Inhibit, reason: []const u8) wire.Writer.Error!void {
+    try w.string(parent_window);
+    try w.uint32(what.bits());
+    const options = try w.beginArray('{');
+    try w.structure();
+    try w.string("reason");
+    try w.variant("s");
+    try w.string(reason);
+    try w.endArray(options);
+}
+
+/// Closes inhibition `i`'s Request and forgets it. False when the bus
+/// went (`lose` forgot them all).
+fn release(d: *Desktop, i: usize) error{OutOfMemory}!bool {
+    const held = d.inhibits.swapRemove(i);
+    defer d.gpa.free(held.handle);
+    _ = d.conn.call(.{ .destination = bus_name, .path = held.handle, .interface = request_iface, .member = "Close" }, .{}) catch |e| {
+        _ = try d.lose(e);
+        return false;
+    };
+    return true;
+}
+
+/// The Inhibit portal's answer to a call: its Request object (closed at
+/// once if no longer wanted), or an error. False if `m` isn't one.
+fn takeInhibitReply(d: *Desktop, m: wire.Message) Connection.Error!bool {
+    const h = m.header;
+    const i = for (d.inhibits.items, 0..) |held, i| {
+        if (held.handle.len == 0 and held.serial == h.fields.reply_serial) break i;
+    } else return false;
+    if (h.kind == .@"error") {
+        log.info("the Inhibit portal refused ({s}): the session may sleep or go idle", .{h.fields.error_name orelse "?"});
+        _ = d.inhibits.swapRemove(i);
+        return true;
+    }
+    var r = m.reader();
+    const handle = r.objectPath() catch {
+        log.info("the Inhibit portal's reply isn't (o)", .{});
+        _ = d.inhibits.swapRemove(i);
+        return true;
+    };
+    d.inhibits.items[i].handle = try d.gpa.dupe(u8, handle);
+    if (d.inhibits.items[i].stale) _ = try d.release(i);
+    return true;
+}
+
 /// An open's body: the parent window, `uri` or else fd 0, no options.
 fn writeOpen(w: *wire.Writer, uri: ?[]const u8) wire.Writer.Error!void {
     try w.string(parent_window);
@@ -355,7 +468,10 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
     const f = h.fields;
     switch (h.kind) {
         .method_return, .@"error" => {
-            if (d.settings_serial == 0 or f.reply_serial != d.settings_serial) return d.takeOpenReply(m);
+            if (d.settings_serial == 0 or f.reply_serial != d.settings_serial) {
+                if (try d.takeInhibitReply(m)) return;
+                return d.takeOpenReply(m);
+            }
             d.settings_serial = 0;
             if (h.kind == .@"error") {
                 log.info("no Settings portal ({s}): the desktop's settings aren't followed", .{f.error_name orelse "?"});
@@ -388,6 +504,9 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     d.gone = true;
     // Opens on their way won't hear back.
     while (d.opens.items.len > 0) try d.finish(d.opens.items.len - 1, .failed);
+    // The portal drops a caller's inhibitions when it leaves the bus.
+    for (d.inhibits.items) |i| d.gpa.free(i.handle);
+    d.inhibits.clearRetainingCapacity();
     return false;
 }
 
@@ -691,4 +810,122 @@ test "the bus gone with opens on their way: they failed, and no more are sent" {
     _ = try p.desktop.poll(&s);
     try testing.expectEqualSlices(open_uri.Opened, &.{.{ .id = id, .result = .failed }}, p.desktop.opened.items);
     try testing.expectError(error.NoPortal, p.desktop.openUri("https://example.org"));
+}
+
+/// Reads an Inhibit call: no parent window, `flags`, the options with
+/// `reason`. Caller frees.
+fn takeInhibit(p: *Pair, flags: u32, reason: []const u8) !Connection.Received {
+    var m = try test_bus.waitMessage(&p.bus);
+    errdefer m.deinit(testing.allocator);
+    const f = m.message.header.fields;
+    try testing.expectEqualStrings(bus_name, f.destination.?);
+    try testing.expectEqualStrings(object_path, f.path.?);
+    try testing.expectEqualStrings(inhibit_iface, f.interface.?);
+    try testing.expectEqualStrings("Inhibit", f.member.?);
+    try testing.expectEqualStrings("sua{sv}", f.signature);
+    var r = m.message.reader();
+    try testing.expectEqualStrings("", try r.string());
+    try testing.expectEqual(flags, try r.uint32());
+    var options = try r.array();
+    var entry = try options.structure();
+    try testing.expectEqualStrings("reason", try entry.string());
+    var v = try entry.variant();
+    try testing.expectEqualStrings(reason, try v.string());
+    try testing.expect(options.peek() == null);
+    return m;
+}
+
+/// Reads a `Close` on the Request `handle`, answered.
+fn takeClose(p: *Pair, handle: []const u8) !void {
+    var m = try test_bus.waitMessage(&p.bus);
+    defer m.deinit(testing.allocator);
+    const f = m.message.header.fields;
+    try testing.expectEqualStrings(handle, f.path.?);
+    try testing.expectEqualStrings(request_iface, f.interface.?);
+    try testing.expectEqualStrings("Close", f.member.?);
+    try p.bus.reply(m.message, .{});
+}
+
+/// Nothing more was sent to the bus.
+fn expectQuiet(p: *Pair) !void {
+    try p.bus.receive();
+    var m = try p.bus.next();
+    if (m) |*got| {
+        defer got.deinit(testing.allocator);
+        std.debug.print("unexpected {?s}\n", .{got.message.header.fields.member});
+        return error.TestUnexpectedMessage;
+    }
+}
+
+test "keeping awake: Inhibit with the flags and reason; a change closes the old Request; none closes it" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try p.desktop.inhibit(.{ .idle = true, .sleep = true }, "Exporting");
+    var a = try takeInhibit(&p, 12, "Exporting");
+    defer a.deinit(testing.allocator);
+    try p.answerOpen(a.message, handle_a);
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try p.desktop.inhibit(.{ .idle = true, .sleep = true }, "Exporting"); // the same: nothing sent
+    try expectQuiet(&p);
+    try p.desktop.inhibit(.{ .idle = true }, "Playing");
+    try takeClose(&p, handle_a);
+    var b = try takeInhibit(&p, 8, "Playing");
+    defer b.deinit(testing.allocator);
+    try p.answerOpen(b.message, handle_b);
+    _ = try p.desktop.poll(&s);
+    try p.desktop.inhibit(.{}, "");
+    try takeClose(&p, handle_b);
+    try expectQuiet(&p);
+    _ = try p.desktop.poll(&s); // the Closes' replies: nothing to do
+    try testing.expectEqual(0, p.desktop.inhibits.items.len);
+    try testing.expectEqual(0, p.desktop.opened.items.len);
+}
+
+test "released before the portal answered: the Request is closed when it comes" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try p.desktop.inhibit(.{ .sleep = true }, "Building");
+    var a = try takeInhibit(&p, 4, "Building");
+    defer a.deinit(testing.allocator);
+    try p.desktop.inhibit(.{}, "");
+    try expectQuiet(&p); // no Request to close yet
+    try p.answerOpen(a.message, handle_a);
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try takeClose(&p, handle_a);
+    try testing.expectEqual(0, p.desktop.inhibits.items.len);
+}
+
+test "the portal refuses an Inhibit: nothing held, not asked again for the same" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try p.desktop.inhibit(.{ .idle = true }, "bad \x00 reason"); // not a D-Bus string: sent without
+    var a = try takeInhibit(&p, 8, "");
+    defer a.deinit(testing.allocator);
+    try p.bus.replyError(a.message, "org.freedesktop.DBus.Error.UnknownMethod", "no Inhibit");
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqual(0, p.desktop.inhibits.items.len);
+    try p.desktop.inhibit(.{ .idle = true }, "bad \x00 reason");
+    try expectQuiet(&p);
+    try testing.expect(!p.desktop.gone);
+}
+
+test "the bus gone while holding: nothing kept, nothing sent" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    try p.desktop.inhibit(.{ .idle = true }, "x");
+    p.bus.deinit();
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqual(0, p.desktop.inhibits.items.len);
+    try p.desktop.inhibit(.{ .sleep = true }, "y");
+    try testing.expectEqual(0, p.desktop.inhibits.items.len);
 }
