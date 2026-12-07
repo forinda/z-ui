@@ -6,7 +6,7 @@
 //! editor in forinda/swala) depend on it; it depends on nothing.
 //!
 //! Logging: zui logs through `std.log` with one scope per layer
-//! (`wayland`, `dbus`, `font`, `text`, `render`, `core`) and never picks levels
+//! (`wayland`, `dbus`, `atspi`, `font`, `text`, `render`, `core`) and never picks levels
 //! or output. Debug logs are chatty (`wayland` traces every message,
 //! `font` every glyph rasterized, `core` every frame), and std's default
 //! level in Debug builds is `debug`, so an app should set levels, e.g.:
@@ -138,6 +138,16 @@ pub const dbus = struct {
     pub const wire = @import("platform/dbus/wire.zig");
 };
 
+/// The AT-SPI2 bridge: the semantic tree for Linux screen readers (Orca)
+/// over the accessibility bus. Open one and set `Ui.accessibility`.
+pub const atspi = struct {
+    /// The connection to the accessibility bus and the objects it answers
+    /// for (`Bridge.open`, `Bridge.poll`).
+    pub const Bridge = @import("platform/atspi/Bridge.zig");
+    /// AT-SPI's roles and states, and how zui's map onto them.
+    pub const roles = @import("platform/atspi/roles.zig");
+};
+
 /// The system's window, what `Ui.run` draws into: Wayland on Linux
 /// (`Window.openFromEnv`). Win32 and Cocoa come with zui v1.0.
 pub const Window = switch (@import("builtin").os.tag) {
@@ -202,6 +212,7 @@ test {
     _ = @import("platform/wayland/xcursor.zig");
     _ = @import("platform/wayland/dead_keys.zig");
     _ = @import("platform/dbus/wire.zig");
+    _ = @import("platform/atspi/roles.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
@@ -211,6 +222,7 @@ test {
         _ = @import("platform/dbus/address.zig");
         _ = @import("platform/dbus/Connection.zig");
         _ = @import("platform/dbus/auth.zig");
+        _ = @import("platform/atspi/Bridge.zig");
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");

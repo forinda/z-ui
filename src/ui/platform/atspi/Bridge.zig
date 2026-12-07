@@ -1,0 +1,1741 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The AT-SPI2 bridge: zui's semantic tree, read by screen readers
+//! (Orca) and other assistive tools over D-Bus.
+//!
+//! AT-SPI2 runs on its own bus, the accessibility bus, whose address the
+//! session bus gives (`org.a11y.Bus.GetAddress`). An app connects to it,
+//! puts an application object at `/org/a11y/atspi/accessible/root`, and
+//! asks the registry to embed it in the desktop (`Socket.Embed`); from
+//! then on clients call the app's objects to walk its tree: each object
+//! answers who its parent and children are (`Accessible`), where it is
+//! (`Component`), and its properties (`Properties`). Objects are named by
+//! a bus name and an object path, `(so)`.
+//!
+//! The bridge answers from the last frame's nodes (`View.nodes`); it keeps
+//! nothing of them between polls. Under the application sits one frame,
+//! the window (`/org/a11y/atspi/accessible/window`, its name the title),
+//! and under it the tree's roots, as GTK puts its toplevels under its
+//! application. Paths:
+//!
+//! - a node with an id: its id in 16 hex digits
+//!   (`/org/a11y/atspi/accessible/00c0ffee00c0ffee`), the same every
+//!   frame the widget is built;
+//! - a node without one: the path of its nearest ancestor with an id,
+//!   then its index among its parent's children for each step down
+//!   (`..._2_0`); `x` stands for the top when no ancestor has an id
+//!   (`.../x_3`). Stable while the nodes above it in its parent keep
+//!   their number. At most `max_steps` steps: an id-less node deeper
+//!   than that below an id has no path and is left out of the tree.
+//!
+//! A path whose node is gone (a closed dialog) is answered as GDBus,
+//! and so GTK, answers a path nothing is registered at:
+//! `org.freedesktop.DBus.Error.UnknownMethod`, "Object does not exist at
+//! path". libatspi takes any error as the object being gone.
+//!
+//! Coordinates are logical pixels (node bounds over the scale) relative
+//! to the window, for every coordinate type: Wayland tells no app where
+//! its window is on the screen, so "screen" coordinates are the window's
+//! too, as in GTK 4. "Parent" coordinates are relative to the parent.
+//!
+//! The bus is untrusted: every argument is read through `wire.Reader`
+//! against the method's signature (a mismatch is `InvalidArgs`), a poll
+//! answers at most `max_messages` calls and a reply is at most
+//! `max_reply` bytes (else `LimitsExceeded`).
+//!
+//! Spec: https://gitlab.gnome.org/GNOME/at-spi2-core/-/tree/main/xml
+//! (Accessible.xml, Application.xml, Component.xml, Socket.xml), and
+//! GTK 4's gtk/a11y/gtkatspiroot.c and gtkatspicontext.c for what a
+//! toolkit answers.
+//!
+//! Linux only (the D-Bus client is).
+// ponytail: the tree only. Focus, state and children changes aren't sent
+// as events yet (so Orca reads what it asks for, not what changes), and
+// there's no Action, Text or Value interface; they come in `answer` and
+// a `notify` beside `poll`. The Cache interface answers empty: clients
+// walk the tree.
+
+const std = @import("std");
+const linux = std.os.linux;
+const Connection = @import("../dbus/Connection.zig");
+const wire = @import("../dbus/wire.zig");
+const semantics = @import("../../core/semantics.zig");
+const Id = @import("../../core/id.zig").Id;
+const roles = @import("roles.zig");
+const build_options = @import("build_options");
+const log = std.log.scoped(.atspi);
+
+const Bridge = @This();
+
+gpa: std.mem.Allocator,
+/// Our connection to the accessibility bus.
+conn: Connection,
+/// What we're embedded in (the registry's desktop), from `Embed`: the
+/// application's parent.
+parent_name: []u8 = &.{},
+parent_path: []u8 = &.{},
+/// The application's name (its `Name`).
+app_name: []u8 = &.{},
+locale_buf: [max_locale]u8 = undefined,
+locale_len: u8 = 0,
+/// The id the registry gave the application (`Application.Id`).
+app_id: i32 = 0,
+/// The bus hung up: nothing more is read or answered.
+gone: bool = false,
+/// A reply's body, reused.
+body: std.ArrayList(u8) = .empty,
+/// Text made valid for the wire, reused.
+scratch: std.ArrayList(u8) = .empty,
+
+/// The application's path: where the registry and clients find it.
+pub const root_path = "/org/a11y/atspi/accessible/root";
+/// The window's path: the application's one child.
+pub const window_path = path_prefix ++ "window";
+/// Most calls one `poll` answers; the rest wait for the next.
+pub const max_messages = 64;
+/// Longest reply body, in bytes; a bigger one is `LimitsExceeded`.
+pub const max_reply = 1 << 20;
+/// How soon to poll again when `poll` left work (calls past the budget,
+/// replies the socket didn't take yet), in ms.
+pub const retry_ms = 10;
+/// Most steps an id-less node's path takes below its nearest id.
+pub const max_steps = 16;
+
+const path_prefix = "/org/a11y/atspi/accessible/";
+const null_path = "/org/a11y/atspi/null";
+/// Where libatspi looks for a cache of the whole tree (Cache.xml).
+const cache_path = "/org/a11y/atspi/cache";
+const max_path = path_prefix.len + 16 + max_steps * 11;
+const max_locale = 64;
+/// How long `open` waits for each answer from the buses.
+const call_timeout_ms = 2000;
+
+const accessible_iface = "org.a11y.atspi.Accessible";
+const application_iface = "org.a11y.atspi.Application";
+const component_iface = "org.a11y.atspi.Component";
+const properties_iface = "org.freedesktop.DBus.Properties";
+const introspectable_iface = "org.freedesktop.DBus.Introspectable";
+
+/// What a poll answers from: the last frame's tree and the window.
+pub const View = struct {
+    /// The semantic tree (`Ui.semantics`), borrowed for the poll.
+    nodes: []const semantics.Node = &.{},
+    /// The window's title: the frame's name.
+    title: []const u8 = "",
+    /// The window's size, in pixels, as the nodes' bounds.
+    width: i32 = 0,
+    height: i32 = 0,
+    /// Pixels per logical pixel: what bounds are divided by.
+    scale: f32 = 1,
+    /// The window has the keyboard focus.
+    active: bool = false,
+};
+
+/// Connects to the accessibility bus and embeds the application, named
+/// `app_name`, in the desktop. `env` gives the session bus
+/// (`DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`) and the locale
+/// (`LC_ALL`, `LC_MESSAGES`, `LANG`). Null when there's no accessibility
+/// bus or it doesn't answer: a normal state (logged at info), the app
+/// runs without. Blocks up to a few seconds for the buses' answers.
+/// Caller `deinit`s; set `Ui.accessibility` to it.
+pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, app_name: []const u8) error{OutOfMemory}!?Bridge {
+    var session = Connection.openSession(gpa, env) catch |e| return noBus("no session bus", e);
+    defer session.deinit();
+    var reply = session.callWait(.{
+        .destination = "org.a11y.Bus",
+        .path = "/org/a11y/bus",
+        .interface = "org.a11y.Bus",
+        .member = "GetAddress",
+    }, .{}, call_timeout_ms) catch |e| return noBus("no accessibility bus", e);
+    defer reply.deinit(gpa);
+    var r = reply.message.reader();
+    const bus_address = r.string() catch |e| return noBus("no accessibility bus", e);
+    const conn = Connection.openAddress(gpa, bus_address) catch |e| return noBus("the accessibility bus didn't answer", e);
+    return embed(gpa, conn, app_name, localeOf(env)) catch |e| return noBus("the registry didn't take us", e);
+}
+
+/// Hangs up on the accessibility bus (the registry drops the
+/// application) and frees everything.
+pub fn deinit(b: *Bridge) void {
+    b.conn.deinit();
+    b.gpa.free(b.parent_name);
+    b.gpa.free(b.parent_path);
+    b.gpa.free(b.app_name);
+    b.body.deinit(b.gpa);
+    b.scratch.deinit(b.gpa);
+    b.* = undefined;
+}
+
+/// The fd a frame loop waits on: readable when a call came. -1 once the
+/// bus is gone.
+pub fn fd(b: *const Bridge) linux.fd_t {
+    return if (b.gone) -1 else b.conn.fd;
+}
+
+/// Reads what came, without blocking, and answers it from `view` (at most
+/// `max_messages` calls). Returns true when work is left: calls past the
+/// budget or replies the socket didn't take yet; poll again within
+/// `retry_ms`. A bus that hangs up or can't be trusted ends the bridge
+/// (logged at info): `fd` is -1 and polls do nothing.
+pub fn poll(b: *Bridge, view: View) error{OutOfMemory}!bool {
+    if (b.gone) return false;
+    b.conn.receive() catch |e| switch (e) {
+        error.Disconnected => {}, // whole calls read before it are still answered
+        else => return b.lose(e),
+    };
+    var handled: usize = 0;
+    while (handled < max_messages) {
+        var m = (b.conn.next() catch |e| return b.lose(e)) orelse break;
+        defer m.deinit(b.gpa);
+        handled += 1;
+        b.answer(m.message, view) catch |e| switch (e) {
+            error.OutOfMemory, error.Disconnected => return b.lose(e),
+            else => log.warn("a reply wasn't sent: {t}", .{e}),
+        };
+    }
+    if (b.conn.wantsWrite()) b.conn.flush() catch |e| switch (e) {
+        error.Disconnected => return b.lose(e),
+        else => {},
+    };
+    if (b.body.capacity > max_reply) b.body.clearAndFree(b.gpa);
+    return handled == max_messages or b.conn.wantsWrite();
+}
+
+// Opening
+
+fn noBus(why: []const u8, e: anyerror) error{OutOfMemory}!?Bridge {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+    log.info("{s} ({s}): accessibility off", .{ why, @errorName(e) });
+    return null;
+}
+
+/// Takes `conn`, connected to the accessibility bus, and embeds the
+/// application in the registry's desktop, keeping the parent it gives.
+/// Closes `conn` on failure.
+fn embed(gpa: std.mem.Allocator, conn: Connection, app_name: []const u8, locale_name: []const u8) Connection.Error!Bridge {
+    var b: Bridge = .{ .gpa = gpa, .conn = conn };
+    errdefer b.deinit();
+    b.app_name = try gpa.dupe(u8, if (validText(app_name)) app_name else "");
+    const loc = locale_name[0..@min(locale_name.len, max_locale)]; // `localeOf` keeps it short
+    @memcpy(b.locale_buf[0..loc.len], loc);
+    b.locale_len = @intCast(loc.len);
+
+    var w: wire.Writer = .init(gpa, &b.body);
+    try w.structure();
+    try w.string(b.conn.uniqueName());
+    try w.objectPath(root_path);
+    // The registry sets `Application.Id` before it answers: that call
+    // waits in the connection for the first `poll`.
+    var reply = try b.conn.callWait(.{
+        .destination = "org.a11y.atspi.Registry",
+        .path = root_path,
+        .interface = "org.a11y.atspi.Socket",
+        .member = "Embed",
+    }, .{ .signature = "(so)", .bytes = b.body.items }, call_timeout_ms);
+    defer reply.deinit(gpa);
+    var r = reply.message.reader();
+    var parent = r.structure() catch return error.UnexpectedReply;
+    const name = parent.string() catch return error.UnexpectedReply;
+    const path = parent.objectPath() catch return error.UnexpectedReply;
+    if (name.len > 255) return error.UnexpectedReply; // a bus name is at most 255 bytes
+    b.parent_name = try gpa.dupe(u8, name);
+    b.parent_path = try gpa.dupe(u8, path);
+    log.info("on the accessibility bus as {s}", .{b.conn.uniqueName()});
+    return b;
+}
+
+/// The locale for `Locale` and `GetLocale`: the first of LC_ALL,
+/// LC_MESSAGES and LANG set, as setlocale reads them; "C" without.
+fn localeOf(env: *const std.process.Environ.Map) []const u8 {
+    for ([_][]const u8{ "LC_ALL", "LC_MESSAGES", "LANG" }) |key| {
+        const v = env.get(key) orelse continue;
+        if (v.len == 0) continue;
+        return if (v.len <= max_locale and validText(v)) v else "C";
+    }
+    return "C";
+}
+
+fn lose(b: *Bridge, e: Connection.Error) error{OutOfMemory}!bool {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+    log.info("the accessibility bus is gone ({t}): accessibility off", .{e});
+    b.gone = true;
+    return false;
+}
+
+// Objects and paths
+
+/// An object we answer for.
+const Object = union(enum) {
+    /// The application.
+    root,
+    /// The window, the application's one child.
+    window,
+    /// A node of the tree, by index.
+    node: u32,
+};
+
+/// The object at `path` in `nodes`, or null if there's none (any more).
+fn resolve(path: []const u8, nodes: []const semantics.Node) ?Object {
+    if (!std.mem.startsWith(u8, path, path_prefix)) return null;
+    const rest = path[path_prefix.len..];
+    if (std.mem.eql(u8, rest, "root")) return .root;
+    if (std.mem.eql(u8, rest, "window")) return .window;
+    var parts = std.mem.splitScalar(u8, rest, '_');
+    const base = parts.first();
+    var at: ?u32 = null;
+    var steps: usize = 0;
+    if (base.len == 16) {
+        const id = parseHex(base) orelse return null;
+        at = for (nodes, 0..) |n, i| {
+            if (n.id != .none and @backingInt(n.id) == id) break @intCast(i);
+        } else return null;
+    } else if (!std.mem.eql(u8, base, "x")) return null;
+    while (parts.next()) |part| {
+        if (steps == max_steps) return null;
+        steps += 1;
+        at = nthChild(nodes, at, parseIndex(part) orelse return null) orelse return null;
+    }
+    const node = at orelse return null; // a bare `x`
+    // One path per node: a node with an id isn't reached by indices.
+    var buf: [max_path]u8 = undefined;
+    const canonical = pathOf(.{ .node = node }, nodes, &buf) orelse return null;
+    return if (std.mem.eql(u8, canonical, path)) .{ .node = node } else null;
+}
+
+/// The path of `obj`, in `buf`; null for an id-less node more than
+/// `max_steps` steps below its nearest id.
+fn pathOf(obj: Object, nodes: []const semantics.Node, buf: *[max_path]u8) ?[]const u8 {
+    const i = switch (obj) {
+        .root => return root_path,
+        .window => return window_path,
+        .node => |n| n,
+    };
+    var steps: [max_steps]u32 = undefined;
+    var n: usize = 0;
+    var at = i;
+    const base: ?Id = while (nodes[at].id == .none) {
+        if (n == max_steps) return null;
+        steps[n] = rawIndex(nodes, at);
+        n += 1;
+        at = nodes[at].parent orelse break null;
+    } else nodes[at].id;
+    var w: std.Io.Writer = .fixed(buf);
+    // Fits: `max_path` counts the prefix, 16 digits and the steps.
+    w.writeAll(path_prefix) catch unreachable;
+    if (base) |id| w.print("{x:0>16}", .{@backingInt(id)}) catch unreachable else w.writeByte('x') catch unreachable;
+    while (n > 0) {
+        n -= 1;
+        w.print("_{d}", .{steps[n]}) catch unreachable;
+    }
+    return w.buffered();
+}
+
+/// Whether node `i` has a path (see `pathOf`).
+fn exported(nodes: []const semantics.Node, i: u32) bool {
+    var n: usize = 0;
+    var at = i;
+    while (nodes[at].id == .none) {
+        n += 1;
+        if (n > max_steps) return false;
+        at = nodes[at].parent orelse return true;
+    }
+    return true;
+}
+
+/// Node `i`'s index among its parent's children (the roots, for a root),
+/// counting all of them.
+fn rawIndex(nodes: []const semantics.Node, i: u32) u32 {
+    const p = nodes[i].parent;
+    var count: u32 = 0;
+    var j: u32 = if (p) |q| q + 1 else 0;
+    while (j < i) : (j += 1) {
+        if (nodes[j].parent == p) count += 1;
+    }
+    return count;
+}
+
+/// The `n`th child of `parent` (of the roots, for null), counting all of
+/// them.
+fn nthChild(nodes: []const semantics.Node, parent: ?u32, n: u32) ?u32 {
+    var it: Kids = .{ .nodes = nodes, .parent = parent, .at = if (parent) |p| p + 1 else 0, .all = true };
+    var k: u32 = 0;
+    while (it.nextNode()) |j| : (k += 1) {
+        if (k == n) return j;
+    }
+    return null;
+}
+
+/// The children of an object, in order: the window for the application,
+/// the roots for the window, a node's for a node. Only nodes with a path
+/// unless `all`.
+const Kids = struct {
+    nodes: []const semantics.Node,
+    /// The node whose children these are; null for the roots.
+    parent: ?u32,
+    at: usize,
+    all: bool = false,
+    /// The application's: just the window.
+    window: bool = false,
+
+    fn of(obj: Object, nodes: []const semantics.Node) Kids {
+        return switch (obj) {
+            .root => .{ .nodes = &.{}, .parent = null, .at = 0, .window = true },
+            .window => .{ .nodes = nodes, .parent = null, .at = 0 },
+            .node => |i| .{ .nodes = nodes, .parent = i, .at = i + 1 },
+        };
+    }
+
+    fn next(k: *Kids) ?Object {
+        if (k.window) {
+            k.window = false;
+            return .window;
+        }
+        return .{ .node = k.nextNode() orelse return null };
+    }
+
+    fn nextNode(k: *Kids) ?u32 {
+        while (k.at < k.nodes.len) {
+            const j: u32 = @intCast(k.at);
+            const n = k.nodes[j];
+            // A node's children come right after it, deeper than it.
+            if (k.parent) |p| if (n.depth <= k.nodes[p].depth) return null;
+            k.at += 1;
+            if (n.parent == k.parent and (k.all or exported(k.nodes, j))) return j;
+        }
+        return null;
+    }
+};
+
+/// `obj`'s parent: the registry's desktop for the application, the
+/// application for the window, the window for the roots; for a node
+/// whose parent has no path, the nearest ancestor that has one.
+fn parentOf(obj: Object, nodes: []const semantics.Node) ?Object {
+    var i = switch (obj) {
+        .root => return null,
+        .window => return .root,
+        .node => |n| n,
+    };
+    while (true) {
+        i = nodes[i].parent orelse return .window;
+        if (exported(nodes, i)) return .{ .node = i };
+    }
+}
+
+fn parseHex(s: []const u8) ?u64 {
+    for (s) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return null;
+    return std.fmt.parseInt(u64, s, 16) catch null;
+}
+
+fn parseIndex(s: []const u8) ?u32 {
+    if (s.len == 0 or s.len > 10 or (s.len > 1 and s[0] == '0')) return null;
+    for (s) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(u32, s, 10) catch null;
+}
+
+/// UTF-8 without nul bytes: what a D-Bus string may hold.
+fn validText(s: []const u8) bool {
+    return std.unicode.utf8ValidateSlice(s) and std.mem.findScalar(u8, s, 0) == null;
+}
+
+// Answering
+
+/// What a call fails with, each a D-Bus error (`errorName`).
+const Fail = error{
+    /// Arguments other than the method's, or a value out of range.
+    InvalidArgs,
+    UnknownInterface,
+    UnknownProperty,
+    PropertyReadOnly,
+    /// Not a method we answer: `replyDefault` does (Peer, else UnknownMethod).
+    Unhandled,
+};
+
+const CallError = Fail || wire.Error || wire.Writer.Error;
+
+fn errorName(e: CallError) []const u8 {
+    return switch (e) {
+        error.InvalidArgs, error.Malformed => "org.freedesktop.DBus.Error.InvalidArgs",
+        error.UnknownInterface => "org.freedesktop.DBus.Error.UnknownInterface",
+        error.UnknownProperty => "org.freedesktop.DBus.Error.UnknownProperty",
+        error.PropertyReadOnly => "org.freedesktop.DBus.Error.PropertyReadOnly",
+        error.OutOfMemory => "org.freedesktop.DBus.Error.NoMemory",
+        error.Invalid, error.Unhandled => "org.freedesktop.DBus.Error.Failed",
+    };
+}
+
+/// Answers one message: a method call on one of our objects. Signals and
+/// replies are ignored.
+fn answer(b: *Bridge, m: wire.Message, view: View) Connection.Error!void {
+    if (m.header.kind != .method_call) return;
+    const f = m.header.fields;
+    const iface = f.interface orelse "";
+    if (std.mem.eql(u8, iface, "org.freedesktop.DBus.Peer")) return b.conn.replyDefault(m);
+    const path = f.path.?; // decode checks a call has one
+    // An empty cache, so clients fill theirs by walking the tree rather
+    // than warn that there is none.
+    if (eql(path, cache_path) and eql(iface, "org.a11y.atspi.Cache") and eql(f.member.?, "GetItems") and f.signature.len == 0) {
+        b.body.clearRetainingCapacity();
+        var w: wire.Writer = .init(b.gpa, &b.body);
+        try w.endArray(try w.beginArray('('));
+        return b.conn.reply(m, .{ .signature = "a((so)(so)(so)iiassusau)", .bytes = b.body.items });
+    }
+    const obj = resolve(path, view.nodes) orelse {
+        var text: [max_path + 64]u8 = undefined;
+        const message = std.fmt.bufPrint(&text, "Object does not exist at path “{s}”", .{path}) catch "Object does not exist";
+        return b.conn.replyError(m, "org.freedesktop.DBus.Error.UnknownMethod", message);
+    };
+    b.body.clearRetainingCapacity();
+    var c: Call = .{ .b = b, .view = view, .obj = obj, .args = m.reader(), .sig = f.signature, .w = .init(b.gpa, &b.body) };
+    const out = c.dispatch(iface, f.member.?) catch |e| switch (e) { // decode checks a call has a member
+        error.Unhandled => return b.conn.replyDefault(m),
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return b.conn.replyError(m, errorName(e), c.why),
+    };
+    if (b.body.items.len > max_reply) return b.conn.replyError(m, "org.freedesktop.DBus.Error.LimitsExceeded", "The reply is too big");
+    try b.conn.reply(m, .{ .signature = out, .bytes = b.body.items });
+}
+
+/// One call being answered: its object, its arguments, the reply's body.
+const Call = struct {
+    b: *Bridge,
+    view: View,
+    obj: Object,
+    args: wire.Reader,
+    sig: []const u8,
+    w: wire.Writer,
+    /// The error's message, for people.
+    why: []const u8 = "",
+
+    /// Writes the reply's body; returns its signature.
+    fn dispatch(c: *Call, iface: []const u8, member: []const u8) CallError![]const u8 {
+        const any = iface.len == 0;
+        if (any or eql(iface, accessible_iface)) if (try c.accessible(member)) |out| return out;
+        if (c.obj == .root and (any or eql(iface, application_iface))) if (try c.application(member)) |out| return out;
+        if (c.obj != .root and (any or eql(iface, component_iface))) if (try c.component(member)) |out| return out;
+        if (any or eql(iface, properties_iface)) if (try c.properties(member)) |out| return out;
+        if ((any or eql(iface, introspectable_iface)) and eql(member, "Introspect")) {
+            try c.expect("");
+            try c.w.string(if (c.obj == .root) introspect_root else introspect_node);
+            return "s";
+        }
+        return error.Unhandled;
+    }
+
+    fn accessible(c: *Call, member: []const u8) CallError!?[]const u8 {
+        const nodes = c.view.nodes;
+        if (eql(member, "GetChildAtIndex")) {
+            try c.expect("i");
+            const index = try c.args.int32();
+            var kids: Kids = .of(c.obj, nodes);
+            var k: i32 = 0;
+            while (kids.next()) |kid| : (k += 1) {
+                if (k == index) {
+                    try c.ref(kid);
+                    return "(so)";
+                }
+            }
+            c.why = "No child with that index";
+            return error.InvalidArgs;
+        }
+        if (eql(member, "GetChildren")) {
+            try c.expect("");
+            const a = try c.w.beginArray('(');
+            var kids: Kids = .of(c.obj, nodes);
+            while (kids.next()) |kid| try c.ref(kid);
+            try c.w.endArray(a);
+            return "a(so)";
+        }
+        if (eql(member, "GetIndexInParent")) {
+            try c.expect("");
+            try c.w.int32(c.indexInParent());
+            return "i";
+        }
+        if (eql(member, "GetRelationSet")) {
+            try c.expect("");
+            try c.w.endArray(try c.w.beginArray('('));
+            return "a(ua(so))";
+        }
+        if (eql(member, "GetRole")) {
+            try c.expect("");
+            try c.w.uint32(@backingInt(c.role()));
+            return "u";
+        }
+        if (eql(member, "GetRoleName") or eql(member, "GetLocalizedRoleName")) {
+            try c.expect("");
+            try c.w.string(c.role().name());
+            return "s";
+        }
+        if (eql(member, "GetState")) {
+            try c.expect("");
+            const a = try c.w.beginArray('u');
+            for (c.states().words) |word| try c.w.uint32(word);
+            try c.w.endArray(a);
+            return "au";
+        }
+        if (eql(member, "GetAttributes")) {
+            try c.expect("");
+            const a = try c.w.beginArray('{');
+            try c.w.structure();
+            try c.w.string("toolkit");
+            try c.w.string("zui");
+            try c.w.endArray(a);
+            return "a{ss}";
+        }
+        if (eql(member, "GetApplication")) {
+            try c.expect("");
+            try c.ref(.root);
+            return "(so)";
+        }
+        if (eql(member, "GetInterfaces")) {
+            try c.expect("");
+            const a = try c.w.beginArray('s');
+            try c.w.string(accessible_iface);
+            try c.w.string(if (c.obj == .root) application_iface else component_iface);
+            try c.w.endArray(a);
+            return "as";
+        }
+        return null;
+    }
+
+    fn application(c: *Call, member: []const u8) CallError!?[]const u8 {
+        if (eql(member, "GetLocale")) {
+            try c.expect("u");
+            // LC_MESSAGES, LC_COLLATE, LC_CTYPE, LC_MONETARY, LC_NUMERIC,
+            // LC_TIME: one locale for all.
+            if (try c.args.uint32() > 5) {
+                c.why = "Not a known locale facet";
+                return error.InvalidArgs;
+            }
+            try c.w.string(c.b.locale());
+            return "s";
+        }
+        return null;
+    }
+
+    fn component(c: *Call, member: []const u8) CallError!?[]const u8 {
+        if (eql(member, "Contains")) {
+            try c.expect("iiu");
+            const p = try c.point();
+            try c.w.boolean(c.extents(c.obj).contains(p[0], p[1]));
+            return "b";
+        }
+        if (eql(member, "GetAccessibleAtPoint")) {
+            try c.expect("iiu");
+            const p = try c.point();
+            if (c.atPoint(p[0], p[1])) |hit| try c.ref(hit) else {
+                try c.w.structure();
+                try c.w.string("");
+                try c.w.objectPath(null_path);
+            }
+            return "(so)";
+        }
+        if (eql(member, "GetExtents")) {
+            try c.expect("u");
+            const o = try c.origin(try c.args.uint32());
+            const e = c.extents(c.obj);
+            try c.w.structure();
+            for ([_]i32{ e.x -| o[0], e.y -| o[1], e.w, e.h }) |v| try c.w.int32(v);
+            return "(iiii)";
+        }
+        if (eql(member, "GetPosition")) {
+            try c.expect("u");
+            const o = try c.origin(try c.args.uint32());
+            const e = c.extents(c.obj);
+            try c.w.int32(e.x -| o[0]);
+            try c.w.int32(e.y -| o[1]);
+            return "ii";
+        }
+        if (eql(member, "GetSize")) {
+            try c.expect("");
+            const e = c.extents(c.obj);
+            try c.w.int32(e.w);
+            try c.w.int32(e.h);
+            return "ii";
+        }
+        if (eql(member, "GetLayer")) {
+            try c.expect("");
+            try c.w.uint32(if (c.obj == .window) 7 else 3); // ATSPI_LAYER_WINDOW, _WIDGET
+            return "u";
+        }
+        if (eql(member, "GetMDIZOrder")) {
+            try c.expect("");
+            try c.w.int16(0);
+            return "n";
+        }
+        if (eql(member, "GrabFocus")) {
+            try c.expect("");
+            // ponytail: focus isn't given from outside yet; comes with the
+            // Action interface.
+            try c.w.boolean(false);
+            return "b";
+        }
+        if (eql(member, "GetAlpha")) {
+            try c.expect("");
+            try c.w.double(1);
+            return "d";
+        }
+        return null;
+    }
+
+    fn properties(c: *Call, member: []const u8) CallError!?[]const u8 {
+        if (eql(member, "Get")) {
+            try c.expect("ss");
+            const iface = try c.interfaceArg();
+            const name = try c.args.string();
+            if (!try c.property(iface, name)) return c.unknownProperty();
+            return "v";
+        }
+        if (eql(member, "GetAll")) {
+            try c.expect("s");
+            const iface = try c.interfaceArg();
+            const a = try c.w.beginArray('{');
+            const names: []const []const u8 = switch (iface) {
+                .accessible => &.{ "Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId", "HelpText" },
+                .application => &.{ "ToolkitName", "Version", "AtspiVersion", "Id" },
+                .component => &.{},
+            };
+            for (names) |name| {
+                try c.w.structure();
+                try c.w.string(name);
+                _ = try c.property(iface, name);
+            }
+            try c.w.endArray(a);
+            return "a{sv}";
+        }
+        if (eql(member, "Set")) {
+            try c.expect("ssv");
+            const iface = try c.interfaceArg();
+            const name = try c.args.string();
+            var value = try c.args.variant();
+            if (iface == .application and eql(name, "Id")) {
+                if (value.peek() != 'i') {
+                    c.why = "Id is an int32";
+                    return error.InvalidArgs;
+                }
+                c.b.app_id = try value.int32();
+                return "";
+            }
+            // Known but read-only, or unknown: Get says which.
+            if (!try c.property(iface, name)) return c.unknownProperty();
+            c.why = "The property is read-only";
+            return error.PropertyReadOnly;
+        }
+        return null;
+    }
+
+    const Iface = enum { accessible, application, component };
+
+    /// The interface named by the next argument, if `obj` has it.
+    fn interfaceArg(c: *Call) CallError!Iface {
+        const name = try c.args.string();
+        if (eql(name, accessible_iface)) return .accessible;
+        if (c.obj == .root and eql(name, application_iface)) return .application;
+        if (c.obj != .root and eql(name, component_iface)) return .component;
+        c.why = "The object has no such interface";
+        return error.UnknownInterface;
+    }
+
+    fn unknownProperty(c: *Call) CallError {
+        c.why = "No such property";
+        return error.UnknownProperty;
+    }
+
+    /// Writes property `name` of `iface` as a variant; false if there's
+    /// no such property (nothing written).
+    fn property(c: *Call, iface: Iface, name: []const u8) CallError!bool {
+        return switch (iface) {
+            .accessible => c.accessibleProperty(name),
+            .application => c.applicationProperty(name),
+            .component => false,
+        };
+    }
+
+    fn accessibleProperty(c: *Call, name: []const u8) CallError!bool {
+        const nodes = c.view.nodes;
+        var node: ?semantics.Node = null;
+        if (c.obj == .node) node = nodes[c.obj.node];
+        if (eql(name, "Name")) {
+            try c.w.variant("s");
+            try c.text(if (node) |n| n.label else if (c.obj == .root) c.b.app_name else c.view.title);
+        } else if (eql(name, "Description")) {
+            try c.w.variant("s");
+            try c.text(if (node) |n| n.description else "");
+        } else if (eql(name, "Parent")) {
+            try c.w.variant("(so)");
+            if (parentOf(c.obj, nodes)) |p| {
+                try c.ref(p);
+            } else {
+                try c.w.structure();
+                try c.w.string(c.b.parent_name);
+                try c.w.objectPath(c.b.parent_path);
+            }
+        } else if (eql(name, "ChildCount")) {
+            try c.w.variant("i");
+            var kids: Kids = .of(c.obj, nodes);
+            var count: i32 = 0;
+            while (kids.next()) |_| count +|= 1;
+            try c.w.int32(count);
+        } else if (eql(name, "Locale")) {
+            try c.w.variant("s");
+            try c.w.string(c.b.locale());
+        } else if (eql(name, "AccessibleId")) {
+            try c.w.variant("s");
+            var hex: [16]u8 = @splat('0');
+            var id: []const u8 = "";
+            if (node) |n| if (n.id != .none) {
+                id = std.fmt.bufPrint(&hex, "{x:0>16}", .{@backingInt(n.id)}) catch &hex; // 16 digits fit
+            };
+            try c.w.string(id);
+        } else if (eql(name, "HelpText")) {
+            try c.w.variant("s");
+            try c.w.string("");
+        } else return false;
+        return true;
+    }
+
+    fn applicationProperty(c: *Call, name: []const u8) CallError!bool {
+        if (eql(name, "Id")) {
+            try c.w.variant("i");
+            try c.w.int32(c.b.app_id);
+            return true;
+        }
+        const value = if (eql(name, "ToolkitName"))
+            "zui"
+        else if (eql(name, "Version"))
+            build_options.version
+        else if (eql(name, "AtspiVersion"))
+            "2.1"
+        else
+            return false;
+        try c.w.variant("s");
+        try c.w.string(value);
+        return true;
+    }
+
+    /// Fails unless the call's arguments are of signature `want`.
+    fn expect(c: *Call, comptime want: []const u8) CallError!void {
+        if (eql(c.sig, want)) return;
+        c.why = "Wrong arguments: expected (" ++ want ++ ")";
+        return error.InvalidArgs;
+    }
+
+    /// Writes `obj`'s reference: our bus name and its path.
+    fn ref(c: *Call, obj: Object) CallError!void {
+        var buf: [max_path]u8 = undefined;
+        try c.w.structure();
+        try c.w.string(c.b.conn.uniqueName());
+        // Every object a reference is written for has a path: `Kids`
+        // and `parentOf` give only those.
+        try c.w.objectPath(pathOf(obj, c.view.nodes, &buf).?);
+    }
+
+    /// Writes `s` as a string, bytes that aren't UTF-8 (or are nul) as
+    /// U+FFFD: labels are the app's text, anything.
+    fn text(c: *Call, s: []const u8) CallError!void {
+        if (validText(s)) return c.w.string(s);
+        const out = &c.b.scratch;
+        out.clearRetainingCapacity();
+        var i: usize = 0;
+        while (i < s.len) {
+            const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+            if (len > 0 and s[i] != 0 and i + len <= s.len) {
+                if (std.unicode.utf8Decode(s[i..][0..len])) |_| {
+                    try out.appendSlice(c.b.gpa, s[i..][0..len]);
+                    i += len;
+                    continue;
+                } else |_| {}
+            }
+            try out.appendSlice(c.b.gpa, "\u{FFFD}");
+            i += 1;
+        }
+        try c.w.string(out.items);
+    }
+
+    fn role(c: *const Call) roles.Role {
+        return switch (c.obj) {
+            .root => .application,
+            .window => .frame,
+            .node => |i| roles.of(c.view.nodes[i].role),
+        };
+    }
+
+    fn states(c: *const Call) roles.States {
+        switch (c.obj) {
+            .root => return .{}, // as GTK: none
+            .window => {
+                var set: roles.States = .{};
+                for ([_]roles.State{ .enabled, .sensitive, .visible, .showing, .resizable }) |s| set.add(s);
+                if (c.view.active) set.add(.active);
+                return set;
+            },
+            .node => |i| {
+                const n = c.view.nodes[i];
+                return roles.statesOf(n.role, n.state, n.bounds.w, n.bounds.h);
+            },
+        }
+    }
+
+    fn indexInParent(c: *const Call) i32 {
+        const parent = parentOf(c.obj, c.view.nodes) orelse return -1;
+        var kids: Kids = .of(parent, c.view.nodes);
+        var k: i32 = 0;
+        while (kids.next()) |kid| : (k += 1) {
+            if (std.meta.eql(kid, c.obj)) return k;
+        }
+        return -1;
+    }
+
+    /// `obj`'s extents in logical pixels, relative to the window.
+    fn extents(c: *const Call, obj: Object) Box {
+        return switch (obj) {
+            .root, .window => .{ .x = 0, .y = 0, .w = c.logical(@floatFromInt(c.view.width)), .h = c.logical(@floatFromInt(c.view.height)) },
+            .node => |i| blk: {
+                const r = c.view.nodes[i].bounds;
+                break :blk .{ .x = c.logical(r.x), .y = c.logical(r.y), .w = c.logical(r.w), .h = c.logical(r.h) };
+            },
+        };
+    }
+
+    fn logical(c: *const Call, px: f32) i32 {
+        const scale = if (std.math.isFinite(c.view.scale) and c.view.scale > 0) c.view.scale else 1;
+        const v = px / scale;
+        if (!std.math.isFinite(v)) return 0;
+        const limit: f32 = 2147483520; // the largest f32 below 2^31
+        return @intFromFloat(std.math.clamp(@round(v), -limit, limit));
+    }
+
+    /// Where coordinates of `coord_type` start, relative to the window:
+    /// the window for screen (0) and window (1) coordinates, the parent
+    /// for parent (2) ones.
+    fn origin(c: *Call, coord_type: u32) CallError![2]i32 {
+        switch (coord_type) {
+            0, 1 => return .{ 0, 0 },
+            2 => {
+                const p = parentOf(c.obj, c.view.nodes) orelse return .{ 0, 0 };
+                const e = c.extents(p);
+                return .{ e.x, e.y };
+            },
+            else => {
+                c.why = "Not a known coordinate type";
+                return error.InvalidArgs;
+            },
+        }
+    }
+
+    /// Reads (x, y, coord_type) and gives the point relative to the window.
+    fn point(c: *Call) CallError![2]i32 {
+        const x = try c.args.int32();
+        const y = try c.args.int32();
+        const o = try c.origin(try c.args.uint32());
+        return .{ x +| o[0], y +| o[1] };
+    }
+
+    /// The deepest, topmost node under `obj` at (x, y) in window
+    /// coordinates: the last in build order, which draws over the ones
+    /// before it.
+    fn atPoint(c: *const Call, x: i32, y: i32) ?Object {
+        const nodes = c.view.nodes;
+        var start: usize = 0;
+        var depth: ?u16 = null;
+        switch (c.obj) {
+            .root => return .window,
+            .window => {},
+            .node => |i| {
+                start = i + 1;
+                depth = nodes[i].depth;
+            },
+        }
+        var hit: ?Object = null;
+        for (nodes[start..], start..) |n, j| {
+            if (depth) |d| if (n.depth <= d) break;
+            const obj: Object = .{ .node = @intCast(j) };
+            if (exported(nodes, @intCast(j)) and c.extents(obj).contains(x, y)) hit = obj;
+        }
+        return hit;
+    }
+};
+
+const Box = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+
+    fn contains(b: Box, x: i32, y: i32) bool {
+        return x >= b.x and y >= b.y and x < b.x +| b.w and y < b.y +| b.h;
+    }
+};
+
+fn locale(b: *const Bridge) []const u8 {
+    return b.locale_buf[0..b.locale_len];
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+const introspect_head =
+    \\<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+    \\ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+    \\<node>
+    \\  <interface name="org.a11y.atspi.Accessible"/>
+    \\
+;
+const introspect_tail =
+    \\  <interface name="org.freedesktop.DBus.Properties"/>
+    \\  <interface name="org.freedesktop.DBus.Introspectable"/>
+    \\  <interface name="org.freedesktop.DBus.Peer"/>
+    \\</node>
+    \\
+;
+const introspect_root = introspect_head ++ "  <interface name=\"org.a11y.atspi.Application\"/>\n" ++ introspect_tail;
+const introspect_node = introspect_head ++ "  <interface name=\"org.a11y.atspi.Component\"/>\n" ++ introspect_tail;
+
+const testing = std.testing;
+const test_bus = @import("../dbus/test_bus.zig");
+const Received = Connection.Received;
+const Rect = @import("../../render/DrawList.zig").Rect;
+
+/// A bridge embedded through a fake bus on a socket pair, and the bus's
+/// end, which plays the AT-SPI client: it calls the bridge, the test
+/// polls the bridge, the bus reads the reply. One thread, in order.
+const Harness = struct {
+    bridge: Bridge,
+    bus: Connection,
+
+    fn init() !Harness {
+        var sp: [2]linux.fd_t = undefined;
+        try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+        var registry: Registry = .{ .fd = sp[1] };
+        const thread = try std.Thread.spawn(.{}, Registry.run, .{&registry});
+        const bridge = blk: {
+            const conn = Connection.fromFd(testing.allocator, sp[0], 2000) catch |e| break :blk e;
+            break :blk embed(testing.allocator, conn, "zui test", "en_US.UTF-8");
+        };
+        thread.join();
+        var b = try bridge;
+        errdefer b.deinit();
+        const bus = registry.bus orelse return error.TestNoBus;
+        try testing.expect(registry.embed_ok);
+        return .{ .bridge = b, .bus = bus };
+    }
+
+    fn deinit(h: *Harness) void {
+        h.bridge.deinit();
+        h.bus.deinit();
+    }
+
+    /// Calls `member` on the object at `path` with `args` (values of
+    /// signature `sig`: i32, u32 or strings), lets the bridge poll `view`
+    /// and returns the reply. Caller `deinit`s it.
+    fn ask(h: *Harness, view: View, path: []const u8, iface: []const u8, member: []const u8, sig: []const u8, args: anytype) !Received {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &out);
+        inline for (args) |v| switch (@TypeOf(v)) {
+            i32 => try w.int32(v),
+            u32 => try w.uint32(v),
+            else => try w.string(v),
+        };
+        const interface: ?[]const u8 = if (iface.len == 0) null else iface;
+        const serial = try h.bus.call(.{ .path = path, .interface = interface, .member = member }, .{ .signature = sig, .bytes = out.items });
+        _ = try h.bridge.poll(view);
+        return replyTo(&h.bus, serial);
+    }
+
+    /// A call expected to succeed; its reply's reader.
+    fn ok(h: *Harness, view: View, path: []const u8, iface: []const u8, member: []const u8, sig: []const u8, args: anytype) !Answer {
+        const r = try h.ask(view, path, iface, member, sig, args);
+        errdefer {
+            var m = r;
+            m.deinit(testing.allocator);
+        }
+        if (r.message.header.kind != .method_return) {
+            std.debug.print("{s}.{s} on {s}: {s}\n", .{ iface, member, path, r.message.header.fields.error_name orelse "?" });
+            return error.TestUnexpectedError;
+        }
+        return .{ .r = r, .reader = r.message.reader() };
+    }
+
+    /// A call expected to fail; its error name, checked against `want`.
+    fn fails(h: *Harness, view: View, path: []const u8, iface: []const u8, member: []const u8, sig: []const u8, args: anytype, want: []const u8) !void {
+        var r = try h.ask(view, path, iface, member, sig, args);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(.@"error", r.message.header.kind);
+        try testing.expectEqualStrings(want, r.message.header.fields.error_name.?);
+    }
+};
+
+const Answer = struct {
+    r: Received,
+    reader: wire.Reader,
+
+    fn deinit(a: *Answer) void {
+        a.r.deinit(testing.allocator);
+    }
+
+    /// Reads a reference `(so)` and gives its path, checking the name is
+    /// the bridge's.
+    fn ref(a: *Answer) ![]const u8 {
+        return refOf(&a.reader);
+    }
+};
+
+fn refOf(r: *wire.Reader) ![]const u8 {
+    var s = try r.structure();
+    try testing.expectEqualStrings(":1.42", try s.string());
+    return s.objectPath();
+}
+
+/// The fake registry's side of opening: the bus's handshake, then the
+/// Embed call checked and answered.
+const Registry = struct {
+    fd: linux.fd_t,
+    bus: ?Connection = null,
+    embed_ok: bool = false,
+
+    fn run(reg: *Registry) void {
+        var bus = test_bus.serve(testing.allocator, reg.fd, true) catch return;
+        reg.embedOne(&bus) catch {
+            bus.deinit();
+            return;
+        };
+        reg.bus = bus;
+    }
+
+    fn embedOne(reg: *Registry, bus: *Connection) !void {
+        var m = try test_bus.waitMessage(bus);
+        defer m.deinit(testing.allocator);
+        reg.embed_ok = checkEmbed(m.message);
+        try replyEmbed(bus, m.message);
+    }
+};
+
+/// Whether `m` is the Embed call a bridge makes: to the registry's root,
+/// with our root as `(so)`.
+fn checkEmbed(m: wire.Message) bool {
+    const f = m.header.fields;
+    if (!eql(f.destination orelse "", "org.a11y.atspi.Registry") or !eql(f.path.?, root_path)) return false;
+    if (!eql(f.interface orelse "", "org.a11y.atspi.Socket") or !eql(f.member.?, "Embed") or !eql(f.signature, "(so)")) return false;
+    var r = m.reader();
+    var s = r.structure() catch return false;
+    const name = s.string() catch return false;
+    const path = s.objectPath() catch return false;
+    return eql(name, ":1.42") and eql(path, root_path);
+}
+
+fn replyEmbed(bus: *Connection, m: wire.Message) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &out);
+    try w.structure();
+    try w.string("org.a11y.atspi.Registry");
+    try w.objectPath(root_path);
+    try bus.reply(m, .{ .signature = "(so)", .bytes = out.items });
+}
+
+/// The reply to call `serial` on a blocking connection, within 2 s.
+fn replyTo(c: *Connection, serial: u32) !Received {
+    const deadline = nowMs() + 2000;
+    while (true) {
+        while (try c.next()) |m| {
+            var r = m;
+            if (r.message.header.fields.reply_serial == serial) return r;
+            r.deinit(testing.allocator);
+        }
+        if (!try readable(c.fd, @intCast(@max(0, deadline - nowMs())))) return error.TestTimeout;
+        try c.receive();
+    }
+}
+
+fn readable(fd_: linux.fd_t, timeout_ms: i32) !bool {
+    var fds = [_]linux.pollfd{.{ .fd = fd_, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&fds, 1, timeout_ms);
+    if (linux.errno(rc) != .SUCCESS) return error.TestPoll;
+    return rc > 0;
+}
+
+fn nowMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) Rect {
+    return .{ .x = x, .y = y, .w = w, .h = h };
+}
+
+fn wordsOf(states: []const roles.State) [2]u32 {
+    var set: roles.States = .{};
+    for (states) |s| set.add(s);
+    return set.words;
+}
+
+/// A small tree, in pixels at scale 2:
+///
+///     0 group  id a  "toolbar"
+///     1   button id b "OK" [focused]
+///     2   label  -    "hint"           a_1
+///     3     image -                    a_1_0
+///     4 text_input id c "Name" [invalid]
+///     5 label -  "\xffbad"             x_2
+const test_nodes = [_]semantics.Node{
+    .{ .id = @fromBackingInt(@intCast(0xa)), .role = .group, .label = "toolbar", .value = "", .state = .{}, .bounds = rect(0, 0, 200, 100), .parent = null, .depth = 0 },
+    .{ .id = @fromBackingInt(@intCast(0xb)), .role = .button, .label = "OK", .value = "", .description = "Saves it", .state = .{ .focused = true }, .bounds = rect(10, 10, 40, 20), .parent = 0, .depth = 1 },
+    .{ .id = .none, .role = .label, .label = "hint", .value = "", .state = .{}, .bounds = rect(60, 10, 40, 20), .parent = 0, .depth = 1 },
+    .{ .id = .none, .role = .image, .label = "", .value = "", .state = .{}, .bounds = rect(60, 10, 10, 10), .parent = 2, .depth = 2 },
+    .{ .id = @fromBackingInt(@intCast(0xc)), .role = .text_input, .label = "Name", .value = "Zoë", .state = .{ .invalid = true }, .bounds = rect(0, 100, 200, 40), .parent = null, .depth = 0 },
+    .{ .id = .none, .role = .label, .label = "\xffbad\x00", .value = "", .state = .{}, .bounds = rect(0, 140, 50, 20), .parent = null, .depth = 0 },
+};
+const test_view: View = .{ .nodes = &test_nodes, .title = "Test", .width = 400, .height = 320, .scale = 2, .active = true };
+
+const p_a = path_prefix ++ "000000000000000a";
+const p_b = path_prefix ++ "000000000000000b";
+const p_c = path_prefix ++ "000000000000000c";
+const p_hint = p_a ++ "_1";
+const p_image = p_a ++ "_1_0";
+const p_bad = path_prefix ++ "x_2";
+
+fn expectChildren(h: *Harness, path: []const u8, want: []const []const u8) !void {
+    var a = try h.ok(test_view, path, accessible_iface, "GetChildren", "", .{});
+    defer a.deinit();
+    var list = try a.reader.array();
+    for (want) |p| try testing.expectEqualStrings(p, try refOf(&list));
+    try testing.expectEqual(null, list.peek());
+    var count = try h.ok(test_view, path, properties_iface, "Get", "ss", .{ accessible_iface, "ChildCount" });
+    defer count.deinit();
+    var v = try count.reader.variant();
+    try testing.expectEqual(@as(i32, @intCast(want.len)), try v.int32());
+}
+
+fn expectParent(h: *Harness, path: []const u8, want: []const u8, index: i32) !void {
+    var a = try h.ok(test_view, path, properties_iface, "Get", "ss", .{ accessible_iface, "Parent" });
+    defer a.deinit();
+    var v = try a.reader.variant();
+    try testing.expectEqualStrings(want, try refOf(&v));
+    var i = try h.ok(test_view, path, accessible_iface, "GetIndexInParent", "", .{});
+    defer i.deinit();
+    try testing.expectEqual(index, try i.reader.int32());
+}
+
+test "the tree's paths: ids are stable names, id-less nodes hang off their nearest id" {
+    var buf: [max_path]u8 = undefined;
+    const want = [_][]const u8{ p_a, p_b, p_hint, p_image, p_c, p_bad };
+    for (want, 0..) |p, i| {
+        try testing.expectEqualStrings(p, pathOf(.{ .node = @intCast(i) }, &test_nodes, &buf).?);
+        try testing.expectEqual(Object{ .node = @intCast(i) }, resolve(p, &test_nodes).?);
+    }
+    try testing.expectEqual(Object.root, resolve(root_path, &test_nodes).?);
+    try testing.expectEqual(Object.window, resolve(window_path, &test_nodes).?);
+    // Gone, malformed, or a second name for a node with an id.
+    for ([_][]const u8{
+        path_prefix ++ "00000000000000ff", path_prefix ++ "000000000000000A", p_a ++ "_9",
+        p_a ++ "_0",                       p_a ++ "_01",                      p_a ++ "_",
+        path_prefix ++ "x",                path_prefix ++ "x_0",              path_prefix ++ "0000000000000000",
+        "/org/a11y/atspi/null",            path_prefix ++ "y_1",              p_a ++ "_1_0_0",
+    }) |p| try testing.expectEqual(null, resolve(p, &test_nodes));
+
+    // Deeper than `max_steps` below an id: no path, not a child.
+    var deep: [max_steps + 2]semantics.Node = undefined;
+    for (&deep, 0..) |*n, i| n.* = .{
+        .id = if (i == 0) @fromBackingInt(@intCast(1)) else .none,
+        .role = .group,
+        .label = "",
+        .value = "",
+        .state = .{},
+        .bounds = rect(0, 0, 1, 1),
+        .parent = if (i == 0) null else @intCast(i - 1),
+        .depth = @intCast(i),
+    };
+    try testing.expect(pathOf(.{ .node = max_steps }, &deep, &buf) != null);
+    try testing.expectEqual(null, pathOf(.{ .node = max_steps + 1 }, &deep, &buf));
+    var kids: Kids = .of(.{ .node = max_steps }, &deep);
+    try testing.expectEqual(null, kids.next());
+}
+
+test "open embeds the application with the registry and keeps the parent it gives" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try testing.expectEqualStrings("org.a11y.atspi.Registry", h.bridge.parent_name);
+    try testing.expectEqualStrings(root_path, h.bridge.parent_path);
+    // The application's parent is the desktop the registry gave.
+    var a = try h.ok(test_view, root_path, properties_iface, "Get", "ss", .{ accessible_iface, "Parent" });
+    defer a.deinit();
+    var v = try a.reader.variant();
+    var parent = try v.structure();
+    try testing.expectEqualStrings("org.a11y.atspi.Registry", try parent.string());
+    try testing.expectEqualStrings(root_path, try parent.objectPath());
+    var i = try h.ok(test_view, root_path, accessible_iface, "GetIndexInParent", "", .{});
+    defer i.deinit();
+    try testing.expectEqual(-1, try i.reader.int32());
+}
+
+/// Plays the session bus: answers GetAddress with `a11y_address`.
+const Session = struct {
+    listener: linux.fd_t,
+    a11y_address: []const u8,
+    ok: bool = false,
+
+    fn run(s: *Session) void {
+        s.serve() catch {};
+    }
+
+    fn serve(s: *Session) !void {
+        var bus = try test_bus.serve(testing.allocator, try test_bus.accept(s.listener), true);
+        defer bus.deinit();
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        const f = m.message.header.fields;
+        s.ok = eql(f.destination orelse "", "org.a11y.Bus") and eql(f.path.?, "/org/a11y/bus") and eql(f.member.?, "GetAddress");
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &out);
+        try w.string(s.a11y_address);
+        try bus.reply(m.message, .{ .signature = "s", .bytes = out.items });
+        // The bridge hangs up on the session bus once it has the address.
+        while (true) {
+            var more = try test_bus.waitMessage(&bus);
+            more.deinit(testing.allocator);
+        }
+    }
+};
+
+/// Plays the accessibility bus and the registry: Embed answered, with
+/// `Application.Id` set to 7 first, as the registry does; then reads
+/// the Id back once the bridge has answered.
+const A11yBus = struct {
+    listener: linux.fd_t,
+    embed_ok: bool = false,
+    set_ok: bool = false,
+    id: i32 = 0,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(a: *A11yBus) void {
+        a.serve() catch {};
+        a.done.store(true, .release);
+    }
+
+    fn serve(a: *A11yBus) !void {
+        var bus = try test_bus.serve(testing.allocator, try test_bus.accept(a.listener), true);
+        defer bus.deinit();
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        a.embed_ok = checkEmbed(m.message);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &out);
+        try w.string(application_iface);
+        try w.string("Id");
+        try w.variant("i");
+        try w.int32(7);
+        const set = try bus.call(.{ .path = root_path, .interface = properties_iface, .member = "Set" }, .{ .signature = "ssv", .bytes = out.items });
+        try replyEmbed(&bus, m.message);
+        var set_reply = try replyTo(&bus, set);
+        defer set_reply.deinit(testing.allocator);
+        a.set_ok = set_reply.message.header.kind == .method_return;
+
+        out.clearRetainingCapacity();
+        w = .init(testing.allocator, &out);
+        try w.string(application_iface);
+        try w.string("Id");
+        const get = try bus.call(.{ .path = root_path, .interface = properties_iface, .member = "Get" }, .{ .signature = "ss", .bytes = out.items });
+        var got = try replyTo(&bus, get);
+        defer got.deinit(testing.allocator);
+        var r = got.message.reader();
+        var v = try r.variant();
+        a.id = try v.int32();
+    }
+};
+
+test "open finds the accessibility bus through the session bus, and the registry's Id sticks" {
+    const gpa = testing.allocator;
+    var names: [2][64]u8 = undefined;
+    const session_name = try std.fmt.bufPrint(&names[0], "zui-atspi-session-{d}", .{linux.getpid()});
+    const a11y_name = try std.fmt.bufPrint(&names[1], "zui-atspi-a11y-{d}", .{linux.getpid()});
+    var a11y_addr_buf: [96]u8 = undefined;
+    const a11y_addr = try std.fmt.bufPrint(&a11y_addr_buf, "unix:abstract={s},guid=" ++ test_bus.guid, .{a11y_name});
+
+    var session: Session = .{ .listener = try test_bus.listenAbstract(session_name), .a11y_address = a11y_addr };
+    defer _ = linux.close(session.listener);
+    var a11y: A11yBus = .{ .listener = try test_bus.listenAbstract(a11y_name) };
+    defer _ = linux.close(a11y.listener);
+    const session_thread = try std.Thread.spawn(.{}, Session.run, .{&session});
+    const a11y_thread = try std.Thread.spawn(.{}, A11yBus.run, .{&a11y});
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var session_addr_buf: [96]u8 = undefined;
+    try env.put("DBUS_SESSION_BUS_ADDRESS", try std.fmt.bufPrint(&session_addr_buf, "unix:abstract={s}", .{session_name}));
+    try env.put("LANG", "sw_KE.UTF-8");
+    var b = (try open(gpa, &env, "widgets")).?;
+    session_thread.join(); // open hung up on the session bus
+    try testing.expect(session.ok);
+
+    const deadline = nowMs() + 2000;
+    while (!a11y.done.load(.acquire) and nowMs() < deadline) _ = try b.poll(.{});
+    b.deinit();
+    a11y_thread.join();
+    try testing.expect(a11y.embed_ok);
+    try testing.expect(a11y.set_ok);
+    try testing.expectEqual(7, a11y.id);
+}
+
+test "without a session or an accessibility bus, open says null, not an error" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqual(null, try open(testing.allocator, &env, "app"));
+    try env.put("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=zui-atspi-nobody-listens");
+    try testing.expectEqual(null, try open(testing.allocator, &env, "app"));
+}
+
+test "children and parents: application, window, then the tree" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try expectChildren(&h, root_path, &.{window_path});
+    try expectChildren(&h, window_path, &.{ p_a, p_c, p_bad });
+    try expectChildren(&h, p_a, &.{ p_b, p_hint });
+    try expectChildren(&h, p_hint, &.{p_image});
+    try expectChildren(&h, p_b, &.{});
+    try expectParent(&h, window_path, root_path, 0);
+    try expectParent(&h, p_a, window_path, 0);
+    try expectParent(&h, p_bad, window_path, 2);
+    try expectParent(&h, p_hint, p_a, 1);
+    try expectParent(&h, p_image, p_hint, 0);
+
+    var at = try h.ok(test_view, p_a, accessible_iface, "GetChildAtIndex", "i", .{@as(i32, 1)});
+    defer at.deinit();
+    try testing.expectEqualStrings(p_hint, try at.ref());
+    try h.fails(test_view, p_a, accessible_iface, "GetChildAtIndex", "i", .{@as(i32, 2)}, "org.freedesktop.DBus.Error.InvalidArgs");
+    try h.fails(test_view, p_a, accessible_iface, "GetChildAtIndex", "i", .{@as(i32, -1)}, "org.freedesktop.DBus.Error.InvalidArgs");
+
+    var app = try h.ok(test_view, p_image, accessible_iface, "GetApplication", "", .{});
+    defer app.deinit();
+    try testing.expectEqualStrings(root_path, try app.ref());
+}
+
+test "roles, states, interfaces and attributes" {
+    var h = try Harness.init();
+    defer h.deinit();
+    for ([_][]const u8{ root_path, window_path, p_b, p_c }, [_]u32{ 75, 23, 43, 61 }, [_][]const u8{ "application", "frame", "button", "text" }) |p, role, name| {
+        var r = try h.ok(test_view, p, accessible_iface, "GetRole", "", .{});
+        defer r.deinit();
+        try testing.expectEqual(role, try r.reader.uint32());
+        var n = try h.ok(test_view, p, accessible_iface, "GetRoleName", "", .{});
+        defer n.deinit();
+        try testing.expectEqualStrings(name, try n.reader.string());
+    }
+
+    for ([_][]const u8{ root_path, window_path, p_b, p_c }, [_][2]u32{
+        .{ 0, 0 },
+        wordsOf(&.{ .active, .enabled, .sensitive, .visible, .showing, .resizable }),
+        roles.statesOf(.button, .{ .focused = true }, 40, 20).words,
+        roles.statesOf(.text_input, .{ .invalid = true }, 200, 40).words,
+    }) |p, want| {
+        var s = try h.ok(test_view, p, accessible_iface, "GetState", "", .{});
+        defer s.deinit();
+        var list = try s.reader.array();
+        try testing.expectEqual(want[0], try list.uint32());
+        try testing.expectEqual(want[1], try list.uint32());
+        try testing.expectEqual(null, list.peek());
+    }
+
+    for ([_][]const u8{ root_path, p_b }, [_][]const u8{ application_iface, component_iface }) |p, second| {
+        var i = try h.ok(test_view, p, accessible_iface, "GetInterfaces", "", .{});
+        defer i.deinit();
+        var list = try i.reader.array();
+        try testing.expectEqualStrings(accessible_iface, try list.string());
+        try testing.expectEqualStrings(second, try list.string());
+        try testing.expectEqual(null, list.peek());
+        var x = try h.ok(test_view, p, introspectable_iface, "Introspect", "", .{});
+        defer x.deinit();
+        const xml = try x.reader.string();
+        try testing.expect(std.mem.find(u8, xml, second) != null);
+        try testing.expect(std.mem.find(u8, xml, accessible_iface) != null);
+    }
+
+    var attrs = try h.ok(test_view, p_b, accessible_iface, "GetAttributes", "", .{});
+    defer attrs.deinit();
+    var dict = try attrs.reader.array();
+    var entry = try dict.structure();
+    try testing.expectEqualStrings("toolkit", try entry.string());
+    try testing.expectEqualStrings("zui", try entry.string());
+
+    var rel = try h.ok(test_view, p_b, accessible_iface, "GetRelationSet", "", .{});
+    defer rel.deinit();
+    var rels = try rel.reader.array();
+    try testing.expectEqual(null, rels.peek());
+
+    // No interface named: the member is looked up in ours.
+    var any = try h.ok(test_view, p_b, "", "GetRole", "", .{});
+    defer any.deinit();
+    try testing.expectEqual(43, try any.reader.uint32());
+}
+
+fn expectExtents(h: *Harness, path: []const u8, coord_type: u32, want: [4]i32) !void {
+    var e = try h.ok(test_view, path, component_iface, "GetExtents", "u", .{coord_type});
+    defer e.deinit();
+    var s = try e.reader.structure();
+    for (want) |v| try testing.expectEqual(v, try s.int32());
+}
+
+test "extents are logical pixels in the window, for screen coordinates too" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try expectExtents(&h, window_path, 0, .{ 0, 0, 200, 160 });
+    try expectExtents(&h, p_b, 0, .{ 5, 5, 20, 10 });
+    try expectExtents(&h, p_b, 1, .{ 5, 5, 20, 10 });
+    try expectExtents(&h, p_image, 2, .{ 0, 0, 5, 5 }); // at its parent's corner
+    try expectExtents(&h, p_c, 2, .{ 0, 50, 100, 20 }); // a root's parent is the window
+    try h.fails(test_view, p_b, component_iface, "GetExtents", "u", .{@as(u32, 3)}, "org.freedesktop.DBus.Error.InvalidArgs");
+
+    var pos = try h.ok(test_view, p_b, component_iface, "GetPosition", "u", .{@as(u32, 1)});
+    defer pos.deinit();
+    try testing.expectEqual(5, try pos.reader.int32());
+    try testing.expectEqual(5, try pos.reader.int32());
+    var size = try h.ok(test_view, p_b, component_iface, "GetSize", "", .{});
+    defer size.deinit();
+    try testing.expectEqual(20, try size.reader.int32());
+    try testing.expectEqual(10, try size.reader.int32());
+
+    var in = try h.ok(test_view, p_b, component_iface, "Contains", "iiu", .{ @as(i32, 24), @as(i32, 14), @as(u32, 0) });
+    defer in.deinit();
+    try testing.expect(try in.reader.boolean());
+    var out = try h.ok(test_view, p_b, component_iface, "Contains", "iiu", .{ @as(i32, 25), @as(i32, 14), @as(u32, 0) });
+    defer out.deinit();
+    try testing.expect(!try out.reader.boolean());
+
+    // The deepest node there: the image over the label over the group.
+    var hit = try h.ok(test_view, window_path, component_iface, "GetAccessibleAtPoint", "iiu", .{ @as(i32, 32), @as(i32, 7), @as(u32, 1) });
+    defer hit.deinit();
+    try testing.expectEqualStrings(p_image, try hit.ref());
+    var miss = try h.ok(test_view, p_b, component_iface, "GetAccessibleAtPoint", "iiu", .{ @as(i32, 190), @as(i32, 150), @as(u32, 1) });
+    defer miss.deinit();
+    var none = try miss.reader.structure();
+    try testing.expectEqualStrings("", try none.string());
+    try testing.expectEqualStrings(null_path, try none.objectPath());
+
+    var layer = try h.ok(test_view, p_b, component_iface, "GetLayer", "", .{});
+    defer layer.deinit();
+    try testing.expectEqual(3, try layer.reader.uint32());
+    var alpha = try h.ok(test_view, p_b, component_iface, "GetAlpha", "", .{});
+    defer alpha.deinit();
+    try testing.expectEqual(1, try alpha.reader.double());
+    var grab = try h.ok(test_view, p_b, component_iface, "GrabFocus", "", .{});
+    defer grab.deinit();
+    try testing.expect(!try grab.reader.boolean());
+    // The application has no extents.
+    try h.fails(test_view, root_path, component_iface, "GetExtents", "u", .{@as(u32, 0)}, "org.freedesktop.DBus.Error.UnknownMethod");
+}
+
+fn expectString(h: *Harness, path: []const u8, iface: []const u8, name: []const u8, want: []const u8) !void {
+    var a = try h.ok(test_view, path, properties_iface, "Get", "ss", .{ iface, name });
+    defer a.deinit();
+    var v = try a.reader.variant();
+    try testing.expectEqualStrings(want, try v.string());
+}
+
+test "properties: Get and GetAll" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try expectString(&h, root_path, accessible_iface, "Name", "zui test");
+    try expectString(&h, window_path, accessible_iface, "Name", "Test");
+    try expectString(&h, p_b, accessible_iface, "Name", "OK");
+    try expectString(&h, p_b, accessible_iface, "Description", "Saves it");
+    try expectString(&h, p_bad, accessible_iface, "Name", "\u{FFFD}bad\u{FFFD}");
+    try expectString(&h, p_b, accessible_iface, "AccessibleId", "000000000000000b");
+    try expectString(&h, p_hint, accessible_iface, "AccessibleId", "");
+    try expectString(&h, p_b, accessible_iface, "Locale", "en_US.UTF-8");
+    try expectString(&h, p_b, accessible_iface, "HelpText", "");
+    try expectString(&h, root_path, application_iface, "ToolkitName", "zui");
+    try expectString(&h, root_path, application_iface, "AtspiVersion", "2.1");
+    try expectString(&h, root_path, application_iface, "Version", build_options.version);
+    try h.fails(test_view, p_b, properties_iface, "Get", "ss", .{ accessible_iface, "Nope" }, "org.freedesktop.DBus.Error.UnknownProperty");
+    try h.fails(test_view, p_b, properties_iface, "Get", "ss", .{ application_iface, "Id" }, "org.freedesktop.DBus.Error.UnknownInterface");
+
+    const want = [_][]const u8{ "Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId", "HelpText" };
+    var all = try h.ok(test_view, p_a, properties_iface, "GetAll", "s", .{accessible_iface});
+    defer all.deinit();
+    var dict = try all.reader.array();
+    for (want) |name| {
+        var entry = try dict.structure();
+        try testing.expectEqualStrings(name, try entry.string());
+        try entry.skip();
+    }
+    try testing.expectEqual(null, dict.peek());
+    var app = try h.ok(test_view, root_path, properties_iface, "GetAll", "s", .{application_iface});
+    defer app.deinit();
+    var app_dict = try app.reader.array();
+    var count: usize = 0;
+    while (app_dict.peek() != null) : (count += 1) try app_dict.skip();
+    try testing.expectEqual(4, count);
+    var component = try h.ok(test_view, p_b, properties_iface, "GetAll", "s", .{component_iface});
+    defer component.deinit();
+    var empty = try component.reader.array();
+    try testing.expectEqual(null, empty.peek());
+}
+
+fn setId(h: *Harness, path: []const u8, iface: []const u8, name: []const u8, sig: []const u8, value: i32) !Received {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &out);
+    try w.string(iface);
+    try w.string(name);
+    try w.variant(sig);
+    if (sig[0] == 'i') try w.int32(value) else try w.string("seven");
+    const serial = try h.bus.call(.{ .path = path, .interface = properties_iface, .member = "Set" }, .{ .signature = "ssv", .bytes = out.items });
+    _ = try h.bridge.poll(test_view);
+    return replyTo(&h.bus, serial);
+}
+
+test "the application's Id is set and read back; nothing else is settable" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var set = try setId(&h, root_path, application_iface, "Id", "i", 42);
+    defer set.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, set.message.header.kind);
+    var got = try h.ok(test_view, root_path, properties_iface, "Get", "ss", .{ application_iface, "Id" });
+    defer got.deinit();
+    var v = try got.reader.variant();
+    try testing.expectEqual(42, try v.int32());
+
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8, []const u8 }{
+        .{ root_path, application_iface, "Id", "s", "org.freedesktop.DBus.Error.InvalidArgs" },
+        .{ root_path, accessible_iface, "Name", "i", "org.freedesktop.DBus.Error.PropertyReadOnly" },
+        .{ root_path, application_iface, "Nope", "i", "org.freedesktop.DBus.Error.UnknownProperty" },
+        .{ p_b, application_iface, "Id", "i", "org.freedesktop.DBus.Error.UnknownInterface" },
+    }) |case| {
+        var r = try setId(&h, case[0], case[1], case[2], case[3], 1);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqualStrings(case[4], r.message.header.fields.error_name.?);
+    }
+    try testing.expectEqual(42, h.bridge.app_id);
+}
+
+test "a node that's gone answers like GDBus: UnknownMethod, no such object" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var r = try h.ok(test_view, p_hint, accessible_iface, "GetRole", "", .{});
+    r.deinit();
+    // The next frame has no toolbar.
+    const later: View = .{ .nodes = test_nodes[4..5] };
+    for ([_][]const u8{ p_a, p_hint, "/org/example/Elsewhere" }) |p| {
+        var gone = try h.ask(later, p, accessible_iface, "GetRole", "", .{});
+        defer gone.deinit(testing.allocator);
+        try testing.expectEqualStrings("org.freedesktop.DBus.Error.UnknownMethod", gone.message.header.fields.error_name.?);
+        var why = gone.message.reader();
+        try testing.expect(std.mem.startsWith(u8, try why.string(), "Object does not exist at path"));
+    }
+    // Peer is answered on any path.
+    var ping = try h.ok(later, "/anywhere", "org.freedesktop.DBus.Peer", "Ping", "", .{});
+    ping.deinit();
+}
+
+test "the cache is empty: clients walk the tree instead" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var r = try h.ask(test_view, cache_path, "org.a11y.atspi.Cache", "GetItems", "", .{});
+    defer r.deinit(testing.allocator);
+    try testing.expectEqualStrings("a((so)(so)(so)iiassusau)", r.message.header.fields.signature);
+    var reader = r.message.reader();
+    var items = try reader.array();
+    try testing.expectEqual(null, items.peek());
+}
+
+test "calls with the wrong arguments get InvalidArgs, and the bridge goes on" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const invalid = "org.freedesktop.DBus.Error.InvalidArgs";
+    try h.fails(test_view, p_a, accessible_iface, "GetChildAtIndex", "s", .{"one"}, invalid);
+    try h.fails(test_view, p_a, accessible_iface, "GetChildAtIndex", "", .{}, invalid);
+    try h.fails(test_view, p_a, accessible_iface, "GetRole", "i", .{@as(i32, 1)}, invalid);
+    try h.fails(test_view, p_b, component_iface, "GetExtents", "", .{}, invalid);
+    try h.fails(test_view, p_b, properties_iface, "Get", "s", .{accessible_iface}, invalid);
+    try h.fails(test_view, p_b, accessible_iface, "Frobnicate", "", .{}, "org.freedesktop.DBus.Error.UnknownMethod");
+    try h.fails(test_view, root_path, application_iface, "GetLocale", "u", .{@as(u32, 6)}, invalid);
+    var r = try h.ok(test_view, p_b, accessible_iface, "GetRole", "", .{});
+    defer r.deinit();
+    try testing.expectEqual(43, try r.reader.uint32());
+}
+
+/// Replies waiting on the bus's end, read without blocking.
+fn countReplies(bus: *Connection) !usize {
+    var n: usize = 0;
+    while (true) {
+        while (try bus.next()) |m| {
+            var r = m;
+            r.deinit(testing.allocator);
+            n += 1;
+        }
+        if (!try readable(bus.fd, 50)) return n;
+        try bus.receive();
+    }
+}
+
+test "a poll answers at most max_messages calls, and a reply at most max_reply bytes" {
+    var h = try Harness.init();
+    defer h.deinit();
+    for (0..max_messages + 5) |_| _ = try h.bus.call(.{ .path = p_b, .interface = accessible_iface, .member = "GetRole" }, .{});
+    try testing.expect(try h.bridge.poll(test_view)); // more waits
+    try testing.expectEqual(max_messages, try countReplies(&h.bus));
+    try testing.expect(!try h.bridge.poll(test_view));
+    try testing.expectEqual(5, try countReplies(&h.bus));
+
+    // 40,000 roots: their references are over a megabyte.
+    const many = try testing.allocator.alloc(semantics.Node, 40_000);
+    defer testing.allocator.free(many);
+    for (many, 1..) |*n, i| n.* = .{ .id = @fromBackingInt(@intCast(i)), .role = .button, .label = "", .value = "", .state = .{}, .bounds = rect(0, 0, 1, 1), .parent = null, .depth = 0 };
+    try h.fails(.{ .nodes = many }, window_path, accessible_iface, "GetChildren", "", .{}, "org.freedesktop.DBus.Error.LimitsExceeded");
+    var count = try h.ok(.{ .nodes = many }, window_path, properties_iface, "Get", "ss", .{ accessible_iface, "ChildCount" });
+    defer count.deinit();
+    var v = try count.reader.variant();
+    try testing.expectEqual(40_000, try v.int32());
+}
+
+test "a bus that hangs up ends the bridge: no fd, polls do nothing" {
+    var h = try Harness.init();
+    defer h.bridge.deinit();
+    h.bus.deinit();
+    try testing.expect(!try h.bridge.poll(test_view));
+    try testing.expect(h.bridge.gone);
+    try testing.expectEqual(-1, h.bridge.fd());
+}
+
+test "Ui.run answers screen readers from the last frame's tree" {
+    const Ui = @import("../../core/Ui.zig");
+    const Headless = @import("../headless/Window.zig");
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 40, 20, 2);
+    defer w.close();
+    w.advance(100); // time for a second loop: the frame callback
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.accessibility = &h.bridge;
+
+    // The bus asks while the first frame is built; the loop's next turn
+    // answers from that frame's tree.
+    const App = struct {
+        h: *Harness,
+        serial: u32 = 0,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            try f.describe(.{ .role = .button, .label = "OK", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
+            try f.describe(.{ .role = .label, .label = "hi", .bounds = .{ .x = 0, .y = 10, .w = 10, .h = 10 } });
+            if (app.serial != 0) return;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(testing.allocator);
+            var wr: wire.Writer = .init(testing.allocator, &out);
+            try wr.string(accessible_iface);
+            try wr.string("ChildCount");
+            app.serial = try app.h.bus.call(.{ .path = window_path, .interface = properties_iface, .member = "Get" }, .{ .signature = "ss", .bytes = out.items });
+        }
+    };
+    var app: App = .{ .h = &h };
+    try ui.run(testing.io, &w, &app, App.build);
+    var r = try replyTo(&h.bus, app.serial);
+    defer r.deinit(testing.allocator);
+    var reader = r.message.reader();
+    var v = try reader.variant();
+    try testing.expectEqual(2, try v.int32());
+}

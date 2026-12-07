@@ -11,6 +11,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // zui's version, from build.zig.zon, for what it tells about itself
+    // (the AT-SPI application's `Version`).
+    var zon_diagnostics: std.zon.parse.Diagnostics = undefined;
+    const zon = std.zon.parse.fromSlice(struct { version: []const u8 }, .{
+        .gpa = b.allocator,
+        .arena = b.allocator,
+        .source = @embedFile("build.zig.zon"),
+        .diagnostics = &zon_diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch @panic("build.zig.zon: no version");
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", zon.version);
+    zui.addOptions("build_options", build_options);
 
     // The notices for the third-party data zui compiles into an app, in one
     // folder for the app to install with its binary, in

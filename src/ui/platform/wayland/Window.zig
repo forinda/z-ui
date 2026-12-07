@@ -207,9 +207,9 @@ buffers: [2]Buffer = .{ .{}, .{} },
 configured: bool = false,
 // ponytail: the first seat only; multi-seat setups are rare on desktops.
 seat: u32 = 0,
-/// Another fd `wait` watches (the debug server's): readable, it ends the
-/// wait. -1 for none.
-watch_fd: linux.fd_t = -1,
+/// Other fds `wait` watches (the debug server's, the accessibility
+/// bus's): one readable ends the wait. -1 for none. `Ui.run` fills them.
+watch_fds: [max_watched]linux.fd_t = @splat(-1),
 /// The frame loop's wake fd (`Ui.wake`, core/wake.zig): readable when
 /// another thread asked for a frame; ends the wait. -1 for none.
 wake_fd: linux.fd_t = -1,
@@ -974,13 +974,14 @@ pub fn canDraw(w: *const Window) bool {
 /// handles them. Returns false on timeout. Sleeps in poll(2), so an idle
 /// app uses no CPU; pass the time until the next timer (caret blink,
 /// animation) as the timeout.
-/// Also wakes for `watch_fd` and `wake_fd`.
+/// Also wakes for `watch_fds` and `wake_fd`.
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
-    var fds: [3 + data_device.poll_len]linux.pollfd = undefined;
+    const clip = 2 + max_watched; // where the clipboard's fds start
+    var fds: [clip + data_device.poll_len]linux.pollfd = undefined;
     fds[0] = .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 };
-    fds[1] = .{ .fd = w.watch_fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
-    fds[2] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
-    fds[3..].* = w.clipboard.pollFds(); // pastes and drops being read, pastes written
+    fds[1] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
+    for (fds[2..clip], w.watch_fds) |*p, fd| p.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
+    fds[clip..].* = w.clipboard.pollFds(); // pastes and drops being read, pastes written
     // A held key's next repeat, or a paste's source given up on, cuts
     // the wait short.
     var timeout: i32 = timeout_ms orelse -1;
@@ -1002,9 +1003,14 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     const readable = fds[0].revents != 0;
     if (readable) try w.dispatch();
     const repeated = w.keys.tick(&w.events, now());
-    const pasted = w.clipboard.pump(fds[3..], now(), &w.events);
-    return readable or repeated or pasted or fds[1].revents != 0 or fds[2].revents != 0;
+    const pasted = w.clipboard.pump(fds[clip..], now(), &w.events);
+    var woken = false;
+    for (fds[1..clip]) |p| woken = woken or p.revents != 0;
+    return readable or repeated or pasted or woken;
 }
+
+/// How many fds `watch_fds` holds.
+pub const max_watched = 2;
 
 /// Part of a buffer, in pixels.
 pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
@@ -3063,17 +3069,25 @@ test "an input method batch that changes nothing queues nothing; a commit comes 
     f.join();
 }
 
-test "wait wakes when the watched fd is readable (a debug request)" {
+test "wait wakes when a watched fd is readable (a debug request, a screen reader's call)" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
     var w = try Window.open(testing.allocator, f.client, "t");
-    var p: [2]linux.fd_t = undefined;
-    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
-    defer _ = linux.close(p[0]);
-    defer _ = linux.close(p[1]);
-    w.watch_fd = p[0];
+    var pipes: [2][2]linux.fd_t = undefined;
+    for (&pipes) |*p| try testing.expectEqual(0, linux.pipe2(p, .{ .CLOEXEC = true }));
+    defer for (pipes) |p| {
+        _ = linux.close(p[0]);
+        _ = linux.close(p[1]);
+    };
+    w.watch_fds[0] = pipes[0][0];
+    w.watch_fds[max_watched - 1] = pipes[1][0];
     try testing.expect(!try w.wait(0)); // nothing yet
-    _ = linux.write(p[1], "x", 1);
+    _ = linux.write(pipes[1][1], "x", 1);
+    try testing.expect(try w.wait(1000));
+    var drop: [1]u8 = undefined;
+    _ = linux.read(pipes[1][0], &drop, 1);
+    try testing.expect(!try w.wait(0));
+    _ = linux.write(pipes[0][1], "x", 1);
     try testing.expect(try w.wait(1000));
     w.close();
     f.join();

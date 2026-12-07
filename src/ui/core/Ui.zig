@@ -16,6 +16,7 @@
 //! Design: https://forinda.github.io/z-ui-website/design (UI model: hybrid, per-frame arena).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const DrawList = @import("../render/DrawList.zig");
 const platform_frame = @import("../platform/frame.zig");
 /// zui's title bar and resize borders (`title_bar`): a widget the
@@ -33,6 +34,7 @@ const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
+const Bridge = @import("../platform/atspi/Bridge.zig");
 const Waker = @import("wake.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
@@ -77,6 +79,9 @@ title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
 /// requests (see `debug/Server.zig`).
 debug: ?*DebugServer = null,
+/// The AT-SPI bridge, when the app opened one (`zui.atspi.Bridge.open`):
+/// `run` answers screen readers from the last frame's tree. Linux only.
+accessibility: ?*Bridge = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
@@ -663,14 +668,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     // input: it has seen everything, so the app is idle.
     var built_hidden = false;
     var focused = isFocused(window);
-    if (ui.debug) |d| if (@hasField(@TypeOf(window.*), "watch_fd")) {
-        window.watch_fd = d.epoll; // a request wakes the loop
-    };
     if (@hasField(@TypeOf(window.*), "wake_fd")) window.wake_fd = ui.waker.fd;
     if (@hasDecl(@TypeOf(window.*), "setDecorations")) try window.setDecorations(if (ui.title_bar == .app) .client else .server);
     var window_frame = windowFrameOf(window);
     // When a frame asked to be built next (`Frame.redraw_in`).
     var deadline: ?i64 = null;
+    // The accessibility bridge left calls or replies for the next turn.
+    var a11y_busy = false;
     while (true) {
         ui.clock_ms = clockMs(io, window);
         if (deadline) |d| if (ui.clock_ms >= d) {
@@ -681,6 +685,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.stats(), ui.pending.len)) {
             dirty = true;
             built_hidden = false;
+        };
+        // Screen readers ask about the frame shown, whose tree this is.
+        if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+            a11y_busy = try a.poll(accessibleView(ui, window, focused));
         };
         // Every event gets a frame for now (resize included); widgets
         // will say whether an event changed anything once they exist.
@@ -801,7 +809,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 if (!dirty or built_hidden) try d.idle();
                 busy = d.pending(window, ui.pending.len); // requests held back: handle them first
             }
-            const timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
+            var timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
+            if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            // A debug request or a screen reader's call wakes the loop.
+            if (@hasField(@TypeOf(window.*), "watch_fds")) {
+                window.watch_fds[0] = if (ui.debug) |d| d.epoll else -1;
+                window.watch_fds[1] = if (ui.accessibility) |a| a.fd() else -1;
+            }
             if (!busy) _ = try window.wait(timeout);
         }
     }
@@ -895,6 +909,20 @@ fn windowFrameOf(window: anytype) WindowFrame {
     const W = @TypeOf(window.*);
     if (!@hasField(W, "decorations")) return .{};
     return .{ .decorations = window.decorations, .state = window.state, .capabilities = window.capabilities };
+}
+
+/// What the accessibility bridge answers from: the last frame's tree and
+/// the window it is in.
+fn accessibleView(ui: *const Ui, window: anytype, focused: bool) Bridge.View {
+    const size = window.reported_size;
+    return .{
+        .nodes = ui.semantics,
+        .title = ui.title.items,
+        .width = size.width,
+        .height = size.height,
+        .scale = if (size.scale > 0) size.scale else 1,
+        .active = focused,
+    };
 }
 
 fn isFocused(window: anytype) bool {
