@@ -1,0 +1,693 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! A PDF file's structure: where each object is (the cross-reference
+//! table or stream, incremental updates through `/Prev`, objects packed
+//! in object streams), the trailer, objects looked up on demand, stream
+//! data decoded, and the page tree flattened with inherited attributes.
+//! A missing or broken cross-reference is rebuilt by scanning the file
+//! for objects, as viewers do.
+//!
+//! Spec: ISO 32000-1 (PDF 1.7), 7.5 File structure, 7.7.3 Page tree.
+//!
+//! Untrusted input: every offset and count is checked; lookups nest at
+//! most `max_nesting` deep and loops (an xref `/Prev` chain, a page tree
+//! that contains itself) are cut; decoded streams are held to a limit.
+
+const File = @This();
+
+const std = @import("std");
+const syntax = @import("syntax.zig");
+const filters = @import("filters.zig");
+const test_pdf = @import("test_pdf.zig");
+const testing = std.testing;
+
+const Object = syntax.Object;
+const Dict = syntax.Dict;
+const Ref = syntax.Ref;
+const Token = syntax.Token;
+
+/// Why a file couldn't be read.
+pub const Error = error{
+    /// No `%PDF-` header near the start.
+    NotPdf,
+    /// The structure is broken past repair.
+    Malformed,
+    /// The file ends where more was expected.
+    End,
+    /// Encrypted (a later story).
+    Encrypted,
+    /// A filter or feature not implemented.
+    Unsupported,
+    /// A decoded stream over its limit.
+    TooLarge,
+} || std.mem.Allocator.Error;
+
+/// How much `open` takes on.
+pub const Options = struct {
+    /// Most objects in the cross-reference.
+    max_objects: usize = 1 << 22,
+    /// Most bytes a cross-reference or object stream decodes to.
+    max_stream: usize = 64 << 20,
+    /// Most bytes decoded into the file's own memory, all told: cross-
+    /// references, object streams, fonts, glyph procedures.
+    max_kept: usize = 256 << 20,
+};
+
+/// Most lookups inside each other (a stream's length inside an object
+/// stream inside ...); also the most references followed in a chain.
+pub const max_nesting = 16;
+/// Most pages read.
+pub const max_pages = 1 << 20;
+
+const Entry = union(enum) {
+    offset: usize,
+    packed_obj: struct { stream: u32, index: u32 },
+};
+
+const ObjStm = struct { data: []const u8, first: usize, pairs: []const [2]u64 };
+
+a: std.mem.Allocator,
+bytes: []const u8,
+opts: Options,
+/// Where the header starts: offsets may count from it.
+header: usize,
+entries: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
+/// The newest trailer (or xref stream dictionary).
+trailer: Dict = .{},
+cache: std.AutoHashMapUnmanaged(u32, Object) = .empty,
+objstms: std.AutoHashMapUnmanaged(u32, ?ObjStm) = .empty,
+/// Bytes decoding may still put in the file's own memory
+/// (`Options.max_kept`).
+kept_left: usize = 0,
+/// Bytes decoding may still put elsewhere: while a page runs, what's
+/// left of its budget (`beginPage`); otherwise no limit.
+page_left: usize = std.math.maxInt(usize),
+nesting: u8 = 0,
+
+/// Reads `bytes`' structure. Allocates with `a`, an arena the caller
+/// frees with everything read from the file; `bytes` must outlive it.
+pub fn open(a: std.mem.Allocator, bytes: []const u8, opts: Options) Error!File {
+    const header = std.mem.indexOf(u8, bytes[0..@min(bytes.len, 1024)], "%PDF-") orelse return error.NotPdf;
+    var f: File = .{ .a = a, .bytes = bytes, .opts = opts, .header = header, .kept_left = opts.max_kept };
+    f.readXrefs() catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    };
+    if (f.trailer.get("Encrypt") != null) return error.Encrypted;
+    if (!try f.usable()) {
+        try f.rebuild();
+        if (f.trailer.get("Encrypt") != null) return error.Encrypted;
+        if (!try f.usable()) return error.Malformed;
+    }
+    return f;
+}
+
+/// Whether the trailer leads to a catalog.
+fn usable(f: *File) Error!bool {
+    const root = f.trailer.get("Root") orelse return false;
+    return (try f.resolve(root)) == .dict;
+}
+
+fn int(o: ?Object) ?i64 {
+    return switch (o orelse return null) {
+        .integer => |i| i,
+        else => null,
+    };
+}
+
+fn readXrefs(f: *File) Error!void {
+    const tail_at = f.bytes.len -| 4096;
+    const sx = std.mem.lastIndexOf(u8, f.bytes[tail_at..], "startxref") orelse return error.Malformed;
+    var p: syntax.Parser = .{ .s = f.bytes, .i = tail_at + sx + "startxref".len, .a = f.a };
+    const t = try p.token();
+    if (t != .integer or t.integer < 0) return error.Malformed;
+    var off: u64 = @intCast(t.integer);
+    var seen: [64]u64 = undefined;
+    var n: usize = 0;
+    while (n < seen.len) {
+        for (seen[0..n]) |s| if (s == off) return;
+        seen[n] = off;
+        n += 1;
+        const trailer = try f.section(off);
+        if (n == 1) f.trailer = trailer;
+        if (int(trailer.get("XRefStm"))) |x| if (x >= 0) {
+            _ = f.section(@intCast(x)) catch |e| if (e == error.OutOfMemory) return e;
+        };
+        const prev = int(trailer.get("Prev")) orelse return;
+        if (prev < 0) return;
+        off = @intCast(prev);
+    }
+}
+
+/// Reads one cross-reference section (a table and its trailer, or an
+/// xref stream) at `off`, adding the entries not already known (newer
+/// sections are read first). Returns its trailer.
+fn section(f: *File, off_in: u64) Error!Dict {
+    // Offsets count from the file's start, or from a header after junk.
+    var off = off_in;
+    if (off >= f.bytes.len) return error.Malformed;
+    if (f.header > 0 and !std.mem.startsWith(u8, f.bytes[@intCast(off)..], "xref") and off + f.header < f.bytes.len) {
+        var probe: syntax.Parser = .{ .s = f.bytes, .i = @intCast(off), .a = f.a };
+        const tk = probe.token() catch Token.array_open;
+        if (tk != .integer) off += f.header;
+    }
+    var p: syntax.Parser = .{ .s = f.bytes, .i = @intCast(off), .a = f.a };
+    p.skip();
+    if (std.mem.startsWith(u8, f.bytes[p.i..], "xref")) {
+        p.i += 4;
+        while (true) {
+            const t = try p.token();
+            if (t == .keyword and std.mem.eql(u8, t.keyword, "trailer")) {
+                const d = try p.object();
+                return if (d == .dict) d.dict else error.Malformed;
+            }
+            const count = try p.token();
+            if (t != .integer or count != .integer or t.integer < 0 or count.integer < 0) return error.Malformed;
+            if (count.integer > f.bytes.len / 6) return error.Malformed;
+            for (0..@intCast(count.integer)) |k| {
+                const o = try p.token();
+                const g = try p.token();
+                const kind = try p.token();
+                if (o != .integer or g != .integer or kind != .keyword) return error.Malformed;
+                const num = std.math.cast(u32, t.integer + @as(i64, @intCast(k))) orelse return error.Malformed;
+                if (std.mem.eql(u8, kind.keyword, "n") and o.integer > 0) try f.put(num, .{ .offset = @intCast(o.integer) });
+            }
+        }
+    }
+    const obj = (try p.indirect(f.lookup())).object;
+    if (obj != .stream) return error.Malformed;
+    const d = obj.stream.dict;
+    const w_arr = (try f.resolve(d.get("W") orelse return error.Malformed));
+    if (w_arr != .array or w_arr.array.len != 3) return error.Malformed;
+    var w: [3]usize = undefined;
+    for (&w, w_arr.array) |*x, v| {
+        const i = int(v) orelse return error.Malformed;
+        if (i < 0 or i > 8) return error.Malformed;
+        x.* = @intCast(i);
+    }
+    const row = w[0] + w[1] + w[2];
+    if (row == 0) return error.Malformed;
+    const data = (try f.decode(f.a, obj.stream, f.opts.max_stream)).data;
+    const size = int(d.get("Size")) orelse return error.Malformed;
+    var index: []const Object = &.{ .{ .integer = 0 }, .{ .integer = size } };
+    if (d.get("Index")) |ix| {
+        const r = try f.resolve(ix);
+        if (r == .array) index = r.array;
+    }
+    var at: usize = 0;
+    var k: usize = 0;
+    while (k + 1 < index.len) : (k += 2) {
+        const start = int(index[k]) orelse return error.Malformed;
+        const count = int(index[k + 1]) orelse return error.Malformed;
+        if (start < 0 or count < 0) return error.Malformed;
+        for (0..@intCast(count)) |j| {
+            if (at + row > data.len) return d;
+            const fields = [3]u64{ be(data[at..][0..w[0]]), be(data[at + w[0] ..][0..w[1]]), be(data[at + w[0] + w[1] ..][0..w[2]]) };
+            at += row;
+            const typ = if (w[0] == 0) 1 else fields[0];
+            const num = std.math.cast(u32, start + @as(i64, @intCast(j))) orelse return error.Malformed;
+            switch (typ) {
+                1 => if (fields[1] > 0) try f.put(num, .{ .offset = @intCast(@min(fields[1], f.bytes.len)) }),
+                2 => try f.put(num, .{ .packed_obj = .{ .stream = std.math.cast(u32, fields[1]) orelse continue, .index = std.math.cast(u32, fields[2]) orelse continue } }),
+                else => {},
+            }
+        }
+    }
+    return d;
+}
+
+fn be(b: []const u8) u64 {
+    var v: u64 = 0;
+    for (b) |x| v = v << 8 | x;
+    return v;
+}
+
+/// Adds an entry unless the object is already known.
+fn put(f: *File, num: u32, e: Entry) Error!void {
+    if (f.entries.count() >= f.opts.max_objects) return error.Malformed;
+    const gop = try f.entries.getOrPut(f.a, num);
+    if (!gop.found_existing) gop.value_ptr.* = e;
+}
+
+fn lookup(f: *File) syntax.Lookup {
+    return .{ .ctx = f, .length = struct {
+        fn length(ctx: *anyopaque, ref: Ref) ?i64 {
+            const file: *File = @ptrCast(@alignCast(ctx));
+            return int(file.get(ref) catch return null);
+        }
+    }.length };
+}
+
+/// Object `ref` (null if missing or broken).
+pub fn get(f: *File, ref: Ref) Error!Object {
+    if (f.cache.get(ref.num)) |o| return o;
+    if (f.nesting >= max_nesting) return .null;
+    f.nesting += 1;
+    defer f.nesting -= 1;
+    const e = f.entries.get(ref.num) orelse return .null;
+    const o: Object = switch (e) {
+        .offset => |off| f.readAt(off, ref.num) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => .null,
+        },
+        .packed_obj => |pk| f.readPacked(pk.stream, pk.index, ref.num) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => .null,
+        },
+    };
+    try f.cache.put(f.a, ref.num, o);
+    return o;
+}
+
+fn readAt(f: *File, off: usize, num: u32) Error!Object {
+    for ([_]usize{ off, off + f.header }) |at| {
+        if (at >= f.bytes.len) continue;
+        var p: syntax.Parser = .{ .s = f.bytes, .i = at, .a = f.a };
+        const r = p.indirect(f.lookup()) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (r.ref.num == num) return r.object;
+        if (f.header == 0) break;
+    }
+    return error.Malformed;
+}
+
+fn objStm(f: *File, stm: u32) Error!?ObjStm {
+    if (f.objstms.get(stm)) |o| return o;
+    try f.objstms.put(f.a, stm, null); // a loop back here finds nothing
+    const o = try f.get(.{ .num = stm, .gen = 0 });
+    if (o != .stream) return null;
+    const data = (f.decode(f.a, o.stream, f.opts.max_stream) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    }).data;
+    const n = int(o.stream.dict.get("N")) orelse return null;
+    const first = int(o.stream.dict.get("First")) orelse return null;
+    // Each pair takes four bytes or so ("1 0 "): no more than fit before `first`.
+    if (n < 0 or first < 0 or first > data.len or n > @divFloor(first + 1, 4)) return null;
+    var p: syntax.Parser = .{ .s = data[0..@intCast(first)], .a = f.a };
+    const pairs = try f.a.alloc([2]u64, @intCast(n));
+    for (pairs) |*pair| {
+        const num = p.token() catch return null;
+        const at = p.token() catch return null;
+        if (num != .integer or at != .integer or num.integer < 0 or at.integer < 0) return null;
+        pair.* = .{ @intCast(num.integer), @intCast(at.integer) };
+    }
+    const s: ObjStm = .{ .data = data, .first = @intCast(first), .pairs = pairs };
+    try f.objstms.put(f.a, stm, s);
+    return s;
+}
+
+fn readPacked(f: *File, stm: u32, index: u32, num: u32) Error!Object {
+    const s = try f.objStm(stm) orelse return error.Malformed;
+    // The pair at `index`, or else the one for `num`.
+    const pair = if (index < s.pairs.len and s.pairs[index][0] == num) s.pairs[index] else for (s.pairs) |pr| {
+        if (pr[0] == num) break pr;
+    } else return error.Malformed;
+    const at = s.first + pair[1];
+    if (at >= s.data.len) return error.Malformed;
+    var p: syntax.Parser = .{ .s = s.data, .i = at, .a = f.a };
+    return p.object();
+}
+
+/// `o`, with references followed (null for a missing object or a chain
+/// longer than `max_nesting`).
+pub fn resolve(f: *File, o: Object) Error!Object {
+    var x = o;
+    var hops: usize = 0;
+    while (x == .ref) : (hops += 1) {
+        if (hops == max_nesting) return .null;
+        x = try f.get(x.ref);
+    }
+    return x;
+}
+
+/// A dictionary, or a stream's: null for anything else.
+pub fn dictOf(f: *File, o: ?Object) Error!?Dict {
+    return switch (try f.resolve(o orelse return null)) {
+        .dict => |d| d,
+        .stream => |s| s.dict,
+        else => null,
+    };
+}
+
+/// Gives a page `budget` bytes to decode into memory other than the
+/// file's own, until `endPage`.
+pub fn beginPage(f: *File, budget: usize) void {
+    f.page_left = budget;
+}
+
+/// Ends the page budget `beginPage` set.
+pub fn endPage(f: *File) void {
+    f.page_left = std.math.maxInt(usize);
+}
+
+/// A stream's data with its filters undone, up to `limit` bytes,
+/// allocated with `a` (the file's arena, or one of the caller's), and
+/// counted against that memory's budget (`kept_left`, `page_left`).
+pub fn decode(f: *File, a: std.mem.Allocator, s: syntax.Stream, limit: usize) Error!filters.Decoded {
+    var list: std.ArrayList(filters.Filter) = .empty;
+    const names = if (s.dict.get("Filter")) |x| try f.resolve(x) else Object.null;
+    const parms = if (s.dict.get("DecodeParms") orelse s.dict.get("DP")) |x| try f.resolve(x) else Object.null;
+    switch (names) {
+        .name => |n| try list.append(a, .{ .name = n, .parms = try f.dictOf(parms) orelse .{} }),
+        .array => |arr| for (arr, 0..) |x, i| {
+            const n = try f.resolve(x);
+            if (n != .name) return error.Malformed;
+            const pm: ?Object = if (parms == .array and i < parms.array.len) parms.array[i] else null;
+            try list.append(a, .{ .name = n.name, .parms = try f.dictOf(pm) orelse .{} });
+        },
+        .null => {},
+        else => return error.Malformed,
+    }
+    const kept = a.ptr == f.a.ptr and a.vtable == f.a.vtable;
+    const left = if (kept) &f.kept_left else &f.page_left;
+    const d = try filters.decode(a, s.data, list.items, @min(limit, left.*));
+    // Data with no filters is the file's own bytes: it costs nothing.
+    if (list.items.len > 0) left.* -|= d.data.len;
+    return d;
+}
+
+/// Finds every object by scanning for `N G obj`, the last of each
+/// number winning (as updates are appended), then the trailer: the last
+/// one with a catalog, or else a catalog found among the objects.
+fn rebuild(f: *File) Error!void {
+    f.entries.clearRetainingCapacity();
+    f.cache.clearRetainingCapacity();
+    f.objstms.clearRetainingCapacity();
+    f.trailer = .{};
+    var found: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    var from: usize = 0;
+    const b = f.bytes;
+    while (std.mem.indexOfPos(u8, b, from, "obj")) |at| {
+        from = at + 3;
+        if (at + 3 < b.len and !syntax.Parser.isSpaceByte(b[at + 3]) and b[at + 3] != '<' and b[at + 3] != '[' and b[at + 3] != '(' and b[at + 3] != '/') continue;
+        // Back over "N G ".
+        var i = at;
+        const back = struct {
+            fn spaces(s: []const u8, j: *usize) bool {
+                const s0 = j.*;
+                while (j.* > 0 and syntax.Parser.isSpaceByte(s[j.* - 1])) j.* -= 1;
+                return j.* < s0;
+            }
+            fn digits(s: []const u8, j: *usize) bool {
+                const s0 = j.*;
+                while (j.* > 0 and std.ascii.isDigit(s[j.* - 1])) j.* -= 1;
+                return j.* < s0;
+            }
+        };
+        if (!back.spaces(b, &i) or !back.digits(b, &i) or !back.spaces(b, &i)) continue;
+        const num_end = i;
+        if (!back.digits(b, &i)) continue;
+        if (i > 0 and !syntax.Parser.isSpaceByte(b[i - 1]) and b[i - 1] != '>' and b[i - 1] != ')' and b[i - 1] != ']') continue;
+        const num = std.fmt.parseInt(u32, b[i..num_end], 10) catch continue;
+        if (found.count() >= f.opts.max_objects) break;
+        try found.put(f.a, num, i);
+    }
+    var it = found.iterator();
+    while (it.next()) |e| try f.entries.put(f.a, e.key_ptr.*, .{ .offset = e.value_ptr.* });
+    // Objects packed in object streams, unless found directly.
+    var nums: std.ArrayList(u32) = .empty;
+    var kit = found.keyIterator();
+    while (kit.next()) |k| try nums.append(f.a, k.*);
+    for (nums.items) |num| {
+        const o = try f.get(.{ .num = num, .gen = 0 });
+        if (o != .stream) continue;
+        const t = o.stream.dict.get("Type") orelse continue;
+        if (t != .name or !std.mem.eql(u8, t.name, "ObjStm")) continue;
+        const s = try f.objStm(num) orelse continue;
+        for (s.pairs, 0..) |pr, idx| {
+            const n = std.math.cast(u32, pr[0]) orelse continue;
+            if (f.entries.count() >= f.opts.max_objects) break;
+            const gop = try f.entries.getOrPut(f.a, n);
+            if (!gop.found_existing) gop.value_ptr.* = .{ .packed_obj = .{ .stream = num, .index = @intCast(idx) } };
+        }
+    }
+    // The trailer: the last "trailer" dictionary with a Root.
+    from = 0;
+    while (std.mem.indexOfPos(u8, b, from, "trailer")) |at| {
+        from = at + 7;
+        var p: syntax.Parser = .{ .s = b, .i = from, .a = f.a };
+        const d = p.object() catch continue;
+        if (d == .dict and d.dict.get("Root") != null) f.trailer = d.dict;
+    }
+    if (try f.usable()) return;
+    // Else a catalog among the objects (an xref stream's trailer is gone).
+    for (nums.items) |num| {
+        const o = try f.get(.{ .num = num, .gen = 0 });
+        const d: Dict = switch (o) {
+            .dict => |d| d,
+            .stream => |s| s.dict,
+            else => continue,
+        };
+        if (d.get("Encrypt") != null and d.get("Root") != null) {
+            f.trailer = d;
+            return;
+        }
+        const t = d.get("Type") orelse continue;
+        if (t == .name and std.mem.eql(u8, t.name, "Catalog")) {
+            const keys = try f.a.dupe([]const u8, &.{"Root"});
+            const values = try f.a.dupe(Object, &.{.{ .ref = .{ .num = num, .gen = 0 } }});
+            f.trailer = .{ .keys = keys, .values = values };
+            return;
+        }
+    }
+    // Also objects packed in object streams.
+    var eit = f.entries.iterator();
+    while (eit.next()) |e| {
+        if (e.value_ptr.* != .packed_obj) continue;
+        const d = try f.dictOf(try f.get(.{ .num = e.key_ptr.*, .gen = 0 })) orelse continue;
+        const t = d.get("Type") orelse continue;
+        if (t == .name and std.mem.eql(u8, t.name, "Catalog")) {
+            const keys = try f.a.dupe([]const u8, &.{"Root"});
+            const values = try f.a.dupe(Object, &.{.{ .ref = .{ .num = e.key_ptr.*, .gen = 0 } }});
+            f.trailer = .{ .keys = keys, .values = values };
+            return;
+        }
+    }
+}
+
+/// A page: its dictionary, and what it inherits from the tree above it.
+pub const Page = struct {
+    dict: Dict,
+    resources: Dict,
+    /// The page's box (x0, y0, x1, y1), in default user space units.
+    media: [4]f64,
+    /// The part shown (within `media`).
+    crop: [4]f64,
+    /// Clockwise turn when shown: 0, 90, 180 or 270.
+    rotate: u16,
+};
+
+const Inherited = struct { resources: ?Dict = null, media: ?[4]f64 = null, crop: ?[4]f64 = null, rotate: ?i64 = null };
+
+/// The pages, in order.
+pub fn pages(f: *File) Error![]const Page {
+    const cat = try f.dictOf(f.trailer.get("Root")) orelse return error.Malformed;
+    var out: std.ArrayList(Page) = .empty;
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    try f.walk(cat.get("Pages") orelse return error.Malformed, .{}, 0, &seen, &out);
+    return out.items;
+}
+
+fn walk(f: *File, node: Object, inh_in: Inherited, depth: usize, seen: *std.AutoHashMapUnmanaged(u32, void), out: *std.ArrayList(Page)) Error!void {
+    if (depth > 64 or out.items.len >= max_pages) return;
+    if (node == .ref) {
+        const gop = try seen.getOrPut(f.a, node.ref.num);
+        if (gop.found_existing) return;
+    }
+    const d = try f.dictOf(node) orelse return;
+    var inh = inh_in;
+    if (try f.dictOf(d.get("Resources"))) |r| inh.resources = r;
+    if (try f.rect(d.get("MediaBox"))) |r| inh.media = r;
+    if (try f.rect(d.get("CropBox"))) |r| inh.crop = r;
+    if (d.get("Rotate")) |r| if (int(try f.resolve(r))) |v| {
+        inh.rotate = v;
+    };
+    const kids = if (d.get("Kids")) |k| try f.resolve(k) else Object.null;
+    if (kids == .array) {
+        for (kids.array) |k| try f.walk(k, inh, depth + 1, seen, out);
+        return;
+    }
+    const media = inh.media orelse .{ 0, 0, 612, 792 };
+    const rot: i64 = @mod(@divFloor(inh.rotate orelse 0, 90), 4) * 90;
+    try out.append(f.a, .{
+        .dict = d,
+        .resources = inh.resources orelse .{},
+        .media = media,
+        .crop = if (inh.crop) |c| intersect(c, media) else media,
+        .rotate = @intCast(rot),
+    });
+}
+
+/// A rectangle array, its corners put in order; null if it isn't one.
+pub fn rect(f: *File, o: ?Object) Error!?[4]f64 {
+    const arr = try f.resolve(o orelse return null);
+    if (arr != .array or arr.array.len != 4) return null;
+    var v: [4]f64 = undefined;
+    for (&v, arr.array) |*x, e| {
+        x.* = (try f.resolve(e)).number() orelse return null;
+        if (!std.math.isFinite(x.*)) return null;
+    }
+    return .{ @min(v[0], v[2]), @min(v[1], v[3]), @max(v[0], v[2]), @max(v[1], v[3]) };
+}
+
+fn intersect(a: [4]f64, b: [4]f64) [4]f64 {
+    const r = [4]f64{ @max(a[0], b[0]), @max(a[1], b[1]), @min(a[2], b[2]), @min(a[3], b[3]) };
+    return if (r[2] > r[0] and r[3] > r[1]) r else b;
+}
+
+fn testFile(arena: *std.heap.ArenaAllocator, o: test_pdf.Options) !File {
+    const bytes = try test_pdf.build(arena.allocator(), o);
+    return open(arena.allocator(), bytes, .{});
+}
+
+const three_pages = [_][]const u8{
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 3 /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> >>",
+    "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+    "<< /Type /Pages /Parent 2 0 R /Kids [5 0 R] /Count 2 /Rotate 90 >>",
+    "<< /Type /Page /Parent 4 0 R /MediaBox [0 0 200 100] /CropBox [10 10 190 90] /Resources << >> >>",
+    "<< /Length 8 0 R >>\nstream\nBT ET\nendstream",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    "5",
+};
+
+test "a classic xref: objects, references followed, a stream with an indirect length" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var f = try testFile(&arena, .{ .objects = &three_pages });
+    const cat = (try f.resolve(f.trailer.get("Root").?)).dict;
+    try testing.expectEqualStrings("Catalog", cat.get("Type").?.name);
+    const s = (try f.get(.{ .num = 6, .gen = 0 })).stream;
+    try testing.expectEqualStrings("BT ET", s.data);
+    try testing.expectEqualStrings("BT ET", (try f.decode(f.a, s, 1 << 20)).data);
+    try testing.expectEqual(Object.null, try f.get(.{ .num = 99, .gen = 0 }));
+}
+
+test "pages: flattened in order, attributes inherited" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var f = try testFile(&arena, .{ .objects = &three_pages });
+    const ps = try f.pages();
+    try testing.expectEqual(2, ps.len);
+    try testing.expectEqual([4]f64{ 0, 0, 612, 792 }, ps[0].media);
+    try testing.expectEqual(ps[0].media, ps[0].crop);
+    try testing.expectEqual(0, ps[0].rotate);
+    try testing.expect(ps[0].resources.get("Font") != null);
+    try testing.expectEqual([4]f64{ 0, 0, 200, 100 }, ps[1].media);
+    try testing.expectEqual([4]f64{ 10, 10, 190, 90 }, ps[1].crop);
+    try testing.expectEqual(90, ps[1].rotate);
+    try testing.expect(ps[1].resources.get("Font") == null); // its own
+}
+
+test "what the document keeps decoded is budgeted; a page's own decoding apart" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var f = try testFile(&arena, .{ .objects = &.{
+        "<< /Type /Catalog /Pages 3 0 R >>",
+        "<< /Filter /ASCIIHexDecode /Length 9 >>\nstream\n41424344>\nendstream",
+    } });
+    f.kept_left = 6;
+    const s = (try f.get(.{ .num = 2, .gen = 0 })).stream;
+    try testing.expectEqualStrings("ABCD", (try f.decode(f.a, s, 1 << 20)).data);
+    try testing.expectError(error.TooLarge, f.decode(f.a, s, 1 << 20));
+    var page: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer page.deinit();
+    f.beginPage(5);
+    try testing.expectEqualStrings("ABCD", (try f.decode(page.allocator(), s, 1 << 20)).data);
+    try testing.expectError(error.TooLarge, f.decode(page.allocator(), s, 1 << 20));
+    f.endPage();
+    try testing.expectEqualStrings("ABCD", (try f.decode(page.allocator(), s, 1 << 20)).data);
+}
+
+test "an xref stream, objects in an object stream" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var f = try testFile(&arena, .{ .objects = &three_pages, .xref_stream = true, .object_stream = true });
+    try testing.expectEqualStrings("Helvetica", (try f.get(.{ .num = 7, .gen = 0 })).dict.get("BaseFont").?.name);
+    try testing.expectEqual(2, (try f.pages()).len);
+    try testing.expectEqualStrings("BT ET", (try f.get(.{ .num = 6, .gen = 0 })).stream.data);
+}
+
+test "an incremental update replaces objects" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var f = try testFile(&arena, .{ .objects = &three_pages, .update = &.{.{ .num = 7, .body = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>" }} });
+    try testing.expectEqualStrings("Courier", (try f.get(.{ .num = 7, .gen = 0 })).dict.get("BaseFont").?.name);
+    try testing.expectEqual(2, (try f.pages()).len);
+}
+
+test "a broken xref is rebuilt by scanning" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var f = try testFile(&arena, .{ .objects = &three_pages, .broken_xref = true });
+    try testing.expectEqual(2, (try f.pages()).len);
+    // Objects in an object stream are found too.
+    var g = try testFile(&arena, .{ .objects = &three_pages, .xref_stream = true, .object_stream = true, .broken_xref = true });
+    try testing.expectEqual(2, (try g.pages()).len);
+    try testing.expectEqualStrings("Helvetica", (try g.get(.{ .num = 7, .gen = 0 })).dict.get("BaseFont").?.name);
+}
+
+test "loops are cut: a page tree containing itself, a /Prev chain, references to themselves" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var f = try testFile(&arena, .{ .objects = &.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [2 0 R 3 0 R 2 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "4 0 R",
+    } });
+    try testing.expectEqual(1, (try f.pages()).len);
+    try testing.expectEqual(Object.null, try f.resolve(.{ .ref = .{ .num = 4, .gen = 0 } }));
+    // An xref whose /Prev is itself.
+    const bytes = try test_pdf.build(arena.allocator(), .{ .objects = &three_pages });
+    const loop = try std.mem.replaceOwned(u8, arena.allocator(), bytes, "trailer\n<< /Size", "trailer\n<< /Prev 0 /Size");
+    _ = try open(arena.allocator(), loop, .{});
+}
+
+test "not PDF, encrypted, or garbage: errors" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.NotPdf, open(a, "hello", .{}));
+    try testing.expectError(error.Malformed, open(a, "%PDF-1.4\nnothing here", .{}));
+    const bytes = try test_pdf.build(a, .{ .objects = &three_pages });
+    const enc = try std.mem.replaceOwned(u8, a, bytes, "trailer\n<< /Size", "trailer\n<< /Encrypt << /Filter /Standard >> /Size");
+    try testing.expectError(error.Encrypted, open(a, enc, .{}));
+}
+
+test "every prefix and thousands of mutations: a file or an error" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const plain = try test_pdf.build(testing.allocator, .{ .objects = &three_pages });
+    defer testing.allocator.free(plain);
+    const packed_file = try test_pdf.build(testing.allocator, .{ .objects = &three_pages, .xref_stream = true, .object_stream = true });
+    defer testing.allocator.free(packed_file);
+    var prng: std.Random.DefaultPrng = .init(2392);
+    const r = prng.random();
+    const work = try testing.allocator.alloc(u8, @max(plain.len, packed_file.len));
+    defer testing.allocator.free(work);
+    for ([_][]const u8{ plain, packed_file }) |seed| {
+        for (0..seed.len + 3000) |i| {
+            _ = arena.reset(.retain_capacity);
+            const bytes = if (i < seed.len) seed[0..i] else blk: {
+                @memcpy(work[0..seed.len], seed);
+                for (0..1 + r.uintLessThan(usize, 4)) |_| work[r.uintLessThan(usize, seed.len)] = switch (r.uintLessThan(u8, 3)) {
+                    0 => "<>[]()/0123456789 Rnobjfx\n"[r.uintLessThan(usize, 26)],
+                    else => r.int(u8),
+                };
+                break :blk work[0..seed.len];
+            };
+            var f = open(arena.allocator(), bytes, .{}) catch continue;
+            const ps = f.pages() catch continue;
+            for (ps) |p| if (p.dict.get("Contents")) |c| {
+                const o = f.resolve(c) catch continue;
+                if (o == .stream) _ = f.decode(f.a, o.stream, 1 << 16) catch {};
+            };
+        }
+    }
+}
