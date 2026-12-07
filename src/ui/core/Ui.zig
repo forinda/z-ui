@@ -40,6 +40,14 @@ const DebugServer = @import("../debug/Server.zig");
 const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
     pub const retry_ms = 10;
 };
+/// The desktop portals' connection on Linux (platform/portal/Desktop.zig).
+/// Elsewhere a stand-in: no portals there.
+const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Desktop.zig") else struct {
+    pub fn deinit(_: *@This()) void {}
+};
+/// What the desktop says about how apps should look and behave
+/// (`Ui.system`, `Frame.system`).
+pub const System = @import("../platform/portal/settings.zig").System;
 const Waker = @import("wake.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
@@ -105,7 +113,21 @@ waker: Waker,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
 drags: drag.Drags,
 /// The theme frames are built with (`Frame.theme`): set it to switch.
+/// While `follow_system` is on and a desktop is connected
+/// (`connectDesktop`), it is replaced whenever the desktop's color
+/// scheme or accent changes.
 theme: Theme = .dark,
+/// Whether `theme` follows the desktop (`system`): dark or light by its
+/// color scheme (dark when it has no preference: zui's default), with
+/// its accent (`Theme.withAccent`, made readable). Off keeps the app's.
+follow_system: bool = true,
+/// What the desktop says (color scheme, accent, contrast, reduced
+/// motion, caret blink, double-click time), from `connectDesktop`, kept
+/// current by `run`; all null without one. `Frame.system`.
+system: System = .{},
+/// The session bus connection the desktop portals are reached over, when
+/// `connectDesktop` made one; `run` polls it. Linux only.
+desktop: ?Desktop = null,
 /// The theme last audited for contrast (`auditTheme`): a failing theme
 /// is warned about once, not every frame.
 audited_theme: ?Theme = null,
@@ -200,6 +222,9 @@ pub const Frame = struct {
     /// The colors, spacings, radii and text sizes to draw with
     /// (`Ui.theme`).
     theme: *const Theme = &Theme.dark,
+    /// What the desktop says (`Ui.system`): reduced motion, caret blink,
+    /// double-click time... All null in frames built by hand.
+    system: *const System = &.{},
     /// Set by the app: the window's title; null keeps it. Sent to the
     /// window only when it changes.
     title: ?[]const u8 = null,
@@ -706,6 +731,30 @@ fn actsOn(events: []const Event) bool {
     return false;
 }
 
+/// Connects to the desktop's portals over the session bus named in
+/// `env`, reads its settings into `system` and follows them from then
+/// on (`run` polls; `theme` follows unless `follow_system` is off).
+/// Without a session bus or a portal the app runs on its own settings
+/// (logged at info). Blocks up to 3 s while the bus answers, usually a
+/// few ms. Does nothing off Linux.
+pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfMemory}!void {
+    if (builtin.os.tag != .linux or ui.desktop != null) return;
+    ui.desktop = try Desktop.open(ui.gpa, env, &ui.system);
+    ui.followSystem();
+}
+
+/// Puts the desktop's color scheme and accent into `theme`, unless the
+/// app keeps its own (`follow_system`) or no desktop said anything.
+// ponytail: high contrast (`system.contrast`) doesn't change the theme
+// yet; a high-contrast preset comes with styles (#416).
+fn followSystem(ui: *Ui) void {
+    const s = ui.system;
+    if (!ui.follow_system or (s.color_scheme == null and s.accent == null)) return;
+    var t: Theme = if (s.color_scheme == .light) .light else .dark;
+    if (s.accent) |a| t = t.withAccent(a);
+    ui.theme = t;
+}
+
 /// Asks `run` for a new frame: from any thread (a background job that
 /// finished), any number of times; never blocks. A sleeping loop wakes
 /// at once (Linux; elsewhere at the next event, see core/wake.zig).
@@ -715,6 +764,7 @@ pub fn wake(ui: *Ui) void {
 
 /// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
+    if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
     ui.arena.deinit();
     ui.glyphs.deinit();
@@ -773,6 +823,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         };
         if (ui.waker.take()) dirty = true; // another thread asked for a frame
         if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.stats(), ui.pending.len)) {
+            dirty = true;
+            built_hidden = false;
+        };
+        // The desktop's settings changed: the theme follows.
+        if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (try d.poll(&ui.system)) {
+            ui.followSystem();
             dirty = true;
             built_hidden = false;
         };
@@ -914,10 +970,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             var timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
-            // A debug request or a screen reader's call wakes the loop.
+            // A debug request, a screen reader's call or the desktop's
+            // settings wake the loop.
             if (@hasField(@TypeOf(window.*), "watch_fds")) {
                 window.watch_fds[0] = if (ui.debug) |d| d.epoll else -1;
                 window.watch_fds[1] = if (ui.accessibility) |a| a.fd() else -1;
+                window.watch_fds[2] = if (ui.desktop) |*d| d.fd() else -1;
             }
             if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
@@ -1184,6 +1242,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .pointer_before = before,
         .scale_before = scale_before,
         .theme = &ui.theme,
+        .system = &ui.system,
         .store = &ui.store,
         .input = &ui.input,
         .drags = &ui.drags,
@@ -1863,6 +1922,93 @@ test "a wake builds a frame, once however many came" {
     w.advance(80);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(2, app.frames);
+}
+
+test "the theme follows the desktop: a SettingChanged on the bus, and the next frame is dark" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    // The bus answers AddMatch; the portal says light, with GNOME's
+    // orange accent.
+    var add = try test_bus.waitMessage(&bus);
+    try bus.reply(add.message, .{});
+    add.deinit(testing.allocator);
+    var read = try test_bus.waitMessage(&bus);
+    defer read.deinit(testing.allocator);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    const outer = try w.beginArray('{');
+    try w.structure();
+    try w.string("org.freedesktop.appearance");
+    const inner = try w.beginArray('{');
+    try w.structure();
+    try w.string("color-scheme");
+    try w.variant("u");
+    try w.uint32(2);
+    try w.structure();
+    try w.string("accent-color");
+    try w.variant("(ddd)");
+    try w.structure();
+    for ([_]f64{ 0.929, 0.357, 0 }) |x| try w.double(x);
+    try w.endArray(inner);
+    try w.endArray(outer);
+    try bus.reply(read.message, .{ .signature = "a{sa{sv}}", .bytes = body.items });
+
+    const App = struct {
+        bus: *Connection,
+        schemes: [4]Theme.Scheme = undefined,
+        accents: [4]Color = undefined,
+        frames: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.schemes[app.frames] = f.theme.scheme;
+            app.accents[app.frames] = f.theme.colors.accent;
+            app.frames += 1;
+            // The user picks dark while the first frame is up.
+            if (app.frames == 1) try schemeSignal(app.bus, 1);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(.light, app.schemes[0]);
+    try testing.expectEqual(.dark, app.schemes[1]);
+    try testing.expectEqual(Theme.light.withAccent(.hex(0xed5b00)).colors.accent, app.accents[0]);
+    try testing.expectEqual(Theme.dark.withAccent(.hex(0xed5b00)).colors.accent, app.accents[1]);
+    try testing.expectEqual(.dark, ui.system.color_scheme.?);
+
+    // An app that picks its own theme keeps it.
+    ui.follow_system = false;
+    ui.theme = .light;
+    win.advance(16);
+    app.frames = 0;
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(.light, app.schemes[0]);
+}
+
+/// Sends the Settings portal's `SettingChanged` for color-scheme.
+fn schemeSignal(bus: anytype, scheme: u32) !void {
+    const wire = @import("../platform/dbus/wire.zig");
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    var bw: wire.Writer = .init(testing.allocator, &buf);
+    try bw.string("org.freedesktop.appearance");
+    try bw.string("color-scheme");
+    try bw.variant("u");
+    try bw.uint32(scheme);
+    try bus.signal("/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "SettingChanged", .{ .signature = "ssv", .bytes = buf.items });
 }
 
 test "frames carry the app's theme, dark until it picks another" {

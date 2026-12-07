@@ -208,7 +208,7 @@ configured: bool = false,
 // ponytail: the first seat only; multi-seat setups are rare on desktops.
 seat: u32 = 0,
 /// Other fds `wait` watches (the debug server's, the accessibility
-/// bus's): one readable ends the wait. -1 for none. `Ui.run` fills them.
+/// bus's, the session bus's for the portals): one readable ends the wait. -1 for none. `Ui.run` fills them.
 watch_fds: [max_watched]linux.fd_t = @splat(-1),
 /// The frame loop's wake fd (`Ui.wake`, core/wake.zig): readable when
 /// another thread asked for a frame; ends the wait. -1 for none.
@@ -1037,7 +1037,7 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
 }
 
 /// How many fds `watch_fds` holds.
-pub const max_watched = 2;
+pub const max_watched = 3;
 
 /// Part of a buffer, in pixels.
 pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };

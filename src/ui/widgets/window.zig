@@ -27,9 +27,8 @@ pub const Options = struct {
     key: u64 = 0,
 };
 
-/// Two presses closer than this (ms) and `slop` are a double click.
-// ponytail: fixed; the desktop's setting (GNOME's double-click time)
-// would come from the platform once there's a settings reader.
+/// Two presses closer than this (ms) and `slop` are a double click,
+/// unless the desktop says otherwise (`Frame.system.double_click_ms`).
 const double_ms = 400;
 /// How far (logical pixels) the pointer may wander while still clicking:
 /// further, and a press on the title bar becomes a move.
@@ -91,7 +90,7 @@ pub fn dragArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         const p = i.pressed_at;
         st.done = false;
         st.from = .{ p.x, p.y };
-        if (st.primed and t != 0 and t -% st.time <= double_ms and @abs(p.x - st.at[0]) <= near and @abs(p.y - st.at[1]) <= near) {
+        if (st.primed and t != 0 and t -% st.time <= (f.system.double_click_ms orelse double_ms) and @abs(p.x - st.at[0]) <= near and @abs(p.y - st.at[1]) <= near) {
             st.primed = false;
             st.done = true;
             if (w.capabilities.maximize) f.window_request = if (w.state.maximized) .unmaximize else .maximize;
@@ -442,6 +441,22 @@ test "a double click on the title bar maximizes, or restores; slow clicks don't"
     f.window.capabilities.maximize = false;
     try notes(&f);
     try testing.expectEqual(null, f.window_request);
+}
+
+test "the desktop's double-click time is used when it has one" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.system.double_click_ms = 800; // slow hands
+    var f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    press(&t, 50, 20, 1000);
+    f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    press(&t, 50, 20, 1700);
+    f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    try testing.expectEqual(.maximize, f.window_request.?);
 }
 
 test "a right click on the title bar opens the window menu where it was" {

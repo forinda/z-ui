@@ -6,6 +6,9 @@
 //! widgets draw with, instead of numbers in each widget. An app picks a
 //! theme (`Ui.theme`, `Theme.dark` or `Theme.light`, or its own) and every
 //! frame carries it (`Frame.theme`); switching themes is setting another.
+//! With the desktop connected (`Ui.connectDesktop`) the theme follows its
+//! dark or light style and its accent color (`withAccent`, made readable)
+//! unless the app turns that off (`Ui.follow_system`).
 //!
 //! Colors are named by role (background, text, accent...), not by hue,
 //! so a light theme is the same names with other values. Both presets
@@ -29,9 +32,6 @@
 //! Spec: https://www.w3.org/TR/WCAG22/#contrast-minimum (contrast ratio,
 //! relative luminance), https://www.w3.org/TR/WCAG22/#non-text-contrast;
 //! https://catppuccin.com/palette
-// ponytail: the app picks dark or light; following the desktop's choice
-// (xdg-desktop-portal's color-scheme setting, over D-Bus) comes with a
-// D-Bus client.
 
 const std = @import("std");
 const color = @import("../render/color.zig");
@@ -410,6 +410,45 @@ pub const Theme = struct {
         };
     }
 
+    /// This theme with `accent` (opaque; the desktop's, `Ui.system`) as
+    /// its accent color, made readable: if a pair with the accent in it
+    /// (`pairs`, less `exempt`) falls under its minimum, the accent is
+    /// mixed toward white (a dark theme) or black (a light one) in sRGB,
+    /// in steps of 1/64, and the first mix that passes them all is
+    /// taken. That moves only its lightness: the hue stays, so the
+    /// desktop's orange is still orange, lighter or darker. All white or
+    /// black if nothing short of it passes.
+    pub fn withAccent(t: Theme, accent: Color) Theme {
+        const toward: u8 = if (t.scheme == .dark) 255 else 0;
+        var out = t;
+        var k: u16 = 0;
+        while (k <= 64) : (k += 1) {
+            out.colors.accent = mix(accent, toward, k);
+            if (out.accentReads()) break;
+        }
+        return out;
+    }
+
+    fn accentReads(t: *const Theme) bool {
+        for (pairs) |p| {
+            const has = p.bg == .accent or std.meta.eql(p.fg, Ink{ .color = .accent });
+            if (!has or t.exempts(p)) continue;
+            if (contrastOver(t.inkColor(p.fg), t.roleColor(p.bg)) < p.min) return false;
+        }
+        return true;
+    }
+
+    /// `c` mixed `k`/64 of the way to the gray `toward`, opaque.
+    fn mix(c: Color, toward: u8, k: u16) Color {
+        const ch = struct {
+            fn f(v: u8, to: u8, n: u16) u8 {
+                const a: i32 = v;
+                return @intCast(a + @divTrunc((@as(i32, to) - a) * n, 64));
+            }
+        }.f;
+        return .{ .r = ch(c.r, toward, k), .g = ch(c.g, toward, k), .b = ch(c.b, toward, k), .a = 255 };
+    }
+
     /// The scrollbar style for `Scroll.bars`: the theme's thumbs on a
     /// transparent track.
     pub fn scrollbar(t: *const Theme) Scroll.BarStyle {
@@ -601,5 +640,24 @@ test "syntax styles: variables are plain text; comments and emphasis italic, hea
         try testing.expect(t.syntax.get(.comment).italic and t.syntax.get(.emphasis).italic);
         try testing.expect(t.syntax.get(.heading).bold and t.syntax.get(.strong).bold);
         try testing.expect(!t.syntax.get(.keyword).bold and !t.syntax.get(.keyword).italic);
+    }
+}
+
+test "a desktop accent that reads well is kept as it is" {
+    const t = Theme.light.withAccent(.hex(0x1a4fa0));
+    try testing.expectEqual(Color.hex(0x1a4fa0), t.colors.accent);
+}
+
+test "a desktop accent under its minimum is lightened (dark) or darkened (light), hue kept, until the audit passes" {
+    const orange: Color = .hex(0xed5b00); // GNOME's orange: 3.6:1 on Mocha's control
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    for ([_]Theme{ .dark, .light }) |base| {
+        const t = base.withAccent(orange);
+        try testing.expect(!std.meta.eql(orange, t.colors.accent));
+        try testing.expectEqual(0, Theme.audit(&t, &buf).len);
+        const a = t.colors.accent;
+        // Lighter on dark, darker on light; still orange (red > green > blue).
+        if (base.scheme == .dark) try testing.expect(a.g > orange.g) else try testing.expect(a.r < orange.r);
+        try testing.expect(a.r > a.g and a.g > a.b);
     }
 }

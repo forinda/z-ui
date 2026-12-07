@@ -6,7 +6,7 @@
 //! editor in forinda/swala) depend on it; it depends on nothing.
 //!
 //! Logging: zui logs through `std.log` with one scope per layer
-//! (`wayland`, `dbus`, `atspi`, `font`, `text`, `render`, `core`) and never picks levels
+//! (`wayland`, `dbus`, `atspi`, `portal`, `font`, `text`, `render`, `core`) and never picks levels
 //! or output. Debug logs are chatty (`wayland` traces every message,
 //! `font` every glyph rasterized, `core` every frame), and std's default
 //! level in Debug builds is `debug`, so an app should set levels, e.g.:
@@ -150,6 +150,20 @@ pub const atspi = struct {
     pub const roles = @import("platform/atspi/roles.zig");
 };
 
+/// The desktop portals (xdg-desktop-portal, Linux), over the session
+/// bus `Ui.connectDesktop` opens: the desktop's settings today.
+pub const portal = struct {
+    /// The session bus connection the portals are reached over
+    /// (`Ui.desktop`), polled by `Ui.run`.
+    pub const Desktop = @import("platform/portal/Desktop.zig");
+    /// The Settings portal's replies read into `System` (`Ui.system`).
+    pub const settings = @import("platform/portal/settings.zig");
+};
+
+/// What the desktop says about how apps should look and behave
+/// (`Ui.system`, `Frame.system`).
+pub const System = Ui.System;
+
 /// The system's window, what `Ui.run` draws into: Wayland on Linux
 /// (`Window.openFromEnv`). Win32 and Cocoa come with zui v1.0.
 pub const Window = switch (@import("builtin").os.tag) {
@@ -215,6 +229,7 @@ test {
     _ = @import("platform/wayland/dead_keys.zig");
     _ = @import("platform/dbus/wire.zig");
     _ = @import("platform/atspi/roles.zig");
+    _ = @import("platform/portal/settings.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
@@ -226,6 +241,7 @@ test {
         _ = @import("platform/dbus/Connection.zig");
         _ = @import("platform/dbus/auth.zig");
         _ = @import("platform/atspi/Bridge.zig");
+        _ = @import("platform/portal/Desktop.zig");
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
