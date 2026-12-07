@@ -1127,7 +1127,9 @@ test "review of #480: several backlogged entries share one deadline" {
     var listeners: [2]linux.fd_t = undefined;
     var queued: [2][16]linux.fd_t = undefined;
     var counts: [2]usize = .{ 0, 0 };
-    defer for (listeners, counts, queued) |l, n, q| {
+    // Listeners opened so far: only those are closed.
+    var opened: usize = 0;
+    defer for (listeners[0..opened], counts[0..opened], queued[0..opened]) |l, n, q| {
         for (q[0..n]) |fd| closeFd(fd);
         closeFd(l);
     };
@@ -1136,6 +1138,7 @@ test "review of #480: several backlogged entries share one deadline" {
     for (0..2) |i| {
         const name = try std.fmt.bufPrint(&names[i], "zui-dbus-shared-{d}-{d}", .{ linux.getpid(), i });
         listeners[i] = try test_bus.listenAbstract(name);
+        opened += 1;
         counts[i] = try fillBacklog(name, &queued[i]);
         spelled = if (i == 0)
             try std.fmt.bufPrint(&addr_buf, "unix:abstract={s}", .{name})
@@ -1155,6 +1158,8 @@ fn fillBacklog(name: []const u8, queued: *[16]linux.fd_t) !usize {
     @memcpy(addr.path[1..][0..name.len], name);
     const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
     var n: usize = 0;
+    // Until they're returned, the sockets are ours to close.
+    errdefer for (queued[0..n]) |fd| closeFd(fd);
     while (n < queued.len) {
         const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
         try testing.expectEqual(.SUCCESS, linux.errno(rc));
