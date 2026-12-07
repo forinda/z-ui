@@ -44,7 +44,14 @@ const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.z
 /// Elsewhere a stand-in: no portals there.
 const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Desktop.zig") else struct {
     opened: std.ArrayList(Opened) = .empty,
+    actions: std.ArrayList(NotificationAction) = .empty,
     pub fn deinit(_: *@This()) void {}
+    pub fn notify(_: *@This(), _: Notification) notification.Error!void {
+        return error.NoPortal;
+    }
+    pub fn withdraw(_: *@This(), _: []const u8) notification.Error!void {
+        return error.NoPortal;
+    }
     pub fn openUri(_: *@This(), _: []const u8) open_uri.Error!u32 {
         return error.NoPortal;
     }
@@ -59,6 +66,12 @@ const open_uri = @import("../platform/portal/open_uri.zig");
 pub const Opened = open_uri.Opened;
 /// What a frame keeps the session from doing (`Frame.keepAwake`).
 pub const Inhibit = @import("../platform/portal/inhibit.zig").Inhibit;
+const notification = @import("../platform/portal/notification.zig");
+/// A notification outside the window (`Frame.notify`).
+pub const Notification = notification.Notification;
+/// An action the user picked on a notification
+/// (`Frame.notification_actions`).
+pub const NotificationAction = notification.Action;
 const Waker = @import("wake.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
@@ -263,6 +276,9 @@ pub const Frame = struct {
     /// Opens (`openUri`, `openFile`, `openDirectory`) the portal answered
     /// since the last frame, oldest first.
     opened: []const Opened = &.{},
+    /// Actions the user picked on the app's notifications (`notify`)
+    /// since the last frame, oldest first: each heard once.
+    notification_actions: []const NotificationAction = &.{},
     /// The desktop portals, when `Ui.connectDesktop` reached them.
     desktop: ?*Desktop = null,
     /// What this frame asked to hold off (`keepAwake`), all its calls
@@ -388,6 +404,28 @@ pub const Frame = struct {
         if (builtin.os.tag != .linux) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.openDirectory(path);
+    }
+
+    /// Shows `n` outside the window: a title, a body, an icon, a
+    /// priority, up to 3 buttons. The same `id` again replaces it. When
+    /// the user clicks it (`default_action`) or a button, a later frame's
+    /// `notification_actions` says which, with the id. Through the
+    /// notification server for an app on the host, the Notification
+    /// portal in a Flatpak (`Ui.connectDesktop`). `InvalidNotification`
+    /// past the limits `notification.check` names (nothing sent);
+    /// `NoPortal` without a desktop or off Linux.
+    pub fn notify(f: *Frame, n: Notification) notification.Error!void {
+        try notification.check(n);
+        const d = f.desktop orelse return error.NoPortal;
+        return d.notify(n);
+    }
+
+    /// Takes the notification `notification_id` away (it's done, or no
+    /// longer true); its actions are no longer heard. As `notify`.
+    pub fn withdraw(f: *Frame, notification_id: []const u8) notification.Error!void {
+        notification.check(.{ .id = notification_id, .title = "" }) catch return error.InvalidNotification;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.withdraw(notification_id);
     }
 
     /// Keeps the session from what `what` says (`idle`: the screen stays
@@ -804,7 +842,8 @@ fn actsOn(events: []const Event) bool {
 /// Connects to the desktop's portals over the session bus named in
 /// `env`, reads its settings into `system` and follows them from then
 /// on (`run` polls; `theme` follows unless `follow_system` is off), and
-/// is what `Frame.openUri` and `Frame.keepAwake` go through.
+/// is what `Frame.openUri`, `Frame.keepAwake` and `Frame.notify` go
+/// through.
 /// Without a session bus or a portal the app runs on its own settings
 /// (logged at info). Blocks up to 3 s while the bus answers, usually a
 /// few ms. Does nothing off Linux.
@@ -902,7 +941,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
             const changed = try d.poll(&ui.system);
             if (changed) ui.followSystem();
-            if (changed or d.opened.items.len > 0) {
+            if (changed or d.opened.items.len > 0 or d.actions.items.len > 0) {
                 dirty = true;
                 built_hidden = false;
             }
@@ -1263,9 +1302,12 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const events = try arena.alloc(Event, n);
     // Answered opens go with the events: to the frame that sees input.
     var opened: []const Opened = &.{};
+    var actions: []const NotificationAction = &.{};
     if (ui.desktop) |*d| if (!ui.hold_events) {
         opened = try arena.dupe(Opened, d.opened.items);
         d.opened.clearRetainingCapacity();
+        actions = try arena.dupe(NotificationAction, d.actions.items);
+        d.actions.clearRetainingCapacity();
     };
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;
@@ -1320,6 +1362,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .time_ms = ui.clock_ms,
         .events = events,
         .opened = opened,
+        .notification_actions = actions,
         .desktop = if (ui.desktop) |*d| d else null,
         .pointer = ui.pointer,
         .pointer_before = before,
@@ -2207,6 +2250,79 @@ test "kept awake while frames ask: Inhibit after the first, its Request closed a
     defer close.deinit(testing.allocator);
     try testing.expectEqualStrings("Close", close.message.header.fields.member.?);
     try testing.expectEqualStrings(handle, close.message.header.fields.path.?);
+}
+
+test "a notification's action wakes the loop and the next frame hears it, once" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    const App = struct {
+        bus: *Connection,
+        frames: usize = 0,
+        heard: [4]usize = @splat(0),
+        name: [16]u8 = undefined,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.heard[app.frames] = f.notification_actions.len;
+            if (f.notification_actions.len > 0) {
+                const a = &f.notification_actions[0];
+                try testing.expectEqualStrings("build-done", a.id());
+                @memcpy(app.name[0..a.name().len], a.name());
+            }
+            app.frames += 1;
+            if (app.frames != 1) return;
+            try f.notify(.{ .id = "build-done", .title = "zui test", .buttons = &.{.{ .label = "Open", .action = "open" }} });
+            // The notification server: AddMatch, Notify answered with
+            // its id; the user clicks Open.
+            var add = try test_bus.waitMessage(app.bus);
+            add.deinit(testing.allocator);
+            var call = try test_bus.waitMessage(app.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("Notify", call.message.header.fields.member.?);
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.uint32(3);
+            try app.bus.reply(call.message, .{ .signature = "u", .bytes = body.items });
+            body.clearRetainingCapacity();
+            w = .init(testing.allocator, &body);
+            try w.uint32(3);
+            try w.string("open");
+            try app.bus.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActionInvoked", .{ .signature = "us", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(0, app.heard[0]);
+    try testing.expectEqual(1, app.heard[1]);
+    try testing.expectEqualStrings("open", app.name[0..4]);
+}
+
+test "without a desktop, notifying says there's no portal" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.NoPortal, f.notify(.{ .id = "x", .title = "zui test" }));
+    try testing.expectError(error.NoPortal, f.withdraw("x"));
+    try testing.expectError(error.InvalidNotification, f.notify(.{ .id = "", .title = "zui test" }));
+    try testing.expectEqual(0, f.notification_actions.len);
 }
 
 test "keeping awake without a desktop does nothing" {
