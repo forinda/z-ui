@@ -202,6 +202,12 @@ pub fn parse(gpa: Allocator, bytes: []const u8, opts: Options) Error!Document {
     const vb = vb_attr orelse Box{ .x = 0, .y = 0, .w = width, .h = height };
 
     var w: Walker = .{ .a = a, .x = &x, .opts = opts, .vb = vb };
+    const parents = try a.alloc(u32, x.nodes.len);
+    for (parents, 0..) |*p, i| p.* = @intCast(i);
+    for (x.nodes, 0..) |n, i| for (n.kids) |k| {
+        parents[k] = @intCast(i);
+    };
+    w.parents = parents;
     for (x.nodes, 0..) |n, i| if (n.attr("id")) |id| {
         const gop = try w.ids.getOrPut(a, id);
         if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
@@ -427,6 +433,28 @@ const Walker = struct {
     /// The elements `use` is drawing, innermost last.
     using: [max_uses]u32 = undefined,
     nusing: usize = 0,
+    /// Each element's parent (the root's is itself).
+    parents: []const u32 = &.{},
+
+    /// The style element `i` has from its ancestors and itself, as if
+    /// drawn where it is (a gradient's, for its stops).
+    fn inheritedStyle(w: *Walker, i: u32) Allocator.Error!Style {
+        var chain: std.ArrayList(u32) = .empty;
+        var at = i;
+        while (true) {
+            try chain.append(w.a, at);
+            const up = w.parents[at];
+            if (up == at) break;
+            at = up;
+        }
+        var st: Style = .{};
+        var it = std.mem.reverseIterator(chain.items);
+        while (it.next()) |n| {
+            var own: Own = .{};
+            try w.styleOf(w.x.node(n), &st, &own);
+        }
+        return st;
+    }
 
     /// Reads one element's style: its presentation attributes, then the
     /// style sheet's rules that match it (least specific first), then
@@ -894,15 +922,18 @@ const Walker = struct {
     }
 
     /// The stops of the first gradient in `chain` that has any, at most
-    /// `max_stops`. A stop's currentColor is its own `color`.
+    /// `max_stops`. A stop inherits from the gradient holding it (its
+    /// currentColor is the `color` it has from there).
     fn stopsOf(w: *Walker, chain: []const u32) Error![]const path.Stop {
         var stops: std.ArrayList(path.Stop) = .empty;
         for (chain) |c| {
+            var base: ?Style = null;
             for (w.x.node(c).kids) |k| {
                 if (stops.items.len == max_stops) break;
                 const sn = w.x.node(k);
                 if (!std.mem.eql(u8, local(sn.name), "stop")) continue;
-                var sst: Style = .{};
+                if (base == null) base = try w.inheritedStyle(c);
+                var sst: Style = base.?;
                 var own: Own = .{};
                 try w.styleOf(sn, &sst, &own);
                 var off = if (sn.attr("offset")) |s| fraction(s) orelse 0 else 0;
@@ -948,8 +979,22 @@ const Walker = struct {
             if (kown.hidden or !kst.visible) continue;
             w.shapes += 1;
             if (w.shapes > w.opts.max_shapes) return error.TooLarge;
-            const kt = (if (kn.attr("transform")) |s| transformOf(s) else Transform.identity).then(ct);
-            const shape = try w.outlineOf(kn, local(kn.name));
+            var kt = (if (kn.attr("transform")) |s| transformOf(s) else Transform.identity).then(ct);
+            var sn = kn;
+            if (std.mem.eql(u8, local(kn.name), "use")) {
+                // A use clips by the shape it refers to (a shape, not
+                // another use or a group), moved by x and y, then its
+                // transform.
+                const href = kn.attr("href") orelse kn.attr("xlink:href") orelse continue;
+                if (href.len < 2 or href[0] != '#') continue;
+                sn = w.x.node(w.ids.get(href[1..]) orelse continue);
+                var rown: Own = .{};
+                try w.styleOf(sn, &kst, &rown);
+                if (rown.hidden or !kst.visible) continue;
+                const moved = Transform.translation(w.num(kn, "x", w.vb.w), w.num(kn, "y", w.vb.h)).then(kt);
+                kt = (if (sn.attr("transform")) |s| transformOf(s) else Transform.identity).then(moved);
+            }
+            const shape = try w.outlineOf(sn, local(sn.name));
             if (shape.len == 0) continue;
             rule = rule orelse kst.clip_rule;
             try segs.ensureUnusedCapacity(w.a, shape.len);
@@ -2104,4 +2149,33 @@ test "review of #369: statement at-rules are skipped in one pass" {
     var doc = try parse(al, src.items, .{});
     defer doc.deinit();
     try testing.expectEqual(Color.hex(0x00ff00), doc.items[0].shape.paint.solid);
+}
+
+test "review of #369: a stop's currentColor is the color its gradient inherits" {
+    var doc = try parse(testing.allocator,
+        \\<svg viewBox="0 0 1 1"><g color="red"><linearGradient id="a" color="lime"><stop stop-color="currentColor"/></linearGradient>
+        \\<linearGradient id="b"><stop stop-color="currentColor"/></linearGradient></g>
+        \\<rect width="1" height="1" fill="url(#a)"/><rect width="1" height="1" fill="url(#b)"/></svg>
+    , .{});
+    defer doc.deinit();
+    try testing.expectEqual(Color.hex(0x00ff00), doc.items[0].shape.paint.solid);
+    try testing.expectEqual(Color.hex(0xff0000), doc.items[1].shape.paint.solid);
+}
+
+test "review of #369: a use in a clip path clips by what it refers to, moved and transformed" {
+    try expectPicture(
+        \\<svg viewBox="0 0 8 8"><defs><rect id="r" width="2" height="2"/></defs>
+        \\<clipPath id="c"><use href="#r" x="2" transform="translate(0 4)"/></clipPath>
+        \\<rect width="8" height="8" fill="white" clip-path="url(#c)"/></svg>
+    , 8,
+        \\........
+        \\........
+        \\........
+        \\........
+        \\..##....
+        \\..##....
+        \\........
+        \\........
+        \\
+    );
 }
