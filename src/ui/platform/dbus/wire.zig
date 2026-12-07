@@ -599,7 +599,7 @@ pub const Reader = struct {
         if (len >= r.end - r.pos) return error.Malformed;
         const s = r.data[r.pos..][0..len];
         if (r.data[r.pos + len] != 0 or !validString(s)) return error.Malformed;
-        r.pos += len + 1;
+        r.pos += @as(usize, len) + 1;
         return s;
     }
 };
@@ -1333,6 +1333,40 @@ test "review of #475: deeply nested structs cost no more to check than flat ones
         std.debug.print("nested: {d} steps, flat: {d}\n", .{ steps[0], steps[1] });
         return error.TestUnexpectedResult;
     }
+}
+
+test "review of #475: a 255-byte signature reads without overflow" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // As the signature header field: a body of 255 bytes.
+    const ys: [max_signature_len]u8 = @splat('y');
+    const body: [max_signature_len]u8 = @splat(7);
+    try encode(gpa, &out, .{ .header = .{ .kind = .signal, .serial = 1, .fields = .{ .path = "/a", .interface = "a.b", .member = "C", .signature = &ys } }, .body = &body });
+    const m = try decode(out.items);
+    try testing.expectEqualStrings(&ys, m.header.fields.signature);
+    var r = m.reader();
+    for (0..max_signature_len) |_| try testing.expectEqual(7, try r.byte());
+    try testing.expectEqual(null, r.peek());
+
+    // As a variant's: a struct of 253 bytes.
+    var sig: [max_signature_len]u8 = @splat('y');
+    sig[0] = '(';
+    sig[sig.len - 1] = ')';
+    var vbody: std.ArrayList(u8) = .empty;
+    defer vbody.deinit(gpa);
+    var w: Writer = .init(gpa, &vbody);
+    try w.variant(&sig);
+    try w.structure();
+    for (0..sig.len - 2) |_| try w.byte(7);
+    out.clearRetainingCapacity();
+    try encode(gpa, &out, .{ .header = .{ .kind = .signal, .serial = 1, .fields = .{ .path = "/a", .interface = "a.b", .member = "C", .signature = "v" } }, .body = vbody.items });
+    var vr = (try decode(out.items)).reader();
+    var v = try vr.variant();
+    try testing.expectEqualStrings(&sig, v.sig);
+    var st = try v.structure();
+    for (0..sig.len - 2) |_| try testing.expectEqual(7, try st.byte());
+    try testing.expectEqual(null, st.peek());
 }
 
 test "huge array lengths are rejected" {
