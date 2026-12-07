@@ -25,7 +25,10 @@ pub const Animation = struct {
     /// How many times it plays through; null: forever.
     plays: ?u32 = null,
 
-    /// Frees the frames.
+    /// Frees the frames. Only for an animation whose `frames` and each
+    /// frame's `pixels` were allocated with `gpa`, each on its own (as
+    /// the decoders make them); one that borrows or shares buffers is
+    /// freed by whoever built it.
     pub fn deinit(a: Animation, gpa: std.mem.Allocator) void {
         for (a.frames) |f| gpa.free(f.pixels);
         gpa.free(a.frames);

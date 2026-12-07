@@ -234,8 +234,11 @@ fn parseDepth(file: *File, a: std.mem.Allocator, o: syntax.Object, depth: usize,
             }
             var bounds: std.ArrayList(f32) = .empty;
             if (!try numbers(file, a, d.get("Bounds"), &bounds, 256) or bounds.items.len != fns.len - 1) return null;
-            const encode = try pairs(file, a, d.get("Encode")) orelse return null;
-            if (encode.len != fns.len) return null;
+            // A pair per piece: as many as there are functions (up to
+            // 256), not held to the inputs' cap as Domain and Range are.
+            var enc: std.ArrayList(f32) = .empty;
+            if (!try numbers(file, a, d.get("Encode"), &enc, 2 * fns.len) or enc.items.len != 2 * fns.len) return null;
+            const encode: []const [2]f32 = @ptrCast(enc.items);
             if (f.outputs == 0) f.outputs = fns[0].outputs;
             for (fns) |x| if (x.outputs < f.outputs) return null;
             f.kind = .{ .stitching = .{ .fns = fns, .bounds = bounds.items, .encode = encode } };
@@ -640,4 +643,20 @@ test "a Range shorter than the outputs; a stitching tree fanning out: bounded" {
     }
     try objs.append(a, "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>");
     try testing.expectError(error.TestNoFunction, testFunction(&arena, objs.items));
+}
+
+test "review of #369: a stitching function of more than 16 pieces takes its Encode" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "<< /FunctionType 3 /Domain [0 17] /Functions [");
+    for (0..17) |_| try src.appendSlice(a, "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> ");
+    try src.appendSlice(a, "] /Bounds [");
+    for (1..17) |k| try src.print(a, "{d} ", .{k});
+    try src.appendSlice(a, "] /Encode [");
+    for (0..17) |_| try src.appendSlice(a, "0 1 ");
+    try src.appendSlice(a, "] >>");
+    const f = try testFunction(&arena, &.{src.items});
+    try testing.expectApproxEqAbs(0.5, eval1(&f, 16.5)[0], 1e-6);
 }

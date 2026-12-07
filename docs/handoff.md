@@ -94,11 +94,11 @@ A PR adding a shortcut adds its line to that layer's story; the media stack's (~
 
 ## Testing patterns
 
-- Headless window (`platform/headless/Window.zig`): frames into memory, injected input, a stepped clock. Widget and
+- Headless window (`src/ui/platform/headless/Window.zig`): frames into memory, injected input, a stepped clock. Widget and
   loop tests run on it on all three CI systems; Wayland's own tests (a threaded fake compositor) run on Linux only.
 - Golden images: `golden.expectMatches(bitmap, "name")`; the first run writes the PNG and fails once, a mismatch
   writes `name.actual.png`.
-- Fonts from `font/test_font.zig`; Unicode tables checked against the UCD's own test files in `text/testdata/`.
+- Fonts from `src/ui/font/test_font.zig`; Unicode tables checked against the UCD's own test files in `text/testdata/`.
 - Every parser has a truncation test (every prefix) and, for decoders, byte-flip runs over real files.
 - `test/consumer/check.sh` builds `examples/hello.zig` against zui fetched as a package (CI job `package`).
 

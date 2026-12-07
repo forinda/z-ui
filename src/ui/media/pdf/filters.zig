@@ -121,7 +121,7 @@ fn predict(a: std.mem.Allocator, data: []const u8, parms: syntax.Dict) Error![]c
     }
     const bits: usize = @intCast(colors * bpc);
     const row = (bits * @as(usize, @intCast(columns)) + 7) / 8;
-    const bpp = @max(1, bits / 8); // bytes per pixel, at least one
+    const bpp = @max(1, (bits + 7) / 8); // bytes per pixel, rounded up
     if (pred == 2) {
         // ponytail: TIFF prediction only for 8-bit components, the
         // common case; other depths are left as they are.
@@ -392,4 +392,14 @@ test "review of #369: ASCIIHex stops at its limit, and reserves nothing for an u
     try testing.expectEqualStrings("AB", (try decode(a, input, &.{.{ .name = "AHx" }}, 100)).data);
     try testing.expect(counting.allocated_bytes - before < 64 << 10);
     try testing.expectError(error.TooLarge, decode(a, "41424344>", &.{.{ .name = "AHx" }}, 2));
+}
+
+test "review of #369: a PNG predictor's byte stride rounds up for pixels under a byte past one" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Two RGB pixels at 4 bits: 12 bits each, so a stride of 2 bytes.
+    var keys = [_][]const u8{ "Predictor", "Colors", "BitsPerComponent", "Columns" };
+    var vals = [_]syntax.Object{ .{ .integer = 11 }, .{ .integer = 3 }, .{ .integer = 4 }, .{ .integer = 2 } };
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 4 }, try predict(a, &.{ 1, 1, 2, 3 }, .{ .keys = &keys, .values = &vals }));
 }

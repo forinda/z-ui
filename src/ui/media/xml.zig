@@ -36,12 +36,14 @@ pub const Options = struct {
     max_depth: usize = 256,
 };
 
-/// An attribute, its value with entities expanded.
+/// An attribute, its value with entities expanded (in the document's
+/// memory); its name borrows the parsed bytes.
 pub const Attr = struct { name: []const u8, value: []const u8 };
 
 /// An element: its name, attributes, the text directly in it, and its
 /// child elements (indices into `Document.nodes`).
 pub const Node = struct {
+    /// Borrows the parsed bytes.
     name: []const u8,
     attrs: []const Attr,
     text: []const u8,
@@ -84,7 +86,9 @@ const Building = struct {
 };
 
 /// Reads `bytes` as an XML document. The caller frees it with
-/// `Document.deinit`.
+/// `Document.deinit`. Text and attribute values are copied; element and
+/// attribute names borrow `bytes`, which must stay alive and unchanged
+/// while the document is used.
 pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Document {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();

@@ -45,9 +45,11 @@ pub const Options = struct {
 /// its delay, looping as it says. Built every frame while shown; one not
 /// built for a frame starts over when it's back.
 pub fn animation(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, anim: *const Animation, opts: Options) (error{OutOfMemory} || Store.Error)!void {
-    const st = try f.state(struct { start: ?i64 = null }, f.id(src, opts.key));
-    // A clock that went back (a test's, a system clock set) starts over.
-    if (st.start == null or st.start.? > f.time_ms) st.start = f.time_ms;
+    const st = try f.state(struct { start: ?i64 = null, last: i64 = 0 }, f.id(src, opts.key));
+    // A clock that went back since the last frame (a test's, a system
+    // clock set) starts over.
+    if (st.start == null or f.time_ms < st.last) st.start = f.time_ms;
+    st.last = f.time_ms;
     const shown = anim.at(@intCast(f.time_ms - st.start.?));
     if (shown.next_ms) |left| f.redraw_in = @min(f.redraw_in orelse left, left);
     if (anim.frames.len == 0) return image(f, rect, .{ .pixels = &.{}, .width = 0, .height = 0 }, opts);
@@ -141,4 +143,25 @@ test "an animation shows the frame its time says and asks for a frame when the n
     // A second by key starts at its own time.
     try testing.expectEqual(&a1[0], try At.build(&ui, &anim, 5200, 2, &redraw));
     try testing.expectEqual(100, redraw.?); // the new one's first frame
+}
+
+test "review of #369: a clock that goes back, past or not past the start, starts the animation over" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var a0: [1]u32 = .{0xffff0000};
+    var a1: [1]u32 = .{0xff00ff00};
+    var frames = [_]@import("../media/animation.zig").Frame{ .{ .pixels = &a0, .delay_ms = 100 }, .{ .pixels = &a1, .delay_ms = 300 } };
+    const anim: Animation = .{ .width = 1, .height = 1, .frames = &frames, .plays = 1 };
+    const At = struct {
+        fn build(u: *Ui, a: *const Animation, ms: i64) !*const u32 {
+            u.clock_ms = ms;
+            var f = try u.begin(100, 100, 1);
+            try animation(&f, @src(), .{ .x = 0, .y = 0, .w = 10, .h = 10 }, a, .{});
+            return &f.list.commands.items[0].image.pixels[0];
+        }
+    };
+    try testing.expectEqual(&a0[0], try At.build(&ui, &anim, 5000));
+    try testing.expectEqual(&a1[0], try At.build(&ui, &anim, 5150));
+    try testing.expectEqual(&a0[0], try At.build(&ui, &anim, 5100)); // back 50 ms: over
+    try testing.expectEqual(&a0[0], try At.build(&ui, &anim, 5150)); // 50 ms in
 }

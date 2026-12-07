@@ -114,6 +114,9 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!An
                     };
                 }
                 pos = skipBlocks(bytes, pos) orelse break;
+                // A Plain Text Extension is drawn (here, skipped) in place
+                // of an image: the control before it was its own.
+                if (label == 0x01) control = .{};
             },
             0x2c => {
                 if (bytes.len - pos < 11) break;
@@ -650,4 +653,18 @@ test "review of #369: a frame far bigger than the canvas is held to the cap befo
     const a = try decode(testing.allocator, bytes, .{});
     defer a.deinit(testing.allocator);
     try testing.expectEqual(argb(green), a.frames[0].pixels[15]);
+}
+
+test "review of #369: a Plain Text Extension takes the Graphic Control Extension before it" {
+    const bytes = try build(.{ .width = 1, .height = 1, .palette = &.{ red, green }, .frames = &.{.{ .w = 1, .h = 1, .indices = &.{0} }} });
+    defer testing.allocator.free(bytes);
+    // After the header and the global palette: a GCE (transparent 0,
+    // 50 ms), then a Plain Text Extension it belongs to.
+    const ext = [_]u8{ 0x21, 0xf9, 4, 1, 5, 0, 0, 0 } ++ [_]u8{ 0x21, 0x01, 12 } ++ @as([12]u8, @splat(0)) ++ [_]u8{0};
+    const with = try std.mem.concat(testing.allocator, u8, &.{ bytes[0..19], &ext, bytes[19..] });
+    defer testing.allocator.free(with);
+    const a = try decode(testing.allocator, with, .{});
+    defer a.deinit(testing.allocator);
+    try testing.expectEqual(100, a.frames[0].delay_ms);
+    try testing.expectEqual(argb(red), a.frames[0].pixels[0]);
 }
