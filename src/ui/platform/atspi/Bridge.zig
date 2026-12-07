@@ -28,7 +28,8 @@
 //!   (`..._2_0`); `x` stands for the top when no ancestor has an id
 //!   (`.../x_3`). Stable while the nodes above it in its parent keep
 //!   their number. At most `max_steps` steps: an id-less node deeper
-//!   than that below an id has no path and is left out of the tree.
+//!   than that below an id has no path and is left out of the tree;
+//!   the nodes with ids under it hang off its nearest ancestor with one.
 //!
 //! A path whose node is gone (a closed dialog) is answered as GDBus,
 //! and so GTK, answers a path nothing is registered at:
@@ -374,7 +375,9 @@ fn nthChild(nodes: []const semantics.Node, parent: ?u32, n: u32) ?u32 {
 
 /// The children of an object, in order: the window for the application,
 /// the roots for the window, a node's for a node. Only nodes with a path
-/// unless `all`.
+/// unless `all`; then also the nodes with an id under a parent without a
+/// path whose nearest ancestor with one is this node (what `parentOf`
+/// says), so every node with a path is some object's child.
 const Kids = struct {
     nodes: []const semantics.Node,
     /// The node whose children these are; null for the roots.
@@ -411,7 +414,10 @@ const Kids = struct {
             // A node's children come right after it, deeper than it.
             if (k.parent) |p| if (n.depth <= k.nodes[p].depth) return null;
             k.at += 1;
-            if (n.parent != k.parent) continue;
+            if (n.parent != k.parent) {
+                if (!k.all and n.id != .none and adopted(k.nodes, j, k.parent)) return j;
+                continue;
+            }
             const raw = k.raw;
             k.raw += 1;
             if (k.all or exported(k.nodes, j)) {
@@ -422,6 +428,18 @@ const Kids = struct {
         return null;
     }
 };
+
+/// Whether node `i`, whose parent isn't `parent`, has `parent` (null:
+/// the window) for its nearest ancestor with a path: its own parent has
+/// none.
+fn adopted(nodes: []const semantics.Node, i: u32, parent: ?u32) bool {
+    var at = nodes[i].parent orelse return false;
+    if (exported(nodes, at)) return false; // its parent is that one
+    while (true) {
+        at = nodes[at].parent orelse return parent == null;
+        if (exported(nodes, at)) return parent == at;
+    }
+}
 
 /// `obj`'s parent: the registry's desktop for the application, the
 /// application for the window, the window for the roots; for a node
@@ -1833,4 +1851,31 @@ test "review of #480: GetChildren is linear in the children, and stops past max_
     test_refs = 0;
     try h.fails(.{ .nodes = big }, window_path, accessible_iface, "GetChildren", "", .{}, "org.freedesktop.DBus.Error.LimitsExceeded");
     try testing.expect(test_refs < big.len);
+}
+
+test "review of #480: every exported node is among its parent's children" {
+    // 0 has an id; 1..17 are id-less, each under the last, so 17 has no
+    // path; 18 has an id, under 17; 19 is id-less, under 18; 20, a root.
+    var nodes: [max_steps + 5]semantics.Node = undefined;
+    for (&nodes, 0..) |*n, i| n.* = .{
+        .id = if (i == 0 or i == max_steps + 2) @fromBackingInt(@intCast(i + 1)) else .none,
+        .role = .group,
+        .label = "",
+        .value = "",
+        .state = .{},
+        .bounds = rect(0, 0, 1, 1),
+        .parent = if (i == 0 or i == max_steps + 4) null else @intCast(i - 1),
+        .depth = if (i == max_steps + 4) 0 else @intCast(i),
+    };
+    var shown: usize = 0;
+    for (0..nodes.len) |i| {
+        if (!exported(&nodes, @intCast(i))) continue;
+        shown += 1;
+        const obj: Object = .{ .node = @intCast(i) };
+        var kids: Kids = .of(parentOf(obj, &nodes).?, &nodes);
+        var listed = false;
+        while (kids.next()) |k| listed = listed or std.meta.eql(k, obj);
+        try testing.expect(listed);
+    }
+    try testing.expectEqual(max_steps + 4, shown); // all but 17
 }
