@@ -205,8 +205,9 @@ pub const RequestNameReply = enum(u32) { primary_owner = 1, in_queue = 2, exists
 /// have no other; a bus that doesn't answer is `Timeout`). Caller
 /// `deinit`s.
 pub fn openSession(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, timeout_ms: u32) OpenError!Connection {
-    const fd = try address.connectSession(env.get("DBUS_SESSION_BUS_ADDRESS"), env.get("XDG_RUNTIME_DIR"));
-    return fromFd(gpa, fd, timeout_ms);
+    const deadline = nowMs() + timeout_ms;
+    const fd = try address.connectSession(env.get("DBUS_SESSION_BUS_ADDRESS"), env.get("XDG_RUNTIME_DIR"), timeout_ms);
+    return openFd(gpa, fd, deadline);
 }
 
 /// Connects to the bus at `bus_address` (a D-Bus address, each entry tried
@@ -215,14 +216,20 @@ pub fn openSession(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
 /// doesn't answer is `Timeout`). For buses other than the session's:
 /// the accessibility bus. Caller `deinit`s.
 pub fn openAddress(gpa: std.mem.Allocator, bus_address: []const u8, timeout_ms: u32) OpenError!Connection {
-    return fromFd(gpa, try address.connectAddress(bus_address), timeout_ms);
+    const deadline = nowMs() + timeout_ms;
+    return openFd(gpa, try address.connectAddress(bus_address, timeout_ms), deadline);
 }
 
 /// Takes `fd`, a stream socket connected to a bus: makes it nonblocking,
 /// authenticates (asking to pass fds) and says Hello, all within
 /// `timeout_ms` (else `Timeout`). Closes `fd` on failure.
 pub fn fromFd(gpa: std.mem.Allocator, fd: linux.fd_t, timeout_ms: u32) OpenError!Connection {
-    const deadline = nowMs() + timeout_ms;
+    return openFd(gpa, fd, nowMs() + timeout_ms);
+}
+
+/// `fromFd`, done by `deadline` (`nowMs`): what is left of the open's
+/// time after connecting.
+fn openFd(gpa: std.mem.Allocator, fd: linux.fd_t, deadline: i64) OpenError!Connection {
     const flags = linux.fcntl(fd, linux.F.GETFL, 0);
     const nonblock: u32 = @bitCast(linux.O{ .NONBLOCK = true });
     if (linux.errno(flags) != .SUCCESS or linux.errno(linux.fcntl(fd, linux.F.SETFL, flags | nonblock)) != .SUCCESS) {
@@ -238,7 +245,8 @@ pub fn fromFd(gpa: std.mem.Allocator, fd: linux.fd_t, timeout_ms: u32) OpenError
     errdefer c.deinit();
     try c.in.appendSlice(gpa, result.rest);
 
-    var reply_msg = try c.callWait(busMethod("Hello"), .{}, @intCast(@max(0, deadline - nowMs())));
+    if (nowMs() >= deadline) return error.Timeout;
+    var reply_msg = try c.callUntil(busMethod("Hello"), .{}, deadline);
     defer reply_msg.deinit(gpa);
     var r = reply_msg.message.reader();
     const name = r.string() catch return error.UnexpectedReply;
@@ -464,9 +472,13 @@ pub fn next(c: *Connection) Error!?Received {
 // uses `call` and `next`. Pending messages past the caps are dropped;
 // stop reading instead if a flood during startup ever matters.
 pub fn callWait(c: *Connection, method: Method, body: Body, timeout_ms: u32) Error!Received {
+    return c.callUntil(method, body, nowMs() + timeout_ms);
+}
+
+/// `callWait` with a deadline (`nowMs`) in place of a timeout.
+fn callUntil(c: *Connection, method: Method, body: Body, deadline: i64) Error!Received {
     std.debug.assert(!method.flags.no_reply_expected);
     const serial = try c.call(method, body);
-    const deadline = nowMs() + timeout_ms;
     while (true) {
         while (try c.nextFromStream()) |m| {
             var r = m;
@@ -1028,6 +1040,39 @@ test "review of #480: a bus that never answers the handshake times out" {
         try testing.expect(ended);
         try testing.expectError(error.Timeout, o.result.?);
     }
+}
+
+test "review of #480: connecting to a bus whose backlog is full times out" {
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-backlog-{d}", .{linux.getpid()});
+    const listener = try test_bus.listenAbstract(name);
+    // Fill its backlog: nobody accepts.
+    var queued: [16]linux.fd_t = undefined;
+    var n: usize = 0;
+    defer for (queued[0..n]) |fd| closeFd(fd);
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[1..][0..name.len], name);
+    const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
+    while (n < queued.len) {
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        try testing.expectEqual(.SUCCESS, linux.errno(rc));
+        const fd: linux.fd_t = @intCast(rc);
+        if (linux.errno(linux.connect(fd, &addr, len)) != .SUCCESS) {
+            closeFd(fd);
+            break;
+        }
+        queued[n] = fd;
+        n += 1;
+    }
+    try testing.expect(n < queued.len); // full
+    var addr_buf: [96]u8 = undefined;
+    var o: SilentOpen = .{ .addr = try std.fmt.bufPrint(&addr_buf, "unix:abstract={s}", .{name}) };
+    const thread = try std.Thread.spawn(.{}, SilentOpen.run, .{&o});
+    const ended = o.ended();
+    closeFd(listener); // frees a connect that hangs
+    thread.join();
+    try testing.expect(ended);
+    try testing.expectError(error.Timeout, o.result.?);
 }
 
 test "serials count up from 1 and skip 0 when they wrap" {
