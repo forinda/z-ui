@@ -158,6 +158,9 @@ pub const portal = struct {
     pub const Desktop = @import("platform/portal/Desktop.zig");
     /// The Settings portal's replies read into `System` (`Ui.system`).
     pub const settings = @import("platform/portal/settings.zig");
+    /// Opening links and files in their default apps: which links pass
+    /// (`check`), how an open went (`Opened`, `Frame.opened`).
+    pub const open_uri = @import("platform/portal/open_uri.zig");
 };
 
 /// What the desktop says about how apps should look and behave
@@ -230,6 +233,7 @@ test {
     _ = @import("platform/dbus/wire.zig");
     _ = @import("platform/atspi/roles.zig");
     _ = @import("platform/portal/settings.zig");
+    _ = @import("platform/portal/open_uri.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {

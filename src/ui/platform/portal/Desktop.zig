@@ -29,6 +29,7 @@ const linux = std.os.linux;
 const Connection = @import("../dbus/Connection.zig");
 const wire = @import("../dbus/wire.zig");
 const settings = @import("settings.zig");
+const open_uri = @import("open_uri.zig");
 const System = settings.System;
 const log = std.log.scoped(.portal);
 
@@ -48,12 +49,37 @@ has_settings: bool = false,
 /// The bus hung up or sent what can't be trusted: `fd` is -1, polls do
 /// nothing.
 gone: bool = false,
+/// Opens sent and not yet answered (`openUri`, `openFile`,
+/// `openDirectory`).
+opens: std.ArrayList(Open) = .empty,
+/// Opens answered, oldest first, for the next frame (`Frame.opened`
+/// takes them).
+opened: std.ArrayList(open_uri.Opened) = .empty,
+/// The id the next open gets; never 0.
+next_id: u32 = 1,
+/// The AddMatch for `Request.Response` was sent (with the first open).
+watching_requests: bool = false,
+
+/// An open on its way: the call's serial until the portal answers with
+/// its Request object (`handle`), then that object's `Response`, which
+/// only the portal that answered (`sender`) may send.
+const Open = struct {
+    id: u32,
+    serial: u32,
+    /// Owned; empty until the call's reply.
+    handle: []u8 = &.{},
+    /// Owned; empty until the call's reply.
+    sender: []u8 = &.{},
+};
 
 /// The portal's bus name.
 pub const bus_name = "org.freedesktop.portal.Desktop";
 /// The object every portal interface is on.
 pub const object_path = "/org/freedesktop/portal/desktop";
 const settings_iface = "org.freedesktop.portal.Settings";
+const open_uri_iface = "org.freedesktop.portal.OpenURI";
+const request_iface = "org.freedesktop.portal.Request";
+const request_match = "type='signal',sender='" ++ bus_name ++ "',interface='" ++ request_iface ++ "',member='Response'";
 const match_rule = "type='signal',sender='" ++ bus_name ++ "',path='" ++ object_path ++ "',interface='" ++ settings_iface ++ "',member='SettingChanged'";
 /// How long `open` waits to connect to the session bus (handshake and
 /// Hello).
@@ -100,18 +126,10 @@ pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, system:
 pub fn start(gpa: std.mem.Allocator, conn: Connection) Connection.Error!Desktop {
     var d: Desktop = .{ .gpa = gpa, .conn = conn };
     errdefer d.deinit();
+    try d.sendAddMatch(match_rule);
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(gpa);
     var w: wire.Writer = .init(gpa, &body);
-    try w.string(match_rule);
-    _ = try d.conn.call(.{
-        .destination = "org.freedesktop.DBus",
-        .path = "/org/freedesktop/DBus",
-        .interface = "org.freedesktop.DBus",
-        .member = "AddMatch",
-    }, .{ .signature = "s", .bytes = body.items });
-    body.clearRetainingCapacity();
-    w = .init(gpa, &body);
     const names = try w.beginArray('s');
     for (settings.namespaces) |n| try w.string(n);
     try w.endArray(names);
@@ -121,6 +139,9 @@ pub fn start(gpa: std.mem.Allocator, conn: Connection) Connection.Error!Desktop 
 
 /// Hangs up and frees everything.
 pub fn deinit(d: *Desktop) void {
+    for (d.opens.items) |o| d.freeOpen(o);
+    d.opens.deinit(d.gpa);
+    d.opened.deinit(d.gpa);
     d.conn.deinit();
     d.* = undefined;
 }
@@ -136,6 +157,174 @@ pub fn fd(d: *const Desktop) linux.fd_t {
 /// zui talks to.
 pub fn call(d: *Desktop, interface: []const u8, member: []const u8, body: Connection.Body) Connection.Error!u32 {
     return d.conn.call(.{ .destination = bus_name, .path = object_path, .interface = interface, .member = member }, body);
+}
+
+/// What opening a link or a file fails with before it is sent.
+pub const OpenError = open_uri.Error;
+
+/// Asks the portal to open `uri` in the app the user picked for its
+/// kind (`OpenURI`); a `file:` URI opens as the file it names
+/// (`openFile`). Returns at once with the open's id; how it went comes
+/// later in `opened` (`Frame.opened`). `UnsafeUri` for a scheme
+/// `open_uri.check` refuses: nothing is sent.
+pub fn openUri(d: *Desktop, uri: []const u8) OpenError!u32 {
+    if (try open_uri.check(uri) == .file) {
+        var buf: [linux.PATH_MAX]u8 = undefined;
+        const path = open_uri.filePath(uri, &buf) orelse return error.CantOpenFile; // another host, a bad escape
+        return d.openFile(path);
+    }
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    writeOpen(&w, uri) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory; // UTF-8 without NULs: check said so
+    return d.request("OpenURI", .{ .signature = "ssa{sv}", .bytes = body.items });
+}
+
+/// Asks the portal to open the file at `path` (relative to the working
+/// directory) in the app the user picked for its type (`OpenFile`): the
+/// portal gets an fd for it, not the path. Returns at once with the
+/// open's id; how it went comes in `opened`. `CantOpenFile` when it
+/// can't be opened here (logged at info).
+pub fn openFile(d: *Desktop, path: []const u8) OpenError!u32 {
+    return d.requestFd("OpenFile", path);
+}
+
+/// Asks the portal to show the folder holding `path` in the file
+/// manager, `path` selected (`OpenDirectory`, portal version 3; an
+/// older one answers with an error: `failed`). As `openFile`.
+pub fn openDirectory(d: *Desktop, path: []const u8) OpenError!u32 {
+    return d.requestFd("OpenDirectory", path);
+}
+
+/// The window the portal's dialogs (an app chooser) belong to: none.
+// ponytail: the app chooser isn't tied to our window, so it may open
+// behind it or elsewhere; export the surface with xdg-foreign
+// (`zxdg_exporter_v2`) and pass "wayland:<handle>" to fix that, and an
+// xdg-activation token (`activation_token`) so the opened app gets
+// focus.
+const parent_window = "";
+
+/// `member` with an fd for `path` (opened `O_PATH`: the portal reads
+/// where it points, never our access to it).
+fn requestFd(d: *Desktop, member: []const u8, path: []const u8) OpenError!u32 {
+    var buf: [linux.PATH_MAX]u8 = undefined;
+    if (path.len >= buf.len or std.mem.indexOfScalar(u8, path, 0) != null) return error.CantOpenFile;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const rc = linux.open(buf[0..path.len :0], .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        log.info("can't open {s} to show it ({t})", .{ path, linux.errno(rc) });
+        return error.CantOpenFile;
+    }
+    const file: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(file); // the connection sends a copy
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    writeOpen(&w, null) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory;
+    return d.request(member, .{ .signature = "sha{sv}", .bytes = body.items, .fds = &.{file} });
+}
+
+/// Sends an open to the OpenURI portal, after the AddMatch for the
+/// `Response` its Request will send (the bus applies a connection's
+/// messages in order, so the rule is in place before the portal sees
+/// the call). Returns the open's id.
+fn request(d: *Desktop, member: []const u8, body: Connection.Body) OpenError!u32 {
+    if (d.gone) return error.NoPortal;
+    if (!d.watching_requests) {
+        d.sendAddMatch(request_match) catch |e| return d.sendFailed(e);
+        d.watching_requests = true;
+    }
+    try d.opens.ensureUnusedCapacity(d.gpa, 1);
+    const serial = d.call(open_uri_iface, member, body) catch |e| return d.sendFailed(e);
+    const id = d.next_id;
+    d.next_id +%= 1;
+    if (d.next_id == 0) d.next_id = 1;
+    d.opens.appendAssumeCapacity(.{ .id = id, .serial = serial });
+    return id;
+}
+
+/// Asks the bus to route us what `rule` matches; its reply is ignored.
+fn sendAddMatch(d: *Desktop, rule: []const u8) Connection.Error!void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    w.string(rule) catch |e| return if (e == error.Invalid) error.Invalid else error.OutOfMemory;
+    _ = try d.conn.call(.{
+        .destination = "org.freedesktop.DBus",
+        .path = "/org/freedesktop/DBus",
+        .interface = "org.freedesktop.DBus",
+        .member = "AddMatch",
+    }, .{ .signature = "s", .bytes = body.items });
+}
+
+/// An open's body: the parent window, `uri` or else fd 0, no options.
+fn writeOpen(w: *wire.Writer, uri: ?[]const u8) wire.Writer.Error!void {
+    try w.string(parent_window);
+    if (uri) |u| try w.string(u) else try w.unixFd(0);
+    try w.endArray(try w.beginArray('{'));
+}
+
+fn sendFailed(d: *Desktop, e: Connection.Error) OpenError {
+    switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // This bus can't pass fds (every session bus can): the rest still works.
+        error.NoFdPassing, error.Invalid => log.info("the session bus can't take this open ({t})", .{e}),
+        else => _ = try d.lose(e),
+    }
+    return error.NoPortal;
+}
+
+/// The OpenURI portal's answer to an open: its Request object, or an
+/// error (failed).
+fn takeOpenReply(d: *Desktop, m: wire.Message) Connection.Error!void {
+    const h = m.header;
+    const i = for (d.opens.items, 0..) |o, i| {
+        if (o.serial != 0 and o.serial == h.fields.reply_serial) break i;
+    } else return; // AddMatch's, or not ours
+    if (h.kind == .@"error") {
+        log.info("the OpenURI portal refused an open ({s})", .{h.fields.error_name orelse "?"});
+        return d.finish(i, .failed);
+    }
+    var r = m.reader();
+    const handle = r.objectPath() catch {
+        log.info("the OpenURI portal's reply isn't (o)", .{});
+        return d.finish(i, .failed);
+    };
+    const o = &d.opens.items[i];
+    o.handle = try d.gpa.dupe(u8, handle);
+    o.sender = try d.gpa.dupe(u8, h.fields.sender orelse "");
+    o.serial = 0;
+}
+
+/// A Request's `Response(u response, a{sv} results)`: 0 opened, 1 the
+/// user cancelled, anything else failed. Only from the portal that made
+/// the Request, on its path; it comes after the call's reply (one
+/// sender's messages keep their order).
+fn takeResponse(d: *Desktop, m: wire.Message) Connection.Error!void {
+    const f = m.header.fields;
+    const i = for (d.opens.items, 0..) |o, i| {
+        if (o.serial == 0 and std.mem.eql(u8, o.handle, f.path orelse "") and std.mem.eql(u8, o.sender, f.sender orelse "")) break i;
+    } else return;
+    var r = m.reader();
+    const response = r.uint32() catch 2;
+    try d.finish(i, switch (response) {
+        0 => .opened,
+        1 => .cancelled,
+        else => .failed,
+    });
+}
+
+/// Open `i` is answered: its result goes to `opened`.
+fn finish(d: *Desktop, i: usize, result: open_uri.Result) error{OutOfMemory}!void {
+    const o = d.opens.swapRemove(i);
+    d.freeOpen(o);
+    try d.opened.append(d.gpa, .{ .id = o.id, .result = result });
+}
+
+fn freeOpen(d: *Desktop, o: Open) void {
+    d.gpa.free(o.handle);
+    d.gpa.free(o.sender);
 }
 
 /// Reads what came, without blocking: the settings (`ReadAll`'s reply)
@@ -166,7 +355,7 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
     const f = h.fields;
     switch (h.kind) {
         .method_return, .@"error" => {
-            if (d.settings_serial == 0 or f.reply_serial != d.settings_serial) return; // AddMatch's, or not ours
+            if (d.settings_serial == 0 or f.reply_serial != d.settings_serial) return d.takeOpenReply(m);
             d.settings_serial = 0;
             if (h.kind == .@"error") {
                 log.info("no Settings portal ({s}): the desktop's settings aren't followed", .{f.error_name orelse "?"});
@@ -180,6 +369,7 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
             settings.readAll(system, &r) catch log.info("the Settings portal's reply isn't a{{sa{{sv}}}}: read as far as it goes", .{});
         },
         .signal => {
+            if (std.mem.eql(u8, f.interface orelse "", request_iface) and std.mem.eql(u8, f.member orelse "", "Response")) return d.takeResponse(m);
             if (!d.has_settings or !std.mem.eql(u8, f.sender orelse "", d.portal_buf[0..d.portal_len])) return;
             if (!std.mem.eql(u8, f.path orelse "", object_path) or
                 !std.mem.eql(u8, f.interface orelse "", settings_iface) or
@@ -196,6 +386,8 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     if (e == error.OutOfMemory) return error.OutOfMemory;
     log.info("the session bus is gone ({t}): the desktop's settings aren't followed", .{e});
     d.gone = true;
+    // Opens on their way won't hear back.
+    while (d.opens.items.len > 0) try d.finish(d.opens.items.len - 1, .failed);
     return false;
 }
 
@@ -215,10 +407,67 @@ const Pair = struct {
     bus: Connection,
 
     fn init() !Pair {
+        return initFds(false);
+    }
+
+    /// As `init`; `fds`: whether fds may be passed.
+    fn initFds(fds: bool) !Pair {
         var sp: [2]linux.fd_t = undefined;
         if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp)) != .SUCCESS) return error.TestSocket;
-        const desktop = try start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
-        return .{ .desktop = desktop, .bus = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') } };
+        const desktop = try start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = fds, .guid = @splat('0') });
+        return .{ .desktop = desktop, .bus = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = fds, .guid = @splat('0') } };
+    }
+
+    /// Answers the AddMatch for `Request.Response` the first open sends.
+    fn takeRequestMatch(p: *Pair) !void {
+        var add = try test_bus.waitMessage(&p.bus);
+        defer add.deinit(testing.allocator);
+        try testing.expectEqualStrings("AddMatch", add.message.header.fields.member.?);
+        var r = add.message.reader();
+        try testing.expectEqualStrings(request_match, try r.string());
+        try p.bus.reply(add.message, .{});
+    }
+
+    /// Reads an open: a call of `member` on the OpenURI portal, with an
+    /// empty parent window and no options. Caller frees.
+    fn takeOpen(p: *Pair, member: []const u8) !Connection.Received {
+        const m = try test_bus.waitMessage(&p.bus);
+        const f = m.message.header.fields;
+        try testing.expectEqualStrings(bus_name, f.destination.?);
+        try testing.expectEqualStrings(object_path, f.path.?);
+        try testing.expectEqualStrings(open_uri_iface, f.interface.?);
+        try testing.expectEqualStrings(member, f.member.?);
+        var r = m.message.reader();
+        try testing.expectEqualStrings("", try r.string());
+        return m;
+    }
+
+    /// Answers an open with its Request object, `handle`.
+    fn answerOpen(p: *Pair, m: wire.Message, handle: []const u8) !void {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &body);
+        try w.objectPath(handle);
+        try p.bus.reply(m, .{ .signature = "o", .bytes = body.items });
+    }
+
+    /// The portal says how the open on `handle` went (`Response`).
+    fn respond(p: *Pair, handle: []const u8, response: u32) !void {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &body);
+        try w.uint32(response);
+        const a = try w.beginArray('{');
+        try w.endArray(a);
+        try p.bus.signal(handle, request_iface, "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+    }
+
+    /// Polls once and expects `want` among the answered opens, taking them.
+    fn expectOpened(p: *Pair, want: []const open_uri.Opened) !void {
+        var s: System = .{};
+        _ = try p.desktop.poll(&s);
+        try testing.expectEqualSlices(open_uri.Opened, want, p.desktop.opened.items);
+        p.desktop.opened.clearRetainingCapacity();
     }
 
     fn deinit(p: *Pair) void {
@@ -332,4 +581,114 @@ test "a bus that hangs up ends it quietly: fd -1, polls do nothing" {
     try testing.expect(p.desktop.gone);
     try testing.expectEqual(-1, p.desktop.fd());
     try testing.expect(!try p.desktop.poll(&s));
+}
+
+const handle_a = "/org/freedesktop/portal/desktop/request/1_42/a";
+const handle_b = "/org/freedesktop/portal/desktop/request/1_42/b";
+
+test "a link goes to OpenURI; the Response on its Request says it opened" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    const id = try p.desktop.openUri("https://example.org/?q=1");
+    try p.takeRequestMatch(); // before the call, so no Response is missed
+    var m = try p.takeOpen("OpenURI");
+    defer m.deinit(testing.allocator);
+    try testing.expectEqualStrings("ssa{sv}", m.message.header.fields.signature);
+    var r = m.message.reader();
+    _ = try r.string();
+    try testing.expectEqualStrings("https://example.org/?q=1", try r.string());
+    var options = try r.array();
+    try testing.expect(options.peek() == null);
+    try p.expectOpened(&.{}); // nothing answered yet
+    try p.answerOpen(m.message, handle_a);
+    try p.expectOpened(&.{});
+    try p.respond(handle_a, 0);
+    try p.expectOpened(&.{.{ .id = id, .result = .opened }});
+    try testing.expectEqual(0, p.desktop.opens.items.len);
+}
+
+test "cancelled, failed, an error reply: each open hears its own" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    const a = try p.desktop.openUri("mailto:someone@example.org");
+    try p.takeRequestMatch();
+    var ma = try p.takeOpen("OpenURI");
+    defer ma.deinit(testing.allocator);
+    const b = try p.desktop.openUri("http://example.org");
+    var mb = try p.takeOpen("OpenURI"); // one AddMatch for all opens
+    defer mb.deinit(testing.allocator);
+    const c = try p.desktop.openUri("https://example.org");
+    var mc = try p.takeOpen("OpenURI");
+    defer mc.deinit(testing.allocator);
+    try testing.expect(a != b and b != c and a != 0);
+    try p.answerOpen(ma.message, handle_a);
+    try p.answerOpen(mb.message, handle_b);
+    try p.bus.replyError(mc.message, "org.freedesktop.DBus.Error.UnknownMethod", "no OpenURI");
+    try p.expectOpened(&.{.{ .id = c, .result = .failed }});
+    try p.respond(handle_b, 1);
+    try p.respond("/org/freedesktop/portal/desktop/request/1_42/other", 0); // not ours
+    try p.respond(handle_a, 2);
+    try p.expectOpened(&.{ .{ .id = b, .result = .cancelled }, .{ .id = a, .result = .failed } });
+}
+
+test "a link with another scheme is refused and nothing is sent" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try testing.expectError(error.UnsafeUri, p.desktop.openUri("javascript:alert(1)"));
+    try testing.expectError(error.CantOpenFile, p.desktop.openFile("/nonexistent/zui-test"));
+    _ = try p.desktop.openUri("https://example.org");
+    try p.takeRequestMatch();
+    var m = try p.takeOpen("OpenURI"); // the first thing sent
+    m.deinit(testing.allocator);
+}
+
+test "a file goes to OpenFile as an fd, a folder to OpenDirectory; file: links are files" {
+    var p: Pair = try .initFds(true);
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    const cases = [_]struct { member: []const u8, path: []const u8 }{
+        .{ .member = "OpenFile", .path = "/dev/null" },
+        .{ .member = "OpenFile", .path = "/dev/null" },
+        .{ .member = "OpenDirectory", .path = "/dev/null" },
+    };
+    for (cases, 0..) |case, i| {
+        const id = switch (i) {
+            0 => try p.desktop.openFile(case.path),
+            1 => try p.desktop.openUri("file:///dev/n%75ll"),
+            else => try p.desktop.openDirectory(case.path),
+        };
+        if (i == 0) try p.takeRequestMatch();
+        var m = try p.takeOpen(case.member);
+        defer m.deinit(testing.allocator);
+        try testing.expectEqualStrings("sha{sv}", m.message.header.fields.signature);
+        var r = m.message.reader();
+        _ = try r.string();
+        const got = m.takeFd(try r.unixFd()) orelse return error.TestNoFd;
+        defer _ = linux.close(got);
+        var proc: [32]u8 = undefined;
+        var link: [64]u8 = undefined;
+        const n = linux.readlink(try std.fmt.bufPrintSentinel(&proc, "/proc/self/fd/{d}", .{got}, 0), &link, link.len);
+        try testing.expectEqualStrings(case.path, link[0..n]);
+        try p.answerOpen(m.message, handle_a);
+        try p.respond(handle_a, 0);
+        try p.expectOpened(&.{.{ .id = id, .result = .opened }});
+    }
+}
+
+test "the bus gone with opens on their way: they failed, and no more are sent" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    const id = try p.desktop.openUri("https://example.org");
+    p.bus.deinit();
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqualSlices(open_uri.Opened, &.{.{ .id = id, .result = .failed }}, p.desktop.opened.items);
+    try testing.expectError(error.NoPortal, p.desktop.openUri("https://example.org"));
 }

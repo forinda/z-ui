@@ -43,11 +43,20 @@ const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.z
 /// The desktop portals' connection on Linux (platform/portal/Desktop.zig).
 /// Elsewhere a stand-in: no portals there.
 const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Desktop.zig") else struct {
+    opened: std.ArrayList(Opened) = .empty,
     pub fn deinit(_: *@This()) void {}
+    pub fn openUri(_: *@This(), _: []const u8) open_uri.Error!u32 {
+        return error.NoPortal;
+    }
+    pub const openFile = openUri;
+    pub const openDirectory = openUri;
 };
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
 pub const System = @import("../platform/portal/settings.zig").System;
+const open_uri = @import("../platform/portal/open_uri.zig");
+/// How an open went (`Frame.opened`).
+pub const Opened = open_uri.Opened;
 const Waker = @import("wake.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
@@ -249,6 +258,11 @@ pub const Frame = struct {
     window_request: ?platform_frame.Request = null,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
+    /// Opens (`openUri`, `openFile`, `openDirectory`) the portal answered
+    /// since the last frame, oldest first.
+    opened: []const Opened = &.{},
+    /// The desktop portals, when `Ui.connectDesktop` reached them.
+    desktop: ?*Desktop = null,
     /// Where the pointer is (pixels), or null when it isn't over the
     /// window, after this frame's events.
     pointer: ?Event.Point = null,
@@ -338,6 +352,35 @@ pub const Frame = struct {
     pub fn paste(f: *Frame) error{OutOfMemory}!?[]const u8 {
         const c = f.clipboard orelse return null;
         return c.read(c.window, f.arena);
+    }
+
+    /// Opens `uri` in the app the user picked for it (a browser, a mail
+    /// app; a `file:` URI as `openFile`) through the desktop's OpenURI
+    /// portal. Returns at once with the open's id; how it went (opened,
+    /// cancelled, failed) comes in a later frame's `opened`. Only
+    /// `http`, `https`, `mailto` and `file` links open (`UnsafeUri`
+    /// otherwise: `open_uri.check` says why); `NoPortal` without
+    /// `Ui.connectDesktop` or off Linux.
+    pub fn openUri(f: *Frame, uri: []const u8) open_uri.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.openUri(uri);
+    }
+
+    /// Opens the file at `path` in the app the user picked for its type;
+    /// as `openUri`. `CantOpenFile` when it can't be opened here.
+    pub fn openFile(f: *Frame, path: []const u8) open_uri.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.openFile(path);
+    }
+
+    /// Shows the folder holding `path` in the file manager, `path`
+    /// selected ("show in folder"); as `openFile`.
+    pub fn openDirectory(f: *Frame, path: []const u8) open_uri.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.openDirectory(path);
     }
 
     /// The ID of the widget created at `src` (pass `@src()`) with `key`
@@ -826,11 +869,15 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             dirty = true;
             built_hidden = false;
         };
-        // The desktop's settings changed: the theme follows.
-        if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (try d.poll(&ui.system)) {
-            ui.followSystem();
-            dirty = true;
-            built_hidden = false;
+        // The desktop's settings changed (the theme follows), or a portal
+        // answered an open (the next frame hears it).
+        if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
+            const changed = try d.poll(&ui.system);
+            if (changed) ui.followSystem();
+            if (changed or d.opened.items.len > 0) {
+                dirty = true;
+                built_hidden = false;
+            }
         };
         // Screen readers ask about the frame shown, whose tree this is.
         a11y_busy = false; // the app may have taken the bridge away
@@ -1186,6 +1233,12 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // rest wait for the next frame, so each drop has its own drag.
     const n = if (ui.hold_events) 0 else takes(&ui.pending);
     const events = try arena.alloc(Event, n);
+    // Answered opens go with the events: to the frame that sees input.
+    var opened: []const Opened = &.{};
+    if (ui.desktop) |*d| if (!ui.hold_events) {
+        opened = try arena.dupe(Opened, d.opened.items);
+        d.opened.clearRetainingCapacity();
+    };
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;
     if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
@@ -1238,6 +1291,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .content = .{ .x = 0, .y = 0, .w = width, .h = height },
         .time_ms = ui.clock_ms,
         .events = events,
+        .opened = opened,
+        .desktop = if (ui.desktop) |*d| d else null,
         .pointer = ui.pointer,
         .pointer_before = before,
         .scale_before = scale_before,
@@ -1996,6 +2051,78 @@ test "the theme follows the desktop: a SettingChanged on the bus, and the next f
     app.frames = 0;
     try ui.run(std.testing.io, &win, &app, App.build);
     try testing.expectEqual(.light, app.schemes[0]);
+}
+
+test "a link opened from a frame: the portal's answer wakes the loop and the next frame hears it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    // AddMatch and ReadAll: no settings portal here.
+    for (0..2) |_| {
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+
+    const App = struct {
+        bus: *Connection,
+        frames: usize = 0,
+        id: u32 = 0,
+        heard: [4][]const Opened = undefined,
+        refused: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.heard[app.frames] = try f.arena.dupe(Opened, f.opened);
+            app.frames += 1;
+            if (app.frames != 1) return;
+            app.refused = f.openUri("javascript:alert(1)") == error.UnsafeUri;
+            app.id = try f.openUri("https://example.org");
+            // The portal: AddMatch, then OpenURI answered with its
+            // Request; the user picks a browser.
+            var add = try test_bus.waitMessage(app.bus);
+            add.deinit(testing.allocator);
+            var call = try test_bus.waitMessage(app.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("OpenURI", call.message.header.fields.member.?);
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.objectPath("/org/freedesktop/portal/desktop/request/1_1/t");
+            try app.bus.reply(call.message, .{ .signature = "o", .bytes = body.items });
+            body.clearRetainingCapacity();
+            w = .init(testing.allocator, &body);
+            try w.uint32(0);
+            try w.endArray(try w.beginArray('{'));
+            try app.bus.signal("/org/freedesktop/portal/desktop/request/1_1/t", "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.refused);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(0, app.heard[0].len);
+    try testing.expectEqualSlices(Opened, &.{.{ .id = app.id, .result = .opened }}, app.heard[1]);
+}
+
+test "without a desktop, opening says there's no portal" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.NoPortal, f.openUri("https://example.org"));
+    try testing.expectError(error.NoPortal, f.openFile("/dev/null"));
+    try testing.expectError(error.NoPortal, f.openDirectory("/dev/null"));
+    try testing.expectEqual(0, f.opened.len);
 }
 
 /// Sends the Settings portal's `SettingChanged` for color-scheme.
