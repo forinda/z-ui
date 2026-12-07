@@ -426,6 +426,10 @@ fn rebuild(f: *File) Error!void {
             if (!gop.found_existing) gop.value_ptr.* = .{ .packed_obj = .{ .stream = num, .index = @intCast(idx) } };
         }
     }
+    // What was read before the packed objects were known may have missed
+    // a /Length among them (cut short at a stray "endstream", or broken):
+    // read again from the full index. The object streams themselves stay.
+    f.cache.clearRetainingCapacity();
     // The trailer: the last "trailer" dictionary with a Root.
     from = 0;
     while (std.mem.indexOfPos(u8, b, from, "trailer")) |at| {
@@ -707,4 +711,18 @@ test "review of #369: a stream is held to the caller's limit, filtered or not; a
     const hex = (try f.get(.{ .num = 3, .gen = 0 })).stream;
     try testing.expectError(error.TooLarge, f.decode(f.a, hex, 1 << 20));
     try testing.expect(f.kept_left < 2); // what it decoded before stopping is charged
+}
+
+test "review of #369: a rebuilt xref drops streams read before their packed /Length was found" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Ten streams whose data holds "endstream", each with its length in
+    // an object stream (objects 13 to 22).
+    var objs: std.ArrayList([]const u8) = .empty;
+    try objs.appendSlice(a, &.{ "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>" });
+    for (0..10) |k| try objs.append(a, try std.fmt.allocPrint(a, "<< /Length {d} 0 R >>\nstream\nAB\nendstream\nCD\nendstream", .{13 + k}));
+    for (0..10) |_| try objs.append(a, "15");
+    var f = try testFile(&arena, .{ .objects = objs.items, .xref_stream = true, .object_stream = true, .broken_xref = true });
+    for (3..13) |num| try testing.expectEqualStrings("AB\nendstream\nCD", (try f.get(.{ .num = @intCast(num), .gen = 0 })).stream.data);
 }
