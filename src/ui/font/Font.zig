@@ -60,6 +60,8 @@ pub const Tables = struct {
     gdef: ?[]const u8 = null,
     /// Family and style names; read with `names.zig`.
     name: ?[]const u8 = null,
+    /// The whole cmap, for subtables other than the Unicode one.
+    cmap: ?[]const u8 = null,
 };
 
 /// The chosen Unicode cmap subtable, already validated to fit its table.
@@ -171,6 +173,7 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
             .loca = findTable(data, dir, "loca"),
             .cff = findTable(data, dir, "CFF "),
             .cff2 = findTable(data, dir, "CFF2"),
+            .cmap = findTable(data, dir, "cmap"),
             .kern = findTable(data, dir, "kern"),
             .gpos = findTable(data, dir, "GPOS"),
             .gsub = findTable(data, dir, "GSUB"),
@@ -199,6 +202,52 @@ pub fn glyphIndex(f: *const Font, cp: u21) u16 {
         .format12 => |t| format12Lookup(t, cp),
     };
     return if (g < f.num_glyphs) @intCast(g) else 0;
+}
+
+/// Glyph for a byte code through the font's symbol cmap subtable (3,0),
+/// as the code or 0xF000 + code, else its Macintosh one (1,0); 0 when
+/// neither has it. PDF's symbolic TrueType fonts are read this way.
+pub fn symbolGlyph(f: *const Font, code: u8) u16 {
+    const cmap = f.tables.cmap orelse return 0;
+    for ([_][2]u16{ .{ 3, 0 }, .{ 1, 0 } }) |want| {
+        const sub = subtable(cmap, want) orelse continue;
+        const codes: []const u21 = if (want[0] == 3) &.{ 0xf000 + @as(u21, code), code } else &.{code};
+        for (codes) |cp| {
+            const g: u32 = switch (be(u16, sub, 0) orelse continue) {
+                0 => if (be(u16, sub, 2)) |len| if (len >= 262 and len <= sub.len and cp < 256) sub[6 + cp] else 0 else 0,
+                4 => if (validFormat4(sub)) |t| format4Lookup(t, cp) else 0,
+                6 => format6: {
+                    const first = be(u16, sub, 6) orelse break :format6 0;
+                    const count = be(u16, sub, 8) orelse break :format6 0;
+                    if (cp < first or cp - first >= count) break :format6 0;
+                    break :format6 be(u16, sub, 10 + 2 * @as(usize, cp - first)) orelse 0;
+                },
+                else => 0,
+            };
+            if (g != 0 and g < f.num_glyphs) return @intCast(g);
+        }
+    }
+    return 0;
+}
+
+/// The cmap subtable for (platform, encoding), if its record fits.
+fn subtable(cmap: []const u8, id: [2]u16) ?[]const u8 {
+    const n = be(u16, cmap, 2) orelse return null;
+    for (0..n) |i| {
+        const rec = 4 + i * 8;
+        if (be(u16, cmap, rec) != id[0] or be(u16, cmap, rec + 2) != id[1]) continue;
+        const off = be(u32, cmap, rec + 4) orelse return null;
+        return if (off < cmap.len) cmap[off..] else null;
+    }
+    return null;
+}
+
+/// A format 4 subtable cut to its length, if its arrays fit.
+fn validFormat4(sub: []const u8) ?[]const u8 {
+    const len = be(u16, sub, 2) orelse return null;
+    const seg_x2 = be(u16, sub, 6) orelse return null;
+    if (len > sub.len or seg_x2 % 2 != 0 or 16 + 4 * @as(usize, seg_x2) > len) return null;
+    return sub[0..len];
 }
 
 /// Advance width and left side bearing of a glyph, in design units.
@@ -460,11 +509,8 @@ fn pickCmap(cmap: []const u8) Cmap {
         if (!unicode or off >= cmap.len) continue;
         const sub = cmap[off..];
         switch (be(u16, sub, 0) orelse continue) {
-            4 => {
-                const len = be(u16, sub, 2) orelse continue;
-                const seg_x2 = be(u16, sub, 6) orelse continue;
-                if (len > sub.len or seg_x2 % 2 != 0 or 16 + 4 * @as(usize, seg_x2) > len) continue;
-                if (best == .none) best = .{ .format4 = sub[0..len] };
+            4 => if (validFormat4(sub)) |t| {
+                if (best == .none) best = .{ .format4 = t };
             },
             12 => {
                 const len = be(u32, sub, 4) orelse continue;
@@ -555,6 +601,22 @@ const testing = std.testing;
 const test_font = @import("test_font.zig");
 const TestFont = test_font.TestFont;
 const names = @import("names.zig");
+
+test "symbol and Macintosh cmaps give glyphs by byte code" {
+    for ([_][2]u16{ .{ 3, 0 }, .{ 1, 0 } }) |id| {
+        var t: TestFont = .{ .cmap_id = id };
+        defer t.deinit();
+        const data = try t.build(false);
+        const f = try parse(data);
+        try testing.expectEqual(1, f.symbolGlyph('A'));
+        try testing.expectEqual(3, f.symbolGlyph('C'));
+        try testing.expectEqual(0, f.symbolGlyph('D'));
+        try testing.expectEqual(0, f.glyphIndex('A')); // not a Unicode cmap
+    }
+    var t: TestFont = .{};
+    defer t.deinit();
+    try testing.expectEqual(0, (try parse(try t.build(false))).symbolGlyph('A'));
+}
 
 test "parses global metrics" {
     var t: TestFont = .{};
