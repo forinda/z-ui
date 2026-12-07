@@ -29,6 +29,7 @@ const path = @import("path.zig");
 const DrawList = @import("DrawList.zig");
 const Command = DrawList.Command;
 const Font = @import("../font/Font.zig");
+const raster = @import("../font/rasterize.zig");
 
 /// Pixels [x0, x1) × [y0, y1).
 pub const Area = struct {
@@ -304,17 +305,24 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
 }
 
 /// A glyph's box from its outline's bounds (`glyf` header), scaled, plus
-/// a pixel each way for anti-aliasing and the quarter-pixel pen. Without
-/// the font, a box around the pen big enough for any sane glyph.
+/// a pixel each way for anti-aliasing and the quarter-pixel pen. Up and
+/// down it reaches both the unhinted and the hinted outline (the glyph
+/// cache's `hint_max_px` isn't known here): at most a row more than
+/// either. Without the font, a box around the pen big enough for any
+/// sane glyph.
 fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, fonts: []const Font) Area {
     if (font < fonts.len) {
         const f = &fonts[font];
         const box = f.glyphBox(glyph) orelse return .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 }; // no ink
         const k = size / @as(f32, @floatFromInt(f.units_per_em));
+        // Hinted at the size the glyph cache draws: whole 1/64 px.
+        const k_hinted = raster.scaleY(f, @round(size * 64) / 64, true);
+        const y_max: f32 = @floatFromInt(box.y_max);
+        const y_min: f32 = @floatFromInt(box.y_min);
         const x0 = x + @as(f32, @floatFromInt(box.x_min)) * k - 1;
         const x1 = x + @as(f32, @floatFromInt(box.x_max)) * k + 1;
-        const y0 = y - @as(f32, @floatFromInt(box.y_max)) * k - 1;
-        const y1 = y - @as(f32, @floatFromInt(box.y_min)) * k + 1;
+        const y0 = y - @max(y_max * k, y_max * k_hinted) - 1;
+        const y1 = y - @min(y_min * k, y_min * k_hinted) + 1;
         return .around(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
     }
     return .around(.{ .x = x - 4 * size, .y = y - 4 * size, .w = 9 * size, .h = 8 * size });
@@ -622,4 +630,27 @@ test "a group damages its rect; a tracked one is remembered by its hash once its
     testing.allocator.free(segs);
     const r = (try t.next(testing.allocator, &.{}, 0, 100, 80, .{})).?;
     try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 30, .y1 = 30 }, r.bounds().?);
+}
+
+test "a hinted glyph's bounds cover every row it inks" {
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(@import("../font/bundled.zig").mono));
+    const font = &cache.fonts.items[id];
+    // Box drawing: hinting stretches its top a row above the unhinted
+    // box.
+    const g = font.glyphIndex(0x2569);
+    const size: f32 = 11.6;
+    const baseline: f32 = 40;
+    const p = (try cache.get(id, g, size, 0)).?;
+    const area = bounds(.{ .glyph = .{ .font = id, .glyph = g, .size = size, .x = 0, .y = baseline, .color = white } }, cache.fonts.items).?;
+    const top: i32 = @as(i32, @intFromFloat(baseline)) - p.mask.top;
+    for (0..p.mask.height) |row| {
+        const inked = for (p.mask.coverage[row * p.mask.width ..][0..p.mask.width]) |v| {
+            if (v != 0) break true;
+        } else false;
+        const y = top + @as(i32, @intCast(row));
+        if (inked) try testing.expect(y >= area.y0 and y < area.y1);
+    }
 }

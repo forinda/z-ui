@@ -55,7 +55,7 @@ const max_pixels = 4096 * 4096;
 /// owned by the caller.
 pub fn glyph(gpa: std.mem.Allocator, r: *Rasterizer, font: *const Font, id: u16, size_px: f32, subpixel_x: f32, hint: bool) Error!?GlyphBitmap {
     const scale = size_px / @as(f32, @floatFromInt(font.units_per_em));
-    const scale_y = if (hint) if (font.x_height) |xh| hintedScale(xh, scale) else scale else scale;
+    const scale_y = scaleY(font, size_px, hint);
 
     // Pass 1: exact bounds of the outline (control points included, so
     // curves always fit).
@@ -70,6 +70,14 @@ pub fn glyph(gpa: std.mem.Allocator, r: *Rasterizer, font: *const Font, id: u16,
     const coverage = try gpa.alloc(u8, c.width * c.height);
     r.coverage(coverage);
     return .{ .width = c.width, .height = c.height, .left = c.left, .top = c.top, .coverage = coverage };
+}
+
+/// Pixels per font unit up `glyph` draws `font` at: `size_px` per em,
+/// stretched so the x-height lands on a pixel when `hint` is set and the
+/// font has one. Damage bounds use it too, so they reach hinted ink.
+pub fn scaleY(font: *const Font, size_px: f32, hint: bool) f32 {
+    const scale = size_px / @as(f32, @floatFromInt(font.units_per_em));
+    return if (hint) if (font.x_height) |xh| hintedScale(xh, scale) else scale else scale;
 }
 
 /// The vertical scale that puts an x-height of `x_height` font units on

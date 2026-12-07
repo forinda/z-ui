@@ -1510,6 +1510,35 @@ test "a change of glyph settings redraws text whose commands are the same" {
     try testing.expect(!std.mem.eql(u32, plain, w.bitmap().pixels));
 }
 
+test "a hinted glyph taken away leaves nothing behind" {
+    const Headless = @import("../platform/headless/Window.zig");
+    const App = struct {
+        id: u16,
+        glyph: u16,
+        shown: bool,
+        fn build(app: *@This(), f: *Frame) !void {
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
+            // Box drawing, stretched a row above its unhinted box.
+            if (app.shown) try f.add(.{ .glyph = .{ .font = app.id, .glyph = app.glyph, .size = 11.6, .x = 10, .y = 40, .color = Color.hex(0x000000) } });
+        }
+    };
+    var pixels: [2][]u32 = undefined;
+    for (0..2) |k| {
+        var w: Headless = try .open(testing.allocator, 30, 50, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        const mono = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").mono);
+        var app: App = .{ .id = try ui.glyphs.addFont(mono), .glyph = mono.glyphIndex(0x2569), .shown = k == 0 };
+        try ui.run(std.testing.io, &w, &app, App.build);
+        app.shown = false;
+        try ui.run(std.testing.io, &w, &app, App.build);
+        pixels[k] = try testing.allocator.dupe(u32, w.bitmap().pixels);
+    }
+    defer for (pixels) |p| testing.allocator.free(p);
+    try testing.expectEqualSlices(u32, pixels[1], pixels[0]);
+}
+
 test "described widgets get their state from input routing, nested under open nodes" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
