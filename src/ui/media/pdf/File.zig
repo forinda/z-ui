@@ -192,7 +192,7 @@ fn section(f: *File, off_in: u64) Error!Dict {
             }
         }
     }
-    const obj = (try p.indirect(f.lookup())).object;
+    const obj = (try f.indirectAt(&p)).object;
     if (obj != .stream) return error.Malformed;
     const d = obj.stream.dict;
     const w_arr = (try f.resolve(d.get("W") orelse return error.Malformed));
@@ -248,13 +248,15 @@ fn put(f: *File, num: u32, e: Entry) Error!void {
     if (!gop.found_existing) gop.value_ptr.* = e;
 }
 
-fn lookup(f: *File) syntax.Lookup {
-    return .{ .ctx = f, .length = struct {
-        fn length(ctx: *anyopaque, ref: Ref) ?i64 {
-            const file: *File = @ptrCast(@alignCast(ctx));
-            return int(file.get(ref) catch return null);
-        }
-    }.length };
+/// The indirect object at `p`, a stream's length followed if it's a
+/// reference (an object read before the stream's data).
+fn indirectAt(f: *File, p: *syntax.Parser) Error!syntax.Indirect {
+    const h = try p.indirectHead();
+    var len: ?i64 = null;
+    if (h.stream) if (h.object.dict.get("Length")) |l| if (l == .ref) {
+        len = int(try f.get(l.ref));
+    };
+    return p.indirectEnd(h, len);
 }
 
 /// A reference to object `num` at the generation the index has.
@@ -292,7 +294,7 @@ fn readAt(f: *File, off: usize, ref: Ref) Error!Object {
     for ([_]usize{ off, off + f.header }) |at| {
         if (at >= f.bytes.len) continue;
         var p: syntax.Parser = .{ .s = f.bytes, .i = at, .a = f.a };
-        const r = p.indirect(f.lookup()) catch |e| switch (e) {
+        const r = f.indirectAt(&p) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };

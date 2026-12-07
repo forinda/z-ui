@@ -83,11 +83,12 @@ pub const Token = union(enum) {
     other: u8,
 };
 
-/// Looks up an indirect stream length.
-pub const Lookup = struct {
-    ctx: *anyopaque,
-    length: *const fn (ctx: *anyopaque, ref: Ref) ?i64,
-};
+/// An indirect object's number and generation, and the object.
+pub const Indirect = struct { ref: Ref, object: Object };
+
+/// What `Parser.indirectHead` read: the object, and whether a stream's
+/// data follows.
+pub const Head = struct { ref: Ref, object: Object, stream: bool };
 
 /// Reads tokens and objects from `s`, allocating with `a` (an arena:
 /// nothing is freed one by one).
@@ -345,38 +346,53 @@ pub const Parser = struct {
         }
     }
 
-    /// An indirect object at the parser's place: `N G obj ... endobj`,
-    /// with its stream if it has one. `lookup` finds a length given as a
-    /// reference; without it (or when the length is wrong) the data runs
-    /// to `endstream`.
-    pub fn indirect(p: *Parser, lookup: ?Lookup) Error!struct { ref: Ref, object: Object } {
+    /// An indirect object's start: `N G obj`, the object, and either
+    /// `endobj` or, after a dictionary, `stream` (`Head.stream`: finish
+    /// it with `indirectEnd`, once its length is known).
+    pub fn indirectHead(p: *Parser) Error!Head {
         const n = try p.token();
         const g = try p.token();
         const k = try p.token();
         if (n != .integer or g != .integer or k != .keyword or !std.mem.eql(u8, k.keyword, "obj")) return error.Malformed;
         if (n.integer < 0 or n.integer > std.math.maxInt(u32) or g.integer < 0 or g.integer > std.math.maxInt(u16)) return error.Malformed;
         const ref: Ref = .{ .num = @intCast(n.integer), .gen = @intCast(g.integer) };
-        var o = try p.object();
-        var t = try p.token();
-        if (o == .dict and t == .keyword and std.mem.eql(u8, t.keyword, "stream")) {
-            const d = o.dict;
-            o = .{ .stream = .{ .dict = d, .data = try p.streamData(d, lookup) } };
-            t = try p.token();
-        }
+        const o = try p.object();
+        const t = try p.token();
+        if (o == .dict and t == .keyword and std.mem.eql(u8, t.keyword, "stream")) return .{ .ref = ref, .object = o, .stream = true };
         if (t != .keyword or !std.mem.eql(u8, t.keyword, "endobj")) return error.Malformed;
-        return .{ .ref = ref, .object = o };
+        return .{ .ref = ref, .object = o, .stream = false };
     }
 
-    fn streamData(p: *Parser, d: Dict, lookup: ?Lookup) Error![]const u8 {
+    /// Finishes the object `h` starts: a stream's data, then `endobj`.
+    /// `ref_length`: its /Length when that's a reference, resolved by
+    /// the caller; without it (or when the length is wrong) the data runs
+    /// to `endstream`.
+    pub fn indirectEnd(p: *Parser, h: Head, ref_length: ?i64) Error!Indirect {
+        if (!h.stream) return .{ .ref = h.ref, .object = h.object };
+        const d = h.object.dict;
+        const len: ?i64 = if (d.get("Length")) |l| switch (l) {
+            .integer => |v| v,
+            .ref => ref_length,
+            else => null,
+        } else null;
+        const o: Object = .{ .stream = .{ .dict = d, .data = try p.streamData(len) } };
+        const t = try p.token();
+        if (t != .keyword or !std.mem.eql(u8, t.keyword, "endobj")) return error.Malformed;
+        return .{ .ref = h.ref, .object = o };
+    }
+
+    /// An indirect object at the parser's place: `N G obj ... endobj`,
+    /// with its stream if it has one (a length given as a reference not
+    /// followed: the data runs to `endstream`).
+    pub fn indirect(p: *Parser) Error!Indirect {
+        return p.indirectEnd(try p.indirectHead(), null);
+    }
+
+    fn streamData(p: *Parser, len: ?i64) Error![]const u8 {
         // The data starts after the end of line that follows `stream`.
         if (p.i < p.s.len and p.s[p.i] == '\r') p.i += 1;
         if (p.i < p.s.len and p.s[p.i] == '\n') p.i += 1;
         const start = p.i;
-        const len: ?i64 = if (d.get("Length")) |l| switch (l) {
-            .integer => |v| v,
-            .ref => |r| if (lookup) |lk| lk.length(lk.ctx, r) else null,
-            else => null,
-        } else null;
         if (len) |l| if (l >= 0 and l <= p.s.len - start) {
             var e = start + @as(usize, @intCast(l));
             while (e < p.s.len and isSpace(p.s[e])) e += 1;
@@ -436,16 +452,16 @@ test "an indirect object with a stream: its length direct, or found by endstream
     defer arena.deinit();
     const a = arena.allocator();
     var p: Parser = .{ .s = "7 0 obj\n<< /Length 5 >>\nstream\r\nhello\nendstream\nendobj", .a = a };
-    const o = try p.indirect(null);
+    const o = try p.indirect();
     try testing.expectEqual(Ref{ .num = 7, .gen = 0 }, o.ref);
     try testing.expectEqualStrings("hello", o.object.stream.data);
     // A wrong or indirect length (with no way to look it up): to endstream.
     p = .{ .s = "8 0 obj << /Length 99 0 R >> stream\nabc\r\nendstream endobj", .a = a };
-    try testing.expectEqualStrings("abc", (try p.indirect(null)).object.stream.data);
+    try testing.expectEqualStrings("abc", (try p.indirect()).object.stream.data);
     p = .{ .s = "9 0 obj << /Length 2 >> stream\nabcdef\nendstream endobj", .a = a };
-    try testing.expectEqualStrings("abcdef", (try p.indirect(null)).object.stream.data);
+    try testing.expectEqualStrings("abcdef", (try p.indirect()).object.stream.data);
     p = .{ .s = "10 0 obj 42 endobj", .a = a };
-    try testing.expectEqual(42, (try p.indirect(null)).object.integer);
+    try testing.expectEqual(42, (try p.indirect()).object.integer);
 }
 
 test "malformed input is an error; nesting is capped" {
@@ -454,7 +470,7 @@ test "malformed input is an error; nesting is capped" {
     const a = arena.allocator();
     for ([_][]const u8{ "[1 2", "<< /A >>", "<< 1 2 >>", "(unclosed", "<4G>", ">>", "]", "<< /A 1", "1 0 obj (x) " }) |s| {
         var p: Parser = .{ .s = s, .a = a };
-        const r = if (std.mem.indexOf(u8, s, "obj") != null) (if (p.indirect(null)) |_| {} else |e| e) else (if (p.object()) |_| {} else |e| e);
+        const r = if (std.mem.indexOf(u8, s, "obj") != null) (if (p.indirect()) |_| {} else |e| e) else (if (p.object()) |_| {} else |e| e);
         r catch |e| {
             try testing.expect(e == error.Malformed or e == error.End);
             continue;
@@ -487,7 +503,7 @@ test "every prefix and thousands of mutations: an object or an error" {
             break :blk &work;
         };
         var p: Parser = .{ .s = bytes, .a = arena.allocator() };
-        _ = p.indirect(null) catch {};
+        _ = p.indirect() catch {};
         p = .{ .s = bytes, .a = arena.allocator() };
         while (p.object()) |_| {} else |_| {}
     }
