@@ -21,12 +21,18 @@
 //!
 //! Fds travel as SCM_RIGHTS ancillary data with the first byte of the
 //! message that carries them, which counts them in its `unix_fds` header
-//! field. Linux never merges a read across a write that carried fds, so
-//! each fd we read is tied to where in the stream it came, and a message
-//! takes exactly the fds that came within its bytes. Anything else (bytes
-//! that aren't a message, a message over the cap, a count of fds that
-//! doesn't match) means the stream can't be trusted any more: we hang up,
-//! as GDBus and sd-bus do, and say `Disconnected`.
+//! field. A read doesn't tell us which bytes they came with: Linux stops
+//! a read after the first write that carried fds, but glues the writes
+//! before it on, so one read can return the end of a message without fds,
+//! the next message, and that one's fds. So fds go in a queue, oldest
+//! first, and each message takes as many as it counts, as libdbus does;
+//! only fewer than that, by the end of its bytes, is a fault. The cost: a
+//! peer can send fds early, with a message that counts none, and a later
+//! message takes them (on a bus the daemon checks the counts; the queue
+//! holds at most `max_queued_fds`). Anything else (bytes that aren't a
+//! message, a message over the cap, fds that didn't come) means the
+//! stream can't be trusted any more: we hang up, as GDBus and sd-bus do,
+//! and say `Disconnected`.
 //!
 //! Exported objects are plain code: the app reads method calls from
 //! `next`, answers with `reply` or `replyError`, and hands whatever it
@@ -67,7 +73,8 @@ in: std.ArrayList(u8) = .empty,
 in_start: usize = 0,
 /// Where in the stream `in.items[0]` came: bytes dropped before it.
 in_base: u64 = 0,
-/// Received fds not yet taken by a message, oldest first.
+/// Received fds not yet taken by a message, oldest first, each with where
+/// in the stream the read that brought it began.
 fds_in: std.ArrayList(InFd) = .empty,
 /// Encoded messages not yet sent.
 out: std.ArrayList(u8) = .empty,
@@ -578,11 +585,11 @@ fn nextFromStream(c: *Connection) Error!?Received {
         errdefer c.gpa.free(bytes);
         const message = wire.decode(bytes) catch return c.broken("a malformed message");
 
-        // The fds that came within this message's bytes are its own.
+        // The oldest fds queued, as many as it counts, came by its end.
         const end = c.in_base + c.in_start + len;
-        var count: usize = 0;
-        while (count < c.fds_in.items.len and c.fds_in.items[count].at < end) count += 1;
-        if (count != message.header.fields.unix_fds orelse 0) return c.broken("a message whose fds didn't come with it");
+        const count: usize = message.header.fields.unix_fds orelse 0;
+        if (count > c.fds_in.items.len or (count > 0 and c.fds_in.items[count - 1].at >= end))
+            return c.broken("a message whose fds didn't come with it");
         const fds = try c.gpa.alloc(linux.fd_t, count);
         for (fds, c.fds_in.items[0..count]) |*fd, in| fd.* = in.fd;
         const rest = c.fds_in.items[count..];
@@ -805,6 +812,8 @@ const Fake = struct {
     script: *const fn (*Fake, *Connection) anyerror!void = waitForHangUp,
     /// Set by a test to let a script go on (`waitForGo`).
     go: std.atomic.Value(bool) = .init(false),
+    /// Set by a script once it has sent what the test waits for (`waitForDone`).
+    done: std.atomic.Value(bool) = .init(false),
     client_fd: linux.fd_t = -1,
     server_fd: linux.fd_t = -1,
     thread: std.Thread = undefined,
@@ -875,6 +884,10 @@ const Fake = struct {
 
     fn waitForGo(f: *Fake) void {
         while (!f.go.load(.acquire)) std.Thread.yield() catch {};
+    }
+
+    fn waitForDone(f: *Fake) void {
+        while (!f.done.load(.acquire)) std.Thread.yield() catch {};
     }
 };
 
@@ -1270,6 +1283,48 @@ test "a write the socket won't take is queued and flushed" {
     try testing.expectEqual(serial, m.message.header.fields.reply_serial.?);
     var r = m.message.reader();
     try testing.expectEqual(n, try r.uint32());
+}
+
+/// Waits for the test's go, then sends a signal without fds and one with
+/// a pipe holding "fd", so the client reads both at once.
+fn plainThenFdScript(f: *Fake, bus: *Connection) !void {
+    f.waitForGo();
+    try bus.signal("/a", "org.example.A", "Plain", .{});
+    var pipe: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.TestPipe;
+    defer closeFd(pipe[0]);
+    try writeAll(pipe[1], "fd");
+    closeFd(pipe[1]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(bus.gpa);
+    var w: wire.Writer = .init(bus.gpa, &out);
+    try w.unixFd(0);
+    try bus.signal("/a", "org.example.A", "WithFd", .{ .signature = "h", .bytes = out.items, .fds = &.{pipe[0]} });
+    f.done.store(true, .release);
+    try waitForHangUp(undefined, bus);
+}
+
+test "review of #477: a message without fds then one with fds, read in one go" {
+    var f: Fake = .{ .script = plainThenFdScript };
+    try f.start();
+    defer f.join();
+    var c = try f.open();
+    defer c.deinit();
+    f.go.store(true, .release);
+    f.waitForDone();
+    var a = try nextWait(&c);
+    defer a.deinit(testing.allocator);
+    try testing.expectEqualStrings("Plain", a.message.header.fields.member.?);
+    try testing.expectEqual(0, a.fds.len);
+    var b = try nextWait(&c);
+    defer b.deinit(testing.allocator);
+    try testing.expectEqualStrings("WithFd", b.message.header.fields.member.?);
+    try testing.expectEqual(1, b.fds.len);
+    var r = b.message.reader();
+    const fd = b.takeFd(try r.unixFd()).?;
+    defer closeFd(fd);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("fd", try readAll(fd, &buf));
 }
 
 fn garbageScript(_: *Fake, bus: *Connection) !void {
