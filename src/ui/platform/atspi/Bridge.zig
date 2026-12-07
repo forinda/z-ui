@@ -2677,3 +2677,49 @@ test "events: another role at a path is another object: removed and added" {
         \\
     );
 }
+
+test "review of #480: a node with an id moving between groups is removed from one, added to the other" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const before = [_]semantics.Node{
+        mk(0xa, .group, "A", .{}, null, 0),
+        mk(0xc, .button, "C", .{}, 0, 1),
+        mk(0xb, .group, "B", .{}, null, 0),
+        mk(0xd, .label, "L", .{}, 2, 1),
+    };
+    const after = [_]semantics.Node{
+        mk(0xa, .group, "A", .{}, null, 0),
+        mk(0xb, .group, "B", .{}, null, 0),
+        mk(0xd, .label, "L", .{}, 1, 1),
+        mk(0xc, .button, "C", .{}, 1, 1),
+    };
+    try h.expectFrame(.{ .nodes = &before }, "");
+    try h.expectFrame(.{ .nodes = &after },
+        \\000000000000000a Object.ChildrenChanged remove 0 @000000000000000c
+        \\000000000000000b Object.ChildrenChanged add 1 @000000000000000c
+        \\
+    );
+    try h.expectFrame(.{ .nodes = &after }, "");
+}
+
+test "review of #480: siblings with ids reordering are moved; the same order again sends nothing" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = [_]semantics.Node{
+        mk(0x1, .list, "files", .{}, null, 0),
+        mk(0x11, .list_item, "a", .{}, 0, 1),
+        mk(0x12, .list_item, "b", .{}, 0, 1),
+        mk(0x13, .list_item, "c", .{}, 0, 1),
+    };
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    // a b c → b c a: a goes to the end.
+    const was = nodes;
+    nodes[1..4].* = .{ was[2], was[3], was[1] };
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\0000000000000001 Object.ChildrenChanged remove 0 @0000000000000011
+        \\0000000000000001 Object.ChildrenChanged add 2 @0000000000000011
+        \\
+    );
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+}

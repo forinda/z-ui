@@ -26,7 +26,9 @@
 //!   or `accessible-value` with the new text;
 //! - `Object:ChildrenChanged` `remove` or `add` on the parent, detail1 the
 //!   child's index, the child as `(so)`: once for a subtree that comes or
-//!   goes, at its top (clients read what's below it);
+//!   goes, at its top (clients read what's below it); a node with an id
+//!   that moves, to another parent or out of order among its siblings,
+//!   is removed where it was and added where it is (`markMoves`);
 //! - `Window:Activate` and `Deactivate` (with `StateChanged` `active`) on
 //!   the window as it gets and loses the keyboard focus: Orca listens to
 //!   an application's events only while one of its windows is active.
@@ -115,11 +117,12 @@ pub const Tracker = struct {
             e.match = o;
             old.entries.items[o].match = @intCast(i);
         }
+        markMoves(old, new);
 
         var c: Changes = .{ .gpa = gpa, .out = out, .start = out.items.len, .old = old, .new = new };
         // Subtrees gone, at their tops: under a parent still there.
         for (old.entries.items, 0..) |o, i| {
-            if (o.match != none) continue;
+            if (o.match != none and !new.entries.items[o.match].moved) continue;
             const parent_new = if (o.parent == none) none else old.entries.items[o.parent].match;
             if (o.parent != none and parent_new == none) continue;
             try c.children(parent_new, .{
@@ -132,7 +135,7 @@ pub const Tracker = struct {
         }
         // Subtrees come, at their tops: under a parent there before.
         for (new.entries.items, 0..) |e, i| {
-            if (e.match != none) continue;
+            if (e.match != none and !e.moved) continue;
             if (e.parent != none and new.entries.items[e.parent].match == none) continue;
             try c.children(e.parent, .{
                 .kind = .children,
@@ -201,6 +204,12 @@ const Entry = struct {
     match: u32 = none,
     /// Its children changed this frame (for `Changes.perParent`).
     changed: bool = false,
+    /// On both, but under another parent or out of order among its
+    /// siblings: removed from where it was and added where it is.
+    moved: bool = false,
+    /// While moves are found: the index under its old parent of the last
+    /// child of this one that kept its place; `none` before the first.
+    last_kept: u32 = none,
 };
 
 /// Per node, while a snapshot is built.
@@ -224,6 +233,8 @@ const Snapshot = struct {
     window_kids: u32 = 0,
     window_first: u32 = none,
     window_changed: bool = false,
+    /// `Entry.last_kept`, for the window's children.
+    window_last_kept: u32 = none,
     active: bool = false,
 
     fn deinit(s: *Snapshot, gpa: std.mem.Allocator) void {
@@ -307,6 +318,32 @@ const Snapshot = struct {
         }
     }
 };
+
+/// Marks the nodes on both snapshots that moved: under another parent,
+/// or out of order among the children that stayed with theirs. A
+/// parent's children that keep their place keep their order, so once
+/// the moved ones are removed, adding them in order at their new index
+/// gives libatspi's cached children the new order (its `add` inserts at
+/// the index; atspi-event-listener.c, `cache_process_children_changed`).
+// ponytail: greedy, the first child of a parent stays: moving the last
+// to the front moves all the others. The longest increasing run of old
+// indexes would move the fewest, if reorders send too many events.
+fn markMoves(old: *const Snapshot, new: *Snapshot) void {
+    for (new.entries.items) |*e| {
+        if (e.match == none) continue;
+        const o = old.entries.items[e.match];
+        const same_parent = if (o.parent == none)
+            e.parent == none
+        else
+            old.entries.items[o.parent].match != none and old.entries.items[o.parent].match == e.parent;
+        // Entries come in tree order: a parent before its children, and
+        // its children in order, so `last` is the last one kept so far.
+        const last = if (e.parent == none) &new.window_last_kept else &new.entries.items[e.parent].last_kept;
+        if (!same_parent or (last.* != none and o.index < last.*)) {
+            e.moved = true;
+        } else last.* = o.index;
+    }
+}
 
 fn bump(n: *u32) u32 {
     defer n.* +|= 1;
