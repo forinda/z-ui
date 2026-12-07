@@ -30,8 +30,10 @@ pub const Code = struct { value: u32, len: u8 };
 const Space = struct { len: u8, lo: [4]u8, hi: [4]u8 };
 
 /// Codes `lo` to `hi` of `len` bytes: CIDs from `base`, or text from
-/// `pool[base..][0..n]` with its last character counting up.
-const Range = struct { len: u8, lo: u32, hi: u32, base: u32, n: u8 = 0 };
+/// `pool[base..][0..n]` with its last character counting up, both
+/// counted from `from` (the entry's first code: a later entry may have
+/// cut off its start).
+const Range = struct { len: u8, lo: u32, hi: u32, base: u32, n: u8 = 0, from: u32 = 0 };
 
 /// A parsed CMap. Owns its memory: `deinit` with the parse allocator.
 pub const CMap = struct {
@@ -79,7 +81,7 @@ pub const CMap = struct {
     /// The CID code `code` (of `len` bytes) maps to.
     pub fn cid(cm: *const CMap, code: u32, len: u8) ?u32 {
         const r = find(cm.cids.items, code, len) orelse return null;
-        return r.base +% (code - r.lo);
+        return r.base +% (code - r.from);
     }
 
     /// The text code `code` (of `len` bytes) maps to, in `out`; empty if
@@ -89,7 +91,7 @@ pub const CMap = struct {
         const t = cm.pool.items[r.base..][0..r.n];
         @memcpy(out[0..t.len], t);
         if (t.len > 0) {
-            const last = @as(u64, t[t.len - 1]) + (code - r.lo);
+            const last = @as(u64, t[t.len - 1]) + (code - r.from);
             out[t.len - 1] = if (last <= 0x10ffff and (last < 0xd800 or last > 0xdfff)) @intCast(last) else 0xfffd;
         }
         return out[0..t.len];
@@ -112,6 +114,78 @@ pub const CMap = struct {
 
 fn lessThan(_: void, x: Range, y: Range) bool {
     return x.len < y.len or (x.len == y.len and x.lo < y.lo);
+}
+
+/// A range's codes as one key space: its length, then its code.
+fn keyOf(len: u8, code: u32) u64 {
+    return @as(u64, len) << 32 | code;
+}
+
+/// `rs` (in the order the CMap gave them) sorted and apart: where
+/// mappings overlap, the later one wins for the codes it covers and the
+/// earlier keeps the rest (Adobe TN 5014). A sweep over the ranges'
+/// edges with the latest range covering each piece on top of a heap.
+fn disjoint(a: std.mem.Allocator, rs: *std.ArrayList(Range)) error{OutOfMemory}!void {
+    for (rs.items) |*r| r.from = r.lo;
+    const order = try a.alloc(u32, rs.items.len);
+    defer a.free(order);
+    for (order, 0..) |*o, i| o.* = @intCast(i);
+    const By = struct {
+        rs: []const Range,
+        fn lo(c: @This(), x: u32, y: u32) bool {
+            return lessThan({}, c.rs[x], c.rs[y]);
+        }
+        fn latest(_: void, x: u32, y: u32) std.math.Order {
+            return std.math.order(y, x);
+        }
+    };
+    std.sort.pdq(u32, order, By{ .rs = rs.items }, By.lo);
+    // Apart already (every real CMap): sorted, done.
+    var apart = true;
+    for (1..@max(order.len, 1)) |k| {
+        const x = rs.items[order[k - 1]];
+        const y = rs.items[order[k]];
+        if (keyOf(y.len, y.lo) <= keyOf(x.len, x.hi)) apart = false;
+    }
+    if (apart) {
+        std.sort.pdq(Range, rs.items, {}, lessThan);
+        return;
+    }
+    // Every edge: a range's first code and the one past its last.
+    var edges = try a.alloc(u64, 2 * rs.items.len);
+    defer a.free(edges);
+    for (rs.items, 0..) |r, i| {
+        edges[2 * i] = keyOf(r.len, r.lo);
+        edges[2 * i + 1] = keyOf(r.len, r.hi) + 1;
+    }
+    std.sort.pdq(u64, edges, {}, std.sort.asc(u64));
+    var heap: std.PriorityQueue(u32, void, By.latest) = .empty;
+    defer heap.deinit(a);
+    var out: std.ArrayList(Range) = .empty;
+    errdefer out.deinit(a);
+    var next: usize = 0;
+    for (edges[0 .. edges.len - 1], edges[1..]) |at, end| {
+        if (at == end) continue;
+        while (next < order.len and keyOf(rs.items[order[next]].len, rs.items[order[next]].lo) <= at) : (next += 1) try heap.push(a, order[next]);
+        while (heap.peek()) |top| {
+            if (keyOf(rs.items[top].len, rs.items[top].hi) >= at) break;
+            _ = heap.pop();
+        }
+        const top = heap.peek() orelse continue;
+        var piece = rs.items[top];
+        piece.lo = @truncate(at);
+        piece.hi = @truncate(end - 1);
+        if (out.items.len > 0) {
+            const last = &out.items[out.items.len - 1];
+            if (last.len == piece.len and last.from == piece.from and last.base == piece.base and last.n == piece.n and @as(u64, last.hi) + 1 == piece.lo) {
+                last.hi = piece.hi;
+                continue;
+            }
+        }
+        try out.append(a, piece);
+    }
+    rs.deinit(a);
+    rs.* = out;
 }
 
 /// Reads a CMap's text (an embedded CMap or ToUnicode stream's data).
@@ -188,8 +262,8 @@ pub fn parse(a: std.mem.Allocator, data: []const u8) error{OutOfMemory}!CMap {
             }
         }
     }
-    std.sort.pdq(Range, cm.cids.items, {}, lessThan);
-    std.sort.pdq(Range, cm.texts.items, {}, lessThan);
+    try disjoint(a, &cm.cids);
+    try disjoint(a, &cm.texts);
     return cm;
 }
 
@@ -352,4 +426,23 @@ test "review of #369: out of memory anywhere is an error, never a map cut short"
             cm.deinit(a);
         }
     }.run, .{});
+}
+
+test "review of #369: a later mapping overrides only the codes it covers" {
+    var cm = try parseText(
+        \\1 begincodespacerange <00> <FF> endcodespacerange
+        \\1 begincidrange <10> <1f> 100 endcidrange
+        \\1 begincidchar <14> 7 endcidchar
+        \\1 beginbfrange <40> <4f> <0061> endbfrange
+        \\1 beginbfrange <44> <45> <0058> endbfrange
+    );
+    defer cm.deinit(testing.allocator);
+    try testing.expectEqual(103, cm.cid(0x13, 1));
+    try testing.expectEqual(7, cm.cid(0x14, 1));
+    try testing.expectEqual(105, cm.cid(0x15, 1));
+    try testing.expectEqual(115, cm.cid(0x1f, 1));
+    var buf: [max_text]u21 = undefined;
+    try testing.expectEqualSlices(u21, &.{'d'}, cm.text(0x43, 1, &buf));
+    try testing.expectEqualSlices(u21, &.{'Y'}, cm.text(0x45, 1, &buf));
+    try testing.expectEqualSlices(u21, &.{'g'}, cm.text(0x46, 1, &buf));
 }
