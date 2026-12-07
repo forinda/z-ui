@@ -59,10 +59,15 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const before = value.*;
+    // A screen reader setting it: as if typed.
+    if (!opts.disabled) if (f.requestedValue(id)) |want| {
+        value.* = clamp(want, opts);
+        st.editing = false;
+    };
     if (!st.editing) setText(st, value.*, opts.decimals);
 
     const node = f.semantics.nodes.items.len;
-    try f.beginNode(.{ .role = .spinbutton, .label = opts.label, .bounds = rect, .disabled = opts.disabled });
+    try f.beginNode(.{ .id = if (opts.disabled) .none else id, .role = .spinbutton, .label = opts.label, .bounds = rect, .disabled = opts.disabled });
     try f.pushId(id);
     // The text field's id, known before it's built: steps and blur are
     // settled first, so the field shows this frame's text.
@@ -106,6 +111,7 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const n = &f.semantics.nodes.items[node];
     n.value = try f.arena.dupe(u8, st.buf[0..st.len]);
     n.state.invalid = invalid;
+    n.range = .{ .min = opts.min, .max = opts.max, .value = value.*, .step = opts.step };
     f.endNode();
     if (invalid) {
         const w = @max(1, @round(f.scale));

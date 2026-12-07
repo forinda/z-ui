@@ -174,6 +174,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         .value = text.items,
         .bounds = rect,
         .disabled = opts.disabled,
+        .caret = .of(st.caret, st.anchor, text.items.len),
     });
     try draw(f, rect, i, st, text.items, opts);
     ed.result.id = id;

@@ -306,6 +306,7 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         .disabled = opts.disabled,
         .multiline = true,
         .read_only = opts.read_only,
+        .caret = .of(st.caret, st.anchor, text.items.len),
     });
     try draw(f, id, rect, inner, i, &ed);
     return ed.result;

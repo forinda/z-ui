@@ -11,8 +11,9 @@
 //! never the frame's: each exported node's path (the key objects are
 //! matched by, as `Bridge` names them; another role at a path is another
 //! object), its role, its AT-SPI state set, hashes of
-//! its label, description and value, its parent, its index there and its
-//! child count. One hash map from path to entry makes the diff O(nodes).
+//! its label, description and value, a field's text and caret, its
+//! parent, its index there and its child count. One hash map from path
+//! to entry makes the diff O(nodes), plus the text of fields that changed.
 //!
 //! The events, as GTK 4 sends them (gtk/a11y/gtkatspicontext.c):
 //!
@@ -23,7 +24,16 @@
 //!   on the one that has it, then `Focus:Focus` on that one, as GTK 3's
 //!   ATK bridge does (GTK 4 sends only the states; Orca takes either);
 //! - `Object:PropertyChange` `accessible-name`, `accessible-description`
-//!   or `accessible-value` with the new text;
+//!   or `accessible-value` with the new text (a value in a range as a
+//!   double);
+//! - a field's text (`text.isField`) changing: `Object:TextChanged`
+//!   `delete` and `insert` (detail1 where, detail2 how many characters,
+//!   the text) for what lies between the parts the old and new text share
+//!   at their start and end; `Object:TextCaretMoved` (detail1 the caret's
+//!   character offset) and `TextSelectionChanged` as its caret and
+//!   selection move. The tracker keeps a copy of each field's text (at
+//!   most `max_text` bytes each, `max_texts` in all) to compare with;
+//!   offsets are worked out only for fields that changed;
 //! - `Object:ChildrenChanged` `remove` or `add` on the parent, detail1 the
 //!   child's index, the child as `(so)`: once for a subtree that comes or
 //!   goes, at its top (clients read what's below it); a node with an id
@@ -63,6 +73,7 @@ const std = @import("std");
 const semantics = @import("../../core/semantics.zig");
 const roles = @import("roles.zig");
 const Bridge = @import("Bridge.zig");
+const atspi_text = @import("text.zig");
 
 /// Most tree events one turn sends (state, property and children
 /// changes); the rest wait for the next (see the top of the file).
@@ -76,12 +87,24 @@ pub const Event = struct {
     /// A state's name, a property's, or `add`/`remove`.
     detail: []const u8 = "",
     detail1: i32 = 0,
-    /// The any_data: the new text of a property, else "0" (as GTK).
-    text: []const u8 = "0",
-    /// For `children`: the child's path, sent as the any_data `(so)`.
-    child: ?[]const u8 = null,
+    /// A text change's length, in characters; else 0.
+    detail2: i32 = 0,
+    /// The any_data: "0" unless said (as GTK).
+    data: Data = .{ .text = "0" },
 
-    pub const Kind = enum { state, property, children, focus, activate, deactivate };
+    pub const Kind = enum { state, property, children, focus, activate, deactivate, text_changed, caret_moved, selection_changed };
+
+    /// What an event carries (its any_data variant).
+    pub const Data = union(enum) {
+        /// A string: a property's new text, the text put or removed.
+        text: []const u8,
+        /// A reference `(so)` to our object at this path: a child.
+        child: []const u8,
+        /// An int32: 0, for a caret moved (as GTK).
+        int: i32,
+        /// A double: a value in a range (`semantics.Range`).
+        number: f64,
+    };
 };
 
 /// The last frame's tree, kept to compare the next with.
@@ -151,7 +174,7 @@ pub const Tracker = struct {
                 .path = if (o.parent == none) Bridge.window_path else old.path(o.parent),
                 .detail = "remove",
                 .detail1 = @intCast(@min(o.index, std.math.maxInt(i32))),
-                .child = old.path(@intCast(i)),
+                .data = .{ .child = old.path(@intCast(i)) },
             });
         }
         // Subtrees come, at their tops: under a parent there before.
@@ -163,7 +186,7 @@ pub const Tracker = struct {
                 .path = new.parentPath(e.parent),
                 .detail = "add",
                 .detail1 = @intCast(@min(e.index, std.math.maxInt(i32))),
-                .child = new.path(@intCast(i)),
+                .data = .{ .child = new.path(@intCast(i)) },
             });
         }
         try c.rereads(owed);
@@ -181,9 +204,26 @@ pub const Tracker = struct {
                         e.states.put(s, o.states.has(s));
                 }
             }
-            if (o.name != e.name and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-name", .text = n.label })) e.name = o.name;
-            if (o.description != e.description and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-description", .text = n.description })) e.description = o.description;
-            if (o.value != e.value and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-value", .text = n.value })) e.value = o.value;
+            if (o.name != e.name and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-name", .data = .{ .text = n.label } })) e.name = o.name;
+            if (o.description != e.description and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-description", .data = .{ .text = n.description } })) e.description = o.description;
+            const field = e.text_len != none and o.text_len != none;
+            if (o.value != e.value) {
+                if (field) {
+                    if (!try c.textChanged(path, old.text(e.match), n.value)) {
+                        // Held: this turn keeps the text and caret sent
+                        // last, so the next sees the change again.
+                        e.value = o.value;
+                        try new.keepText(gpa, e, old.text(e.match));
+                        e.caret = o.caret;
+                        e.anchor = o.anchor;
+                        e.caret_chars = o.caret_chars;
+                        e.anchor_chars = o.anchor_chars;
+                        e.caret_held = o.caret_held;
+                        continue;
+                    }
+                } else if (!try c.add(.{ .kind = .property, .path = path, .detail = "accessible-value", .data = if (n.range) |r| .{ .number = r.value } else .{ .text = n.value } })) e.value = o.value;
+            }
+            if (field and e.caret != none) try c.caretMoved(e, o, old.text(e.match), n.value, path);
         }
         t.pending = c.held;
 
@@ -236,7 +276,27 @@ const Entry = struct {
     /// While moves are found: the index under its old parent of the last
     /// child of this one that kept its place; `none` before the first.
     last_kept: u32 = none,
+    /// A field's text (`text.isField`), copied into `Snapshot.texts`;
+    /// `text_len` is `none` when it isn't kept (over `max_text`).
+    text_at: u32 = 0,
+    text_len: u32 = none,
+    /// A field's caret and the selection's other end, in bytes (`none`
+    /// without), and in characters as last sent (`none` until worked
+    /// out: only when they change).
+    caret: u32 = none,
+    anchor: u32 = none,
+    caret_chars: u32 = none,
+    anchor_chars: u32 = none,
+    /// A caret or selection change past the budget: the next turn looks
+    /// again.
+    caret_held: bool = false,
 };
+
+/// Longest field text the tracker keeps to tell what changed, in bytes;
+/// a longer one's changes go as `accessible-value`, without the text.
+pub const max_text = 1 << 20;
+/// Most field text one snapshot keeps, in bytes.
+pub const max_texts = 4 << 20;
 
 /// Per node, while a snapshot is built.
 const Info = struct {
@@ -253,6 +313,8 @@ const Info = struct {
 const Snapshot = struct {
     entries: std.ArrayList(Entry) = .empty,
     paths: std.ArrayList(u8) = .empty,
+    /// Fields' text (`Entry.text_at`).
+    texts: std.ArrayList(u8) = .empty,
     index: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// The focused entry, `none` without.
     focus: u32 = none,
@@ -267,7 +329,22 @@ const Snapshot = struct {
     fn deinit(s: *Snapshot, gpa: std.mem.Allocator) void {
         s.entries.deinit(gpa);
         s.paths.deinit(gpa);
+        s.texts.deinit(gpa);
         s.index.deinit(gpa);
+    }
+
+    /// Entry `e`'s text; only for an entry that keeps one.
+    fn text(s: *const Snapshot, e: u32) []const u8 {
+        const entry = s.entries.items[e];
+        return s.texts.items[entry.text_at..][0..entry.text_len];
+    }
+
+    /// Makes `t` entry `e`'s text: what was sent last, kept for the next
+    /// turn when a change wasn't sent.
+    fn keepText(s: *Snapshot, gpa: std.mem.Allocator, e: *Entry, t: []const u8) error{OutOfMemory}!void {
+        e.text_at = @intCast(s.texts.items.len);
+        e.text_len = @intCast(t.len);
+        try s.texts.appendSlice(gpa, t);
     }
 
     fn path(s: *const Snapshot, e: u32) []const u8 {
@@ -291,8 +368,9 @@ const Snapshot = struct {
     fn build(s: *Snapshot, gpa: std.mem.Allocator, nodes: []const semantics.Node, info_list: *std.ArrayList(Info)) error{OutOfMemory}!void {
         s.entries.clearRetainingCapacity();
         s.paths.clearRetainingCapacity();
+        s.texts.clearRetainingCapacity();
         s.index.clearRetainingCapacity();
-        s.* = .{ .entries = s.entries, .paths = s.paths, .index = s.index };
+        s.* = .{ .entries = s.entries, .paths = s.paths, .texts = s.texts, .index = s.index };
         try info_list.resize(gpa, nodes.len);
         const info = info_list.items;
         var roots: u32 = 0;
@@ -334,7 +412,11 @@ const Snapshot = struct {
                 .description = std.hash.Wyhash.hash(0, n.description),
                 .value = std.hash.Wyhash.hash(0, n.value),
                 .node = @intCast(i),
+                .caret = if (n.caret) |cr| cr.at else none,
+                .anchor = if (n.caret) |cr| cr.anchor else none,
             });
+            if (atspi_text.isField(n.role) and n.value.len <= max_text and s.texts.items.len + n.value.len <= max_texts)
+                try s.keepText(gpa, &s.entries.items[e], n.value);
             // Two nodes at one path (a widget id built twice): the first
             // is the one `Bridge` answers for.
             const slot = try s.index.getOrPut(gpa, s.entries.items[e].key);
@@ -440,6 +522,57 @@ const Changes = struct {
         }
     }
 
+    /// `old` becoming `new` in a field at `path`: a `delete` of what went
+    /// and an `insert` of what came, at the first character that differs
+    /// (GTK's TextChanged: detail1 where, detail2 how many characters,
+    /// the text). False, sending neither, if the budget can't take both.
+    fn textChanged(c: *Changes, path: []const u8, old: []const u8, new: []const u8) error{OutOfMemory}!bool {
+        const d = atspi_text.change(old, new);
+        const removed = old[d.prefix .. old.len - d.suffix];
+        const put = new[d.prefix .. new.len - d.suffix];
+        if (c.budget < @as(usize, @intFromBool(removed.len > 0)) + @intFromBool(put.len > 0)) {
+            c.held = true;
+            return false;
+        }
+        const at = int32(atspi_text.charsTo(new, d.prefix));
+        if (removed.len > 0) _ = try c.add(.{ .kind = .text_changed, .path = path, .detail = "delete", .detail1 = at, .detail2 = int32(atspi_text.count(removed)), .data = .{ .text = removed } });
+        if (put.len > 0) _ = try c.add(.{ .kind = .text_changed, .path = path, .detail = "insert", .detail1 = at, .detail2 = int32(atspi_text.count(put)), .data = .{ .text = put } });
+        return true;
+    }
+
+    /// A field's caret or selection moving (`e` now, `o` before, over
+    /// texts `old` and `new`): `TextCaretMoved` with the caret's new
+    /// character offset, `TextSelectionChanged` when what's selected
+    /// changed, as GTK. Worked out in characters only when the bytes or
+    /// the text changed; both held if the budget can't take them.
+    fn caretMoved(c: *Changes, e: *Entry, o: Entry, old: []const u8, new: []const u8, path: []const u8) error{OutOfMemory}!void {
+        if (e.caret == o.caret and e.anchor == o.anchor and e.value == o.value and o.caret_chars != none and !o.caret_held) {
+            e.caret_chars = o.caret_chars;
+            e.anchor_chars = o.anchor_chars;
+            return;
+        }
+        var was: [2]u32 = .{ o.caret_chars, o.anchor_chars };
+        if (was[0] == none and o.caret != none) was = .{ chars(old, o.caret), chars(old, o.anchor) };
+        const is: [2]u32 = .{ chars(new, e.caret), chars(new, e.anchor) };
+        e.caret_chars = is[0];
+        e.anchor_chars = is[1];
+        e.caret_held = false;
+        if (was[0] == none) return; // no caret before: nothing moved
+        const moved = was[0] != is[0];
+        const was_sel = ordered(was);
+        const is_sel = ordered(is);
+        const selected = !std.meta.eql(was_sel, is_sel) and (was_sel[0] != was_sel[1] or is_sel[0] != is_sel[1]);
+        if (c.budget < @as(usize, @intFromBool(moved)) + @intFromBool(selected)) {
+            c.held = true;
+            e.caret_chars = was[0];
+            e.anchor_chars = was[1];
+            e.caret_held = true;
+            return;
+        }
+        if (moved) _ = try c.add(.{ .kind = .caret_moved, .path = path, .detail1 = int32(is[0]), .data = .{ .int = 0 } });
+        if (selected) _ = try c.add(.{ .kind = .selection_changed, .path = path, .data = .{ .text = "" } });
+    }
+
     /// `add` at -1 on `parent`, its first child as the child (libatspi
     /// needs one), itself if it has none left.
     fn reread(c: *const Changes, parent: u32) Event {
@@ -450,10 +583,23 @@ const Changes = struct {
             .path = new.parentPath(parent),
             .detail = "add",
             .detail1 = -1,
-            .child = if (first != none) new.path(first) else new.parentPath(parent),
+            .data = .{ .child = if (first != none) new.path(first) else new.parentPath(parent) },
         };
     }
 };
+
+/// Characters before byte `at` of `t`, as a u32 (saturated).
+fn chars(t: []const u8, at: u32) u32 {
+    return @intCast(@min(atspi_text.charsTo(t, at), none - 1));
+}
+
+fn ordered(p: [2]u32) [2]u32 {
+    return .{ @min(p[0], p[1]), @max(p[0], p[1]) };
+}
+
+fn int32(n: usize) i32 {
+    return @intCast(@min(n, std.math.maxInt(i32)));
+}
 
 /// A state's name as AT-SPI sends it: `invalid_entry` → `invalid-entry`.
 fn dashed(comptime name: []const u8) []const u8 {

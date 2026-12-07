@@ -154,7 +154,7 @@ pub const Scroll = struct {
     fn drawBar(f: *Ui.Frame, id: Id, bar: Bar, style: BarStyle, label: []const u8, along: f32) error{OutOfMemory}!void {
         var buf: [8]u8 = undefined;
         const percent = std.fmt.bufPrint(&buf, "{d:.0}%", .{100 * std.math.clamp(along, 0, 1)}) catch unreachable;
-        try f.describe(.{ .id = id, .role = .scrollbar, .label = label, .value = percent, .bounds = bar.track });
+        try f.describe(.{ .id = id, .role = .scrollbar, .label = label, .value = percent, .bounds = bar.track, .range = .{ .min = 0, .max = 100, .value = 100 * std.math.clamp(along, 0, 1) } });
         // An overlay bar (no track drawn) lies over the content: only its
         // thumb takes presses, the rest reach the content beneath (text
         // at a view's edge). A drawn track jumps where it is pressed.

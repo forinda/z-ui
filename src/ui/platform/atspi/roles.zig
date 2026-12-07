@@ -120,6 +120,35 @@ pub fn of(role: semantics.Role) Role {
     };
 }
 
+/// The action a node offers screen readers (AT-SPI's Action interface):
+/// what `DoAction` does to it, said in GTK's words (gtk/a11y/gtkatspiaction.c).
+pub const Action = struct {
+    /// The action's name, for programs: "click", "toggle", "press".
+    name: []const u8,
+    /// Its name for people.
+    localized: []const u8,
+    description: []const u8,
+};
+
+/// The action a node of `role` offers; null for none. Every one is a
+/// click on the widget: "toggle" for what a click checks, "press" for
+/// what it opens, "click" for the rest.
+pub fn actionOf(role: semantics.Role) ?Action {
+    const click = "click";
+    return switch (role) {
+        .button => .{ .name = click, .localized = "Click", .description = "Clicks the button" },
+        .checkbox => .{ .name = "toggle", .localized = "Toggle", .description = "Toggles the check box" },
+        .@"switch" => .{ .name = "toggle", .localized = "Toggle", .description = "Toggles the switch" },
+        .radio => .{ .name = click, .localized = "Click", .description = "Selects the option" },
+        .tab => .{ .name = click, .localized = "Click", .description = "Shows the tab" },
+        .menuitem => .{ .name = click, .localized = "Click", .description = "Activates the menu item" },
+        .list_item, .row => .{ .name = click, .localized = "Click", .description = "Selects the row" },
+        .columnheader => .{ .name = click, .localized = "Click", .description = "Sorts by the column" },
+        .combobox => .{ .name = "press", .localized = "Press", .description = "Opens the choices" },
+        else => null,
+    };
+}
+
 /// AT-SPI states (`AtspiStateType`; numbers from atspi-constants.h): bit
 /// positions in the set `GetState` answers.
 pub const State = enum(u6) {

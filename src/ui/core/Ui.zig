@@ -92,9 +92,14 @@ title: std.ArrayList(u8) = .empty,
 /// requests (see `debug/Server.zig`).
 debug: ?*DebugServer = null,
 /// The AT-SPI bridge, when the app opened one (`zui.atspi.Bridge.open`):
-/// `run` answers screen readers from the last frame's tree and sends
-/// them what each frame shown changed (`Bridge.frame`). Linux only.
+/// `run` answers screen readers from the last frame's tree, sends them
+/// what each frame shown changed (`Bridge.frame`) and does what they ask
+/// (`Bridge.takeRequests`: clicks, focus, values) through the app's
+/// input. Linux only.
 accessibility: ?*Bridge = null,
+/// A value a screen reader set for a widget, for the next frame built
+/// with events (`Frame.requestedValue`).
+value_request: ?ValueRequest = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
@@ -260,6 +265,18 @@ pub const Frame = struct {
     semantics: Semantics.Tree = .{},
     /// The fonts widgets draw text with (`Ui.faces`).
     faces: []const Face = &.{},
+    /// A value asked for a widget from outside the app (a screen reader
+    /// setting a slider): read with `requestedValue`.
+    value_request: ?ValueRequest = null,
+
+    /// The value asked for `widget` this frame, by a screen reader
+    /// setting it (AT-SPI's Value): a widget holding a value in a range
+    /// takes it as if the user had set it (clamped, snapped, reported as
+    /// changed). Null when none was asked.
+    pub fn requestedValue(f: *const Frame, widget: Id) ?f64 {
+        const r = f.value_request orelse return null;
+        return if (widget != .none and r.id == widget) r.value else null;
+    }
 
     /// Appends a draw command to the frame's list (the current layer's).
     pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
@@ -603,7 +620,9 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         window.takeDrop();
         break;
     };
+    f.value_request = if (ui.hold_events) null else ui.value_request;
     try build(ctx, &f);
+    if (!ui.hold_events) ui.value_request = null;
     // The window's frame goes over the app's, taking presses first.
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
     try window_widgets.resizeBorders(&f);
@@ -733,6 +752,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         a11y_busy = false; // the app may have taken the bridge away
         if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
             a11y_busy = try a.poll(accessibleView(ui, focused));
+            for (a.takeRequests()) |r| {
+                ui.applyRequest(r);
+                dirty = true;
+                built_hidden = false;
+            }
         };
         // Every event gets a frame for now (resize included); widgets
         // will say whether an event changed anything once they exist.
@@ -771,7 +795,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const px = try window.frame();
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
-            if (actsOn(f.events)) {
+            if (actsOn(f.events) or f.value_request != null) {
                 // Input may change what was drawn before the widget that
                 // took it (a theme switch, a dialog's own Close): build
                 // again without the events and show that, so a frame
@@ -870,6 +894,27 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
         }
+    }
+}
+
+/// A value asked for a widget (`Frame.requestedValue`).
+pub const ValueRequest = struct { id: Id, value: f64 };
+
+/// Does what a screen reader asked (`Bridge.Request`) through the app's
+/// input, as a user would: a click as pointer events, focus as
+/// `Frame.focus` does it, a value for the next frame's widget.
+fn applyRequest(ui: *Ui, r: Bridge.Request) void {
+    switch (r) {
+        .click => |p| {
+            ui.addEvent(.{ .pointer_motion = .{ .x = p.x, .y = p.y } });
+            ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = p.x, .y = p.y } });
+            ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = p.x, .y = p.y } });
+        },
+        .focus => |id| {
+            ui.input.focused = id;
+            ui.input.focus_by_key = false;
+        },
+        .value => |v| ui.value_request = .{ .id = v.id, .value = v.to },
     }
 }
 

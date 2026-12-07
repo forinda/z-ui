@@ -11,8 +11,24 @@
 //! asks the registry to embed it in the desktop (`Socket.Embed`); from
 //! then on clients call the app's objects to walk its tree: each object
 //! answers who its parent and children are (`Accessible`), where it is
-//! (`Component`), and its properties (`Properties`). Objects are named by
-//! a bus name and an object path, `(so)`.
+//! (`Component`), and its properties (`Properties`); by its role, what it
+//! does (`Action`: a button's click), its text (`Text`: a field's or a
+//! label's) and its value in a range (`Value`: a slider's). Objects are
+//! named by a bus name and an object path, `(so)`.
+//!
+//! What a screen reader asks the app to do (`DoAction`, `GrabFocus`, a
+//! value set) goes through the app's input as a user's would: the bridge
+//! answers at once and queues a `Request` (at most `max_requests`) that
+//! `Ui.run` takes after each poll: a click at the node's centre as
+//! pointer events, the focus as `Frame.focus` gives it, a value the
+//! widget reads in its next frame (`Frame.requestedValue`). A click
+//! rather than focus and Space: it works for nodes without an id (list
+//! rows) and for widgets whose keys belong to their parent (tabs, menu
+//! items), and is what the debug server does; the bridge says false when
+//! something else is on top at the centre.
+//!
+//! Text offsets are characters (code points), as AT-SPI counts them; the
+//! tree's are UTF-8 bytes (`text.zig` turns one into the other).
 //!
 //! The bridge answers from the last frame's nodes (`View.nodes`); it keeps
 //! nothing of them between polls. `frame` sends what each frame shown
@@ -44,20 +60,24 @@
 //! too, as in GTK 4. "Parent" coordinates are relative to the parent.
 //!
 //! The bus is untrusted: every argument is read through `wire.Reader`
-//! against the method's signature (a mismatch is `InvalidArgs`), a poll
-//! answers at most `max_messages` calls and a reply is at most
-//! `max_reply` bytes (else `LimitsExceeded`).
+//! against the method's signature (a mismatch is `InvalidArgs`, as is an
+//! offset that's negative or past the text), a poll answers at most
+//! `max_messages` calls, a reply is at most `max_reply` bytes (else
+//! `LimitsExceeded`), a Text call costs at most a pass over the text, and
+//! at most `max_requests` requests wait for the app.
 //!
 //! Spec: https://gitlab.gnome.org/GNOME/at-spi2-core/-/tree/main/xml
-//! (Accessible.xml, Application.xml, Component.xml, Socket.xml, Registry.xml), and
-//! GTK 4's gtk/a11y/gtkatspiroot.c and gtkatspicontext.c for what a
-//! toolkit answers.
+//! (Accessible.xml, Application.xml, Component.xml, Action.xml, Text.xml,
+//! Value.xml, Socket.xml, Registry.xml), and GTK 4's gtk/a11y/
+//! (gtkatspiroot.c, gtkatspicontext.c, gtkatspiaction.c, gtkatspitext.c,
+//! gtkatspivalue.c) for what a toolkit answers.
 //!
 //! Linux only (the D-Bus client is).
-// ponytail: no Action, Text or Value interface yet (they come in
-// `answer`), so no text-changed or caret events either: a field's text
-// changing is sent as its `accessible-value`. The Cache interface answers
-// empty: clients walk the tree.
+// ponytail: no EditableText (writing a field's text from outside needs
+// the caret placed first: text injection alone can't); no SetCaretOffset,
+// SetSelection, GetOffsetAtPoint or text attributes. The Cache interface
+// answers empty: clients walk the tree. Selection (choosing list rows
+// from outside) waits for the selected state (#465).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -67,6 +87,7 @@ const semantics = @import("../../core/semantics.zig");
 const Id = @import("../../core/id.zig").Id;
 const roles = @import("roles.zig");
 const events = @import("events.zig");
+const atspi_text = @import("text.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const log = std.log.scoped(.atspi);
@@ -106,6 +127,9 @@ registered_serial: u32 = 0,
 /// A listener signal came while that call was out: its answer may be
 /// older than the signal, so the registry is asked again.
 ask_again: bool = false,
+/// What screen readers asked the app to do (`takeRequests`).
+requests: [max_requests]Request = undefined,
+request_count: u8 = 0,
 
 /// The application's path: where the registry and clients find it.
 pub const root_path = "/org/a11y/atspi/accessible/root";
@@ -120,6 +144,23 @@ pub const max_reply = 1 << 20;
 pub const retry_ms = 10;
 /// Most steps an id-less node's path takes below its nearest id.
 pub const max_steps = 16;
+/// Most requests (`Request`) waiting for the app: past them `DoAction`
+/// says false and a value set fails, until the app takes them
+/// (`takeRequests`, which `Ui.run` does after each poll).
+pub const max_requests = 8;
+
+/// What a screen reader asked the app to do, done through its input as
+/// a user would (`Ui.run` takes them with `takeRequests`).
+pub const Request = union(enum) {
+    /// `DoAction`: a left click at this point, in pixels, as the debug
+    /// server's: the pointer moved there, pressed and released.
+    click: struct { x: f32, y: f32 },
+    /// `GrabFocus`: the keyboard focus to this widget (`Frame.focus`).
+    focus: Id,
+    /// `CurrentValue` set: the widget (a slider, a number field) takes
+    /// this value in the next frame (`Frame.requestedValue`).
+    value: struct { id: Id, to: f64 },
+};
 
 /// What every object path but the application's starts with.
 pub const path_prefix = "/org/a11y/atspi/accessible/";
@@ -135,6 +176,9 @@ const call_timeout_ms = 2000;
 const accessible_iface = "org.a11y.atspi.Accessible";
 const application_iface = "org.a11y.atspi.Application";
 const component_iface = "org.a11y.atspi.Component";
+const action_iface = "org.a11y.atspi.Action";
+const text_iface = "org.a11y.atspi.Text";
+const value_iface = "org.a11y.atspi.Value";
 const properties_iface = "org.freedesktop.DBus.Properties";
 const introspectable_iface = "org.freedesktop.DBus.Introspectable";
 const registry_name = "org.a11y.atspi.Registry";
@@ -243,6 +287,21 @@ pub fn poll(b: *Bridge, view: View) error{OutOfMemory}!bool {
     }
     if (b.body.capacity > max_reply) b.body.clearAndFree(b.gpa);
     return handled == max_messages or b.conn.wantsWrite() or b.waiting();
+}
+
+/// The requests screen readers made since the last call, oldest first;
+/// valid until the next `poll`.
+pub fn takeRequests(b: *Bridge) []const Request {
+    defer b.request_count = 0;
+    return b.requests[0..b.request_count];
+}
+
+/// Queues `r` for the app; false when `max_requests` already wait.
+fn queue(b: *Bridge, r: Request) bool {
+    if (b.request_count == max_requests) return false;
+    b.requests[b.request_count] = r;
+    b.request_count += 1;
+    return true;
 }
 
 // Opening
@@ -401,21 +460,35 @@ fn emit(b: *Bridge, e: events.Event) Connection.Error!void {
     var w: wire.Writer = .init(b.gpa, &b.body);
     try w.string(e.detail);
     try w.int32(e.detail1);
-    try w.int32(0);
-    if (e.child) |child| {
-        try w.variant("(so)");
-        try w.structure();
-        try w.string(b.conn.uniqueName());
-        try w.objectPath(child);
-    } else {
-        try w.variant("s");
-        try w.string(try b.validated(e.text));
+    try w.int32(e.detail2);
+    switch (e.data) {
+        .child => |child| {
+            try w.variant("(so)");
+            try w.structure();
+            try w.string(b.conn.uniqueName());
+            try w.objectPath(child);
+        },
+        .text => |t| {
+            try w.variant("s");
+            try w.string(try b.validated(t));
+        },
+        .int => |n| {
+            try w.variant("i");
+            try w.int32(n);
+        },
+        .number => |x| {
+            try w.variant("d");
+            try w.double(x);
+        },
     }
     try w.endArray(try w.beginArray('{'));
     const iface: []const u8, const member: []const u8 = switch (e.kind) {
         .state => .{ "org.a11y.atspi.Event.Object", "StateChanged" },
         .property => .{ "org.a11y.atspi.Event.Object", "PropertyChange" },
         .children => .{ "org.a11y.atspi.Event.Object", "ChildrenChanged" },
+        .text_changed => .{ "org.a11y.atspi.Event.Object", "TextChanged" },
+        .caret_moved => .{ "org.a11y.atspi.Event.Object", "TextCaretMoved" },
+        .selection_changed => .{ "org.a11y.atspi.Event.Object", "TextSelectionChanged" },
         .focus => .{ "org.a11y.atspi.Event.Focus", "Focus" },
         .activate => .{ "org.a11y.atspi.Event.Window", "Activate" },
         .deactivate => .{ "org.a11y.atspi.Event.Window", "Deactivate" },
@@ -720,15 +793,47 @@ const Call = struct {
     fn dispatch(c: *Call, iface: []const u8, member: []const u8) CallError![]const u8 {
         const any = iface.len == 0;
         if (any or eql(iface, accessible_iface)) if (try c.accessible(member)) |out| return out;
-        if (c.obj == .root and (any or eql(iface, application_iface))) if (try c.application(member)) |out| return out;
-        if (c.obj != .root and (any or eql(iface, component_iface))) if (try c.component(member)) |out| return out;
+        if (c.has(.application) and (any or eql(iface, application_iface))) if (try c.application(member)) |out| return out;
+        if (c.has(.component) and (any or eql(iface, component_iface))) if (try c.component(member)) |out| return out;
+        if (c.has(.action) and (any or eql(iface, action_iface))) if (try c.action(member)) |out| return out;
+        if (c.has(.text) and (any or eql(iface, text_iface))) if (try c.textMethod(member)) |out| return out;
         if (any or eql(iface, properties_iface)) if (try c.properties(member)) |out| return out;
         if ((any or eql(iface, introspectable_iface)) and eql(member, "Introspect")) {
             try c.expect("");
-            try c.w.string(if (c.obj == .root) introspect_root else introspect_node);
+            var buf: [1024]u8 = undefined;
+            var xml: std.Io.Writer = .fixed(&buf);
+            // Fits: the head, six interfaces and the tail are under 1 KiB.
+            xml.writeAll(introspect_head) catch unreachable;
+            for (std.enums.values(Iface)[1..]) |i| if (c.has(i)) xml.print("  <interface name=\"{s}\"/>\n", .{i.name()}) catch unreachable;
+            xml.writeAll(introspect_tail) catch unreachable;
+            try c.w.string(xml.buffered());
             return "s";
         }
         return error.Unhandled;
+    }
+
+    /// The node answered for; null for the application and the window.
+    fn asNode(c: *const Call) ?semantics.Node {
+        return if (c.obj == .node) c.view.nodes[c.obj.node] else null;
+    }
+
+    /// Whether the object has interface `i`: the application its own,
+    /// the window and every node Component, a node the Action, Text and
+    /// Value its role and range give it.
+    fn has(c: *const Call, i: Iface) bool {
+        const n = c.asNode() orelse return switch (i) {
+            .accessible => true,
+            .application => c.obj == .root,
+            .component => c.obj == .window,
+            .action, .text, .value => false,
+        };
+        return switch (i) {
+            .accessible, .component => true,
+            .application => false,
+            .action => roles.actionOf(n.role) != null,
+            .text => atspi_text.hasText(n.role),
+            .value => n.range != null,
+        };
     }
 
     fn accessible(c: *Call, member: []const u8) CallError!?[]const u8 {
@@ -810,8 +915,7 @@ const Call = struct {
         if (eql(member, "GetInterfaces")) {
             try c.expect("");
             const a = try c.w.beginArray('s');
-            try c.w.string(accessible_iface);
-            try c.w.string(if (c.obj == .root) application_iface else component_iface);
+            for (std.enums.values(Iface)) |i| if (c.has(i)) try c.w.string(i.name());
             try c.w.endArray(a);
             return "as";
         }
@@ -885,9 +989,14 @@ const Call = struct {
         }
         if (eql(member, "GrabFocus")) {
             try c.expect("");
-            // ponytail: focus isn't given from outside yet; comes with the
-            // Action interface.
-            try c.w.boolean(false);
+            // A focusable widget with an id; the app moves the focus
+            // (`Request.focus`) before its next frame.
+            // ponytail: true once asked: a widget that takes no focus
+            // after all (a number field's frame, its field does) stays
+            // unfocused without a word.
+            const n = c.asNode();
+            const ok = n != null and n.?.id != .none and !n.?.state.disabled and c.states().has(.focusable) and c.b.queue(.{ .focus = n.?.id });
+            try c.w.boolean(ok);
             return "b";
         }
         if (eql(member, "GetAlpha")) {
@@ -914,6 +1023,9 @@ const Call = struct {
                 .accessible => &.{ "Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId", "HelpText" },
                 .application => &.{ "ToolkitName", "Version", "AtspiVersion", "Id" },
                 .component => &.{},
+                .action => &.{"NActions"},
+                .text => &.{ "CharacterCount", "CaretOffset" },
+                .value => &.{ "MinimumValue", "MaximumValue", "MinimumIncrement", "CurrentValue", "Text" },
             };
             for (names) |name| {
                 try c.w.structure();
@@ -936,6 +1048,7 @@ const Call = struct {
                 c.b.app_id = try value.int32();
                 return "";
             }
+            if (iface == .value and eql(name, "CurrentValue")) return try c.setValue(&value);
             // Known but read-only, or unknown: Get says which.
             if (!try c.property(iface, name)) return c.unknownProperty();
             c.why = "The property is read-only";
@@ -944,14 +1057,30 @@ const Call = struct {
         return null;
     }
 
-    const Iface = enum { accessible, application, component };
+    const Iface = enum {
+        accessible,
+        application,
+        component,
+        action,
+        text,
+        value,
+
+        fn name(i: Iface) []const u8 {
+            return switch (i) {
+                .accessible => accessible_iface,
+                .application => application_iface,
+                .component => component_iface,
+                .action => action_iface,
+                .text => text_iface,
+                .value => value_iface,
+            };
+        }
+    };
 
     /// The interface named by the next argument, if `obj` has it.
     fn interfaceArg(c: *Call) CallError!Iface {
         const name = try c.args.string();
-        if (eql(name, accessible_iface)) return .accessible;
-        if (c.obj == .root and eql(name, application_iface)) return .application;
-        if (c.obj != .root and eql(name, component_iface)) return .component;
+        for (std.enums.values(Iface)) |i| if (eql(name, i.name()) and c.has(i)) return i;
         c.why = "The object has no such interface";
         return error.UnknownInterface;
     }
@@ -973,13 +1102,251 @@ const Call = struct {
             .accessible => c.accessibleProperty(name),
             .application => c.applicationProperty(name),
             .component => false,
+            .action => {
+                if (!eql(name, "NActions")) return false;
+                try c.w.variant("i");
+                try c.w.int32(1);
+                return true;
+            },
+            .text => c.textProperty(name),
+            .value => c.valueProperty(name),
         };
+    }
+
+    // Action: one per node that has it (`roles.actionOf`), a click.
+
+    fn action(c: *Call, member: []const u8) CallError!?[]const u8 {
+        const a = roles.actionOf(c.asNode().?.role).?; // `has(.action)`
+        if (eql(member, "GetNActions")) {
+            try c.expect("");
+            try c.w.int32(1);
+            return "i";
+        }
+        if (eql(member, "GetActions")) {
+            try c.expect("");
+            const list = try c.w.beginArray('(');
+            try c.w.structure();
+            try c.w.string(a.localized);
+            try c.w.string(a.description);
+            try c.w.string("");
+            try c.w.endArray(list);
+            return "a(sss)";
+        }
+        const which: ?[]const u8 = if (eql(member, "GetName"))
+            a.name
+        else if (eql(member, "GetLocalizedName"))
+            a.localized
+        else if (eql(member, "GetDescription"))
+            a.description
+        else if (eql(member, "GetKeyBinding"))
+            ""
+        else
+            null;
+        if (which == null and !eql(member, "DoAction")) return null;
+        try c.expect("i");
+        if (try c.args.int32() != 0) {
+            c.why = "No action with that index";
+            return error.InvalidArgs;
+        }
+        if (which) |s| {
+            try c.w.string(s);
+            return "s";
+        }
+        try c.w.boolean(c.click());
+        return "b";
+    }
+
+    /// Asks the app for a click at the node's centre (`Request.click`):
+    /// what a user's click does, it does, through the app's input. False
+    /// when it can't be: the node is disabled, out of view, or something
+    /// else is on top there, or `max_requests` wait.
+    // ponytail: a click, not the widget's own activation: a widget under
+    // something that lets clicks through to it but isn't in the tree (a
+    // modal's backdrop) takes no click and DoAction still says true. The
+    // pointer stays where it clicked until the user moves it (hover).
+    fn click(c: *Call) bool {
+        const i = c.obj.node;
+        const nodes = c.view.nodes;
+        const n = nodes[i];
+        if (n.state.disabled or n.state.clipped) return false;
+        const x = n.bounds.x + n.bounds.w / 2;
+        const y = n.bounds.y + n.bounds.h / 2;
+        const w: f32 = @floatFromInt(c.view.width);
+        const h: f32 = @floatFromInt(c.view.height);
+        if (!(x >= 0 and y >= 0 and x < w and y < h)) return false; // NaN too
+        // What is on top at the centre is the node or a node within it.
+        var top = c.*;
+        top.obj = .window;
+        var at = (top.atPoint(c.logical(x), c.logical(y)) orelse return false).node;
+        while (at != i) at = nodes[at].parent orelse return false;
+        return c.b.queue(.{ .click = .{ .x = x, .y = y } });
+    }
+
+    // Text: what `atspi_text.of` gives, offsets in characters.
+
+    fn textMethod(c: *Call, member: []const u8) CallError!?[]const u8 {
+        const n = c.asNode().?; // `has(.text)`
+        const t = atspi_text.of(n);
+        if (eql(member, "GetText")) {
+            try c.expect("ii");
+            const from = try c.offset(try c.args.int32());
+            const end = try c.args.int32();
+            // -1 (any negative) is the end, as GTK takes it.
+            const to: usize = if (end < 0) std.math.maxInt(usize) else @intCast(end);
+            const r = if (to < from) [2]usize{ 0, 0 } else atspi_text.span(t, from, to) orelse return c.pastEnd();
+            if (r[1] - r[0] > max_reply) return c.tooBig();
+            try c.text(t[r[0]..r[1]]);
+            return "s";
+        }
+        if (eql(member, "GetCaretOffset")) {
+            try c.expect("");
+            try c.w.int32(caretOffset(n));
+            return "i";
+        }
+        if (eql(member, "GetNSelections")) {
+            try c.expect("");
+            try c.w.int32(@intFromBool(selection(n) != null));
+            return "i";
+        }
+        if (eql(member, "GetSelection")) {
+            try c.expect("i");
+            const k = try c.args.int32();
+            const sel = selection(n) orelse return c.noSelection();
+            if (k != 0) return c.noSelection();
+            try c.w.int32(sel[0]);
+            try c.w.int32(sel[1]);
+            return "ii";
+        }
+        if (eql(member, "GetStringAtOffset")) {
+            try c.expect("iu");
+            const at = atspi_text.byteOf(t, try c.offset(try c.args.int32())) orelse return c.pastEnd();
+            const g = std.enums.fromInt(atspi_text.Granularity, try c.args.uint32()) orelse {
+                c.why = "Not a known granularity";
+                return error.InvalidArgs;
+            };
+            const r = atspi_text.at(t, at, g);
+            if (r[1] - r[0] > max_reply) return c.tooBig();
+            const start = atspi_text.charsTo(t, r[0]);
+            try c.text(t[r[0]..r[1]]);
+            try c.w.int32(int32(start));
+            try c.w.int32(int32(start + atspi_text.count(t[r[0]..r[1]])));
+            return "sii";
+        }
+        if (eql(member, "GetCharacterAtOffset")) {
+            try c.expect("i");
+            const at = atspi_text.byteOf(t, try c.offset(try c.args.int32())) orelse return c.pastEnd();
+            try c.w.int32(if (at < t.len) atspi_text.codePoint(t, at) else 0);
+            return "i";
+        }
+        // ponytail: the bridge has the node, not its laid out text, so a
+        // character's extents are the node's: hit testing on the run
+        // (`text/hit.zig`) would place each, if the tree kept runs.
+        if (eql(member, "GetCharacterExtents")) {
+            try c.expect("iu");
+            _ = atspi_text.byteOf(t, try c.offset(try c.args.int32())) orelse return c.pastEnd();
+            try c.writeExtents(try c.args.uint32());
+            return "iiii";
+        }
+        if (eql(member, "GetRangeExtents")) {
+            try c.expect("iiu");
+            for (0..2) |_| _ = atspi_text.byteOf(t, try c.offset(try c.args.int32())) orelse return c.pastEnd();
+            try c.writeExtents(try c.args.uint32());
+            return "iiii";
+        }
+        return null;
+    }
+
+    fn textProperty(c: *Call, name: []const u8) CallError!bool {
+        const n = c.asNode().?; // `has(.text)`
+        const v = if (eql(name, "CharacterCount"))
+            int32(atspi_text.count(atspi_text.of(n)))
+        else if (eql(name, "CaretOffset"))
+            caretOffset(n)
+        else
+            return false;
+        try c.w.variant("i");
+        try c.w.int32(v);
+        return true;
+    }
+
+    /// A character offset from the bus: not negative.
+    fn offset(c: *Call, k: i32) CallError!usize {
+        if (k >= 0) return @intCast(k);
+        c.why = "A negative offset";
+        return error.InvalidArgs;
+    }
+
+    fn pastEnd(c: *Call) CallError {
+        c.why = "The offset is past the text";
+        return error.InvalidArgs;
+    }
+
+    fn noSelection(c: *Call) CallError {
+        c.why = "No selection with that index";
+        return error.InvalidArgs;
+    }
+
+    /// Writes the node's extents in `coord_type` (`GetExtents`).
+    fn writeExtents(c: *Call, coord_type: u32) CallError!void {
+        const o = try c.origin(coord_type);
+        const e = c.extents(c.obj);
+        for ([_]i32{ e.x -| o[0], e.y -| o[1], e.w, e.h }) |v| try c.w.int32(v);
+    }
+
+    // Value: the node's `range`.
+
+    fn valueProperty(c: *Call, name: []const u8) CallError!bool {
+        const n = c.asNode().?;
+        const r = n.range.?; // `has(.value)`
+        if (eql(name, "Text")) {
+            try c.w.variant("s");
+            try c.text(n.value);
+            return true;
+        }
+        const v = if (eql(name, "MinimumValue"))
+            r.min
+        else if (eql(name, "MaximumValue"))
+            r.max
+        else if (eql(name, "MinimumIncrement"))
+            r.step
+        else if (eql(name, "CurrentValue"))
+            r.value
+        else
+            return false;
+        try c.w.variant("d");
+        try c.w.double(finite(v));
+        return true;
+    }
+
+    /// `CurrentValue` set to `value`: a slider's or a number field's
+    /// value, through the app (`Request.value`); the rest are read-only.
+    // ponytail: scrollbars and progress bars are read-only; a scrollbar
+    // could take a value request as sliders do.
+    fn setValue(c: *Call, value: *wire.Reader) CallError![]const u8 {
+        if (value.peek() != 'd') {
+            c.why = "CurrentValue is a double";
+            return error.InvalidArgs;
+        }
+        const to = try value.double();
+        if (!std.math.isFinite(to)) {
+            c.why = "Not a number";
+            return error.InvalidArgs;
+        }
+        const n = c.asNode().?;
+        if ((n.role != .slider and n.role != .spinbutton) or n.id == .none or n.state.disabled) {
+            c.why = "The value is read-only";
+            return error.PropertyReadOnly;
+        }
+        if (!c.b.queue(.{ .value = .{ .id = n.id, .to = to } })) {
+            c.why = "Too many requests are waiting";
+            return error.TooBig;
+        }
+        return "";
     }
 
     fn accessibleProperty(c: *Call, name: []const u8) CallError!bool {
         const nodes = c.view.nodes;
-        var node: ?semantics.Node = null;
-        if (c.obj == .node) node = nodes[c.obj.node];
+        const node = c.asNode();
         if (eql(name, "Name")) {
             try c.w.variant("s");
             try c.text(if (node) |n| n.label else if (c.obj == .root) c.b.app_name else c.view.title);
@@ -1244,8 +1611,30 @@ const introspect_tail =
     \\</node>
     \\
 ;
-const introspect_root = introspect_head ++ "  <interface name=\"org.a11y.atspi.Application\"/>\n" ++ introspect_tail;
-const introspect_node = introspect_head ++ "  <interface name=\"org.a11y.atspi.Component\"/>\n" ++ introspect_tail;
+
+/// A caret's offset in characters: a field's, else 0 (a label's).
+fn caretOffset(n: semantics.Node) i32 {
+    const cr = n.caret orelse return 0;
+    return int32(atspi_text.charsTo(atspi_text.of(n), cr.at));
+}
+
+/// What's selected in a field, in characters; null when nothing is.
+fn selection(n: semantics.Node) ?[2]i32 {
+    const cr = n.caret orelse return null;
+    if (cr.at == cr.anchor) return null;
+    const t = atspi_text.of(n);
+    return .{ int32(atspi_text.charsTo(t, @min(cr.at, cr.anchor))), int32(atspi_text.charsTo(t, @max(cr.at, cr.anchor))) };
+}
+
+fn int32(n: usize) i32 {
+    return @intCast(@min(n, std.math.maxInt(i32)));
+}
+
+/// `v`, or the nearest finite double: what clients can do sums with.
+fn finite(v: f64) f64 {
+    if (std.math.isNan(v)) return 0;
+    return std.math.clamp(v, -std.math.floatMax(f64), std.math.floatMax(f64));
+}
 
 const testing = std.testing;
 /// Nodes `rawIndex` looked at: the work a call costs, in tests.
@@ -1344,9 +1733,10 @@ const Harness = struct {
 
     /// The signals the bridge sent since the last call, one per line:
     /// path (less the prefix), interface (less `org.a11y.atspi.Event.`)
-    /// and member, detail, detail1, any_data (a string quoted, a
-    /// reference as `@path`). Checks each is `(siiva{sv})` with no
-    /// properties and detail2 0. Caller frees.
+    /// and member, detail, detail1, `+detail2` unless 0, any_data (a
+    /// string quoted, a reference as `@path`, an int32 as `i0`, a double
+    /// as `d0.5`). Checks each is `(siiva{sv})` with no properties.
+    /// Caller frees.
     fn signals(h: *Harness) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         errdefer out.deinit();
@@ -1364,14 +1754,18 @@ const Harness = struct {
                 var body = r.message.reader();
                 const detail = try body.string();
                 const d1 = try body.int32();
-                try testing.expectEqual(0, try body.int32());
+                const d2 = try body.int32();
                 try out.writer.print("{s} {s}.{s} {s} {d} ", .{ path[path_prefix.len..], iface["org.a11y.atspi.Event.".len..], f.member.?, detail, d1 });
+                if (d2 != 0) try out.writer.print("+{d} ", .{d2});
                 var v = try body.variant();
-                if (v.peek() == 's') {
-                    try out.writer.print("\"{s}\"", .{try v.string()});
-                } else {
-                    const child = try refOf(&v);
-                    try out.writer.print("@{s}", .{child[path_prefix.len..]});
+                switch (v.peek().?) {
+                    's' => try out.writer.print("\"{s}\"", .{try v.string()}),
+                    'i' => try out.writer.print("i{d}", .{try v.int32()}),
+                    'd' => try out.writer.print("d{d}", .{try v.double()}),
+                    else => {
+                        const child = try refOf(&v);
+                        try out.writer.print("@{s}", .{child[path_prefix.len..]});
+                    },
                 }
                 var props = try body.array();
                 try testing.expectEqual(null, props.peek());
@@ -1397,7 +1791,7 @@ const Harness = struct {
     }
 
     /// Calls `member` on the object at `path` with `args` (values of
-    /// signature `sig`: i32, u32 or strings), lets the bridge poll `view`
+    /// signature `sig`: i32, u32, strings, or f64 as a variant), lets the bridge poll `view`
     /// and returns the reply. Caller `deinit`s it.
     fn ask(h: *Harness, view: View, path: []const u8, iface: []const u8, member: []const u8, sig: []const u8, args: anytype) !Received {
         var out: std.ArrayList(u8) = .empty;
@@ -1406,6 +1800,10 @@ const Harness = struct {
         inline for (args) |v| switch (@TypeOf(v)) {
             i32 => try w.int32(v),
             u32 => try w.uint32(v),
+            f64 => {
+                try w.variant("d");
+                try w.double(v);
+            },
             else => try w.string(v),
         };
         const interface: ?[]const u8 = if (iface.len == 0) null else iface;
@@ -1823,18 +2221,32 @@ test "roles, states, interfaces and attributes" {
         try testing.expectEqual(null, list.peek());
     }
 
-    for ([_][]const u8{ root_path, p_b }, [_][]const u8{ application_iface, component_iface }) |p, second| {
+    // Interfaces by object and role: a button acts, a field has text,
+    // a label too; the window is a component only.
+    for ([_][]const u8{ root_path, window_path, p_b, p_c, p_hint, p_image }, [_][]const []const u8{
+        &.{application_iface},
+        &.{component_iface},
+        &.{ component_iface, action_iface },
+        &.{ component_iface, text_iface },
+        &.{ component_iface, text_iface },
+        &.{component_iface},
+    }) |p, more| {
         var i = try h.ok(test_view, p, accessible_iface, "GetInterfaces", "", .{});
         defer i.deinit();
         var list = try i.reader.array();
         try testing.expectEqualStrings(accessible_iface, try list.string());
-        try testing.expectEqualStrings(second, try list.string());
+        for (more) |want| try testing.expectEqualStrings(want, try list.string());
         try testing.expectEqual(null, list.peek());
         var x = try h.ok(test_view, p, introspectable_iface, "Introspect", "", .{});
         defer x.deinit();
         const xml = try x.reader.string();
-        try testing.expect(std.mem.find(u8, xml, second) != null);
         try testing.expect(std.mem.find(u8, xml, accessible_iface) != null);
+        for (more) |want| try testing.expect(std.mem.find(u8, xml, want) != null);
+        for ([_][]const u8{ action_iface, text_iface, value_iface }) |other| {
+            var listed = false;
+            for (more) |want| listed = listed or eql(want, other);
+            try testing.expectEqual(listed, std.mem.find(u8, xml, other) != null);
+        }
     }
 
     var attrs = try h.ok(test_view, p_b, accessible_iface, "GetAttributes", "", .{});
@@ -1904,9 +2316,11 @@ test "extents are logical pixels in the window, for screen coordinates too" {
     var alpha = try h.ok(test_view, p_b, component_iface, "GetAlpha", "", .{});
     defer alpha.deinit();
     try testing.expectEqual(1, try alpha.reader.double());
-    var grab = try h.ok(test_view, p_b, component_iface, "GrabFocus", "", .{});
+    // A label takes no focus.
+    var grab = try h.ok(test_view, p_hint, component_iface, "GrabFocus", "", .{});
     defer grab.deinit();
     try testing.expect(!try grab.reader.boolean());
+    try testing.expectEqual(0, h.bridge.takeRequests().len);
     // The application has no extents.
     try h.fails(test_view, root_path, component_iface, "GetExtents", "u", .{@as(u32, 0)}, "org.freedesktop.DBus.Error.UnknownMethod");
 }
@@ -2086,7 +2500,6 @@ test "a bus that hangs up ends the bridge: no fd, polls do nothing" {
 
 test "Ui.run answers screen readers from the last frame's tree" {
     const Ui = @import("../../core/Ui.zig");
-    const Headless = @import("../headless/Window.zig");
     var h = try Harness.init();
     defer h.deinit();
     var w: Headless = try .open(testing.allocator, 40, 20, 2);
@@ -2401,9 +2814,25 @@ test "events: a label's text, a field's value and a description changing" {
     );
     field[0].value = "Zo\xeb";
     field[0].description = "Your name";
+    // A field's text changing is a text change, by characters.
     try h.expectFrame(.{ .nodes = &field },
         \\000000000000000e Object.PropertyChange accessible-description 0 "Your name"
-        \\000000000000000e Object.PropertyChange accessible-value 0 "Zo�"
+        \\000000000000000e Object.TextChanged insert 0 +3 "Zo�"
+        \\
+    );
+    // A value in a range goes as a number.
+    var bar = [_]semantics.Node{mk(0xf, .progressbar, "Indexing", .{}, null, 0)};
+    bar[0].value = "40%";
+    bar[0].range = .{ .min = 0, .max = 100, .value = 40 };
+    try h.expectFrame(.{ .nodes = &bar },
+        \\window Object.ChildrenChanged remove 0 @000000000000000e
+        \\window Object.ChildrenChanged add 0 @000000000000000f
+        \\
+    );
+    bar[0].value = "45%";
+    bar[0].range.?.value = 45;
+    try h.expectFrame(.{ .nodes = &bar },
+        \\000000000000000f Object.PropertyChange accessible-value 0 d45
         \\
     );
 }
@@ -2599,8 +3028,6 @@ test "review of #480: another client leaving doesn't silence events; the registr
 
 test "Ui.run sends a checkbox's change when it is clicked" {
     const Ui = @import("../../core/Ui.zig");
-    const Headless = @import("../headless/Window.zig");
-    const widgets = @import("../../widgets/widgets.zig");
     var h = try Harness.init();
     defer h.deinit();
     var w: Headless = try .open(testing.allocator, 200, 40, 1);
@@ -2817,4 +3244,442 @@ test "review of #480: 300 parents whose children changed each hear it, a budget 
     defer gpa.free(got);
     try testing.expectEqual(events.max_events, lines(got));
     try testing.expect(std.mem.find(u8, got, "add -1") == null);
+}
+
+/// Calls `member` on our object at `path` without waiting; the serial.
+/// Args as `Harness.ask` takes them, and f64s.
+fn callAsync(h: *Harness, path: []const u8, iface: []const u8, member: []const u8, sig: []const u8, args: anytype) !u32 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &out);
+    inline for (args) |v| switch (@TypeOf(v)) {
+        i32 => try w.int32(v),
+        u32 => try w.uint32(v),
+        f64 => {
+            try w.variant("d");
+            try w.double(v);
+        },
+        else => try w.string(v),
+    };
+    return h.bus.call(.{ .path = path, .interface = iface, .member = member }, .{ .signature = sig, .bytes = out.items });
+}
+
+/// Our path for widget `id`.
+fn idPath(id: Id, buf: *[max_path]u8) []const u8 {
+    return std.fmt.bufPrint(buf, path_prefix ++ "{x:0>16}", .{@backingInt(id)}) catch unreachable;
+}
+
+/// The id of the last node `f` described.
+fn lastId(f: *const @import("../../core/Ui.zig").Frame) Id {
+    const n = f.semantics.nodes.items;
+    return n[n.len - 1].id;
+}
+
+/// The reply to `serial`, a method return, as a boolean.
+fn boolReply(h: *Harness, serial: u32) !bool {
+    var r = try replyTo(&h.bus, serial);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r.message.header.kind);
+    var reader = r.message.reader();
+    return reader.boolean();
+}
+
+const TestUi = @import("../../widgets/test_ui.zig").TestUi;
+const Headless = @import("../headless/Window.zig");
+const widgets = @import("../../widgets/widgets.zig");
+
+test "DoAction on a button clicks it through the app's input, and says true at once" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 200, 60, 1);
+    defer w.close();
+    w.advance(500);
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.accessibility = &h.bridge;
+    const App = struct {
+        h: *Harness,
+        clicks: u32 = 0,
+        serial: u32 = 0,
+        name: u32 = 0,
+        fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
+            if (try widgets.button(f, @src(), .{ .x = 10, .y = 10, .w = 100, .h = 30 }, "Press me", .{})) app.clicks += 1;
+            if (app.serial != 0) return;
+            var buf: [max_path]u8 = undefined;
+            const path = idPath(lastId(f), &buf);
+            app.name = try callAsync(app.h, path, action_iface, "GetName", "i", .{@as(i32, 0)});
+            app.serial = try callAsync(app.h, path, action_iface, "DoAction", "i", .{@as(i32, 0)});
+        }
+    };
+    var app: App = .{ .h = &h };
+    try t.ui.run(testing.io, &w, &app, App.build);
+    var name = try replyTo(&h.bus, app.name);
+    defer name.deinit(testing.allocator);
+    var r = name.message.reader();
+    try testing.expectEqualStrings("click", try r.string());
+    try testing.expect(try boolReply(&h, app.serial));
+    try testing.expectEqual(1, app.clicks);
+}
+
+test "DoAction on a checkbox toggles it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 200, 60, 1);
+    defer w.close();
+    w.advance(500);
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.accessibility = &h.bridge;
+    const App = struct {
+        h: *Harness,
+        on: bool = false,
+        serial: u32 = 0,
+        fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
+            _ = try widgets.checkbox(f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 40 }, "Wrap lines", &app.on, .{});
+            if (app.serial != 0) return;
+            var buf: [max_path]u8 = undefined;
+            app.serial = try callAsync(app.h, idPath(lastId(f), &buf), action_iface, "DoAction", "i", .{@as(i32, 0)});
+        }
+    };
+    var app: App = .{ .h = &h };
+    try t.ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(try boolReply(&h, app.serial));
+    try testing.expect(app.on);
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.find(u8, got, "Object.StateChanged checked 1 \"0\"\n") != null);
+}
+
+test "GrabFocus moves the keyboard focus to the widget" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 200, 60, 1);
+    defer w.close();
+    w.advance(500);
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.accessibility = &h.bridge;
+    const App = struct {
+        h: *Harness,
+        serial: u32 = 0,
+        fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
+            _ = try widgets.button(f, @src(), .{ .x = 0, .y = 0, .w = 90, .h = 30 }, "A", .{});
+            _ = try widgets.button(f, @src(), .{ .x = 100, .y = 0, .w = 90, .h = 30 }, "B", .{});
+            if (app.serial != 0) return;
+            var buf: [max_path]u8 = undefined;
+            app.serial = try callAsync(app.h, idPath(lastId(f), &buf), component_iface, "GrabFocus", "", .{});
+        }
+    };
+    var app: App = .{ .h = &h };
+    try t.ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(try boolReply(&h, app.serial));
+    const nodes = t.ui.semantics;
+    try testing.expect(!nodes[0].state.focused);
+    try testing.expect(nodes[1].state.focused);
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.find(u8, got, "Focus.Focus") != null);
+}
+
+fn expectDouble(h: *Harness, view: View, path: []const u8, name: []const u8, want: f64) !void {
+    var a = try h.ok(view, path, properties_iface, "Get", "ss", .{ value_iface, name });
+    defer a.deinit();
+    var v = try a.reader.variant();
+    try testing.expectEqual(want, try v.double());
+}
+
+test "Value: a slider's range read, and its value set through the app" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // Read from a frame built by hand.
+    {
+        var f = try t.frame(200, 60, 1);
+        var volume: f32 = 3;
+        _ = try widgets.slider(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, "Volume", &volume, 0, 10, .{ .step = 1 });
+        try widgets.progress(&f, .{ .x = 0, .y = 30, .w = 200, .h = 10 }, 0.25, .{ .label = "Indexing" });
+        try f.end();
+        const view: View = .{ .nodes = f.semantics.nodes.items, .width = 200, .height = 60 };
+        var buf: [max_path]u8 = undefined;
+        const p = idPath(f.semantics.nodes.items[0].id, &buf);
+        try expectDouble(&h, view, p, "MinimumValue", 0);
+        try expectDouble(&h, view, p, "MaximumValue", 10);
+        try expectDouble(&h, view, p, "MinimumIncrement", 1);
+        try expectDouble(&h, view, p, "CurrentValue", 3);
+        var text = try h.ok(view, p, properties_iface, "Get", "ss", .{ value_iface, "Text" });
+        defer text.deinit();
+        var tv = try text.reader.variant();
+        try testing.expectEqualStrings("3", try tv.string());
+        var all = try h.ok(view, p, properties_iface, "GetAll", "s", .{value_iface});
+        defer all.deinit();
+        var dict = try all.reader.array();
+        var count: usize = 0;
+        while (dict.peek() != null) : (count += 1) try dict.skip();
+        try testing.expectEqual(5, count);
+        // The progress bar's, in percent; read-only.
+        try expectDouble(&h, view, path_prefix ++ "x_1", "CurrentValue", 25);
+        try h.fails(view, path_prefix ++ "x_1", properties_iface, "Set", "ssv", .{ value_iface, "CurrentValue", @as(f64, 50) }, "org.freedesktop.DBus.Error.PropertyReadOnly");
+    }
+
+    var w: Headless = try .open(testing.allocator, 200, 60, 1);
+    defer w.close();
+    w.advance(500);
+    t.ui.accessibility = &h.bridge;
+    const App = struct {
+        h: *Harness,
+        volume: f32 = 3,
+        changes: u32 = 0,
+        serial: u32 = 0,
+        bad: u32 = 0,
+        fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
+            if (try widgets.slider(f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, "Volume", &app.volume, 0, 10, .{ .step = 1 })) app.changes += 1;
+            if (app.serial != 0) return;
+            var buf: [max_path]u8 = undefined;
+            const p = idPath(lastId(f), &buf);
+            app.bad = try callAsync(app.h, p, properties_iface, "Set", "ssv", .{ value_iface, "CurrentValue", std.math.nan(f64) });
+            app.serial = try callAsync(app.h, p, properties_iface, "Set", "ssv", .{ value_iface, "CurrentValue", @as(f64, 7.4) });
+        }
+    };
+    var app: App = .{ .h = &h };
+    try t.ui.run(testing.io, &w, &app, App.build);
+    var bad = try replyTo(&h.bus, app.bad);
+    defer bad.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.InvalidArgs", bad.message.header.fields.error_name.?);
+    var r = try replyTo(&h.bus, app.serial);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r.message.header.kind);
+    try testing.expectEqual(7, app.volume); // snapped to the step
+    try testing.expectEqual(1, app.changes); // reported as changed, once
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.find(u8, got, "Object.PropertyChange accessible-value 0 d7\n") != null);
+}
+
+test "typing and arrows send TextChanged and TextCaretMoved, by characters" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 200, 60, 1);
+    defer w.close();
+    w.advance(500);
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.accessibility = &h.bridge;
+    const App = struct {
+        w: *Headless,
+        text: std.ArrayList(u8) = .empty,
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
+            const r = try widgets.textInput(f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, testing.allocator, &app.text, .{ .label = "Name" });
+            app.frames += 1;
+            switch (app.frames) {
+                1 => {
+                    f.focus(r.id);
+                    app.w.inject(.{ .text = .init("Zoë") });
+                },
+                3 => {
+                    app.w.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = true } });
+                    app.w.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = false } });
+                },
+                5 => {
+                    app.w.inject(.{ .key = .{ .key = .backspace, .code = 0, .pressed = true } });
+                    app.w.inject(.{ .key = .{ .key = .backspace, .code = 0, .pressed = false } });
+                },
+                else => {},
+            }
+        }
+    };
+    var app: App = .{ .w = &w };
+    defer app.text.deinit(testing.allocator);
+    try t.ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("Zë", app.text.items);
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    // Only the text events, in order.
+    var lines_of: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer lines_of.deinit();
+    var it = std.mem.tokenizeScalar(u8, got, '\n');
+    while (it.next()) |line| if (std.mem.find(u8, line, "Object.Text") != null) {
+        try lines_of.writer.print("{s}\n", .{line[std.mem.findScalar(u8, line, ' ').? + 1 ..]});
+    };
+    try testing.expectEqualStrings(
+        \\Object.TextChanged insert 0 +3 "Zoë"
+        \\Object.TextCaretMoved  3 i0
+        \\Object.TextCaretMoved  2 i0
+        \\Object.TextChanged delete 1 +1 "o"
+        \\Object.TextCaretMoved  1 i0
+        \\
+    , lines_of.written());
+}
+
+/// A field holding `value` (caret and anchor at bytes), a label, and a
+/// multi-line field.
+fn textNodes(value: []const u8, caret: u32, anchor: u32, area: []const u8) [3]semantics.Node {
+    var nodes = [_]semantics.Node{
+        mk(0x1, .text_input, "Name", .{}, null, 0),
+        mk(0x2, .label, "hint", .{}, null, 0),
+        mk(0x3, .text_input, "Notes", .{ .multiline = true }, null, 0),
+    };
+    nodes[0].value = value;
+    nodes[0].caret = .{ .at = caret, .anchor = anchor };
+    nodes[2].value = area;
+    nodes[2].caret = .{ .at = 0, .anchor = 0 };
+    return nodes;
+}
+
+const p_one = path_prefix ++ "0000000000000001";
+const p_two = path_prefix ++ "0000000000000002";
+const p_three = path_prefix ++ "0000000000000003";
+
+fn expectInt(h: *Harness, view: View, path: []const u8, iface: []const u8, member: []const u8, sig: []const u8, args: anytype, want: i32) !void {
+    var a = try h.ok(view, path, iface, member, sig, args);
+    defer a.deinit();
+    try testing.expectEqual(want, try a.reader.int32());
+}
+
+fn expectText(h: *Harness, view: View, path: []const u8, from: i32, to: i32, want: []const u8) !void {
+    var a = try h.ok(view, path, text_iface, "GetText", "ii", .{ from, to });
+    defer a.deinit();
+    try testing.expectEqualStrings(want, try a.reader.string());
+}
+
+test "Text counts characters, not bytes: count, caret, selection and text" {
+    var h = try Harness.init();
+    defer h.deinit();
+    // "Zoë 🎉 ok": the caret after the 🎉 (byte 9, character 5), the
+    // selection from after "Zo" (byte 2).
+    const nodes = textNodes("Zoë 🎉 ok", 9, 2, "");
+    const view: View = .{ .nodes = &nodes, .width = 400, .height = 300 };
+    var count = try h.ok(view, p_one, properties_iface, "Get", "ss", .{ text_iface, "CharacterCount" });
+    defer count.deinit();
+    var cv = try count.reader.variant();
+    try testing.expectEqual(8, try cv.int32());
+    var caret = try h.ok(view, p_one, properties_iface, "Get", "ss", .{ text_iface, "CaretOffset" });
+    defer caret.deinit();
+    var kv = try caret.reader.variant();
+    try testing.expectEqual(5, try kv.int32());
+    try expectInt(&h, view, p_one, text_iface, "GetCaretOffset", "", .{}, 5);
+    try expectInt(&h, view, p_one, text_iface, "GetNSelections", "", .{}, 1);
+    var sel = try h.ok(view, p_one, text_iface, "GetSelection", "i", .{@as(i32, 0)});
+    defer sel.deinit();
+    try testing.expectEqual(2, try sel.reader.int32());
+    try testing.expectEqual(5, try sel.reader.int32());
+    try expectText(&h, view, p_one, 4, 5, "🎉");
+    try expectText(&h, view, p_one, 0, -1, "Zoë 🎉 ok");
+    try expectText(&h, view, p_one, 2, 100, "ë 🎉 ok");
+    try expectText(&h, view, p_one, 5, 3, "");
+    try expectInt(&h, view, p_one, text_iface, "GetCharacterAtOffset", "i", .{@as(i32, 4)}, 0x1F389);
+    // A label's text is its name; it has no caret or selection.
+    try expectText(&h, view, p_two, 0, -1, "hint");
+    try expectInt(&h, view, p_two, text_iface, "GetCaretOffset", "", .{}, 0);
+    try expectInt(&h, view, p_two, text_iface, "GetNSelections", "", .{}, 0);
+    // A character's extents are the node's, in logical pixels.
+    var ext = try h.ok(view, p_one, text_iface, "GetCharacterExtents", "iu", .{ @as(i32, 2), @as(u32, 1) });
+    defer ext.deinit();
+    for ([_]i32{ 0, 0, 10, 10 }) |v| try testing.expectEqual(v, try ext.reader.int32());
+}
+
+fn expectAt(h: *Harness, view: View, path: []const u8, offset: i32, g: atspi_text.Granularity, want: []const u8, from: i32, to: i32) !void {
+    var a = try h.ok(view, path, text_iface, "GetStringAtOffset", "iu", .{ offset, @as(u32, @backingInt(g)) });
+    defer a.deinit();
+    try testing.expectEqualStrings(want, try a.reader.string());
+    try testing.expectEqual(from, try a.reader.int32());
+    try testing.expectEqual(to, try a.reader.int32());
+}
+
+test "GetStringAtOffset gives the character, word and line around an offset" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const nodes = textNodes("", 0, 0, "Héllo wide world\nsecond line");
+    const view: View = .{ .nodes = &nodes };
+    try expectAt(&h, view, p_three, 1, .char, "é", 1, 2);
+    try expectAt(&h, view, p_three, 7, .word, "wide ", 6, 11);
+    try expectAt(&h, view, p_three, 5, .word, "Héllo ", 0, 6);
+    try expectAt(&h, view, p_three, 3, .line, "Héllo wide world\n", 0, 17);
+    try expectAt(&h, view, p_three, 20, .line, "second line", 17, 28);
+    try expectAt(&h, view, p_three, 28, .line, "second line", 17, 28); // the end
+    try expectAt(&h, view, p_three, 28, .char, "", 28, 28);
+}
+
+test "hostile offsets get InvalidArgs, never a crash; a megabyte document is answered within max_reply" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const invalid = "org.freedesktop.DBus.Error.InvalidArgs";
+    const nodes = textNodes("Zoë 🎉 ok", 9, 2, "");
+    const view: View = .{ .nodes = &nodes };
+    const max = std.math.maxInt(i32);
+    const min = std.math.minInt(i32);
+    try h.fails(view, p_one, text_iface, "GetText", "ii", .{ @as(i32, -5), @as(i32, 3) }, invalid);
+    try h.fails(view, p_one, text_iface, "GetText", "ii", .{ @as(i32, 9), @as(i32, 10) }, invalid); // 8 characters
+    try h.fails(view, p_one, text_iface, "GetText", "ii", .{ @as(i32, min), @as(i32, min) }, invalid);
+    try expectText(&h, view, p_one, 0, max, "Zoë 🎉 ok");
+    try expectText(&h, view, p_one, 8, max, "");
+    for ([_][2]i32{ .{ max, 1 }, .{ -1, 0 }, .{ 9, 0 }, .{ 0, 99 }, .{ 0, -1 } }) |a|
+        try h.fails(view, p_one, text_iface, "GetStringAtOffset", "iu", .{ a[0], @as(u32, @bitCast(a[1])) }, invalid);
+    try h.fails(view, p_one, text_iface, "GetSelection", "i", .{@as(i32, 7)}, invalid);
+    try h.fails(view, p_one, text_iface, "GetSelection", "i", .{@as(i32, -1)}, invalid);
+    try h.fails(view, p_one, text_iface, "GetCharacterAtOffset", "i", .{@as(i32, max)}, invalid);
+    try h.fails(view, p_one, text_iface, "GetCharacterExtents", "iu", .{ @as(i32, -1), @as(u32, 0) }, invalid);
+    try h.fails(view, p_one, text_iface, "GetRangeExtents", "iiu", .{ @as(i32, 0), @as(i32, 99), @as(u32, 0) }, invalid);
+    try h.fails(view, p_one, text_iface, "GetText", "i", .{@as(i32, 0)}, invalid);
+    // No Text on a button, no Action on a label.
+    try h.fails(test_view, p_b, text_iface, "GetText", "ii", .{ @as(i32, 0), @as(i32, -1) }, "org.freedesktop.DBus.Error.UnknownMethod");
+    try h.fails(view, p_two, action_iface, "DoAction", "i", .{@as(i32, 0)}, "org.freedesktop.DBus.Error.UnknownMethod");
+    try h.fails(test_view, p_b, action_iface, "DoAction", "i", .{@as(i32, 1)}, invalid);
+    try h.fails(test_view, p_b, action_iface, "GetName", "i", .{@as(i32, -1)}, invalid);
+
+    // Two megabytes on one line: the line is too big to send, a word
+    // in it isn't, and nothing costs more than a pass over the text.
+    const big = try testing.allocator.alloc(u8, 2 << 20);
+    defer testing.allocator.free(big);
+    for (big, 0..) |*c, i| c.* = if (i % 8 == 7) ' ' else 'a';
+    const doc = textNodes("", 0, 0, big);
+    const big_view: View = .{ .nodes = &doc };
+    const too_big = "org.freedesktop.DBus.Error.LimitsExceeded";
+    try h.fails(big_view, p_three, text_iface, "GetStringAtOffset", "iu", .{ @as(i32, 1 << 20), @as(u32, 3) }, too_big);
+    try h.fails(big_view, p_three, text_iface, "GetText", "ii", .{ @as(i32, 0), @as(i32, -1) }, too_big);
+    try expectAt(&h, big_view, p_three, 1 << 20, .word, "aaaaaaa ", 1 << 20, (1 << 20) + 8);
+}
+
+test "DoAction says false for what a user couldn't click, and past max_requests" {
+    var h = try Harness.init();
+    defer h.deinit();
+    for (0..max_requests) |_| {
+        var a = try h.ok(test_view, p_b, action_iface, "DoAction", "i", .{@as(i32, 0)});
+        defer a.deinit();
+        try testing.expect(try a.reader.boolean());
+    }
+    var full = try h.ok(test_view, p_b, action_iface, "DoAction", "i", .{@as(i32, 0)});
+    defer full.deinit();
+    try testing.expect(!try full.reader.boolean());
+    const asked = h.bridge.takeRequests();
+    try testing.expectEqual(max_requests, asked.len);
+    // The button's centre, in pixels.
+    try testing.expectEqual(Request{ .click = .{ .x = 30, .y = 20 } }, asked[0]);
+    // Taken: room again.
+    var again = try h.ok(test_view, p_b, action_iface, "DoAction", "i", .{@as(i32, 0)});
+    defer again.deinit();
+    try testing.expect(try again.reader.boolean());
+    _ = h.bridge.takeRequests();
+
+    // Disabled, scrolled out of view, or under a dialog: no click.
+    var nodes = [_]semantics.Node{
+        mk(0x1, .button, "off", .{ .disabled = true }, null, 0),
+        mk(0x2, .button, "scrolled", .{ .clipped = true }, null, 0),
+        mk(0x3, .button, "covered", .{}, null, 0),
+        mk(0x4, .dialog, "Save?", .{}, null, 0),
+    };
+    nodes[3].layer = 1 << 16;
+    const view: View = .{ .nodes = &nodes, .width = 100, .height = 100 };
+    for ([_][]const u8{ p_one, p_two, p_three }) |p| {
+        var a = try h.ok(view, p, action_iface, "DoAction", "i", .{@as(i32, 0)});
+        defer a.deinit();
+        try testing.expect(!try a.reader.boolean());
+    }
+    try testing.expectEqual(0, h.bridge.takeRequests().len);
 }

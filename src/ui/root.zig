@@ -215,6 +215,7 @@ test {
     _ = @import("platform/wayland/dead_keys.zig");
     _ = @import("platform/dbus/wire.zig");
     _ = @import("platform/atspi/roles.zig");
+    _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
