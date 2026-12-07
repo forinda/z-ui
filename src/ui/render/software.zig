@@ -23,6 +23,9 @@ const raster = @import("../font/rasterize.zig");
 /// What rendering fails with.
 pub const Error = raster.Error || error{UnbalancedClip};
 
+const path = @import("path.zig");
+const log = std.log.scoped(.render);
+
 /// Deepest clip nesting; a UI nests far less.
 const max_clips = 64;
 
@@ -148,6 +151,7 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
                 };
             } else drawScaled(&view, clip, c.rect, c.width, c.height, c.pixels, c.filter);
         },
+        .path => |c| try drawPath(gpa, r, &view, clip, c),
         .glyph => |c| {
             // Off the clip (a line scrolled out, outside the damage):
             // not even looked up.
@@ -167,6 +171,53 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
         },
     };
     if (depth != 0) return error.UnbalancedClip;
+}
+
+/// Draws a vector path: its outline rasterized within the clip, each
+/// covered pixel painted with its color or gradient. A path too complex
+/// to draw (`path.Error.TooComplex`) is left out, with a warning.
+fn drawPath(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, c: path.Path) Error!void {
+    const box = path.bounds(c) orelse return;
+    var o: path.Outline = .{};
+    defer o.deinit(gpa);
+    path.outline(gpa, c, &o) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooComplex => {
+            log.warn("a path too complex to draw ({d} points or more) was left out", .{path.max_points});
+            return;
+        },
+    };
+    if (o.ends.items.len == 0) return;
+    var shape: Shape = .{ .gpa = gpa, .r = r, .view = view, .clip = clip, .bounds = box };
+    try shape.begin();
+    if (shape.empty) return;
+    var from: usize = 0;
+    for (o.ends.items) |e| {
+        const poly = o.points.items[from..e];
+        from = e;
+        shape.moveTo(poly[0]);
+        for (poly[1..]) |q| shape.lineTo(q);
+        shape.close();
+    }
+    const w = r.width;
+    const h = r.height;
+    const cov = try gpa.alloc(u8, w * h);
+    defer gpa.free(cov);
+    r.coverageRule(cov, c.stroke == null and c.rule == .even_odd);
+    const inverse = c.transform.inverse() orelse path.Transform.identity;
+    const dx = shape.ox - clip.x0;
+    const dy = shape.oy - clip.y0;
+    for (0..h) |cy| for (0..w) |cx| {
+        const a = cov[cy * w + cx];
+        if (a == 0) continue;
+        const px = shape.ox + @as(i32, @intCast(cx));
+        const py = shape.oy + @as(i32, @intCast(cy));
+        const color = switch (c.paint) {
+            .solid => |s| s,
+            else => path.paintAt(c.paint, inverse, @as(f32, @floatFromInt(px)) + 0.5, @as(f32, @floatFromInt(py)) + 0.5),
+        };
+        view.blend(dx + @as(i32, @intCast(cx)), dy + @as(i32, @intCast(cy)), color, a);
+    };
 }
 
 /// Draws an image scaled into `rect`: each target pixel whose center is
@@ -1314,4 +1365,90 @@ test "a rounded rect reaching from far off the canvas: its straight band stops a
     const near = try draw64(&.{.{ .rect = .{ .rect = .{ .x = -64, .y = 0, .w = 128, .h = 64 }, .color = tint, .radius = .all(1) } }});
     try testing.expectEqual(near[63], far[63]);
     try testing.expectEqual(near[62], far[62]);
+}
+
+test "a filled path square draws as the same rect would" {
+    const sq = [_]path.Segment{ .{ .move = .{ .x = 1, .y = 1 } }, .{ .line = .{ .x = 6.5, .y = 1 } }, .{ .line = .{ .x = 6.5, .y = 5 } }, .{ .line = .{ .x = 1, .y = 5 } }, .close };
+    const a = try draw(&.{.{ .path = .{ .segments = &sq, .paint = .{ .solid = white } } }});
+    const b = try draw(&.{.{ .rect = .{ .rect = .{ .x = 1, .y = 1, .w = 5.5, .h = 4 }, .color = white } }});
+    try testing.expectEqualSlices(u32, &b, &a);
+}
+
+test "paths: even-odd holes, strokes, transforms" {
+    var b: path.Builder = .init(testing.allocator);
+    defer b.deinit();
+    try b.rect(.{ .x = 0, .y = 0, .w = 8, .h = 8 });
+    try b.rect(.{ .x = 2, .y = 2, .w = 4, .h = 4 });
+    const holed = try draw(&.{.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = white }, .rule = .even_odd } }});
+    try testing.expectEqual(0xffffffff, at(holed, 1, 1));
+    try testing.expectEqual(black, at(holed, 3, 3));
+    const line = [_]path.Segment{ .{ .move = .{ .x = 0, .y = 2 } }, .{ .line = .{ .x = 4, .y = 2 } } };
+    // Twice the size: a stroke 2 wide from x 0 to 8, rows 3 and 4.
+    const stroked = try draw(&.{.{ .path = .{ .segments = &line, .paint = .{ .solid = white }, .stroke = .{ .width = 1 }, .transform = .scaling(2, 2) } }});
+    try testing.expectEqualStrings(
+        \\........
+        \\........
+        \\........
+        \\########
+        \\########
+        \\........
+        \\........
+        \\........
+        \\
+    , &rows(stroked));
+}
+
+test "paths painted with a gradient: one color at each end, mixed between" {
+    const sq = [_]path.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 8, .y = 0 } }, .{ .line = .{ .x = 8, .y = 8 } }, .{ .line = .{ .x = 0, .y = 8 } }, .close };
+    const stops = [_]path.Stop{ .{ .offset = 0, .color = Color.hex(0xff0000) }, .{ .offset = 1, .color = Color.hex(0x0000ff) } };
+    const px = try draw(&.{.{ .path = .{ .segments = &sq, .paint = .{ .linear = .{ .from = .{ .x = 0.5, .y = 0 }, .to = .{ .x = 7.5, .y = 0 }, .gradient = .{ .stops = &stops } } } } }});
+    try testing.expectEqual(0xffff0000, at(px, 0, 4));
+    try testing.expectEqual(0xff0000ff, at(px, 7, 4));
+    const mid = at(px, 4, 4);
+    try testing.expect(mid & 0xff > 0 and (mid >> 16) & 0xff > 0);
+}
+
+test "paths keep within the clip" {
+    const sq = [_]path.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 8, .y = 0 } }, .{ .line = .{ .x = 8, .y = 8 } }, .{ .line = .{ .x = 0, .y = 8 } }, .close };
+    const px = try draw(&.{
+        .{ .push_clip = .{ .x = 2, .y = 2, .w = 2, .h = 2 } },
+        .{ .path = .{ .segments = &sq, .paint = .{ .solid = white } } },
+        .pop_clip,
+    });
+    try testing.expectEqual(0xffffffff, at(px, 2, 2));
+    try testing.expectEqual(black, at(px, 1, 1));
+    try testing.expectEqual(black, at(px, 4, 4));
+}
+
+test "random paths render without a panic (fuzz)" {
+    var prng = std.Random.DefaultPrng.init(0x2370);
+    const rnd = prng.random();
+    var segs: [12]path.Segment = undefined;
+    for (0..500) |_| {
+        const v = struct {
+            fn f(r: std.Random) f32 {
+                return switch (r.uintLessThan(u8, 12)) {
+                    0 => std.math.nan(f32),
+                    1 => 1e30,
+                    2 => -1e9,
+                    else => r.float(f32) * 24 - 8,
+                };
+            }
+        }.f;
+        const n = rnd.uintLessThan(usize, segs.len);
+        for (segs[0..n]) |*s| s.* = switch (rnd.uintLessThan(u8, 4)) {
+            0 => .{ .move = .{ .x = v(rnd), .y = v(rnd) } },
+            1 => .{ .line = .{ .x = v(rnd), .y = v(rnd) } },
+            2 => .{ .cubic = .{ .c1 = .{ .x = v(rnd), .y = v(rnd) }, .c2 = .{ .x = v(rnd), .y = v(rnd) }, .to = .{ .x = v(rnd), .y = v(rnd) } } },
+            else => .close,
+        };
+        const stops = [_]path.Stop{ .{ .offset = rnd.float(f32), .color = white }, .{ .offset = rnd.float(f32), .color = Color.hex(0x00ff00) } };
+        const paint: path.Paint = switch (rnd.uintLessThan(u8, 3)) {
+            0 => .{ .solid = white },
+            1 => .{ .linear = .{ .from = .{ .x = v(rnd), .y = 0 }, .to = .{ .x = v(rnd), .y = 8 }, .gradient = .{ .stops = &stops, .spread = rnd.enumValue(path.Spread) } } },
+            else => .{ .radial = .{ .center = .{ .x = 4, .y = 4 }, .radius = v(rnd), .focus = .{ .x = v(rnd), .y = v(rnd) }, .gradient = .{ .stops = &stops } } },
+        };
+        const stroke: ?path.Stroke = if (rnd.boolean()) null else .{ .width = v(rnd), .join = rnd.enumValue(path.Join), .cap = rnd.enumValue(path.Cap) };
+        _ = try draw(&.{.{ .path = .{ .segments = segs[0..n], .paint = paint, .stroke = stroke, .rule = rnd.enumValue(path.FillRule), .transform = .{ .a = v(rnd), .d = v(rnd), .b = rnd.float(f32) } } }});
+    }
 }

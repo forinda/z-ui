@@ -164,6 +164,19 @@ pub fn fill(r: *const Rasterizer, b: *Bitmap, x: i32, y: i32, color: Color) void
     }
 }
 
+/// Writes per-pixel coverage like `coverage`, by the even-odd rule when
+/// `even_odd` (where outlines overlap an even number of times, nothing):
+/// the area sum folded into 0..1 (a sum of 1.5 is half covered).
+pub fn coverageRule(r: *const Rasterizer, out: []u8, even_odd: bool) void {
+    if (!even_odd) return r.coverage(out);
+    var sum: f32 = 0;
+    for (r.acc[0 .. r.width * r.height], out[0 .. r.width * r.height]) |a, *o| {
+        sum += a;
+        const m = @mod(@abs(sum), 2);
+        o.* = @intFromFloat(@round(std.math.clamp(if (m > 1) 2 - m else m, 0, 1) * 255.0));
+    }
+}
+
 fn toCoverage(sum: f32) u8 {
     return @intFromFloat(@round(@min(@abs(sum), 1.0) * 255.0));
 }
@@ -276,4 +289,27 @@ test "fill blends coverage into a bitmap at an offset" {
     var b: Bitmap = .{ .pixels = &px, .width = 3, .height = 1, .stride = 3 };
     r.fill(&b, 1, 0, Color.hex(0xffffff));
     try testing.expectEqualSlices(u32, &.{ 0xff000000, 0xffffffff, 0xffbcbcbc }, &px);
+}
+
+test "even-odd: a square inside another the same way round is a hole; non-zero fills it" {
+    var r = try Rasterizer.init(testing.allocator, 6, 6);
+    defer r.deinit(testing.allocator);
+    rect(&r, 0, 0, 6, 6);
+    rect(&r, 2, 2, 4, 4);
+    var buf: [36]u8 = undefined;
+    r.coverageRule(&buf, true);
+    try testing.expectEqual(255, buf[0]);
+    try testing.expectEqual(0, buf[2 * 6 + 2]);
+    r.coverageRule(&buf, false);
+    try testing.expectEqual(255, buf[2 * 6 + 2]);
+}
+
+test "even-odd: a half-covered edge of a hole is half covered" {
+    var r = try Rasterizer.init(testing.allocator, 6, 1);
+    defer r.deinit(testing.allocator);
+    rect(&r, 0, 0, 6, 1);
+    rect(&r, 2.5, 0, 6, 1);
+    var buf: [6]u8 = undefined;
+    r.coverageRule(&buf, true);
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 128, 0, 0, 0 }, &buf);
 }

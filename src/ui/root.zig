@@ -55,8 +55,11 @@ pub const semantics = @import("core/semantics.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
 pub const stats = @import("core/stats.zig");
-/// Draw commands (rects, borders, shadows, lines, images, glyphs, clips): what widgets make and renderers draw.
+/// Draw commands (rects, borders, shadows, lines, images, paths, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
+/// Vector paths for the draw list's `path` command: segments (`Builder`:
+/// lines, curves, arcs), fills, strokes, gradients, transforms.
+pub const path = @import("render/path.zig");
 /// A color: straight sRGB with alpha (`Color.hex`, `Color.hexa`).
 pub const Color = @import("render/color.zig").Color;
 /// CPU pixel buffer, premultiplied ARGB8888 (`pack` turns a `Color` into
@@ -166,6 +169,7 @@ test {
     _ = @import("render/Bitmap.zig");
     _ = @import("render/Rasterizer.zig");
     _ = @import("render/DrawList.zig");
+    _ = @import("render/path.zig");
     _ = @import("render/software.zig");
     _ = @import("render/png.zig");
     _ = @import("render/golden.zig");
