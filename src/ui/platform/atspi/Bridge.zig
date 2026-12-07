@@ -1033,7 +1033,7 @@ const Call = struct {
         for (nodes[start..], start..) |n, j| {
             if (depth) |d| if (n.depth <= d) break;
             const obj: Object = .{ .node = @intCast(j) };
-            if (n.layer >= top and exported(nodes, @intCast(j)) and c.extents(obj).contains(x, y)) {
+            if (n.layer >= top and !n.state.clipped and exported(nodes, @intCast(j)) and c.extents(obj).contains(x, y)) {
                 hit = obj;
                 top = n.layer;
             }
@@ -1956,6 +1956,46 @@ test "review of #480: a node clipped out of view is visible but not showing" {
         var buf: [64]u8 = undefined;
         try testing.expectEqual(want, try showing(&h, view, try std.fmt.bufPrint(&buf, path_prefix ++ "{s}", .{p})));
     }
+}
+
+test "review of #480: disjoint clips leave nothing showing" {
+    const Ui = @import("../../core/Ui.zig");
+    var h = try Harness.init();
+    defer h.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(400, 320, 1);
+    // Two clips side by side: what's inside both is empty.
+    try f.add(.{ .push_clip = rect(0, 0, 10, 10) });
+    try f.add(.{ .push_clip = rect(20, 0, 10, 10) });
+    try f.describe(.{ .role = .label, .label = "between", .bounds = rect(5, 0, 20, 10) }); // x_0
+    try f.add(.pop_clip);
+    try f.add(.pop_clip);
+    try f.end();
+    const view: View = .{ .nodes = f.semantics.nodes.items, .width = 400, .height = 320 };
+    try testing.expect(!try showing(&h, view, path_prefix ++ "x_0"));
+}
+
+test "review of #480: a node clipped out of view isn't the one at a point" {
+    const Ui = @import("../../core/Ui.zig");
+    var h = try Harness.init();
+    defer h.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(400, 320, 1);
+    const all = rect(0, 0, 100, 100);
+    // A popup's item clipped away from the point, built before the base.
+    try f.pushLayer(.popup);
+    try f.add(.{ .push_clip = rect(200, 200, 10, 10) });
+    try f.describe(.{ .role = .menuitem, .label = "clipped popup item", .bounds = all }); // x_0
+    try f.add(.pop_clip);
+    try f.popLayer();
+    try f.describe(.{ .role = .button, .label = "base", .bounds = all }); // x_1
+    try f.end();
+    const view: View = .{ .nodes = f.semantics.nodes.items, .width = 400, .height = 320 };
+    var hit = try h.ok(view, window_path, component_iface, "GetAccessibleAtPoint", "iiu", .{ @as(i32, 10), @as(i32, 10), @as(u32, 1) });
+    defer hit.deinit();
+    try testing.expectEqualStrings(path_prefix ++ "x_1", try hit.ref());
 }
 
 test "review of #480: a bus that stops reading gets no more replies queued than the socket takes" {

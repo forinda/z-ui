@@ -1075,6 +1075,39 @@ test "review of #480: connecting to a bus whose backlog is full times out" {
     try testing.expectError(error.Timeout, o.result.?);
 }
 
+test "review of #480: a backlogged entry falls through to the next one" {
+    var name_buf: [64]u8 = undefined;
+    const full = try std.fmt.bufPrint(&name_buf, "zui-dbus-full-{d}", .{linux.getpid()});
+    const listener = try test_bus.listenAbstract(full);
+    defer closeFd(listener);
+    var queued: [16]linux.fd_t = undefined;
+    var n: usize = 0;
+    defer for (queued[0..n]) |fd| closeFd(fd);
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[1..][0..full.len], full);
+    const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + full.len);
+    while (n < queued.len) {
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        try testing.expectEqual(.SUCCESS, linux.errno(rc));
+        const fd: linux.fd_t = @intCast(rc);
+        if (linux.errno(linux.connect(fd, &addr, len)) != .SUCCESS) {
+            closeFd(fd);
+            break;
+        }
+        queued[n] = fd;
+        n += 1;
+    }
+    try testing.expect(n < queued.len); // full
+    var ok_buf: [64]u8 = undefined;
+    const ok = try std.fmt.bufPrint(&ok_buf, "zui-dbus-ok-{d}", .{linux.getpid()});
+    const healthy = try test_bus.listenAbstract(ok);
+    defer closeFd(healthy);
+    var addr_buf: [160]u8 = undefined;
+    const both = try std.fmt.bufPrint(&addr_buf, "unix:abstract={s};unix:abstract={s}", .{ full, ok });
+    const fd = try address.connectAddress(both, 100);
+    closeFd(fd);
+}
+
 test "review of #480: a listener worker whose client never comes ends" {
     var name_buf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-nobody-{d}", .{linux.getpid()});

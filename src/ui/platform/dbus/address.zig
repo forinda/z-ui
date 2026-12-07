@@ -73,10 +73,11 @@ pub fn parse(buf: *[max_len]u8, address: []const u8) Error![]const u8 {
 
 /// Connects to the first entry of `address` that answers, trying them in
 /// order as the spec says: an entry too long for `sockaddr_un` or with
-/// nobody listening is skipped. Returns a socket as `connect` does; when
-/// every entry fails, the last failure (`NoUsableAddress` when none was
-/// usable). The whole address is checked first (`Malformed`). Each
-/// entry's connect waits at most `timeout_ms` (`connect`).
+/// nobody listening, or not taking connections within `timeout_ms`, is
+/// skipped. Returns a socket as `connect` does; when every entry fails,
+/// the last failure (`NoUsableAddress` when none was usable). The whole
+/// address is checked first (`Malformed`). Each entry's connect waits at
+/// most `timeout_ms` (`connect`).
 // ponytail: each entry gets the whole timeout, so k backlogged entries
 // wait k times it; share one deadline if addresses that long show up.
 pub fn connectAddress(address: []const u8, timeout_ms: u32) (Error || ConnectError)!linux.fd_t {
@@ -91,7 +92,7 @@ pub fn connectAddress(address: []const u8, timeout_ms: u32) (Error || ConnectErr
             continue;
         } orelse continue;
         return connect(name, timeout_ms) catch |e| switch (e) {
-            error.NameTooLong, error.Disconnected => {
+            error.NameTooLong, error.Disconnected, error.Timeout => {
                 last = e;
                 continue;
             },

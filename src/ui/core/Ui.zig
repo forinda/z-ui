@@ -34,7 +34,11 @@ const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
-const Bridge = @import("../platform/atspi/Bridge.zig");
+/// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
+/// and NSAccessibility: #331, #332), and Linux's isn't compiled.
+const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
+    pub const retry_ms = 10;
+};
 const Waker = @import("wake.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
@@ -889,8 +893,10 @@ fn cut(a: DrawList.Rect, b: DrawList.Rect) DrawList.Rect {
     return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
 }
 
-/// Whether `b` has any part inside `a`.
+/// Whether `b` has any part inside `a` (never when either is empty:
+/// disjoint clips cut down to nothing).
 fn overlaps(a: DrawList.Rect, b: DrawList.Rect) bool {
+    if (a.w <= 0 or a.h <= 0 or b.w <= 0 or b.h <= 0) return false;
     return b.x < a.x + a.w and b.x + b.w > a.x and b.y < a.y + a.h and b.y + b.h > a.y;
 }
 
