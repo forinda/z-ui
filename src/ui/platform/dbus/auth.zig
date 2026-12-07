@@ -129,12 +129,13 @@ pub const Result = struct {
 };
 
 /// Authenticates over `fd`, a blocking connected socket, as this
-/// process's uid. Reads go into `buf`; whatever followed the server's
+/// process's effective uid: the bus checks it against the socket's peer
+/// credentials, which the kernel fills from the euid. Reads go into `buf`; whatever followed the server's
 /// last line comes back as `rest`, at the start of `buf`. A closed
 /// socket is `Disconnected`.
 pub fn handshake(fd: linux.fd_t, negotiate_fds: bool, buf: []u8) (Error || IoError)!Result {
     std.debug.assert(buf.len > 0);
-    var a: Auth = .init(linux.getuid(), negotiate_fds);
+    var a: Auth = .init(linux.geteuid(), negotiate_fds);
     try writeAll(fd, a.start());
     while (true) {
         const n = try readSome(fd, buf);
@@ -402,7 +403,7 @@ test "handshake over a socket gives back the guid, fds and the rest" {
     _ = linux.close(sp[0]);
 
     var digits: [10]u8 = undefined;
-    const uid = std.fmt.bufPrint(&digits, "{d}", .{linux.getuid()}) catch unreachable; // u32: 10 digits
+    const uid = std.fmt.bufPrint(&digits, "{d}", .{linux.geteuid()}) catch unreachable; // u32: 10 digits
     const expected = try std.fmt.bufPrint(&buf, "\x00AUTH EXTERNAL {x}\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n", .{uid});
     var got: [256]u8 = undefined;
     var got_len: usize = 0;
