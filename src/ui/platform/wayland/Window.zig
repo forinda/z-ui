@@ -3281,3 +3281,32 @@ test "a paster that stops reading is given up on, its slot freed" {
     w.close();
     f.join();
 }
+
+test "Ui.run with confirm_close: xdg_toplevel.close is asked; refused, it comes again, then answered" {
+    const Ui = @import("../../core/Ui.zig");
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.confirm_close = true;
+    const App = struct {
+        fake: *Fake,
+        toplevel: u32,
+        asked: u32 = 0,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            if (!fr.close_requested) return;
+            app.asked += 1;
+            // Refused the first time (a dialog would show); the user
+            // closes again from the compositor, and this time it goes.
+            if (app.asked == 1) try app.fake.server.request(app.toplevel, 1, .{}) else fr.closeWindow();
+        }
+    };
+    var app: App = .{ .fake = &f, .toplevel = w.toplevel };
+    try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(2, app.asked);
+    w.close();
+    f.join();
+}

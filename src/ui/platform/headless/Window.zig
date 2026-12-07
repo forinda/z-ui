@@ -86,6 +86,10 @@ fresh: bool = false,
 /// Milliseconds since `open`, and how far `wait` may take it.
 clock: i64 = 0,
 until: i64 = 0,
+/// The time given ran out and `wait` closed the window: that close is
+/// the end of the run, not one an app asked to confirm can refuse
+/// (`Ui.confirm_close`). `advance` gives more time.
+ended: bool = false,
 /// Frame pacing: after a present, the next frame may be drawn this much
 /// later (a 60 Hz display).
 frame_ms: i64 = 16,
@@ -189,6 +193,7 @@ pub fn advance(w: *Window, ms: i64) void {
     // Half the range: clock + any interval below can't saturate, and a
     // saturated clock would make the same moment due again and again.
     w.until = @min(w.until +| @max(0, ms), std.math.maxInt(i64) / 2);
+    w.ended = false;
 }
 
 /// Presses `k` (and types `text`, if not empty) and holds it: after
@@ -448,6 +453,7 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     w.clock = @max(w.clock, limit);
     if (timeout_ms != null and limit < w.until) return false; // timed out
     w.frame_due = null;
+    w.ended = true;
     w.events.push(.close);
     return true;
 }

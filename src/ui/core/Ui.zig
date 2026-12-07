@@ -181,6 +181,15 @@ clock_ms: i64 = 0,
 /// Who draws the window's title bar when the system doesn't (GNOME):
 /// zui or the app (`TitleBar`).
 title_bar: TitleBar = .auto,
+/// Whether the app answers a close ("save changes?"): the frame hears
+/// `Frame.close_requested` and the window stays open until the app calls
+/// `Frame.closeWindow`, now or in a later frame. Off, a close ends `run`
+/// after one last frame (built, not shown), so an app that doesn't look
+/// can't keep its window open by mistake.
+confirm_close: bool = false,
+/// The events taken this turn of `run` hold a close the user asked for
+/// (`Frame.close_requested`).
+close_asked: bool = false,
 
 /// Who draws the title bar when the system leaves it to the app
 /// (`Ui.title_bar`). `run` asks the system for its own decorations
@@ -278,6 +287,14 @@ pub const Frame = struct {
     /// Set by a title bar or border (widgets/window.zig): what to ask
     /// the window for, sent once the frame is built.
     window_request: ?platform_frame.Request = null,
+    /// The user asked to close the window since the last frame: the
+    /// compositor (Alt+F4, its title bar) or zui's close button. With
+    /// `Ui.confirm_close` the window stays until `closeWindow`; without,
+    /// this is the last frame. A close asked again (while a "save
+    /// changes?" dialog shows) comes again the same way.
+    close_requested: bool = false,
+    /// Set by `closeWindow`: `run` returns once this frame is built.
+    close_window: bool = false,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
     /// Opens (`openUri`, `openFile`, `openDirectory`) the portal answered
@@ -452,6 +469,13 @@ pub const Frame = struct {
     // Inhibit (wlroots' doesn't) won't hold idle off. Wayland's
     // idle-inhibit-unstable-v1 on the window's surface would, while the
     // window shows.
+    /// Closes the window: `run` returns after this frame, which isn't
+    /// shown. The answer to `close_requested`, or a Quit of the app's own.
+    /// (The window itself is torn down by its owner, `Window.close`.)
+    pub fn closeWindow(f: *Frame) void {
+        f.close_window = true;
+    }
+
     pub fn keepAwake(f: *Frame, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
         if (f.awake_reason.len == 0) f.awake_reason = try f.arena.dupe(u8, reason);
         f.keep_awake = f.keep_awake.with(what);
@@ -791,6 +815,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         break;
     };
     f.value_request = if (ui.hold_events) null else ui.value_request;
+    f.close_requested = ui.close_asked and !ui.hold_events;
     try build(ctx, &f);
     if (!ui.hold_events) ui.value_request = null;
     // Held while frames ask (`keepAwake`), let go when one doesn't.
@@ -952,7 +977,8 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
     try software.renderArea(ui.gpa, f.list.commands.items, target, area, &ui.rasterizer.?, &ui.glyphs);
 }
 
-/// Runs the frame loop on `window` until the user closes it, calling
+/// Runs the frame loop on `window` until the user closes it (or, with
+/// `confirm_close`, until the app agrees: `Frame.closeWindow`), calling
 /// `build(ctx, *Frame)` whenever a new frame is needed. `io` times each
 /// frame for the `core` debug log.
 ///
@@ -1025,14 +1051,20 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             window_frame = windowFrameOf(window);
             dirty = true;
         }
-        if (closing) {
-            // The app sees `close` in one last frame, built but not shown
-            // (the window may be hidden and never get a frame callback).
-            // ponytail: the app can't keep the window open yet ("save
-            // changes?"); add a way to veto when swala needs it.
+        // A headless window's time ran out: no more input will come, so
+        // its close is final, not one the app is asked about.
+        const ended = closing and @hasField(@TypeOf(window.*), "ended") and window.ended;
+        ui.close_asked = closing and !ended;
+        if (closing and (!ui.confirm_close or ended or !window.canDraw())) {
+            // The app sees `close` in a frame built but not shown (the
+            // window may be hidden and never get a frame callback). Asked
+            // to confirm, it answers here; whatever it shows (a dialog)
+            // is drawn once the window can draw (`dirty` stays).
+            // ponytail: no force close when the app never answers; the
+            // compositor's (GNOME's "not responding") is the way out.
             const size = window.reported_size;
-            _ = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
-            return;
+            const f = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+            if (f.close_window or !ui.confirm_close or ended) return;
         }
         if (dirty and window.canDraw()) {
             const hits = ui.glyphs.hits;
@@ -1042,6 +1074,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const px = try window.frame();
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
+            var quit = f.close_window;
             if (actsOn(f.events) or f.value_request != null) {
                 // Input may change what was drawn before the widget that
                 // took it (a theme switch, a dialog's own Close): build
@@ -1054,7 +1087,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 defer ui.hold_events = false;
                 f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
                 if (f.window_request == null) f.window_request = asked;
+                quit = quit or f.close_window;
             }
+            if (quit) return;
             if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
             // Another launch handed over: the window may come to the
             // front with the launcher's token.
@@ -1117,6 +1152,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // shows its own once it can draw (`dirty` stays).
             const size = window.reported_size;
             var f = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+            if (f.close_window) return;
             // It took the frame's input: a close or maximize clicked in it
             // is asked for here, or never.
             if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
@@ -2878,4 +2914,97 @@ test "single instance without a session bus: an instance of its own, no activati
     try testing.expectEqual(.first, try ui.singleInstance(&env, "org.example.App", &.{"a.txt"}));
     const f = try ui.begin(8, 4, 1);
     try testing.expectEqual(0, f.activations.len);
+}
+
+/// An app that asks before closing: the first close it hears it refuses
+/// (a "save changes?" dialog would show), the next it takes.
+const CloseAsker = struct {
+    asked: u32 = 0,
+    frames: u32 = 0,
+    fn build(app: *@This(), f: *Frame) !void {
+        app.frames += 1;
+        if (f.close_requested) {
+            app.asked += 1;
+            if (app.asked == 2) f.closeWindow();
+        }
+    }
+};
+
+test "confirm_close: a close is asked, the window stays; asked again and answered, run returns" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.confirm_close = true;
+    var app: CloseAsker = .{};
+    w.advance(1000);
+    w.inject(.close);
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    // Refused: the loop ran to the end of the time given, which isn't a
+    // close the app is asked about.
+    try testing.expectEqual(1, app.asked);
+    try testing.expectEqual(1000, w.clock);
+    try testing.expect(w.presented > 0);
+    w.advance(1000);
+    w.inject(.close); // a second close arrives as the first did
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    try testing.expectEqual(2, app.asked);
+    try testing.expect(w.clock < 2000); // returned at the app's word
+}
+
+test "without confirm_close a close ends run, as before" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: CloseAsker = .{};
+    w.advance(1000);
+    w.inject(.close);
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    try testing.expectEqual(1, app.asked); // heard in the last frame
+    try testing.expect(w.clock < 1000);
+}
+
+test "closeWindow ends run without a close asked (a Quit menu item)" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const Quit = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            f.closeWindow();
+        }
+    };
+    var app: Quit = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Quit.build);
+    try testing.expect(w.clock < 1000);
+}
+
+test "confirm_close: zui's close button asks the app the same way" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    w.offers_decorations = false; // GNOME
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    ui.confirm_close = true;
+    var app: CloseAsker = .{};
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    const close = nodeLabeled(&ui, "Close").?;
+    const x = close.x + close.w / 2;
+    const y = close.y + close.h / 2;
+    w.advance(1000);
+    w.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    try testing.expectEqual(1, app.asked);
+    try testing.expectEqual(1000, w.clock); // still open at the end
+    try testing.expectEqualSlices(platform_frame.Request, &.{.close}, w.requests());
 }
