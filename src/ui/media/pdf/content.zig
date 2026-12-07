@@ -811,6 +811,33 @@ const Interp = struct {
         if (faded) try it.out.items.append(it.a, .end_group);
     }
 
+    /// An unfiltered inline image's data length, from its size, bits and
+    /// color space; null if filtered or unknown.
+    fn inlineLength(it: *Interp, d: Dict, res: Dict) IErr!?usize {
+        if (d.get("Filter") != null) return null;
+        const num = struct {
+            fn of(o: ?Object) ?u64 {
+                const v = (o orelse return null).number() orelse return null;
+                return if (v >= 1 and v <= 1 << 20) @intFromFloat(v) else null;
+            }
+        }.of;
+        const w = num(d.get("Width")) orelse return null;
+        const h = num(d.get("Height")) orelse return null;
+        const mask = d.get("ImageMask");
+        const stencil = mask != null and mask.? == .boolean and mask.?.boolean;
+        const bpc = if (stencil) 1 else num(d.get("BitsPerComponent")) orelse return null;
+        const n: u64 = if (stencil) 1 else comps: {
+            const cs = d.get("ColorSpace") orelse return null;
+            const space = (colorspace.parse(it.file, it.a, cs, res) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            }) orelse return null;
+            break :comps space.components();
+        };
+        const len = (w * n * bpc + 7) / 8 * h;
+        return std.math.cast(usize, len);
+    }
+
     fn inlineImage(it: *Interp, p: *syntax.Parser, res: Dict) IErr!void {
         var keys: std.ArrayList([]const u8) = .empty;
         var values: std.ArrayList(Object) = .empty;
@@ -850,12 +877,23 @@ const Interp = struct {
             try keys.append(it.a, k);
             try values.append(it.a, v);
         }
-        // One white-space byte, then the data up to a white-space-framed EI.
+        // One white-space byte, then the data: as long as its samples
+        // when it has no filter (they may spell " EI "), else up to a
+        // white-space-framed EI.
         if (p.i < p.s.len) p.i += 1;
         const begin = p.i;
         var end = p.s.len;
         var after = p.s.len;
         var k = begin;
+        const d: Dict = .{ .keys = keys.items, .values = values.items };
+        if (!bad) if (try it.inlineLength(d, res)) |len| if (len <= p.s.len - begin) {
+            var e = begin + len;
+            while (e < p.s.len and syntax.Parser.isSpaceByte(p.s[e])) e += 1;
+            if (std.mem.startsWith(u8, p.s[e..], "EI") and (e + 2 == p.s.len or syntax.Parser.isSpaceByte(p.s[e + 2]))) {
+                p.i = e + 2;
+                return it.drawImage(.{ .dict = d, .data = p.s[begin..][0..len] }, res, null);
+            }
+        };
         while (std.mem.indexOfPos(u8, p.s, k, "EI")) |at| {
             k = at + 2;
             const before_ok = at > begin and syntax.Parser.isSpaceByte(p.s[at - 1]);
@@ -867,7 +905,6 @@ const Interp = struct {
             }
         }
         p.i = after;
-        const d: Dict = .{ .keys = keys.items, .values = values.items };
         if (bad) return;
         try it.drawImage(.{ .dict = d, .data = p.s[begin..@max(begin, end)] }, res, null);
     }
@@ -1481,4 +1518,13 @@ test "review of #369: an uncolored tiling pattern for strokes takes the stroke's
     const out = try testRun(&arena, "/PS CS 0 1 0 /P0 SCN 0 0 m 1 1 l S", &.{"<< /ColorSpace << /PS [/Pattern /DeviceRGB] >> /Pattern << /P0 << /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Length 0 >> >> >>"});
     try expectTags(&.{.shape}, out);
     try testing.expectEqual(Color{ .r = 0, .g = 255, .b = 0 }, out.items.items[0].shape.paint.solid);
+}
+
+test "review of #369: an unfiltered inline image runs to its size, whatever its samples spell" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // 16 gray samples that read " EI 0 0 1 1 re f": data, not operators.
+    const out = try testRun(&arena, "BI /W 16 /H 1 /BPC 8 /CS /G ID  EI 0 0 1 1 re f EI", &.{"<< >>"});
+    try expectTags(&.{.image}, out);
+    try testing.expectEqual(0xff202020, out.items.items[0].image.pixels[0]); // ' '
 }
