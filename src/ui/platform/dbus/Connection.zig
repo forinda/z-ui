@@ -207,6 +207,15 @@ pub fn openSession(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) 
     return fromFd(gpa, fd, default_timeout_ms);
 }
 
+/// Connects to the bus at `bus_address` (a D-Bus address, each entry tried
+/// in turn: `unix:path=/run/user/1000/at-spi/bus,guid=...`),
+/// authenticates and says Hello, waiting up to `default_timeout_ms`.
+/// For buses other than the session's: the accessibility bus. Caller
+/// `deinit`s.
+pub fn openAddress(gpa: std.mem.Allocator, bus_address: []const u8) OpenError!Connection {
+    return fromFd(gpa, try address.connectAddress(bus_address), default_timeout_ms);
+}
+
 /// Takes `fd`, a blocking stream socket connected to a bus: authenticates
 /// (asking to pass fds), makes it nonblocking and says Hello, waiting up
 /// to `timeout_ms` for the unique name. Closes `fd` on failure.
@@ -821,13 +830,17 @@ fn cmsgSpace(n_fds: usize) usize {
 
 const testing = std.testing;
 
+const test_bus = @import("test_bus.zig");
+const waitMessage = test_bus.waitMessage;
+const writeAll = test_bus.writeAll;
+
 /// A bus on the other end of a socket pair, on its own thread: the
-/// server side of SASL, Hello answered with `:1.42`, then `script`. Its
-/// end is a `Connection` too (blocking, no handshake), so a script reads
-/// with `waitMessage` and writes with the same calls an app makes. A
-/// script checks nothing itself: it tells the client what it saw, in
-/// messages, and the test checks those. When the script returns, the bus
-/// hangs up.
+/// server side of SASL, Hello answered with `:1.42` (`test_bus.serve`),
+/// then `script`. Its end is a `Connection` too (blocking, no handshake),
+/// so a script reads with `waitMessage` and writes with the same calls an
+/// app makes. A script checks nothing itself: it tells the client what it
+/// saw, in messages, and the test checks those. When the script returns,
+/// the bus hangs up.
 const Fake = struct {
     agree_fds: bool = true,
     script: *const fn (*Fake, *Connection) anyerror!void = waitForHangUp,
@@ -839,7 +852,7 @@ const Fake = struct {
     server_fd: linux.fd_t = -1,
     thread: std.Thread = undefined,
 
-    const guid = "0123456789abcdef0123456789abcdef";
+    const guid = test_bus.guid;
 
     fn start(f: *Fake) !void {
         var sp: [2]linux.fd_t = undefined;
@@ -861,46 +874,9 @@ const Fake = struct {
     }
 
     fn serve(f: *Fake) void {
-        f.sasl() catch {
-            closeFd(f.server_fd);
-            return;
-        };
-        var bus: Connection = .{ .gpa = testing.allocator, .fd = f.server_fd, .unix_fds = f.agree_fds, .guid = guid.* };
+        var bus = test_bus.serve(testing.allocator, f.server_fd, f.agree_fds) catch return;
         defer bus.deinit();
-        var hello = waitMessage(&bus) catch return;
-        defer hello.deinit(bus.gpa);
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(bus.gpa);
-        var w: wire.Writer = .init(bus.gpa, &body);
-        w.string(":1.42") catch return;
-        bus.reply(hello.message, .{ .signature = "s", .bytes = body.items }) catch return;
         f.script(f, &bus) catch {};
-    }
-
-    /// The server's side of SASL EXTERNAL, a byte at a time so nothing
-    /// past BEGIN is read.
-    fn sasl(f: *Fake) !void {
-        if (try readByte(f.server_fd) != 0) return error.TestBadAuth;
-        var line: [256]u8 = undefined;
-        var len: usize = 0;
-        while (true) {
-            const byte = try readByte(f.server_fd);
-            if (byte != '\n') {
-                if (len == line.len) return error.TestBadAuth;
-                line[len] = byte;
-                len += 1;
-                continue;
-            }
-            const text = std.mem.trimEnd(u8, line[0..len], "\r");
-            len = 0;
-            if (std.mem.startsWith(u8, text, "AUTH EXTERNAL ")) {
-                try writeAll(f.server_fd, "OK " ++ guid ++ "\r\n");
-            } else if (std.mem.eql(u8, text, "NEGOTIATE_UNIX_FD")) {
-                try writeAll(f.server_fd, if (f.agree_fds) "AGREE_UNIX_FD\r\n" else "ERROR\r\n");
-            } else if (std.mem.eql(u8, text, "BEGIN")) {
-                return;
-            } else return error.TestBadAuth;
-        }
     }
 
     fn waitForGo(f: *Fake) void {
@@ -912,14 +888,6 @@ const Fake = struct {
     }
 };
 
-/// The next message on a blocking connection (the fake bus's end).
-fn waitMessage(c: *Connection) !Received {
-    while (true) {
-        if (try c.next()) |m| return m;
-        try c.receive();
-    }
-}
-
 /// The next message on the client's end, polling up to 2 s.
 fn nextWait(c: *Connection) !Received {
     const deadline = nowMs() + 2000;
@@ -927,22 +895,6 @@ fn nextWait(c: *Connection) !Received {
         if (try c.next()) |m| return m;
         if (nowMs() > deadline) return error.TestTimeout;
         try c.pollOnce(100);
-    }
-}
-
-fn readByte(fd: linux.fd_t) !u8 {
-    var b: [1]u8 = undefined;
-    const rc = linux.read(fd, &b, 1);
-    if (linux.errno(rc) != .SUCCESS or rc == 0) return error.TestHungUp;
-    return b[0];
-}
-
-fn writeAll(fd: linux.fd_t, bytes: []const u8) !void {
-    var sent: usize = 0;
-    while (sent < bytes.len) {
-        const rc = linux.write(fd, bytes[sent..].ptr, bytes.len - sent);
-        if (linux.errno(rc) != .SUCCESS) return error.TestHungUp;
-        sent += rc;
     }
 }
 
@@ -991,6 +943,31 @@ test "opening the session bus needs an address or a runtime dir with a bus" {
     try testing.expectError(error.Disconnected, openSession(testing.allocator, &env));
     try env.put("DBUS_SESSION_BUS_ADDRESS", "tcp:host=localhost,port=1");
     try testing.expectError(error.NoUsableAddress, openSession(testing.allocator, &env));
+}
+
+/// Accepts one client on `listener` and plays the bus for it until it
+/// hangs up.
+fn serveListener(listener: linux.fd_t) void {
+    const fd = test_bus.accept(listener) catch return;
+    var bus = test_bus.serve(testing.allocator, fd, true) catch return;
+    defer bus.deinit();
+    waitForHangUp(undefined, &bus) catch {};
+}
+
+test "opening an address connects to its first usable entry and says Hello" {
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "zui-dbus-test-{d}", .{linux.getpid()});
+    const listener = try test_bus.listenAbstract(name);
+    defer closeFd(listener);
+    const thread = try std.Thread.spawn(.{}, serveListener, .{listener});
+    defer thread.join();
+    var addr_buf: [128]u8 = undefined;
+    const addr = try std.fmt.bufPrint(&addr_buf, "tcp:host=localhost,port=1;unix:abstract={s},guid=" ++ Fake.guid, .{name});
+    var c = try openAddress(testing.allocator, addr);
+    defer c.deinit();
+    try testing.expectEqualStrings(":1.42", c.uniqueName());
+    try testing.expectError(error.Malformed, openAddress(testing.allocator, "unix:path"));
+    try testing.expectError(error.NoUsableAddress, openAddress(testing.allocator, "tcp:host=localhost,port=1"));
 }
 
 test "serials count up from 1 and skip 0 when they wrap" {
