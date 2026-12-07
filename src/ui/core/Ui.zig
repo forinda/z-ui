@@ -880,10 +880,10 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
 /// Off Linux: `first`.
 // ponytail: the token is only the one the launcher put in the
 // environment; a second launch from a terminal has none, and the
-// running window may then not come to the front (GNOME flashes it in
-// the dash instead). Asking the compositor for a token
-// (xdg_activation_v1.get_activation_token) needs a Wayland connection
-// and a recent input serial, which a launch without a window has not.
+// running window may then not come to the front. Asking the
+// compositor for a token (xdg_activation_v1.get_activation_token)
+// needs a Wayland connection and a recent input serial, which a launch
+// without a window has not.
 // ponytail: Linux only; Windows' and macOS' own single-instance ways
 // (a named mutex and a pipe, NSApplication's open events) come with
 // those backends (#467, #468).
