@@ -278,6 +278,12 @@ pub const Page = struct {
             },
             .end_group => try sink.add(.pop_group),
             .image => |img| {
+                // ponytail: the draw list's images are axis-aligned, so a
+                // turned (`orient`: quarter turns, mirrors) image is exact
+                // but one sheared or turned at another angle fills its
+                // bounding box, stretched. Exact needs an image command
+                // with a transform (the renderer sampling through its
+                // inverse).
                 const t = img.transform.then(v);
                 const corners = [4]path.Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
                 var r: DrawList.Rect = .{ .x = corners[0].x, .y = corners[0].y, .w = 0, .h = 0 };
@@ -297,15 +303,24 @@ pub const Page = struct {
         try sink.add(.pop_clip);
     }
 
-    /// The page's text, in reading order: lines from the top, each line's
-    /// spans from the left, a space between words apart and a newline
+    /// The page's text, in reading order as the page is shown (turned
+    /// by its Rotate): lines from the top, each line's spans from the left, a space between words apart and a newline
     /// between lines. The caller owns it (free with `a`).
     pub fn text(p: *const Page, a: std.mem.Allocator) error{OutOfMemory}![]u8 {
-        const spans = try a.dupe(content.Span, p.spans);
+        // Each span where it's shown (the page turned, y down): its
+        // baseline's height and its left and right ends.
+        const Placed = struct { text: []const u8, y: f32, left: f32, right: f32, size: f32 };
+        const screen = p.shown.screen();
+        const spans = try a.alloc(Placed, p.spans.len);
         defer a.free(spans);
-        std.sort.pdq(content.Span, spans, {}, struct {
-            fn lessThan(_: void, x: content.Span, y: content.Span) bool {
-                return if (x.y != y.y) x.y > y.y else x.x < y.x;
+        for (spans, p.spans) |*s, sp| {
+            const from = screen.apply(.{ .x = sp.x, .y = sp.y });
+            const to = screen.apply(.{ .x = sp.x + sp.width, .y = sp.y });
+            s.* = .{ .text = sp.text, .y = from.y, .left = @min(from.x, to.x), .right = @max(from.x, to.x), .size = sp.size };
+        }
+        std.sort.pdq(Placed, spans, {}, struct {
+            fn lessThan(_: void, x: Placed, y: Placed) bool {
+                return if (x.y != y.y) x.y < y.y else x.left < y.left;
             }
         }.lessThan);
         var out: std.ArrayList(u8) = .empty;
@@ -318,20 +333,20 @@ pub const Page = struct {
             var end = start + 1;
             while (end < spans.len and @abs(spans[end].y - y) <= tol) end += 1;
             const line = spans[start..end];
-            std.sort.pdq(content.Span, line, {}, struct {
-                fn lessThan(_: void, x: content.Span, z: content.Span) bool {
-                    return x.x < z.x;
+            std.sort.pdq(Placed, line, {}, struct {
+                fn lessThan(_: void, x: Placed, z: Placed) bool {
+                    return x.left < z.left;
                 }
             }.lessThan);
             if (out.items.len > 0) try out.append(a, '\n');
             var right: ?f32 = null;
             for (line) |s| {
                 if (s.text.len == 0) continue;
-                if (right) |r| if (s.x - r > 0.15 * s.size and out.items.len > 0 and out.items[out.items.len - 1] != ' ' and s.text[0] != ' ') {
+                if (right) |r| if (s.left - r > 0.15 * s.size and out.items.len > 0 and out.items[out.items.len - 1] != ' ' and s.text[0] != ' ') {
                     try out.append(a, ' ');
                 };
                 try out.appendSlice(a, s.text);
-                right = s.x + s.width;
+                right = s.right;
             }
             start = end;
         }
@@ -542,4 +557,23 @@ test "review of #369: a Differences code at the top of i64 is skipped, not an ov
     var p = try d.page(testing.allocator, 0);
     defer p.deinit();
     try testing.expectEqual(1, p.spans.len);
+}
+
+test "review of #369: text is read in the order a turned page shows it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Rotate 180 /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 50 250 Td (Bottom) Tj ET BT /F1 10 Tf 250 50 Td (Top) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const t = try p.text(testing.allocator);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("Top\nBottom", t);
 }
