@@ -12,7 +12,11 @@
 //! keep text readable: WCAG 2.2 contrast of at least 4.5:1 for text (and
 //! the accent: links are text) on the backgrounds it's drawn on, 3:1 for
 //! the caret and for borders that show a control's edge (WCAG's non-text
-//! contrast; checked by the tests below). The palettes are Catppuccin's
+//! contrast). Those rules are one table (`Theme.pairs`: every pair
+//! zui's widgets draw, its minimum and WCAG criterion) that any theme
+//! is checked against: `audit` lists what falls short, `expectReadable`
+//! fails a theme pack's test, `assertReadable` a build, and `Ui` warns
+//! once when it's given a theme that fails. The palettes are Catppuccin's
 //! (MIT): Mocha for dark, Latte for light, a few steps adjusted for that
 //! contrast.
 //!
@@ -48,6 +52,10 @@ pub const Theme = struct {
     // `selection` (dark comments 3.2, most light colors 3.5-4.4). Drawing
     // selected text in `colors.text`, or lighter selections, would fix it.
     syntax: SyntaxStyles,
+    /// Pairs held below their minimum on purpose (a decorative color, a
+    /// selection that's knowingly 4:1): `audit` leaves them out. Listed
+    /// in the theme so every exception is visible where it's made.
+    exempt: []const Exempt = &.{},
 
     /// Whether a theme is dark (light text on dark backgrounds) or light.
     pub const Scheme = enum { dark, light };
@@ -147,14 +155,16 @@ pub const Theme = struct {
     /// A style for every `Syntax`.
     pub const SyntaxStyles = std.EnumArray(Syntax, TokenStyle);
 
-    /// Catppuccin Mocha, text_muted raised to Overlay 2 for 4.5:1.
+    /// Catppuccin Mocha, text_muted raised past Overlay 2 (0x9399b2) to
+    /// 4.5:1 on control, the scrollbar thumb at rest made more opaque for
+    /// 3:1.
     pub const dark: Theme = .{
         .scheme = .dark,
         .colors = .{
             .background = .hex(0x1e1e2e),
             .surface = .hex(0x181825),
             .text = .hex(0xcdd6f4),
-            .text_muted = .hex(0x9399b2),
+            .text_muted = .hex(0x959bb3), // Overlay 2 0x9399b2, raised to 4.5:1 on control
             .accent = .hex(0x89b4fa),
             .caret = .hex(0xf5e0dc),
             .selection = .hex(0x45475a),
@@ -163,7 +173,7 @@ pub const Theme = struct {
             .control = .hex(0x313244),
             .control_hover = .hex(0x45475a),
             .on_accent = .hex(0x11111b),
-            .scrollbar = .hexa(0x6c708660),
+            .scrollbar = .hexa(0x6c7086d9), // was 0x60 alpha: raised to 3:1
             .scrollbar_hot = .hexa(0x9399b2a0),
             .invalid = .hex(0xf38ba8), // Mocha red
         },
@@ -194,16 +204,16 @@ pub const Theme = struct {
         }),
     };
 
-    /// Catppuccin Latte, text_muted (Subtext 1), accent, caret (Text) and
-    /// selections adjusted for contrast.
+    /// Catppuccin Latte, text_muted (Subtext 1), accent, caret (Text),
+    /// selections and the scrollbar thumbs adjusted for contrast.
     pub const light: Theme = .{
         .scheme = .light,
         .colors = .{
             .background = .hex(0xeff1f5),
             .surface = .hex(0xe6e9ef),
             .text = .hex(0x4c4f69),
-            .text_muted = .hex(0x5c5f77),
-            .accent = .hex(0x1a5fe0), // Latte blue 0x1e66f5, darkened to 4.6:1 for links
+            .text_muted = .hex(0x53546b), // Subtext 1 0x5c5f77, darkened past 4.5:1 on control (4.78:1, a margin for other checkers' rounding)
+            .accent = .hex(0x164fba), // Latte blue 0x1e66f5, darkened past 4.5:1 on control (4.75:1; matched letters)
             .caret = .hex(0x4c4f69),
             .selection = .hex(0xccd0da),
             .selection_unfocused = .hex(0xdce0e8),
@@ -211,8 +221,8 @@ pub const Theme = struct {
             .control = .hex(0xccd0da),
             .control_hover = .hex(0xc2c6d0), // Latte surface1 0xbcc0cc, lightened to 4.7:1 for text
             .on_accent = .hex(0xffffff),
-            .scrollbar = .hexa(0x7c7f9360),
-            .scrollbar_hot = .hexa(0x5c5f77a0),
+            .scrollbar = .hexa(0x7c7f93f6), // was 0x60 alpha: raised to 3:1
+            .scrollbar_hot = .hexa(0x5c5f77ff), // was 0xa0: opaque, to stay darker than at rest
             .invalid = .hex(0xb80d32), // Latte red 0xd20f39, darkened to 4.5:1 on surface
         },
         // Latte's hues, darkened where needed to 4.5:1 on the background.
@@ -251,12 +261,236 @@ pub const Theme = struct {
         return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
     }
 
+    /// A color role: a field of `Colors`.
+    pub const Role = std.meta.FieldEnum(Colors);
+
+    /// What is drawn in front: a color role, or a kind of code token's
+    /// color (`syntax`).
+    pub const Ink = union(enum) {
+        color: Role,
+        syntax: Syntax,
+
+        /// The role's name: `text_muted`, `syntax.comment`.
+        pub fn name(ink: Ink) []const u8 {
+            return switch (ink) {
+                .color => |r| @tagName(r),
+                .syntax => |k| switch (k) {
+                    inline else => |c| "syntax." ++ @tagName(c),
+                },
+            };
+        }
+    };
+
+    /// Which WCAG 2.2 success criterion a pair answers to.
+    pub const Criterion = enum {
+        /// 1.4.3 Contrast (Minimum): text, 4.5:1.
+        text,
+        /// 1.4.11 Non-text Contrast: edges, marks, the caret, 3:1.
+        non_text,
+
+        /// The criterion's number: "1.4.3" or "1.4.11".
+        pub fn number(c: Criterion) []const u8 {
+            return switch (c) {
+                .text => "1.4.3",
+                .non_text => "1.4.11",
+            };
+        }
+    };
+
+    /// One thing zui draws on another, and the least contrast it needs.
+    pub const Pair = struct {
+        /// What is drawn: text, a mark, an edge.
+        fg: Ink,
+        /// What it is drawn on.
+        bg: Role,
+        /// The least contrast ratio: 4.5 for text, 3 for non-text.
+        min: f32,
+        criterion: Criterion,
+    };
+
+    /// A pair `exempt` leaves out of the audit.
+    pub const Exempt = struct { fg: Ink, bg: Role };
+
+    /// A pair under its minimum in a theme.
+    pub const Finding = struct {
+        pair: Pair,
+        ratio: f32,
+    };
+
+    /// Every pair zui's widgets draw, the rules `audit` checks. Disabled
+    /// controls are left out: WCAG exempts inactive components.
+    // ponytail: pairs between theme colors only. Per-widget and scoped
+    // styles (#416) must be audited against the background they are
+    // really drawn on when they arrive.
+    pub const pairs: []const Pair = &pair_table;
+
+    /// Findings `audit` can return at most: one per pair.
+    pub const max_findings = pair_table.len;
+
+    /// Checks every pair in `pairs` that `t.exempt` doesn't list (a
+    /// translucent foreground as it shows over its background), and
+    /// writes those under their minimum into `buf`, in table order.
+    /// Returns the part of `buf` written; stops when `buf` is full
+    /// (`max_findings` always holds them all). Works at comptime.
+    pub fn audit(t: *const Theme, buf: []Finding) []Finding {
+        var n: usize = 0;
+        for (pairs) |p| {
+            if (n == buf.len) break;
+            if (t.exempts(p)) continue;
+            const ratio = contrastOver(t.inkColor(p.fg), t.roleColor(p.bg));
+            if (ratio < p.min) {
+                buf[n] = .{ .pair = p, .ratio = ratio };
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
+    /// For a theme pack's tests: fails if any pair is under its minimum,
+    /// after printing every one (roles, ratio, criterion, both colors).
+    pub fn expectReadable(t: *const Theme) error{TestUnexpectedResult}!void {
+        var buf: [max_findings]Finding = undefined;
+        const found = t.audit(&buf);
+        for (found) |x| std.debug.print("{f}\n", .{t.describe(x)});
+        if (found.len > 0) return error.TestUnexpectedResult;
+    }
+
+    /// `comptime Theme.assertReadable(my_theme)`: a compile error naming
+    /// the first pair under its minimum, with its ratio.
+    pub fn assertReadable(comptime t: Theme) void {
+        @setEvalBranchQuota(100_000);
+        var buf: [max_findings]Finding = undefined;
+        const found = t.audit(&buf);
+        if (found.len > 0) {
+            const x = found[0];
+            @compileError(std.fmt.comptimePrint("theme: {s} on {t} is {d:.2}:1, under WCAG {s}'s {d}:1 ({d} pairs fail)", .{
+                x.pair.fg.name(), x.pair.bg, x.ratio, x.pair.criterion.number(), x.pair.min, found.len,
+            }));
+        }
+    }
+
+    /// A finding as one line: `text_muted on background is 4.48:1, under
+    /// WCAG 1.4.3's 4.5:1 (#777777 on #ffffff)`; print it with `{f}`.
+    pub fn describe(t: *const Theme, x: Finding) Described {
+        return .{ .finding = x, .fg = t.inkColor(x.pair.fg), .bg = t.roleColor(x.pair.bg) };
+    }
+
+    /// A finding with its colors, for `{f}` (`describe`).
+    pub const Described = struct {
+        finding: Finding,
+        fg: Color,
+        bg: Color,
+
+        /// Writes the finding as one line (see `describe`).
+        pub fn format(d: Described, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            const p = d.finding.pair;
+            try w.print("{s} on {t} is {d:.2}:1, under WCAG {s}'s {d}:1 (#{x:0>2}{x:0>2}{x:0>2} on #{x:0>2}{x:0>2}{x:0>2})", .{
+                p.fg.name(), p.bg,   d.finding.ratio, p.criterion.number(), p.min,
+                d.fg.r,      d.fg.g, d.fg.b,          d.bg.r,               d.bg.g,
+                d.bg.b,
+            });
+        }
+    };
+
+    fn exempts(t: *const Theme, p: Pair) bool {
+        for (t.exempt) |e| if (std.meta.eql(e.fg, p.fg) and e.bg == p.bg) return true;
+        return false;
+    }
+
+    fn roleColor(t: *const Theme, r: Role) Color {
+        return switch (r) {
+            inline else => |k| @field(t.colors, @tagName(k)),
+        };
+    }
+
+    fn inkColor(t: *const Theme, ink: Ink) Color {
+        return switch (ink) {
+            .color => |r| t.roleColor(r),
+            .syntax => |k| t.syntax.get(k).color,
+        };
+    }
+
     /// The scrollbar style for `Scroll.bars`: the theme's thumbs on a
     /// transparent track.
     pub fn scrollbar(t: *const Theme) Scroll.BarStyle {
         return .{ .track = .transparent, .thumb = t.colors.scrollbar, .thumb_hot = t.colors.scrollbar_hot };
     }
 };
+
+fn textPair(fg: Theme.Role, bg: Theme.Role) Theme.Pair {
+    return .{ .fg = .{ .color = fg }, .bg = bg, .min = 4.5, .criterion = .text };
+}
+
+fn markPair(fg: Theme.Role, bg: Theme.Role) Theme.Pair {
+    return .{ .fg = .{ .color = fg }, .bg = bg, .min = 3, .criterion = .non_text };
+}
+
+/// `Theme.pairs`: what each widget draws on what. One row per pair; a
+/// pair drawn both as text and as a mark is held to the text minimum.
+const pair_table = blk: {
+    const base = [_]Theme.Pair{
+        // Body text: labels, fields, list and table rows (on a hovered
+        // row: control; a chosen one: a selection), buttons, menu bars,
+        // window controls. The tooltip draws background on text: the
+        // same ratio.
+        textPair(.text, .background),
+        textPair(.text, .surface),
+        textPair(.text, .selection),
+        textPair(.text, .selection_unfocused),
+        textPair(.text, .control),
+        textPair(.text, .control_hover),
+        // Muted text: hints, placeholders, title and status bars, table
+        // headers, menu shortcuts; a hovered tab's title and a palette
+        // row's detail (on control or the list's unfocused selection).
+        textPair(.text_muted, .background),
+        textPair(.text_muted, .surface),
+        textPair(.text_muted, .control),
+        textPair(.text_muted, .selection_unfocused),
+        // A tree row's chevron on a chosen row in a focused list.
+        markPair(.text_muted, .selection),
+        // The accent as text: links, a palette's matched letters (also
+        // on hovered and chosen rows), focus rings, tab underlines; on
+        // control it is also a slider's fill on its track.
+        textPair(.accent, .background),
+        textPair(.accent, .surface),
+        textPair(.accent, .control),
+        textPair(.accent, .selection_unfocused),
+        // A primary button's label, a lit menu row, a checked box's tick.
+        textPair(.on_accent, .accent),
+        // What's wrong: an error's message, an invalid field's outline.
+        textPair(.invalid, .background),
+        textPair(.invalid, .surface),
+        // The caret at the end of text on any background.
+        markPair(.caret, .background),
+        markPair(.caret, .surface),
+        markPair(.caret, .selection),
+        markPair(.caret, .selection_unfocused),
+        // Control edges: fields, unchecked boxes, panels, separators.
+        markPair(.border, .background),
+        markPair(.border, .surface),
+        // Scrollbar thumbs, translucent: seen over what they scroll.
+        markPair(.scrollbar, .background),
+        markPair(.scrollbar, .surface),
+        markPair(.scrollbar_hot, .background),
+        markPair(.scrollbar_hot, .surface),
+    };
+    const kinds = std.enums.values(Theme.Syntax);
+    var all: [base.len + kinds.len]Theme.Pair = undefined;
+    @memcpy(all[0..base.len], &base);
+    for (kinds, all[base.len..]) |k, *p| p.* = .{ .fg = .{ .syntax = k }, .bg = .background, .min = 4.5, .criterion = .text };
+    const final = all;
+    break :blk final;
+};
+
+/// `Theme.contrast` of `fg` as it shows over an opaque `bg`: mixed by
+/// its alpha in linear light, as the renderer blends, so the mix's
+/// luminance is the luminances mixed.
+fn contrastOver(fg: Color, bg: Color) f32 {
+    const a = @as(f32, @floatFromInt(fg.a)) / 255;
+    const lb = luminance(bg);
+    const lf = a * luminance(fg) + (1 - a) * lb;
+    return (@max(lf, lb) + 0.05) / (@min(lf, lb) + 0.05);
+}
 
 /// Relative luminance: linear-light channels weighted by how bright the
 /// eye sees each.
@@ -277,60 +511,88 @@ test "contrast: black on white is 21, a color on itself 1" {
     try testing.expectApproxEqAbs(4.54, Theme.contrast(.hex(0x767676), .hex(0xffffff)), 0.03);
 }
 
-test "both presets keep text readable on every background it's drawn on" {
+/// A light theme on plain white, where grays have known ratios:
+/// #777777 is 4.48:1, #8a8a8a 3.45:1, #a0a0a0 2.63:1.
+fn onWhite() Theme {
+    var t = Theme.light;
+    t.colors.background = .hex(0xffffff);
+    t.colors.surface = .hex(0xffffff);
+    return t;
+}
+
+fn findingFor(found: []const Theme.Finding, fg: Theme.Ink, bg: Theme.Role) ?Theme.Finding {
+    for (found) |x| if (std.meta.eql(x.pair.fg, fg) and x.pair.bg == bg) return x;
+    return null;
+}
+
+test "audit catches text just under 4.5:1, naming its roles, ratio and criterion" {
+    var t = onWhite();
+    t.colors.text_muted = .hex(0x777777);
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    const found = Theme.audit(&t, &buf);
+    const x = findingFor(found, .{ .color = .text_muted }, .background) orelse return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(4.48, x.ratio, 0.03);
+    try testing.expectEqual(4.5, x.pair.min);
+    try testing.expectEqual(.text, x.pair.criterion);
+    try testing.expectEqualStrings("1.4.3", x.pair.criterion.number());
+    try testing.expectError(error.TestUnexpectedResult, Theme.expectReadable(&t));
+}
+
+test "audit holds borders and the caret to 3:1, not 4.5:1" {
+    var t = onWhite();
+    t.colors.border = .hex(0x8a8a8a); // 3.45: fine for an edge
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    try testing.expect(findingFor(Theme.audit(&t, &buf), .{ .color = .border }, .background) == null);
+    t.colors.border = .hex(0xa0a0a0); // 2.63: too faint
+    const x = findingFor(Theme.audit(&t, &buf), .{ .color = .border }, .background) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(3, x.pair.min);
+    try testing.expectEqual(.non_text, x.pair.criterion);
+    try testing.expectEqualStrings("1.4.11", x.pair.criterion.number());
+}
+
+test "audit leaves out a pair the theme exempts, and only that pair" {
+    var t = onWhite();
+    t.colors.text_muted = .hex(0x777777);
+    t.exempt = &.{.{ .fg = .{ .color = .text_muted }, .bg = .background }};
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    const found = Theme.audit(&t, &buf);
+    try testing.expect(findingFor(found, .{ .color = .text_muted }, .background) == null);
+    try testing.expect(findingFor(found, .{ .color = .text_muted }, .surface) != null);
+}
+
+test "audit checks every syntax color on the background" {
+    var t = onWhite();
+    t.syntax.set(.comment, .{ .color = .hex(0xa0a0a0) });
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    try testing.expect(findingFor(Theme.audit(&t, &buf), .{ .syntax = .comment }, .background) != null);
+}
+
+test "audit sees a translucent scrollbar thumb as it shows over the background" {
+    var t = onWhite();
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    t.colors.scrollbar = .hexa(0x00000020); // black, but faint: 1.4:1
+    const x = findingFor(Theme.audit(&t, &buf), .{ .color = .scrollbar }, .background) orelse return error.TestUnexpectedResult;
+    try testing.expect(x.ratio < 1.5);
+    t.colors.scrollbar = .hexa(0x000000c0); // 3/4 black in linear light: 3.5:1
+    try testing.expect(findingFor(Theme.audit(&t, &buf), .{ .color = .scrollbar }, .background) == null);
+}
+
+test "both presets pass the audit" {
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
     for ([_]Theme{ .dark, .light }) |t| {
-        const c = t.colors;
-        // Text, and the caret at its end, over any background.
-        for ([_]Color{ c.background, c.surface, c.selection, c.selection_unfocused }) |back| {
-            try testing.expect(Theme.contrast(c.text, back) >= 4.5);
-            try testing.expect(Theme.contrast(c.caret, back) >= 3);
-        }
-        // Muted text and the accent (links are text) on plain backgrounds.
-        for ([_]Color{ c.background, c.surface }) |back| {
-            try testing.expect(Theme.contrast(c.text_muted, back) >= 4.5);
-            try testing.expect(Theme.contrast(c.accent, back) >= 4.5);
-        }
+        try Theme.expectReadable(&t);
+        try testing.expectEqual(0, Theme.audit(&t, &buf).len);
     }
     try testing.expect(Theme.dark.scheme == .dark and Theme.light.scheme == .light);
 }
 
-test "both presets keep controls readable: text on buttons, on hovered ones, on the accent" {
-    for ([_]Theme{ .dark, .light }) |t| {
-        const c = t.colors;
-        try testing.expect(Theme.contrast(c.text, c.control) >= 4.5);
-        try testing.expect(Theme.contrast(c.text, c.control_hover) >= 4.5);
-        try testing.expect(Theme.contrast(c.on_accent, c.accent) >= 4.5);
-        // A slider's thumb and fill against its track (non-text, 3:1).
-        try testing.expect(Theme.contrast(c.accent, c.control) >= 3);
-    }
-}
-
-test "both presets show what's invalid readably: 4.5:1 on the background and surface" {
-    for ([_]Theme{ .dark, .light }) |t| {
-        for ([_]Color{ t.colors.background, t.colors.surface }) |back| {
-            try testing.expect(Theme.contrast(t.colors.invalid, back) >= 4.5);
-        }
-    }
-}
-
-test "both presets draw control edges visibly: borders at 3:1" {
-    for ([_]Theme{ .dark, .light }) |t| {
-        for ([_]Color{ t.colors.background, t.colors.surface }) |back| {
-            try testing.expect(Theme.contrast(t.colors.border, back) >= 3);
-        }
-    }
-}
-
-test "both presets color every kind of code token readably on the background (4.5:1)" {
-    for ([_]Theme{ .dark, .light }) |t| {
-        for (std.enums.values(Theme.Syntax)) |role| {
-            const ratio = Theme.contrast(t.syntax.get(role).color, t.colors.background);
-            if (ratio < 4.5) {
-                std.debug.print("{t} on {t}: {d:.2}\n", .{ role, t.scheme, ratio });
-                return error.TestUnexpectedResult;
-            }
-        }
-    }
+test "assertReadable passes a readable theme at compile time" {
+    comptime Theme.assertReadable(Theme.dark);
+    comptime Theme.assertReadable(Theme.light);
+    // An unreadable one is a compile error naming the pair, for example
+    // (onWhite with text_muted #777777):
+    //   theme: text_muted on background is 4.48:1, under WCAG 1.4.3's 4.5:1
+    // A test can't expect a compile error, so that case is checked by hand.
 }
 
 test "syntax styles: variables are plain text; comments and emphasis italic, headings and strong bold" {
