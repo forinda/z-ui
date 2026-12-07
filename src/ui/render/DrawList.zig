@@ -81,6 +81,14 @@ pub const Command = union(enum) {
     /// current clip) until the matching pop_clip.
     push_clip: Rect,
     pop_clip,
+    /// Draws the commands up to the matching pop_group on a layer of its
+    /// own, then puts that on what's beneath through `clip` (a path's
+    /// coverage, if set) at `opacity`: SVG's clip-path and group opacity.
+    /// It also clips to `rect` (the area the group may draw in), as
+    /// push_clip does. Borrowed: the clip path's slices must stay alive
+    /// until the list is rendered.
+    push_group: struct { rect: Rect, clip: ?path.Path = null, opacity: u8 = 255 },
+    pop_group,
 };
 
 commands: std.ArrayList(Command) = .empty,

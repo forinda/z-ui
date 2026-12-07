@@ -98,6 +98,11 @@ pub const media = struct {
     /// An animated image: whole frames with delays (`Animation.at`), as
     /// `gif.decode` gives and `widgets.animation` plays.
     pub const Animation = @import("media/animation.zig").Animation;
+    /// A small XML reader: elements, attributes and text as a tree.
+    pub const xml = @import("media/xml.zig");
+    /// SVG documents drawn as vector paths, sharp at any size
+    /// (`svg.parse`, `Document.draw`).
+    pub const svg = @import("media/svg.zig");
 };
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -157,6 +162,8 @@ test {
     _ = @import("media/jpeg.zig");
     _ = @import("media/animation.zig");
     _ = @import("media/gif.zig");
+    _ = @import("media/xml.zig");
+    _ = @import("media/svg.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
