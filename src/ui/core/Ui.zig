@@ -74,6 +74,9 @@ damage: Damage.Tracker = .{},
 /// The semantic tree of the last frame `run` built: what each widget is,
 /// says, how it is and where. Valid until the next `begin`.
 semantics: []const Semantics.Node = &.{},
+/// The size (pixels) and scale `semantics` was built at: what its
+/// bounds are in, until the next frame's tree replaces it.
+semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
 /// The title last sent to the window (`Frame.title`).
 title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
@@ -573,6 +576,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
+    ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
 }
 
@@ -687,8 +691,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             built_hidden = false;
         };
         // Screen readers ask about the frame shown, whose tree this is.
+        a11y_busy = false; // the app may have taken the bridge away
         if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
-            a11y_busy = try a.poll(accessibleView(ui, window, focused));
+            a11y_busy = try a.poll(accessibleView(ui, focused));
         };
         // Every event gets a frame for now (resize included); widgets
         // will say whether an event changed anything once they exist.
@@ -816,6 +821,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 window.watch_fds[0] = if (ui.debug) |d| d.epoll else -1;
                 window.watch_fds[1] = if (ui.accessibility) |a| a.fd() else -1;
             }
+            if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
         }
     }
@@ -912,9 +918,9 @@ fn windowFrameOf(window: anytype) WindowFrame {
 }
 
 /// What the accessibility bridge answers from: the last frame's tree and
-/// the window it is in.
-fn accessibleView(ui: *const Ui, window: anytype, focused: bool) Bridge.View {
-    const size = window.reported_size;
+/// the window it is in, at the size and scale the tree was built at.
+fn accessibleView(ui: *const Ui, focused: bool) Bridge.View {
+    const size = ui.semantics_size;
     return .{
         .nodes = ui.semantics,
         .title = ui.title.items,
@@ -1052,6 +1058,8 @@ pub fn trackPointer(pointer: *?Event.Point, scale: *f32, e: Event) void {
 }
 
 const testing = std.testing;
+/// Test-only: how many times `run` waited on the window.
+var test_waits: usize = 0;
 
 test "the pointer is rescaled when the scale changes" {
     var ui = Ui.init(testing.allocator);
@@ -1513,6 +1521,59 @@ test "run keeps the last built frame's semantic tree" {
     try testing.expectEqual(1, ui.semantics.len);
     try testing.expectEqualStrings("hello", ui.semantics[0].label);
     try testing.expectEqual(8, ui.semantics[0].bounds.w);
+}
+
+test "review of #480: screen readers get the scale the tree was built at, not a newer one" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 40, 20, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: void, f: *Frame) !void {
+            try f.describe(.{ .role = .button, .bounds = .{ .x = 10, .y = 0, .w = 10, .h = 10 } });
+        }
+    };
+    _ = try ui.buildFrame(&w, true, 40, 20, 1, {}, App.build);
+    // The scale changes before the next frame is built: the bounds are
+    // still at 1.
+    try w.resize(80, 40, 2);
+    const v = accessibleView(&ui, true);
+    try testing.expectEqual(1, v.scale);
+    try testing.expectEqual(40, v.width);
+    try testing.expectEqual(20, v.height);
+}
+
+test "review of #480: a bridge the app takes away leaves no retries behind" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var bridge: Bridge = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') } };
+    defer bridge.deinit();
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    // More calls than a poll answers: the first poll leaves work.
+    for (0..Bridge.max_messages + 1) |_| _ = try bus.call(.{ .path = Bridge.root_path, .interface = "org.freedesktop.DBus.Peer", .member = "Ping" }, .{});
+
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.advance(1000);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.accessibility = &bridge;
+    const App = struct {
+        fn build(u: *Ui, _: *Frame) !void {
+            u.accessibility = null;
+        }
+    };
+    test_waits = 0;
+    try ui.run(std.testing.io, &w, &ui, App.build);
+    // A frame, its callback, the end; not a wait every `retry_ms`.
+    try testing.expect(test_waits < 10);
 }
 
 test "an animation on a headless window draws one frame per frame_ms of time given" {
