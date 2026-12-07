@@ -15,7 +15,9 @@
 //! a bus name and an object path, `(so)`.
 //!
 //! The bridge answers from the last frame's nodes (`View.nodes`); it keeps
-//! nothing of them between polls. Under the application sits one frame,
+//! nothing of them between polls. `frame` sends what each frame shown
+//! changed as events (`events.zig`), while the registry says someone
+//! listens. Under the application sits one frame,
 //! the window (`/org/a11y/atspi/accessible/window`, its name the title),
 //! and under it the tree's roots, as GTK puts its toplevels under its
 //! application. Paths:
@@ -47,16 +49,15 @@
 //! `max_reply` bytes (else `LimitsExceeded`).
 //!
 //! Spec: https://gitlab.gnome.org/GNOME/at-spi2-core/-/tree/main/xml
-//! (Accessible.xml, Application.xml, Component.xml, Socket.xml), and
+//! (Accessible.xml, Application.xml, Component.xml, Socket.xml, Registry.xml), and
 //! GTK 4's gtk/a11y/gtkatspiroot.c and gtkatspicontext.c for what a
 //! toolkit answers.
 //!
 //! Linux only (the D-Bus client is).
-// ponytail: the tree only. Focus, state and children changes aren't sent
-// as events yet (so Orca reads what it asks for, not what changes), and
-// there's no Action, Text or Value interface; they come in `answer` and
-// a `notify` beside `poll`. The Cache interface answers empty: clients
-// walk the tree.
+// ponytail: no Action, Text or Value interface yet (they come in
+// `answer`), so no text-changed or caret events either: a field's text
+// changing is sent as its `accessible-value`. The Cache interface answers
+// empty: clients walk the tree.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -65,6 +66,7 @@ const wire = @import("../dbus/wire.zig");
 const semantics = @import("../../core/semantics.zig");
 const Id = @import("../../core/id.zig").Id;
 const roles = @import("roles.zig");
+const events = @import("events.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const log = std.log.scoped(.atspi);
@@ -90,6 +92,15 @@ gone: bool = false,
 body: std.ArrayList(u8) = .empty,
 /// Text made valid for the wire, reused.
 scratch: std.ArrayList(u8) = .empty,
+/// The last frame's tree, to send what the next changes (`frame`).
+tracker: events.Tracker = .{},
+/// A frame's events, reused.
+changes: std.ArrayList(events.Event) = .empty,
+/// Event listeners the registry has (`GetRegisteredEvents`, then its
+/// signals); null until it says, or if it can't: then events are sent.
+listeners: ?u32 = null,
+/// The serial of our `GetRegisteredEvents` call, until it's answered.
+registered_serial: u32 = 0,
 
 /// The application's path: where the registry and clients find it.
 pub const root_path = "/org/a11y/atspi/accessible/root";
@@ -105,7 +116,8 @@ pub const retry_ms = 10;
 /// Most steps an id-less node's path takes below its nearest id.
 pub const max_steps = 16;
 
-const path_prefix = "/org/a11y/atspi/accessible/";
+/// What every object path but the application's starts with.
+pub const path_prefix = "/org/a11y/atspi/accessible/";
 const null_path = "/org/a11y/atspi/null";
 /// Where libatspi looks for a cache of the whole tree (Cache.xml).
 const cache_path = "/org/a11y/atspi/cache";
@@ -120,6 +132,9 @@ const application_iface = "org.a11y.atspi.Application";
 const component_iface = "org.a11y.atspi.Component";
 const properties_iface = "org.freedesktop.DBus.Properties";
 const introspectable_iface = "org.freedesktop.DBus.Introspectable";
+const registry_name = "org.a11y.atspi.Registry";
+const registry_path = "/org/a11y/atspi/registry";
+const registry_iface = "org.a11y.atspi.Registry";
 
 /// What a poll answers from: the last frame's tree and the window.
 pub const View = struct {
@@ -170,6 +185,8 @@ pub fn deinit(b: *Bridge) void {
     b.gpa.free(b.app_name);
     b.body.deinit(b.gpa);
     b.scratch.deinit(b.gpa);
+    b.tracker.deinit(b.gpa);
+    b.changes.deinit(b.gpa);
     b.* = undefined;
 }
 
@@ -256,8 +273,118 @@ fn embed(gpa: std.mem.Allocator, conn: Connection, app_name: []const u8, locale_
     if (name.len > 255) return error.UnexpectedReply; // a bus name is at most 255 bytes
     b.parent_name = try gpa.dupe(u8, name);
     b.parent_path = try gpa.dupe(u8, path);
+    try b.watchListeners();
     log.info("on the accessibility bus as {s}", .{b.conn.uniqueName()});
     return b;
+}
+
+/// Asks to hear the registry's `EventListenerRegistered` and
+/// `EventListenerDeregistered`, and for the listeners it has now
+/// (answered in `poll`), as GTK does: events go only while someone
+/// listens. Nothing waits for an answer.
+fn watchListeners(b: *Bridge) Connection.Error!void {
+    b.body.clearRetainingCapacity();
+    var w: wire.Writer = .init(b.gpa, &b.body);
+    try w.string("type='signal',sender='" ++ registry_name ++ "',interface='" ++ registry_iface ++ "',path='" ++ registry_path ++ "'");
+    _ = try b.conn.call(.{
+        .destination = "org.freedesktop.DBus",
+        .path = "/org/freedesktop/DBus",
+        .interface = "org.freedesktop.DBus",
+        .member = "AddMatch",
+        .flags = .{ .no_reply_expected = true },
+    }, .{ .signature = "s", .bytes = b.body.items });
+    b.registered_serial = try b.conn.call(.{
+        .destination = registry_name,
+        .path = registry_path,
+        .interface = registry_iface,
+        .member = "GetRegisteredEvents",
+    }, .{});
+}
+
+/// Takes what the registry says about listeners: the answer to
+/// `GetRegisteredEvents` (`a(ss)`, one per listener and event) and its
+/// signals. A malformed answer leaves the count as it was.
+fn hearListeners(b: *Bridge, m: wire.Message) void {
+    const f = m.header.fields;
+    if (m.header.kind == .method_return or m.header.kind == .@"error") {
+        if (b.registered_serial == 0 or f.reply_serial != b.registered_serial) return;
+        b.registered_serial = 0;
+        // An error: we can't know, so events go (`listeners` stays null).
+        if (m.header.kind == .@"error" or !eql(f.signature, "a(ss)")) return;
+        var r = m.reader();
+        var list = r.array() catch return;
+        var n: u32 = 0;
+        while (list.peek() != null) : (n +|= 1) list.skip() catch return;
+        b.listeners = n;
+        return;
+    }
+    if (m.header.kind != .signal) return;
+    if (!eql(f.path orelse "", registry_path) or !eql(f.interface orelse "", registry_iface)) return;
+    const member = f.member orelse return;
+    if (eql(member, "EventListenerRegistered") and eql(f.signature, "ssas")) {
+        b.listeners = (b.listeners orelse 0) +| 1;
+    } else if (eql(member, "EventListenerDeregistered") and eql(f.signature, "ss")) {
+        b.listeners = (b.listeners orelse 1) -| 1;
+    }
+}
+
+/// Whether events are sent: someone listens, or the registry didn't say.
+fn listening(b: *const Bridge) bool {
+    return (b.listeners orelse 1) > 0;
+}
+
+/// Sends what changed since the last frame (`events.zig`): call it with
+/// each frame shown. The first frame sends nothing but the window's
+/// activation; at most `events.max_events` tree events go per frame.
+/// Returns true when signals wait for the socket: poll within
+/// `retry_ms`.
+pub fn frame(b: *Bridge, view: View) error{OutOfMemory}!bool {
+    if (b.gone) return false;
+    b.changes.clearRetainingCapacity();
+    try b.tracker.diff(b.gpa, view.nodes, view.active, &b.changes);
+    if (b.listening()) for (b.changes.items) |e| {
+        b.emit(e) catch |err| switch (err) {
+            error.OutOfMemory, error.Disconnected => return b.lose(err),
+            // The bus isn't reading: the rest of this frame's events go.
+            else => {
+                log.debug("events dropped: {t}", .{err});
+                break;
+            },
+        };
+    };
+    if (b.conn.wantsWrite()) b.conn.flush() catch |e| switch (e) {
+        error.Disconnected => return b.lose(e),
+        else => {},
+    };
+    return b.conn.wantsWrite();
+}
+
+/// Sends `e` as a `(siiva{sv})` signal: GTK's arguments, no properties.
+fn emit(b: *Bridge, e: events.Event) Connection.Error!void {
+    b.body.clearRetainingCapacity();
+    var w: wire.Writer = .init(b.gpa, &b.body);
+    try w.string(e.detail);
+    try w.int32(e.detail1);
+    try w.int32(0);
+    if (e.child) |child| {
+        try w.variant("(so)");
+        try w.structure();
+        try w.string(b.conn.uniqueName());
+        try w.objectPath(child);
+    } else {
+        try w.variant("s");
+        try w.string(try b.validated(e.text));
+    }
+    try w.endArray(try w.beginArray('{'));
+    const iface: []const u8, const member: []const u8 = switch (e.kind) {
+        .state => .{ "org.a11y.atspi.Event.Object", "StateChanged" },
+        .property => .{ "org.a11y.atspi.Event.Object", "PropertyChange" },
+        .children => .{ "org.a11y.atspi.Event.Object", "ChildrenChanged" },
+        .focus => .{ "org.a11y.atspi.Event.Focus", "Focus" },
+        .activate => .{ "org.a11y.atspi.Event.Window", "Activate" },
+        .deactivate => .{ "org.a11y.atspi.Event.Window", "Deactivate" },
+    };
+    try b.conn.signal(e.path, iface, member, .{ .signature = "siiva{sv}", .bytes = b.body.items });
 }
 
 /// The locale for `Locale` and `GetLocale`: the first of LC_ALL,
@@ -510,10 +637,10 @@ fn errorName(e: CallError) []const u8 {
     };
 }
 
-/// Answers one message: a method call on one of our objects. Signals and
-/// replies are ignored.
+/// Answers one message: a method call on one of our objects. Of the
+/// rest, what the registry says about listeners is kept.
 fn answer(b: *Bridge, m: wire.Message, view: View) Connection.Error!void {
-    if (m.header.kind != .method_call) return;
+    if (m.header.kind != .method_call) return b.hearListeners(m);
     const f = m.header.fields;
     const iface = f.interface orelse "";
     if (std.mem.eql(u8, iface, "org.freedesktop.DBus.Peer")) return b.conn.replyDefault(m);
@@ -915,23 +1042,7 @@ const Call = struct {
     /// Writes `s` as a string, bytes that aren't UTF-8 (or are nul) as
     /// U+FFFD: labels are the app's text, anything.
     fn text(c: *Call, s: []const u8) CallError!void {
-        if (validText(s)) return c.w.string(s);
-        const out = &c.b.scratch;
-        out.clearRetainingCapacity();
-        var i: usize = 0;
-        while (i < s.len) {
-            const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
-            if (len > 0 and s[i] != 0 and i + len <= s.len) {
-                if (std.unicode.utf8Decode(s[i..][0..len])) |_| {
-                    try out.appendSlice(c.b.gpa, s[i..][0..len]);
-                    i += len;
-                    continue;
-                } else |_| {}
-            }
-            try out.appendSlice(c.b.gpa, "\u{FFFD}");
-            i += 1;
-        }
-        try c.w.string(out.items);
+        try c.w.string(try c.b.validated(s));
     }
 
     fn role(c: *const Call) roles.Role {
@@ -1053,6 +1164,28 @@ const Box = struct {
     }
 };
 
+/// `s`, or a copy in `scratch` with the bytes that aren't UTF-8 (or are
+/// nul) as U+FFFD: labels are the app's text, anything.
+fn validated(b: *Bridge, s: []const u8) error{OutOfMemory}![]const u8 {
+    if (validText(s)) return s;
+    const out = &b.scratch;
+    out.clearRetainingCapacity();
+    var i: usize = 0;
+    while (i < s.len) {
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+        if (len > 0 and s[i] != 0 and i + len <= s.len) {
+            if (std.unicode.utf8Decode(s[i..][0..len])) |_| {
+                try out.appendSlice(b.gpa, s[i..][0..len]);
+                i += len;
+                continue;
+            } else |_| {}
+        }
+        try out.appendSlice(b.gpa, "\u{FFFD}");
+        i += 1;
+    }
+    return out.items;
+}
+
 fn locale(b: *const Bridge) []const u8 {
     return b.locale_buf[0..b.locale_len];
 }
@@ -1095,6 +1228,11 @@ const Harness = struct {
     bus: Connection,
 
     fn init() !Harness {
+        return initWith(1);
+    }
+
+    /// A harness whose registry says `listeners` are listening.
+    fn initWith(listeners: usize) !Harness {
         var sp: [2]linux.fd_t = undefined;
         try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
         var registry: Registry = .{ .fd = sp[1] };
@@ -1106,9 +1244,99 @@ const Harness = struct {
         thread.join();
         var b = try bridge;
         errdefer b.deinit();
-        const bus = registry.bus orelse return error.TestNoBus;
+        var bus = registry.bus orelse return error.TestNoBus;
+        errdefer bus.deinit();
         try testing.expect(registry.embed_ok);
-        return .{ .bridge = b, .bus = bus };
+        var h: Harness = .{ .bridge = b, .bus = bus };
+        try h.answerListeners(listeners);
+        return h;
+    }
+
+    /// Takes the calls the bridge makes once embedded (AddMatch for the
+    /// registry's signals, GetRegisteredEvents) and answers the second
+    /// with `n` listeners, which the bridge reads.
+    fn answerListeners(h: *Harness, n: usize) !void {
+        var match = try nextWithin(&h.bus, 2000);
+        defer match.deinit(testing.allocator);
+        const mf = match.message.header.fields;
+        try testing.expectEqualStrings("AddMatch", mf.member.?);
+        try testing.expect(match.message.header.flags.no_reply_expected);
+        var rule = match.message.reader();
+        try testing.expectEqualStrings("type='signal',sender='org.a11y.atspi.Registry',interface='org.a11y.atspi.Registry',path='/org/a11y/atspi/registry'", try rule.string());
+
+        var get = try nextWithin(&h.bus, 2000);
+        defer get.deinit(testing.allocator);
+        const gf = get.message.header.fields;
+        try testing.expectEqualStrings("GetRegisteredEvents", gf.member.?);
+        try testing.expectEqualStrings(registry_path, gf.path.?);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &out);
+        const a = try w.beginArray('(');
+        for (0..n) |_| {
+            try w.structure();
+            try w.string(":1.7");
+            try w.string("object:state-changed:");
+        }
+        try w.endArray(a);
+        try h.bus.reply(get.message, .{ .signature = "a(ss)", .bytes = out.items });
+        try h.settle(.{});
+        try testing.expectEqual(n, h.bridge.listeners.?);
+    }
+
+    /// Polls the bridge until what the bus sent it is read.
+    fn settle(h: *Harness, view: View) !void {
+        _ = try h.bridge.poll(view);
+        while (try readable(h.bridge.conn.fd, 20)) _ = try h.bridge.poll(view);
+    }
+
+    /// The signals the bridge sent since the last call, one per line:
+    /// path (less the prefix), interface (less `org.a11y.atspi.Event.`)
+    /// and member, detail, detail1, any_data (a string quoted, a
+    /// reference as `@path`). Checks each is `(siiva{sv})` with no
+    /// properties and detail2 0. Caller frees.
+    fn signals(h: *Harness) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        errdefer out.deinit();
+        while (true) {
+            while (try h.bus.next()) |m| {
+                var r = m;
+                defer r.deinit(testing.allocator);
+                const f = r.message.header.fields;
+                try testing.expectEqual(.signal, r.message.header.kind);
+                try testing.expectEqualStrings("siiva{sv}", f.signature);
+                const iface = f.interface.?;
+                try testing.expect(std.mem.startsWith(u8, iface, "org.a11y.atspi.Event."));
+                const path = f.path.?;
+                try testing.expect(std.mem.startsWith(u8, path, path_prefix));
+                var body = r.message.reader();
+                const detail = try body.string();
+                const d1 = try body.int32();
+                try testing.expectEqual(0, try body.int32());
+                try out.writer.print("{s} {s}.{s} {s} {d} ", .{ path[path_prefix.len..], iface["org.a11y.atspi.Event.".len..], f.member.?, detail, d1 });
+                var v = try body.variant();
+                if (v.peek() == 's') {
+                    try out.writer.print("\"{s}\"", .{try v.string()});
+                } else {
+                    const child = try refOf(&v);
+                    try out.writer.print("@{s}", .{child[path_prefix.len..]});
+                }
+                var props = try body.array();
+                try testing.expectEqual(null, props.peek());
+                try out.writer.writeByte('\n');
+            }
+            if (!try readable(h.bus.fd, 20)) break;
+            try h.bus.receive();
+        }
+        return out.toOwnedSlice();
+    }
+
+    /// Shows `view` as a frame and checks the signals it sent.
+    fn expectFrame(h: *Harness, view: View, want: []const u8) !void {
+        while (try h.bridge.frame(view)) _ = try h.bridge.poll(view);
+        const got = try h.signals();
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(want, got);
     }
 
     fn deinit(h: *Harness) void {
@@ -1223,6 +1451,16 @@ fn replyEmbed(bus: *Connection, m: wire.Message) !void {
     try w.string("org.a11y.atspi.Registry");
     try w.objectPath(root_path);
     try bus.reply(m, .{ .signature = "(so)", .bytes = out.items });
+}
+
+/// The next message on a blocking connection, within `ms`.
+fn nextWithin(c: *Connection, ms: i64) !Received {
+    const deadline = nowMs() + ms;
+    while (true) {
+        if (try c.next()) |m| return m;
+        if (!try readable(c.fd, @intCast(@max(0, deadline - nowMs())))) return error.TestTimeout;
+        try c.receive();
+    }
 }
 
 /// The reply to call `serial` on a blocking connection, within 2 s.
@@ -2030,4 +2268,322 @@ test "review of #480: a bus that stops reading gets no more replies queued than 
         if (try readable(h.bus.fd, 10)) try h.bus.receive();
     }
     try testing.expectEqual(calls, got);
+}
+
+fn mk(id: u64, role: semantics.Role, label: []const u8, state: semantics.State, parent: ?u32, depth: u16) semantics.Node {
+    return .{ .id = if (id == 0) .none else @fromBackingInt(@intCast(id)), .role = role, .label = label, .value = "", .state = state, .bounds = rect(0, 0, 10, 10), .parent = parent, .depth = depth };
+}
+
+/// A toolbar (id a) with two buttons (b, c), `focus` focused (0 none, 1
+/// b, 2 c), and an id-less status label.
+fn toolbar(focus: u2, status: []const u8) [4]semantics.Node {
+    return .{
+        mk(0xa, .group, "toolbar", .{}, null, 0),
+        mk(0xb, .button, "OK", .{ .focused = focus == 1 }, 0, 1),
+        mk(0xc, .button, "Cancel", .{ .focused = focus == 2 }, 0, 1),
+        mk(0, .label, status, .{}, 0, 1),
+    };
+}
+
+test "events: the first frame sends nothing, and neither does one that changed nothing" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const nodes = toolbar(1, "Ready");
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+}
+
+test "events: focus moving between two buttons" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const before = toolbar(1, "");
+    const after = toolbar(2, "");
+    try h.expectFrame(.{ .nodes = &before }, "");
+    try h.expectFrame(.{ .nodes = &after },
+        \\000000000000000b Object.StateChanged focused 0 "0"
+        \\000000000000000c Object.StateChanged focused 1 "0"
+        \\000000000000000c Focus.Focus  0 "0"
+        \\
+    );
+    // Focus leaving the tree: only the loss.
+    const none_focused = toolbar(0, "");
+    try h.expectFrame(.{ .nodes = &none_focused },
+        \\000000000000000c Object.StateChanged focused 0 "0"
+        \\
+    );
+}
+
+test "events: a checkbox checked, then disabled" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = [_]semantics.Node{mk(0xd, .checkbox, "Wrap lines", .{}, null, 0)};
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    nodes[0].state.checked = true;
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000d Object.StateChanged checked 1 "0"
+        \\
+    );
+    nodes[0].state.disabled = true;
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000d Object.StateChanged enabled 0 "0"
+        \\000000000000000d Object.StateChanged sensitive 0 "0"
+        \\
+    );
+}
+
+test "events: a label's text, a field's value and a description changing" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const before = toolbar(0, "Ready");
+    const after = toolbar(0, "Saving…");
+    try h.expectFrame(.{ .nodes = &before }, "");
+    try h.expectFrame(.{ .nodes = &after },
+        \\000000000000000a_2 Object.PropertyChange accessible-name 0 "Saving…"
+        \\
+    );
+    var field = [_]semantics.Node{mk(0xe, .text_input, "Name", .{}, null, 0)};
+    try h.expectFrame(.{ .nodes = &field },
+        \\window Object.ChildrenChanged remove 0 @000000000000000a
+        \\window Object.ChildrenChanged add 0 @000000000000000e
+        \\
+    );
+    field[0].value = "Zo\xeb";
+    field[0].description = "Your name";
+    try h.expectFrame(.{ .nodes = &field },
+        \\000000000000000e Object.PropertyChange accessible-description 0 "Your name"
+        \\000000000000000e Object.PropertyChange accessible-value 0 "Zo�"
+        \\
+    );
+}
+
+test "events: nodes appearing and disappearing, a subtree once at its top" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const before = toolbar(0, "x");
+    try h.expectFrame(.{ .nodes = &before }, "");
+    // Cancel goes, Help comes, and a dialog with a button opens.
+    const after = [_]semantics.Node{
+        mk(0xa, .group, "toolbar", .{}, null, 0),
+        mk(0xb, .button, "OK", .{}, 0, 1),
+        mk(0xf, .button, "Help", .{}, 0, 1),
+        mk(0, .label, "x", .{}, 0, 1),
+        mk(0x10, .dialog, "Save?", .{}, null, 0),
+        mk(0x11, .button, "Yes", .{}, 4, 1),
+    };
+    try h.expectFrame(.{ .nodes = &after },
+        \\000000000000000a Object.ChildrenChanged remove 1 @000000000000000c
+        \\000000000000000a Object.ChildrenChanged add 1 @000000000000000f
+        \\window Object.ChildrenChanged add 1 @0000000000000010
+        \\
+    );
+    // The dialog closes: one remove, for it.
+    try h.expectFrame(.{ .nodes = after[0..4] },
+        \\window Object.ChildrenChanged remove 1 @0000000000000010
+        \\
+    );
+}
+
+test "events: a frame that replaces 10,000 nodes sends one event per changed parent" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const gpa = testing.allocator;
+    const before = try gpa.alloc(semantics.Node, 10_001);
+    defer gpa.free(before);
+    const after = try gpa.alloc(semantics.Node, 10_001);
+    defer gpa.free(after);
+    before[0] = mk(0xa, .list, "files", .{}, null, 0);
+    after[0] = before[0];
+    for (before[1..], after[1..], 0..) |*b, *a, i| {
+        b.* = mk(0x1000 + i, .list_item, "old", .{}, 0, 1);
+        a.* = mk(0x100000 + i, .list_item, "new", .{ .focused = i == 0 }, 0, 1);
+    }
+    try h.expectFrame(.{ .nodes = before }, "");
+    try h.expectFrame(.{ .nodes = after },
+        \\000000000000000a Object.ChildrenChanged add -1 @0000000000100000
+        \\0000000000100000 Object.StateChanged focused 1 "0"
+        \\0000000000100000 Focus.Focus  0 "0"
+        \\
+    );
+
+    // More changed parents than the budget: one event, on the window.
+    const groups = try gpa.alloc(semantics.Node, 2 * 300);
+    defer gpa.free(groups);
+    for (0..300) |i| {
+        groups[2 * i] = mk(0x200000 + i, .group, "", .{}, null, 0);
+        groups[2 * i + 1] = mk(0x300000 + i, .button, "", .{}, @intCast(2 * i), 1);
+    }
+    try h.expectFrame(.{ .nodes = groups }, // the list went: under the window
+        \\window Object.ChildrenChanged add -1 @0000000000200000
+        \\
+    );
+    for (0..300) |i| groups[2 * i + 1] = mk(0x400000 + i, .button, "", .{}, @intCast(2 * i), 1);
+    try h.expectFrame(.{ .nodes = groups },
+        \\window Object.ChildrenChanged add -1 @0000000000200000
+        \\
+    );
+    // Just under the budget, every event goes.
+    for (0..events.max_events / 2) |i| groups[2 * i + 1] = mk(0x500000 + i, .button, "", .{}, @intCast(2 * i), 1);
+    while (try h.bridge.frame(.{ .nodes = groups })) _ = try h.bridge.poll(.{});
+    const got = try h.signals();
+    defer gpa.free(got);
+    try testing.expectEqual(events.max_events, std.mem.count(u8, got, "\n"));
+}
+
+test "events: id-less nodes keep their paths while the structure stays" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = test_nodes;
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    for (&nodes) |*n| n.label = "renamed";
+    var want: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer want.deinit();
+    var buf: [max_path]u8 = undefined;
+    for (0..nodes.len) |i| {
+        const p = pathOf(.{ .node = @intCast(i) }, &nodes, &buf).?;
+        try want.writer.print("{s} Object.PropertyChange accessible-name 0 \"renamed\"\n", .{p[path_prefix.len..]});
+    }
+    try h.expectFrame(.{ .nodes = &nodes }, want.written());
+
+    // Under an id-less root, two levels down.
+    var deep = [_]semantics.Node{ mk(0, .group, "", .{}, null, 0), mk(0, .group, "", .{}, 0, 1), mk(0, .label, "a", .{}, 1, 2) };
+    try h.expectFrame(.{ .nodes = &deep },
+        \\window Object.ChildrenChanged remove 0 @000000000000000a
+        \\window Object.ChildrenChanged remove 1 @000000000000000c
+        \\window Object.ChildrenChanged remove 2 @x_2
+        \\window Object.ChildrenChanged add 0 @x_0
+        \\
+    );
+    deep[2].label = "b";
+    try h.expectFrame(.{ .nodes = &deep },
+        \\x_0_0_0 Object.PropertyChange accessible-name 0 "b"
+        \\
+    );
+}
+
+test "events: the window activated and deactivated, the first frame too" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const nodes = toolbar(0, "");
+    try h.expectFrame(.{ .nodes = &nodes, .active = true },
+        \\window Object.StateChanged active 1 "0"
+        \\window Window.Activate  0 "0"
+        \\
+    );
+    try h.expectFrame(.{ .nodes = &nodes, .active = false },
+        \\window Object.StateChanged active 0 "0"
+        \\window Window.Deactivate  0 "0"
+        \\
+    );
+}
+
+fn listenerSignal(h: *Harness, member: []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &out);
+    try w.string(":1.7");
+    try w.string("object:");
+    var sig: []const u8 = "ss";
+    if (eql(member, "EventListenerRegistered")) {
+        try w.endArray(try w.beginArray('s'));
+        sig = "ssas";
+    }
+    try h.bus.signal(registry_path, registry_iface, member, .{ .signature = sig, .bytes = out.items });
+    try h.settle(.{});
+}
+
+test "events go only while someone listens" {
+    var h = try Harness.initWith(0);
+    defer h.deinit();
+    const a = toolbar(1, "");
+    const b = toolbar(2, "");
+    try h.expectFrame(.{ .nodes = &a }, "");
+    try h.expectFrame(.{ .nodes = &b }, ""); // nobody listens
+    try listenerSignal(&h, "EventListenerRegistered");
+    try testing.expectEqual(1, h.bridge.listeners.?);
+    try h.expectFrame(.{ .nodes = &a },
+        \\000000000000000c Object.StateChanged focused 0 "0"
+        \\000000000000000b Object.StateChanged focused 1 "0"
+        \\000000000000000b Focus.Focus  0 "0"
+        \\
+    );
+    try listenerSignal(&h, "EventListenerDeregistered");
+    try listenerSignal(&h, "EventListenerDeregistered"); // one too many: stays 0
+    try testing.expectEqual(0, h.bridge.listeners.?);
+    try h.expectFrame(.{ .nodes = &b }, "");
+}
+
+test "Ui.run sends a checkbox's change when it is clicked" {
+    const Ui = @import("../../core/Ui.zig");
+    const Headless = @import("../headless/Window.zig");
+    const widgets = @import("../../widgets/widgets.zig");
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 200, 40, 1);
+    defer w.close();
+    w.advance(500);
+    var t: @import("../../widgets/test_ui.zig").TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const ui = &t.ui;
+    ui.accessibility = &h.bridge;
+    const App = struct {
+        w: *Headless,
+        on: bool = false,
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            _ = try widgets.checkbox(f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 40 }, "Wrap lines", &app.on, .{});
+            app.frames += 1;
+            if (app.frames == 1) {
+                app.w.inject(.{ .pointer_motion = .{ .x = 10, .y = 20 } });
+                app.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 10, .y = 20 } });
+                app.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 10, .y = 20 } });
+            }
+        }
+    };
+    var app: App = .{ .w = &w };
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.on);
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.find(u8, got, "Object.StateChanged checked 1 \"0\"\n") != null);
+}
+
+test "events: paths of many id-less nodes, built as the path buffer grows" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const gpa = testing.allocator;
+    // Rows of id-less cells: each path copies its parent's.
+    const nodes = try gpa.alloc(semantics.Node, 3000);
+    defer gpa.free(nodes);
+    for (nodes, 0..) |*n, i| n.* = if (i % 3 == 0)
+        mk(0, .row, "", .{}, null, 0)
+    else
+        mk(0, .gridcell, "a", .{}, @intCast(i - i % 3), 1);
+    try h.expectFrame(.{ .nodes = nodes }, "");
+    // Rename a cell in a late row: its path is found as `pathOf` names it.
+    nodes[2999].label = "b";
+    var buf: [max_path]u8 = undefined;
+    var want: std.Io.Writer.Allocating = .init(gpa);
+    defer want.deinit();
+    try want.writer.print("{s} Object.PropertyChange accessible-name 0 \"b\"\n", .{pathOf(.{ .node = 2999 }, nodes, &buf).?[path_prefix.len..]});
+    try h.expectFrame(.{ .nodes = nodes }, want.written());
+    // Every entry's path is `pathOf`'s.
+    for (nodes, 0..) |_, i| {
+        const e = h.bridge.tracker.prev.entries.items[i];
+        try testing.expectEqualStrings(pathOf(.{ .node = @intCast(i) }, nodes, &buf).?, h.bridge.tracker.prev.paths.items[e.path_at..][0..e.path_len]);
+    }
+}
+
+test "events: another role at a path is another object: removed and added" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = [_]semantics.Node{ mk(0, .slider, "Volume", .{}, null, 0), mk(0xb, .button, "OK", .{}, null, 0) };
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    // A tooltip now where the slider was (both id-less, first root).
+    nodes[0] = mk(0, .tooltip, "Saves", .{}, null, 0);
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\window Object.ChildrenChanged remove 0 @x_0
+        \\window Object.ChildrenChanged add 0 @x_0
+        \\
+    );
 }

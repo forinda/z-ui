@@ -87,7 +87,8 @@ title: std.ArrayList(u8) = .empty,
 /// requests (see `debug/Server.zig`).
 debug: ?*DebugServer = null,
 /// The AT-SPI bridge, when the app opened one (`zui.atspi.Bridge.open`):
-/// `run` answers screen readers from the last frame's tree. Linux only.
+/// `run` answers screen readers from the last frame's tree and sends
+/// them what each frame shown changed (`Bridge.frame`). Linux only.
 accessibility: ?*Bridge = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
@@ -805,6 +806,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 for (region.slice(), 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
                 try window.present(px, shown[0..region.len]);
             } else if (f.redraw) try window.requestFrame();
+            // Screen readers hear what this frame changed.
+            if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+                if (try a.frame(accessibleView(ui, focused))) a11y_busy = true;
+            };
             const t3: std.Io.Timestamp = .now(io, .awake);
             if (area != null) { // shown: a frame that changed nothing wasn't
                 ui.frames_shown += 1;
