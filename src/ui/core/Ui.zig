@@ -83,6 +83,9 @@ waker: Waker,
 drags: drag.Drags,
 /// The theme frames are built with (`Frame.theme`): set it to switch.
 theme: Theme = .dark,
+/// The theme last audited for contrast (`auditTheme`): a failing theme
+/// is warned about once, not every frame.
+audited_theme: ?Theme = null,
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 /// Frames `run` has shown, and how long the last one took: for
@@ -884,6 +887,17 @@ const Shot = struct {
 /// one; otherwise always.
 /// Now, in ms: a headless window's clock (tests step it), else the
 /// system's monotonic clock.
+/// Audits `ui.theme` when it changed since the last frame, with a
+/// `warn` per pair under its minimum. Returns how many it warned of.
+fn auditTheme(ui: *Ui) usize {
+    if (ui.audited_theme) |t| if (std.meta.eql(t, ui.theme)) return 0;
+    ui.audited_theme = ui.theme;
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    const found = ui.theme.audit(&buf);
+    for (found) |x| log.warn("theme contrast: {f}", .{ui.theme.describe(x)});
+    return found.len;
+}
+
 fn clockMs(io: std.Io, window: anytype) i64 {
     if (@hasField(@TypeOf(window.*), "clock")) return window.clock;
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
@@ -980,6 +994,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // is dropped).
     ui.store.beginFrame();
     ui.runs.beginFrame();
+    _ = ui.auditTheme();
     return .{
         .arena = arena,
         .width = width,
@@ -1548,6 +1563,22 @@ test "frames carry the app's theme, dark until it picks another" {
     // A frame made by hand has one too.
     const hand: Frame = .{ .arena = testing.allocator, .width = 1, .height = 1, .scale = 1 };
     try testing.expectEqual(.dark, hand.theme.scheme);
+}
+
+test "a theme that fails the contrast audit is warned about once, not every frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try testing.expectEqual(0, ui.auditTheme()); // dark reads well
+    var bad: Theme = .light;
+    bad.colors.text_muted = bad.colors.background;
+    ui.theme = bad;
+    const warned = ui.auditTheme();
+    try testing.expect(warned > 0);
+    try testing.expectEqual(0, ui.auditTheme()); // the same theme again
+    ui.theme = .dark;
+    try testing.expectEqual(0, ui.auditTheme());
+    ui.theme = bad; // switched back: warned again
+    try testing.expectEqual(warned, ui.auditTheme());
 }
 
 test "frames say whether the window is focused, and a change of focus redraws" {
