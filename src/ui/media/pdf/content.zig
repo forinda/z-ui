@@ -795,7 +795,6 @@ const Interp = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => null,
             };
-            if (got) |g| it.file.page_left -|= g.pixels.len * 4;
             if (cacheable) try it.images.put(it.a, key.?, got);
             break :decoded got;
         } orelse return;

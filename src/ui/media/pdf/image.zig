@@ -76,19 +76,26 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const pixels = try a.alloc(u32, @as(usize, w) * h);
+    // Pixels are page memory: held to what's left of its budget before
+    // they're allocated, and charged.
+    var pixels: []u32 = undefined;
     if (decoded.image) |img| {
         if (!std.mem.eql(u8, img.name, "DCTDecode")) return null;
-        const j = jpeg.decode(a, decoded.data, .{ .max_pixels = opts.max_pixels }) catch |e| switch (e) {
+        const j = jpeg.decode(a, decoded.data, .{ .max_pixels = @min(opts.max_pixels, file.page_left / 4) }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
+        file.page_left -|= j.pixels.len * 4;
         if (j.width != w or j.height != h) return .{ .width = j.width, .height = j.height, .pixels = j.pixels };
-        @memcpy(pixels, j.pixels);
+        pixels = j.pixels;
         if (alpha_only) for (pixels) |*p| {
             p.* &= 0xff;
         };
     } else {
+        const count = @as(usize, w) * h;
+        if (count > file.page_left / 4) return null;
+        file.page_left -= count * 4;
+        pixels = try a.alloc(u32, count);
         try samples(file, d, decoded.data, w, h, n, bpc, space, stencil, fill, alpha_only, pixels);
     }
     if (alpha_only or stencil) return .{ .width = w, .height = h, .pixels = pixels };
@@ -310,4 +317,33 @@ test "a mask that masks itself; a color key on a JPEG leaves its pixels" {
     // ponytail'd: a color key on a JPEG isn't applied (it would need the samples).
     const got = (try testImage(&arena, &.{try imageStream(a, try std.fmt.allocPrint(a, "/Width {d} /Height {d} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Mask [0 255 0 255 0 255]", .{ want.width, want.height }), bytes)}, red)).?;
     try testing.expectEqualSlices(u32, want.pixels, got.pixels);
+}
+
+test "review of #369: pixels are held to the page's budget before they're allocated; other codecs allocate nothing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const gray = try a.alloc(u8, 100 * 100);
+    @memset(gray, 0x80);
+    const all = [_][]const u8{
+        "<< /Type /Catalog /Pages 99 0 R >>",
+        try imageStream(a, "/Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8", gray),
+        try imageStream(a, "/Width 1000 /Height 1000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode", "not really"),
+    };
+    var file = try File.open(a, try test_pdf.build(a, .{ .objects = &all }), .{});
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var page: std.heap.ArenaAllocator = .init(counting.allocator());
+    defer page.deinit();
+    const raw = (try file.resolve(.{ .ref = .{ .num = 2, .gen = 0 } })).stream;
+    const jpx = (try file.resolve(.{ .ref = .{ .num = 3, .gen = 0 } })).stream;
+
+    file.beginPage(1000);
+    try testing.expectEqual(null, try decode(&file, page.allocator(), raw, null, red, .{}));
+    try testing.expect(counting.allocated_bytes < 1000);
+    file.beginPage(1 << 20);
+    try testing.expectEqual(null, try decode(&file, page.allocator(), jpx, null, red, .{}));
+    try testing.expect(counting.allocated_bytes < 1 << 16);
+    const img = (try decode(&file, page.allocator(), raw, null, red, .{})).?;
+    try testing.expectEqual(100 * 100, img.pixels.len);
+    try testing.expectEqual((1 << 20) - 100 * 100 * 4, file.page_left); // charged as allocated
 }
