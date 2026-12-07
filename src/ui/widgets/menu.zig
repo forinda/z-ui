@@ -446,9 +446,9 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     if (selected.* >= options.len) selected.* = 0;
     const current = if (options.len > 0) options[selected.*] else "";
     const i = try f.interact(id, rect, .{ .click = true, .focus = true });
-    try f.describe(.{ .id = id, .role = .combobox, .label = opts.label, .value = current, .bounds = rect });
     // A click toggles it (the open menu leaves its anchor's clicks alone).
     if (common.activated(f, id, i) or common.keyPressed(f, id, i, &.{.down}, false)) st.open = !st.open or !i.clicked;
+    try f.describe(.{ .id = id, .role = .combobox, .label = opts.label, .value = current, .bounds = rect, .expanded = st.open });
 
     const c = f.theme.colors;
     const s = f.scale;
@@ -1784,4 +1784,30 @@ test "pointing at another title while a keyed menu is open: a choice there gives
     f = try t.frame(400, 300, 1);
     _ = try KeyBar.build(&f, &text);
     try testing.expectEqual(field, f.input.?.focused);
+}
+
+fn comboExpanded(f: *const Ui.Frame) bool {
+    for (f.semantics.nodes.items) |n| if (n.role == .combobox) return n.state.expanded;
+    return false;
+}
+
+test "review of #480: a dropdown says it's expanded while its choices are open" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var selected: usize = 0;
+    var f = try t.frame(400, 300, 1);
+    _ = try size(&f, &selected);
+    try testing.expect(!comboExpanded(&f));
+    const box = node(&f, .combobox, "Size").?;
+    clickOn(&t, box);
+    f = try t.frame(400, 300, 1);
+    _ = try size(&f, &selected);
+    try testing.expect(node(&f, .menu, "Size") != null);
+    try testing.expect(comboExpanded(&f));
+    clickOn(&t, box); // closes it
+    f = try t.frame(400, 300, 1);
+    _ = try size(&f, &selected);
+    try testing.expectEqual(null, node(&f, .menu, "Size"));
+    try testing.expect(!comboExpanded(&f));
 }

@@ -93,14 +93,16 @@ pub const State = struct {
     pressed: bool = false,
     focused: bool = false,
     disabled: bool = false,
-    /// A checkbox or radio that is checked, a switch that is on.
+    /// A checkbox or radio that is checked, a switch that is on; the tab
+    /// shown, a list or table row selected.
     checked: bool = false,
     /// A text input taking several lines (aria-multiline).
     multiline: bool = false,
     /// A text input that can be read and selected, not edited
     /// (aria-readonly).
     read_only: bool = false,
-    /// A menu item whose submenu is open (aria-expanded).
+    /// A menu item whose submenu is open, a combobox whose choices are
+    /// (aria-expanded).
     expanded: bool = false,
     /// What it holds isn't valid (aria-invalid): text that isn't a
     /// number in a number field.

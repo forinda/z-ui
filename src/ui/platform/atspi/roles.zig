@@ -201,7 +201,11 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
                 set.add(.checked);
             }
         },
-        .list_item, .row, .gridcell => set.add(.selectable),
+        .list_item, .row => {
+            set.add(.selectable);
+            if (state.checked) set.add(.selected); // `checked`: the row selected
+        },
+        .gridcell => set.add(.selectable),
         .text_input, .document, .spinbutton => {
             set.add(.focusable);
             set.add(.selectable_text);
@@ -305,4 +309,13 @@ test "states follow the node's role and state" {
     try testing.expect(statesOf(.scrollbar, .{}, 10, 100).has(.vertical));
     try testing.expect(statesOf(.dialog, .{}, 10, 10).has(.modal));
     try testing.expect(!statesOf(.label, .{}, 10, 10).has(.focusable));
+}
+
+test "review of #480: a selected list row or table row is selected" {
+    for ([_]semantics.Role{ .list_item, .row }) |r| {
+        const on = statesOf(r, .{ .checked = true }, 10, 10);
+        try testing.expect(on.has(.selectable) and on.has(.selected));
+        const off = statesOf(r, .{}, 10, 10);
+        try testing.expect(off.has(.selectable) and !off.has(.selected));
+    }
 }
