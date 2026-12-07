@@ -96,11 +96,16 @@ scratch: std.ArrayList(u8) = .empty,
 tracker: events.Tracker = .{},
 /// A frame's events, reused.
 changes: std.ArrayList(events.Event) = .empty,
-/// Event listeners the registry has (`GetRegisteredEvents`, then its
-/// signals); null until it says, or if it can't: then events are sent.
+/// Event listeners the registry has, from its answer to
+/// `GetRegisteredEvents`; null until it says, while it's asked again
+/// (after each of its listener signals), or if it can't: then events
+/// are sent.
 listeners: ?u32 = null,
 /// The serial of our `GetRegisteredEvents` call, until it's answered.
 registered_serial: u32 = 0,
+/// A listener signal came while that call was out: its answer may be
+/// older than the signal, so the registry is asked again.
+ask_again: bool = false,
 
 /// The application's path: where the registry and clients find it.
 pub const root_path = "/org/a11y/atspi/accessible/root";
@@ -293,6 +298,12 @@ fn watchListeners(b: *Bridge) Connection.Error!void {
         .member = "AddMatch",
         .flags = .{ .no_reply_expected = true },
     }, .{ .signature = "s", .bytes = b.body.items });
+    try b.askListeners();
+}
+
+/// Asks the registry which listeners it has (answered in `poll`).
+fn askListeners(b: *Bridge) Connection.Error!void {
+    b.ask_again = false;
     b.registered_serial = try b.conn.call(.{
         .destination = registry_name,
         .path = registry_path,
@@ -302,13 +313,19 @@ fn watchListeners(b: *Bridge) Connection.Error!void {
 }
 
 /// Takes what the registry says about listeners: the answer to
-/// `GetRegisteredEvents` (`a(ss)`, one per listener and event) and its
-/// signals. A malformed answer leaves the count as it was.
-fn hearListeners(b: *Bridge, m: wire.Message) void {
+/// `GetRegisteredEvents` (`a(ss)`, one per listener and event) sets the
+/// count. Its signals only make it unknown, and the registry is asked
+/// again: GNOME's registry sends `EventListenerDeregistered` for any
+/// client leaving the bus, even one that listened to nothing, and one
+/// signal can stand for several listeners, so counting them drifts.
+/// One call is out at a time. A malformed answer leaves the count
+/// unknown.
+fn hearListeners(b: *Bridge, m: wire.Message) Connection.Error!void {
     const f = m.header.fields;
     if (m.header.kind == .method_return or m.header.kind == .@"error") {
         if (b.registered_serial == 0 or f.reply_serial != b.registered_serial) return;
         b.registered_serial = 0;
+        if (b.ask_again) return b.askListeners();
         // An error: we can't know, so events go (`listeners` stays null).
         if (m.header.kind == .@"error" or !eql(f.signature, "a(ss)")) return;
         var r = m.reader();
@@ -321,10 +338,11 @@ fn hearListeners(b: *Bridge, m: wire.Message) void {
     if (m.header.kind != .signal) return;
     if (!eql(f.path orelse "", registry_path) or !eql(f.interface orelse "", registry_iface)) return;
     const member = f.member orelse return;
-    if (eql(member, "EventListenerRegistered") and eql(f.signature, "ssas")) {
-        b.listeners = (b.listeners orelse 0) +| 1;
-    } else if (eql(member, "EventListenerDeregistered") and eql(f.signature, "ss")) {
-        b.listeners = (b.listeners orelse 1) -| 1;
+    if ((eql(member, "EventListenerRegistered") and eql(f.signature, "ssas")) or
+        (eql(member, "EventListenerDeregistered") and eql(f.signature, "ss")))
+    {
+        b.listeners = null;
+        if (b.registered_serial != 0) b.ask_again = true else try b.askListeners();
     }
 }
 
@@ -1231,8 +1249,9 @@ const Harness = struct {
         return initWith(1);
     }
 
-    /// A harness whose registry says `listeners` are listening.
-    fn initWith(listeners: usize) !Harness {
+    /// A harness whose registry says `listeners` are listening; null:
+    /// it answers with an error, so the count is unknown.
+    fn initWith(listeners: ?usize) !Harness {
         var sp: [2]linux.fd_t = undefined;
         try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
         var registry: Registry = .{ .fd = sp[1] };
@@ -1248,14 +1267,6 @@ const Harness = struct {
         errdefer bus.deinit();
         try testing.expect(registry.embed_ok);
         var h: Harness = .{ .bridge = b, .bus = bus };
-        try h.answerListeners(listeners);
-        return h;
-    }
-
-    /// Takes the calls the bridge makes once embedded (AddMatch for the
-    /// registry's signals, GetRegisteredEvents) and answers the second
-    /// with `n` listeners, which the bridge reads.
-    fn answerListeners(h: *Harness, n: usize) !void {
         var match = try nextWithin(&h.bus, 2000);
         defer match.deinit(testing.allocator);
         const mf = match.message.header.fields;
@@ -1263,25 +1274,48 @@ const Harness = struct {
         try testing.expect(match.message.header.flags.no_reply_expected);
         var rule = match.message.reader();
         try testing.expectEqualStrings("type='signal',sender='org.a11y.atspi.Registry',interface='org.a11y.atspi.Registry',path='/org/a11y/atspi/registry'", try rule.string());
+        try h.answerListeners(listeners);
+        try testing.expectEqual(@as(?u32, if (listeners) |n| @intCast(n) else null), h.bridge.listeners);
+        return h;
+    }
 
-        var get = try nextWithin(&h.bus, 2000);
+    /// Takes the bridge's next `GetRegisteredEvents` call (the bridge
+    /// asks once embedded and after each listener signal) and answers it
+    /// with `n` listeners, or an error for null; the bridge reads it.
+    fn answerListeners(h: *Harness, n: ?usize) !void {
+        var get = try h.listenersCall();
         defer get.deinit(testing.allocator);
+        try h.replyListeners(get.message, n);
+    }
+
+    /// The bridge's next call: `GetRegisteredEvents`, checked.
+    fn listenersCall(h: *Harness) !Received {
+        var get = try nextWithin(&h.bus, 2000);
+        errdefer get.deinit(testing.allocator);
         const gf = get.message.header.fields;
         try testing.expectEqualStrings("GetRegisteredEvents", gf.member.?);
         try testing.expectEqualStrings(registry_path, gf.path.?);
+        return get;
+    }
+
+    /// Answers `get` with `n` listeners (an error for null).
+    fn replyListeners(h: *Harness, get: wire.Message, n: ?usize) !void {
+        const count = n orelse {
+            try h.bus.replyError(get, "org.freedesktop.DBus.Error.Failed", "no registry");
+            return h.settle(.{});
+        };
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(testing.allocator);
         var w: wire.Writer = .init(testing.allocator, &out);
         const a = try w.beginArray('(');
-        for (0..n) |_| {
+        for (0..count) |_| {
             try w.structure();
             try w.string(":1.7");
             try w.string("object:state-changed:");
         }
         try w.endArray(a);
-        try h.bus.reply(get.message, .{ .signature = "a(ss)", .bytes = out.items });
+        try h.bus.reply(get, .{ .signature = "a(ss)", .bytes = out.items });
         try h.settle(.{});
-        try testing.expectEqual(n, h.bridge.listeners.?);
     }
 
     /// Polls the bridge until what the bus sent it is read.
@@ -2499,6 +2533,7 @@ test "events go only while someone listens" {
     try h.expectFrame(.{ .nodes = &a }, "");
     try h.expectFrame(.{ .nodes = &b }, ""); // nobody listens
     try listenerSignal(&h, "EventListenerRegistered");
+    try h.answerListeners(1); // the registry is asked again
     try testing.expectEqual(1, h.bridge.listeners.?);
     try h.expectFrame(.{ .nodes = &a },
         \\000000000000000c Object.StateChanged focused 0 "0"
@@ -2507,7 +2542,62 @@ test "events go only while someone listens" {
         \\
     );
     try listenerSignal(&h, "EventListenerDeregistered");
-    try listenerSignal(&h, "EventListenerDeregistered"); // one too many: stays 0
+    try h.answerListeners(0);
+    try testing.expectEqual(0, h.bridge.listeners.?);
+    try h.expectFrame(.{ .nodes = &b }, "");
+}
+
+test "review of #480: with the count unknown, a listener leaving keeps events going" {
+    var h = try Harness.initWith(null);
+    defer h.deinit();
+    const a = toolbar(1, "");
+    const b = toolbar(2, "");
+    try h.expectFrame(.{ .nodes = &a }, "");
+    try listenerSignal(&h, "EventListenerDeregistered");
+    try testing.expectEqual(null, h.bridge.listeners);
+    var get = try h.listenersCall(); // asked, not answered yet
+    defer get.deinit(testing.allocator);
+    try h.expectFrame(.{ .nodes = &b },
+        \\000000000000000b Object.StateChanged focused 0 "0"
+        \\000000000000000c Object.StateChanged focused 1 "0"
+        \\000000000000000c Focus.Focus  0 "0"
+        \\
+    );
+}
+
+test "review of #480: another client leaving doesn't silence events; the registry's answer counts" {
+    var h = try Harness.initWith(1);
+    defer h.deinit();
+    const a = toolbar(1, "");
+    const b = toolbar(2, "");
+    try h.expectFrame(.{ .nodes = &a }, "");
+    // A client that listened to nothing hangs up: the registry says so
+    // too. Until it answers how many listen, events go.
+    try listenerSignal(&h, "EventListenerDeregistered");
+    try testing.expectEqual(null, h.bridge.listeners);
+    var get = try h.listenersCall();
+    defer get.deinit(testing.allocator);
+    try h.expectFrame(.{ .nodes = &b },
+        \\000000000000000b Object.StateChanged focused 0 "0"
+        \\000000000000000c Object.StateChanged focused 1 "0"
+        \\000000000000000c Focus.Focus  0 "0"
+        \\
+    );
+    try h.replyListeners(get.message, 1); // the screen reader is still there
+    try testing.expectEqual(1, h.bridge.listeners.?);
+    try h.expectFrame(.{ .nodes = &a },
+        \\000000000000000c Object.StateChanged focused 0 "0"
+        \\000000000000000b Object.StateChanged focused 1 "0"
+        \\000000000000000b Focus.Focus  0 "0"
+        \\
+    );
+    // Two signals before an answer: one call at a time, and the answer
+    // to it may predate the second, so the registry is asked again.
+    try listenerSignal(&h, "EventListenerDeregistered");
+    try listenerSignal(&h, "EventListenerDeregistered");
+    try h.answerListeners(1);
+    try testing.expectEqual(null, h.bridge.listeners);
+    try h.answerListeners(0);
     try testing.expectEqual(0, h.bridge.listeners.?);
     try h.expectFrame(.{ .nodes = &b }, "");
 }
