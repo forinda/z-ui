@@ -283,7 +283,7 @@ pub const Page = struct {
                 // but one sheared or turned at another angle fills its
                 // bounding box, stretched. Exact needs an image command
                 // with a transform (the renderer sampling through its
-                // inverse).
+                // inverse): #382.
                 const t = img.transform.then(v);
                 const corners = [4]path.Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
                 var r: DrawList.Rect = .{ .x = corners[0].x, .y = corners[0].y, .w = 0, .h = 0 };
