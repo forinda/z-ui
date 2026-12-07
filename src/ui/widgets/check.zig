@@ -84,7 +84,13 @@ pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     if (!on.*) try f.add(.{ .border = .{ .rect = track, .color = c.border, .width = edge(f), .radius = .all(track.h / 2) } });
     const pad = @max(2, @round(2 * f.scale));
     const d = track.h - 2 * pad;
-    const knob: Rect = .{ .x = if (on.*) track.x + track.w - pad - d else track.x + pad, .y = track.y + pad, .w = d, .h = d };
+    // The knob slides to its end; the key is this line's own, so no
+    // other state can sit under it.
+    const t = f.animate(.of(id, @src(), 0), if (on.*) 1 else 0, .eased(150, .ease_out)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateTypeMismatch => unreachable,
+    };
+    const knob: Rect = .{ .x = track.x + pad + (track.w - 2 * pad - d) * t, .y = track.y + pad, .w = d, .h = d };
     const knob_color = if (opts.disabled) c.text_muted else if (on.*) c.on_accent else c.text;
     try f.add(.{ .rect = .{ .rect = knob, .color = knob_color, .radius = .all(d / 2) } });
     if (i.focused) try common.focusRing(f, track, track.h / 2);
@@ -230,8 +236,15 @@ test "a switch flips like a checkbox, its knob moving to the end when on" {
     f = try t.frame(200, 100, 1);
     try testing.expect(try sw(&f, &on));
     try testing.expect(on and f.semantics.nodes.items[0].state.checked);
+    // It slides there: where it was this frame, at its end 150 ms on.
+    try testing.expectEqual(off_knob.x, lastRect(&f).rect.x);
+    try testing.expect(f.redraw);
+    t.ui.clock_ms += 150;
+    f = try t.frame(200, 100, 1);
+    _ = try sw(&f, &on);
     const on_knob = lastRect(&f).rect;
     try testing.expect(on_knob.x > off_knob.x);
+    try testing.expect(!f.redraw);
     try testing.expectEqual(f.theme.colors.accent, t_ui.first(&f, .rect).?.color); // the track
 }
 

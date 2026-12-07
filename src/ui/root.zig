@@ -55,6 +55,9 @@ pub const semantics = @import("core/semantics.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
 pub const stats = @import("core/stats.zig");
+/// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
+/// `Bezier`) and their state.
+pub const animate = @import("core/animate.zig");
 /// Draw commands (rects, borders, shadows, lines, images, paths, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
 /// Vector paths for the draw list's `path` command: segments (`Builder`:
@@ -227,6 +230,7 @@ test {
     _ = @import("platform/app_id.zig");
     _ = @import("core/wake.zig");
     _ = @import("core/stats.zig");
+    _ = @import("core/animate.zig");
     _ = @import("widgets/table.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/png.zig");
