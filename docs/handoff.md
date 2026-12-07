@@ -73,8 +73,9 @@ approval) are open.
 
 ## Deliberate shortcuts
 
-Marked `ponytail:` in the code with the limit and the upgrade path: `grep -rn "ponytail:" src tools` (122 today).
-Not tracked elsewhere; harvest them into issues before v1.0 (#333).
+Marked `ponytail:` in the code with the limit and the upgrade path: `git grep -n "ponytail:" -- src tools`. Tracked
+in epic #374, one story per layer (#375–#381, milestone zui v1.0): each is lifted or kept on purpose before 1.0.
+A PR adding a shortcut adds its line to that layer's story; the media stack's (~24) join #376 once it merges.
 
 ## Zig 0.17 gotchas we hit
 
