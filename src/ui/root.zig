@@ -152,7 +152,7 @@ pub const atspi = struct {
 
 /// The desktop portals (xdg-desktop-portal, Linux), over the session
 /// bus `Ui.connectDesktop` opens: settings, opening links, keeping awake,
-/// notifications.
+/// notifications, one instance per app.
 pub const portal = struct {
     /// The session bus connection the portals are reached over
     /// (`Ui.desktop`), polled by `Ui.run`.
@@ -167,6 +167,9 @@ pub const portal = struct {
     /// Notifications outside the window (`Frame.notify`): what one
     /// says, its limits, the actions picked (`Frame.notification_actions`).
     pub const notification = @import("platform/portal/notification.zig");
+    /// One instance per app (`Ui.singleInstance`): what another launch
+    /// asks (`Activation`, `Frame.activations`), the object path.
+    pub const application = @import("platform/portal/application.zig");
 };
 
 /// What the desktop says about how apps should look and behave
@@ -242,6 +245,7 @@ test {
     _ = @import("platform/portal/open_uri.zig");
     _ = @import("platform/portal/inhibit.zig");
     _ = @import("platform/portal/notification.zig");
+    _ = @import("platform/portal/application.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {

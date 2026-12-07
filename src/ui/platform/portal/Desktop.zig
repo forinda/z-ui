@@ -37,10 +37,17 @@
 //! haven't withdrawn. One withdrawn before the server numbered it is
 //! closed when the number comes.
 //!
+//! Single instance (`claim`, application.zig): the app id asked of the
+//! bus at startup (blocking, `claim_timeout_ms`); the first instance
+//! answers `org.freedesktop.Application` at the id's path, every call
+//! checked, and keeps what other launches ask for the next frame; a
+//! second launch calls the owner's `Open` or `Activate` and goes.
+//!
 //! Spec: https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Inhibit.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html;
 //! https://specifications.freedesktop.org/notification-spec/latest/;
+//! https://specifications.freedesktop.org/desktop-entry-spec/latest/dbus.html;
 //! https://dbus.freedesktop.org/doc/dbus-specification.html (match rules).
 //!
 //! Linux only (the D-Bus client is).
@@ -53,6 +60,8 @@ const settings = @import("settings.zig");
 const open_uri = @import("open_uri.zig");
 const Inhibit = @import("inhibit.zig").Inhibit;
 const notification = @import("notification.zig");
+const application = @import("application.zig");
+const app_id = @import("../app_id.zig");
 const System = settings.System;
 const log = std.log.scoped(.portal);
 
@@ -106,6 +115,19 @@ notifier_buf: [255]u8 = undefined,
 notifier_len: u8 = 0,
 /// A notification answered: signals count from now on.
 has_notifier: bool = false,
+
+/// The path `org.freedesktop.Application` is exported at (`claim`, the
+/// first instance); empty when it isn't.
+app_path_buf: [application.max_path]u8 = undefined,
+app_path_len: u16 = 0,
+/// Calls from other launches, oldest first, for the next frame
+/// (`Frame.activations` takes them); at most `max_activations`, in
+/// `activation_arena`.
+activations: std.ArrayList(application.Activation) = .empty,
+activation_arena: std.heap.ArenaAllocator.State = .init,
+
+/// What `claim` found.
+pub const Instance = application.Instance;
 
 /// Which service notifications go to: the Notification portal (a
 /// sandboxed app) or the notification server (an app on the host).
@@ -173,6 +195,29 @@ const max_notes = 32;
 const max_actions = 32;
 const request_match = "type='signal',sender='" ++ bus_name ++ "',interface='" ++ request_iface ++ "',member='Response'";
 const match_rule = "type='signal',sender='" ++ bus_name ++ "',path='" ++ object_path ++ "',interface='" ++ settings_iface ++ "',member='SettingChanged'";
+/// How long `claim` waits for the bus to answer RequestName, and for
+/// the running instance to take the arguments.
+// ponytail: a running instance that hangs makes a second launch wait
+// this long, then run as an instance of its own (without the name).
+const claim_timeout_ms = 2000;
+/// The most activations kept between frames; past it calls are refused
+/// (`LimitsExceeded`).
+const max_activations = 16;
+const introspectable_iface = "org.freedesktop.DBus.Introspectable";
+const app_introspection =
+    \\<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+    \\ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+    \\<node>
+    \\  <interface name="org.freedesktop.Application">
+    \\    <method name="Activate"><arg type="a{sv}" name="platform_data" direction="in"/></method>
+    \\    <method name="Open"><arg type="as" name="uris" direction="in"/><arg type="a{sv}" name="platform_data" direction="in"/></method>
+    \\    <method name="ActivateAction"><arg type="s" name="action_name" direction="in"/><arg type="av" name="parameter" direction="in"/><arg type="a{sv}" name="platform_data" direction="in"/></method>
+    \\  </interface>
+    \\  <interface name="org.freedesktop.DBus.Introspectable"/>
+    \\  <interface name="org.freedesktop.DBus.Peer"/>
+    \\</node>
+    \\
+;
 /// How long `open` waits to connect to the session bus (handshake and
 /// Hello).
 const connect_timeout_ms = 2000;
@@ -240,6 +285,8 @@ pub fn deinit(d: *Desktop) void {
     for (d.notes.items) |n| d.freeNote(n);
     d.notes.deinit(d.gpa);
     d.actions.deinit(d.gpa);
+    d.activations.deinit(d.gpa);
+    d.activation_arena.promote(d.gpa).deinit();
     d.conn.deinit();
     d.* = undefined;
 }
@@ -751,9 +798,143 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
             var r = m.reader();
             _ = settings.readChange(system, &r) catch log.info("a SettingChanged that isn't (ssv): ignored", .{});
         },
-        .method_call => try d.conn.replyDefault(m),
+        .method_call => try d.serve(m),
         _ => {},
     }
+}
+
+/// Makes this launch the app's one instance, or hands its arguments to
+/// the one running. Asks the bus for `id` (an app id, which is a D-Bus
+/// name) without queueing: owned, the app exports
+/// `org.freedesktop.Application` at the path made from it and is the
+/// `first`; taken, `args` (files, relative to `cwd`, or URIs) go to
+/// the owner's `Open` (`Activate` when there are none), with the
+/// launcher's activation `token`, and the result is `handed_off`. Not
+/// an app id, a bus that doesn't answer within `claim_timeout_ms`, or an
+/// owner that refuses: `first` without the name (logged at info), so
+/// the app still runs. Blocks; call it before the window opens.
+pub fn claim(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u8, token: []const u8) error{OutOfMemory}!Instance {
+    if (!app_id.valid(id) or !wire.validBusName(id)) {
+        log.info("{s} isn't an app id: running as an instance of its own", .{id});
+        return .first;
+    }
+    if (d.gone) return .first;
+    const got = d.conn.requestName(id, .{ .do_not_queue = true }, claim_timeout_ms) catch |e| return d.alone(id, e);
+    switch (got) {
+        .primary_owner, .already_owner => {
+            d.exportApp(id);
+            return .first;
+        },
+        .exists => {},
+        else => {
+            log.info("the bus didn't give {s} ({d}): running as an instance of its own", .{ id, @backingInt(got) });
+            return .first;
+        },
+    }
+    d.handOff(id, args, cwd, token) catch |e| return d.alone(id, e);
+    return .handed_off;
+}
+
+fn alone(d: *Desktop, id: []const u8, e: Connection.Error) error{OutOfMemory}!Instance {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+    log.info("{s} isn't handed to its running instance ({t} {s}): running as an instance of its own", .{ id, e, if (e == error.CallFailed) d.conn.errorName() else "" });
+    return .first;
+}
+
+/// Answers `org.freedesktop.Application` at `id`'s path from now on.
+fn exportApp(d: *Desktop, id: []const u8) void {
+    const path = application.objectPath(id, &d.app_path_buf);
+    d.app_path_len = @intCast(path.len);
+}
+
+/// Calls the running instance's `Open` with `args` as URIs, at most
+/// `application.max_files` a call (`Activate` when there are none),
+/// waiting for each answer.
+fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u8, token: []const u8) Connection.Error!void {
+    var path_buf: [application.max_path]u8 = undefined;
+    const method: Connection.Method = .{ .destination = id, .path = application.objectPath(id, &path_buf), .interface = application.interface, .member = "Open" };
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    if (args.len == 0) {
+        try application.writePlatformData(&w, token);
+        var r = try d.conn.callWait(.{ .destination = method.destination, .path = method.path, .interface = method.interface, .member = "Activate" }, .{ .signature = "a{sv}", .bytes = body.items }, claim_timeout_ms);
+        r.deinit(d.gpa);
+        return;
+    }
+    var i: usize = 0;
+    while (i < args.len) {
+        var ends: [application.max_files]usize = undefined;
+        var n: usize = 0;
+        text.clearRetainingCapacity();
+        while (i < args.len and n < application.max_files) : (i += 1) {
+            const from = text.items.len;
+            try application.appendUri(d.gpa, &text, cwd, args[i]);
+            const uri = text.items[from..];
+            if (uri.len > application.max_uri or !wire.validString(uri)) {
+                log.info("{s} isn't handed on: not a file or a URI the app takes", .{args[i]});
+                text.shrinkRetainingCapacity(from);
+                continue;
+            }
+            ends[n] = text.items.len;
+            n += 1;
+        }
+        var uris: [application.max_files][]const u8 = undefined;
+        for (0..n) |k| uris[k] = text.items[if (k == 0) 0 else ends[k - 1]..ends[k]];
+        body.clearRetainingCapacity();
+        w = .init(d.gpa, &body);
+        try application.writeOpen(&w, uris[0..n], token);
+        var r = try d.conn.callWait(method, .{ .signature = "asa{sv}", .bytes = body.items }, claim_timeout_ms);
+        r.deinit(d.gpa);
+    }
+}
+
+/// A method call to us: `org.freedesktop.Application` on the exported
+/// path (anyone may call it: `application.read` checks the call), its
+/// introspection, else Peer or UnknownMethod (`replyDefault`).
+fn serve(d: *Desktop, m: wire.Message) Connection.Error!void {
+    const f = m.header.fields;
+    if (d.app_path_len == 0 or !std.mem.eql(u8, f.path orelse "", d.app_path_buf[0..d.app_path_len])) return d.conn.replyDefault(m);
+    const iface = f.interface orelse "";
+    const member = f.member orelse return;
+    if ((iface.len == 0 or std.mem.eql(u8, iface, introspectable_iface)) and std.mem.eql(u8, member, "Introspect") and f.signature.len == 0) {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(d.gpa);
+        var w: wire.Writer = .init(d.gpa, &body);
+        try w.string(app_introspection);
+        return d.conn.reply(m, .{ .signature = "s", .bytes = body.items });
+    }
+    if (iface.len != 0 and !std.mem.eql(u8, iface, application.interface)) return d.conn.replyDefault(m);
+    // Read in an arena of its own: a refused call leaves nothing behind.
+    var tmp: std.heap.ArenaAllocator = .init(d.gpa);
+    defer tmp.deinit();
+    const a = application.read(tmp.allocator(), m) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownMethod => return d.conn.replyDefault(m),
+        error.Invalid => {
+            log.info("a call of {s}.{s} with arguments we don't take, from {s}: refused", .{ application.interface, member, f.sender orelse "?" });
+            return d.conn.replyError(m, "org.freedesktop.DBus.Error.InvalidArgs", "arguments past the limits or of the wrong types");
+        },
+    };
+    if (d.activations.items.len >= max_activations) {
+        log.info("{d} activations wait for a frame: {s} refused", .{ d.activations.items.len, member });
+        return d.conn.replyError(m, "org.freedesktop.DBus.Error.LimitsExceeded", "too many activations waiting");
+    }
+    var arena = d.activation_arena.promote(d.gpa);
+    defer d.activation_arena = arena.state;
+    try d.activations.ensureUnusedCapacity(d.gpa, 1);
+    d.activations.appendAssumeCapacity(try a.dupe(arena.allocator()));
+    try d.conn.reply(m, .{});
+}
+
+/// Forgets the activations (`Frame.activations` copied them).
+pub fn clearActivations(d: *Desktop) void {
+    d.activations.clearRetainingCapacity();
+    var arena = d.activation_arena.promote(d.gpa);
+    _ = arena.reset(.retain_capacity);
+    d.activation_arena = arena.state;
 }
 
 fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
@@ -1450,4 +1631,219 @@ test "live: one test-labelled notification, shown and withdrawn at once (ZUI_NOT
         _ = linux.poll(&fds, 1, 100);
         _ = try d.poll(&s);
     }
+}
+
+/// Calls `member` of org.freedesktop.Application at `path` on the
+/// desktop as another app would, lets it poll, and returns its answer.
+/// Caller frees.
+fn callApp(p: *Pair, path: []const u8, interface: []const u8, member: []const u8, body: Connection.Body) !Connection.Received {
+    const serial = try p.bus.call(.{ .path = path, .interface = interface, .member = member }, body);
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    const m = try test_bus.waitMessage(&p.bus);
+    try testing.expectEqual(serial, m.message.header.fields.reply_serial.?);
+    return m;
+}
+
+fn openArgs(body: *std.ArrayList(u8), uris: []const []const u8, token: []const u8) !Connection.Body {
+    body.clearRetainingCapacity();
+    var w: wire.Writer = .init(testing.allocator, body);
+    try application.writeOpen(&w, uris, token);
+    return .{ .signature = "asa{sv}", .bytes = body.items };
+}
+
+test "the first instance's object takes Open, Activate and ActivateAction, for the next frame" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.exportApp("org.example.App");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var r1 = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"file:///tmp/a%20b"}, "tok"));
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r1.message.header.kind);
+    body.clearRetainingCapacity();
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try application.writePlatformData(&w, "");
+    var r2 = try callApp(&p, "/org/example/App", application.interface, "Activate", .{ .signature = "a{sv}", .bytes = body.items });
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r2.message.header.kind);
+    const got = p.desktop.activations.items;
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(.open, got[0].kind);
+    try testing.expectEqualStrings("/tmp/a b", got[0].files[0]);
+    try testing.expectEqualStrings("tok", got[0].token);
+    try testing.expectEqual(.activate, got[1].kind);
+    p.desktop.clearActivations();
+    try testing.expectEqual(0, p.desktop.activations.items.len);
+}
+
+test "calls the object can't take are refused, and leave nothing for the app" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    // Not exported yet: nobody's object.
+    var r0 = try callApp(&p, "/org/example/App", application.interface, "Activate", .{});
+    defer r0.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.UnknownMethod", r0.message.header.fields.error_name.?);
+    p.desktop.exportApp("org.example.App");
+    var r1 = try callApp(&p, "/org/example/App", application.interface, "Open", .{ .signature = "s", .bytes = "\x01\x00\x00\x00a\x00" });
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.InvalidArgs", r1.message.header.fields.error_name.?);
+    var r2 = try callApp(&p, "/org/example/App", application.interface, "Quit", .{});
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.UnknownMethod", r2.message.header.fields.error_name.?);
+    var r3 = try callApp(&p, "/org/example/Other", application.interface, "Open", try openArgs(&body, &.{"file:///a"}, ""));
+    defer r3.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.UnknownMethod", r3.message.header.fields.error_name.?);
+    try testing.expectEqual(0, p.desktop.activations.items.len);
+    // Introspect and Ping are answered.
+    var r4 = try callApp(&p, "/org/example/App", "org.freedesktop.DBus.Introspectable", "Introspect", .{});
+    defer r4.deinit(testing.allocator);
+    var rr = r4.message.reader();
+    try testing.expect(std.mem.indexOf(u8, try rr.string(), application.interface) != null);
+    var r5 = try callApp(&p, "/org/example/App", "org.freedesktop.DBus.Peer", "Ping", .{});
+    defer r5.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r5.message.header.kind);
+}
+
+test "activations past the cap are refused, not kept" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.exportApp("org.example.App");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..max_activations) |_| {
+        var r = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"file:///a"}, ""));
+        r.deinit(testing.allocator);
+    }
+    var r = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"file:///a"}, ""));
+    defer r.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.LimitsExceeded", r.message.header.fields.error_name.?);
+    try testing.expectEqual(max_activations, p.desktop.activations.items.len);
+}
+
+/// Two instances on one fake bus: the test thread plays the bus,
+/// relaying the second instance's call to the first.
+const Two = struct {
+    first: Pair,
+    /// The second instance and the bus's end of its connection.
+    second: Desktop,
+    bus2: Connection,
+    result: ?error{OutOfMemory}!Instance = null,
+    args: []const []const u8 = &.{},
+
+    fn init() !Two {
+        var t: Two = .{ .first = try .init(), .second = undefined, .bus2 = undefined };
+        var sp: [2]linux.fd_t = undefined;
+        try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') } };
+        t.bus2 = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+        return t;
+    }
+
+    fn claimSecond(t: *Two) void {
+        t.result = t.second.claim("org.example.App", t.args, "/home/me", "tok-2");
+    }
+
+    fn deinit(t: *Two) void {
+        t.first.deinit();
+        t.second.deinit();
+        t.bus2.deinit();
+    }
+};
+
+/// Answers a RequestName on `bus` with `code`, after checking it asks
+/// for `name` without queueing.
+fn answerRequestName(bus: *Connection, name: []const u8, code: Connection.RequestNameReply) !void {
+    var m = try test_bus.waitMessage(bus);
+    defer m.deinit(testing.allocator);
+    try testing.expectEqualStrings("RequestName", m.message.header.fields.member.?);
+    var r = m.message.reader();
+    try testing.expectEqualStrings(name, try r.string());
+    try testing.expectEqual(@as(u32, @bitCast(Connection.NameFlags{ .do_not_queue = true })), try r.uint32());
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.uint32(@backingInt(code));
+    try bus.reply(m.message, .{ .signature = "u", .bytes = body.items });
+}
+
+test "a second instance hands its files to the first, which hears them in its next frame" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var read = try t.first.takeCalls();
+    defer read.deinit(testing.allocator);
+    // The first instance: the name is its own.
+    t.first.desktop.exportApp("org.example.App");
+    // The second: the name is taken; its Open goes to the owner.
+    t.args = &.{ "notes.txt", "/tmp/x y" };
+    const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+    try answerRequestName(&t.bus2, "org.example.App", .exists);
+    var open_call = try test_bus.waitMessage(&t.bus2);
+    defer open_call.deinit(testing.allocator);
+    const f = open_call.message.header.fields;
+    try testing.expectEqualStrings("org.example.App", f.destination.?);
+    try testing.expectEqualStrings("/org/example/App", f.path.?);
+    try testing.expectEqualStrings("Open", f.member.?);
+    // Relayed to the first instance, its answer back.
+    var answer = try callApp(&t.first, f.path.?, f.interface.?, f.member.?, .{ .signature = f.signature, .bytes = open_call.message.body });
+    defer answer.deinit(testing.allocator);
+    try t.bus2.reply(open_call.message, .{});
+    thread.join();
+    try testing.expectEqual(.handed_off, try t.result.?);
+    const got = t.first.desktop.activations.items;
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualSlices(u8, "/home/me/notes.txt", got[0].files[0]);
+    try testing.expectEqualSlices(u8, "/tmp/x y", got[0].files[1]);
+    try testing.expectEqualStrings("tok-2", got[0].token);
+}
+
+test "a second launch with no files activates the first" {
+    var t: Two = try .init();
+    defer t.deinit();
+    const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+    try answerRequestName(&t.bus2, "org.example.App", .exists);
+    var call_ = try test_bus.waitMessage(&t.bus2);
+    defer call_.deinit(testing.allocator);
+    try testing.expectEqualStrings("Activate", call_.message.header.fields.member.?);
+    try testing.expectEqualStrings("a{sv}", call_.message.header.fields.signature);
+    try t.bus2.reply(call_.message, .{});
+    thread.join();
+    try testing.expectEqual(.handed_off, try t.result.?);
+}
+
+test "the name is ours: the first instance; the owner refusing: an instance of its own" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+    try answerRequestName(&t.bus2, "org.example.App", .primary_owner);
+    thread.join();
+    try testing.expectEqual(.first, try t.result.?);
+    try testing.expectEqualStrings("/org/example/App", t.second.app_path_buf[0..t.second.app_path_len]);
+    // Again (another app id would be refused): the owner answers an error.
+    t.second.app_path_len = 0;
+    thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+    try answerRequestName(&t.bus2, "org.example.App", .exists);
+    var call_ = try test_bus.waitMessage(&t.bus2);
+    defer call_.deinit(testing.allocator);
+    try t.bus2.replyError(call_.message, "org.freedesktop.DBus.Error.NoReply", "hung");
+    thread.join();
+    try testing.expectEqual(.first, try t.result.?);
+    try testing.expectEqual(0, t.second.app_path_len);
+}
+
+test "an app id that isn't one is an instance of its own, nothing asked" {
+    var t: Two = try .init();
+    defer t.deinit();
+    try testing.expectEqual(.first, try t.second.claim("swala", &.{}, "/", ""));
+    try testing.expectEqual(0, t.second.app_path_len);
+    var fds = [_]linux.pollfd{.{ .fd = t.bus2.fd, .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(0, linux.poll(&fds, 1, 0));
 }

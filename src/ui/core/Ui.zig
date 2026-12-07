@@ -45,6 +45,7 @@ const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.z
 const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Desktop.zig") else struct {
     opened: std.ArrayList(Opened) = .empty,
     actions: std.ArrayList(NotificationAction) = .empty,
+    activations: std.ArrayList(Activation) = .empty,
     pub fn deinit(_: *@This()) void {}
     pub fn notify(_: *@This(), _: Notification) notification.Error!void {
         return error.NoPortal;
@@ -57,6 +58,7 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     }
     pub const openFile = openUri;
     pub const openDirectory = openUri;
+    pub fn clearActivations(_: *@This()) void {}
 };
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
@@ -72,6 +74,11 @@ pub const Notification = notification.Notification;
 /// An action the user picked on a notification
 /// (`Frame.notification_actions`).
 pub const NotificationAction = notification.Action;
+const application = @import("../platform/portal/application.zig");
+/// A call from another launch of the app (`Frame.activations`).
+pub const Activation = application.Activation;
+/// What `singleInstance` found.
+pub const Instance = application.Instance;
 const Waker = @import("wake.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
@@ -279,6 +286,10 @@ pub const Frame = struct {
     /// Actions the user picked on the app's notifications (`notify`)
     /// since the last frame, oldest first: each heard once.
     notification_actions: []const NotificationAction = &.{},
+    /// What other launches of the app asked since the last frame, oldest
+    /// first, each heard once (`Ui.singleInstance`): come to the front,
+    /// open files, run an action.
+    activations: []const Activation = &.{},
     /// The desktop portals, when `Ui.connectDesktop` reached them.
     desktop: ?*Desktop = null,
     /// What this frame asked to hold off (`keepAwake`), all its calls
@@ -853,6 +864,44 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
     ui.followSystem();
 }
 
+/// Makes this launch the app's one instance, or hands `args` (the
+/// command line's files, relative to the working directory, or URIs) to
+/// the one running, before the window opens: `handed_off` means exit
+/// now, without a window. Connects to the session bus as
+/// `connectDesktop` does, then asks it for `app_id` (a reverse DNS app
+/// id, as `.desktop` files are named). Owned: `first`, and other
+/// launches' calls (`org.freedesktop.Application`, at `/` and the id
+/// with dots as slashes) come in later frames' `activations`. Taken:
+/// `Open` with the files (`Activate` with none) on the running one,
+/// with the launcher's xdg-activation token (`XDG_ACTIVATION_TOKEN` in
+/// `env`), and `handed_off`. No bus, an id that isn't one, or a running
+/// instance that doesn't answer: `first` (logged at info): the app runs
+/// on its own. Blocks while the bus answers, at most a few seconds.
+/// Off Linux: `first`.
+// ponytail: the token is only the one the launcher put in the
+// environment; a second launch from a terminal has none, and the
+// running window may then not come to the front (GNOME flashes it in
+// the dash instead). Asking the compositor for a token
+// (xdg_activation_v1.get_activation_token) needs a Wayland connection
+// and a recent input serial, which a launch without a window has not.
+// ponytail: Linux only; Windows' and macOS' own single-instance ways
+// (a named mutex and a pipe, NSApplication's open events) come with
+// those backends (#467, #468).
+pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []const u8, args: []const []const u8) error{OutOfMemory}!Instance {
+    if (builtin.os.tag != .linux) return .first;
+    try ui.connectDesktop(env);
+    const d = if (ui.desktop) |*d| d else {
+        log.info("no session bus: {s} runs as an instance of its own", .{app_id});
+        return .first;
+    };
+    const linux = std.os.linux;
+    var cwd_buf: [linux.PATH_MAX]u8 = undefined;
+    const rc = linux.getcwd(&cwd_buf, cwd_buf.len);
+    // The length with its nul; none (a removed directory): files resolve from /.
+    const cwd = if (linux.errno(rc) == .SUCCESS and rc > 0) cwd_buf[0 .. rc - 1] else "/";
+    return d.claim(app_id, args, cwd, env.get("XDG_ACTIVATION_TOKEN") orelse "");
+}
+
 /// Puts the desktop's color scheme and accent into `theme`, unless the
 /// app keeps its own (`follow_system`) or no desktop said anything.
 // ponytail: high contrast (`system.contrast`) doesn't change the theme
@@ -941,7 +990,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
             const changed = try d.poll(&ui.system);
             if (changed) ui.followSystem();
-            if (changed or d.opened.items.len > 0 or d.actions.items.len > 0) {
+            if (changed or d.opened.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) {
                 dirty = true;
                 built_hidden = false;
             }
@@ -1007,6 +1056,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 if (f.window_request == null) f.window_request = asked;
             }
             if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
+            // Another launch handed over: the window may come to the
+            // front with the launcher's token.
+            if (@hasDecl(@TypeOf(window.*), "activate")) for (f.activations) |a| if (a.token.len > 0) try window.activate(a.token);
             try window.setCursor(f.cursor);
             if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
                 try window.setTitle(t);
@@ -1303,11 +1355,16 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // Answered opens go with the events: to the frame that sees input.
     var opened: []const Opened = &.{};
     var actions: []const NotificationAction = &.{};
+    var activations: []const Activation = &.{};
     if (ui.desktop) |*d| if (!ui.hold_events) {
         opened = try arena.dupe(Opened, d.opened.items);
         d.opened.clearRetainingCapacity();
         actions = try arena.dupe(NotificationAction, d.actions.items);
         d.actions.clearRetainingCapacity();
+        const acts = try arena.alloc(Activation, d.activations.items.len);
+        for (acts, d.activations.items) |*to, from| to.* = try from.dupe(arena);
+        activations = acts;
+        d.clearActivations();
     };
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;
@@ -1363,6 +1420,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .events = events,
         .opened = opened,
         .notification_actions = actions,
+        .activations = activations,
         .desktop = if (ui.desktop) |*d| d else null,
         .pointer = ui.pointer,
         .pointer_before = before,
@@ -2740,4 +2798,84 @@ test "another app's text, dropped while the target took text, isn't taken as fil
     app.kinds = &.{"text/uri-list"}; // the target changed meanwhile
     _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
     try testing.expectEqual(null, app.dropped);
+}
+
+test "single instance: the first launch owns the name; a second's files reach the next frame, once, and its token the window" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    // The bus gives the name (on a thread: singleInstance waits for it).
+    const Owner = struct {
+        fn answer(b: *Connection) void {
+            var m = test_bus.waitMessage(b) catch return;
+            defer m.deinit(testing.allocator);
+            var body: [4]u8 = undefined;
+            std.mem.writeInt(u32, &body, 1, .little);
+            b.reply(m.message, .{ .signature = "u", .bytes = &body }) catch {};
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Owner.answer, .{&bus});
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqual(.first, try ui.singleInstance(&env, "org.example.App", &.{}));
+    thread.join();
+
+    const App = struct {
+        bus: *Connection,
+        frames: usize = 0,
+        heard: [4]usize = @splat(0),
+        file: [32]u8 = undefined,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (app.frames < app.heard.len) app.heard[app.frames] = f.activations.len;
+            if (f.activations.len > 0) @memcpy(app.file[0..f.activations[0].files[0].len], f.activations[0].files[0]);
+            app.frames += 1;
+            if (app.frames != 1) return;
+            // Another launch opens a file.
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try application.writeOpen(&w, &.{"file:///tmp/notes.txt"}, "tok");
+            _ = try app.bus.call(.{ .path = "/org/example/App", .interface = application.interface, .member = "Open" }, .{ .signature = "asa{sv}", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .bus = &bus };
+    win.advance(100); // time for a second frame, shown
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(0, app.heard[0]);
+    try testing.expectEqual(1, app.heard[1]);
+    for (app.heard[2..@min(app.frames, app.heard.len)]) |n| try testing.expectEqual(0, n); // once
+    try testing.expectEqualStrings("/tmp/notes.txt", app.file[0..14]);
+    try testing.expectEqualStrings("tok", win.activationToken().?);
+    var reply = try test_bus.waitMessage(&bus);
+    defer reply.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, reply.message.header.kind);
+}
+
+test "single instance without a session bus: an instance of its own, no activations" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_RUNTIME_DIR", "/nonexistent-zui-test");
+    try env.put("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent-zui-test/bus");
+    try testing.expectEqual(.first, try ui.singleInstance(&env, "org.example.App", &.{"a.txt"}));
+    const f = try ui.begin(8, 4, 1);
+    try testing.expectEqual(0, f.activations.len);
 }
