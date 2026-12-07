@@ -11,14 +11,19 @@
 //! The pixels are premultiplied ARGB (`render/Bitmap.zig`'s layout) and
 //! borrowed: they must outlive the frame's rendering.
 //!
+//! `animation` plays an animated image (a GIF's `media.Animation`): the
+//! frame its clock says, and a frame asked for when the next one is due
+//! (`Frame.redraw_in`), so an idle window wakes only for it.
+//!
 //! Spec: https://www.w3.org/TR/css-images-3/#the-object-fit
-// ponytail: no decoders yet: the app brings pixels. PNG, JPEG and GIF
-// come with E18 (#234, #235, #236).
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
 const DrawList = @import("../render/DrawList.zig");
 const Rect = DrawList.Rect;
+const Store = @import("../core/store.zig").Store;
+/// An animated image's frames and timing (`zui.media.Animation`).
+pub const Animation = @import("../media/animation.zig").Animation;
 
 /// Premultiplied ARGB pixels, `width` × `height`, row after row.
 pub const Pixels = struct { pixels: []const u32, width: usize, height: usize };
@@ -32,7 +37,22 @@ pub const Options = struct {
     filter: DrawList.Filter = .linear,
     /// What it shows, for the semantic tree; empty for decoration.
     label: []const u8 = "",
+    /// Tells apart animations built by the same call (in a loop).
+    key: u64 = 0,
 };
+
+/// Plays `anim` in `rect`: from when it was first built, each frame for
+/// its delay, looping as it says. Built every frame while shown; one not
+/// built for a frame starts over when it's back.
+pub fn animation(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, anim: *const Animation, opts: Options) (error{OutOfMemory} || Store.Error)!void {
+    const st = try f.state(struct { start: ?i64 = null }, f.id(src, opts.key));
+    // A clock that went back (a test's, a system clock set) starts over.
+    if (st.start == null or st.start.? > f.time_ms) st.start = f.time_ms;
+    const shown = anim.at(@intCast(f.time_ms - st.start.?));
+    if (shown.next_ms) |left| f.redraw_in = @min(f.redraw_in orelse left, left);
+    if (anim.frames.len == 0) return image(f, rect, .{ .pixels = &.{}, .width = 0, .height = 0 }, opts);
+    try image(f, rect, .{ .pixels = anim.frames[shown.index].pixels, .width = anim.width, .height = anim.height }, opts);
+}
 
 /// Draws `px` into `rect` (pixels). An image with no pixels, or fewer
 /// than its size says, draws nothing.
@@ -92,4 +112,33 @@ test "an image says what it shows when it has a label; an empty one draws nothin
     try image(&f, .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .pixels = &.{}, .width = 0, .height = 0 }, .{});
     try testing.expectEqual(0, f.list.commands.items.len);
     try testing.expectEqual(0, f.semantics.nodes.items.len);
+}
+
+test "an animation shows the frame its time says and asks for a frame when the next is due" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var a0: [1]u32 = .{0xffff0000};
+    var a1: [1]u32 = .{0xff00ff00};
+    var frames = [_]@import("../media/animation.zig").Frame{ .{ .pixels = &a0, .delay_ms = 100 }, .{ .pixels = &a1, .delay_ms = 300 } };
+    const anim: Animation = .{ .width = 1, .height = 1, .frames = &frames, .plays = 1 };
+    const At = struct {
+        /// Builds a frame at `ms` with `n` animations (keys 0…), one call
+        /// site; the pixels the first shows.
+        fn build(u: *Ui, a: *const Animation, ms: i64, n: usize, redraw: *?u32) !*const u32 {
+            u.clock_ms = ms;
+            var f = try u.begin(100, 100, 1);
+            for (0..n) |k| try animation(&f, @src(), .{ .x = 0, .y = 0, .w = 10, .h = 10 }, a, .{ .key = k });
+            redraw.* = f.redraw_in;
+            return &f.list.commands.items[0].image.pixels[0];
+        }
+    };
+    var redraw: ?u32 = null;
+    // It starts when first built.
+    try testing.expectEqual(&a0[0], try At.build(&ui, &anim, 5000, 1, &redraw));
+    try testing.expectEqual(100, redraw.?);
+    try testing.expectEqual(&a1[0], try At.build(&ui, &anim, 5150, 1, &redraw));
+    try testing.expectEqual(null, redraw); // played once: it stays
+    // A second by key starts at its own time.
+    try testing.expectEqual(&a1[0], try At.build(&ui, &anim, 5200, 2, &redraw));
+    try testing.expectEqual(100, redraw.?); // the new one's first frame
 }

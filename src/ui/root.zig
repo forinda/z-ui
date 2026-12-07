@@ -93,6 +93,11 @@ pub const media = struct {
     /// JPEG files (baseline and progressive) decoded to pixels, turned
     /// as their Exif orientation says (`jpeg.decode`).
     pub const jpeg = @import("media/jpeg.zig");
+    /// GIF files, still or animated, decoded to whole frames.
+    pub const gif = @import("media/gif.zig");
+    /// An animated image: whole frames with delays (`Animation.at`), as
+    /// `gif.decode` gives and `widgets.animation` plays.
+    pub const Animation = @import("media/animation.zig").Animation;
 };
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -150,6 +155,8 @@ test {
     _ = @import("media/inflate.zig");
     _ = @import("media/png.zig");
     _ = @import("media/jpeg.zig");
+    _ = @import("media/animation.zig");
+    _ = @import("media/gif.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
