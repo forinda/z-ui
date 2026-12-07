@@ -6,7 +6,7 @@
 //! editor in forinda/swala) depend on it; it depends on nothing.
 //!
 //! Logging: zui logs through `std.log` with one scope per layer
-//! (`wayland`, `font`, `text`, `render`, `core`) and never picks levels
+//! (`wayland`, `dbus`, `font`, `text`, `render`, `core`) and never picks levels
 //! or output. Debug logs are chatty (`wayland` traces every message,
 //! `font` every glyph rasterized, `core` every frame), and std's default
 //! level in Debug builds is `debug`, so an app should set levels, e.g.:
@@ -127,6 +127,17 @@ pub const wayland = struct {
     pub const Window = @import("platform/wayland/Window.zig");
 };
 
+/// D-Bus, the desktop's message bus (Linux): portals, accessibility and
+/// notifications talk over it.
+pub const dbus = struct {
+    /// One connection to a bus: calls, replies, signals, exported
+    /// objects, fds passed along (`Connection.openSession`).
+    pub const Connection = @import("platform/dbus/Connection.zig");
+    /// The wire format: signatures, names, `Writer` and `Reader` for
+    /// bodies, messages.
+    pub const wire = @import("platform/dbus/wire.zig");
+};
+
 /// The system's window, what `Ui.run` draws into: Wayland on Linux
 /// (`Window.openFromEnv`). Win32 and Cocoa come with zui v1.0.
 pub const Window = switch (@import("builtin").os.tag) {
@@ -190,12 +201,16 @@ test {
     _ = @import("platform/wayland/files.zig");
     _ = @import("platform/wayland/xcursor.zig");
     _ = @import("platform/wayland/dead_keys.zig");
+    _ = @import("platform/dbus/wire.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
         _ = @import("debug/mcp_test.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/Window.zig");
+        _ = @import("platform/dbus/address.zig");
+        _ = @import("platform/dbus/Connection.zig");
+        _ = @import("platform/dbus/auth.zig");
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
