@@ -10,6 +10,17 @@
 //! flipped so y grows down. The canvas is the outline's exact pixel
 //! bounds, measured from the outline itself rather than trusting the
 //! font's stored bounding box.
+//!
+//! Light vertical autohinting (`hint`) stretches or squeezes the outline
+//! vertically, never sideways, so the font's x-height lands on a whole
+//! pixel; the baseline already is one. Lowercase tops and bottoms then
+//! end on pixel edges instead of half-covered rows. This is the first
+//! step of FreeType's light autohinter (its x-height scale adjustment,
+//! rounding up from 3/8 of a pixel), without its blue zones or stem
+//! snapping: advances, horizontal positions and widths stay exact.
+//!
+//! Spec: https://freetype.org/autohinting/hinter.html (FreeType's
+//! autohinter; `af_latin_metrics_scale_dim` in its aflatin.c)
 
 const std = @import("std");
 const Font = @import("Font.zig");
@@ -38,24 +49,53 @@ pub const Error = Font.Error || error{ OutOfMemory, GlyphTooLarge };
 const max_pixels = 4096 * 4096;
 
 /// Rasterizes glyph `id` at `size_px` (pixels per em) shifted right by
-/// `subpixel_x` (0..1). Returns null for glyphs without ink (space).
-/// `r` is reused scratch; the result is owned by the caller.
-pub fn glyph(gpa: std.mem.Allocator, r: *Rasterizer, font: *const Font, id: u16, size_px: f32, subpixel_x: f32) Error!?GlyphBitmap {
+/// `subpixel_x` (0..1), with its x-height snapped to the pixel grid when
+/// `hint` is set and the font has one (`Font.x_height`). Returns null
+/// for glyphs without ink (space). `r` is reused scratch; the result is
+/// owned by the caller.
+pub fn glyph(gpa: std.mem.Allocator, r: *Rasterizer, font: *const Font, id: u16, size_px: f32, subpixel_x: f32, hint: bool) Error!?GlyphBitmap {
     const scale = size_px / @as(f32, @floatFromInt(font.units_per_em));
+    const scale_y = if (hint) if (font.x_height) |xh| hintedScale(xh, scale) else scale else scale;
 
     // Pass 1: exact bounds of the outline (control points included, so
     // curves always fit).
     var bounds: Bounds = .{};
     try font.outline(gpa, id, &bounds);
-    const c = try canvas(bounds, scale, subpixel_x) orelse return null;
+    const c = try canvas(bounds, scale, scale_y, subpixel_x) orelse return null;
 
     // Pass 2: rasterize into a canvas exactly that size.
     try r.reset(gpa, c.width, c.height);
-    var sink: Sink = .{ .r = r, .scale = scale, .dx = subpixel_x - @as(f32, @floatFromInt(c.left)), .top = @floatFromInt(c.top) };
+    var sink: Sink = .{ .r = r, .scale = scale, .scale_y = scale_y, .dx = subpixel_x - @as(f32, @floatFromInt(c.left)), .top = @floatFromInt(c.top) };
     try font.outline(gpa, id, &sink);
     const coverage = try gpa.alloc(u8, c.width * c.height);
     r.coverage(coverage);
     return .{ .width = c.width, .height = c.height, .left = c.left, .top = c.top, .coverage = coverage };
+}
+
+/// The vertical scale that puts an x-height of `x_height` font units on
+/// a whole pixel at `scale` pixels per unit: rounded up from 3/8 of a
+/// pixel, as FreeType's light hinting does (a taller x-height reads
+/// better than a squat one at small sizes). Below 2 px there is nothing
+/// to snap (and the stretch would be large): `scale` unchanged.
+// ponytail: one scale for the whole outline: cap height, ascenders and
+// round letters' overshoots land where the stretch puts them, often off
+// the grid. FreeType's blue zones (each zone snapped on its own, points
+// between them interpolated) if those look soft next to the x-height.
+fn hintedScale(x_height: f32, scale: f32) f32 {
+    const px = x_height * scale;
+    if (!(px >= 2)) return scale;
+    return scale * @floor(px + 0.625) / px;
+}
+
+/// The x-height of `font` in font units, measured as the top of 'x'
+/// (for fonts whose OS/2 table doesn't give one); null when it has no
+/// 'x' or its outline can't be read.
+pub fn measureXHeight(gpa: std.mem.Allocator, font: *const Font) ?f32 {
+    const id = font.glyphIndex('x');
+    if (id == 0) return null;
+    var b: Bounds = .{};
+    font.outline(gpa, id, &b) catch return null;
+    return if (b.any and b.max_y > 0) b.max_y else null;
 }
 
 /// Where a glyph's canvas goes and how big it is, in whole pixels.
@@ -66,16 +106,17 @@ const Canvas = struct { width: usize, height: usize, left: i32, top: i32 };
 /// still fits an i32.
 const max_offset = 1e8;
 
-/// The canvas for outline `b` at `scale` font units to pixels, shifted
-/// right by `subpixel_x`; null when there's no ink. Too many pixels, or an
-/// edge farther than `max_offset` (a hostile font: a hairline far from the
-/// origin at a huge size), is `GlyphTooLarge`.
-fn canvas(b: Bounds, scale: f32, subpixel_x: f32) error{GlyphTooLarge}!?Canvas {
+/// The canvas for outline `b` at `scale` font units to pixels across
+/// (`scale_y` up), shifted right by `subpixel_x`; null when there's no
+/// ink. Too many pixels, or an edge farther than `max_offset` (a hostile
+/// font: a hairline far from the origin at a huge size), is
+/// `GlyphTooLarge`.
+fn canvas(b: Bounds, scale: f32, scale_y: f32, subpixel_x: f32) error{GlyphTooLarge}!?Canvas {
     if (!b.any) return null;
     const x0 = @floor(b.min_x * scale + subpixel_x);
     const x1 = @ceil(b.max_x * scale + subpixel_x);
-    const y_top = @ceil(b.max_y * scale);
-    const y_bottom = @floor(b.min_y * scale);
+    const y_top = @ceil(b.max_y * scale_y);
+    const y_bottom = @floor(b.min_y * scale_y);
     for ([_]f32{ x0, x1, y_top, y_bottom }) |v| if (!(@abs(v) <= max_offset)) return error.GlyphTooLarge;
     const w = x1 - x0;
     const h = y_top - y_bottom;
@@ -120,13 +161,14 @@ const Bounds = struct {
 const Sink = struct {
     r: *Rasterizer,
     scale: f32,
+    scale_y: f32,
     dx: f32,
     top: f32,
     start: Rasterizer.Point = undefined,
     cur: Rasterizer.Point = undefined,
 
     fn map(s: *const Sink, p: Font.Point) Rasterizer.Point {
-        return .{ .x = p.x * s.scale + s.dx, .y = s.top - p.y * s.scale };
+        return .{ .x = p.x * s.scale + s.dx, .y = s.top - p.y * s.scale_y };
     }
     pub fn moveTo(s: *Sink, p: Font.Point) void {
         s.start = s.map(p);
@@ -157,7 +199,7 @@ fn render(size: f32, glyph_id: u16, subpixel: f32) !?GlyphBitmap {
     const f = try Font.parse(try t.build(false));
     var r = try Rasterizer.init(testing.allocator, 1, 1);
     defer r.deinit(testing.allocator);
-    return glyph(testing.allocator, &r, &f, glyph_id, size, subpixel);
+    return glyph(testing.allocator, &r, &f, glyph_id, size, subpixel, false);
 }
 
 test "a square glyph at 10 px fills one pixel on the baseline" {
@@ -204,9 +246,110 @@ test "a thin glyph far from the origin is refused too: its place must fit the pi
     // A hairline at x = 1000 units, 3 units tall, units per em 16: a small
     // canvas, but at 6.7e7 px per em its left edge is past any i32.
     const far: Bounds = .{ .any = true, .min_x = 1000, .max_x = 1000, .min_y = 0, .max_y = 3 };
-    try testing.expectError(error.GlyphTooLarge, canvas(far, 6.7e7 / 16.0, 0.25));
+    try testing.expectError(error.GlyphTooLarge, canvas(far, 6.7e7 / 16.0, 6.7e7 / 16.0, 0.25));
     // The same at 10 px is an ordinary 1-pixel-wide canvas.
-    const c = (try canvas(far, 10.0 / 16.0, 0.25)).?;
+    const c = (try canvas(far, 10.0 / 16.0, 10.0 / 16.0, 0.25)).?;
     try testing.expectEqual(1, c.width);
     try testing.expectEqual(625, c.left);
+}
+
+/// Test-only: how much ink the top row of `g` holds against the row
+/// below it, rounded to percent. A top edge on a whole pixel leaves the
+/// top row about as dark as the next (or nearly empty, ink from a curve's
+/// overshoot); an edge half way up a pixel, about half as dark.
+fn topRowInk(g: GlyphBitmap) u32 {
+    var sums: [2]u32 = .{ 0, 0 };
+    for (&sums, 0..) |*sum, row| {
+        for (g.coverage[row * g.width ..][0..g.width]) |v| sum.* += v;
+    }
+    return (200 * sums[0] + sums[1]) / (2 * sums[1]);
+}
+
+fn onGrid(top_row_ink: u32) bool {
+    return top_row_ink <= 5 or top_row_ink >= 90;
+}
+
+test "hinted, 'x' at 11–14 px has its top edge on a whole pixel" {
+    const sans = try Font.parse(@import("bundled.zig").sans);
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const x = sans.glyphIndex('x');
+    for ([_]f32{ 11, 12, 13, 14 }) |size| {
+        var plain = (try glyph(testing.allocator, &r, &sans, x, size, 0, false)).?;
+        defer plain.deinit(testing.allocator);
+        var hinted = (try glyph(testing.allocator, &r, &sans, x, size, 0, true)).?;
+        defer hinted.deinit(testing.allocator);
+        // Unhinted: 1%, 56%, 10%, 66% (Inter's x-height at 11 px is
+        // 6.005 px: on the grid already); hinted: 102–105%.
+        try testing.expect(onGrid(topRowInk(hinted)));
+        if (size != 11) try testing.expect(!onGrid(topRowInk(plain)));
+    }
+}
+
+test "hinting a square half the x-height tall makes it one whole pixel at 11 px" {
+    // The x-height is 2.2 px, snapped to 2; the 100-unit square is 1.1 px
+    // tall unhinted: two rows, the top one 10% covered.
+    const os2 = @import("test_font.zig").os2Table(200);
+    var t: TestFont = .{ .os2 = &os2 };
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var plain = (try glyph(testing.allocator, &r, &f, 1, 11, 0, false)).?;
+    defer plain.deinit(testing.allocator);
+    try testing.expectEqual(2, plain.height);
+    var hinted = (try glyph(testing.allocator, &r, &f, 1, 11, 0, true)).?;
+    defer hinted.deinit(testing.allocator);
+    try testing.expectEqual(1, hinted.top);
+    try testing.expectEqual(plain.width, hinted.width);
+    try testing.expectEqual(plain.left, hinted.left);
+    // One row, as covered as the unhinted square's full bottom row (1.1 px
+    // wide: the second column 10%).
+    try testing.expectEqual(1, hinted.height);
+    try testing.expectEqualSlices(u8, plain.coverage[plain.width..], hinted.coverage);
+}
+
+test "a font without an x-height, or with a truncated OS/2 table, isn't hinted" {
+    const os2 = @import("test_font.zig").os2Table(100);
+    var plain_t: TestFont = .{};
+    defer plain_t.deinit();
+    const plain_f = try Font.parse(try plain_t.build(false));
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var want = (try glyph(testing.allocator, &r, &plain_f, 1, 13, 0, false)).?;
+    defer want.deinit(testing.allocator);
+    for ([_]?[]const u8{ null, os2[0..60], os2[0..87] }) |table| {
+        var t: TestFont = .{ .os2 = table };
+        defer t.deinit();
+        const f = try Font.parse(try t.build(false));
+        // The test font has no 'x' to measure either.
+        try testing.expectEqual(null, measureXHeight(testing.allocator, &f));
+        var got = (try glyph(testing.allocator, &r, &f, 1, 13, 0, true)).?;
+        defer got.deinit(testing.allocator);
+        try testing.expectEqual(want.height, got.height);
+        try testing.expectEqualSlices(u8, want.coverage, got.coverage);
+    }
+}
+
+test "hinting off draws the same masks as a font with no x-height" {
+    const sans = try Font.parse(@import("bundled.zig").sans);
+    var bare = sans;
+    bare.x_height = null;
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    for ("xHbo") |ch| for ([_]f32{ 11, 12, 13, 14 }) |size| {
+        var a = (try glyph(testing.allocator, &r, &sans, sans.glyphIndex(ch), size, 0.25, false)).?;
+        defer a.deinit(testing.allocator);
+        var b = (try glyph(testing.allocator, &r, &bare, sans.glyphIndex(ch), size, 0.25, true)).?;
+        defer b.deinit(testing.allocator);
+        try testing.expectEqual(a.top, b.top);
+        try testing.expectEqualSlices(u8, a.coverage, b.coverage);
+    };
+}
+
+test "without sxHeight, the x-height is measured from 'x'" {
+    var sans = try Font.parse(@import("bundled.zig").sans);
+    const said = sans.x_height.?;
+    sans.x_height = null;
+    try testing.expectApproxEqAbs(said, measureXHeight(testing.allocator, &sans).?, said * 0.02);
 }

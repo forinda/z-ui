@@ -47,7 +47,7 @@ test "every printable ASCII glyph rasterizes" {
     inline for (.{ mono, sans }) |data| {
         const f = try Font.parse(data);
         for (0x21..0x7f) |c| {
-            var g = (try raster.glyph(testing.allocator, &r, &f, f.glyphIndex(@intCast(c)), 14, 0)) orelse return error.TestUnexpectedResult;
+            var g = (try raster.glyph(testing.allocator, &r, &f, f.glyphIndex(@intCast(c)), 14, 0, true)) orelse return error.TestUnexpectedResult;
             g.deinit(testing.allocator);
         }
     }

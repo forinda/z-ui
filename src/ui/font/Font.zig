@@ -15,7 +15,7 @@
 //!
 //! Spec: https://learn.microsoft.com/typography/opentype/spec/otff
 //! (table directory), .../head, .../hhea, .../maxp, .../cmap, .../hmtx,
-//! .../glyf, .../loca
+//! .../glyf, .../loca, .../os2
 
 const std = @import("std");
 const Cff = @import("cff.zig").Cff;
@@ -36,6 +36,11 @@ line_gap: i16,
 long_loca: bool,
 /// post.isFixedPitch: the font says it is monospaced.
 fixed_pitch: bool,
+/// Height of lowercase letters above the baseline, in design units:
+/// OS/2's sxHeight, or null when the font doesn't say (no OS/2 table, a
+/// version before 2, or one cut short). `GlyphCache.addFont` then
+/// measures 'x'. Light autohinting snaps it to the pixel grid.
+x_height: ?f32,
 /// The bounding box of all glyphs (head), in design units.
 bbox: Box,
 /// PostScript outlines (`CFF ` or `CFF2`), when the font has them and
@@ -164,6 +169,7 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
             const c = Cff.parse(t) catch break :cff null;
             break :cff if (c.charstrings.count == num_glyphs) c else null;
         } else null,
+        .x_height = if (findTable(data, dir, "OS/2")) |os2| xHeight(os2) else null,
         .fixed_pitch = if (findTable(data, dir, "post")) |post| (be(u32, post, 12) orelse 0) != 0 else false,
         .num_h_metrics = num_h_metrics,
         .hmtx = hmtx,
@@ -591,6 +597,15 @@ fn findTable(data: []const u8, dir: []const u8, comptime name: *const [4]u8) ?[]
     return null;
 }
 
+/// OS/2's sxHeight (version 2 and later, at byte 86), when the table
+/// holds it and it is positive.
+/// Spec: https://learn.microsoft.com/typography/opentype/spec/os2#sxheight
+fn xHeight(os2: []const u8) ?f32 {
+    if ((be(u16, os2, 0) orelse return null) < 2) return null;
+    const v = be(i16, os2, 86) orelse return null;
+    return if (v > 0) @floatFromInt(v) else null;
+}
+
 fn tagValue(comptime s: *const [4]u8) u32 {
     return std.mem.readInt(u32, s, .big);
 }
@@ -633,6 +648,34 @@ test "parses global metrics" {
     try testing.expectEqual(-200, f.descender);
     try testing.expectEqual(90, f.line_gap);
     try testing.expect(f.long_loca);
+}
+
+test "x-height comes from OS/2's sxHeight; a missing, old or short table gives none" {
+    const os2 = @import("test_font.zig").os2Table(520);
+    var t: TestFont = .{ .os2 = &os2 };
+    defer t.deinit();
+    try testing.expectEqual(520, (try Font.parse(try t.build(false))).x_height);
+    var none: TestFont = .{};
+    defer none.deinit();
+    try testing.expectEqual(null, (try Font.parse(try none.build(false))).x_height);
+    // Version 1 has no sxHeight; zero or negative isn't one.
+    var old = os2;
+    old[1] = 1;
+    var zero = @import("test_font.zig").os2Table(0);
+    var neg = @import("test_font.zig").os2Table(-5);
+    for ([_][]const u8{ &old, &zero, &neg }) |table| {
+        var f: TestFont = .{ .os2 = table };
+        defer f.deinit();
+        try testing.expectEqual(null, (try Font.parse(try f.build(false))).x_height);
+    }
+    // Every truncated OS/2 table: a font all the same, with no x-height
+    // unless sxHeight is all there.
+    for (0..os2.len + 1) |n| {
+        var f: TestFont = .{ .os2 = os2[0..n] };
+        defer f.deinit();
+        const x = (try Font.parse(try f.build(false))).x_height;
+        try testing.expectEqual(if (n >= 88) @as(?f32, 520) else null, x);
+    }
 }
 
 test "cmap format 4 maps by delta and through glyphIdArray" {
