@@ -124,18 +124,18 @@ pub fn parse(a: std.mem.Allocator, data: []const u8) error{OutOfMemory}!CMap {
     var p: syntax.Parser = .{ .s = data, .a = scratch.allocator() };
     var entries: usize = 0;
     while (true) {
-        const t = tok(&p) orelse break;
+        const t = (try tok(&p)) orelse break;
         if (t != .keyword) continue;
         const kw = t.keyword;
         const Section = enum { codespace, bfchar, bfrange, cidchar, cidrange };
         const section: Section = if (std.mem.eql(u8, kw, "begincodespacerange")) .codespace else if (std.mem.eql(u8, kw, "beginbfchar")) .bfchar else if (std.mem.eql(u8, kw, "beginbfrange")) .bfrange else if (std.mem.eql(u8, kw, "begincidchar")) .cidchar else if (std.mem.eql(u8, kw, "begincidrange")) .cidrange else continue;
         // Entries up to the section's end keyword (or any keyword).
         while (entries < max_entries) {
-            const first = tok(&p) orelse break;
+            const first = (try tok(&p)) orelse break;
             if (first == .keyword) break;
             const lo = codeOf(first) orelse continue;
             if (section == .bfchar or section == .cidchar) {
-                const dst = tok(&p) orelse break;
+                const dst = (try tok(&p)) orelse break;
                 if (section == .cidchar) {
                     if (dst == .integer and dst.integer >= 0 and dst.integer <= std.math.maxInt(u32)) {
                         try cm.cids.append(a, .{ .len = lo.len, .lo = lo.value, .hi = lo.value, .base = @intCast(dst.integer) });
@@ -147,7 +147,7 @@ pub fn parse(a: std.mem.Allocator, data: []const u8) error{OutOfMemory}!CMap {
                 }
                 continue;
             }
-            const second = tok(&p) orelse break;
+            const second = (try tok(&p)) orelse break;
             if (section == .codespace) {
                 const hi = second;
                 if (hi != .string or first.string.len != hi.string.len) continue;
@@ -159,7 +159,7 @@ pub fn parse(a: std.mem.Allocator, data: []const u8) error{OutOfMemory}!CMap {
                 continue;
             }
             const hi = codeOf(second) orelse continue;
-            const dst = tok(&p) orelse break;
+            const dst = (try tok(&p)) orelse break;
             if (hi.len != lo.len or hi.value < lo.value) continue;
             switch (section) {
                 .cidrange => if (dst == .integer and dst.integer >= 0 and dst.integer <= std.math.maxInt(u32)) {
@@ -174,7 +174,7 @@ pub fn parse(a: std.mem.Allocator, data: []const u8) error{OutOfMemory}!CMap {
                     // An array: a destination per code, in order.
                     .array_open => {
                         var code = lo.value;
-                        while (tok(&p)) |e| {
+                        while (try tok(&p)) |e| {
                             if (e == .array_close or e == .keyword) break;
                             if (e != .string or code > hi.value or entries >= max_entries) continue;
                             try addText(a, &cm, lo.len, code, code, e.string);
@@ -193,11 +193,13 @@ pub fn parse(a: std.mem.Allocator, data: []const u8) error{OutOfMemory}!CMap {
     return cm;
 }
 
-/// The next token; skips what isn't one. Null at the end.
-fn tok(p: *syntax.Parser) ?syntax.Token {
+/// The next token; skips what isn't one. Null at the end; out of memory
+/// is an error, not something to skip.
+fn tok(p: *syntax.Parser) error{OutOfMemory}!?syntax.Token {
     while (p.i < p.s.len) {
         return p.token() catch |e| switch (e) {
             error.End => return null,
+            error.OutOfMemory => return error.OutOfMemory,
             else => {
                 p.i += 1;
                 continue;
@@ -337,4 +339,17 @@ test "ranges at the top of the code space don't overflow" {
     defer b.deinit(testing.allocator);
     try testing.expectEqualSlices(u21, &.{'B'}, b.text(1, 4, &buf));
     _ = b.text(0xFFFFFFFF, 4, &buf); // past Unicode
+}
+
+test "review of #369: out of memory anywhere is an error, never a map cut short" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            var cm = try parse(a,
+                \\1 begincodespacerange <00> <FF> endcodespacerange
+                \\2 beginbfchar <01> <0041> <02> <00660069> endbfchar
+                \\1 beginbfrange <20> <21> [<0058> <D83DDE00>] endbfrange
+            );
+            cm.deinit(a);
+        }
+    }.run, .{});
 }

@@ -82,10 +82,24 @@ fn disjoint(a: std.mem.Allocator, rs: []WRange) error{OutOfMemory}![]const WRang
         last = @max(last, r.hi);
     }
     if (last - first < 1 << 16) {
-        // Each CID's width, the entries applied in order, then runs of one width.
-        const t = try a.alloc(f32, last - first + 1);
+        // Each CID's width: the entries applied last first, each CID set
+        // once (`next` skips those already set, so overlapping entries
+        // cost each CID once), then runs of one width.
+        const span = last - first + 1;
+        const t = try a.alloc(f32, span);
         @memset(t, std.math.nan(f32));
-        for (rs) |r| @memset(t[r.lo - first .. r.hi - first + 1], r.w);
+        const next = try a.alloc(u32, span + 1);
+        for (next, 0..) |*x, k| x.* = @intCast(k);
+        var i = rs.len;
+        while (i > 0) {
+            i -= 1;
+            const r = rs[i];
+            var k = unset(next, r.lo - first);
+            while (k <= r.hi - first) : (k = unset(next, k + 1)) {
+                t[k] = r.w;
+                next[k] = k + 1;
+            }
+        }
         var out: std.ArrayList(WRange) = .empty;
         for (t, 0..) |w, k| {
             if (std.math.isNan(w)) continue;
@@ -106,6 +120,20 @@ fn disjoint(a: std.mem.Allocator, rs: []WRange) error{OutOfMemory}![]const WRang
     var out: std.ArrayList(WRange) = .empty;
     for (rs) |r| if (out.items.len == 0 or r.lo > out.items[out.items.len - 1].hi) try out.append(a, r);
     return out.items;
+}
+
+/// The first CID index at or after `k` not yet set (`next[k] == k`),
+/// shortening the paths it follows.
+fn unset(next: []u32, k: u32) u32 {
+    var root = k;
+    while (next[root] != root) root = next[root];
+    var x = k;
+    while (next[x] != root) {
+        const n = next[x];
+        next[x] = root;
+        x = n;
+    }
+    return root;
 }
 
 /// Widths of CIDs `lo` to `hi`, in ems.
@@ -750,4 +778,19 @@ test "broken fonts load as something, or fail; nothing crashes" {
             f.outline(a, f.glyph(c), &segs) catch {};
         }
     }
+}
+
+test "review of #369: many W entries over the same CIDs cost each CID once, the last winning" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rs = try a.alloc(WRange, max_widths);
+    for (rs, 0..) |*r, i| r.* = .{ .lo = @intCast(i % 2), .hi = 65535, .w = @floatFromInt(i) };
+    rs[rs.len - 1] = .{ .lo = 10, .hi = 20, .w = -1 };
+    const out = try disjoint(a, rs);
+    try testing.expectEqualSlices(WRange, &.{
+        .{ .lo = 0, .hi = 9, .w = max_widths - 2 },
+        .{ .lo = 10, .hi = 20, .w = -1 },
+        .{ .lo = 21, .hi = 65535, .w = max_widths - 2 },
+    }, out);
 }
