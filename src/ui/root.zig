@@ -172,6 +172,15 @@ pub const portal = struct {
     pub const application = @import("platform/portal/application.zig");
 };
 
+/// Where an app keeps its files: config, data, cache and state
+/// directories per app id (XDG on Linux), made on demand (`paths.dirs`,
+/// `paths.create`).
+pub const paths = @import("platform/paths.zig");
+
+/// A small typed settings store in a text file the user can edit:
+/// read with budgets, saved atomically (`Settings.load`, `save`).
+pub const Settings = @import("core/Settings.zig");
+
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
 pub const System = Ui.System;
