@@ -37,12 +37,23 @@
 //! window's activation, if it is active already.
 //!
 //! A frame that changes everything (a new view) would send thousands of
-//! signals. At most `max_events` go per frame (focus and window events
-//! aside); past that, one `ChildrenChanged` `add` with index -1 per parent
-//! whose children changed, which makes libatspi drop the children it
-//! cached for that parent and ask again (atspi-event-listener.c,
-//! `cache_process_children_changed`). More such parents than
-//! `max_events`: one on the window.
+//! signals. At most `max_events` go per turn (a `diff`; focus and window
+//! events aside), and nothing past them is lost: it waits for the next
+//! turn, which `Bridge.poll` takes from the same tree without a new
+//! frame (`pending`), until all is sent.
+//!
+//! - Children: more changes than `max_events` (or parents still owed
+//!   from an earlier turn), and each parent whose children changed gets
+//!   one `ChildrenChanged` `add` with index -1 instead, which makes
+//!   libatspi drop the children it cached for that parent and ask again
+//!   (atspi-event-listener.c, `cache_process_children_changed`). A
+//!   parent is owed it until it is sent, `max_events` parents a turn.
+//! - States and properties: one past the budget isn't sent, and the
+//!   tracker keeps the value last sent for it, so the next turn sees the
+//!   change again. A node has one pending value per state or property,
+//!   the latest; one changed back before it went sends nothing.
+//!
+//! A turn's work is a diff, O(nodes), and at most `max_events` events.
 //!
 //! Spec: https://gitlab.gnome.org/GNOME/at-spi2-core/-/blob/main/xml/Event.xml
 //! (each signal is `(siiva{sv})`: detail, detail1, detail2, any_data and
@@ -53,8 +64,8 @@ const semantics = @import("../../core/semantics.zig");
 const roles = @import("roles.zig");
 const Bridge = @import("Bridge.zig");
 
-/// Most tree events one frame sends (state, property and children
-/// changes); past it, one per changed parent (see the top of the file).
+/// Most tree events one turn sends (state, property and children
+/// changes); the rest wait for the next (see the top of the file).
 pub const max_events = 100;
 
 /// One event to send: a signal from the object at `path`.
@@ -81,6 +92,9 @@ pub const Tracker = struct {
     info: std.ArrayList(Info) = .empty,
     /// A frame was seen: the next is compared with it.
     started: bool = false,
+    /// Changes the last `diff` couldn't send (past `max_events`) wait:
+    /// `diff` again, with the same nodes or newer, to send them.
+    pending: bool = false,
 
     pub fn deinit(t: *Tracker, gpa: std.mem.Allocator) void {
         t.prev.deinit(gpa);
@@ -90,9 +104,10 @@ pub const Tracker = struct {
     }
 
     /// Compares `nodes` (a frame's tree; `active`: its window has the
-    /// keyboard focus) with the last frame's and appends the events to
-    /// `out`. Their strings point into the tracker and `nodes`: valid
-    /// until the next `diff`, while `nodes` are.
+    /// keyboard focus) with what the events sent so far say and appends
+    /// the events to `out`, at most `max_events` tree events; the rest
+    /// are `pending`. Their strings point into the tracker and `nodes`:
+    /// valid until the next `diff`, while `nodes` are.
     pub fn diff(t: *Tracker, gpa: std.mem.Allocator, nodes: []const semantics.Node, active: bool, out: *std.ArrayList(Event)) error{OutOfMemory}!void {
         try t.next.build(gpa, nodes, &t.info);
         t.next.active = active;
@@ -103,12 +118,16 @@ pub const Tracker = struct {
             try out.append(gpa, .{ .kind = .state, .path = Bridge.window_path, .detail = "active", .detail1 = @intFromBool(active) });
             try out.append(gpa, .{ .kind = if (active) .activate else .deactivate, .path = Bridge.window_path });
         }
+        t.pending = false;
         if (!t.started) {
             t.started = true;
             return;
         }
 
         for (old.entries.items) |*o| o.match = none;
+        // Parents still owed a reread (an earlier turn's) keep owing it.
+        new.window_reread = old.window_reread;
+        var owed = new.window_reread;
         for (new.entries.items, 0..) |*e, i| {
             const o = old.find(e.key, new.path(@intCast(i))) orelse continue;
             // Another role at the path (an id-less node's index taken by
@@ -116,6 +135,8 @@ pub const Tracker = struct {
             if (old.entries.items[o].role != e.role) continue;
             e.match = o;
             old.entries.items[o].match = @intCast(i);
+            e.reread = old.entries.items[o].reread;
+            owed = owed or e.reread;
         }
         markMoves(old, new);
 
@@ -145,8 +166,10 @@ pub const Tracker = struct {
                 .child = new.path(@intCast(i)),
             });
         }
-        // What changed in the nodes on both.
-        for (new.entries.items, 0..) |e, i| {
+        try c.rereads(owed);
+        // What changed in the nodes on both. A change not sent keeps the
+        // value sent last, so the next turn sees it again.
+        for (new.entries.items, 0..) |*e, i| {
             if (e.match == none) continue;
             const o = old.entries.items[e.match];
             const path = new.path(@intCast(i));
@@ -154,14 +177,15 @@ pub const Tracker = struct {
             inline for (@typeInfo(roles.State).@"enum".field_names) |name| {
                 const s = @field(roles.State, name);
                 if (s != .focused and o.states.has(s) != e.states.has(s)) {
-                    try c.add(.{ .kind = .state, .path = path, .detail = comptime dashed(name), .detail1 = @intFromBool(e.states.has(s)) });
+                    if (!try c.add(.{ .kind = .state, .path = path, .detail = comptime dashed(name), .detail1 = @intFromBool(e.states.has(s)) }))
+                        e.states.put(s, o.states.has(s));
                 }
             }
-            if (o.name != e.name) try c.add(.{ .kind = .property, .path = path, .detail = "accessible-name", .text = n.label });
-            if (o.description != e.description) try c.add(.{ .kind = .property, .path = path, .detail = "accessible-description", .text = n.description });
-            if (o.value != e.value) try c.add(.{ .kind = .property, .path = path, .detail = "accessible-value", .text = n.value });
+            if (o.name != e.name and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-name", .text = n.label })) e.name = o.name;
+            if (o.description != e.description and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-description", .text = n.description })) e.description = o.description;
+            if (o.value != e.value and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-value", .text = n.value })) e.value = o.value;
         }
-        if (c.overflow) try c.perParent();
+        t.pending = c.held;
 
         // Focus, last: the node it moves to is known by now. Not counted.
         const was = old.focus;
@@ -202,8 +226,10 @@ const Entry = struct {
     node: u32,
     /// The entry at the same path in the other snapshot; `none` if none.
     match: u32 = none,
-    /// Its children changed this frame (for `Changes.perParent`).
+    /// Its children changed this turn (for `Changes.rereads`).
     changed: bool = false,
+    /// Owed an `add` at -1 (`Changes.rereads`), kept across turns.
+    reread: bool = false,
     /// On both, but under another parent or out of order among its
     /// siblings: removed from where it was and added where it is.
     moved: bool = false,
@@ -233,6 +259,7 @@ const Snapshot = struct {
     window_kids: u32 = 0,
     window_first: u32 = none,
     window_changed: bool = false,
+    window_reread: bool = false,
     /// `Entry.last_kept`, for the window's children.
     window_last_kept: u32 = none,
     active: bool = false,
@@ -350,21 +377,42 @@ fn bump(n: *u32) u32 {
     return n.*;
 }
 
-/// The tree events of one frame, counted against `max_events`.
+/// The tree events of one turn, counted against `max_events`.
 const Changes = struct {
     gpa: std.mem.Allocator,
     out: *std.ArrayList(Event),
-    /// Where this frame's tree events start in `out`.
+    /// Where this turn's tree events start in `out`.
     start: usize,
     old: *const Snapshot,
     new: *Snapshot,
-    count: usize = 0,
+    /// Tree events this turn may still send.
+    budget: usize = max_events,
+    /// Children events seen this turn.
+    structure: usize = 0,
+    /// More of them than `max_events`: parents are reread instead.
     overflow: bool = false,
+    /// Something wasn't sent: it waits for the next turn.
+    held: bool = false,
 
-    fn add(c: *Changes, e: Event) error{OutOfMemory}!void {
-        c.count += 1;
+    /// A state or property change: sent if the budget allows, else held
+    /// (false: the caller keeps the value sent last).
+    fn add(c: *Changes, e: Event) error{OutOfMemory}!bool {
+        if (c.budget == 0) {
+            c.held = true;
+            return false;
+        }
+        c.budget -= 1;
+        try c.out.append(c.gpa, e);
+        return true;
+    }
+
+    /// A child added or removed under `parent` (an entry of the new
+    /// frame, `none` for the window).
+    fn children(c: *Changes, parent: u32, e: Event) error{OutOfMemory}!void {
+        if (parent == none) c.new.window_changed = true else c.new.entries.items[parent].changed = true;
+        c.structure += 1;
         if (c.overflow) return;
-        if (c.count > max_events) {
+        if (c.structure > max_events) {
             c.overflow = true;
             c.out.shrinkRetainingCapacity(c.start);
             return;
@@ -372,27 +420,23 @@ const Changes = struct {
         try c.out.append(c.gpa, e);
     }
 
-    /// A child added or removed under `parent` (an entry of the new
-    /// frame, `none` for the window).
-    fn children(c: *Changes, parent: u32, e: Event) error{OutOfMemory}!void {
-        if (parent == none) c.new.window_changed = true else c.new.entries.items[parent].changed = true;
-        try c.add(e);
-    }
-
-    /// Past the budget: one `add` at index -1 per parent whose children
-    /// changed, so clients read them again; with too many, one on the
-    /// window.
-    fn perParent(c: *Changes) error{OutOfMemory}!void {
+    /// After the children events: if they were too many, or parents are
+    /// still `owed` a reread (their cached children are stale, so adds
+    /// and removes on them would be wrong), every parent whose children
+    /// changed is owed one instead of them. Then the owed ones go, as
+    /// the budget allows; the rest wait.
+    fn rereads(c: *Changes, owed: bool) error{OutOfMemory}!void {
         const new = c.new;
-        var parents: usize = @intFromBool(new.window_changed);
-        for (new.entries.items) |e| parents += @intFromBool(e.changed);
-        if (parents > max_events) {
-            try c.out.append(c.gpa, c.reread(none));
-            return;
-        }
-        if (new.window_changed) try c.out.append(c.gpa, c.reread(none));
-        for (new.entries.items, 0..) |e, i| {
-            if (e.changed) try c.out.append(c.gpa, c.reread(@intCast(i)));
+        if (c.overflow or owed) {
+            c.out.shrinkRetainingCapacity(c.start);
+            new.window_reread = new.window_reread or new.window_changed;
+            for (new.entries.items) |*e| e.reread = e.reread or e.changed;
+        } else c.budget -= c.structure;
+        if (new.window_reread and try c.add(c.reread(none))) new.window_reread = false;
+        for (new.entries.items, 0..) |*e, i| {
+            if (!e.reread) continue;
+            if (!try c.add(c.reread(@intCast(i)))) break;
+            e.reread = false;
         }
     }
 

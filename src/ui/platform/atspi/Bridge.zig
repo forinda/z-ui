@@ -17,7 +17,7 @@
 //! The bridge answers from the last frame's nodes (`View.nodes`); it keeps
 //! nothing of them between polls. `frame` sends what each frame shown
 //! changed as events (`events.zig`), while the registry says someone
-//! listens. Under the application sits one frame,
+//! listens; what's past a turn's budget goes from the next polls. Under the application sits one frame,
 //! the window (`/org/a11y/atspi/accessible/window`, its name the title),
 //! and under it the tree's roots, as GTK puts its toplevels under its
 //! application. Paths:
@@ -202,8 +202,10 @@ pub fn fd(b: *const Bridge) linux.fd_t {
 }
 
 /// Reads what came, without blocking, and answers it from `view` (at most
-/// `max_messages` calls). Returns true when work is left: calls past the
-/// budget or replies the socket didn't take yet; poll again within
+/// `max_messages` calls); events the last turn couldn't send go next,
+/// from `view` (the tree of the frame shown), `events.max_events` a
+/// poll. Returns true when work is left: calls past the budget, events
+/// waiting or replies the socket didn't take yet; poll again within
 /// `retry_ms`. A bus that hangs up or can't be trusted ends the bridge
 /// (logged at info): `fd` is -1 and polls do nothing.
 pub fn poll(b: *Bridge, view: View) error{OutOfMemory}!bool {
@@ -235,8 +237,12 @@ pub fn poll(b: *Bridge, view: View) error{OutOfMemory}!bool {
         error.Disconnected => return b.lose(e),
         else => {},
     };
+    if (b.waiting() and !b.conn.wantsWrite()) {
+        _ = try b.sendChanges(view);
+        if (b.gone) return false;
+    }
     if (b.body.capacity > max_reply) b.body.clearAndFree(b.gpa);
-    return handled == max_messages or b.conn.wantsWrite();
+    return handled == max_messages or b.conn.wantsWrite() or b.waiting();
 }
 
 // Opening
@@ -351,13 +357,25 @@ fn listening(b: *const Bridge) bool {
     return (b.listeners orelse 1) > 0;
 }
 
+/// Events wait for a turn of their own (`events.Tracker.pending`), and
+/// someone hears them.
+fn waiting(b: *const Bridge) bool {
+    return b.tracker.pending and b.listening();
+}
+
 /// Sends what changed since the last frame (`events.zig`): call it with
 /// each frame shown. The first frame sends nothing but the window's
-/// activation; at most `events.max_events` tree events go per frame.
-/// Returns true when signals wait for the socket: poll within
-/// `retry_ms`.
+/// activation; at most `events.max_events` tree events go per frame, the
+/// rest from the next polls. Returns true when signals wait for the
+/// socket or for a turn: poll within `retry_ms`.
 pub fn frame(b: *Bridge, view: View) error{OutOfMemory}!bool {
     if (b.gone) return false;
+    return b.sendChanges(view);
+}
+
+/// Diffs `view` with what was sent and sends the difference, at most
+/// `events.max_events` tree events. Returns as `frame` does.
+fn sendChanges(b: *Bridge, view: View) error{OutOfMemory}!bool {
     b.changes.clearRetainingCapacity();
     try b.tracker.diff(b.gpa, view.nodes, view.active, &b.changes);
     if (b.listening()) for (b.changes.items) |e| {
@@ -374,7 +392,7 @@ pub fn frame(b: *Bridge, view: View) error{OutOfMemory}!bool {
         error.Disconnected => return b.lose(e),
         else => {},
     };
-    return b.conn.wantsWrite();
+    return b.conn.wantsWrite() or b.waiting();
 }
 
 /// Sends `e` as a `(siiva{sv})` signal: GTK's arguments, no properties.
@@ -2438,29 +2456,6 @@ test "events: a frame that replaces 10,000 nodes sends one event per changed par
         \\0000000000100000 Focus.Focus  0 "0"
         \\
     );
-
-    // More changed parents than the budget: one event, on the window.
-    const groups = try gpa.alloc(semantics.Node, 2 * 300);
-    defer gpa.free(groups);
-    for (0..300) |i| {
-        groups[2 * i] = mk(0x200000 + i, .group, "", .{}, null, 0);
-        groups[2 * i + 1] = mk(0x300000 + i, .button, "", .{}, @intCast(2 * i), 1);
-    }
-    try h.expectFrame(.{ .nodes = groups }, // the list went: under the window
-        \\window Object.ChildrenChanged add -1 @0000000000200000
-        \\
-    );
-    for (0..300) |i| groups[2 * i + 1] = mk(0x400000 + i, .button, "", .{}, @intCast(2 * i), 1);
-    try h.expectFrame(.{ .nodes = groups },
-        \\window Object.ChildrenChanged add -1 @0000000000200000
-        \\
-    );
-    // Just under the budget, every event goes.
-    for (0..events.max_events / 2) |i| groups[2 * i + 1] = mk(0x500000 + i, .button, "", .{}, @intCast(2 * i), 1);
-    while (try h.bridge.frame(.{ .nodes = groups })) _ = try h.bridge.poll(.{});
-    const got = try h.signals();
-    defer gpa.free(got);
-    try testing.expectEqual(events.max_events, std.mem.count(u8, got, "\n"));
 }
 
 test "events: id-less nodes keep their paths while the structure stays" {
@@ -2722,4 +2717,104 @@ test "review of #480: siblings with ids reordering are moved; the same order aga
         \\
     );
     try h.expectFrame(.{ .nodes = &nodes }, "");
+}
+
+/// Lines in `text`.
+fn lines(text: []const u8) usize {
+    return std.mem.count(u8, text, "\n");
+}
+
+test "review of #480: past the budget, names wait for the next turn, none lost" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const gpa = testing.allocator;
+    var nodes: [events.max_events + 1]semantics.Node = undefined;
+    for (&nodes, 0..) |*n, i| n.* = mk(0x100 + i, .label, "a", .{}, null, 0);
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    for (&nodes) |*n| n.label = "b";
+    const view: View = .{ .nodes = &nodes };
+    try testing.expect(try h.bridge.frame(view)); // more to send: poll soon
+    const first = try h.signals();
+    defer gpa.free(first);
+    try testing.expectEqual(events.max_events, lines(first));
+    try testing.expect(!try h.bridge.poll(view)); // the rest, and done
+    const second = try h.signals();
+    defer gpa.free(second);
+    try testing.expectEqualStrings(
+        \\0000000000000164 Object.PropertyChange accessible-name 0 "b"
+        \\
+    , second);
+    try testing.expect(!try h.bridge.poll(view));
+    try h.expectFrame(view, "");
+}
+
+test "review of #480: a name changing again before it is sent goes once, with the latest text" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes: [events.max_events + 1]semantics.Node = undefined;
+    for (&nodes, 0..) |*n, i| n.* = mk(0x100 + i, .label, "a", .{}, null, 0);
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    for (&nodes) |*n| n.label = "b";
+    try testing.expect(try h.bridge.frame(.{ .nodes = &nodes }));
+    const first = try h.signals();
+    defer testing.allocator.free(first);
+    try testing.expectEqual(events.max_events, lines(first));
+    nodes[events.max_events].label = "c";
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\0000000000000164 Object.PropertyChange accessible-name 0 "c"
+        \\
+    );
+}
+
+test "review of #480: 300 parents whose children changed each hear it, a budget a turn" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const gpa = testing.allocator;
+    const groups = try gpa.alloc(semantics.Node, 2 * 300);
+    defer gpa.free(groups);
+    for (0..300) |i| {
+        groups[2 * i] = mk(0x200000 + i, .group, "", .{}, null, 0);
+        groups[2 * i + 1] = mk(0x300000 + i, .button, "", .{}, @intCast(2 * i), 1);
+    }
+    try h.expectFrame(.{ .nodes = groups }, "");
+    for (0..300) |i| groups[2 * i + 1] = mk(0x400000 + i, .button, "", .{}, @intCast(2 * i), 1);
+    const view: View = .{ .nodes = groups };
+    var heard = std.StringHashMap(void).init(gpa);
+    defer heard.deinit();
+    var all: std.ArrayList([]u8) = .empty;
+    defer {
+        for (all.items) |t| gpa.free(t);
+        all.deinit(gpa);
+    }
+    var busy = try h.bridge.frame(view);
+    var turns: usize = 0;
+    while (true) {
+        const got = try h.signals();
+        try all.append(gpa, got);
+        try testing.expect(lines(got) <= events.max_events);
+        var it = std.mem.tokenizeScalar(u8, got, '\n');
+        while (it.next()) |line| {
+            // "<group> Object.ChildrenChanged add -1 @<its button>"
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            const group = words.next().?;
+            try testing.expectEqualStrings("Object.ChildrenChanged", words.next().?);
+            try testing.expectEqualStrings("add", words.next().?);
+            try testing.expectEqualStrings("-1", words.next().?);
+            try heard.put(group, {});
+        }
+        turns += 1;
+        if (!busy) break;
+        busy = try h.bridge.poll(view);
+    }
+    try testing.expectEqual(300, heard.count());
+    try testing.expectEqual(3, turns); // 100 a turn
+    try testing.expectEqual(events.max_events, lines(all.items[0]));
+
+    // Just under the budget, every event goes, one by one.
+    for (0..events.max_events / 2) |i| groups[2 * i + 1] = mk(0x500000 + i, .button, "", .{}, @intCast(2 * i), 1);
+    while (try h.bridge.frame(view)) _ = try h.bridge.poll(view);
+    const got = try h.signals();
+    defer gpa.free(got);
+    try testing.expectEqual(events.max_events, lines(got));
+    try testing.expect(std.mem.find(u8, got, "add -1") == null);
 }

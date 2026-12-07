@@ -160,6 +160,13 @@ pub const States = struct {
         set.words[n / 32] |= @as(u32, 1) << @intCast(n % 32);
     }
 
+    /// Puts `s` in the set if `on`, else takes it out.
+    pub fn put(set: *States, s: State, on: bool) void {
+        const n = @backingInt(s);
+        const bit = @as(u32, 1) << @intCast(n % 32);
+        if (on) set.words[n / 32] |= bit else set.words[n / 32] &= ~bit;
+    }
+
     /// Whether `s` is in the set.
     pub fn has(set: States, s: State) bool {
         const n = @backingInt(s);
