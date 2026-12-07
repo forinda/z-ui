@@ -12,10 +12,8 @@
 //! decompositions, e.g. U+00E9 = U+0065 U+0301), which Unicode's
 //! stability policy keeps fixed. Space after a dead key types the accent
 //! alone (its spacing form).
-// ponytail: ASCII letters only, and no Compose key (Multi_key) sequences:
-// those come from the user's locale Compose file (libX11's
-// /usr/share/X11/locale/*/Compose), or from an input method through
-// text-input-v3, which composes for us.
+// ponytail: ASCII letters only (é, not ḗ); the rest come from Compose
+// sequences (compose.zig) or an input method through text-input-v3.
 
 const std = @import("std");
 
