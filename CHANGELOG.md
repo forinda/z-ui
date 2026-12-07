@@ -10,6 +10,28 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
+### Added
+
+- **render:** vector paths: fills, strokes, dashes, gradients, transforms ([#369](https://github.com/forinda/z-ui/pull/369))
+- **debug:** stats: frame time percentiles, cache numbers, the app's own ([#361](https://github.com/forinda/z-ui/pull/361))
+- **widgets:** menu bar and context menus from the keyboard ([#360](https://github.com/forinda/z-ui/pull/360))
+- **wayland:** themed cursors where cursor-shape-v1 is missing ([#359](https://github.com/forinda/z-ui/pull/359))
+- **widgets:** number field and toasts ([#358](https://github.com/forinda/z-ui/pull/358))
+- **widgets:** tooltips show for keyboard focus and describe their widget ([#356](https://github.com/forinda/z-ui/pull/356))
+
+### Changed
+
+- **Breaking:** **Submenus:** a `MenuItem` with `items` opens them beside it, hovered or with Right/Enter; Left or Escape closes
+  it. `contextMenu` now returns a `MenuPick` (`.item`, and `.sub` for a choice in the submenu) instead of the item's
+  index: write `|p| ... p.item` where you wrote `|i| ... i`. `MenuChoice` gains `.sub` too. ([#357](https://github.com/forinda/z-ui/pull/357))
+- 4K frames under budget: per-paragraph text area, damage from both ends, corners-only shapes ([#362](https://github.com/forinda/z-ui/pull/362))
+
+### Fixed
+
+- **render:** a glyph with a bad position or size, or too large, draws nothing ([#354](https://github.com/forinda/z-ui/pull/354))
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
@@ -71,6 +93,7 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/forinda/z-ui/releases/tag/v0.3.0
 [0.2.0]: https://github.com/forinda/z-ui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/forinda/z-ui/releases/tag/v0.1.0
