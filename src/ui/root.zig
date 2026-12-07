@@ -83,8 +83,8 @@ pub const fonts = struct {
 /// runs, hit testing, wrapping, and Unicode (`utf8`, `grapheme`, `bidi`,
 /// `linebreak`, `category`), fuzzy matching.
 pub const text = @import("text/text.zig");
-/// Decoders for what apps open: compressed streams (`inflate`), and,
-/// to come, images and documents.
+/// Decoders for what apps open: compressed streams (`inflate`), images
+/// (`png`, `jpeg`, `gif`, `svg`) and documents (`pdf`).
 pub const media = struct {
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
@@ -103,6 +103,9 @@ pub const media = struct {
     /// SVG documents drawn as vector paths, sharp at any size
     /// (`svg.parse`, `Document.draw`).
     pub const svg = @import("media/svg.zig");
+    /// PDF documents: pages drawn as vector paths at any zoom, and their
+    /// text (`pdf.Document.open`, `page`, `Page.draw`, `Page.text`).
+    pub const pdf = @import("media/pdf/pdf.zig");
 };
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -164,6 +167,17 @@ test {
     _ = @import("media/gif.zig");
     _ = @import("media/xml.zig");
     _ = @import("media/svg.zig");
+    _ = @import("media/pdf/syntax.zig");
+    _ = @import("media/pdf/filters.zig");
+    _ = @import("media/pdf/File.zig");
+    _ = @import("media/pdf/encodings.zig");
+    _ = @import("media/pdf/cmap.zig");
+    _ = @import("media/pdf/font.zig");
+    _ = @import("media/pdf/function.zig");
+    _ = @import("media/pdf/colorspace.zig");
+    _ = @import("media/pdf/image.zig");
+    _ = @import("media/pdf/content.zig");
+    _ = @import("media/pdf/pdf.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
