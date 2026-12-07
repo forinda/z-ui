@@ -1959,7 +1959,10 @@ test "a gradient's stops are read once and capped, however many shapes use it" {
     try src.appendSlice(al, "</svg>");
     var doc = try parse(al, src.items, .{});
     defer doc.deinit();
-    try testing.expect(doc.arena.queryCapacity() < 4 << 20);
+    // About 3.2 MB here; stops copied per shape would be about 64 MB.
+    // The bound leaves room for buffers the allocator can't grow in
+    // place after other tests (#476).
+    try testing.expect(doc.arena.queryCapacity() < 16 << 20);
     try testing.expect(doc.items[0].shape.paint.linear.gradient.stops.len <= max_stops);
     // Faded copies count against the segment budget.
     for (0..2000) |_| try src.insertSlice(al, src.items.len - "</svg>".len, "<rect width='1' height='1' fill='url(#g)' fill-opacity='.5'/>");
