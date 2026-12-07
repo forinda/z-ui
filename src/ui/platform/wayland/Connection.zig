@@ -53,12 +53,10 @@ pub const Message = struct {
 
 /// Resolves the compositor socket path as libwayland does: an absolute
 /// WAYLAND_DISPLAY is used as is, otherwise it is relative to
-/// XDG_RUNTIME_DIR. `NoDisplay` without WAYLAND_DISPLAY (libwayland
-/// tries "wayland-0"; without the variable there is no Wayland session
-/// to speak of, and saying so beats a missing socket) or without
-/// XDG_RUNTIME_DIR for a relative name.
+/// XDG_RUNTIME_DIR; without WAYLAND_DISPLAY, "wayland-0", as libwayland
+/// does. `NoDisplay` without XDG_RUNTIME_DIR for a relative name.
 pub fn socketPath(buf: []u8, runtime_dir: ?[]const u8, display: ?[]const u8) error{ NoDisplay, NameTooLong }![]const u8 {
-    const name = display orelse return error.NoDisplay;
+    const name = display orelse "wayland-0";
     if (std.fs.path.isAbsolute(name)) {
         if (name.len > buf.len) return error.NameTooLong;
         @memcpy(buf[0..name.len], name);
@@ -285,7 +283,8 @@ fn check(rc: usize) Error!usize {
 test "socketPath joins XDG_RUNTIME_DIR and WAYLAND_DISPLAY" {
     var buf: [108]u8 = undefined;
     try std.testing.expectEqualStrings("/run/user/1000/wayland-1", try socketPath(&buf, "/run/user/1000", "wayland-1"));
-    try std.testing.expectError(error.NoDisplay, socketPath(&buf, "/run/user/1000", null));
+    // No WAYLAND_DISPLAY: "wayland-0", as libwayland does.
+    try std.testing.expectEqualStrings("/run/user/1000/wayland-0", try socketPath(&buf, "/run/user/1000", null));
     try std.testing.expectEqualStrings("/tmp/wl", try socketPath(&buf, null, "/tmp/wl"));
     try std.testing.expectError(error.NoDisplay, socketPath(&buf, null, "wayland-0"));
 }

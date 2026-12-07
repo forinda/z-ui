@@ -343,8 +343,9 @@ pub const Diagnostics = struct {
 /// finds it; an absolute `$WAYLAND_DISPLAY` is the socket's path itself. `env` is the process's
 /// (`std.process.Init.environ_map`). `diag`, if given, says more about
 /// a failure (`Diagnostics`). Fails with:
-/// - `NoDisplay`: no `$WAYLAND_DISPLAY`, or no `$XDG_RUNTIME_DIR` for a
-///   relative one: not in a Wayland session (an X11 one, a TTY, SSH);
+/// - `NoDisplay`: no `$XDG_RUNTIME_DIR` for a relative name, or no
+///   `$WAYLAND_DISPLAY` and nothing at "wayland-0", the name libwayland
+///   tries then: not in a Wayland session (an X11 one, a TTY, SSH);
 /// - `ConnectionRefused`: no socket at that path, or nothing listening
 ///   on it (refused or reset): the compositor isn't running there;
 /// - `NameTooLong`: a path too long for a socket;
@@ -354,8 +355,10 @@ pub const Diagnostics = struct {
 /// - else as `open`.
 pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) (Error || error{ NoDisplay, NameTooLong, ConnectionRefused })!Window {
     var buf: [108]u8 = undefined;
-    const path = try Connection.socketPath(&buf, env.get("XDG_RUNTIME_DIR"), env.get("WAYLAND_DISPLAY"));
-    var w = try open(gpa, try Connection.connect(path), title, diag);
+    const display = env.get("WAYLAND_DISPLAY");
+    const path = try Connection.socketPath(&buf, env.get("XDG_RUNTIME_DIR"), display);
+    const conn = Connection.connect(path) catch |e| return if (e == error.ConnectionRefused and display == null) error.NoDisplay else e;
+    var w = try open(gpa, conn, title, diag);
     errdefer w.close();
     try w.setCursorEnv(.{
         .theme = env.get("XCURSOR_THEME"),
@@ -1557,7 +1560,7 @@ const Fake = struct {
 test "openFromEnv finds the compositor's socket in the environment, or says why not" {
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
-    // No WAYLAND_DISPLAY: no Wayland session (an X11 one, a TTY, SSH).
+    // No WAYLAND_DISPLAY and nothing at "wayland-0": no Wayland session (an X11 one, a TTY, SSH).
     try testing.expectError(error.NoDisplay, openFromEnv(testing.allocator, &env, "t", null));
     try env.put("XDG_RUNTIME_DIR", "/nonexistent-zui-test");
     try testing.expectError(error.NoDisplay, openFromEnv(testing.allocator, &env, "t", null));
