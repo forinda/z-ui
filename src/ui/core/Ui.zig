@@ -1217,6 +1217,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     var deadline: ?i64 = null;
     // The accessibility bridge left calls or replies for the next turn.
     var a11y_busy = false;
+    // Timers the app started before now count from here.
+    ui.sources.start(clockMs(io, window));
     while (true) {
         ui.clock_ms = clockMs(io, window);
         if (deadline) |d| if (ui.clock_ms >= d) {
@@ -2477,6 +2479,31 @@ test "a repeating timer is heard in frames at its beats on the headless clock, a
     // Not a frame a ms: the first, the beats, the one-shot, each built
     // twice (with what it heard, then without), the close.
     try testing.expect(app.builds <= 12);
+}
+
+test "a timer started before run counts from run's first clock, not from zero" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    // The system clock starts anywhere: here a minute in.
+    w.clock = 60_000;
+    w.until = 60_000;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        once: Sources.Timer,
+        at: ?i64 = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.timers) |t| if (t == app.once) {
+                app.at = f.time_ms;
+            };
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{ .once = try ui.sources.addTimer(1000, false) };
+    w.advance(2000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(61_000, app.at);
 }
 
 test "a post and a pipe written before run are heard in the first frame, once each" {

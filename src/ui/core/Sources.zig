@@ -40,6 +40,8 @@ watches: std.ArrayList(Watch) = .empty,
 /// The frame clock as of the last `tick` (`Ui.clock_ms`): timers are
 /// due from here.
 now_ms: i64 = 0,
+/// Whether `start` has run.
+started: bool = false,
 /// Posted from any thread (`post`), oldest first; `lock` guards them.
 posted: [max_posts]Post = undefined,
 posted_len: usize = 0,
@@ -140,7 +142,7 @@ pub fn deinit(s: *Sources) void {
 }
 
 /// Starts a timer that fires `ms` milliseconds from now on the frame
-/// clock, and, with `repeat`, every `ms` after that (at least 1 ms
+/// clock (started before `run`: from its start, `start`), and, with `repeat`, every `ms` after that (at least 1 ms
 /// apart; firings missed while the app was busy are one). Heard in the
 /// next frame built after it fires (`Frame.timers`). A one-shot timer
 /// ends once heard.
@@ -201,6 +203,16 @@ pub fn post(s: *Sources, p: Post) error{QueueFull}!void {
     if (s.posted_len >= max_posts) return error.QueueFull;
     s.posted[s.posted_len] = p;
     s.posted_len += 1;
+}
+
+/// Sets the clock's origin: `Ui.run` calls it once, before its first
+/// `tick`, with the frame clock, which may start anywhere (the system's
+/// monotonic clock). Timers started before then count from `now_ms`.
+pub fn start(s: *Sources, now_ms: i64) void {
+    if (s.started) return;
+    s.started = true;
+    for (s.timers.items) |*t| t.due +|= now_ms -| s.now_ms;
+    s.now_ms = now_ms;
 }
 
 /// Moves the clock to `now_ms`, fires the timers due and polls the
@@ -369,6 +381,16 @@ test "a one-shot timer fires at its time on the frame clock and is heard once" {
     try testing.expectEqual(0, (try s.take(testing.allocator)).timers.len);
     try testing.expect(!s.tick(5000));
     try testing.expectEqual(0, s.timers.items.len); // ended
+}
+
+test "a timer started before the loop counts from the loop's first clock, whatever its origin" {
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    _ = try s.addTimer(1000, false);
+    s.start(60_000); // the system clock's first sample
+    try testing.expect(!s.tick(60_000));
+    try testing.expectEqual(61_000, s.nextDue());
+    try testing.expect(s.tick(61_000));
 }
 
 test "a repeating timer fires every interval; firings missed while busy are one" {
