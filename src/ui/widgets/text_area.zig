@@ -22,7 +22,9 @@
 //! - Backspace/Delete, Ctrl+A/C/X/V, and with a `TextHistory`,
 //!   Ctrl+Z to undo, Ctrl+Shift+Z or Ctrl+Y to redo;
 //! - a click places the caret, a drag selects; the wheel scrolls, and
-//!   the caret stays in view as it moves.
+//!   the caret stays in view as it moves;
+//! - text selected becomes the primary selection (read-only too); a
+//!   middle click pastes it where it lands (not read-only).
 //!
 //! Input methods get the caret's rect (`Frame.text_area`); the preedit
 //! shows underlined at the caret.
@@ -91,6 +93,11 @@ const State = struct {
     scroll: Scroll = .{},
     preedit: Event.Preedit = .{},
     paste_pending: bool = false,
+    /// A middle-click paste waits for the primary selection to be read.
+    primary_pending: bool = false,
+    /// The selection last made the primary selection
+    /// (`common.offerPrimary`).
+    primary: u64 = 0,
     dragging: bool = false,
 };
 
@@ -261,6 +268,8 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const inner = innerOf(f, rect);
 
     var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .opts = opts, .width = inner.w, .view_h = inner.h };
+    // A middle click focused it this frame.
+    var took_focus = false;
     if (f.faces.len > 0) for (f.events, 0..) |e, n| switch (e) {
         .pointer_button => |b| if (b.button == .left) {
             const on_area = if (f.targets.len == f.events.len) f.targets[n] == id and id != .none else i.pressed;
@@ -268,6 +277,15 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
                 ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
                 st.dragging = true;
             } else if (!b.pressed) st.dragging = false;
+        } else if (!opts.disabled and !opts.read_only and common.middlePressed(f, n, id, i)) {
+            // A middle-click paste: the primary selection at the point,
+            // the area focused, the clipboard left alone.
+            took_focus = true;
+            f.focusAfter(id, n);
+            ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
+            if (try f.pastePrimary()) |s| {
+                if (try ed.insert(s)) ed.result.changed = true;
+            } else st.primary_pending = true;
         },
         .pointer_motion => |m| if (st.dragging) {
             ed.moveTo(try ed.pointAt(inner, m.x, m.y), true);
@@ -281,10 +299,18 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
                 st.preedit = p;
                 ed.follow = true;
             },
-            .paste => if (st.paste_pending and !opts.read_only) {
-                st.paste_pending = false;
-                if (try f.paste()) |s| {
-                    if (try ed.insert(s)) ed.result.changed = true;
+            .paste => if (!opts.read_only) {
+                if (st.paste_pending) {
+                    st.paste_pending = false;
+                    if (try f.paste()) |s| {
+                        if (try ed.insert(s)) ed.result.changed = true;
+                    }
+                }
+                if (st.primary_pending) {
+                    st.primary_pending = false;
+                    if (try f.pastePrimary()) |s| {
+                        if (try ed.insert(s)) ed.result.changed = true;
+                    }
                 }
             },
             .key => |k| if (k.pressed) try ed.key(k),
@@ -292,9 +318,15 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         },
     };
     if (!i.active) st.dragging = false;
-    if (!i.focused or opts.read_only) {
+    // A selection made (not mid-drag) is the primary selection, read-only
+    // or not.
+    if (i.focused and !st.dragging) {
+        try common.offerPrimary(f, &st.primary, ed.selected(), @min(st.caret, st.anchor));
+    }
+    if ((!i.focused and !took_focus) or opts.read_only) {
         st.preedit = .{};
         st.paste_pending = false;
+        st.primary_pending = false;
     }
 
     try f.describe(.{
@@ -600,6 +632,7 @@ const Area = struct {
     text: std.ArrayList(u8) = .empty,
     history: edit.TextHistory = .init(testing.allocator),
     clip: t_ui.FakeClipboard = .{},
+    prim: t_ui.FakeClipboard = .{},
     f: Ui.Frame = undefined,
     opts: Options = .{},
     last: Result = .{},
@@ -618,12 +651,14 @@ const Area = struct {
         a.text.deinit(testing.allocator);
         a.history.deinit();
         a.clip.deinit();
+        a.prim.deinit();
         a.t.deinit();
     }
 
     fn frame(a: *Area) !void {
         a.f = try a.t.frame(300, 200, 1);
         a.f.clipboard = a.clip.clipboard();
+        a.f.primary = a.prim.clipboard();
         var o = a.opts;
         o.history = &a.history;
         a.last = try textArea(&a.f, here, box, testing.allocator, &a.text, o);
@@ -786,6 +821,58 @@ test "a click places the caret on the line under it; a drag selects across lines
     try testing.expectEqual(18, a.caret());
     try a.keyWith(.c, .{ .ctrl = true });
     try testing.expectEqualStrings("second\nthird", a.clip.text.items);
+}
+
+test "a selection, made, becomes the primary selection, in a read-only area too" {
+    var a: Area = undefined;
+    try a.init("first\nsecond");
+    defer a.deinit();
+    const l = try a.lines();
+    const inner = innerOf(&a.f, box);
+    const y2 = inner.y + l.lines[1].y + l.line_h / 2;
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = inner.x + 1, .y = inner.y + 2 } });
+    a.t.ui.addEvent(.{ .pointer_motion = .{ .x = inner.x + 190, .y = y2 } });
+    try a.frame();
+    try testing.expectEqual(0, a.prim.sets); // still dragging
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = inner.x + 190, .y = y2 } });
+    try a.frame();
+    try testing.expectEqualStrings("first\nsecond", a.prim.text.items);
+    try testing.expectEqual(1, a.prim.sets);
+    try testing.expectEqual(0, a.clip.sets);
+    a.opts.read_only = true;
+    try a.keyWith(.home, .{ .ctrl = true });
+    try a.keyWith(.right, .{ .shift = true });
+    try testing.expectEqualStrings("f", a.prim.text.items);
+}
+
+test "a middle click pastes the primary selection where it lands, not in a read-only area" {
+    var a: Area = undefined;
+    try a.init("ab\ncd");
+    defer a.deinit();
+    try a.prim.text.appendSlice(testing.allocator, "X\nY");
+    const l = try a.lines();
+    const inner = innerOf(&a.f, box);
+    const y2 = inner.y + l.lines[1].y + l.line_h / 2;
+    a.opts.read_only = true;
+    a.t.ui.addEvent(.{ .pointer_motion = .{ .x = inner.x + 1, .y = y2 } });
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = inner.x + 1, .y = y2 } });
+    try a.frame();
+    try testing.expectEqualStrings("ab\ncd", a.text.items);
+    a.opts.read_only = false;
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = inner.x + 1, .y = y2 } });
+    try a.frame();
+    try testing.expectEqualStrings("ab\nX\nYcd", a.text.items); // line breaks kept
+    try testing.expect(a.last.changed);
+    try testing.expectEqual(0, a.clip.sets);
+    // Still being read: in when the paste event comes.
+    a.prim.pending = true;
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = inner.x + 1, .y = inner.y + 2 } });
+    try a.frame();
+    try testing.expectEqualStrings("ab\nX\nYcd", a.text.items);
+    a.prim.pending = false;
+    a.t.ui.addEvent(.paste);
+    try a.frame();
+    try testing.expectEqualStrings("X\nYab\nX\nYcd", a.text.items);
 }
 
 test "Page Down and Page Up move by the lines that fit" {

@@ -94,6 +94,8 @@ pub const FakeClipboard = struct {
     text: std.ArrayList(u8) = .empty,
     /// Reads return null (still reading) while set.
     pending: bool = false,
+    /// How many times text was put on it.
+    sets: usize = 0,
 
     pub fn deinit(c: *FakeClipboard) void {
         c.text.deinit(testing.allocator);
@@ -106,6 +108,7 @@ pub const FakeClipboard = struct {
                 const fc: *FakeClipboard = @ptrCast(@alignCast(ptr));
                 fc.text.clearRetainingCapacity();
                 try fc.text.appendSlice(testing.allocator, s);
+                fc.sets += 1;
                 return .published;
             }
             fn read(ptr: *anyopaque, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
