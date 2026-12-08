@@ -40,12 +40,52 @@ const DebugServer = @import("../debug/Server.zig");
 const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
     pub const retry_ms = 10;
 };
+/// The desktop portals' connection on Linux (platform/portal/Desktop.zig).
+/// Elsewhere a stand-in: no portals there.
+const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Desktop.zig") else struct {
+    opened: std.ArrayList(Opened) = .empty,
+    actions: std.ArrayList(NotificationAction) = .empty,
+    activations: std.ArrayList(Activation) = .empty,
+    pub fn deinit(_: *@This()) void {}
+    pub fn notify(_: *@This(), _: Notification) notification.Error!void {
+        return error.NoPortal;
+    }
+    pub fn withdraw(_: *@This(), _: []const u8) notification.Error!void {
+        return error.NoPortal;
+    }
+    pub fn openUri(_: *@This(), _: []const u8) open_uri.Error!u32 {
+        return error.NoPortal;
+    }
+    pub const openFile = openUri;
+    pub const openDirectory = openUri;
+    pub fn clearActivations(_: *@This()) void {}
+};
+/// What the desktop says about how apps should look and behave
+/// (`Ui.system`, `Frame.system`).
+pub const System = @import("../platform/portal/settings.zig").System;
+const open_uri = @import("../platform/portal/open_uri.zig");
+/// How an open went (`Frame.opened`).
+pub const Opened = open_uri.Opened;
+/// What a frame keeps the session from doing (`Frame.keepAwake`).
+pub const Inhibit = @import("../platform/portal/inhibit.zig").Inhibit;
+const notification = @import("../platform/portal/notification.zig");
+/// A notification outside the window (`Frame.notify`).
+pub const Notification = notification.Notification;
+/// An action the user picked on a notification
+/// (`Frame.notification_actions`).
+pub const NotificationAction = notification.Action;
+const application = @import("../platform/portal/application.zig");
+/// A call from another launch of the app (`Frame.activations`).
+pub const Activation = application.Activation;
+/// What `singleInstance` found.
+pub const Instance = application.Instance;
 const Waker = @import("wake.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
 pub const Theme = @import("theme.zig").Theme;
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
+const animation = @import("animate.zig");
 const routing = @import("input.zig");
 const drag = @import("drag.zig");
 const log = std.log.scoped(.core);
@@ -105,7 +145,26 @@ waker: Waker,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
 drags: drag.Drags,
 /// The theme frames are built with (`Frame.theme`): set it to switch.
+/// While `follow_system` is on and a desktop is connected
+/// (`connectDesktop`), it is replaced whenever the desktop's color
+/// scheme or accent changes.
 theme: Theme = .dark,
+/// Whether `theme` follows the desktop (`system`): dark or light by its
+/// color scheme (dark when it has no preference: zui's default), with
+/// its accent (`Theme.withAccent`, made readable). Off keeps the app's.
+follow_system: bool = true,
+/// What the desktop says (color scheme, accent, contrast, reduced
+/// motion, caret blink, double-click time), from `connectDesktop`, kept
+/// current by `run`; all null without one. `Frame.system`.
+system: System = .{},
+/// Whether to cut motion out (`Frame.animate` snaps to its target): true
+/// or false is the app's choice (a setting of its own); null, the
+/// default, follows the desktop (`system.reduceMotion()`).
+/// `Frame.reduceMotion`.
+reduced_motion: ?bool = null,
+/// The session bus connection the desktop portals are reached over, when
+/// `connectDesktop` made one; `run` polls it. Linux only.
+desktop: ?Desktop = null,
 /// The theme last audited for contrast (`auditTheme`): a failing theme
 /// is warned about once, not every frame.
 audited_theme: ?Theme = null,
@@ -128,6 +187,15 @@ clock_ms: i64 = 0,
 /// Who draws the window's title bar when the system doesn't (GNOME):
 /// zui or the app (`TitleBar`).
 title_bar: TitleBar = .auto,
+/// Whether the app answers a close ("save changes?"): the frame hears
+/// `Frame.close_requested` and the window stays open until the app calls
+/// `Frame.closeWindow`, now or in a later frame. Off, a close ends `run`
+/// after one last frame (built, not shown), so an app that doesn't look
+/// can't keep its window open by mistake.
+confirm_close: bool = false,
+/// The events taken this turn of `run` hold a close the user asked for
+/// (`Frame.close_requested`).
+close_asked: bool = false,
 
 /// Who draws the title bar when the system leaves it to the app
 /// (`Ui.title_bar`). `run` asks the system for its own decorations
@@ -154,6 +222,9 @@ pub const WindowFrame = struct {
     decorations: platform_frame.Decorations = .server,
     state: platform_frame.State = .{},
     capabilities: platform_frame.Capabilities = .{},
+    /// The size limits the app set on the window (`setLimits`): zui's
+    /// resize borders leave out the sides that can't change.
+    limits: platform_frame.Limits = .{},
 };
 
 /// Glyph cache memory budget.
@@ -200,6 +271,12 @@ pub const Frame = struct {
     /// The colors, spacings, radii and text sizes to draw with
     /// (`Ui.theme`).
     theme: *const Theme = &Theme.dark,
+    /// What the desktop says (`Ui.system`): reduced motion, caret blink,
+    /// double-click time... All null in frames built by hand.
+    system: *const System = &.{},
+    /// The app's choice about motion (`Ui.reduced_motion`): null follows
+    /// `system`. Read it through `reduceMotion`.
+    reduced_motion: ?bool = null,
     /// Set by the app: the window's title; null keeps it. Sent to the
     /// window only when it changes.
     title: ?[]const u8 = null,
@@ -222,8 +299,33 @@ pub const Frame = struct {
     /// Set by a title bar or border (widgets/window.zig): what to ask
     /// the window for, sent once the frame is built.
     window_request: ?platform_frame.Request = null,
+    /// The user asked to close the window since the last frame: the
+    /// compositor (Alt+F4, its title bar) or zui's close button. With
+    /// `Ui.confirm_close` the window stays until `closeWindow`; without,
+    /// this is the last frame. A close asked again (while a "save
+    /// changes?" dialog shows) comes again the same way.
+    close_requested: bool = false,
+    /// Set by `closeWindow`: `run` returns once this frame is built.
+    close_window: bool = false,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
+    /// Opens (`openUri`, `openFile`, `openDirectory`) the portal answered
+    /// since the last frame, oldest first.
+    opened: []const Opened = &.{},
+    /// Actions the user picked on the app's notifications (`notify`)
+    /// since the last frame, oldest first: each heard once.
+    notification_actions: []const NotificationAction = &.{},
+    /// What other launches of the app asked since the last frame, oldest
+    /// first, each heard once (`Ui.singleInstance`): come to the front,
+    /// open files, run an action.
+    activations: []const Activation = &.{},
+    /// The desktop portals, when `Ui.connectDesktop` reached them.
+    desktop: ?*Desktop = null,
+    /// What this frame asked to hold off (`keepAwake`), all its calls
+    /// joined.
+    keep_awake: Inhibit = .{},
+    /// The first reason given to `keepAwake` (in the arena).
+    awake_reason: []const u8 = "",
     /// Where the pointer is (pixels), or null when it isn't over the
     /// window, after this frame's events.
     pointer: ?Event.Point = null,
@@ -313,6 +415,82 @@ pub const Frame = struct {
     pub fn paste(f: *Frame) error{OutOfMemory}!?[]const u8 {
         const c = f.clipboard orelse return null;
         return c.read(c.window, f.arena);
+    }
+
+    /// Opens `uri` in the app the user picked for it (a browser, a mail
+    /// app; a `file:` URI as `openFile`) through the desktop's OpenURI
+    /// portal. Returns at once with the open's id; how it went (opened,
+    /// cancelled, failed) comes in a later frame's `opened`. Only
+    /// `http`, `https`, `mailto` and `file` links open (`UnsafeUri`
+    /// otherwise: `open_uri.check` says why); `NoPortal` without
+    /// `Ui.connectDesktop` or off Linux.
+    pub fn openUri(f: *Frame, uri: []const u8) open_uri.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.openUri(uri);
+    }
+
+    /// Opens the file at `path` in the app the user picked for its type;
+    /// as `openUri`. `CantOpenFile` when it can't be opened here.
+    pub fn openFile(f: *Frame, path: []const u8) open_uri.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.openFile(path);
+    }
+
+    /// Shows the folder holding `path` in the file manager, `path`
+    /// selected ("show in folder"); as `openFile`.
+    pub fn openDirectory(f: *Frame, path: []const u8) open_uri.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.openDirectory(path);
+    }
+
+    /// Shows `n` outside the window: a title, a body, an icon, a
+    /// priority, up to 3 buttons. The same `id` again replaces it. When
+    /// the user clicks it (`default_action`) or a button, a later frame's
+    /// `notification_actions` says which, with the id. Through the
+    /// notification server for an app on the host, the Notification
+    /// portal in a Flatpak (`Ui.connectDesktop`). `InvalidNotification`
+    /// past the limits `notification.check` names (nothing sent);
+    /// `NoPortal` without a desktop or off Linux.
+    pub fn notify(f: *Frame, n: Notification) notification.Error!void {
+        try notification.check(n);
+        const d = f.desktop orelse return error.NoPortal;
+        return d.notify(n);
+    }
+
+    /// Takes the notification `notification_id` away (it's done, or no
+    /// longer true); its actions are no longer heard. As `notify`.
+    pub fn withdraw(f: *Frame, notification_id: []const u8) notification.Error!void {
+        notification.check(.{ .id = notification_id, .title = "" }) catch return error.InvalidNotification;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.withdraw(notification_id);
+    }
+
+    /// Keeps the session from what `what` says (`idle`: the screen stays
+    /// on; `sleep`: no suspend; `logout`, `user_switch`) while frames
+    /// keep asking, for `reason` (shown by the desktop: "Exporting
+    /// video"). Call it in every frame while the work goes on, as a
+    /// widget is drawn every frame: the first frame `run` builds without
+    /// it lets the session go again, so nothing stays held after the
+    /// work or the app. Calls in one frame are joined, the first reason
+    /// kept. Through the Inhibit portal (`Ui.connectDesktop`); without
+    /// one, or off Linux, nothing is held.
+    // ponytail: the portal only; a compositor whose portal has no
+    // Inhibit (wlroots' doesn't) won't hold idle off. Wayland's
+    // idle-inhibit-unstable-v1 on the window's surface would, while the
+    // window shows.
+    /// Closes the window: `run` returns after this frame, which isn't
+    /// shown. The answer to `close_requested`, or a Quit of the app's own.
+    /// (The window itself is torn down by its owner, `Window.close`.)
+    pub fn closeWindow(f: *Frame) void {
+        f.close_window = true;
+    }
+
+    pub fn keepAwake(f: *Frame, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
+        if (f.awake_reason.len == 0) f.awake_reason = try f.arena.dupe(u8, reason);
+        f.keep_awake = f.keep_awake.with(what);
     }
 
     /// The ID of the widget created at `src` (pass `@src()`) with `key`
@@ -582,6 +760,34 @@ pub const Frame = struct {
     pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {
         return f.store.?.get(T, widget);
     }
+
+    /// Whether motion is cut out this frame: the app's choice
+    /// (`Ui.reduced_motion`) when it made one, else the desktop's
+    /// (`System.reduceMotion`: reduced motion, or animations off).
+    pub fn reduceMotion(f: *const Frame) bool {
+        return f.reduced_motion orelse f.system.reduceMotion();
+    }
+
+    /// The value of the animation `key` (an id of its own: not one a
+    /// widget keeps other state under) at this frame's time, on its way
+    /// to `target` along `curve`. The first frame it's asked for gives
+    /// `target`; a new target starts from where it is. While it moves,
+    /// another frame is asked for (`redraw`), so the motion is paced by
+    /// the screen; once there, none: an idle window stays idle. Asked
+    /// for every frame, like `state`. Under reduced motion
+    /// (`reduceMotion`) it's `target` at once, a move under way too.
+    pub fn animate(f: *Frame, key: Id, target: f32, curve: animation.Curve) Store.Error!f32 {
+        const s = try f.state(animation.State, key);
+        // Reduced motion: there at once, a move under way included, and
+        // no frame asked for.
+        if (f.reduceMotion()) {
+            s.* = .{ .started = true, .from = target, .target = target };
+            return target;
+        }
+        const out = animation.update(s, target, curve, f.time_ms);
+        if (out.moving) f.redraw = true;
+        return out.value;
+    }
 };
 
 /// What the debug server's `stats` answers (`Ui.stats`): frames shown
@@ -649,8 +855,11 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         break;
     };
     f.value_request = if (ui.hold_events) null else ui.value_request;
+    f.close_requested = ui.close_asked and !ui.hold_events;
     try build(ctx, &f);
     if (!ui.hold_events) ui.value_request = null;
+    // Held while frames ask (`keepAwake`), let go when one doesn't.
+    if (builtin.os.tag == .linux) if (ui.desktop) |*d| try d.inhibit(f.keep_awake, f.awake_reason);
     // The window's frame goes over the app's, taking presses first.
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
     try window_widgets.resizeBorders(&f);
@@ -706,6 +915,70 @@ fn actsOn(events: []const Event) bool {
     return false;
 }
 
+/// Connects to the desktop's portals over the session bus named in
+/// `env`, reads its settings into `system` and follows them from then
+/// on (`run` polls; `theme` follows unless `follow_system` is off), and
+/// is what `Frame.openUri`, `Frame.keepAwake` and `Frame.notify` go
+/// through.
+/// Without a session bus or a portal the app runs on its own settings
+/// (logged at info). Blocks up to 3 s while the bus answers, usually a
+/// few ms. Does nothing off Linux.
+pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfMemory}!void {
+    if (builtin.os.tag != .linux or ui.desktop != null) return;
+    ui.desktop = try Desktop.open(ui.gpa, env, &ui.system);
+    ui.followSystem();
+}
+
+/// Makes this launch the app's one instance, or hands `args` (the
+/// command line's files, relative to the working directory, or URIs) to
+/// the one running, before the window opens: `handed_off` means exit
+/// now, without a window. Connects to the session bus as
+/// `connectDesktop` does, then asks it for `app_id` (a reverse DNS app
+/// id, as `.desktop` files are named). Owned: `first`, and other
+/// launches' calls (`org.freedesktop.Application`, at `/` and the id
+/// with dots as slashes) come in later frames' `activations`. Taken:
+/// `Open` with the files (`Activate` with none) on the running one,
+/// with the launcher's xdg-activation token (`XDG_ACTIVATION_TOKEN` in
+/// `env`), and `handed_off`. No bus, an id that isn't one, or a running
+/// instance that doesn't answer: `first` (logged at info): the app runs
+/// on its own. Blocks while the bus answers, at most a few seconds.
+/// Off Linux: `first`.
+// ponytail: the token is only the one the launcher put in the
+// environment; a second launch from a terminal has none, and the
+// running window may then not come to the front. Asking the
+// compositor for a token (xdg_activation_v1.get_activation_token)
+// needs a Wayland connection and a recent input serial, which a launch
+// without a window has not.
+// ponytail: Linux only; Windows' and macOS' own single-instance ways
+// (a named mutex and a pipe, NSApplication's open events) come with
+// those backends (#467, #468).
+pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []const u8, args: []const []const u8) error{OutOfMemory}!Instance {
+    if (builtin.os.tag != .linux) return .first;
+    try ui.connectDesktop(env);
+    const d = if (ui.desktop) |*d| d else {
+        log.info("no session bus: {s} runs as an instance of its own", .{app_id});
+        return .first;
+    };
+    const linux = std.os.linux;
+    var cwd_buf: [linux.PATH_MAX]u8 = undefined;
+    const rc = linux.getcwd(&cwd_buf, cwd_buf.len);
+    // The length with its nul; none (a removed directory): files resolve from /.
+    const cwd = if (linux.errno(rc) == .SUCCESS and rc > 0) cwd_buf[0 .. rc - 1] else "/";
+    return d.claim(app_id, args, cwd, env.get("XDG_ACTIVATION_TOKEN") orelse "");
+}
+
+/// Puts the desktop's color scheme and accent into `theme`, unless the
+/// app keeps its own (`follow_system`) or no desktop said anything.
+// ponytail: high contrast (`system.contrast`) doesn't change the theme
+// yet; a high-contrast preset comes with styles (#416).
+fn followSystem(ui: *Ui) void {
+    const s = ui.system;
+    if (!ui.follow_system or (s.color_scheme == null and s.accent == null)) return;
+    var t: Theme = if (s.color_scheme == .light) .light else .dark;
+    if (s.accent) |a| t = t.withAccent(a);
+    ui.theme = t;
+}
+
 /// Asks `run` for a new frame: from any thread (a background job that
 /// finished), any number of times; never blocks. A sleeping loop wakes
 /// at once (Linux; elsewhere at the next event, see core/wake.zig).
@@ -715,6 +988,7 @@ pub fn wake(ui: *Ui) void {
 
 /// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
+    if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
     ui.arena.deinit();
     ui.glyphs.deinit();
@@ -743,7 +1017,8 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
     try software.renderArea(ui.gpa, f.list.commands.items, target, area, &ui.rasterizer.?, &ui.glyphs);
 }
 
-/// Runs the frame loop on `window` until the user closes it, calling
+/// Runs the frame loop on `window` until the user closes it (or, with
+/// `confirm_close`, until the app agrees: `Frame.closeWindow`), calling
 /// `build(ctx, *Frame)` whenever a new frame is needed. `io` times each
 /// frame for the `core` debug log.
 ///
@@ -776,6 +1051,16 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             dirty = true;
             built_hidden = false;
         };
+        // The desktop's settings changed (the theme follows), or a portal
+        // answered an open (the next frame hears it).
+        if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
+            const changed = try d.poll(&ui.system);
+            if (changed) ui.followSystem();
+            if (changed or d.opened.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) {
+                dirty = true;
+                built_hidden = false;
+            }
+        };
         // Screen readers ask about the frame shown, whose tree this is.
         a11y_busy = false; // the app may have taken the bridge away
         if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
@@ -806,14 +1091,20 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             window_frame = windowFrameOf(window);
             dirty = true;
         }
-        if (closing) {
-            // The app sees `close` in one last frame, built but not shown
-            // (the window may be hidden and never get a frame callback).
-            // ponytail: the app can't keep the window open yet ("save
-            // changes?"); add a way to veto when swala needs it.
+        // A headless window's time ran out: no more input will come, so
+        // its close is final, not one the app is asked about.
+        const ended = closing and @hasField(@TypeOf(window.*), "ended") and window.ended;
+        ui.close_asked = closing and !ended;
+        if (closing and (!ui.confirm_close or ended or !window.canDraw())) {
+            // The app sees `close` in a frame built but not shown (the
+            // window may be hidden and never get a frame callback). Asked
+            // to confirm, it answers here; whatever it shows (a dialog)
+            // is drawn once the window can draw (`dirty` stays).
+            // ponytail: no force close when the app never answers; the
+            // compositor's (GNOME's "not responding") is the way out.
             const size = window.reported_size;
-            _ = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
-            return;
+            const f = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+            if (f.close_window or !ui.confirm_close or ended) return;
         }
         if (dirty and window.canDraw()) {
             const hits = ui.glyphs.hits;
@@ -823,6 +1114,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const px = try window.frame();
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
+            var quit = f.close_window;
             if (actsOn(f.events) or f.value_request != null) {
                 // Input may change what was drawn before the widget that
                 // took it (a theme switch, a dialog's own Close): build
@@ -835,8 +1127,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 defer ui.hold_events = false;
                 f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
                 if (f.window_request == null) f.window_request = asked;
+                quit = quit or f.close_window;
             }
+            if (quit) return;
             if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
+            // Another launch handed over: the window may come to the
+            // front with the launcher's token.
+            if (@hasDecl(@TypeOf(window.*), "activate")) for (f.activations) |a| if (a.token.len > 0) try window.activate(a.token);
             try window.setCursor(f.cursor);
             if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
                 try window.setTitle(t);
@@ -895,6 +1192,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // shows its own once it can draw (`dirty` stays).
             const size = window.reported_size;
             var f = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+            if (f.close_window) return;
             // It took the frame's input: a close or maximize clicked in it
             // is asked for here, or never.
             if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
@@ -914,10 +1212,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             var timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
-            // A debug request or a screen reader's call wakes the loop.
+            // A debug request, a screen reader's call or the desktop's
+            // settings wake the loop.
             if (@hasField(@TypeOf(window.*), "watch_fds")) {
                 window.watch_fds[0] = if (ui.debug) |d| d.epoll else -1;
                 window.watch_fds[1] = if (ui.accessibility) |a| a.fd() else -1;
+                window.watch_fds[2] = if (ui.desktop) |*d| d.fd() else -1;
             }
             if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
@@ -1061,7 +1361,8 @@ fn clockMs(io: std.Io, window: anytype) i64 {
 fn windowFrameOf(window: anytype) WindowFrame {
     const W = @TypeOf(window.*);
     if (!@hasField(W, "decorations")) return .{};
-    return .{ .decorations = window.decorations, .state = window.state, .capabilities = window.capabilities };
+    const limits: platform_frame.Limits = if (@hasField(W, "limits")) window.limits else .{};
+    return .{ .decorations = window.decorations, .state = window.state, .capabilities = window.capabilities, .limits = limits };
 }
 
 /// What the accessibility bridge answers from: the last frame's tree and
@@ -1128,6 +1429,20 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // rest wait for the next frame, so each drop has its own drag.
     const n = if (ui.hold_events) 0 else takes(&ui.pending);
     const events = try arena.alloc(Event, n);
+    // Answered opens go with the events: to the frame that sees input.
+    var opened: []const Opened = &.{};
+    var actions: []const NotificationAction = &.{};
+    var activations: []const Activation = &.{};
+    if (ui.desktop) |*d| if (!ui.hold_events) {
+        opened = try arena.dupe(Opened, d.opened.items);
+        d.opened.clearRetainingCapacity();
+        actions = try arena.dupe(NotificationAction, d.actions.items);
+        d.actions.clearRetainingCapacity();
+        const acts = try arena.alloc(Activation, d.activations.items.len);
+        for (acts, d.activations.items) |*to, from| to.* = try from.dupe(arena);
+        activations = acts;
+        d.clearActivations();
+    };
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;
     if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
@@ -1180,10 +1495,16 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .content = .{ .x = 0, .y = 0, .w = width, .h = height },
         .time_ms = ui.clock_ms,
         .events = events,
+        .opened = opened,
+        .notification_actions = actions,
+        .activations = activations,
+        .desktop = if (ui.desktop) |*d| d else null,
         .pointer = ui.pointer,
         .pointer_before = before,
         .scale_before = scale_before,
         .theme = &ui.theme,
+        .system = &ui.system,
+        .reduced_motion = ui.reduced_motion,
         .store = &ui.store,
         .input = &ui.input,
         .drags = &ui.drags,
@@ -1865,6 +2186,312 @@ test "a wake builds a frame, once however many came" {
     try testing.expectEqual(2, app.frames);
 }
 
+test "the theme follows the desktop: a SettingChanged on the bus, and the next frame is dark" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    // The bus answers AddMatch; the portal says light, with GNOME's
+    // orange accent.
+    var add = try test_bus.waitMessage(&bus);
+    try bus.reply(add.message, .{});
+    add.deinit(testing.allocator);
+    var read = try test_bus.waitMessage(&bus);
+    defer read.deinit(testing.allocator);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    const outer = try w.beginArray('{');
+    try w.structure();
+    try w.string("org.freedesktop.appearance");
+    const inner = try w.beginArray('{');
+    try w.structure();
+    try w.string("color-scheme");
+    try w.variant("u");
+    try w.uint32(2);
+    try w.structure();
+    try w.string("accent-color");
+    try w.variant("(ddd)");
+    try w.structure();
+    for ([_]f64{ 0.929, 0.357, 0 }) |x| try w.double(x);
+    try w.endArray(inner);
+    try w.endArray(outer);
+    try bus.reply(read.message, .{ .signature = "a{sa{sv}}", .bytes = body.items });
+
+    const App = struct {
+        bus: *Connection,
+        schemes: [4]Theme.Scheme = undefined,
+        accents: [4]Color = undefined,
+        frames: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.schemes[app.frames] = f.theme.scheme;
+            app.accents[app.frames] = f.theme.colors.accent;
+            app.frames += 1;
+            // The user picks dark while the first frame is up.
+            if (app.frames == 1) try schemeSignal(app.bus, 1);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(.light, app.schemes[0]);
+    try testing.expectEqual(.dark, app.schemes[1]);
+    try testing.expectEqual(Theme.light.withAccent(.hex(0xed5b00)).colors.accent, app.accents[0]);
+    try testing.expectEqual(Theme.dark.withAccent(.hex(0xed5b00)).colors.accent, app.accents[1]);
+    try testing.expectEqual(.dark, ui.system.color_scheme.?);
+
+    // An app that picks its own theme keeps it.
+    ui.follow_system = false;
+    ui.theme = .light;
+    win.advance(16);
+    app.frames = 0;
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(.light, app.schemes[0]);
+}
+
+test "a link opened from a frame: the portal's answer wakes the loop and the next frame hears it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    // AddMatch and ReadAll: no settings portal here.
+    for (0..2) |_| {
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+
+    const App = struct {
+        bus: *Connection,
+        frames: usize = 0,
+        id: u32 = 0,
+        heard: [4][]const Opened = undefined,
+        refused: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.heard[app.frames] = try f.arena.dupe(Opened, f.opened);
+            app.frames += 1;
+            if (app.frames != 1) return;
+            app.refused = f.openUri("javascript:alert(1)") == error.UnsafeUri;
+            app.id = try f.openUri("https://example.org");
+            // The portal: AddMatch, then OpenURI answered with its
+            // Request; the user picks a browser.
+            var add = try test_bus.waitMessage(app.bus);
+            add.deinit(testing.allocator);
+            var call = try test_bus.waitMessage(app.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("OpenURI", call.message.header.fields.member.?);
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.objectPath("/org/freedesktop/portal/desktop/request/1_1/t");
+            try app.bus.reply(call.message, .{ .signature = "o", .bytes = body.items });
+            body.clearRetainingCapacity();
+            w = .init(testing.allocator, &body);
+            try w.uint32(0);
+            try w.endArray(try w.beginArray('{'));
+            try app.bus.signal("/org/freedesktop/portal/desktop/request/1_1/t", "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.refused);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(0, app.heard[0].len);
+    try testing.expectEqualSlices(Opened, &.{.{ .id = app.id, .result = .opened }}, app.heard[1]);
+}
+
+test "kept awake while frames ask: Inhibit after the first, its Request closed after the first that doesn't" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    const handle = "/org/freedesktop/portal/desktop/request/1_1/t";
+    const App = struct {
+        bus: *Connection,
+        frames: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            switch (app.frames) {
+                1 => {
+                    var reason: [16]u8 = undefined; // the app's own buffer, gone after
+                    try f.keepAwake(.{ .idle = true }, try std.fmt.bufPrint(&reason, "Playing {d}", .{1}));
+                    try f.keepAwake(.{ .sleep = true }, "Downloading"); // joined; the first reason
+                    f.redraw_in = 100;
+                },
+                2 => { // not asked: released once the portal answers
+                    var call = try test_bus.waitMessage(app.bus);
+                    defer call.deinit(testing.allocator);
+                    try testing.expectEqualStrings("Inhibit", call.message.header.fields.member.?);
+                    var r = call.message.reader();
+                    _ = try r.string();
+                    try testing.expectEqual(12, try r.uint32());
+                    var options = try r.array();
+                    var entry = try options.structure();
+                    _ = try entry.string();
+                    var v = try entry.variant();
+                    try testing.expectEqualStrings("Playing 1", try v.string());
+                    var body: std.ArrayList(u8) = .empty;
+                    defer body.deinit(testing.allocator);
+                    var w: wire.Writer = .init(testing.allocator, &body);
+                    try w.objectPath(handle);
+                    try app.bus.reply(call.message, .{ .signature = "o", .bytes = body.items });
+                },
+                else => {},
+            }
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(3, app.frames); // the close's too
+    var close = try test_bus.waitMessage(&bus);
+    defer close.deinit(testing.allocator);
+    try testing.expectEqualStrings("Close", close.message.header.fields.member.?);
+    try testing.expectEqualStrings(handle, close.message.header.fields.path.?);
+}
+
+test "a notification's action wakes the loop and the next frame hears it, once" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    const App = struct {
+        bus: *Connection,
+        frames: usize = 0,
+        heard: [4]usize = @splat(0),
+        name: [16]u8 = undefined,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.heard[app.frames] = f.notification_actions.len;
+            if (f.notification_actions.len > 0) {
+                const a = &f.notification_actions[0];
+                try testing.expectEqualStrings("build-done", a.id());
+                @memcpy(app.name[0..a.name().len], a.name());
+            }
+            app.frames += 1;
+            if (app.frames != 1) return;
+            try f.notify(.{ .id = "build-done", .title = "zui test", .buttons = &.{.{ .label = "Open", .action = "open" }} });
+            // The notification server: AddMatch, Notify answered with
+            // its id; the user clicks Open.
+            var add = try test_bus.waitMessage(app.bus);
+            add.deinit(testing.allocator);
+            var call = try test_bus.waitMessage(app.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("Notify", call.message.header.fields.member.?);
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.uint32(3);
+            try app.bus.reply(call.message, .{ .signature = "u", .bytes = body.items });
+            body.clearRetainingCapacity();
+            w = .init(testing.allocator, &body);
+            try w.uint32(3);
+            try w.string("open");
+            try app.bus.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActionInvoked", .{ .signature = "us", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(0, app.heard[0]);
+    try testing.expectEqual(1, app.heard[1]);
+    try testing.expectEqualStrings("open", app.name[0..4]);
+}
+
+test "without a desktop, notifying says there's no portal" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.NoPortal, f.notify(.{ .id = "x", .title = "zui test" }));
+    try testing.expectError(error.NoPortal, f.withdraw("x"));
+    try testing.expectError(error.InvalidNotification, f.notify(.{ .id = "", .title = "zui test" }));
+    try testing.expectEqual(0, f.notification_actions.len);
+}
+
+test "keeping awake without a desktop does nothing" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try f.keepAwake(.{ .idle = true }, "x");
+    try testing.expect(f.keep_awake.idle);
+}
+
+test "without a desktop, opening says there's no portal" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.NoPortal, f.openUri("https://example.org"));
+    try testing.expectError(error.NoPortal, f.openFile("/dev/null"));
+    try testing.expectError(error.NoPortal, f.openDirectory("/dev/null"));
+    try testing.expectEqual(0, f.opened.len);
+}
+
+/// Sends the Settings portal's `SettingChanged` for color-scheme.
+fn schemeSignal(bus: anytype, scheme: u32) !void {
+    const wire = @import("../platform/dbus/wire.zig");
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    var bw: wire.Writer = .init(testing.allocator, &buf);
+    try bw.string("org.freedesktop.appearance");
+    try bw.string("color-scheme");
+    try bw.variant("u");
+    try bw.uint32(scheme);
+    try bus.signal("/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "SettingChanged", .{ .signature = "ssv", .bytes = buf.items });
+}
+
 test "frames carry the app's theme, dark until it picks another" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -2112,6 +2739,22 @@ test "an app with its own title bar keeps the decorations and the whole window" 
     try testing.expectEqualSlices(platform_frame.Request, &.{.{ .resize = .{ .left = true } }}, w.requests());
 }
 
+test "the app's initial size and limits: the first frame has them" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    try w.setLimits(.{ .min_width = 500, .max_width = 500 });
+    try w.setSize(640, 480);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqual(DrawList.Rect{ .x = 0, .y = 0, .w = 500, .h = 480 }, app.content);
+    try testing.expectEqual(platform_frame.Limits{ .min_width = 500, .max_width = 500 }, app.window.limits);
+}
+
 test "zui's close button closes the window: the app sees close and run returns" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 400, 300, 1);
@@ -2249,4 +2892,285 @@ test "another app's text, dropped while the target took text, isn't taken as fil
     app.kinds = &.{"text/uri-list"}; // the target changed meanwhile
     _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
     try testing.expectEqual(null, app.dropped);
+}
+
+test "single instance: the first launch owns the name; a second's files reach the next frame, once, and its token the window" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    // The bus gives the name (on a thread: singleInstance waits for it).
+    const Owner = struct {
+        fn answer(b: *Connection) void {
+            var m = test_bus.waitMessage(b) catch return;
+            defer m.deinit(testing.allocator);
+            var body: [4]u8 = undefined;
+            std.mem.writeInt(u32, &body, 1, .little);
+            b.reply(m.message, .{ .signature = "u", .bytes = &body }) catch {};
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Owner.answer, .{&bus});
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqual(.first, try ui.singleInstance(&env, "org.example.App", &.{}));
+    thread.join();
+
+    const App = struct {
+        bus: *Connection,
+        frames: usize = 0,
+        heard: [4]usize = @splat(0),
+        file: [32]u8 = undefined,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (app.frames < app.heard.len) app.heard[app.frames] = f.activations.len;
+            if (f.activations.len > 0) @memcpy(app.file[0..f.activations[0].files[0].len], f.activations[0].files[0]);
+            app.frames += 1;
+            if (app.frames != 1) return;
+            // Another launch opens a file.
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try application.writeOpen(&w, &.{"file:///tmp/notes.txt"}, "tok");
+            _ = try app.bus.call(.{ .path = "/org/example/App", .interface = application.interface, .member = "Open" }, .{ .signature = "asa{sv}", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .bus = &bus };
+    win.advance(100); // time for a second frame, shown
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(0, app.heard[0]);
+    try testing.expectEqual(1, app.heard[1]);
+    for (app.heard[2..@min(app.frames, app.heard.len)]) |n| try testing.expectEqual(0, n); // once
+    try testing.expectEqualStrings("/tmp/notes.txt", app.file[0..14]);
+    try testing.expectEqualStrings("tok", win.activationToken().?);
+    var reply = try test_bus.waitMessage(&bus);
+    defer reply.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, reply.message.header.kind);
+}
+
+test "single instance without a session bus: an instance of its own, no activations" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_RUNTIME_DIR", "/nonexistent-zui-test");
+    try env.put("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent-zui-test/bus");
+    try testing.expectEqual(.first, try ui.singleInstance(&env, "org.example.App", &.{"a.txt"}));
+    const f = try ui.begin(8, 4, 1);
+    try testing.expectEqual(0, f.activations.len);
+}
+
+/// An app that asks before closing: the first close it hears it refuses
+/// (a "save changes?" dialog would show), the next it takes.
+const CloseAsker = struct {
+    asked: u32 = 0,
+    frames: u32 = 0,
+    fn build(app: *@This(), f: *Frame) !void {
+        app.frames += 1;
+        if (f.close_requested) {
+            app.asked += 1;
+            if (app.asked == 2) f.closeWindow();
+        }
+        // The "save changes?" dialog, once asked: a white window.
+        const shade = if (app.asked > 0) Color.hex(0xffffff) else Color.hex(0x000000);
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
+    }
+};
+
+test "confirm_close: a close is asked, the window stays; asked again and answered, run returns" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.confirm_close = true;
+    var app: CloseAsker = .{};
+    w.advance(1000);
+    w.inject(.close);
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    // Refused: the loop ran to the end of the time given, which isn't a
+    // close the app is asked about.
+    try testing.expectEqual(1, app.asked);
+    try testing.expectEqual(1000, w.clock);
+    try testing.expectEqual(0xffffffff, w.bitmap().get(1, 1)); // the dialog shown
+    w.advance(1000);
+    w.inject(.close); // a second close arrives as the first did
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    try testing.expectEqual(2, app.asked);
+    try testing.expect(w.clock < 2000); // returned at the app's word
+}
+
+test "without confirm_close a close ends run, as before" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: CloseAsker = .{};
+    w.advance(1000);
+    w.inject(.close);
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    try testing.expectEqual(1, app.asked); // heard in the last frame
+    try testing.expect(w.clock < 1000);
+}
+
+test "closeWindow ends run without a close asked (a Quit menu item)" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const Quit = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            f.closeWindow();
+        }
+    };
+    var app: Quit = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Quit.build);
+    try testing.expect(w.clock < 1000);
+}
+
+test "confirm_close: zui's close button asks the app the same way" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    w.offers_decorations = false; // GNOME
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    ui.confirm_close = true;
+    var app: CloseAsker = .{};
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    const close = nodeLabeled(&ui, "Close").?;
+    const x = close.x + close.w / 2;
+    const y = close.y + close.h / 2;
+    w.advance(1000);
+    w.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    try testing.expectEqual(1, app.asked);
+    try testing.expectEqual(1000, w.clock); // still open at the end
+    try testing.expectEqualSlices(platform_frame.Request, &.{.close}, w.requests());
+}
+
+test "animate: a frame is asked for while a value moves, none once it's there" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 0, .linear(100)));
+    try testing.expect(!f.redraw); // the first frame snaps
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 10, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.clock_ms = 50;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectApproxEqAbs(5, try f.animate(key, 10, .linear(100)), 1e-4);
+    try testing.expect(f.redraw);
+    ui.clock_ms = 100;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+}
+
+test "animate under run: frames come while it moves, then the window idles" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        frames: usize = 0,
+        last: f32 = -1,
+        last_ms: i64 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            // Moves to 100 from the second frame on, over 200 ms.
+            const v = try f.animate(f.id(@src(), 0), if (app.frames > 1) 100 else 0, .eased(200, .ease_in_out));
+            if (v != app.last) app.last_ms = f.time_ms;
+            app.last = v;
+            if (app.frames == 1) f.redraw_in = 10;
+            // Something visible, so each frame is shown and paced.
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = v / 25, .h = 4 }, .color = .hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    w.advance(10_000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(100, app.last);
+    // Frames paced by the window (16 ms) while it moved, ~13 of them;
+    // then nothing until the window's time ran out (the closing frame).
+    try testing.expect(app.frames > 10 and app.frames < 20);
+    try testing.expect(app.last_ms >= 210 and app.last_ms <= 240);
+}
+
+test "reduced motion, the app's choice: animate gives the target at once and asks no frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 0, .linear(100)));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+    try testing.expect(f.reduceMotion());
+}
+
+test "reduced motion, the desktop's: a move under way snaps on the next frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    _ = try f.animate(key, 0, .linear(100));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 10, .linear(100)));
+    try testing.expect(f.redraw); // moving
+    // The user turns animations off halfway (as `run` writes it from the
+    // portal's SettingChanged).
+    ui.clock_ms = 50;
+    ui.system.animations = false;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+    // And stays there when motion comes back: nothing left to play.
+    ui.system.animations = null;
+    ui.clock_ms = 60;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+}
+
+test "reduced motion: the app's false beats the desktop's true" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.system.reduced_motion = true;
+    ui.reduced_motion = false;
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expect(!f.reduceMotion());
+    _ = try f.animate(key, 0, .linear(100));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 10, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.reduced_motion = null; // follow the desktop again
+    f = try ui.begin(10, 10, 1);
+    try testing.expect(f.reduceMotion());
 }

@@ -6,7 +6,7 @@
 //! editor in forinda/swala) depend on it; it depends on nothing.
 //!
 //! Logging: zui logs through `std.log` with one scope per layer
-//! (`wayland`, `dbus`, `atspi`, `font`, `text`, `render`, `core`) and never picks levels
+//! (`wayland`, `dbus`, `atspi`, `portal`, `font`, `text`, `render`, `core`) and never picks levels
 //! or output. Debug logs are chatty (`wayland` traces every message,
 //! `font` every glyph rasterized, `core` every frame), and std's default
 //! level in Debug builds is `debug`, so an app should set levels, e.g.:
@@ -55,6 +55,9 @@ pub const semantics = @import("core/semantics.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
 pub const stats = @import("core/stats.zig");
+/// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
+/// `Bezier`) and their state.
+pub const animate = @import("core/animate.zig");
 /// Draw commands (rects, borders, shadows, lines, images, paths, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
 /// Vector paths for the draw list's `path` command: segments (`Builder`:
@@ -150,6 +153,50 @@ pub const atspi = struct {
     pub const roles = @import("platform/atspi/roles.zig");
 };
 
+/// The desktop portals (xdg-desktop-portal, Linux), over the session
+/// bus `Ui.connectDesktop` opens: settings, opening links, keeping awake,
+/// notifications, one instance per app.
+pub const portal = struct {
+    /// The session bus connection the portals are reached over
+    /// (`Ui.desktop`), polled by `Ui.run`.
+    pub const Desktop = @import("platform/portal/Desktop.zig");
+    /// The Settings portal's replies read into `System` (`Ui.system`).
+    pub const settings = @import("platform/portal/settings.zig");
+    /// Opening links and files in their default apps: which links pass
+    /// (`check`), how an open went (`Opened`, `Frame.opened`).
+    pub const open_uri = @import("platform/portal/open_uri.zig");
+    /// What an app holds off while it works (`Frame.keepAwake`).
+    pub const inhibit = @import("platform/portal/inhibit.zig");
+    /// Notifications outside the window (`Frame.notify`): what one
+    /// says, its limits, the actions picked (`Frame.notification_actions`).
+    pub const notification = @import("platform/portal/notification.zig");
+    /// One instance per app (`Ui.singleInstance`): what another launch
+    /// asks (`Activation`, `Frame.activations`), the object path.
+    pub const application = @import("platform/portal/application.zig");
+};
+
+/// Where an app keeps its files: config, data, cache and state
+/// directories per app id (XDG on Linux), made on demand (`paths.dirs`,
+/// `paths.create`).
+pub const paths = @import("platform/paths.zig");
+
+/// A small typed settings store in a text file the user can edit:
+/// read with budgets, saved atomically (`Settings.load`, `save`).
+pub const Settings = @import("core/Settings.zig");
+
+/// A window's size and maximized state saved in a `Settings` store and
+/// given back at the next launch (`WindowState.load`, `apply`, `of`,
+/// `save`).
+pub const WindowState = @import("core/WindowState.zig");
+
+/// The smallest and largest size an app allows its window
+/// (`Window.setLimits`).
+pub const WindowLimits = @import("platform/frame.zig").Limits;
+
+/// What the desktop says about how apps should look and behave
+/// (`Ui.system`, `Frame.system`).
+pub const System = Ui.System;
+
 /// The system's window, what `Ui.run` draws into: Wayland on Linux
 /// (`Window.openFromEnv`). Win32 and Cocoa come with zui v1.0.
 pub const Window = switch (@import("builtin").os.tag) {
@@ -179,9 +226,11 @@ test {
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/cursor.zig");
     _ = @import("platform/frame.zig");
+    _ = @import("core/WindowState.zig");
     _ = @import("platform/app_id.zig");
     _ = @import("core/wake.zig");
     _ = @import("core/stats.zig");
+    _ = @import("core/animate.zig");
     _ = @import("widgets/table.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/png.zig");
@@ -215,6 +264,11 @@ test {
     _ = @import("platform/wayland/dead_keys.zig");
     _ = @import("platform/dbus/wire.zig");
     _ = @import("platform/atspi/roles.zig");
+    _ = @import("platform/portal/settings.zig");
+    _ = @import("platform/portal/open_uri.zig");
+    _ = @import("platform/portal/inhibit.zig");
+    _ = @import("platform/portal/notification.zig");
+    _ = @import("platform/portal/application.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
@@ -226,6 +280,7 @@ test {
         _ = @import("platform/dbus/Connection.zig");
         _ = @import("platform/dbus/auth.zig");
         _ = @import("platform/atspi/Bridge.zig");
+        _ = @import("platform/portal/Desktop.zig");
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
