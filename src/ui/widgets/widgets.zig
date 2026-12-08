@@ -45,6 +45,7 @@ const badge_mod = @import("badge.zig");
 const segmented_mod = @import("segmented.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
+const field_mod = @import("field.zig");
 const progress_mod = @import("progress.zig");
 const rich_label_mod = @import("rich_label.zig");
 const info_bar_mod = @import("info_bar.zig");
@@ -52,6 +53,9 @@ const info_bar_mod = @import("info_bar.zig");
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
 pub const controlHeight = @import("common.zig").controlHeight;
+/// A fixed size for layout (`layout.Content`): a control `w` × `h`
+/// pixels, as `fieldContent` takes it.
+pub const fixedContent = @import("common.zig").fixedContent;
 
 pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
@@ -149,6 +153,14 @@ pub const beginExpander = expander_mod.beginExpander;
 pub const endExpander = expander_mod.endExpander;
 pub const Expander = expander_mod.Expander;
 pub const ExpanderOptions = expander_mod.Options;
+pub const beginField = field_mod.beginField;
+pub const endField = field_mod.endField;
+pub const fieldContent = field_mod.content;
+pub const fieldLabelContent = field_mod.labelContent;
+pub const Field = field_mod.Field;
+pub const FieldOptions = field_mod.Options;
+pub const FieldState = field_mod.FieldState;
+pub const ShowError = field_mod.Show;
 pub const beginAccordion = expander_mod.beginAccordion;
 pub const Accordion = expander_mod.Accordion;
 pub const AccordionOptions = expander_mod.AccordionOptions;

@@ -352,6 +352,7 @@ test {
     _ = @import("widgets/segmented.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
+    _ = @import("widgets/field.zig");
     _ = @import("widgets/progress.zig");
     _ = @import("widgets/rich_label.zig");
     _ = @import("widgets/info_bar.zig");
