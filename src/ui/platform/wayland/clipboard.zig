@@ -395,11 +395,9 @@ pub const Clipboard = struct {
 
     /// Writes what the paster's pipe takes; ends the write when all is
     /// written, or the paster went away (EPIPE).
-    // ponytail: relies on SIGPIPE being ignored, as std.Io.Threaded does;
-    // an app that keeps it dies when a paster closes early.
     fn writeSome(cb: *Clipboard, w: *Write, now: i64) void {
         while (w.done < w.text.len) {
-            const n = linux.write(w.fd, w.text[w.done..].ptr, w.text.len - w.done);
+            const n = writeNoSignal(w.fd, w.text[w.done..]);
             switch (linux.errno(n)) {
                 .SUCCESS => {
                     w.done += n;
@@ -414,6 +412,28 @@ pub const Clipboard = struct {
             }
         }
         cb.endWrite(w);
+    }
+
+    /// `write(2)` to a pipe without SIGPIPE when its reader is gone: the
+    /// error comes back as EPIPE whether or not the app ignores the
+    /// signal (std.Io.Threaded ignores it only while it lives). SIGPIPE
+    /// is blocked for this thread around the write, and one the write
+    /// raised is taken before it's unblocked; one already pending is
+    /// left alone. Sockets have MSG_NOSIGNAL; pipes don't.
+    pub fn writeNoSignal(fd: linux.fd_t, bytes: []const u8) usize {
+        var pipe_only = linux.sigemptyset();
+        linux.sigaddset(&pipe_only, .PIPE);
+        var old: linux.sigset_t = undefined;
+        _ = linux.sigprocmask(linux.SIG.BLOCK, &pipe_only, &old);
+        defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
+        var before: linux.sigset_t = linux.sigemptyset();
+        _ = linux.syscall2(.rt_sigpending, @intFromPtr(&before), linux.NSIG / 8);
+        const n = linux.write(fd, bytes.ptr, bytes.len);
+        if (linux.errno(n) == .PIPE and !linux.sigismember(&before, .PIPE)) {
+            const now: linux.timespec = .{ .sec = 0, .nsec = 0 };
+            _ = linux.syscall4(.rt_sigtimedwait, @intFromPtr(&pipe_only), 0, @intFromPtr(&now), linux.NSIG / 8);
+        }
+        return n;
     }
 
     fn endWrite(cb: *Clipboard, w: *Write) void {

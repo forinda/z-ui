@@ -1595,7 +1595,7 @@ const Fake = struct {
                 if (f.hold_receive) {
                     f.held_fd = fd;
                 } else {
-                    _ = linux.write(fd, f.paste_text.ptr, f.paste_text.len);
+                    _ = data_device.Clipboard.writeNoSignal(fd, f.paste_text); // we may have closed our end
                     _ = linux.close(fd);
                 }
             } else if (opcode == 6 and obj == f.surface and !f.configure_sent) { // first commit
@@ -2880,6 +2880,34 @@ test "copying offers the text as the selection; a send writes it" {
     f.join();
 }
 
+test "a paster that closed its end is given up on, even where SIGPIPE isn't ignored" {
+    // std.Io.Threaded ignores SIGPIPE only while it lives; an app (or a
+    // test after another's io is gone) may have it back at its default,
+    // which ends the process on a write to a pipe nobody reads.
+    var dfl: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
+    var old: linux.Sigaction = undefined;
+    try testing.expectEqual(0, linux.sigaction(.PIPE, &dfl, &old));
+    defer _ = linux.sigaction(.PIPE, &old, null);
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    try testing.expect(try w.setClipboard("hello, clipboard"));
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    _ = linux.close(p[0]); // the paster went away before we wrote
+    try f.server.request(f.source, 1, .{ "text/plain;charset=utf-8", Connection.Fd{ .fd = p[1] } }); // send
+    _ = linux.close(p[1]);
+    try w.roundtrip(&globals);
+    for (w.clipboard.writes) |wr| try testing.expectEqual(-1, wr.fd);
+    // Nothing left pending to end the process once SIGPIPE is unblocked.
+    var pending: linux.sigset_t = undefined;
+    try testing.expectEqual(0, linux.syscall2(.rt_sigpending, @intFromPtr(&pending), linux.NSIG / 8));
+    try testing.expect(!linux.sigismember(&pending, .PIPE));
+    w.close();
+    f.join();
+}
+
 test "pasting reads another client's selection through a pipe" {
     var f: Fake = undefined;
     var w = try clipboardWindow(&f);
@@ -3119,7 +3147,7 @@ test "a drag that comes in while the last drop is still read doesn't lose that d
     try f.server.request(f.data_device_id, 1, .{ @as(u32, 2), f.surface, fx(1), fx(1), second });
     try w.roundtrip(&globals);
     try testing.expect(f.held_fd >= 0);
-    _ = linux.write(f.held_fd, "first", 5);
+    _ = data_device.Clipboard.writeNoSignal(f.held_fd, "first");
     _ = linux.close(f.held_fd);
     try waitFor(&w, .drop);
     try testing.expectEqualStrings("first", w.dropData().?.data);
