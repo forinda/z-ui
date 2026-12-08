@@ -107,6 +107,11 @@ pub const Options = struct {
     /// Draws the field's box: background, border, focus ring. Off: only
     /// the text, for a field inside another's box (a multi-select's).
     frame: bool = true,
+    /// Gives back the text as it was around each of this frame's events
+    /// (`Result.texts`), for a caller that acts on the field's keys in
+    /// order and needs the text at each: the field takes all of a
+    /// frame's events before its caller sees them.
+    texts: bool = false,
 };
 
 /// What happened to the field this frame.
@@ -117,6 +122,12 @@ pub const Result = struct {
     submitted: bool = false,
     /// The field's widget id (its keys, scrolls and focus).
     id: Id = .none,
+    /// With `Options.texts`: `texts[0]` is the text before this frame,
+    /// `texts[n + 1]` the text after event `n` (so `texts[n]` is the text
+    /// event `n` met). Copies in the frame's arena, one slice shared by
+    /// the events that left the text as it was; empty without the
+    /// option.
+    texts: []const []const u8 = &.{},
 };
 
 /// Widget state: caret, selection, scroll and what the input method is
@@ -256,87 +267,92 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     // click put the caret. The pointer: a press on the field places the
     // caret (Shift: moves it, keeping the anchor), a second selects the
     // word, a third all; moves while it is held select.
-    for (f.events, 0..) |e, n| switch (e) {
-        .pointer_button => |b| if (b.button == .left) {
-            const on_field = if (f.targets.len == f.events.len) f.targets[n] == id and id != .none else i.pressed;
-            if (b.pressed and on_field and f.faces.len > 0) {
+    const texts: []([]const u8) = if (opts.texts) try f.arena.alloc([]const u8, f.events.len + 1) else &.{};
+    if (opts.texts) texts[0] = try f.arena.dupe(u8, text.items);
+    for (f.events, 0..) |e, n| {
+        switch (e) {
+            .pointer_button => |b| if (b.button == .left) {
+                const on_field = if (f.targets.len == f.events.len) f.targets[n] == id and id != .none else i.pressed;
+                if (b.pressed and on_field and f.faces.len > 0) {
+                    input = true;
+                    ed.seal();
+                    const near = click_slop * f.scale;
+                    const again = st.clicks > 0 and b.time != 0 and b.time -% st.click_time <= common.doubleClickMs(f) and
+                        @abs(b.x - st.click_at[0]) <= near and @abs(b.y - st.click_at[1]) <= near;
+                    st.clicks = if (again) st.clicks % 3 + 1 else 1;
+                    st.click_time = b.time;
+                    st.click_at = .{ b.x, b.y };
+                    const at = try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password);
+                    // ponytail: a drag after a double or triple click leaves
+                    // the selection (GTK grows it by words); add when asked.
+                    st.dragging = st.clicks == 1;
+                    switch (st.clicks) {
+                        1 => ed.move(at[0], b.mods.shift),
+                        // A password's words aren't shown: all of it.
+                        2 => if (opts.password) ed.selectAll() else {
+                            const w = edit.wordAround(text.items, at[1]);
+                            st.anchor = w[0];
+                            st.caret = w[1];
+                        },
+                        else => ed.selectAll(),
+                    }
+                } else if (!b.pressed) st.dragging = false;
+            } else if (!opts.disabled and f.faces.len > 0 and common.middlePressed(f, n, id, i)) {
+                // A middle-click paste: the primary selection at the point,
+                // the field focused (as GTK), the clipboard left alone.
+                // ponytail: the caret moves to the point, so a click inside
+                // the selection doesn't paste over it as GTK's does; keep
+                // the selection when the point is in it if someone asks.
                 input = true;
-                ed.seal();
-                const near = click_slop * f.scale;
-                const again = st.clicks > 0 and b.time != 0 and b.time -% st.click_time <= common.doubleClickMs(f) and
-                    @abs(b.x - st.click_at[0]) <= near and @abs(b.y - st.click_at[1]) <= near;
-                st.clicks = if (again) st.clicks % 3 + 1 else 1;
-                st.click_time = b.time;
-                st.click_at = .{ b.x, b.y };
-                const at = try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password);
-                // ponytail: a drag after a double or triple click leaves
-                // the selection (GTK grows it by words); add when asked.
-                st.dragging = st.clicks == 1;
-                switch (st.clicks) {
-                    1 => ed.move(at[0], b.mods.shift),
-                    // A password's words aren't shown: all of it.
-                    2 => if (opts.password) ed.selectAll() else {
-                        const w = edit.wordAround(text.items, at[1]);
-                        st.anchor = w[0];
-                        st.caret = w[1];
-                    },
-                    else => ed.selectAll(),
-                }
-            } else if (!b.pressed) st.dragging = false;
-        } else if (!opts.disabled and f.faces.len > 0 and common.middlePressed(f, n, id, i)) {
-            // A middle-click paste: the primary selection at the point,
-            // the field focused (as GTK), the clipboard left alone.
-            // ponytail: the caret moves to the point, so a click inside
-            // the selection doesn't paste over it as GTK's does; keep
-            // the selection when the point is in it if someone asks.
-            input = true;
-            took_focus = true;
-            f.focus(id); // routing already did (`Sense.paste`), unless built by hand
-            ed.move((try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password))[0], false);
-            if (try f.pastePrimary()) |s| {
-                if (try ed.pasted(s)) ed.result.changed = true;
-            } else st.primary_pending = true;
-        },
-        .pointer_motion => |m| if (st.dragging and f.faces.len > 0) {
-            st.caret = (try pointed(f, text.items, size, m.x - x0 + st.scroll, opts.password))[0];
-        },
-        .pointer_leave => st.dragging = false,
-        // The rest go to the field focused when each came (a Tab between
-        // typed texts moves the rest on).
-        else => if (!opts.disabled and common.sentTo(f, n, id, i)) switch (e) {
-            // Committed text: the preedit event before it (empty, or the
-            // next composition begun) has already set the preedit.
-            .text => |t| {
-                input = true;
-                if (try ed.insert(t.slice())) ed.result.changed = true;
-            },
-            // A password's composing isn't shown: it would show the text.
-            .preedit => |p| if (!opts.password) {
-                input = true;
-                st.preedit = p;
-            },
-            // The event doesn't say which read is in: each waits until
-            // its own gives text.
-            // ponytail: a read that ends with no text keeps its paste
-            // waiting until the field loses focus; a paste event naming
-            // its selection would end it at once.
-            .paste => {
-                if (st.paste_pending) if (try f.paste()) |s| {
-                    st.paste_pending = false;
+                took_focus = true;
+                f.focus(id); // routing already did (`Sense.paste`), unless built by hand
+                ed.move((try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password))[0], false);
+                if (try f.pastePrimary()) |s| {
                     if (try ed.pasted(s)) ed.result.changed = true;
-                };
-                if (st.primary_pending) if (try f.pastePrimary()) |s| {
-                    st.primary_pending = false;
-                    if (try ed.pasted(s)) ed.result.changed = true;
-                };
+                } else st.primary_pending = true;
             },
-            .key => |k| if (k.pressed) {
-                input = true;
-                try ed.key(k);
+            .pointer_motion => |m| if (st.dragging and f.faces.len > 0) {
+                st.caret = (try pointed(f, text.items, size, m.x - x0 + st.scroll, opts.password))[0];
             },
-            else => {},
-        },
-    };
+            .pointer_leave => st.dragging = false,
+            // The rest go to the field focused when each came (a Tab between
+            // typed texts moves the rest on).
+            else => if (!opts.disabled and common.sentTo(f, n, id, i)) switch (e) {
+                // Committed text: the preedit event before it (empty, or the
+                // next composition begun) has already set the preedit.
+                .text => |t| {
+                    input = true;
+                    if (try ed.insert(t.slice())) ed.result.changed = true;
+                },
+                // A password's composing isn't shown: it would show the text.
+                .preedit => |p| if (!opts.password) {
+                    input = true;
+                    st.preedit = p;
+                },
+                // The event doesn't say which read is in: each waits until
+                // its own gives text.
+                // ponytail: a read that ends with no text keeps its paste
+                // waiting until the field loses focus; a paste event naming
+                // its selection would end it at once.
+                .paste => {
+                    if (st.paste_pending) if (try f.paste()) |s| {
+                        st.paste_pending = false;
+                        if (try ed.pasted(s)) ed.result.changed = true;
+                    };
+                    if (st.primary_pending) if (try f.pastePrimary()) |s| {
+                        st.primary_pending = false;
+                        if (try ed.pasted(s)) ed.result.changed = true;
+                    };
+                },
+                .key => |k| if (k.pressed) {
+                    input = true;
+                    try ed.key(k);
+                },
+                else => {},
+            },
+        }
+        if (opts.texts) texts[n + 1] = if (std.mem.eql(u8, texts[n], text.items)) texts[n] else try f.arena.dupe(u8, text.items);
+    }
     if (!i.active) st.dragging = false;
     // A selection made (not mid-drag) is the primary selection; a
     // password's never is.
@@ -363,6 +379,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     });
     try draw(f, rect, i, st, text.items, shown, opts);
     ed.result.id = id;
+    ed.result.texts = texts;
     return ed.result;
 }
 
@@ -710,6 +727,27 @@ test "typing inserts box the caret of a focused field, and says it changed" {
     try fd.frame();
     try fd.typed("x");
     try testing.expectEqualStrings("héllo", fd.text.items);
+}
+
+test "texts: the text before the frame and after each of its events, shared while unchanged" {
+    var fd: Field = undefined;
+    try fd.init("a"); // caret at the start
+    defer fd.deinit();
+    try fd.typed("b");
+    try testing.expectEqual(0, fd.last.texts.len); // off unless asked
+    fd.opts.texts = true;
+    t_ui.typeText(&fd.t.ui, "x");
+    t_ui.key(&fd.t.ui, .left);
+    t_ui.key(&fd.t.ui, .delete);
+    try fd.frame();
+    const ts = fd.last.texts;
+    try testing.expectEqual(4, ts.len);
+    try testing.expectEqualStrings("ba", ts[0]);
+    try testing.expectEqualStrings("bxa", ts[1]);
+    try testing.expectEqualStrings("bxa", ts[2]);
+    try testing.expectEqual(ts[1].ptr, ts[2].ptr); // the left arrow changed nothing
+    try testing.expectEqualStrings("ba", ts[3]);
+    try testing.expectEqualStrings("ba", fd.text.items);
 }
 
 test "control characters typed or pasted don't go in: newlines and tabs become spaces" {
