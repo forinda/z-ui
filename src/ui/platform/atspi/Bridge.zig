@@ -1201,6 +1201,8 @@ const Call = struct {
 
     fn action(c: *Call, member: []const u8) CallError!?[]const u8 {
         const a = roles.actionOf(c.asNode().?.role).?; // `has(.action)`
+        var buf: [max_binding]u8 = undefined;
+        const binding = keyBinding(c.asNode().?.shortcut, &buf);
         if (eql(member, "GetNActions")) {
             try c.expect("");
             try c.w.int32(1);
@@ -1212,7 +1214,7 @@ const Call = struct {
             try c.w.structure();
             try c.w.string(a.localized);
             try c.w.string(a.description);
-            try c.w.string("");
+            try c.w.string(binding);
             try c.w.endArray(list);
             return "a(sss)";
         }
@@ -1223,7 +1225,7 @@ const Call = struct {
         else if (eql(member, "GetDescription"))
             a.description
         else if (eql(member, "GetKeyBinding"))
-            ""
+            binding
         else
             null;
         if (which == null and !eql(member, "DoAction")) return null;
@@ -1718,6 +1720,36 @@ fn int32(n: usize) i32 {
 fn finite(v: f64) f64 {
     if (std.math.isNan(v)) return 0;
     return std.math.clamp(v, -std.math.floatMax(f64), std.math.floatMax(f64));
+}
+
+/// Longest key binding sent (`keyBinding`).
+const max_binding = 128;
+
+/// A node's shortcut ("Ctrl+Shift+S", as menus show it) as AT-SPI's
+/// Action.GetKeyBinding gives it, the way ATK and GTK did: mnemonic,
+/// path and accelerator joined by ';', the accelerator in GTK's syntax
+/// ("<Control><Shift>s"), which Orca reads out. No mnemonic or path:
+/// ";;<Control><Shift>s". Empty for no shortcut.
+// ponytail: a shortcut whose binding is over `max_binding` bytes is sent
+// as none; app shortcuts are a few words.
+fn keyBinding(shortcut: []const u8, buf: *[max_binding]u8) []const u8 {
+    if (shortcut.len == 0) return "";
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll(";;") catch return "";
+    var rest = shortcut;
+    const mods = [_][2][]const u8{ .{ "Ctrl+", "<Control>" }, .{ "Shift+", "<Shift>" }, .{ "Alt+", "<Alt>" }, .{ "Super+", "<Super>" } };
+    outer: while (true) {
+        for (mods) |m| if (rest.len > m[0].len and std.mem.startsWith(u8, rest, m[0])) {
+            w.writeAll(m[1]) catch return "";
+            rest = rest[m[0].len..];
+            continue :outer;
+        };
+        break;
+    }
+    // A letter key is its lower case keysym name.
+    const key = if (rest.len == 1 and std.ascii.isAlphabetic(rest[0])) &[1]u8{std.ascii.toLower(rest[0])} else rest;
+    w.writeAll(key) catch return "";
+    return w.buffered();
 }
 
 const testing = std.testing;
@@ -3854,4 +3886,38 @@ test "events: a row selected, a closed folder opened" {
         \\000000000000000d Object.StateChanged selected 1 "0"
         \\
     );
+}
+
+test "a menu item's shortcut is its action's key binding, in GTK's accelerator syntax" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = [_]semantics.Node{
+        mk(0x1, .menuitem, "Save As", .{}, null, 0),
+        mk(0x2, .menuitem, "Plain", .{}, null, 0),
+        mk(0x3, .menuitem, "Odd", .{}, null, 0),
+    };
+    nodes[0].shortcut = "Ctrl+Shift+S";
+    nodes[2].shortcut = "Ctrl+Page Down";
+    const view: View = .{ .nodes = &nodes, .width = 100, .height = 100 };
+    for ([_][]const u8{ p_one, p_two, path_prefix ++ "0000000000000003" }, [_][]const u8{ ";;<Control><Shift>s", "", ";;<Control>Page Down" }) |p, want| {
+        var a = try h.ok(view, p, action_iface, "GetKeyBinding", "i", .{@as(i32, 0)});
+        defer a.deinit();
+        try testing.expectEqualStrings(want, try a.reader.string());
+        var all = try h.ok(view, p, action_iface, "GetActions", "", .{});
+        defer all.deinit();
+        var list = try all.reader.array();
+        var one = try list.structure();
+        _ = try one.string();
+        _ = try one.string();
+        try testing.expectEqualStrings(want, try one.string());
+    }
+}
+
+test "key bindings: a plus key, a bare modifier name, and one too long to send" {
+    var buf: [max_binding]u8 = undefined;
+    try testing.expectEqualStrings(";;<Control>+", keyBinding("Ctrl++", &buf));
+    try testing.expectEqualStrings(";;Ctrl+", keyBinding("Ctrl+", &buf));
+    try testing.expectEqualStrings(";;F3", keyBinding("F3", &buf));
+    const long: [max_binding]u8 = @splat('k');
+    try testing.expectEqualStrings("", keyBinding(&long, &buf));
 }

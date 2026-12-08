@@ -111,12 +111,22 @@ pub const Role = enum {
     alert,
     /// What a tab shows; the tab `controls` it.
     tab_panel,
+    /// Radios choosing one value; its children are `radio`s
+    /// (`Frame.beginFocusGroup`).
+    radio_group,
+    /// A button that stays in or out: `pressed` while in (aria-pressed),
+    /// as in a toolbar's bold and italic.
+    toggle_button,
+    /// A one-line field whose text is hidden (a password): its value is
+    /// a bullet per character, never the text.
+    password_input,
 };
 
 /// How a widget is, this frame.
 pub const State = struct {
     hovered: bool = false,
-    /// Held down by the pointer.
+    /// Held down by the pointer, or a `toggle_button` that is in
+    /// (aria-pressed true).
     pressed: bool = false,
     focused: bool = false,
     disabled: bool = false,
@@ -190,6 +200,9 @@ pub const Node = struct {
     /// The node this one controls (aria-controls): a tab's panel.
     /// `.none` for none.
     controls: Id = .none,
+    /// The keys that do what this does, as menus show them ("Ctrl+S"):
+    /// a menu item's shortcut (aria-keyshortcuts). Empty for none.
+    shortcut: []const u8 = "",
 };
 
 /// How one node points at another (`Frame.relate`): the fields of
@@ -240,11 +253,15 @@ pub const Description = struct {
     has_popup: bool = false,
     busy: bool = false,
     invalid: bool = false,
+    /// A toggle button that is in (aria-pressed); the node is pressed
+    /// while held down whatever this says.
+    pressed: bool = false,
     range: ?Range = null,
     caret: ?Caret = null,
     labelled_by: Id = .none,
     described_by: Id = .none,
     controls: Id = .none,
+    shortcut: []const u8 = "",
 };
 
 /// A frame's nodes, being built.
@@ -272,6 +289,7 @@ pub const Tree = struct {
             .labelled_by = d.labelled_by,
             .described_by = d.described_by,
             .controls = d.controls,
+            .shortcut = try arena.dupe(u8, d.shortcut),
         });
         return @intCast(t.nodes.items.len - 1);
     }
@@ -291,8 +309,8 @@ pub const Tree = struct {
 
 /// Prints `nodes` one per line, two spaces of indent per depth level:
 /// role, label and value (quoted and escaped, so any text stays on one
-/// line; valid UTF-8 stays readable, other bytes become \xNN), state,
-/// bounds.
+/// line; valid UTF-8 stays readable, other bytes become \xNN), the
+/// shortcut after `keys`, state, bounds.
 ///
 ///     window "swala" @0,0 300x120
 ///       document "build.zig" = "line 1 of 40" [hovered] @40,0 260x120
@@ -302,6 +320,7 @@ pub fn write(nodes: []const Node, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{t} \"{f}\"", .{ n.role, std.zig.fmtString(n.label) });
         if (n.value.len > 0) try w.print(" = \"{f}\"", .{std.zig.fmtString(n.value)});
         if (n.description.len > 0) try w.print(" ({f})", .{std.zig.fmtString(n.description)});
+        if (n.shortcut.len > 0) try w.print(" keys \"{f}\"", .{std.zig.fmtString(n.shortcut)});
         if (!std.meta.eql(n.state, State{})) {
             var sep: []const u8 = " [";
             inline for (@typeInfo(State).@"struct".field_names) |name| {
@@ -330,7 +349,7 @@ test "nodes nest under the open ones and print as an indented outline" {
     var t: Tree = .{};
     try t.openNode(a, try t.add(a, .{ .role = .window, .label = "app", .bounds = r(0, 0, 100, 50) }, .{}));
     try t.openNode(a, try t.add(a, .{ .role = .group, .bounds = r(0, 0, 100, 20) }, .{}));
-    _ = try t.add(a, .{ .role = .button, .label = "OK", .bounds = r(2, 2, 30, 16) }, .{ .hovered = true, .pressed = true });
+    _ = try t.add(a, .{ .role = .button, .label = "OK", .bounds = r(2, 2, 30, 16), .shortcut = "Ctrl+Enter" }, .{ .hovered = true, .pressed = true });
     _ = try t.add(a, .{ .role = .button, .label = "Cancel", .bounds = r(40, 2, 50.5, 16), .disabled = true }, .{ .disabled = true });
     t.close();
     _ = try t.add(a, .{ .role = .text_input, .label = "name", .value = "Zoë\n\"x\"\xff", .bounds = r(0, 20, 100, 20) }, .{ .focused = true });
@@ -351,7 +370,7 @@ test "nodes nest under the open ones and print as an indented outline" {
     try testing.expectEqualStrings(
         \\window "app" @0,0 100x50
         \\  group "" @0,0 100x20
-        \\    button "OK" [hovered pressed] @2,2 30x16
+        \\    button "OK" keys "Ctrl+Enter" [hovered pressed] @2,2 30x16
         \\    button "Cancel" [disabled] @40,2 50.5x16
         \\  text_input "name" = "Zoë\n\"x\"\xff" [focused] @0,20 100x20
         \\window "popup" @5,5 10x10
