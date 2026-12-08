@@ -40,6 +40,22 @@ pub fn lineMetrics(font: *const Font, size: f32) LineMetrics {
     return .{ .ascent = ascent, .descent = descent, .height = ascent + descent + @as(f32, @floatFromInt(font.line_gap)) * s };
 }
 
+/// Where an underline goes under a baseline, in pixels.
+pub const Underline = struct {
+    /// Baseline to the underline's top, down (positive below).
+    top: f32,
+    thickness: f32,
+};
+
+/// The underline `font` asks for at `size` (post.underlinePosition and
+/// underlineThickness); without one, size/10 below the baseline and
+/// size/14 thick, near what Latin fonts give.
+pub fn underline(font: *const Font, size: f32) Underline {
+    const u = font.underline orelse return .{ .top = size / 10, .thickness = size / 14 };
+    const s = scale(font, size);
+    return .{ .top = -@as(f32, @floatFromInt(u.position)) * s, .thickness = @as(f32, @floatFromInt(u.thickness)) * s };
+}
+
 /// Line metrics for `text` set with `faces`: the tallest ascent and
 /// deepest descent of the primary face and every fallback face the text
 /// draws a code point from, and the larger line gap. So glyphs from a
@@ -264,6 +280,17 @@ test "a line is as tall as the fonts its text uses, primary included" {
     try testing.expectEqual(tall.descent, m.descent);
     try testing.expectEqual(m.ascent + m.descent + own.height - own.ascent - own.descent, m.height);
     try testing.expect(m.height > own.height);
+}
+
+test "an underline from the font's post table, scaled; made up from the size without one" {
+    var t: TestFont = .{ .underline_position = -100, .underline_thickness = 50 };
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqual(Underline{ .top = 2, .thickness = 1 }, underline(&f, 20));
+    var none: TestFont = .{};
+    defer none.deinit();
+    const g = try Font.parse(try none.build(false));
+    try testing.expectEqual(Underline{ .top = 2.8, .thickness = 2 }, underline(&g, 28));
 }
 
 test "each code point takes the first font in the list that has it" {
