@@ -275,6 +275,7 @@ test {
     _ = @import("core/id.zig");
     _ = @import("core/store.zig");
     _ = @import("core/input.zig");
+    _ = @import("core/focus_group.zig");
     _ = @import("platform/key.zig");
     _ = @import("platform/wayland/xkb.zig");
     _ = @import("platform/wayland/keyboard.zig");
@@ -336,6 +337,11 @@ test {
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
     _ = @import("widgets/label.zig");
+    _ = @import("widgets/badge.zig");
+    _ = @import("widgets/segmented.zig");
+    _ = @import("widgets/toolbar.zig");
+    _ = @import("widgets/expander.zig");
+    _ = @import("widgets/progress.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
     _ = @import("widgets/icon.zig");

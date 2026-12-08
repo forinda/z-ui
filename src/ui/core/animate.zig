@@ -53,6 +53,14 @@ pub const Bezier = struct {
     pub const ease_out: Bezier = .{ .x1 = 0, .y1 = 0, .x2 = 0.58, .y2 = 1 };
     /// CSS `ease-in-out`: slow start and end.
     pub const ease_in_out: Bezier = .{ .x1 = 0.42, .y1 = 0, .x2 = 0.58, .y2 = 1 };
+    /// Ease-out-quad (Penner's, as a Bézier): GNOME's Adwaita stylesheet's
+    /// `$ease-out-quad`, the curve of its widgets' transitions.
+    /// `cubic-bezier(0.25, 0.46, 0.45, 0.94)`.
+    /// https://gitlab.gnome.org/GNOME/libadwaita/-/blob/main/src/stylesheet/_common.scss
+    pub const ease_out_quad: Bezier = .{ .x1 = 0.25, .y1 = 0.46, .x2 = 0.45, .y2 = 0.94 };
+    /// Ease-out-cubic, 1 − (1 − x)³ (easings.net's Bézier): libadwaita's
+    /// `ADW_EASE_OUT_CUBIC`, its toasts' curve.
+    pub const ease_out_cubic: Bezier = .{ .x1 = 0.33, .y1 = 1, .x2 = 0.68, .y2 = 1 };
 
     /// The curve's y at `x` (progress in time, clamped to 0..1).
     pub fn at(b: Bezier, x: f32) f32 {
@@ -135,6 +143,12 @@ pub const Curve = union(enum) {
         return .{ .damped = .{ .omega = @sqrt(@max(0, stiffness)) } };
     }
 };
+
+/// The kit's widgets' transitions (hover colors, a check, a tab's
+/// underline, popups fading in): GNOME's, libadwaita's stylesheet's
+/// `$button_transition: background 200ms $ease-out-quad`, which its
+/// buttons, checks and switches take.
+pub const transition: Curve = .eased(200, .ease_out_quad);
 
 /// An animation's state, kept per id across frames (`Frame.animate`).
 pub const State = struct {
@@ -283,6 +297,21 @@ test "the Bézier solver against CSS values" {
     // stalls and bisection finishes.
     const flat: Bezier = .{ .x1 = 0, .y1 = 0, .x2 = 1, .y2 = 0 };
     try testing.expect(std.math.isFinite(flat.at(0.001)));
+}
+
+test "ease-out-quad: close to 1 − (1 − x)², as GNOME's stylesheet draws it; the kit's transition is 200 ms of it" {
+    var x: f32 = 0.1;
+    while (x < 1) : (x += 0.1) {
+        const quad = 1 - (1 - x) * (1 - x);
+        try testing.expectApproxEqAbs(quad, Bezier.ease_out_quad.at(x), 0.03);
+    }
+    x = 0.1;
+    while (x < 1) : (x += 0.1) {
+        const cube = 1 - (1 - x) * (1 - x) * (1 - x);
+        try testing.expectApproxEqAbs(cube, Bezier.ease_out_cubic.at(x), 0.03);
+    }
+    try testing.expectEqual(200, transition.tween.ms);
+    try testing.expectEqual(Bezier.ease_out_quad, transition.tween.ease);
 }
 
 test "spring: settles in its time, no overshoot, the same however the frames fall" {

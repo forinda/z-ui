@@ -101,6 +101,8 @@ const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
+/// Focus groups: one Tab stop, arrows inside (`Frame.beginFocusGroup`).
+pub const focus_group = @import("focus_group.zig");
 const drag = @import("drag.zig");
 const log = std.log.scoped(.core);
 const Semantics = @import("semantics.zig");
@@ -163,10 +165,10 @@ waker: Waker,
 sources: Sources,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
 drags: drag.Drags,
-/// The theme frames are built with (`Frame.theme`): set it to switch.
-/// While `follow_system` is on and a desktop is connected
-/// (`connectDesktop`), it is replaced whenever the desktop's color
-/// scheme or accent changes.
+/// The theme frames are built with (`Frame.theme`; in high contrast,
+/// its `highContrast`: `high_contrast`): set it to switch. While
+/// `follow_system` is on and a desktop is connected (`connectDesktop`),
+/// it is replaced whenever the desktop's color scheme or accent changes.
 theme: Theme = .dark,
 /// Whether `theme` follows the desktop (`system`): dark or light by its
 /// color scheme (dark when it has no preference: zui's default), with
@@ -181,6 +183,14 @@ system: System = .{},
 /// default, follows the desktop (`system.reduceMotion()`).
 /// `Frame.reduceMotion`.
 reduced_motion: ?bool = null,
+/// Whether frames draw in high contrast (`theme.highContrast()`: text at
+/// 7:1, edges at 4.5:1): true or false is the app's choice (a setting
+/// of its own); null, the default, follows the desktop
+/// (`system.contrast`). `theme` stays the app's; `Frame.theme` is the
+/// one drawn with.
+high_contrast: ?bool = null,
+/// `theme` and its `highContrast`, made once while `theme` stays.
+high_contrast_theme: ?[2]Theme = null,
 /// The session bus connection the desktop portals are reached over, when
 /// `connectDesktop` made one; `run` polls it. Linux only.
 desktop: ?Desktop = null,
@@ -288,7 +298,8 @@ pub const Frame = struct {
     /// (`Ui.clock_ms`): a headless window's clock, else the system's.
     time_ms: i64 = 0,
     /// The colors, spacings, radii and text sizes to draw with
-    /// (`Ui.theme`).
+    /// (`Ui.theme`, or its `highContrast` when `Ui.high_contrast` or
+    /// the desktop asks).
     theme: *const Theme = &Theme.dark,
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
@@ -306,6 +317,10 @@ pub const Frame = struct {
     /// The window's clipboard (`copy`, `paste`); null in frames built by
     /// hand, where copying does nothing and nothing pastes.
     clipboard: ?Clipboard = null,
+    /// The window's primary selection (`copyPrimary`, `pastePrimary`):
+    /// selected text, pasted by a middle click; null in frames built by
+    /// hand and on backends without one.
+    primary: ?Clipboard = null,
     /// Whether the window is the focused one (activated, on Wayland):
     /// carets and selection colors show it.
     focused: bool = true,
@@ -410,6 +425,37 @@ pub const Frame = struct {
     /// `action.dispatch` ran: this frame's shortcuts and activations
     /// were heard.
     dispatched: bool = false,
+    /// The focus group being built (`beginFocusGroup`), or null.
+    focus_group: ?focus_group.Open = null,
+
+    /// Starts focus group `group`: the focusable widgets built until
+    /// `endFocusGroup` are one Tab stop, and the arrow keys move between
+    /// them (see `focus_group`). Its semantic node (`opts.role`) holds
+    /// theirs. One group at a time.
+    pub fn beginFocusGroup(f: *Frame, group: Id, opts: focus_group.Options) error{OutOfMemory}!void {
+        return focus_group.begin(f, group, opts);
+    }
+
+    /// Ends the group `beginFocusGroup` started.
+    pub fn endFocusGroup(f: *Frame) void {
+        focus_group.end(f);
+    }
+
+    /// Says `member` is the open group's chosen one (the checked radio):
+    /// Tab lands on it. Nothing without an open group.
+    pub fn focusGroupCurrent(f: *Frame, member: Id) void {
+        if (f.focus_group) |*g| if (member != .none) {
+            g.current = member;
+        };
+    }
+
+    /// Whether the arrow keys moved focus to `member` of the open group
+    /// this frame: a radio takes that as a choice, a toolbar button
+    /// doesn't.
+    pub fn focusMovedTo(f: *const Frame, member: Id) bool {
+        const g = f.focus_group orelse return false;
+        return member != .none and g.moved == member;
+    }
 
     /// Fires the action named `name` (`Action.name`): a menu item, a
     /// palette row or any widget the app builds ran it. The app hears it
@@ -462,6 +508,22 @@ pub const Frame = struct {
     /// `paste` event says it is in (paste again then).
     pub fn paste(f: *Frame) error{OutOfMemory}!?[]const u8 {
         const c = f.clipboard orelse return null;
+        return c.read(c.window, f.arena);
+    }
+
+    /// Makes `text` the primary selection: text fields call it when the
+    /// user selects (never for a password). Failures are logged, as
+    /// `copy`'s; where it went, as `copy`.
+    pub fn copyPrimary(f: *Frame, text: []const u8) error{OutOfMemory}!Clipboard.Copied {
+        const c = f.primary orelse return .failed;
+        return c.set(c.window, text);
+    }
+
+    /// The primary selection's text (in the frame's arena), as `paste`:
+    /// null when there is none and while another app's is read (a
+    /// `paste` event says it is in). The clipboard is left as it is.
+    pub fn pastePrimary(f: *Frame) error{OutOfMemory}!?[]const u8 {
+        const c = f.primary orelse return null;
         return c.read(c.window, f.arena);
     }
 
@@ -588,6 +650,15 @@ pub const Frame = struct {
         }
     }
 
+    /// Marks the node of `widget`, the last one described this frame,
+    /// busy (aria-busy: what it holds is being changed, not ready to
+    /// read): a region a spinner or an indeterminate bar loads. Nothing
+    /// when `widget` has no node yet.
+    pub fn setBusy(f: *Frame, widget: Id) void {
+        const n = f.lastNode(widget) orelse return;
+        n.state.busy = true;
+    }
+
     /// The last node described this frame with `id`; null for none.
     fn lastNode(f: *Frame, which: Id) ?*Semantics.Node {
         if (which == .none) return null;
@@ -613,12 +684,13 @@ pub const Frame = struct {
             .has_popup = d.has_popup,
             .busy = d.busy,
             .invalid = d.invalid,
+            .pressed = d.pressed,
         };
         if (f.clip()) |c| how.clipped = !overlaps(c, d.bounds);
         if (f.input) |in| if (d.id != .none) {
             const i = in.interaction(d.id);
             how.hovered = i.hovered;
-            how.pressed = i.active;
+            how.pressed = i.active or d.pressed;
             how.focused = i.focused;
         };
         const i = try f.semantics.add(f.arena, d, how);
@@ -857,6 +929,16 @@ pub const Frame = struct {
         if (out.moving) f.redraw = true;
         return out.value;
     }
+
+    /// As `animate`, but the first frame `key` is asked for starts at
+    /// `from` and moves to `target`, where `animate` would give `target`
+    /// at once: what appears fades or slides in (`animateFrom(key, 0, 1,
+    /// curve)` as it's first built). Under reduced motion, `target`.
+    pub fn animateFrom(f: *Frame, key: Id, from: f32, target: f32, curve: animation.Curve) Store.Error!f32 {
+        const s = try f.state(animation.State, key);
+        if (!s.started and std.math.isFinite(from)) s.* = .{ .started = true, .from = from, .target = from };
+        return f.animate(key, target, curve);
+    }
 };
 
 /// What the debug server's `stats` answers (`Ui.stats`): frames shown
@@ -911,6 +993,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     var f = try ui.begin(width, height, scale);
     f.focused = focused;
     f.clipboard = .of(window);
+    f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
     const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
@@ -1041,8 +1124,6 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
 /// (what the desktop said before; `.{}` when it said nothing yet): an
 /// accent it unset leaves the theme, an app's theme stays until the
 /// desktop says something.
-// ponytail: high contrast (`system.contrast`) doesn't change the theme
-// yet; a high-contrast preset comes with styles (#416).
 fn followSystem(ui: *Ui, was: System) void {
     const s = ui.system;
     if (!ui.follow_system or (s.color_scheme == was.color_scheme and std.meta.eql(s.accent, was.accent))) return;
@@ -1419,7 +1500,8 @@ fn overlaps(a: DrawList.Rect, b: DrawList.Rect) bool {
 }
 
 /// A window's clipboard, for frames: the window and its methods
-/// (`setClipboard`, `readClipboard`) with platform errors logged.
+/// (`setClipboard`, `readClipboard`; for the primary selection
+/// `setPrimary`, `readPrimary`) with platform errors logged.
 pub const Clipboard = struct {
     window: *anyopaque,
     set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!Copied,
@@ -1430,12 +1512,22 @@ pub const Clipboard = struct {
 
     /// The clipboard of `window`, or null when its backend has none.
     fn of(window: anytype) ?Clipboard {
+        return through(window, "setClipboard", "readClipboard");
+    }
+
+    /// The primary selection of `window`, or null when its backend has
+    /// none.
+    fn primaryOf(window: anytype) ?Clipboard {
+        return through(window, "setPrimary", "readPrimary");
+    }
+
+    fn through(window: anytype, comptime set_fn: []const u8, comptime read_fn: []const u8) ?Clipboard {
         const W = @TypeOf(window.*);
-        if (!@hasDecl(W, "setClipboard")) return null;
+        if (!@hasDecl(W, set_fn)) return null;
         const S = struct {
             fn set(ptr: *anyopaque, text: []const u8) error{OutOfMemory}!Copied {
                 const w: *W = @ptrCast(@alignCast(ptr));
-                const published = w.setClipboard(text) catch |err| {
+                const published = @field(W, set_fn)(w, text) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     std.log.scoped(.core).warn("copy failed: {t}", .{err});
                     return .failed;
@@ -1444,7 +1536,7 @@ pub const Clipboard = struct {
             }
             fn read(ptr: *anyopaque, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
                 const w: *W = @ptrCast(@alignCast(ptr));
-                return w.readClipboard(gpa) catch |err| {
+                return @field(W, read_fn)(w, gpa) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     std.log.scoped(.core).warn("paste failed: {t}", .{err});
                     return null;
@@ -1469,15 +1561,26 @@ const Shot = struct {
 /// one; otherwise always.
 /// Now, in ms: a headless window's clock (tests step it), else the
 /// system's monotonic clock.
-/// Audits `ui.theme` when it changed since the last frame, with a
-/// `warn` per pair under its minimum. Returns how many it warned of.
+/// Audits the theme frames draw with (`frameTheme`) when it changed
+/// since the last frame, with a `warn` per pair under its minimum.
+/// Returns how many it warned of.
 fn auditTheme(ui: *Ui) usize {
-    if (ui.audited_theme) |t| if (std.meta.eql(t, ui.theme)) return 0;
-    ui.audited_theme = ui.theme;
+    const theme = ui.frameTheme();
+    if (ui.audited_theme) |t| if (std.meta.eql(t, theme.*)) return 0;
+    ui.audited_theme = theme.*;
     var buf: [Theme.max_findings]Theme.Finding = undefined;
-    const found = ui.theme.audit(&buf);
-    for (found) |x| log.warn("theme contrast: {f}", .{ui.theme.describe(x)});
+    const found = theme.audit(&buf);
+    for (found) |x| log.warn("theme contrast: {f}", .{theme.describe(x)});
     return found.len;
+}
+
+/// The theme frames draw with: `theme`, or its `highContrast` when the
+/// app (`high_contrast`) or else the desktop (`system.contrast`) asks.
+fn frameTheme(ui: *Ui) *const Theme {
+    if (!(ui.high_contrast orelse (ui.system.contrast == .high))) return &ui.theme;
+    if (ui.high_contrast_theme) |*c| if (std.meta.eql(c[0], ui.theme)) return &c[1];
+    ui.high_contrast_theme = .{ ui.theme, ui.theme.highContrast() };
+    return &ui.high_contrast_theme.?[1];
 }
 
 fn clockMs(io: std.Io, window: anytype) i64 {
@@ -1643,7 +1746,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .pointer = ui.pointer,
         .pointer_before = before,
         .scale_before = scale_before,
-        .theme = &ui.theme,
+        .theme = ui.frameTheme(),
         .system = &ui.system,
         .reduced_motion = ui.reduced_motion,
         .store = &ui.store,
@@ -2181,6 +2284,14 @@ test "described widgets get their state from input routing, nested under open no
     try testing.expectEqual(Semantics.State{ .hovered = true, .pressed = true }, n[1].state);
     try testing.expectEqual(Semantics.State{ .disabled = true }, n[2].state);
     try testing.expectEqual(0, n[2].parent.?);
+}
+
+test "#426: a toggle button described pressed is pressed, without the pointer" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(100, 100, 1);
+    try f.describe(.{ .id = widgetId(&f, 0), .role = .toggle_button, .label = "Bold", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .pressed = true });
+    try testing.expectEqual(Semantics.State{ .pressed = true }, f.semantics.nodes.items[0].state);
 }
 
 test "described states and relations reach the node; relate adds one later" {
@@ -2836,6 +2947,57 @@ test "frames carry the app's theme, dark until it picks another" {
     try testing.expectEqual(.dark, hand.theme.scheme);
 }
 
+test "high contrast, the desktop's: frames draw with the theme's high-contrast form, the app's theme kept" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.theme = .light;
+    ui.system.contrast = .high;
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.light.highContrast(), f.theme.*);
+    try testing.expectEqual(Theme.light, ui.theme);
+    // The app switches theme: the next frame is that one, in high contrast.
+    ui.theme = .dark;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark.highContrast(), f.theme.*);
+    ui.system.contrast = .normal;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark, f.theme.*);
+}
+
+test "high contrast, the app's choice: true or false beats the desktop's, null follows it again" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.high_contrast = true;
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.aaa, f.theme.level);
+    ui.system.contrast = .high;
+    ui.high_contrast = false;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark, f.theme.*);
+    ui.high_contrast = null;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.aaa, f.theme.level);
+    // Without the app following the desktop's colors, its contrast still
+    // counts: the two are separate choices.
+    ui.follow_system = false;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.aaa, f.theme.level);
+}
+
+test "the contrast audit checks the theme frames draw with: a high-contrast form under 7:1 is warned of" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.high_contrast = true;
+    try testing.expectEqual(0, ui.auditTheme());
+    // An app's theme past `highContrast` is still held to 7:1 when it
+    // sets one at that level itself (no high contrast asked).
+    ui.high_contrast = false;
+    var mine = Theme.dark.highContrast();
+    mine.colors.text_muted = .hex(0x8a8a8a); // 5.9:1 on black: AA, not AAA
+    ui.theme = mine;
+    try testing.expect(ui.auditTheme() > 0);
+}
+
 test "a theme that fails the contrast audit is warned about once, not every frame" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -2928,6 +3090,33 @@ test "a frame copies to the window's clipboard and pastes from it" {
     try testing.expectEqualStrings("copied", app.pasted[0..app.pasted_len.?]);
 }
 
+test "a frame sets the primary selection and pastes from it, the clipboard left alone" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        pasted: [32]u8 = undefined,
+        pasted_len: ?usize = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            const got = try f.pastePrimary();
+            app.pasted_len = if (got) |g| g.len else null;
+            if (got) |g| @memcpy(app.pasted[0..g.len], g);
+            try testing.expectEqual(Clipboard.Copied.published, try f.copyPrimary("selected"));
+            try testing.expectEqual(null, try f.paste());
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("selected", w.primarySelection().?);
+    try testing.expectEqual(null, w.clipboard());
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("selected", app.pasted[0..app.pasted_len.?]);
+}
+
 test "a frame's text area goes to the window, only when it changes" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 4, 4, 1);
@@ -2977,6 +3166,31 @@ test "copy says whether the text was published, kept in the window, or refused" 
     var local: LocalOnly = .{};
     const lc = Clipboard.of(&local).?;
     try testing.expectEqual(Clipboard.Copied.local, try lc.set(lc.window, "text"));
+}
+
+test "a backend without a primary selection has none; one that fails is logged, not returned" {
+    const ClipboardOnly = struct {
+        pub fn setClipboard(_: *@This(), _: []const u8) error{}!bool {
+            return true;
+        }
+        pub fn readClipboard(_: *@This(), _: std.mem.Allocator) error{}!?[]u8 {
+            return null;
+        }
+    };
+    var only: ClipboardOnly = .{};
+    try testing.expectEqual(null, Clipboard.primaryOf(&only));
+    const Refusing = struct {
+        pub fn setPrimary(_: *@This(), _: []const u8) error{BrokenPipe}!bool {
+            return error.BrokenPipe;
+        }
+        pub fn readPrimary(_: *@This(), _: std.mem.Allocator) error{BrokenPipe}!?[]u8 {
+            return error.BrokenPipe;
+        }
+    };
+    var w: Refusing = .{};
+    const p = Clipboard.primaryOf(&w).?;
+    try testing.expectEqual(Clipboard.Copied.failed, try p.set(p.window, "text"));
+    try testing.expectEqual(null, try p.read(p.window, testing.allocator));
 }
 
 /// An app that remembers what its frames looked like.
@@ -3603,6 +3817,32 @@ test "animate under run: frames come while it moves, then the window idles" {
     // then nothing until the window's time ran out (the closing frame).
     try testing.expect(app.frames > 10 and app.frames < 20);
     try testing.expect(app.last_ms >= 210 and app.last_ms <= 240);
+}
+
+test "animateFrom: the first frame starts at from and moves; later frames as animate" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.clock_ms = 50;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectApproxEqAbs(0.5, try f.animateFrom(key, 0, 1, .linear(100)), 1e-4);
+    ui.clock_ms = 100;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(1, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(!f.redraw);
+    // Not asked for a frame: dropped, so it starts over when asked again.
+    f = try ui.begin(10, 10, 1);
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animateFrom(key, 0, 1, .linear(100)));
+    // Reduced motion: there at once.
+    ui.reduced_motion = true;
+    f = try ui.begin(10, 10, 1);
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(1, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(!f.redraw);
 }
 
 test "reduced motion, the app's choice: animate gives the target at once and asks no frame" {

@@ -133,6 +133,46 @@ pub const Region = struct {
     }
 };
 
+/// A clip's exact edges in pixels, [x0, x1) × [y0, y1): what the
+/// renderer clips to, partly covering the pixels its fractional edges
+/// cross.
+pub const Edges = struct {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+
+    /// `rc` within `e`, each edge `snap`ped.
+    pub fn cut(e: Edges, rc: DrawList.Rect) Edges {
+        return .{
+            .x0 = @max(e.x0, snap(rc.x)),
+            .y0 = @max(e.y0, snap(rc.y)),
+            .x1 = @min(e.x1, snap(rc.x + rc.w)),
+            .y1 = @min(e.y1, snap(rc.y + rc.h)),
+        };
+    }
+
+    /// The pixels the edges touch (rounded outward), within `within`.
+    pub fn span(e: Edges, within: Area) Area {
+        const x0 = @max(within.x0, pixel(@floor(e.x0)));
+        const y0 = @max(within.y0, pixel(@floor(e.y0)));
+        return .{ .x0 = x0, .y0 = y0, .x1 = @max(x0, @min(within.x1, pixel(@ceil(e.x1)))), .y1 = @max(y0, @min(within.y1, pixel(@ceil(e.y1)))) };
+    }
+
+    /// Whole-pixel edges of `a`.
+    pub fn of(a: Area) Edges {
+        return .{ .x0 = @floatFromInt(a.x0), .y0 = @floatFromInt(a.y0), .x1 = @floatFromInt(a.x1), .y1 = @floatFromInt(a.y1) };
+    }
+};
+
+/// A clip edge within 1/512 px of a whole pixel is on it: its coverage
+/// would round to none or all anyway, and float sums of scaled layouts
+/// (8 × 1.25 + 0.1 …) land that close to whole pixels all the time.
+pub fn snap(v: f32) f32 {
+    const r = @round(v);
+    return if (@abs(v - r) < 1.0 / 512.0) r else v;
+}
+
 fn pixel(v: f32) i32 {
     return @intFromFloat(std.math.clamp(v, -1e9, 1e9));
 }
@@ -165,8 +205,8 @@ const Kept = struct { sum: u64, area: ?Area };
 /// only themselves, not every command after them: they're taken to be
 /// where the heads part.
 fn diffWith(prev: []const Command, prev_kept: ?[]const Kept, cur: []const Command, screen: Area, fonts: []const Font) ?Region {
-    var old: Clips = .{ .clip = screen };
-    var new: Clips = .{ .clip = screen };
+    var old: Clips = .init(screen);
+    var new: Clips = .init(screen);
     var damage: Region = .{};
     const same_at = struct {
         fn f(p: []const Command, kept: ?[]const Kept, c: []const Command, i: usize, j: usize) bool {
@@ -204,9 +244,10 @@ fn diffWith(prev: []const Command, prev_kept: ?[]const Kept, cur: []const Comman
     for (prev[from_prev..], cur[from_cur..], from_prev..) |a, b, i| {
         const clip_a = old.clip;
         const clip_b = new.clip;
+        const same_clip = old.same(new);
         old.follow(a) catch return .of(screen);
         new.follow(b) catch return .of(screen);
-        if (std.meta.eql(clip_a, clip_b) and sameCommand(a, if (prev_kept) |x| x[i].sum else sum(a), b)) continue;
+        if (same_clip and sameCommand(a, if (prev_kept) |x| x[i].sum else sum(a), b)) continue;
         if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(hit);
         if (bounds(b, fonts)) |area| if (area.meet(clip_b)) |hit| damage.add(hit);
     }
@@ -246,34 +287,40 @@ fn sum(cmd: Command) u64 {
     return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(c.pixels[0..n]));
 }
 
-/// The clip stack while walking a list, as the renderer keeps it.
+/// The clip stack while walking a list, as the renderer keeps it: the
+/// pixels a clip touches (its fractional edges' too) and its exact
+/// edges, so a clip moved within a pixel is a change.
 const Clips = struct {
     clip: Area,
-    stack: [max_clips]Area = undefined,
+    edges: Edges,
+    stack: [max_clips]struct { Area, Edges } = undefined,
     depth: usize = 0,
+
+    fn init(screen: Area) Clips {
+        return .{ .clip = screen, .edges = .of(screen) };
+    }
 
     fn follow(c: *Clips, cmd: Command) error{UnbalancedClip}!void {
         switch (cmd) {
             .push_clip => |rc| {
                 if (c.depth == max_clips) return error.UnbalancedClip;
-                c.stack[c.depth] = c.clip;
+                c.stack[c.depth] = .{ c.clip, c.edges };
                 c.depth += 1;
-                // The renderer rounds clips to the nearest pixel.
-                const r: Area = .{ .x0 = round(rc.x), .y0 = round(rc.y), .x1 = round(rc.x + rc.w), .y1 = round(rc.y + rc.h) };
-                c.clip = .{ .x0 = @max(c.clip.x0, r.x0), .y0 = @max(c.clip.y0, r.y0), .x1 = @min(c.clip.x1, r.x1), .y1 = @min(c.clip.y1, r.y1) };
+                c.edges = c.edges.cut(rc);
+                c.clip = c.edges.span(c.clip);
             },
             .push_group => |g| try c.follow(.{ .push_clip = g.rect }),
             .pop_clip, .pop_group => {
                 if (c.depth == 0) return error.UnbalancedClip;
                 c.depth -= 1;
-                c.clip = c.stack[c.depth];
+                c.clip, c.edges = c.stack[c.depth];
             },
             else => {},
         }
     }
 
-    fn round(v: f32) i32 {
-        return pixel(@round(v));
+    fn same(a: Clips, b: Clips) bool {
+        return std.meta.eql(a.clip, b.clip) and std.meta.eql(a.edges, b.edges);
     }
 };
 
@@ -459,6 +506,13 @@ test "a changed clip damages what draws under it, clipped" {
     try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 30, .y1 = 20 }, try one(diff(&before, &after, test_screen, &.{})));
     // Unbalanced or too deep: everything.
     try testing.expectEqual(test_screen, try one(diff(&.{}, &.{.pop_clip}, test_screen, &.{})));
+}
+
+test "a clip moved by a fraction damages its edge pixels, though it covers the same ones" {
+    const before = [_]Command{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 20.25, .h = 20 } }, rect(0, 0, 50, 50), .pop_clip };
+    const after = [_]Command{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 20.45, .h = 20 } }, rect(0, 0, 50, 50), .pop_clip };
+    // Drawn clipped to pixels 0..21: the edge pixel (20) in part.
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 21, .y1 = 20 }, try one(diff(&before, &after, test_screen, &.{})));
 }
 
 test "bounds reach as far as each command draws" {
