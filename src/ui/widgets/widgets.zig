@@ -190,6 +190,29 @@ test "golden: the controls, dark and light, the first button focused" {
     }
 }
 
+test "golden: the controls in high contrast, dark and light, the first button focused" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.high_contrast = true;
+    for ([_]@import("../core/theme.zig").Theme{ .dark, .light }, 0..) |theme, k| {
+        t.ui.theme = theme;
+        for (0..2) |frame| {
+            if (k == 0 and frame == 1) t_ui.key(&t.ui, .tab);
+            var f = try t.frame(240, 150, 1);
+            try std.testing.expectEqual(.aaa, f.theme.level);
+            try controls(&f);
+            if (frame == 0) continue;
+            const b = try t.render(&f);
+            defer std.testing.allocator.free(b.pixels);
+            if (k == 0) try golden.expectMatches(b, "widgets_controls_high_contrast_dark") else try golden.expectMatches(b, "widgets_controls_high_contrast_light");
+        }
+    }
+}
+
 fn controls(f: *@import("../core/Ui.zig").Frame) !void {
     const Rect = @import("../render/DrawList.zig").Rect;
     const r = struct {

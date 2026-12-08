@@ -163,10 +163,10 @@ waker: Waker,
 sources: Sources,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
 drags: drag.Drags,
-/// The theme frames are built with (`Frame.theme`): set it to switch.
-/// While `follow_system` is on and a desktop is connected
-/// (`connectDesktop`), it is replaced whenever the desktop's color
-/// scheme or accent changes.
+/// The theme frames are built with (`Frame.theme`; in high contrast,
+/// its `highContrast`: `high_contrast`): set it to switch. While
+/// `follow_system` is on and a desktop is connected (`connectDesktop`),
+/// it is replaced whenever the desktop's color scheme or accent changes.
 theme: Theme = .dark,
 /// Whether `theme` follows the desktop (`system`): dark or light by its
 /// color scheme (dark when it has no preference: zui's default), with
@@ -181,6 +181,14 @@ system: System = .{},
 /// default, follows the desktop (`system.reduceMotion()`).
 /// `Frame.reduceMotion`.
 reduced_motion: ?bool = null,
+/// Whether frames draw in high contrast (`theme.highContrast()`: text at
+/// 7:1, edges at 4.5:1): true or false is the app's choice (a setting
+/// of its own); null, the default, follows the desktop
+/// (`system.contrast`). `theme` stays the app's; `Frame.theme` is the
+/// one drawn with.
+high_contrast: ?bool = null,
+/// `theme` and its `highContrast`, made once while `theme` stays.
+high_contrast_theme: ?[2]Theme = null,
 /// The session bus connection the desktop portals are reached over, when
 /// `connectDesktop` made one; `run` polls it. Linux only.
 desktop: ?Desktop = null,
@@ -288,7 +296,8 @@ pub const Frame = struct {
     /// (`Ui.clock_ms`): a headless window's clock, else the system's.
     time_ms: i64 = 0,
     /// The colors, spacings, radii and text sizes to draw with
-    /// (`Ui.theme`).
+    /// (`Ui.theme`, or its `highContrast` when `Ui.high_contrast` or
+    /// the desktop asks).
     theme: *const Theme = &Theme.dark,
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
@@ -1041,8 +1050,6 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
 /// (what the desktop said before; `.{}` when it said nothing yet): an
 /// accent it unset leaves the theme, an app's theme stays until the
 /// desktop says something.
-// ponytail: high contrast (`system.contrast`) doesn't change the theme
-// yet; a high-contrast preset comes with styles (#416).
 fn followSystem(ui: *Ui, was: System) void {
     const s = ui.system;
     if (!ui.follow_system or (s.color_scheme == was.color_scheme and std.meta.eql(s.accent, was.accent))) return;
@@ -1469,15 +1476,26 @@ const Shot = struct {
 /// one; otherwise always.
 /// Now, in ms: a headless window's clock (tests step it), else the
 /// system's monotonic clock.
-/// Audits `ui.theme` when it changed since the last frame, with a
-/// `warn` per pair under its minimum. Returns how many it warned of.
+/// Audits the theme frames draw with (`frameTheme`) when it changed
+/// since the last frame, with a `warn` per pair under its minimum.
+/// Returns how many it warned of.
 fn auditTheme(ui: *Ui) usize {
-    if (ui.audited_theme) |t| if (std.meta.eql(t, ui.theme)) return 0;
-    ui.audited_theme = ui.theme;
+    const theme = ui.frameTheme();
+    if (ui.audited_theme) |t| if (std.meta.eql(t, theme.*)) return 0;
+    ui.audited_theme = theme.*;
     var buf: [Theme.max_findings]Theme.Finding = undefined;
-    const found = ui.theme.audit(&buf);
-    for (found) |x| log.warn("theme contrast: {f}", .{ui.theme.describe(x)});
+    const found = theme.audit(&buf);
+    for (found) |x| log.warn("theme contrast: {f}", .{theme.describe(x)});
     return found.len;
+}
+
+/// The theme frames draw with: `theme`, or its `highContrast` when the
+/// app (`high_contrast`) or else the desktop (`system.contrast`) asks.
+fn frameTheme(ui: *Ui) *const Theme {
+    if (!(ui.high_contrast orelse (ui.system.contrast == .high))) return &ui.theme;
+    if (ui.high_contrast_theme) |*c| if (std.meta.eql(c[0], ui.theme)) return &c[1];
+    ui.high_contrast_theme = .{ ui.theme, ui.theme.highContrast() };
+    return &ui.high_contrast_theme.?[1];
 }
 
 fn clockMs(io: std.Io, window: anytype) i64 {
@@ -1643,7 +1661,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .pointer = ui.pointer,
         .pointer_before = before,
         .scale_before = scale_before,
-        .theme = &ui.theme,
+        .theme = ui.frameTheme(),
         .system = &ui.system,
         .reduced_motion = ui.reduced_motion,
         .store = &ui.store,
@@ -2834,6 +2852,57 @@ test "frames carry the app's theme, dark until it picks another" {
     // A frame made by hand has one too.
     const hand: Frame = .{ .arena = testing.allocator, .width = 1, .height = 1, .scale = 1 };
     try testing.expectEqual(.dark, hand.theme.scheme);
+}
+
+test "high contrast, the desktop's: frames draw with the theme's high-contrast form, the app's theme kept" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.theme = .light;
+    ui.system.contrast = .high;
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.light.highContrast(), f.theme.*);
+    try testing.expectEqual(Theme.light, ui.theme);
+    // The app switches theme: the next frame is that one, in high contrast.
+    ui.theme = .dark;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark.highContrast(), f.theme.*);
+    ui.system.contrast = .normal;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark, f.theme.*);
+}
+
+test "high contrast, the app's choice: true or false beats the desktop's, null follows it again" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.high_contrast = true;
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.aaa, f.theme.level);
+    ui.system.contrast = .high;
+    ui.high_contrast = false;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark, f.theme.*);
+    ui.high_contrast = null;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.aaa, f.theme.level);
+    // Without the app following the desktop's colors, its contrast still
+    // counts: the two are separate choices.
+    ui.follow_system = false;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.aaa, f.theme.level);
+}
+
+test "the contrast audit checks the theme frames draw with: a high-contrast form under 7:1 is warned of" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.high_contrast = true;
+    try testing.expectEqual(0, ui.auditTheme());
+    // An app's theme past `highContrast` is still held to 7:1 when it
+    // sets one at that level itself (no high contrast asked).
+    ui.high_contrast = false;
+    var mine = Theme.dark.highContrast();
+    mine.colors.text_muted = .hex(0x8a8a8a); // 5.9:1 on black: AA, not AAA
+    ui.theme = mine;
+    try testing.expect(ui.auditTheme() > 0);
 }
 
 test "a theme that fails the contrast audit is warned about once, not every frame" {

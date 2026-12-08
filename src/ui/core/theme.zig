@@ -56,6 +56,20 @@ pub const Theme = struct {
     /// selection that's knowingly 4:1): `audit` leaves them out. Listed
     /// in the theme so every exception is visible where it's made.
     exempt: []const Exempt = &.{},
+    /// How much contrast `audit` asks of each pair: WCAG AA (the
+    /// presets), or more (`highContrast`).
+    level: Level = .aa,
+
+    /// The contrast a theme is held to (`Theme.level`).
+    pub const Level = enum {
+        /// WCAG AA: 4.5:1 for text (1.4.3), 3:1 for edges and marks
+        /// (1.4.11).
+        aa,
+        /// For high contrast: WCAG AAA's 7:1 for text (1.4.6), and 4.5:1
+        /// for edges and marks, zui's own bar (WCAG has no enhanced
+        /// non-text level; 4.5:1 is what 1.4.11's 3:1 is to 1.4.3's).
+        aaa,
+    };
 
     /// Whether a theme is dark (light text on dark backgrounds) or light.
     pub const Scheme = enum { dark, light };
@@ -289,11 +303,14 @@ pub const Theme = struct {
         text,
         /// 1.4.11 Non-text Contrast: edges, marks, the caret, 3:1.
         non_text,
+        /// 1.4.6 Contrast (Enhanced): text, 7:1 (a theme at `.aaa`).
+        text_enhanced,
 
-        /// The criterion's number: "1.4.3" or "1.4.11".
+        /// The criterion's number: "1.4.3", "1.4.11" or "1.4.6".
         pub fn number(c: Criterion) []const u8 {
             return switch (c) {
                 .text => "1.4.3",
+                .text_enhanced => "1.4.6",
                 .non_text => "1.4.11",
             };
         }
@@ -336,9 +353,10 @@ pub const Theme = struct {
     /// (`max_findings` always holds them all). Works at comptime.
     pub fn audit(t: *const Theme, buf: []Finding) []Finding {
         var n: usize = 0;
-        for (pairs) |p| {
+        for (pairs) |pair| {
             if (n == buf.len) break;
-            if (t.exempts(p)) continue;
+            if (t.exempts(pair)) continue;
+            const p = t.atLevel(pair);
             const ratio = contrastOver(t.inkColor(p.fg), t.roleColor(p.bg));
             if (ratio < p.min) {
                 buf[n] = .{ .pair = p, .ratio = ratio };
@@ -365,14 +383,14 @@ pub const Theme = struct {
         const found = t.audit(&buf);
         if (found.len > 0) {
             const x = found[0];
-            @compileError(std.fmt.comptimePrint("theme: {s} on {t} is {d:.2}:1, under WCAG {s}'s {d}:1 ({d} pairs fail)", .{
-                x.pair.fg.name(), x.pair.bg, x.ratio, x.pair.criterion.number(), x.pair.min, found.len,
+            @compileError(std.fmt.comptimePrint("theme: {s} on {t} is {d:.2}:1, under {d}:1 (WCAG {s}; {d} pairs fail)", .{
+                x.pair.fg.name(), x.pair.bg, x.ratio, x.pair.min, x.pair.criterion.number(), found.len,
             }));
         }
     }
 
     /// A finding as one line: `text_muted on background is 4.48:1, under
-    /// WCAG 1.4.3's 4.5:1 (#777777 on #ffffff)`; print it with `{f}`.
+    /// 4.5:1 (WCAG 1.4.3; #777777 on #ffffff)`; print it with `{f}`.
     pub fn describe(t: *const Theme, x: Finding) Described {
         return .{ .finding = x, .fg = t.inkColor(x.pair.fg), .bg = t.roleColor(x.pair.bg) };
     }
@@ -386,9 +404,9 @@ pub const Theme = struct {
         /// Writes the finding as one line (see `describe`).
         pub fn format(d: Described, w: *std.Io.Writer) std.Io.Writer.Error!void {
             const p = d.finding.pair;
-            try w.print("{s} on {t} is {d:.2}:1, under WCAG {s}'s {d}:1 (#{x:0>2}{x:0>2}{x:0>2} on #{x:0>2}{x:0>2}{x:0>2})", .{
-                p.fg.name(), p.bg,   d.finding.ratio, p.criterion.number(), p.min,
-                d.fg.r,      d.fg.g, d.fg.b,          d.bg.r,               d.bg.g,
+            try w.print("{s} on {t} is {d:.2}:1, under {d}:1 (WCAG {s}; #{x:0>2}{x:0>2}{x:0>2} on #{x:0>2}{x:0>2}{x:0>2})", .{
+                p.fg.name(), p.bg,   d.finding.ratio, p.min,  p.criterion.number(),
+                d.fg.r,      d.fg.g, d.fg.b,          d.bg.r, d.bg.g,
                 d.bg.b,
             });
         }
@@ -435,9 +453,10 @@ pub const Theme = struct {
     }
 
     fn accentReads(t: *const Theme) bool {
-        for (pairs) |p| {
-            const has = p.bg == .accent or std.meta.eql(p.fg, Ink{ .color = .accent });
-            if (!has or t.exempts(p)) continue;
+        for (pairs) |pair| {
+            const has = pair.bg == .accent or std.meta.eql(pair.fg, Ink{ .color = .accent });
+            if (!has or t.exempts(pair)) continue;
+            const p = t.atLevel(pair);
             if (contrastOver(t.inkColor(p.fg), t.roleColor(p.bg)) < p.min) return false;
         }
         return true;
@@ -452,6 +471,95 @@ pub const Theme = struct {
             }
         }.f;
         return .{ .r = ch(c.r, toward, k), .g = ch(c.g, toward, k), .b = ch(c.b, toward, k), .a = 255 };
+    }
+
+    /// This theme for high contrast (`Ui.high_contrast`, the desktop's
+    /// `System.contrast`), held to `.aaa` (7:1 text, 4.5:1 edges and
+    /// marks), as Windows' contrast themes and GNOME's high contrast do
+    /// it: pure black (dark) or white (light) behind, text the opposite,
+    /// muted text and edges near it, opaque scrollbar thumbs, nothing
+    /// exempt. The neutrals are zui's; the theme's accent, error color
+    /// and syntax colors keep their hues, lightened (dark) or darkened
+    /// (light) until they read at 7:1 (the accent through `withAccent`).
+    /// Spacing, radii, text sizes and the scheme stay; applying it twice
+    /// changes nothing more.
+    // ponytail: colors only. Widths stay: Windows draws 2 px focus
+    // rings and borders in its contrast themes; thicker lines come with
+    // styles (#416).
+    pub fn highContrast(t: Theme) Theme {
+        const is_dark = t.scheme == .dark;
+        const to: u8 = if (is_dark) 255 else 0;
+        var out = t;
+        out.level = .aaa;
+        out.exempt = &.{};
+        out.colors = if (is_dark) high_contrast_dark else high_contrast_light;
+        const bgs = [_]Color{ out.colors.background, out.colors.surface };
+        out.colors.invalid = raise(t.colors.invalid, &bgs, to, 7);
+        for (std.enums.values(Syntax)) |k| {
+            const s = out.syntax.getPtr(k);
+            s.color = if (std.meta.eql(s.color, t.colors.text)) out.colors.text else raise(s.color, bgs[0..1], to, 7);
+        }
+        return out.withAccent(t.colors.accent);
+    }
+
+    /// `highContrast`'s neutrals; its accent is kept when the theme's
+    /// own can't be made to read.
+    const high_contrast_dark: Colors = .{
+        .background = .hex(0x000000),
+        .surface = .hex(0x121212),
+        .text = .hex(0xffffff),
+        .text_muted = .hex(0xc8c8c8),
+        .accent = .hex(0x8cc8ff),
+        .caret = .hex(0xffffff),
+        .selection = .hex(0x1f3f73),
+        .selection_unfocused = .hex(0x2e2e2e),
+        .border = .hex(0xb4b4b4),
+        .control = .hex(0x262626),
+        .control_hover = .hex(0x3d3d3d),
+        .on_accent = .hex(0x000000),
+        .scrollbar = .hex(0xa6a6a6),
+        .scrollbar_hot = .hex(0xffffff),
+    };
+    const high_contrast_light: Colors = .{
+        .background = .hex(0xffffff),
+        .surface = .hex(0xf2f2f2),
+        .text = .hex(0x000000),
+        .text_muted = .hex(0x3d3d3d),
+        .accent = .hex(0x0b3d91),
+        .caret = .hex(0x000000),
+        .selection = .hex(0xb3d1ff),
+        .selection_unfocused = .hex(0xe6e6e6),
+        .border = .hex(0x4d4d4d),
+        .control = .hex(0xe0e0e0),
+        .control_hover = .hex(0xcccccc),
+        .on_accent = .hex(0xffffff),
+        .scrollbar = .hex(0x575757),
+        .scrollbar_hot = .hex(0x000000),
+    };
+
+    /// `p` as this theme's `level` holds it: at `.aaa`, 7:1 for text
+    /// (WCAG 1.4.6) and 4.5:1 for the rest.
+    fn atLevel(t: *const Theme, p: Pair) Pair {
+        if (t.level == .aa) return p;
+        var q = p;
+        if (p.criterion == .text) {
+            q.min = 7;
+            q.criterion = .text_enhanced;
+        } else q.min = 4.5;
+        return q;
+    }
+
+    /// `c` mixed toward the gray `to` in steps of 1/64 until it reads at
+    /// `min` on every one of `bgs`; `to` itself if nothing short of it does.
+    fn raise(c: Color, bgs: []const Color, to: u8, min: f32) Color {
+        var k: u16 = 0;
+        while (k < 64) : (k += 1) {
+            const m = mix(c, to, k);
+            for (bgs) |b| {
+                if (contrastOver(m, b) < min) break;
+            } else return m;
+        }
+        return mix(c, to, 64);
     }
 
     /// The scrollbar style for `Scroll.bars`: the theme's thumbs on a
@@ -635,7 +743,7 @@ test "assertReadable passes a readable theme at compile time" {
     comptime Theme.assertReadable(Theme.light);
     // An unreadable one is a compile error naming the pair, for example
     // (onWhite with text_muted #777777):
-    //   theme: text_muted on background is 4.48:1, under WCAG 1.4.3's 4.5:1
+    //   theme: text_muted on background is 4.48:1, under 4.5:1 (WCAG 1.4.3; 1 pairs fail)
     // A test can't expect a compile error, so that case is checked by hand.
 }
 
@@ -679,4 +787,96 @@ test "an accent that reads neither way mixed keeps a readable one, never one tha
     try testing.expect(base.accentReads());
     const t = base.withAccent(.hex(0xffffff));
     try testing.expect(t.accentReads());
+}
+
+test "audit at aaa holds text to 7:1 (WCAG 1.4.6) and edges to 4.5:1" {
+    var t = onWhite();
+    t.level = .aaa;
+    t.colors.text = .hex(0x000000);
+    t.colors.text_muted = .hex(0x767676); // 4.54: AA, not AAA
+    t.colors.border = .hex(0x8a8a8a); // 3.45: AA, not 4.5
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    const found = Theme.audit(&t, &buf);
+    const m = findingFor(found, .{ .color = .text_muted }, .background) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(7, m.pair.min);
+    try testing.expectEqual(.text_enhanced, m.pair.criterion);
+    try testing.expectEqualStrings("1.4.6", m.pair.criterion.number());
+    const b = findingFor(found, .{ .color = .border }, .background) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(4.5, b.pair.min);
+    try testing.expectEqual(.non_text, b.pair.criterion);
+    try testing.expect(findingFor(found, .{ .color = .text }, .background) == null);
+    t.colors.text_muted = .hex(0x595959); // 7.0
+    t.colors.border = .hex(0x767676);
+    const again = Theme.audit(&t, &buf);
+    try testing.expect(findingFor(again, .{ .color = .text_muted }, .background) == null);
+    try testing.expect(findingFor(again, .{ .color = .border }, .background) == null);
+}
+
+/// Every pair of `t`, measured here rather than by `audit`, at least 7:1
+/// for text and 4.5:1 for the rest.
+fn expectAaa(t: *const Theme) !void {
+    for (Theme.pairs) |p| {
+        const ratio = contrastOver(t.inkColor(p.fg), t.roleColor(p.bg));
+        const min: f32 = if (p.criterion == .text) 7 else 4.5;
+        if (ratio < min) {
+            std.debug.print("{s} on {t}: {d:.2}\n", .{ p.fg.name(), p.bg, ratio });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "high contrast of both presets: every pair at 7:1 for text, 4.5:1 for edges; the audit agrees" {
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    for ([_]Theme{ .dark, .light }) |base| {
+        const t = base.highContrast();
+        try testing.expectEqual(.aaa, t.level);
+        try testing.expectEqual(base.scheme, t.scheme);
+        try expectAaa(&t);
+        try testing.expectEqual(0, Theme.audit(&t, &buf).len);
+        // Pure black or white behind, opaque scrollbar thumbs.
+        const bg: u8 = if (base.scheme == .dark) 0 else 255;
+        try testing.expectEqual(Color{ .r = bg, .g = bg, .b = bg, .a = 255 }, t.colors.background);
+        try testing.expectEqual(255, t.colors.scrollbar.a);
+    }
+}
+
+test "high contrast keeps a theme's accent and syntax hues, raised to 7:1, and its sizes" {
+    const orange: Color = .hex(0xed5b00);
+    for ([_]Theme{ .dark, .light }) |base| {
+        var own = base.withAccent(orange);
+        own.text.body = 16;
+        own.exempt = &.{.{ .fg = .{ .color = .text_muted }, .bg = .background }};
+        const t = own.highContrast();
+        try expectAaa(&t);
+        try testing.expectEqual(16, t.text.body);
+        try testing.expectEqual(0, t.exempt.len); // nothing below the bar on purpose
+        const a = t.colors.accent;
+        try testing.expect(a.r > a.g and a.g > a.b); // still orange
+        const s = t.syntax.get(.string).color; // green stays green
+        try testing.expect(s.g > s.r and s.g > s.b);
+    }
+}
+
+test "high contrast twice is high contrast once" {
+    for ([_]Theme{ .dark, .light }) |base| {
+        const once = base.highContrast();
+        try testing.expectEqual(once, once.highContrast());
+    }
+}
+
+test "withAccent on a high-contrast theme holds the accent to 7:1" {
+    const t = Theme.dark.highContrast().withAccent(.hex(0x3584e4)); // GNOME's blue: 5.0:1 on black
+    try expectAaa(&t);
+    try testing.expect(t.colors.accent.b > t.colors.accent.r); // still blue
+}
+
+test "a finding's line names the bar it missed and the WCAG criterion behind it" {
+    var t = onWhite();
+    t.level = .aaa;
+    t.colors.border = .hex(0x8a8a8a);
+    var buf: [Theme.max_findings]Theme.Finding = undefined;
+    const x = findingFor(Theme.audit(&t, &buf), .{ .color = .border }, .background) orelse return error.TestUnexpectedResult;
+    var out: [160]u8 = undefined;
+    const line = try std.fmt.bufPrint(&out, "{f}", .{t.describe(x)});
+    try testing.expectEqualStrings("border on background is 3.45:1, under 4.5:1 (WCAG 1.4.11; #8a8a8a on #ffffff)", line);
 }
