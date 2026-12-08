@@ -280,7 +280,7 @@ fn shape(out: *std.Io.Writer, s: icons.Shape) std.Io.Writer.Error!void {
             try out.writeAll(".dashes = &.{");
             for (st.dashes, 0..) |v, i| {
                 try out.writeAll(if (i == 0) " " else ", ");
-                try icons.writeNumber(out, v);
+                try exact(out, v);
             }
             try out.writeAll(" }");
         }
@@ -295,8 +295,8 @@ fn shape(out: *std.Io.Writer, s: icons.Shape) std.Io.Writer.Error!void {
         // is no hair.
         inline for (.{ "a", "b", "c", "d", "e", "f" }) |name| {
             try sep(out, &first);
-            const v = @field(t, name);
-            try out.print("." ++ name ++ " = {d}", .{if (v == 0) 0 else v}); // no "-0"
+            try out.writeAll("." ++ name ++ " = ");
+            try exact(out, @field(t, name));
         }
         try out.writeAll(" }");
     }
@@ -331,7 +331,14 @@ fn sep(out: *std.Io.Writer, first: *bool) std.Io.Writer.Error!void {
 fn field(out: *std.Io.Writer, first: *bool, name: []const u8, v: f32) std.Io.Writer.Error!void {
     try sep(out, first);
     try out.writeAll(name);
-    try icons.writeNumber(out, v);
+    try exact(out, v);
+}
+
+/// `v` exactly (it reads back as the same f32), "-0" as 0. Stroke fields
+/// and transforms, unlike path coordinates, aren't rounded to a
+/// thousandth: a transform can scale a hair up to a line.
+fn exact(out: *std.Io.Writer, v: f32) std.Io.Writer.Error!void {
+    try out.print("{d}", .{if (v == 0) 0 else v});
 }
 
 const testing = std.testing;
@@ -484,6 +491,16 @@ test "transform coefficients are written exactly, not to a thousandth" {
     }, &out.writer, .{});
     defer report.deinit();
     try testing.expect(std.mem.indexOf(u8, out.written(), ".transform = .{ .a = 0.0001, .b = 0, .c = 0, .d = 0.0001, .e = 0, .f = 0 }") != null);
+}
+
+test "stroke fields are written exactly, not to a thousandth" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var report = try fromSvgs(testing.allocator, &.{
+        .{ .name = "hair", .bytes = "<svg viewBox='0 0 24 24'><path transform='scale(10000)' d='M0 0L.002 .002' stroke='#000' stroke-width='.0002' stroke-dasharray='.0003 .0001'/></svg>" },
+    }, &out.writer, .{});
+    defer report.deinit();
+    try testing.expect(std.mem.indexOf(u8, out.written(), ".stroke = .{ .width = 0.0002, .dashes = &.{ 0.0003, 0.0001 } }") != null);
 }
 
 test "the generated path data decodes" {
