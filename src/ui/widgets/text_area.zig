@@ -299,19 +299,17 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
                 st.preedit = p;
                 ed.follow = true;
             },
+            // The event doesn't say which read is in: each waits until
+            // its own gives text (as text_input.zig's, with its limit).
             .paste => if (!opts.read_only) {
-                if (st.paste_pending) {
+                if (st.paste_pending) if (try f.paste()) |s| {
                     st.paste_pending = false;
-                    if (try f.paste()) |s| {
-                        if (try ed.insert(s)) ed.result.changed = true;
-                    }
-                }
-                if (st.primary_pending) {
+                    if (try ed.insert(s)) ed.result.changed = true;
+                };
+                if (st.primary_pending) if (try f.pastePrimary()) |s| {
                     st.primary_pending = false;
-                    if (try f.pastePrimary()) |s| {
-                        if (try ed.insert(s)) ed.result.changed = true;
-                    }
-                }
+                    if (try ed.insert(s)) ed.result.changed = true;
+                };
             },
             .key => |k| if (k.pressed) try ed.key(k),
             else => {},
@@ -1077,4 +1075,28 @@ test "line metrics count the faces used, by their whole id" {
     try testing.expectEqual(own.ascent, m.ascent);
     try testing.expectEqual(own.descent, m.descent);
     try testing.expect(measure.lineMetrics(&mono, 20).ascent != own.ascent or measure.lineMetrics(&mono, 20).descent != own.descent);
+}
+
+test "#499: a clipboard paste and a middle-click paste read at once each go in when their own read is" {
+    for ([_]bool{ true, false }) |clip_first| {
+        var a: Area = undefined;
+        try a.init("");
+        defer a.deinit();
+        try a.clip.text.appendSlice(testing.allocator, "C");
+        try a.prim.text.appendSlice(testing.allocator, "P");
+        a.clip.pending = true;
+        a.prim.pending = true;
+        try a.keyWith(.v, .{ .ctrl = true });
+        a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = box.x + 2, .y = box.y + 2 } });
+        try a.frame();
+        if (clip_first) a.clip.pending = false else a.prim.pending = false;
+        a.t.ui.addEvent(.paste);
+        try a.frame();
+        try testing.expectEqualStrings(if (clip_first) "C" else "P", a.text.items);
+        a.clip.pending = false;
+        a.prim.pending = false;
+        a.t.ui.addEvent(.paste);
+        try a.frame();
+        try testing.expectEqual(2, a.text.items.len);
+    }
 }

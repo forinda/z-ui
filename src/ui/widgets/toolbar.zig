@@ -78,6 +78,10 @@ pub fn toolbar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const more_w = rect.h;
     const widths = try f.arena.alloc(f32, items.len);
     var total: f32 = 0;
+    // Up to the last action: separators and spacers after it need no
+    // room of their own.
+    var needed: f32 = 0;
+    var last: usize = 0;
     for (items, widths, 0..) |it, *w, k| {
         w.* = switch (it) {
             .action => |a| @ceil(measure.width(f.faces, textOf(a), f.theme.text.body * s)) + 2 * pad,
@@ -85,11 +89,16 @@ pub fn toolbar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             .spacer => 0,
         };
         total += w.* + if (k > 0) gap else 0;
+        if (it == .action) {
+            needed = total;
+            last = k + 1;
+        }
     }
     // What shows: all, or the items that fit beside the more button,
     // the separators and spacers at the cut left out.
     var shown = items.len;
-    if (total > rect.w) {
+    if (total > rect.w and needed <= rect.w) shown = last;
+    if (needed > rect.w) {
         shown = 0;
         var x: f32 = 0;
         for (widths, 0..) |w, k| {
@@ -469,4 +478,19 @@ test "#424: out of memory anywhere in three frames with the menu open comes back
             }
         }
     }.run, .{});
+}
+
+test "#499: an action with a separator after it, as wide as the action, shows the action, no More" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const one = [_]Item{.{ .action = &acts[0] }};
+    const tail = [_]Item{ .{ .action = &acts[0] }, .separator };
+    var f, _ = try build(&t, 200, &one);
+    _, var k = try kids(&f);
+    const w = k[0].bounds.w;
+    f, _ = try build(&t, w, &tail);
+    _, k = try kids(&f);
+    try testing.expectEqual(1, k.len);
+    try testing.expectEqualStrings("New", k[0].label);
 }

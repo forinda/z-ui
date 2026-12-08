@@ -216,8 +216,11 @@ fn textAt(text: []const u8, at: usize, password: bool) usize {
 fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) error{OutOfMemory}![2]usize {
     const shown = try shownText(f.arena, text, password);
     const r = try f.textRun(f.faces, shown, size, .ltr);
-    const p = hit.hit(r, shown, x).at;
-    const under = if (p > 0 and hit.caretX(r, shown, p) > x) prevCluster(shown, p) else p;
+    const place = hit.hit(r, shown, x);
+    const p = place.at;
+    // A trailing caret is the end of the cluster under `x`, whichever
+    // way it runs.
+    const under = if (place.trailing) prevCluster(shown, p) else p;
     return .{ textAt(text, p, password), textAt(text, under, password) };
 }
 
@@ -300,19 +303,20 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
                 input = true;
                 st.preedit = p;
             },
+            // The event doesn't say which read is in: each waits until
+            // its own gives text.
+            // ponytail: a read that ends with no text keeps its paste
+            // waiting until the field loses focus; a paste event naming
+            // its selection would end it at once.
             .paste => {
-                if (st.paste_pending) {
+                if (st.paste_pending) if (try f.paste()) |s| {
                     st.paste_pending = false;
-                    if (try f.paste()) |s| {
-                        if (try ed.pasted(s)) ed.result.changed = true;
-                    }
-                }
-                if (st.primary_pending) {
+                    if (try ed.pasted(s)) ed.result.changed = true;
+                };
+                if (st.primary_pending) if (try f.pastePrimary()) |s| {
                     st.primary_pending = false;
-                    if (try f.pastePrimary()) |s| {
-                        if (try ed.pasted(s)) ed.result.changed = true;
-                    }
-                }
+                    if (try ed.pasted(s)) ed.result.changed = true;
+                };
             },
             .key => |k| if (k.pressed) {
                 input = true;
@@ -327,6 +331,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     if (i.focused and !opts.password and !st.dragging) {
         try common.offerPrimary(f, &st.primary, ed.selected(), @min(st.caret, st.anchor));
     }
+    if (opts.password) st.preedit = .{}; // one from before it was a password
     if (!i.focused and !took_focus) {
         st.preedit = .{};
         st.paste_pending = false;
@@ -1425,4 +1430,69 @@ test "a password field places clicks among its bullets, and bad UTF-8 is fine" {
     try fd.key(.home);
     try fd.key(.delete);
     try testing.expectEqualStrings("a\xffb", fd.text.items);
+}
+
+test "#499: a double click on the left half of a right-to-left letter selects its word, not the space after it" {
+    var fd: Field = undefined;
+    try fd.init("אב גד");
+    defer fd.deinit();
+    // Shown right to left: ד ג, the space, then ב א; ב starts after "גד ".
+    const x = textX(&fd.f, box) + measure.width(&fd.t.faces, "גד ", 14) + measure.width(&fd.t.faces, "ב", 14) / 4;
+    try fd.press(x, 1000, .{});
+    try fd.press(x, 1100, .{});
+    try testing.expectEqual(0, @min(fd.st().caret, fd.st().anchor));
+    try testing.expectEqual(4, @max(fd.st().caret, fd.st().anchor));
+}
+
+test "#499: a password field drops a preedit it had before it became one" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.t.ui.addEvent(.{ .preedit = .init("ka", 2) });
+    try fd.frame();
+    try testing.expectEqualStrings("ka", fd.st().preedit.slice());
+    fd.opts.password = true;
+    try fd.frame();
+    try testing.expectEqual(0, fd.st().preedit.len);
+    try testing.expectEqual(0, t_ui.glyphs(&fd.f));
+}
+
+test "#499: a clipboard paste and a middle-click paste read at once each go in when their own read is" {
+    for ([_]bool{ true, false }) |clip_first| {
+        var fd: Field = undefined;
+        try fd.init("");
+        defer fd.deinit();
+        try fd.clip.text.appendSlice(testing.allocator, "C");
+        try fd.prim.text.appendSlice(testing.allocator, "P");
+        fd.clip.pending = true;
+        fd.prim.pending = true;
+        try fd.keyWith(.v, .{ .ctrl = true });
+        middleClick(&fd.t.ui, fd.xOf(0), 20);
+        try fd.frame();
+        if (clip_first) fd.clip.pending = false else fd.prim.pending = false;
+        fd.t.ui.addEvent(.paste);
+        try fd.frame();
+        try testing.expectEqualStrings(if (clip_first) "C" else "P", fd.text.items);
+        fd.clip.pending = false;
+        fd.prim.pending = false;
+        fd.t.ui.addEvent(.paste);
+        try fd.frame();
+        try testing.expectEqual(2, fd.text.items.len);
+    }
+    // Both in by one paste event: both go in.
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    try fd.clip.text.appendSlice(testing.allocator, "C");
+    try fd.prim.text.appendSlice(testing.allocator, "P");
+    fd.clip.pending = true;
+    fd.prim.pending = true;
+    try fd.keyWith(.v, .{ .ctrl = true });
+    middleClick(&fd.t.ui, fd.xOf(0), 20);
+    try fd.frame();
+    fd.clip.pending = false;
+    fd.prim.pending = false;
+    fd.t.ui.addEvent(.paste);
+    try fd.frame();
+    try testing.expectEqualStrings("CP", fd.text.items);
 }
