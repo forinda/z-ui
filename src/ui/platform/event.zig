@@ -42,8 +42,9 @@ pub const Event = union(enum) {
     resize: Size,
     /// The user asked to close the window.
     close,
-    /// The clipboard text a paste asked for has been read (from another
-    /// app, in the background): paste again to take it.
+    /// The clipboard (or primary selection) text a paste asked for has
+    /// been read (from another app, in the background): paste again to
+    /// take it.
     paste,
     /// A drag from another app came over the window, at a point, offering
     /// text, a list of URIs (files), or both.

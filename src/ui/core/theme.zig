@@ -602,13 +602,21 @@ const pair_table = blk: {
         markPair(.text_muted, .selection),
         // The accent as text: links, a palette's matched letters (also
         // on hovered and chosen rows), focus rings, tab underlines; on
-        // control it is also a slider's fill on its track.
+        // control it is also a slider's fill on its track and a chosen
+        // segment's or pressed toggle's fill on its group's track. A dot
+        // badge is the accent on whatever it sits on.
         textPair(.accent, .background),
         textPair(.accent, .surface),
         textPair(.accent, .control),
         textPair(.accent, .selection_unfocused),
-        // A primary button's label, a lit menu row, a checked box's tick.
+        // A primary button's label, a lit menu row, a checked box's tick,
+        // a chosen segment's and a pressed toggle's label, a badge's
+        // count (a dot badge on the accent too). The chosen segment's fill
+        // on its track is accent on control, above.
         textPair(.on_accent, .accent),
+        // A badge over the accent (on a chosen segment, a primary
+        // button): drawn the other way round, its count in the accent.
+        textPair(.accent, .on_accent),
         // What's wrong: an error's message, an invalid field's outline.
         textPair(.invalid, .background),
         textPair(.invalid, .surface),
@@ -879,4 +887,12 @@ test "a finding's line names the bar it missed and the WCAG criterion behind it"
     var out: [160]u8 = undefined;
     const line = try std.fmt.bufPrint(&out, "{f}", .{t.describe(x)});
     try testing.expectEqualStrings("border on background is 3.45:1, under 4.5:1 (WCAG 1.4.11; #8a8a8a on #ffffff)", line);
+}
+
+test "#426: a badge over the accent (the accent on on_accent) is an audited text pair" {
+    var found = false;
+    for (Theme.pairs) |p| {
+        if (std.meta.eql(p.fg, Theme.Ink{ .color = .accent }) and p.bg == .on_accent) found = p.criterion == .text and p.min == 4.5;
+    }
+    try testing.expect(found);
 }

@@ -41,6 +41,11 @@ const menu_mod = @import("menu.zig");
 const dialog_mod = @import("dialog.zig");
 const tooltip_mod = @import("tooltip.zig");
 const window_mod = @import("window.zig");
+const badge_mod = @import("badge.zig");
+const segmented_mod = @import("segmented.zig");
+const toolbar_mod = @import("toolbar.zig");
+const expander_mod = @import("expander.zig");
+const progress_mod = @import("progress.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -78,8 +83,10 @@ pub const CheckOptions = check_mod.Options;
 
 pub const slider = slider_mod.slider;
 pub const SliderOptions = slider_mod.Options;
-pub const progress = slider_mod.progress;
-pub const ProgressOptions = slider_mod.ProgressOptions;
+pub const progress = progress_mod.progress;
+pub const progressRing = progress_mod.progressRing;
+pub const spinner = progress_mod.spinner;
+pub const ProgressOptions = progress_mod.ProgressOptions;
 
 pub const textInput = text_input_mod.textInput;
 pub const TextInputOptions = text_input_mod.Options;
@@ -109,6 +116,28 @@ pub const beginPanel = pane_mod.beginPanel;
 pub const endPanel = pane_mod.endPanel;
 pub const PanelOptions = pane_mod.PanelOptions;
 pub const statusBar = pane_mod.statusBar;
+
+pub const badge = badge_mod.badge;
+pub const Badge = badge_mod.Badge;
+pub const BadgeOptions = badge_mod.Options;
+
+pub const segmented = segmented_mod.segmented;
+pub const SegmentedOptions = segmented_mod.Options;
+pub const toggleButton = segmented_mod.toggleButton;
+pub const toggleGroup = segmented_mod.toggleGroup;
+pub const ToggleOptions = segmented_mod.ToggleOptions;
+
+pub const toolbar = toolbar_mod.toolbar;
+pub const ToolbarItem = toolbar_mod.Item;
+pub const ToolbarOptions = toolbar_mod.Options;
+
+pub const beginExpander = expander_mod.beginExpander;
+pub const endExpander = expander_mod.endExpander;
+pub const Expander = expander_mod.Expander;
+pub const ExpanderOptions = expander_mod.Options;
+pub const beginAccordion = expander_mod.beginAccordion;
+pub const Accordion = expander_mod.Accordion;
+pub const AccordionOptions = expander_mod.AccordionOptions;
 
 pub const tabs = tabs_mod.tabs;
 pub const TabsOptions = tabs_mod.Options;
@@ -280,18 +309,24 @@ test "golden: a popup over what's built after it, dark and light" {
     defer t.deinit();
     for ([_]@import("../core/theme.zig").Theme{ .dark, .light }, 0..) |theme, k| {
         t.ui.theme = theme;
-        var f = try t.frame(240, 140, 1);
-        const at: @import("../render/DrawList.zig").Rect = .{ .x = 10, .y = 10, .w = 70, .h = 28 };
-        var open = true;
-        _ = try button(&f, @src(), at, "Sort", .{});
-        if (try beginPopup(&f, @src(), &open, at, 120, 64, .{ .label = "Sort by" })) |in| {
-            const Order = enum { name, date };
-            var order: Order = .date;
-            _ = try radio(&f, @src(), .{ .x = in.x, .y = in.y, .w = in.w, .h = 28 }, "Name", &order, .name, .{});
-            _ = try radio(&f, @src(), .{ .x = in.x, .y = in.y + 28, .w = in.w, .h = 28 }, "Date", &order, .date, .{});
-            try endPopup(&f);
+        // Opened, then once it has faded in (#413): the settled look.
+        var f: @import("../core/Ui.zig").Frame = undefined;
+        for (0..2) |n| {
+            t.ui.clock_ms += 1000 * @as(i64, @intCast(n));
+            f = try t.frame(240, 140, 1);
+            const at: @import("../render/DrawList.zig").Rect = .{ .x = 10, .y = 10, .w = 70, .h = 28 };
+            var open = true;
+            _ = try button(&f, @src(), at, "Sort", .{});
+            if (try beginPopup(&f, @src(), &open, at, 120, 64, .{ .label = "Sort by" })) |in| {
+                const Order = enum { name, date };
+                var order: Order = .date;
+                _ = try radio(&f, @src(), .{ .x = in.x, .y = in.y, .w = in.w, .h = 28 }, "Name", &order, .name, .{});
+                _ = try radio(&f, @src(), .{ .x = in.x, .y = in.y + 28, .w = in.w, .h = 28 }, "Date", &order, .date, .{});
+                try endPopup(&f);
+            }
+            try label(&f, .{ .x = 10, .y = 44, .w = 220, .h = 90 }, "Text built after the popup, drawn beneath it.", .{ .wrap = true });
+            if (n == 0) try f.end();
         }
-        try label(&f, .{ .x = 10, .y = 44, .w = 220, .h = 90 }, "Text built after the popup, drawn beneath it.", .{ .wrap = true });
         const b = try t.render(&f);
         defer std.testing.allocator.free(b.pixels);
         if (k == 0) try golden.expectMatches(b, "widgets_popup_dark") else try golden.expectMatches(b, "widgets_popup_light");
@@ -360,6 +395,33 @@ test "golden: a tree list, a row selected and focused, dark and light" {
     }
 }
 
+test "golden: a tree list and a wrapped label at 1.25 and 1.5 scale, clipped between pixels" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const names = [_][]const u8{ "src", "ui", "list.zig", "editor", "build.zig" };
+    const depths = [_]usize{ 0, 1, 2, 1, 0 };
+    const nodes = [_]ListRow.Node{ .open, .open, .leaf, .closed, .leaf };
+    for ([_]f32{ 1.25, 1.5 }) |s| {
+        var sel: usize = 2;
+        var f = try t.frame(@round(200 * s), @round(130 * s), s);
+        // Logical pixels that land between device pixels: the list's
+        // scroll clip and the label's clip have fractional edges.
+        var l = try beginList(&f, @src(), .{ .x = 3 * s, .y = 3 * s, .w = 150 * s, .h = 63.3 * s }, names.len, &sel, .{ .label = "Files", .tree = true });
+        while (try l.next()) |row| {
+            try label(&f, try row.disclosure(depths[row.index], nodes[row.index]), names[row.index], .{});
+        }
+        _ = try l.end();
+        try label(&f, .{ .x = 7 * s, .y = 72 * s, .w = 125 * s, .h = 46.3 * s }, "A label clipped to its box, wrapping onto lines it cuts.", .{ .wrap = true });
+        const b = try t.render(&f);
+        defer std.testing.allocator.free(b.pixels);
+        if (s == 1.25) try golden.expectMatches(b, "widgets_scaled_125") else try golden.expectMatches(b, "widgets_scaled_150");
+    }
+}
+
 test "golden: a command palette filtering, dark and light" {
     const std = @import("std");
     const t_ui = @import("test_ui.zig");
@@ -381,6 +443,7 @@ test "golden: a command palette filtering, dark and light" {
         // Open, then type: the field focused, two matches, the first selected.
         for (0..3) |n| {
             if (n == 1) t_ui.typeText(&t.ui, "of");
+            if (n == 2) t.ui.clock_ms += 1200; // faded in (#413), the caret a blink on
             var f = try t.frame(360, 160, 1);
             _ = try palette(&f, @src(), &open, std.testing.allocator, &query, &items, .{ .placeholder = "Run a command" });
             if (n < 2) {
@@ -416,3 +479,39 @@ pub const dragArea = window_mod.dragArea;
 pub const windowControls = window_mod.windowControls;
 pub const resizeBorders = window_mod.resizeBorders;
 pub const WindowOptions = window_mod.Options;
+
+test "#413: under run, transitions ask for frames while they move and none after; reduced motion asks for none" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]bool{ false, true }) |reduced| {
+        var t: t_ui.TestUi = undefined;
+        try t.init();
+        defer t.deinit();
+        t.ui.reduced_motion = reduced;
+        var w: Headless = try .open(std.testing.allocator, 200, 100, 1);
+        defer w.close();
+        const App = struct {
+            frames: usize = 0,
+            open: bool = true,
+            fn build(app: *@This(), f: *@import("../core/Ui.zig").Frame) !void {
+                app.frames += 1;
+                _ = try button(f, @src(), .{ .x = 10, .y = 10, .w = 80, .h = 30 }, "OK", .{});
+                if (try beginPopup(f, @src(), &app.open, .{ .x = 100, .y = 10, .w = 40, .h = 20 }, 80, 40, .{})) |_| try endPopup(f);
+            }
+        };
+        var app: App = .{};
+        // The pointer comes to rest on the button as the popup opens.
+        w.inject(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+        w.advance(10_000);
+        try t.ui.run(std.testing.io, &w, &app, App.build);
+        if (reduced) {
+            try std.testing.expect(app.frames <= 4);
+        } else {
+            // Paced by the window (16 ms) over 200 ms, then idle until
+            // the window's time ran out: no frames while nothing moves.
+            try std.testing.expect(app.frames > 10 and app.frames < 25);
+        }
+        try std.testing.expect(t.ui.frames_shown < app.frames);
+    }
+}

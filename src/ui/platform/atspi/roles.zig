@@ -47,6 +47,7 @@ pub const Role = enum(u32) {
     table = 55,
     table_cell = 56,
     text = 61,
+    toggle_button = 62,
     tool_tip = 64,
     application = 75,
     table_row = 90,
@@ -56,6 +57,7 @@ pub const Role = enum(u32) {
     tool_bar = 63,
     alert = 2,
     panel = 39,
+    password_text = 40,
     document_text = 94,
     grouping = 99,
     @"switch" = 130,
@@ -84,6 +86,8 @@ pub const Role = enum(u32) {
             .list_item => "list item",
             .tree_item => "tree item",
             .tool_bar => "tool bar",
+            .toggle_button => "toggle button",
+            .password_text => "password text",
             .dialog, .frame, .image, .label, .list, .menu, .button, .separator, .slider, .table, .text, .application, .grouping, .@"switch", .tree, .link, .alert, .panel => @tagName(r),
         };
     }
@@ -132,6 +136,8 @@ pub fn of(role: semantics.Role) Role {
         .alert => .alert,
         .tab_panel => .panel,
         .radio_group => .grouping,
+        .toggle_button => .toggle_button,
+        .password_input => .password_text, // as GTK's password entry
     };
 }
 
@@ -152,6 +158,7 @@ pub fn actionOf(role: semantics.Role) ?Action {
     const click = "click";
     return switch (role) {
         .button => .{ .name = click, .localized = "Click", .description = "Clicks the button" },
+        .toggle_button => .{ .name = click, .localized = "Click", .description = "Toggles the button" },
         .checkbox => .{ .name = "toggle", .localized = "Toggle", .description = "Toggles the check box" },
         .@"switch" => .{ .name = "toggle", .localized = "Toggle", .description = "Toggles the switch" },
         .radio => .{ .name = click, .localized = "Click", .description = "Selects the option" },
@@ -242,13 +249,13 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
     if (state.busy) set.add(.busy);
     if (state.has_popup) set.add(.has_popup);
     switch (role) {
-        .button, .slider, .list, .tree, .grid, .combobox => set.add(.focusable),
+        .button, .toggle_button, .slider, .list, .tree, .grid, .combobox => set.add(.focusable),
         .checkbox, .@"switch", .radio => {
             set.add(.focusable);
             set.add(.checkable);
         },
         .tab, .menuitem, .link => set.add(.focusable),
-        .text_input, .document, .spinbutton => {
+        .text_input, .document, .spinbutton, .password_input => {
             set.add(.focusable);
             set.add(.selectable_text);
             if (state.read_only) set.add(.read_only) else set.add(.editable);
@@ -322,6 +329,8 @@ test "every zui role maps to the AT-SPI role GTK gives its ARIA role" {
         .{ .alert, 2, "alert" },
         .{ .tab_panel, 39, "panel" },
         .{ .radio_group, 99, "grouping" },
+        .{ .toggle_button, 62, "toggle button" },
+        .{ .password_input, 40, "password text" },
     };
     // A role added to zui must be added here too.
     try testing.expectEqual(@typeInfo(semantics.Role).@"enum".field_names.len, table.len);
@@ -358,6 +367,8 @@ test "states follow the node's role and state" {
     const area = statesOf(.text_input, .{ .multiline = true, .read_only = true }, 100, 100);
     try testing.expect(area.has(.read_only) and area.has(.multi_line) and !area.has(.editable));
     try testing.expect(statesOf(.document, .{}, 1, 1).has(.multi_line));
+    const password = statesOf(.password_input, .{}, 100, 20);
+    try testing.expect(password.has(.editable) and password.has(.single_line) and password.has(.focusable));
 
     const item = statesOf(.menuitem, .{ .expanded = true }, 10, 10);
     try testing.expect(item.has(.expandable) and item.has(.expanded));
