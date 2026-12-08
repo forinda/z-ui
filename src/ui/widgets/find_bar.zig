@@ -343,7 +343,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         try f.describe(.{ .id = tid, .role = .toggle_button, .label = tg.name, .bounds = r, .pressed = on, .shortcut = tg.keys });
         try segmented.face(f, tid, r, "", on, ins[@backingInt(tg.part)], false, false);
         const ink = try common.transition(f, .of(tid, @src(), 0), on);
-        try icon.icon(f, r, tg.what, .{ .size = icon_size, .weight = icon_weight, .color = c.text.mix(c.on_accent, ink) });
+        try icon.icon(f, r, tg.what, .{ .size = icon_size, .weight = toggle_weight, .color = c.text.mix(c.on_accent, ink) });
     }
     try f.describe(.{ .role = .status, .label = count_text, .bounds = count_rect });
     try label.draw(f, count_rect, count_text, .{ .@"align" = .center, .color = if (opts.problem.len > 0) c.invalid else c.text_muted });
@@ -589,6 +589,10 @@ pub fn content(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, find: *co
 /// info bar's.
 const icon_size = 16;
 const icon_weight = 1.5;
+/// The option toggles' weight: Lucide's own. Theirs are letters with
+/// counters and gaps a grid unit wide (whole_word's "ab"), which a
+/// heavier stroke fills in at 16 px.
+const toggle_weight = 1;
 
 /// Where a bar's parts go (pixels).
 const Geometry = struct {
@@ -1089,6 +1093,55 @@ test "#455: out of memory building the bar with typing and a slide comes back as
             }
         }
     }.run, .{});
+}
+
+test "the whole word toggle's a and b don't run together at 16 px" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    t.ui.theme = Theme.dark;
+    var fd: Find = .{ .revealed = true };
+    defer fd.deinit(testing.allocator);
+    var f = try t.frame(440, 60, 1);
+    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 440, .h = 60 }, .color = f.theme.colors.background } });
+    _ = try findBar(&f, @src(), .{ .x = 8, .y = 8, .w = 424, .h = 0 }, testing.allocator, &fd, .{});
+    var r: ?@TypeOf(f.semantics.nodes.items[0].bounds) = null;
+    for (f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, "Match Whole Word")) {
+        r = n.bounds;
+    };
+    const b = try t.render(&f);
+    defer testing.allocator.free(b.pixels);
+    // The icon's 16 px, centered. Ink as a share of the way from the
+    // field's background (beside the icon) to the text color, by a
+    // pixel's green.
+    const ix: i32 = @intFromFloat(@round(r.?.x + (r.?.w - icon_size) / 2));
+    const iy: i32 = @intFromFloat(@round(r.?.y + (r.?.h - icon_size) / 2));
+    const bg: f32 = @floatFromInt(@as(u8, @truncate(b.get(ix - 1, iy + 4) >> 8)));
+    const ink: f32 = @floatFromInt(f.theme.colors.text.g);
+    const Px = struct {
+        fn share(bm: anytype, x: i32, y: i32, lo: f32, hi: f32) f32 {
+            return (@as(f32, @floatFromInt(@as(u8, @truncate(bm.get(x, y) >> 8)))) - lo) / (hi - lo);
+        }
+    };
+    // Between the a's stem (x = 10 on Lucide's 24-unit grid) and the
+    // b's (x = 14) some column is never solid ink: the letters don't run
+    // together (at weight 1.5 they're solid).
+    var gap: f32 = 1;
+    var x = ix + 6;
+    while (x <= ix + 9) : (x += 1) {
+        var most: f32 = 0;
+        var y = iy + 6;
+        while (y <= iy + 9) : (y += 1) most = @max(most, Px.share(&b, x, y, bg, ink));
+        gap = @min(gap, most);
+    }
+    try testing.expect(gap < 0.85);
+    // The a's and b's counters, around (7, 12) and (17, 12), are open.
+    for ([_]i32{ ix + 4, ix + 11 }) |cx| {
+        var least: f32 = 1;
+        for ([_]i32{ cx, cx + 1 }) |px| least = @min(least, Px.share(&b, px, iy + 7, bg, ink));
+        try testing.expect(least < 0.1);
+    }
 }
 
 test "golden: find bars: find only, find and replace, no results; dark, light and high contrast" {
