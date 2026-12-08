@@ -360,7 +360,7 @@ pub const Cache = struct {
 
     /// `get` for a run shaped with styled spans (`shapeStyled`): kept
     /// apart by the spans' styles (not their colors) and the faces'
-    /// style faces.
+    /// style faces (and their `ligatures`).
     pub fn getStyled(c: *Cache, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored) error{OutOfMemory}!*const Run {
         var ids = std.hash.Wyhash.init(0);
         ids.update(&.{if (base) |d| @as(u8, @backingInt(d)) + 1 else 0});
@@ -371,6 +371,7 @@ pub const Cache = struct {
             for ([_]?Face{ s.bold, s.italic, s.bold_italic }) |v| {
                 const id: u32 = if (v) |sf| sf.id else 0x10000;
                 ids.update(std.mem.asBytes(&id));
+                ids.update(&.{if (v) |sf| @intFromBool(sf.ligatures) else 2});
             }
         }
         // Unstyled spans (colors only) shape as none do.
@@ -825,6 +826,23 @@ test "the cache keeps runs apart by their spans' styles and style faces, not the
     const real = try cache.getStyled(&with_bold, "ab", 20, null, &bold);
     try testing.expect(real != b);
     try testing.expectEqual(5, real.glyphs[0].font);
+}
+
+test "the cache keeps styled runs apart by their style faces' ligatures" {
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const bold = [_]Colored{.{ .start = 0, .end = 2, .color = Color.hex(0), .style = .{ .bold = true } }};
+    const on: measure.Styles = .{ .bold = .{ .font = &mono, .id = 5 } };
+    const off: measure.Styles = .{ .bold = .{ .font = &mono, .id = 5, .ligatures = false } };
+    for ([_][2]*const measure.Styles{ .{ &on, &off }, .{ &off, &on } }) |order| {
+        var cache: Cache = .init(testing.allocator);
+        defer cache.deinit();
+        for (order) |styles| {
+            const faces = [_]Face{.{ .font = &mono, .id = 0, .styles = styles }};
+            const run = try cache.getStyled(&faces, "->", 20, null, &bold);
+            const ligature = run.glyphs[1].glyph != mono.glyphIndex('>');
+            try testing.expectEqual(styles.bold.?.ligatures, ligature);
+        }
+    }
 }
 
 test "a styled run in the cache survives running out of memory anywhere" {
