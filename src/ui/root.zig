@@ -360,6 +360,7 @@ test {
     _ = @import("core/validate.zig");
     _ = @import("widgets/label.zig");
     _ = @import("widgets/badge.zig");
+    _ = @import("widgets/step_indicator.zig");
     _ = @import("widgets/segmented.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");

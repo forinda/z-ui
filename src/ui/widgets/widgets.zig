@@ -47,6 +47,7 @@ const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
 const field_mod = @import("field.zig");
 const form_mod = @import("form.zig");
+const step_indicator_mod = @import("step_indicator.zig");
 const progress_mod = @import("progress.zig");
 const rich_label_mod = @import("rich_label.zig");
 const info_bar_mod = @import("info_bar.zig");
@@ -168,6 +169,10 @@ pub const formErrors = form_mod.formErrors;
 /// The error summary's size for layout: as tall as its lines.
 pub const formErrorsContent = form_mod.formErrorsContent;
 pub const FormErrorsOptions = form_mod.SummaryOptions;
+/// A multi-step form's steps in a row: done, with errors, current,
+/// upcoming; earlier ones clicked to go back.
+pub const stepIndicator = step_indicator_mod.stepIndicator;
+pub const StepIndicatorOptions = step_indicator_mod.Options;
 pub const beginAccordion = expander_mod.beginAccordion;
 pub const Accordion = expander_mod.Accordion;
 pub const AccordionOptions = expander_mod.AccordionOptions;
