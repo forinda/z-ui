@@ -1112,3 +1112,34 @@ test "golden: a combobox open on a filter, and a multi-select's chips, dark, lig
         }
     }
 }
+
+test "#432: at a short window's bottom edge the list goes above the field, shrunk to the room, and scrolls the active option into view" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    const field: Rect = .{ .x = 20, .y = 80, .w = 200, .h = 32 };
+    var last: ?semantics.Node = null;
+    var listbox: ?semantics.Node = null;
+    for (0..4) |k| {
+        switch (k) {
+            1 => t_ui.key(&t.ui, .tab),
+            2 => t_ui.keyWith(&t.ui, .down, .{ .alt = true }),
+            3 => t_ui.key(&t.ui, .up), // from none: the last option
+            else => {},
+        }
+        var f = try t.frame(300, 120, 1);
+        _ = try combobox(&f, @src(), field, testing.allocator, &text, &countries, .{ .label = "Country" });
+        try f.end();
+        for (f.semantics.nodes.items) |n| {
+            if (n.role == .list) listbox = n;
+            if (n.role == .list_item and std.mem.eql(u8, n.label, "Ghana")) last = n;
+        }
+    }
+    const l = listbox.?.bounds;
+    try testing.expect(l.y >= 0 and l.y + l.h <= field.y); // above, not over the field
+    const g = last.?;
+    try testing.expect(g.state.selected);
+    try testing.expect(g.bounds.y >= l.y and g.bounds.y + g.bounds.h <= l.y + l.h);
+}
