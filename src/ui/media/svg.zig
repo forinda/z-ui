@@ -1537,7 +1537,7 @@ fn rotationDeg(deg: f32) Transform {
         };
         return .{ .a = cos, .b = sin, .c = -sin, .d = cos };
     }
-    return .rotation(deg * std.math.pi / 180.0);
+    return .rotation(deg * (std.math.pi / 180.0));
 }
 
 /// Path data (`d`) into `b`. A mistake ends the path there, keeping
@@ -1776,6 +1776,11 @@ test "quarter turns are exact" {
     try std.testing.expectEqual(Transform{ .a = 0, .b = 1, .c = -1, .d = 0 }, transformOf("rotate(90)"));
     try std.testing.expectEqual(Transform{ .a = -1, .b = 0, .c = 0, .d = -1 }, transformOf("rotate(-180)"));
     try std.testing.expectEqual(Transform{ .a = 0, .b = -1, .c = 1, .d = 0, .e = 0, .f = 24 }, transformOf("rotate(270 12 12)"));
+}
+
+test "a huge finite angle turns into finite coefficients" {
+    const t = transformOf("rotate(2e38)");
+    try testing.expect(std.math.isFinite(t.a) and std.math.isFinite(t.b) and std.math.isFinite(t.c) and std.math.isFinite(t.d));
 }
 
 test "transforms: each kind, in order" {
