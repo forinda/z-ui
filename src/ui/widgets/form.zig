@@ -560,10 +560,12 @@ pub fn Form(comptime T: type) type {
             form.check_cache = null;
             try out.appendSlice(arena, try form.checkIssues(f));
             // A field whose value changed or went since it was built, or
-            // whose row did (removed, another shifted into its index),
-            // says nothing.
+            // whose keyed row did (changed, or rows put in or taken out
+            // of its list: which one stays at its index only its key
+            // says), says nothing.
             for (form.fieldsBuilt()) |b| if (b.own_invalid and hashAt(T, &form.values, b.path) == b.value and
-                (b.row == null or hashAt(T, &form.values, b.path[0..rowEnd(b.path)]) == b.row))
+                (b.row == null or (hashAt(T, &form.values, b.path[0..rowEnd(b.path)]) == b.row and
+                    lenAt(T, &form.values, b.path[0 .. rowEnd(b.path) - 1]) == b.rows)))
             {
                 const said = for (out.items) |e| {
                     if (eqlPath(e.path, b.path)) break true;
@@ -659,10 +661,11 @@ pub fn Form(comptime T: type) type {
             // edits: theirs is brought up to date.
             const row_len = rowEnd(fld.path);
             const row = if (fld.key != null and row_len > 0) hashAt(T, &form.values, fld.path[0..row_len]) else null;
+            const rows = if (row != null) lenAt(T, &form.values, fld.path[0 .. row_len - 1]) else null;
             if (row != null) for (fr.fields.items) |*b| {
                 if (b.key == fld.key and b.row != null and eqlPath(b.path[0..rowEnd(b.path)], fld.path[0..row_len])) b.row = row;
             };
-            try fr.fields.append(a, .{ .path = try dupePath(a, fld.path), .control = control, .label = try a.dupe(u8, fld.field.label), .own_invalid = invalid, .value = hashAt(T, &form.values, fld.path), .key = fld.key, .row = row });
+            try fr.fields.append(a, .{ .path = try dupePath(a, fld.path), .control = control, .label = try a.dupe(u8, fld.field.label), .own_invalid = invalid, .value = hashAt(T, &form.values, fld.path), .key = fld.key, .row = row, .rows = rows });
             // The first invalid field of the step a Next or submit went
             // to, now built.
             if (form.pending) |k| if (control != .none and form.underStep(k, fld.path) and (fld.field.shown_error != null or invalid)) {
@@ -1037,6 +1040,11 @@ pub const BuiltField = struct {
     /// its index doesn't take it, even with the same value. Without a key
     /// the control's state stays at the index, and so does its invalid.
     row: ?u64 = null,
+    /// With a key, how many rows its list held as it was built: rows
+    /// put in or taken out drop `own_invalid`, since rows with the same
+    /// contents are told apart only by their keys, which the form sees
+    /// only as fields are built. The next build says it again.
+    rows: ?usize = null,
 };
 
 /// How much of `path` leads to the row it is in (up to and with its
@@ -1445,6 +1453,27 @@ fn hashAt(comptime S: type, v: *const S, path: []const PathSegment) ?u64 {
         .list => switch (path[0]) {
             .index => |k| if (k < v.items.len) return hashAt(Elem(S), &v.items[k], path[1..]),
             .field => {},
+        },
+        .text, .scalar => {},
+    }
+    return null;
+}
+
+/// How many items the list at `path` holds; null when it isn't one.
+fn lenAt(comptime S: type, v: *const S, path: []const PathSegment) ?usize {
+    switch (comptime kindOf(S)) {
+        .record => if (path.len > 0) switch (path[0]) {
+            .field => |name| inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |fname, FT| {
+                if (std.mem.eql(u8, fname, name)) return lenAt(FT, &@field(v, fname), path[1..]);
+            },
+            .index => {},
+        },
+        .list => {
+            if (path.len == 0) return v.items.len;
+            switch (path[0]) {
+                .index => |k| if (k < v.items.len) return lenAt(Elem(S), &v.items[k], path[1..]),
+                .field => {},
+            }
         },
         .text, .scalar => {},
     }
@@ -2120,6 +2149,55 @@ test "#521: a row removed after its number field said its text was invalid takes
     try testing.expect(try S.frame(&t, &form, 0, true, &first));
     try testing.expectEqual(1, form.values.lines.items.len);
     try testing.expectEqualStrings("Milk", form.values.lines.items[0].name.items);
+}
+
+test "#521: identical rows told apart only by keys from outside them: the first removed after its field took its invalid text with it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var form = try F.init(testing.allocator, .{}, .{ .rules = &order_rules });
+    defer form.deinit();
+    try put(&form, &form.values.customer.name, "Ada");
+    try put(&form, &form.values.customer.email, "ada@example.org");
+    // The same in every way; the keys live beside the rows.
+    try addLine(&form, 1, "Tea", 2);
+    try addLine(&form, 1, "Tea", 2);
+    var keys: std.ArrayList(u64) = .empty;
+    defer keys.deinit(testing.allocator);
+    try keys.appendSlice(testing.allocator, &.{ 10, 20 });
+    const S = struct {
+        fn frame(tu: *t_ui.TestUi, fm: *F, ks: *std.ArrayList(u64), remove: ?usize, submit: bool, first: *Rect) !bool {
+            var f = try tu.frame(400, 400, 1);
+            var k: usize = 0;
+            var rm = remove;
+            while (k < fm.values.lines.items.len) : (k +%= 1) {
+                const key = ks.items[k];
+                const r = try fm.field(&f, "lines[].qty", .{k}, .{ .x = 10, .y = 10 + @as(f32, @floatFromInt(k)) * 80, .w = 300, .h = 70 }, "Qty", .{ .key = key });
+                _ = try number.numberField(&f, @src(), r.control, r.value, .{ .key = key });
+                try fm.endField(&f, r);
+                if (k == 0) first.* = r.control;
+                if (rm == k) {
+                    removeLine(fm, k);
+                    _ = ks.orderedRemove(k);
+                    rm = null;
+                    k -%= 1;
+                }
+            }
+            const ok = if (submit) try fm.submit(&f) else false;
+            try f.end();
+            return ok;
+        }
+    };
+    var first: Rect = undefined;
+    _ = try S.frame(&t, &form, &keys, null, false, &first);
+    t_ui.click(&t.ui, first.x + first.w / 2, first.y + first.h / 2);
+    t_ui.typeText(&t.ui, "x");
+    _ = try S.frame(&t, &form, &keys, null, false, &first);
+    try testing.expect(!try S.frame(&t, &form, &keys, null, true, &first));
+    // The first row goes after its field; the second, key 20, takes
+    // index 0 with the same value and row, its text fine.
+    try testing.expect(try S.frame(&t, &form, &keys, 0, true, &first));
+    try testing.expectEqual(1, form.values.lines.items.len);
 }
 
 test "#521: reset clears a bound control's own edits: a number field's invalid text goes with the values" {
