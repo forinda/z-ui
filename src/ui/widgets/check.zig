@@ -108,10 +108,17 @@ pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 pub fn radio(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, current: anytype, value: @TypeOf(current.*), opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const picked = common.toggled(f, id, i) or f.focusMovedTo(id);
+    // In a group an arrow's move decides, known before any radio is
+    // built: the radio it went to is chosen, whatever came before it
+    // (a Space on another), and no other shows checked, even one built
+    // before the choice is made.
+    // ponytail: a click after the arrow in the same frame loses to it;
+    // events in order across radios would need the group to pick.
+    const moved: @import("../core/id.zig").Id = if (f.focus_group) |g| g.moved else .none;
+    const picked = if (moved != .none) f.focusMovedTo(id) else common.toggled(f, id, i);
     const changed = !opts.disabled and picked and !std.meta.eql(current.*, value);
     if (changed) current.* = value;
-    const chosen = std.meta.eql(current.*, value);
+    const chosen = std.meta.eql(current.*, value) and (moved == .none or moved == id);
     if (chosen and !opts.disabled) f.focusGroupCurrent(id);
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .radio, .label = text, .bounds = rect, .disabled = opts.disabled, .checked = chosen });
     const circle = markRect(f, rect, 1);
@@ -456,4 +463,51 @@ test "#419: in a radio group, Tab lands on the checked radio and the arrows choo
     t_ui.key(&t.ui, .tab);
     f = try sizes(&t, &size);
     try testing.expect(f.semantics.nodes.items[0].state.focused); // wrapped to the checkbox
+}
+
+/// How many of a `sizes` frame's radios are checked.
+fn checkedRadios(f: *const Ui.Frame) usize {
+    var n: usize = 0;
+    for (f.semantics.nodes.items) |node| n += @intFromBool(node.role == .radio and node.state.checked);
+    return n;
+}
+
+test "#499: an arrow choosing a radio built after the checked one leaves one checked, one dot drawn" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const Size = enum { small, medium, large };
+    var size: Size = .medium;
+    _ = try sizes(&t, &size);
+    t_ui.key(&t.ui, .tab);
+    t_ui.key(&t.ui, .tab);
+    _ = try sizes(&t, &size);
+    t_ui.key(&t.ui, .down);
+    const f = try sizes(&t, &size);
+    try testing.expectEqual(.large, size);
+    try testing.expectEqual(1, checkedRadios(&f));
+    try testing.expect(f.semantics.nodes.items[4].state.checked);
+    // One dot: the checkbox draws no rect unchecked.
+    var dots: usize = 0;
+    for (f.list.commands.items) |c| dots += @intFromBool(c == .rect);
+    try testing.expectEqual(1, dots);
+}
+
+test "#499: Space then an arrow in one frame: the arrow's radio is chosen, as the keys came" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Size = enum { small, medium, large };
+    var size: Size = .large;
+    _ = try sizes(&t, &size);
+    t_ui.key(&t.ui, .tab);
+    t_ui.key(&t.ui, .tab);
+    _ = try sizes(&t, &size);
+    t_ui.key(&t.ui, .space);
+    t_ui.key(&t.ui, .up);
+    const f = try sizes(&t, &size);
+    try testing.expectEqual(.medium, size);
+    try testing.expect(f.semantics.nodes.items[3].state.focused);
+    try testing.expectEqual(1, checkedRadios(&f));
 }

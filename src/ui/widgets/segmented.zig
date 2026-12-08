@@ -6,7 +6,7 @@
 //! side on one track, choosing one of n or turning each on and off.
 //!
 //!     if (try zui.widgets.segmented(f, @src(), r, &.{ "Day", "Week", "Month" }, &app.span, .{ .label = "Span" })) reload();
-//!     if (try zui.widgets.toggleGroup(f, @src(), r, &.{ "B", "I", "U" }, &app.style, .{ .label = "Style" })) |k| restyle(k);
+//!     if (try zui.widgets.toggleGroup(f, @src(), r, &.{ "B", "I", "U" }, &app.style, .{ .label = "Style" })) restyle(app.style);
 //!
 //! A segmented control is a radio group drawn as one bar: the chosen
 //! segment filled with the accent. It is one Tab stop (a focus group,
@@ -70,12 +70,17 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     try track(f, rect);
     try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = opts.label });
     // Every segment has its say first, then all are drawn: a click on
-    // the last unchooses the first, already passed.
+    // the last unchooses the first, already passed. An arrow's move
+    // has the last word: focus is where it went.
+    var moved_to: ?usize = null;
     for (0..labels.len) |k| {
         const id = memberId(gid, k);
         const i = try route(f, id, slotOf(rect, labels.len, k), opts.disabled);
-        if (!opts.disabled and (common.toggled(f, id, i) or f.focusMovedTo(id))) current.* = k;
+        if (opts.disabled) continue;
+        if (common.toggled(f, id, i)) current.* = k;
+        if (f.focusMovedTo(id)) moved_to = k;
     }
+    if (moved_to) |k| current.* = k;
     // The fill slides from the segment chosen before: its place among
     // the segments glides (`common.glide`), so a bar that moves or
     // resizes takes it along at once. Settled, each segment draws its
@@ -100,7 +105,10 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         const slot = slotOf(rect, labels.len, k);
         try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .radio, .label = text, .bounds = slot, .disabled = opts.disabled, .checked = chosen });
         const lit: f32 = if (chosen) 1 else 0;
-        try draw(f, id, slot, text, if (sliding) 0 else lit, lit, if (opts.disabled) .{} else f.interaction(id), opts.disabled, false);
+        // Sliding, the label's ink is for what's behind its middle: the
+        // fill or the track.
+        const ink: f32 = if (!sliding) lit else if (@abs(at - @as(f32, @floatFromInt(k))) < 0.5) 1 else 0;
+        try draw(f, id, slot, text, if (sliding) 0 else lit, ink, if (opts.disabled) .{} else f.interaction(id), opts.disabled, false);
     }
     f.endFocusGroup();
     return current.* != old and labels.len > 0;
@@ -108,18 +116,18 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 
 /// A toggle group across `rect` (pixels): one toggle button per label,
 /// equally wide, button `k` on while `on[k]` (`on` as long as
-/// `labels`). Returns the index of the one turned on or off this frame,
-/// or null.
-pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, on: []bool, opts: Options) error{OutOfMemory}!?usize {
+/// `labels`). Returns true when any was turned on or off this frame:
+/// read `on` for which (a key and a click in one frame can turn two).
+pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, on: []bool, opts: Options) error{OutOfMemory}!bool {
     std.debug.assert(on.len == labels.len);
     const gid = f.id(src, opts.key);
     try track(f, rect);
     try f.beginFocusGroup(gid, .{ .role = .toolbar, .label = opts.label, .orientation = .horizontal });
-    var flipped: ?usize = null;
+    var flipped = false;
     for (labels, on, 0..) |text, *lit, k| {
         const id = memberId(gid, k);
         const slot = slotOf(rect, labels.len, k);
-        if (try toggle(f, id, slot, text, lit, opts.disabled, false)) flipped = flipped orelse k;
+        if (try toggle(f, id, slot, text, lit, opts.disabled, false)) flipped = true;
     }
     f.endFocusGroup();
     return flipped;
@@ -345,7 +353,7 @@ test "#426: a disabled segmented control takes nothing, and an index past the en
 
 const styles = [_][]const u8{ "Bold", "Italic", "Underline" };
 
-fn styleBar(t: *t_ui.TestUi, on: []bool, out: *?usize) !Ui.Frame {
+fn styleBar(t: *t_ui.TestUi, on: []bool, out: *bool) !Ui.Frame {
     var f = try t.frame(200, 100, 1);
     out.* = try toggleGroup(&f, @src(), bar, &styles, on, .{ .label = "Text style" });
     return f;
@@ -356,11 +364,11 @@ test "#426: a toggle group's buttons turn on and off each on their own" {
     try t.init();
     defer t.deinit();
     var on = [_]bool{ false, true, false };
-    var got: ?usize = null;
+    var got = false;
     _ = try styleBar(&t, &on, &got);
     t_ui.click(&t.ui, 20, 20);
     var f = try styleBar(&t, &on, &got);
-    try testing.expectEqual(0, got.?);
+    try testing.expect(got);
     try testing.expectEqual([3]bool{ true, true, false }, on);
     const n = f.semantics.nodes.items;
     try testing.expectEqual(.toolbar, n[0].role);
@@ -371,10 +379,10 @@ test "#426: a toggle group's buttons turn on and off each on their own" {
     }
     t_ui.click(&t.ui, 80, 20);
     f = try styleBar(&t, &on, &got);
-    try testing.expectEqual(1, got.?);
+    try testing.expect(got);
     try testing.expectEqual([3]bool{ true, false, false }, on);
     f = try styleBar(&t, &on, &got);
-    try testing.expectEqual(null, got);
+    try testing.expect(!got);
 }
 
 test "#426: in a toggle group the arrows move focus without toggling; Space and Enter toggle" {
@@ -382,7 +390,7 @@ test "#426: in a toggle group the arrows move focus without toggling; Space and 
     try t.init();
     defer t.deinit();
     var on = [_]bool{ false, false, false };
-    var got: ?usize = null;
+    var got = false;
     _ = try styleBar(&t, &on, &got);
     t_ui.key(&t.ui, .tab);
     var f = try styleBar(&t, &on, &got);
@@ -391,14 +399,14 @@ test "#426: in a toggle group the arrows move focus without toggling; Space and 
     f = try styleBar(&t, &on, &got);
     try testing.expect(f.semantics.nodes.items[2].state.focused);
     try testing.expectEqual([3]bool{ false, false, false }, on);
-    try testing.expectEqual(null, got);
+    try testing.expect(!got);
     t_ui.key(&t.ui, .space);
     _ = try styleBar(&t, &on, &got);
     try testing.expectEqual([3]bool{ false, true, false }, on);
     t_ui.key(&t.ui, .enter);
     _ = try styleBar(&t, &on, &got);
     try testing.expectEqual([3]bool{ false, false, false }, on);
-    try testing.expectEqual(1, got.?);
+    try testing.expect(got);
     // Tab leaves and comes back to the one focused last.
     t_ui.key(&t.ui, .tab);
     _ = try styleBar(&t, &on, &got);
@@ -499,4 +507,50 @@ test "#426: out of memory anywhere in two frames of all three comes back as an e
             }
         }
     }.run, .{});
+}
+
+test "#499: a click and an arrow in one frame: the arrow's segment is chosen, where focus is" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var span: usize = 0;
+    _ = try spanBar(&t, &span, .{});
+    t_ui.click(&t.ui, 170, 20); // Month, focused by the click
+    t_ui.key(&t.ui, .right); // then on to Day, wrapping
+    const f = try spanBar(&t, &span, .{});
+    try testing.expectEqual(0, span);
+    try testing.expect(f.semantics.nodes.items[2].state.focused);
+}
+
+test "#499: while the fill slides, each label is drawn for what is behind it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.high_contrast = true;
+    var span: usize = 0;
+    _ = try spanBar(&t, &span, .{});
+    t_ui.click(&t.ui, 100, 20); // Week; the fill still on Day
+    const f = try spanBar(&t, &span, .{});
+    try testing.expectEqual(1, span);
+    var on_accent: usize = 0;
+    for (f.list.commands.items) |c| if (c == .glyph and std.meta.eql(c.glyph.color, f.theme.colors.on_accent)) {
+        on_accent += 1;
+    };
+    try testing.expectEqual(3, on_accent); // "Day", over the fill
+}
+
+test "#499: a key and a click turning two toggles in one frame both show in what it returns" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var on = [_]bool{ false, false, false };
+    var got = false;
+    _ = try styleBar(&t, &on, &got);
+    t_ui.key(&t.ui, .tab); // Bold
+    _ = try styleBar(&t, &on, &got);
+    t_ui.key(&t.ui, .space);
+    t_ui.click(&t.ui, 80, 20); // Italic
+    _ = try styleBar(&t, &on, &got);
+    try testing.expect(got);
+    try testing.expectEqual([3]bool{ true, true, false }, on);
 }
