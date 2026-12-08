@@ -66,9 +66,11 @@
 //!   size to their bases and its fit size to their limits in one step
 //!   each, where CSS has a step per kind of minimum and maximum. In a
 //!   `fit` grid (CSS's indefinite size) a fraction is its cells' fit
-//!   size, not a share of the largest one. Fit tracks don't stretch when
-//!   there are no fractions, and the tracks start at the content edge
-//!   (`justify-content`/`align-content: start`).
+//!   size, not a share of the largest one; room past that (the grid's
+//!   min, a stretch) is shared by weight, as in a sized grid. Fit
+//!   tracks don't stretch when there are no fractions, and the tracks
+//!   start at the content edge (`justify-content`/`align-content:
+//!   start`).
 // ponytail: only rows wrap: a wrapping column would need its children's
 // heights before their widths, the reverse of the passes (grid, #445,
 // covers two-dimensional layouts). Lines don't spread over the free
@@ -704,8 +706,9 @@ pub const Layout = struct {
     }
 
     /// Sizes the tracks of the grid `d` along axis `a` to `inner`: fit
-    /// tracks grow toward their cells' fit size, then fractions share
-    /// what's left, by weight, as `spread` does; then each cell takes its
+    /// tracks grow toward their cells' fit size (fractions too, in a
+    /// `fit` grid), then fractions share what's left, by weight, as
+    /// `spread` does; then each cell takes its
     /// area as `grow` does across a row.
     fn fillTracks(l: *Layout, d: *const Data, a: usize, inner: f32) void {
         const tracks = d.tracks[a];
@@ -713,6 +716,9 @@ pub const Layout = struct {
         var free = inner - gap * @as(f32, @floatFromInt(tracks.len - 1));
         for (tracks) |t| free -= t.base;
         if (free > epsilon) free -= share(tracks, .base, .limit, .fit, free);
+        // In a `fit` grid a fraction is its cells' fit size, as a fit
+        // track; room past that (its min, a stretch) is shared by weight.
+        if (free > epsilon and sizeOf(d.style, a).kind == .fit) free -= share(tracks, .base, .limit, .fraction, free);
         if (free > epsilon) levelFractions(tracks, free);
         var at: f32 = 0;
         for (tracks) |*t| {
@@ -1804,6 +1810,34 @@ test "a fit grid is as big as its tracks; nested in a row, a growing grid gives 
     try expectRect(&l, fit, 0, 0, 145, 10);
     try expectRect(&l, grown, 2, 2, 396, 10);
     try expectRect(&l, field, 47, 2, 351, 10);
+}
+
+test "in a fit grid fractions keep their cells' fit size; room past it is shared by weight" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const long: Words = .{ .words = 10 };
+    const short: Words = .{ .words = 2 };
+    const two: Grid = .{ .columns = &.{ .fr(1), .fr(1) } };
+    // 100 and 20 wide, 10 at the least: the grid fits to 120.
+    const fit = try l.node(.none, .{ .grid = two });
+    const a = try l.node(fit, .{ .content = long.content() });
+    const b = try l.node(fit, .{ .content = short.content(), .cell = .{ .column = 1 } });
+    // Made 160 wide by its min: the 40 over evens the two out, 100 and 60.
+    const wider = try l.node(.none, .{ .width = .{ .min = 160 }, .grid = two });
+    const c = try l.node(wider, .{ .content = long.content() });
+    const d = try l.node(wider, .{ .content = short.content(), .cell = .{ .column = 1 } });
+    // A sized grid shares it all by weight, as CSS: 65 each.
+    const sized = try l.node(.none, .{ .width = .fixed(130), .grid = two });
+    const e = try l.node(sized, .{ .content = long.content() });
+    const f = try l.node(sized, .{ .content = short.content(), .cell = .{ .column = 1 } });
+    l.solve(screen);
+    try expectRect(&l, a, 0, 0, 100, 10);
+    try expectRect(&l, b, 100, 0, 20, 10);
+    try expectRect(&l, c, 0, 0, 100, 10);
+    try expectRect(&l, d, 100, 0, 60, 10);
+    try expectRect(&l, e, 0, 0, 65, 20);
+    try expectRect(&l, f, 65, 0, 65, 20); // stretched to its row
 }
 
 test "grid cells tile at whole pixels: neighbouring tracks share their rounded edge" {
