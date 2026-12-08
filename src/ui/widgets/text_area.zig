@@ -49,6 +49,24 @@
 //! `Options.select` makes a selection from the app (a gutter's line
 //! number clicked).
 //!
+//! Folding (`Options.folds`): line ranges the caller hides, given each
+//! frame (zui knows nothing of blocks: swala takes them from its syntax
+//! tree). A folded header line stays, a placeholder pill with an
+//! ellipsis after its text; the lines under it take no height, aren't
+//! shaped and aren't in `Result.visible`, so a gutter's numbers skip
+//! them (3, then 9). The caret never stops inside, as in VS Code: Up and
+//! Down step over a fold, Left and Right at its edges jump it, a word
+//! move landing in it goes on past it (or back to the header's end). A
+//! selection across a fold holds the hidden text: copying copies it,
+//! Ctrl+A takes it without opening it. What would open a fold is asked
+//! of the caller (`Result.unfold`), which owns the list: a click on the
+//! placeholder, the caret or a selection's end put inside by code
+//! (`Options.select`: a find match; an undo) or an edit, a Backspace or
+//! Delete reaching into it (which deletes nothing). Ctrl+Shift+[ and
+//! Ctrl+Shift+] ask to fold and unfold at the caret's line
+//! (`Result.fold_toggles`). A gutter's `Mark.fold` chevrons toggle them
+//! too. Screen readers get the whole text, hidden lines and all.
+//!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/textbox/ (a textbox,
 //! multiline).
 // ponytail: spans are visual only: AT-SPI's Text.GetAttributeRun
@@ -58,6 +76,19 @@
 // fallback face's; a wave starts at its piece's left edge, not on a
 // grid, so it shifts as the span grows. Disabled areas draw span colors
 // as given.
+// ponytail: hidden lines aren't marked for screen readers: the Text
+// interface reads them as any other (the text is whole), the caret's
+// offset is the text's, and extents are the node's; the placeholder
+// isn't a node (the gutter's fold markers are the accessible way to
+// open a fold). Add a "collapsed" text attribute and the placeholder as
+// a button when AT-SPI clients ask.
+// ponytail: the placeholder goes after the header's last row on the
+// right, even for a right-to-left header (where it may be clipped).
+// ponytail: folds are line numbers for the text as laid out after the
+// frame's edits: an edit adding or removing lines above or inside a fold
+// shifts it by a line until the caller recomputes it next frame (the
+// caller is told when the caret lands inside). A caret put at the text's
+// end by Ctrl+A or code inside a fold to the end doesn't ask it open.
 // ponytail: lays out every paragraph every frame, each shaped and
 // wrapped once and then cached (an edit reshapes its paragraph): fine
 // for notes and pages of text, not megabytes (swala's rope); lines in
@@ -79,6 +110,8 @@ const wrap = @import("../text/wrap.zig");
 const bidi = @import("../text/bidi.zig");
 const hit = @import("../text/hit.zig");
 const label = @import("label.zig");
+const icon = @import("icon.zig");
+const lucide = @import("../icons/lucide.zig");
 const common = @import("common.zig");
 const edit = @import("edit.zig");
 
@@ -112,6 +145,33 @@ pub const Options = struct {
     /// view. What a gutter's click on a line number asks for. Null keeps
     /// the area's own.
     select: ?Selection = null,
+    /// Line ranges folded away (`Fold`), given each frame; borrowed for
+    /// the call. The caller owns which are folded: the area asks to open
+    /// or close one (`Result.unfold`, `Result.fold_toggles`), never
+    /// changes the list.
+    folds: []const Fold = &.{},
+};
+
+/// A folded line range: line `line` (from 0, a logical line: the text
+/// split at `\n`) stays, its text followed by a placeholder; lines
+/// `line + 1` through `end` (inclusive) are hidden. Lines, not bytes, as
+/// a gutter speaks lines: the caller works them out from its own model
+/// (a syntax tree's blocks) each frame, so a fold follows the text as it
+/// changes; the area applies them to the text as it lays it out, after
+/// the frame's edits. An `end` past the last line is cut to it; a fold
+/// with `end <= line`, or past the text, is dropped; a fold whose header
+/// line another fold hides (nested in it, or overlapping it) is dropped:
+/// the outer one wins.
+pub const Fold = struct { line: usize, end: usize };
+
+/// A request from the keys to fold or unfold at a line
+/// (`Result.fold_toggles`): which range is the caller's.
+pub const FoldToggle = struct {
+    /// The caret's line (from 0).
+    line: usize,
+    /// Ctrl+Shift+[ folds (true), Ctrl+Shift+] unfolds (false), as VS
+    /// Code's.
+    fold: bool,
 };
 
 /// A selection from `anchor` to `caret` (bytes into the text).
@@ -240,6 +300,36 @@ fn flatten(gpa: std.mem.Allocator, text: []const u8, spans: []const Span) error{
     return out.toOwnedSlice(gpa);
 }
 
+/// A fold as kept (`resolveFolds`): `k` its index in `Options.folds`.
+const Hidden = struct { k: usize, line: usize, end: usize };
+
+/// `folds` over a text of `count` lines (see `Fold`): cut, the bad ones
+/// dropped, sorted by line, none hiding another's header. In `arena`.
+fn resolveFolds(arena: std.mem.Allocator, folds: []const Fold, count: usize) error{OutOfMemory}![]const Hidden {
+    var out: std.ArrayList(Hidden) = .empty;
+    for (folds, 0..) |fd, k| {
+        if (fd.line >= count) continue;
+        const end = @min(fd.end, count - 1);
+        if (end <= fd.line) continue;
+        try out.append(arena, .{ .k = k, .line = fd.line, .end = end });
+    }
+    // By header, the outer (longer) first, then the caller's order.
+    std.mem.sort(Hidden, out.items, {}, struct {
+        fn before(_: void, a: Hidden, b: Hidden) bool {
+            if (a.line != b.line) return a.line < b.line;
+            if (a.end != b.end) return a.end > b.end;
+            return a.k < b.k;
+        }
+    }.before);
+    // Those kept are apart and sorted: only the last can hide a header.
+    var n: usize = 0;
+    for (out.items) |h| if (n == 0 or h.line > out.items[n - 1].end) {
+        out.items[n] = h;
+        n += 1;
+    };
+    return out.items[0..n];
+}
+
 /// What happened to the area this frame.
 pub const Result = struct {
     /// The text changed.
@@ -251,6 +341,14 @@ pub const Result = struct {
     /// The lines on screen once this frame's input is in (typed, scrolled),
     /// as drawn: what a gutter lines up with.
     visible: Visible = .{},
+    /// Folds to open, as indices into `Options.folds`, each once: its
+    /// placeholder clicked, or the caret or a selection's end put inside
+    /// it by code (`Options.select`, an undo) or an edit, or a Backspace
+    /// or Delete reaching into it (which then deletes nothing). The
+    /// caller drops them from its folds. In the frame's arena.
+    unfold: []const usize = &.{},
+    /// Ctrl+Shift+[ and Ctrl+Shift+], in order. In the frame's arena.
+    fold_toggles: []const FoldToggle = &.{},
 };
 
 /// The text's lines on screen (`Result.visible`), top to bottom. A line
@@ -258,8 +356,8 @@ pub const Result = struct {
 /// rows it wraps into. In the frame's arena.
 pub const Visible = struct {
     /// The lines with a row in view, in order; a gutter numbers each.
-    /// Every line in view is here today; folding will leave some out, so
-    /// read `VisibleLine.index`, never count.
+    /// Folded lines (`Options.folds`) are left out, so read
+    /// `VisibleLine.index`, never count.
     lines: []const VisibleLine = &.{},
     /// How many lines the text has (the last line's number).
     count: usize = 1,
@@ -322,6 +420,26 @@ const Line = struct {
     /// What shows, without trailing spaces (wrap.zig).
     width: f32,
     run: *const text_run.Run,
+    /// Its logical line (paragraph), from 0.
+    para: usize,
+    /// The fold after it, when it ends a folded header: an index into
+    /// `Layout.folds`. Its placeholder is drawn after the line's text.
+    fold: ?usize = null,
+};
+
+/// A fold as laid out: the bytes it hides are past `at` (its header's
+/// end) and before `resume` (the start of the line after it; null when
+/// it runs to the text's end).
+const FoldSpan = struct {
+    /// Its index in `Options.folds`.
+    k: usize,
+    at: usize,
+    resume_at: ?usize,
+
+    /// Whether the caret at `p` would be in the hidden lines.
+    fn hides(fs: FoldSpan, p: usize) bool {
+        return p > fs.at and (if (fs.resume_at) |r| p < r else true);
+    }
 };
 
 /// A caret place: the byte, and whether it ends the line above (a wrap
@@ -330,6 +448,10 @@ const Place = struct { at: usize, up: bool = false };
 
 const Layout = struct {
     lines: []const Line,
+    /// How many logical lines the text has, hidden ones too.
+    count: usize,
+    /// The folds kept, in text order (`Options.folds` resolved).
+    folds: []const FoldSpan,
     line_h: f32,
     /// The glyphs' box in a line: its top and its baseline from the
     /// line's top.
@@ -339,6 +461,45 @@ const Layout = struct {
 
     fn height(l: Layout) f32 {
         return l.line_h * @as(f32, @floatFromInt(l.lines.len));
+    }
+
+    /// The fold hiding the caret place `p`, if one does.
+    fn foldAt(l: Layout, p: usize) ?FoldSpan {
+        return l.foldIn(p, p);
+    }
+
+    /// A fold hiding a caret place in `lo..hi` (inclusive), if one does.
+    fn foldIn(l: Layout, lo: usize, hi: usize) ?FoldSpan {
+        // The last fold starting before `hi`: folds are apart and in
+        // order, so if it ends before `lo`, so do those before it.
+        var a: usize = 0;
+        var b = l.folds.len;
+        while (a < b) {
+            const mid = (a + b) / 2;
+            if (l.folds[mid].at < hi) a = mid + 1 else b = mid;
+        }
+        if (a == 0) return null;
+        const fs = l.folds[a - 1];
+        const last = if (fs.resume_at) |r| r - 1 else std.math.maxInt(usize);
+        return if (@max(fs.at + 1, lo) <= @min(last, hi)) fs else null;
+    }
+
+    /// The placeholder after line `ln` (which ends a folded header),
+    /// from the text's top left: a pill a little smaller than the text.
+    fn pillOf(l: Layout, f: *const Ui.Frame, ln: Line) Rect {
+        const h = @round(l.glyph_h * 0.7);
+        const gap = @round(f.theme.spacing.sm * f.scale);
+        return .{ .x = @round(ln.x + ln.run.width + gap), .y = ln.y + l.glyph_top + @round((l.glyph_h - h) / 2), .w = @round(h * 1.8), .h = h };
+    }
+
+    /// The fold whose placeholder is under (`x`, `y`), from the text's
+    /// top left.
+    fn pillAt(l: Layout, f: *const Ui.Frame, x: f32, y: f32) ?FoldSpan {
+        for (l.lines) |ln| if (ln.fold) |k| {
+            const r = l.pillOf(f, ln);
+            if (x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h) return l.folds[k];
+        };
+        return null;
     }
 
     /// The line holding the caret at `p`: a wrap point is the next
@@ -387,11 +548,17 @@ const Layout = struct {
 };
 
 /// The text's lines at `width`, in the body text size, bold and italic
-/// where `flats` say. Each paragraph is shaped on its own (cached by its
-/// text and its styles, not its colors), so an edit reshapes only the
-/// paragraph it's in, and a recolor nothing.
-fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat) error{OutOfMemory}!Layout {
+/// where `flats` say, the lines `folds` hide left out (not shaped, no
+/// height). Each paragraph is shaped on its own (cached by its text and
+/// its styles, not its colors), so an edit reshapes only the paragraph
+/// it's in, and a recolor nothing.
+fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat, folds: []const Fold) error{OutOfMemory}!Layout {
     const size = f.theme.text.body * f.scale;
+    const count = std.mem.count(u8, text, "\n") + 1;
+    const hidden = try resolveFolds(f.arena, folds, count);
+    var spans: std.ArrayList(FoldSpan) = .empty;
+    var next_fold: usize = 0;
+    var para_no: usize = 0;
     var lines: std.ArrayList(Line) = .empty;
     // The faces the text's glyphs come from, for the line height.
     var used: std.ArrayList(u16) = .empty;
@@ -423,16 +590,30 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat) error
                 .y = 0,
                 .width = w.width,
                 .run = r,
+                .para = para_no,
             });
         }
         start = (nl orelse break) + 1;
+        para_no += 1;
+        // A folded header: the lines it hides skipped, newline to newline.
+        if (next_fold < hidden.len and hidden[next_fold].line == para_no - 1) {
+            const h = hidden[next_fold];
+            next_fold += 1;
+            var resume_at: ?usize = null;
+            while (para_no <= h.end) : (para_no += 1) {
+                start = (std.mem.indexOfScalarPos(u8, text, start, '\n') orelse break) + 1;
+            } else resume_at = start;
+            lines.items[lines.items.len - 1].fold = spans.items.len;
+            try spans.append(f.arena, .{ .k = h.k, .at = end, .resume_at = resume_at });
+            if (resume_at == null) break;
+        }
     }
     const m = metricsOf(f.faces, used.items, size);
     const line_h = @max(1, @ceil(m.height));
     const glyph_h = @ceil(m.ascent + m.descent);
     const glyph_top = @round((line_h - glyph_h) / 2);
     for (lines.items, 0..) |*ln, k| ln.y = line_h * @as(f32, @floatFromInt(k));
-    return .{ .lines = lines.items, .line_h = line_h, .glyph_top = glyph_top, .baseline = glyph_top + @round(m.ascent), .glyph_h = glyph_h };
+    return .{ .lines = lines.items, .count = count, .folds = spans.items, .line_h = line_h, .glyph_top = glyph_top, .baseline = glyph_top + @round(m.ascent), .glyph_h = glyph_h };
 }
 
 /// The stretches of `flats` (sorted, apart) reaching into `from..to`.
@@ -536,9 +717,10 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
 
     var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .opts = opts, .width = inner.w, .view_h = inner.h };
     ed.result.id = id;
+    // Where code puts it, even in a fold: it asks the fold open below.
     if (opts.select) |sel| {
-        ed.move(edit.boundary(text.items, sel.anchor), false);
-        ed.move(edit.boundary(text.items, sel.caret), true);
+        ed.place(.{ .at = edit.boundary(text.items, sel.anchor) }, false);
+        ed.place(.{ .at = edit.boundary(text.items, sel.caret) }, true);
     }
     // A middle click focused it this frame.
     var took_focus = false;
@@ -546,7 +728,16 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         .pointer_button => |b| if (b.button == .left) {
             const on_area = if (f.targets.len == f.events.len) f.targets[n] == id and id != .none else i.pressed;
             if (b.pressed and on_area) {
-                ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
+                const s = st.scroll;
+                const l = try ed.lines();
+                if (l.pillAt(f, b.x - inner.x + @as(f32, @floatCast(s.x)), b.y - inner.y + @as(f32, @floatCast(s.y)))) |fs| {
+                    // The placeholder: open it, the caret at its header's
+                    // end (VS Code's).
+                    try ed.askUnfold(fs.k);
+                    ed.place(.{ .at = fs.at }, false);
+                    continue;
+                }
+                try ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
                 st.dragging = true;
             } else if (!b.pressed) st.dragging = false;
         } else if (!opts.disabled and !opts.read_only and common.middlePressed(f, n, id, i)) {
@@ -554,13 +745,13 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
             // the area focused, the clipboard left alone.
             took_focus = true;
             f.focus(id); // routing already did (`Sense.paste`), unless built by hand
-            ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
+            try ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
             if (try f.pastePrimary()) |s| {
                 if (try ed.insert(s)) ed.result.changed = true;
             } else st.primary_pending = true;
         },
         .pointer_motion => |m| if (st.dragging) {
-            ed.moveTo(try ed.pointAt(inner, m.x, m.y), true);
+            try ed.moveTo(try ed.pointAt(inner, m.x, m.y), true);
         },
         .pointer_leave => st.dragging = false,
         else => if (!opts.disabled and common.sentTo(f, n, id, i)) switch (e) {
@@ -588,6 +779,16 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         },
     };
     if (!i.active) st.dragging = false;
+    // The caret or the selection's other end inside a fold (put there by
+    // code, an undo, an edit the caller's folds don't know of yet): ask
+    // for it open. A selection of everything doesn't.
+    if (f.faces.len > 0 and opts.folds.len > 0) {
+        const l = try ed.lines();
+        const all = @min(st.caret, st.anchor) == 0 and @max(st.caret, st.anchor) == text.items.len;
+        if (!all) for ([_]usize{ st.caret, st.anchor }) |p| if (l.foldAt(p)) |fs| try ed.askUnfold(fs.k);
+    }
+    ed.result.unfold = ed.unfold.items;
+    ed.result.fold_toggles = ed.toggles.items;
     // A selection made (not mid-drag) is the primary selection, read-only
     // or not.
     if (i.focused and !st.dragging) {
@@ -631,12 +832,19 @@ const Editor = struct {
     /// `opts.spans` resolved over the text as it is now (`flatten`),
     /// with `lay`.
     flats: []const Flat = &.{},
+    /// Folds to open (`Result.unfold`) and the fold keys, in the arena.
+    unfold: std.ArrayList(usize) = .empty,
+    toggles: std.ArrayList(FoldToggle) = .empty,
+
+    fn askUnfold(ed: *Editor, k: usize) error{OutOfMemory}!void {
+        if (std.mem.indexOfScalar(usize, ed.unfold.items, k) == null) try ed.unfold.append(ed.f.arena, k);
+    }
 
     fn lines(ed: *Editor) error{OutOfMemory}!Layout {
         if (ed.lay == null) {
             // Spans given for the text before an edit are cut to it.
             ed.flats = try flatten(ed.f.arena, ed.text.items, ed.opts.spans);
-            ed.lay = try layout(ed.f, ed.text.items, ed.width, ed.flats);
+            ed.lay = try layout(ed.f, ed.text.items, ed.width, ed.flats, ed.opts.folds);
         }
         return ed.lay.?;
     }
@@ -653,11 +861,23 @@ const Editor = struct {
         if (ed.opts.history) |h| h.seal();
     }
 
-    fn move(ed: *Editor, to: usize, extend: bool) void {
-        ed.moveTo(.{ .at = to }, extend);
+    fn move(ed: *Editor, to: usize, extend: bool) error{OutOfMemory}!void {
+        try ed.moveTo(.{ .at = to }, extend);
     }
 
-    fn moveTo(ed: *Editor, p: Place, extend: bool) void {
+    /// The caret to `p`, moved over a fold it would land in: on past it
+    /// when going forward, else to its header's end (where it is when
+    /// the fold runs to the text's end).
+    fn moveTo(ed: *Editor, p: Place, extend: bool) error{OutOfMemory}!void {
+        var to = p;
+        if (ed.opts.folds.len > 0) if ((try ed.lines()).foldAt(p.at)) |fs| {
+            to = .{ .at = if (p.at > ed.st.caret) fs.resume_at orelse fs.at else fs.at };
+        };
+        ed.place(to, extend);
+    }
+
+    /// The caret to `p`, folds or not.
+    fn place(ed: *Editor, p: Place, extend: bool) void {
         ed.st.caret = p.at;
         ed.st.upstream = p.up;
         if (!extend) ed.st.anchor = p.at;
@@ -677,7 +897,7 @@ const Editor = struct {
         const k: isize = @as(isize, @intCast(c.k)) + by;
         const last: isize = @intCast(l.lines.len - 1);
         const to: Place = if (k < 0) .{ .at = 0 } else if (k > last) .{ .at = t.len } else l.onLine(t, @intCast(k), goal);
-        ed.moveTo(to, extend);
+        try ed.moveTo(to, extend);
         ed.st.goal_x = goal;
     }
 
@@ -694,13 +914,13 @@ const Editor = struct {
             .left, .right => {
                 const left = k.key == .left;
                 if (has_sel and !m.shift) {
-                    ed.move(if (left) @min(st.caret, st.anchor) else @max(st.caret, st.anchor), false);
+                    try ed.move(if (left) @min(st.caret, st.anchor) else @max(st.caret, st.anchor), false);
                 } else {
                     const to = if (left)
                         (if (m.ctrl) edit.wordLeft(t, st.caret) else edit.prevCluster(t, st.caret))
                     else
                         (if (m.ctrl) edit.wordRight(t, st.caret) else edit.nextCluster(t, st.caret));
-                    ed.move(to, m.shift);
+                    try ed.move(to, m.shift);
                 }
             },
             .up, .down, .page_up, .page_down => {
@@ -721,7 +941,7 @@ const Editor = struct {
                     const line = l.lineOf(.{ .at = st.caret, .up = st.upstream });
                     break :blk if (k.key == .home) .{ .at = l.lines[line].start } else l.lastOf(t, line);
                 };
-                ed.moveTo(to, m.shift);
+                try ed.moveTo(to, m.shift);
             },
             .backspace, .delete => if (editable) {
                 const before: edit.TextHistory.Caret = .{ .caret = st.caret, .anchor = st.anchor };
@@ -731,6 +951,12 @@ const Editor = struct {
                         (if (m.ctrl) edit.wordLeft(t, st.caret) else edit.prevCluster(t, st.caret))
                     else
                         (if (m.ctrl) edit.wordRight(t, st.caret) else edit.nextCluster(t, st.caret));
+                    // Into a fold: open it rather than delete unseen text.
+                    if (ed.opts.folds.len > 0) if ((try ed.lines()).foldIn(@min(st.caret, st.anchor), @max(st.caret, st.anchor))) |fs| {
+                        st.anchor = st.caret;
+                        try ed.askUnfold(fs.k);
+                        return;
+                    };
                 }
                 if (try ed.replaceFrom("", before)) ed.result.changed = true;
             },
@@ -739,9 +965,15 @@ const Editor = struct {
             } else if (editable and try ed.insert("\n")) {
                 ed.result.changed = true;
             },
+            // Everything, folded lines too, without opening them.
             .a => if (m.ctrl) {
-                ed.move(0, false);
-                ed.move(t.len, true);
+                ed.place(.{ .at = 0 }, false);
+                ed.place(.{ .at = t.len }, true);
+            },
+            // Asked of the caller, who owns the folds.
+            .bracket_left, .bracket_right => if (m.ctrl and m.shift) {
+                const l = try ed.lines();
+                try ed.toggles.append(ed.f.arena, .{ .line = l.lines[l.lineOf(.{ .at = st.caret, .up = st.upstream })].para, .fold = k.key == .bracket_left });
             },
             .c => if (m.ctrl and has_sel) {
                 _ = try ed.f.copy(ed.selected());
@@ -828,7 +1060,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const caret_at = st.caret + if (pre.len == 0) 0 else @as(usize, st.preedit.cursor orelse st.preedit.len);
     const l0 = try ed.lines();
     const flats = if (pre.len == 0) ed.flats else try shifted(f.arena, ed.flats, st.caret, pre.len);
-    const l = if (pre.len == 0) l0 else try layout(f, shown, inner.w, flats);
+    const l = if (pre.len == 0) l0 else try layout(f, shown, inner.w, flats, ed.opts.folds);
 
     // Scroll: the wheel and the bar, then the caret back in view if it
     // moved.
@@ -890,6 +1122,17 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
             const color = fl.underline.color orelse fl.color orelse base;
             try drawUnderline(f, fl.underline.kind, ox + ln.x + sp.x0, ox + ln.x + sp.x1, top + l.baseline, top + l.line_h, under, color);
         };
+        // A folded header's placeholder: a pill holding an ellipsis.
+        if (ln.fold != null) {
+            var pill = l.pillOf(f, ln);
+            pill.x += ox;
+            pill.y += oy;
+            try f.add(.{ .rect = .{ .rect = pill, .color = c.control, .radius = .all(pill.h / 2) } });
+            try icon.icon(f, pill, lucide.ellipsis, .{ .size = pill.h / f.scale, .color = c.text_muted });
+            if (i.hovered) if (f.pointer) |pt| if (pt.x >= pill.x and pt.x < pill.x + pill.w and pt.y >= pill.y and pt.y < pill.y + pill.h) {
+                f.cursor = .pointer;
+            };
+        }
     }
     if (shown.len == 0) {
         try label.draw(f, .{ .x = ox, .y = oy, .w = inner.w, .h = l.line_h }, ed.opts.placeholder, .{ .color = c.text_muted });
@@ -916,7 +1159,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
 /// caret's row.
 fn visibleOf(arena: std.mem.Allocator, l: Layout, oy: f32, clip: Rect, pre: struct { at: usize, n: usize }, caret_row: usize) error{OutOfMemory}!Visible {
     var out: std.ArrayList(VisibleLine) = .empty;
-    var v: Visible = .{ .row_h = l.line_h, .baseline = l.baseline, .clip = clip, .count = 0 };
+    var v: Visible = .{ .row_h = l.line_h, .baseline = l.baseline, .clip = clip, .count = l.count, .current = l.lines[caret_row].para };
     const real = struct {
         fn of(x: usize, p: @TypeOf(pre)) usize {
             return if (x <= p.at) x else if (x >= p.at + p.n) x - p.n else p.at;
@@ -925,18 +1168,16 @@ fn visibleOf(arena: std.mem.Allocator, l: Layout, oy: f32, clip: Rect, pre: stru
     var first: usize = 0; // the row starting this line
     for (l.lines, 0..) |ln, k| {
         if (ln.soft) continue;
-        // Rows first..k are line `v.count`.
+        // Rows first..k are line `ln.para`.
         const top = oy + l.lines[first].y;
         const bottom = oy + ln.y + l.line_h;
-        if (caret_row >= first and caret_row <= k) v.current = v.count;
         if (bottom >= clip.y and top <= clip.y + clip.h) try out.append(arena, .{
-            .index = v.count,
+            .index = ln.para,
             .start = real(l.lines[first].start, pre),
             .end = real(ln.end, pre),
             .y = top,
             .rows = k + 1 - first,
         });
-        v.count += 1;
         first = k + 1;
     }
     v.lines = out.items;
@@ -1069,7 +1310,7 @@ const Area = struct {
 
     /// The laid out lines of the text as the area shows it.
     fn lines(a: *Area) !Layout {
-        return layout(&a.f, a.text.items, innerOf(&a.f, box).w, try flatten(a.f.arena, a.text.items, a.opts.spans));
+        return layout(&a.f, a.text.items, innerOf(&a.f, box).w, try flatten(a.f.arena, a.text.items, a.opts.spans), a.opts.folds);
     }
 };
 
@@ -1435,7 +1676,7 @@ test "CRLF ends a paragraph as LF does: no empty line between" {
     try t.init();
     defer t.deinit();
     var f = try t.frame(400, 300, 1);
-    const l = try layout(&f, "A\r\nB", 1000, &.{});
+    const l = try layout(&f, "A\r\nB", 1000, &.{}, &.{});
     try testing.expectEqual(2, l.lines.len);
     try testing.expectEqual(1, l.lines[0].end);
     try testing.expectEqual(3, l.lines[1].start);
@@ -1545,6 +1786,28 @@ test "flattening spans out of memory anywhere fails cleanly" {
             gpa.free(try flatten(gpa, "abcdefghijklmnopqrst", &spans));
         }
     }.run, .{});
+}
+
+test "folds: past the text cut or dropped, reversed and empty dropped, an outer fold hides those inside and overlapping it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const got = try resolveFolds(arena.allocator(), &.{
+        .{ .line = 20, .end = 25 }, // past the text (10 lines)
+        .{ .line = 6, .end = 40 }, // cut to line 9
+        .{ .line = 4, .end = 4 }, // empty
+        .{ .line = 3, .end = 1 }, // reversed
+        .{ .line = 1, .end = 5 }, // outer
+        .{ .line = 2, .end = 3 }, // inside it
+        .{ .line = 4, .end = 7 }, // overlapping it: its header hidden
+        .{ .line = 1, .end = 2 }, // the same header, inside it
+    }, 10);
+    try testing.expectEqualSlices(Hidden, &.{
+        .{ .k = 4, .line = 1, .end = 5 },
+        .{ .k = 1, .line = 6, .end = 9 },
+    }, got);
+    try testing.expectEqual(0, (try resolveFolds(arena.allocator(), &.{.{ .line = 0, .end = 5 }}, 1)).len);
+    // The same fold twice: once.
+    try testing.expectEqualSlices(Hidden, &.{.{ .k = 0, .line = 0, .end = 2 }}, try resolveFolds(arena.allocator(), &.{ .{ .line = 0, .end = 2 }, .{ .line = 0, .end = 2 } }, 3));
 }
 
 /// The colors of the glyph commands drawn, in order.
@@ -1859,4 +2122,294 @@ test "Options.select selects a range before the frame's input and scrolls it int
     a.opts.select = .{ .anchor = 9999, .caret = 0 };
     try a.frame();
     try testing.expectEqual(a.text.items.len, a.st().anchor);
+}
+
+/// "a {" (0..3), "  b" (4..7), "}" (8..9), "c" (10..11): lines 1 and 2
+/// folded under line 0.
+const folded_text = "a {\n  b\n}\nc";
+const fold_a: []const Fold = &.{.{ .line = 0, .end = 2 }};
+
+/// The rects drawn in `color` whose top is in `y0..y1`.
+fn rectsIn(f: *const Ui.Frame, color: Color, y0: f32, y1: f32) ![]const Rect {
+    var out: std.ArrayList(Rect) = .empty;
+    for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, color) and c.rect.rect.y >= y0 and c.rect.rect.y < y1) try out.append(f.arena, c.rect.rect);
+    return out.items;
+}
+
+test "folded lines take no height and aren't shaped; the visible lines skip them" {
+    var plain: Area = undefined;
+    var a: Area = undefined;
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    for (0..40) |k| try long.print(testing.allocator, "line {d}\n", .{k});
+    try plain.init(long.items);
+    defer plain.deinit();
+    a = .{};
+    try a.t.init();
+    a.opts.folds = &.{.{ .line = 2, .end = 8 }};
+    try a.text.appendSlice(testing.allocator, long.items);
+    try a.frame();
+    defer a.deinit();
+    // Six paragraphs fewer shaped.
+    try testing.expectEqual(plain.t.ui.runs.misses - 6, a.t.ui.runs.misses);
+    const v = a.last.visible;
+    try testing.expectEqual(41, v.count);
+    const want = [_]usize{ 0, 1, 2, 9, 10 };
+    for (want, 0..) |index, k| {
+        try testing.expectEqual(index, v.lines[k].index);
+        try testing.expectEqual(v.lines[0].y + v.row_h * @as(f32, @floatFromInt(k)), v.lines[k].y);
+    }
+    try testing.expectEqualStrings("line 9", a.text.items[v.lines[3].start..v.lines[3].end]);
+}
+
+test "a placeholder sits after the folded header's text, on its row" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.opts.folds = fold_a;
+    try a.frame();
+    const v = a.last.visible;
+    try testing.expectEqual(2, v.lines.len);
+    try testing.expectEqual(3, v.lines[1].index);
+    const c = a.f.theme.colors;
+    const pills = try rectsIn(&a.f, c.control, v.lines[0].y, v.lines[0].y + v.row_h);
+    try testing.expectEqual(1, pills.len);
+    // After "a {": right of every glyph of the header.
+    for (a.f.list.commands.items) |cmd| if (cmd == .glyph and cmd.glyph.y < v.lines[0].y + v.row_h) {
+        try testing.expect(cmd.glyph.x < pills[0].x);
+    };
+    try testing.expect(pills[0].y + pills[0].h <= v.lines[0].y + v.row_h);
+    // None once open.
+    a.opts.folds = &.{};
+    try a.frame();
+    try testing.expectEqual(0, (try rectsIn(&a.f, c.control, v.lines[0].y, v.lines[0].y + v.row_h)).len);
+}
+
+test "the caret moves over a fold: Right at the header's end past it, Left back, Up and Down over it" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.opts.folds = fold_a;
+    a.place(3);
+    try a.key(.right);
+    try testing.expectEqual(10, a.caret());
+    try a.key(.left);
+    try testing.expectEqual(3, a.caret());
+    a.place(1);
+    try a.key(.down);
+    try testing.expectEqual(11, a.caret()); // "c", column 1
+    try a.key(.up);
+    try testing.expectEqual(1, a.caret());
+    // Word moves too.
+    a.place(3);
+    try a.keyWith(.right, .{ .ctrl = true });
+    try testing.expect(a.caret() >= 10);
+    a.place(10);
+    try a.keyWith(.left, .{ .ctrl = true });
+    try testing.expect(a.caret() <= 3);
+    try testing.expectEqual(0, a.last.unfold.len);
+}
+
+test "a fold to the text's end: Down on the line before it goes to the header, Down again and Ctrl+End stay at the header's end" {
+    var a: Area = undefined;
+    try a.init("x\na {\n  b\n}");
+    defer a.deinit();
+    a.opts.folds = &.{.{ .line = 1, .end = 3 }};
+    try a.frame();
+    try a.key(.down);
+    try testing.expectEqual(2, a.caret());
+    try a.key(.down);
+    try testing.expectEqual(5, a.caret());
+    try a.keyWith(.end, .{ .ctrl = true });
+    try testing.expectEqual(5, a.caret());
+    try a.key(.right);
+    try testing.expectEqual(5, a.caret());
+    try testing.expectEqual(0, a.last.unfold.len);
+    // Ctrl+A selects all of it, hidden lines too, without opening it.
+    try a.keyWith(.a, .{ .ctrl = true });
+    try a.keyWith(.c, .{ .ctrl = true });
+    try testing.expectEqualStrings("x\na {\n  b\n}", a.clip.text.items);
+    try testing.expectEqual(0, a.last.unfold.len);
+}
+
+test "a selection across a fold takes its hidden lines: copying copies them" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.opts.folds = fold_a;
+    a.place(3);
+    try a.keyWith(.right, .{ .shift = true });
+    try testing.expectEqual(3, a.st().anchor);
+    try testing.expectEqual(10, a.caret());
+    try a.keyWith(.c, .{ .ctrl = true });
+    try testing.expectEqualStrings("\n  b\n}\n", a.clip.text.items);
+    a.place(0);
+    try a.keyWith(.down, .{ .shift = true });
+    try a.keyWith(.c, .{ .ctrl = true });
+    try testing.expectEqualStrings("a {\n  b\n}\n", a.clip.text.items);
+}
+
+test "the caret put inside a fold by code asks for it open, and is kept there" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.opts.folds = &.{ .{ .line = 9, .end = 12 }, .{ .line = 0, .end = 2 } };
+    // A find match: "b", inside.
+    a.opts.select = .{ .anchor = 6, .caret = 7 };
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqualSlices(usize, &.{1}, a.last.unfold);
+    try testing.expectEqual(7, a.caret());
+    // Not again by itself the next frame unless still inside.
+    try a.frame();
+    try testing.expectEqualSlices(usize, &.{1}, a.last.unfold);
+    a.opts.folds = &.{};
+    try a.frame();
+    try testing.expectEqual(0, a.last.unfold.len);
+}
+
+test "an undo that puts the caret inside a fold asks for it open" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.place(6);
+    try a.typed("X");
+    a.opts.folds = fold_a;
+    a.place(0);
+    try a.frame();
+    try testing.expectEqual(0, a.last.unfold.len);
+    try a.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings(folded_text, a.text.items);
+    try testing.expectEqualSlices(usize, &.{0}, a.last.unfold);
+}
+
+test "a click on the placeholder asks for the fold open; Ctrl+Shift+[ and ] ask to fold and unfold at the caret's line" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.opts.folds = fold_a;
+    try a.frame();
+    const v = a.last.visible;
+    const pill = (try rectsIn(&a.f, a.f.theme.colors.control, v.lines[0].y, v.lines[0].y + v.row_h))[0];
+    // A click and a key in one frame: both told, in their lists.
+    t_ui.click(&a.t.ui, pill.x + pill.w / 2, pill.y + pill.h / 2);
+    t_ui.keyWith(&a.t.ui, .bracket_right, .{ .ctrl = true, .shift = true });
+    try a.frame();
+    try testing.expectEqualSlices(usize, &.{0}, a.last.unfold);
+    try testing.expectEqualSlices(FoldToggle, &.{.{ .line = 0, .fold = false }}, a.last.fold_toggles);
+    try testing.expectEqual(3, a.caret()); // the header's end
+    a.opts.folds = &.{};
+    a.place(5);
+    try a.keyWith(.bracket_left, .{ .ctrl = true, .shift = true });
+    try testing.expectEqualSlices(FoldToggle, &.{.{ .line = 1, .fold = true }}, a.last.fold_toggles);
+    try testing.expectEqualStrings(folded_text, a.text.items);
+    try a.frame();
+    try testing.expectEqual(0, a.last.fold_toggles.len);
+}
+
+test "Backspace and Delete reaching into a fold delete nothing and ask for it open" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.opts.folds = fold_a;
+    a.place(10);
+    try a.key(.backspace);
+    try testing.expectEqualStrings(folded_text, a.text.items);
+    try testing.expectEqualSlices(usize, &.{0}, a.last.unfold);
+    a.place(3);
+    try a.key(.delete);
+    try testing.expectEqualStrings(folded_text, a.text.items);
+    try testing.expectEqualSlices(usize, &.{0}, a.last.unfold);
+    // A selection over it is deleted whole, as selected.
+    a.st().anchor = 3;
+    a.st().caret = 10;
+    try a.key(.delete);
+    try testing.expectEqualStrings("a {c", a.text.items);
+}
+
+test "typing at a folded header's end: text stays on the header; Enter puts the caret in the lines the stale fold hides, so it asks for it open" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.opts.folds = fold_a;
+    a.place(3);
+    try a.typed("x");
+    try testing.expectEqualStrings("a {x\n  b\n}\nc", a.text.items);
+    try testing.expectEqual(0, a.last.unfold.len);
+    try testing.expectEqual(3, a.last.visible.lines[1].index);
+    // The caller didn't move its fold: line 1 is now the new empty one.
+    try a.key(.enter);
+    try testing.expectEqualSlices(usize, &.{0}, a.last.unfold);
+}
+
+test "spans in folded lines aren't drawn; opening the fold draws them and damages from the header down" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.opts.spans = &.{.{ .start = 6, .end = 7, .color = red }};
+    a.opts.folds = fold_a;
+    try a.frame();
+    for (try glyphColors(&a.f)) |col| try testing.expect(!std.meta.eql(col, red));
+    const header = a.last.visible.lines[0];
+    const row_h = a.last.visible.row_h;
+    a.f = try a.t.frame(300, 200, 1);
+    a.opts.history = &a.history;
+    _ = try textArea(&a.f, here, box, testing.allocator, &a.text, a.opts);
+    const prev = try testing.allocator.dupe(@import("../render/DrawList.zig").Command, a.f.list.commands.items);
+    defer testing.allocator.free(prev);
+    try a.f.end();
+    a.opts.folds = &.{};
+    try a.frame();
+    try testing.expectEqual(1, countGlyphs(&a.f, red));
+    try testing.expectEqual(4, a.last.visible.lines.len);
+    const damage = @import("../render/damage.zig");
+    const b = damage.diff(prev, a.f.list.commands.items, .{ .x0 = 0, .y0 = 0, .x1 = 300, .y1 = 200 }, a.t.ui.glyphs.fonts.items).?.bounds().?;
+    try testing.expect(@as(f32, @floatFromInt(b.y0)) >= header.y - 1);
+    try testing.expect(@as(f32, @floatFromInt(b.y0)) < header.y + row_h);
+    try testing.expect(@as(f32, @floatFromInt(b.y1)) >= header.y + 3 * row_h);
+}
+
+fn countGlyphs(f: *const Ui.Frame, color: Color) usize {
+    var n: usize = 0;
+    for (f.list.commands.items) |c| n += @intFromBool(c == .glyph and std.meta.eql(c.glyph.color, color));
+    return n;
+}
+
+test "screen readers get the whole text, folded lines too, and the caret as it is" {
+    var a: Area = undefined;
+    try a.init(folded_text);
+    defer a.deinit();
+    a.opts.folds = fold_a;
+    a.place(10);
+    try a.frame();
+    var node: ?@import("../core/semantics.zig").Node = null;
+    for (a.f.semantics.nodes.items) |n| if (n.role == .text_input) {
+        node = n;
+    };
+    try testing.expectEqualStrings(folded_text, node.?.value);
+    try testing.expectEqual(10, node.?.caret.?.at);
+}
+
+test "out of memory anywhere in frames with folds comes back as an error, leaking nothing" {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const sans = try Font.parse(@import("../font/bundled.zig").sans);
+            var faces = [_]Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+            ui.faces = &faces;
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(gpa);
+            try text.appendSlice(gpa, folded_text);
+            const folds = [_]Fold{ .{ .line = 0, .end = 2 }, .{ .line = 1, .end = 9 } };
+            for (0..4) |k| {
+                if (k == 1) t_ui.click(&ui, 20, 15);
+                if (k == 2) t_ui.key(&ui, .right);
+                if (k == 3) t_ui.key(&ui, .backspace);
+                var f = try ui.begin(300, 200, 1);
+                _ = try textArea(&f, here, box, gpa, &text, .{ .folds = &folds, .select = if (k == 0) .{ .anchor = 5, .caret = 5 } else null });
+                try f.end();
+            }
+        }
+    }.run, .{});
 }

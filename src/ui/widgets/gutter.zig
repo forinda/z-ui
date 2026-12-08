@@ -29,6 +29,14 @@
 //! changed; a deleted one is a wedge at the line's top, where lines were
 //! taken out).
 //!
+//! Folds (`Options.folds`): a column of chevrons right of the numbers,
+//! one per foldable line the caller marks (`Mark.fold`): right while
+//! folded, down while open (Lucide's, as VS Code draws them); labelled,
+//! they are expandable buttons, expanded while open, whose clicks,
+//! Space and Enter the caller turns into its folds for the text area
+//! (`text_area.Options.folds`). Folded lines aren't in the area's
+//! visible lines, so their numbers are skipped.
+//!
 //! Clicks: on a number, the margin or a marker each come back as a
 //! `Click` (`line`, `on`), in the order the frame's events made them; one
 //! click a frame (#534), plus Space or Enter on a focused marker. What a
@@ -64,6 +72,7 @@ const measure = @import("../text/measure.zig");
 const Face = measure.Face;
 const text_run = @import("../text/run.zig");
 const icons = @import("../icons/icons.zig");
+const lucide = @import("../icons/lucide.zig");
 const text_area = @import("text_area.zig");
 const common = @import("common.zig");
 const icon = @import("icon.zig");
@@ -82,7 +91,9 @@ pub const Options = struct {
     markers: []const Marker = &.{},
     /// A column for icon markers, left of the numbers.
     icons: bool = true,
-    /// A column for change bars, right of the numbers.
+    /// A column for fold markers (`Mark.fold`), right of the numbers.
+    folds: bool = false,
+    /// A column for change bars, right of the numbers (and the folds).
     bars: bool = true,
 };
 
@@ -106,6 +117,12 @@ pub const Mark = union(enum) {
     icon: icons.Icon,
     /// A change bar in the bar column.
     bar: Change,
+    /// A foldable line's chevron in the fold column (`Options.folds`):
+    /// true while folded (pointing right), false while open (down). The
+    /// caller adds one per line that can fold and, given a `label`
+    /// ("Fold lines 3 to 9"), hears its clicks (`Part.marker`), Space and
+    /// Enter: it toggles its fold (`text_area.Options.folds`).
+    fold: bool,
 };
 
 /// How a line differs from the saved text.
@@ -149,6 +166,8 @@ const Columns = struct {
     icon_w: f32,
     num_x: f32,
     num_w: f32,
+    fold_x: f32,
+    fold_w: f32,
     bar_x: f32,
     bar_w: f32,
     width: f32,
@@ -171,10 +190,12 @@ fn columns(f: *const Ui.Frame, count: usize, opts: Options) Columns {
     var digits: f32 = 1;
     var n = @max(count, 1);
     while (n >= 10) : (n /= 10) digits += 1;
-    var c: Columns = .{ .icon_x = pad, .icon_w = 0, .num_x = 0, .num_w = @ceil(digits * digit_w), .bar_x = 0, .bar_w = 0, .width = 0 };
+    var c: Columns = .{ .icon_x = pad, .icon_w = 0, .num_x = 0, .num_w = @ceil(digits * digit_w), .fold_x = 0, .fold_w = 0, .bar_x = 0, .bar_w = 0, .width = 0 };
     if (opts.icons) c.icon_w = @ceil(size) + pad;
     c.num_x = c.icon_x + c.icon_w;
-    c.bar_x = c.num_x + c.num_w + pad;
+    c.fold_x = c.num_x + c.num_w + pad;
+    if (opts.folds) c.fold_w = @ceil(size);
+    c.bar_x = c.fold_x + c.fold_w;
     if (opts.bars) c.bar_w = @max(1, @round(3 * s));
     c.width = c.bar_x + c.bar_w + pad;
     return c;
@@ -211,7 +232,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (i.hovered or i.active) f.cursor = .pointer;
         if (i.clicked) {
             const x = i.pressed_at.x - rect.x;
-            const on: Part = if (x >= cols.num_x and x < cols.bar_x) .number else .margin;
+            const on: Part = if (x >= cols.num_x and x < cols.fold_x) .number else .margin;
             try clicks.append(f.arena, .{ .at = releaseAt(f), .click = .{ .line = ln.index, .on = on } });
         }
         if (faces.len == 0) continue;
@@ -223,14 +244,18 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 
     // Markers over the bands: the labelled ones are buttons, one Tab
     // stop together.
-    const claimed = try f.arena.alloc(u2, lines.lines.len);
+    const claimed = try f.arena.alloc(u3, lines.lines.len);
     @memset(claimed, 0);
     var group = false;
     for (opts.markers, 0..) |m, k| {
         const at = find(lines.lines, m.line) orelse continue;
         const ln = lines.lines[at];
         const h = lines.row_h * @as(f32, @floatFromInt(ln.rows));
-        const tag: u2 = if (m.mark == .icon) 1 else 2;
+        const tag: u3 = switch (m.mark) {
+            .icon => 1,
+            .bar => 2,
+            .fold => 4,
+        };
         // Where it takes clicks.
         var hot: Rect = undefined;
         switch (m.mark) {
@@ -254,6 +279,10 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
                     hot.h = lines.row_h;
                 } else try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = ln.y, .w = cols.bar_w, .h = h }, .color = color } });
             },
+            .fold => |folded| {
+                hot = .{ .x = rect.x + cols.fold_x, .y = ln.y, .w = cols.fold_w, .h = lines.row_h };
+                try icon.icon(f, hot, if (folded) lucide.chevron_right else lucide.chevron_down, .{ .size = f.theme.text.body * 0.85, .color = m.color orelse c.text_muted });
+            },
         }
         if (m.label.len == 0 or claimed[at] & tag != 0) continue;
         claimed[at] |= tag;
@@ -261,9 +290,10 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             group = true;
             try f.beginFocusGroup(Id.of(gid, @src(), 0), .{ .label = opts.label, .orientation = .vertical, .wrap = false });
         }
-        const id = Id.of(gid, @src(), m.line * 4 + tag);
+        const id = Id.of(gid, @src(), m.line * 8 + tag);
         const i = try f.interact(id, hot, .{ .click = true, .focus = true });
-        try f.describe(.{ .id = id, .role = .button, .label = m.label, .bounds = hot });
+        const folded: ?bool = if (m.mark == .fold) m.mark.fold else null;
+        try f.describe(.{ .id = id, .role = .button, .label = m.label, .bounds = hot, .expandable = folded != null, .expanded = folded == false });
         if (i.hovered or i.active) f.cursor = .pointer;
         if (i.focused) try common.focusRing(f, hot, f.theme.radii.sm * f.scale);
         const click: Click = .{ .line = m.line, .on = .{ .marker = k } };
@@ -320,7 +350,6 @@ fn find(lines: []const text_area.VisibleLine, index: usize) ?usize {
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
 const Font = @import("../font/Font.zig");
-const lucide = @import("../icons/lucide.zig");
 
 const area_box: Rect = .{ .x = 60, .y = 10, .w = 200, .h = 150 };
 const here = struct {
@@ -621,6 +650,101 @@ test "out of memory anywhere in frames of an area with a gutter comes back as an
             }
         }
     }.run, .{});
+}
+
+/// The box around a path's points (moves and lines: Lucide's chevrons),
+/// on screen.
+fn pathBox(pa: @FieldType(@import("../render/DrawList.zig").Command, "path")) Rect {
+    var x0: f32 = std.math.inf(f32);
+    var y0: f32 = std.math.inf(f32);
+    var x1: f32 = -std.math.inf(f32);
+    var y1: f32 = -std.math.inf(f32);
+    for (pa.segments) |sg| switch (sg) {
+        .move, .line => |raw| {
+            const pt = pa.transform.apply(raw);
+            x0 = @min(x0, pt.x);
+            y0 = @min(y0, pt.y);
+            x1 = @max(x1, pt.x);
+            y1 = @max(y1, pt.y);
+        },
+        else => {},
+    };
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+const two_blocks = "fn a() {\n  x\n}\nfn b() {\n  y\n}";
+const fold_markers = [_]Marker{
+    .{ .line = 0, .mark = .{ .fold = true }, .label = "Unfold lines 2 to 2" },
+    .{ .line = 3, .mark = .{ .fold = false }, .label = "Fold lines 5 to 5" },
+};
+
+test "fold markers: a chevron in the fold column, right while folded and down while open; buttons, expandable; a click is the marker's" {
+    var p: Pair = undefined;
+    try p.init(two_blocks);
+    defer p.deinit();
+    p.area.folds = &.{.{ .line = 0, .end = 1 }};
+    p.opts.folds = true;
+    p.opts.markers = &fold_markers;
+    try p.frame();
+    try testing.expect(gutterWidth(&p.f, 6, .{ .folds = true }) > gutterWidth(&p.f, 6, .{}));
+    const r = p.rect();
+    const cols = columns(&p.f, p.shown.count, p.opts);
+    // Line 1 hidden: the gutter numbers 1, 3, 4...
+    try testing.expectEqual(2, p.shown.lines[1].index);
+    var boxes: std.ArrayList(Rect) = .empty;
+    for (p.f.list.commands.items) |c| if (c == .path) {
+        const b = pathBox(c.path);
+        if (b.x >= r.x + cols.fold_x and b.x + b.w <= r.x + cols.fold_x + cols.fold_w) try boxes.append(p.f.arena, b);
+    };
+    try testing.expectEqual(2, boxes.items.len);
+    try testing.expect(boxes.items[0].h > boxes.items[0].w); // >
+    try testing.expect(boxes.items[1].w > boxes.items[1].h); // v
+    try testing.expect(@abs(boxes.items[0].y + boxes.items[0].h / 2 - (p.yOf(0) + p.shown.row_h / 2)) < 2);
+    var seen: usize = 0;
+    for (p.f.semantics.nodes.items) |n| if (n.role == .button) {
+        if (std.mem.eql(u8, n.label, fold_markers[0].label)) {
+            try testing.expect(n.state.expandable and !n.state.expanded);
+            seen += 1;
+        }
+        if (std.mem.eql(u8, n.label, fold_markers[1].label)) {
+            try testing.expect(n.state.expandable and n.state.expanded);
+            seen += 1;
+        }
+    };
+    try testing.expectEqual(2, seen);
+    t_ui.click(&p.t.ui, r.x + cols.fold_x + cols.fold_w / 2, p.yOf(3) + 2);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 3, .on = .{ .marker = 1 } }}, p.last.clicks);
+    // The fold column without a marker is margin, not the number.
+    t_ui.click(&p.t.ui, r.x + cols.fold_x + 1, p.yOf(2) + 2);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 2, .on = .margin }}, p.last.clicks);
+}
+
+test "golden: folded code with its placeholder and the gutter's fold markers; dark, light and high contrast" {
+    const golden = @import("../render/golden.zig");
+    const Theme = @import("../core/theme.zig").Theme;
+    const names = .{ "gutter_folds_dark", "gutter_folds_light", "gutter_folds_high_contrast_dark", "gutter_folds_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        var p: Pair = undefined;
+        try p.init("fn area(w: f32) f32 {\n    return w * w;\n}\n\nfn twice(x: f32) f32 {\n    const y = x;\n    return y + y;\n}");
+        defer p.deinit();
+        p.t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        p.t.ui.high_contrast = k >= 2;
+        p.area.folds = &.{.{ .line = 4, .end = 6 }};
+        p.opts.folds = true;
+        p.opts.markers = &.{
+            .{ .line = 0, .mark = .{ .fold = false }, .label = "Fold lines 2 to 2" },
+            .{ .line = 4, .mark = .{ .fold = true }, .label = "Unfold lines 6 to 7" },
+        };
+        try p.frame();
+        p.f = try p.t.frame(300, 200, 1);
+        p.shown = (try text_area.textArea(&p.f, here, area_box, testing.allocator, &p.text, p.area)).visible;
+        _ = try gutter(&p.f, gutter_here, p.rect(), p.shown, p.opts);
+        const b = try p.t.render(&p.f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
 }
 
 test "golden: numbers, a wrapped line, a breakpoint and change bars; dark, light and high contrast" {
