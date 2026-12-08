@@ -7,7 +7,7 @@
 //! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
-//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans and a gutter (line numbers, a breakpoint, change bars), a
+//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans, a gutter (line numbers, a breakpoint, change bars) and a find bar (Ctrl+F, Ctrl+H), a
 //! sortable table, preference rows (a switch row, a combo row, an expander row), an about dialog, an info bar (change a setting), and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
@@ -58,6 +58,10 @@ const App = struct {
     breakpoint: ?usize = 2,
     /// A line number clicked: the line to select in the next build.
     select_line: ?usize = null,
+    /// The Code tab's find bar (Ctrl+F; Ctrl+H with the replace row) and
+    /// the match it's at.
+    find_bar: zui.widgets.Find = .{},
+    match: usize = 0,
     /// The Files tab: which folders are open, which entry of `files` is
     /// selected (an entry, not a row: rows move as folders open and close).
     open: [files.len]bool = .{ true, true, false, false, false, false, false },
@@ -82,6 +86,7 @@ const App = struct {
     pub fn deinit(app: *App) void {
         app.notes.deinit(app.gpa);
         app.code.deinit(app.gpa);
+        app.find_bar.deinit(app.gpa);
         if (app.history) |*h| h.deinit();
         if (app.order) |o| app.gpa.free(o);
     }
@@ -307,39 +312,86 @@ const code_text =
 ;
 
 /// The Code tab: a read-only text area drawing spans an app gives each
-/// frame: colors from the theme's syntax styles, a search hit's
-/// background, a diagnostic's wavy underline. Returns what the status
-/// bar says.
+/// frame: colors from the theme's syntax styles, a diagnostic's wavy
+/// underline, and a find bar's matches (Ctrl+F; Ctrl+H to replace).
+/// Returns what the status bar says.
 fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
+    const w = zui.widgets;
     if (app.code.items.len == 0) try app.code.appendSlice(app.gpa, code_text);
-    const syn = f.theme.syntax;
-    const Tok = struct {
-        fn of(word: []const u8, style: zui.Theme.TokenStyle) zui.widgets.TextAreaSpan {
-            const at = std.mem.indexOf(u8, code_text, word).?;
-            return .{ .start = at, .end = at + word.len, .color = style.color, .bold = style.bold, .italic = style.italic };
+    // A find bar over the text: the search is the app's, a plain
+    // substring here (case and whole word honoured).
+    const fb = &app.find_bar;
+    var hits = try findAll(f.arena, app.code.items, fb);
+    const problem = if (fb.regex) "Regex isn't supported in this example" else "";
+    app.match = @min(app.match, hits.len -| 1);
+    const count: w.FindCount = .{ .current = if (hits.len > 0) app.match else null, .total = hits.len };
+    const bar = try w.findBar(f, @src(), body, app.gpa, fb, .{ .count = count, .problem = problem });
+    // What the bar asked, in order: search again, step, replace.
+    var go = false;
+    for (bar.changes) |c| switch (c) {
+        .query, .options => {
+            hits = try findAll(f.arena, app.code.items, fb);
+            app.match = 0;
+            go = true;
+        },
+        .next, .previous => if (hits.len > 0) {
+            app.match = if (c == .next) (app.match + 1) % hits.len else (app.match + hits.len - 1) % hits.len;
+            go = true;
+        },
+        .replace => if (app.match < hits.len) {
+            try app.code.replaceRange(app.gpa, hits[app.match], fb.query.items.len, fb.replacement.items);
+            hits = try findAll(f.arena, app.code.items, fb);
+            go = true;
+        },
+        .replace_all => {
+            var k = hits.len;
+            while (k > 0) {
+                k -= 1;
+                try app.code.replaceRange(app.gpa, hits[k], fb.query.items.len, fb.replacement.items);
+            }
+            hits = &.{};
+        },
+        .closed => {},
+    };
+    // F3 and Ctrl+G outside the bar step too (in it, the bar takes them);
+    // Ctrl+F opens it, Ctrl+H with the replace row. Keys read straight
+    // from the frame: the toolbar's `action.dispatch` already ran.
+    for (f.events) |e| if (e == .key and e.key.pressed) {
+        const m = e.key.mods;
+        switch (e.key.key) {
+            .f => if (m.ctrl and !m.shift and !m.alt) fb.show(false),
+            .h => if (m.ctrl and !m.shift and !m.alt) fb.show(true),
+            .f3, .g => if (fb.revealed and !bar.focused and hits.len > 0 and (e.key.key == .f3) != m.ctrl) {
+                app.match = if (m.shift) (app.match + hits.len - 1) % hits.len else (app.match + 1) % hits.len;
+                go = true;
+            },
+            else => {},
         }
     };
-    const missing = std.mem.indexOf(u8, code_text, "undefined_name").?;
-    const hit = std.mem.indexOf(u8, code_text, "area(3").?;
-    const spans = [_]zui.widgets.TextAreaSpan{
-        Tok.of("fn", syn.get(.keyword)),
-        Tok.of("area", syn.get(.function)),
-        Tok.of("f32", syn.get(.type)),
-        Tok.of("// width times height", syn.get(.comment)),
-        Tok.of("return", syn.get(.keyword)),
-        Tok.of("const", syn.get(.keyword)),
-        .{ .start = hit + 5, .end = hit + 6, .color = syn.get(.number).color },
-        .{ .start = hit + 8, .end = hit + 9, .color = syn.get(.number).color },
-        // A search for "area(3" (after the colors: its background wins),
-        // and the name that isn't defined.
-        .{ .start = hit, .end = hit + 6, .background = f.theme.colors.accent.fade(0.35) },
-        .{ .start = missing, .end = missing + "undefined_name".len, .underline = .{ .kind = .wavy, .color = f.theme.colors.invalid } },
+    app.match = @min(app.match, hits.len -| 1);
+
+    const syn = f.theme.syntax;
+    const text = app.code.items;
+    var spans: std.ArrayList(w.TextAreaSpan) = .empty;
+    for ([_]struct { []const u8, zui.Theme.Syntax }{
+        .{ "fn", .keyword },     .{ "area", .function }, .{ "f32", .type }, .{ "// width times height", .comment },
+        .{ "return", .keyword }, .{ "const", .keyword }, .{ "3", .number }, .{ "4", .number },
+    }) |tok| if (std.mem.indexOf(u8, text, tok[0])) |at| {
+        const style = syn.get(tok[1]);
+        try spans.append(f.arena, .{ .start = at, .end = at + tok[0].len, .color = style.color, .bold = style.bold, .italic = style.italic });
     };
+    if (std.mem.indexOf(u8, text, "undefined_name")) |at| {
+        try spans.append(f.arena, .{ .start = at, .end = at + "undefined_name".len, .underline = .{ .kind = .wavy, .color = f.theme.colors.invalid } });
+    }
+    // Matches behind the text (after the colors: their backgrounds
+    // win), the current one stronger.
+    for (hits, 0..) |at, k| {
+        try spans.append(f.arena, .{ .start = at, .end = at + fb.query.items.len, .background = f.theme.colors.accent.fade(if (k == app.match) 0.6 else 0.25) });
+    }
     // A gutter left of the text: numbers (a click selects the line), a
     // breakpoint (a click in the margin sets or clears it) and change
     // bars. The text area says which lines it shows; the gutter follows.
-    const w = zui.widgets;
-    const lines = std.mem.count(u8, app.code.items, "\n") + 1;
+    const lines = std.mem.count(u8, text, "\n") + 1;
     var bp_label: [40]u8 = undefined;
     var markers: [3]w.GutterMarker = .{
         .{ .line = 1, .mark = .{ .bar = .changed } },
@@ -353,10 +405,16 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     }
     const gopts: w.GutterOptions = .{ .label = "Breakpoints", .markers = markers[0..n_markers] };
     const gw = w.gutterWidth(f, lines, gopts);
-    const select: ?w.TextAreaSelection = if (app.select_line) |line| lineRange(app.code.items, line) else null;
+    // The current match selected (and scrolled to) when the bar moved;
+    // a line number clicked selects its line.
+    var select: ?w.TextAreaSelection = if (app.select_line) |line| lineRange(text, line) else null;
+    if (go and hits.len > 0) select = .{ .anchor = hits[app.match], .caret = hits[app.match] + fb.query.items.len };
     app.select_line = null;
-    const area = try w.textArea(f, @src(), .{ .x = body.x + gw, .y = body.y, .w = body.w - gw, .h = body.h }, app.gpa, &app.code, .{ .label = "Code", .read_only = true, .spans = &spans, .select = select });
-    const g = try w.gutter(f, @src(), .{ .x = body.x, .y = body.y, .w = gw, .h = body.h }, area.visible, gopts);
+    // Below the bar: it slides in, and the text with it.
+    const top = if (bar.height > 0) bar.height + @round(f.theme.spacing.sm * f.scale) else 0;
+    const rest: Rect = .{ .x = body.x, .y = body.y + top, .w = body.w, .h = @max(0, body.h - top) };
+    const area = try w.textArea(f, @src(), .{ .x = rest.x + gw, .y = rest.y, .w = rest.w - gw, .h = rest.h }, app.gpa, &app.code, .{ .label = "Code", .read_only = true, .spans = spans.items, .select = select });
+    const g = try w.gutter(f, @src(), .{ .x = rest.x, .y = rest.y, .w = gw, .h = rest.h }, area.visible, gopts);
     for (g.clicks) |c| switch (c.on) {
         .number => {
             app.select_line = c.line;
@@ -364,7 +422,31 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
         },
         .margin, .marker => app.breakpoint = if (app.breakpoint == c.line) null else c.line,
     };
-    return if (app.breakpoint != null) "1 match, 1 problem, 1 breakpoint" else "1 match, 1 problem";
+    if (fb.revealed) return std.fmt.allocPrint(f.arena, "{d} matches", .{hits.len});
+    return if (app.breakpoint != null) "1 problem, 1 breakpoint" else "1 problem";
+}
+
+/// Where `fb.query` is in `text`, as a plain substring: the starts of the
+/// matches, in the arena. Case folded to ASCII unless `match_case`; with
+/// `whole_word` only matches not inside a word. None for a regex (this
+/// example has no engine) or an empty query.
+fn findAll(arena: std.mem.Allocator, text: []const u8, fb: *const zui.widgets.Find) ![]usize {
+    const q = fb.query.items;
+    var out: std.ArrayList(usize) = .empty;
+    if (q.len == 0 or fb.regex) return out.items;
+    var from: usize = 0;
+    while (from + q.len <= text.len) {
+        const at = (if (fb.match_case) std.mem.indexOfPos(u8, text, from, q) else std.ascii.findIgnoreCasePos(text, from, q)) orelse break;
+        const word = struct {
+            fn is(c: u8) bool {
+                return std.ascii.isAlphanumeric(c) or c == '_';
+            }
+        }.is;
+        const alone = (at == 0 or !word(text[at - 1])) and (at + q.len == text.len or !word(text[at + q.len]));
+        if (!fb.whole_word or alone) try out.append(arena, at);
+        from = at + q.len;
+    }
+    return out.items;
 }
 
 /// Line `line` of `text` with its newline: what a click on its number
@@ -804,7 +886,7 @@ test "widgets: the Notes tab is a text area; typing and Ctrl+Z" {
     try testing.expectEqualStrings("first\n", app.notes.items);
 }
 
-test "widgets: the Code tab is a read-only text area with colored spans, a search hit and a wavy underline" {
+test "widgets: the Code tab is a read-only text area with colored spans and a wavy underline" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
@@ -838,6 +920,70 @@ test "widgets: the Code tab is a read-only text area with colored spans, a searc
     const second = lineRange(code_text, 1);
     try testing.expectEqual(second.anchor, sel.caret.?.anchor);
     try testing.expectEqual(second.caret, sel.caret.?.at);
+}
+
+test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selected, Enter to the next, regex refused, Replace All, Escape back to the code" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.reduced_motion = true; // the bar shows at once
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .group, "Find") == null);
+    // In the code first: where the focus goes back to.
+    var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w1.close();
+    click(&w1, find(&ui, .text_input, "Code").?.bounds);
+    try ui.run(testing.io, &w1, &app, App.build);
+    // Ctrl+F: the bar, its field focused; typing searches the code.
+    const steps = [_]struct { []const zui.Event, []const u8 }{
+        .{ &.{.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }}, "" },
+        .{ &.{.{ .text = .init("area") }}, "1 of 2" },
+        .{ &.{.{ .key = .{ .key = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "Regex isn't supported in this example" },
+        .{ &.{.{ .key = .{ .key = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "1 of 2" },
+        .{ &.{.{ .key = .{ .key = .enter, .code = 0, .pressed = true } }}, "2 of 2" },
+    };
+    for (steps) |step| {
+        var wk: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer wk.close();
+        for (step[0]) |e| wk.inject(e);
+        try ui.run(testing.io, &wk, &app, App.build);
+        try testing.expectEqualStrings("Find", (find(&ui, .text_input, "Find") orelse return error.NoFindBar).label);
+        try testing.expect(find(&ui, .text_input, "Find").?.state.focused);
+        try testing.expectEqualStrings(step[1], find(&ui, .status, "").?.label);
+    }
+    // The current match is selected in the code: the second "area".
+    const second = std.mem.lastIndexOf(u8, code_text, "area").?;
+    const in_code = find(&ui, .text_input, "Code").?;
+    try testing.expectEqual(second, in_code.caret.?.anchor);
+    try testing.expectEqual(second + 4, in_code.caret.?.at);
+    // Ctrl+H: the replace row; "size" for every "area".
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    w2.inject(.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    try ui.run(testing.io, &w2, &app, App.build);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    click(&w3, (find(&ui, .text_input, "Replace") orelse return error.NoReplace).bounds);
+    w3.inject(.{ .text = .init("size") });
+    w3.inject(.{ .key = .{ .key = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expect(std.mem.indexOf(u8, app.code.items, "area") == null);
+    try testing.expect(std.mem.indexOf(u8, app.code.items, "size(3, 4)") != null);
+    try testing.expectEqualStrings("No results", find(&ui, .status, "").?.label);
+    // Escape: closed, the focus back in the code.
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    w4.inject(.{ .key = .{ .key = .escape, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expect(find(&ui, .group, "Find") == null);
+    try testing.expect(find(&ui, .text_input, "Code").?.state.focused);
 }
 
 test "widgets: the Settings tab is preference rows: a switch row, a combo row, an expander row opening, a row opening About" {
