@@ -6,7 +6,8 @@
 //! key, kept in a text file the user can read and edit.
 //!
 //! The file is `key = value` lines in a subset of TOML (https://toml.io/en/v1.0.0):
-//! bare keys (`A-Z a-z 0-9 _ - .`), `true`/`false`, decimal integers,
+//! bare keys (`A-Z a-z 0-9 _ - .`; dotted, each part nonempty, and a key
+//! never also the table of another: not `a` and `a.b`), `true`/`false`, decimal integers,
 //! floats (`1.5`, `2e3`, `inf`, `nan`), basic strings in double quotes
 //! with TOML's escapes; `#` comments and blank lines. So any TOML reader
 //! reads it, and a person can fix it in a text editor. JSON would need
@@ -74,7 +75,8 @@ pub const LoadError = ParseError || error{
 /// Why a `set*` was refused; the store is unchanged.
 pub const SetError = error{
     /// The key is empty, over `max_key_len` or has a character outside
-    /// `A-Z a-z 0-9 _ - .`.
+    /// `A-Z a-z 0-9 _ - .`, has an empty dotted part (`a..b`), or is
+    /// the table of another key or under one (`a` with `a.b`).
     InvalidKey,
     /// The string is over `max_string_len` bytes or isn't UTF-8.
     InvalidString,
@@ -141,6 +143,7 @@ pub fn parse(s: *Settings, text: []const u8) ParseError!void {
         const key = line[0..i];
         if (key.len == 0) return error.Malformed;
         if (key.len > max_key_len) return error.TooLarge;
+        if (!s.keyFits(key)) return error.Malformed;
         i = skipSpace(line, i);
         if (i == line.len or line[i] != '=') return error.Malformed;
         i = skipSpace(line, i + 1);
@@ -284,10 +287,25 @@ fn set(s: *Settings, key: []const u8, value: Value) SetError!void {
         old.* = value;
         return;
     }
+    if (!s.keyFits(key)) return error.InvalidKey;
     if (s.entries.count() >= max_keys) return error.TooMany;
     const key_copy = try s.gpa.dupe(u8, key);
     errdefer s.gpa.free(key_copy);
     try s.entries.put(s.gpa, key_copy, value);
+}
+
+/// Whether `key` (of key characters) can join the entries as a TOML
+/// dotted key: no empty part (`.`, `a.`, `a..b`), and no key that is a
+/// whole-part prefix of another (`a` and `a.b`: a value and a table).
+// ponytail: a scan of every key, at most `max_keys`; a set of prefixes if
+// that limit grows a lot.
+fn keyFits(s: *const Settings, key: []const u8) bool {
+    if (key[0] == '.' or key[key.len - 1] == '.' or std.mem.indexOf(u8, key, "..") != null) return false;
+    for (s.entries.keys()) |other| {
+        const short, const long = if (other.len < key.len) .{ other, key } else .{ key, other };
+        if (short.len < long.len and std.mem.startsWith(u8, long, short) and long[short.len] == '.') return false;
+    }
+    return true;
 }
 
 fn freeEntry(s: *Settings, key: []const u8, value: Value) void {
@@ -316,7 +334,9 @@ fn scalar(token: []const u8) ParseError!Value {
         for (token) |c| if (!std.ascii.isDigit(c) and std.mem.indexOfScalar(u8, "+-._eE", c) == null)
             return error.Malformed;
     if (std.fmt.parseInt(i64, token, 10)) |n| return .{ .int = n } else |e| switch (e) {
-        error.Overflow => return error.Malformed,
+        // A float such as 1e20 written as `100000000000000000000.0`
+        // overflows before its point: only a plain integer is malformed.
+        error.Overflow => if (std.mem.indexOfAny(u8, token, ".eE") == null) return error.Malformed,
         error.InvalidCharacter => {},
     }
     return .{ .float = std.fmt.parseFloat(f64, token) catch return error.Malformed };
@@ -476,6 +496,35 @@ test "set, write, parse: the same values come back" {
     try testing.expectEqual(null, s.getBool("wrap"));
 }
 
+test "large floats read back as floats" {
+    var s = try emptyStore();
+    defer s.deinit();
+    try s.setFloat("large", 1e20);
+    try s.setFloat("edge", 9223372036854775808.0);
+    const text = try written(&s);
+    defer testing.allocator.free(text);
+    var back = try parsed(text);
+    defer back.deinit();
+    try testing.expectEqual(1e20, back.getFloat("large").?);
+    try testing.expectEqual(9223372036854775808.0, back.getFloat("edge").?);
+}
+
+test "keys that would not be valid TOML are refused" {
+    var s = try emptyStore();
+    defer s.deinit();
+    for ([_][]const u8{ ".", "a.", ".a", "a..b" }) |key|
+        try testing.expectError(error.InvalidKey, s.setInt(key, 1));
+    try s.setInt("a", 1);
+    try testing.expectError(error.InvalidKey, s.setInt("a.b", 1)); // a is a value, not a table
+    try s.setInt("x.y", 1);
+    try s.setInt("x.z", 1); // siblings in one table are fine
+    try testing.expectError(error.InvalidKey, s.setInt("x", 1));
+    try testing.expectError(error.InvalidKey, s.setInt("x.y.z", 1));
+    try testing.expectEqual(3, s.entries.count());
+    try s.setInt("x.y", 2); // replacing is fine
+    try s.setInt("ab.c", 1); // "a" is not a prefix of "ab"
+}
+
 const long_key: [max_key_len + 1]u8 = @splat('k');
 const long_string: [max_string_len + 1]u8 = @splat('s');
 
@@ -515,6 +564,10 @@ test "malformed files are errors" {
         "a = 99999999999999999999",
         "a = [1, 2]",
         "[table]",
+        ". = 1",
+        "a..b = 1",
+        "a = 1\na.b = 2",
+        "a.b = 1\na = 2",
     }) |text| {
         var s = try emptyStore();
         defer s.deinit();
