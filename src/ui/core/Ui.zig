@@ -690,7 +690,8 @@ pub const Frame = struct {
         if (f.input) |in| if (d.id != .none) {
             const i = in.interaction(d.id);
             how.hovered = i.hovered;
-            how.pressed = i.active or d.pressed;
+            // A toggle button's pressed is whether it is on, not held.
+            how.pressed = d.pressed or (i.active and d.role != .toggle_button);
             how.focused = i.focused;
         };
         const i = try f.semantics.add(f.arena, d, how);
@@ -2294,6 +2295,21 @@ test "#426: a toggle button described pressed is pressed, without the pointer" {
     var f = try ui.begin(100, 100, 1);
     try f.describe(.{ .id = widgetId(&f, 0), .role = .toggle_button, .label = "Bold", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .pressed = true });
     try testing.expectEqual(Semantics.State{ .pressed = true }, f.semantics.nodes.items[0].state);
+}
+
+test "a toggle button held down while off is not pressed: its state is its own, not the pointer's" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .click = true });
+    ui.addEvent(.{ .pointer_enter = .{ .x = 15, .y = 15 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 15, .y = 15 } });
+    f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .click = true });
+    try testing.expect(f.interaction(widgetId(&f, 0)).active);
+    try f.describe(.{ .id = widgetId(&f, 0), .role = .toggle_button, .label = "Bold", .bounds = rect });
+    try testing.expectEqual(Semantics.State{ .hovered = true }, f.semantics.nodes.items[0].state);
 }
 
 test "described states and relations reach the node; relate adds one later" {

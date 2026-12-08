@@ -126,7 +126,7 @@ pub const Role = enum {
 pub const State = struct {
     hovered: bool = false,
     /// Held down by the pointer, or a `toggle_button` that is in
-    /// (aria-pressed true).
+    /// (aria-pressed true; for a toggle button only that).
     pressed: bool = false,
     focused: bool = false,
     disabled: bool = false,
@@ -253,8 +253,8 @@ pub const Description = struct {
     has_popup: bool = false,
     busy: bool = false,
     invalid: bool = false,
-    /// A toggle button that is in (aria-pressed); the node is pressed
-    /// while held down whatever this says.
+    /// A toggle button that is in (aria-pressed). Other nodes are
+    /// pressed while held down too; a toggle button only by this.
     pressed: bool = false,
     range: ?Range = null,
     caret: ?Caret = null,
