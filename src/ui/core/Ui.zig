@@ -1075,6 +1075,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const was = ui.system;
             const changed = try d.poll(&ui.system);
             if (changed) ui.followSystem(was);
+            // Another launch handed over: the window comes to the front
+            // with the launcher's token now, drawn or not (a minimized
+            // one gets no frame callback); the app hears it in a frame.
+            if (@hasDecl(@TypeOf(window.*), "activate")) {
+                for (d.activations.items[d.activated..]) |a| if (a.token.len > 0) try window.activate(a.token);
+                d.activated = d.activations.items.len;
+            }
             if (changed or d.opened.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) {
                 dirty = true;
                 built_hidden = false;
@@ -1134,9 +1141,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             var quit = f.close_window;
-            if (actsOn(f.events) or f.value_request != null) {
-                // Input may change what was drawn before the widget that
-                // took it (a theme switch, a dialog's own Close): build
+            if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0) {
+                // Input (or a portal's answer) may change what was drawn
+                // before the widget that took it (a theme switch, a
+                // dialog's own Close): build
                 // again without the events and show that, so a frame
                 // never shows the state before its own input.
                 // ponytail: two builds per input frame; build is cheap
@@ -1150,9 +1158,6 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             if (quit) return;
             if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
-            // Another launch handed over: the window may come to the
-            // front with the launcher's token.
-            if (@hasDecl(@TypeOf(window.*), "activate")) for (f.activations) |a| if (a.token.len > 0) try window.activate(a.token);
             try window.setCursor(f.cursor);
             if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
                 try window.setTitle(t);
@@ -1231,6 +1236,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             var timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            // Calls the bus hasn't taken yet: try again soon.
+            // ponytail: a retry every `retry_ms` while the bus is slow,
+            // not POLLOUT on its fd; watch that if it ever shows.
+            if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (d.wantsWrite()) {
+                timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            };
             // A debug request, a screen reader's call or the desktop's
             // settings wake the loop.
             if (@hasField(@TypeOf(window.*), "watch_fds")) {
@@ -2979,6 +2990,159 @@ test "single instance: the first launch owns the name; a second's files reach th
     var reply = try test_bus.waitMessage(&bus);
     defer reply.deinit(testing.allocator);
     try testing.expectEqual(.method_return, reply.message.header.kind);
+}
+
+/// A desktop on one end of a socket pair, the test's bus on the other,
+/// its AddMatch and ReadAll answered (no settings portal).
+const TestDesktop = struct {
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    bus: Connection,
+
+    fn init(ui: *Ui) !TestDesktop {
+        const linux = std.os.linux;
+        var sp: [2]linux.fd_t = undefined;
+        try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+        ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+        var t: TestDesktop = .{ .bus = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') } };
+        errdefer t.bus.deinit();
+        for (0..2) |_| {
+            var m = try test_bus.waitMessage(&t.bus);
+            defer m.deinit(testing.allocator);
+            try t.bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+        }
+        return t;
+    }
+
+    /// Another launch calls `Open` with a file and `token`.
+    fn open(t: *TestDesktop, token: []const u8) !void {
+        const wire = @import("../platform/dbus/wire.zig");
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &body);
+        try application.writeOpen(&w, &.{"file:///tmp/notes.txt"}, token);
+        _ = try t.bus.call(.{ .path = "/org/example/App", .interface = application.interface, .member = "Open" }, .{ .signature = "asa{sv}", .bytes = body.items });
+    }
+};
+
+test "review of #487: a hidden window comes to the front with another launch's token" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    ui.desktop.?.app_path_len = @intCast(application.objectPath("org.example.App", &ui.desktop.?.app_path_buf).len);
+    const App = struct {
+        t: *TestDesktop,
+        frames: usize = 0,
+        fn build(app: *@This(), _: *Frame) !void {
+            app.frames += 1;
+            if (app.frames == 1) try app.t.open("tok");
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.frame_ms = 1000; // minimized: no frame callback while it runs
+    win.advance(500);
+    var app: App = .{ .t = &t };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqualStrings("tok", win.activationToken() orelse "");
+}
+
+test "review of #487: a token that comes with input reaches the window" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    ui.desktop.?.app_path_len = @intCast(application.objectPath("org.example.App", &ui.desktop.?.app_path_buf).len);
+    const App = struct {
+        t: *TestDesktop,
+        win: *Headless,
+        frames: usize = 0,
+        heard: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.heard += f.activations.len;
+            app.frames += 1;
+            if (app.frames != 1) return;
+            try app.t.open("tok");
+            app.win.inject(.{ .key = .{ .key = .f, .code = 0, .pressed = true } });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(100);
+    var app: App = .{ .t = &t, .win = &win };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(1, app.heard); // once
+    try testing.expectEqualStrings("tok", win.activationToken() orelse "");
+}
+
+test "review of #487: a frame that hears a notification's action shows what it changed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    const App = struct {
+        t: *TestDesktop,
+        frames: usize = 0,
+        white: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            // Drawn before the action below changes it.
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
+            if (f.notification_actions.len > 0) app.white = true;
+            app.frames += 1;
+            if (app.frames != 1) return;
+            const wire = @import("../platform/dbus/wire.zig");
+            try f.notify(.{ .id = "build-done", .title = "zui test", .buttons = &.{.{ .label = "Open", .action = "open" }} });
+            var add = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            add.deinit(testing.allocator);
+            var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            defer call.deinit(testing.allocator);
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.uint32(3);
+            try app.t.bus.reply(call.message, .{ .signature = "u", .bytes = body.items });
+            body.clearRetainingCapacity();
+            w = .init(testing.allocator, &body);
+            try w.uint32(3);
+            try w.string("open");
+            try app.t.bus.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActionInvoked", .{ .signature = "us", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer win.close();
+    win.advance(100);
+    var app: App = .{ .t = &t };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.white);
+    try testing.expectEqual(0xffffffff, win.bitmap().pixels[0]);
+}
+
+test "review of #487: output the bus hasn't taken yet: the loop comes back to send it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    // The bus stops reading: calls wait in the desktop's out buffer.
+    const d = &ui.desktop.?;
+    while (!d.conn.wantsWrite()) _ = try d.call("org.example.Nothing", "Pad", .{});
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    test_waits = 0;
+    try ui.run(std.testing.io, &win, &ui, struct {
+        fn build(_: *Ui, _: *Frame) !void {}
+    }.build);
+    // Not one wait to the end: a try every `retry_ms`.
+    try testing.expect(test_waits >= 1000 / Bridge.retry_ms / 2);
 }
 
 test "single instance without a session bus: an instance of its own, no activations" {
