@@ -218,6 +218,9 @@ fn parseSvg(gpa: Allocator, bytes: []const u8, color: Color, opts: LoadOptions) 
 }
 
 /// What in `doc` media.svg would leave out (a static string), or null.
+/// Checked on the document, not on what media.svg made of it: it drops
+/// some clips without a trace (an objectBoundingBox clip on a group, a
+/// clip past `svg.Options.max_groups`).
 fn unsupported(gpa: Allocator, doc: []const u8) Allocator.Error!?[]const u8 {
     var x = xml.parse(gpa, doc, .{}) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
@@ -225,18 +228,44 @@ fn unsupported(gpa: Allocator, doc: []const u8) Allocator.Error!?[]const u8 {
     };
     defer x.deinit();
     const elements = [_][]const u8{ "mask", "filter", "text", "image", "pattern", "marker", "foreignObject", "switch" };
-    const attrs = [_][]const u8{ "mask", "filter", "marker-start", "marker-mid", "marker-end" };
     const why_elements = [_][]const u8{ "mask isn't supported", "filter isn't supported", "text isn't supported", "image isn't supported", "pattern isn't supported", "marker isn't supported", "foreignObject isn't supported", "switch isn't supported" };
+    const why_props = "clip paths, masks, filters and markers aren't supported";
     for (x.nodes) |n| {
         const local = if (std.mem.lastIndexOfScalar(u8, n.name, ':')) |i| n.name[i + 1 ..] else n.name;
         for (elements, why_elements) |e, why| if (std.mem.eql(u8, local, e)) return why;
+        if (std.mem.eql(u8, local, "style") and usesUnsupported(n.text)) return why_props;
         for (n.attrs) |at| {
-            for (attrs) |e| if (std.mem.eql(u8, at.name, e)) return "masks, filters and markers aren't supported";
-            if (std.mem.eql(u8, at.name, "style")) for (attrs) |e| if (std.mem.indexOf(u8, at.value, e) != null)
-                return "masks, filters and markers aren't supported";
+            if (unsupportedProperty(at.name, at.value)) return why_props;
+            if (std.mem.eql(u8, at.name, "style") and usesUnsupported(at.value)) return why_props;
         }
     }
     return null;
+}
+
+/// Whether property `name` set to `value` is one media.svg leaves out
+/// (`none` is the same as leaving it out).
+fn unsupportedProperty(name: []const u8, value: []const u8) bool {
+    const props = [_][]const u8{ "clip-path", "mask", "filter", "marker", "marker-start", "marker-mid", "marker-end" };
+    for (props) |p| if (std.mem.eql(u8, name, p))
+        return !std.mem.eql(u8, std.mem.trim(u8, value, " \t\r\n"), "none");
+    return false;
+}
+
+/// Whether CSS `css` (a `style` attribute's declarations or a style
+/// sheet's rules) declares a property `unsupportedProperty` refuses.
+// ponytail: a selector with a pseudo-class named like one (`mask:hover`)
+// counts too, and `none !important` doesn't count as none: a refusal,
+// never a wrong icon.
+fn usesUnsupported(css: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, css, "{};");
+    while (it.next()) |decl| {
+        const colon = std.mem.indexOfScalar(u8, decl, ':') orelse continue;
+        var name = decl[0..colon];
+        // After a comment: `/* c */ filter: ...`.
+        if (std.mem.lastIndexOf(u8, name, "*/")) |i| name = name[i + 2 ..];
+        if (unsupportedProperty(std.mem.trim(u8, name, " \t\r\n"), decl[colon + 1 ..])) return true;
+    }
+    return false;
 }
 
 /// Loads icon or alias `name` from an Iconify JSON set (untrusted).
@@ -416,6 +445,29 @@ test "malformed or unsupported SVG is refused, saying why" {
         var k = l;
         k.deinit();
     } else |_| {};
+}
+
+test "clip paths are refused before media.svg can drop them" {
+    var why: []const u8 = "";
+    const clip = "<clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='.5' height='.5'/></clipPath>";
+    // On a group media.svg ignores an objectBoundingBox clip.
+    try testing.expectError(error.Unsupported, fromSvg(testing.allocator, "<svg>" ++ clip ++ "<g clip-path='url(#c)'><rect width='1' height='1'/></g></svg>", .{ .why = &why }));
+    try testing.expectEqualStrings("clip paths, masks, filters and markers aren't supported", why);
+    // No groups allowed: the clip would be dropped.
+    try testing.expectError(error.Unsupported, fromSvg(testing.allocator, "<svg><clipPath id='c'><rect width='.5' height='.5'/></clipPath><rect width='1' height='1' style='clip-path:url(#c)'/></svg>", .{ .svg = .{ .max_groups = 0 } }));
+    var l = try fromSvg(testing.allocator, "<svg><rect width='1' height='1' clip-path='none'/></svg>", .{});
+    l.deinit();
+}
+
+test "a style sheet using what icons can't draw is refused; one using what they can isn't" {
+    var why: []const u8 = "";
+    try testing.expectError(error.Unsupported, fromSvg(testing.allocator, "<svg><style>rect{filter:blur(2px)}</style><rect width='1' height='1'/></svg>", .{ .why = &why }));
+    try testing.expectEqualStrings("clip paths, masks, filters and markers aren't supported", why);
+    try testing.expectError(error.Unsupported, fromSvg(testing.allocator, "<svg><style><![CDATA[ .a { fill: red ; /* m */ mask : url(#m) } ]]></style><rect width='1' height='1'/></svg>", .{}));
+    // A class named like a property, a property's value naming one: fine.
+    var l = try fromSvg(testing.allocator, "<svg><style>.filter{fill:red}.m{font-family:mask;filter:none}</style><rect class='filter m' width='1' height='1'/></svg>", .{});
+    defer l.deinit();
+    try testing.expectEqual(Color.hex(0xff0000), l.icon.shapes[0].color.?);
 }
 
 test "an Iconify entry loads by name or alias; an unknown name is NotFound" {
