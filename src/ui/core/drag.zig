@@ -32,6 +32,7 @@
 const std = @import("std");
 const Id = @import("id.zig").Id;
 const Event = @import("../platform/event.zig").Event;
+const open_uri = @import("../platform/portal/open_uri.zig");
 
 /// What a drag carries.
 pub const Payload = struct {
@@ -178,40 +179,11 @@ pub const UriIterator = struct {
         while (it.lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
-            return .{ .uri = line, .path = filePath(line, buf) };
+            return .{ .uri = line, .path = open_uri.filePath(line, buf) };
         }
         return null;
     }
 };
-
-/// A `file:` URI's path, percent-decoded into `buf`; null if it isn't
-/// a local file, has a bad escape or a NUL, or doesn't fit.
-fn filePath(uri: []const u8, buf: []u8) ?[]const u8 {
-    const prefix = "file://";
-    if (!std.ascii.startsWithIgnoreCase(uri, prefix)) return null;
-    const rest = uri[prefix.len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
-    const host = rest[0..slash];
-    if (host.len != 0 and !std.ascii.eqlIgnoreCase(host, "localhost")) return null;
-    // The path ends at a fragment or a query (an escaped `%23` is a `#`
-    // in the name).
-    const path = rest[slash..];
-    const enc = path[0 .. std.mem.indexOfAny(u8, path, "#?") orelse path.len];
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < enc.len) : (n += 1) {
-        if (n >= buf.len) return null;
-        var c = enc[i];
-        if (c == '%') {
-            if (enc.len - i < 3 or !std.ascii.isHex(enc[i + 1]) or !std.ascii.isHex(enc[i + 2])) return null;
-            c = std.fmt.parseInt(u8, enc[i + 1 .. i + 3], 16) catch return null;
-            i += 3;
-        } else i += 1;
-        if (c == 0) return null;
-        buf[n] = c;
-    }
-    return buf[0..n];
-}
 
 const testing = std.testing;
 const Ui = @import("Ui.zig");

@@ -19,7 +19,8 @@
 //!
 //! - `Object:StateChanged` (detail the state's name, detail1 1 or 0) for
 //!   each state that changed: checked, pressed, expanded, sensitive and
-//!   enabled, invalid-entry, selected (a tab shown)...;
+//!   enabled, invalid-entry, selected (a tab shown, a row chosen),
+//!   busy...;
 //! - focus moving: `StateChanged` `focused` 0 on the node that had it, 1
 //!   on the one that has it, then `Focus:Focus` on that one, as GTK 3's
 //!   ATK bridge does (GTK 4 sends only the states; Orca takes either);

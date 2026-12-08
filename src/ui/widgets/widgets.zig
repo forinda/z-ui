@@ -105,6 +105,8 @@ pub const Side = popup_mod.Side;
 pub const split = pane_mod.split;
 pub const SplitOptions = pane_mod.SplitOptions;
 pub const panel = pane_mod.panel;
+pub const beginPanel = pane_mod.beginPanel;
+pub const endPanel = pane_mod.endPanel;
 pub const PanelOptions = pane_mod.PanelOptions;
 pub const statusBar = pane_mod.statusBar;
 

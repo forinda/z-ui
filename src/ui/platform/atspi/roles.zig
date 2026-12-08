@@ -50,6 +50,12 @@ pub const Role = enum(u32) {
     tool_tip = 64,
     application = 75,
     table_row = 90,
+    tree_item = 91,
+    tree = 65,
+    link = 88,
+    tool_bar = 63,
+    alert = 2,
+    panel = 39,
     document_text = 94,
     grouping = 99,
     @"switch" = 130,
@@ -76,7 +82,9 @@ pub const Role = enum(u32) {
             .table_row => "table row",
             .document_text => "document text",
             .list_item => "list item",
-            .dialog, .frame, .image, .label, .list, .menu, .button, .separator, .slider, .table, .text, .application, .grouping, .@"switch" => @tagName(r),
+            .tree_item => "tree item",
+            .tool_bar => "tool bar",
+            .dialog, .frame, .image, .label, .list, .menu, .button, .separator, .slider, .table, .text, .application, .grouping, .@"switch", .tree, .link, .alert, .panel => @tagName(r),
         };
     }
 };
@@ -117,6 +125,12 @@ pub fn of(role: semantics.Role) Role {
         .row => .table_row,
         .columnheader => .column_header,
         .gridcell => .table_cell,
+        .tree => .tree,
+        .treeitem => .tree_item,
+        .link => .link,
+        .toolbar => .tool_bar,
+        .alert => .alert,
+        .tab_panel => .panel,
     };
 }
 
@@ -142,7 +156,7 @@ pub fn actionOf(role: semantics.Role) ?Action {
         .radio => .{ .name = click, .localized = "Click", .description = "Selects the option" },
         .tab => .{ .name = click, .localized = "Click", .description = "Shows the tab" },
         .menuitem => .{ .name = click, .localized = "Click", .description = "Activates the menu item" },
-        .list_item, .row => .{ .name = click, .localized = "Click", .description = "Selects the row" },
+        .list_item, .treeitem, .row => .{ .name = click, .localized = "Click", .description = "Selects the row" },
         .columnheader => .{ .name = click, .localized = "Click", .description = "Sorts by the column" },
         .combobox => .{ .name = "press", .localized = "Press", .description = "Opens the choices" },
         else => null,
@@ -153,6 +167,7 @@ pub fn actionOf(role: semantics.Role) ?Action {
 /// positions in the set `GetState` answers.
 pub const State = enum(u6) {
     active = 1,
+    busy = 3,
     checked = 4,
     editable = 7,
     enabled = 8,
@@ -175,6 +190,7 @@ pub const State = enum(u6) {
     invalid_entry = 36,
     selectable_text = 38,
     checkable = 41,
+    has_popup = 42,
     read_only = 43,
 };
 
@@ -206,8 +222,10 @@ pub const States = struct {
 /// The states of a node of role `role` in state `state`, `bounds` wide
 /// and tall (orientation of sliders and bars): visible (only what is
 /// built is in the tree), showing unless clipped out of view, enabled
-/// and sensitive unless disabled, focusable for controls, and what
-/// `state` says in AT-SPI's words.
+/// and sensitive unless disabled, focusable for controls, selectable for
+/// rows and tabs, and what `state` says in AT-SPI's words: checkable
+/// with checked or `checkable`, expandable with expanded or
+/// `expandable`, as GTK gives them.
 pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) States {
     var set: States = .{};
     set.add(.visible);
@@ -219,30 +237,15 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
     if (state.focused) set.add(.focused);
     if (state.pressed) set.add(.pressed);
     if (state.invalid) set.add(.invalid_entry);
+    if (state.busy) set.add(.busy);
+    if (state.has_popup) set.add(.has_popup);
     switch (role) {
-        .button, .slider, .list, .grid, .combobox => set.add(.focusable),
+        .button, .slider, .list, .tree, .grid, .combobox => set.add(.focusable),
         .checkbox, .@"switch", .radio => {
             set.add(.focusable);
             set.add(.checkable);
-            if (state.checked) set.add(.checked);
         },
-        .tab => {
-            set.add(.focusable);
-            set.add(.selectable);
-            if (state.checked) set.add(.selected); // the tab shown
-        },
-        .menuitem => {
-            set.add(.focusable);
-            if (state.checked) {
-                set.add(.checkable);
-                set.add(.checked);
-            }
-        },
-        .list_item, .row => {
-            set.add(.selectable);
-            if (state.checked) set.add(.selected); // `checked`: the row selected
-        },
-        .gridcell => set.add(.selectable),
+        .tab, .menuitem => set.add(.focusable),
         .text_input, .document, .spinbutton => {
             set.add(.focusable);
             set.add(.selectable_text);
@@ -252,7 +255,19 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
         .dialog => set.add(.modal),
         else => {},
     }
-    if (state.expanded or role == .combobox) set.add(.expandable);
+    // As GTK: a state the widget says it can have makes the "-able"
+    // state, whether it's on or not.
+    switch (role) {
+        .tab, .list_item, .treeitem, .row, .gridcell => set.add(.selectable),
+        else => {},
+    }
+    if (state.selected) set.add(.selected);
+    if (state.checkable) set.add(.checkable);
+    if (state.checked) {
+        set.add(.checkable);
+        set.add(.checked);
+    }
+    if (state.expandable or state.expanded or role == .combobox) set.add(.expandable);
     if (state.expanded) set.add(.expanded);
     switch (role) {
         .slider, .scrollbar, .progressbar, .separator => set.add(if (w >= h) .horizontal else .vertical),
@@ -298,6 +313,12 @@ test "every zui role maps to the AT-SPI role GTK gives its ARIA role" {
         .{ .row, 90, "table row" },
         .{ .columnheader, 10, "column header" },
         .{ .gridcell, 56, "table cell" },
+        .{ .tree, 65, "tree" },
+        .{ .treeitem, 91, "tree item" },
+        .{ .link, 88, "link" },
+        .{ .toolbar, 63, "tool bar" },
+        .{ .alert, 2, "alert" },
+        .{ .tab_panel, 39, "panel" },
     };
     // A role added to zui must be added here too.
     try testing.expectEqual(@typeInfo(semantics.Role).@"enum".field_names.len, table.len);
@@ -329,8 +350,6 @@ test "states follow the node's role and state" {
     try testing.expect(check.has(.checkable) and check.has(.checked));
     try testing.expect(!statesOf(.radio, .{}, 10, 10).has(.checked));
 
-    try testing.expect(statesOf(.tab, .{ .checked = true }, 10, 10).has(.selected));
-
     const field = statesOf(.text_input, .{ .invalid = true }, 100, 20);
     try testing.expect(field.has(.editable) and field.has(.single_line) and field.has(.invalid_entry) and !field.has(.multi_line));
     const area = statesOf(.text_input, .{ .multiline = true, .read_only = true }, 100, 100);
@@ -350,9 +369,37 @@ test "states follow the node's role and state" {
 
 test "review of #480: a selected list row or table row is selected" {
     for ([_]semantics.Role{ .list_item, .row }) |r| {
-        const on = statesOf(r, .{ .checked = true }, 10, 10);
+        const on = statesOf(r, .{ .selected = true }, 10, 10);
         try testing.expect(on.has(.selectable) and on.has(.selected));
         const off = statesOf(r, .{}, 10, 10);
         try testing.expect(off.has(.selectable) and !off.has(.selected));
     }
+}
+
+test "selected, checkable, popups and busy: what GTK says for the ARIA states" {
+    // Selected: tabs, list and tree rows, table rows; selectable either way.
+    for ([_]semantics.Role{ .tab, .list_item, .treeitem, .row }) |r| {
+        const on = statesOf(r, .{ .selected = true }, 10, 10);
+        try testing.expect(on.has(.selectable) and on.has(.selected) and !on.has(.checked));
+        try testing.expect(!statesOf(r, .{}, 10, 10).has(.selected));
+    }
+    // A menu item that can show a check says so, checked or not; one
+    // that can't, doesn't.
+    const unchecked = statesOf(.menuitem, .{ .checkable = true }, 10, 10);
+    try testing.expect(unchecked.has(.checkable) and !unchecked.has(.checked));
+    const checked = statesOf(.menuitem, .{ .checkable = true, .checked = true }, 10, 10);
+    try testing.expect(checked.has(.checkable) and checked.has(.checked));
+    try testing.expect(!statesOf(.menuitem, .{}, 10, 10).has(.checkable));
+    // A closed submenu owner or tree folder: expandable, not expanded.
+    const closed = statesOf(.menuitem, .{ .expandable = true, .has_popup = true }, 10, 10);
+    try testing.expect(closed.has(.expandable) and closed.has(.has_popup) and !closed.has(.expanded));
+    try testing.expect(!statesOf(.treeitem, .{}, 10, 10).has(.expandable));
+    try testing.expect(statesOf(.group, .{ .busy = true }, 10, 10).has(.busy));
+    try testing.expect(statesOf(.treeitem, .{}, 10, 10).has(.focusable) == false);
+    try testing.expect(statesOf(.tree, .{}, 10, 10).has(.focusable));
+}
+
+test "#465: a tree row clicks to select, as a list row does" {
+    try testing.expectEqualStrings("Selects the row", actionOf(.treeitem).?.description);
+    try testing.expectEqual(null, actionOf(.tree));
 }
