@@ -371,6 +371,7 @@ test {
     _ = @import("widgets/info_bar.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
+    _ = @import("widgets/combobox.zig");
     _ = @import("widgets/icon.zig");
     _ = @import("widgets/image.zig");
     _ = @import("widgets/separator.zig");

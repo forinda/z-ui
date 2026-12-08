@@ -3988,3 +3988,56 @@ test "#427: an editable combobox (a caret) is a combo box with text, editable, s
         \\
     );
 }
+
+test "#427: a combobox's active option takes the focus event; hiding the list gives it back to the field" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 300, 300, 1);
+    defer w.close();
+    w.advance(500);
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.accessibility = &h.bridge;
+    const App = struct {
+        w: *Headless,
+        text: std.ArrayList(u8) = .empty,
+        frames: u32 = 0,
+        fn press(app: *@This(), k: @import("../key.zig").Key) void {
+            app.w.inject(.{ .key = .{ .key = k, .code = 0, .pressed = true } });
+            app.w.inject(.{ .key = .{ .key = k, .code = 0, .pressed = false } });
+        }
+        fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
+            const opts = [_][]const u8{ "Kenya", "Uganda" };
+            const r = try widgets.combobox(f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, testing.allocator, &app.text, &opts, .{ .label = "Country" });
+            app.frames += 1;
+            switch (app.frames) {
+                1 => {
+                    f.focus(r.id);
+                    app.press(.down); // opens on Kenya
+                },
+                3 => app.press(.down), // Uganda
+                5 => app.press(.escape), // the list goes while Uganda is active
+                else => {},
+            }
+        }
+    };
+    var app: App = .{ .w = &w };
+    defer app.text.deinit(testing.allocator);
+    try t.ui.run(testing.io, &w, &app, App.build);
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    // Only the focus events: the object each went to.
+    var focus: std.ArrayList([]const u8) = .empty;
+    defer focus.deinit(testing.allocator);
+    var it = std.mem.tokenizeScalar(u8, got, '\n');
+    while (it.next()) |line| if (std.mem.find(u8, line, "Focus.Focus") != null) {
+        try focus.append(testing.allocator, line[0..std.mem.findScalar(u8, line, ' ').?]);
+    };
+    try testing.expectEqual(3, focus.items.len);
+    // The two options (paths under the list's), then the field again.
+    try testing.expect(std.mem.findScalar(u8, focus.items[0], '_') != null);
+    try testing.expect(std.mem.findScalar(u8, focus.items[1], '_') != null);
+    try testing.expect(!std.mem.eql(u8, focus.items[0], focus.items[1]));
+    try testing.expect(std.mem.findScalar(u8, focus.items[2], '_') == null);
+}

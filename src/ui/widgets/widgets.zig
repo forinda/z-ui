@@ -37,6 +37,7 @@ const tabs_mod = @import("tabs.zig");
 const list_mod = @import("list.zig");
 const table_mod = @import("table.zig");
 const palette_mod = @import("palette.zig");
+const combobox_mod = @import("combobox.zig");
 const menu_mod = @import("menu.zig");
 const dialog_mod = @import("dialog.zig");
 const tooltip_mod = @import("tooltip.zig");
@@ -611,6 +612,13 @@ test "golden: a command palette filtering, dark and light" {
         }
     }
 }
+
+pub const combobox = combobox_mod.combobox;
+pub const multiSelect = combobox_mod.multiSelect;
+pub const multiSelectContent = combobox_mod.multiSelectContent;
+pub const ComboboxOptions = combobox_mod.Options;
+pub const ComboboxResult = combobox_mod.Result;
+pub const ComboboxChange = combobox_mod.Change;
 
 pub const contextMenu = menu_mod.contextMenu;
 pub const dropdown = menu_mod.dropdown;
