@@ -169,10 +169,6 @@
 // above is removed, one at `lines[1]` is cleared (its value changed or
 // is gone), never moved with its row. Key them by row identity if
 // servers answer about rows that move.
-// ponytail: a control's own invalid is tied to its row by the value at
-// its path: a row removed after its fields, and another with the same
-// value shifted into its index the same frame, takes it on for that
-// frame. Key built fields by row identity if that shows.
 // ponytail: rules check text; a number's rules see it formatted (`{d}`).
 // Typed rules (a range on an f64 without formatting) when a form needs
 // them.
@@ -436,6 +432,8 @@ pub fn Form(comptime T: type) type {
                 value: *V,
                 /// The field's path, in the frame's arena.
                 path: []const PathSegment,
+                /// `FieldOptions.key`: the row it is in.
+                key: ?u64 = null,
             };
         }
 
@@ -561,9 +559,12 @@ pub fn Form(comptime T: type) type {
             for (form.rules) |r| try r.visit(&form.values, arena, r.rules, &out);
             form.check_cache = null;
             try out.appendSlice(arena, try form.checkIssues(f));
-            // A field whose value changed or went since it was built (its
-            // row removed, another shifted into its index) says nothing.
-            for (form.fieldsBuilt()) |b| if (b.own_invalid and hashAt(T, &form.values, b.path) == b.value) {
+            // A field whose value changed or went since it was built, or
+            // whose row did (removed, another shifted into its index),
+            // says nothing.
+            for (form.fieldsBuilt()) |b| if (b.own_invalid and hashAt(T, &form.values, b.path) == b.value and
+                (b.row == null or hashAt(T, &form.values, b.path[0..rowEnd(b.path)]) == b.row))
+            {
                 const said = for (out.items) |e| {
                     if (eqlPath(e.path, b.path)) break true;
                 } else false;
@@ -628,7 +629,7 @@ pub fn Form(comptime T: type) type {
             // The control's id under the field's, which `reset` makes
             // new: its own state (a number field's text) goes too.
             try f.pushId(fld.id);
-            return .{ .field = fld, .control = fld.control, .value = value, .path = p };
+            return .{ .field = fld, .control = fld.control, .value = value, .path = p, .key = opts.key };
         }
 
         /// Ends what `field` started (`fld` is its `Bound`).
@@ -653,7 +654,15 @@ pub fn Form(comptime T: type) type {
             const invalid = own_invalid orelse return;
             const fr = &form.frames[form.cur];
             const a = fr.arena.allocator();
-            try fr.fields.append(a, .{ .path = try dupePath(a, fld.path), .control = control, .label = try a.dupe(u8, fld.field.label), .own_invalid = invalid, .value = hashAt(T, &form.values, fld.path) });
+            // With a key, the row it is in, as it is now. Fields of the
+            // same row built before it saw the row before this one's
+            // edits: theirs is brought up to date.
+            const row_len = rowEnd(fld.path);
+            const row = if (fld.key != null and row_len > 0) hashAt(T, &form.values, fld.path[0..row_len]) else null;
+            if (row != null) for (fr.fields.items) |*b| {
+                if (b.key == fld.key and b.row != null and eqlPath(b.path[0..rowEnd(b.path)], fld.path[0..row_len])) b.row = row;
+            };
+            try fr.fields.append(a, .{ .path = try dupePath(a, fld.path), .control = control, .label = try a.dupe(u8, fld.field.label), .own_invalid = invalid, .value = hashAt(T, &form.values, fld.path), .key = fld.key, .row = row });
             // The first invalid field of the step a Next or submit went
             // to, now built.
             if (form.pending) |k| if (control != .none and form.underStep(k, fld.path) and (fld.field.shown_error != null or invalid)) {
@@ -1020,7 +1029,23 @@ pub const BuiltField = struct {
     /// A hash of the value at `path` as the field was built: its
     /// `own_invalid` holds only while the value there is the same.
     value: ?u64 = null,
+    /// `FieldOptions.key`: the row it is in.
+    key: ?u64 = null,
+    /// With a key, a hash of its row (the list item its path last
+    /// indexes) after the row's fields built so far: `own_invalid` holds
+    /// only while that row is still at the path, so a row shifted into
+    /// its index doesn't take it, even with the same value. Without a key
+    /// the control's state stays at the index, and so does its invalid.
+    row: ?u64 = null,
 };
+
+/// How much of `path` leads to the row it is in (up to and with its
+/// last index); 0 for a path in no row.
+fn rowEnd(path: []const PathSegment) usize {
+    var n = path.len;
+    while (n > 0) : (n -= 1) if (path[n - 1] == .index) return n;
+    return 0;
+}
 
 /// A compile error unless `V` is what a field or rule holds.
 fn leafOnly(comptime V: type, comptime path: []const u8) void {
@@ -2048,7 +2073,7 @@ test "#521: a server's answer is about the values sent: one at a value edited si
     try f.end();
 }
 
-test "#521: a row removed after its number field said its text was invalid takes that with it; the row shifted into its place isn't blamed" {
+test "#521: a row removed after its number field said its text was invalid takes that with it; the row shifted into its place, same value and all, isn't blamed" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
@@ -2057,21 +2082,24 @@ test "#521: a row removed after its number field said its text was invalid takes
     try put(&form, &form.values.customer.name, "Ada");
     try put(&form, &form.values.customer.email, "ada@example.org");
     try addLine(&form, 1, "Tea", 2);
-    try addLine(&form, 2, "Milk", 3);
+    // The same qty: only the row tells them apart.
+    try addLine(&form, 2, "Milk", 2);
     const S = struct {
-        /// Builds every row's qty; removes row `remove` after its field,
-        /// then submits when `submit`.
+        /// Builds every row's qty; removes row `remove` after its field
+        /// (once), then submits when `submit`.
         fn frame(tu: *t_ui.TestUi, fm: *F, remove: ?usize, submit: bool, first: *Rect) !bool {
             var f = try tu.frame(400, 400, 1);
             var k: usize = 0;
+            var rm = remove;
             while (k < fm.values.lines.items.len) : (k +%= 1) {
                 const ln = &fm.values.lines.items[k];
                 const r = try fm.field(&f, "lines[].qty", .{k}, .{ .x = 10, .y = 10 + @as(f32, @floatFromInt(k)) * 80, .w = 300, .h = 70 }, "Qty", .{ .key = ln.id });
                 _ = try number.numberField(&f, @src(), r.control, r.value, .{ .key = ln.id });
                 try fm.endField(&f, r);
                 if (k == 0) first.* = r.control;
-                if (remove == k) {
+                if (rm == k) {
                     removeLine(fm, k);
+                    rm = null;
                     k -%= 1;
                 }
             }
@@ -2090,6 +2118,8 @@ test "#521: a row removed after its number field said its text was invalid takes
     try testing.expect(!try S.frame(&t, &form, null, true, &first));
     // Row 0 goes after its field; Milk takes index 0, its text fine.
     try testing.expect(try S.frame(&t, &form, 0, true, &first));
+    try testing.expectEqual(1, form.values.lines.items.len);
+    try testing.expectEqualStrings("Milk", form.values.lines.items[0].name.items);
 }
 
 test "#521: reset clears a bound control's own edits: a number field's invalid text goes with the values" {
