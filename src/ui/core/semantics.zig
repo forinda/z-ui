@@ -111,12 +111,22 @@ pub const Role = enum {
     alert,
     /// What a tab shows; the tab `controls` it.
     tab_panel,
+    /// Radios choosing one value; its children are `radio`s
+    /// (`Frame.beginFocusGroup`).
+    radio_group,
+    /// A button that stays in or out: `pressed` while in (aria-pressed),
+    /// as in a toolbar's bold and italic.
+    toggle_button,
+    /// A one-line field whose text is hidden (a password): its value is
+    /// a bullet per character, never the text.
+    password_input,
 };
 
 /// How a widget is, this frame.
 pub const State = struct {
     hovered: bool = false,
-    /// Held down by the pointer.
+    /// Held down by the pointer, or a `toggle_button` that is in
+    /// (aria-pressed true).
     pressed: bool = false,
     focused: bool = false,
     disabled: bool = false,
@@ -243,6 +253,9 @@ pub const Description = struct {
     has_popup: bool = false,
     busy: bool = false,
     invalid: bool = false,
+    /// A toggle button that is in (aria-pressed); the node is pressed
+    /// while held down whatever this says.
+    pressed: bool = false,
     range: ?Range = null,
     caret: ?Caret = null,
     labelled_by: Id = .none,

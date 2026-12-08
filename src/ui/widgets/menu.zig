@@ -362,7 +362,7 @@ fn resolve(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]c
     for (out) |*it| {
         if (it.items.len > 0) it.items = try resolve(arena, it.items);
         const a = it.action orelse continue;
-        it.label = a.label;
+        it.label = if (a.label.len > 0) a.label else a.icon; // icon-only: its name
         it.shortcut = if (a.shortcut) |sc| try std.fmt.allocPrint(arena, "{f}", .{sc}) else "";
         it.disabled = !a.enabled;
         it.checked = a.checked;
@@ -472,6 +472,16 @@ fn inside(r: Rect, area: Rect) bool {
     return x >= area.x and x < area.x + area.w and y >= area.y and y < area.y + area.h;
 }
 
+/// The menu of a control drawn by its caller (`owner`: a toolbar's
+/// more button): `items` in a popup below `anchor` while `open.*`, its
+/// first item highlighted; the keyboard goes back to `owner` when it
+/// closes. The owner opens it by setting `open`. Returns the item
+/// chosen (its action fired), in the frame it is.
+pub fn popupMenu(f: *Ui.Frame, owner: Id, anchor: Rect, open: *bool, items: []const Item, opts: Options) !?Pick {
+    const r = try menuPopup(f, Id.of(owner, @src(), opts.key), open, items, .{ .anchor = anchor, .label = opts.label, .start = step(items, null, 1), .focus_back = owner });
+    return .{ .item = r.chosen orelse return null, .sub = r.sub };
+}
+
 const DropState = struct { open: bool = false };
 
 /// A control showing `options[selected.*]` that opens the options in a
@@ -491,7 +501,7 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const c = f.theme.colors;
     const s = f.scale;
     const radius = f.theme.radii.md * s;
-    try f.add(.{ .rect = .{ .rect = rect, .color = if (i.hovered or i.active) c.control_hover else c.control, .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .rect = rect, .color = try common.hoverFill(f, id, i), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     const pad = @round(f.theme.spacing.md * s);
     const arrow = @round(4 * s);
@@ -839,6 +849,21 @@ test "a right click opens a context menu at the pointer; a click on an item choo
     f = try t.frame(400, 300, 1);
     _ = try ctx(&f);
     try testing.expectEqual(null, node(&f, .menu, "Edit"));
+}
+
+test "#413: a menu still fading in takes the click on its item" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try openContext(&t);
+    t.ui.clock_ms = 50;
+    f = try t.frame(400, 300, 1);
+    _ = try ctx(&f);
+    const g = t_ui.first(&f, .push_group).?;
+    try testing.expect(g.opacity > 0 and g.opacity < 255);
+    clickOn(&t, node(&f, .menuitem, "Copy").?);
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqual(1, (try ctx(&f)).?);
 }
 
 test "keys: Down and Up skip separators and disabled items and wrap, Enter chooses" {

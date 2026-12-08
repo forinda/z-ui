@@ -217,7 +217,32 @@ pub fn wordLeft(text: []const u8, at: usize) usize {
     return i;
 }
 
+/// The run of word bytes (`isWord`) holding byte `at`, or of the other
+/// bytes (spaces, punctuation) when `at` is one of those: what a double
+/// click selects, as start and end offsets. At the text's end, the run
+/// before it.
+pub fn wordAround(text: []const u8, at: usize) [2]usize {
+    if (text.len == 0) return .{ 0, 0 };
+    const i = @min(at, text.len - 1);
+    const word = isWord(text[i]);
+    var lo = i;
+    while (lo > 0 and isWord(text[lo - 1]) == word) lo -= 1;
+    var hi = i;
+    while (hi < text.len and isWord(text[hi]) == word) hi += 1;
+    return .{ lo, hi };
+}
+
 const testing = std.testing;
+
+test "wordAround: the word, or the spaces, around a byte" {
+    try testing.expectEqual([2]usize{ 6, 9 }, wordAround("hello big world", 7));
+    try testing.expectEqual([2]usize{ 6, 9 }, wordAround("hello big world", 6));
+    try testing.expectEqual([2]usize{ 5, 6 }, wordAround("hello big world", 5));
+    try testing.expectEqual([2]usize{ 10, 15 }, wordAround("hello big world", 15));
+    try testing.expectEqual([2]usize{ 2, 4 }, wordAround("ab, cd", 3));
+    try testing.expectEqual([2]usize{ 0, 5 }, wordAround("héé!", 1));
+    try testing.expectEqual([2]usize{ 0, 0 }, wordAround("", 0));
+}
 
 test "undo takes edits back in reverse, redo puts them again; the caret goes with them" {
     const gpa = testing.allocator;

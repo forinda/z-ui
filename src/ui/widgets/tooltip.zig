@@ -19,6 +19,7 @@ const Store = @import("../core/store.zig").Store;
 const measure = @import("../text/measure.zig");
 const label = @import("label.zig");
 const popup = @import("popup.zig");
+const common = @import("common.zig");
 const Input = @import("../core/input.zig").Input;
 const Id = @import("../core/id.zig").Id;
 
@@ -107,10 +108,13 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const screen: Rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height };
     const box = popup.place(rect, w, h, screen, .below, @round(f.theme.spacing.sm * s));
     try f.pushLayer(.tooltip);
+    // It fades in each time it shows (`common.appear`).
+    const fading = try common.beginFade(f, box, try common.appear(f, .of(tip_id, @src(), 0)));
     // Text on the text color: the contrast of text, in either theme.
     const c = f.theme.colors;
     try f.add(.{ .rect = .{ .rect = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
     try label.draw(f, box, text, .{ .size = f.theme.text.small, .color = c.background, .@"align" = .center });
+    try common.endFade(f, fading);
     try f.describe(.{ .id = tip_id, .role = .tooltip, .label = text, .bounds = box });
     f.relate(widget, .described_by, tip_id);
     try f.popLayer();
@@ -180,6 +184,30 @@ test "a tooltip shows once the pointer has rested on its widget, below it; the w
     try testing.expect(r.w > 40 and r.h > 10);
     for (f.semantics.nodes.items) |n| if (n.role == .tooltip) try testing.expectEqualStrings("Save the file", n.label);
     try testing.expectEqual(null, f.redraw_in);
+}
+
+test "#413: a tooltip fades in when it shows, and starts over each time it shows" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try tip(&t, 0);
+    var f = try tip(&t, 500);
+    try testing.expectEqual(0, t_ui.first(&f, .push_group).?.opacity);
+    try testing.expect(f.redraw);
+    f = try tip(&t, 600);
+    const half = @import("../core/animate.zig").transition.tween.ease.at(0.5);
+    try testing.expectEqual(@as(u8, @intFromFloat(@round(255 * half))), t_ui.first(&f, .push_group).?.opacity);
+    f = try tip(&t, 700);
+    try testing.expectEqual(null, t_ui.first(&f, .push_group));
+    try testing.expect(!f.redraw);
+    // Away and back: it fades in again.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 300, .y = 200 } });
+    _ = try tip(&t, 800);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try tip(&t, 900);
+    f = try tip(&t, 1400);
+    try testing.expectEqual(0, t_ui.first(&f, .push_group).?.opacity);
 }
 
 test "leaving or pressing hides it; back on the widget it waits again" {
