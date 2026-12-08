@@ -37,6 +37,10 @@
 //! while someone types a first time, once they leave the field or send
 //! the form.
 //!
+//! Paths are the caller's here (`checkAll`); `zui.Form` walks a whole
+//! struct of values, gives each its path and focuses the first field to
+//! fix.
+//!
 //! What each rule passes:
 //! - A value of only spaces counts as empty, and an empty value passes
 //!   every rule but `required` and `matches`, as HTML's constraints do:
@@ -73,9 +77,6 @@
 // IDNA to punycode, as browsers do before checking.
 // ponytail: a url's host is checked only for being there; check its
 // characters (WHATWG's forbidden host code points) if links get stored.
-// ponytail: paths are the caller's (`checkAll`); walking a whole form or
-// nested data, giving each value its path and focusing the first field
-// to fix, comes with the form engine.
 // ponytail: an override message is used as written; placeholders for the
 // rule's numbers come with translations (#441).
 

@@ -850,7 +850,7 @@ const Call = struct {
             .accessible, .component => true,
             .application => false,
             .action => roles.actionOf(n.role) != null,
-            .text => atspi_text.hasText(n.role),
+            .text => atspi_text.hasTextNode(n),
             .value => n.range != null,
         };
     }
@@ -1553,7 +1553,7 @@ const Call = struct {
             },
             .node => |i| {
                 const n = c.view.nodes[i];
-                return roles.statesOf(n.role, n.state, n.bounds.w, n.bounds.h);
+                return roles.nodeStates(n);
             },
         }
     }
@@ -3963,4 +3963,81 @@ test "key bindings name keys by their GTK keysym names" {
         .{ "F12", ";;F12" },
         .{ "Ctrl+1", ";;<Control>1" },
     }) |c| try testing.expectEqualStrings(c[1], keyBinding(c[0], &buf));
+}
+
+test "#427: an editable combobox (a caret) is a combo box with text, editable, sending its edits; a dropdown isn't editable" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = [_]semantics.Node{
+        mk(0x1, .combobox, "Country", .{ .focused = true }, null, 0),
+        mk(0x2, .combobox, "Size", .{}, null, 0),
+    };
+    nodes[0].value = "Ke";
+    nodes[0].caret = .{ .at = 2, .anchor = 2 };
+    nodes[1].value = "Large";
+    const s = roles.nodeStates(nodes[0]);
+    for ([_]roles.State{ .editable, .single_line, .selectable_text, .focusable, .expandable }) |st| try testing.expect(s.has(st));
+    try testing.expect(!roles.nodeStates(nodes[1]).has(.editable));
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    try expectText(&h, .{ .nodes = &nodes }, p_one, 0, -1, "Ke");
+    nodes[0].value = "Ken";
+    nodes[0].caret = .{ .at = 3, .anchor = 3 };
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\0000000000000001 Object.TextChanged insert 2 +1 "n"
+        \\0000000000000001 Object.TextCaretMoved  3 i0
+        \\
+    );
+}
+
+test "#427: a combobox's active option takes the focus event; hiding the list gives it back to the field" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 300, 300, 1);
+    defer w.close();
+    w.advance(500);
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.accessibility = &h.bridge;
+    const App = struct {
+        w: *Headless,
+        text: std.ArrayList(u8) = .empty,
+        frames: u32 = 0,
+        fn press(app: *@This(), k: @import("../key.zig").Key) void {
+            app.w.inject(.{ .key = .{ .key = k, .code = 0, .pressed = true } });
+            app.w.inject(.{ .key = .{ .key = k, .code = 0, .pressed = false } });
+        }
+        fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
+            const opts = [_][]const u8{ "Kenya", "Uganda" };
+            const r = try widgets.combobox(f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, testing.allocator, &app.text, &opts, .{ .label = "Country" });
+            app.frames += 1;
+            switch (app.frames) {
+                1 => {
+                    f.focus(r.id);
+                    app.press(.down); // opens on Kenya
+                },
+                3 => app.press(.down), // Uganda
+                5 => app.press(.escape), // the list goes while Uganda is active
+                else => {},
+            }
+        }
+    };
+    var app: App = .{ .w = &w };
+    defer app.text.deinit(testing.allocator);
+    try t.ui.run(testing.io, &w, &app, App.build);
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    // Only the focus events: the object each went to.
+    var focus: std.ArrayList([]const u8) = .empty;
+    defer focus.deinit(testing.allocator);
+    var it = std.mem.tokenizeScalar(u8, got, '\n');
+    while (it.next()) |line| if (std.mem.find(u8, line, "Focus.Focus") != null) {
+        try focus.append(testing.allocator, line[0..std.mem.findScalar(u8, line, ' ').?]);
+    };
+    try testing.expectEqual(3, focus.items.len);
+    // The two options (paths under the list's), then the field again.
+    try testing.expect(std.mem.findScalar(u8, focus.items[0], '_') != null);
+    try testing.expect(std.mem.findScalar(u8, focus.items[1], '_') != null);
+    try testing.expect(!std.mem.eql(u8, focus.items[0], focus.items[1]));
+    try testing.expect(std.mem.findScalar(u8, focus.items[2], '_') == null);
 }

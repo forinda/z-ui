@@ -100,6 +100,13 @@ pub const Options = struct {
     /// Ctrl+Y); none, no undo. The caller keeps it with the text and
     /// clears it when changing the text. Not used with `password`.
     history: ?*edit.TextHistory = null,
+    /// Room kept free at the right end, in logical pixels, for a button
+    /// drawn over the field (a combobox's arrow): no text or caret goes
+    /// there.
+    trailing: f32 = 0,
+    /// Draws the field's box: background, border, focus ring. Off: only
+    /// the text, for a field inside another's box (a multi-select's).
+    frame: bool = true,
 };
 
 /// What happened to the field this frame.
@@ -388,14 +395,17 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
-    try f.add(.{ .rect = .{ .rect = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
-    if (i.focused) try common.focusRing(f, rect, radius);
+    if (opts.frame) {
+        try f.add(.{ .rect = .{ .rect = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
+        try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+        if (i.focused) try common.focusRing(f, rect, radius);
+    }
     if (f.faces.len == 0) return;
 
     const size = f.theme.text.body * f.scale;
     const x0 = textX(f, rect);
-    const inner_w = @max(0, rect.w - 2 * (x0 - rect.x));
+    const kept = @min(rect.w, @max(0, @round(opts.trailing * f.scale)));
+    const inner_w = @max(0, rect.w - kept - 2 * (x0 - rect.x));
     const caret_in = shownAt(text, st.caret, opts.password);
     const anchor_in = shownAt(text, st.anchor, opts.password);
     // The preedit goes in at the caret, for show.
@@ -415,7 +425,7 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const glyphs_h = @ceil(m.ascent + m.descent);
     const top = @round(rect.y + (rect.h - glyphs_h) / 2);
     const baseline = top + @round(m.ascent);
-    try f.add(.{ .push_clip = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - 2 * edge), .h = @max(0, rect.h - 2 * edge) } });
+    try f.add(.{ .push_clip = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - kept - 2 * edge), .h = @max(0, rect.h - 2 * edge) } });
     if (pre.len == 0 and caret_in != anchor_in) {
         for (try hit.selection(f.arena, r, shown, anchor_in, caret_in)) |sp| {
             const color = if (i.focused) c.selection else c.selection_unfocused;
@@ -1500,4 +1510,35 @@ test "#499: a clipboard paste and a middle-click paste read at once each go in w
     fd.t.ui.addEvent(.paste);
     try fd.frame();
     try testing.expectEqualStrings("CP", fd.text.items);
+}
+
+test "#427: room kept at the end holds no text or caret; a field without a frame draws no box" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "a long line of text, far wider than the field");
+    const rect: Rect = .{ .x = 0, .y = 0, .w = 120, .h = 30 };
+    for (0..2) |k| {
+        var f = try t.frame(200, 60, 1);
+        const r = try textInput(&f, @src(), rect, testing.allocator, &text, .{ .trailing = 30, .frame = false });
+        if (k == 0) {
+            f.focus(r.id);
+            try caretToEnd(&f, r.id);
+        }
+        try f.end();
+        if (k == 0) continue;
+        // The clip ends before the room kept; the caret too.
+        const clip = t_ui.first(&f, .push_clip).?;
+        try testing.expect(clip.x + clip.w <= rect.x + rect.w - 30);
+        var caret_x: f32 = 0;
+        for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.caret)) {
+            caret_x = c.rect.rect.x + c.rect.rect.w;
+        };
+        try testing.expect(caret_x > 0 and caret_x <= rect.x + rect.w - 30);
+        // No box, border or focus ring.
+        try testing.expect(t_ui.first(&f, .border) == null);
+        for (f.list.commands.items) |c| if (c == .rect) try testing.expect(!std.meta.eql(c.rect.rect, rect));
+    }
 }
