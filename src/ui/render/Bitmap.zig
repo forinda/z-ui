@@ -62,6 +62,52 @@ pub fn view(b: Bitmap, x0: i32, y0: i32, x1: i32, y1: i32) Bitmap {
     return .{ .pixels = b.pixels[start..], .width = cx1 - cx0, .height = cy1 - cy0, .stride = b.stride };
 }
 
+/// Mixes the pixel at (x, y) back toward `before` (premultiplied, what
+/// it held before something was drawn over it), keeping `coverage`
+/// (0..255) of what was drawn: a soft clip's edge, as if it had been
+/// drawn through that coverage. Mixes in linear light, weighted by
+/// alpha. Pixels outside the bitmap are ignored.
+pub fn mixBack(b: *Bitmap, x: i32, y: i32, before: u32, coverage: u8) void {
+    if (coverage == 255 or x < 0 or y < 0 or x >= b.width or y >= b.height) return;
+    const p = &b.pixels[@as(usize, @intCast(y)) * b.stride + @as(usize, @intCast(x))];
+    if (coverage == 0) {
+        p.* = before;
+        return;
+    }
+    const now = p.*;
+    if (now >> 24 == 255 and before >> 24 == 255) {
+        // Both opaque, the common case: a plain mix in linear light.
+        const k: u32 = coverage;
+        p.* = 0xff000000 |
+            @as(u32, mix(@truncate(now >> 16), @truncate(before >> 16), k, 255 - k)) << 16 |
+            @as(u32, mix(@truncate(now >> 8), @truncate(before >> 8), k, 255 - k)) << 8 |
+            mix(@truncate(now), @truncate(before), k, 255 - k);
+        return;
+    }
+    const na: u64 = now >> 24;
+    const ba: u64 = before >> 24;
+    const nw = na * coverage; // each one's weight, alpha times its share
+    const bw = ba * (255 - coverage);
+    const oa = (nw + bw + 127) / 255;
+    if (oa == 0) {
+        p.* = 0;
+        return;
+    }
+    var out: u32 = @intCast(oa << 24);
+    inline for (.{ 16, 8, 0 }) |shift| {
+        const l = (@as(u64, color.decode(straight(now, shift))) * nw + @as(u64, color.decode(straight(before, shift))) * bw + (nw + bw) / 2) / (nw + bw);
+        out |= @as(u32, mul(color.encode(@intCast(l)), @intCast(oa))) << shift;
+    }
+    p.* = out;
+}
+
+/// One channel of a premultiplied pixel, un-premultiplied (0 when clear).
+fn straight(px: u32, shift: comptime_int) u8 {
+    const a: u32 = px >> 24;
+    if (a == 0) return 0;
+    return @intCast(@min(255, (((px >> shift) & 0xff) * 255 + a / 2) / a));
+}
+
 /// Source-over of one premultiplied ARGB pixel (an image's) at (x, y).
 pub fn blendPremultiplied(b: *Bitmap, x: i32, y: i32, src: u32) void {
     const a: u8 = @intCast(src >> 24);
@@ -235,4 +281,18 @@ test "fillRect clips and matches blend" {
         0xffffffff, 0xffffffff, 0xff000000, 0xff000000,
         0xffffffff, 0xffffffff, 0xff000000, 0xff000000,
     }, &px);
+}
+
+test "mixBack keeps a coverage of what was drawn, as blending it at that coverage would" {
+    var px = [_]u32{ 0xffffffff, 0xffffffff, 0x80800000, 0xff123456 };
+    var b: Bitmap = .{ .pixels = &px, .width = 4, .height = 1, .stride = 4 };
+    b.mixBack(0, 0, 0xff000000, 128); // white drawn over black, half kept
+    try std.testing.expectEqual(0xffbcbcbc, b.get(0, 0));
+    b.mixBack(1, 0, 0, 128); // over a clear pixel: half as opaque
+    try std.testing.expectEqual(0x80808080, b.get(1, 0));
+    b.mixBack(2, 0, 0, 0); // none kept: what was there
+    try std.testing.expectEqual(0, b.get(2, 0));
+    b.mixBack(3, 0, 0xff000000, 255); // all kept
+    try std.testing.expectEqual(0xff123456, b.get(3, 0));
+    b.mixBack(9, 0, 0, 0); // outside: ignored
 }
