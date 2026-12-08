@@ -11,10 +11,20 @@
 //! End the first and last; the choice follows at once (WAI-ARIA's tabs
 //! with automatic activation). The chosen tab is underlined in the accent.
 //!
-//! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/tabs/
-// ponytail: tabs wider than the strip are clipped, not scrolled, and
-// have no close buttons or drag to reorder; swala's editor tabs (M5)
-// bring those.
+//! Tabs wider than the strip scroll, as libadwaita's AdwTabBar does
+//! (the wheel; the chosen tab kept in view), rather than GtkNotebook's
+//! arrow buttons: nothing takes room from the tabs, and the close
+//! buttons follow AdwTabBar too. `tabBar` closes and moves tabs:
+//!
+//!     const r = try zui.widgets.tabBar(f, @src(), strip, names, &app.tab, .{ .closable = true, .reorder = true });
+//!     if (r.moved) |m| app.move(m.from, m.to);
+//!     // highest first, so the indexes still name the same tabs
+//!     for (sorted descending r.closed) |k| { app.remove(k); app.tab = zui.widgets.tabAfterClose(app.tab, k, count); count -= 1; }
+//!
+//! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/tabs/,
+//! https://gnome.pages.gitlab.gnome.org/libadwaita/doc/main/class.TabBar.html
+// ponytail: a drag doesn't scroll the strip near its ends, so a tab
+// lands only where the strip shows; scroll with the wheel while dragging.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -23,6 +33,10 @@ const measure = @import("../text/measure.zig");
 const label = @import("label.zig");
 const common = @import("common.zig");
 const Id = @import("../core/id.zig").Id;
+const list = @import("list.zig");
+const icon = @import("icon.zig");
+const lucide = @import("../icons/lucide.zig");
+const Interaction = @import("../core/input.zig").Interaction;
 
 /// How a tab strip is built.
 pub const Options = struct {
@@ -37,75 +51,317 @@ pub const Options = struct {
     /// `PanelOptions.id`): the chosen tab controls it. `.none`: none
     /// described.
     panel: Id = .none,
+    /// Each tab has a close button (Lucide's x, a `button` node "Close
+    /// <label>" in the tab's), drawn on the chosen tab and the one under
+    /// the pointer (libadwaita's AdwTabBar); a middle click on a tab, or
+    /// Ctrl+W while the strip has the keys, closes too. Only `tabBar`
+    /// says what was closed (`Result.closed`).
+    closable: bool = false,
+    /// Tabs are dragged to new places, a line marking where one lands;
+    /// Ctrl+Shift+PageUp and PageDown move the chosen tab (GTK's
+    /// notebook keys). Only `tabBar` says what moved (`Result.moved`).
+    /// The drag holds the tab by its index: keep the tabs as they are
+    /// while it is on (`Frame.dragged`).
+    reorder: bool = false,
 };
+
+/// A tab moved: `from` its index now, `to` its index once moved (the
+/// tabs between shift by one), as `list.zig`'s rows.
+pub const Move = list.Move;
+
+/// What happened to a tab strip this frame. Indexes are into this
+/// frame's `labels`.
+pub const Result = struct {
+    /// Another tab was chosen (`selected` says which).
+    changed: bool = false,
+    /// Tabs asked closed: each once, in the order asked. The strip
+    /// closes nothing itself: the app removes them (highest first, so
+    /// the others keep their indexes) and picks the tab chosen next,
+    /// `afterClose` for each. Valid for the frame.
+    closed: []const usize = &.{},
+    /// A tab moved (dragged, or the keys): the app moves its tab the
+    /// same way. `selected` already follows it: the same tab stays
+    /// chosen. A frame has moves or closes, not both: the first asked
+    /// wins.
+    // ponytail: the other kind's input in that frame is dropped, not
+    // kept for the next; it takes a close and a move landing in one
+    // frame. A queue of changes if that shows up.
+    moved: ?Move = null,
+};
+
+/// The tab chosen once tab `closed` of `count` is removed, `selected`
+/// chosen before: the tab after it, sliding into its place, or the one
+/// before when it was the last (AdwTabView's choice); a tab before the
+/// chosen one closing shifts it down. Always within the tabs left (0
+/// when none are).
+pub fn afterClose(selected: usize, closed: usize, count: usize) usize {
+    const left = count -| 1;
+    const sel = if (closed < selected) selected - 1 else selected;
+    return @min(sel, left -| 1);
+}
 
 /// A strip of tabs across `rect`, one per label, each as wide as its
 /// label and the theme's large spacing either side. `selected` is the
 /// chosen tab's index (pulled back inside the list); true when it
-/// changed.
+/// changed. `tabBar` for tabs that close and move.
 pub fn tabs(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!bool {
+    return (try tabBar(f, src, rect, labels, selected, opts)).changed;
+}
+
+/// The drag kind of a strip's tabs: only strips take it, each its own.
+const tab_kind = "zui/tab";
+
+/// What a tab drag carries: which strip, which tab.
+const TabDrag = extern struct { strip: u64, tab: u64 };
+
+const State = struct {
+    /// How far the strip is scrolled (pixels): where it glides to.
+    offset: f32 = 0,
+    /// The tab chosen last frame: a new choice is scrolled into view.
+    seen: ?usize = null,
+    /// The tab a press went down on: the one a drag holds.
+    held: ?usize = null,
+};
+
+/// `tabs`, saying what was closed and moved too (`Options.closable`,
+/// `reorder`). Tabs wider than the strip scroll, as libadwaita's
+/// AdwTabBar does: the wheel (up and down too) moves them, the chosen
+/// tab is scrolled into view, gliding there (`common.glide`), and its
+/// underline goes along. `selected` changes only once the whole frame
+/// is built: out of memory leaves it as it was.
+pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!Result {
     try f.pushStyle(opts.style);
     defer f.popTheme();
-    const old = selected.*;
-    selected.* = @min(selected.*, labels.len -| 1);
+    const n = labels.len;
     const id = f.id(src, opts.key);
-    // The strip takes focus; the tabs on it, clicks.
-    const i = try f.interact(id, rect, .{ .focus = true });
-    for (f.events, 0..) |e, n| if (labels.len > 0 and e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
-        const m = e.key.mods;
-        if (m.ctrl or m.alt or m.super) continue;
-        selected.* = switch (e.key.key) {
-            .right => (selected.* + 1) % labels.len,
-            .left => (selected.* + labels.len - 1) % labels.len,
-            .home => 0,
-            .end => labels.len - 1,
-            else => continue,
-        };
+    const st = f.state(State, id) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateTypeMismatch => unreachable, // the strip's own id
     };
+    const held_before = st.held;
+    errdefer st.held = held_before;
+    const old = @min(selected.*, n -| 1);
+    var sel = old;
+    const c = f.theme.colors;
+    const s = f.scale;
+    const size = f.theme.text.body * s;
+    const pad = f.theme.spacing.lg * s;
+    const bsize = @round(20 * s); // a close button's side
+    const bgap = @round(pad / 2); // and the room after it
 
-    try f.beginNode(.{ .id = id, .role = .tab_list, .label = opts.label, .bounds = rect });
-    defer f.endNode();
+    // Where each tab starts in the unscrolled strip; xs[n] is its width.
+    const xs = try f.arena.alloc(f32, n + 1);
+    xs[0] = 0;
+    for (labels, 0..) |text, k| {
+        const tw = if (f.faces.len > 0) measure.width(f.faces, text, size) else 0;
+        xs[k + 1] = xs[k] + @ceil(tw + 2 * pad + if (opts.closable) bsize + bgap else 0);
+    }
+    const closed = try f.arena.alloc(usize, f.events.len);
+    var n_closed: usize = 0;
     try f.pushId(id);
     defer f.popId();
-    const c = f.theme.colors;
-    const size = f.theme.text.body * f.scale;
-    const pad = f.theme.spacing.lg * f.scale;
-    // Clicks first, so the tab drawn chosen is the one chosen this frame.
-    const rects = try f.arena.alloc(Rect, labels.len);
-    var x = rect.x;
-    for (labels, rects, 0..) |text, *r, k| {
-        const w = @ceil((if (f.faces.len > 0) measure.width(f.faces, text, size) else 0) + 2 * pad);
-        // What shows of it: tabs past the strip's end are cut off.
-        const x0 = @min(x, rect.x + rect.w);
-        const x1 = @min(x + w, rect.x + rect.w);
-        r.* = .{ .x = x0, .y = rect.y, .w = @max(0, x1 - x0), .h = rect.h };
-        x += w;
-        if (r.w <= 0) continue;
-        const tab = try f.interact(f.id(src, k), r.*, .{ .click = true });
-        if (tab.clicked) selected.* = k;
+
+    // The strip takes the keys and the wheel; tabs and close buttons,
+    // clicks (where they were last frame).
+    const i = try f.interact(id, rect, .{ .focus = true, .scroll = true });
+    var clicked_tab: ?usize = null;
+    var clicked_close: ?usize = null;
+    for (0..n) |k| {
+        const ti = f.interaction(tabId(f, k));
+        if (ti.clicked) clicked_tab = k;
+        if (opts.closable and f.interaction(closeId(f, k)).clicked) clicked_close = k;
+        if (opts.reorder and ti.pressed) st.held = k;
     }
+    // Events in the order they came: a click counts at its release.
+    const click_at = if (clicked_tab != null or clicked_close != null) releaseAt(f) else f.events.len;
+    var kind: enum { none, close, move } = .none;
+    var moved: ?Move = null;
+    var wheel: f32 = 0;
+    for (f.events, 0..) |e, ev| {
+        if (ev == click_at) {
+            if (clicked_tab) |k| sel = k;
+            if (clicked_close) |k| if (kind != .move) {
+                kind = .close;
+                n_closed = addOnce(closed, n_closed, k);
+            };
+        }
+        switch (e) {
+            .pointer_button => if (opts.closable) for (0..n) |k| {
+                if (!common.middlePressed(f, ev, tabId(f, k), .{}) and !common.middlePressed(f, ev, closeId(f, k), .{})) continue;
+                if (kind == .move) break;
+                kind = .close;
+                n_closed = addOnce(closed, n_closed, k);
+            },
+            .scroll => |d| if (ev < f.targets.len and f.targets[ev] == id) {
+                const step = @round(48 * s);
+                wheel += if (d.steps_x != 0 or d.steps_y != 0) (d.steps_x + d.steps_y) * step else d.x + d.y;
+            },
+            .key => |k| if (n > 0 and k.pressed and common.sentTo(f, ev, id, i)) {
+                const m = k.mods;
+                if (m.alt or m.super) continue;
+                if (m.ctrl and !m.shift and k.key == .w and !k.repeat) {
+                    if (!opts.closable or kind == .move) continue;
+                    kind = .close;
+                    n_closed = addOnce(closed, n_closed, sel);
+                } else if (m.ctrl and m.shift and (k.key == .page_up or k.key == .page_down)) {
+                    if (!opts.reorder or kind == .close) continue;
+                    // Keys move the chosen tab; another tab moving in the
+                    // same frame isn't one move.
+                    if (moved) |mv| if (mv.to != sel) continue;
+                    const to = if (k.key == .page_down) @min(sel + 1, n - 1) else sel -| 1;
+                    if (to == sel) continue;
+                    kind = .move;
+                    const from = if (moved) |mv| mv.from else sel; // not in the result location: it reads `moved`
+                    moved = .{ .from = from, .to = to };
+                    sel = to;
+                } else if (!m.ctrl and !m.shift) {
+                    sel = switch (k.key) {
+                        .right => (sel + 1) % n,
+                        .left => (sel + n - 1) % n,
+                        .home => 0,
+                        .end => n - 1,
+                        else => continue,
+                    };
+                }
+            },
+            else => {},
+        }
+    }
+    if (moved) |mv| if (mv.from == mv.to) {
+        moved = null;
+    };
+
+    // A tab dragged over the strip: the gap it would land in.
+    var gap: ?usize = null;
+    if (opts.reorder and n > 0) {
+        if (st.held) |h| if (h < n) {
+            const mine: TabDrag = .{ .strip = @backingInt(id), .tab = h };
+            _ = try f.dragSource(id, f.interaction(tabId(f, h)), .{ .kind = tab_kind, .data = std.mem.asBytes(&mine) });
+            if (f.dragged() == null and !f.interaction(tabId(f, h)).active) st.held = null;
+        };
+        // Another strip's tabs aren't taken: not even shown as taken.
+        const ours = if (f.dragged()) |p| p.data.len == @sizeOf(TabDrag) and std.mem.eql(u8, p.kind, tab_kind) and std.mem.bytesToValue(TabDrag, p.data).strip == @backingInt(id) else false;
+        if (ours) if (f.dropTarget(rect, &.{tab_kind})) |d| {
+            const r = std.mem.bytesToValue(TabDrag, d.payload.data);
+            // In the strip's own coordinates: where it shows, scrolled.
+            const cx = d.at.x - rect.x + st.offset;
+            var g: usize = 0;
+            while (g < n and (xs[g] + xs[g + 1]) / 2 < cx) g += 1;
+            gap = g;
+            if (d.dropped) {
+                gap = null;
+                st.held = null;
+                if (r.tab < n and kind == .none) {
+                    const from: usize = @intCast(r.tab);
+                    const to = if (g > from) g - 1 else g;
+                    if (to != from) {
+                        kind = .move;
+                        moved = .{ .from = from, .to = to };
+                        sel = movedIndex(sel, moved.?);
+                    }
+                }
+            }
+        };
+    }
+    const changed = n > 0 and sel != (if (moved) |mv| movedIndex(old, mv) else old);
+
+    // Scrolled by the wheel, then to show a new choice or a moved tab.
+    const max_off = @max(0, xs[n] - rect.w);
+    var target = std.math.clamp(st.offset + wheel, 0, max_off);
+    if (n > 0 and (st.seen != sel or moved != null)) {
+        if (xs[sel] < target) target = xs[sel];
+        if (xs[sel + 1] > target + rect.w) target = @min(xs[sel], xs[sel + 1] - rect.w);
+    }
+    target = std.math.clamp(target, 0, max_off);
+    const off = try common.glide(f, Id.of(id, @src(), 0), target);
+
+    try f.beginNode(.{ .id = id, .role = .tab_list, .label = opts.label, .bounds = rect });
+    const rects = try f.arena.alloc(Rect, n);
+    for (rects, 0..) |*r, k| r.* = .{ .x = rect.x + xs[k] - off, .y = rect.y, .w = xs[k + 1] - xs[k], .h = rect.h };
     try f.add(.{ .push_clip = rect });
     for (labels, rects, 0..) |text, r, k| {
-        const chosen = k == selected.*;
-        const hovered = f.interaction(f.id(src, k)).hovered;
-        try f.describe(.{ .id = f.id(src, k), .role = .tab, .label = text, .bounds = r, .selected = chosen, .controls = if (chosen) opts.panel else .none });
+        const chosen = k == sel;
+        const tid = tabId(f, k);
+        // Only what shows takes the pointer.
+        const vis = clipX(r, rect);
+        const ti = if (vis.w > 0) try f.interact(tid, vis, .{ .click = true }) else f.interaction(tid);
+        const cr: Rect = .{ .x = r.x + r.w - bgap - bsize, .y = @round(r.y + (r.h - bsize) / 2), .w = bsize, .h = bsize };
+        const cid = closeId(f, k);
+        const cvis = clipX(cr, rect);
+        const ci = if (!opts.closable) Interaction{} else if (cvis.w > 0) try f.interact(cid, cvis, .{ .click = true }) else f.interaction(cid);
+        try f.beginNode(.{ .id = tid, .role = .tab, .label = text, .bounds = r, .selected = chosen, .controls = if (chosen) opts.panel else .none });
+        if (opts.closable) try f.describe(.{ .id = cid, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Close {s}", .{text}), .bounds = cr });
+        f.endNode();
+        const hovered = ti.hovered or ci.hovered;
         if (hovered and !chosen) try f.add(.{ .rect = .{ .rect = r, .color = c.control } });
-        try label.draw(f, r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
+        const text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable) r.w - bsize - bgap else r.w, .h = r.h };
+        try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
+        if (opts.closable and (chosen or hovered)) {
+            if (ci.hovered or ci.active) try f.add(.{ .rect = .{ .rect = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
+            try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) c.text else c.text_muted });
+        }
         if (chosen) {
             // The underline slides from the tab chosen before: its place
-            // in tabs glides (`common.glide`), so a strip that moves or
-            // resizes takes it along at once.
-            const h = @max(2, @round(2 * f.scale));
+            // in tabs glides (`common.glide`), so a strip that moves,
+            // resizes or scrolls takes it along at once.
+            const h = @max(2, @round(2 * s));
             const u = between(rects, try common.glide(f, .of(id, @src(), 0), @floatFromInt(k)));
             try f.add(.{ .rect = .{ .rect = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
             if (i.focused) {
-                const in = @round(3 * f.scale);
-                try common.focusRing(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * f.scale);
+                const in = @round(3 * s);
+                try common.focusRing(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s);
             }
         }
     }
+    if (gap) |g| {
+        const w = @max(2, @round(2 * s));
+        try f.add(.{ .rect = .{ .rect = .{ .x = rect.x + xs[g] - off - w / 2, .y = rect.y, .w = w, .h = rect.h }, .color = c.accent } });
+    }
     try f.add(.pop_clip);
-    return selected.* != old and labels.len > 0;
+    f.endNode();
+    // The whole frame built: the choice and the scroll take.
+    st.offset = target;
+    st.seen = sel;
+    selected.* = sel;
+    return .{ .changed = changed, .closed = closed[0..n_closed], .moved = moved };
+}
+
+/// Where tab `k` is after move `m`, as an index.
+fn movedIndex(k: usize, m: Move) usize {
+    if (k == m.from) return m.to;
+    if (m.from < k and k <= m.to) return k - 1;
+    if (m.to <= k and k < m.from) return k + 1;
+    return k;
+}
+
+/// `k` added to `out[0..len]` unless there; the new length.
+fn addOnce(out: []usize, len: usize, k: usize) usize {
+    if (std.mem.indexOfScalar(usize, out[0..len], k) != null or len >= out.len) return len;
+    out[len] = k;
+    return len + 1;
+}
+
+/// The id of tab `k`, in the strip's scope.
+fn tabId(f: *Ui.Frame, k: usize) Id {
+    return f.id(@src(), k);
+}
+
+/// The id of tab `k`'s close button, in the strip's scope.
+fn closeId(f: *Ui.Frame, k: usize) Id {
+    return f.id(@src(), k);
+}
+
+/// The index of the frame's first left release (where a click ends).
+fn releaseAt(f: *const Ui.Frame) usize {
+    for (f.events, 0..) |e, k| if (e == .pointer_button and !e.pointer_button.pressed and e.pointer_button.button == .left) return k;
+    return f.events.len;
+}
+
+/// `r` cut to `clip`'s left and right.
+fn clipX(r: Rect, clip: Rect) Rect {
+    const x0 = @max(r.x, clip.x);
+    const x1 = @min(r.x + r.w, clip.x + clip.w);
+    return .{ .x = x0, .y = r.y, .w = @max(0, x1 - x0), .h = r.h };
 }
 
 /// The rect at place `p` among `rects` (`rects[1]` at 1, half way from
@@ -165,7 +421,6 @@ test "focused, the arrows choose the next and previous tab, wrapping; Home and E
     t_ui.key(&t.ui, .tab);
     f = try t.frame(300, 100, 1);
     _ = try files(&f, &sel);
-    const Key = @import("../platform/key.zig").Key;
     for ([_]struct { Key, usize }{ .{ .right, 1 }, .{ .right, 2 }, .{ .right, 0 }, .{ .left, 2 }, .{ .home, 0 }, .{ .end, 2 } }) |c| {
         t_ui.key(&t.ui, c[0]);
         f = try t.frame(300, 100, 1);
@@ -287,7 +542,7 @@ test "tabs wider than their strip are clipped to it; a choice past the end is pu
     try testing.expectEqual(0, sel);
 }
 
-test "tabs cut off by a narrow strip take no clicks past its end" {
+test "tabs cut off by a narrow strip take no clicks past its end; those out of view are clipped nodes" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
@@ -297,8 +552,430 @@ test "tabs cut off by a narrow strip take no clicks past its end" {
         if (frame == 1) t_ui.click(&t.ui, 150, 10); // where tab 2 would be
         var f = try t.frame(300, 100, 1);
         _ = try tabs(&f, @src(), narrow, &names, &sel, .{});
-        // Nodes say only what shows.
-        for (f.semantics.nodes.items[1..]) |n| try testing.expect(n.bounds.x + n.bounds.w <= narrow.w);
+        // Tabs wholly past the end are clipped nodes (#432: they scroll
+        // into view, so they are in the tree).
+        for (f.semantics.nodes.items[1..]) |n| try testing.expectEqual(n.bounds.x >= narrow.w, n.state.clipped);
     }
     try testing.expectEqual(0, sel);
+}
+
+// #432: tabs that overflow scroll, close and move.
+
+const docs = [_][]const u8{ "Getting started", "Installation", "Configuration", "Keyboard shortcuts", "Troubleshooting", "Release notes" };
+const Key = @import("../platform/key.zig").Key;
+const semantics = @import("../core/semantics.zig");
+
+/// A strip of `docs` (or `names`) in a window, its result and nodes kept
+/// past the frame.
+const Strip = struct {
+    t: t_ui.TestUi = undefined,
+    labels: []const []const u8 = &docs,
+    rect: Rect = strip,
+    sel: usize = 0,
+    opts: Options = .{ .label = "Documents", .closable = true, .reorder = true },
+    r: Result = .{},
+    closed: [16]usize = undefined,
+    nodes: std.ArrayList(semantics.Node) = .empty,
+    /// Accent rects drawn: the underline, a drop marker.
+    accents: std.ArrayList(Rect) = .empty,
+    /// Vector paths drawn (close buttons' x).
+    paths: usize = 0,
+
+    fn init(x: *Strip) !void {
+        x.* = .{};
+        try x.t.init();
+        x.t.ui.reduced_motion = true; // scrolls land at once
+    }
+
+    fn deinit(x: *Strip) void {
+        x.nodes.deinit(testing.allocator);
+        x.accents.deinit(testing.allocator);
+        x.t.deinit();
+    }
+
+    fn frame(x: *Strip) !void {
+        var f = try x.t.frame(400, 100, 1);
+        x.r = try tabBar(&f, @src(), x.rect, x.labels, &x.sel, x.opts);
+        @memcpy(x.closed[0..x.r.closed.len], x.r.closed);
+        x.r.closed = x.closed[0..x.r.closed.len];
+        try f.end();
+        x.nodes.clearRetainingCapacity();
+        try x.nodes.appendSlice(testing.allocator, f.semantics.nodes.items);
+        x.accents.clearRetainingCapacity();
+        x.paths = 0;
+        for (f.list.commands.items) |c| switch (c) {
+            .rect => |r| if (std.meta.eql(r.color, f.theme.colors.accent)) try x.accents.append(testing.allocator, r.rect),
+            .path => x.paths += 1,
+            else => {},
+        };
+    }
+
+    fn tab(x: *const Strip, k: usize) semantics.Node {
+        var n: usize = 0;
+        for (x.nodes.items) |node| if (node.role == .tab) {
+            if (n == k) return node;
+            n += 1;
+        };
+        unreachable;
+    }
+
+    fn closeOf(x: *const Strip, k: usize) ?semantics.Node {
+        var buf: [64]u8 = undefined;
+        const want = std.fmt.bufPrint(&buf, "Close {s}", .{x.labels[k]}) catch unreachable;
+        for (x.nodes.items) |node| if (node.role == .button and std.mem.eql(u8, node.label, want)) return node;
+        return null;
+    }
+
+    fn shows(x: *const Strip, k: usize) bool {
+        const b = x.tab(k).bounds;
+        return b.x >= x.rect.x and b.x + b.w <= x.rect.x + x.rect.w;
+    }
+
+    fn at(x: *Strip, k: usize) struct { f32, f32 } {
+        const b = x.tab(k).bounds;
+        return .{ b.x + b.w / 2, b.y + b.h / 2 };
+    }
+
+    fn hover(x: *Strip, px: f32, py: f32) !void {
+        x.t.ui.addEvent(.{ .pointer_motion = .{ .x = px, .y = py } });
+        try x.frame();
+    }
+
+    fn button(x: *Strip, b: @import("../platform/event.zig").Event.MouseButton, px: f32, py: f32, pressed: bool) void {
+        x.t.ui.addEvent(.{ .pointer_button = .{ .button = b, .pressed = pressed, .x = px, .y = py } });
+    }
+};
+
+test "#432: tabs wider than the strip scroll: the chosen one is kept in view, the underline under it" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    try testing.expect(x.shows(0));
+    try testing.expect(!x.shows(5));
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    t_ui.key(&x.t.ui, .end);
+    try x.frame();
+    try testing.expectEqual(5, x.sel);
+    try testing.expect(x.shows(5));
+    try testing.expect(!x.shows(0));
+    try testing.expect(x.tab(0).state.clipped);
+    // The underline follows the scrolled tab.
+    const u = x.accents.items[0];
+    try testing.expectEqual(x.tab(5).bounds.x, u.x);
+    try testing.expectEqual(x.tab(5).bounds.w, u.w);
+    t_ui.key(&x.t.ui, .home);
+    try x.frame();
+    try testing.expect(x.shows(0));
+}
+
+test "#432: the wheel scrolls the strip, up and down as well as sideways, and stops at its ends" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    const x0 = x.tab(0).bounds.x;
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 100, .y = 10 } });
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 0, .steps_y = 1 } });
+    try x.frame();
+    try testing.expect(x.tab(0).bounds.x < x0);
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 0, .steps_x = 100 } });
+    try x.frame();
+    const last = x.tab(5).bounds;
+    try testing.expectEqual(strip.x + strip.w, last.x + last.w);
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 0, .steps_y = -100 } });
+    try x.frame();
+    try testing.expectEqual(x0, x.tab(0).bounds.x);
+    try testing.expectEqual(0, x.sel); // scrolling chooses nothing
+}
+
+test "#432: a click on a tab half in view chooses it and scrolls it in; the scroll glides, the underline with it" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.t.ui.reduced_motion = false;
+    try x.frame();
+    var k: usize = 0;
+    while (x.shows(k + 1)) k += 1;
+    const cut = k + 1; // the first tab cut off
+    try testing.expect(x.tab(cut).bounds.x < strip.x + strip.w);
+    t_ui.click(&x.t.ui, x.tab(cut).bounds.x + 3, 10);
+    try x.frame();
+    try testing.expectEqual(cut, x.sel);
+    x.t.ui.clock_ms = 1000;
+    try x.frame();
+    try testing.expect(x.shows(cut));
+    try testing.expectEqual(x.tab(cut).bounds.x, x.accents.items[0].x);
+}
+
+test "#432: closable: each tab has a close button node in it; drawn on the chosen tab and the one hovered" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    try x.frame();
+    for (0..names.len) |k| {
+        const b = x.closeOf(k).?;
+        try testing.expectEqual(2, b.depth); // the tab's child
+        const t = x.tab(k).bounds;
+        try testing.expect(b.bounds.x >= t.x and b.bounds.x + b.bounds.w <= t.x + t.w);
+    }
+    try testing.expectEqual(1, x.paths); // the chosen tab's
+    const p = x.at(2);
+    try x.hover(p[0], p[1]);
+    try testing.expectEqual(2, x.paths);
+    // Off: none.
+    x.opts.closable = false;
+    try x.frame();
+    try testing.expectEqual(null, x.closeOf(0));
+    try testing.expectEqual(0, x.paths);
+}
+
+test "#432: a click on a close button closes that tab, choosing nothing" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    try x.frame();
+    try x.hover(x.at(2)[0], x.at(2)[1]);
+    const b = x.closeOf(2).?.bounds;
+    t_ui.click(&x.t.ui, b.x + b.w / 2, b.y + b.h / 2);
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{2}, x.r.closed);
+    try testing.expectEqual(0, x.sel);
+    try testing.expect(!x.r.changed);
+    try x.frame();
+    try testing.expectEqual(0, x.r.closed.len);
+}
+
+test "#432: a middle click on a tab closes it; Ctrl+W closes the chosen one while the strip has the keys" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.sel = 1;
+    try x.frame();
+    const p = x.at(2);
+    x.button(.middle, p[0], p[1], true);
+    x.button(.middle, p[0], p[1], false);
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{2}, x.r.closed);
+    try testing.expectEqual(1, x.sel);
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true }); // not focused: not ours
+    try x.frame();
+    try testing.expectEqual(0, x.r.closed.len);
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{1}, x.r.closed);
+    // Not closable: neither closes.
+    x.opts.closable = false;
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
+    x.button(.middle, p[0], p[1], true);
+    try x.frame();
+    try testing.expectEqual(0, x.r.closed.len);
+}
+
+test "#432: a close and a choice in one frame both come back, in the order they came" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    try x.frame();
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    // A middle click on 1, then a click on 2, then Ctrl+W: 2 is chosen
+    // by then.
+    const one = x.at(1);
+    const two = x.at(2);
+    x.button(.middle, one[0], one[1], true);
+    t_ui.click(&x.t.ui, two[0], two[1]);
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{ 1, 2 }, x.r.closed);
+    try testing.expectEqual(2, x.sel);
+    try testing.expect(x.r.changed);
+    // Ctrl+W before the click closes the tab chosen then.
+    x.sel = 0;
+    try x.frame();
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
+    t_ui.click(&x.t.ui, two[0], two[1]);
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{0}, x.r.closed);
+    try testing.expectEqual(2, x.sel);
+}
+
+test "#432: several closes in a frame come back in order, each tab once" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.sel = 1;
+    try x.frame();
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    const two = x.at(2);
+    const zero = x.at(0);
+    x.button(.middle, two[0], two[1], true);
+    x.button(.middle, two[0], two[1], false);
+    x.button(.middle, zero[0], zero[1], true);
+    x.button(.middle, zero[0], zero[1], false);
+    x.button(.middle, two[0], two[1], true);
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{ 2, 0, 1 }, x.r.closed);
+}
+
+test "#432: afterClose: the chosen tab closed gives the one after it, or the one before at the end; others shift down" {
+    try testing.expectEqual(1, afterClose(1, 1, 3)); // the next slides into its place
+    try testing.expectEqual(1, afterClose(2, 2, 3)); // the last: the one before
+    try testing.expectEqual(0, afterClose(0, 0, 1)); // none left
+    try testing.expectEqual(1, afterClose(2, 0, 3)); // one before it closed
+    try testing.expectEqual(0, afterClose(0, 2, 3)); // one after it
+    try testing.expectEqual(1, afterClose(5, 9, 3)); // out of range: the last left
+    // An app closing what a frame asked, highest first.
+    var sel: usize = 2;
+    var n: usize = 4;
+    var closed = [_]usize{ 2, 0, 1 };
+    std.mem.sort(usize, &closed, {}, std.sort.desc(usize));
+    for (closed) |k| {
+        sel = afterClose(sel, k, n);
+        n -= 1;
+    }
+    try testing.expectEqual(0, sel); // tab 3, now the only one
+}
+
+test "#432: Ctrl+Shift+PageDown and PageUp move the chosen tab, the choice going with it; several in a frame are one move" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    try x.frame();
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    const cs: @import("../platform/key.zig").Mods = .{ .ctrl = true, .shift = true };
+    t_ui.keyWith(&x.t.ui, .page_down, cs);
+    try x.frame();
+    try testing.expectEqual(@as(?Move, .{ .from = 0, .to = 1 }), x.r.moved);
+    try testing.expectEqual(1, x.sel);
+    try testing.expect(!x.r.changed); // the same tab
+    t_ui.keyWith(&x.t.ui, .page_down, cs);
+    t_ui.keyWith(&x.t.ui, .page_down, cs);
+    try x.frame();
+    try testing.expectEqual(@as(?Move, .{ .from = 1, .to = 2 }), x.r.moved); // stops at the end
+    t_ui.keyWith(&x.t.ui, .page_down, cs);
+    try x.frame();
+    try testing.expectEqual(null, x.r.moved);
+    t_ui.keyWith(&x.t.ui, .page_up, cs);
+    t_ui.keyWith(&x.t.ui, .page_up, cs);
+    try x.frame();
+    try testing.expectEqual(@as(?Move, .{ .from = 2, .to = 0 }), x.r.moved);
+    try testing.expectEqual(0, x.sel);
+    x.opts.reorder = false;
+    t_ui.keyWith(&x.t.ui, .page_down, cs);
+    try x.frame();
+    try testing.expectEqual(null, x.r.moved);
+}
+
+/// Drags tab `from` to `to_x` (pixels), a frame per step.
+fn dragTab(x: *Strip, from: usize, to_x: f32) !void {
+    const p = x.at(from);
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = p[0], .y = p[1] } });
+    x.button(.left, p[0], p[1], true);
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = to_x, .y = p[1] } });
+    try x.frame();
+}
+
+test "#432: a tab dragged past others moves there, a line marking where; the chosen tab stays chosen" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.sel = 1;
+    try x.frame();
+    const t2 = x.tab(2).bounds;
+    try dragTab(&x, 0, t2.x + t2.w - 4); // past tab 2's middle
+    // The marker: a thin accent line at the end of tab 2.
+    var marker = false;
+    for (x.accents.items) |r| if (r.w <= 2 and @abs(r.x - (t2.x + t2.w)) <= 2) {
+        marker = true;
+    };
+    try testing.expect(marker);
+    x.button(.left, t2.x + t2.w - 4, 10, false);
+    try x.frame();
+    try testing.expectEqual(@as(?Move, .{ .from = 0, .to = 2 }), x.r.moved);
+    try testing.expectEqual(0, x.sel); // Ui.zig, now first
+    try testing.expect(!x.r.changed);
+    // Dropped where it was: nothing.
+    try dragTab(&x, 1, x.at(1)[0] + 6);
+    x.button(.left, x.at(1)[0] + 6, 10, false);
+    try x.frame();
+    try testing.expectEqual(null, x.r.moved);
+}
+
+test "#432: a tab dragged while the strip is scrolled lands where it shows" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.sel = 5;
+    try x.frame();
+    try x.frame(); // scrolled to the end
+    try testing.expect(!x.shows(0));
+    const t4 = x.tab(4).bounds;
+    try testing.expect(t4.x + t4.w / 2 > strip.x + 4); // its middle in view, the strip scrolled
+    try dragTab(&x, 5, strip.x + 4); // before tab 4's middle
+    x.button(.left, strip.x + 4, 10, false);
+    try x.frame();
+    try testing.expectEqual(@as(?Move, .{ .from = 5, .to = 4 }), x.r.moved);
+    try testing.expectEqual(4, x.sel);
+}
+
+test "#432: a move and a close in one frame: the first kind wins, the other waits for its own frame" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    try x.frame();
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    t_ui.keyWith(&x.t.ui, .page_down, .{ .ctrl = true, .shift = true });
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqual(@as(?Move, .{ .from = 0, .to = 1 }), x.r.moved);
+    try testing.expectEqual(0, x.r.closed.len);
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
+    t_ui.keyWith(&x.t.ui, .page_down, .{ .ctrl = true, .shift = true });
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{1}, x.r.closed);
+    try testing.expectEqual(null, x.r.moved);
+}
+
+test "#432: out of memory in any frame of closes and moves comes back as an error, the choice as it was" {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            ui.reduced_motion = true;
+            var sel: usize = 1;
+            const steps = [_]@import("../platform/event.zig").Event{
+                .{ .key = .{ .key = .tab, .code = 0, .pressed = true } },
+                .{ .key = .{ .key = .page_down, .code = 0, .mods = .{ .ctrl = true, .shift = true }, .pressed = true } },
+                .{ .key = .{ .key = .w, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } },
+                .{ .key = .{ .key = .right, .code = 0, .pressed = true } },
+            };
+            for (steps) |e| {
+                ui.addEvent(e);
+                var f = try ui.begin(400, 100, 1);
+                const before = sel;
+                _ = tabBar(&f, @src(), strip, &docs, &sel, .{ .closable = true, .reorder = true }) catch |err| {
+                    try testing.expectEqual(before, sel);
+                    return err;
+                };
+                try f.end();
+            }
+        }
+    }.run, .{});
 }

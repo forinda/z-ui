@@ -180,6 +180,12 @@ pub const AccordionOptions = expander_mod.AccordionOptions;
 
 pub const tabs = tabs_mod.tabs;
 pub const TabsOptions = tabs_mod.Options;
+/// `tabs` that close and move: what was closed and moved, in a result.
+pub const tabBar = tabs_mod.tabBar;
+pub const TabsResult = tabs_mod.Result;
+pub const TabMove = tabs_mod.Move;
+/// The tab chosen after one is closed.
+pub const tabAfterClose = tabs_mod.afterClose;
 
 pub const beginList = list_mod.beginList;
 pub const List = list_mod.List;
