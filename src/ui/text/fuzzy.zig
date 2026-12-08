@@ -195,6 +195,27 @@ pub fn positions(gpa: std.mem.Allocator, query: []const u8, candidate: []const u
     return out;
 }
 
+/// The indices of the `count` candidates `query` matches, best first
+/// (ties in their order), in `gpa`: `ctx.label(k)` is candidate `k`'s
+/// text, null to leave it out (a disabled command). What a palette or a
+/// combobox lists.
+pub fn rank(gpa: std.mem.Allocator, query: []const u8, count_: usize, ctx: anytype) error{OutOfMemory}![]usize {
+    const Scored = struct { index: usize, score: f32 };
+    var scored: std.ArrayList(Scored) = .empty;
+    defer scored.deinit(gpa);
+    for (0..count_) |k| if (ctx.label(k)) |text| if (score(query, text)) |sc| {
+        try scored.append(gpa, .{ .index = k, .score = sc });
+    };
+    std.sort.pdq(Scored, scored.items, {}, struct {
+        fn better(_: void, a: Scored, b: Scored) bool {
+            return if (a.score != b.score) a.score > b.score else a.index < b.index;
+        }
+    }.better);
+    const out = try gpa.alloc(usize, scored.items.len);
+    for (scored.items, out) |sc, *o| o.* = sc.index;
+    return out;
+}
+
 /// Matches each query code point at its first place after the last; the
 /// score adds the same bonuses and gaps. Fills `out` (bytes) when given.
 fn greedy(query: []const u8, candidate: []const u8, out: ?[]usize) ?f32 {
@@ -287,4 +308,22 @@ test "long candidates and queries, and bad UTF-8, still match without failing" {
     try testing.expect(score("save", &save).? < score("save", save[0..100]).?);
     // A query longer than the candidate can't match.
     try testing.expectEqual(null, score(long[0..300], long[0..200]));
+}
+
+test "#427: rank lists the matches best first, ties in their order, leaving out what labelOf skips" {
+    const Labels = struct {
+        labels: []const ?[]const u8,
+        pub fn label(c: @This(), k: usize) ?[]const u8 {
+            return c.labels[k];
+        }
+    };
+    const ctx: Labels = .{ .labels = &.{ "proof", "open_file", null, "zzz", "of" } };
+    const got = try rank(testing.allocator, "of", ctx.labels.len, ctx);
+    defer testing.allocator.free(got);
+    // "of" whole first, then open_file's word starts, then proof's run.
+    try testing.expectEqualSlices(usize, &.{ 4, 1, 0 }, got);
+    const all = try rank(testing.allocator, "", ctx.labels.len, ctx);
+    defer testing.allocator.free(all);
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 3, 4 }, all);
+    try testing.expectError(error.OutOfMemory, rank(testing.failing_allocator, "of", ctx.labels.len, ctx));
 }

@@ -97,6 +97,9 @@ pub const Options = struct {
     size: ?f32 = null,
     /// The user can select the text and copy it.
     selectable: bool = false,
+    /// Drawn and described, links and all, but takes no clicks, keys
+    /// or focus: inside something sliding in or out (an info bar).
+    inert: bool = false,
 };
 
 /// What happened to a rich label this frame.
@@ -197,12 +200,12 @@ pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     // Regions: the text (when selectable), then each link's parts over
     // it. A part outside the rect is clipped away: it takes nothing, and
     // a link with no part showing is no Tab stop.
-    const i: @import("../core/input.zig").Interaction = if (opts.selectable) try f.interact(id, rect, .{ .click = true, .focus = true }) else .{};
+    const i: @import("../core/input.zig").Interaction = if (opts.selectable and !opts.inert) try f.interact(id, rect, .{ .click = true, .focus = true }) else .{};
     var any_focused = i.focused;
     var link_hovered = false;
     for (links.items) |c| {
         const lid = linkId(id, c.index);
-        if (laid) |l| for (l.parts) |p| if (p.link == c.index) {
+        if (laid) |l| if (!opts.inert) for (l.parts) |p| if (p.link == c.index) {
             const r = intersect(p.rect, rect) orelse continue;
             _ = try f.interact(lid, r, .{ .click = true, .focus = true });
         };
@@ -679,6 +682,22 @@ test "spans draw in their style and color, wrapped to the width; links in the ac
         underlines += 1;
     };
     try testing.expectEqual(3, underlines);
+}
+
+test "#425: an inert label draws and describes its links, but a click doesn't follow one and Tab doesn't reach it" {
+    var r: Rich = undefined;
+    try r.init(.{ .inert = true });
+    defer r.deinit();
+    try testing.expectEqual(.link, r.node(.link, 0).?.role);
+    r.click(r.xIn("See the user", 10), r.lineY(0), 100, .{});
+    try r.frame();
+    try testing.expectEqual(0, r.activated().len);
+    t_ui.key(&r.t.ui, .tab);
+    try r.frame();
+    try testing.expect(!r.node(.link, 0).?.state.focused);
+    t_ui.key(&r.t.ui, .enter);
+    try r.frame();
+    try testing.expectEqual(0, r.activated().len);
 }
 
 test "the label is a label node with its text; each link a link node under it, named by its text" {
