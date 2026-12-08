@@ -47,6 +47,7 @@ const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
 const progress_mod = @import("progress.zig");
 const rich_label_mod = @import("rich_label.zig");
+const info_bar_mod = @import("info_bar.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -62,6 +63,12 @@ pub const richLabelContent = rich_label_mod.content;
 pub const RichSpan = rich_label_mod.Span;
 pub const RichLabelOptions = rich_label_mod.Options;
 pub const RichLabelResult = rich_label_mod.Result;
+
+pub const infoBar = info_bar_mod.infoBar;
+pub const infoBarContent = info_bar_mod.content;
+pub const InfoBarOptions = info_bar_mod.Options;
+pub const InfoBarResult = info_bar_mod.Result;
+pub const Severity = info_bar_mod.Severity;
 
 pub const icon = icon_mod.icon;
 pub const IconOptions = icon_mod.Options;

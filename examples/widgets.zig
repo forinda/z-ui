@@ -8,7 +8,7 @@
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
 //! tooltip, tabs, a popup menu, a progress bar and ring, a spinner, a tree, a text area, a
-//! sortable table, an expander and an accordion, and a status bar. Drag the divider, press Tab to walk the focus, switch
+//! sortable table, an expander and an accordion, an info bar (change a setting), and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
 //! Laid out with `zui.layout`, a layout a region: a container widget
@@ -66,6 +66,8 @@ const App = struct {
     advanced: bool = false,
     hidden: bool = false,
     sections: [3]bool = .{ true, false, false },
+    /// A setting changed: the Settings tab's info bar asks to restart.
+    restart: bool = false,
 
     pub fn deinit(app: *App) void {
         app.notes.deinit(app.gpa);
@@ -242,7 +244,10 @@ const App = struct {
 /// its node holds (an explicit min: 0), so its siblings keep theirs.
 const shrinks: zui.layout.Size = .{ .kind = .grow, .min = 0 };
 
-/// The Settings tab: an expander, then an accordion of three sections,
+const restart_message = "Settings changed. Restart to use them?";
+
+/// The Settings tab: an info bar when a setting changed, an expander,
+/// then an accordion of three sections,
 /// one open at a time. Returns what the status bar says.
 fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     const w = zui.widgets;
@@ -252,10 +257,18 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // Placed by hand, one under the other: an expander's height moves
     // while it opens and closes, and is known only once it's built
     // (`e.height`), after a layout would have placed what's below it.
-    const e = try w.beginExpander(f, @src(), .{ .x = body.x, .y = body.y, .w = body.w, .h = h }, "Advanced", &app.advanced, .{ .content_height = 2 * 24 });
-    if (e.content) |r| _ = try w.checkbox(f, @src(), .{ .x = r.x + 24 * f.scale, .y = r.y, .w = r.w - 24 * f.scale, .h = 24 * f.scale }, "Show hidden files", &app.hidden, .{});
+    // An info bar over the rest while a setting waits for a restart:
+    // it slides in and out, and what's below moves with it.
+    const acts = [_]zui.Action{ .{ .name = "restart", .label = "Restart" }, .{ .name = "later", .label = "Later" } };
+    const bar = try w.infoBar(f, @src(), body, restart_message, &app.restart, .{ .severity = .question, .actions = &acts, .closable = false });
+    if (bar.pressed.len > 0) app.restart = false; // either answer: gone
+    const top = body.y + if (bar.height > 0) bar.height + gap else 0;
+    const e = try w.beginExpander(f, @src(), .{ .x = body.x, .y = top, .w = body.w, .h = h }, "Advanced", &app.advanced, .{ .content_height = 2 * 24 });
+    if (e.content) |r| if (try w.checkbox(f, @src(), .{ .x = r.x + 24 * f.scale, .y = r.y, .w = r.w - 24 * f.scale, .h = 24 * f.scale }, "Show hidden files", &app.hidden, .{})) {
+        app.restart = true;
+    };
     try w.endExpander(f, e);
-    var a = try w.beginAccordion(f, @src(), .{ .x = body.x, .y = body.y + e.height + gap, .w = body.w, .h = 0 }, &app.sections, .{ .single = true });
+    var a = try w.beginAccordion(f, @src(), .{ .x = body.x, .y = top + e.height + gap, .w = body.w, .h = 0 }, &app.sections, .{ .single = true });
     const texts = [_][]const u8{ "Every widget is a function.", "Text is shaped by zui's own font engine.", "Down and Up move between these headers." };
     for ([_][]const u8{ "General", "Fonts", "Keys" }, texts) |title, text|
         if (try a.section(title, 32)) |r| try w.label(f, .{ .x = r.x + 24 * f.scale, .y = r.y, .w = @max(0, r.w - 24 * f.scale), .h = r.h }, text, muted);
@@ -696,6 +709,40 @@ test "widgets: the Settings tab: an expander opens, the accordion keeps one sect
     click(&w3, find(&ui, .button, "Keys").?.bounds);
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqual([3]bool{ false, false, true }, app.sections);
+}
+
+test "widgets: changing a setting shows an info bar asking to restart; Restart takes it away" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .tab = 5, .advanced = true };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .status, restart_message) == null);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .checkbox, "Show hidden files").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    try ui.run(testing.io, &w3, &app, App.build);
+    const bar = find(&ui, .status, restart_message) orelse return error.NoInfoBar;
+    // What was below moved down under it.
+    try testing.expect(find(&ui, .button, "Advanced").?.bounds.y >= bar.bounds.y + bar.bounds.h);
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    click(&w4, find(&ui, .button, "Restart").?.bounds);
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expect(!app.restart);
+    var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w5.close();
+    try ui.run(testing.io, &w5, &app, App.build);
+    try testing.expect(find(&ui, .status, restart_message) == null);
 }
 
 test "widgets: the popup's items fit inside it, at any scale" {

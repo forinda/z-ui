@@ -354,6 +354,7 @@ test {
     _ = @import("widgets/expander.zig");
     _ = @import("widgets/progress.zig");
     _ = @import("widgets/rich_label.zig");
+    _ = @import("widgets/info_bar.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
     _ = @import("widgets/icon.zig");
