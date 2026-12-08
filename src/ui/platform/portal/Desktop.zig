@@ -890,8 +890,11 @@ pub fn claim(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const
     var taken: usize = 0;
     d.handOff(id, args, cwd, token, &taken) catch |e| {
         if (taken == 0) return d.alone(id, e);
-        // The rest would open twice if this launch ran with them all.
-        log.info("{s} took {d} of {d} arguments, then didn't answer ({t}): the rest aren't opened", .{ id, taken, args.len, e });
+        // The owner has some of them: running with them all would open
+        // those twice. A refused batch wasn't taken; one that timed out
+        // may have been (the owner slow, not gone): no answer can tell.
+        const how = if (e == error.CallFailed) "wasn't" else "may not have been";
+        for (args[taken..]) |a| log.info("{s} {s} handed to {s}'s running instance ({t})", .{ a, how, id, e });
         return .handed_off;
     };
     return .handed_off;
@@ -911,9 +914,13 @@ fn exportApp(d: *Desktop, id: []const u8) void {
 
 /// Calls the running instance's `Open` with `args` as URIs, at most
 /// `application.max_files` a call (`Activate` when there are none),
-/// waiting for each answer; `taken`: how many of `args` it confirmed.
-// ponytail: a first call that times out may still have been taken (the
-// owner slow, not gone): this launch then opens them too.
+/// waiting for each answer; `taken`: the index in `args` up to which
+/// every batch was confirmed (arguments skipped as unusable included:
+/// they were logged and never sent).
+// ponytail: a call that times out may still have been taken (the owner
+// slow, not gone), and D-Bus can't tell: a first batch then opens here
+// too (twice rather than lost); a later one is logged as maybe not
+// handed on. An owner that answers with what it opened would settle it.
 fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u8, token: []const u8, taken: *usize) Connection.Error!void {
     var path_buf: [application.max_path]u8 = undefined;
     const method: Connection.Method = .{ .destination = id, .path = application.objectPath(id, &path_buf), .interface = application.interface, .member = "Open" };
