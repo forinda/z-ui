@@ -129,21 +129,7 @@ pub const Row = struct {
             l.result.toggle = r.index;
         };
         // A chevron: > closed, v open.
-        const cx = arrow.x + arrow.w / 2;
-        const cy = arrow.y + arrow.h / 2;
-        const d = @round(3 * f.scale);
-        const width = @max(1, @round(1.5 * f.scale));
-        const color = f.theme.colors.text_muted;
-        const ends: [3][2]f32 = if (node == .closed)
-            .{ .{ cx - d / 2, cy - d }, .{ cx + d / 2, cy }, .{ cx - d / 2, cy + d } }
-        else
-            .{ .{ cx - d, cy - d / 2 }, .{ cx, cy + d / 2 }, .{ cx + d, cy - d / 2 } };
-        for (0..2) |k| try f.add(.{ .line = .{
-            .from = .{ .x = ends[k][0], .y = ends[k][1] },
-            .to = .{ .x = ends[k + 1][0], .y = ends[k + 1][1] },
-            .width = width,
-            .color = color,
-        } });
+        try common.chevron(f, arrow.x + arrow.w / 2, arrow.y + arrow.h / 2, if (node == .open) 1 else 0, f.theme.colors.text_muted);
         return content;
     }
 };

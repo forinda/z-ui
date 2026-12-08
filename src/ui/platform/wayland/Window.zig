@@ -226,11 +226,18 @@ seat: u32 = 0,
 /// Other fds `wait` watches (the debug server's, the accessibility
 /// bus's, the session bus's for the portals): one readable ends the wait. -1 for none. `Ui.run` fills them.
 watch_fds: [max_watched]linux.fd_t = @splat(-1),
+/// The app's own fds (`Ui.sources`, core/Sources.zig), with what each
+/// is waited for (POLLIN, POLLOUT): the first `app_fds_len` count; one
+/// ready ends the wait. `Ui.run` fills them.
+app_fds: [max_app_fds]linux.pollfd = undefined,
+app_fds_len: usize = 0,
 /// The frame loop's wake fd (`Ui.wake`, core/wake.zig): readable when
 /// another thread asked for a frame; ends the wait. -1 for none.
 wake_fd: linux.fd_t = -1,
 /// Copy and paste (`setClipboard`, `readClipboard`).
 clipboard: Clipboard,
+/// The primary selection (`setPrimary`, `readPrimary`).
+primary: Clipboard,
 /// Input methods (`setTextInput`; text and preedit events).
 text_input: TextInput = .{},
 /// Serial of the latest key or button press: setting the selection needs
@@ -393,7 +400,7 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
 /// `MissingGlobal` when the compositor lacks `wl_compositor`, `wl_shm`
 /// or `xdg_wm_base`, named in `diag.missing_global` if `diag` is given.
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?*Diagnostics) Error!Window {
-    var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa), .clipboard = .init(gpa) };
+    var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa), .clipboard = .init(gpa, .clipboard), .primary = .init(gpa, .primary) };
     errdefer w.conn.close();
     errdefer w.keys.deinit();
     const c = &w.conn;
@@ -430,6 +437,12 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
     if (globals.data_device_manager) |g| if (w.seat != 0) {
         const manager = try w.bind(g, "wl_data_device_manager", data_device.version);
         try w.clipboard.start(c, manager, @min(g.version, data_device.version), w.seat);
+    };
+    if (globals.primary_manager) |g| if (w.seat != 0) {
+        const manager = try w.bind(g, "zwp_primary_selection_device_manager_v1", data_device.primary_version);
+        try w.primary.start(c, manager, data_device.primary_version, w.seat);
+    } else {
+        log.info("no zwp_primary_selection_device_manager_v1: selected text pastes only in this window", .{});
     };
     if (globals.text_input_manager) |g| if (w.seat != 0) {
         const manager = try w.bind(g, "zwp_text_input_manager_v3", 1);
@@ -485,6 +498,7 @@ pub fn close(w: *Window) void {
     w.destroyPool();
     // Best effort: the compositor may already be gone.
     w.clipboard.deinit(c);
+    w.primary.deinit(c);
     w.text_input.deinit(c, w.keys.gpa);
     if (w.cursor_device != 0) c.request(w.cursor_device, op.cursor_shape_device_destroy, .{}) catch {};
     if (w.cursor_buffer != 0) c.request(w.cursor_buffer, op.buffer_destroy, .{}) catch {};
@@ -581,6 +595,21 @@ pub fn dropData(w: *const Window) ?event.Dropped {
 /// Forgets the oldest drop: the app has it.
 pub fn takeDrop(w: *Window) void {
     w.clipboard.takeDrop();
+}
+
+/// Makes `text` the primary selection (selected text, pasted elsewhere
+/// by a middle click), as of the latest key or button press; true when
+/// other clients see it. Without primary-selection-unstable-v1 it stays
+/// in this window: false.
+pub fn setPrimary(w: *Window, text: []const u8) Error!bool {
+    return w.primary.copy(&w.conn, text, w.input_serial);
+}
+
+/// The primary selection's text, in a new allocation; null when there is
+/// none, and while another client's is read in the background (a `paste`
+/// event says it is in, as for the clipboard).
+pub fn readPrimary(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return w.primary.paste(&w.conn, gpa, now());
 }
 
 /// Says which environment variables pick the Compose file
@@ -1066,24 +1095,29 @@ pub fn canDraw(w: *const Window) bool {
 /// handles them. Returns false on timeout. Sleeps in poll(2), so an idle
 /// app uses no CPU; pass the time until the next timer (caret blink,
 /// animation) as the timeout.
-/// Also wakes for `watch_fds` and `wake_fd`.
+/// Also wakes for `watch_fds`, `wake_fd` and `app_fds`.
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     const clip = 2 + max_watched; // where the clipboard's fds start
-    var fds: [clip + data_device.poll_len]linux.pollfd = undefined;
+    const prim = clip + data_device.poll_len; // the primary selection's
+    const app = prim + data_device.poll_len; // where the app's start
+    var all: [app + max_app_fds]linux.pollfd = undefined;
+    const fds = all[0 .. app + @min(w.app_fds_len, max_app_fds)];
+    @memcpy(fds[app..], w.app_fds[0 .. fds.len - app]);
     fds[0] = .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 };
     fds[1] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
     for (fds[2..clip], w.watch_fds) |*p, fd| p.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
-    fds[clip..].* = w.clipboard.pollFds(); // pastes and drops being read, pastes written
+    fds[clip..prim].* = w.clipboard.pollFds(); // pastes and drops being read, pastes written
+    fds[prim..app].* = w.primary.pollFds();
     // A held key's next repeat, or a paste's source given up on, cuts
     // the wait short.
     var timeout: i32 = timeout_ms orelse -1;
     const t = now();
-    for ([_]?i64{ w.keys.timeout(t), w.clipboard.timeout(t) }) |due| if (due) |ms| {
+    for ([_]?i64{ w.keys.timeout(t), w.clipboard.timeout(t), w.primary.timeout(t) }) |due| if (due) |ms| {
         const soon: i32 = @intCast(std.math.clamp(ms, 0, std.math.maxInt(i32)));
         timeout = if (timeout < 0) soon else @min(timeout, soon);
     };
     while (true) {
-        const rc = linux.poll(&fds, fds.len, timeout);
+        const rc = linux.poll(fds.ptr, fds.len, timeout);
         switch (linux.errno(rc)) {
             .SUCCESS => break,
             .INTR => continue,
@@ -1095,14 +1129,18 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     const readable = fds[0].revents != 0;
     if (readable) try w.dispatch();
     const repeated = w.keys.tick(&w.events, now());
-    const pasted = w.clipboard.pump(fds[clip..], now(), &w.events);
+    const pasted = w.clipboard.pump(fds[clip..prim], now(), &w.events);
+    const primary_pasted = w.primary.pump(fds[prim..app], now(), &w.events);
     var woken = false;
     for (fds[1..clip]) |p| woken = woken or p.revents != 0;
-    return readable or repeated or pasted or woken;
+    for (fds[app..]) |p| woken = woken or p.revents != 0;
+    return readable or repeated or pasted or primary_pasted or woken;
 }
 
 /// How many fds `watch_fds` holds.
 pub const max_watched = 3;
+/// How many of the app's fds `app_fds` holds (`Sources.max_fds`).
+pub const max_app_fds = 16;
 
 /// Part of a buffer, in pixels.
 pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
@@ -1235,6 +1273,7 @@ const Globals = struct {
     seat: ?Global = null,
     cursor_shape_manager: ?Global = null,
     data_device_manager: ?Global = null,
+    primary_manager: ?Global = null,
     text_input_manager: ?Global = null,
     decoration_manager: ?Global = null,
     activation: ?Global = null,
@@ -1286,6 +1325,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wl_seat") and globals.seat == null) globals.seat = g;
         if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1")) globals.cursor_shape_manager = g;
         if (std.mem.eql(u8, interface, "wl_data_device_manager")) globals.data_device_manager = g;
+        if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) globals.primary_manager = g;
         if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) globals.text_input_manager = g;
         if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) globals.decoration_manager = g;
         if (std.mem.eql(u8, interface, "xdg_activation_v1")) globals.activation = g;
@@ -1364,6 +1404,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.noteSize();
     } else if (try w.clipboard.handle(&w.conn, obj, opcode, &r, &w.events, @as(f32, @floatFromInt(w.scale120)) / 120, now())) {
         // a clipboard object's event: handled
+    } else if (try w.primary.handle(&w.conn, obj, opcode, &r, &w.events, 1, now())) {
+        // the primary selection's: handled
     } else if (try w.text_input.handle(&w.conn, w.keys.gpa, obj, opcode, &r, &w.events)) {
         // the input method's: handled
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
@@ -1435,6 +1477,14 @@ const Fake = struct {
     compositor_version: u32 = 7,
     /// Advertise wl_data_device_manager (v3).
     data_device: bool = false,
+    /// Advertise zwp_primary_selection_device_manager_v1. Its offers are
+    /// the ids from 0xff80_0000 the tests announce: a request with
+    /// opcode 0 to one is `receive`, answered as a wl_data_offer's.
+    primary: bool = false,
+    primary_manager: u32 = 0,
+    primary_device: u32 = 0,
+    /// The client's latest zwp_primary_selection_source_v1.
+    primary_source: u32 = 0,
     /// Advertise zxdg_decoration_manager_v1, and answer set_mode with
     /// this mode (1 client-side, 2 server-side); 0 = what was asked.
     decoration: bool = false,
@@ -1532,6 +1582,7 @@ const Fake = struct {
                 if (f.text_input) try f.server.request(registry, 0, .{ @as(u32, 10), "zwp_text_input_manager_v3", 1 });
                 if (f.decoration) try f.server.request(registry, 0, .{ @as(u32, 11), "zxdg_decoration_manager_v1", 1 });
                 if (f.activation) try f.server.request(registry, 0, .{ @as(u32, 12), "xdg_activation_v1", 1 });
+                if (f.primary) try f.server.request(registry, 0, .{ @as(u32, 13), "zwp_primary_selection_device_manager_v1", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
                 if (f.fractional_scale != 0) {
@@ -1554,6 +1605,7 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) f.text_input_manager = id;
                 if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) f.decoration_manager = id;
                 if (std.mem.eql(u8, interface, "xdg_activation_v1")) f.activation_id = id;
+                if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) f.primary_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
                     if (f.seat_caps != 0) try f.server.request(id, 0, .{f.seat_caps}); // capabilities
@@ -1590,7 +1642,11 @@ const Fake = struct {
                 f.source = try r.uint();
             } else if (obj == f.data_device_manager and opcode == 1) { // get_data_device(id, seat)
                 f.data_device_id = try r.uint();
-            } else if (obj >= 0xff00_0000 and opcode == 1) { // wl_data_offer.receive(mime, fd)
+            } else if (obj == f.primary_manager and obj != 0 and opcode == 0) { // create_source(id)
+                f.primary_source = try r.uint();
+            } else if (obj == f.primary_manager and obj != 0 and opcode == 1) { // get_device(id, seat)
+                f.primary_device = try r.uint();
+            } else if ((obj >= 0xff80_0000 and opcode == 0) or (obj >= 0xff00_0000 and obj < 0xff80_0000 and opcode == 1)) { // receive(mime, fd)
                 const fd = f.server.takeFd().?;
                 if (f.hold_receive) {
                     f.held_fd = fd;
@@ -2991,6 +3047,103 @@ test "copying before any input keeps the text in the window: no selection withou
     f.join();
 }
 
+/// A window with a keyboard, a data device and a primary selection
+/// device, its first key press (serial 55) handled.
+fn primaryWindow(f: *Fake) !Window {
+    f.* = .{ .server = undefined, .client = undefined, .seat_caps = 2, .data_device = true, .primary = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    errdefer w.close();
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try f.server.request(w.keyboard, 3, .{ @as(u32, 55), @as(u32, 0), @as(u32, 30), @as(u32, 1) }); // key, serial 55
+    try w.roundtrip(&globals);
+    try testing.expect(f.primary_device != 0);
+    return w;
+}
+
+test "selecting offers the text as the primary selection, not the clipboard; a send writes it" {
+    var f: Fake = undefined;
+    var w = try primaryWindow(&f);
+    try testing.expect(try w.setPrimary("picked"));
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    const i = f.find(0, f.primary_device, 0).?; // set_selection(source, serial)
+    var r = try f.logged(i, f.primary_device, 0);
+    try testing.expectEqual(f.primary_source, try r.uint());
+    try testing.expectEqual(55, try r.uint());
+    try testing.expect(f.find(0, f.primary_source, 0) != null); // offer(mime)
+    try testing.expectEqual(null, f.find(0, f.data_device_id, 1)); // the clipboard untouched
+
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    defer _ = linux.close(p[0]);
+    try f.server.request(f.primary_source, 0, .{ "text/plain;charset=utf-8", Connection.Fd{ .fd = p[1] } }); // send
+    _ = linux.close(p[1]);
+    try w.roundtrip(&globals);
+    var buf: [64]u8 = undefined;
+    const n = linux.read(p[0], &buf, buf.len);
+    try testing.expectEqualStrings("picked", buf[0..n]);
+    const own = (try w.readPrimary(testing.allocator)).?;
+    defer testing.allocator.free(own);
+    try testing.expectEqualStrings("picked", own);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+
+    // Another client selected: our source is cancelled, nothing of ours left.
+    try f.server.request(f.primary_source, 1, .{}); // cancelled
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readPrimary(testing.allocator));
+    try w.roundtrip(&globals);
+    try testing.expect(f.find(0, f.primary_source, 1) != null); // destroy
+    w.close();
+    f.join();
+}
+
+test "a middle-click paste reads another client's primary selection through a pipe" {
+    var f: Fake = undefined;
+    var w = try primaryWindow(&f);
+    f.paste_text = "selected elsewhere";
+    const offer: u32 = 0xff80_0001;
+    try f.server.request(f.primary_device, 0, .{offer}); // data_offer
+    try f.server.request(offer, 0, .{"image/png"}); // offer: not text
+    try f.server.request(offer, 0, .{"UTF8_STRING"});
+    try f.server.request(f.primary_device, 1, .{offer}); // selection
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readPrimary(testing.allocator));
+    try waitFor(&w, .paste);
+    const got = (try w.readPrimary(testing.allocator)).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("selected elsewhere", got);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator)); // the clipboard is another thing
+
+    // Cleared, and nonsense (an id never announced): nothing to paste.
+    try f.server.request(f.primary_device, 1, .{@as(u32, 0)});
+    try f.server.request(f.primary_device, 1, .{@as(u32, 0xff80_0099)});
+    try f.server.request(f.primary_device, 7, .{}); // no such event
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readPrimary(testing.allocator));
+    w.close();
+    f.join();
+}
+
+test "without primary-selection-unstable-v1 a selection stays in the window, and nothing breaks" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 2, .data_device = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readPrimary(testing.allocator));
+    try testing.expect(!try w.setPrimary("only here"));
+    const own = (try w.readPrimary(testing.allocator)).?;
+    defer testing.allocator.free(own);
+    try testing.expectEqualStrings("only here", own);
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, f.find(0, f.data_device_id, 1)); // not on the clipboard either
+    w.close();
+    f.join();
+}
+
 /// A window with a keyboard and text input, its surface entered by the
 /// input method.
 fn imeWindow(f: *Fake) !Window {
@@ -3289,6 +3442,28 @@ test "wait wakes when a watched fd is readable (a debug request, a screen reader
     try testing.expect(!try w.wait(0));
     _ = linux.write(pipes[0][1], "x", 1);
     try testing.expect(try w.wait(1000));
+    w.close();
+    f.join();
+}
+
+test "wait wakes when one of the app's fds is ready: a pipe read, then written" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    defer _ = linux.close(p[0]);
+    defer _ = linux.close(p[1]);
+    w.app_fds[0] = .{ .fd = p[0], .events = linux.POLL.IN, .revents = 0 };
+    w.app_fds_len = 1;
+    try testing.expect(!try w.wait(0)); // nothing yet
+    _ = linux.write(p[1], "x", 1);
+    try testing.expect(try w.wait(1000));
+    // The write end, waited for writing: a pipe with room is ready.
+    w.app_fds[0] = .{ .fd = p[1], .events = linux.POLL.OUT, .revents = 0 };
+    try testing.expect(try w.wait(1000));
+    w.app_fds_len = 0; // none watched: the read end's byte doesn't count
+    try testing.expect(!try w.wait(0));
     w.close();
     f.join();
 }

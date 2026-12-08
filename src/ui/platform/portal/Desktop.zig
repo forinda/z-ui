@@ -9,6 +9,8 @@
 //! color scheme, accent, contrast, reduced motion, caret blink and
 //! double-click time, read once and then followed as they change), the
 //! OpenURI portal (`openUri`, `openFile`, `openDirectory`), the
+//! FileChooser portal (`chooseFile`: open, save and folder dialogs,
+//! answered like an open, with the paths chosen), the
 //! Inhibit portal (`inhibit`: the screen kept on, sleep held off) and
 //! notifications (`notify`, `withdraw`): through the Notification portal
 //! in a Flatpak, else the notification server itself
@@ -44,6 +46,7 @@
 //! second launch calls the owner's `Open` or `Activate` and goes.
 //!
 //! Spec: https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html;
+//! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Inhibit.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html;
 //! https://specifications.freedesktop.org/notification-spec/latest/;
@@ -58,6 +61,7 @@ const Connection = @import("../dbus/Connection.zig");
 const wire = @import("../dbus/wire.zig");
 const settings = @import("settings.zig");
 const open_uri = @import("open_uri.zig");
+const file_chooser = @import("file_chooser.zig");
 const Inhibit = @import("inhibit.zig").Inhibit;
 const notification = @import("notification.zig");
 const application = @import("application.zig");
@@ -81,13 +85,17 @@ has_settings: bool = false,
 /// The bus hung up or sent what can't be trusted: `fd` is -1, polls do
 /// nothing.
 gone: bool = false,
-/// Opens sent and not yet answered (`openUri`, `openFile`,
-/// `openDirectory`).
+/// Opens and file dialogs sent and not yet answered (`openUri`,
+/// `openFile`, `openDirectory`, `chooseFile`).
 opens: std.ArrayList(Open) = .empty,
 /// Opens answered, oldest first, for the next frame (`Frame.opened`
 /// takes them).
 opened: std.ArrayList(open_uri.Opened) = .empty,
-/// The id the next open gets; never 0.
+/// File dialogs answered, oldest first, for the next frame
+/// (`Frame.chosen` takes them); their paths in `chosen_arena`.
+chosen: std.ArrayList(file_chooser.Chosen) = .empty,
+chosen_arena: std.heap.ArenaAllocator.State = .init,
+/// The id the next open or file dialog gets; never 0.
 next_id: u32 = 1,
 /// The AddMatch for `Request.Response` was sent (with the first open).
 watching_requests: bool = false,
@@ -178,6 +186,8 @@ const Open = struct {
     handle: []u8 = &.{},
     /// Owned; empty until the call's reply.
     sender: []u8 = &.{},
+    /// A file dialog: the most paths its answer gives. Null for an open.
+    chooser: ?usize = null,
 };
 
 /// The portal's bus name.
@@ -186,6 +196,7 @@ pub const bus_name = "org.freedesktop.portal.Desktop";
 pub const object_path = "/org/freedesktop/portal/desktop";
 const settings_iface = "org.freedesktop.portal.Settings";
 const open_uri_iface = "org.freedesktop.portal.OpenURI";
+const file_chooser_iface = "org.freedesktop.portal.FileChooser";
 const inhibit_iface = "org.freedesktop.portal.Inhibit";
 const request_iface = "org.freedesktop.portal.Request";
 const notification_iface = "org.freedesktop.portal.Notification";
@@ -291,6 +302,8 @@ pub fn deinit(d: *Desktop) void {
     for (d.inhibits.items) |i| d.gpa.free(i.handle);
     d.inhibits.deinit(d.gpa);
     d.opened.deinit(d.gpa);
+    d.chosen.deinit(d.gpa);
+    d.chosen_arena.promote(d.gpa).deinit();
     for (d.notes.items) |n| d.freeNote(n);
     d.notes.deinit(d.gpa);
     d.actions.deinit(d.gpa);
@@ -337,7 +350,7 @@ pub fn openUri(d: *Desktop, uri: []const u8) OpenError!u32 {
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
     writeOpen(&w, uri) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory; // UTF-8 without NULs: check said so
-    return d.request("OpenURI", .{ .signature = "ssa{sv}", .bytes = body.items });
+    return d.request(open_uri_iface, "OpenURI", .{ .signature = "ssa{sv}", .bytes = body.items }, null);
 }
 
 /// Asks the portal to open the file at `path` (relative to the working
@@ -354,6 +367,27 @@ pub fn openFile(d: *Desktop, path: []const u8) OpenError!u32 {
 /// older one answers with an error: `failed`). As `openFile`.
 pub fn openDirectory(d: *Desktop, path: []const u8) OpenError!u32 {
     return d.requestFd("OpenDirectory", path);
+}
+
+/// Shows the desktop's file dialog for `mode` (`FileChooser`). Returns at
+/// once with the dialog's id; what the user chose comes later in
+/// `chosen` (`Frame.chosen`). `InvalidOptions` when `options` can't be
+/// sent (`file_chooser.write`): nothing is sent.
+pub fn chooseFile(d: *Desktop, mode: file_chooser.Mode, options: file_chooser.Options) file_chooser.Error!u32 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    file_chooser.write(&w, parent_window, mode, options) catch |e| return if (e == error.Invalid) error.InvalidOptions else error.OutOfMemory;
+    const max: usize = if (options.multiple and mode != .save) file_chooser.max_paths else 1;
+    return d.request(file_chooser_iface, file_chooser.member(mode), .{ .signature = "ssa{sv}", .bytes = body.items }, max);
+}
+
+/// Forgets the answered dialogs (`Frame.chosen` copied them).
+pub fn clearChosen(d: *Desktop) void {
+    d.chosen.clearRetainingCapacity();
+    var arena = d.chosen_arena.promote(d.gpa);
+    _ = arena.reset(.retain_capacity);
+    d.chosen_arena = arena.state;
 }
 
 /// Shows `n` outside the window (`Frame.notify`), through the
@@ -574,9 +608,11 @@ fn addAction(d: *Desktop, id: []const u8, name: []const u8) error{OutOfMemory}!v
     try d.actions.append(d.gpa, a);
 }
 
-/// The window the portal's dialogs (an app chooser) belong to: none.
-// ponytail: the app chooser isn't tied to our window, so it may open
-// behind it or elsewhere; export the surface with xdg-foreign
+/// The window the portal's dialogs (an app chooser, a file dialog)
+/// belong to: none.
+// ponytail: the app chooser and file dialogs aren't tied to our window,
+// so they aren't modal to it and may open behind it or elsewhere;
+// export the surface with xdg-foreign
 // (`zxdg_exporter_v2`) and pass "wayland:<handle>" to fix that, and an
 // xdg-activation token (`activation_token`) so the opened app gets
 // focus.
@@ -600,25 +636,26 @@ fn requestFd(d: *Desktop, member: []const u8, path: []const u8) OpenError!u32 {
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
     writeOpen(&w, null) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory;
-    return d.request(member, .{ .signature = "sha{sv}", .bytes = body.items, .fds = &.{file} });
+    return d.request(open_uri_iface, member, .{ .signature = "sha{sv}", .bytes = body.items, .fds = &.{file} }, null);
 }
 
-/// Sends an open to the OpenURI portal, after the AddMatch for the
-/// `Response` its Request will send (the bus applies a connection's
+/// Sends an open to the OpenURI portal, or a file dialog (`chooser`: the
+/// most paths taken) to the FileChooser portal, after the AddMatch for
+/// the `Response` its Request will send (the bus applies a connection's
 /// messages in order, so the rule is in place before the portal sees
 /// the call). Returns the open's id.
-fn request(d: *Desktop, member: []const u8, body: Connection.Body) OpenError!u32 {
+fn request(d: *Desktop, interface: []const u8, member: []const u8, body: Connection.Body, chooser: ?usize) error{ OutOfMemory, NoPortal }!u32 {
     if (d.gone) return error.NoPortal;
     if (!d.watching_requests) {
         d.sendAddMatch(request_match) catch |e| return d.sendFailed(e);
         d.watching_requests = true;
     }
     try d.opens.ensureUnusedCapacity(d.gpa, 1);
-    const serial = d.call(open_uri_iface, member, body) catch |e| return d.sendFailed(e);
+    const serial = d.call(interface, member, body) catch |e| return d.sendFailed(e);
     const id = d.next_id;
     d.next_id +%= 1;
     if (d.next_id == 0) d.next_id = 1;
-    d.opens.appendAssumeCapacity(.{ .id = id, .serial = serial });
+    d.opens.appendAssumeCapacity(.{ .id = id, .serial = serial, .chooser = chooser });
     return id;
 }
 
@@ -737,7 +774,7 @@ fn writeOpen(w: *wire.Writer, uri: ?[]const u8) wire.Writer.Error!void {
     try w.endArray(try w.beginArray('{'));
 }
 
-fn sendFailed(d: *Desktop, e: Connection.Error) OpenError {
+fn sendFailed(d: *Desktop, e: Connection.Error) error{ OutOfMemory, NoPortal } {
     switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // This bus can't pass fds (every session bus can): the rest still works.
@@ -755,12 +792,12 @@ fn takeOpenReply(d: *Desktop, m: wire.Message) Connection.Error!void {
         if (o.serial != 0 and o.serial == h.fields.reply_serial) break i;
     } else return; // AddMatch's, or not ours
     if (h.kind == .@"error") {
-        log.info("the OpenURI portal refused an open ({s})", .{h.fields.error_name orelse "?"});
+        log.info("the portal refused an open or a file dialog ({s})", .{h.fields.error_name orelse "?"});
         return d.finish(i, .failed);
     }
     var r = m.reader();
     const handle = r.objectPath() catch {
-        log.info("the OpenURI portal's reply isn't (o)", .{});
+        log.info("the portal's reply to an open or a file dialog isn't (o)", .{});
         return d.finish(i, .failed);
     };
     const o = &d.opens.items[i];
@@ -780,6 +817,7 @@ fn takeResponse(d: *Desktop, m: wire.Message) Connection.Error!void {
     } else return;
     var r = m.reader();
     const response = r.uint32() catch 2;
+    if (d.opens.items[i].chooser) |max| if (response == 0) return d.takeChosen(i, &r, max);
     try d.finish(i, switch (response) {
         0 => .opened,
         1 => .cancelled,
@@ -787,11 +825,38 @@ fn takeResponse(d: *Desktop, m: wire.Message) Connection.Error!void {
     });
 }
 
-/// Open `i` is answered: its result goes to `opened`.
-fn finish(d: *Desktop, i: usize, result: open_uri.Result) error{OutOfMemory}!void {
+/// File dialog `i` answered with what the user chose: the local paths in
+/// `results`, at most `max`. None, or results we can't read, is a
+/// failure; so is no memory for the paths (the dialog isn't lost).
+fn takeChosen(d: *Desktop, i: usize, results: *wire.Reader, max: usize) error{OutOfMemory}!void {
+    try d.chosen.ensureUnusedCapacity(d.gpa, 1);
+    var arena = d.chosen_arena.promote(d.gpa);
+    defer d.chosen_arena = arena.state;
+    const paths = file_chooser.readPaths(arena.allocator(), results, max) catch |e| {
+        log.info("the file chooser's answer can't be read ({t})", .{e});
+        return d.finish(i, .failed);
+    };
+    if (paths.len == 0) {
+        log.info("the file chooser gave no local file", .{});
+        return d.finish(i, .failed);
+    }
     const o = d.opens.swapRemove(i);
     d.freeOpen(o);
-    try d.opened.append(d.gpa, .{ .id = o.id, .result = result });
+    d.chosen.appendAssumeCapacity(.{ .id = o.id, .result = .chosen, .paths = paths });
+}
+
+/// Open `i` is answered: its result goes to `opened`, a file dialog's
+/// to `chosen` (never `.opened`: `takeChosen` takes those). Kept on
+/// `OutOfMemory`.
+fn finish(d: *Desktop, i: usize, result: open_uri.Result) error{OutOfMemory}!void {
+    const o = d.opens.items[i];
+    if (o.chooser != null) {
+        try d.chosen.append(d.gpa, .{ .id = o.id, .result = if (result == .cancelled) .cancelled else .failed });
+    } else {
+        try d.opened.append(d.gpa, .{ .id = o.id, .result = result });
+    }
+    _ = d.opens.swapRemove(i);
+    d.freeOpen(o);
 }
 
 fn freeOpen(d: *Desktop, o: Open) void {
@@ -2094,4 +2159,165 @@ test "an app id that isn't one is an instance of its own, nothing asked" {
     try testing.expectEqual(0, t.second.app_path_len);
     var fds = [_]linux.pollfd{.{ .fd = t.bus2.fd, .events = linux.POLL.IN, .revents = 0 }};
     try testing.expectEqual(0, linux.poll(&fds, 1, 0));
+}
+
+/// Reads a file dialog: a call of `member` on the FileChooser portal,
+/// with an empty parent window and `title`. Caller frees.
+fn takeChooser(p: *Pair, member: []const u8, title: []const u8) !Connection.Received {
+    var m = try takeCall(p, object_path, file_chooser_iface, member);
+    errdefer m.deinit(testing.allocator);
+    try testing.expectEqualStrings(bus_name, m.message.header.fields.destination.?);
+    try testing.expectEqualStrings("ssa{sv}", m.message.header.fields.signature);
+    var r = m.message.reader();
+    try testing.expectEqualStrings("", try r.string()); // no parent window: no xdg-foreign yet
+    try testing.expectEqualStrings(title, try r.string());
+    return m;
+}
+
+/// The portal's `Response` on `handle`: `response`, and `uris` under the
+/// type `sig` ("as", or "s" for a malformed one).
+fn respondUris(p: *Pair, handle: []const u8, response: u32, sig: []const u8, uris: []const []const u8) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.uint32(response);
+    const dict = try w.beginArray('{');
+    try w.structure();
+    try w.string("uris");
+    try w.variant(sig);
+    if (std.mem.eql(u8, sig, "s")) try w.string(uris[0]) else {
+        const a = try w.beginArray('s');
+        for (uris) |u| try w.string(u);
+        try w.endArray(a);
+    }
+    try w.endArray(dict);
+    try p.bus.signal(handle, request_iface, "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+}
+
+/// Polls once and expects `want` among the answered dialogs, taking them.
+fn expectChosen(p: *Pair, want: []const file_chooser.Chosen) !void {
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    const got = p.desktop.chosen.items;
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try testing.expectEqual(w.id, g.id);
+        try testing.expectEqual(w.result, g.result);
+        try testing.expectEqual(w.paths.len, g.paths.len);
+        for (w.paths, g.paths) |a, b| try testing.expectEqualStrings(a, b);
+    }
+    p.desktop.clearChosen();
+}
+
+test "open: OpenFile on the FileChooser with the options; the Response's uris are the paths chosen" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    const id = try p.desktop.chooseFile(.open, .{ .title = "Open", .multiple = true, .filters = &.{.{ .name = "Text", .globs = &.{"*.txt"} }} });
+    try p.takeRequestMatch(); // before the call, so no Response is missed
+    var m = try takeChooser(&p, "OpenFile", "Open");
+    defer m.deinit(testing.allocator);
+    try expectChosen(&p, &.{});
+    try p.answerOpen(m.message, handle_a);
+    try expectChosen(&p, &.{});
+    try respondUris(&p, handle_a, 0, "as", &.{ "file:///home/me/a%20b.txt", "file:///run/user/1000/doc/9f/c.txt" });
+    try expectChosen(&p, &.{.{ .id = id, .result = .chosen, .paths = &.{ "/home/me/a b.txt", "/run/user/1000/doc/9f/c.txt" } }});
+    try testing.expectEqual(0, p.desktop.opens.items.len);
+    try testing.expectEqual(0, p.desktop.opened.items.len); // not an open's answer
+}
+
+test "cancelled, malformed, nothing local, an error reply: each dialog hears its own" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var ids: [4]u32 = undefined;
+    var calls: [4]Connection.Received = undefined;
+    for (&ids, &calls, 0..) |*id, *call_, k| {
+        id.* = try p.desktop.chooseFile(.folder, .{});
+        if (k == 0) try p.takeRequestMatch(); // one AddMatch for all
+        call_.* = try takeChooser(&p, "OpenFile", "");
+    }
+    defer for (&calls) |*c| c.deinit(testing.allocator);
+    const handles = [_][]const u8{ handle_a, handle_b, "/org/freedesktop/portal/desktop/request/1_42/c" };
+    for (handles, calls[0..3]) |h, c| try p.answerOpen(c.message, h);
+    try p.bus.replyError(calls[3].message, "org.freedesktop.DBus.Error.UnknownMethod", "no FileChooser");
+    try expectChosen(&p, &.{.{ .id = ids[3], .result = .failed }});
+    try respondUris(&p, "/org/freedesktop/portal/desktop/request/1_42/other", 0, "as", &.{"file:///x"}); // not ours
+    try respondUris(&p, handle_a, 1, "as", &.{"file:///x"}); // cancelled: the uris don't count
+    try respondUris(&p, handle_b, 0, "s", &.{"file:///x"}); // uris not `as`
+    try respondUris(&p, handles[2], 0, "as", &.{ "https://example.org/x", "file://elsewhere/x" });
+    try expectChosen(&p, &.{
+        .{ .id = ids[0], .result = .cancelled },
+        .{ .id = ids[1], .result = .failed },
+        .{ .id = ids[2], .result = .failed },
+    });
+    try testing.expectEqual(0, p.desktop.opens.items.len);
+}
+
+test "save: SaveFile with the name; one path even when the portal gives more" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    const id = try p.desktop.chooseFile(.save, .{ .title = "Save", .current_name = "notes.txt" });
+    try p.takeRequestMatch();
+    var m = try takeChooser(&p, "SaveFile", "Save");
+    defer m.deinit(testing.allocator);
+    try p.answerOpen(m.message, handle_a);
+    try respondUris(&p, handle_a, 0, "as", &.{ "file:///tmp/notes.txt", "file:///etc/passwd" });
+    try expectChosen(&p, &.{.{ .id = id, .result = .chosen, .paths = &.{"/tmp/notes.txt"} }});
+}
+
+test "options that can't be sent send nothing; the bus gone fails the dialogs on their way" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try testing.expectError(error.InvalidOptions, p.desktop.chooseFile(.open, .{ .title = "a\x00b" }));
+    try testing.expectError(error.InvalidOptions, p.desktop.chooseFile(.save, .{ .current_folder = "here" }));
+    try expectQuiet(&p);
+    const id = try p.desktop.chooseFile(.open, .{});
+    p.bus.deinit();
+    var s0: System = .{};
+    _ = try p.desktop.poll(&s0); // the AddMatch's reply, read first; the hangup next
+    try expectChosen(&p, &.{.{ .id = id, .result = .failed }});
+    try testing.expectEqual(0, p.desktop.opened.items.len);
+    try testing.expectError(error.NoPortal, p.desktop.chooseFile(.open, .{}));
+}
+
+test "out of memory: a dialog not sent leaves nothing waiting; one whose paths can't be kept failed" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    // Sending: whatever fails, a dialog is waited on only if it went out.
+    var sent: usize = 0;
+    for (0..8) |k| {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = k });
+        p.desktop.gpa = failing.allocator();
+        defer p.desktop.gpa = testing.allocator;
+        if (p.desktop.chooseFile(.open, .{ .title = "t", .filters = &.{.{ .name = "x", .globs = &.{"*"} }} })) |_| sent += 1 else |e| try testing.expectEqual(error.OutOfMemory, e);
+        try testing.expectEqual(sent, p.desktop.opens.items.len);
+    }
+    try testing.expect(sent > 0);
+    try p.takeRequestMatch();
+    var m = try takeChooser(&p, "OpenFile", "t");
+    defer m.deinit(testing.allocator);
+    // Reading the answer: the paths can't be kept, the dialog failed.
+    try p.answerOpen(m.message, handle_a);
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try respondUris(&p, handle_a, 0, "as", &.{"file:///a"});
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try p.desktop.chosen.ensureTotalCapacity(testing.allocator, 1);
+    p.desktop.gpa = failing.allocator();
+    _ = try p.desktop.poll(&s);
+    p.desktop.gpa = testing.allocator;
+    try testing.expectEqual(1, p.desktop.chosen.items.len);
+    try testing.expectEqual(.failed, p.desktop.chosen.items[0].result);
+    p.desktop.clearChosen();
+    for (p.desktop.opens.items) |o| p.desktop.freeOpen(o); // the others never answered
+    p.desktop.opens.clearRetainingCapacity();
 }
