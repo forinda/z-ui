@@ -22,6 +22,9 @@ pub const Options = struct {
     key: u64 = 0,
     /// Shown at the top, and its name in the semantic tree.
     title: []const u8 = "",
+    /// Its name in the semantic tree when no title is shown (a dialog
+    /// drawing its own heading, as the about dialog does).
+    label: []const u8 = "",
 };
 
 const State = struct {
@@ -74,7 +77,7 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     try f.add(.{ .rect = .{ .rect = panel, .color = c.surface, .radius = .all(radius) } });
     try f.add(.{ .border = .{ .rect = panel, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
     st.nodes_from = f.semantics.nodes.items.len;
-    try f.beginNode(.{ .role = .dialog, .label = opts.title, .bounds = panel });
+    try f.beginNode(.{ .role = .dialog, .label = if (opts.title.len > 0) opts.title else opts.label, .bounds = panel });
     const pad = @round(f.theme.spacing.lg * s);
     var top = panel.y + pad;
     if (opts.title.len > 0) {

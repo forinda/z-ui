@@ -55,7 +55,7 @@ pub const action = @import("core/action.zig");
 pub const Action = action.Action;
 /// A key with its modifiers: an action's shortcut ("Ctrl+S").
 pub const Shortcut = action.Shortcut;
-/// Widgets: label, icon, image, separator, spacer, button, checkbox,
+/// Widgets: label, rich label (spans, links, selectable), icon, image, separator, spacer, button, checkbox,
 /// switch, radio, slider, progress, text input, text area, popup, menus (context,
 /// dropdown, menu bar), dialog, tooltip, split, panel, tabs, status bar,
 /// list, palette, the window's title bar (`widgets/widgets.zig`).
@@ -63,6 +63,16 @@ pub const widgets = @import("widgets/widgets.zig");
 /// The semantic tree: what each widget is, says, how it is and where;
 /// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
 pub const semantics = @import("core/semantics.zig");
+/// Input validation: rules as plain values (`Rule`), checked by `check`
+/// and `checkAll` into zod-style `Issue`s (path, code, rule).
+pub const validate = @import("core/validate.zig");
+/// A form over a struct of values: rules by path, checks across fields,
+/// external errors, touched and edited state, when errors show, submit
+/// (`widgets/form.zig`; `widgets.formErrors` lists its errors).
+pub const Form = @import("widgets/form.zig").Form;
+/// What a form says about its errors and fields: `Show`, `Source`,
+/// `Error`, `External`, `FieldOptions`.
+pub const form = @import("widgets/form.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
 pub const stats = @import("core/stats.zig");
@@ -347,14 +357,25 @@ test {
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
+    _ = @import("core/validate.zig");
     _ = @import("widgets/label.zig");
+    _ = @import("widgets/gutter.zig");
     _ = @import("widgets/badge.zig");
+    _ = @import("widgets/step_indicator.zig");
     _ = @import("widgets/segmented.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
+    _ = @import("widgets/preferences.zig");
+    _ = @import("widgets/about.zig");
+    _ = @import("widgets/field.zig");
+    _ = @import("widgets/form.zig");
     _ = @import("widgets/progress.zig");
+    _ = @import("widgets/rich_label.zig");
+    _ = @import("widgets/info_bar.zig");
+    _ = @import("widgets/find_bar.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
+    _ = @import("widgets/combobox.zig");
     _ = @import("widgets/icon.zig");
     _ = @import("widgets/image.zig");
     _ = @import("widgets/separator.zig");

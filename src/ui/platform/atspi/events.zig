@@ -408,7 +408,7 @@ const Snapshot = struct {
                 .parent = up,
                 .index = index,
                 .role = n.role,
-                .states = roles.statesOf(n.role, n.state, n.bounds.w, n.bounds.h),
+                .states = roles.nodeStates(n),
                 .name = std.hash.Wyhash.hash(0, n.label),
                 .description = std.hash.Wyhash.hash(0, n.description),
                 .value = std.hash.Wyhash.hash(0, n.value),
@@ -416,7 +416,7 @@ const Snapshot = struct {
                 .caret = if (n.caret) |cr| cr.at else none,
                 .anchor = if (n.caret) |cr| cr.anchor else none,
             });
-            if (atspi_text.isField(n.role) and n.value.len <= max_text and s.texts.items.len + n.value.len <= max_texts)
+            if (atspi_text.isFieldNode(n) and n.value.len <= max_text and s.texts.items.len + n.value.len <= max_texts)
                 try s.keepText(gpa, &s.entries.items[e], n.value);
             // Two nodes at one path (a widget id built twice): the first
             // is the one `Bridge` answers for.
