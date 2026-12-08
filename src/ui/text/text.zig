@@ -20,6 +20,16 @@ const measure = @import("measure.zig");
 /// A font to draw with and its id in the glyph cache; a list of them is
 /// a fallback list (`pick`).
 pub const Face = measure.Face;
+/// Bold and italic, for styled runs (`run.shapeStyled`).
+pub const Style = measure.Style;
+/// A face's bold, italic and bold italic faces (`Face.styles`).
+pub const Styles = measure.Styles;
+/// The face that draws a style in a face's family, and what of it is
+/// made up (synthetic bold and italic).
+pub const styled = measure.styled;
+/// `pick` in a style: the face for it in the first family with the code
+/// point, the glyph, and the style left to make up.
+pub const pickStyled = measure.pickStyled;
 /// Ascent, descent and line height of a font at a size.
 pub const LineMetrics = measure.LineMetrics;
 /// `font`'s line metrics at `size` pixels.

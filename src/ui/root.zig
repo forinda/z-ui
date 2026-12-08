@@ -77,6 +77,10 @@ pub const fonts = struct {
     const bundled = @import("font/bundled.zig");
     /// JetBrains Mono Regular, OFL 1.1.
     pub const mono = bundled.mono;
+    /// JetBrains Mono Bold, OFL 1.1 (`text.Styles.bold`).
+    pub const mono_bold = bundled.mono_bold;
+    /// JetBrains Mono Italic, OFL 1.1 (`text.Styles.italic`).
+    pub const mono_italic = bundled.mono_italic;
     /// Inter Regular, OFL 1.1.
     pub const sans = bundled.sans;
     /// System fonts: scan, catalog, a font setting to a fallback list.

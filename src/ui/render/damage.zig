@@ -28,6 +28,7 @@ const std = @import("std");
 const path = @import("path.zig");
 const DrawList = @import("DrawList.zig");
 const Command = DrawList.Command;
+const FontStyle = DrawList.FontStyle;
 const Font = @import("../font/Font.zig");
 const raster = @import("../font/rasterize.zig");
 
@@ -297,7 +298,7 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
         },
         .image => |c| .around(c.rect),
         .path => |c| if (path.bounds(c)) |r| .around(r) else null,
-        .glyph => |c| glyphBounds(c.font, c.glyph, c.size, c.x, c.y, fonts),
+        .glyph => |c| glyphBounds(c.font, c.glyph, c.size, c.x, c.y, c.synthetic, fonts),
         // A group changed (its opacity, its clip) changes all it draws.
         .push_group => |g| .around(g.rect),
         .push_clip, .pop_clip, .pop_group => null,
@@ -310,7 +311,7 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
 /// cache's `hint_max_px` isn't known here): at most a row more than
 /// either. Without the font, a box around the pen big enough for any
 /// sane glyph.
-fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, fonts: []const Font) Area {
+fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, synthetic: FontStyle, fonts: []const Font) Area {
     if (font < fonts.len) {
         const f = &fonts[font];
         const box = f.glyphBox(glyph) orelse return .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 }; // no ink
@@ -319,8 +320,12 @@ fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, fonts: []const 
         const k_hinted = raster.scaleY(f, @round(size * 64) / 64, true);
         const y_max: f32 = @floatFromInt(box.y_max);
         const y_min: f32 = @floatFromInt(box.y_min);
-        const x0 = x + @as(f32, @floatFromInt(box.x_min)) * k - 1;
-        const x1 = x + @as(f32, @floatFromInt(box.x_max)) * k + 1;
+        // A synthetic italic leans the box: its top right, its bottom
+        // left; a synthetic bold widens it to the right.
+        const slant: f32 = if (synthetic.italic) raster.italic_slant else 0;
+        const x0 = x + (@as(f32, @floatFromInt(box.x_min)) + slant * @min(0, y_min)) * k - 1;
+        const x1 = x + (@as(f32, @floatFromInt(box.x_max)) + slant * @max(0, y_max)) * k + 1 +
+            if (synthetic.bold) @ceil(raster.boldStrength(size)) else 0;
         const y0 = y - @max(y_max * k, y_max * k_hinted) - 1;
         const y1 = y - @min(y_min * k, y_min * k_hinted) + 1;
         return .around(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });

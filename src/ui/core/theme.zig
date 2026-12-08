@@ -145,7 +145,9 @@ pub const Theme = struct {
         literal,
     };
 
-    /// How one kind of token is drawn.
+    /// How one kind of token is drawn. `bold` and `italic` take effect
+    /// in a run shaped with them (`Frame.textRunStyled`, a span's
+    /// `style`): the family's own bold or italic face, else one made up.
     pub const TokenStyle = struct {
         color: Color,
         bold: bool = false,

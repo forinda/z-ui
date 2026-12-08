@@ -206,7 +206,7 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             const cx1: f32 = @floatFromInt(clip.x1);
             const cy1: f32 = @floatFromInt(clip.y1);
             if (!(c.x + s4 + c.size > cx0 and c.x - s4 < cx1 and c.y + s4 > cy0 and c.y - s4 < cy1)) continue;
-            const p = try glyphs.get(c.font, c.glyph, c.size, c.x) orelse continue;
+            const p = try glyphs.getStyled(c.font, c.glyph, c.size, c.x, c.synthetic) orelse continue;
             const top = toPixel(c.y) - p.mask.top;
             view.blendMaskRamp(p.x - clip.x0, top - clip.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color, glyphs.contrast.table(c.color));
         },
@@ -1444,7 +1444,9 @@ test "no command changes a pixel outside its damage bounds" {
     }) |g| for ([_]f32{ 14, 31.3 }) |size| {
         const id = cache.fonts.items[g.font].glyphIndex(g.cp);
         try testing.expect(id != 0);
-        try cmds.append(testing.allocator, .{ .glyph = .{ .font = g.font, .glyph = id, .size = size, .x = 60.37, .y = 70.2, .color = wht } });
+        for ([_]DrawList.FontStyle{ .{}, .{ .bold = true }, .{ .italic = true }, .{ .bold = true, .italic = true } }) |synthetic| {
+            try cmds.append(testing.allocator, .{ .glyph = .{ .font = g.font, .glyph = id, .size = size, .x = 60.37, .y = 70.2, .color = wht, .synthetic = synthetic } });
+        }
     };
 
     for (cmds.items) |cmd| {

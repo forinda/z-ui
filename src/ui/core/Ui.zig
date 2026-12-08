@@ -691,6 +691,14 @@ pub const Frame = struct {
         return f.runs.?.get(faces, text, size, base);
     }
 
+    /// `textRun` with bold and italic spans (`run.shapeStyled`): the
+    /// spans' styles shape the run, and the same spans color it when
+    /// drawn with `zui.text.run.drawColored`. A theme's `syntax` styles
+    /// (`TokenStyle.bold`, `.italic`) go in the spans' `style`.
+    pub fn textRunStyled(f: *Frame, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction, spans: []const text_run.Colored) error{OutOfMemory}!*const text_run.Run {
+        return f.runs.?.getStyled(faces, text, size, base, spans);
+    }
+
     /// `shaped` (from `textRun`) cut into lines no wider than `width`, kept
     /// with the run: wrapped again only when the width changes. Valid
     /// until the frame ends or the same text is wrapped at another width
