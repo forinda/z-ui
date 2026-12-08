@@ -926,7 +926,7 @@ fn actsOn(events: []const Event) bool {
 pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfMemory}!void {
     if (builtin.os.tag != .linux or ui.desktop != null) return;
     ui.desktop = try Desktop.open(ui.gpa, env, &ui.system);
-    ui.followSystem();
+    ui.followSystem(.{});
 }
 
 /// Makes this launch the app's one instance, or hands `args` (the
@@ -968,15 +968,33 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
 }
 
 /// Puts the desktop's color scheme and accent into `theme`, unless the
-/// app keeps its own (`follow_system`) or no desktop said anything.
+/// app keeps its own (`follow_system`) or neither differs from `was`
+/// (what the desktop said before; `.{}` when it said nothing yet): an
+/// accent it unset leaves the theme, an app's theme stays until the
+/// desktop says something.
 // ponytail: high contrast (`system.contrast`) doesn't change the theme
 // yet; a high-contrast preset comes with styles (#416).
-fn followSystem(ui: *Ui) void {
+fn followSystem(ui: *Ui, was: System) void {
     const s = ui.system;
-    if (!ui.follow_system or (s.color_scheme == null and s.accent == null)) return;
+    if (!ui.follow_system or (s.color_scheme == was.color_scheme and std.meta.eql(s.accent, was.accent))) return;
     var t: Theme = if (s.color_scheme == .light) .light else .dark;
     if (s.accent) |a| t = t.withAccent(a);
     ui.theme = t;
+}
+
+test "the desktop unsetting its accent takes it out of the theme, even when it was all it said" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.theme = .light; // the app's own
+    ui.followSystem(.{});
+    try testing.expectEqual(Theme.light, ui.theme); // the desktop said nothing
+    ui.system.accent = .hex(0xed5b00);
+    ui.followSystem(.{});
+    try testing.expectEqual(Theme.dark.withAccent(.hex(0xed5b00)), ui.theme);
+    const was = ui.system;
+    ui.system.accent = null;
+    ui.followSystem(was);
+    try testing.expectEqual(Theme.dark, ui.theme);
 }
 
 /// Asks `run` for a new frame: from any thread (a background job that
@@ -1054,8 +1072,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // The desktop's settings changed (the theme follows), or a portal
         // answered an open (the next frame hears it).
         if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
+            const was = ui.system;
             const changed = try d.poll(&ui.system);
-            if (changed) ui.followSystem();
+            if (changed) ui.followSystem(was);
             if (changed or d.opened.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) {
                 dirty = true;
                 built_hidden = false;

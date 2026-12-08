@@ -11,7 +11,8 @@
 //! `SettingChanged(s namespace, s key, v value)` signal. Both come from
 //! another process, so they're untrusted: `readAll` and `apply` take
 //! what they know at the type they expect and leave the rest; a value of
-//! another type or out of range leaves the field as it was. Nothing here
+//! another type or out of range leaves the field as it was (unless the
+//! spec says what it means: `apply`). Nothing here
 //! talks to the bus (`portal/Desktop.zig` does), so it builds and is
 //! tested everywhere.
 //!
@@ -107,7 +108,10 @@ pub fn readChange(s: *System, r: *wire.Reader) wire.Error!bool {
 
 /// Sets the field `namespace`/`key` names from `value` (a reader of the
 /// variant's contents). Unknown keys, other types and values out of
-/// range leave `s` as it was. Returns whether a field changed.
+/// range leave `s` as it was, except where the spec gives them a
+/// meaning: an unknown color scheme, contrast or reduced-motion number is
+/// no preference, an accent out of range unsets it. Returns whether a
+/// field changed.
 pub fn apply(s: *System, namespace: []const u8, key: []const u8, value: *wire.Reader) bool {
     const before = s.*;
     const eql = std.mem.eql;
@@ -119,16 +123,13 @@ pub fn apply(s: *System, namespace: []const u8, key: []const u8, value: *wire.Re
                 else => .no_preference,
             } else |_| {}
         } else if (eql(u8, key, "accent-color")) {
-            if (accentOf(value)) |c| s.accent = c;
+            // Out of range is the desktop unsetting it; another type is no accent at all.
+            if (eql(u8, value.sig, "(ddd)")) s.accent = accentOf(value);
         } else if (eql(u8, key, "contrast")) {
-            if (value.uint32()) |v| switch (v) {
-                0 => s.contrast = .normal,
-                1 => s.contrast = .high,
-                else => {},
-            } else |_| {}
+            // Unknown numbers are no preference, as the spec says.
+            if (value.uint32()) |v| s.contrast = if (v == 1) .high else .normal else |_| {}
         } else if (eql(u8, key, "reduced-motion")) {
-            const v = value.uint32() catch return false;
-            if (v <= 1) s.reduced_motion = v == 1;
+            if (value.uint32()) |v| s.reduced_motion = v == 1 else |_| {}
         }
     } else if (eql(u8, namespace, "org.gnome.desktop.interface")) {
         if (eql(u8, key, "enable-animations")) {
@@ -146,8 +147,8 @@ pub fn apply(s: *System, namespace: []const u8, key: []const u8, value: *wire.Re
     return !std.meta.eql(before, s.*);
 }
 
-/// An accent color: `(ddd)`, each channel in 0..1 (outside is "unset",
-/// as the spec says).
+/// An accent color from a `(ddd)`, each channel in 0..1; null when one
+/// is outside (NaN too): "unset", as the spec says.
 fn accentOf(value: *wire.Reader) ?Color {
     var rgb = value.structure() catch return null;
     var c: [3]u8 = undefined;
@@ -243,8 +244,7 @@ test "a ReadAll reply as GNOME sends it fills every field" {
 test "values of the wrong type or out of range leave the field alone" {
     const bad = [_]Entry{
         .{ .ns = "org.freedesktop.appearance", .key = "color-scheme", .sig = "s", .value = .{ .s = "dark" } },
-        .{ .ns = "org.freedesktop.appearance", .key = "accent-color", .sig = "(ddd)", .value = .{ .ddd = .{ 1.5, 0, 0 } } },
-        .{ .ns = "org.freedesktop.appearance", .key = "contrast", .sig = "u", .value = .{ .u = 7 } },
+        .{ .ns = "org.freedesktop.appearance", .key = "contrast", .sig = "i", .value = .{ .i = 1 } },
         .{ .ns = "org.gnome.desktop.interface", .key = "cursor-blink-time", .sig = "i", .value = .{ .i = -5 } },
         .{ .ns = "org.gnome.desktop.peripherals.mouse", .key = "double-click", .sig = "i", .value = .{ .i = 1_000_000 } },
         // A key of ours in a namespace that isn't.
@@ -295,4 +295,52 @@ test "a ReadAll reply cut anywhere is an error or a partial read, never a crash"
         var r: wire.Reader = .init(body.items[0..n], "a{sa{sv}}", .little);
         readAll(&s, &r) catch continue;
     }
+}
+
+/// A `SettingChanged` body for `e`.
+fn changeOf(out: *std.ArrayList(u8), e: Entry) !wire.Reader {
+    var w: wire.Writer = .init(testing.allocator, out);
+    try w.string(e.ns);
+    try w.string(e.key);
+    try writeValue(&w, e);
+    return .init(out.items, "ssv", .little);
+}
+
+test "unknown contrast and reduced-motion numbers are no preference, as the spec says" {
+    var s: System = .{ .contrast = .high, .reduced_motion = true, .animations = true };
+    for ([_][]const u8{ "contrast", "reduced-motion" }) |key| {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        var r = try changeOf(&body, .{ .ns = "org.freedesktop.appearance", .key = key, .sig = "u", .value = .{ .u = 7 } });
+        try testing.expect(try readChange(&s, &r));
+    }
+    try testing.expectEqual(.normal, s.contrast.?);
+    try testing.expectEqual(false, s.reduced_motion.?);
+    try testing.expect(!s.reduceMotion()); // GNOME's animations still on
+}
+
+test "an accent out of range unsets it; another type, even (dddd), leaves it" {
+    var s: System = .{ .accent = .hex(0xed5b00) };
+    // (dddd): the first three doubles would read as an accent.
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.string("org.freedesktop.appearance");
+    try w.string("accent-color");
+    try w.variant("(dddd)");
+    try w.structure();
+    for ([_]f64{ 0, 0, 1, 0 }) |x| try w.double(x);
+    var r: wire.Reader = .init(body.items, "ssv", .little);
+    try testing.expect(!try readChange(&s, &r));
+    try testing.expectEqual(Color.hex(0xed5b00), s.accent.?);
+    // A string: left alone.
+    body.clearRetainingCapacity();
+    r = try changeOf(&body, .{ .ns = "org.freedesktop.appearance", .key = "accent-color", .sig = "s", .value = .{ .s = "blue" } });
+    try testing.expect(!try readChange(&s, &r));
+    try testing.expectEqual(Color.hex(0xed5b00), s.accent.?);
+    // (ddd) out of [0, 1]: the desktop unset it.
+    body.clearRetainingCapacity();
+    r = try changeOf(&body, .{ .ns = "org.freedesktop.appearance", .key = "accent-color", .sig = "(ddd)", .value = .{ .ddd = .{ -1, -1, -1 } } });
+    try testing.expect(try readChange(&s, &r));
+    try testing.expectEqual(null, s.accent);
 }
