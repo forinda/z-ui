@@ -416,7 +416,7 @@ test "golden: a command palette filtering, dark and light" {
         // Open, then type: the field focused, two matches, the first selected.
         for (0..3) |n| {
             if (n == 1) t_ui.typeText(&t.ui, "of");
-            if (n == 2) t.ui.clock_ms += 1000; // faded in (#413)
+            if (n == 2) t.ui.clock_ms += 1200; // faded in (#413), the caret a blink on
             var f = try t.frame(360, 160, 1);
             _ = try palette(&f, @src(), &open, std.testing.allocator, &query, &items, .{ .placeholder = "Run a command" });
             if (n < 2) {

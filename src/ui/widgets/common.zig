@@ -33,6 +33,12 @@ const measure = @import("../text/measure.zig");
 const animate = @import("../core/animate.zig");
 const Color = @import("../render/color.zig").Color;
 
+/// Two presses closer than this (ms) are a double click: the desktop's
+/// time (`Frame.system.double_click_ms`), else GTK's default, 400.
+pub fn doubleClickMs(f: *const Ui.Frame) u32 {
+    return f.system.double_click_ms orelse 400;
+}
+
 /// Whether event `k` of the frame was sent to widget `id`: it was
 /// focused when the event came (`Frame.targets`). In a frame built by
 /// hand, without targets, whether the widget is focused now (`i`).
