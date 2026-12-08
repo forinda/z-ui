@@ -231,8 +231,11 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         // it, so a click is told by what it went down on, whatever
         // frame it comes up in.
         const num: Rect = .{ .x = rect.x + cols.num_x, .y = band.y, .w = cols.fold_x - cols.num_x, .h = band.h };
+        // Only where the gutter is: a narrow one's number column, or a
+        // wrapped line's rows past its top or bottom, would take the
+        // text's clicks.
         inline for (.{ Part.margin, Part.number }, .{ band, num }, 0..) |on, r, k| {
-            const i = try f.interact(Id.of(gid, @src(), ln.index * 2 + k), r, .{ .click = true });
+            const i = try f.interact(Id.of(gid, @src(), ln.index * 2 + k), within(r, rect), .{ .click = true });
             if (i.hovered or i.active) f.cursor = .pointer;
             if (i.clicked) try clicks.append(f.arena, .{ .at = releaseAt(f), .click = .{ .line = ln.index, .on = on } });
         }
@@ -292,7 +295,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             try f.beginFocusGroup(Id.of(gid, @src(), 0), .{ .label = opts.label, .orientation = .vertical, .wrap = false });
         }
         const id = Id.of(gid, @src(), m.line * 8 + tag);
-        const i = try f.interact(id, hot, .{ .click = true, .focus = true });
+        const i = try f.interact(id, within(hot, rect), .{ .click = true, .focus = true });
         const folded: ?bool = if (m.mark == .fold) m.mark.fold else null;
         try f.describe(.{ .id = id, .role = .button, .label = m.label, .bounds = hot, .expandable = folded != null, .expanded = folded == false });
         if (i.hovered or i.active) f.cursor = .pointer;
@@ -337,6 +340,13 @@ fn releaseAt(f: *const Ui.Frame) usize {
     return at;
 }
 
+/// `r` cut to `bounds` (empty when they don't meet).
+fn within(r: Rect, bounds: Rect) Rect {
+    const x0 = @max(r.x, bounds.x);
+    const y0 = @max(r.y, bounds.y);
+    return .{ .x = x0, .y = y0, .w = @max(0, @min(r.x + r.w, bounds.x + bounds.w) - x0), .h = @max(0, @min(r.y + r.h, bounds.y + bounds.h) - y0) };
+}
+
 /// The place of line `index` in `lines` (sorted by index), or null.
 fn find(lines: []const text_area.VisibleLine, index: usize) ?usize {
     var lo: usize = 0;
@@ -373,6 +383,8 @@ const Pair = struct {
     opts: Options = .{},
     last: Result = .{},
     shown: text_area.Visible = .{},
+    /// The gutter's width; null for `gutterWidth`.
+    width: ?f32 = null,
 
     fn init(p: *Pair, s: []const u8) !void {
         p.* = .{};
@@ -387,7 +399,7 @@ const Pair = struct {
     }
 
     fn rect(p: *Pair) Rect {
-        const w = gutterWidth(&p.f, p.shown.count, p.opts);
+        const w = p.width orelse gutterWidth(&p.f, p.shown.count, p.opts);
         return .{ .x = area_box.x - w, .y = area_box.y, .w = w, .h = area_box.h };
     }
 
@@ -527,6 +539,24 @@ test "a number pressed in one frame and released in the next is still a click on
         try p.frame();
         try testing.expectEqualSlices(Click, &.{.{ .line = 1, .on = at[1] }}, p.last.clicks);
     }
+}
+
+test "#521: a gutter narrower than its columns: its numbers take no clicks past its edge, on the text beside it" {
+    var p: Pair = undefined;
+    try p.init("a\nb\nc");
+    defer p.deinit();
+    p.opts.icons = true;
+    const cols = columns(&p.f, 3, p.opts);
+    // The numbers' column starts at the gutter's right edge.
+    p.width = cols.num_x;
+    try p.frame();
+    t_ui.click(&p.t.ui, area_box.x + 2, p.yOf(1) + 2);
+    try p.frame();
+    try testing.expectEqual(0, p.last.clicks.len);
+    // Its margin still takes them.
+    t_ui.click(&p.t.ui, area_box.x - 2, p.yOf(1) + 2);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 1, .on = .margin }}, p.last.clicks);
 }
 
 const breakpoint: Marker = .{ .line = 0, .mark = .{ .icon = lucide.circle }, .label = "Breakpoint on line 1" };
