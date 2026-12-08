@@ -37,9 +37,11 @@
 //!
 //! **Values.** `values` is the app's struct, owned by the form: `init`
 //! copies the one given, `deinit` frees it. Text is `std.ArrayList(u8)`
-//! (what `textInput` edits: give it `form.gpa`), rows are
-//! `std.ArrayList(Row)` of structs, and the rest bool, integers, floats,
-//! enums and optionals of them; nested structs hold more. `start` is
+//! (what `textInput` and `combobox` edit: give them `form.gpa`), a list
+//! of texts `std.ArrayList(std.ArrayList(u8))` (what `multiSelect`
+//! picks), rows are `std.ArrayList(Row)` of structs, and the rest bool,
+//! integers, floats, enums and optionals of them; nested structs hold
+//! more. `start` is
 //! a copy of where the values began: `changed` compares the two deeply,
 //! so typing and undoing it is clean again. `reset` puts the values back
 //! (or sets new ones) and forgets touched, edited, shown and server
@@ -63,7 +65,8 @@
 //! fields that weren't built this frame (a collapsed section, a row
 //! scrolled away, a tab not shown) and the required mark must be known
 //! from the rule. A row pattern's rules check every row. A value that
-//! isn't text is checked as text: a number as `{d}`, a bool as "true" or
+//! isn't text is checked as text: a list of texts as them joined by ", "
+//! (cut at 64 bytes: `required` means one picked), a number as `{d}`, a bool as "true" or
 //! "" (so `required` on a bool is "must be ticked"), an enum by its tag's
 //! name, null as "".
 //!
@@ -983,7 +986,8 @@ pub const BuiltField = struct {
 /// A compile error unless `V` is what a field or rule holds.
 fn leafOnly(comptime V: type, comptime path: []const u8) void {
     const k = kindOf(V);
-    if (k != .text and k != .scalar) @compileError("zui.Form: \"" ++ path ++ "\" is a " ++ @typeName(V) ++ ": a field and its rules hold text or a scalar");
+    if (k == .list and kindOf(Elem(V)) == .text) return; // a multi-select's texts
+    if (k != .text and k != .scalar) @compileError("zui.Form: \"" ++ path ++ "\" is a " ++ @typeName(V) ++ ": a field and its rules hold text, a list of texts or a scalar");
 }
 
 /// How the summary is built.
@@ -1234,6 +1238,18 @@ fn messageText(arena: std.mem.Allocator, issue: validate.Issue) error{OutOfMemor
 /// past `buf`), a bool "true" or "", an enum its tag's name, null "".
 fn textOf(comptime S: type, v: S, buf: *[64]u8) []const u8 {
     if (comptime kindOf(S) == .text) return v.items;
+    if (comptime kindOf(S) == .list) {
+        // A multi-select's texts, joined: `required` is "pick one".
+        // ponytail: cut at 64 bytes, so a length rule past that sees
+        // 64; a count rule (pick at most n) when asked.
+        var n: usize = 0;
+        for (v.items, 0..) |item, k| for ([_][]const u8{ if (k > 0) ", " else "", item.items }) |part| {
+            const take = @min(part.len, buf.len - n);
+            @memcpy(buf[n..][0..take], part[0..take]);
+            n += take;
+        };
+        return buf[0..n];
+    }
     return switch (@typeInfo(S)) {
         .bool => if (v) "true" else "",
         .int => std.fmt.bufPrint(buf, "{d}", .{v}) catch unreachable, // an int fits 64 bytes
@@ -2520,4 +2536,66 @@ test "#531: a server's answer (setErrors) at a step's path stops its Next, until
     try put(&s.form, &s.form.values.email, "ada2@example.org");
     try s.nav(&.{.next});
     try testing.expect(s.results[0]);
+}
+
+const Trip = struct {
+    country: Text = .empty,
+    /// A multi-select's choices: a list of texts.
+    visiting: std.ArrayList(Text) = .empty,
+};
+const TripForm = Form(Trip);
+const trip_rules = [_]TripForm.PathRules{
+    TripForm.rule("country", &.{.required}),
+    TripForm.rule("visiting", &.{ .required, .maxLen(20) }),
+};
+
+test "#427: a combobox's text and a multi-select's list of texts are fields; rules read the list as its texts joined" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var form = try TripForm.init(testing.allocator, .{}, .{ .rules = &trip_rules });
+    defer form.deinit();
+    const combobox_mod = @import("combobox.zig");
+    const opts = [_][]const u8{ "Kenya", "Uganda", "Tanzania" };
+    var query: Text = .empty;
+    defer query.deinit(testing.allocator);
+    {
+        var f = try ui.begin(400, 300, 1);
+        const a = try form.field(&f, "country", .{}, .{ .x = 0, .y = 0, .w = 200, .h = 70 }, "Country", .{});
+        _ = try combobox_mod.combobox(&f, @src(), a.control, form.gpa, a.value, &opts, .{ .label = "Country" });
+        try form.endField(&f, a);
+        const b = try form.field(&f, "visiting", .{}, .{ .x = 0, .y = 80, .w = 200, .h = 90 }, "Visiting", .{});
+        _ = try combobox_mod.multiSelect(&f, @src(), b.control, form.gpa, b.value, &query, &opts, .{ .label = "Visiting" });
+        try form.endField(&f, b);
+        try testing.expect(!try form.submit(&f));
+        const errs = try form.errors(&f);
+        try testing.expectEqual(2, errs.len);
+        try f.end();
+    }
+    try put(&form, &form.values.country, "Kenya");
+    var one: Text = .empty;
+    try one.appendSlice(form.gpa, "Uganda");
+    try form.values.visiting.append(form.gpa, one);
+    {
+        var f = try ui.begin(400, 300, 1);
+        try testing.expectEqual(0, (try form.errors(&f)).len);
+        try f.end();
+    }
+    var two: Text = .empty;
+    try two.appendSlice(form.gpa, "Tanzania");
+    try form.values.visiting.append(form.gpa, two);
+    {
+        var f = try ui.begin(400, 300, 1);
+        // "Uganda, Tanzania" is 16; a third makes it too long.
+        try testing.expectEqual(0, (try form.errors(&f)).len);
+        try f.end();
+    }
+    var three: Text = .empty;
+    try three.appendSlice(form.gpa, "Kenya");
+    try form.values.visiting.append(form.gpa, three);
+    {
+        var f = try ui.begin(400, 300, 1);
+        try testing.expectEqual(1, (try form.errors(&f)).len);
+        try f.end();
+    }
+    try testing.expect(form.changed());
 }
