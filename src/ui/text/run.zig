@@ -20,6 +20,12 @@
 //! keeps the byte of its first character; hit.zig splits its width
 //! between the characters it covers.
 //!
+//! Bold and italic (`shapeStyled`): a byte's style picks the face in
+//! each family's `Face.styles`; where a family has no face for it the
+//! glyph is marked `synthetic`, and the glyph cache makes it up (wider
+//! ink for bold, a 12° slant for italic, as FreeType does). Made-up bold
+//! keeps the regular's advance, so code stays on its grid.
+//!
 //! Bidirectional text (bidi.zig, UAX #9): each code point gets an
 //! embedding level, the paragraph's direction from its first strong
 //! character. Stretches split where the level changes; brackets at odd
@@ -53,6 +59,9 @@ pub const Glyph = struct {
     byte: u32,
     /// Its bidi embedding level: odd is right to left (bidi.zig).
     level: u8 = 0,
+    /// Bold or italic its face lacks, for the glyph cache to make up
+    /// (`measure.styled`).
+    synthetic: measure.Style = .{},
 };
 
 /// A laid-out string.
@@ -76,6 +85,20 @@ pub const Run = struct {
 // cut rather than panicking. A line that long needs a different layout
 // (split into runs) anyway.
 pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, base: ?bidi.Direction) error{OutOfMemory}!Run {
+    return shapeStyled(gpa, faces, all, size, base, &.{});
+}
+
+/// `shape`, the bytes of each of `spans` (sorted, not overlapping) in
+/// its `style`: each code point from the face for that style in the
+/// first family that maps it (`measure.pickStyled`), bold or italic made
+/// up where a family has no such face (`Glyph.synthetic`). A style
+/// change ends a face's stretch, so no ligature spans two styles.
+/// Only the spans' styles are read: the same spans colour the run when
+/// it is drawn (`drawColored`).
+// ponytail: made-up bold doesn't widen the advance as FreeType's
+// FT_GlyphSlot_Embolden does: proportional text in it is a little tight.
+// Add size/24 to such glyphs' advances if that shows outside code.
+pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored) error{OutOfMemory}!Run {
     const text = all[0..@min(all.len, std.math.maxInt(u32))];
     var glyphs: std.ArrayList(Glyph) = .empty;
     errdefer glyphs.deinit(gpa);
@@ -99,14 +122,14 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
         // one level.
         const level = levelAt(levels, at);
         const d = utf8.decode(text[at..]);
-        const f, const g = measure.pick(faces, cpAt(d.cp, level));
+        const f, const g, const made = measure.pickStyled(faces, cpAt(d.cp, level), styleAt(spans, @intCast(at)));
         stretch.clearRetainingCapacity();
         try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at) });
         at += d.len;
         while (at < text.len and levelAt(levels, at) == level) {
             const e = utf8.decode(text[at..]);
-            const f2, const g2 = measure.pick(faces, cpAt(e.cp, level));
-            if (f2.id != f.id) break;
+            const f2, const g2, const made2 = measure.pickStyled(faces, cpAt(e.cp, level), styleAt(spans, @intCast(at)));
+            if (f2.id != f.id or made2 != made) break;
             try stretch.append(gpa, .{ .glyph = g2, .byte = @intCast(at) });
             at += e.len;
         }
@@ -128,7 +151,7 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
                 }
             }
             prev = f;
-            try glyphs.append(gpa, .{ .font = f.id, .glyph = item.glyph, .x = pen, .advance = adv, .byte = item.byte, .level = level });
+            try glyphs.append(gpa, .{ .font = f.id, .glyph = item.glyph, .x = pen, .advance = adv, .byte = item.byte, .level = level, .synthetic = made });
             pen += adv;
         }
     }
@@ -214,7 +237,7 @@ fn placeVisually(gpa: std.mem.Allocator, glyphs: []Glyph) error{OutOfMemory}!boo
 pub fn draw(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color) error{OutOfMemory}!void {
     try list.commands.ensureUnusedCapacity(gpa, run.glyphs.len);
     for (run.glyphs) |g| {
-        list.commands.appendAssumeCapacity(.{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = x + g.x, .y = y, .color = color } });
+        list.commands.appendAssumeCapacity(.{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = x + g.x, .y = y, .color = color, .synthetic = g.synthetic } });
     }
 }
 
@@ -226,8 +249,9 @@ pub fn drawSpan(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32
 }
 
 /// Bytes `start..end` of a run's text drawn in `color` (syntax
-/// highlighting, say).
-pub const Colored = struct { start: u32, end: u32, color: Color };
+/// highlighting, say), and in `style` when the run was shaped with them
+/// (`shapeStyled`).
+pub const Colored = struct { start: u32, end: u32, color: Color, style: measure.Style = .{} };
 
 /// `drawSpan`, each glyph in the color of the range in `ranges` (sorted,
 /// not overlapping) holding its byte, `color` outside them.
@@ -248,12 +272,22 @@ pub fn drawColored(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: 
             base_drawn = at + g.advance > left;
             if (!base_drawn) continue;
         }
-        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at, .y = y, .color = colorAt(ranges, g.byte, color) } });
+        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at, .y = y, .color = colorAt(ranges, g.byte, color), .synthetic = g.synthetic } });
     }
 }
 
 /// The color of the range holding `byte`, else `color`.
 fn colorAt(ranges: []const Colored, byte: u32, color: Color) Color {
+    return if (spanAt(ranges, byte)) |r| r.color else color;
+}
+
+/// The style of the range holding `byte`, else plain.
+fn styleAt(ranges: []const Colored, byte: u32) measure.Style {
+    return if (spanAt(ranges, byte)) |r| r.style else .{};
+}
+
+/// The range holding `byte`, if any.
+fn spanAt(ranges: []const Colored, byte: u32) ?Colored {
     // Glyphs come in visual order, not by byte: a search each.
     var lo: usize = 0;
     var hi = ranges.len;
@@ -261,7 +295,7 @@ fn colorAt(ranges: []const Colored, byte: u32, color: Color) Color {
         const mid = (lo + hi) / 2;
         if (ranges[mid].end <= byte) lo = mid + 1 else hi = mid;
     }
-    return if (lo < ranges.len and ranges[lo].start <= byte) ranges[lo].color else color;
+    return if (lo < ranges.len and ranges[lo].start <= byte) ranges[lo] else null;
 }
 
 /// Runs kept across frames, keyed by text, size and faces.
@@ -277,7 +311,8 @@ pub const Cache = struct {
     /// Runs dropped since the table was last rebuilt (`hash_map.compact`).
     removed: usize = 0,
 
-    /// `faces`: a hash of the faces (ids, ligatures) and the direction.
+    /// `faces`: a hash of the faces (ids, ligatures, style faces), the
+    /// direction and the spans' styles.
     const Key = struct { text: []const u8, size: u32, faces: u64 };
     /// A cached run, its text, and its lines at the width last asked for
     /// (`wrapped`).
@@ -320,12 +355,31 @@ pub const Cache = struct {
     /// `base`, see `shape`), shaped on first use. Valid until the next
     /// `beginFrame`; the cache keeps its own copy of the text.
     pub fn get(c: *Cache, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction) error{OutOfMemory}!*const Run {
+        return c.getStyled(faces, text, size, base, &.{});
+    }
+
+    /// `get` for a run shaped with styled spans (`shapeStyled`): kept
+    /// apart by the spans' styles (not their colors) and the faces'
+    /// style faces (and their `ligatures`).
+    pub fn getStyled(c: *Cache, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored) error{OutOfMemory}!*const Run {
         var ids = std.hash.Wyhash.init(0);
         ids.update(&.{if (base) |d| @as(u8, @backingInt(d)) + 1 else 0});
         for (faces) |f| {
             ids.update(std.mem.asBytes(&f.id));
             ids.update(&.{@intFromBool(f.ligatures)});
+            const s = f.styles orelse continue;
+            for ([_]?Face{ s.bold, s.italic, s.bold_italic }) |v| {
+                const id: u32 = if (v) |sf| sf.id else 0x10000;
+                ids.update(std.mem.asBytes(&id));
+                ids.update(&.{if (v) |sf| @intFromBool(sf.ligatures) else 2});
+            }
         }
+        // Unstyled spans (colors only) shape as none do.
+        for (spans) |sp| if (sp.style != measure.Style{}) {
+            ids.update(std.mem.asBytes(&sp.start));
+            ids.update(std.mem.asBytes(&sp.end));
+            ids.update(&.{@as(u8, @as(u2, @bitCast(sp.style)))});
+        };
         const key: Key = .{ .text = text, .size = @bitCast(size), .faces = ids.final() };
         const slot = try c.map.getOrPut(c.gpa, key);
         if (slot.found_existing) {
@@ -339,7 +393,7 @@ pub const Cache = struct {
         errdefer c.gpa.destroy(e);
         const copy = try c.gpa.dupe(u8, text);
         errdefer c.gpa.free(copy);
-        e.* = .{ .text = copy, .run = try shape(c.gpa, faces, text, size, base), .used = true };
+        e.* = .{ .text = copy, .run = try shapeStyled(c.gpa, faces, text, size, base, spans), .used = true };
         // The key points at the cache's copy, not the caller's text.
         slot.key_ptr.text = copy;
         slot.value_ptr.* = e;
@@ -703,4 +757,153 @@ test "drawSpan: right to left, a mark of a base outside the span isn't drawn" {
     defer list.deinit(testing.allocator);
     try drawSpan(&list, testing.allocator, &run, 0, 0, Color.hex(0xffffff), 0, 10);
     try testing.expectEqual(1, list.commands.items.len);
+}
+
+test "styled spans shape in their style's face, the rest made up, and draw so" {
+    const bundled = @import("../font/bundled.zig");
+    const mono = try Font.parse(bundled.mono);
+    const bold = try Font.parse(bundled.mono_bold);
+    const styles: measure.Styles = .{ .bold = .{ .font = &bold, .id = 1 } };
+    const faces = [_]Face{.{ .font = &mono, .id = 0, .styles = &styles }};
+    const red = Color.hex(0xff0000);
+    // "a" plain, "xy" bold, "b" italic (no italic face: made up), "c"
+    // bold italic (the bold slanted).
+    const spans = [_]Colored{
+        .{ .start = 1, .end = 3, .color = red, .style = .{ .bold = true } },
+        .{ .start = 3, .end = 4, .color = red, .style = .{ .italic = true } },
+        .{ .start = 4, .end = 5, .color = red, .style = .{ .bold = true, .italic = true } },
+    };
+    const run = try shapeStyled(testing.allocator, &faces, "axybc", 20, .ltr, &spans);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(5, run.glyphs.len);
+    for (run.glyphs, [_]u16{ 0, 1, 1, 0, 1 }, [_]measure.Style{ .{}, .{}, .{}, .{ .italic = true }, .{ .italic = true } }) |g, id, made| {
+        try testing.expectEqual(id, g.font);
+        try testing.expectEqual(made, g.synthetic);
+    }
+    try testing.expectEqual(bold.glyphIndex('x'), run.glyphs[1].glyph);
+    // The grid holds: every glyph one mono advance.
+    for (run.glyphs) |g| try testing.expectApproxEqAbs(run.glyphs[0].advance, g.advance, 1e-4);
+
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try drawColored(&list, testing.allocator, &run, 0, 10, Color.hex(0xffffff), &spans, -1e9, 1e9);
+    try testing.expectEqual(measure.Style{ .italic = true }, list.commands.items[3].glyph.synthetic);
+    try testing.expectEqual(measure.Style{}, list.commands.items[0].glyph.synthetic);
+    list.clear();
+    try draw(&list, testing.allocator, &run, 0, 10, red);
+    try testing.expectEqual(measure.Style{ .italic = true }, list.commands.items[4].glyph.synthetic);
+}
+
+test "a style change splits a ligature" {
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const faces = [_]Face{.{ .font = &mono, .id = 0 }};
+    const plain = try shapeStyled(testing.allocator, &faces, "->", 20, .ltr, &.{});
+    defer testing.allocator.free(plain.glyphs);
+    const split = try shapeStyled(testing.allocator, &faces, "->", 20, .ltr, &.{.{ .start = 1, .end = 2, .color = Color.hex(0), .style = .{ .bold = true } }});
+    defer testing.allocator.free(split.glyphs);
+    try testing.expect(plain.glyphs[1].glyph != mono.glyphIndex('>')); // the ligature
+    try testing.expectEqual(mono.glyphIndex('-'), split.glyphs[0].glyph);
+    try testing.expectEqual(mono.glyphIndex('>'), split.glyphs[1].glyph);
+    try testing.expectEqual(measure.Style{ .bold = true }, split.glyphs[1].synthetic);
+}
+
+test "the cache keeps runs apart by their spans' styles and style faces, not their colors" {
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    var cache: Cache = .init(testing.allocator);
+    defer cache.deinit();
+    const faces = [_]Face{.{ .font = &mono, .id = 0 }};
+    const red = [_]Colored{.{ .start = 0, .end = 1, .color = Color.hex(0xff0000) }};
+    const blue = [_]Colored{.{ .start = 0, .end = 1, .color = Color.hex(0x0000ff) }};
+    const bold = [_]Colored{.{ .start = 0, .end = 1, .color = Color.hex(0xff0000), .style = .{ .bold = true } }};
+    const plain = try cache.get(&faces, "ab", 20, null);
+    try testing.expectEqual(plain, try cache.getStyled(&faces, "ab", 20, null, &red));
+    try testing.expectEqual(plain, try cache.getStyled(&faces, "ab", 20, null, &blue));
+    const b = try cache.getStyled(&faces, "ab", 20, null, &bold);
+    try testing.expect(b != plain);
+    try testing.expectEqual(measure.Style{ .bold = true }, b.glyphs[0].synthetic);
+    const styles: measure.Styles = .{ .bold = .{ .font = &mono, .id = 5 } };
+    const with_bold = [_]Face{.{ .font = &mono, .id = 0, .styles = &styles }};
+    const real = try cache.getStyled(&with_bold, "ab", 20, null, &bold);
+    try testing.expect(real != b);
+    try testing.expectEqual(5, real.glyphs[0].font);
+}
+
+test "the cache keeps styled runs apart by their style faces' ligatures" {
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const bold = [_]Colored{.{ .start = 0, .end = 2, .color = Color.hex(0), .style = .{ .bold = true } }};
+    const on: measure.Styles = .{ .bold = .{ .font = &mono, .id = 5 } };
+    const off: measure.Styles = .{ .bold = .{ .font = &mono, .id = 5, .ligatures = false } };
+    for ([_][2]*const measure.Styles{ .{ &on, &off }, .{ &off, &on } }) |order| {
+        var cache: Cache = .init(testing.allocator);
+        defer cache.deinit();
+        for (order) |styles| {
+            const faces = [_]Face{.{ .font = &mono, .id = 0, .styles = styles }};
+            const run = try cache.getStyled(&faces, "->", 20, null, &bold);
+            const ligature = run.glyphs[1].glyph != mono.glyphIndex('>');
+            try testing.expectEqual(styles.bold.?.ligatures, ligature);
+        }
+    }
+}
+
+test "a styled run in the cache survives running out of memory anywhere" {
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const bold = [_]Colored{.{ .start = 1, .end = 3, .color = Color.hex(0), .style = .{ .bold = true } }};
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: std.mem.Allocator, font: *const Font, spans: []const Colored) !void {
+            var cache: Cache = .init(gpa);
+            defer cache.deinit();
+            const r = try cache.getStyled(&.{.{ .font = font, .id = 0 }}, "a->b \u{5D0}", 20, null, spans);
+            try testing.expectEqual(measure.Style{ .bold = true }, r.glyphs[1].synthetic);
+        }
+    }.f, .{ &mono, &bold });
+}
+
+test "golden: bold and italic, the bundled mono's own faces and made-up ones" {
+    const bundled = @import("../font/bundled.zig");
+    const Bitmap = @import("../render/Bitmap.zig");
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const software = @import("../render/software.zig");
+    const golden = @import("../render/golden.zig");
+
+    const w = 300;
+    const h = 72;
+    var px: [w * h]u32 = @splat(0xff1e1e2e);
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    const mono = try Font.parse(bundled.mono);
+    const mono_bold = try Font.parse(bundled.mono_bold);
+    const mono_italic = try Font.parse(bundled.mono_italic);
+    const sans = try Font.parse(bundled.sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const styles: measure.Styles = .{
+        .bold = .{ .font = &mono_bold, .id = try cache.addFont(mono_bold) },
+        .italic = .{ .font = &mono_italic, .id = try cache.addFont(mono_italic) },
+    };
+    const mono_faces = [_]Face{.{ .font = &mono, .id = try cache.addFont(mono), .styles = &styles }};
+    const sans_faces = [_]Face{.{ .font = &sans, .id = try cache.addFont(sans) }};
+
+    const fg = Color.hex(0xcdd6f4);
+    const B: measure.Style = .{ .bold = true };
+    const I: measure.Style = .{ .italic = true };
+    const BI: measure.Style = .{ .bold = true, .italic = true };
+    // Each line: plain, bold, italic, bold italic words.
+    const text = "plain bold italic both";
+    const spans = [_]Colored{
+        .{ .start = 6, .end = 10, .color = Color.hex(0xfab387), .style = B },
+        .{ .start = 11, .end = 17, .color = Color.hex(0x9399b2), .style = I },
+        .{ .start = 18, .end = 22, .color = Color.hex(0xf38ba8), .style = BI },
+    };
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    for ([_][]const Face{ &mono_faces, &sans_faces }, [_]f32{ 22, 52 }, [_]f32{ 14, 15 }) |faces, y, size| {
+        const run = try shapeStyled(testing.allocator, faces, text, size, .ltr, &spans);
+        defer testing.allocator.free(run.glyphs);
+        try drawColored(&list, testing.allocator, &run, 6, y, fg, &spans, -1e9, 1e9);
+    }
+
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+    try golden.expectMatches(b, "text_bold_italic");
 }

@@ -72,7 +72,60 @@ pub const Face = struct {
     /// Ligatures and contextual alternates (code ligatures among them),
     /// applied by shaped runs (`run.shape`).
     ligatures: bool = true,
+    /// The same family's bold, italic and bold italic faces, for styled
+    /// runs (`run.shapeStyled`); a style it lacks is made up from the
+    /// nearest face it has (`styled`).
+    styles: ?*const Styles = null,
 };
+
+/// Bold and italic.
+pub const Style = DrawList.FontStyle;
+
+/// A face's bold, italic and bold italic siblings (`Face.styles`), each
+/// registered in the GlyphCache like any face. Their own `styles` are
+/// not looked at.
+pub const Styles = struct {
+    bold: ?Face = null,
+    italic: ?Face = null,
+    bold_italic: ?Face = null,
+};
+
+/// The face to draw `style` with in `face`'s family, and what of the
+/// style is left for the glyph cache to make up (`synthetic`): the
+/// style's own face if there is one; for bold italic without one, the
+/// italic face made bold, else the bold face slanted; else `face` made
+/// bold and slanted. A real italic is drawn before a made-up one: a
+/// true italic's letters change shape, a slant only leans them.
+pub fn styled(face: Face, style: Style) struct { Face, Style } {
+    const s = face.styles orelse return .{ face, style };
+    if (style.bold and style.italic) {
+        if (s.bold_italic) |f| return .{ f, .{} };
+        if (s.italic) |f| return .{ f, .{ .bold = true } };
+        if (s.bold) |f| return .{ f, .{ .italic = true } };
+    } else if (style.bold) {
+        if (s.bold) |f| return .{ f, .{} };
+    } else if (style.italic) {
+        if (s.italic) |f| return .{ f, .{} };
+    }
+    return .{ face, style };
+}
+
+/// `pick` for text in `style`: the first face whose family maps `cp`,
+/// in the face for the style (`styled`); a style face without the code
+/// point gives way to its regular face, the style made up. Returns the
+/// face, the glyph and the style left to make up. `faces` must not be
+/// empty.
+pub fn pickStyled(faces: []const Face, cp: u21, style: Style) struct { Face, u16, Style } {
+    for (faces) |face| {
+        const f, const made = styled(face, style);
+        const g = f.font.glyphIndex(cp);
+        if (g != 0) return .{ f, g, made };
+        if (f.id == face.id) continue;
+        const own = face.font.glyphIndex(cp);
+        if (own != 0) return .{ face, own, style };
+    }
+    return .{ faces[0], 0, style };
+}
 
 /// Width in pixels of `text` (UTF-8, any bytes) set in one line, each
 /// code point from the first face in `faces` that has it, pairs kerned.
@@ -266,6 +319,65 @@ test "golden: bundled fonts drawn through the software renderer" {
     defer r.deinit(testing.allocator);
     try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
     try golden.expectMatches(b, "text_bundled_fonts");
+}
+
+test "a style draws with its own face, else the nearest made up" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const bold: Face = .{ .font = &f, .id = 1 };
+    const italic: Face = .{ .font = &f, .id = 2 };
+    const both: Face = .{ .font = &f, .id = 3 };
+    const all: Styles = .{ .bold = bold, .italic = italic, .bold_italic = both };
+    const no_bi: Styles = .{ .bold = bold, .italic = italic };
+    const only_bold: Styles = .{ .bold = bold };
+    const none: Face = .{ .font = &f, .id = 0 };
+    const B: Style = .{ .bold = true };
+    const I: Style = .{ .italic = true };
+    const BI: Style = .{ .bold = true, .italic = true };
+    for ([_]struct { styles: ?*const Styles, style: Style, id: u16, made: Style }{
+        .{ .styles = &all, .style = .{}, .id = 0, .made = .{} },
+        .{ .styles = &all, .style = B, .id = 1, .made = .{} },
+        .{ .styles = &all, .style = I, .id = 2, .made = .{} },
+        .{ .styles = &all, .style = BI, .id = 3, .made = .{} },
+        .{ .styles = &no_bi, .style = BI, .id = 2, .made = B }, // the italic made bold
+        .{ .styles = &only_bold, .style = BI, .id = 1, .made = I }, // the bold slanted
+        .{ .styles = &only_bold, .style = I, .id = 0, .made = I },
+        .{ .styles = null, .style = BI, .id = 0, .made = BI },
+    }) |c| {
+        var face = none;
+        face.styles = c.styles;
+        const got, const made = styled(face, c.style);
+        try testing.expectEqual(c.id, got.id);
+        try testing.expectEqual(c.made, made);
+    }
+}
+
+test "a styled code point comes from the first family that maps it; a style face without it gives way to its regular" {
+    var t1: TestFont = .{};
+    defer t1.deinit();
+    var t2: TestFont = .{};
+    defer t2.deinit();
+    const text_font = try Font.parse(try t1.build(false)); // A..C
+    const emoji = try Font.parse(try t2.build(true)); // U+1F600.., no A..C
+    const emoji_bold: Styles = .{ .bold = .{ .font = &emoji, .id = 3 } };
+    const text_bold: Styles = .{ .bold = .{ .font = &emoji, .id = 2 } }; // a "bold" missing A..C
+    const faces = [_]Face{ .{ .font = &text_font, .id = 0, .styles = &text_bold }, .{ .font = &emoji, .id = 1, .styles = &emoji_bold } };
+    const B: Style = .{ .bold = true };
+    const a, const ga, const ma = pickStyled(&faces, 'A', B);
+    try testing.expectEqual(0, a.id);
+    try testing.expectEqual(1, ga);
+    try testing.expectEqual(B, ma); // made up from the regular
+    const e, _, const me = pickStyled(&faces, 0x1F600, B);
+    try testing.expectEqual(2, e.id); // the text font's "bold" maps it first
+    try testing.expectEqual(Style{}, me);
+    const n, const gn, const mn = pickStyled(&faces, 'z', B);
+    try testing.expectEqual(0, n.id); // .notdef of the primary, made up
+    try testing.expectEqual(0, gn);
+    try testing.expectEqual(B, mn);
+    const p, _, const mp = pickStyled(&faces, 'A', .{});
+    try testing.expectEqual(0, p.id);
+    try testing.expectEqual(Style{}, mp);
 }
 
 test "kerning pulls pairs in, within one face, never in fixed-pitch fonts" {

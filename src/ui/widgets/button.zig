@@ -60,9 +60,9 @@ fn base(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, text: []cons
     const i = if (opts.disabled) @import("../core/input.zig").Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = text, .bounds = rect, .disabled = opts.disabled });
     const c = f.theme.colors;
-    const hot = i.hovered or i.active;
+    // Hover and press fade the background in and out.
     const bg = if (opts.disabled) c.control else switch (opts.kind) {
-        .normal => if (hot) c.control_hover else c.control,
+        .normal => try common.hoverFill(f, id, i),
         .primary => c.accent,
     };
     const radius = f.theme.radii.md * f.scale;
@@ -81,6 +81,7 @@ pub fn content(f: *Ui.Frame, text: []const u8) error{OutOfMemory}!layout.Content
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
+const animate = @import("../core/animate.zig");
 
 const at: Rect = .{ .x = 10, .y = 10, .w = 80, .h = 30 };
 
@@ -143,11 +144,63 @@ test "a button draws its background and its label centered, and says what it is"
     try testing.expectEqual(1, n.len); // the label isn't a node of its own
     try testing.expectEqual(.button, n[0].role);
     try testing.expectEqualStrings("OK", n[0].label);
-    // Under the pointer it lights up.
+    // Under the pointer it lights up (fading in: #413).
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+    f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    t.ui.clock_ms += 200;
+    f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    try testing.expectEqual(f.theme.colors.control_hover, t_ui.first(&f, .rect).?.color);
+}
+
+test "#413: hover fades a button's color in linear light over GNOME's 200 ms, then asks no frames" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    const c = f.theme.colors;
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+    f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    try testing.expectEqual(c.control, t_ui.first(&f, .rect).?.color); // on its way
+    try testing.expect(f.redraw);
+    t.ui.clock_ms = 100;
+    f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    const half = animate.transition.tween.ease.at(0.5);
+    try testing.expectEqual(c.control.mix(c.control_hover, half), t_ui.first(&f, .rect).?.color);
+    try testing.expect(f.redraw);
+    t.ui.clock_ms = 200;
+    f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    try testing.expectEqual(c.control_hover, t_ui.first(&f, .rect).?.color);
+    try testing.expect(!f.redraw); // there: the window idles
+    // The pointer leaves: it fades back.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 150, .y = 90 } });
+    f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    try testing.expect(f.redraw);
+    t.ui.clock_ms = 400;
+    f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    try testing.expectEqual(c.control, t_ui.first(&f, .rect).?.color);
+    try testing.expect(!f.redraw);
+}
+
+test "#413: under reduced motion a button lights up at once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
     t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
     f = try t.frame(200, 100, 1);
     _ = try ok(&f, .{});
     try testing.expectEqual(f.theme.colors.control_hover, t_ui.first(&f, .rect).?.color);
+    try testing.expect(!f.redraw);
 }
 
 test "a primary button is drawn in the accent" {

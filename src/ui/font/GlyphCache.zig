@@ -5,7 +5,8 @@
 //! Rasterized glyphs, kept so each one is drawn once instead of every
 //! frame.
 //!
-//! A glyph is cached per (font, glyph, size, subpixel position, hinted),
+//! A glyph is cached per (font, glyph, size, subpixel position, hinted,
+//! synthetic bold and italic),
 //! and drawn at the size its key holds (1/64 px).
 //! Pen positions are quantized to quarter pixels: four variants per glyph
 //! and size keep text spacing smooth without rasterizing every fraction.
@@ -15,6 +16,7 @@ const Font = @import("Font.zig");
 const Rasterizer = @import("../render/Rasterizer.zig");
 const raster = @import("rasterize.zig");
 const TextContrast = @import("../render/TextContrast.zig");
+const FontStyle = @import("../render/DrawList.zig").FontStyle;
 
 const log = std.log.scoped(.font);
 const GlyphCache = @This();
@@ -72,6 +74,7 @@ const Key = struct {
     quarter: u2,
     /// Drawn with its x-height snapped (`hint_max_px`).
     hinted: bool,
+    synthetic: FontStyle,
 };
 
 /// A cached mask and the pixel column its left edge goes at.
@@ -115,6 +118,13 @@ pub fn count(c: *const GlyphCache) usize {
 /// glyph too large to rasterize, draws nothing: one bad glyph never fails
 /// a frame.
 pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) raster.Error!?Placed {
+    return c.getStyled(font, glyph, size_px, pen_x, .{});
+}
+
+/// `get`, made bold or slanted as `synthetic` asks (a glyph command's
+/// `synthetic`: its family has no such face; `rasterize.glyphStyled`).
+/// Each style is cached on its own.
+pub fn getStyled(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32, synthetic: FontStyle) raster.Error!?Placed {
     if (!(size_px > 0 and size_px <= max_size and @abs(pen_x) <= max_pen)) {
         if (!c.warned_bad_number) log.warn("glyph {d} of font {d} at {d} px, pen {d}: not a size and position; drawn as nothing", .{ glyph, font, size_px, pen_x });
         c.warned_bad_number = true;
@@ -129,7 +139,7 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     const size_64: u32 = @intFromFloat(@round(size_px * 64));
     const drawn_px: f32 = @as(f32, @floatFromInt(size_64)) / 64;
     const hinted = drawn_px <= c.hint_max_px;
-    const key: Key = .{ .font = font, .glyph = glyph, .size = size_64, .quarter = quarter, .hinted = hinted };
+    const key: Key = .{ .font = font, .glyph = glyph, .size = size_64, .quarter = quarter, .hinted = hinted, .synthetic = synthetic };
 
     if (c.map.getPtr(key)) |entry| {
         c.hits += 1;
@@ -142,7 +152,7 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
     // A glyph the font can't give us (malformed, or an operator we don't
     // run) has no ink, and is cached so: one bad glyph doesn't stop the
     // rest of a frame from drawing.
-    var bitmap = raster.glyph(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, drawn_px, @as(f32, @floatFromInt(quarter)) / 4, hinted) catch |err| switch (err) {
+    var bitmap = raster.glyphStyled(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, drawn_px, @as(f32, @floatFromInt(quarter)) / 4, hinted, synthetic) catch |err| switch (err) {
         error.InvalidFont, error.Unsupported, error.GlyphTooLarge => blk: {
             log.warn("glyph {d} of font {d}: {s}; drawn as nothing", .{ glyph, font, @errorName(err) });
             break :blk null;
@@ -246,6 +256,21 @@ test "sizes and fonts are separate entries" {
     _ = try c.get(id, 1, 20, 0);
     _ = try c.get(id2, 1, 10, 0);
     try testing.expectEqual(3, c.misses);
+}
+
+test "a synthetic style is an entry of its own, drawn in that style" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var c, const id = try testCache(&t, 1 << 20);
+    defer c.deinit();
+    const plain = (try c.getStyled(id, 1, 100, 0, .{})).?.mask.width;
+    const bold = (try c.getStyled(id, 1, 100, 0, .{ .bold = true })).?.mask.width;
+    _ = try c.getStyled(id, 1, 100, 0, .{ .italic = true });
+    _ = try c.getStyled(id, 1, 100, 0, .{ .bold = true, .italic = true });
+    try testing.expectEqual(4, c.misses);
+    try testing.expect(bold > plain);
+    _ = try c.getStyled(id, 1, 100, 0, .{ .bold = true });
+    try testing.expectEqual(1, c.hits);
 }
 
 test "a mask bigger than the budget is drawn, not cached: bytes stay within it" {

@@ -25,6 +25,7 @@
 const std = @import("std");
 const Font = @import("Font.zig");
 const Rasterizer = @import("../render/Rasterizer.zig");
+const FontStyle = @import("../render/DrawList.zig").FontStyle;
 
 /// A glyph's coverage mask and where it goes relative to the pen.
 pub const GlyphBitmap = struct {
@@ -54,22 +55,99 @@ const max_pixels = 4096 * 4096;
 /// for glyphs without ink (space). `r` is reused scratch; the result is
 /// owned by the caller.
 pub fn glyph(gpa: std.mem.Allocator, r: *Rasterizer, font: *const Font, id: u16, size_px: f32, subpixel_x: f32, hint: bool) Error!?GlyphBitmap {
+    return glyphStyled(gpa, r, font, id, size_px, subpixel_x, hint, .{});
+}
+
+/// `glyph`, made bolder or slanted where `synthetic` asks: for a family
+/// without a bold or italic face. Bold widens the ink by `boldStrength`
+/// pixels to the right; italic slants it by `italic_slant` (x moves
+/// right by that much per unit up), as FreeType's `FT_GlyphSlot_Embolden`
+/// and `FT_GlyphSlot_Oblique` do.
+pub fn glyphStyled(gpa: std.mem.Allocator, r: *Rasterizer, font: *const Font, id: u16, size_px: f32, subpixel_x: f32, hint: bool, synthetic: FontStyle) Error!?GlyphBitmap {
     const scale = size_px / @as(f32, @floatFromInt(font.units_per_em));
     const scale_y = scaleY(font, size_px, hint);
+    const shear: f32 = if (synthetic.italic) italic_slant else 0;
 
     // Pass 1: exact bounds of the outline (control points included, so
     // curves always fit).
-    var bounds: Bounds = .{};
+    var bounds: Bounds = .{ .shear = shear };
     try font.outline(gpa, id, &bounds);
     const c = try canvas(bounds, scale, scale_y, subpixel_x) orelse return null;
+    // Bold widens the mask: the wider one must fit the limit too.
+    if (synthetic.bold and !(@as(f32, @floatFromInt(c.width)) + @ceil(boldStrength(size_px)) <= max_pixels / @as(f32, @floatFromInt(c.height))))
+        return error.GlyphTooLarge;
 
     // Pass 2: rasterize into a canvas exactly that size.
     try r.reset(gpa, c.width, c.height);
-    var sink: Sink = .{ .r = r, .scale = scale, .scale_y = scale_y, .dx = subpixel_x - @as(f32, @floatFromInt(c.left)), .top = @floatFromInt(c.top) };
+    var sink: Sink = .{ .r = r, .scale = scale, .scale_y = scale_y, .shear = shear, .dx = subpixel_x - @as(f32, @floatFromInt(c.left)), .top = @floatFromInt(c.top) };
     try font.outline(gpa, id, &sink);
     const coverage = try gpa.alloc(u8, c.width * c.height);
     r.coverage(coverage);
-    return .{ .width = c.width, .height = c.height, .left = c.left, .top = c.top, .coverage = coverage };
+    const g: GlyphBitmap = .{ .width = c.width, .height = c.height, .left = c.left, .top = c.top, .coverage = coverage };
+    return if (synthetic.bold) try embolden(gpa, g, boldStrength(size_px)) else g;
+}
+
+/// `g` widened `strength` pixels to the right: each pixel the darkest of
+/// those up to `strength` to its left (the last one in part), as
+/// FreeType's `FT_Bitmap_Embolden` does across. Frees `g`'s coverage.
+/// The darkest of each run of pixels comes from runs doubling in length
+/// (a sparse table, row by row in place), so the work grows with the
+/// output's pixels times log2 of `strength`, not times `strength`.
+// ponytail: widens across only, as stems carry a glyph's weight; thin
+// horizontal bars ('e', 't') stay thin. Embolden the outline (offset
+// along its normals, FT_Outline_EmboldenXY) if that shows.
+fn embolden(gpa: std.mem.Allocator, g: GlyphBitmap, strength: f32) error{OutOfMemory}!GlyphBitmap {
+    var src = g;
+    defer src.deinit(gpa);
+    const whole: usize = @intFromFloat(@floor(strength));
+    const part = strength - @floor(strength);
+    const width = g.width + @as(usize, @intFromFloat(@ceil(strength)));
+    const out = try gpa.alloc(u8, width * g.height);
+    // Each pixel: the darkest of the `run` pixels ending at it.
+    const run = whole + 1;
+    for (0..g.height) |y| {
+        const row = g.coverage[y * g.width ..][0..g.width];
+        const o = out[y * width ..][0..width];
+        @memcpy(o[0..g.width], row);
+        @memset(o[g.width..], 0);
+        // Runs of `len` (a power of two), going right to left so each
+        // step reads the last step's values.
+        var len: usize = 1;
+        while (len * 2 <= run) : (len *= 2) {
+            var x = width;
+            while (x > len) {
+                x -= 1;
+                o[x] = @max(o[x], o[x - len]);
+            }
+        }
+        // Two runs of `len`, overlapping, cover `run`.
+        const rest = run - len;
+        if (rest > 0) {
+            var x = width;
+            while (x > rest) {
+                x -= 1;
+                o[x] = @max(o[x], o[x - rest]);
+            }
+        }
+        // The pixel just past `whole`, in part.
+        if (part > 0) for (o, 0..) |*v, x| {
+            if (whole + 1 <= x and x - whole - 1 < g.width) {
+                const m = @max(@as(f32, @floatFromInt(v.*)), part * @as(f32, @floatFromInt(row[x - whole - 1])));
+                v.* = @intFromFloat(@round(m));
+            }
+        };
+    }
+    return .{ .width = width, .height = g.height, .left = g.left, .top = g.top, .coverage = out };
+}
+
+/// How far a synthetic italic leans: x moves right by this much per unit
+/// up, tan 12°, FreeType's `FT_GlyphSlot_Oblique`.
+pub const italic_slant: f32 = 0.2126;
+
+/// How many pixels a synthetic bold widens a glyph's ink at `size_px`:
+/// an em / 24, FreeType's `FT_GlyphSlot_Embolden`.
+pub fn boldStrength(size_px: f32) f32 {
+    return size_px / 24;
 }
 
 /// Pixels per font unit up `glyph` draws `font` at: `size_px` per em,
@@ -135,15 +213,18 @@ fn canvas(b: Bounds, scale: f32, scale_y: f32, subpixel_x: f32) error{GlyphTooLa
 
 /// Outline sink that only measures.
 const Bounds = struct {
+    /// Units x moves per unit up (a synthetic italic).
+    shear: f32 = 0,
     any: bool = false,
     min_x: f32 = 0,
     min_y: f32 = 0,
     max_x: f32 = 0,
     max_y: f32 = 0,
 
-    fn add(b: *Bounds, p: Font.Point) void {
+    fn add(b: *Bounds, q: Font.Point) void {
+        const p: Font.Point = .{ .x = q.x + b.shear * q.y, .y = q.y };
         if (!b.any) {
-            b.* = .{ .any = true, .min_x = p.x, .min_y = p.y, .max_x = p.x, .max_y = p.y };
+            b.* = .{ .shear = b.shear, .any = true, .min_x = p.x, .min_y = p.y, .max_x = p.x, .max_y = p.y };
             return;
         }
         b.min_x = @min(b.min_x, p.x);
@@ -170,13 +251,15 @@ const Sink = struct {
     r: *Rasterizer,
     scale: f32,
     scale_y: f32,
+    /// Units x moves per unit up (a synthetic italic).
+    shear: f32 = 0,
     dx: f32,
     top: f32,
     start: Rasterizer.Point = undefined,
     cur: Rasterizer.Point = undefined,
 
     fn map(s: *const Sink, p: Font.Point) Rasterizer.Point {
-        return .{ .x = p.x * s.scale + s.dx, .y = s.top - p.y * s.scale_y };
+        return .{ .x = (p.x + s.shear * p.y) * s.scale + s.dx, .y = s.top - p.y * s.scale_y };
     }
     pub fn moveTo(s: *Sink, p: Font.Point) void {
         s.start = s.map(p);
@@ -353,6 +436,122 @@ test "hinting off draws the same masks as a font with no x-height" {
         try testing.expectEqual(a.top, b.top);
         try testing.expectEqualSlices(u8, a.coverage, b.coverage);
     };
+}
+
+/// Test-only: total coverage of a mask, in pixels.
+fn ink(g: GlyphBitmap) f32 {
+    var total: f32 = 0;
+    for (g.coverage) |c| total += @as(f32, @floatFromInt(c)) / 255.0;
+    return total;
+}
+
+/// Test-only: the leftmost column with ink in row `row`.
+fn firstInk(g: GlyphBitmap, row: usize) usize {
+    for (g.coverage[row * g.width ..][0..g.width], 0..) |v, x| if (v > 64) return x;
+    return g.width;
+}
+
+test "synthetic bold widens a glyph by an em / 24, to the right, and darkens it" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    // Glyph 1: a 100-unit square, 10 px at 100 px; bold widens it 100/24 px.
+    var plain = (try glyphStyled(testing.allocator, &r, &f, 1, 100, 0, false, .{})).?;
+    defer plain.deinit(testing.allocator);
+    var bold = (try glyphStyled(testing.allocator, &r, &f, 1, 100, 0, false, .{ .bold = true })).?;
+    defer bold.deinit(testing.allocator);
+    try testing.expectEqual(plain.left, bold.left);
+    try testing.expectEqual(plain.top, bold.top);
+    try testing.expectEqual(plain.height, bold.height);
+    try testing.expectEqual(plain.width + 5, bold.width);
+    try testing.expectApproxEqAbs(ink(plain) + 10 * 100.0 / 24.0, ink(bold), 0.5);
+}
+
+test "a synthetic bold too wide to keep is refused before it's allocated" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    var f = try Font.parse(try t.build(false));
+    f.units_per_em = 16384;
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    // The 100-unit square is a 2048-pixel square at this size, well within
+    // the limit; bold widens it 13981 px: 32.8 million pixels.
+    const size: f32 = 2048 * 163.84;
+    var plain = (try glyphStyled(testing.allocator, &r, &f, 1, size, 0, false, .{})).?;
+    plain.deinit(testing.allocator);
+    try testing.expectError(error.GlyphTooLarge, glyphStyled(testing.allocator, &r, &f, 1, size, 0, false, .{ .bold = true }));
+}
+
+test "synthetic bold's work grows with the mask, not with its strength" {
+    // One pixel widened a million: a million pixels out, not a million
+    // pixels times a million steps.
+    var coverage = [_]u8{200};
+    const g: GlyphBitmap = .{ .width = 1, .height = 1, .left = 0, .top = 1, .coverage = try testing.allocator.dupe(u8, &coverage) };
+    var bold = try embolden(testing.allocator, g, 1e6 + 0.5);
+    defer bold.deinit(testing.allocator);
+    try testing.expectEqual(1_000_002, bold.width);
+    try testing.expectEqual(200, bold.coverage[0]);
+    try testing.expectEqual(200, bold.coverage[1_000_000]);
+    try testing.expectEqual(100, bold.coverage[1_000_001]); // the half pixel past
+}
+
+test "synthetic bold: each pixel the darkest of those within its strength, the last in part" {
+    var prng = std.Random.DefaultPrng.init(499);
+    const rand = prng.random();
+    for (0..200) |_| {
+        const w = rand.intRangeAtMost(usize, 1, 12);
+        const h = rand.intRangeAtMost(usize, 1, 3);
+        const strength = rand.float(f32) * 9;
+        const src = try testing.allocator.alloc(u8, w * h);
+        for (src) |*v| v.* = rand.int(u8);
+        const g: GlyphBitmap = .{ .width = w, .height = h, .left = 0, .top = 0, .coverage = src };
+        const whole: usize = @intFromFloat(@floor(strength));
+        const part = strength - @floor(strength);
+        const want_w = w + @as(usize, @intFromFloat(@ceil(strength)));
+        const want = try testing.allocator.alloc(u8, want_w * h);
+        defer testing.allocator.free(want);
+        for (0..h) |y| for (0..want_w) |x| {
+            var m: f32 = 0;
+            for (0..whole + 1) |k| if (k <= x and x - k < w) {
+                m = @max(m, @as(f32, @floatFromInt(src[y * w + x - k])));
+            };
+            if (whole + 1 <= x and x - whole - 1 < w) m = @max(m, part * @as(f32, @floatFromInt(src[y * w + x - whole - 1])));
+            want[y * want_w + x] = @intFromFloat(@round(m));
+        };
+        var bold = try embolden(testing.allocator, g, strength);
+        defer bold.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, want, bold.coverage);
+    }
+}
+
+test "synthetic italic slants a glyph: its top leans right of its bottom, same height" {
+    const mono = try Font.parse(@import("bundled.zig").mono);
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const l = mono.glyphIndex('l');
+    var plain = (try glyphStyled(testing.allocator, &r, &mono, l, 40, 0, false, .{})).?;
+    defer plain.deinit(testing.allocator);
+    var italic = (try glyphStyled(testing.allocator, &r, &mono, l, 40, 0, false, .{ .italic = true })).?;
+    defer italic.deinit(testing.allocator);
+    try testing.expectEqual(plain.height, italic.height);
+    try testing.expectEqual(plain.top, italic.top);
+    // 'l' is ~29 px tall at 40 px: its top ~6 px right of its bottom.
+    const lean_plain = @as(i64, @intCast(firstInk(plain, 1))) - @as(i64, @intCast(firstInk(plain, plain.height - 2)));
+    const lean = @as(i64, @intCast(firstInk(italic, 1))) + italic.left - (@as(i64, @intCast(firstInk(italic, italic.height - 2))) + italic.left);
+    try testing.expect(lean - lean_plain >= 5 and lean - lean_plain <= 7);
+    try testing.expectApproxEqRel(ink(plain), ink(italic), 0.03); // a shear keeps area
+    // The canvas leans with it: nothing cut off. Inter's 'i' is a
+    // composite whose first point is far up (the dot).
+    const sans = try Font.parse(@import("bundled.zig").sans);
+    const i = sans.glyphIndex('i');
+    var up = (try glyphStyled(testing.allocator, &r, &sans, i, 30, 0, false, .{})).?;
+    defer up.deinit(testing.allocator);
+    var leaning = (try glyphStyled(testing.allocator, &r, &sans, i, 30, 0, false, .{ .italic = true })).?;
+    defer leaning.deinit(testing.allocator);
+    try testing.expect(leaning.width >= up.width + 4);
+    try testing.expectApproxEqRel(ink(up), ink(leaning), 0.03);
 }
 
 test "without sxHeight, the x-height is measured from 'x'" {

@@ -7,7 +7,12 @@
 //! Shapes become closed outlines rasterized by the same coverage
 //! rasterizer as glyphs, so rounded corners and text share edge quality.
 //! Clipping draws into a sub-view of the bitmap, so every drawing call
-//! clips for free.
+//! clips for free. A clip whose edges cross pixels (fractional scales,
+//! content scrolled by part of a pixel) draws into every pixel it
+//! touches, its edge pixels saved first; at its pop they're mixed back
+//! in by how much of each the clip covers, in linear light: a coverage
+//! mask, applied once at the edges. Whole-pixel clips, and clips whose
+//! fractional edges are outside the area drawn, are plain sub-views.
 
 const std = @import("std");
 const Bitmap = @import("Bitmap.zig");
@@ -38,10 +43,13 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
 /// Like `render`, but changes only the pixels in `area` (the damage
 /// from `damage.diff`): everything draws clipped to it.
 pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
-    var stack: [max_clips]Clip = undefined;
-    // Which entries of `stack` a group pushed (pop_group's), not a clip.
-    var grouped: [max_clips]bool = undefined;
+    // Each entry: the clip and exact edges to go back to, whether a
+    // group pushed it (pop_group's), and a soft clip's saved edge pixels.
+    var stack: [max_clips]Pushed = undefined;
     var depth: usize = 0;
+    // The open soft clips' saved edge pixels, innermost last.
+    var saved: std.ArrayList(u32) = .empty;
+    defer saved.deinit(gpa);
     var groups: [max_groups]Group = undefined;
     var ng: usize = 0;
     defer for (groups[0..ng]) |g| gpa.free(g.pixels);
@@ -53,36 +61,59 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
     };
     clip.x1 = @max(clip.x0, clip.x1);
     clip.y1 = @max(clip.y0, clip.y1);
+    // The clip's exact edges; those crossing pixels are covered in part
+    // by the soft clips open.
+    var edges: damage.Edges = .of(clip);
     // Where commands draw: the target, or a group's layer.
     var surface: Surface = .{ .bmp = target.*, .ox = 0, .oy = 0 };
     var view = surface.view(clip);
     for (cmds) |cmd| switch (cmd) {
         .push_clip => |rc| {
             if (depth == max_clips) return error.UnbalancedClip;
-            stack[depth] = clip;
-            grouped[depth] = false;
+            const cut = edges.cut(rc);
+            const span = cut.span(clip);
+            stack[depth] = .{ .clip = clip, .edges = edges, .group = false, .soft = null };
+            // A clip whose edges cross pixels draws into all the pixels
+            // it touches; its edge pixels are saved first, and mixed back
+            // in by how much of them it covers at pop_clip.
+            if (edgeCoverage(cut, edges, span)) |cov| {
+                const start = saved.items.len;
+                const before = try saved.addManyAsSlice(gpa, ringLen(span));
+                var it: Ring = .{ .span = span };
+                var i: usize = 0;
+                var sv = surface.view(span);
+                while (it.next()) |p| : (i += 1) before[i] = sv.get(p.x - span.x0, p.y - span.y0);
+                stack[depth].soft = .{ .span = span, .cov = cov, .start = start };
+            }
             depth += 1;
-            // ponytail: clips round to whole pixels; soft (anti-aliased)
-            // clip edges would need a coverage mask per clip.
-            clip = .{
-                .x0 = @max(clip.x0, toPixel(rc.x)),
-                .y0 = @max(clip.y0, toPixel(rc.y)),
-                .x1 = @min(clip.x1, toPixel(rc.x + rc.w)),
-                .y1 = @min(clip.y1, toPixel(rc.y + rc.h)),
-            };
+            clip = span;
+            edges = cut;
             view = surface.view(clip);
         },
         .pop_clip => {
-            if (depth == 0 or grouped[depth - 1]) return error.UnbalancedClip;
+            if (depth == 0 or stack[depth - 1].group) return error.UnbalancedClip;
             depth -= 1;
-            clip = stack[depth];
+            const e = stack[depth];
+            if (e.soft) |sf| {
+                const before = saved.items[sf.start..];
+                var sv = surface.view(sf.span);
+                var it: Ring = .{ .span = sf.span };
+                var i: usize = 0;
+                while (it.next()) |p| : (i += 1) sv.mixBack(p.x - sf.span.x0, p.y - sf.span.y0, before[i], sf.cov.at(sf.span, p));
+                saved.shrinkRetainingCapacity(sf.start);
+            }
+            clip = e.clip;
+            edges = e.edges;
             view = surface.view(clip);
         },
         .push_group => |g| {
             if (depth == max_clips or ng == max_groups) return error.UnbalancedClip;
-            stack[depth] = clip;
-            grouped[depth] = true;
+            stack[depth] = .{ .clip = clip, .edges = edges, .group = true, .soft = null };
             depth += 1;
+            // ponytail: a group's rect rounds to whole pixels (its clip
+            // path, when set, is what's anti-aliased; SVG and PDF set
+            // one); its edges soft as push_clip's if a group without a
+            // path ever lands between pixels.
             clip = .{
                 .x0 = @max(clip.x0, toPixel(g.rect.x)),
                 .y0 = @max(clip.y0, toPixel(g.rect.y)),
@@ -91,6 +122,7 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             };
             clip.x1 = @max(clip.x0, clip.x1);
             clip.y1 = @max(clip.y0, clip.y1);
+            edges = edges.cut(.{ .x = @floatFromInt(clip.x0), .y = @floatFromInt(clip.y0), .w = @floatFromInt(clip.x1 - clip.x0), .h = @floatFromInt(clip.y1 - clip.y0) });
             const w: usize = @intCast(clip.x1 - clip.x0);
             const h: usize = @intCast(clip.y1 - clip.y0);
             const px = try gpa.alloc(u32, w * h);
@@ -101,13 +133,14 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             view = surface.view(clip);
         },
         .pop_group => {
-            if (depth == 0 or !grouped[depth - 1]) return error.UnbalancedClip;
+            if (depth == 0 or !stack[depth - 1].group) return error.UnbalancedClip;
             ng -= 1;
             const g = groups[ng];
             defer gpa.free(g.pixels);
             surface = g.prev;
             depth -= 1;
-            clip = stack[depth];
+            clip = stack[depth].clip;
+            edges = stack[depth].edges;
             view = surface.view(clip);
             try composite(gpa, r, surface, g);
         },
@@ -206,7 +239,7 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             const cx1: f32 = @floatFromInt(clip.x1);
             const cy1: f32 = @floatFromInt(clip.y1);
             if (!(c.x + s4 + c.size > cx0 and c.x - s4 < cx1 and c.y + s4 > cy0 and c.y - s4 < cy1)) continue;
-            const p = try glyphs.get(c.font, c.glyph, c.size, c.x) orelse continue;
+            const p = try glyphs.getStyled(c.font, c.glyph, c.size, c.x, c.synthetic) orelse continue;
             const top = toPixel(c.y) - p.mask.top;
             view.blendMaskRamp(p.x - clip.x0, top - clip.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color, glyphs.contrast.table(c.color));
         },
@@ -529,7 +562,7 @@ fn erf(x: f32) f32 {
 }
 
 /// Current clip in target pixels, [x0, x1) × [y0, y1).
-const Clip = struct { x0: i32, y0: i32, x1: i32, y1: i32 };
+const Clip = damage.Area;
 
 /// Most groups open at once.
 const max_groups = 16;
@@ -545,6 +578,102 @@ const Surface = struct {
         return s.bmp.view(c.x0 - s.ox, c.y0 - s.oy, c.x1 - s.ox, c.y1 - s.oy);
     }
 };
+
+/// A clip stack entry: what to go back to at the pop.
+const Pushed = struct {
+    clip: Clip,
+    edges: damage.Edges,
+    /// Pushed by push_group, popped by pop_group.
+    group: bool,
+    soft: ?Soft,
+};
+
+/// A soft clip: its pixels, its coverage of their edges and where what
+/// its edge pixels held before it starts in the saved pixels (in `Ring`
+/// order).
+const Soft = struct { span: Clip, cov: EdgeCoverage, start: usize };
+
+/// A clip's coverage (0..255) of the first and last column and row of
+/// the pixels it touches; every pixel between is wholly inside.
+const EdgeCoverage = struct {
+    x0: u8,
+    y0: u8,
+    x1: u8,
+    y1: u8,
+
+    /// The coverage of pixel `p` on the edge of `span`.
+    fn at(c: EdgeCoverage, span: Clip, p: Ring.Point) u8 {
+        const mx: u32 = if (p.x == span.x0) c.x0 else if (p.x == span.x1 - 1) c.x1 else 255;
+        const my: u32 = if (p.y == span.y0) c.y0 else if (p.y == span.y1 - 1) c.y1 else 255;
+        return @intCast((mx * my + 127) / 255);
+    }
+};
+
+/// How much of each edge pixel of `span` the clip `e` covers, beyond what
+/// `outer` (the clip around it, whose own soft edges are mixed back at
+/// its pop) covers there: the ratio of the two, so nested clips sharing
+/// an edge cover it once. Null when that's all of every edge pixel
+/// (whole-pixel edges, the same edges as `outer`'s, or edges outside
+/// `span`, the area drawn): then it's a plain clip.
+fn edgeCoverage(e: damage.Edges, outer: damage.Edges, span: Clip) ?EdgeCoverage {
+    if (span.x0 >= span.x1 or span.y0 >= span.y1) return null;
+    const ratio = struct {
+        fn f(lo: f32, hi: f32, out_lo: f32, out_hi: f32, px: i32) u8 {
+            const p: f32 = @floatFromInt(px);
+            const in = std.math.clamp(@min(p + 1, hi) - @max(p, lo), 0, 1);
+            const out = std.math.clamp(@min(p + 1, out_hi) - @max(p, out_lo), 0, 1);
+            if (!(out > 0)) return 0;
+            return @intFromFloat(@round(255 * std.math.clamp(in / out, 0, 1)));
+        }
+    }.f;
+    const c: EdgeCoverage = .{
+        .x0 = ratio(e.x0, e.x1, outer.x0, outer.x1, span.x0),
+        .x1 = ratio(e.x0, e.x1, outer.x0, outer.x1, span.x1 - 1),
+        .y0 = ratio(e.y0, e.y1, outer.y0, outer.y1, span.y0),
+        .y1 = ratio(e.y0, e.y1, outer.y0, outer.y1, span.y1 - 1),
+    };
+    return if (c.x0 == 255 and c.x1 == 255 and c.y0 == 255 and c.y1 == 255) null else c;
+}
+
+/// The pixels around the edge of a (non-empty) span: its top and bottom
+/// rows, then its left and right columns between them, each once.
+const Ring = struct {
+    span: Clip,
+    x: i32 = 0,
+    y: i32 = 0,
+    started: bool = false,
+
+    const Point = struct { x: i32, y: i32 };
+
+    fn next(it: *Ring) ?Point {
+        const s = it.span;
+        if (!it.started) {
+            it.started = true;
+            it.x = s.x0;
+            it.y = s.y0;
+            return .{ .x = it.x, .y = it.y };
+        }
+        const full_row = it.y == s.y0 or it.y == s.y1 - 1;
+        if (full_row and it.x + 1 < s.x1) {
+            it.x += 1;
+        } else if (!full_row and it.x == s.x0 and s.x1 - 1 > s.x0) {
+            it.x = s.x1 - 1;
+        } else {
+            it.y += 1;
+            if (it.y >= s.y1) return null;
+            it.x = s.x0;
+        }
+        return .{ .x = it.x, .y = it.y };
+    }
+};
+
+/// How many pixels a `Ring` around `span` visits.
+fn ringLen(span: Clip) usize {
+    const w: usize = @intCast(span.x1 - span.x0);
+    const h: usize = @intCast(span.y1 - span.y0);
+    if (h <= 2 or w <= 2) return w * h;
+    return 2 * w + 2 * (h - 2);
+}
 
 /// An open group: its layer (premultiplied, `area`'s size) and what was
 /// drawn into before it.
@@ -858,6 +987,11 @@ fn drawInto(b: *Bitmap, cmds: []const DrawList.Command) !void {
     try render(testing.allocator, cmds, b, &r, &cache);
 }
 
+/// A gray pixel's level.
+fn level8(px: u32) u8 {
+    return @truncate(px);
+}
+
 fn at(px: [W * W]u32, x: usize, y: usize) u32 {
     return px[y * W + x];
 }
@@ -1042,6 +1176,122 @@ test "clips nest and pop" {
             "#.......\n",
         &rows(px),
     );
+}
+
+test "a clip at fractional edges covers its edge pixels in part, as the clipped shape would draw" {
+    const clipped = try draw(&.{
+        .{ .push_clip = .{ .x = 1.5, .y = 2.25, .w = 5, .h = 3.5 } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .pop_clip,
+    });
+    const shape = try draw(&.{.{ .rect = .{ .rect = .{ .x = 1.5, .y = 2.25, .w = 5, .h = 3.5 }, .color = white } }});
+    try testing.expectEqualStrings(&rows(shape), &rows(clipped));
+    try testing.expectEqual(at(shape, 1, 3), at(clipped, 1, 3)); // half
+    try testing.expectEqual(at(shape, 3, 2), at(clipped, 3, 2)); // three quarters
+    try testing.expectEqual(at(shape, 6, 5), at(clipped, 6, 5)); // a corner: half of three quarters
+}
+
+test "nested fractional clips cover a shared edge pixel once, as the tighter clip" {
+    const one = try draw(&.{
+        .{ .push_clip = .{ .x = 1.5, .y = 0, .w = 4.75, .h = 8 } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .pop_clip,
+    });
+    // The same left edge twice; the right edges in the same pixel.
+    const two = try draw(&.{
+        .{ .push_clip = .{ .x = 1.5, .y = 0, .w = 5, .h = 8 } },
+        .{ .push_clip = .{ .x = 1.5, .y = 0, .w = 4.75, .h = 8 } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .pop_clip,
+        .pop_clip,
+    });
+    // The shared edge exactly; the right one mixed twice (by half, then
+    // half again), a step of rounding away.
+    try testing.expectEqual(at(one, 1, 0), at(two, 1, 0));
+    for (0..W) |x| try testing.expect(@abs(@as(i32, level8(at(one, x, 0))) - level8(at(two, x, 0))) <= 2);
+    try testing.expect(at(one, 1, 0) != black and at(one, 1, 0) != 0xffffffff);
+    try testing.expect(at(one, 6, 0) != black and at(one, 6, 0) != 0xffffffff);
+}
+
+test "edges a hair off whole pixels clip as whole ones" {
+    const whole = try draw(&.{
+        .{ .push_clip = .{ .x = 1, .y = 1, .w = 5, .h = 5 } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = Color.hexa(0xffffff80) } },
+        .pop_clip,
+    });
+    const hair = try draw(&.{
+        .{ .push_clip = .{ .x = 1.0001, .y = 0.9999, .w = 5, .h = 5.0001 } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = Color.hexa(0xffffff80) } },
+        .pop_clip,
+    });
+    try testing.expectEqualSlices(u32, &whole, &hair);
+}
+
+test "a fractional clip: an area drawn alone matches the whole render there, its edges in it or not" {
+    const cmds = [_]DrawList.Command{
+        .{ .push_clip = .{ .x = 1.5, .y = 1.5, .w = 5, .h = 5 } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = Color.hexa(0xffffffc0) } },
+        .pop_clip,
+    };
+    const full = try draw(&cmds);
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    for ([_]damage.Area{ .{ .x0 = 2, .y0 = 2, .x1 = 6, .y1 = 6 }, .{ .x0 = 0, .y0 = 3, .x1 = 8, .y1 = 4 } }) |area| {
+        var px: [W * W]u32 = @splat(black);
+        var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
+        try renderArea(testing.allocator, &cmds, &b, area, &r, &cache);
+        for (0..W) |y| for (0..W) |x| {
+            const in = x >= area.x0 and x < area.x1 and y >= area.y0 and y < area.y1;
+            try testing.expectEqual(if (in) at(full, x, y) else black, at(px, x, y));
+        };
+    }
+}
+
+test "fractional clips nested deep: the same clip again is covered once, tighter ones each" {
+    // The same clip again mixes nothing back: its edges are the outer's.
+    var same: [2 * 20 + 1]DrawList.Command = undefined;
+    for (0..20) |i| {
+        same[i] = .{ .push_clip = .{ .x = 0.5, .y = 0.5, .w = 7, .h = 7 } };
+        same[21 + i] = .pop_clip;
+    }
+    same[20] = .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } };
+    const px = try draw(&same);
+    try testing.expectEqual(0xffffffff, at(px, 4, 4));
+    try testing.expect(at(px, 7, 4) != black and at(px, 7, 4) != 0xffffffff);
+    // Each tighter than the last, more than groups may nest.
+    var tighter: [2 * 20 + 1]DrawList.Command = undefined;
+    for (0..20) |i| {
+        const k: f32 = @floatFromInt(i);
+        tighter[i] = .{ .push_clip = .{ .x = 0.5 + k, .y = 0.5, .w = 63 - k, .h = 63 } };
+        tighter[21 + i] = .pop_clip;
+    }
+    tighter[20] = .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .color = white } };
+    const deep = try draw64(&tighter);
+    try testing.expectEqual(0xff, level(deep, 40, 32));
+    try testing.expectEqual(0, level(deep, 10, 32));
+}
+
+test "out of memory under a fractional clip is an error, nothing leaked" {
+    const Run = struct {
+        fn f(gpa: std.mem.Allocator) !void {
+            var px: [W * W]u32 = @splat(black);
+            var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
+            var r = try Rasterizer.init(gpa, 1, 1);
+            defer r.deinit(gpa);
+            var cache = GlyphCache.init(gpa, 1 << 20);
+            defer cache.deinit();
+            try render(gpa, &.{
+                .{ .push_clip = .{ .x = 0.5, .y = 0.5, .w = 7, .h = 7 } },
+                .{ .push_clip = .{ .x = 1.5, .y = 1.5, .w = 5, .h = 5 } },
+                .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+                .pop_clip,
+                .pop_clip,
+            }, &b, &r, &cache);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.f, .{});
 }
 
 test "unbalanced clips are errors" {
@@ -1444,7 +1694,9 @@ test "no command changes a pixel outside its damage bounds" {
     }) |g| for ([_]f32{ 14, 31.3 }) |size| {
         const id = cache.fonts.items[g.font].glyphIndex(g.cp);
         try testing.expect(id != 0);
-        try cmds.append(testing.allocator, .{ .glyph = .{ .font = g.font, .glyph = id, .size = size, .x = 60.37, .y = 70.2, .color = wht } });
+        for ([_]DrawList.FontStyle{ .{}, .{ .bold = true }, .{ .italic = true }, .{ .bold = true, .italic = true } }) |synthetic| {
+            try cmds.append(testing.allocator, .{ .glyph = .{ .font = g.font, .glyph = id, .size = size, .x = 60.37, .y = 70.2, .color = wht, .synthetic = synthetic } });
+        }
     };
 
     for (cmds.items) |cmd| {
@@ -1458,6 +1710,26 @@ test "no command changes a pixel outside its damage bounds" {
             const inside = ix >= area.x0 and ix < area.x1 and iy >= area.y0 and iy < area.y1;
             if (!inside and px[y * 128 + x] != black) {
                 std.debug.print("{t} drew at ({d}, {d}) outside {any}\n", .{ cmd, x, y, area });
+                return error.TestUnexpectedResult;
+            }
+        };
+        // Under a clip with fractional edges: what `diff` damages for a
+        // list holding it covers every pixel it changes, the clip's
+        // partly covered edges included.
+        var px2: [128 * 128]u32 = @splat(black);
+        var b2: Bitmap = .{ .pixels = &px2, .width = 128, .height = 128, .stride = 128 };
+        const clipped = [_]DrawList.Command{ .{ .push_clip = .{ .x = 20.6, .y = 30.3, .w = 35.5, .h = 40.2 } }, cmd, .pop_clip };
+        try render(testing.allocator, &clipped, &b2, &r, &cache);
+        const region = damage.diff(&.{}, &clipped, .{ .x0 = 0, .y0 = 0, .x1 = 128, .y1 = 128 }, cache.fonts.items);
+        for (0..128) |y| for (0..128) |x| {
+            if (px2[y * 128 + x] == black) continue;
+            const ix: i32 = @intCast(x);
+            const iy: i32 = @intCast(y);
+            const inside = if (region) |reg| for (reg.slice()) |a| {
+                if (ix >= a.x0 and ix < a.x1 and iy >= a.y0 and iy < a.y1) break true;
+            } else false else false;
+            if (!inside) {
+                std.debug.print("{t} under a fractional clip drew at ({d}, {d}) outside its damage\n", .{ cmd, x, y });
                 return error.TestUnexpectedResult;
             }
         };

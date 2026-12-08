@@ -44,6 +44,13 @@ pub const Interaction = @import("core/input.zig").Interaction;
 /// (`Frame.dragSource`, `Frame.dropTarget`).
 pub const drag = @import("core/drag.zig");
 pub const layout = @import("core/layout.zig");
+/// Actions: one command for menus, the palette, shortcuts and the
+/// desktop, heard once a frame (`action.dispatch`).
+pub const action = @import("core/action.zig");
+/// A command the app can run: name, label, shortcut, enabled, checked.
+pub const Action = action.Action;
+/// A key with its modifiers: an action's shortcut ("Ctrl+S").
+pub const Shortcut = action.Shortcut;
 /// Widgets: label, icon, image, separator, spacer, button, checkbox,
 /// switch, radio, slider, progress, text input, text area, popup, menus (context,
 /// dropdown, menu bar), dialog, tooltip, split, panel, tabs, status bar,
@@ -55,6 +62,9 @@ pub const semantics = @import("core/semantics.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
 pub const stats = @import("core/stats.zig");
+/// The app's timers, watched fds and posts from other threads, heard in
+/// frames (`Ui.sources`, `Ui.post`).
+pub const Sources = @import("core/Sources.zig");
 /// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
 /// `Bezier`) and their state.
 pub const animate = @import("core/animate.zig");
@@ -77,6 +87,10 @@ pub const fonts = struct {
     const bundled = @import("font/bundled.zig");
     /// JetBrains Mono Regular, OFL 1.1.
     pub const mono = bundled.mono;
+    /// JetBrains Mono Bold, OFL 1.1 (`text.Styles.bold`).
+    pub const mono_bold = bundled.mono_bold;
+    /// JetBrains Mono Italic, OFL 1.1 (`text.Styles.italic`).
+    pub const mono_italic = bundled.mono_italic;
     /// Inter Regular, OFL 1.1.
     pub const sans = bundled.sans;
     /// System fonts: scan, catalog, a font setting to a fallback list.
@@ -154,7 +168,7 @@ pub const atspi = struct {
 };
 
 /// The desktop portals (xdg-desktop-portal, Linux), over the session
-/// bus `Ui.connectDesktop` opens: settings, opening links, keeping awake,
+/// bus `Ui.connectDesktop` opens: settings, opening links, file dialogs, keeping awake,
 /// notifications, one instance per app.
 pub const portal = struct {
     /// The session bus connection the portals are reached over
@@ -165,6 +179,9 @@ pub const portal = struct {
     /// Opening links and files in their default apps: which links pass
     /// (`check`), how an open went (`Opened`, `Frame.opened`).
     pub const open_uri = @import("platform/portal/open_uri.zig");
+    /// Open, save and folder dialogs (`Frame.chooseFile`): what they
+    /// show (`Options`, `Filter`), what they chose (`Chosen`, `Frame.chosen`).
+    pub const file_chooser = @import("platform/portal/file_chooser.zig");
     /// What an app holds off while it works (`Frame.keepAwake`).
     pub const inhibit = @import("platform/portal/inhibit.zig");
     /// Notifications outside the window (`Frame.notify`): what one
@@ -229,6 +246,7 @@ test {
     _ = @import("core/WindowState.zig");
     _ = @import("platform/app_id.zig");
     _ = @import("core/wake.zig");
+    _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("widgets/table.zig");
@@ -251,11 +269,13 @@ test {
     _ = @import("media/pdf/content.zig");
     _ = @import("media/pdf/pdf.zig");
     _ = @import("core/drag.zig");
+    _ = @import("core/action.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");
     _ = @import("core/store.zig");
     _ = @import("core/input.zig");
+    _ = @import("core/focus_group.zig");
     _ = @import("platform/key.zig");
     _ = @import("platform/wayland/xkb.zig");
     _ = @import("platform/wayland/keyboard.zig");
@@ -269,6 +289,7 @@ test {
     _ = @import("platform/portal/inhibit.zig");
     _ = @import("platform/portal/notification.zig");
     _ = @import("platform/portal/application.zig");
+    _ = @import("platform/portal/file_chooser.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
@@ -316,6 +337,11 @@ test {
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
     _ = @import("widgets/label.zig");
+    _ = @import("widgets/badge.zig");
+    _ = @import("widgets/segmented.zig");
+    _ = @import("widgets/toolbar.zig");
+    _ = @import("widgets/expander.zig");
+    _ = @import("widgets/progress.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
     _ = @import("widgets/icon.zig");

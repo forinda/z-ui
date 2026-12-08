@@ -50,6 +50,14 @@ pub const Radii = struct {
     }
 };
 
+/// Bold and italic: what text asks for (`text.Style`), and what a glyph
+/// command has the glyph cache make up when its font has no such face
+/// (`glyph.synthetic`: a bold widened, an italic slanted).
+pub const FontStyle = packed struct(u2) {
+    bold: bool = false,
+    italic: bool = false,
+};
+
 /// One thing to draw.
 pub const Command = union(enum) {
     /// Filled rectangle, its corners rounded by `radius`.
@@ -75,10 +83,14 @@ pub const Command = union(enum) {
     /// stay alive until the list is rendered.
     path: path.Path,
     /// One glyph, pen at x on the baseline y. Font ids come from the
-    /// renderer's GlyphCache.
-    glyph: struct { font: u16, glyph: u16, size: f32, x: f32, y: f32, color: Color },
+    /// renderer's GlyphCache. `synthetic`: drawn bolder or slanted than
+    /// the font draws it (its family has no such face).
+    glyph: struct { font: u16, glyph: u16, size: f32, x: f32, y: f32, color: Color, synthetic: FontStyle = .{} },
     /// Restricts later commands to this rectangle (intersected with the
-    /// current clip) until the matching pop_clip.
+    /// current clip) until the matching pop_clip. Edges between pixels
+    /// (fractional scales, content scrolled by part of a pixel) cover
+    /// the pixels they cross in part, anti-aliased as a shape's edge;
+    /// edges on whole pixels cut there.
     push_clip: Rect,
     pop_clip,
     /// Draws the commands up to the matching pop_group on a layer of its

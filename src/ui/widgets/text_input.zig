@@ -20,19 +20,43 @@
 //! - Backspace/Delete a cluster or the selection, with Ctrl a word;
 //! - Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V (a paste still being read from
 //!   another app goes in when its `paste` event comes);
+//! - with a `TextHistory` (`Options.history`), Ctrl+Z to undo,
+//!   Ctrl+Shift+Z or Ctrl+Y to redo, as the text area;
 //! - Enter: `submitted`;
 //! - a click places the caret at the nearest cluster edge, a drag
-//!   selects.
+//!   selects, Shift+click extends the selection; a double click selects
+//!   the word under the pointer (or the spaces), a triple click all of
+//!   it (the desktop's double-click time, `Frame.system`);
+//! - text selected (once the drag ends) becomes the primary selection
+//!   (`Frame.copyPrimary`), never a password's; a middle click pastes
+//!   the primary selection where it lands, focusing the field, the
+//!   clipboard left as it is (a paste still being read goes in when its
+//!   `paste` event comes).
+//!
+//! The caret blinks at the desktop's pace (`System.caret_blink`,
+//! `caret_blink_ms`), shown at once on input, and holds still after
+//! `blink_timeout_ms` idle, when blinking is off, the window isn't
+//! focused or text is selected: frames come by `Frame.redraw_in`, none
+//! once it holds still.
+//!
+//! `Options.password` hides the text as GTK's password entry does: a
+//! bullet per character drawn and given to the semantic tree (role
+//! `password_input`, AT-SPI's password text), no copy, cut or undo, word
+//! moves and double clicks taking it all, and no composing shown.
 //!
 //! Input methods: the caret's rect goes to `Frame.text_area` while
 //! focused, and the preedit (text being composed) shows underlined at
 //! the caret until the input method commits it as typed text.
 //! A text wider than the field scrolls to keep the caret in view.
+//!
+//! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/textbox/; GTK's
+//! gtktext.c for the blink, clicks and password mode.
 // ponytail: arrows move in logical order and the field lays out left to
 // right (right-to-left text shows right, but Left moves back in memory);
 // a field direction option and visual moves come with swala's #272.
-// ponytail: no undo, double-click word selection, Shift+click, caret
-// blink or password masking yet; each comes when something needs it.
+// ponytail: a password field doesn't tell the input method it is one
+// (zwp_text_input_v3 content purpose `password`); its preedit is
+// dropped instead. Send the purpose when `Frame.text_area` carries one.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -64,6 +88,15 @@ pub const Options = struct {
     /// Takes the wheel's scrolls over it (routed to it as its events),
     /// for a field that does something with them (a number field steps).
     scroll: bool = false,
+    /// Hides the text (a password): a bullet is drawn per character, the
+    /// semantic tree gets the bullets (`password_input`), copy, cut and
+    /// undo are off, word moves go to the ends, and an input method's
+    /// composing isn't shown.
+    password: bool = false,
+    /// Where edits are kept for undo (Ctrl+Z) and redo (Ctrl+Shift+Z,
+    /// Ctrl+Y); none, no undo. The caller keeps it with the text and
+    /// clears it when changing the text. Not used with `password`.
+    history: ?*edit.TextHistory = null,
 };
 
 /// What happened to the field this frame.
@@ -87,9 +120,39 @@ const State = struct {
     preedit: Event.Preedit = .{},
     /// A paste asked for text still being read.
     paste_pending: bool = false,
+    /// A middle-click paste asked for the primary selection, still being
+    /// read.
+    primary_pending: bool = false,
+    /// The selection last made the primary selection
+    /// (`common.offerPrimary`).
+    primary: u64 = 0,
     /// Pressed and held: pointer moves select.
     dragging: bool = false,
+    /// Presses in a row (1 to 3: caret, word, all), when the last one
+    /// came (the system's clock, ms) and where.
+    clicks: u8 = 0,
+    click_time: u32 = 0,
+    click_at: [2]f32 = .{ 0, 0 },
+    /// When the caret's blink started (`Frame.time_ms`): focus or the
+    /// last input. Null while unfocused.
+    blink_from: ?i64 = null,
 };
+
+/// How long the caret blinks after the last input (ms) before it holds
+/// still, as GTK's `gtk-cursor-blink-timeout` (10 s): an idle window
+/// asks for no frames.
+// ponytail: GTK's default, not the desktop's `cursor-blink-timeout`;
+// read it with the other settings if someone changes theirs.
+pub const blink_timeout_ms = 10_000;
+/// One blink, on and off (ms), when the desktop doesn't say: GTK's
+/// `gtk-cursor-blink-time`.
+const blink_ms = 1200;
+/// How far (logical pixels) a second press may land from the first and
+/// still count as a double click.
+const click_slop = 3;
+/// What a password field draws for each character: GTK's fallback
+/// invisible char.
+const bullet = "\u{2022}";
 
 /// Selects all of field `id`'s text (as Ctrl+A does), so what's typed
 /// next replaces it: for a field given the focus from code with its old
@@ -108,38 +171,122 @@ pub fn caretToEnd(f: *Ui.Frame, id: Id) !void {
     st.caret = std.math.maxInt(usize); // the end: clamped to the text next frame
 }
 
-/// The caret nearest `x` (from the text's start) in `text` as it is now.
-fn caretAt(f: *Ui.Frame, text: []const u8, size: f32, x: f32) error{OutOfMemory}!usize {
-    const r = try f.textRun(f.faces, text, size, .ltr);
-    return hit.hit(r, text, x).at;
+/// The text as a field shows it: itself, or a bullet per character for
+/// a password. Offsets in it are `shownAt` of the text's.
+fn shownText(arena: std.mem.Allocator, text: []const u8, password: bool) error{OutOfMemory}![]const u8 {
+    if (!password) return text;
+    return masked(arena, text);
+}
+
+/// A bullet per character of `text` (a byte starting one: what
+/// `edit.boundary` stops at).
+fn masked(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    const n = chars(text, text.len);
+    const out = try arena.alloc(u8, n * bullet.len);
+    for (0..n) |k| @memcpy(out[k * bullet.len ..][0..bullet.len], bullet);
+    return out;
+}
+
+/// The characters in `text[0..at]`.
+fn chars(text: []const u8, at: usize) usize {
+    var n: usize = 0;
+    for (text[0..@min(at, text.len)], 0..) |b, k| n += @intFromBool(k == 0 or b & 0xc0 != 0x80);
+    return n;
+}
+
+/// Byte `at` of the text as an offset in what's shown.
+fn shownAt(text: []const u8, at: usize, password: bool) usize {
+    return if (password) chars(text, at) * bullet.len else at;
+}
+
+/// An offset in what's shown as a byte of the text.
+fn textAt(text: []const u8, at: usize, password: bool) usize {
+    if (!password) return at;
+    const want = at / bullet.len;
+    var n: usize = 0;
+    for (text, 0..) |b, k| if (k == 0 or b & 0xc0 != 0x80) {
+        if (n == want) return k;
+        n += 1;
+    };
+    return text.len;
+}
+
+/// Where a press at `x` (from the text's start) lands in `text`: the
+/// caret nearest it, and the start of the cluster under it.
+fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) error{OutOfMemory}![2]usize {
+    const shown = try shownText(f.arena, text, password);
+    const r = try f.textRun(f.faces, shown, size, .ltr);
+    const place = hit.hit(r, shown, x);
+    const p = place.at;
+    // A trailing caret is the end of the cluster under `x`, whichever
+    // way it runs.
+    const under = if (place.trailing) prevCluster(shown, p) else p;
+    return .{ textAt(text, p, password), textAt(text, under, password) };
 }
 
 /// A text field over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
-    const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .scroll = opts.scroll });
+    const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .scroll = opts.scroll, .paste = true });
     if (i.hovered or i.active) f.cursor = .text;
     st.caret = boundary(text.items, st.caret);
     st.anchor = boundary(text.items, st.anchor);
 
-    var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .max_len = opts.max_len };
+    var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .max_len = opts.max_len, .password = opts.password, .history = if (opts.password) null else opts.history };
     const size = f.theme.text.body * f.scale;
     const x0 = textX(f, rect);
+    // Input this frame: the caret shows, its blink starts over.
+    var input = false;
+    // A middle click focused it this frame.
+    var took_focus = false;
     // Events in the order they came: a click then typing types where the
     // click put the caret. The pointer: a press on the field places the
-    // caret, moves while it is held select.
+    // caret (Shift: moves it, keeping the anchor), a second selects the
+    // word, a third all; moves while it is held select.
     for (f.events, 0..) |e, n| switch (e) {
         .pointer_button => |b| if (b.button == .left) {
             const on_field = if (f.targets.len == f.events.len) f.targets[n] == id and id != .none else i.pressed;
             if (b.pressed and on_field and f.faces.len > 0) {
-                st.caret = try caretAt(f, text.items, size, b.x - x0 + st.scroll);
-                st.anchor = st.caret;
-                st.dragging = true;
+                input = true;
+                ed.seal();
+                const near = click_slop * f.scale;
+                const again = st.clicks > 0 and b.time != 0 and b.time -% st.click_time <= common.doubleClickMs(f) and
+                    @abs(b.x - st.click_at[0]) <= near and @abs(b.y - st.click_at[1]) <= near;
+                st.clicks = if (again) st.clicks % 3 + 1 else 1;
+                st.click_time = b.time;
+                st.click_at = .{ b.x, b.y };
+                const at = try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password);
+                // ponytail: a drag after a double or triple click leaves
+                // the selection (GTK grows it by words); add when asked.
+                st.dragging = st.clicks == 1;
+                switch (st.clicks) {
+                    1 => ed.move(at[0], b.mods.shift),
+                    // A password's words aren't shown: all of it.
+                    2 => if (opts.password) ed.selectAll() else {
+                        const w = edit.wordAround(text.items, at[1]);
+                        st.anchor = w[0];
+                        st.caret = w[1];
+                    },
+                    else => ed.selectAll(),
+                }
             } else if (!b.pressed) st.dragging = false;
+        } else if (!opts.disabled and f.faces.len > 0 and common.middlePressed(f, n, id, i)) {
+            // A middle-click paste: the primary selection at the point,
+            // the field focused (as GTK), the clipboard left alone.
+            // ponytail: the caret moves to the point, so a click inside
+            // the selection doesn't paste over it as GTK's does; keep
+            // the selection when the point is in it if someone asks.
+            input = true;
+            took_focus = true;
+            f.focus(id); // routing already did (`Sense.paste`), unless built by hand
+            ed.move((try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password))[0], false);
+            if (try f.pastePrimary()) |s| {
+                if (try ed.pasted(s)) ed.result.changed = true;
+            } else st.primary_pending = true;
         },
         .pointer_motion => |m| if (st.dragging and f.faces.len > 0) {
-            st.caret = try caretAt(f, text.items, size, m.x - x0 + st.scroll);
+            st.caret = (try pointed(f, text.items, size, m.x - x0 + st.scroll, opts.password))[0];
         },
         .pointer_leave => st.dragging = false,
         // The rest go to the field focused when each came (a Tab between
@@ -147,36 +294,62 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         else => if (!opts.disabled and common.sentTo(f, n, id, i)) switch (e) {
             // Committed text: the preedit event before it (empty, or the
             // next composition begun) has already set the preedit.
-            .text => |t| if (try ed.insert(t.slice())) {
-                ed.result.changed = true;
+            .text => |t| {
+                input = true;
+                if (try ed.insert(t.slice())) ed.result.changed = true;
             },
-            .preedit => |p| st.preedit = p,
-            .paste => if (st.paste_pending) {
-                st.paste_pending = false;
-                if (try f.paste()) |s| {
-                    if (try ed.insert(s)) ed.result.changed = true;
-                }
+            // A password's composing isn't shown: it would show the text.
+            .preedit => |p| if (!opts.password) {
+                input = true;
+                st.preedit = p;
             },
-            .key => |k| if (k.pressed) try ed.key(k),
+            // The event doesn't say which read is in: each waits until
+            // its own gives text.
+            // ponytail: a read that ends with no text keeps its paste
+            // waiting until the field loses focus; a paste event naming
+            // its selection would end it at once.
+            .paste => {
+                if (st.paste_pending) if (try f.paste()) |s| {
+                    st.paste_pending = false;
+                    if (try ed.pasted(s)) ed.result.changed = true;
+                };
+                if (st.primary_pending) if (try f.pastePrimary()) |s| {
+                    st.primary_pending = false;
+                    if (try ed.pasted(s)) ed.result.changed = true;
+                };
+            },
+            .key => |k| if (k.pressed) {
+                input = true;
+                try ed.key(k);
+            },
             else => {},
         },
     };
     if (!i.active) st.dragging = false;
-    if (!i.focused) {
+    // A selection made (not mid-drag) is the primary selection; a
+    // password's never is.
+    if (i.focused and !opts.password and !st.dragging) {
+        try common.offerPrimary(f, &st.primary, ed.selected(), @min(st.caret, st.anchor));
+    }
+    if (opts.password) st.preedit = .{}; // one from before it was a password
+    if (!i.focused and !took_focus) {
         st.preedit = .{};
         st.paste_pending = false;
-    }
+        st.primary_pending = false;
+        st.blink_from = null;
+    } else if (input or st.blink_from == null) st.blink_from = f.time_ms;
 
+    const shown = try shownText(f.arena, text.items, opts.password);
     try f.describe(.{
         .id = if (opts.disabled) .none else id,
-        .role = .text_input,
+        .role = if (opts.password) .password_input else .text_input,
         .label = if (opts.label.len > 0) opts.label else opts.placeholder,
-        .value = text.items,
+        .value = shown,
         .bounds = rect,
         .disabled = opts.disabled,
-        .caret = .of(st.caret, st.anchor, text.items.len),
+        .caret = .of(shownAt(text.items, st.caret, opts.password), shownAt(text.items, st.anchor, opts.password), shown.len),
     });
-    try draw(f, rect, i, st, text.items, opts);
+    try draw(f, rect, i, st, text.items, shown, opts);
     ed.result.id = id;
     return ed.result;
 }
@@ -186,8 +359,27 @@ fn textX(f: *const Ui.Frame, rect: Rect) f32 {
     return rect.x + @round(f.theme.spacing.md * f.scale);
 }
 
-/// Pointer, scrolling and drawing.
-fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, opts: Options) error{OutOfMemory}!void {
+/// Whether the caret shows now, focused: it blinks (`Frame.system`'s
+/// caret blink and time; GTK's defaults when the desktop doesn't say)
+/// for `blink_timeout_ms` after `from`, the window focused and nothing
+/// selected; else it holds still. Asks for a frame at the next change.
+/// GTK 4 blinks under reduced motion too (gtktext.c reads only
+/// `gtk-cursor-blink`), and so does this: turning blinking off is its
+/// own setting.
+fn caretOn(f: *Ui.Frame, from: i64, selected: bool) bool {
+    const period: i64 = f.system.caret_blink_ms orelse blink_ms;
+    const half = @divTrunc(period, 2);
+    if (!(f.system.caret_blink orelse true) or !f.focused or selected or half <= 0) return true;
+    const elapsed = @max(0, f.time_ms - from);
+    if (elapsed >= blink_timeout_ms) return true;
+    const next: u32 = @intCast(@min(half - @mod(elapsed, half), blink_timeout_ms - elapsed));
+    f.redraw_in = @min(f.redraw_in orelse next, next);
+    return @mod(@divTrunc(elapsed, half), 2) == 0;
+}
+
+/// Pointer, scrolling and drawing; `shown` is the text as drawn (bullets
+/// for a password).
+fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, shown_text: []const u8, opts: Options) error{OutOfMemory}!void {
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
@@ -199,10 +391,12 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const size = f.theme.text.body * f.scale;
     const x0 = textX(f, rect);
     const inner_w = @max(0, rect.w - 2 * (x0 - rect.x));
+    const caret_in = shownAt(text, st.caret, opts.password);
+    const anchor_in = shownAt(text, st.anchor, opts.password);
     // The preedit goes in at the caret, for show.
     const pre = st.preedit.slice();
-    const shown = if (pre.len == 0) text else try std.mem.concat(f.arena, u8, &.{ text[0..st.caret], pre, text[st.caret..] });
-    const caret_at = st.caret + if (pre.len == 0) 0 else @as(usize, st.preedit.cursor orelse st.preedit.len);
+    const shown = if (pre.len == 0) shown_text else try std.mem.concat(f.arena, u8, &.{ shown_text[0..caret_in], pre, shown_text[caret_in..] });
+    const caret_at = caret_in + if (pre.len == 0) 0 else @as(usize, st.preedit.cursor orelse st.preedit.len);
     const r = try f.textRun(f.faces, shown, size, .ltr);
     const cx = hit.caretX(r, shown, caret_at);
     const caret_w = edge;
@@ -217,8 +411,8 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const top = @round(rect.y + (rect.h - glyphs_h) / 2);
     const baseline = top + @round(m.ascent);
     try f.add(.{ .push_clip = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - 2 * edge), .h = @max(0, rect.h - 2 * edge) } });
-    if (pre.len == 0 and st.caret != st.anchor) {
-        for (try hit.selection(f.arena, r, shown, st.anchor, st.caret)) |sp| {
+    if (pre.len == 0 and caret_in != anchor_in) {
+        for (try hit.selection(f.arena, r, shown, anchor_in, caret_in)) |sp| {
             const color = if (i.focused) c.selection else c.selection_unfocused;
             try f.add(.{ .rect = .{ .rect = .{ .x = ox + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = glyphs_h }, .color = color } });
         }
@@ -229,13 +423,13 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
         try text_run.draw(&f.list, f.arena, r, ox, baseline, if (opts.disabled) c.text_muted else c.text);
     }
     if (pre.len > 0) {
-        const a = ox + hit.caretX(r, shown, st.caret);
-        const b = ox + hit.caretX(r, shown, st.caret + pre.len);
+        const a = ox + hit.caretX(r, shown, caret_in);
+        const b = ox + hit.caretX(r, shown, caret_in + pre.len);
         const y = baseline + @round(2 * f.scale) + edge / 2;
         try f.add(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
     }
     const caret: Rect = .{ .x = @round(ox + cx), .y = top, .w = caret_w, .h = glyphs_h };
-    if (i.focused) try f.add(.{ .rect = .{ .rect = caret, .color = c.caret } });
+    if (i.focused and caretOn(f, st.blink_from orelse f.time_ms, caret_in != anchor_in)) try f.add(.{ .rect = .{ .rect = caret, .color = c.caret } });
     try f.add(.pop_clip);
     if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
 }
@@ -247,16 +441,39 @@ const Editor = struct {
     text: *std.ArrayList(u8),
     st: *State,
     max_len: usize,
+    /// The text is hidden: no copy, cut or word moves.
+    password: bool = false,
+    /// Where edits go for undo; null for none (and for a password).
+    history: ?*edit.TextHistory = null,
     result: Result = .{},
 
     fn selected(ed: *const Editor) []const u8 {
         return ed.text.items[@min(ed.st.caret, ed.st.anchor)..@max(ed.st.caret, ed.st.anchor)];
     }
 
+    /// The word being typed ends: the next edit is undone on its own.
+    fn seal(ed: *Editor) void {
+        if (ed.history) |h| h.seal();
+    }
+
     /// Moves the caret to `to`; without `extend` the selection goes.
     fn move(ed: *Editor, to: usize, extend: bool) void {
         ed.st.caret = to;
         if (!extend) ed.st.anchor = to;
+        ed.seal();
+    }
+
+    fn selectAll(ed: *Editor) void {
+        ed.move(0, false);
+        ed.move(ed.text.items.len, true);
+    }
+
+    /// The word edge before (`left`) or after `at`; a password's words
+    /// aren't shown, so its ends (as GTK).
+    fn word(ed: *const Editor, at: usize, left: bool) usize {
+        const t = ed.text.items;
+        if (ed.password) return if (left) 0 else t.len;
+        return if (left) wordLeft(t, at) else wordRight(t, at);
     }
 
     fn key(ed: *Editor, k: Event.Key) error{OutOfMemory}!void {
@@ -271,55 +488,76 @@ const Editor = struct {
                 if (has_sel and !m.shift) {
                     ed.move(if (left) @min(st.caret, st.anchor) else @max(st.caret, st.anchor), false);
                 } else {
-                    const to = if (left)
-                        (if (m.ctrl) wordLeft(t, st.caret) else prevCluster(t, st.caret))
-                    else
-                        (if (m.ctrl) wordRight(t, st.caret) else nextCluster(t, st.caret));
+                    const to = if (m.ctrl) ed.word(st.caret, left) else if (left) prevCluster(t, st.caret) else nextCluster(t, st.caret);
                     ed.move(to, m.shift);
                 }
             },
             .home => ed.move(0, m.shift),
             .end => ed.move(t.len, m.shift),
             .backspace, .delete => {
+                const before: edit.TextHistory.Caret = .{ .caret = st.caret, .anchor = st.anchor };
                 if (!has_sel) {
                     const back = k.key == .backspace;
-                    const to = if (back)
-                        (if (m.ctrl) wordLeft(t, st.caret) else prevCluster(t, st.caret))
-                    else
-                        (if (m.ctrl) wordRight(t, st.caret) else nextCluster(t, st.caret));
-                    st.anchor = to;
+                    st.anchor = if (m.ctrl) ed.word(st.caret, back) else if (back) prevCluster(t, st.caret) else nextCluster(t, st.caret);
                 }
-                if (ed.deleteSelection()) ed.result.changed = true;
+                if (try ed.replaceFrom("", before)) ed.result.changed = true;
             },
-            .a => if (m.ctrl) {
-                st.anchor = 0;
-                st.caret = t.len;
-            },
-            .c => if (m.ctrl and has_sel) {
+            .a => if (m.ctrl) ed.selectAll(),
+            // A password never leaves the field.
+            .c => if (m.ctrl and has_sel and !ed.password) {
                 _ = try ed.f.copy(ed.selected());
             },
             // Cut deletes only what reached the clipboard.
-            .x => if (m.ctrl and has_sel) {
-                if (try ed.f.copy(ed.selected()) == .published and ed.deleteSelection()) ed.result.changed = true;
+            .x => if (m.ctrl and has_sel and !ed.password) {
+                if (try ed.f.copy(ed.selected()) == .published and try ed.replace("")) ed.result.changed = true;
             },
             .v => if (m.ctrl) {
                 if (try ed.f.paste()) |s| {
-                    if (try ed.insert(s)) ed.result.changed = true;
+                    if (try ed.pasted(s)) ed.result.changed = true;
                 } else st.paste_pending = true;
             },
+            .z => if (m.ctrl) try ed.undo(!m.shift),
+            .y => if (m.ctrl) try ed.undo(false),
             .enter => ed.result.submitted = true,
             else => {},
         }
     }
 
-    /// Removes the selection; true when there was one.
-    fn deleteSelection(ed: *Editor) bool {
+    /// Undoes (or redoes) the history's last edit.
+    fn undo(ed: *Editor, back: bool) error{OutOfMemory}!void {
+        const h = ed.history orelse return;
+        const to = (if (back) try h.undo(ed.gpa, ed.text) else try h.redo(ed.gpa, ed.text)) orelse return;
+        ed.st.caret = boundary(ed.text.items, to.caret);
+        ed.st.anchor = boundary(ed.text.items, to.anchor);
+        ed.result.changed = true;
+    }
+
+    /// Puts `s` over the selection, noting it in the history; true when
+    /// the text changed.
+    fn replace(ed: *Editor, s: []const u8) error{OutOfMemory}!bool {
+        return ed.replaceFrom(s, .{ .caret = ed.st.caret, .anchor = ed.st.anchor });
+    }
+
+    /// `replace`, the caret before it being `before` for undo (a
+    /// Backspace's, before it selected what it deletes).
+    fn replaceFrom(ed: *Editor, s: []const u8, before: edit.TextHistory.Caret) error{OutOfMemory}!bool {
         const lo = @min(ed.st.caret, ed.st.anchor);
         const hi = @max(ed.st.caret, ed.st.anchor);
-        if (lo == hi) return false;
-        ed.text.replaceRangeAssumeCapacity(lo, hi - lo, &.{});
-        ed.move(lo, false);
+        if (lo == hi and s.len == 0) return false;
+        // Room first: the history never notes an edit the text didn't get.
+        try ed.text.ensureUnusedCapacity(ed.gpa, s.len -| (hi - lo));
+        if (ed.history) |h| try h.record(lo, ed.text.items[lo..hi], s, before);
+        ed.text.replaceRangeAssumeCapacity(lo, hi - lo, s);
+        ed.st.caret = lo + s.len;
+        ed.st.anchor = ed.st.caret;
         return true;
+    }
+
+    /// A paste: an edit of its own for undo, never joined to typing.
+    fn pasted(ed: *Editor, s: []const u8) error{OutOfMemory}!bool {
+        ed.seal();
+        defer ed.seal();
+        return ed.insert(s);
     }
 
     /// Puts `raw` (cleaned of control characters, cut to `max_len`) over
@@ -336,9 +574,7 @@ const Editor = struct {
             s = s[0..n];
         }
         if (s.len == 0) return false;
-        try ed.text.replaceRange(ed.gpa, lo, hi - lo, s);
-        ed.move(lo + s.len, false);
-        return true;
+        return ed.replace(s);
     }
 };
 
@@ -370,9 +606,13 @@ const Field = struct {
     t: t_ui.TestUi = undefined,
     text: std.ArrayList(u8) = .empty,
     clip: t_ui.FakeClipboard = .{},
+    prim: t_ui.FakeClipboard = .{},
     f: Ui.Frame = undefined,
     opts: Options = .{},
     last: Result = .{},
+    history: edit.TextHistory = .init(testing.allocator),
+    /// Whether the window is focused.
+    window_focused: bool = true,
 
     fn init(fd: *Field, s: []const u8) !void {
         fd.* = .{};
@@ -385,7 +625,9 @@ const Field = struct {
 
     fn deinit(fd: *Field) void {
         fd.text.deinit(testing.allocator);
+        fd.history.deinit();
         fd.clip.deinit();
+        fd.prim.deinit();
         fd.t.deinit();
     }
 
@@ -393,6 +635,8 @@ const Field = struct {
     fn frame(fd: *Field) !void {
         fd.f = try fd.t.frame(300, 100, 1);
         fd.f.clipboard = fd.clip.clipboard();
+        fd.f.primary = fd.prim.clipboard();
+        fd.f.focused = fd.window_focused;
         fd.last = try textInput(&fd.f, here, box, testing.allocator, &fd.text, fd.opts);
     }
 
@@ -409,6 +653,21 @@ const Field = struct {
     fn typed(fd: *Field, s: []const u8) !void {
         t_ui.typeText(&fd.t.ui, s);
         try fd.frame();
+    }
+
+    /// A left press and release at `x` at `time` (ms), with `mods`.
+    fn press(fd: *Field, x: f32, time: u32, mods: @import("../platform/key.zig").Mods) !void {
+        fd.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = 20 } });
+        fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = 20, .time = time, .mods = mods } });
+        fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = 20, .time = time + 30, .mods = mods } });
+        try fd.frame();
+    }
+
+    /// The caret's rect drawn this frame, if it is.
+    fn caretShown(fd: *Field) bool {
+        const want = fd.f.theme.colors.caret;
+        for (fd.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, want)) return true;
+        return false;
     }
 
     fn st(fd: *Field) *State {
@@ -526,6 +785,98 @@ test "Ctrl+A selects all, Ctrl+C copies, Ctrl+X cuts, Ctrl+V pastes over the sel
     // Copying nothing leaves the clipboard alone.
     try fd.keyWith(.c, .{ .ctrl = true });
     try testing.expectEqualStrings("hello", fd.clip.text.items);
+}
+
+/// A middle press and release at `x`.
+fn middleClick(ui: *Ui, x: f32, y: f32) void {
+    ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = x, .y = y } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = false, .x = x, .y = y } });
+}
+
+test "a selection becomes the primary selection once made, not mid-drag, and only when it changes" {
+    var fd: Field = undefined;
+    try fd.init("hello world");
+    defer fd.deinit();
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = fd.xOf(1), .y = 20 } });
+    try fd.frame();
+    fd.t.ui.addEvent(.{ .pointer_motion = .{ .x = fd.xOf(5), .y = 20 } });
+    try fd.frame();
+    try testing.expectEqual(0, fd.prim.sets); // still dragging
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = fd.xOf(5), .y = 20 } });
+    try fd.frame();
+    try testing.expectEqualStrings("ello", fd.prim.text.items);
+    try testing.expectEqual(1, fd.prim.sets);
+    try fd.frame();
+    try testing.expectEqual(1, fd.prim.sets); // the same selection: not again
+    try fd.keyWith(.right, .{ .shift = true });
+    try testing.expectEqualStrings("ello ", fd.prim.text.items);
+    try testing.expectEqual(0, fd.clip.sets); // the clipboard is another thing
+    // Collapsed, then the same text selected again: set again (another
+    // app may have taken it meanwhile).
+    try fd.key(.home);
+    try fd.keyWith(.end, .{ .shift = true });
+    try fd.key(.home);
+    try fd.keyWith(.end, .{ .shift = true });
+    try testing.expectEqualStrings("hello world", fd.prim.text.items);
+    try testing.expectEqual(4, fd.prim.sets);
+}
+
+test "a password field never sets the primary selection, however its text is selected" {
+    var fd: Field = undefined;
+    try fd.init("secret");
+    defer fd.deinit();
+    fd.opts.password = true;
+    try fd.keyWith(.a, .{ .ctrl = true });
+    try fd.keyWith(.left, .{ .shift = true });
+    try fd.press(fd.xOf(2), 1000, .{});
+    try fd.press(fd.xOf(2), 1100, .{}); // a double click: all of it
+    try testing.expectEqual(6, @max(fd.st().caret, fd.st().anchor) - @min(fd.st().caret, fd.st().anchor));
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = fd.xOf(0), .y = 20 } });
+    fd.t.ui.addEvent(.{ .pointer_motion = .{ .x = fd.xOf(4), .y = 20 } });
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = fd.xOf(4), .y = 20 } });
+    try fd.frame();
+    try testing.expectEqual(0, fd.prim.sets);
+    try testing.expectEqual(0, fd.clip.sets);
+}
+
+test "a middle click pastes the primary selection where it lands and focuses the field; the clipboard stays" {
+    var fd: Field = undefined;
+    try fd.init("hello world");
+    defer fd.deinit();
+    try fd.clip.text.appendSlice(testing.allocator, "CLIP");
+    try fd.prim.text.appendSlice(testing.allocator, "X\n");
+    t_ui.click(&fd.t.ui, 290, 90); // off the field: unfocused
+    try fd.frame();
+    try testing.expect(!fd.f.interaction(fd.f.id(here, 0)).focused);
+    middleClick(&fd.t.ui, fd.xOf(5), 20);
+    try fd.frame();
+    try testing.expectEqualStrings("helloX  world", fd.text.items); // the newline a space, as typed
+    try testing.expect(fd.last.changed);
+    try testing.expectEqual(7, fd.st().caret);
+    try fd.frame();
+    try testing.expect(fd.f.interaction(fd.f.id(here, 0)).focused);
+    try testing.expectEqualStrings("CLIP", fd.clip.text.items);
+    try testing.expectEqual(0, fd.prim.sets); // nothing selected by it
+
+    // Still being read: it goes in when the paste event says so.
+    fd.prim.pending = true;
+    middleClick(&fd.t.ui, fd.xOf(0), 20);
+    try fd.frame();
+    try testing.expectEqualStrings("helloX  world", fd.text.items);
+    fd.prim.pending = false;
+    fd.t.ui.addEvent(.paste);
+    try fd.frame();
+    try testing.expectEqualStrings("X helloX  world", fd.text.items);
+    fd.t.ui.addEvent(.paste); // once only
+    try fd.frame();
+    try testing.expectEqualStrings("X helloX  world", fd.text.items);
+
+    // Disabled: nothing.
+    fd.opts.disabled = true;
+    middleClick(&fd.t.ui, fd.xOf(0), 20);
+    try fd.frame();
+    try testing.expectEqualStrings("X helloX  world", fd.text.items);
 }
 
 test "selectAll from code: what's typed next replaces the text" {
@@ -770,4 +1121,378 @@ test "focused from code (Frame.focus), the field takes the next keys" {
     fd.f.focus(fd.f.id(here, 0));
     try fd.typed("y");
     try testing.expectEqualStrings("y", fd.text.items);
+}
+
+test "with a history, Ctrl+Z undoes typing, deletes, cuts and pastes; Ctrl+Shift+Z and Ctrl+Y redo" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.opts.history = &fd.history;
+    try fd.typed("one");
+    try fd.typed(" ");
+    try fd.typed("two"); // two edits: "one " and "two"
+    try fd.keyWith(.backspace, .{ .ctrl = true });
+    try testing.expectEqualStrings("one ", fd.text.items);
+    try fd.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("one two", fd.text.items);
+    try testing.expect(fd.last.changed);
+    try testing.expectEqual(7, fd.st().caret);
+    try fd.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("one ", fd.text.items);
+    try fd.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("", fd.text.items);
+    try fd.keyWith(.z, .{ .ctrl = true }); // nothing left
+    try testing.expect(!fd.last.changed);
+    try fd.keyWith(.z, .{ .ctrl = true, .shift = true });
+    try testing.expectEqualStrings("one ", fd.text.items);
+    try fd.keyWith(.y, .{ .ctrl = true });
+    try testing.expectEqualStrings("one two", fd.text.items);
+    try testing.expectEqual(7, fd.st().caret);
+    // A cut and a paste over a selection are edits too.
+    try fd.keyWith(.left, .{ .ctrl = true, .shift = true });
+    try fd.keyWith(.x, .{ .ctrl = true });
+    try testing.expectEqualStrings("one ", fd.text.items);
+    try fd.keyWith(.v, .{ .ctrl = true });
+    try fd.keyWith(.v, .{ .ctrl = true });
+    try testing.expectEqualStrings("one twotwo", fd.text.items);
+    try fd.keyWith(.z, .{ .ctrl = true });
+    try fd.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("one ", fd.text.items);
+    try fd.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("one two", fd.text.items);
+    // The selection comes back with what the cut took.
+    try testing.expectEqual(4, @min(fd.st().caret, fd.st().anchor));
+    try testing.expectEqual(7, @max(fd.st().caret, fd.st().anchor));
+}
+
+test "a caret move ends the word being typed: undo takes back only what came after" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.opts.history = &fd.history;
+    try fd.typed("ab");
+    try fd.key(.left);
+    try fd.typed("c");
+    try testing.expectEqualStrings("acb", fd.text.items);
+    try fd.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("ab", fd.text.items);
+}
+
+test "without a history Ctrl+Z changes nothing" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    try fd.typed("ab");
+    try fd.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("ab", fd.text.items);
+    try testing.expect(!fd.last.changed);
+}
+
+test "an edit that runs out of memory leaves the text and its history as they were" {
+    var fd: Field = undefined;
+    try fd.init("ab");
+    defer fd.deinit();
+    try fd.key(.end);
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    // The text has no room to spare: growing it fails first.
+    fd.text.clearAndFree(testing.allocator);
+    try fd.text.ensureTotalCapacityPrecise(testing.allocator, 2);
+    fd.text.appendSliceAssumeCapacity("ab");
+    var ed: Editor = .{ .f = &fd.f, .gpa = failing.allocator(), .text = &fd.text, .st = fd.st(), .max_len = std.math.maxInt(usize), .history = &fd.history };
+    try testing.expectError(error.OutOfMemory, ed.insert("a longer piece"));
+    try testing.expectEqualStrings("ab", fd.text.items);
+    try testing.expectEqual(0, fd.history.edits.items.len);
+    // The history failing to grow leaves the text alone too.
+    var history_fails: edit.TextHistory = .init(failing.allocator());
+    defer history_fails.deinit();
+    ed.gpa = testing.allocator;
+    ed.history = &history_fails;
+    try testing.expectError(error.OutOfMemory, ed.insert("cd"));
+    try testing.expectEqualStrings("ab", fd.text.items);
+}
+
+test "a double click selects the word under it, a triple click the whole line; slow clicks don't" {
+    var fd: Field = undefined;
+    try fd.init("hello big world");
+    defer fd.deinit();
+    const x = fd.xOf(7); // inside "big"
+    try fd.press(x, 1000, .{});
+    try fd.press(x, 1200, .{});
+    try testing.expectEqual(6, @min(fd.st().caret, fd.st().anchor));
+    try testing.expectEqual(9, @max(fd.st().caret, fd.st().anchor));
+    try fd.press(x, 1400, .{});
+    try testing.expectEqual(0, fd.st().anchor);
+    try testing.expectEqual(15, fd.st().caret);
+    // A fourth starts over: a caret.
+    try fd.press(x, 1600, .{});
+    try testing.expectEqual(fd.st().anchor, fd.st().caret);
+    // Too slow (past the desktop's double-click time), or unknown times.
+    fd.t.ui.system.double_click_ms = 100;
+    try fd.press(x, 3000, .{});
+    try fd.press(x, 3200, .{});
+    try testing.expectEqual(fd.st().anchor, fd.st().caret);
+    try fd.press(x, 0, .{});
+    try fd.press(x, 0, .{});
+    try testing.expectEqual(fd.st().anchor, fd.st().caret);
+    // Far apart: two clicks, not a double one.
+    try fd.press(fd.xOf(1), 5000, .{});
+    try fd.press(fd.xOf(13), 5050, .{});
+    try testing.expectEqual(fd.st().anchor, fd.st().caret);
+}
+
+test "a double click between words selects the space there" {
+    var fd: Field = undefined;
+    try fd.init("ab   cd");
+    defer fd.deinit();
+    const x = fd.xOf(3);
+    try fd.press(x, 1000, .{});
+    try fd.press(x, 1100, .{});
+    try testing.expectEqual(2, @min(fd.st().caret, fd.st().anchor));
+    try testing.expectEqual(5, @max(fd.st().caret, fd.st().anchor));
+}
+
+test "Shift+click extends the selection from its anchor" {
+    var fd: Field = undefined;
+    try fd.init("hello world");
+    defer fd.deinit();
+    try fd.press(fd.xOf(2), 1000, .{});
+    try fd.press(fd.xOf(8), 5000, .{ .shift = true });
+    try testing.expectEqual(2, fd.st().anchor);
+    try testing.expectEqual(8, fd.st().caret);
+    try fd.press(fd.xOf(1), 9000, .{ .shift = true });
+    try testing.expectEqual(2, fd.st().anchor);
+    try testing.expectEqual(1, fd.st().caret);
+}
+
+test "a password field draws a bullet per character and tells the tree only bullets" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.opts.password = true;
+    try fd.typed("pä👍");
+    try testing.expectEqualStrings("pä👍", fd.text.items);
+    var glyph: ?u16 = null;
+    var n: usize = 0;
+    for (fd.f.list.commands.items) |c| if (c == .glyph) {
+        if (glyph) |g| try testing.expectEqual(g, c.glyph.glyph);
+        glyph = c.glyph.glyph;
+        n += 1;
+    };
+    try testing.expectEqual(3, n);
+    const node = fd.f.semantics.nodes.items[0];
+    try testing.expectEqual(.password_input, node.role);
+    try testing.expectEqualStrings("•••", node.value);
+    // The caret in the bullets: after the second.
+    try fd.key(.left);
+    try testing.expectEqual(6, fd.f.semantics.nodes.items[0].caret.?.at);
+}
+
+test "a password field refuses copy and cut, keeps no history, and word moves go to the ends" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.opts.password = true;
+    fd.opts.history = &fd.history;
+    try fd.typed("secret pass");
+    try fd.keyWith(.a, .{ .ctrl = true });
+    try fd.keyWith(.c, .{ .ctrl = true });
+    try fd.keyWith(.x, .{ .ctrl = true });
+    try testing.expectEqualStrings("", fd.clip.text.items);
+    try testing.expectEqualStrings("secret pass", fd.text.items);
+    try testing.expectEqual(0, fd.history.edits.items.len);
+    try fd.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("secret pass", fd.text.items);
+    try fd.key(.end);
+    try fd.keyWith(.left, .{ .ctrl = true });
+    try testing.expectEqual(0, fd.st().caret);
+    try fd.keyWith(.right, .{ .ctrl = true });
+    try testing.expectEqual(11, fd.st().caret);
+    try fd.keyWith(.backspace, .{ .ctrl = true });
+    try testing.expectEqualStrings("", fd.text.items);
+    // Pasting in still works.
+    try fd.clip.text.appendSlice(testing.allocator, "pw");
+    try fd.keyWith(.v, .{ .ctrl = true });
+    try testing.expectEqualStrings("pw", fd.text.items);
+}
+
+test "a password field shows no input method composing, but takes what it commits" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.opts.password = true;
+    try fd.frame();
+    fd.t.ui.addEvent(.{ .preedit = .init("ka", 2) });
+    try fd.frame();
+    try testing.expectEqual(0, t_ui.glyphs(&fd.f));
+    try testing.expect(t_ui.first(&fd.f, .line) == null);
+    fd.t.ui.addEvent(.{ .preedit = .init("", null) });
+    t_ui.typeText(&fd.t.ui, "か");
+    try fd.frame();
+    try testing.expectEqualStrings("か", fd.text.items);
+    try testing.expectEqual(1, t_ui.glyphs(&fd.f));
+}
+
+test "a password field's double click selects it all: words aren't shown" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.opts.password = true;
+    try fd.typed("ab cd");
+    try fd.press(fd.xOf(1), 1000, .{});
+    try fd.press(fd.xOf(1), 1100, .{});
+    try testing.expectEqual(0, @min(fd.st().caret, fd.st().anchor));
+    try testing.expectEqual(5, @max(fd.st().caret, fd.st().anchor));
+}
+
+test "the caret blinks at the desktop's pace, asking for a frame at each change" {
+    var fd: Field = undefined;
+    try fd.init("ab");
+    defer fd.deinit();
+    fd.t.ui.system.caret_blink_ms = 1000;
+    fd.t.ui.clock_ms = 10_000;
+    try fd.typed("c"); // input: the blink starts over, on
+    try testing.expect(fd.caretShown());
+    try testing.expectEqual(500, fd.f.redraw_in.?);
+    fd.t.ui.clock_ms = 10_500;
+    try fd.frame();
+    try testing.expect(!fd.caretShown());
+    try testing.expectEqual(500, fd.f.redraw_in.?);
+    fd.t.ui.clock_ms = 10_700;
+    try fd.frame();
+    try testing.expect(!fd.caretShown());
+    try testing.expectEqual(300, fd.f.redraw_in.?);
+    // A key shows it at once.
+    try fd.key(.left);
+    try testing.expect(fd.caretShown());
+    try testing.expectEqual(500, fd.f.redraw_in.?);
+}
+
+test "the caret stops blinking after 10 s without input, asking for no more frames" {
+    var fd: Field = undefined;
+    try fd.init("ab");
+    defer fd.deinit();
+    fd.t.ui.system.caret_blink_ms = 1000;
+    fd.t.ui.clock_ms = 1000;
+    try fd.typed("c");
+    fd.t.ui.clock_ms = 10_800; // 9.8 s on: the next change is cut to the 10 s
+    try fd.frame();
+    try testing.expectEqual(200, fd.f.redraw_in.?);
+    fd.t.ui.clock_ms = 11_000;
+    try fd.frame();
+    try testing.expect(fd.caretShown());
+    try testing.expectEqual(null, fd.f.redraw_in);
+}
+
+test "the caret holds still when the desktop turns blinking off, the window isn't focused, or text is selected" {
+    var fd: Field = undefined;
+    try fd.init("ab");
+    defer fd.deinit();
+    fd.t.ui.system.caret_blink = false;
+    fd.t.ui.clock_ms = 500;
+    try fd.typed("c");
+    fd.t.ui.clock_ms = 1100;
+    try fd.frame();
+    try testing.expect(fd.caretShown());
+    try testing.expectEqual(null, fd.f.redraw_in);
+    fd.t.ui.system.caret_blink = null; // the default: blinks
+    try fd.frame();
+    try testing.expect(fd.f.redraw_in != null);
+    fd.window_focused = false;
+    try fd.frame();
+    try testing.expectEqual(null, fd.f.redraw_in);
+    fd.window_focused = true;
+    try fd.keyWith(.left, .{ .shift = true });
+    try testing.expectEqual(null, fd.f.redraw_in);
+    // Unfocused field: no caret, no frames.
+    try fd.key(.right);
+    t_ui.click(&fd.t.ui, 290, 90);
+    try fd.frame();
+    try testing.expect(!fd.caretShown());
+    try testing.expectEqual(null, fd.f.redraw_in);
+}
+
+test "a password field places clicks among its bullets, and bad UTF-8 is fine" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.opts.password = true;
+    try fd.typed("héllo");
+    const w = measure.width(&fd.t.faces, bullet, 14);
+    try fd.press(textX(&fd.f, box) + 2 * w, 1000, .{});
+    try testing.expectEqual(3, fd.st().caret); // after "hé"
+    try testing.expectEqual(6, fd.f.semantics.nodes.items[0].caret.?.at);
+    fd.text.clearRetainingCapacity();
+    try fd.text.appendSlice(testing.allocator, "\x80a\xffb\x80");
+    try fd.frame();
+    try testing.expectEqualStrings("••••", fd.f.semantics.nodes.items[0].value);
+    try fd.key(.end);
+    try fd.key(.backspace);
+    try fd.key(.home);
+    try fd.key(.delete);
+    try testing.expectEqualStrings("a\xffb", fd.text.items);
+}
+
+test "#499: a double click on the left half of a right-to-left letter selects its word, not the space after it" {
+    var fd: Field = undefined;
+    try fd.init("אב גד");
+    defer fd.deinit();
+    // Shown right to left: ד ג, the space, then ב א; ב starts after "גד ".
+    const x = textX(&fd.f, box) + measure.width(&fd.t.faces, "גד ", 14) + measure.width(&fd.t.faces, "ב", 14) / 4;
+    try fd.press(x, 1000, .{});
+    try fd.press(x, 1100, .{});
+    try testing.expectEqual(0, @min(fd.st().caret, fd.st().anchor));
+    try testing.expectEqual(4, @max(fd.st().caret, fd.st().anchor));
+}
+
+test "#499: a password field drops a preedit it had before it became one" {
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    fd.t.ui.addEvent(.{ .preedit = .init("ka", 2) });
+    try fd.frame();
+    try testing.expectEqualStrings("ka", fd.st().preedit.slice());
+    fd.opts.password = true;
+    try fd.frame();
+    try testing.expectEqual(0, fd.st().preedit.len);
+    try testing.expectEqual(0, t_ui.glyphs(&fd.f));
+}
+
+test "#499: a clipboard paste and a middle-click paste read at once each go in when their own read is" {
+    for ([_]bool{ true, false }) |clip_first| {
+        var fd: Field = undefined;
+        try fd.init("");
+        defer fd.deinit();
+        try fd.clip.text.appendSlice(testing.allocator, "C");
+        try fd.prim.text.appendSlice(testing.allocator, "P");
+        fd.clip.pending = true;
+        fd.prim.pending = true;
+        try fd.keyWith(.v, .{ .ctrl = true });
+        middleClick(&fd.t.ui, fd.xOf(0), 20);
+        try fd.frame();
+        if (clip_first) fd.clip.pending = false else fd.prim.pending = false;
+        fd.t.ui.addEvent(.paste);
+        try fd.frame();
+        try testing.expectEqualStrings(if (clip_first) "C" else "P", fd.text.items);
+        fd.clip.pending = false;
+        fd.prim.pending = false;
+        fd.t.ui.addEvent(.paste);
+        try fd.frame();
+        try testing.expectEqual(2, fd.text.items.len);
+    }
+    // Both in by one paste event: both go in.
+    var fd: Field = undefined;
+    try fd.init("");
+    defer fd.deinit();
+    try fd.clip.text.appendSlice(testing.allocator, "C");
+    try fd.prim.text.appendSlice(testing.allocator, "P");
+    fd.clip.pending = true;
+    fd.prim.pending = true;
+    try fd.keyWith(.v, .{ .ctrl = true });
+    middleClick(&fd.t.ui, fd.xOf(0), 20);
+    try fd.frame();
+    fd.clip.pending = false;
+    fd.prim.pending = false;
+    fd.t.ui.addEvent(.paste);
+    try fd.frame();
+    try testing.expectEqualStrings("CP", fd.text.items);
 }

@@ -28,6 +28,7 @@ const std = @import("std");
 const path = @import("path.zig");
 const DrawList = @import("DrawList.zig");
 const Command = DrawList.Command;
+const FontStyle = DrawList.FontStyle;
 const Font = @import("../font/Font.zig");
 const raster = @import("../font/rasterize.zig");
 
@@ -132,6 +133,46 @@ pub const Region = struct {
     }
 };
 
+/// A clip's exact edges in pixels, [x0, x1) × [y0, y1): what the
+/// renderer clips to, partly covering the pixels its fractional edges
+/// cross.
+pub const Edges = struct {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+
+    /// `rc` within `e`, each edge `snap`ped.
+    pub fn cut(e: Edges, rc: DrawList.Rect) Edges {
+        return .{
+            .x0 = @max(e.x0, snap(rc.x)),
+            .y0 = @max(e.y0, snap(rc.y)),
+            .x1 = @min(e.x1, snap(rc.x + rc.w)),
+            .y1 = @min(e.y1, snap(rc.y + rc.h)),
+        };
+    }
+
+    /// The pixels the edges touch (rounded outward), within `within`.
+    pub fn span(e: Edges, within: Area) Area {
+        const x0 = @max(within.x0, pixel(@floor(e.x0)));
+        const y0 = @max(within.y0, pixel(@floor(e.y0)));
+        return .{ .x0 = x0, .y0 = y0, .x1 = @max(x0, @min(within.x1, pixel(@ceil(e.x1)))), .y1 = @max(y0, @min(within.y1, pixel(@ceil(e.y1)))) };
+    }
+
+    /// Whole-pixel edges of `a`.
+    pub fn of(a: Area) Edges {
+        return .{ .x0 = @floatFromInt(a.x0), .y0 = @floatFromInt(a.y0), .x1 = @floatFromInt(a.x1), .y1 = @floatFromInt(a.y1) };
+    }
+};
+
+/// A clip edge within 1/512 px of a whole pixel is on it: its coverage
+/// would round to none or all anyway, and float sums of scaled layouts
+/// (8 × 1.25 + 0.1 …) land that close to whole pixels all the time.
+pub fn snap(v: f32) f32 {
+    const r = @round(v);
+    return if (@abs(v - r) < 1.0 / 512.0) r else v;
+}
+
 fn pixel(v: f32) i32 {
     return @intFromFloat(std.math.clamp(v, -1e9, 1e9));
 }
@@ -164,8 +205,8 @@ const Kept = struct { sum: u64, area: ?Area };
 /// only themselves, not every command after them: they're taken to be
 /// where the heads part.
 fn diffWith(prev: []const Command, prev_kept: ?[]const Kept, cur: []const Command, screen: Area, fonts: []const Font) ?Region {
-    var old: Clips = .{ .clip = screen };
-    var new: Clips = .{ .clip = screen };
+    var old: Clips = .init(screen);
+    var new: Clips = .init(screen);
     var damage: Region = .{};
     const same_at = struct {
         fn f(p: []const Command, kept: ?[]const Kept, c: []const Command, i: usize, j: usize) bool {
@@ -203,9 +244,10 @@ fn diffWith(prev: []const Command, prev_kept: ?[]const Kept, cur: []const Comman
     for (prev[from_prev..], cur[from_cur..], from_prev..) |a, b, i| {
         const clip_a = old.clip;
         const clip_b = new.clip;
+        const same_clip = old.same(new);
         old.follow(a) catch return .of(screen);
         new.follow(b) catch return .of(screen);
-        if (std.meta.eql(clip_a, clip_b) and sameCommand(a, if (prev_kept) |x| x[i].sum else sum(a), b)) continue;
+        if (same_clip and sameCommand(a, if (prev_kept) |x| x[i].sum else sum(a), b)) continue;
         if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(hit);
         if (bounds(b, fonts)) |area| if (area.meet(clip_b)) |hit| damage.add(hit);
     }
@@ -245,34 +287,50 @@ fn sum(cmd: Command) u64 {
     return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(c.pixels[0..n]));
 }
 
-/// The clip stack while walking a list, as the renderer keeps it.
+/// The clip stack while walking a list, as the renderer keeps it: the
+/// pixels a clip touches (its fractional edges' too) and its exact
+/// edges, so a clip moved within a pixel is a change.
 const Clips = struct {
     clip: Area,
-    stack: [max_clips]Area = undefined,
+    edges: Edges,
+    stack: [max_clips]struct { Area, Edges } = undefined,
     depth: usize = 0,
+
+    fn init(screen: Area) Clips {
+        return .{ .clip = screen, .edges = .of(screen) };
+    }
 
     fn follow(c: *Clips, cmd: Command) error{UnbalancedClip}!void {
         switch (cmd) {
             .push_clip => |rc| {
                 if (c.depth == max_clips) return error.UnbalancedClip;
-                c.stack[c.depth] = c.clip;
+                c.stack[c.depth] = .{ c.clip, c.edges };
                 c.depth += 1;
-                // The renderer rounds clips to the nearest pixel.
-                const r: Area = .{ .x0 = round(rc.x), .y0 = round(rc.y), .x1 = round(rc.x + rc.w), .y1 = round(rc.y + rc.h) };
-                c.clip = .{ .x0 = @max(c.clip.x0, r.x0), .y0 = @max(c.clip.y0, r.y0), .x1 = @min(c.clip.x1, r.x1), .y1 = @min(c.clip.y1, r.y1) };
+                c.edges = c.edges.cut(rc);
+                c.clip = c.edges.span(c.clip);
             },
-            .push_group => |g| try c.follow(.{ .push_clip = g.rect }),
+            // The renderer rounds a group's rect to whole pixels.
+            .push_group => |g| {
+                const x0 = @round(g.rect.x);
+                const y0 = @round(g.rect.y);
+                try c.follow(.{ .push_clip = .{ .x = x0, .y = y0, .w = @round(g.rect.x + g.rect.w) - x0, .h = @round(g.rect.y + g.rect.h) - y0 } });
+            },
             .pop_clip, .pop_group => {
                 if (c.depth == 0) return error.UnbalancedClip;
                 c.depth -= 1;
-                c.clip = c.stack[c.depth];
+                c.clip, c.edges = c.stack[c.depth];
             },
             else => {},
         }
     }
 
-    fn round(v: f32) i32 {
-        return pixel(@round(v));
+    /// The same clip, reached through the same clips: each soft clip's
+    /// edge pixels are mixed back at its pop by its own coverage, so an
+    /// outer clip moved changes what draws under the inner one.
+    fn same(a: Clips, b: Clips) bool {
+        if (a.depth != b.depth or !std.meta.eql(a.clip, b.clip) or !std.meta.eql(a.edges, b.edges)) return false;
+        for (a.stack[0..a.depth], b.stack[0..b.depth]) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
     }
 };
 
@@ -297,7 +355,7 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
         },
         .image => |c| .around(c.rect),
         .path => |c| if (path.bounds(c)) |r| .around(r) else null,
-        .glyph => |c| glyphBounds(c.font, c.glyph, c.size, c.x, c.y, fonts),
+        .glyph => |c| glyphBounds(c.font, c.glyph, c.size, c.x, c.y, c.synthetic, fonts),
         // A group changed (its opacity, its clip) changes all it draws.
         .push_group => |g| .around(g.rect),
         .push_clip, .pop_clip, .pop_group => null,
@@ -310,17 +368,22 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
 /// cache's `hint_max_px` isn't known here): at most a row more than
 /// either. Without the font, a box around the pen big enough for any
 /// sane glyph.
-fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, fonts: []const Font) Area {
+fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, synthetic: FontStyle, fonts: []const Font) Area {
     if (font < fonts.len) {
         const f = &fonts[font];
         const box = f.glyphBox(glyph) orelse return .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 }; // no ink
-        const k = size / @as(f32, @floatFromInt(f.units_per_em));
-        // Hinted at the size the glyph cache draws: whole 1/64 px.
-        const k_hinted = raster.scaleY(f, @round(size * 64) / 64, true);
+        // At the size the glyph cache draws: whole 1/64 px.
+        const drawn = @round(size * 64) / 64;
+        const k = drawn / @as(f32, @floatFromInt(f.units_per_em));
+        const k_hinted = raster.scaleY(f, drawn, true);
         const y_max: f32 = @floatFromInt(box.y_max);
         const y_min: f32 = @floatFromInt(box.y_min);
-        const x0 = x + @as(f32, @floatFromInt(box.x_min)) * k - 1;
-        const x1 = x + @as(f32, @floatFromInt(box.x_max)) * k + 1;
+        // A synthetic italic leans the box: its top right, its bottom
+        // left; a synthetic bold widens it to the right.
+        const slant: f32 = if (synthetic.italic) raster.italic_slant else 0;
+        const x0 = x + (@as(f32, @floatFromInt(box.x_min)) + slant * @min(0, y_min)) * k - 1;
+        const x1 = x + (@as(f32, @floatFromInt(box.x_max)) + slant * @max(0, y_max)) * k + 1 +
+            if (synthetic.bold) @ceil(raster.boldStrength(drawn)) else 0;
         const y0 = y - @max(y_max * k, y_max * k_hinted) - 1;
         const y1 = y - @min(y_min * k, y_min * k_hinted) + 1;
         return .around(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
@@ -454,6 +517,13 @@ test "a changed clip damages what draws under it, clipped" {
     try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 30, .y1 = 20 }, try one(diff(&before, &after, test_screen, &.{})));
     // Unbalanced or too deep: everything.
     try testing.expectEqual(test_screen, try one(diff(&.{}, &.{.pop_clip}, test_screen, &.{})));
+}
+
+test "a clip moved by a fraction damages its edge pixels, though it covers the same ones" {
+    const before = [_]Command{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 20.25, .h = 20 } }, rect(0, 0, 50, 50), .pop_clip };
+    const after = [_]Command{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 20.45, .h = 20 } }, rect(0, 0, 50, 50), .pop_clip };
+    // Drawn clipped to pixels 0..21: the edge pixel (20) in part.
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 21, .y1 = 20 }, try one(diff(&before, &after, test_screen, &.{})));
 }
 
 test "bounds reach as far as each command draws" {
@@ -653,4 +723,79 @@ test "a hinted glyph's bounds cover every row it inks" {
         const y = top + @as(i32, @intCast(row));
         if (inked) try testing.expect(y >= area.y0 and y < area.y1);
     }
+}
+
+test "a glyph's bounds reach as far as the glyph cache's quantized size inks" {
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(@import("../font/bundled.zig").mono));
+    const font = &cache.fonts.items[id];
+    // A font whose glyphs reach hundreds of ems (as an accepted font's
+    // can: a units per em of 16, coordinates in the thousands): the
+    // 1/128 px the cache rounds the size up by moves their far edges
+    // pixels.
+    font.units_per_em = 1;
+    const g = font.glyphIndex('M');
+    const size: f32 = 32.5001 / 64.0; // drawn at 33/64
+    for ([_]FontStyle{ .{}, .{ .italic = true }, .{ .bold = true } }) |style| {
+        const p = (try cache.getStyled(id, g, size, 10, style)).?;
+        const area = bounds(.{ .glyph = .{ .font = id, .glyph = g, .size = size, .x = 10, .y = 400, .color = white, .synthetic = style } }, cache.fonts.items).?;
+        const top: i32 = 400 - p.mask.top;
+        for (0..p.mask.height) |row| for (0..p.mask.width) |col| {
+            if (p.mask.coverage[row * p.mask.width + col] == 0) continue;
+            const x = p.x + @as(i32, @intCast(col));
+            const y = top + @as(i32, @intCast(row));
+            try testing.expect(x >= area.x0 and x < area.x1 and y >= area.y0 and y < area.y1);
+        };
+    }
+}
+
+/// Test-only: column `x` of row 0 as the software renderer draws `cmds`
+/// on a transparent 10 × 10 bitmap.
+fn renderedAt(cmds: []const Command, x: usize) !u32 {
+    const Bitmap = @import("Bitmap.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    var px: [100]u32 = @splat(0);
+    var b: Bitmap = .{ .pixels = &px, .width = 10, .height = 10, .stride = 10 };
+    var r = try @import("Rasterizer.zig").init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    try @import("software.zig").render(testing.allocator, cmds, &b, &r, &cache);
+    return px[x];
+}
+
+test "a clip under another clip is a change when the outer one moves, though their cut is the same" {
+    // The outer clip's edge pixel is mixed back at its own pop, by its
+    // own coverage: the pixel changes, the inner clip's edges don't.
+    const before = [_]Command{
+        .{ .push_clip = .{ .x = 245.0 / 256.0, .y = 0, .w = 2 - 245.0 / 256.0, .h = 1 } },
+        .{ .push_clip = .{ .x = 246.0 / 256.0, .y = 0, .w = 2 - 246.0 / 256.0, .h = 1 } },
+        rect(0, 0, 2, 1),
+        .pop_clip,
+        .pop_clip,
+    };
+    var after = before;
+    after[0] = .{ .push_clip = .{ .x = 13.0 / 256.0, .y = 0, .w = 2 - 13.0 / 256.0, .h = 1 } };
+    try testing.expect(try renderedAt(&before, 0) != try renderedAt(&after, 0));
+    const r = diff(&before, &after, test_screen, &.{}) orelse return error.NoDamage;
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 1 }, r.bounds().?);
+    try testing.expectEqual(null, diff(&after, &after, test_screen, &.{}));
+}
+
+test "a group's rect clips at whole pixels, as the renderer rounds it" {
+    // The group rounds to x 1..8; the clip inside it moves within pixel 1.
+    const before = [_]Command{
+        .{ .push_group = .{ .rect = .{ .x = 1.4, .y = 0, .w = 6.6, .h = 10 }, .opacity = 255 } },
+        .{ .push_clip = .{ .x = 1.1, .y = 0, .w = 6.9, .h = 10 } },
+        rect(0, 0, 10, 10),
+        .pop_clip,
+        .pop_group,
+    };
+    var after = before;
+    after[1] = .{ .push_clip = .{ .x = 1.3, .y = 0, .w = 6.7, .h = 10 } };
+    try testing.expect(try renderedAt(&before, 1) != try renderedAt(&after, 1));
+    const r = diff(&before, &after, test_screen, &.{}) orelse return error.NoDamage;
+    try testing.expectEqual(Area{ .x0 = 1, .y0 = 0, .x1 = 8, .y1 = 10 }, r.bounds().?);
 }

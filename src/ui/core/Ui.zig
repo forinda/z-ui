@@ -46,6 +46,7 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     opened: std.ArrayList(Opened) = .empty,
     actions: std.ArrayList(NotificationAction) = .empty,
     activations: std.ArrayList(Activation) = .empty,
+    chosen: std.ArrayList(Chosen) = .empty,
     pub fn deinit(_: *@This()) void {}
     pub fn notify(_: *@This(), _: Notification) notification.Error!void {
         return error.NoPortal;
@@ -59,6 +60,10 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     pub const openFile = openUri;
     pub const openDirectory = openUri;
     pub fn clearActivations(_: *@This()) void {}
+    pub fn chooseFile(_: *@This(), _: file_chooser.Mode, _: file_chooser.Options) file_chooser.Error!u32 {
+        return error.NoPortal;
+    }
+    pub fn clearChosen(_: *@This()) void {}
 };
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
@@ -66,6 +71,13 @@ pub const System = @import("../platform/portal/settings.zig").System;
 const open_uri = @import("../platform/portal/open_uri.zig");
 /// How an open went (`Frame.opened`).
 pub const Opened = open_uri.Opened;
+const file_chooser = @import("../platform/portal/file_chooser.zig");
+/// What a file dialog shows (`Frame.chooseFile`): title, filters, folder.
+pub const FileChooser = file_chooser.Options;
+/// Which file dialog (`Frame.chooseFile`): open, save or a folder.
+pub const FileChooserMode = file_chooser.Mode;
+/// What a file dialog chose (`Frame.chosen`).
+pub const Chosen = file_chooser.Chosen;
 /// What a frame keeps the session from doing (`Frame.keepAwake`).
 pub const Inhibit = @import("../platform/portal/inhibit.zig").Inhibit;
 const notification = @import("../platform/portal/notification.zig");
@@ -80,6 +92,8 @@ pub const Activation = application.Activation;
 /// What `singleInstance` found.
 pub const Instance = application.Instance;
 const Waker = @import("wake.zig");
+/// The app's timers, watched fds and posts (`Ui.sources`).
+pub const Sources = @import("Sources.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
 pub const Theme = @import("theme.zig").Theme;
@@ -87,6 +101,8 @@ const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
+/// Focus groups: one Tab stop, arrows inside (`Frame.beginFocusGroup`).
+pub const focus_group = @import("focus_group.zig");
 const drag = @import("drag.zig");
 const log = std.log.scoped(.core);
 const Semantics = @import("semantics.zig");
@@ -142,12 +158,17 @@ accessibility: ?*Bridge = null,
 value_request: ?ValueRequest = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
+/// The app's timers (`Sources.addTimer`) and watched fds
+/// (`Sources.watchFd`), and what other threads posted (`post`): `run`
+/// waits on them with the window and each frame hears what came
+/// (`Frame.timers`, `Frame.fds`, `Frame.posts`). Also `Frame.sources`.
+sources: Sources,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
 drags: drag.Drags,
-/// The theme frames are built with (`Frame.theme`): set it to switch.
-/// While `follow_system` is on and a desktop is connected
-/// (`connectDesktop`), it is replaced whenever the desktop's color
-/// scheme or accent changes.
+/// The theme frames are built with (`Frame.theme`; in high contrast,
+/// its `highContrast`: `high_contrast`): set it to switch. While
+/// `follow_system` is on and a desktop is connected (`connectDesktop`),
+/// it is replaced whenever the desktop's color scheme or accent changes.
 theme: Theme = .dark,
 /// Whether `theme` follows the desktop (`system`): dark or light by its
 /// color scheme (dark when it has no preference: zui's default), with
@@ -162,6 +183,14 @@ system: System = .{},
 /// default, follows the desktop (`system.reduceMotion()`).
 /// `Frame.reduceMotion`.
 reduced_motion: ?bool = null,
+/// Whether frames draw in high contrast (`theme.highContrast()`: text at
+/// 7:1, edges at 4.5:1): true or false is the app's choice (a setting
+/// of its own); null, the default, follows the desktop
+/// (`system.contrast`). `theme` stays the app's; `Frame.theme` is the
+/// one drawn with.
+high_contrast: ?bool = null,
+/// `theme` and its `highContrast`, made once while `theme` stays.
+high_contrast_theme: ?[2]Theme = null,
 /// The session bus connection the desktop portals are reached over, when
 /// `connectDesktop` made one; `run` polls it. Linux only.
 desktop: ?Desktop = null,
@@ -269,7 +298,8 @@ pub const Frame = struct {
     /// (`Ui.clock_ms`): a headless window's clock, else the system's.
     time_ms: i64 = 0,
     /// The colors, spacings, radii and text sizes to draw with
-    /// (`Ui.theme`).
+    /// (`Ui.theme`, or its `highContrast` when `Ui.high_contrast` or
+    /// the desktop asks).
     theme: *const Theme = &Theme.dark,
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
@@ -287,6 +317,10 @@ pub const Frame = struct {
     /// The window's clipboard (`copy`, `paste`); null in frames built by
     /// hand, where copying does nothing and nothing pastes.
     clipboard: ?Clipboard = null,
+    /// The window's primary selection (`copyPrimary`, `pastePrimary`):
+    /// selected text, pasted by a middle click; null in frames built by
+    /// hand and on backends without one.
+    primary: ?Clipboard = null,
     /// Whether the window is the focused one (activated, on Wayland):
     /// carets and selection colors show it.
     focused: bool = true,
@@ -312,6 +346,9 @@ pub const Frame = struct {
     /// Opens (`openUri`, `openFile`, `openDirectory`) the portal answered
     /// since the last frame, oldest first.
     opened: []const Opened = &.{},
+    /// File dialogs (`chooseFile`) answered since the last frame, oldest
+    /// first, with the paths chosen; in the frame's arena.
+    chosen: []const Chosen = &.{},
     /// Actions the user picked on the app's notifications (`notify`)
     /// since the last frame, oldest first: each heard once.
     notification_actions: []const NotificationAction = &.{},
@@ -321,6 +358,18 @@ pub const Frame = struct {
     activations: []const Activation = &.{},
     /// The desktop portals, when `Ui.connectDesktop` reached them.
     desktop: ?*Desktop = null,
+    /// The app's timers that fired since the last frame, each heard
+    /// once (`Ui.sources`).
+    timers: []const Sources.Timer = &.{},
+    /// The app's watched fds that became ready since the last frame,
+    /// each heard once (`Sources.watchFd`): read or write them now.
+    fds: []const Sources.Fd = &.{},
+    /// What other threads posted since the last frame (`Ui.post`),
+    /// oldest first.
+    posts: []const Sources.Post = &.{},
+    /// Where timers start and fds are watched (`Ui.sources`); null in
+    /// frames built by hand.
+    sources: ?*Sources = null,
     /// What this frame asked to hold off (`keepAwake`), all its calls
     /// joined.
     keep_awake: Inhibit = .{},
@@ -370,6 +419,51 @@ pub const Frame = struct {
     /// A value asked for a widget from outside the app (a screen reader
     /// setting a slider): read with `requestedValue`.
     value_request: ?ValueRequest = null,
+    /// Names of the actions surfaces chose this frame (`fire`), oldest
+    /// first, until `action.dispatch` takes them.
+    fired: std.ArrayList([]const u8) = .empty,
+    /// `action.dispatch` ran: this frame's shortcuts and activations
+    /// were heard.
+    dispatched: bool = false,
+    /// The focus group being built (`beginFocusGroup`), or null.
+    focus_group: ?focus_group.Open = null,
+
+    /// Starts focus group `group`: the focusable widgets built until
+    /// `endFocusGroup` are one Tab stop, and the arrow keys move between
+    /// them (see `focus_group`). Its semantic node (`opts.role`) holds
+    /// theirs. One group at a time.
+    pub fn beginFocusGroup(f: *Frame, group: Id, opts: focus_group.Options) error{OutOfMemory}!void {
+        return focus_group.begin(f, group, opts);
+    }
+
+    /// Ends the group `beginFocusGroup` started.
+    pub fn endFocusGroup(f: *Frame) void {
+        focus_group.end(f);
+    }
+
+    /// Says `member` is the open group's chosen one (the checked radio):
+    /// Tab lands on it. Nothing without an open group.
+    pub fn focusGroupCurrent(f: *Frame, member: Id) void {
+        if (f.focus_group) |*g| if (member != .none) {
+            g.current = member;
+        };
+    }
+
+    /// Whether the arrow keys moved focus to `member` of the open group
+    /// this frame: a radio takes that as a choice, a toolbar button
+    /// doesn't.
+    pub fn focusMovedTo(f: *const Frame, member: Id) bool {
+        const g = f.focus_group orelse return false;
+        return member != .none and g.moved == member;
+    }
+
+    /// Fires the action named `name` (`Action.name`): a menu item, a
+    /// palette row or any widget the app builds ran it. The app hears it
+    /// from `action.dispatch`, with the other ways it can come. Borrows
+    /// `name` for the frame.
+    pub fn fire(f: *Frame, name: []const u8) error{OutOfMemory}!void {
+        try f.fired.append(f.arena, name);
+    }
 
     /// The value asked for `widget` this frame, by a screen reader
     /// setting it (AT-SPI's Value): a widget holding a value in a range
@@ -417,6 +511,22 @@ pub const Frame = struct {
         return c.read(c.window, f.arena);
     }
 
+    /// Makes `text` the primary selection: text fields call it when the
+    /// user selects (never for a password). Failures are logged, as
+    /// `copy`'s; where it went, as `copy`.
+    pub fn copyPrimary(f: *Frame, text: []const u8) error{OutOfMemory}!Clipboard.Copied {
+        const c = f.primary orelse return .failed;
+        return c.set(c.window, text);
+    }
+
+    /// The primary selection's text (in the frame's arena), as `paste`:
+    /// null when there is none and while another app's is read (a
+    /// `paste` event says it is in). The clipboard is left as it is.
+    pub fn pastePrimary(f: *Frame) error{OutOfMemory}!?[]const u8 {
+        const c = f.primary orelse return null;
+        return c.read(c.window, f.arena);
+    }
+
     /// Opens `uri` in the app the user picked for it (a browser, a mail
     /// app; a `file:` URI as `openFile`) through the desktop's OpenURI
     /// portal. Returns at once with the open's id; how it went (opened,
@@ -444,6 +554,19 @@ pub const Frame = struct {
         if (builtin.os.tag != .linux) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.openDirectory(path);
+    }
+
+    /// Shows the desktop's own file dialog (GTK's, KDE's) through the
+    /// FileChooser portal: `.open` existing files (several with
+    /// `multiple`), `.save` a path to write, `.folder` folders. Returns at
+    /// once with the dialog's id; a later frame's `chosen` has the
+    /// absolute paths (or cancelled, failed). `InvalidOptions` when a
+    /// string isn't UTF-8 without NULs or `current_folder` isn't absolute
+    /// (nothing sent); `NoPortal` without `Ui.connectDesktop` or off Linux.
+    pub fn chooseFile(f: *Frame, mode: FileChooserMode, options: FileChooser) file_chooser.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.chooseFile(mode, options);
     }
 
     /// Shows `n` outside the window: a title, a body, an icon, a
@@ -527,6 +650,15 @@ pub const Frame = struct {
         }
     }
 
+    /// Marks the node of `widget`, the last one described this frame,
+    /// busy (aria-busy: what it holds is being changed, not ready to
+    /// read): a region a spinner or an indeterminate bar loads. Nothing
+    /// when `widget` has no node yet.
+    pub fn setBusy(f: *Frame, widget: Id) void {
+        const n = f.lastNode(widget) orelse return;
+        n.state.busy = true;
+    }
+
     /// The last node described this frame with `id`; null for none.
     fn lastNode(f: *Frame, which: Id) ?*Semantics.Node {
         if (which == .none) return null;
@@ -552,12 +684,14 @@ pub const Frame = struct {
             .has_popup = d.has_popup,
             .busy = d.busy,
             .invalid = d.invalid,
+            .pressed = d.pressed,
         };
         if (f.clip()) |c| how.clipped = !overlaps(c, d.bounds);
         if (f.input) |in| if (d.id != .none) {
             const i = in.interaction(d.id);
             how.hovered = i.hovered;
-            how.pressed = i.active;
+            // A toggle button's pressed is whether it is on, not held.
+            how.pressed = d.pressed or (i.active and d.role != .toggle_button);
             how.focused = i.focused;
         };
         const i = try f.semantics.add(f.arena, d, how);
@@ -691,6 +825,14 @@ pub const Frame = struct {
         return f.runs.?.get(faces, text, size, base);
     }
 
+    /// `textRun` with bold and italic spans (`run.shapeStyled`): the
+    /// spans' styles shape the run, and the same spans color it when
+    /// drawn with `zui.text.run.drawColored`. A theme's `syntax` styles
+    /// (`TokenStyle.bold`, `.italic`) go in the spans' `style`.
+    pub fn textRunStyled(f: *Frame, faces: []const Face, text: []const u8, size: f32, base: ?bidi.Direction, spans: []const text_run.Colored) error{OutOfMemory}!*const text_run.Run {
+        return f.runs.?.getStyled(faces, text, size, base, spans);
+    }
+
     /// `shaped` (from `textRun`) cut into lines no wider than `width`, kept
     /// with the run: wrapped again only when the width changes. Valid
     /// until the frame ends or the same text is wrapped at another width
@@ -788,6 +930,16 @@ pub const Frame = struct {
         if (out.moving) f.redraw = true;
         return out.value;
     }
+
+    /// As `animate`, but the first frame `key` is asked for starts at
+    /// `from` and moves to `target`, where `animate` would give `target`
+    /// at once: what appears fades or slides in (`animateFrom(key, 0, 1,
+    /// curve)` as it's first built). Under reduced motion, `target`.
+    pub fn animateFrom(f: *Frame, key: Id, from: f32, target: f32, curve: animation.Curve) Store.Error!f32 {
+        const s = try f.state(animation.State, key);
+        if (!s.started and std.math.isFinite(from)) s.* = .{ .started = true, .from = from, .target = from };
+        return f.animate(key, target, curve);
+    }
 };
 
 /// What the debug server's `stats` answers (`Ui.stats`): frames shown
@@ -831,7 +983,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .drags = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .sources = .init(gpa), .drags = .init(gpa) };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -842,6 +994,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     var f = try ui.begin(width, height, scale);
     f.focused = focused;
     f.clipboard = .of(window);
+    f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
     const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
@@ -972,8 +1125,6 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
 /// (what the desktop said before; `.{}` when it said nothing yet): an
 /// accent it unset leaves the theme, an app's theme stays until the
 /// desktop says something.
-// ponytail: high contrast (`system.contrast`) doesn't change the theme
-// yet; a high-contrast preset comes with styles (#416).
 fn followSystem(ui: *Ui, was: System) void {
     const s = ui.system;
     if (!ui.follow_system or (s.color_scheme == was.color_scheme and std.meta.eql(s.accent, was.accent))) return;
@@ -1004,10 +1155,19 @@ pub fn wake(ui: *Ui) void {
     ui.waker.wake();
 }
 
+/// Hands `p` (a worker's result) to the next frame (`Frame.posts`) and
+/// wakes `run`. From any thread; never blocks for long, never
+/// allocates. `QueueFull` when `Sources.max_posts` wait.
+pub fn post(ui: *Ui, p: Sources.Post) error{QueueFull}!void {
+    try ui.sources.post(p);
+    ui.waker.wake();
+}
+
 /// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
     if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
+    ui.sources.deinit();
     ui.arena.deinit();
     ui.glyphs.deinit();
     ui.runs.deinit();
@@ -1058,6 +1218,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     var deadline: ?i64 = null;
     // The accessibility bridge left calls or replies for the next turn.
     var a11y_busy = false;
+    // Timers the app started before now count from here.
+    ui.sources.start(clockMs(io, window));
     while (true) {
         ui.clock_ms = clockMs(io, window);
         if (deadline) |d| if (ui.clock_ms >= d) {
@@ -1065,6 +1227,16 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             dirty = true;
         };
         if (ui.waker.take()) dirty = true; // another thread asked for a frame
+        // The app's timers came due, its fds are ready or a worker
+        // posted: the next frame hears them.
+        // ponytail: heard only in a frame built, and a hidden window
+        // (minimized) gets no frame callback: they wait until it shows.
+        // Build off screen for them, as for the debug server, if an app
+        // needs to hear them while hidden.
+        if (ui.sources.tick(ui.clock_ms)) {
+            dirty = true;
+            built_hidden = false;
+        }
         if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.stats(), ui.pending.len)) {
             dirty = true;
             built_hidden = false;
@@ -1082,7 +1254,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 for (d.activations.items[d.activated..]) |a| if (a.token.len > 0) try window.activate(a.token);
                 d.activated = d.activations.items.len;
             }
-            if (changed or d.opened.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) {
+            if (changed or d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) {
                 dirty = true;
                 built_hidden = false;
             }
@@ -1141,7 +1313,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             var quit = f.close_window;
-            if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0) {
+            if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or
+                f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
+            {
                 // Input (or a portal's answer) may change what was drawn
                 // before the widget that took it (a theme switch, a
                 // dialog's own Close): build
@@ -1236,6 +1410,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             var timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            // The app's next timer.
+            if (ui.sources.nextDue()) |due| {
+                const left: i32 = @intCast(std.math.clamp(due - clockMs(io, window), 0, std.math.maxInt(i32)));
+                timeout = @min(timeout orelse left, left);
+            }
             // Calls the bus hasn't taken yet: try again soon.
             // ponytail: a retry every `retry_ms` while the bus is slow,
             // not POLLOUT on its fd; watch that if it ever shows.
@@ -1249,6 +1428,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 window.watch_fds[1] = if (ui.accessibility) |a| a.fd() else -1;
                 window.watch_fds[2] = if (ui.desktop) |*d| d.fd() else -1;
             }
+            // So does one of the app's fds (those not ready and unheard).
+            if (builtin.os.tag == .linux) if (@hasField(@TypeOf(window.*), "app_fds")) {
+                window.app_fds_len = ui.sources.armed(&window.app_fds).len;
+            };
             if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
         }
@@ -1320,7 +1503,8 @@ fn overlaps(a: DrawList.Rect, b: DrawList.Rect) bool {
 }
 
 /// A window's clipboard, for frames: the window and its methods
-/// (`setClipboard`, `readClipboard`) with platform errors logged.
+/// (`setClipboard`, `readClipboard`; for the primary selection
+/// `setPrimary`, `readPrimary`) with platform errors logged.
 pub const Clipboard = struct {
     window: *anyopaque,
     set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!Copied,
@@ -1331,12 +1515,22 @@ pub const Clipboard = struct {
 
     /// The clipboard of `window`, or null when its backend has none.
     fn of(window: anytype) ?Clipboard {
+        return through(window, "setClipboard", "readClipboard");
+    }
+
+    /// The primary selection of `window`, or null when its backend has
+    /// none.
+    fn primaryOf(window: anytype) ?Clipboard {
+        return through(window, "setPrimary", "readPrimary");
+    }
+
+    fn through(window: anytype, comptime set_fn: []const u8, comptime read_fn: []const u8) ?Clipboard {
         const W = @TypeOf(window.*);
-        if (!@hasDecl(W, "setClipboard")) return null;
+        if (!@hasDecl(W, set_fn)) return null;
         const S = struct {
             fn set(ptr: *anyopaque, text: []const u8) error{OutOfMemory}!Copied {
                 const w: *W = @ptrCast(@alignCast(ptr));
-                const published = w.setClipboard(text) catch |err| {
+                const published = @field(W, set_fn)(w, text) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     std.log.scoped(.core).warn("copy failed: {t}", .{err});
                     return .failed;
@@ -1345,7 +1539,7 @@ pub const Clipboard = struct {
             }
             fn read(ptr: *anyopaque, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
                 const w: *W = @ptrCast(@alignCast(ptr));
-                return w.readClipboard(gpa) catch |err| {
+                return @field(W, read_fn)(w, gpa) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     std.log.scoped(.core).warn("paste failed: {t}", .{err});
                     return null;
@@ -1370,15 +1564,26 @@ const Shot = struct {
 /// one; otherwise always.
 /// Now, in ms: a headless window's clock (tests step it), else the
 /// system's monotonic clock.
-/// Audits `ui.theme` when it changed since the last frame, with a
-/// `warn` per pair under its minimum. Returns how many it warned of.
+/// Audits the theme frames draw with (`frameTheme`) when it changed
+/// since the last frame, with a `warn` per pair under its minimum.
+/// Returns how many it warned of.
 fn auditTheme(ui: *Ui) usize {
-    if (ui.audited_theme) |t| if (std.meta.eql(t, ui.theme)) return 0;
-    ui.audited_theme = ui.theme;
+    const theme = ui.frameTheme();
+    if (ui.audited_theme) |t| if (std.meta.eql(t, theme.*)) return 0;
+    ui.audited_theme = theme.*;
     var buf: [Theme.max_findings]Theme.Finding = undefined;
-    const found = ui.theme.audit(&buf);
-    for (found) |x| log.warn("theme contrast: {f}", .{ui.theme.describe(x)});
+    const found = theme.audit(&buf);
+    for (found) |x| log.warn("theme contrast: {f}", .{theme.describe(x)});
     return found.len;
+}
+
+/// The theme frames draw with: `theme`, or its `highContrast` when the
+/// app (`high_contrast`) or else the desktop (`system.contrast`) asks.
+fn frameTheme(ui: *Ui) *const Theme {
+    if (!(ui.high_contrast orelse (ui.system.contrast == .high))) return &ui.theme;
+    if (ui.high_contrast_theme) |*c| if (std.meta.eql(c[0], ui.theme)) return &c[1];
+    ui.high_contrast_theme = .{ ui.theme, ui.theme.highContrast() };
+    return &ui.high_contrast_theme.?[1];
 }
 
 fn clockMs(io: std.Io, window: anytype) i64 {
@@ -1461,11 +1666,16 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const events = try arena.alloc(Event, n);
     // Answered opens go with the events: to the frame that sees input.
     var opened: []const Opened = &.{};
+    var chosen: []const Chosen = &.{};
     var actions: []const NotificationAction = &.{};
     var activations: []const Activation = &.{};
     if (ui.desktop) |*d| if (!ui.hold_events) {
         opened = try arena.dupe(Opened, d.opened.items);
         d.opened.clearRetainingCapacity();
+        const picks = try arena.alloc(Chosen, d.chosen.items.len);
+        for (picks, d.chosen.items) |*to, from| to.* = try from.dupe(arena);
+        chosen = picks;
+        d.clearChosen();
         actions = try arena.dupe(NotificationAction, d.actions.items);
         d.actions.clearRetainingCapacity();
         const acts = try arena.alloc(Activation, d.activations.items.len);
@@ -1473,6 +1683,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         activations = acts;
         d.clearActivations();
     };
+    // The app's timers, fds and posts go with the events too.
+    const heard: Sources.Heard = if (ui.hold_events) .{} else try ui.sources.take(arena);
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;
     if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
@@ -1526,13 +1738,18 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .time_ms = ui.clock_ms,
         .events = events,
         .opened = opened,
+        .chosen = chosen,
         .notification_actions = actions,
         .activations = activations,
         .desktop = if (ui.desktop) |*d| d else null,
+        .timers = heard.timers,
+        .fds = heard.fds,
+        .posts = heard.posts,
+        .sources = &ui.sources,
         .pointer = ui.pointer,
         .pointer_before = before,
         .scale_before = scale_before,
-        .theme = &ui.theme,
+        .theme = ui.frameTheme(),
         .system = &ui.system,
         .reduced_motion = ui.reduced_motion,
         .store = &ui.store,
@@ -2072,6 +2289,29 @@ test "described widgets get their state from input routing, nested under open no
     try testing.expectEqual(0, n[2].parent.?);
 }
 
+test "#426: a toggle button described pressed is pressed, without the pointer" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(100, 100, 1);
+    try f.describe(.{ .id = widgetId(&f, 0), .role = .toggle_button, .label = "Bold", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .pressed = true });
+    try testing.expectEqual(Semantics.State{ .pressed = true }, f.semantics.nodes.items[0].state);
+}
+
+test "a toggle button held down while off is not pressed: its state is its own, not the pointer's" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .click = true });
+    ui.addEvent(.{ .pointer_enter = .{ .x = 15, .y = 15 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 15, .y = 15 } });
+    f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .click = true });
+    try testing.expect(f.interaction(widgetId(&f, 0)).active);
+    try f.describe(.{ .id = widgetId(&f, 0), .role = .toggle_button, .label = "Bold", .bounds = rect });
+    try testing.expectEqual(Semantics.State{ .hovered = true }, f.semantics.nodes.items[0].state);
+}
+
 test "described states and relations reach the node; relate adds one later" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -2214,6 +2454,155 @@ test "a wake builds a frame, once however many came" {
     w.advance(80);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(2, app.frames);
+}
+
+test "a repeating timer is heard in frames at its beats on the headless clock, a one-shot once" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        beat: Sources.Timer,
+        once: Sources.Timer,
+        heard: [16]i64 = undefined,
+        n: usize = 0,
+        once_at: ?i64 = null,
+        builds: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.builds += 1;
+            for (f.timers) |t| {
+                if (t == app.beat and app.n < app.heard.len) {
+                    app.heard[app.n] = f.time_ms;
+                    app.n += 1;
+                }
+                if (t == app.once) {
+                    try testing.expectEqual(null, app.once_at);
+                    app.once_at = f.time_ms;
+                }
+            }
+            // Stopped from a frame, by the frame's own handle.
+            if (app.n == 3) f.sources.?.removeTimer(app.beat);
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{ .beat = try ui.sources.addTimer(100, true), .once = try ui.sources.addTimer(250, false) };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualSlices(i64, &.{ 100, 200, 300 }, app.heard[0..app.n]);
+    try testing.expectEqual(250, app.once_at);
+    try testing.expectEqual(0, ui.sources.timers.items.len);
+    // Not a frame a ms: the first, the beats, the one-shot, each built
+    // twice (with what it heard, then without), the close.
+    try testing.expect(app.builds <= 12);
+}
+
+test "a timer started before run counts from run's first clock, not from zero" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    // The system clock starts anywhere: here a minute in.
+    w.clock = 60_000;
+    w.until = 60_000;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        once: Sources.Timer,
+        at: ?i64 = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.timers) |t| if (t == app.once) {
+                app.at = f.time_ms;
+            };
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{ .once = try ui.sources.addTimer(1000, false) };
+    w.advance(2000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(61_000, app.at);
+}
+
+test "a post and a pipe written before run are heard in the first frame, once each" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var p: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true })));
+    defer _ = linux.close(p[0]);
+    defer _ = linux.close(p[1]);
+    try ui.sources.watchFd(p[0], .{ .readable = true });
+    _ = linux.write(p[1], "x", 1);
+    try ui.post(.{ .kind = 3, .value = 42 });
+    const App = struct {
+        fd: i32,
+        posts: u32 = 0,
+        reads: u32 = 0,
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.posts) |q| {
+                try testing.expectEqual(Sources.Post{ .kind = 3, .value = 42 }, q);
+                app.posts += 1;
+            }
+            for (f.fds) |r| {
+                try testing.expectEqual(app.fd, r.fd);
+                try testing.expect(r.ready.readable);
+                var buf: [8]u8 = undefined;
+                _ = linux.read(r.fd, &buf, buf.len);
+                app.reads += 1;
+            }
+            if (app.frames == 1) {
+                try testing.expectEqual(1, f.posts.len);
+                try testing.expectEqual(1, f.fds.len);
+            }
+        }
+    };
+    var app: App = .{ .fd = p[0] };
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, app.posts);
+    try testing.expectEqual(1, app.reads);
+}
+
+test "a post from a frame is heard in the next frame" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        ui: *Ui,
+        frames: u32 = 0,
+        heard_in: ?u32 = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.events) |e| if (e == .close) return;
+            app.frames += 1;
+            if (f.posts.len > 0) app.heard_in = app.frames;
+            if (app.frames == 1) try app.ui.post(.{ .kind = 1 });
+            const x: f32 = @floatFromInt(app.frames % 4);
+            try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{ .ui = &ui };
+    w.advance(80);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(2, app.heard_in);
+}
+
+test "frames built by hand have no sources; begin hands over what came" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const hand: Frame = .{ .arena = testing.allocator, .width = 1, .height = 1, .scale = 1 };
+    try testing.expectEqual(null, hand.sources);
+    const t = try ui.sources.addTimer(0, false);
+    _ = ui.sources.tick(0);
+    const f = try ui.begin(1, 1, 1);
+    try testing.expectEqual(&ui.sources, f.sources.?);
+    try testing.expectEqualSlices(Sources.Timer, &.{t}, f.timers);
 }
 
 test "the theme follows the desktop: a SettingChanged on the bus, and the next frame is dark" {
@@ -2509,6 +2898,72 @@ test "without a desktop, opening says there's no portal" {
     try testing.expectEqual(0, f.opened.len);
 }
 
+test "without a desktop, choosing a file says there's no portal" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.NoPortal, f.chooseFile(.open, .{}));
+    try testing.expectEqual(0, f.chosen.len);
+}
+
+test "a file chosen from a frame: the portal's answer wakes the loop and the next frame has the paths" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const wire = @import("../platform/dbus/wire.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    const App = struct {
+        t: *TestDesktop,
+        frames: usize = 0,
+        id: u32 = 0,
+        heard: [4][]const Chosen = undefined,
+        fn build(app: *@This(), f: *Frame) !void {
+            const got = try f.arena.alloc(Chosen, f.chosen.len);
+            for (got, f.chosen) |*to, from| to.* = try from.dupe(f.arena);
+            app.heard[app.frames] = got;
+            app.frames += 1;
+            if (app.frames != 1) return;
+            app.id = try f.chooseFile(.open, .{ .title = "Open" });
+            // The portal: AddMatch, then OpenFile answered with its
+            // Request; the user picks a file.
+            var add = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            add.deinit(testing.allocator);
+            var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("OpenFile", call.message.header.fields.member.?);
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.objectPath("/org/freedesktop/portal/desktop/request/1_1/t");
+            try app.t.bus.reply(call.message, .{ .signature = "o", .bytes = body.items });
+            body.clearRetainingCapacity();
+            w = .init(testing.allocator, &body);
+            try w.uint32(0);
+            const dict = try w.beginArray('{');
+            try w.structure();
+            try w.string("uris");
+            try w.variant("as");
+            const uris = try w.beginArray('s');
+            try w.string("file:///home/me/notes%20today.txt");
+            try w.endArray(uris);
+            try w.endArray(dict);
+            try app.t.bus.signal("/org/freedesktop/portal/desktop/request/1_1/t", "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .t = &t };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(0, app.heard[0].len);
+    try testing.expectEqual(1, app.heard[1].len);
+    try testing.expectEqual(app.id, app.heard[1][0].id);
+    try testing.expectEqual(.chosen, app.heard[1][0].result);
+    try testing.expectEqualStrings("/home/me/notes today.txt", app.heard[1][0].paths[0]);
+}
+
 /// Sends the Settings portal's `SettingChanged` for color-scheme.
 fn schemeSignal(bus: anytype, scheme: u32) !void {
     const wire = @import("../platform/dbus/wire.zig");
@@ -2533,6 +2988,57 @@ test "frames carry the app's theme, dark until it picks another" {
     // A frame made by hand has one too.
     const hand: Frame = .{ .arena = testing.allocator, .width = 1, .height = 1, .scale = 1 };
     try testing.expectEqual(.dark, hand.theme.scheme);
+}
+
+test "high contrast, the desktop's: frames draw with the theme's high-contrast form, the app's theme kept" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.theme = .light;
+    ui.system.contrast = .high;
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.light.highContrast(), f.theme.*);
+    try testing.expectEqual(Theme.light, ui.theme);
+    // The app switches theme: the next frame is that one, in high contrast.
+    ui.theme = .dark;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark.highContrast(), f.theme.*);
+    ui.system.contrast = .normal;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark, f.theme.*);
+}
+
+test "high contrast, the app's choice: true or false beats the desktop's, null follows it again" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.high_contrast = true;
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.aaa, f.theme.level);
+    ui.system.contrast = .high;
+    ui.high_contrast = false;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark, f.theme.*);
+    ui.high_contrast = null;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.aaa, f.theme.level);
+    // Without the app following the desktop's colors, its contrast still
+    // counts: the two are separate choices.
+    ui.follow_system = false;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.aaa, f.theme.level);
+}
+
+test "the contrast audit checks the theme frames draw with: a high-contrast form under 7:1 is warned of" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.high_contrast = true;
+    try testing.expectEqual(0, ui.auditTheme());
+    // An app's theme past `highContrast` is still held to 7:1 when it
+    // sets one at that level itself (no high contrast asked).
+    ui.high_contrast = false;
+    var mine = Theme.dark.highContrast();
+    mine.colors.text_muted = .hex(0x8a8a8a); // 5.9:1 on black: AA, not AAA
+    ui.theme = mine;
+    try testing.expect(ui.auditTheme() > 0);
 }
 
 test "a theme that fails the contrast audit is warned about once, not every frame" {
@@ -2627,6 +3133,33 @@ test "a frame copies to the window's clipboard and pastes from it" {
     try testing.expectEqualStrings("copied", app.pasted[0..app.pasted_len.?]);
 }
 
+test "a frame sets the primary selection and pastes from it, the clipboard left alone" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        pasted: [32]u8 = undefined,
+        pasted_len: ?usize = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            const got = try f.pastePrimary();
+            app.pasted_len = if (got) |g| g.len else null;
+            if (got) |g| @memcpy(app.pasted[0..g.len], g);
+            try testing.expectEqual(Clipboard.Copied.published, try f.copyPrimary("selected"));
+            try testing.expectEqual(null, try f.paste());
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("selected", w.primarySelection().?);
+    try testing.expectEqual(null, w.clipboard());
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("selected", app.pasted[0..app.pasted_len.?]);
+}
+
 test "a frame's text area goes to the window, only when it changes" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 4, 4, 1);
@@ -2676,6 +3209,31 @@ test "copy says whether the text was published, kept in the window, or refused" 
     var local: LocalOnly = .{};
     const lc = Clipboard.of(&local).?;
     try testing.expectEqual(Clipboard.Copied.local, try lc.set(lc.window, "text"));
+}
+
+test "a backend without a primary selection has none; one that fails is logged, not returned" {
+    const ClipboardOnly = struct {
+        pub fn setClipboard(_: *@This(), _: []const u8) error{}!bool {
+            return true;
+        }
+        pub fn readClipboard(_: *@This(), _: std.mem.Allocator) error{}!?[]u8 {
+            return null;
+        }
+    };
+    var only: ClipboardOnly = .{};
+    try testing.expectEqual(null, Clipboard.primaryOf(&only));
+    const Refusing = struct {
+        pub fn setPrimary(_: *@This(), _: []const u8) error{BrokenPipe}!bool {
+            return error.BrokenPipe;
+        }
+        pub fn readPrimary(_: *@This(), _: std.mem.Allocator) error{BrokenPipe}!?[]u8 {
+            return error.BrokenPipe;
+        }
+    };
+    var w: Refusing = .{};
+    const p = Clipboard.primaryOf(&w).?;
+    try testing.expectEqual(Clipboard.Copied.failed, try p.set(p.window, "text"));
+    try testing.expectEqual(null, try p.read(p.window, testing.allocator));
 }
 
 /// An app that remembers what its frames looked like.
@@ -3302,6 +3860,32 @@ test "animate under run: frames come while it moves, then the window idles" {
     // then nothing until the window's time ran out (the closing frame).
     try testing.expect(app.frames > 10 and app.frames < 20);
     try testing.expect(app.last_ms >= 210 and app.last_ms <= 240);
+}
+
+test "animateFrom: the first frame starts at from and moves; later frames as animate" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.clock_ms = 50;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectApproxEqAbs(0.5, try f.animateFrom(key, 0, 1, .linear(100)), 1e-4);
+    ui.clock_ms = 100;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(1, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(!f.redraw);
+    // Not asked for a frame: dropped, so it starts over when asked again.
+    f = try ui.begin(10, 10, 1);
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animateFrom(key, 0, 1, .linear(100)));
+    // Reduced motion: there at once.
+    ui.reduced_motion = true;
+    f = try ui.begin(10, 10, 1);
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(1, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(!f.redraw);
 }
 
 test "reduced motion, the app's choice: animate gives the target at once and asks no frame" {

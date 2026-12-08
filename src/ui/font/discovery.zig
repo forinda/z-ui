@@ -8,12 +8,17 @@
 //! style, path, monospaced or not): what a font picker shows. It reads
 //! only each file's header, table directory and `name`/`post` tables, so
 //! big collections cost a few small reads, not their whole size.
+//! `scanCached` keeps the catalog in the app's cache directory and checks
+//! it with a `stat` per directory and font file, as fontconfig checks its
+//! caches by directory mtimes: a scan only when fonts changed.
 //!
 //! `resolve` turns a font setting into an ordered fallback list, the way
 //! editors take it: comma-separated entries tried left to right, each a
 //! family name ("JetBrains Mono"), a file path ("/opt/fonts/My.ttf") or a
 //! generic name (`monospace`, `sans-serif`) that means a bundled font.
 //! Without a catalog (discovery off) only paths and generics resolve.
+//! `load` maps the chosen files into memory, so a face's tables are read
+//! from disk when first used.
 //!
 //! Directories follow the XDG Base Directory spec, as fontconfig does:
 //! https://specifications.freedesktop.org/basedir-spec/latest/
@@ -21,8 +26,10 @@
 //! Font files are untrusted: malformed ones are skipped, never fatal.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Font = @import("Font.zig");
 const names = @import("names.zig");
+const paths = @import("../platform/paths.zig");
 const log = std.log.scoped(.font);
 
 /// One face of one font file.
@@ -42,6 +49,8 @@ pub const Entry = struct {
 pub const Catalog = struct {
     arena: std.heap.ArenaAllocator,
     entries: std.ArrayList(Entry) = .empty,
+    /// Read from the cache file (`scanCached`) rather than scanned.
+    cached: bool = false,
 
     /// Frees the catalog.
     pub fn deinit(c: *Catalog) void {
@@ -95,36 +104,371 @@ fn fontsIn(arena: std.mem.Allocator, dir: []const u8) error{OutOfMemory}![]const
 }
 
 /// Lists every font face under `dirs` (recursively). Missing or unreadable
-/// directories and files are skipped.
-///
-/// ponytail: rescans every time (~1000 faces: 8 ms warm, ~350 ms with a
-/// cold disk cache); cache
-/// the catalog keyed by directory mtimes, as fontconfig does, if startup
-/// time shows it.
+/// directories and files are skipped. `scanCached` keeps the catalog
+/// between runs.
 pub fn scan(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8) error{OutOfMemory}!Catalog {
+    return scanStamped(gpa, io, dirs, null);
+}
+
+/// The cache file's name in the app's cache directory (`scanCached`).
+pub const cache_name = "fonts.cache";
+
+/// Like `scan`, but through a cache of the catalog: `cache_name` in
+/// `cache_dir`, the app's cache directory (`paths.Dirs.cache`; made if
+/// missing). The cache holds the catalog and the modification time of
+/// every directory scanned and every font file found (and its size), so
+/// a font added, removed or changed is seen with a `stat` each, without
+/// opening a font. A cache that is missing, damaged, stale or for other
+/// `dirs` is a scan, written back for next time; a cache that can't be
+/// read or written is only logged (`debug`). `cache_dir` null: `scan`.
+/// The catalog says which it was (`cached`).
+///
+/// The cache is untrusted: it is checked whole (CRC-32, every length and
+/// index) before any of it is used.
+// ponytail: stale if a font changes within the filesystem's mtime
+// granularity of the scan (nanoseconds on ext4, btrfs, xfs), as
+// fontconfig's cache; add a content hash per file if that ever shows.
+pub fn scanCached(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8, cache_dir: ?[]const u8) error{OutOfMemory}!Catalog {
+    const dir = cache_dir orelse return scan(gpa, io, dirs);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ trimSlash(dir), cache_name }) catch return scan(gpa, io, dirs);
+    const start: std.Io.Timestamp = .now(io, .awake);
+    if (try readCache(gpa, io, path, dirs)) |cat| {
+        const us = start.durationTo(.now(io, .awake)).toNanoseconds();
+        log.debug("{s}: {d} faces, checked in {d} us", .{ path, cat.entries.items.len, @divTrunc(us, std.time.ns_per_us) });
+        return cat;
+    }
+    var stamps: Stamps = .{};
+    defer stamps.deinit(gpa);
+    var cat = try scanStamped(gpa, io, dirs, &stamps);
+    errdefer cat.deinit();
+    // A directory or font that couldn't be read may become readable with
+    // no mtime to show it (chmod): that catalog is this run's only.
+    if (stamps.partial) {
+        log.debug("{s}: not cached: some fonts couldn't be read", .{path});
+        return cat;
+    }
+    try writeCache(gpa, io, dir, path, dirs, &cat, &stamps);
+    return cat;
+}
+
+/// What a catalog was made from: every directory and font file scanned,
+/// with their modification times, so `fresh` can tell whether it is
+/// still what a scan would find. Roots come first in `dirs`, in order.
+const Stamps = struct {
+    dirs: std.ArrayList(Stamp) = .empty,
+    /// Font files; `Stamp.missing` for a font name that isn't a regular
+    /// file (a dangling link), so its target appearing is a change.
+    files: std.ArrayList(Stamp) = .empty,
+    /// Something couldn't be read (a directory not opened, a font not
+    /// opened): the catalog may lack what a later scan finds.
+    partial: bool = false,
+
+    fn deinit(s: *Stamps, gpa: std.mem.Allocator) void {
+        s.dirs.deinit(gpa);
+        s.files.deinit(gpa);
+    }
+};
+
+/// A path as it was: modification time in nanoseconds (`missing`: not
+/// there) and size in bytes (files only).
+const Stamp = struct {
+    path: []const u8,
+    mtime: i64,
+    size: u64 = 0,
+
+    const missing = std.math.minInt(i64);
+
+    fn of(st: std.Io.File.Stat) Stamp {
+        return .{ .path = "", .mtime = @truncate(st.mtime.nanoseconds), .size = st.size };
+    }
+};
+
+fn scanStamped(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8, stamps: ?*Stamps) error{OutOfMemory}!Catalog {
     var cat: Catalog = .{ .arena = .init(gpa) };
     errdefer cat.deinit();
+    const a = cat.arena.allocator();
     const start: std.Io.Timestamp = .now(io, .awake);
+    // Roots first, missing ones too: one made later is a change.
+    if (stamps) |s| for (dirs) |root| try s.dirs.append(gpa, .{ .path = root, .mtime = dirTime(io, root) });
     for (dirs) |root| {
         var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| {
             log.debug("skip {s}: {s}", .{ root, @errorName(err) });
+            // Missing or not a directory is stamped (`dirTime`); any
+            // other failure may pass with no mtime to show it.
+            if (stamps) |s| switch (err) {
+                error.FileNotFound, error.NotDir => {},
+                else => s.partial = true,
+            };
             continue;
         };
         log.debug("scanning {s}", .{root});
         defer dir.close(io);
-        var walker = try dir.walk(gpa);
+        var walker = try dir.walkSelectively(gpa);
         defer walker.deinit();
-        while (walker.next(io) catch null) |entry| {
-            if (entry.kind != .file and entry.kind != .sym_link) continue;
-            if (!isFontFile(entry.basename)) continue;
-            const file = entry.dir.openFile(io, entry.basename, .{}) catch continue;
-            defer file.close(io);
-            try addFile(&cat, gpa, io, file, root, entry.path);
+        while (true) {
+            // An unreadable directory is left out; the walk goes on.
+            const entry = (walker.next(io) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    if (stamps) |s| s.partial = true;
+                    continue;
+                },
+            }) orelse break;
+            switch (entry.kind) {
+                .directory => {
+                    if (stamps) |s| {
+                        const st = entry.dir.statFile(io, entry.basename, .{}) catch {
+                            s.partial = true;
+                            continue;
+                        };
+                        var stamp: Stamp = .of(st);
+                        stamp.path = try joinPath(a, root, entry.path);
+                        try s.dirs.append(gpa, stamp);
+                    }
+                    walker.enter(io, entry) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => if (stamps) |s| {
+                            s.partial = true;
+                        },
+                    };
+                },
+                .file, .sym_link => {
+                    if (!isFontFile(entry.basename)) continue;
+                    const path = try joinPath(a, root, entry.path);
+                    const opened = openRegular(io, entry.dir, entry.basename) catch |err| {
+                        if (stamps) |s| switch (err) {
+                            // Not a font file (yet): stamped as missing.
+                            error.FileNotFound, error.NotDir, error.SymLinkLoop, error.NotAFile => try s.files.append(gpa, .{ .path = path, .mtime = Stamp.missing }),
+                            else => s.partial = true,
+                        };
+                        continue;
+                    };
+                    defer opened.file.close(io);
+                    if (stamps) |s| {
+                        var stamp: Stamp = .of(opened.stat);
+                        stamp.path = path;
+                        try s.files.append(gpa, stamp);
+                    }
+                    try addFile(&cat, gpa, io, opened.file, path);
+                },
+                else => {},
+            }
         }
     }
     const ns = start.durationTo(.now(io, .awake)).toNanoseconds();
     log.debug("found {d} faces in {d} dirs in {d} ms", .{ cat.entries.items.len, dirs.len, @divTrunc(ns, std.time.ns_per_ms) });
     return cat;
+}
+
+fn joinPath(a: std.mem.Allocator, root: []const u8, sub: []const u8) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ trimSlash(root), sub });
+}
+
+/// A directory's modification time, `Stamp.missing` if it isn't one.
+fn dirTime(io: std.Io, path: []const u8) i64 {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return Stamp.missing;
+    return if (st.kind == .directory) Stamp.of(st).mtime else Stamp.missing;
+}
+
+/// Whether every directory and file is as stamped. A `stat` each.
+fn fresh(io: std.Io, stamps: *const Stamps) bool {
+    for (stamps.dirs.items) |s| if (dirTime(io, s.path) != s.mtime) return false;
+    for (stamps.files.items) |s| {
+        // Not a regular file is as stamped only if stamped missing.
+        const st = std.Io.Dir.cwd().statFile(io, s.path, .{}) catch
+            if (s.mtime == Stamp.missing) continue else return false;
+        if (st.kind != .file) {
+            if (s.mtime == Stamp.missing) continue else return false;
+        }
+        const now: Stamp = .of(st);
+        if (now.mtime != s.mtime or now.size != s.size) return false;
+    }
+    return true;
+}
+
+/// The cache file, version 1, little-endian:
+///
+///     "zuifont1"  magic and version
+///     u32         CRC-32 of everything after it
+///     u32 roots, u32 dirs; dirs × (str path, i64 mtime): roots first
+///     u32 files; files × (str path, i64 mtime, u64 size)
+///     u32 faces; faces × (u32 file, str family, str style, u32 face,
+///                         u8 flags: 1 fixed pitch, 2 outlines)
+///
+/// where `str` is a u16 length and that many bytes.
+const cache_magic = "zuifont1";
+
+/// Biggest cache file read: far past a system with every font there is
+/// (~100 bytes a face).
+const max_cache = 16 << 20;
+
+/// The catalog from the cache at `path`, if it is there, whole, for
+/// `dirs` and fresh; null otherwise (scan).
+fn readCache(gpa: std.mem.Allocator, io: std.Io, path: []const u8, dirs: []const []const u8) error{OutOfMemory}!?Catalog {
+    const opened = openRegular(io, std.Io.Dir.cwd(), path) catch |err| {
+        log.debug("{s}: {s}", .{ path, @errorName(err) });
+        return null;
+    };
+    defer opened.file.close(io);
+    if (opened.stat.size > max_cache) {
+        log.debug("{s}: not a cache file", .{path});
+        return null;
+    }
+    var cat: Catalog = .{ .arena = .init(gpa), .cached = true };
+    errdefer cat.deinit();
+    const a = cat.arena.allocator();
+    const buf = try a.alloc(u8, @intCast(opened.stat.size));
+    // Cut short or grown since the stat: the CRC tells.
+    const got = opened.file.readPositionalAll(io, buf, 0) catch |err| {
+        log.debug("{s}: {s}", .{ path, @errorName(err) });
+        cat.deinit();
+        return null;
+    };
+    const bytes = buf[0..got];
+    var stamps: Stamps = .{};
+    defer stamps.deinit(gpa);
+    if (!try parseCache(gpa, bytes, dirs, &cat, &stamps)) {
+        log.debug("{s}: damaged or for other directories", .{path});
+        cat.deinit();
+        return null;
+    }
+    if (!fresh(io, &stamps)) {
+        log.debug("{s}: fonts changed", .{path});
+        cat.deinit();
+        return null;
+    }
+    return cat;
+}
+
+/// Reads a cache file into `cat` (strings borrow `bytes`) and `stamps`.
+/// False when it is malformed or for other directories than `dirs`.
+fn parseCache(gpa: std.mem.Allocator, bytes: []const u8, dirs: []const []const u8, cat: *Catalog, stamps: *Stamps) error{OutOfMemory}!bool {
+    if (bytes.len < cache_magic.len + 4 or !std.mem.eql(u8, bytes[0..cache_magic.len], cache_magic)) return false;
+    const body = bytes[cache_magic.len + 4 ..];
+    if (std.mem.readInt(u32, bytes[cache_magic.len..][0..4], .little) != std.hash.Crc32.hash(body)) return false;
+    var r: CacheReader = .{ .bytes = body };
+    const roots = r.int(u32) orelse return false;
+    const dir_count = r.int(u32) orelse return false;
+    if (roots != dirs.len or roots > dir_count) return false;
+    for (0..dir_count) |i| {
+        const s: Stamp = .{ .path = r.str() orelse return false, .mtime = r.int(i64) orelse return false };
+        if (i < roots and !std.mem.eql(u8, s.path, dirs[i])) return false;
+        try stamps.dirs.append(gpa, s);
+    }
+    const file_count = r.int(u32) orelse return false;
+    for (0..file_count) |_| try stamps.files.append(gpa, .{
+        .path = r.str() orelse return false,
+        .mtime = r.int(i64) orelse return false,
+        .size = r.int(u64) orelse return false,
+    });
+    const face_count = r.int(u32) orelse return false;
+    const a = cat.arena.allocator();
+    for (0..face_count) |_| {
+        const file = r.int(u32) orelse return false;
+        if (file >= stamps.files.items.len) return false;
+        const family = r.str() orelse return false;
+        const style = r.str() orelse return false;
+        const face = r.int(u32) orelse return false;
+        const flags = r.int(u8) orelse return false;
+        if (face >= Font.max_faces or flags > 3) return false;
+        try cat.entries.append(a, .{
+            .family = family,
+            .style = style,
+            .path = stamps.files.items[file].path,
+            .face = face,
+            .fixed_pitch = flags & 1 != 0,
+            .outlines = flags & 2 != 0,
+        });
+    }
+    return r.pos == body.len;
+}
+
+/// Bounds-checked reads from a cache file; null past its end.
+const CacheReader = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+
+    fn int(r: *CacheReader, comptime T: type) ?T {
+        const n = @sizeOf(T);
+        if (r.bytes.len - r.pos < n) return null;
+        defer r.pos += n;
+        return std.mem.readInt(T, r.bytes[r.pos..][0..n], .little);
+    }
+
+    fn str(r: *CacheReader) ?[]const u8 {
+        const n = r.int(u16) orelse return null;
+        if (r.bytes.len - r.pos < n) return null;
+        defer r.pos += n;
+        return r.bytes[r.pos..][0..n];
+    }
+};
+
+/// Writes the catalog and its stamps to `path`, in `dir` (made if
+/// missing). Replaced whole (a new file renamed over it), so a reader
+/// never sees half a cache. Failures are logged, not returned.
+fn writeCache(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, path: []const u8, dirs: []const []const u8, cat: *const Catalog, stamps: *const Stamps) error{OutOfMemory}!void {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    encodeCache(&out.writer, dirs.len, cat, stamps) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.TooLong => {
+            log.debug("{s}: not cached: a path or name over 64 KiB", .{path});
+            return;
+        },
+    };
+    const bytes = out.written();
+    std.mem.writeInt(u32, bytes[cache_magic.len..][0..4], std.hash.Crc32.hash(bytes[cache_magic.len + 4 ..]), .little);
+    paths.create(io, dir) catch |err| {
+        log.debug("{s}: {s}", .{ dir, @errorName(err) });
+        return;
+    };
+    var file = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch |err| {
+        log.debug("{s}: {s}", .{ path, @errorName(err) });
+        return;
+    };
+    defer file.deinit(io);
+    file.file.writePositionalAll(io, bytes, 0) catch |err| {
+        log.debug("{s}: {s}", .{ path, @errorName(err) });
+        return;
+    };
+    file.replace(io) catch |err| {
+        log.debug("{s}: {s}", .{ path, @errorName(err) });
+        return;
+    };
+    log.debug("{s}: {d} faces written", .{ path, cat.entries.items.len });
+}
+
+fn encodeCache(w: *std.Io.Writer, roots: usize, cat: *const Catalog, stamps: *const Stamps) error{ WriteFailed, TooLong }!void {
+    try w.writeAll(cache_magic ++ "\x00\x00\x00\x00"); // CRC filled in after
+    try w.writeInt(u32, @intCast(roots), .little);
+    try w.writeInt(u32, @intCast(stamps.dirs.items.len), .little);
+    for (stamps.dirs.items) |s| {
+        try writeStr(w, s.path);
+        try w.writeInt(i64, s.mtime, .little);
+    }
+    try w.writeInt(u32, @intCast(stamps.files.items.len), .little);
+    for (stamps.files.items) |s| {
+        try writeStr(w, s.path);
+        try w.writeInt(i64, s.mtime, .little);
+        try w.writeInt(u64, s.size, .little);
+    }
+    try w.writeInt(u32, @intCast(cat.entries.items.len), .little);
+    // Faces come in the order of their files, each file's path shared.
+    var file: usize = 0;
+    for (cat.entries.items) |e| {
+        while (stamps.files.items[file].path.ptr != e.path.ptr) file += 1;
+        try w.writeInt(u32, @intCast(file), .little);
+        try writeStr(w, e.family);
+        try writeStr(w, e.style);
+        try w.writeInt(u32, e.face, .little);
+        try w.writeInt(u8, @as(u8, @intFromBool(e.fixed_pitch)) | @as(u8, @intFromBool(e.outlines)) << 1, .little);
+    }
+}
+
+fn writeStr(w: *std.Io.Writer, s: []const u8) error{ WriteFailed, TooLong }!void {
+    try w.writeInt(u16, std.math.cast(u16, s.len) orelse return error.TooLong, .little);
+    try w.writeAll(s);
 }
 
 fn isFontFile(name: []const u8) bool {
@@ -142,7 +486,8 @@ const max_tables = 256;
 const max_name_table = 6 + 12 * 65535 + 3 * 65535;
 
 /// Adds every face of `file` to the catalog. Malformed faces are skipped.
-fn addFile(cat: *Catalog, gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, root: []const u8, sub: []const u8) error{OutOfMemory}!void {
+/// `path` is the file's, in the catalog's arena; its entries share it.
+fn addFile(cat: *Catalog, gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, path: []const u8) error{OutOfMemory}!void {
     var head: [12]u8 = undefined;
     if ((file.readPositionalAll(io, &head, 0) catch return) < head.len) return;
     var offsets_buf: [Font.max_faces]u32 = undefined;
@@ -155,7 +500,6 @@ fn addFile(cat: *Catalog, gpa: std.mem.Allocator, io: std.Io, file: std.Io.File,
         for (0..n) |i| offsets_buf[i] = std.mem.readInt(u32, raw[4 * i ..][0..4], .big);
         offsets = offsets_buf[0..n];
     }
-    var path: ?[]const u8 = null;
     for (offsets, 0..) |off, i| {
         var info = (try describeFace(gpa, io, file, off)) orelse continue;
         defer info.deinit(gpa);
@@ -164,11 +508,10 @@ fn addFile(cat: *Catalog, gpa: std.mem.Allocator, io: std.Io, file: std.Io.File,
         const family = names.family(info.name, &buf) orelse continue;
         const fam = try a.dupe(u8, family);
         const style = try a.dupe(u8, names.style(info.name, &buf) orelse "Regular");
-        if (path == null) path = try std.fmt.allocPrint(a, "{s}/{s}", .{ trimSlash(root), sub });
         try cat.entries.append(a, .{
             .family = fam,
             .style = style,
-            .path = path.?,
+            .path = path,
             .face = @intCast(i),
             .fixed_pitch = info.fixed_pitch,
             .outlines = info.outlines,
@@ -262,35 +605,48 @@ pub fn wantsCatalog(setting: []const u8) bool {
     return false;
 }
 
-/// Fonts loaded from sources, in order. Owns the file bytes they borrow.
+/// Fonts loaded from sources, in order. Owns the file mappings they
+/// borrow.
 pub const Loaded = struct {
     gpa: std.mem.Allocator,
+    io: std.Io,
     fonts: std.ArrayList(Font) = .empty,
-    files: std.ArrayList([]u8) = .empty,
+    /// Each font file, mapped into memory (`load`).
+    files: std.ArrayList(std.Io.File.MemoryMap) = .empty,
 
-    /// Frees the loaded fonts.
+    /// Frees the loaded fonts and unmaps their files.
     pub fn deinit(l: *Loaded) void {
-        for (l.files.items) |f| l.gpa.free(f);
+        for (l.files.items) |*f| f.destroy(l.io);
         l.files.deinit(l.gpa);
         l.fonts.deinit(l.gpa);
     }
 };
 
-/// Biggest font file `load` reads.
+/// Biggest font file `load` maps.
 const max_font_file = 64 << 20;
 
 /// Loads each source. Files that are missing, malformed or have no
 /// outlines we can draw are skipped with a warning, so a bad entry in a
 /// setting falls through to the next. A path starting with `~/` is under
 /// `home`.
+///
+/// Files are mapped into memory, not read: the system reads a page of a
+/// font when a glyph first needs it, so a big fallback font (a CJK
+/// collection of 20 MB) costs only the pages of its tables in use.
+// ponytail: a font file cut short by another program while mapped is a
+// SIGBUS, as with FreeType's mapped fonts; read it whole (or check the
+// size on each glyph miss) if that ever happens outside a package
+// upgrade, which replaces files rather than rewriting them.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, sources: []const Source, home: ?[]const u8) error{OutOfMemory}!Loaded {
     const bundled = @import("bundled.zig");
-    var l: Loaded = .{ .gpa = gpa };
+    var l: Loaded = .{ .gpa = gpa, .io = io };
     errdefer l.deinit();
+    try l.fonts.ensureTotalCapacityPrecise(gpa, sources.len);
+    try l.files.ensureTotalCapacityPrecise(gpa, sources.len);
     for (sources) |src| switch (src) {
         .bundled_mono, .bundled_sans => {
             log.debug("font {d}: {t}", .{ l.fonts.items.len, src });
-            try l.fonts.append(gpa, Font.parse(if (src == .bundled_mono) bundled.mono else bundled.sans) catch unreachable);
+            l.fonts.appendAssumeCapacity(Font.parse(if (src == .bundled_mono) bundled.mono else bundled.sans) catch unreachable);
         },
         .file => |f| {
             var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -298,33 +654,100 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, sources: []const Source, home: ?
                 std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ trimSlash(home.?), f.path[2..] }) catch continue
             else
                 f.path;
-            const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_font_file)) catch |err| switch (err) {
+            var map = mapFile(io, path) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     log.warn("{s}: {s}", .{ path, @errorName(err) });
                     continue;
                 },
             };
-            const font = Font.parseFace(data, f.face) catch |err| {
+            const font = Font.parseFace(map.memory, f.face) catch |err| {
                 log.warn("{s}: {s}", .{ path, @errorName(err) });
-                gpa.free(data);
+                map.destroy(io);
                 continue;
             };
             if (!font.hasOutlines()) {
                 log.warn("{s}: no drawable outlines", .{path});
-                gpa.free(data);
+                map.destroy(io);
                 continue;
             }
             var name_buf: [128]u8 = undefined;
             log.debug("font {d}: {s} face {d} ({s})", .{ l.fonts.items.len, path, f.face, if (font.tables.name) |n| names.family(n, &name_buf) orelse "?" else "?" });
-            l.files.append(gpa, data) catch |err| {
-                gpa.free(data);
-                return err;
-            };
-            try l.fonts.append(gpa, font);
+            l.files.appendAssumeCapacity(map);
+            l.fonts.appendAssumeCapacity(font);
         },
     };
     return l;
+}
+
+const MapError = OpenRegularError || std.Io.File.MemoryMap.CreateError || error{ Empty, TooBig };
+
+/// `path` mapped read-only, if it is a regular file (`openRegular`).
+/// The file is closed; the mapping stays.
+fn mapFile(io: std.Io, path: []const u8) MapError!std.Io.File.MemoryMap {
+    const opened = try openRegular(io, std.Io.Dir.cwd(), path);
+    defer opened.file.close(io);
+    const size = opened.stat.size;
+    if (size == 0) return error.Empty;
+    if (size > max_font_file) return error.TooBig;
+    return opened.file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true }, .populate = false });
+}
+
+const OpenRegularError = std.Io.File.OpenError || std.Io.File.StatError || error{NotAFile};
+
+/// A file opened for reading and its `stat`, taken on the handle.
+const Opened = struct { file: std.Io.File, stat: std.Io.File.Stat };
+
+/// `sub_path` in `dir` opened for reading if it is a regular file (a
+/// link to one too); `NotAFile` otherwise. On Linux it is opened without
+/// blocking and its type checked on the handle, so a FIFO put in its
+/// place never waits for a writer.
+fn openRegular(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) OpenRegularError!Opened {
+    const file: std.Io.File = if (builtin.os.tag == .linux) try openNonblocking(dir, sub_path) else file: {
+        // ponytail: elsewhere the type is checked by path first, so a
+        // FIFO swapped in between the stat and the open still waits;
+        // a nonblocking open per system (O_NONBLOCK on macOS) fixes it.
+        if ((try dir.statFile(io, sub_path, .{})).kind != .file) return error.NotAFile;
+        break :file try dir.openFile(io, sub_path, .{});
+    };
+    errdefer file.close(io);
+    const st = try file.stat(io);
+    if (st.kind != .file) return error.NotAFile;
+    if (builtin.os.tag == .linux) {
+        // A regular file: blocking reads from here, as the rest expect.
+        const linux = std.os.linux;
+        const flags = linux.fcntl(file.handle, linux.F.GETFL, 0);
+        const nonblock: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+        if (linux.errno(flags) != .SUCCESS or linux.errno(linux.fcntl(file.handle, linux.F.SETFL, flags & ~nonblock)) != .SUCCESS)
+            return error.Unexpected;
+    }
+    return .{ .file = file, .stat = st };
+}
+
+/// `openat` with O_NONBLOCK: opening a FIFO returns at once.
+fn openNonblocking(dir: std.Io.Dir, sub_path: []const u8) std.Io.File.OpenError!std.Io.File {
+    const linux = std.os.linux;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buf, "{s}", .{sub_path}, 0) catch return error.NameTooLong;
+    while (true) {
+        const rc = linux.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+        return switch (linux.errno(rc)) {
+            .SUCCESS => .{ .handle = @intCast(rc), .flags = .{ .nonblocking = false } },
+            .INTR => continue,
+            .NOENT => error.FileNotFound,
+            .NOTDIR => error.NotDir,
+            .ACCES => error.AccessDenied,
+            .PERM => error.PermissionDenied,
+            .LOOP => error.SymLinkLoop,
+            .NAMETOOLONG => error.NameTooLong,
+            .ISDIR => error.IsDir,
+            .MFILE => error.ProcessFdQuotaExceeded,
+            .NFILE => error.SystemFdQuotaExceeded,
+            .NOMEM => error.SystemResources,
+            .NXIO, .NODEV => error.NoDevice,
+            else => error.Unexpected,
+        };
+    }
 }
 
 fn generic(name: []const u8) ?Source {
@@ -528,4 +951,290 @@ test "scan sees CFF (.otf) fonts as drawable, so families find them" {
     try testing.expectEqual(1, cat.entries.items.len);
     try testing.expect(cat.entries.items[0].outlines);
     try testing.expect(findFamily(&cat, "Otf Sans") != null);
+}
+
+/// The fixture's catalog, sorted, as one string per entry, to compare
+/// a cached catalog with a scanned one.
+fn describe(cat: *const Catalog, out: *std.ArrayList(u8)) !void {
+    const lines = try testing.allocator.alloc([]u8, cat.entries.items.len);
+    var made: usize = 0; // only those are freed
+    defer {
+        for (lines[0..made]) |l| testing.allocator.free(l);
+        testing.allocator.free(lines);
+    }
+    for (cat.entries.items, lines) |e, *l| {
+        l.* = try std.fmt.allocPrint(testing.allocator, "{s}|{s}|{s}|{d}|{}|{}\n", .{ e.family, e.style, e.path, e.face, e.fixed_pitch, e.outlines });
+        made += 1;
+    }
+    std.mem.sort([]u8, lines, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    for (lines) |l| try out.appendSlice(testing.allocator, l);
+}
+
+fn expectSameCatalog(a: *const Catalog, b: *const Catalog) !void {
+    var x: std.ArrayList(u8) = .empty;
+    defer x.deinit(testing.allocator);
+    var y: std.ArrayList(u8) = .empty;
+    defer y.deinit(testing.allocator);
+    try describe(a, &x);
+    try describe(b, &y);
+    try testing.expectEqualStrings(x.items, y.items);
+}
+
+/// Scans through the cache and checks the catalog is what a plain scan
+/// finds, read from the cache or not as `cached` says.
+fn expectCachedScan(dirs: []const []const u8, cache_dir: []const u8, cached: bool) !void {
+    var plain = try scan(testing.allocator, testing.io, dirs);
+    defer plain.deinit();
+    var cat = try scanCached(testing.allocator, testing.io, dirs, cache_dir);
+    defer cat.deinit();
+    try testing.expectEqual(cached, cat.cached);
+    try expectSameCatalog(&plain, &cat);
+}
+
+test "a cached scan writes the catalog, and the next one reads it back" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{ try tmpPath(&tmp, "a", &buf), "/nonexistent/fonts" };
+    const cache_dir = try tmpPath(&tmp, "cache/org.example.App", &cbuf);
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+    try expectCachedScan(dirs, cache_dir, true);
+    // Another list of directories is another catalog.
+    try expectCachedScan(dirs[0..1], cache_dir, false);
+    try expectCachedScan(dirs[0..1], cache_dir, true);
+}
+
+test "a font added, removed or changed, or a missing directory made, is a rescan" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const io = testing.io;
+    var buf: [256]u8 = undefined;
+    var buf2: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{ try tmpPath(&tmp, "a", &buf), try tmpPath(&tmp, "later", &buf2) };
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+
+    var t: test_font.TestFont = .{ .family = "Added Sans" };
+    defer t.deinit();
+    const added = try t.build(false);
+    // Added in a subdirectory: only its own mtime changes.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b/Added.ttf", .data = added });
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+    // Removed.
+    try tmp.dir.deleteFile(io, "a/Test.ttf");
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+    // Changed in place: the directory's mtime stays, the file's doesn't.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b/Pair.TTC", .data = added });
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+    // A directory that was missing now made, with a font in it.
+    try tmp.dir.createDirPath(io, "later");
+    try tmp.dir.writeFile(io, .{ .sub_path = "later/Late.ttf", .data = added });
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+}
+
+test "a damaged cache, cut short or with any byte changed, is a rescan" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const io = testing.io;
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    try expectCachedScan(dirs, cache_dir, false);
+    var pbuf: [300]u8 = undefined;
+    const cache_path = try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ cache_dir, cache_name });
+    const good = try std.Io.Dir.cwd().readFileAlloc(io, cache_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(good);
+    try testing.expect(good.len > 0);
+    for (0..good.len) |n| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cache_path, .data = good[0..n] });
+        try expectCachedScan(dirs, cache_dir, false);
+    }
+    const bad = try testing.allocator.dupe(u8, good);
+    defer testing.allocator.free(bad);
+    for (0..good.len) |i| {
+        @memcpy(bad, good);
+        bad[i] ^= 0x41;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cache_path, .data = bad });
+        try expectCachedScan(dirs, cache_dir, false);
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cache_path, .data = good });
+    try expectCachedScan(dirs, cache_dir, true);
+}
+
+test "a cache that can't be read or written is a plain scan" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const io = testing.io;
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    // Under a file: the directory can't be made.
+    try expectCachedScan(dirs, try tmpPath(&tmp, "a/notes.txt/cache", &cbuf), false);
+    // The cache file a directory.
+    try tmp.dir.createDirPath(io, "c1/" ++ cache_name);
+    try expectCachedScan(dirs, try tmpPath(&tmp, "c1", &cbuf), false);
+    try expectCachedScan(dirs, try tmpPath(&tmp, "c1", &cbuf), false);
+    // The cache file a FIFO no one writes to: never waited on.
+    if (@import("builtin").os.tag == .linux) {
+        try tmp.dir.createDirPath(io, "c2");
+        var fbuf: [300]u8 = undefined;
+        const fifo = try std.fmt.bufPrintSentinel(&fbuf, "{s}/" ++ cache_name, .{try tmpPath(&tmp, "c2", &cbuf)}, 0);
+        const linux = std.os.linux;
+        try testing.expectEqual(.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)));
+        try expectCachedScan(dirs, try tmpPath(&tmp, "c2", &cbuf), false);
+    }
+}
+
+test "out of memory anywhere in a cached scan is an error, never a leak" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    const Check = struct {
+        fn run(gpa: std.mem.Allocator, d: []const []const u8, c: []const u8, t: *testing.TmpDir, rescan: bool) !void {
+            if (rescan) t.dir.deleteTree(testing.io, "cache") catch {};
+            var cat = try scanCached(gpa, testing.io, d, c);
+            cat.deinit();
+        }
+    };
+    // Reading the cache, then (with it gone each time) scanning and
+    // writing it.
+    try expectCachedScan(dirs, cache_dir, false);
+    try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{ dirs, cache_dir, &tmp, false });
+    try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{ dirs, cache_dir, &tmp, true });
+}
+
+test "load skips an empty file, a directory and a FIFO without waiting" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.ttf", .data = "" });
+    var b1: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    var b3: [256]u8 = undefined;
+    var b4: [256]u8 = undefined;
+    var sources: std.ArrayList(Source) = .empty;
+    defer sources.deinit(testing.allocator);
+    try sources.appendSlice(testing.allocator, &.{
+        .{ .file = .{ .path = try tmpPath(&tmp, "empty.ttf", &b1) } },
+        .{ .file = .{ .path = try tmpPath(&tmp, "a", &b2) } },
+        .{ .file = .{ .path = try tmpPath(&tmp, "a/Test.ttf", &b3) } },
+    });
+    if (@import("builtin").os.tag == .linux) {
+        const fifo = try std.fmt.bufPrintSentinel(&b4, ".zig-cache/tmp/{s}/fifo.ttf", .{tmp.sub_path}, 0);
+        const linux = std.os.linux;
+        try testing.expectEqual(.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)));
+        try sources.append(testing.allocator, .{ .file = .{ .path = fifo } });
+    }
+    var loaded = try load(testing.allocator, io, sources.items, null);
+    defer loaded.deinit();
+    try testing.expectEqual(1, loaded.fonts.items.len);
+    var nb: [64]u8 = undefined;
+    try testing.expectEqualStrings("Test Sans", names.family(loaded.fonts.items[0].tables.name.?, &nb).?);
+}
+
+test "out of memory while loading is an error, never a leak" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    var b1: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    const sources: []const Source = &.{
+        .{ .file = .{ .path = try tmpPath(&tmp, "a/Test.ttf", &b1) } },
+        .{ .file = .{ .path = try tmpPath(&tmp, "a/b/Pair.TTC", &b2), .face = 1 } },
+        .bundled_mono,
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, s: []const Source) !void {
+            var l = try load(gpa, testing.io, s, null);
+            l.deinit();
+        }
+    }.run, .{sources});
+}
+
+test "a directory that couldn't be opened leaves no cache to reuse" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // chmod
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const io = testing.io;
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    var lbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    const locked = try std.fmt.bufPrintSentinel(&lbuf, ".zig-cache/tmp/{s}/a/b", .{tmp.sub_path}, 0);
+    const linux = std.os.linux;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.chmod(locked, 0)));
+    defer _ = linux.chmod(locked, 0o755);
+    // Root reads it anyway: nothing to check.
+    if (tmp.dir.openDir(io, "a/b", .{ .iterate = true })) |d| {
+        d.close(io);
+        return error.SkipZigTest;
+    } else |_| {}
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, false); // not kept: a partial catalog
+    // Readable again (the directory's mtime unchanged): its fonts seen.
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.chmod(locked, 0o755)));
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+}
+
+test "a font link whose target appears later is a rescan" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const io = testing.io;
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    // The link's target is outside the scanned directories.
+    tmp.dir.symLink(io, "../elsewhere/Later.ttf", "a/Later.ttf", .{}) catch return error.SkipZigTest;
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+    var t: test_font.TestFont = .{ .family = "Later Sans" };
+    defer t.deinit();
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/Later.ttf", .data = try t.build(false) });
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+}
+
+test "scan skips a FIFO named like a font without waiting, and caches" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // mknodat
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    var fbuf: [256]u8 = undefined;
+    const fifo = try std.fmt.bufPrintSentinel(&fbuf, ".zig-cache/tmp/{s}/a/Pipe.ttf", .{tmp.sub_path}, 0);
+    const linux = std.os.linux;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)));
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
 }
