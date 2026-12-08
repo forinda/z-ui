@@ -30,13 +30,18 @@ const label = @import("label.zig");
 const list = @import("list.zig");
 const popup = @import("popup.zig");
 const text_input = @import("text_input.zig");
+const Action = @import("../core/action.zig").Action;
 
 /// One thing to choose.
 pub const Item = struct {
     /// What's matched and shown.
-    label: []const u8,
+    label: []const u8 = "",
     /// Shown muted after the label (a shortcut, a description).
     detail: []const u8 = "",
+    /// The action this item runs (fired when chosen, `Frame.fire`): its
+    /// label stands for this item's, its shortcut text for the detail;
+    /// left out while disabled. Borrowed for the frame.
+    action: ?*const Action = null,
 };
 
 /// How a palette is built.
@@ -60,7 +65,7 @@ pub const Options = struct {
 /// Builds the palette while `open.*`; the index in `items` of the item
 /// chosen this frame (the palette then closes). `query` is the field's
 /// text, allocated with `gpa`.
-pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, gpa: std.mem.Allocator, query: *std.ArrayList(u8), items: []const Item, opts: Options) !?usize {
+pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, gpa: std.mem.Allocator, query: *std.ArrayList(u8), items_in: []const Item, opts: Options) !?usize {
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     if (!open.*) {
@@ -71,6 +76,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         st.* = .{ .open = true, .focus_before = opts.return_focus orelse f.input.?.focused };
         query.clearRetainingCapacity();
     }
+    const items = try resolve(f.arena, items_in);
     try f.pushId(id);
     defer f.popId();
     const field_id = Id.of(id, field_src, 0); // fieldId
@@ -144,7 +150,8 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         if (item.detail.len > 0) {
             const dw = @min(r.w / 2, @ceil(measure.width(f.faces, item.detail, f.theme.text.small * s)));
             try label.label(f, .{ .x = r.x, .y = r.y, .w = @max(0, r.w - dw - pad_x), .h = r.h }, item.label, .{ .highlight = lit });
-            try label.draw(f, .{ .x = r.x + r.w - dw, .y = r.y, .w = dw, .h = r.h }, item.detail, .{ .size = f.theme.text.small, .color = c.text_muted, .@"align" = .end });
+            // Described too: a screen reader reads the row's shortcut.
+            try label.label(f, .{ .x = r.x + r.w - dw, .y = r.y, .w = dw, .h = r.h }, item.detail, .{ .size = f.theme.text.small, .color = c.text_muted, .@"align" = .end });
         } else try label.label(f, r, item.label, .{ .highlight = lit });
     }
     if (matches.len == 0) try label.draw(f, .{ .x = list_rect.x + pad_x, .y = list_rect.y, .w = @max(0, list_rect.w - 2 * pad_x), .h = row_h }, "No matches", .{ .color = c.text_muted });
@@ -157,9 +164,10 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     }
     try popup.endPopup(f);
 
-    if (chosen != null) {
+    if (chosen) |k| {
         open.* = false;
         st.close(f);
+        if (items[k].action) |a| try f.fire(a.name);
     }
     return chosen;
 }
@@ -201,12 +209,34 @@ const State = struct {
     }
 };
 
-/// The indices of the items `query` matches, best first (ties in the
+/// `items` with each action's label and shortcut text (as the detail,
+/// unless the item has one) in its fields (in `arena`); `items` itself
+/// when none has an action.
+fn resolve(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]const Item {
+    const any = for (items) |it| {
+        if (it.action != null) break true;
+    } else false;
+    if (!any) return items;
+    const out = try arena.dupe(Item, items);
+    for (out) |*it| if (it.action) |a| {
+        it.label = a.label;
+        if (it.detail.len == 0) if (a.shortcut) |sc| {
+            it.detail = try std.fmt.allocPrint(arena, "{f}", .{sc});
+        };
+    };
+    return out;
+}
+
+/// The indices of the items `query` matches (actions disabled left
+/// out), best first (ties in the
 /// items' order); in `arena`.
 fn filter(arena: std.mem.Allocator, query: []const u8, items: []const Item) error{OutOfMemory}![]usize {
     const Scored = struct { index: usize, score: f32 };
     var scored: std.ArrayList(Scored) = .empty;
-    for (items, 0..) |item, k| if (fuzzy.score(query, item.label)) |sc| try scored.append(arena, .{ .index = k, .score = sc });
+    for (items, 0..) |item, k| {
+        if (item.action) |a| if (!a.enabled) continue;
+        if (fuzzy.score(query, item.label)) |sc| try scored.append(arena, .{ .index = k, .score = sc });
+    }
     std.sort.pdq(Scored, scored.items, {}, struct {
         fn better(_: void, a: Scored, b: Scored) bool {
             return if (a.score != b.score) a.score > b.score else a.index < b.index;
@@ -366,4 +396,59 @@ test "Enter pressed, then held to repeat, in one frame: the press chooses" {
     x.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .repeat = true } });
     try x.frame();
     try testing.expectEqual(0, x.chosen.?);
+}
+
+const action = @import("../core/action.zig");
+
+const palette_acts = [_]action.Action{
+    .{ .name = "save", .label = "Save", .shortcut = .ctrl(.s) },
+    .{ .name = "save_all", .label = "Save All", .enabled = false },
+    .{ .name = "find", .label = "Find Next", .shortcut = .{ .key = .f3 } },
+};
+
+const ActFixture = struct {
+    t: t_ui.TestUi = undefined,
+    open: bool = true,
+    query: std.ArrayList(u8) = .empty,
+    ran: std.ArrayList(usize) = .empty,
+    /// The rows' labels and details shown last frame.
+    shown: std.ArrayList([]const u8) = .empty,
+
+    fn deinit(x: *ActFixture) void {
+        x.query.deinit(testing.allocator);
+        x.ran.deinit(testing.allocator);
+        x.shown.deinit(testing.allocator);
+        x.t.deinit();
+    }
+
+    fn frame(x: *ActFixture) !void {
+        var f = try x.t.frame(800, 600, 1);
+        const items = [_]Item{ .{ .action = &palette_acts[0] }, .{ .action = &palette_acts[1] }, .{ .action = &palette_acts[2] } };
+        _ = try palette(&f, @src(), &x.open, testing.allocator, &x.query, &items, .{});
+        x.ran.clearRetainingCapacity();
+        try x.ran.appendSlice(testing.allocator, try action.dispatch(&f, &palette_acts));
+        x.shown.clearRetainingCapacity();
+        for (f.semantics.nodes.items) |n| if (n.role == .label) try x.shown.append(testing.allocator, n.label);
+        try f.end();
+    }
+};
+
+test "actions in the palette: label and shortcut shown, disabled ones left out, the chosen one runs once" {
+    var x: ActFixture = .{};
+    try x.t.init();
+    defer x.deinit();
+    try x.frame();
+    try x.frame();
+    const want = [_][]const u8{ "Save", "Ctrl+S", "Find Next", "F3" };
+    try testing.expectEqual(want.len, x.shown.items.len);
+    for (want, x.shown.items) |w, got| try testing.expectEqualStrings(w, got);
+
+    t_ui.typeText(&x.t.ui, "find");
+    try x.frame();
+    t_ui.key(&x.t.ui, .enter);
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{2}, x.ran.items);
+    try testing.expect(!x.open);
+    try x.frame();
+    try testing.expectEqual(0, x.ran.items.len);
 }

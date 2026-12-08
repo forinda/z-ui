@@ -21,6 +21,7 @@ const measure = @import("../text/measure.zig");
 const common = @import("common.zig");
 const label = @import("label.zig");
 const popup = @import("popup.zig");
+const Action = @import("../core/action.zig").Action;
 
 /// One entry of a menu.
 pub const Item = struct {
@@ -39,6 +40,10 @@ pub const Item = struct {
     // ponytail: one level: a submenu's items don't open submenus of their
     // own (their `items` are ignored). A path in `Pick` would lift it.
     items: []const Item = &.{},
+    /// The action this item runs (fired when chosen, `Frame.fire`): its
+    /// label, shortcut text, enabled and checked state stand for this
+    /// item's own. Borrowed for the frame.
+    action: ?*const Action = null,
 };
 
 /// What was chosen in a context menu: the item, and the one in its
@@ -118,7 +123,8 @@ const Open = struct {
 // ponytail: no scrolling: a menu taller than the window has rows past its
 // edge. A scroll view in the popup, keeping the highlight in view, when
 // menus that long show up.
-fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !Result {
+fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open) !Result {
+    const items = try resolve(f.arena, items_in);
     const st = try f.state(MenuState, id);
     // The focus went elsewhere (a click on another control, Tab): it
     // closes, and the focus stays where it went. Its submenu having it
@@ -215,7 +221,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
         const i = try f.interact(item_id, row, .{ .click = !it.disabled });
         const has_sub = subs and it.items.len > 0;
         const sub_shown = st.sub == k and st.sub_open;
-        try f.describe(.{ .id = if (it.disabled) .none else item_id, .role = .menuitem, .label = it.label, .bounds = row, .disabled = it.disabled, .checked = it.checked orelse false, .checkable = it.checked != null, .expanded = sub_shown, .expandable = has_sub, .has_popup = has_sub });
+        try f.describe(.{ .id = if (it.disabled) .none else item_id, .role = .menuitem, .label = it.label, .bounds = row, .disabled = it.disabled, .checked = it.checked orelse false, .checkable = it.checked != null, .expanded = sub_shown, .expandable = has_sub, .has_popup = has_sub, .shortcut = it.shortcut });
         if (i.clicked and !it.disabled) {
             if (has_sub) {
                 try openSub(f, id, st, k, null, false);
@@ -254,9 +260,12 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
     if (enter) if (enter_at) |k| if (k < items.len and !items[k].disabled and !items[k].separator) {
         res.chosen = k;
     };
-    if (res.chosen != null) {
+    if (res.chosen) |k| {
         open.* = false;
         try close(f, id, st, o);
+        // The submenu's resolved items: `resolve` did both levels.
+        const picked = if (res.sub) |j| items[k].items[j] else items[k];
+        if (!o.nested) if (picked.action) |a| try f.fire(a.name);
     }
     return res;
 }
@@ -332,9 +341,38 @@ fn step(items: []const Item, from: ?usize, by: i2) ?usize {
     var k: usize = from orelse if (by > 0) n - 1 else 0;
     for (0..n) |_| {
         k = if (by > 0) (k + 1) % n else (k + n - 1) % n;
-        if (!items[k].disabled and !items[k].separator) return k;
+        if (usable(items[k])) return k;
     }
     return from;
+}
+
+/// Whether `it` can be chosen: not a separator, not disabled, not an
+/// action disabled (before `resolve`).
+fn usable(it: Item) bool {
+    const off = if (it.action) |a| !a.enabled else it.disabled;
+    return !off and !it.separator;
+}
+
+/// `items` with each action's label, shortcut text and state in its
+/// item's fields, a submenu's items too (in `arena`); `items` itself
+/// when none has an action.
+fn resolve(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]const Item {
+    if (!hasAction(items)) return items;
+    const out = try arena.dupe(Item, items);
+    for (out) |*it| {
+        if (it.items.len > 0) it.items = try resolve(arena, it.items);
+        const a = it.action orelse continue;
+        it.label = if (a.label.len > 0) a.label else a.icon; // icon-only: its name
+        it.shortcut = if (a.shortcut) |sc| try std.fmt.allocPrint(arena, "{f}", .{sc}) else "";
+        it.disabled = !a.enabled;
+        it.checked = a.checked;
+    }
+    return out;
+}
+
+fn hasAction(items: []const Item) bool {
+    for (items) |it| if (it.action != null or hasAction(it.items)) return true;
+    return false;
 }
 
 /// The widest item: label, shortcut and the room between, a check
@@ -434,6 +472,16 @@ fn inside(r: Rect, area: Rect) bool {
     return x >= area.x and x < area.x + area.w and y >= area.y and y < area.y + area.h;
 }
 
+/// The menu of a control drawn by its caller (`owner`: a toolbar's
+/// more button): `items` in a popup below `anchor` while `open.*`, its
+/// first item highlighted; the keyboard goes back to `owner` when it
+/// closes. The owner opens it by setting `open`. Returns the item
+/// chosen (its action fired), in the frame it is.
+pub fn popupMenu(f: *Ui.Frame, owner: Id, anchor: Rect, open: *bool, items: []const Item, opts: Options) !?Pick {
+    const r = try menuPopup(f, Id.of(owner, @src(), opts.key), open, items, .{ .anchor = anchor, .label = opts.label, .start = step(items, null, 1), .focus_back = owner });
+    return .{ .item = r.chosen orelse return null, .sub = r.sub };
+}
+
 const DropState = struct { open: bool = false };
 
 /// A control showing `options[selected.*]` that opens the options in a
@@ -453,7 +501,7 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const c = f.theme.colors;
     const s = f.scale;
     const radius = f.theme.radii.md * s;
-    try f.add(.{ .rect = .{ .rect = rect, .color = if (i.hovered or i.active) c.control_hover else c.control, .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .rect = rect, .color = try common.hoverFill(f, id, i), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     const pad = @round(f.theme.spacing.md * s);
     const arrow = @round(4 * s);
@@ -801,6 +849,21 @@ test "a right click opens a context menu at the pointer; a click on an item choo
     f = try t.frame(400, 300, 1);
     _ = try ctx(&f);
     try testing.expectEqual(null, node(&f, .menu, "Edit"));
+}
+
+test "#413: a menu still fading in takes the click on its item" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try openContext(&t);
+    t.ui.clock_ms = 50;
+    f = try t.frame(400, 300, 1);
+    _ = try ctx(&f);
+    const g = t_ui.first(&f, .push_group).?;
+    try testing.expect(g.opacity > 0 and g.opacity < 255);
+    clickOn(&t, node(&f, .menuitem, "Copy").?);
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqual(1, (try ctx(&f)).?);
 }
 
 test "keys: Down and Up skip separators and disabled items and wrap, Enter chooses" {
@@ -1896,4 +1959,111 @@ test "a menu bar: a title's expanded state is the frame's last word, after hover
     _ = try fileBar(&f);
     try testing.expectEqual(null, node(&f, .menu, "Edit"));
     try testing.expect(!stateOf(&f, .menuitem, "Edit").expanded);
+}
+
+const action = @import("../core/action.zig");
+
+const acts = [_]action.Action{
+    .{ .name = "save", .label = "Save", .shortcut = .ctrl(.s) },
+    .{ .name = "close", .label = "Close", .enabled = false },
+    .{ .name = "wrap", .label = "Wrap Lines", .checked = true },
+    .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .ctrl(.equal) },
+};
+
+const act_items = [_]Item{
+    .{ .action = &acts[0] },
+    .{ .action = &acts[1] },
+    .{ .action = &acts[2] },
+    .{ .label = "Zoom", .items = &.{.{ .action = &acts[3] }} },
+};
+
+/// A context menu of actions, then `dispatch`: what it ran.
+fn actCtx(f: *Ui.Frame, items: []const Item) ![]const usize {
+    _ = try contextMenu(f, @src(), whole, items, .{ .label = "Acts" });
+    const ran = try action.dispatch(f, &acts);
+    try f.end();
+    return ran;
+}
+
+fn nodeNamed(f: *const Ui.Frame, name: []const u8) ?@import("../core/semantics.zig").Node {
+    for (f.semantics.nodes.items) |n| if (n.role == .menuitem and std.mem.eql(u8, n.label, name)) return n;
+    return null;
+}
+
+test "an action's item shows its label, shortcut and state, and tells screen readers the shortcut" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    _ = try actCtx(&f, &act_items);
+    rightClick(&t, 50, 40);
+    f = try t.frame(400, 300, 1);
+    _ = try actCtx(&f, &act_items);
+    const save = nodeNamed(&f, "Save").?;
+    try testing.expectEqualStrings("Ctrl+S", save.shortcut);
+    try testing.expect(nodeNamed(&f, "Close").?.state.disabled);
+    const wrap = nodeNamed(&f, "Wrap Lines").?.state;
+    try testing.expect(wrap.checkable and wrap.checked);
+    // Plain items' shortcuts reach screen readers too.
+    f = try openContext(&t);
+    try testing.expectEqualStrings("Ctrl+X", nodeNamed(&f, "Cut").?.shortcut);
+}
+
+test "an action's shortcut is drawn at the right of its item" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var counts: [2]usize = undefined;
+    const with = [_]Item{.{ .action = &acts[0] }};
+    const without = [_]Item{.{ .label = "Save" }};
+    for ([_][]const Item{ &with, &without }, &counts) |items, *n| {
+        var f = try t.frame(400, 300, 1);
+        _ = try actCtx(&f, items);
+        rightClick(&t, 50, 40);
+        f = try t.frame(400, 300, 1);
+        _ = try actCtx(&f, items);
+        n.* = t_ui.glyphs(&f);
+        t_ui.key(&t.ui, .escape);
+        f = try t.frame(400, 300, 1);
+        _ = try actCtx(&f, items);
+    }
+    try testing.expectEqual(counts[1] + "Ctrl+S".len, counts[0]);
+}
+
+test "choosing an action's item runs it once; a disabled action's item runs nothing; a submenu's runs too" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    _ = try actCtx(&f, &act_items);
+    rightClick(&t, 50, 40);
+    f = try t.frame(400, 300, 1);
+    _ = try actCtx(&f, &act_items);
+    const close_row = nodeNamed(&f, "Close").?.bounds;
+    clickOn(&t, nodeNamed(&f, "Save").?.bounds);
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqualSlices(usize, &.{0}, try actCtx(&f, &act_items));
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqual(0, (try actCtx(&f, &act_items)).len);
+
+    rightClick(&t, 50, 40);
+    f = try t.frame(400, 300, 1);
+    _ = try actCtx(&f, &act_items);
+    clickOn(&t, close_row);
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqual(0, (try actCtx(&f, &act_items)).len);
+    // Keys: Down skips the disabled Close; Zoom's submenu, its item.
+    t_ui.key(&t.ui, .escape);
+    f = try t.frame(400, 300, 1);
+    _ = try actCtx(&f, &act_items);
+    rightClick(&t, 50, 40);
+    f = try t.frame(400, 300, 1);
+    _ = try actCtx(&f, &act_items);
+    for ([_]Key{ .down, .down, .down, .right, .enter }) |k| t_ui.key(&t.ui, k);
+    f = try t.frame(400, 300, 1);
+    _ = try actCtx(&f, &act_items);
+    try testing.expect(nodeNamed(&f, "Zoom In") != null);
+    t_ui.key(&t.ui, .enter);
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqualSlices(usize, &.{3}, try actCtx(&f, &act_items));
 }
