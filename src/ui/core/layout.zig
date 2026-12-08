@@ -800,6 +800,18 @@ const epsilon = 0.01;
 /// leave nothing to share.
 const max_weight = 1e6;
 
+/// The least a positive weight counts for: dividing by a tinier one
+/// would overflow to infinite sizes. Shares stay in proportion within
+/// `min_weight`..`max_weight`.
+const min_weight = 1e-6;
+
+/// A weight made usable: 0 for NaN, negative or infinite, a positive one
+/// within `min_weight` and `max_weight`.
+fn weightFrom(v: f32) f32 {
+    const w = sane(v);
+    return if (w == 0) 0 else std.math.clamp(w, min_weight, max_weight);
+}
+
 /// The most tracks a grid has on each axis; more are dropped.
 pub const max_tracks = 1000;
 
@@ -815,7 +827,7 @@ fn tracksFrom(arena: std.mem.Allocator, given: []const Track) error{OutOfMemory}
         const min = sane(g.min);
         t.* = .{
             .kind = g.kind,
-            .weight = if (g.kind == .fraction) @min(sane(g.value), max_weight) else 0,
+            .weight = if (g.kind == .fraction) weightFrom(g.value) else 0,
             .min = min,
             .max = if (std.math.isNan(g.max)) std.math.inf(f32) else @max(min, g.max),
             .value = sane(g.value),
@@ -935,7 +947,7 @@ fn fraction(s: Size) f32 {
 }
 
 fn weightOf(d: *const Layout.Data, a: usize) f32 {
-    return @min(sane(sizeOf(d.style, a).weight), max_weight);
+    return weightFrom(sizeOf(d.style, a).weight);
 }
 
 /// `v` within `s`'s min (0 if unset) and max; min wins when they cross.
@@ -1601,6 +1613,26 @@ test "hostile numbers: NaN, negative and infinite weights and percents, many chi
     m.solve(screen);
     for (m.nodes.items[1..]) |d| try testing.expect(d.pos[0] + d.size[0] <= 1000.01);
     try testing.expect(m.rect(many).h > 0);
+}
+
+test "tiny positive weights share like any other, never into infinite sizes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const row = try l.node(.none, .{ .width = .fixed(100), .height = .fixed(10) });
+    const alone = try l.node(row, .{ .width = .growBy(1e-37) });
+    const pair = try l.node(.none, .{ .width = .fixed(100), .height = .fixed(10) });
+    const p1 = try l.node(pair, .{ .width = .growBy(1e-37) });
+    const p2 = try l.node(pair, .{ .width = .growBy(1e-37) });
+    const grid = try l.node(.none, .{ .width = .fixed(100), .grid = .{ .columns = &.{ .fr(1e-37), .fr(1e-37) } } });
+    const g1 = try l.node(grid, .{ .height = .fixed(5) });
+    const g2 = try l.node(grid, .{ .height = .fixed(5), .cell = .{ .column = 1 } });
+    l.solve(screen);
+    try expectRect(&l, alone, 0, 0, 100, 0);
+    try expectRect(&l, p1, 0, 0, 50, 0);
+    try expectRect(&l, p2, 50, 0, 50, 0);
+    try expectRect(&l, g1, 0, 0, 50, 5);
+    try expectRect(&l, g2, 50, 0, 50, 5);
 }
 
 test "out of memory while a wrapping tree is built is an error, and nothing leaks" {
