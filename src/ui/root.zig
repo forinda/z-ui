@@ -359,6 +359,7 @@ test {
     _ = @import("core/semantics.zig");
     _ = @import("core/validate.zig");
     _ = @import("widgets/label.zig");
+    _ = @import("widgets/gutter.zig");
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/step_indicator.zig");
     _ = @import("widgets/segmented.zig");
@@ -371,6 +372,7 @@ test {
     _ = @import("widgets/progress.zig");
     _ = @import("widgets/rich_label.zig");
     _ = @import("widgets/info_bar.zig");
+    _ = @import("widgets/find_bar.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
     _ = @import("widgets/combobox.zig");
