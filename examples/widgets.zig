@@ -328,7 +328,7 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // A find bar over the text: the search is the app's, a plain
     // substring here (case and whole word honoured).
     const fb = &app.find_bar;
-    var hits = try findAll(f.arena, app.code.items, fb);
+    var hits = try findAll(f.arena, app.code.items, fb.query.items, fb);
     const problem = if (fb.regex) "Regex isn't supported in this example" else "";
     app.match = @min(app.match, hits.len -| 1);
     const count: w.FindCount = .{ .current = if (hits.len > 0) app.match else null, .total = hits.len };
@@ -337,7 +337,7 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     var go = false;
     for (bar.changes) |c| switch (c) {
         .query, .options => {
-            hits = try findAll(f.arena, app.code.items, fb);
+            hits = try findAll(f.arena, app.code.items, fb.query.items, fb);
             app.match = 0;
             go = true;
         },
@@ -345,15 +345,20 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
             app.match = if (c == .next) (app.match + 1) % hits.len else (app.match + hits.len - 1) % hits.len;
             go = true;
         },
-        // The texts the replace was asked with; each match's own length
-        // (the query may have changed since, later in the frame).
-        .replace => |t| if (app.match < hits.len) {
-            const hit = hits[app.match];
-            try app.code.replaceRange(app.gpa, hit.at, hit.len, t.replacement);
-            hits = try findAll(f.arena, app.code.items, fb);
-            go = true;
+        // The texts the replace was asked with: its matches are those of
+        // its query (the field may have changed since, later in the
+        // frame; that change comes as its own `.query`).
+        .replace => |t| {
+            hits = try findAll(f.arena, app.code.items, t.query, fb);
+            if (app.match < hits.len) {
+                const hit = hits[app.match];
+                try app.code.replaceRange(app.gpa, hit.at, hit.len, t.replacement);
+                hits = try findAll(f.arena, app.code.items, t.query, fb);
+                go = true;
+            }
         },
         .replace_all => |t| {
+            hits = try findAll(f.arena, app.code.items, t.query, fb);
             var k = hits.len;
             while (k > 0) {
                 k -= 1;
@@ -363,6 +368,8 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
         },
         .closed => {},
     };
+    // What shows is the matches of the query as it is now.
+    hits = try findAll(f.arena, app.code.items, fb.query.items, fb);
     // F3 and Ctrl+G outside the bar step too (in it, the bar takes them);
     // Ctrl+F opens it, Ctrl+H with the replace row. Keys read straight
     // from the frame: the toolbar's `action.dispatch` already ran.
@@ -469,12 +476,11 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
 /// A match: where it starts and how long it is (bytes).
 const Hit = struct { at: usize, len: usize };
 
-/// Where `fb.query` is in `text`, as a plain substring: the matches, in
-/// the arena. Case folded to ASCII unless `match_case`; with
-/// `whole_word` only matches not inside a word. None for a regex (this
+/// Where `q` (a find bar's query) is in `text`, as a plain substring:
+/// the matches, in the arena. Case folded to ASCII unless `match_case`;
+/// with `whole_word` only matches not inside a word. None for a regex (this
 /// example has no engine) or an empty query.
-fn findAll(arena: std.mem.Allocator, text: []const u8, fb: *const zui.widgets.Find) ![]Hit {
-    const q = fb.query.items;
+fn findAll(arena: std.mem.Allocator, text: []const u8, q: []const u8, fb: *const zui.widgets.Find) ![]Hit {
     var out: std.ArrayList(Hit) = .empty;
     if (q.len == 0 or fb.regex) return out.items;
     var from: usize = 0;
@@ -1099,6 +1105,46 @@ test "widgets: a Replace pressed before the find or replace field changes in the
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqualStrings("areax", app.find_bar.query.items);
     try testing.expect(std.mem.indexOf(u8, app.code.items, "sized(3, 4)") != null);
+}
+
+test "widgets: two Replaces, then the query changed, in one frame: both replace what they were pressed for" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.reduced_motion = true;
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    const frames = [_][]const zui.Event{
+        &.{},
+        &.{.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
+        &.{.{ .text = .init("area") }},
+    };
+    for (frames) |events| {
+        var wk: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer wk.close();
+        for (events) |e| wk.inject(e);
+        try ui.run(testing.io, &wk, &app, App.build);
+    }
+    var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w1.close();
+    click(&w1, (find(&ui, .text_input, "Replace") orelse return error.NoReplace).bounds);
+    w1.inject(.{ .text = .init("size") });
+    try ui.run(testing.io, &w1, &app, App.build);
+    const returns = std.mem.count(u8, app.code.items, "return");
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    click(&w2, find(&ui, .text_input, "Find").?.bounds);
+    w2.inject(.{ .key = .{ .key = .a, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w2.inject(.{ .text = .init("return") });
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqualStrings("return", app.find_bar.query.items);
+    try testing.expectEqual(0, std.mem.count(u8, app.code.items, "area"));
+    try testing.expectEqual(returns, std.mem.count(u8, app.code.items, "return"));
 }
 
 test "widgets: the Code tab folds blocks: the second function starts folded; its chevron opens and closes it; a find match inside opens it" {
