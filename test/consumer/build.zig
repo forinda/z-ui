@@ -33,4 +33,16 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = exe.root_module });
     b.step("test", "Run the app's tests").dependOn(&b.addRunArtifact(tests).step);
+
+    // The app's own icons, as the icons guide gives them: a folder of
+    // SVG files into a module of `zui.icons.Icon`s (check.sh writes
+    // icons/ and icons_test.zig).
+    const own = @import("z_ui").iconSet(b, zui_dep, .{ .svg_dir = b.path("icons") });
+    const icons_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("icons_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "zui", .module = zui }, .{ .name = "icons", .module = own } },
+    }) });
+    b.step("icons", "Test the app's own icons").dependOn(&b.addRunArtifact(icons_test).step);
 }

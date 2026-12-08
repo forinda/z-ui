@@ -102,6 +102,11 @@ pub const fonts = struct {
 /// runs, hit testing, wrapping, and Unicode (`utf8`, `grapheme`, `bidi`,
 /// `linebreak`, `category`), fuzzy matching.
 pub const text = @import("text/text.zig");
+/// Vector icons generated into Zig: `Icon`, `Shape`, the bundled
+/// Lucide set (`icons.lucide.folder`), drawn by `widgets.icon`.
+pub const icons = @import("icons/icons.zig");
+/// A vector icon (`icons.Icon`): shapes on its set's grid.
+pub const Icon = icons.Icon;
 /// Decoders for what apps open: compressed streams (`inflate`), images
 /// (`png`, `jpeg`, `gif`, `svg`) and documents (`pdf`).
 pub const media = struct {
@@ -250,6 +255,8 @@ test {
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("widgets/table.zig");
+    _ = @import("icons/icons.zig");
+    _ = @import("icons/iconify.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/png.zig");
     _ = @import("media/jpeg.zig");

@@ -30,6 +30,7 @@ const Damage = @import("../render/damage.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
 const TextContrast = @import("../render/TextContrast.zig");
 const text_run = @import("../text/run.zig");
+const icons = @import("../icons/icons.zig");
 const bidi = @import("../text/bidi.zig");
 const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
@@ -116,6 +117,8 @@ arena: std.heap.ArenaAllocator,
 glyphs: GlyphCache,
 /// Shaped text runs kept across frames (`Frame.textRun`).
 runs: text_run.Cache,
+/// Vector icons' outlines kept across frames (`Frame.iconPath`).
+icon_paths: icons.Cache,
 /// Scratch canvas for shapes, created on first render.
 rasterizer: ?Rasterizer = null,
 /// Events for the next frame (`addEvent`): bounded, motion merged.
@@ -403,6 +406,9 @@ pub const Frame = struct {
     /// Where shaped runs are kept; null only in frames built by hand
     /// (tests), where `textRun` asserts.
     runs: ?*text_run.Cache = null,
+    /// Where icons' outlines are kept; null in frames built by hand,
+    /// where `iconPath` decodes into the arena.
+    icon_paths: ?*icons.Cache = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
     /// the topmost scroll region under the pointer; for a left press,
     /// the widget pressed (so an app can take presses in order with keys
@@ -833,6 +839,13 @@ pub const Frame = struct {
         return f.runs.?.getStyled(faces, text, size, base, spans);
     }
 
+    /// Icon path data `d` (`zui.icons.Shape.d`) as segments: decoded
+    /// once and kept while frames draw it. Valid until the next frame.
+    pub fn iconPath(f: *Frame, d: []const u8) icons.Error![]const @import("../render/path.zig").Segment {
+        if (f.icon_paths) |c| return c.get(d);
+        return icons.segments(f.arena, d);
+    }
+
     /// `shaped` (from `textRun`) cut into lines no wider than `width`, kept
     /// with the run: wrapped again only when the width changes. Valid
     /// until the frame ends or the same text is wrapped at another width
@@ -983,7 +996,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .sources = .init(gpa), .drags = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .sources = .init(gpa), .drags = .init(gpa) };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -1171,6 +1184,7 @@ pub fn deinit(ui: *Ui) void {
     ui.arena.deinit();
     ui.glyphs.deinit();
     ui.runs.deinit();
+    ui.icon_paths.deinit();
     ui.store.deinit();
     ui.input.deinit();
     ui.drags.deinit();
@@ -1728,6 +1742,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // is dropped).
     ui.store.beginFrame();
     ui.runs.beginFrame();
+    ui.icon_paths.beginFrame();
     _ = ui.auditTheme();
     return .{
         .arena = arena,
@@ -1757,6 +1772,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .drags = &ui.drags,
         .escape_taken = escape_taken,
         .runs = &ui.runs,
+        .icon_paths = &ui.icon_paths,
         .targets = targets,
         .faces = ui.faces,
     };

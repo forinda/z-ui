@@ -72,6 +72,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "tools/gen_icons.zig",
         "licenses",
         "LICENSE",
         "README.md",

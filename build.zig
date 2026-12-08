@@ -11,19 +11,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    // zui's version, from build.zig.zon, for what it tells about itself
-    // (the AT-SPI application's `Version`).
-    var zon_diagnostics: std.zon.parse.Diagnostics = undefined;
-    const zon = std.zon.parse.fromSlice(struct { version: []const u8 }, .{
-        .gpa = b.allocator,
-        .arena = b.allocator,
-        .source = @embedFile("build.zig.zon"),
-        .diagnostics = &zon_diagnostics,
-        .ignore_unknown_fields = true,
-    }) catch @panic("build.zig.zon: no version");
-    const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", zon.version);
-    zui.addOptions("build_options", build_options);
+    zui.addOptions("build_options", buildOptions(b));
 
     // The notices for the third-party data zui compiles into an app, in one
     // folder for the app to install with its binary, in
@@ -85,6 +73,116 @@ pub fn build(b: *std.Build) void {
     // Tools that run in CI are tested with everything else.
     const changelog = b.createModule(.{ .root_source_file = b.path("tools/changelog.zig"), .target = target, .optimize = optimize });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = changelog })).step);
+    // Icons: `zig build icons` regenerates the bundled Lucide set from
+    // the vendored Iconify JSON; the size check builds an app naming one
+    // icon of the whole set, one of a set of only that icon, and two.
+    const tool = iconsTool(b);
+    const lucide_json = b.path("tools/icons/lucide.json");
+    const gen = b.addRunArtifact(tool);
+    gen.addArgs(&.{ "--import", "@import(\"icons.zig\").Icon", "--source", lucide_source });
+    gen.addFileArg(lucide_json);
+    const update = b.addUpdateSourceFiles();
+    update.addCopyFileToSource(gen.addOutputFileArg("lucide.zig"), "src/ui/icons/lucide.zig");
+    b.step("icons", "Regenerate src/ui/icons/lucide.zig from tools/icons/lucide.json").dependOn(&update.step);
+    const full = generateIcons(b, tool, zui, .{ .iconify = lucide_json }, true);
+    const single = generateIcons(b, tool, zui, .{ .iconify = b.path("test/icons/house.json") }, true);
+    const check_size = b.addRunArtifact(b.addExecutable(.{ .name = "check-size", .root_module = b.createModule(.{
+        .root_source_file = b.path("test/icons/check_size.zig"),
+        .target = b.graph.host,
+    }) }));
+    for ([_]struct { *std.Build.Module, []const u8 }{ .{ full, "house" }, .{ single, "house" }, .{ full, "house,folder" } }) |v| {
+        const names = b.addOptions();
+        names.addOption([]const u8, "names", v[1]);
+        const exe = b.addExecutable(.{ .name = "icon-size", .root_module = b.createModule(.{
+            .root_source_file = b.path("test/icons/size.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+            .imports = &.{ .{ .name = "icons", .module = v[0] }, .{ .name = "names", .module = names.createModule() } },
+        }) });
+        check_size.addArtifactArg(exe);
+    }
+    test_step.dependOn(&check_size.step);
+
+    const gen_icons_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gen_icons.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    }) }));
+    gen_icons_tests.setCwd(b.path("."));
+    test_step.dependOn(&gen_icons_tests.step);
+}
+
+/// Where the vendored Lucide set (tools/icons/lucide.json) came from.
+const lucide_source = "iconify/icon-sets json/lucide.json at 57cb0e3 (2026-12-07)";
+
+/// zui's version, from build.zig.zon, for what it tells about itself
+/// (the AT-SPI application's `Version`).
+fn buildOptions(b: *std.Build) *std.Build.Step.Options {
+    var zon_diagnostics: std.zon.parse.Diagnostics = undefined;
+    const zon = std.zon.parse.fromSlice(struct { version: []const u8 }, .{
+        .gpa = b.allocator,
+        .arena = b.allocator,
+        .source = @embedFile("build.zig.zon"),
+        .diagnostics = &zon_diagnostics,
+        .ignore_unknown_fields = true,
+    }) catch @panic("build.zig.zon: no version");
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", zon.version);
+    return options;
+}
+
+/// tools/gen_icons.zig built for the machine running the build.
+fn iconsTool(b: *std.Build) *std.Build.Step.Compile {
+    const host_zui = b.createModule(.{ .root_source_file = b.path("src/ui/root.zig"), .target = b.graph.host });
+    host_zui.addOptions("build_options", buildOptions(b));
+    return b.addExecutable(.{ .name = "gen-icons", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gen_icons.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "zui", .module = host_zui }},
+    }) });
+}
+
+/// An icon set to generate: an Iconify JSON file, or a folder of SVG
+/// files (each `name.svg` an icon `name`).
+pub const IconSource = union(enum) {
+    iconify: std.Build.LazyPath,
+    svg_dir: std.Build.LazyPath,
+};
+
+/// For an app's build.zig: a module of `zui.icons.Icon`s, one per icon
+/// of `source`, generated at build time by tools/gen_icons.zig (names
+/// with `-` as `_`; what can't be drawn is skipped and printed, with
+/// the set's license). Sets are files the app vendors: nothing is
+/// fetched. Only the icons the app names end up in its binary.
+///
+///     const zui_dep = b.dependency("z_ui", .{ .target = target, .optimize = optimize });
+///     const mdi = @import("z_ui").iconSet(b, zui_dep, .{ .iconify = b.path("icons/mdi.json") });
+///     exe.root_module.addImport("mdi", mdi);
+///
+/// then `zui.widgets.icon(f, rect, @import("mdi").home, .{})`.
+pub fn iconSet(b: *std.Build, zui_dep: *std.Build.Dependency, source: IconSource) *std.Build.Module {
+    return generateIcons(b, iconsTool(zui_dep.builder), zui_dep.module("zui"), source, false);
+}
+
+/// `quiet`: print only icons skipped, not the license.
+fn generateIcons(b: *std.Build, tool: *std.Build.Step.Compile, zui: *std.Build.Module, source: IconSource, quiet: bool) *std.Build.Module {
+    // What it prints (the set's license, icons skipped) shows in the
+    // build's output the first time; then the run is cached.
+    const run = b.addRunArtifact(tool);
+    if (quiet) run.addArg("--quiet");
+    switch (source) {
+        .iconify => |p| run.addFileArg(p),
+        .svg_dir => |p| {
+            run.addArg("--svg-dir");
+            run.addDirectoryArg(p);
+        },
+    }
+    return b.createModule(.{
+        .root_source_file = run.addOutputFileArg("icons.zig"),
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    });
 }
 
 /// The apps in examples/, by file name.
