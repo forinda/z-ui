@@ -126,7 +126,8 @@ pub const Size = struct {
         /// left over.
         grow,
         /// `value` percent of its parent's size less padding (of the
-        /// bounds for a root); it shrinks like `fit` when there's too
+        /// bounds for a root), never under what its children need
+        /// unless `min` says so; it shrinks like `fit` when there's too
         /// little room.
         percent,
     };
@@ -380,7 +381,7 @@ pub const Layout = struct {
                 const s = sizeOf(d.style, a);
                 // Like any growing child: no smaller than its content's minimum.
                 if (s.kind == .grow) d.size[a] = @max(d.least[a], clamp(room[a], s));
-                if (s.kind == .percent) d.size[a] = clamp(fraction(s) * room[a], s);
+                if (s.kind == .percent) d.size[a] = @max(d.least[a], clamp(fraction(s) * room[a], s));
             }
             l.grow(a);
         }
@@ -463,7 +464,7 @@ pub const Layout = struct {
             while (c != .none) : (c = l.get(c).next_sibling) {
                 const cd = l.get(c);
                 const s = sizeOf(cd.style, a);
-                if (s.kind == .percent) cd.size[a] = clamp(fraction(s) * @max(0, inner), s);
+                if (s.kind == .percent) cd.size[a] = @max(cd.least[a], clamp(fraction(s) * @max(0, inner), s));
             }
             if (mainAxis(d.style) == a) {
                 if (wraps(d)) l.breakLines(d, inner);
@@ -727,7 +728,7 @@ pub const Layout = struct {
             const s = sizeOf(cd.style, a);
             const stretch = alignOf(cd.style.cell, a) == .stretch;
             if (s.kind == .percent) {
-                cd.size[a] = clamp(fraction(s) * area, s);
+                cd.size[a] = @max(cd.least[a], clamp(fraction(s) * area, s));
             } else if (s.kind == .grow or (stretch and s.kind == .fit)) {
                 cd.size[a] = @max(cd.least[a], clamp(area, s));
             } else if (s.kind == .fit and cd.size[a] > area) {
@@ -1429,6 +1430,33 @@ test "percent sizes are of the parent's content box, on both axes" {
         try expectRect(&l, capped, 180, 10, 30, 0);
         try expectRect(&l, half, 0, 0, 400, 60);
         try expectRect(&l, bar, 0, 10, 40, 4);
+    }
+}
+
+test "a percent size shrinks no further than its children, unless a min says so; in rows, across, roots and grid cells" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const row = try l.node(.none, .{ .width = .fixed(200), .height = .fixed(100) });
+    // 25% of 200 is 50, but what it holds is 80 wide (and 60 tall).
+    const pct = try l.node(row, .{ .width = .percent(25), .height = .percent(25) });
+    _ = try l.node(pct, .{ .width = .fixed(80), .height = .fixed(60) });
+    // An explicit min of 0 lets it be 50.
+    const free = try l.node(row, .{ .width = .{ .kind = .percent, .value = 25, .min = 0 } });
+    _ = try l.node(free, .{ .width = .fixed(80) });
+    // A root's percent of the bounds.
+    const root = try l.node(.none, .{ .width = .percent(10) });
+    _ = try l.node(root, .{ .width = .fixed(80) });
+    // A grid cell's percent of its area.
+    const grid = try l.node(.none, .{ .width = .fixed(200), .grid = .{ .columns = &.{.fixed(100)} } });
+    const cell = try l.node(grid, .{ .width = .percent(10) });
+    _ = try l.node(cell, .{ .width = .fixed(80) });
+    for (0..2) |_| {
+        l.solve(screen);
+        try expectRect(&l, pct, 0, 0, 80, 60);
+        try testing.expectEqual(50, l.rect(free).w);
+        try testing.expectEqual(80, l.rect(root).w);
+        try testing.expectEqual(80, l.rect(cell).w);
     }
 }
 
