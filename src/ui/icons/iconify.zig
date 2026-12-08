@@ -112,13 +112,14 @@ pub fn props(set: Set, name: []const u8) ?Props {
     var chain: [max_alias_depth]Entry = undefined;
     var n: usize = 0;
     var at = name;
-    const icon = while (n < max_alias_depth) {
+    const icon = while (true) {
         if (set.icons.map.get(at)) |e| break e;
+        if (n == max_alias_depth) return null;
         const al = aliases.get(at) orelse return null;
         chain[n] = al;
         n += 1;
         at = al.parent.?; // parse checked every alias has one
-    } else return null;
+    };
     var p: Props = .{ .body = icon.body.?, .box = boxOf(set.grid(), icon), .rotate = turns(icon), .h_flip = icon.hFlip orelse false, .v_flip = icon.vFlip orelse false, .icon = at };
     // Nearest the icon first: each alias's grid overrides, its
     // transformations add.
@@ -192,4 +193,18 @@ test "a flipped and turned alias is drawn as Iconify draws it" {
     try testing.expectEqual(null, props(set, "loop"));
     try testing.expectEqual(null, props(set, "nothing"));
     try testing.expectError(error.Malformed, parse(a, "{\"prefix\":\"t\",\"icons\":{},\"aliases\":{\"a\":{}}}"));
+}
+
+test "a chain of max_alias_depth aliases reaches its icon; one more doesn't" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // a0 -> a1 -> ... -> a7 -> i: eight aliases; z -> a0: nine.
+    const set = try parse(a,
+        \\{"prefix":"t","icons":{"i":{"body":"B"}},"aliases":{
+        \\ "a0":{"parent":"a1"},"a1":{"parent":"a2"},"a2":{"parent":"a3"},"a3":{"parent":"a4"},
+        \\ "a4":{"parent":"a5"},"a5":{"parent":"a6"},"a6":{"parent":"a7"},"a7":{"parent":"i"},"z":{"parent":"a0"}}}
+    );
+    try testing.expectEqualStrings("i", props(set, "a0").?.icon);
+    try testing.expectEqual(null, props(set, "z"));
 }
