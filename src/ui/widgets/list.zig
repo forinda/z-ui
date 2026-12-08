@@ -39,6 +39,9 @@ const common = @import("common.zig");
 /// How a list is built: which one, what it holds, its rows' height,
 /// and whether it's a tree.
 pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart lists built by the same call (in a loop).
     key: u64 = 0,
     /// What the list holds, for the semantic tree.
@@ -201,9 +204,11 @@ pub const List = struct {
         return l.rect.y + from_first * l.row_h - l.offset;
     }
 
-    /// Ends the list: its scrollbar, and what happened.
+    /// Ends the list: its scrollbar, and what happened. Call it once,
+    /// even when building the rows failed: it ends `Options.style`.
     pub fn end(l: *List) Store.Error!Result {
         const f = l.f;
+        defer f.popTheme(); // beginList's style
         if (l.in_row) {
             f.endNode();
             l.in_row = false;
@@ -230,6 +235,9 @@ pub const List = struct {
 /// row's index (pulled back inside the list). Takes the keys and clicks
 /// of this frame: the rows `next` gives already show their effect.
 pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in: Rect, count: usize, selected: *usize, opts: Options) Store.Error!List {
+    // The style holds for the rows built until `end`, which pops it.
+    try f.pushStyle(opts.style);
+    errdefer f.popTheme();
     const whole: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
     // The rows' part: below the header, if any.
     const header = @min(whole.h, @max(0, @round(opts.header_h * f.scale)));

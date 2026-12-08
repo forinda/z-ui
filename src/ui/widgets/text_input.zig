@@ -73,6 +73,9 @@ const edit = @import("edit.zig");
 
 /// How a text field is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
     /// Shown, muted, while the text is empty.
@@ -226,6 +229,8 @@ fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) er
 
 /// A text field over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .scroll = opts.scroll, .paste = true });

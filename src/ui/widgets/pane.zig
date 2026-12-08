@@ -129,6 +129,9 @@ fn place(a: f32, total: f32) f32 {
 
 /// How a panel is built.
 pub const PanelOptions = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Shown at the top; empty for none. Its name in the semantic tree.
     title: []const u8 = "",
     /// Its node's id, for relations to it (a tab controls its panel:
@@ -152,11 +155,15 @@ pub fn panel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!Re
 /// children in the semantic tree.
 pub fn endPanel(f: *Ui.Frame) void {
     f.endNode();
+    f.popTheme(); // beginPanel's style
 }
 
 /// Like `panel`, and the widgets built until `endPanel` are its children
-/// in the semantic tree (a screen reader reads them as its).
+/// in the semantic tree (a screen reader reads them as its) and draw
+/// with its `style` (a sidebar in another tone).
 pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!Rect {
+    try f.pushStyle(opts.style);
+    errdefer f.popTheme();
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
@@ -216,6 +223,7 @@ pub fn statusBar(f: *Ui.Frame, rect: Rect, left: []const []const u8, right: []co
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
+const Color = @import("../render/color.zig").Color;
 
 const area: Rect = .{ .x = 0, .y = 0, .w = 200, .h = 100 };
 
@@ -410,4 +418,20 @@ test "a narrow status bar keeps its items inside it, the end's first" {
         left_end = @max(left_end, c.glyph.x + 6);
     };
     try testing.expect(left_end <= end_x);
+}
+
+test "#416: a panel's style is its tone, and the widgets inside it draw with it until endPanel" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 200, 1);
+    const app = f.theme;
+    const tone: Color = .hex(0x11111b);
+    const inner = try beginPanel(&f, .{ .x = 0, .y = 0, .w = 150, .h = 200 }, .{ .title = "Files", .style = .{ .colors = .{ .surface = tone }, .padding = 4, .radius = 0 } });
+    try testing.expectEqual(tone, t_ui.first(&f, .rect).?.color);
+    try testing.expectEqual(4, inner.x); // the style's padding
+    try testing.expectEqual(tone, f.theme.colors.surface); // inside: the panel's
+    endPanel(&f);
+    try testing.expectEqual(app, f.theme);
+    try f.end();
 }

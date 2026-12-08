@@ -22,6 +22,9 @@ const Interaction = @import("../core/input.zig").Interaction;
 
 /// How a number field is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
     /// What the number is, for the semantic tree.
@@ -56,6 +59,8 @@ const State = struct {
 /// value alone and is marked invalid until fixed. A value the app sets
 /// shows while the field isn't being edited, unclamped.
 pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *f64, opts: Options) !bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const before = value.*;

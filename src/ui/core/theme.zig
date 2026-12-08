@@ -23,6 +23,11 @@
 //! (MIT): Mocha for dark, Latte for light, a few steps adjusted for that
 //! contrast.
 //!
+//! One widget or one region can differ (`Style`, `Frame.pushStyle`,
+//! `Frame.pushTheme`): a style overrides some tokens of the theme in
+//! effect, a scoped theme replaces it; both are audited as the theme
+//! they make, and warned of once per pair in debug builds (`Warned`).
+//!
 //! Code is colored by what each token is (`Syntax`: keyword, string,
 //! comment...), with bold and italic; every color reads at 4.5:1 on the
 //! background (not on a selection: see `syntax`).
@@ -37,6 +42,7 @@ const std = @import("std");
 const color = @import("../render/color.zig");
 const Color = color.Color;
 const Scroll = @import("scroll.zig").Scroll;
+const log = std.log.scoped(.core);
 
 /// The tokens a frame draws with: colors by role, spacing, radii, text
 /// sizes. `dark` and `light` are ready; an app can build its own.
@@ -338,9 +344,12 @@ pub const Theme = struct {
 
     /// Every pair zui's widgets draw, the rules `audit` checks. Disabled
     /// controls are left out: WCAG exempts inactive components.
-    // ponytail: pairs between theme colors only. Per-widget and scoped
-    // styles (#416) must be audited against the background they are
-    // really drawn on when they arrive.
+    // ponytail: pairs between one theme's colors. A style or scoped
+    // theme is audited as the whole theme it makes (`Warned.check`):
+    // its text on its own `background`, though a style that sets the
+    // background of a widget that paints none is seen over the
+    // enclosing theme's. Audit a scope against what's under it if that
+    // misleads.
     pub const pairs: []const Pair = &pair_table;
 
     /// Findings `audit` can return at most: one per pair.
@@ -484,8 +493,10 @@ pub const Theme = struct {
     /// Spacing, radii, text sizes and the scheme stay; applying it twice
     /// changes nothing more.
     // ponytail: colors only. Widths stay: Windows draws 2 px focus
-    // rings and borders in its contrast themes; thicker lines come with
-    // styles (#416).
+    // rings and borders in its contrast themes. Styles (#416) didn't
+    // bring line widths: borders are drawn by 9 widgets with widths of
+    // their own; a `lines` token they all read would let a style and
+    // high contrast thicken them.
     pub fn highContrast(t: Theme) Theme {
         const is_dark = t.scheme == .dark;
         const to: u8 = if (is_dark) 255 else 0;
@@ -562,11 +573,121 @@ pub const Theme = struct {
         return mix(c, to, 64);
     }
 
+    /// This theme with `s`'s overrides laid over it (`Style`).
+    /// Colors `s` names replace the theme's; its radius, padding and
+    /// text size set the medium token of their scale and the other
+    /// steps keep their ratio to it. Negative sizes are 0.
+    pub fn styled(t: Theme, s: Style) Theme {
+        var out = t;
+        inline for (@typeInfo(ColorOverrides).@"struct".field_names) |name|
+            if (@field(s.colors, name)) |c| {
+                @field(out.colors, name) = c;
+            };
+        if (s.radius) |r| scaleTo(&out.radii, "md", r, &.{ "sm", "md", "lg" });
+        if (s.padding) |p| scaleTo(&out.spacing, "md", p, &.{ "xs", "sm", "md", "lg", "xl", "xxl" });
+        if (s.text_size) |z| scaleTo(&out.text, "body", z, &.{ "small", "body", "code", "title" });
+        return out;
+    }
+
+    /// Sets `scale`'s `mid` step to `v` (at least 0) and each of `steps`
+    /// in proportion; all of them `v` when `mid` was 0.
+    fn scaleTo(scale: anytype, comptime mid: []const u8, v: f32, comptime steps: []const []const u8) void {
+        const to = @max(0, v);
+        const from = @field(scale, mid);
+        inline for (steps) |name| {
+            @field(scale, name) = if (from > 0) @field(scale, name) * to / from else to;
+        }
+    }
+
     /// The scrollbar style for `Scroll.bars`: the theme's thumbs on a
     /// transparent track.
     pub fn scrollbar(t: *const Theme) Scroll.BarStyle {
         return .{ .track = .transparent, .thumb = t.colors.scrollbar, .thumb_hot = t.colors.scrollbar_hot };
     }
+};
+
+/// Some of a theme's tokens set apart for one widget or a region
+/// (`Options.style`, `Frame.pushStyle`), laid over the theme in effect
+/// (`Theme.styled`): what's left null stays the theme's. Tokens, not
+/// rules: a style names the same roles and sizes a theme does, and
+/// nothing cascades but the theme it ends up as.
+pub const Style = struct {
+    /// Colors by role (`Theme.Colors`); null keeps the theme's.
+    colors: ColorOverrides = .{},
+    /// Corner radius in logical pixels: the theme's medium radius
+    /// (`radii.md`, buttons, fields, panels) becomes this, its small and
+    /// large ones scaled with it (`full` stays).
+    radius: ?f32 = null,
+    /// Padding in logical pixels: the theme's medium spacing
+    /// (`spacing.md`, inside fields and panels, around rows) becomes
+    /// this, the other steps scaled with it.
+    padding: ?f32 = null,
+    /// Text size in logical pixels: the theme's body size
+    /// (`text.body`) becomes this, the small, code and title sizes
+    /// scaled with it.
+    text_size: ?f32 = null,
+
+    /// Whether `s` overrides nothing.
+    pub fn isEmpty(s: Style) bool {
+        return std.meta.eql(s, Style{});
+    }
+};
+
+/// Contrast findings already warned of, so each is warned of once and
+/// not every frame: a pair and its two colors. `Ui` keeps one for the
+/// themes and styles frames push (`Frame.pushTheme`, `pushStyle`).
+pub const Warned = struct {
+    seen: [max]u64 = undefined,
+    len: usize = 0,
+
+    /// Findings remembered at most; past it, no more are warned of.
+    // ponytail: 64 findings, then silence. A hash set if apps with many
+    // failing styles need every one named.
+    pub const max = 64;
+
+    /// Audits `t` (`Theme.audit`) and warns (`std.log`, scope `core`) of
+    /// each finding whose two colors `enclosing` doesn't draw that pair
+    /// with (the enclosing theme's own were warned of with it) and that
+    /// wasn't warned of before. Returns how many it warned of.
+    pub fn check(w: *Warned, t: *const Theme, enclosing: *const Theme) usize {
+        var buf: [Theme.max_findings]Theme.Finding = undefined;
+        var n: usize = 0;
+        for (t.audit(&buf)) |x| {
+            const fg = t.inkColor(x.pair.fg);
+            const bg = t.roleColor(x.pair.bg);
+            if (std.meta.eql(fg, enclosing.inkColor(x.pair.fg)) and std.meta.eql(bg, enclosing.roleColor(x.pair.bg))) continue;
+            var h = std.hash.Wyhash.init(0);
+            h.update(x.pair.fg.name());
+            h.update(@tagName(x.pair.bg));
+            h.update(&.{ fg.r, fg.g, fg.b, fg.a, bg.r, bg.g, bg.b, bg.a });
+            const key = h.final();
+            if (std.mem.indexOfScalar(u64, w.seen[0..w.len], key) != null or w.len == max) continue;
+            w.seen[w.len] = key;
+            w.len += 1;
+            n += 1;
+            log.warn("style contrast: {f}", .{t.describe(x)});
+        }
+        return n;
+    }
+};
+
+/// `Theme.Colors` with every role optional: a `Style`'s colors.
+pub const ColorOverrides = struct {
+    background: ?Color = null,
+    surface: ?Color = null,
+    text: ?Color = null,
+    text_muted: ?Color = null,
+    accent: ?Color = null,
+    caret: ?Color = null,
+    selection: ?Color = null,
+    selection_unfocused: ?Color = null,
+    border: ?Color = null,
+    control: ?Color = null,
+    control_hover: ?Color = null,
+    on_accent: ?Color = null,
+    scrollbar: ?Color = null,
+    scrollbar_hot: ?Color = null,
+    invalid: ?Color = null,
 };
 
 fn textPair(fg: Theme.Role, bg: Theme.Role) Theme.Pair {
@@ -895,4 +1016,52 @@ test "#426: a badge over the accent (the accent on on_accent) is an audited text
         if (std.meta.eql(p.fg, Theme.Ink{ .color = .accent }) and p.bg == .on_accent) found = p.criterion == .text and p.min == 4.5;
     }
     try testing.expect(found);
+}
+
+test "a style overrides only the colors it names" {
+    const red: Color = .hex(0xc01c28);
+    const t = Theme.dark.styled(.{ .colors = .{ .control = red, .on_accent = .hex(0xffffff) } });
+    try testing.expectEqual(red, t.colors.control);
+    try testing.expectEqual(Color.hex(0xffffff), t.colors.on_accent);
+    var rest = t;
+    rest.colors.control = Theme.dark.colors.control;
+    rest.colors.on_accent = Theme.dark.colors.on_accent;
+    try testing.expectEqual(Theme.dark, rest);
+    // An empty style is the theme itself.
+    try testing.expect((Style{}).isEmpty());
+    try testing.expectEqual(Theme.light, Theme.light.styled(.{}));
+}
+
+test "a style's radius, padding and text size set the medium token and scale the rest with it" {
+    const t = Theme.dark.styled(.{ .radius = 8, .padding = 4, .text_size = 21 });
+    try testing.expectEqual(Theme.Radii{ .sm = 4, .md = 8, .lg = 16, .full = 9999 }, t.radii);
+    try testing.expectEqual(Theme.Spacing{ .xs = 1, .sm = 2, .md = 4, .lg = 6, .xl = 8, .xxl = 12 }, t.spacing);
+    try testing.expectEqual(Theme.TextSizes{ .small = 18, .body = 21, .code = 21, .title = 30 }, t.text);
+    // A theme whose medium token is 0 takes the value for every step;
+    // a negative one is 0.
+    var flat = Theme.dark;
+    flat.radii = .{ .sm = 0, .md = 0, .lg = 0 };
+    try testing.expectEqual(Theme.Radii{ .sm = 3, .md = 3, .lg = 3, .full = 9999 }, flat.styled(.{ .radius = 3 }).radii);
+    try testing.expectEqual(0, Theme.dark.styled(.{ .padding = -5 }).spacing.xl);
+}
+
+test "ColorOverrides names every color role, in Colors' order" {
+    const a = std.meta.fieldNames(Theme.Colors);
+    const b = std.meta.fieldNames(ColorOverrides);
+    try testing.expectEqual(a.len, b.len);
+    for (a, b) |x, y| try testing.expectEqualStrings(x, y);
+}
+
+test "Warned: a finding is warned of once; one the enclosing theme draws the same isn't; full, it goes quiet" {
+    var w: Warned = .{};
+    var t = onWhite();
+    t.colors.border = .hex(0xa0a0a0); // 2.63:1 on background and surface
+    const base = onWhite();
+    try testing.expectEqual(2, w.check(&t, &base));
+    try testing.expectEqual(0, w.check(&t, &base)); // again: quiet
+    try testing.expectEqual(0, w.check(&t, &t)); // the enclosing theme's own
+    t.colors.border = .hex(0xa8a8a8); // other colors: other findings
+    w.len = Warned.max - 1;
+    try testing.expectEqual(1, w.check(&t, &base));
+    try testing.expectEqual(Warned.max, w.len);
 }

@@ -33,6 +33,10 @@ pub const Mods = @import("platform/key.zig").Mods;
 pub const Scroll = @import("core/scroll.zig").Scroll;
 /// Theme tokens: colors by role, spacing, radii, text sizes; `Theme.dark`, `Theme.light`.
 pub const Theme = @import("core/theme.zig").Theme;
+/// Overrides for some of a theme's tokens, for one widget
+/// (`Options.style`) or a region (`Frame.pushStyle`): colors, radius,
+/// padding, text size.
+pub const Style = @import("core/theme.zig").Style;
 /// A widget ID (`Ui.Frame.id`).
 pub const Id = @import("core/id.zig").Id;
 /// What an interactive region responds to (`Ui.Frame.interact`).

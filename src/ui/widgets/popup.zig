@@ -173,6 +173,7 @@ fn contains(area: Rect, x: f32, y: f32) bool {
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
+const Theme = @import("../core/theme.zig").Theme;
 
 const window: Rect = .{ .x = 0, .y = 0, .w = 200, .h = 100 };
 
@@ -400,4 +401,23 @@ test "Escape closes the innermost popup only" {
     t_ui.key(&n.t.ui, .escape);
     try n.frame();
     try testing.expect(!n.open);
+}
+
+test "#416: a popup opened inside a scoped theme draws with it, in its own layer, as CSS and GTK cascade" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true; // no fade: the popup's commands as they are
+    var open = true;
+    var f = try t.frame(200, 100, 1);
+    try f.pushTheme(.light);
+    if (try beginPopup(&f, @src(), &open, r(10, 10, 30, 10), 80, 40, .{})) |_| try endPopup(&f);
+    f.popTheme();
+    try f.end();
+    // In the popup layer, put over the base by `end`: light's surface.
+    var surface = false;
+    for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, Theme.light.colors.surface)) {
+        surface = true;
+    };
+    try testing.expect(surface);
 }

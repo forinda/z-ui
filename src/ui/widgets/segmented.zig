@@ -43,6 +43,9 @@ const Color = @import("../render/color.zig").Color;
 
 /// How a segmented control or toggle group is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart controls built by the same call (in a loop).
     key: u64 = 0,
     /// What it chooses or sets ("View", "Text style"), for the semantic
@@ -54,6 +57,9 @@ pub const Options = struct {
 
 /// How a toggle button is built.
 pub const ToggleOptions = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart toggle buttons built by the same call (in a loop).
     key: u64 = 0,
     /// Shown, but takes no clicks, keys or focus.
@@ -64,6 +70,8 @@ pub const ToggleOptions = struct {
 /// equally wide. `current` is the chosen segment's index (pulled back
 /// inside the list); true when it changed.
 pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, current: *usize, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const old = current.*;
     current.* = @min(current.*, labels.len -| 1);
     const gid = f.id(src, opts.key);
@@ -119,6 +127,8 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 /// `labels`). Returns true when any was turned on or off this frame:
 /// read `on` for which (a key and a click in one frame can turn two).
 pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, on: []bool, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     std.debug.assert(on.len == labels.len);
     const gid = f.id(src, opts.key);
     try track(f, rect);
@@ -137,6 +147,8 @@ pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 /// centered. Flips `on` and returns true when clicked, or Space or Enter
 /// is pressed while focused.
 pub fn toggleButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: ToggleOptions) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     return toggle(f, f.id(src, opts.key), rect, text, on, opts.disabled, true);
 }
 

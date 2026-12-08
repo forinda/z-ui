@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! A tour of zui's widgets in one window: a sidebar of controls
-//! (a toolbar of actions, buttons, a checkbox, a switch, radios, a segmented control, a
+//! A tour of zui's widgets in one window: a sidebar of controls in a
+//! tone of its own (a style) (a toolbar of actions, buttons (one
+//! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
 //! tooltip, tabs, a popup menu, a progress bar and ring, a spinner, a tree, a text area, a
@@ -111,7 +112,11 @@ const App = struct {
         // The sidebar: one control per row.
         // A panel begun holds the widgets built until it ends: a screen
         // reader finds them in it.
-        const side = try w.beginPanel(f, inset(panes[0], pad / 2), .{ .title = "Controls" });
+        // In its own tone: a style on the panel holds for every widget
+        // in it (Catppuccin's crust on dark; on light a paler surface).
+        const dark = f.theme.scheme == .dark;
+        const tone: zui.Color = if (dark) .hex(0x11111b) else .hex(0xfafafc);
+        const side = try w.beginPanel(f, inset(panes[0], pad / 2), .{ .title = "Controls", .style = .{ .colors = .{ .surface = tone } } });
         var y = side.y;
         const row = struct {
             fn next(r: Rect, at: *f32, height: f32, space: f32) Rect {
@@ -141,7 +146,14 @@ const App = struct {
         const press: Rect = .{ .x = buttons.x, .y = buttons.y, .w = half, .h = h };
         if (try w.button(f, @src(), press, "Press me", .{})) app.clicks += 1;
         try w.tooltip(f, @src(), press, "Counts the presses", .{});
-        _ = try w.button(f, @src(), .{ .x = buttons.x + half + gap, .y = buttons.y, .w = half, .h = h }, "Disabled", .{ .disabled = true });
+        // A destructive button: a primary one in red (a style), disabled
+        // while there's nothing to clear.
+        const red: zui.Color = if (dark) .hex(0xf38ba8) else .hex(0xa00c2c);
+        if (try w.button(f, @src(), .{ .x = buttons.x + half + gap, .y = buttons.y, .w = half, .h = h }, "Clear", .{
+            .kind = .primary,
+            .disabled = app.clicks == 0,
+            .style = .{ .colors = .{ .accent = red } },
+        })) app.clicks = 0;
         _ = try w.checkbox(f, @src(), row(side, &y, h, gap), "Wrap text", &app.wrap, .{});
         _ = try w.toggle(f, @src(), row(side, &y, h, gap), "Light theme", &app.light, .{});
         // One Tab stop; the arrows choose.
@@ -767,4 +779,38 @@ test "widgets: groups hold their widgets; the tab shown controls its panel" {
         if (n.role == .label and std.mem.startsWith(u8, n.label, "Pressed")) break n;
     } else return error.NoText;
     try testing.expectEqual(@as(?u32, @intCast(panel)), text.parent);
+}
+
+test "widgets: Clear, a destructive button, is red and disabled until there are presses, then zeroes them; the sidebar has a tone of its own" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .clicks = 2 };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const clear = find(&ui, .button, "Clear") orelse return error.NoClear;
+    try testing.expect(!clear.state.disabled);
+    // Its middle is red (more red than green or blue, as no other
+    // control is).
+    const px = w.bitmap().pixels[@as(usize, @intFromFloat(clear.bounds.y + 3)) * 720 + @as(usize, @intFromFloat(clear.bounds.x + 6))];
+    const r: u8 = @truncate(px >> 16);
+    const g: u8 = @truncate(px >> 8);
+    try testing.expect(r > g + 60);
+    // The sidebar isn't the theme's surface.
+    const side = for (ui.semantics) |n| {
+        if (n.role == .group and std.mem.eql(u8, n.label, "Controls")) break n.bounds;
+    } else return error.NoControls;
+    const edge = w.bitmap().pixels[@as(usize, @intFromFloat(side.y + side.h - 4)) * 720 + @as(usize, @intFromFloat(side.x + 4))];
+    const s = zui.Theme.dark.colors.surface;
+    try testing.expect(edge != (@as(u32, 0xff000000) | @as(u32, s.r) << 16 | @as(u32, s.g) << 8 | s.b));
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, clear.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(0, app.clicks);
+    try testing.expect(find(&ui, .button, "Clear").?.state.disabled);
 }

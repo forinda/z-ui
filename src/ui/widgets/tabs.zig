@@ -26,6 +26,9 @@ const Id = @import("../core/id.zig").Id;
 
 /// How a tab strip is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart strips built by the same call (in a loop).
     key: u64 = 0,
     /// What the tabs choose between, for the semantic tree.
@@ -41,6 +44,8 @@ pub const Options = struct {
 /// chosen tab's index (pulled back inside the list); true when it
 /// changed.
 pub fn tabs(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const old = selected.*;
     selected.* = @min(selected.*, labels.len -| 1);
     const id = f.id(src, opts.key);

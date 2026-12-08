@@ -242,6 +242,122 @@ test "golden: the controls in high contrast, dark and light, the first button fo
     }
 }
 
+test "#416: every control with an Options.style draws in the style's colors, and only itself" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const Rect = @import("../render/DrawList.zig").Rect;
+    const Color = @import("../render/color.zig").Color;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.contrast_warned.len = @TypeOf(t.ui.contrast_warned).max; // one color for all: no warnings wanted here
+    const x: Color = .hex(0x123456);
+    var all: @import("../core/theme.zig").ColorOverrides = .{};
+    inline for (@typeInfo(@TypeOf(all)).@"struct".field_names) |n| @field(all, n) = x;
+    const st: @import("../core/Ui.zig").Style = .{ .colors = all };
+    var f = try t.frame(300, 300, 1);
+    const app = f.theme;
+    const r: Rect = .{ .x = 10, .y = 10, .w = 200, .h = 28 };
+    var on = false;
+    var v: f32 = 0.5;
+    var n: f64 = 3;
+    var choice: usize = 0;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    const labels = [_][]const u8{ "One", "Two" };
+    for (0..13) |k| {
+        const from = f.list.commands.items.len;
+        switch (k) {
+            0 => _ = try button(&f, @src(), r, "B", .{ .style = st }),
+            1 => _ = try iconButton(&f, @src(), r, '+', "Add", .{ .style = st }),
+            2 => _ = try checkbox(&f, @src(), r, "C", &on, .{ .style = st }),
+            3 => _ = try toggle(&f, @src(), r, "T", &on, .{ .style = st }),
+            4 => _ = try radio(&f, @src(), r, "R", &choice, 1, .{ .style = st }),
+            5 => _ = try slider(&f, @src(), r, "S", &v, 0, 1, .{ .style = st }),
+            6 => _ = try numberField(&f, @src(), r, &n, .{ .style = st }),
+            7 => _ = try textInput(&f, @src(), r, std.testing.allocator, &text, .{ .style = st }),
+            8 => _ = try textArea(&f, @src(), r, std.testing.allocator, &text, .{ .style = st }),
+            9 => _ = try tabs(&f, @src(), r, &labels, &choice, .{ .style = st }),
+            10 => _ = try segmented(&f, @src(), r, &labels, &choice, .{ .style = st }),
+            11 => _ = try toggleButton(&f, @src(), r, "G", &on, .{ .style = st }),
+            12 => {
+                var l = try beginList(&f, @src(), .{ .x = 10, .y = 10, .w = 200, .h = 100 }, 3, &choice, .{ .style = st });
+                while (try l.next()) |_| {}
+                _ = try l.end();
+            },
+            else => unreachable,
+        }
+        var seen = false;
+        for (f.list.commands.items[from..]) |c| switch (c) {
+            .rect => |q| seen = seen or std.meta.eql(q.color, x),
+            .border => |q| seen = seen or std.meta.eql(q.color, x),
+            .glyph => |q| seen = seen or std.meta.eql(q.color, x),
+            .line => |q| seen = seen or std.meta.eql(q.color, x),
+            .path => |q| seen = seen or (q.paint == .solid and std.meta.eql(q.paint.solid, x)),
+            else => {},
+        };
+        if (!seen) std.debug.print("control {d} drew nothing in its style's color\n", .{k});
+        try std.testing.expect(seen);
+        try std.testing.expectEqual(app, f.theme);
+    }
+    try f.end();
+}
+
+test "#416 golden: a destructive button, a sidebar in another tone and a region in the other theme; dark, light, high contrast" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const names = .{ "styles_dark", "styles_light", "styles_high_contrast_dark", "styles_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) .dark else .light;
+        t.ui.high_contrast = k >= 2;
+        var f = try t.frame(300, 150, 1);
+        try styled(&f);
+        const warned = t.ui.contrast_warned.len;
+        const b = try t.render(&f);
+        defer std.testing.allocator.free(b.pixels);
+        try std.testing.expectEqual(0, warned); // every style here reads
+        try golden.expectMatches(b, name);
+    }
+}
+
+/// What the styles golden draws: a sidebar panel in a deeper tone with
+/// a checkbox and a destructive button (red as its accent, rounder), and a region in the other theme with a button and a
+/// field, its text larger.
+fn styled(f: *@import("../core/Ui.zig").Frame) !void {
+    const std = @import("std");
+    const Rect = @import("../render/DrawList.zig").Rect;
+    const Theme = @import("../core/theme.zig").Theme;
+    const r = struct {
+        fn at(x: f32, y: f32, w: f32, h: f32) Rect {
+            return .{ .x = x, .y = y, .w = w, .h = h };
+        }
+    }.at;
+    const dark = f.theme.scheme == .dark;
+    const Color = @import("../render/color.zig").Color;
+    // Mocha's crust on dark; on light a paler surface (Latte's crust is
+    // too dark for its borders, 2.99:1).
+    const tone: Color = if (dark) .hex(0x11111b) else .hex(0xfafafc);
+    // Mocha red; Latte red darkened to 4.5:1 on control.
+    const red: Color = if (dark) .hex(0xf38ba8) else .hex(0xa00c2c);
+    const side = try beginPanel(f, r(0, 0, 130, 150), .{ .title = "Sidebar", .style = .{ .colors = .{ .surface = tone }, .radius = 0 } });
+    var on = true;
+    _ = try checkbox(f, @src(), r(side.x, side.y, side.w, 22), "Synced", &on, .{});
+    _ = try button(f, @src(), r(side.x, side.y + 30, side.w, 28), "Delete", .{ .kind = .primary, .style = .{ .colors = .{ .accent = red }, .radius = 14 } });
+    endPanel(f);
+    try f.pushTheme(if (dark) Theme.light else Theme.dark);
+    try f.add(.{ .rect = .{ .rect = r(140, 0, 160, 150), .color = f.theme.colors.background } });
+    _ = try button(f, @src(), r(150, 10, 100, 28), "Other", .{});
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    try text.appendSlice(std.testing.allocator, "Large");
+    _ = try textInput(f, @src(), r(150, 50, 140, 36), std.testing.allocator, &text, .{ .style = .{ .text_size = 20, .padding = 12 } });
+    f.popTheme();
+}
+
 fn controls(f: *@import("../core/Ui.zig").Frame) !void {
     const Rect = @import("../render/DrawList.zig").Rect;
     const r = struct {

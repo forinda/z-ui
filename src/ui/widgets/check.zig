@@ -33,6 +33,9 @@ const common = @import("common.zig");
 
 /// How a checkbox, switch or radio is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
     /// Shown, but takes no clicks, keys or focus.
@@ -42,6 +45,8 @@ pub const Options = struct {
 /// A box, ticked when `checked.*`, and `text` after it. Flips `checked`
 /// and returns true when clicked or Space is pressed.
 pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, checked: *bool, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
     const changed = !opts.disabled and common.toggled(f, id, i);
@@ -77,6 +82,8 @@ pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
 /// it. Flips `on` and returns true when clicked or Space is pressed: a
 /// setting that applies at once.
 pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
     const changed = !opts.disabled and common.toggled(f, id, i);
@@ -106,6 +113,8 @@ pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 /// pressed or, in a focus group, an arrow key moves to it, while it
 /// isn't already.
 pub fn radio(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, current: anytype, value: @TypeOf(current.*), opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
     // In a group an arrow's move decides, known before any radio is
