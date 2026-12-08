@@ -30,6 +30,8 @@ const text_input_mod = @import("text_input.zig");
 const number_mod = @import("number.zig");
 const toast_mod = @import("toast.zig");
 const text_area_mod = @import("text_area.zig");
+const gutter_mod = @import("gutter.zig");
+const find_bar_mod = @import("find_bar.zig");
 const edit_mod = @import("edit.zig");
 const popup_mod = @import("popup.zig");
 const pane_mod = @import("pane.zig");
@@ -37,6 +39,7 @@ const tabs_mod = @import("tabs.zig");
 const list_mod = @import("list.zig");
 const table_mod = @import("table.zig");
 const palette_mod = @import("palette.zig");
+const combobox_mod = @import("combobox.zig");
 const menu_mod = @import("menu.zig");
 const dialog_mod = @import("dialog.zig");
 const tooltip_mod = @import("tooltip.zig");
@@ -45,16 +48,38 @@ const badge_mod = @import("badge.zig");
 const segmented_mod = @import("segmented.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
+const field_mod = @import("field.zig");
+const form_mod = @import("form.zig");
+const step_indicator_mod = @import("step_indicator.zig");
 const progress_mod = @import("progress.zig");
+const rich_label_mod = @import("rich_label.zig");
+const info_bar_mod = @import("info_bar.zig");
+const preferences_mod = @import("preferences.zig");
+const about_mod = @import("about.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
 pub const controlHeight = @import("common.zig").controlHeight;
+/// A fixed size for layout (`layout.Content`): a control `w` × `h`
+/// pixels, as `fieldContent` takes it.
+pub const fixedContent = @import("common.zig").fixedContent;
 
 pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
 pub const LabelOptions = label_mod.Options;
 pub const Align = label_mod.Align;
+
+pub const richLabel = rich_label_mod.richLabel;
+pub const richLabelContent = rich_label_mod.content;
+pub const RichSpan = rich_label_mod.Span;
+pub const RichLabelOptions = rich_label_mod.Options;
+pub const RichLabelResult = rich_label_mod.Result;
+
+pub const infoBar = info_bar_mod.infoBar;
+pub const infoBarContent = info_bar_mod.content;
+pub const InfoBarOptions = info_bar_mod.Options;
+pub const InfoBarResult = info_bar_mod.Result;
+pub const Severity = info_bar_mod.Severity;
 
 pub const icon = icon_mod.icon;
 pub const IconOptions = icon_mod.Options;
@@ -101,6 +126,30 @@ pub const ToastOptions = toast_mod.ShowOptions;
 pub const textArea = text_area_mod.textArea;
 pub const TextAreaOptions = text_area_mod.Options;
 pub const TextAreaResult = text_area_mod.Result;
+pub const TextAreaSpan = text_area_mod.Span;
+pub const TextAreaUnderline = text_area_mod.Underline;
+pub const TextAreaSelection = text_area_mod.Selection;
+pub const TextAreaVisible = text_area_mod.Visible;
+pub const TextAreaFold = text_area_mod.Fold;
+pub const TextAreaFoldToggle = text_area_mod.FoldToggle;
+pub const VisibleLine = text_area_mod.VisibleLine;
+pub const gutter = gutter_mod.gutter;
+pub const gutterWidth = gutter_mod.gutterWidth;
+pub const gutterContent = gutter_mod.gutterContent;
+pub const GutterOptions = gutter_mod.Options;
+pub const GutterResult = gutter_mod.Result;
+pub const GutterMarker = gutter_mod.Marker;
+pub const GutterMark = gutter_mod.Mark;
+pub const GutterChange = gutter_mod.Change;
+pub const GutterClick = gutter_mod.Click;
+pub const GutterPart = gutter_mod.Part;
+pub const findBar = find_bar_mod.findBar;
+pub const findBarContent = find_bar_mod.content;
+pub const Find = find_bar_mod.Find;
+pub const FindBarOptions = find_bar_mod.Options;
+pub const FindBarResult = find_bar_mod.Result;
+pub const FindCount = find_bar_mod.Count;
+pub const FindChange = find_bar_mod.Change;
 pub const TextHistory = edit_mod.TextHistory;
 
 pub const beginPopup = popup_mod.beginPopup;
@@ -135,12 +184,54 @@ pub const beginExpander = expander_mod.beginExpander;
 pub const endExpander = expander_mod.endExpander;
 pub const Expander = expander_mod.Expander;
 pub const ExpanderOptions = expander_mod.Options;
+pub const beginField = field_mod.beginField;
+pub const endField = field_mod.endField;
+pub const fieldContent = field_mod.content;
+pub const fieldLabelContent = field_mod.labelContent;
+pub const Field = field_mod.Field;
+pub const FieldOptions = field_mod.Options;
+pub const FieldState = field_mod.FieldState;
+pub const ShowError = field_mod.Show;
+/// A form's errors listed in an `alert`, each focusing its field
+/// (`zui.Form`).
+pub const formErrors = form_mod.formErrors;
+/// The error summary's size for layout: as tall as its lines.
+pub const formErrorsContent = form_mod.formErrorsContent;
+pub const FormErrorsOptions = form_mod.SummaryOptions;
+/// A multi-step form's steps in a row: done, with errors, current,
+/// upcoming; earlier ones clicked to go back.
+pub const stepIndicator = step_indicator_mod.stepIndicator;
+pub const StepIndicatorOptions = step_indicator_mod.Options;
 pub const beginAccordion = expander_mod.beginAccordion;
 pub const Accordion = expander_mod.Accordion;
 pub const AccordionOptions = expander_mod.AccordionOptions;
 
+/// A settings page's group of rows (switch, combo, entry, spin,
+/// expander, action and button rows), as libadwaita's.
+pub const beginPreferencesGroup = preferences_mod.beginPreferencesGroup;
+pub const preferencesGroupContent = preferences_mod.preferencesGroupContent;
+pub const PreferencesGroup = preferences_mod.Group;
+pub const PreferencesGroupOptions = preferences_mod.GroupOptions;
+pub const PreferenceRowOptions = preferences_mod.RowOptions;
+pub const SpinRange = preferences_mod.Spin;
+/// An app's about dialog: name, version, credits, licenses (zui's own
+/// notices included), release notes.
+pub const aboutDialog = about_mod.aboutDialog;
+pub const About = about_mod.About;
+pub const AboutOptions = about_mod.AboutOptions;
+pub const AboutResult = about_mod.AboutResult;
+/// zui's third-party notices, embedded (what the about dialog shows).
+pub const notices = about_mod.notices;
+pub const Notice = about_mod.Notice;
+
 pub const tabs = tabs_mod.tabs;
 pub const TabsOptions = tabs_mod.Options;
+/// `tabs` that close and move: what was closed and moved, in a result.
+pub const tabBar = tabs_mod.tabBar;
+pub const TabsResult = tabs_mod.Result;
+pub const TabMove = tabs_mod.Move;
+/// The tab chosen after one is closed.
+pub const tabAfterClose = tabs_mod.afterClose;
 
 pub const beginList = list_mod.beginList;
 pub const List = list_mod.List;
@@ -265,7 +356,7 @@ test "#416: every control with an Options.style draws in the style's colors, and
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
     const labels = [_][]const u8{ "One", "Two" };
-    for (0..13) |k| {
+    for (0..14) |k| {
         const from = f.list.commands.items.len;
         switch (k) {
             0 => _ = try button(&f, @src(), r, "B", .{ .style = st }),
@@ -280,6 +371,7 @@ test "#416: every control with an Options.style draws in the style's colors, and
             9 => _ = try tabs(&f, @src(), r, &labels, &choice, .{ .style = st }),
             10 => _ = try segmented(&f, @src(), r, &labels, &choice, .{ .style = st }),
             11 => _ = try toggleButton(&f, @src(), r, "G", &on, .{ .style = st }),
+            13 => _ = try richLabel(&f, @src(), r, "Rich", &.{.{ .start = 0, .end = 4, .link = "x" }}, .{ .style = st }),
             12 => {
                 var l = try beginList(&f, @src(), .{ .x = 10, .y = 10, .w = 200, .h = 100 }, 3, &choice, .{ .style = st });
                 while (try l.next()) |_| {}
@@ -573,6 +665,13 @@ test "golden: a command palette filtering, dark and light" {
     }
 }
 
+pub const combobox = combobox_mod.combobox;
+pub const multiSelect = combobox_mod.multiSelect;
+pub const multiSelectContent = combobox_mod.multiSelectContent;
+pub const ComboboxOptions = combobox_mod.Options;
+pub const ComboboxResult = combobox_mod.Result;
+pub const ComboboxChange = combobox_mod.Change;
+
 pub const contextMenu = menu_mod.contextMenu;
 pub const dropdown = menu_mod.dropdown;
 pub const menuBar = menu_mod.menuBar;
@@ -629,5 +728,55 @@ test "#413: under run, transitions ask for frames while they move and none after
             try std.testing.expect(app.frames > 10 and app.frames < 25);
         }
         try std.testing.expect(t.ui.frames_shown < app.frames);
+    }
+}
+
+test "#432 golden: tabs scrolled to the chosen one, a closable tab hovered, a tall menu scrolled with its bar; dark, light, high contrast" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    const Frame = @import("../core/Ui.zig").Frame;
+    const Rect = @import("../render/DrawList.zig").Rect;
+    const Scene = struct {
+        fn build(f: *Frame) !void {
+            const docs = [_][]const u8{ "Getting started", "Installation", "Configuration", "Keyboard shortcuts", "Release notes" };
+            var chosen: usize = 4;
+            _ = try tabBar(f, @src(), .{ .x = 0, .y = 0, .w = 230, .h = 32 }, &docs, &chosen, .{ .closable = true });
+            var first: usize = 0;
+            _ = try tabBar(f, @src(), .{ .x = 0, .y = 40, .w = 230, .h = 32 }, &.{ "main.zig", "Ui.zig", "README" }, &first, .{ .closable = true });
+            var options: [30][]const u8 = undefined;
+            for (&options, 0..) |*o, k| o.* = try std.fmt.allocPrint(f.arena, "Option {d}", .{k});
+            var sel: usize = 20;
+            const at: Rect = .{ .x = 250, .y = 160, .w = 130, .h = 30 };
+            _ = try dropdown(f, @src(), at, &options, &sel, .{ .label = "Many" });
+            try f.end();
+        }
+    };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true; // settled at once: no fades, no glides
+    const names = .{ "tabs_menu_scrolled_dark", "tabs_menu_scrolled_light", "tabs_menu_scrolled_high_contrast_dark", "tabs_menu_scrolled_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) .dark else .light;
+        t.ui.high_contrast = k >= 2;
+        var f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
+        t_ui.click(&t.ui, 315, 175); // opens the dropdown
+        f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
+        // The pointer on Ui.zig's tab: its close button shows.
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 130, .y = 56 } });
+        f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
+        f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
+        const b = try t.render(&f);
+        defer std.testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+        // Closed for the next theme.
+        t_ui.key(&t.ui, .escape);
+        f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
     }
 }
