@@ -1728,7 +1728,8 @@ const max_binding = 128;
 /// A node's shortcut ("Ctrl+Shift+S", as menus show it) as AT-SPI's
 /// Action.GetKeyBinding gives it, the way ATK and GTK did: mnemonic,
 /// path and accelerator joined by ';', the accelerator in GTK's syntax
-/// ("<Control><Shift>s"), which Orca reads out. No mnemonic or path:
+/// ("<Control><Shift>s", keys by keysym name: "Page_Down", "equal"),
+/// which Orca reads out. No mnemonic or path:
 /// ";;<Control><Shift>s". Empty for no shortcut.
 // ponytail: a shortcut whose binding is over `max_binding` bytes is sent
 // as none; app shortcuts are a few words.
@@ -1746,11 +1747,33 @@ fn keyBinding(shortcut: []const u8, buf: *[max_binding]u8) []const u8 {
         };
         break;
     }
-    // A letter key is its lower case keysym name.
-    const key = if (rest.len == 1 and std.ascii.isAlphabetic(rest[0])) &[1]u8{std.ascii.toLower(rest[0])} else rest;
+    // A letter key is its lower case keysym name; others by `keysym_names`.
+    const key = if (rest.len == 1 and std.ascii.isAlphabetic(rest[0]))
+        &[1]u8{std.ascii.toLower(rest[0])}
+    else for (keysym_names) |k| {
+        if (std.mem.eql(u8, rest, k[0])) break k[1];
+    } else rest;
     w.writeAll(key) catch return "";
     return w.buffered();
 }
+
+/// Key names as shortcuts show them (`Shortcut.format`) whose keysym
+/// name, which GTK accelerators use, differs. The rest (digits, F1–F24,
+/// Tab, Home, Left...) are their own.
+const keysym_names = [_][2][]const u8{
+    .{ "Esc", "Escape" },      .{ "Enter", "Return" },        .{ "Backspace", "BackSpace" },
+    .{ "Page Up", "Page_Up" }, .{ "Page Down", "Page_Down" }, .{ "Space", "space" },
+    .{ "+", "plus" },          .{ "-", "minus" },             .{ "=", "equal" },
+    .{ "[", "bracketleft" },   .{ "]", "bracketright" },      .{ "\\", "backslash" },
+    .{ ";", "semicolon" },     .{ "'", "apostrophe" },        .{ "`", "grave" },
+    .{ ",", "comma" },         .{ ".", "period" },            .{ "/", "slash" },
+    .{ "Num +", "KP_Add" },    .{ "Num -", "KP_Subtract" },   .{ "Num *", "KP_Multiply" },
+    .{ "Num /", "KP_Divide" }, .{ "Num .", "KP_Decimal" },    .{ "Num Enter", "KP_Enter" },
+    .{ "Num =", "KP_Equal" },  .{ "Num 0", "KP_0" },          .{ "Num 1", "KP_1" },
+    .{ "Num 2", "KP_2" },      .{ "Num 3", "KP_3" },          .{ "Num 4", "KP_4" },
+    .{ "Num 5", "KP_5" },      .{ "Num 6", "KP_6" },          .{ "Num 7", "KP_7" },
+    .{ "Num 8", "KP_8" },      .{ "Num 9", "KP_9" },
+};
 
 const testing = std.testing;
 /// Nodes `rawIndex` looked at: the work a call costs, in tests.
@@ -3899,7 +3922,7 @@ test "a menu item's shortcut is its action's key binding, in GTK's accelerator s
     nodes[0].shortcut = "Ctrl+Shift+S";
     nodes[2].shortcut = "Ctrl+Page Down";
     const view: View = .{ .nodes = &nodes, .width = 100, .height = 100 };
-    for ([_][]const u8{ p_one, p_two, path_prefix ++ "0000000000000003" }, [_][]const u8{ ";;<Control><Shift>s", "", ";;<Control>Page Down" }) |p, want| {
+    for ([_][]const u8{ p_one, p_two, path_prefix ++ "0000000000000003" }, [_][]const u8{ ";;<Control><Shift>s", "", ";;<Control>Page_Down" }) |p, want| {
         var a = try h.ok(view, p, action_iface, "GetKeyBinding", "i", .{@as(i32, 0)});
         defer a.deinit();
         try testing.expectEqualStrings(want, try a.reader.string());
@@ -3915,9 +3938,29 @@ test "a menu item's shortcut is its action's key binding, in GTK's accelerator s
 
 test "key bindings: a plus key, a bare modifier name, and one too long to send" {
     var buf: [max_binding]u8 = undefined;
-    try testing.expectEqualStrings(";;<Control>+", keyBinding("Ctrl++", &buf));
+    try testing.expectEqualStrings(";;<Control>plus", keyBinding("Ctrl++", &buf));
     try testing.expectEqualStrings(";;Ctrl+", keyBinding("Ctrl+", &buf));
     try testing.expectEqualStrings(";;F3", keyBinding("F3", &buf));
     const long: [max_binding]u8 = @splat('k');
     try testing.expectEqualStrings("", keyBinding(&long, &buf));
+}
+
+test "key bindings name keys by their GTK keysym names" {
+    var buf: [max_binding]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "Ctrl+Enter", ";;<Control>Return" },
+        .{ "Ctrl+=", ";;<Control>equal" },
+        .{ "Ctrl+;", ";;<Control>semicolon" },
+        .{ "Alt+Page Up", ";;<Alt>Page_Up" },
+        .{ "Esc", ";;Escape" },
+        .{ "Shift+Backspace", ";;<Shift>BackSpace" },
+        .{ "Ctrl+Space", ";;<Control>space" },
+        .{ "Ctrl+Num 5", ";;<Control>KP_5" },
+        .{ "Ctrl+Num +", ";;<Control>KP_Add" },
+        .{ "Ctrl+[", ";;<Control>bracketleft" },
+        .{ "Ctrl+Shift+S", ";;<Control><Shift>s" },
+        .{ "Delete", ";;Delete" },
+        .{ "F12", ";;F12" },
+        .{ "Ctrl+1", ";;<Control>1" },
+    }) |c| try testing.expectEqualStrings(c[1], keyBinding(c[0], &buf));
 }
