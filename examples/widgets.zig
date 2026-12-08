@@ -7,7 +7,7 @@
 //! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
-//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans, a
+//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans and a gutter (line numbers, a breakpoint, change bars), a
 //! sortable table, preference rows (a switch row, a combo row, an expander row), an about dialog, an info bar (change a setting), and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
@@ -53,6 +53,11 @@ const App = struct {
     history: ?zui.widgets.TextHistory = null,
     /// The Code tab's text, read only.
     code: std.ArrayList(u8) = .empty,
+    /// The Code tab's breakpoint: a line, toggled by a click in the
+    /// gutter's margin or on it.
+    breakpoint: ?usize = 2,
+    /// A line number clicked: the line to select in the next build.
+    select_line: ?usize = null,
     /// The Files tab: which folders are open, which entry of `files` is
     /// selected (an entry, not a row: rows move as folders open and close).
     open: [files.len]bool = .{ true, true, false, false, false, false, false },
@@ -330,8 +335,45 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
         .{ .start = hit, .end = hit + 6, .background = f.theme.colors.accent.fade(0.35) },
         .{ .start = missing, .end = missing + "undefined_name".len, .underline = .{ .kind = .wavy, .color = f.theme.colors.invalid } },
     };
-    _ = try zui.widgets.textArea(f, @src(), body, app.gpa, &app.code, .{ .label = "Code", .read_only = true, .spans = &spans });
-    return "1 match, 1 problem";
+    // A gutter left of the text: numbers (a click selects the line), a
+    // breakpoint (a click in the margin sets or clears it) and change
+    // bars. The text area says which lines it shows; the gutter follows.
+    const w = zui.widgets;
+    const lines = std.mem.count(u8, app.code.items, "\n") + 1;
+    var bp_label: [40]u8 = undefined;
+    var markers: [3]w.GutterMarker = .{
+        .{ .line = 1, .mark = .{ .bar = .changed } },
+        .{ .line = 5, .mark = .{ .bar = .added }, .color = .hex(0x40a02b) },
+        undefined,
+    };
+    var n_markers: usize = 2;
+    if (app.breakpoint) |bp| {
+        markers[2] = .{ .line = bp, .mark = .{ .icon = zui.icons.lucide.circle }, .color = f.theme.colors.invalid, .label = try std.fmt.bufPrint(&bp_label, "Breakpoint on line {d}", .{bp + 1}) };
+        n_markers = 3;
+    }
+    const gopts: w.GutterOptions = .{ .label = "Breakpoints", .markers = markers[0..n_markers] };
+    const gw = w.gutterWidth(f, lines, gopts);
+    const select: ?w.TextAreaSelection = if (app.select_line) |line| lineRange(app.code.items, line) else null;
+    app.select_line = null;
+    const area = try w.textArea(f, @src(), .{ .x = body.x + gw, .y = body.y, .w = body.w - gw, .h = body.h }, app.gpa, &app.code, .{ .label = "Code", .read_only = true, .spans = &spans, .select = select });
+    const g = try w.gutter(f, @src(), .{ .x = body.x, .y = body.y, .w = gw, .h = body.h }, area.visible, gopts);
+    for (g.clicks) |c| switch (c.on) {
+        .number => {
+            app.select_line = c.line;
+            f.focus(area.id);
+        },
+        .margin, .marker => app.breakpoint = if (app.breakpoint == c.line) null else c.line,
+    };
+    return if (app.breakpoint != null) "1 match, 1 problem, 1 breakpoint" else "1 match, 1 problem";
+}
+
+/// Line `line` of `text` with its newline: what a click on its number
+/// selects.
+fn lineRange(text: []const u8, line: usize) zui.widgets.TextAreaSelection {
+    var start: usize = 0;
+    for (0..line) |_| start = (std.mem.indexOfScalarPos(u8, text, start, '\n') orelse return .{ .anchor = text.len, .caret = text.len }) + 1;
+    const end = if (std.mem.indexOfScalarPos(u8, text, start, '\n')) |i| i + 1 else text.len;
+    return .{ .anchor = start, .caret = end };
 }
 
 /// The Preview and About tabs: a menu button opening a popup, text, a
@@ -777,6 +819,25 @@ test "widgets: the Code tab is a read-only text area with colored spans, a searc
     const area = find(&ui, .text_input, "Code") orelse return error.NoTextArea;
     try testing.expect(area.state.read_only and area.state.multiline);
     try testing.expectEqualStrings(code_text, area.value);
+    // The gutter: the breakpoint is a button; a click on it clears it.
+    const bp = find(&ui, .button, "Breakpoint on line 3") orelse return error.NoBreakpoint;
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, bp.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(null, app.breakpoint);
+    try testing.expect(find(&ui, .button, "Breakpoint on line 3") == null);
+    // A click on line 2's number (left of the text, a row down) selects
+    // the line, newline and all, in the area, now focused.
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    click(&w3, .{ .x = area.bounds.x - 15, .y = bp.bounds.y - bp.bounds.h, .w = 1, .h = 1 });
+    try ui.run(testing.io, &w3, &app, App.build);
+    const sel = find(&ui, .text_input, "Code").?;
+    try testing.expect(sel.state.focused);
+    const second = lineRange(code_text, 1);
+    try testing.expectEqual(second.anchor, sel.caret.?.anchor);
+    try testing.expectEqual(second.caret, sel.caret.?.at);
 }
 
 test "widgets: the Settings tab is preference rows: a switch row, a combo row, an expander row opening, a row opening About" {

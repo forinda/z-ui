@@ -1,0 +1,651 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Gutter: line numbers and per-line markers beside a text area, lined
+//! up with the lines it shows.
+//!
+//!     const r = try zui.widgets.textArea(f, @src(), text_rect, gpa, &text, .{});
+//!     const g = try zui.widgets.gutter(f, @src(), gutter_rect, r.visible, .{ .markers = &marks });
+//!     for (g.clicks) |c| switch (c.on) {
+//!         .number => app.selectLine(c.line),
+//!         .margin, .marker => app.toggleBreakpoint(c.line),
+//!     };
+//!
+//! The area reports its lines on screen (`text_area.Visible`) once the
+//! frame's input is in, so a gutter built after it in the same frame
+//! matches what the area drew, scrolled and edited. A line is a logical
+//! line (the text split at `\n`): its number sits on its first row, on
+//! the text's baseline, at the text's size, as editors number wrapped
+//! lines; the current line's (the caret's) in the text color, the rest
+//! muted. Numbers are right-aligned in a column as wide as the last
+//! line's number (`gutterWidth`), in the gutter's faces (`Options.faces`:
+//! a mono face's tabular digits) or the theme's.
+//!
+//! Columns, left to right: icons (`Options.icons`), numbers, change bars
+//! (`Options.bars`). Markers are the caller's (zui knows nothing of
+//! breakpoints or version control): an icon on a line's first row (a
+//! breakpoint, a bookmark), or a change bar over all its rows (added,
+//! changed; a deleted one is a wedge at the line's top, where lines were
+//! taken out).
+//!
+//! Clicks: on a number, the margin or a marker each come back as a
+//! `Click` (`line`, `on`), in the order the frame's events made them; one
+//! click a frame (#534), plus Space or Enter on a focused marker. What a
+//! click does is the caller's: selecting the line in the area
+//! (`text_area.Options.select`), toggling a breakpoint. The pointer is a
+//! hand over what takes clicks.
+//!
+//! Screen readers: numbers are presentational (GTK's source view gutter
+//! isn't exposed either; the text area says which line the caret is on).
+//! A marker with a `label` ("Breakpoint on line 12") is a button: focused
+//! by Tab, all of them one Tab stop (a focus group, `Options.label`), Up
+//! and Down between them. A marker without one is decoration and takes
+//! no clicks.
+//!
+//! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/button/,
+//! https://www.w3.org/WAI/ARIA/apg/practices/keyboard-interface/#kbd_roving_tabindex
+// ponytail: a click lands on the line that was under the pointer when it
+// was made (last frame's place, as all input in zui); a line that the
+// same frame scrolled out of view isn't built, so its click is dropped.
+// ponytail: the wheel over the gutter doesn't scroll the area; give the
+// area a scroll region over both when an app asks.
+// ponytail: one clickable icon and one clickable bar a line; more of a
+// kind on a line are drawn, not clickable (their ids would clash).
+
+const std = @import("std");
+const Ui = @import("../core/Ui.zig");
+const Id = @import("../core/id.zig").Id;
+const Rect = @import("../render/DrawList.zig").Rect;
+const Color = @import("../render/color.zig").Color;
+const Interaction = @import("../core/input.zig").Interaction;
+const layout = @import("../core/layout.zig");
+const measure = @import("../text/measure.zig");
+const Face = measure.Face;
+const text_run = @import("../text/run.zig");
+const icons = @import("../icons/icons.zig");
+const text_area = @import("text_area.zig");
+const common = @import("common.zig");
+const icon = @import("icon.zig");
+
+/// How a gutter is built.
+pub const Options = struct {
+    /// Tells apart gutters built by the same call (in a loop).
+    key: u64 = 0,
+    /// What its markers are ("Breakpoints"), for the semantic tree: the
+    /// focus group holding the labelled ones.
+    label: []const u8 = "",
+    /// The faces numbers are drawn in (a mono face's tabular digits);
+    /// null for the theme's (`Frame.faces`). Borrowed for the call.
+    faces: ?[]const Face = null,
+    /// The caller's markers, any order. Borrowed for the call.
+    markers: []const Marker = &.{},
+    /// A column for icon markers, left of the numbers.
+    icons: bool = true,
+    /// A column for change bars, right of the numbers.
+    bars: bool = true,
+};
+
+/// A mark on a line: an icon or a change bar.
+pub const Marker = struct {
+    /// The line, from 0 (`text_area.VisibleLine.index`).
+    line: usize,
+    mark: Mark,
+    /// Null for the mark's own: the text color for an icon; for a bar,
+    /// the accent (added), the warning color (changed), the error color
+    /// (deleted). Give your own green for added lines.
+    color: ?Color = null,
+    /// What it means, for screen readers ("Breakpoint on line 12"): a
+    /// marker with one is a button and takes clicks; without, decoration.
+    label: []const u8 = "",
+};
+
+/// What a marker shows.
+pub const Mark = union(enum) {
+    /// An icon in the icon column, on the line's first row.
+    icon: icons.Icon,
+    /// A change bar in the bar column.
+    bar: Change,
+};
+
+/// How a line differs from the saved text.
+pub const Change = enum {
+    /// A bar over the line's rows.
+    added,
+    /// A bar over the line's rows.
+    changed,
+    /// Lines taken out above this one: a wedge at its top.
+    deleted,
+};
+
+/// A click on the gutter.
+pub const Click = struct {
+    /// The line clicked, from 0.
+    line: usize,
+    on: Part,
+};
+
+/// What of the gutter was clicked.
+pub const Part = union(enum) {
+    /// The line's number.
+    number,
+    /// The rest of the line's row: the icon and bar columns where no
+    /// clickable marker is (a click there adds a breakpoint, in editors).
+    margin,
+    /// A labelled marker: its index in `Options.markers`.
+    marker: usize,
+};
+
+/// What happened to the gutter this frame.
+pub const Result = struct {
+    /// Every click, Space and Enter, in the order of the frame's events.
+    /// In the frame's arena.
+    clicks: []const Click = &.{},
+};
+
+/// The gutter's columns, from its left edge (pixels).
+const Columns = struct {
+    icon_x: f32,
+    icon_w: f32,
+    num_x: f32,
+    num_w: f32,
+    bar_x: f32,
+    bar_w: f32,
+    width: f32,
+};
+
+fn facesOf(f: *const Ui.Frame, opts: Options) []const Face {
+    return opts.faces orelse f.faces;
+}
+
+fn columns(f: *const Ui.Frame, count: usize, opts: Options) Columns {
+    const s = f.scale;
+    const size = f.theme.text.body * s;
+    const pad = @round(f.theme.spacing.sm * s);
+    // The widest digit, so any number fits whatever the face.
+    var digit_w: f32 = 0;
+    const faces = facesOf(f, opts);
+    if (faces.len > 0) for ("0123456789") |d| {
+        digit_w = @max(digit_w, measure.width(faces, &.{d}, size));
+    };
+    var digits: f32 = 1;
+    var n = @max(count, 1);
+    while (n >= 10) : (n /= 10) digits += 1;
+    var c: Columns = .{ .icon_x = pad, .icon_w = 0, .num_x = 0, .num_w = @ceil(digits * digit_w), .bar_x = 0, .bar_w = 0, .width = 0 };
+    if (opts.icons) c.icon_w = @ceil(size) + pad;
+    c.num_x = c.icon_x + c.icon_w;
+    c.bar_x = c.num_x + c.num_w + pad;
+    if (opts.bars) c.bar_w = @max(1, @round(3 * s));
+    c.width = c.bar_x + c.bar_w + pad;
+    return c;
+}
+
+/// The width (pixels) of a gutter numbering `count` lines: as many
+/// digits as `count` has, and the columns `opts` asks for.
+pub fn gutterWidth(f: *const Ui.Frame, count: usize, opts: Options) f32 {
+    return columns(f, count, opts).width;
+}
+
+/// A gutter's size for layout: `gutterWidth` wide, any height.
+pub fn gutterContent(f: *Ui.Frame, count: usize, opts: Options) error{OutOfMemory}!layout.Content {
+    return common.fixedContent(f, gutterWidth(f, count, opts), 0);
+}
+
+/// A gutter over `rect` (pixels) for the lines a text area shows
+/// (`lines`, its `Result.visible` this frame).
+pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, lines: text_area.Visible, opts: Options) error{OutOfMemory}!Result {
+    const gid = f.id(src, opts.key);
+    const c = f.theme.colors;
+    const cols = columns(f, lines.count, opts);
+    const faces = facesOf(f, opts);
+    const size = f.theme.text.body * f.scale;
+    var clicks: std.ArrayList(Ordered) = .empty;
+
+    try f.add(.{ .rect = .{ .rect = rect, .color = c.surface } });
+    try f.add(.{ .push_clip = rect });
+    // A row band per line: its number, and the margin around it.
+    for (lines.lines) |ln| {
+        const band: Rect = .{ .x = rect.x, .y = ln.y, .w = rect.w, .h = lines.row_h * @as(f32, @floatFromInt(ln.rows)) };
+        const id = Id.of(gid, @src(), ln.index);
+        const i = try f.interact(id, band, .{ .click = true });
+        if (i.hovered or i.active) f.cursor = .pointer;
+        if (i.clicked) {
+            const x = i.pressed_at.x - rect.x;
+            const on: Part = if (x >= cols.num_x and x < cols.bar_x) .number else .margin;
+            try clicks.append(f.arena, .{ .at = releaseAt(f), .click = .{ .line = ln.index, .on = on } });
+        }
+        if (faces.len == 0) continue;
+        const digits = try std.fmt.allocPrint(f.arena, "{d}", .{ln.index + 1});
+        const r = try f.textRun(faces, digits, size, .ltr);
+        const right = rect.x + cols.num_x + cols.num_w;
+        try text_run.draw(&f.list, f.arena, r, right - r.width, ln.y + lines.baseline, if (ln.index == lines.current) c.text else c.text_muted);
+    }
+
+    // Markers over the bands: the labelled ones are buttons, one Tab
+    // stop together.
+    const claimed = try f.arena.alloc(u2, lines.lines.len);
+    @memset(claimed, 0);
+    var group = false;
+    for (opts.markers, 0..) |m, k| {
+        const at = find(lines.lines, m.line) orelse continue;
+        const ln = lines.lines[at];
+        const h = lines.row_h * @as(f32, @floatFromInt(ln.rows));
+        const tag: u2 = if (m.mark == .icon) 1 else 2;
+        // Where it takes clicks.
+        var hot: Rect = undefined;
+        switch (m.mark) {
+            .icon => |ic| {
+                hot = .{ .x = rect.x + cols.icon_x, .y = ln.y, .w = cols.icon_w, .h = lines.row_h };
+                try icon.icon(f, hot, ic, .{ .size = f.theme.text.body * 0.85, .color = m.color orelse c.text });
+            },
+            .bar => |ch| {
+                const color = m.color orelse switch (ch) {
+                    .added => c.accent,
+                    .changed => c.warning,
+                    .deleted => c.invalid,
+                };
+                const x = rect.x + cols.bar_x;
+                hot = .{ .x = x - cols.bar_w, .y = ln.y, .w = 3 * cols.bar_w, .h = h };
+                if (ch == .deleted) {
+                    // A wedge on the line's top edge, pointing into the
+                    // text: lines were taken out above it.
+                    const half = @round(2 * cols.bar_w);
+                    try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = ln.y - half / 2, .w = 2 * cols.bar_w, .h = half }, .color = color, .radius = .all(half / 2) } });
+                    hot.h = lines.row_h;
+                } else try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = ln.y, .w = cols.bar_w, .h = h }, .color = color } });
+            },
+        }
+        if (m.label.len == 0 or claimed[at] & tag != 0) continue;
+        claimed[at] |= tag;
+        if (!group) {
+            group = true;
+            try f.beginFocusGroup(Id.of(gid, @src(), 0), .{ .label = opts.label, .orientation = .vertical, .wrap = false });
+        }
+        const id = Id.of(gid, @src(), m.line * 4 + tag);
+        const i = try f.interact(id, hot, .{ .click = true, .focus = true });
+        try f.describe(.{ .id = id, .role = .button, .label = m.label, .bounds = hot });
+        if (i.hovered or i.active) f.cursor = .pointer;
+        if (i.focused) try common.focusRing(f, hot, f.theme.radii.sm * f.scale);
+        const click: Click = .{ .line = m.line, .on = .{ .marker = k } };
+        if (i.clicked) try clicks.append(f.arena, .{ .at = releaseAt(f), .click = click });
+        for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and common.sentTo(f, n, id, i)) {
+            const mods = e.key.mods;
+            if (mods.ctrl or mods.alt or mods.super) continue;
+            if (e.key.key == .space or e.key.key == .enter) try clicks.append(f.arena, .{ .at = n, .click = click });
+        };
+    }
+    if (group) f.endFocusGroup();
+    try f.add(.pop_clip);
+
+    // In the order of the events that made them: a marker's click comes
+    // under its line's band, so a band's click is its own only when no
+    // marker took it.
+    std.sort.insertion(Ordered, clicks.items, {}, Ordered.before);
+    const out = try f.arena.alloc(Click, clicks.items.len);
+    for (clicks.items, out) |o, *c2| c2.* = o.click;
+    return .{ .clicks = out };
+}
+
+/// A click and the event that made it.
+const Ordered = struct {
+    at: usize,
+    click: Click,
+
+    fn before(_: void, a: Ordered, b: Ordered) bool {
+        return a.at < b.at;
+    }
+};
+
+/// The event a click this frame came with: the last left release (one
+/// click a frame is told, #534).
+fn releaseAt(f: *const Ui.Frame) usize {
+    var at = f.events.len;
+    for (f.events, 0..) |e, k| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) {
+        at = k;
+    };
+    return at;
+}
+
+/// The place of line `index` in `lines` (sorted by index), or null.
+fn find(lines: []const text_area.VisibleLine, index: usize) ?usize {
+    var lo: usize = 0;
+    var hi = lines.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (lines[mid].index < index) lo = mid + 1 else hi = mid;
+    }
+    return if (lo < lines.len and lines[lo].index == index) lo else null;
+}
+
+const testing = std.testing;
+const t_ui = @import("test_ui.zig");
+const Font = @import("../font/Font.zig");
+const lucide = @import("../icons/lucide.zig");
+
+const area_box: Rect = .{ .x = 60, .y = 10, .w = 200, .h = 150 };
+const here = struct {
+    fn src() std.builtin.SourceLocation {
+        return @src();
+    }
+}.src();
+const gutter_here = struct {
+    fn src() std.builtin.SourceLocation {
+        return @src();
+    }
+}.src();
+
+/// A text area with a gutter to its left, in a test Ui.
+const Pair = struct {
+    t: t_ui.TestUi = undefined,
+    text: std.ArrayList(u8) = .empty,
+    f: Ui.Frame = undefined,
+    area: text_area.Options = .{},
+    opts: Options = .{},
+    last: Result = .{},
+    shown: text_area.Visible = .{},
+
+    fn init(p: *Pair, s: []const u8) !void {
+        p.* = .{};
+        try p.t.init();
+        try p.text.appendSlice(testing.allocator, s);
+        try p.frame();
+    }
+
+    fn deinit(p: *Pair) void {
+        p.text.deinit(testing.allocator);
+        p.t.deinit();
+    }
+
+    fn rect(p: *Pair) Rect {
+        const w = gutterWidth(&p.f, p.shown.count, p.opts);
+        return .{ .x = area_box.x - w, .y = area_box.y, .w = w, .h = area_box.h };
+    }
+
+    fn frame(p: *Pair) !void {
+        p.f = try p.t.frame(300, 200, 1);
+        p.shown = (try text_area.textArea(&p.f, here, area_box, testing.allocator, &p.text, p.area)).visible;
+        p.last = try gutter(&p.f, gutter_here, p.rect(), p.shown, p.opts);
+        try p.f.end();
+    }
+
+    /// The window y of line `index`'s first row, as last shown.
+    fn yOf(p: *Pair, index: usize) f32 {
+        for (p.shown.lines) |ln| if (ln.index == index) return ln.y;
+        unreachable;
+    }
+};
+
+/// The glyphs drawn left of the area: the gutter's.
+fn gutterGlyphs(f: *const Ui.Frame) ![]const @FieldType(@import("../render/DrawList.zig").Command, "glyph") {
+    var out: std.ArrayList(@FieldType(@import("../render/DrawList.zig").Command, "glyph")) = .empty;
+    for (f.list.commands.items) |c| if (c == .glyph and c.glyph.x < area_box.x) try out.append(f.arena, c.glyph);
+    return out.items;
+}
+
+/// The text's glyphs: right of the gutter.
+fn areaGlyphY(f: *const Ui.Frame, near: f32) ?f32 {
+    for (f.list.commands.items) |c| if (c == .glyph and c.glyph.x > area_box.x and @abs(c.glyph.y - near) < 5) return c.glyph.y;
+    return null;
+}
+
+test "numbers sit on each line's first row, on the text's baseline, right-aligned; the current line's in the text color" {
+    var p: Pair = undefined;
+    try p.init("one\nthe quick brown fox jumps over the lazy dog and on\nthree");
+    defer p.deinit();
+    try p.frame();
+    const v = p.shown;
+    try testing.expect(v.lines[1].rows > 1);
+    const gl = try gutterGlyphs(&p.f);
+    try testing.expectEqual(3, gl.len); // "1", "2", "3": none on wrapped rows
+    const c = p.f.theme.colors;
+    for (gl, 0..) |g, k| {
+        try testing.expectEqual(v.lines[k].y + v.baseline, g.y);
+        try testing.expectEqual(areaGlyphY(&p.f, g.y).?, g.y);
+        try testing.expectEqual(if (k == 0) c.text else c.text_muted, g.color);
+    }
+    // Right-aligned: "1" and "3" end at the same x, inside the gutter.
+    const cols = columns(&p.f, 3, .{});
+    const r = p.rect();
+    for (gl) |g| try testing.expect(g.x >= r.x + cols.num_x and g.x < r.x + cols.num_x + cols.num_w);
+    // The caret on line 3: its number in the text color.
+    p.area.select = .{ .anchor = p.text.items.len, .caret = p.text.items.len };
+    try p.frame();
+    p.area.select = null;
+    try testing.expectEqual(2, p.shown.current);
+    const gl2 = try gutterGlyphs(&p.f);
+    try testing.expectEqual(c.text_muted, gl2[0].color);
+    try testing.expectEqual(c.text, gl2[2].color);
+}
+
+test "a mono gutter beside sans text: the digits in mono, on the same baselines" {
+    var p: Pair = undefined;
+    try p.init("a\nb\nc");
+    defer p.deinit();
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const faces = [_]Face{.{ .font = &mono, .id = try p.t.ui.glyphs.addFont(mono) }};
+    p.opts.faces = &faces;
+    try p.frame();
+    const gl = try gutterGlyphs(&p.f);
+    try testing.expectEqual(3, gl.len);
+    for (gl, 0..) |g, k| {
+        try testing.expectEqual(faces[0].id, g.font);
+        try testing.expectEqual(p.shown.lines[k].y + p.shown.baseline, g.y);
+        try testing.expectEqual(areaGlyphY(&p.f, g.y).?, g.y);
+    }
+}
+
+test "the width grows with the last line's digit count" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 200, 1);
+    defer f.end() catch {};
+    const w1 = gutterWidth(&f, 9, .{});
+    const w2 = gutterWidth(&f, 10, .{});
+    try testing.expect(w2 > w1);
+    try testing.expectEqual(w2, gutterWidth(&f, 99, .{}));
+    try testing.expectEqual(w2 - w1, gutterWidth(&f, 100, .{}) - w2);
+    try testing.expect(gutterWidth(&f, 9, .{ .icons = false, .bars = false }) < w1);
+    const c = try gutterContent(&f, 10, .{});
+    try testing.expectEqual(w2, c.min_width);
+}
+
+test "an empty text: one line, numbered 1" {
+    var p: Pair = undefined;
+    try p.init("");
+    defer p.deinit();
+    try p.frame();
+    const gl = try gutterGlyphs(&p.f);
+    try testing.expectEqual(1, gl.len);
+    try testing.expectEqual(p.t.sans.glyphIndex('1'), gl[0].glyph);
+}
+
+test "a click on a number or the margin says which line; the pointer is a hand over it" {
+    var p: Pair = undefined;
+    try p.init("a\nb\nc");
+    defer p.deinit();
+    try p.frame();
+    const r = p.rect();
+    const cols = columns(&p.f, 3, .{});
+    const y = p.yOf(1) + 2;
+    t_ui.click(&p.t.ui, r.x + cols.num_x + cols.num_w / 2, y);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 1, .on = .number }}, p.last.clicks);
+    try testing.expectEqual(.pointer, p.f.cursor);
+    t_ui.click(&p.t.ui, r.x + cols.icon_x + 2, p.yOf(2) + 2);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 2, .on = .margin }}, p.last.clicks);
+    try p.frame();
+    try testing.expectEqual(0, p.last.clicks.len);
+}
+
+const breakpoint: Marker = .{ .line = 0, .mark = .{ .icon = lucide.circle }, .label = "Breakpoint on line 1" };
+
+test "markers: an icon on the first row, a bar over every row, a deleted wedge at the top; labelled ones are buttons" {
+    var p: Pair = undefined;
+    try p.init("one\nthe quick brown fox jumps over the lazy dog and on\nthree");
+    defer p.deinit();
+    const red: Color = .hex(0xff0000);
+    const green: Color = .hex(0x00ff00);
+    const blue: Color = .hex(0x0000ff);
+    p.opts.markers = &.{
+        .{ .line = 0, .mark = .{ .icon = lucide.circle }, .color = red, .label = "Breakpoint on line 1" },
+        .{ .line = 1, .mark = .{ .bar = .added }, .color = green },
+        .{ .line = 2, .mark = .{ .bar = .deleted }, .color = blue },
+        .{ .line = 40, .mark = .{ .bar = .changed } }, // not shown
+    };
+    p.opts.label = "Breakpoints";
+    try p.frame();
+    const v = p.shown;
+    const r = p.rect();
+    const cols = columns(&p.f, 3, p.opts);
+    var icon_path = false;
+    var bar: ?Rect = null;
+    var wedge: ?Rect = null;
+    for (p.f.list.commands.items) |c| switch (c) {
+        .path => |pa| if (std.meta.eql(pa.paint.solid, red)) {
+            icon_path = true;
+        },
+        .rect => |re| {
+            if (std.meta.eql(re.color, green)) bar = re.rect;
+            if (std.meta.eql(re.color, blue)) wedge = re.rect;
+        },
+        else => {},
+    };
+    try testing.expect(icon_path);
+    try testing.expectEqual(v.lines[1].y, bar.?.y);
+    try testing.expectEqual(v.row_h * @as(f32, @floatFromInt(v.lines[1].rows)), bar.?.h);
+    try testing.expectEqual(r.x + cols.bar_x, bar.?.x);
+    try testing.expect(wedge.?.h < v.row_h / 2);
+    try testing.expect(@abs(wedge.?.y - v.lines[2].y) < v.row_h / 2);
+    var buttons: usize = 0;
+    var group = false;
+    for (p.f.semantics.nodes.items) |n| {
+        if (n.role == .button and std.mem.eql(u8, n.label, "Breakpoint on line 1")) buttons += 1;
+        if (n.role == .group and std.mem.eql(u8, n.label, "Breakpoints")) group = true;
+    }
+    try testing.expectEqual(1, buttons);
+    try testing.expect(group);
+    // A click on the unlabelled bar is the margin's.
+    const y0 = v.lines[0].y + v.row_h / 2;
+    t_ui.click(&p.t.ui, r.x + cols.bar_x + 1, v.lines[1].y + 2);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 1, .on = .margin }}, p.last.clicks);
+    t_ui.click(&p.t.ui, r.x + cols.icon_x + cols.icon_w / 2, y0);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 0, .on = .{ .marker = 0 } }}, p.last.clicks);
+}
+
+test "two markers in one frame: Enter on the focused one and a click on another come in event order; across frames, one click each" {
+    var p: Pair = undefined;
+    try p.init("a\nb\nc");
+    defer p.deinit();
+    p.opts.markers = &.{
+        .{ .line = 0, .mark = .{ .icon = lucide.circle }, .label = "Breakpoint on line 1" },
+        .{ .line = 2, .mark = .{ .icon = lucide.circle }, .label = "Breakpoint on line 3" },
+    };
+    try p.frame();
+    const r = p.rect();
+    const cols = columns(&p.f, 3, p.opts);
+    const x = r.x + cols.icon_x + cols.icon_w / 2;
+    // Clicks across frames: one each.
+    t_ui.click(&p.t.ui, x, p.yOf(0) + 2);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 0, .on = .{ .marker = 0 } }}, p.last.clicks);
+    t_ui.click(&p.t.ui, x, p.yOf(2) + 2);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 2, .on = .{ .marker = 1 } }}, p.last.clicks);
+    // Marker 2 focused (by its click): Enter on it, then a click on
+    // marker 1.
+    t_ui.key(&p.t.ui, .enter);
+    t_ui.click(&p.t.ui, x, p.yOf(0) + 2);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{ .{ .line = 2, .on = .{ .marker = 1 } }, .{ .line = 0, .on = .{ .marker = 0 } } }, p.last.clicks);
+    // Now marker 1 focused: a click on marker 2, then Enter (on it: the
+    // press focused it).
+    t_ui.click(&p.t.ui, x, p.yOf(2) + 2);
+    t_ui.key(&p.t.ui, .space);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{ .{ .line = 2, .on = .{ .marker = 1 } }, .{ .line = 2, .on = .{ .marker = 1 } } }, p.last.clicks);
+    // Down moves focus to the other marker (one Tab stop, the arrows
+    // between them).
+    t_ui.key(&p.t.ui, .up);
+    try p.frame();
+    t_ui.key(&p.t.ui, .enter);
+    try p.frame();
+    try testing.expectEqualSlices(Click, &.{.{ .line = 0, .on = .{ .marker = 0 } }}, p.last.clicks);
+}
+
+test "the area scrolled in the frame the gutter is clicked: the click is the line that was under the pointer" {
+    var p: Pair = undefined;
+    try p.init("");
+    defer p.deinit();
+    for (0..40) |k| try p.text.print(testing.allocator, "line {d}\n", .{k});
+    try p.frame();
+    const r = p.rect();
+    const cols = columns(&p.f, p.shown.count, p.opts);
+    const y = p.yOf(2) + 2;
+    p.t.ui.addEvent(.{ .pointer_motion = .{ .x = area_box.x + 20, .y = area_box.y + 20 } });
+    p.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 15, .steps_y = 1, .source = .wheel } });
+    t_ui.click(&p.t.ui, r.x + cols.num_x + 2, y);
+    try p.frame();
+    try testing.expect(p.shown.scroll_y > 0);
+    try testing.expectEqualSlices(Click, &.{.{ .line = 2, .on = .number }}, p.last.clicks);
+    // Drawn where the area now has it.
+    try testing.expect(p.yOf(2) < y - 2);
+}
+
+test "out of memory anywhere in frames of an area with a gutter comes back as an error, leaking nothing" {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const sans = try Font.parse(@import("../font/bundled.zig").sans);
+            var faces = [_]Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+            ui.faces = &faces;
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(gpa);
+            try text.appendSlice(gpa, "one\nthe quick brown fox jumps over the lazy dog\nthree");
+            const markers = [_]Marker{
+                breakpoint,
+                .{ .line = 1, .mark = .{ .bar = .changed }, .label = "Changed" },
+                .{ .line = 2, .mark = .{ .bar = .deleted } },
+            };
+            for (0..3) |k| {
+                if (k == 1) t_ui.click(&ui, 20, 15);
+                if (k == 2) t_ui.key(&ui, .enter);
+                var f = try ui.begin(300, 200, 1);
+                const v = (try text_area.textArea(&f, here, area_box, gpa, &text, .{})).visible;
+                _ = try gutter(&f, gutter_here, .{ .x = 10, .y = 10, .w = 50, .h = 100 }, v, .{ .markers = &markers });
+                try f.end();
+            }
+        }
+    }.run, .{});
+}
+
+test "golden: numbers, a wrapped line, a breakpoint and change bars; dark, light and high contrast" {
+    const golden = @import("../render/golden.zig");
+    const Theme = @import("../core/theme.zig").Theme;
+    const names = .{ "gutter_dark", "gutter_light", "gutter_high_contrast_dark", "gutter_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        var p: Pair = undefined;
+        try p.init("fn main() void {\n    // a comment long enough to wrap onto the next row\n    run();\n}");
+        defer p.deinit();
+        p.t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        p.t.ui.high_contrast = k >= 2;
+        p.area.select = .{ .anchor = 60, .caret = 60 };
+        p.opts.markers = &.{
+            .{ .line = 2, .mark = .{ .icon = lucide.circle }, .label = "Breakpoint on line 3" },
+            .{ .line = 1, .mark = .{ .bar = .changed } },
+            .{ .line = 2, .mark = .{ .bar = .added }, .color = .hex(0x40a02b) },
+            .{ .line = 3, .mark = .{ .bar = .deleted } },
+        };
+        try p.frame();
+        p.f = try p.t.frame(300, 200, 1);
+        p.shown = (try text_area.textArea(&p.f, here, area_box, testing.allocator, &p.text, p.area)).visible;
+        _ = try gutter(&p.f, gutter_here, p.rect(), p.shown, p.opts);
+        const b = try p.t.render(&p.f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
+}

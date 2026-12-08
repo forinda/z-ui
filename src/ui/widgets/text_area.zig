@@ -42,6 +42,13 @@
 //! selection), then underlines, one per piece `hit.selection` gives
 //! (a span over a wrap or a change of direction has several).
 //!
+//! What shows (`Result.visible`): the logical lines (paragraphs) with a
+//! row in view, each with its index, bytes, first row's y and wrapped
+//! rows, worked out after the frame's input from the layout drawn, for
+//! a gutter (gutter.zig) built after the area in the same frame.
+//! `Options.select` makes a selection from the app (a gutter's line
+//! number clicked).
+//!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/textbox/ (a textbox,
 //! multiline).
 // ponytail: spans are visual only: AT-SPI's Text.GetAttributeRun
@@ -100,7 +107,15 @@ pub const Options = struct {
     /// for the call. Offsets are into `text` as passed: ones left stale
     /// by an edit are cut to the text, never a fault.
     spans: []const Span = &.{},
+    /// A selection to make this frame, before its input: `anchor` to
+    /// `caret` (bytes, moved back to a character's start), scrolled into
+    /// view. What a gutter's click on a line number asks for. Null keeps
+    /// the area's own.
+    select: ?Selection = null,
 };
+
+/// A selection from `anchor` to `caret` (bytes into the text).
+pub const Selection = struct { anchor: usize, caret: usize };
 
 /// Bytes `start..end` of the text drawn their own way: a syntax color,
 /// bold or italic, a search hit's background, a diagnostic's wavy
@@ -231,6 +246,47 @@ pub const Result = struct {
     changed: bool = false,
     /// Ctrl+Enter was pressed.
     submitted: bool = false,
+    /// The area's id, to give it focus (`Frame.focus`).
+    id: Id = .none,
+    /// The lines on screen once this frame's input is in (typed, scrolled),
+    /// as drawn: what a gutter lines up with.
+    visible: Visible = .{},
+};
+
+/// The text's lines on screen (`Result.visible`), top to bottom. A line
+/// is a logical line: the text split at `\n` (a paragraph), however many
+/// rows it wraps into. In the frame's arena.
+pub const Visible = struct {
+    /// The lines with a row in view, in order; a gutter numbers each.
+    /// Every line in view is here today; folding will leave some out, so
+    /// read `VisibleLine.index`, never count.
+    lines: []const VisibleLine = &.{},
+    /// How many lines the text has (the last line's number).
+    count: usize = 1,
+    /// The line holding the caret.
+    current: usize = 0,
+    /// One row's height (pixels).
+    row_h: f32 = 0,
+    /// A row's baseline, from its top (pixels): where its text sits.
+    baseline: f32 = 0,
+    /// How far the text is scrolled (pixels).
+    scroll_y: f64 = 0,
+    /// Where the text is drawn and clipped (pixels).
+    clip: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+};
+
+/// One logical line on screen.
+pub const VisibleLine = struct {
+    /// Which line, from 0.
+    index: usize,
+    /// Its bytes in the text, without the newline.
+    start: usize,
+    end: usize,
+    /// The top of its first row, in the window (pixels; above the clip
+    /// when scrolled part way out).
+    y: f32,
+    /// The rows it wraps into: at least 1. Its height is `rows * row_h`.
+    rows: usize,
 };
 
 const State = struct {
@@ -479,6 +535,11 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const inner = innerOf(f, rect);
 
     var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .opts = opts, .width = inner.w, .view_h = inner.h };
+    ed.result.id = id;
+    if (opts.select) |sel| {
+        ed.move(edit.boundary(text.items, sel.anchor), false);
+        ed.move(edit.boundary(text.items, sel.caret), true);
+    }
     // A middle click focused it this frame.
     var took_focus = false;
     if (f.faces.len > 0) for (f.events, 0..) |e, n| switch (e) {
@@ -792,7 +853,8 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const ox = inner.x;
     const oy = inner.y - @as(f32, @floatCast(st.scroll.y));
 
-    try f.add(.{ .push_clip = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - 2 * edge), .h = @max(0, rect.h - 2 * edge) } });
+    const clip: Rect = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - 2 * edge), .h = @max(0, rect.h - 2 * edge) };
+    try f.add(.{ .push_clip = clip });
     // No selection shows while an input method composes.
     const lo = if (pre.len == 0) @min(st.caret, st.anchor) else 0;
     const hi = if (pre.len == 0) @max(st.caret, st.anchor) else 0;
@@ -842,8 +904,43 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     }
     if (i.focused) try f.add(.{ .rect = .{ .rect = caret, .color = c.caret } });
     try f.add(.pop_clip);
+    ed.result.visible = try visibleOf(f.arena, l, oy, clip, .{ .at = st.caret, .n = pre.len }, cp.k);
+    ed.result.visible.scroll_y = st.scroll.y;
     try st.scroll.bars(f, scroll_id, bounds, f.theme.scrollbar());
     if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
+}
+
+/// The logical lines of `l` (drawn with its top at `oy`) with a row in
+/// `clip`, for `Result.visible`. Byte offsets are the text's: a preedit
+/// of `pre.n` bytes shown at `pre.at` taken out. `caret_row` is the
+/// caret's row.
+fn visibleOf(arena: std.mem.Allocator, l: Layout, oy: f32, clip: Rect, pre: struct { at: usize, n: usize }, caret_row: usize) error{OutOfMemory}!Visible {
+    var out: std.ArrayList(VisibleLine) = .empty;
+    var v: Visible = .{ .row_h = l.line_h, .baseline = l.baseline, .clip = clip, .count = 0 };
+    const real = struct {
+        fn of(x: usize, p: @TypeOf(pre)) usize {
+            return if (x <= p.at) x else if (x >= p.at + p.n) x - p.n else p.at;
+        }
+    }.of;
+    var first: usize = 0; // the row starting this line
+    for (l.lines, 0..) |ln, k| {
+        if (ln.soft) continue;
+        // Rows first..k are line `v.count`.
+        const top = oy + l.lines[first].y;
+        const bottom = oy + ln.y + l.line_h;
+        if (caret_row >= first and caret_row <= k) v.current = v.count;
+        if (bottom >= clip.y and top <= clip.y + clip.h) try out.append(arena, .{
+            .index = v.count,
+            .start = real(l.lines[first].start, pre),
+            .end = real(ln.end, pre),
+            .y = top,
+            .rows = k + 1 - first,
+        });
+        v.count += 1;
+        first = k + 1;
+    }
+    v.lines = out.items;
+    return v;
 }
 
 /// What of `fl` shows on line `ln` (its text `line_text`): a span on
@@ -1671,4 +1768,95 @@ test "golden: syntax spans across a wrap and a right-to-left string, wavy underl
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);
     }
+}
+
+test "visible lines: each logical line once, its first row's y and its wrapped rows, below the one before" {
+    var a: Area = undefined;
+    try a.init("one\nthe quick brown fox jumps over the lazy dog and keeps running\nthree");
+    defer a.deinit();
+    const v = a.last.visible;
+    const l = try a.lines();
+    const inner = innerOf(&a.f, box);
+    try testing.expectEqual(3, v.count);
+    try testing.expectEqual(3, v.lines.len);
+    try testing.expectEqual(l.line_h, v.row_h);
+    try testing.expectEqual(l.baseline, v.baseline);
+    try testing.expectEqual(0, v.lines[0].index);
+    try testing.expectEqual(1, v.lines[0].rows);
+    try testing.expectEqual(inner.y, v.lines[0].y);
+    const wrapped = v.lines[1];
+    try testing.expectEqual(1, wrapped.index);
+    try testing.expect(wrapped.rows > 1);
+    try testing.expectEqual(inner.y + l.line_h, wrapped.y);
+    try testing.expectEqualStrings("three", a.text.items[v.lines[2].start..v.lines[2].end]);
+    try testing.expectEqual(inner.y + l.line_h * @as(f32, @floatFromInt(1 + wrapped.rows)), v.lines[2].y);
+    try testing.expectEqual(0, v.current);
+    try testing.expectEqual(a.f.id(here, 0), a.last.id);
+}
+
+test "visible lines follow a scroll and a newline typed in the same frame, as drawn" {
+    var a: Area = undefined;
+    try a.init("");
+    defer a.deinit();
+    for (0..30) |k| try a.text.print(testing.allocator, "line {d}\n", .{k});
+    try a.frame();
+    a.place(102); // the start of line 14
+    const view = innerOf(&a.f, box);
+    a.t.ui.addEvent(.{ .pointer_motion = .{ .x = view.x + 5, .y = view.y + 5 } });
+    a.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 45, .steps_y = 3, .source = .wheel } });
+    t_ui.key(&a.t.ui, .enter);
+    try a.frame();
+    const v = a.last.visible;
+    try testing.expectEqual(32, v.count);
+    try testing.expectEqual(a.st().scroll.y, v.scroll_y);
+    try testing.expect(v.scroll_y > 0);
+    try testing.expect(v.lines[0].index > 0);
+    // Each line with text has its glyphs on its baseline: the report is
+    // what was drawn.
+    for (v.lines) |ln| {
+        if (ln.start == ln.end) continue;
+        var found = false;
+        for (a.f.list.commands.items) |c| if (c == .glyph and c.glyph.y == ln.y + v.baseline) {
+            found = true;
+        };
+        try testing.expect(found);
+        try testing.expectEqualStrings("line ", a.text.items[ln.start..][0..5]);
+    }
+    // Only lines with a row in the clip.
+    for (v.lines) |ln| try testing.expect(ln.y + v.row_h >= v.clip.y and ln.y <= v.clip.y + v.clip.h);
+}
+
+test "an empty text is one visible line; a preedit doesn't move the byte offsets of the lines after it" {
+    var a: Area = undefined;
+    try a.init("");
+    defer a.deinit();
+    try testing.expectEqual(1, a.last.visible.lines.len);
+    try testing.expectEqual(1, a.last.visible.count);
+    try testing.expectEqual(1, a.last.visible.lines[0].rows);
+    try a.typed("ab\ncd");
+    a.place(1);
+    a.t.ui.addEvent(.{ .preedit = .init("xyz", null) });
+    try a.frame();
+    const v = a.last.visible;
+    try testing.expectEqual(2, v.count);
+    try testing.expectEqualStrings("cd", a.text.items[v.lines[1].start..v.lines[1].end]);
+    try testing.expectEqual(2, v.lines[0].end);
+}
+
+test "Options.select selects a range before the frame's input and scrolls it into view" {
+    var a: Area = undefined;
+    try a.init("");
+    defer a.deinit();
+    for (0..30) |k| try a.text.print(testing.allocator, "line {d}\n", .{k});
+    a.opts.select = .{ .anchor = 140, .caret = 148 };
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqual(140, a.st().anchor);
+    try testing.expectEqual(148, a.caret());
+    try testing.expect(a.st().scroll.y > 0);
+    try testing.expect(a.last.visible.current > 15);
+    // Past the end: cut to the text.
+    a.opts.select = .{ .anchor = 9999, .caret = 0 };
+    try a.frame();
+    try testing.expectEqual(a.text.items.len, a.st().anchor);
 }
