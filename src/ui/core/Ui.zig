@@ -313,8 +313,12 @@ pub const Frame = struct {
     theme: *const Theme = &Theme.dark,
     /// The theme `theme` was made from: the same but before high
     /// contrast. What a style is laid over (`pushStyle`); null when it
-    /// is `theme` itself.
+    /// is `theme` itself. Used only while `theme` is still
+    /// `theme_made`: an app that sets `theme` itself has its theme
+    /// styled, not the one it replaced.
     theme_source: ?*const Theme = null,
+    /// The `theme` that `theme_source` made.
+    theme_made: ?*const Theme = null,
     /// Whether themes pushed in this frame (`pushTheme`, `pushStyle`)
     /// are made high contrast, as `theme` is (`Ui.high_contrast`).
     high_contrast: bool = false,
@@ -323,7 +327,7 @@ pub const Frame = struct {
     accent: ?Color = null,
     /// The themes `pushTheme` and `pushStyle` replaced, innermost last,
     /// each with its source: `popTheme` puts the last back.
-    themes: std.ArrayList([2]?*const Theme) = .empty,
+    themes: std.ArrayList([3]?*const Theme) = .empty,
     /// Contrast findings warned of already, kept across frames (`Ui`'s);
     /// null in frames built by hand, which don't warn.
     contrast_warned: ?*theme_.Warned = null,
@@ -818,8 +822,9 @@ pub const Frame = struct {
     /// the desktop's. Warned of as `pushTheme`. An empty style changes
     /// nothing (and costs nothing).
     pub fn pushStyle(f: *Frame, s: Style) error{OutOfMemory}!void {
-        if (s.isEmpty()) return f.themes.append(f.arena, .{ f.theme, f.theme_source });
-        try f.enterTheme((f.theme_source orelse f.theme).styled(s));
+        if (s.isEmpty()) return f.themes.append(f.arena, .{ f.theme, f.theme_source, f.theme_made });
+        const base = if (f.theme_source) |src| (if (f.theme == f.theme_made) src else f.theme) else f.theme;
+        try f.enterTheme(base.styled(s));
     }
 
     /// Makes `source` (and its `highContrast` in high contrast) the
@@ -831,10 +836,11 @@ pub const Frame = struct {
         const made = try f.arena.alloc(Theme, if (f.high_contrast) 2 else 1);
         made[0] = source;
         if (f.high_contrast) made[1] = source.highContrast();
-        try f.themes.append(f.arena, .{ f.theme, f.theme_source });
+        try f.themes.append(f.arena, .{ f.theme, f.theme_source, f.theme_made });
         const enclosing = f.theme;
         f.theme = &made[made.len - 1];
         f.theme_source = &made[0];
+        f.theme_made = f.theme;
         if (builtin.mode == .debug) if (f.contrast_warned) |w| {
             _ = w.check(f.theme, enclosing);
         };
@@ -845,6 +851,7 @@ pub const Frame = struct {
         const was = f.themes.pop() orelse unreachable; // a popTheme without pushTheme
         f.theme = was[0].?;
         f.theme_source = was[1];
+        f.theme_made = was[2];
     }
 
     /// Makes `parent` the scope of the IDs created until `popId`, so the
@@ -1842,6 +1849,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .scale_before = scale_before,
         .theme = ui.frameTheme(),
         .theme_source = &ui.theme,
+        .theme_made = ui.frameTheme(),
         .high_contrast = ui.high_contrast orelse (ui.system.contrast == .high),
         .accent = if (ui.follow_system) ui.system.accent else null,
         .contrast_warned = &ui.contrast_warned,
@@ -3103,6 +3111,22 @@ test "#416: a style is laid over the theme in effect, a scoped one too; an empty
     try f.pushStyle(.{ .colors = .{ .control = .hex(0xdce0e8) }, .padding = 4 });
     try testing.expectEqual(Theme.light.styled(.{ .colors = .{ .control = .hex(0xdce0e8) }, .padding = 4 }), f.theme.*);
     f.popTheme();
+    f.popTheme();
+    try f.end();
+}
+
+test "#416: a style over a theme the app set as f.theme is laid over that theme, not Ui.theme" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.theme = .light;
+    var f = try ui.begin(10, 10, 1);
+    f.theme = &Theme.dark; // as the widgets example's switch does
+    try f.pushStyle(.{ .padding = 4 });
+    try testing.expectEqual(Theme.dark.styled(.{ .padding = 4 }), f.theme.*);
+    f.popTheme();
+    try testing.expectEqual(&Theme.dark, f.theme);
+    try f.pushStyle(.{ .radius = 2 }); // and again after a pop
+    try testing.expectEqual(Theme.dark.styled(.{ .radius = 2 }), f.theme.*);
     f.popTheme();
     try f.end();
 }
