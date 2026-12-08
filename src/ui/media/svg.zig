@@ -111,6 +111,10 @@ pub const Document = struct {
     view_box: Box,
     /// How the viewBox fits a rectangle (preserveAspectRatio).
     fit: Fit,
+    /// Whether a group past the budget or depth was left out: its
+    /// opacity folded into each shape (overlaps show through), its clip
+    /// path dropped.
+    folded: bool = false,
 
     /// Frees the document.
     pub fn deinit(d: *Document) void {
@@ -231,6 +235,7 @@ pub fn parse(gpa: Allocator, bytes: []const u8, opts: Options) Error!Document {
         .height = height,
         .view_box = vb,
         .fit = if (root.attr("preserveAspectRatio")) |s| fitOf(s) else .{},
+        .folded = w.folded,
     };
 }
 
@@ -432,6 +437,8 @@ const Walker = struct {
     /// Groups open now, and made in all.
     groups: usize = 0,
     groups_made: usize = 0,
+    /// A group wanted but not made (`Document.folded`).
+    folded: bool = false,
     /// Gradient elements' stops, read once each.
     stops: std.AutoHashMapUnmanaged(u32, []const path.Stop) = .empty,
     /// The elements `use` is drawing, innermost last.
@@ -670,7 +677,10 @@ const Walker = struct {
             try w.items.append(w.a, .{ .group = .{ .box = undefined, .clip = clip, .opacity = unit(own.opacity) } });
             w.groups += 1;
             w.groups_made += 1;
-        } else inner *= own.opacity;
+        } else {
+            inner *= own.opacity;
+            if (wanted) w.folded = true;
+        }
         switch (kind) {
             .svg, .g, .a => for (n.kids) |k| try w.element(k, &st, t, inner, false),
             .@"switch" => for (n.kids) |k| {

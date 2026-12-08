@@ -171,6 +171,7 @@ pub fn fromSvg(gpa: Allocator, bytes: []const u8, opts: LoadOptions) LoadError!L
     defer dark.deinit();
     var light = try parseSvg(gpa, bytes, .hex(0xffffff), opts);
     defer light.deinit();
+    if (dark.folded) return refuse(opts, "group opacity and clip paths aren't supported", error.Unsupported);
     for (dark.items) |it| switch (it) {
         .shape => |sh| if (sh.paint != .solid) return refuse(opts, "gradients aren't supported", error.Unsupported),
         else => return refuse(opts, "group opacity and clip paths aren't supported", error.Unsupported),
@@ -457,6 +458,16 @@ test "clip paths are refused before media.svg can drop them" {
     // No groups allowed: the clip would be dropped.
     try testing.expectError(error.Unsupported, fromSvg(testing.allocator, "<svg><clipPath id='c'><rect width='.5' height='.5'/></clipPath><rect width='1' height='1' style='clip-path:url(#c)'/></svg>", .{ .svg = .{ .max_groups = 0 } }));
     var l = try fromSvg(testing.allocator, "<svg><rect width='1' height='1' clip-path='none'/></svg>", .{});
+    l.deinit();
+}
+
+test "group opacity past the group budget is refused, not folded into each shape" {
+    var why: []const u8 = "";
+    // Folded, the overlap would be drawn half opaque twice.
+    try testing.expectError(error.Unsupported, fromSvg(testing.allocator, "<svg><g opacity='.5'><rect width='2' height='2'/><rect x='1' width='2' height='2'/></g></svg>", .{ .why = &why, .svg = .{ .max_groups = 0 } }));
+    try testing.expectEqualStrings("group opacity and clip paths aren't supported", why);
+    // One shape painted once takes its opacity in its paint: fine.
+    var l = try fromSvg(testing.allocator, "<svg><rect width='1' height='1' opacity='.5'/></svg>", .{ .svg = .{ .max_groups = 0 } });
     l.deinit();
 }
 
