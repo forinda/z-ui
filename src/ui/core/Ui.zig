@@ -85,6 +85,7 @@ const stats_ = @import("stats.zig");
 pub const Theme = @import("theme.zig").Theme;
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
+const animation = @import("animate.zig");
 const routing = @import("input.zig");
 const drag = @import("drag.zig");
 const log = std.log.scoped(.core);
@@ -156,6 +157,11 @@ follow_system: bool = true,
 /// motion, caret blink, double-click time), from `connectDesktop`, kept
 /// current by `run`; all null without one. `Frame.system`.
 system: System = .{},
+/// Whether to cut motion out (`Frame.animate` snaps to its target): true
+/// or false is the app's choice (a setting of its own); null, the
+/// default, follows the desktop (`system.reduceMotion()`).
+/// `Frame.reduceMotion`.
+reduced_motion: ?bool = null,
 /// The session bus connection the desktop portals are reached over, when
 /// `connectDesktop` made one; `run` polls it. Linux only.
 desktop: ?Desktop = null,
@@ -181,6 +187,15 @@ clock_ms: i64 = 0,
 /// Who draws the window's title bar when the system doesn't (GNOME):
 /// zui or the app (`TitleBar`).
 title_bar: TitleBar = .auto,
+/// Whether the app answers a close ("save changes?"): the frame hears
+/// `Frame.close_requested` and the window stays open until the app calls
+/// `Frame.closeWindow`, now or in a later frame. Off, a close ends `run`
+/// after one last frame (built, not shown), so an app that doesn't look
+/// can't keep its window open by mistake.
+confirm_close: bool = false,
+/// The events taken this turn of `run` hold a close the user asked for
+/// (`Frame.close_requested`).
+close_asked: bool = false,
 
 /// Who draws the title bar when the system leaves it to the app
 /// (`Ui.title_bar`). `run` asks the system for its own decorations
@@ -207,6 +222,9 @@ pub const WindowFrame = struct {
     decorations: platform_frame.Decorations = .server,
     state: platform_frame.State = .{},
     capabilities: platform_frame.Capabilities = .{},
+    /// The size limits the app set on the window (`setLimits`): zui's
+    /// resize borders leave out the sides that can't change.
+    limits: platform_frame.Limits = .{},
 };
 
 /// Glyph cache memory budget.
@@ -256,6 +274,9 @@ pub const Frame = struct {
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
     system: *const System = &.{},
+    /// The app's choice about motion (`Ui.reduced_motion`): null follows
+    /// `system`. Read it through `reduceMotion`.
+    reduced_motion: ?bool = null,
     /// Set by the app: the window's title; null keeps it. Sent to the
     /// window only when it changes.
     title: ?[]const u8 = null,
@@ -278,6 +299,14 @@ pub const Frame = struct {
     /// Set by a title bar or border (widgets/window.zig): what to ask
     /// the window for, sent once the frame is built.
     window_request: ?platform_frame.Request = null,
+    /// The user asked to close the window since the last frame: the
+    /// compositor (Alt+F4, its title bar) or zui's close button. With
+    /// `Ui.confirm_close` the window stays until `closeWindow`; without,
+    /// this is the last frame. A close asked again (while a "save
+    /// changes?" dialog shows) comes again the same way.
+    close_requested: bool = false,
+    /// Set by `closeWindow`: `run` returns once this frame is built.
+    close_window: bool = false,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
     /// Opens (`openUri`, `openFile`, `openDirectory`) the portal answered
@@ -452,6 +481,13 @@ pub const Frame = struct {
     // Inhibit (wlroots' doesn't) won't hold idle off. Wayland's
     // idle-inhibit-unstable-v1 on the window's surface would, while the
     // window shows.
+    /// Closes the window: `run` returns after this frame, which isn't
+    /// shown. The answer to `close_requested`, or a Quit of the app's own.
+    /// (The window itself is torn down by its owner, `Window.close`.)
+    pub fn closeWindow(f: *Frame) void {
+        f.close_window = true;
+    }
+
     pub fn keepAwake(f: *Frame, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
         if (f.awake_reason.len == 0) f.awake_reason = try f.arena.dupe(u8, reason);
         f.keep_awake = f.keep_awake.with(what);
@@ -724,6 +760,34 @@ pub const Frame = struct {
     pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {
         return f.store.?.get(T, widget);
     }
+
+    /// Whether motion is cut out this frame: the app's choice
+    /// (`Ui.reduced_motion`) when it made one, else the desktop's
+    /// (`System.reduceMotion`: reduced motion, or animations off).
+    pub fn reduceMotion(f: *const Frame) bool {
+        return f.reduced_motion orelse f.system.reduceMotion();
+    }
+
+    /// The value of the animation `key` (an id of its own: not one a
+    /// widget keeps other state under) at this frame's time, on its way
+    /// to `target` along `curve`. The first frame it's asked for gives
+    /// `target`; a new target starts from where it is. While it moves,
+    /// another frame is asked for (`redraw`), so the motion is paced by
+    /// the screen; once there, none: an idle window stays idle. Asked
+    /// for every frame, like `state`. Under reduced motion
+    /// (`reduceMotion`) it's `target` at once, a move under way too.
+    pub fn animate(f: *Frame, key: Id, target: f32, curve: animation.Curve) Store.Error!f32 {
+        const s = try f.state(animation.State, key);
+        // Reduced motion: there at once, a move under way included, and
+        // no frame asked for.
+        if (f.reduceMotion()) {
+            s.* = .{ .started = true, .from = target, .target = target };
+            return target;
+        }
+        const out = animation.update(s, target, curve, f.time_ms);
+        if (out.moving) f.redraw = true;
+        return out.value;
+    }
 };
 
 /// What the debug server's `stats` answers (`Ui.stats`): frames shown
@@ -791,6 +855,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         break;
     };
     f.value_request = if (ui.hold_events) null else ui.value_request;
+    f.close_requested = ui.close_asked and !ui.hold_events;
     try build(ctx, &f);
     if (!ui.hold_events) ui.value_request = null;
     // Held while frames ask (`keepAwake`), let go when one doesn't.
@@ -952,7 +1017,8 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
     try software.renderArea(ui.gpa, f.list.commands.items, target, area, &ui.rasterizer.?, &ui.glyphs);
 }
 
-/// Runs the frame loop on `window` until the user closes it, calling
+/// Runs the frame loop on `window` until the user closes it (or, with
+/// `confirm_close`, until the app agrees: `Frame.closeWindow`), calling
 /// `build(ctx, *Frame)` whenever a new frame is needed. `io` times each
 /// frame for the `core` debug log.
 ///
@@ -1025,14 +1091,20 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             window_frame = windowFrameOf(window);
             dirty = true;
         }
-        if (closing) {
-            // The app sees `close` in one last frame, built but not shown
-            // (the window may be hidden and never get a frame callback).
-            // ponytail: the app can't keep the window open yet ("save
-            // changes?"); add a way to veto when swala needs it.
+        // A headless window's time ran out: no more input will come, so
+        // its close is final, not one the app is asked about.
+        const ended = closing and @hasField(@TypeOf(window.*), "ended") and window.ended;
+        ui.close_asked = closing and !ended;
+        if (closing and (!ui.confirm_close or ended or !window.canDraw())) {
+            // The app sees `close` in a frame built but not shown (the
+            // window may be hidden and never get a frame callback). Asked
+            // to confirm, it answers here; whatever it shows (a dialog)
+            // is drawn once the window can draw (`dirty` stays).
+            // ponytail: no force close when the app never answers; the
+            // compositor's (GNOME's "not responding") is the way out.
             const size = window.reported_size;
-            _ = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
-            return;
+            const f = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+            if (f.close_window or !ui.confirm_close or ended) return;
         }
         if (dirty and window.canDraw()) {
             const hits = ui.glyphs.hits;
@@ -1042,6 +1114,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const px = try window.frame();
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
+            var quit = f.close_window;
             if (actsOn(f.events) or f.value_request != null) {
                 // Input may change what was drawn before the widget that
                 // took it (a theme switch, a dialog's own Close): build
@@ -1054,7 +1127,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 defer ui.hold_events = false;
                 f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
                 if (f.window_request == null) f.window_request = asked;
+                quit = quit or f.close_window;
             }
+            if (quit) return;
             if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
             // Another launch handed over: the window may come to the
             // front with the launcher's token.
@@ -1117,6 +1192,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // shows its own once it can draw (`dirty` stays).
             const size = window.reported_size;
             var f = try ui.buildFrame(window, focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+            if (f.close_window) return;
             // It took the frame's input: a close or maximize clicked in it
             // is asked for here, or never.
             if (f.window_request) |r| if (@hasDecl(@TypeOf(window.*), "request")) try window.request(r);
@@ -1285,7 +1361,8 @@ fn clockMs(io: std.Io, window: anytype) i64 {
 fn windowFrameOf(window: anytype) WindowFrame {
     const W = @TypeOf(window.*);
     if (!@hasField(W, "decorations")) return .{};
-    return .{ .decorations = window.decorations, .state = window.state, .capabilities = window.capabilities };
+    const limits: platform_frame.Limits = if (@hasField(W, "limits")) window.limits else .{};
+    return .{ .decorations = window.decorations, .state = window.state, .capabilities = window.capabilities, .limits = limits };
 }
 
 /// What the accessibility bridge answers from: the last frame's tree and
@@ -1427,6 +1504,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .scale_before = scale_before,
         .theme = &ui.theme,
         .system = &ui.system,
+        .reduced_motion = ui.reduced_motion,
         .store = &ui.store,
         .input = &ui.input,
         .drags = &ui.drags,
@@ -2661,6 +2739,22 @@ test "an app with its own title bar keeps the decorations and the whole window" 
     try testing.expectEqualSlices(platform_frame.Request, &.{.{ .resize = .{ .left = true } }}, w.requests());
 }
 
+test "the app's initial size and limits: the first frame has them" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    try w.setLimits(.{ .min_width = 500, .max_width = 500 });
+    try w.setSize(640, 480);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqual(DrawList.Rect{ .x = 0, .y = 0, .w = 500, .h = 480 }, app.content);
+    try testing.expectEqual(platform_frame.Limits{ .min_width = 500, .max_width = 500 }, app.window.limits);
+}
+
 test "zui's close button closes the window: the app sees close and run returns" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 400, 300, 1);
@@ -2878,4 +2972,205 @@ test "single instance without a session bus: an instance of its own, no activati
     try testing.expectEqual(.first, try ui.singleInstance(&env, "org.example.App", &.{"a.txt"}));
     const f = try ui.begin(8, 4, 1);
     try testing.expectEqual(0, f.activations.len);
+}
+
+/// An app that asks before closing: the first close it hears it refuses
+/// (a "save changes?" dialog would show), the next it takes.
+const CloseAsker = struct {
+    asked: u32 = 0,
+    frames: u32 = 0,
+    fn build(app: *@This(), f: *Frame) !void {
+        app.frames += 1;
+        if (f.close_requested) {
+            app.asked += 1;
+            if (app.asked == 2) f.closeWindow();
+        }
+        // The "save changes?" dialog, once asked: a white window.
+        const shade = if (app.asked > 0) Color.hex(0xffffff) else Color.hex(0x000000);
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
+    }
+};
+
+test "confirm_close: a close is asked, the window stays; asked again and answered, run returns" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.confirm_close = true;
+    var app: CloseAsker = .{};
+    w.advance(1000);
+    w.inject(.close);
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    // Refused: the loop ran to the end of the time given, which isn't a
+    // close the app is asked about.
+    try testing.expectEqual(1, app.asked);
+    try testing.expectEqual(1000, w.clock);
+    try testing.expectEqual(0xffffffff, w.bitmap().get(1, 1)); // the dialog shown
+    w.advance(1000);
+    w.inject(.close); // a second close arrives as the first did
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    try testing.expectEqual(2, app.asked);
+    try testing.expect(w.clock < 2000); // returned at the app's word
+}
+
+test "without confirm_close a close ends run, as before" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: CloseAsker = .{};
+    w.advance(1000);
+    w.inject(.close);
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    try testing.expectEqual(1, app.asked); // heard in the last frame
+    try testing.expect(w.clock < 1000);
+}
+
+test "closeWindow ends run without a close asked (a Quit menu item)" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const Quit = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            f.closeWindow();
+        }
+    };
+    var app: Quit = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Quit.build);
+    try testing.expect(w.clock < 1000);
+}
+
+test "confirm_close: zui's close button asks the app the same way" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    w.offers_decorations = false; // GNOME
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    ui.confirm_close = true;
+    var app: CloseAsker = .{};
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    const close = nodeLabeled(&ui, "Close").?;
+    const x = close.x + close.w / 2;
+    const y = close.y + close.h / 2;
+    w.advance(1000);
+    w.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
+    try ui.run(std.testing.io, &w, &app, CloseAsker.build);
+    try testing.expectEqual(1, app.asked);
+    try testing.expectEqual(1000, w.clock); // still open at the end
+    try testing.expectEqualSlices(platform_frame.Request, &.{.close}, w.requests());
+}
+
+test "animate: a frame is asked for while a value moves, none once it's there" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 0, .linear(100)));
+    try testing.expect(!f.redraw); // the first frame snaps
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 10, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.clock_ms = 50;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectApproxEqAbs(5, try f.animate(key, 10, .linear(100)), 1e-4);
+    try testing.expect(f.redraw);
+    ui.clock_ms = 100;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+}
+
+test "animate under run: frames come while it moves, then the window idles" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        frames: usize = 0,
+        last: f32 = -1,
+        last_ms: i64 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            // Moves to 100 from the second frame on, over 200 ms.
+            const v = try f.animate(f.id(@src(), 0), if (app.frames > 1) 100 else 0, .eased(200, .ease_in_out));
+            if (v != app.last) app.last_ms = f.time_ms;
+            app.last = v;
+            if (app.frames == 1) f.redraw_in = 10;
+            // Something visible, so each frame is shown and paced.
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = v / 25, .h = 4 }, .color = .hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    w.advance(10_000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(100, app.last);
+    // Frames paced by the window (16 ms) while it moved, ~13 of them;
+    // then nothing until the window's time ran out (the closing frame).
+    try testing.expect(app.frames > 10 and app.frames < 20);
+    try testing.expect(app.last_ms >= 210 and app.last_ms <= 240);
+}
+
+test "reduced motion, the app's choice: animate gives the target at once and asks no frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 0, .linear(100)));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+    try testing.expect(f.reduceMotion());
+}
+
+test "reduced motion, the desktop's: a move under way snaps on the next frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    _ = try f.animate(key, 0, .linear(100));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 10, .linear(100)));
+    try testing.expect(f.redraw); // moving
+    // The user turns animations off halfway (as `run` writes it from the
+    // portal's SettingChanged).
+    ui.clock_ms = 50;
+    ui.system.animations = false;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+    // And stays there when motion comes back: nothing left to play.
+    ui.system.animations = null;
+    ui.clock_ms = 60;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+}
+
+test "reduced motion: the app's false beats the desktop's true" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.system.reduced_motion = true;
+    ui.reduced_motion = false;
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expect(!f.reduceMotion());
+    _ = try f.animate(key, 0, .linear(100));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 10, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.reduced_motion = null; // follow the desktop again
+    f = try ui.begin(10, 10, 1);
+    try testing.expect(f.reduceMotion());
 }
