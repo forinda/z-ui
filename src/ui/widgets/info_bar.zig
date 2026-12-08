@@ -175,7 +175,7 @@ const reveal_curve: animate.Curve = .eased(250, .ease_out_cubic);
 /// `message` is borrowed for the call.
 pub fn infoBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, message: []const u8, revealed: *bool, opts: Options) !Result {
     const id = f.id(src, opts.key);
-    const t = try progress(f, id, revealed.*);
+    const t = try reveal(f, id, revealed.*);
     const g = try geometry(f, opts);
     const msg = try rich_label.content(f, message, opts.spans, .{});
     const full = g.fullHeight(msg, rect.w);
@@ -235,7 +235,7 @@ pub fn infoBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     if (closed) {
         revealed.* = false;
         // The slide out starts now, not next frame.
-        _ = try progress(f, id, false);
+        _ = try reveal(f, id, false);
     }
 
     const c = f.theme.colors;
@@ -287,7 +287,7 @@ pub fn content(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, message: 
     m.* = .{
         .g = try geometry(f, opts),
         .msg = try rich_label.content(f, message, opts.spans, .{}),
-        .t = try progress(f, f.id(src, opts.key), revealed),
+        .t = try reveal(f, f.id(src, opts.key), revealed),
     };
     return .{ .ctx = m, .max_width = m.g.fixed + m.msg.max_width, .min_width = m.g.fixed + m.msg.min_width, .height = Measured.height };
 }
@@ -350,9 +350,11 @@ fn geometry(f: *Ui.Frame, opts: Options) error{OutOfMemory}!Geometry {
 const icon_size = 16;
 const icon_weight = 1.5;
 
-/// 0..1: how far bar `id` shows, sliding toward `revealed`. The first
-/// frame it's asked for starts hidden, so a bar built revealed slides in.
-fn progress(f: *Ui.Frame, id: Id, revealed: bool) error{OutOfMemory}!f32 {
+/// 0..1: how far bar `id` shows, sliding toward `revealed` as
+/// GtkRevealer's slide-down (250 ms, ease-out-cubic; at once under
+/// reduced motion). The first frame it's asked for starts hidden, so a
+/// bar built revealed slides in. The find bar slides the same way.
+pub fn reveal(f: *Ui.Frame, id: Id, revealed: bool) error{OutOfMemory}!f32 {
     return f.animateFrom(.of(id, @src(), 0), 0, if (revealed) 1 else 0, reveal_curve) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StateTypeMismatch => unreachable, // a key of its own

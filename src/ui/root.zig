@@ -372,6 +372,7 @@ test {
     _ = @import("widgets/progress.zig");
     _ = @import("widgets/rich_label.zig");
     _ = @import("widgets/info_bar.zig");
+    _ = @import("widgets/find_bar.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
     _ = @import("widgets/combobox.zig");
