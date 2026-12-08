@@ -17,6 +17,7 @@ const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const measure = @import("../text/measure.zig");
 const common = @import("common.zig");
+const animate = @import("../core/animate.zig");
 const label = @import("label.zig");
 const button = @import("button.zig");
 
@@ -100,6 +101,10 @@ fn cut(s: []const u8, max: usize) []const u8 {
     return s[0..n];
 }
 
+/// How a toast fades in: libadwaita's toasts' 300 ms of ease-out-cubic
+/// (`SHOW_DURATION` in adw-toast-overlay.c).
+const show_curve: animate.Curve = .eased(300, .ease_out_cubic);
+
 /// Draws `list`'s toasts over the window's bottom right corner, in a
 /// popup layer; call it once a frame, after the rest of the window.
 /// Takes down the ones whose time is up and, on Escape, the newest.
@@ -153,9 +158,17 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
         const act_w = @min(act_full, @max(0, (most_w - gap) / 2 - gap));
         const w = @min(most_w, text_w + 2 * pad + (if (act_w > 0) act_w + gap else 0));
         const box: Rect = .{ .x = area.x + area.w - margin - w, .y = bottom - h - below * (h + gap), .w = w, .h = h };
-        // Nothing beneath takes a press on it.
-        _ = try f.interact(f.id(@src(), e.id), box, .{ .block = true });
-        try f.add(.{ .shadow = .{ .rect = box, .color = .hexa(0x00000060), .blur = 12 * s, .radius = .all(radius) } });
+        // Nothing beneath takes a press on it, from its first frame.
+        const toast_id = f.id(@src(), e.id);
+        _ = try f.interact(toast_id, box, .{ .block = true });
+        // Each fades in as it comes, shadow and all.
+        const blur = 12 * s;
+        const shown = f.animateFrom(.of(toast_id, @src(), 0), 0, 1, show_curve) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StateTypeMismatch => unreachable, // a key of its own
+        };
+        const fading = try common.beginFade(f, common.grow(box, 1.5 * blur + 1), shown);
+        try f.add(.{ .shadow = .{ .rect = box, .color = .hexa(0x00000060), .blur = blur, .radius = .all(radius) } });
         try f.add(.{ .rect = .{ .rect = box, .color = c.surface, .radius = .all(radius) } });
         try f.add(.{ .border = .{ .rect = box, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
         try f.describe(.{ .role = .status, .label = e.text(), .bounds = box });
@@ -165,6 +178,7 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
             const b: Rect = .{ .x = box.x + box.w - gap - act_w, .y = box.y + gap, .w = act_w, .h = ctl_h };
             if (try button.button(f, @src(), b, e.action(), .{ .key = e.id })) acted = e.id;
         }
+        try common.endFade(f, fading);
     }
     try f.popLayer();
     f.popId();
@@ -225,6 +239,32 @@ test "toasts show in the bottom right corner, the newest lowest; each goes after
     try testing.expectEqual(0, statuses(&f, &r));
     try testing.expectEqual(null, f.redraw_in);
     try testing.expectEqual(0, list.len);
+}
+
+test "#413: each toast fades in on its own when it comes, over libadwaita's 300 ms, then they idle" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var list: Toasts = .{};
+    _ = list.show("Saved", .{ .ms = 5000 });
+    var f, _ = try tray(&t, &list, 0);
+    try testing.expectEqual(0, t_ui.first(&f, .push_group).?.opacity);
+    try testing.expect(f.redraw);
+    f, _ = try tray(&t, &list, 150);
+    const half = animate.Bezier.ease_out_cubic.at(0.5);
+    try testing.expectEqual(@as(u8, @intFromFloat(@round(255 * half))), t_ui.first(&f, .push_group).?.opacity);
+    f, _ = try tray(&t, &list, 300);
+    try testing.expectEqual(null, t_ui.first(&f, .push_group));
+    try testing.expect(!f.redraw);
+    _ = list.show("Copied", .{ .ms = 5000 });
+    f, _ = try tray(&t, &list, 400);
+    // The first stays as it is; only the new one is faded.
+    var groups: usize = 0;
+    for (f.list.commands.items) |c| if (c == .push_group) {
+        groups += 1;
+        try testing.expectEqual(0, c.push_group.opacity);
+    };
+    try testing.expectEqual(1, groups);
 }
 
 test "Escape dismisses the newest" {

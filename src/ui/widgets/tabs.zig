@@ -87,8 +87,12 @@ pub fn tabs(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, 
         if (hovered and !chosen) try f.add(.{ .rect = .{ .rect = r, .color = c.control } });
         try label.draw(f, r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
         if (chosen) {
+            // The underline slides from the tab chosen before: its place
+            // in tabs glides (`common.glide`), so a strip that moves or
+            // resizes takes it along at once.
             const h = @max(2, @round(2 * f.scale));
-            try f.add(.{ .rect = .{ .rect = .{ .x = r.x, .y = r.y + r.h - h, .w = r.w, .h = h }, .color = c.accent } });
+            const u = between(rects, try common.glide(f, .of(id, @src(), 0), @floatFromInt(k)));
+            try f.add(.{ .rect = .{ .rect = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
             if (i.focused) {
                 const in = @round(3 * f.scale);
                 try common.focusRing(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * f.scale);
@@ -97,6 +101,19 @@ pub fn tabs(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, 
     }
     try f.add(.pop_clip);
     return selected.* != old and labels.len > 0;
+}
+
+/// The rect at place `p` among `rects` (`rects[1]` at 1, half way from
+/// it to `rects[2]` at 1.5), clamped to the ends.
+fn between(rects: []const Rect, p: f32) Rect {
+    const last: f32 = @floatFromInt(rects.len - 1);
+    const at = if (p > 0) @min(p, last) else 0; // NaN is 0
+    const k0: usize = @intFromFloat(@floor(at));
+    const k1 = @min(k0 + 1, rects.len - 1);
+    const t = at - @floor(at);
+    const a = rects[k0];
+    const b = rects[k1];
+    return .{ .x = a.x + (b.x - a.x) * t, .y = a.y, .w = a.w + (b.w - a.w) * t, .h = a.h };
 }
 
 const testing = std.testing;
@@ -174,6 +191,50 @@ test "the chosen tab is underlined in the accent, in the text color; the others 
     };
     try testing.expectEqual(6, bright); // "Ui.zig"
     try testing.expectEqual(8 + 6, muted);
+}
+
+fn underlineOf(f: *const Ui.Frame) ?Rect {
+    var u: ?Rect = null;
+    for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.accent)) {
+        u = c.rect.rect;
+    };
+    return u;
+}
+
+test "#413: the underline slides to the new tab over GNOME's 200 ms, then the strip idles" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var f = try t.frame(300, 100, 1);
+    _ = try files(&f, &sel);
+    t_ui.click(&t.ui, tabX(&t, 2) + 5, 10);
+    f = try t.frame(300, 100, 1);
+    try testing.expect(try files(&f, &sel));
+    try testing.expectEqual(tabX(&t, 0), underlineOf(&f).?.x); // still where it was
+    try testing.expect(f.redraw);
+    t.ui.clock_ms = 100;
+    f = try t.frame(300, 100, 1);
+    _ = try files(&f, &sel);
+    const half = @import("../core/animate.zig").transition.tween.ease.at(0.5);
+    // Two tabs on, half way along in time: past the middle tab.
+    const mid = underlineOf(&f).?;
+    const p = 2 * half - 1;
+    try testing.expectApproxEqAbs(tabX(&t, 1) + (tabX(&t, 2) - tabX(&t, 1)) * p, mid.x, 0.01);
+    try testing.expect(f.redraw);
+    t.ui.clock_ms = 200;
+    f = try t.frame(300, 100, 1);
+    _ = try files(&f, &sel);
+    try testing.expectEqual(tabX(&t, 2), underlineOf(&f).?.x);
+    try testing.expectEqual(tabX(&t, 3) - tabX(&t, 2), underlineOf(&f).?.w);
+    try testing.expect(!f.redraw);
+    // Reduced motion: it jumps.
+    t.ui.reduced_motion = true;
+    t_ui.click(&t.ui, tabX(&t, 0) + 5, 10);
+    f = try t.frame(300, 100, 1);
+    _ = try files(&f, &sel);
+    try testing.expectEqual(tabX(&t, 0), underlineOf(&f).?.x);
+    try testing.expect(!f.redraw);
 }
 
 test "tabs say what they are: a tab list of tabs, the chosen one selected" {

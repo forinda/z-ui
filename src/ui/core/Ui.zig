@@ -317,6 +317,10 @@ pub const Frame = struct {
     /// The window's clipboard (`copy`, `paste`); null in frames built by
     /// hand, where copying does nothing and nothing pastes.
     clipboard: ?Clipboard = null,
+    /// The window's primary selection (`copyPrimary`, `pastePrimary`):
+    /// selected text, pasted by a middle click; null in frames built by
+    /// hand and on backends without one.
+    primary: ?Clipboard = null,
     /// Whether the window is the focused one (activated, on Wayland):
     /// carets and selection colors show it.
     focused: bool = true,
@@ -507,6 +511,22 @@ pub const Frame = struct {
         return c.read(c.window, f.arena);
     }
 
+    /// Makes `text` the primary selection: text fields call it when the
+    /// user selects (never for a password). Failures are logged, as
+    /// `copy`'s; where it went, as `copy`.
+    pub fn copyPrimary(f: *Frame, text: []const u8) error{OutOfMemory}!Clipboard.Copied {
+        const c = f.primary orelse return .failed;
+        return c.set(c.window, text);
+    }
+
+    /// The primary selection's text (in the frame's arena), as `paste`:
+    /// null when there is none and while another app's is read (a
+    /// `paste` event says it is in). The clipboard is left as it is.
+    pub fn pastePrimary(f: *Frame) error{OutOfMemory}!?[]const u8 {
+        const c = f.primary orelse return null;
+        return c.read(c.window, f.arena);
+    }
+
     /// Opens `uri` in the app the user picked for it (a browser, a mail
     /// app; a `file:` URI as `openFile`) through the desktop's OpenURI
     /// portal. Returns at once with the open's id; how it went (opened,
@@ -628,6 +648,15 @@ pub const Frame = struct {
         switch (relation) {
             inline else => |r| @field(n, @tagName(r)) = to,
         }
+    }
+
+    /// Marks the node of `widget`, the last one described this frame,
+    /// busy (aria-busy: what it holds is being changed, not ready to
+    /// read): a region a spinner or an indeterminate bar loads. Nothing
+    /// when `widget` has no node yet.
+    pub fn setBusy(f: *Frame, widget: Id) void {
+        const n = f.lastNode(widget) orelse return;
+        n.state.busy = true;
     }
 
     /// The last node described this frame with `id`; null for none.
@@ -900,6 +929,16 @@ pub const Frame = struct {
         if (out.moving) f.redraw = true;
         return out.value;
     }
+
+    /// As `animate`, but the first frame `key` is asked for starts at
+    /// `from` and moves to `target`, where `animate` would give `target`
+    /// at once: what appears fades or slides in (`animateFrom(key, 0, 1,
+    /// curve)` as it's first built). Under reduced motion, `target`.
+    pub fn animateFrom(f: *Frame, key: Id, from: f32, target: f32, curve: animation.Curve) Store.Error!f32 {
+        const s = try f.state(animation.State, key);
+        if (!s.started and std.math.isFinite(from)) s.* = .{ .started = true, .from = from, .target = from };
+        return f.animate(key, target, curve);
+    }
 };
 
 /// What the debug server's `stats` answers (`Ui.stats`): frames shown
@@ -954,6 +993,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     var f = try ui.begin(width, height, scale);
     f.focused = focused;
     f.clipboard = .of(window);
+    f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
     const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
@@ -1460,7 +1500,8 @@ fn overlaps(a: DrawList.Rect, b: DrawList.Rect) bool {
 }
 
 /// A window's clipboard, for frames: the window and its methods
-/// (`setClipboard`, `readClipboard`) with platform errors logged.
+/// (`setClipboard`, `readClipboard`; for the primary selection
+/// `setPrimary`, `readPrimary`) with platform errors logged.
 pub const Clipboard = struct {
     window: *anyopaque,
     set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!Copied,
@@ -1471,12 +1512,22 @@ pub const Clipboard = struct {
 
     /// The clipboard of `window`, or null when its backend has none.
     fn of(window: anytype) ?Clipboard {
+        return through(window, "setClipboard", "readClipboard");
+    }
+
+    /// The primary selection of `window`, or null when its backend has
+    /// none.
+    fn primaryOf(window: anytype) ?Clipboard {
+        return through(window, "setPrimary", "readPrimary");
+    }
+
+    fn through(window: anytype, comptime set_fn: []const u8, comptime read_fn: []const u8) ?Clipboard {
         const W = @TypeOf(window.*);
-        if (!@hasDecl(W, "setClipboard")) return null;
+        if (!@hasDecl(W, set_fn)) return null;
         const S = struct {
             fn set(ptr: *anyopaque, text: []const u8) error{OutOfMemory}!Copied {
                 const w: *W = @ptrCast(@alignCast(ptr));
-                const published = w.setClipboard(text) catch |err| {
+                const published = @field(W, set_fn)(w, text) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     std.log.scoped(.core).warn("copy failed: {t}", .{err});
                     return .failed;
@@ -1485,7 +1536,7 @@ pub const Clipboard = struct {
             }
             fn read(ptr: *anyopaque, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
                 const w: *W = @ptrCast(@alignCast(ptr));
-                return w.readClipboard(gpa) catch |err| {
+                return @field(W, read_fn)(w, gpa) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     std.log.scoped(.core).warn("paste failed: {t}", .{err});
                     return null;
@@ -3039,6 +3090,33 @@ test "a frame copies to the window's clipboard and pastes from it" {
     try testing.expectEqualStrings("copied", app.pasted[0..app.pasted_len.?]);
 }
 
+test "a frame sets the primary selection and pastes from it, the clipboard left alone" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        pasted: [32]u8 = undefined,
+        pasted_len: ?usize = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            const got = try f.pastePrimary();
+            app.pasted_len = if (got) |g| g.len else null;
+            if (got) |g| @memcpy(app.pasted[0..g.len], g);
+            try testing.expectEqual(Clipboard.Copied.published, try f.copyPrimary("selected"));
+            try testing.expectEqual(null, try f.paste());
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("selected", w.primarySelection().?);
+    try testing.expectEqual(null, w.clipboard());
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("selected", app.pasted[0..app.pasted_len.?]);
+}
+
 test "a frame's text area goes to the window, only when it changes" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 4, 4, 1);
@@ -3088,6 +3166,31 @@ test "copy says whether the text was published, kept in the window, or refused" 
     var local: LocalOnly = .{};
     const lc = Clipboard.of(&local).?;
     try testing.expectEqual(Clipboard.Copied.local, try lc.set(lc.window, "text"));
+}
+
+test "a backend without a primary selection has none; one that fails is logged, not returned" {
+    const ClipboardOnly = struct {
+        pub fn setClipboard(_: *@This(), _: []const u8) error{}!bool {
+            return true;
+        }
+        pub fn readClipboard(_: *@This(), _: std.mem.Allocator) error{}!?[]u8 {
+            return null;
+        }
+    };
+    var only: ClipboardOnly = .{};
+    try testing.expectEqual(null, Clipboard.primaryOf(&only));
+    const Refusing = struct {
+        pub fn setPrimary(_: *@This(), _: []const u8) error{BrokenPipe}!bool {
+            return error.BrokenPipe;
+        }
+        pub fn readPrimary(_: *@This(), _: std.mem.Allocator) error{BrokenPipe}!?[]u8 {
+            return error.BrokenPipe;
+        }
+    };
+    var w: Refusing = .{};
+    const p = Clipboard.primaryOf(&w).?;
+    try testing.expectEqual(Clipboard.Copied.failed, try p.set(p.window, "text"));
+    try testing.expectEqual(null, try p.read(p.window, testing.allocator));
 }
 
 /// An app that remembers what its frames looked like.
@@ -3714,6 +3817,32 @@ test "animate under run: frames come while it moves, then the window idles" {
     // then nothing until the window's time ran out (the closing frame).
     try testing.expect(app.frames > 10 and app.frames < 20);
     try testing.expect(app.last_ms >= 210 and app.last_ms <= 240);
+}
+
+test "animateFrom: the first frame starts at from and moves; later frames as animate" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.clock_ms = 50;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectApproxEqAbs(0.5, try f.animateFrom(key, 0, 1, .linear(100)), 1e-4);
+    ui.clock_ms = 100;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(1, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(!f.redraw);
+    // Not asked for a frame: dropped, so it starts over when asked again.
+    f = try ui.begin(10, 10, 1);
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animateFrom(key, 0, 1, .linear(100)));
+    // Reduced motion: there at once.
+    ui.reduced_motion = true;
+    f = try ui.begin(10, 10, 1);
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(1, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(!f.redraw);
 }
 
 test "reduced motion, the app's choice: animate gives the target at once and asks no frame" {

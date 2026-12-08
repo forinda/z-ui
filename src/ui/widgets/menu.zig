@@ -501,7 +501,7 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const c = f.theme.colors;
     const s = f.scale;
     const radius = f.theme.radii.md * s;
-    try f.add(.{ .rect = .{ .rect = rect, .color = if (i.hovered or i.active) c.control_hover else c.control, .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .rect = rect, .color = try common.hoverFill(f, id, i), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     const pad = @round(f.theme.spacing.md * s);
     const arrow = @round(4 * s);
@@ -849,6 +849,21 @@ test "a right click opens a context menu at the pointer; a click on an item choo
     f = try t.frame(400, 300, 1);
     _ = try ctx(&f);
     try testing.expectEqual(null, node(&f, .menu, "Edit"));
+}
+
+test "#413: a menu still fading in takes the click on its item" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try openContext(&t);
+    t.ui.clock_ms = 50;
+    f = try t.frame(400, 300, 1);
+    _ = try ctx(&f);
+    const g = t_ui.first(&f, .push_group).?;
+    try testing.expect(g.opacity > 0 and g.opacity < 255);
+    clickOn(&t, node(&f, .menuitem, "Copy").?);
+    f = try t.frame(400, 300, 1);
+    try testing.expectEqual(1, (try ctx(&f)).?);
 }
 
 test "keys: Down and Up skip separators and disabled items and wrap, Enter chooses" {

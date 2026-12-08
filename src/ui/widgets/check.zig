@@ -50,8 +50,13 @@ pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const box = markRect(f, rect, 1);
     const c = f.theme.colors;
     const radius = f.theme.radii.sm * f.scale;
-    if (checked.*) {
-        try f.add(.{ .rect = .{ .rect = box, .color = if (opts.disabled) c.border else c.accent, .radius = .all(radius) } });
+    // The fill and tick fade in over the outline (`common.transition`):
+    // settled, one or the other.
+    const t = try common.transition(f, .of(id, @src(), 0), checked.*);
+    if (t < 1) try f.add(.{ .border = .{ .rect = box, .color = c.border, .width = edge(f), .radius = .all(radius) } });
+    if (t > 0) {
+        const fill = if (opts.disabled) c.border else c.accent;
+        try f.add(.{ .rect = .{ .rect = box, .color = fill.fade(t), .radius = .all(radius) } });
         // A tick: down to a point left of center, then up to the right.
         const s = box.w;
         const w = @max(1.5, 2 * f.scale);
@@ -60,10 +65,8 @@ pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
             .{ .x = box.x + s * 0.43, .y = box.y + s * 0.70 },
             .{ .x = box.x + s * 0.76, .y = box.y + s * 0.32 },
         };
-        try f.add(.{ .line = .{ .from = p[0], .to = p[1], .width = w, .color = c.on_accent } });
-        try f.add(.{ .line = .{ .from = p[1], .to = p[2], .width = w, .color = c.on_accent } });
-    } else {
-        try f.add(.{ .border = .{ .rect = box, .color = c.border, .width = edge(f), .radius = .all(radius) } });
+        try f.add(.{ .line = .{ .from = p[0], .to = p[1], .width = w, .color = c.on_accent.fade(t) } });
+        try f.add(.{ .line = .{ .from = p[1], .to = p[2], .width = w, .color = c.on_accent.fade(t) } });
     }
     if (i.focused) try common.focusRing(f, box, radius);
     try text_after(f, rect, box, text, opts);
@@ -81,19 +84,17 @@ pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .@"switch", .label = text, .bounds = rect, .disabled = opts.disabled, .checked = on.* });
     const track = markRect(f, rect, 1.8);
     const c = f.theme.colors;
-    const track_color = if (opts.disabled) c.control else if (on.*) c.accent else if (i.hovered) c.control_hover else c.control;
+    // The knob slides to its end and the track fades to the accent
+    // (`common.transition`).
+    const t = try common.transition(f, .of(id, @src(), 0), on.*);
+    const off_color = if (!opts.disabled and i.hovered) c.control_hover else c.control;
+    const track_color = if (opts.disabled) c.control else off_color.mix(c.accent, t);
     try f.add(.{ .rect = .{ .rect = track, .color = track_color, .radius = .all(track.h / 2) } });
-    if (!on.*) try f.add(.{ .border = .{ .rect = track, .color = c.border, .width = edge(f), .radius = .all(track.h / 2) } });
+    if (t < 1) try f.add(.{ .border = .{ .rect = track, .color = c.border.fade(1 - t), .width = edge(f), .radius = .all(track.h / 2) } });
     const pad = @max(2, @round(2 * f.scale));
     const d = track.h - 2 * pad;
-    // The knob slides to its end; the key is this line's own, so no
-    // other state can sit under it.
-    const t = f.animate(.of(id, @src(), 0), if (on.*) 1 else 0, .eased(150, .ease_out)) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.StateTypeMismatch => unreachable,
-    };
     const knob: Rect = .{ .x = track.x + pad + (track.w - 2 * pad - d) * t, .y = track.y + pad, .w = d, .h = d };
-    const knob_color = if (opts.disabled) c.text_muted else if (on.*) c.on_accent else c.text;
+    const knob_color = if (opts.disabled) c.text_muted else c.text.mix(c.on_accent, t);
     try f.add(.{ .rect = .{ .rect = knob, .color = knob_color, .radius = .all(d / 2) } });
     if (i.focused) try common.focusRing(f, track, track.h / 2);
     try text_after(f, rect, track, text, opts);
@@ -116,11 +117,13 @@ pub fn radio(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
     const circle = markRect(f, rect, 1);
     const c = f.theme.colors;
     const mark = if (opts.disabled) c.border else c.accent;
-    try f.add(.{ .border = .{ .rect = circle, .color = if (chosen) mark else c.border, .width = edge(f), .radius = .all(circle.w / 2) } });
-    if (chosen) {
+    // The ring takes the accent and the dot fades in (`common.transition`).
+    const t = try common.transition(f, .of(id, @src(), 0), chosen);
+    try f.add(.{ .border = .{ .rect = circle, .color = c.border.mix(mark, t), .width = edge(f), .radius = .all(circle.w / 2) } });
+    if (t > 0) {
         const inset = @round(circle.w * 0.25);
         const dot: Rect = .{ .x = circle.x + inset, .y = circle.y + inset, .w = circle.w - 2 * inset, .h = circle.h - 2 * inset };
-        try f.add(.{ .rect = .{ .rect = dot, .color = mark, .radius = .all(dot.w / 2) } });
+        try f.add(.{ .rect = .{ .rect = dot, .color = mark.fade(t), .radius = .all(dot.w / 2) } });
     }
     if (i.focused) try common.focusRing(f, circle, circle.w / 2);
     try text_after(f, rect, circle, text, opts);
@@ -153,6 +156,7 @@ fn text_after(f: *Ui.Frame, rect: Rect, mark: Rect, text: []const u8, opts: Opti
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
+const animate = @import("../core/animate.zig");
 
 const at: Rect = .{ .x = 10, .y = 10, .w = 150, .h = 24 };
 
@@ -206,6 +210,9 @@ test "a checked box is filled with the accent and ticked; an unchecked one is an
     on = false;
     f = try t.frame(200, 100, 1);
     _ = try tick(&f, "A", &on, .{});
+    t.ui.clock_ms += 200; // faded out (#413)
+    f = try t.frame(200, 100, 1);
+    _ = try tick(&f, "A", &on, .{});
     try testing.expectEqual(f.theme.colors.border, t_ui.first(&f, .border).?.color);
     try testing.expect(t_ui.first(&f, .line) == null);
     // The box is square, as high as body text, centered in the rect's height.
@@ -213,6 +220,67 @@ test "a checked box is filled with the accent and ticked; an unchecked one is an
     try testing.expectEqual(b.w, b.h);
     try testing.expectEqual(at.x, b.x);
     try testing.expectApproxEqAbs(at.y + at.h / 2, b.y + b.h / 2, 0.5);
+}
+
+test "#413: a check fades in and out over GNOME's 200 ms; settled, it's drawn as before" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var on = false;
+    var f = try t.frame(200, 100, 1);
+    _ = try tick(&f, "A", &on, .{});
+    t_ui.click(&t.ui, 15, 20);
+    f = try t.frame(200, 100, 1);
+    try testing.expect(try tick(&f, "A", &on, .{}));
+    const c = f.theme.colors;
+    // Still the outline, the fill not yet showing.
+    try testing.expectEqual(c.border, t_ui.first(&f, .border).?.color);
+    try testing.expect(t_ui.first(&f, .rect) == null);
+    try testing.expect(f.redraw);
+    t.ui.clock_ms = 100;
+    f = try t.frame(200, 100, 1);
+    _ = try tick(&f, "A", &on, .{});
+    const half = animate.transition.tween.ease.at(0.5);
+    try testing.expectEqual(c.accent.fade(half), t_ui.first(&f, .rect).?.color);
+    try testing.expectEqual(c.on_accent.fade(half), t_ui.first(&f, .line).?.color);
+    t.ui.clock_ms = 200;
+    f = try t.frame(200, 100, 1);
+    _ = try tick(&f, "A", &on, .{});
+    try testing.expectEqual(c.accent, t_ui.first(&f, .rect).?.color);
+    // No outline under it, only the focus ring.
+    for (f.list.commands.items) |cmd| if (cmd == .border) try testing.expect(!std.meta.eql(cmd.border.color, c.border));
+    try testing.expect(!f.redraw);
+}
+
+test "#413: a radio's dot fades in; under reduced motion it's there at once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Size = enum { small, large };
+    for ([_]bool{ false, true }) |reduced| {
+        t.ui.reduced_motion = reduced;
+        var size: Size = .small;
+        var f = try t.frame(200, 100, 1);
+        _ = try choice(&f, 40, "Large", &size, .large);
+        t_ui.click(&t.ui, 15, 50);
+        f = try t.frame(200, 100, 1);
+        try testing.expect(try choice(&f, 40, "Large", &size, .large));
+        if (reduced) {
+            try testing.expectEqual(f.theme.colors.accent, t_ui.first(&f, .rect).?.color);
+            try testing.expect(!f.redraw);
+        } else {
+            try testing.expect(t_ui.first(&f, .rect) == null);
+            try testing.expect(f.redraw);
+            t.ui.clock_ms += 100;
+            f = try t.frame(200, 100, 1);
+            _ = try choice(&f, 40, "Large", &size, .large);
+            const half = animate.transition.tween.ease.at(0.5);
+            try testing.expectEqual(f.theme.colors.accent.fade(half), t_ui.first(&f, .rect).?.color);
+        }
+        t.ui.clock_ms += 1000; // and start over
+        f = try t.frame(200, 100, 1);
+        f = try t.frame(200, 100, 1);
+    }
 }
 
 test "a disabled checkbox doesn't change" {
@@ -241,10 +309,19 @@ test "a switch flips like a checkbox, its knob moving to the end when on" {
     f = try t.frame(200, 100, 1);
     try testing.expect(try sw(&f, &on));
     try testing.expect(on and f.semantics.nodes.items[0].state.checked);
-    // It slides there: where it was this frame, at its end 150 ms on.
+    // It slides there: where it was this frame, at its end 200 ms on
+    // (GNOME's), the track fading to the accent on the way.
     try testing.expectEqual(off_knob.x, lastRect(&f).rect.x);
     try testing.expect(f.redraw);
-    t.ui.clock_ms += 150;
+    t.ui.clock_ms += 100;
+    f = try t.frame(200, 100, 1);
+    _ = try sw(&f, &on);
+    const half = animate.transition.tween.ease.at(0.5);
+    const c = f.theme.colors;
+    try testing.expectEqual(c.control_hover.mix(c.accent, half), t_ui.first(&f, .rect).?.color);
+    try testing.expect(lastRect(&f).rect.x > off_knob.x);
+    try testing.expect(f.redraw);
+    t.ui.clock_ms += 100;
     f = try t.frame(200, 100, 1);
     _ = try sw(&f, &on);
     const on_knob = lastRect(&f).rect;
