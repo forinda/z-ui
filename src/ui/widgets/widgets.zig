@@ -30,6 +30,8 @@ const text_input_mod = @import("text_input.zig");
 const number_mod = @import("number.zig");
 const toast_mod = @import("toast.zig");
 const text_area_mod = @import("text_area.zig");
+const gutter_mod = @import("gutter.zig");
+const find_bar_mod = @import("find_bar.zig");
 const edit_mod = @import("edit.zig");
 const popup_mod = @import("popup.zig");
 const pane_mod = @import("pane.zig");
@@ -52,6 +54,8 @@ const step_indicator_mod = @import("step_indicator.zig");
 const progress_mod = @import("progress.zig");
 const rich_label_mod = @import("rich_label.zig");
 const info_bar_mod = @import("info_bar.zig");
+const preferences_mod = @import("preferences.zig");
+const about_mod = @import("about.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -122,6 +126,30 @@ pub const ToastOptions = toast_mod.ShowOptions;
 pub const textArea = text_area_mod.textArea;
 pub const TextAreaOptions = text_area_mod.Options;
 pub const TextAreaResult = text_area_mod.Result;
+pub const TextAreaSpan = text_area_mod.Span;
+pub const TextAreaUnderline = text_area_mod.Underline;
+pub const TextAreaSelection = text_area_mod.Selection;
+pub const TextAreaVisible = text_area_mod.Visible;
+pub const TextAreaFold = text_area_mod.Fold;
+pub const TextAreaFoldToggle = text_area_mod.FoldToggle;
+pub const VisibleLine = text_area_mod.VisibleLine;
+pub const gutter = gutter_mod.gutter;
+pub const gutterWidth = gutter_mod.gutterWidth;
+pub const gutterContent = gutter_mod.gutterContent;
+pub const GutterOptions = gutter_mod.Options;
+pub const GutterResult = gutter_mod.Result;
+pub const GutterMarker = gutter_mod.Marker;
+pub const GutterMark = gutter_mod.Mark;
+pub const GutterChange = gutter_mod.Change;
+pub const GutterClick = gutter_mod.Click;
+pub const GutterPart = gutter_mod.Part;
+pub const findBar = find_bar_mod.findBar;
+pub const findBarContent = find_bar_mod.content;
+pub const Find = find_bar_mod.Find;
+pub const FindBarOptions = find_bar_mod.Options;
+pub const FindBarResult = find_bar_mod.Result;
+pub const FindCount = find_bar_mod.Count;
+pub const FindChange = find_bar_mod.Change;
 pub const TextHistory = edit_mod.TextHistory;
 
 pub const beginPopup = popup_mod.beginPopup;
@@ -177,6 +205,24 @@ pub const StepIndicatorOptions = step_indicator_mod.Options;
 pub const beginAccordion = expander_mod.beginAccordion;
 pub const Accordion = expander_mod.Accordion;
 pub const AccordionOptions = expander_mod.AccordionOptions;
+
+/// A settings page's group of rows (switch, combo, entry, spin,
+/// expander, action and button rows), as libadwaita's.
+pub const beginPreferencesGroup = preferences_mod.beginPreferencesGroup;
+pub const preferencesGroupContent = preferences_mod.preferencesGroupContent;
+pub const PreferencesGroup = preferences_mod.Group;
+pub const PreferencesGroupOptions = preferences_mod.GroupOptions;
+pub const PreferenceRowOptions = preferences_mod.RowOptions;
+pub const SpinRange = preferences_mod.Spin;
+/// An app's about dialog: name, version, credits, licenses (zui's own
+/// notices included), release notes.
+pub const aboutDialog = about_mod.aboutDialog;
+pub const About = about_mod.About;
+pub const AboutOptions = about_mod.AboutOptions;
+pub const AboutResult = about_mod.AboutResult;
+/// zui's third-party notices, embedded (what the about dialog shows).
+pub const notices = about_mod.notices;
+pub const Notice = about_mod.Notice;
 
 pub const tabs = tabs_mod.tabs;
 pub const TabsOptions = tabs_mod.Options;

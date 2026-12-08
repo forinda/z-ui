@@ -517,6 +517,18 @@ pub fn popupMenu(f: *Ui.Frame, owner: Id, anchor: Rect, open: *bool, items: []co
 
 const DropState = struct { open: bool = false };
 
+/// The menu of a control choosing one of `options` (`owner`: a
+/// dropdown, a combo row): the options below `anchor`, at least as wide,
+/// while `open.*`, `selected` checked and highlighted; the keyboard goes
+/// back to `owner` when it closes. Returns the option chosen, in the
+/// frame it is (closing the menu).
+pub fn optionsMenu(f: *Ui.Frame, owner: Id, anchor: Rect, open: *bool, options: []const []const u8, selected: usize, name: []const u8) !?usize {
+    const items = try f.arena.alloc(Item, options.len);
+    for (options, items, 0..) |o, *it, k| it.* = .{ .label = o, .checked = k == selected };
+    const r = try menuPopup(f, Id.of(owner, @src(), 0), open, items, .{ .anchor = anchor, .min_w = anchor.w, .label = name, .start = selected, .focus_back = owner });
+    return r.chosen;
+}
+
 /// A control showing `options[selected.*]` that opens the options in a
 /// menu below it, the current one checked: a click, or Space, Enter or
 /// Down when focused. Choosing one sets `selected`; true when that
@@ -546,10 +558,7 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     try f.add(.{ .line = .{ .from = .{ .x = ax - arrow, .y = ay }, .to = .{ .x = ax, .y = ay + arrow }, .width = lw, .color = c.text } });
     try f.add(.{ .line = .{ .from = .{ .x = ax, .y = ay + arrow }, .to = .{ .x = ax + arrow, .y = ay }, .width = lw, .color = c.text } });
 
-    const items = try f.arena.alloc(Item, options.len);
-    for (options, items, 0..) |o, *it, k| it.* = .{ .label = o, .checked = k == selected.* };
-    const r = try menuPopup(f, Id.of(id, @src(), 0), &st.open, items, .{ .anchor = rect, .min_w = rect.w, .label = opts.label, .start = selected.*, .focus_back = id });
-    const chosen = r.chosen orelse return false;
+    const chosen = try optionsMenu(f, id, rect, &st.open, options, selected.*, opts.label) orelse return false;
     const changed = chosen != selected.*;
     selected.* = chosen;
     return changed;
