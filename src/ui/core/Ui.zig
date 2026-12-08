@@ -85,6 +85,7 @@ const stats_ = @import("stats.zig");
 pub const Theme = @import("theme.zig").Theme;
 const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
+const animation = @import("animate.zig");
 const routing = @import("input.zig");
 const drag = @import("drag.zig");
 const log = std.log.scoped(.core);
@@ -156,6 +157,11 @@ follow_system: bool = true,
 /// motion, caret blink, double-click time), from `connectDesktop`, kept
 /// current by `run`; all null without one. `Frame.system`.
 system: System = .{},
+/// Whether to cut motion out (`Frame.animate` snaps to its target): true
+/// or false is the app's choice (a setting of its own); null, the
+/// default, follows the desktop (`system.reduceMotion()`).
+/// `Frame.reduceMotion`.
+reduced_motion: ?bool = null,
 /// The session bus connection the desktop portals are reached over, when
 /// `connectDesktop` made one; `run` polls it. Linux only.
 desktop: ?Desktop = null,
@@ -268,6 +274,9 @@ pub const Frame = struct {
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
     system: *const System = &.{},
+    /// The app's choice about motion (`Ui.reduced_motion`): null follows
+    /// `system`. Read it through `reduceMotion`.
+    reduced_motion: ?bool = null,
     /// Set by the app: the window's title; null keeps it. Sent to the
     /// window only when it changes.
     title: ?[]const u8 = null,
@@ -750,6 +759,34 @@ pub const Frame = struct {
     /// long as it is asked for every frame (see `Store.get`).
     pub fn state(f: *Frame, comptime T: type, widget: Id) Store.Error!*T {
         return f.store.?.get(T, widget);
+    }
+
+    /// Whether motion is cut out this frame: the app's choice
+    /// (`Ui.reduced_motion`) when it made one, else the desktop's
+    /// (`System.reduceMotion`: reduced motion, or animations off).
+    pub fn reduceMotion(f: *const Frame) bool {
+        return f.reduced_motion orelse f.system.reduceMotion();
+    }
+
+    /// The value of the animation `key` (an id of its own: not one a
+    /// widget keeps other state under) at this frame's time, on its way
+    /// to `target` along `curve`. The first frame it's asked for gives
+    /// `target`; a new target starts from where it is. While it moves,
+    /// another frame is asked for (`redraw`), so the motion is paced by
+    /// the screen; once there, none: an idle window stays idle. Asked
+    /// for every frame, like `state`. Under reduced motion
+    /// (`reduceMotion`) it's `target` at once, a move under way too.
+    pub fn animate(f: *Frame, key: Id, target: f32, curve: animation.Curve) Store.Error!f32 {
+        const s = try f.state(animation.State, key);
+        // Reduced motion: there at once, a move under way included, and
+        // no frame asked for.
+        if (f.reduceMotion()) {
+            s.* = .{ .started = true, .from = target, .target = target };
+            return target;
+        }
+        const out = animation.update(s, target, curve, f.time_ms);
+        if (out.moving) f.redraw = true;
+        return out.value;
     }
 };
 
@@ -1467,6 +1504,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .scale_before = scale_before,
         .theme = &ui.theme,
         .system = &ui.system,
+        .reduced_motion = ui.reduced_motion,
         .store = &ui.store,
         .input = &ui.input,
         .drags = &ui.drags,
@@ -3030,4 +3068,109 @@ test "confirm_close: zui's close button asks the app the same way" {
     try testing.expectEqual(1, app.asked);
     try testing.expectEqual(1000, w.clock); // still open at the end
     try testing.expectEqualSlices(platform_frame.Request, &.{.close}, w.requests());
+}
+
+test "animate: a frame is asked for while a value moves, none once it's there" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 0, .linear(100)));
+    try testing.expect(!f.redraw); // the first frame snaps
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 10, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.clock_ms = 50;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectApproxEqAbs(5, try f.animate(key, 10, .linear(100)), 1e-4);
+    try testing.expect(f.redraw);
+    ui.clock_ms = 100;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+}
+
+test "animate under run: frames come while it moves, then the window idles" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        frames: usize = 0,
+        last: f32 = -1,
+        last_ms: i64 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            // Moves to 100 from the second frame on, over 200 ms.
+            const v = try f.animate(f.id(@src(), 0), if (app.frames > 1) 100 else 0, .eased(200, .ease_in_out));
+            if (v != app.last) app.last_ms = f.time_ms;
+            app.last = v;
+            if (app.frames == 1) f.redraw_in = 10;
+            // Something visible, so each frame is shown and paced.
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = v / 25, .h = 4 }, .color = .hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    w.advance(10_000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(100, app.last);
+    // Frames paced by the window (16 ms) while it moved, ~13 of them;
+    // then nothing until the window's time ran out (the closing frame).
+    try testing.expect(app.frames > 10 and app.frames < 20);
+    try testing.expect(app.last_ms >= 210 and app.last_ms <= 240);
+}
+
+test "reduced motion, the app's choice: animate gives the target at once and asks no frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 0, .linear(100)));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+    try testing.expect(f.reduceMotion());
+}
+
+test "reduced motion, the desktop's: a move under way snaps on the next frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    _ = try f.animate(key, 0, .linear(100));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 10, .linear(100)));
+    try testing.expect(f.redraw); // moving
+    // The user turns animations off halfway (as `run` writes it from the
+    // portal's SettingChanged).
+    ui.clock_ms = 50;
+    ui.system.animations = false;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+    // And stays there when motion comes back: nothing left to play.
+    ui.system.animations = null;
+    ui.clock_ms = 60;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(10, try f.animate(key, 10, .linear(100)));
+    try testing.expect(!f.redraw);
+}
+
+test "reduced motion: the app's false beats the desktop's true" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.system.reduced_motion = true;
+    ui.reduced_motion = false;
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expect(!f.reduceMotion());
+    _ = try f.animate(key, 0, .linear(100));
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animate(key, 10, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.reduced_motion = null; // follow the desktop again
+    f = try ui.begin(10, 10, 1);
+    try testing.expect(f.reduceMotion());
 }
