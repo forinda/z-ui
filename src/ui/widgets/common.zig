@@ -47,6 +47,35 @@ pub fn sentTo(f: *const Ui.Frame, k: usize, id: Id, i: Interaction) bool {
     return id != .none and f.targets[k] == id;
 }
 
+/// Makes `sel` (the text from byte `at` of a field's) the primary
+/// selection when it is a new selection: `last` (the field's state) is
+/// a hash of the one offered last, 0 for none. An empty selection sets
+/// nothing (the primary selection stays, as GTK's) but resets `last`, so
+/// selecting the same text again offers it again.
+pub fn offerPrimary(f: *Ui.Frame, last: *u64, sel: []const u8, at: usize) error{OutOfMemory}!void {
+    if (sel.len == 0) {
+        last.* = 0;
+        return;
+    }
+    const h = std.hash.Wyhash.hash(at, sel) | 1;
+    if (h == last.*) return;
+    last.* = h;
+    _ = try f.copyPrimary(sel);
+}
+
+/// Whether event `k`, a middle press, landed on widget `id` (a
+/// middle-click paste): it was the press's target. In a frame built by
+/// hand, without targets, whether the widget is hovered (`i`).
+pub fn middlePressed(f: *const Ui.Frame, k: usize, id: Id, i: Interaction) bool {
+    const b = switch (f.events[k]) {
+        .pointer_button => |b| b,
+        else => return false,
+    };
+    if (b.button != .middle or !b.pressed) return false;
+    if (f.targets.len != f.events.len) return i.hovered;
+    return id != .none and f.targets[k] == id;
+}
+
 /// Whether one of `keys` went down this frame, sent to `id` (`sentTo`),
 /// with no Ctrl, Alt or Super held. Repeats of a held key count only
 /// with `repeat`.

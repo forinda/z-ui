@@ -26,7 +26,12 @@
 //! - a click places the caret at the nearest cluster edge, a drag
 //!   selects, Shift+click extends the selection; a double click selects
 //!   the word under the pointer (or the spaces), a triple click all of
-//!   it (the desktop's double-click time, `Frame.system`).
+//!   it (the desktop's double-click time, `Frame.system`);
+//! - text selected (once the drag ends) becomes the primary selection
+//!   (`Frame.copyPrimary`), never a password's; a middle click pastes
+//!   the primary selection where it lands, focusing the field, the
+//!   clipboard left as it is (a paste still being read goes in when its
+//!   `paste` event comes).
 //!
 //! The caret blinks at the desktop's pace (`System.caret_blink`,
 //! `caret_blink_ms`), shown at once on input, and holds still after
@@ -115,6 +120,12 @@ const State = struct {
     preedit: Event.Preedit = .{},
     /// A paste asked for text still being read.
     paste_pending: bool = false,
+    /// A middle-click paste asked for the primary selection, still being
+    /// read.
+    primary_pending: bool = false,
+    /// The selection last made the primary selection
+    /// (`common.offerPrimary`).
+    primary: u64 = 0,
     /// Pressed and held: pointer moves select.
     dragging: bool = false,
     /// Presses in a row (1 to 3: caret, word, all), when the last one
@@ -224,6 +235,8 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const x0 = textX(f, rect);
     // Input this frame: the caret shows, its blink starts over.
     var input = false;
+    // A middle click focused it this frame.
+    var took_focus = false;
     // Events in the order they came: a click then typing types where the
     // click put the caret. The pointer: a press on the field places the
     // caret (Shift: moves it, keeping the anchor), a second selects the
@@ -255,6 +268,19 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
                     else => ed.selectAll(),
                 }
             } else if (!b.pressed) st.dragging = false;
+        } else if (!opts.disabled and f.faces.len > 0 and common.middlePressed(f, n, id, i)) {
+            // A middle-click paste: the primary selection at the point,
+            // the field focused (as GTK), the clipboard left alone.
+            // ponytail: the caret moves to the point, so a click inside
+            // the selection doesn't paste over it as GTK's does; keep
+            // the selection when the point is in it if someone asks.
+            input = true;
+            took_focus = true;
+            f.focusAfter(id, n);
+            ed.move((try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password))[0], false);
+            if (try f.pastePrimary()) |s| {
+                if (try ed.pasted(s)) ed.result.changed = true;
+            } else st.primary_pending = true;
         },
         .pointer_motion => |m| if (st.dragging and f.faces.len > 0) {
             st.caret = (try pointed(f, text.items, size, m.x - x0 + st.scroll, opts.password))[0];
@@ -274,10 +300,18 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
                 input = true;
                 st.preedit = p;
             },
-            .paste => if (st.paste_pending) {
-                st.paste_pending = false;
-                if (try f.paste()) |s| {
-                    if (try ed.pasted(s)) ed.result.changed = true;
+            .paste => {
+                if (st.paste_pending) {
+                    st.paste_pending = false;
+                    if (try f.paste()) |s| {
+                        if (try ed.pasted(s)) ed.result.changed = true;
+                    }
+                }
+                if (st.primary_pending) {
+                    st.primary_pending = false;
+                    if (try f.pastePrimary()) |s| {
+                        if (try ed.pasted(s)) ed.result.changed = true;
+                    }
                 }
             },
             .key => |k| if (k.pressed) {
@@ -288,9 +322,15 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         },
     };
     if (!i.active) st.dragging = false;
-    if (!i.focused) {
+    // A selection made (not mid-drag) is the primary selection; a
+    // password's never is.
+    if (i.focused and !opts.password and !st.dragging) {
+        try common.offerPrimary(f, &st.primary, ed.selected(), @min(st.caret, st.anchor));
+    }
+    if (!i.focused and !took_focus) {
         st.preedit = .{};
         st.paste_pending = false;
+        st.primary_pending = false;
         st.blink_from = null;
     } else if (input or st.blink_from == null) st.blink_from = f.time_ms;
 
@@ -561,6 +601,7 @@ const Field = struct {
     t: t_ui.TestUi = undefined,
     text: std.ArrayList(u8) = .empty,
     clip: t_ui.FakeClipboard = .{},
+    prim: t_ui.FakeClipboard = .{},
     f: Ui.Frame = undefined,
     opts: Options = .{},
     last: Result = .{},
@@ -581,6 +622,7 @@ const Field = struct {
         fd.text.deinit(testing.allocator);
         fd.history.deinit();
         fd.clip.deinit();
+        fd.prim.deinit();
         fd.t.deinit();
     }
 
@@ -588,6 +630,7 @@ const Field = struct {
     fn frame(fd: *Field) !void {
         fd.f = try fd.t.frame(300, 100, 1);
         fd.f.clipboard = fd.clip.clipboard();
+        fd.f.primary = fd.prim.clipboard();
         fd.f.focused = fd.window_focused;
         fd.last = try textInput(&fd.f, here, box, testing.allocator, &fd.text, fd.opts);
     }
@@ -737,6 +780,98 @@ test "Ctrl+A selects all, Ctrl+C copies, Ctrl+X cuts, Ctrl+V pastes over the sel
     // Copying nothing leaves the clipboard alone.
     try fd.keyWith(.c, .{ .ctrl = true });
     try testing.expectEqualStrings("hello", fd.clip.text.items);
+}
+
+/// A middle press and release at `x`.
+fn middleClick(ui: *Ui, x: f32, y: f32) void {
+    ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = x, .y = y } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = false, .x = x, .y = y } });
+}
+
+test "a selection becomes the primary selection once made, not mid-drag, and only when it changes" {
+    var fd: Field = undefined;
+    try fd.init("hello world");
+    defer fd.deinit();
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = fd.xOf(1), .y = 20 } });
+    try fd.frame();
+    fd.t.ui.addEvent(.{ .pointer_motion = .{ .x = fd.xOf(5), .y = 20 } });
+    try fd.frame();
+    try testing.expectEqual(0, fd.prim.sets); // still dragging
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = fd.xOf(5), .y = 20 } });
+    try fd.frame();
+    try testing.expectEqualStrings("ello", fd.prim.text.items);
+    try testing.expectEqual(1, fd.prim.sets);
+    try fd.frame();
+    try testing.expectEqual(1, fd.prim.sets); // the same selection: not again
+    try fd.keyWith(.right, .{ .shift = true });
+    try testing.expectEqualStrings("ello ", fd.prim.text.items);
+    try testing.expectEqual(0, fd.clip.sets); // the clipboard is another thing
+    // Collapsed, then the same text selected again: set again (another
+    // app may have taken it meanwhile).
+    try fd.key(.home);
+    try fd.keyWith(.end, .{ .shift = true });
+    try fd.key(.home);
+    try fd.keyWith(.end, .{ .shift = true });
+    try testing.expectEqualStrings("hello world", fd.prim.text.items);
+    try testing.expectEqual(4, fd.prim.sets);
+}
+
+test "a password field never sets the primary selection, however its text is selected" {
+    var fd: Field = undefined;
+    try fd.init("secret");
+    defer fd.deinit();
+    fd.opts.password = true;
+    try fd.keyWith(.a, .{ .ctrl = true });
+    try fd.keyWith(.left, .{ .shift = true });
+    try fd.press(fd.xOf(2), 1000, .{});
+    try fd.press(fd.xOf(2), 1100, .{}); // a double click: all of it
+    try testing.expectEqual(6, @max(fd.st().caret, fd.st().anchor) - @min(fd.st().caret, fd.st().anchor));
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = fd.xOf(0), .y = 20 } });
+    fd.t.ui.addEvent(.{ .pointer_motion = .{ .x = fd.xOf(4), .y = 20 } });
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = fd.xOf(4), .y = 20 } });
+    try fd.frame();
+    try testing.expectEqual(0, fd.prim.sets);
+    try testing.expectEqual(0, fd.clip.sets);
+}
+
+test "a middle click pastes the primary selection where it lands and focuses the field; the clipboard stays" {
+    var fd: Field = undefined;
+    try fd.init("hello world");
+    defer fd.deinit();
+    try fd.clip.text.appendSlice(testing.allocator, "CLIP");
+    try fd.prim.text.appendSlice(testing.allocator, "X\n");
+    t_ui.click(&fd.t.ui, 290, 90); // off the field: unfocused
+    try fd.frame();
+    try testing.expect(!fd.f.interaction(fd.f.id(here, 0)).focused);
+    middleClick(&fd.t.ui, fd.xOf(5), 20);
+    try fd.frame();
+    try testing.expectEqualStrings("helloX  world", fd.text.items); // the newline a space, as typed
+    try testing.expect(fd.last.changed);
+    try testing.expectEqual(7, fd.st().caret);
+    try fd.frame();
+    try testing.expect(fd.f.interaction(fd.f.id(here, 0)).focused);
+    try testing.expectEqualStrings("CLIP", fd.clip.text.items);
+    try testing.expectEqual(0, fd.prim.sets); // nothing selected by it
+
+    // Still being read: it goes in when the paste event says so.
+    fd.prim.pending = true;
+    middleClick(&fd.t.ui, fd.xOf(0), 20);
+    try fd.frame();
+    try testing.expectEqualStrings("helloX  world", fd.text.items);
+    fd.prim.pending = false;
+    fd.t.ui.addEvent(.paste);
+    try fd.frame();
+    try testing.expectEqualStrings("X helloX  world", fd.text.items);
+    fd.t.ui.addEvent(.paste); // once only
+    try fd.frame();
+    try testing.expectEqualStrings("X helloX  world", fd.text.items);
+
+    // Disabled: nothing.
+    fd.opts.disabled = true;
+    middleClick(&fd.t.ui, fd.xOf(0), 20);
+    try fd.frame();
+    try testing.expectEqualStrings("X helloX  world", fd.text.items);
 }
 
 test "selectAll from code: what's typed next replaces the text" {
