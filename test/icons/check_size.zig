@@ -16,10 +16,10 @@ const std = @import("std");
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
-    const args = init.minimal.args.vector;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 4) return error.Usage;
     var bins: [3][]u8 = undefined;
-    for (&bins, args[1..4]) |*b, a| b.* = try std.Io.Dir.cwd().readFileAlloc(io, std.mem.span(a), gpa, .limited(64 << 20));
+    for (&bins, args[1..4]) |*b, a| b.* = try std.Io.Dir.cwd().readFileAlloc(io, a, gpa, .limited(64 << 20));
     defer for (bins) |b| gpa.free(b);
     if (!std.mem.eql(u8, bins[0], bins[1]) or std.mem.eql(u8, bins[0], bins[2])) {
         std.debug.print("icon binaries: one of all {d} bytes, one of one {d}, two of all {d}\n", .{ bins[0].len, bins[1].len, bins[2].len });
