@@ -44,6 +44,13 @@ pub const Interaction = @import("core/input.zig").Interaction;
 /// (`Frame.dragSource`, `Frame.dropTarget`).
 pub const drag = @import("core/drag.zig");
 pub const layout = @import("core/layout.zig");
+/// Actions: one command for menus, the palette, shortcuts and the
+/// desktop, heard once a frame (`action.dispatch`).
+pub const action = @import("core/action.zig");
+/// A command the app can run: name, label, shortcut, enabled, checked.
+pub const Action = action.Action;
+/// A key with its modifiers: an action's shortcut ("Ctrl+S").
+pub const Shortcut = action.Shortcut;
 /// Widgets: label, icon, image, separator, spacer, button, checkbox,
 /// switch, radio, slider, progress, text input, text area, popup, menus (context,
 /// dropdown, menu bar), dialog, tooltip, split, panel, tabs, status bar,
@@ -259,6 +266,7 @@ test {
     _ = @import("media/pdf/content.zig");
     _ = @import("media/pdf/pdf.zig");
     _ = @import("core/drag.zig");
+    _ = @import("core/action.zig");
     _ = @import("core/theme.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");

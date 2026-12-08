@@ -389,6 +389,20 @@ pub const Frame = struct {
     /// A value asked for a widget from outside the app (a screen reader
     /// setting a slider): read with `requestedValue`.
     value_request: ?ValueRequest = null,
+    /// Names of the actions surfaces chose this frame (`fire`), oldest
+    /// first, until `action.dispatch` takes them.
+    fired: std.ArrayList([]const u8) = .empty,
+    /// `action.dispatch` ran: this frame's shortcuts and activations
+    /// were heard.
+    dispatched: bool = false,
+
+    /// Fires the action named `name` (`Action.name`): a menu item, a
+    /// palette row or any widget the app builds ran it. The app hears it
+    /// from `action.dispatch`, with the other ways it can come. Borrows
+    /// `name` for the frame.
+    pub fn fire(f: *Frame, name: []const u8) error{OutOfMemory}!void {
+        try f.fired.append(f.arena, name);
+    }
 
     /// The value asked for `widget` this frame, by a screen reader
     /// setting it (AT-SPI's Value): a widget holding a value in a range
