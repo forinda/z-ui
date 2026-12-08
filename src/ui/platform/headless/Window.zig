@@ -55,12 +55,12 @@ offers_decorations: bool = true,
 decorations: WindowFrame.Decorations = .server,
 /// Maximized, fullscreen, tiled: set it as a compositor's configure would.
 state: WindowFrame.State = .{},
-/// The size to come back to when not maximized or fullscreen, in
+/// The size to come back to when not maximized, fullscreen or tiled, in
 /// logical pixels: the last `resize` while floating, or `setSize`'s.
 restore_width: i32 = 0,
 restore_height: i32 = 0,
 /// The size limits the app set (`setLimits`); `resize` keeps within
-/// them, as a compositor would.
+/// them unless maximized or fullscreen, as a compositor would.
 limits: WindowFrame.Limits = .{},
 /// Window controls supported: set it to hide some.
 capabilities: WindowFrame.Capabilities = .{},
@@ -167,18 +167,19 @@ pub fn close(w: *Window) void {
     w.* = undefined;
 }
 
-/// Changes the size or scale, as a user dragging the window edge would:
-/// new (cleared) pixels and a resize event.
+/// Changes the size or scale, as a user dragging the window edge would
+/// (or, maximized or fullscreen, the compositor: the limits don't hold
+/// then): new (cleared) pixels and a resize event.
 pub fn resize(w: *Window, width: i32, height: i32, scale: f32) Error!void {
     // NaN fails both comparisons; then 1.
     const sc: f32 = if (scale >= 0.25) @min(scale, 8) else if (scale < 0.25) 0.25 else 1;
     // The limits are logical: as pixels at this scale.
-    const l = w.limits;
+    const l: WindowFrame.Limits = if (w.state.maximized or w.state.fullscreen) .{} else w.limits;
     const limits: WindowFrame.Limits = .{
-        .min_width = pixelSide(l.min_width, sc),
-        .min_height = pixelSide(l.min_height, sc),
-        .max_width = pixelSide(l.max_width, sc),
-        .max_height = pixelSide(l.max_height, sc),
+        .min_width = limitSide(l.min_width, sc),
+        .min_height = limitSide(l.min_height, sc),
+        .max_width = limitSide(l.max_width, sc),
+        .max_height = limitSide(l.max_height, sc),
     };
     const size = limits.clamp(width, height);
     const pw = std.math.clamp(size[0], 1, max_pixels);
@@ -190,7 +191,7 @@ pub fn resize(w: *Window, width: i32, height: i32, scale: f32) Error!void {
     w.width = pw;
     w.height = ph;
     w.scale = sc;
-    if (!w.state.maximized and !w.state.fullscreen) {
+    if (w.floating()) {
         w.restore_width = @intFromFloat(@round(@as(f32, @floatFromInt(pw)) / sc));
         w.restore_height = @intFromFloat(@round(@as(f32, @floatFromInt(ph)) / sc));
     }
@@ -314,8 +315,10 @@ pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
     w.decorations = if (d == .server and w.offers_decorations) .server else .client;
 }
 
-/// Records `r` (the last 16 are kept). Maximize and unmaximize change
-/// `state` at once, close queues a `close` event; the rest only record.
+/// Records `r` (the last 16 are kept). Maximize, fullscreen and their
+/// undoing change `state` at once (back to floating, the window takes its
+/// restore size, as from a configure of 0 by 0), close queues a `close`
+/// event; the rest only record.
 pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
     if (w.request_len == w.request_buf.len) {
         std.mem.copyForwards(WindowFrame.Request, w.request_buf[0 .. w.request_len - 1], w.request_buf[1..]);
@@ -331,6 +334,9 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
         .close => w.events.push(.close),
         else => {},
     }
+    if ((r == .unmaximize or r == .unfullscreen) and w.floating() and
+        (w.width != pixelSide(w.restore_width, w.scale) or w.height != pixelSide(w.restore_height, w.scale)))
+        try w.toRestoreSize();
 }
 
 /// Keeps the limits (made valid, `Limits.sane`).
@@ -340,11 +346,20 @@ pub fn setLimits(w: *Window, limits: WindowFrame.Limits) Error!void {
 
 /// The app's size (logical pixels), as a compositor that leaves the size
 /// to the app takes it: the window resizes to it, within the limits,
-/// unless maximized or fullscreen; then it is the size to come back to.
+/// unless maximized, fullscreen or tiled; then it is the size to come
+/// back to.
 pub fn setSize(w: *Window, width: i32, height: i32) Error!void {
     w.restore_width = std.math.clamp(width, 1, max_pixels);
     w.restore_height = std.math.clamp(height, 1, max_pixels);
-    if (w.state.maximized or w.state.fullscreen) return;
+    if (w.floating()) try w.toRestoreSize();
+}
+
+fn floating(w: *const Window) bool {
+    return !w.state.maximized and !w.state.fullscreen and !w.state.tiled.any();
+}
+
+/// Resizes to the restore size at the current scale, within the limits.
+fn toRestoreSize(w: *Window) Error!void {
     const saved = .{ w.restore_width, w.restore_height };
     try w.resize(pixelSide(w.restore_width, w.scale), pixelSide(w.restore_height, w.scale), w.scale);
     // Not the size rounded through pixels and the limits: the app's.
@@ -353,6 +368,11 @@ pub fn setSize(w: *Window, width: i32, height: i32) Error!void {
 
 fn pixelSide(logical: i32, scale: f32) i32 {
     return @intFromFloat(@round(@as(f32, @floatFromInt(logical)) * scale));
+}
+
+/// A logical limit as pixels: 0 stays "none", any other at least 1.
+fn limitSide(logical: i32, scale: f32) i32 {
+    return if (logical == 0) 0 else @max(1, pixelSide(logical, scale));
 }
 
 /// The requests made, oldest first.
@@ -678,6 +698,62 @@ test "setSize resizes a floating window; the restore size outlasts maximizing" {
     try testing.expectEqual(2000, w.width);
     try testing.expectEqual(320, w.restore_width);
     try testing.expectEqual(240, w.restore_height);
+}
+
+test "maximized and fullscreen keep the compositor's size, past the app's limits" {
+    var w = try Window.open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    try w.setLimits(.{ .max_width = 600 });
+    try w.request(.fullscreen);
+    try w.resize(1920, 1080, 1);
+    try testing.expectEqual(1920, w.width);
+    try w.request(.unfullscreen);
+    try w.request(.maximize);
+    try w.resize(1920, 1080, 1);
+    try testing.expectEqual(1920, w.width);
+}
+
+test "a small logical maximum stays a maximum at a small scale" {
+    var w = try Window.open(testing.allocator, 20, 20, 1);
+    defer w.close();
+    try w.setLimits(.{ .max_width = 1, .max_height = 1 });
+    try w.resize(20, 20, 0.25);
+    try testing.expectEqual(1, w.width);
+    try testing.expectEqual(1, w.height);
+}
+
+test "a tiled window keeps its restore size; setSize only stores one" {
+    var w = try Window.open(testing.allocator, 640, 480, 1);
+    defer w.close();
+    w.state.tiled.left = true;
+    try w.resize(960, 1080, 1);
+    try testing.expectEqual(640, w.restore_width);
+    try testing.expectEqual(480, w.restore_height);
+    try w.setSize(800, 600);
+    try testing.expectEqual(960, w.width);
+    try testing.expectEqual(800, w.restore_width);
+}
+
+test "leaving fullscreen or maximized goes back to the restore size" {
+    var w = try Window.open(testing.allocator, 400, 300, 2);
+    defer w.close();
+    try w.request(.fullscreen);
+    try w.resize(3840, 2160, 2);
+    try w.setSize(800, 600);
+    while (w.nextEvent()) |_| {}
+    try w.request(.unfullscreen);
+    try testing.expectEqual(1600, w.width);
+    try testing.expectEqual(1200, w.height);
+    try testing.expectEqual(800, w.restore_width);
+    try testing.expectEqual(Event.Size{ .width = 1600, .height = 1200, .scale = 2 }, w.nextEvent().?.resize);
+    // Still maximized: the size waits.
+    try w.request(.maximize);
+    try w.request(.fullscreen);
+    try w.resize(3840, 2160, 2);
+    try w.request(.unfullscreen);
+    try testing.expectEqual(3840, w.width);
+    try w.request(.unmaximize);
+    try testing.expectEqual(1600, w.width);
 }
 
 test "requests are recorded; maximize and close act at once" {
