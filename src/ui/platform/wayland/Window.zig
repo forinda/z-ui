@@ -123,8 +123,12 @@ const op = struct {
     const toplevel_show_window_menu = 4;
     const toplevel_move = 5;
     const toplevel_resize = 6;
+    const toplevel_set_max_size = 7;
+    const toplevel_set_min_size = 8;
     const toplevel_set_maximized = 9;
     const toplevel_unset_maximized = 10;
+    const toplevel_set_fullscreen = 11;
+    const toplevel_unset_fullscreen = 12;
     const toplevel_set_minimized = 13;
     const toplevel_configure = 0; // event
     const toplevel_close = 1; // event
@@ -170,9 +174,17 @@ toplevel: u32 = 0,
 
 /// Window size in logical pixels (surface coordinates), from the last
 /// configure; `Frame` has the buffer size in physical pixels. A configure of 0 means
-/// "you choose" and keeps the current size (default for the first).
+/// "you choose": the restore size (`setSize`, else the default), within `limits`.
 width: i32 = 0,
 height: i32 = 0,
+/// The size to go back to when not maximized, fullscreen or tiled
+/// (logical pixels): the last such configure's, or the app's (`setSize`).
+/// Used when a configure leaves the size to the app (0); saved by
+/// `zui.WindowState`.
+restore_width: i32 = default_width,
+restore_height: i32 = default_height,
+/// The size limits the app set (`setLimits`).
+limits: WindowFrame.Limits = .{},
 /// Size from xdg_toplevel.configure, applied at xdg_surface.configure.
 pending_width: i32 = 0,
 pending_height: i32 = 0,
@@ -606,6 +618,10 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
         .minimize => try c.request(w.toplevel, op.toplevel_set_minimized, .{}),
         .maximize => try c.request(w.toplevel, op.toplevel_set_maximized, .{}),
         .unmaximize => try c.request(w.toplevel, op.toplevel_unset_maximized, .{}),
+        // ponytail: no output picked (null: the compositor's choice); an
+        // output argument when apps can list monitors.
+        .fullscreen => try c.request(w.toplevel, op.toplevel_set_fullscreen, .{@as(u32, 0)}),
+        .unfullscreen => try c.request(w.toplevel, op.toplevel_unset_fullscreen, .{}),
         .close => w.events.push(.close),
         .move => if (w.seat != 0) try c.request(w.toplevel, op.toplevel_move, .{ w.seat, w.input_serial }),
         .resize => |edges| if (w.seat != 0) {
@@ -618,6 +634,38 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
             try c.request(w.toplevel, op.toplevel_show_window_menu, .{ w.seat, w.input_serial, x, y });
         },
     }
+}
+
+/// Sets the smallest and largest size the user may resize the window to
+/// (logical pixels, 0 for none; made valid by `Limits.sane`). The
+/// compositor enforces them from the next frame shown; a size zui picks
+/// (`setSize`, a configure of 0) is kept within them too.
+pub fn setLimits(w: *Window, limits: WindowFrame.Limits) Error!void {
+    w.limits = limits.sane();
+    try w.conn.request(w.toplevel, op.toplevel_set_min_size, .{ w.limits.min_width, w.limits.min_height });
+    try w.conn.request(w.toplevel, op.toplevel_set_max_size, .{ w.limits.max_width, w.limits.max_height });
+    w.pickSize();
+}
+
+/// Sets the size the window has when the compositor leaves it to the app
+/// (logical pixels): call it after `open`, before the first frame, for an
+/// initial size. Kept within `limits` and 1 .. `max_pixels`. A
+/// maximized, fullscreen or tiled window keeps the compositor's size
+/// and comes back to this one. Wayland has no way to place a window:
+/// where it opens is the compositor's choice.
+pub fn setSize(w: *Window, width: i32, height: i32) Error!void {
+    w.restore_width = std.math.clamp(width, 1, max_pixels);
+    w.restore_height = std.math.clamp(height, 1, max_pixels);
+    w.pickSize();
+}
+
+/// Applies the size the last configure left to the app (0 on a side):
+/// the restore size, within the limits; a resize event if it changed.
+fn pickSize(w: *Window) void {
+    const size = w.limits.clamp(w.restore_width, w.restore_height);
+    if (w.pending_width <= 0) w.width = size[0];
+    if (w.pending_height <= 0) w.height = size[1];
+    w.noteSize();
 }
 
 /// Sets the window's title (xdg_toplevel.set_title), cut to
@@ -1302,9 +1350,14 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.decorations = w.pending_decorations;
         if (w.pending_width > 0) w.width = @min(w.pending_width, max_pixels);
         if (w.pending_height > 0) w.height = @min(w.pending_height, max_pixels);
-        // 0 means "you choose": keep the size we have, the default at first.
-        if (w.width == 0) w.width = default_width;
-        if (w.height == 0) w.height = default_height;
+        // A floating window's size is the one to come back to.
+        const st = w.state;
+        if (!st.maximized and !st.fullscreen and !st.tiled.any()) {
+            if (w.pending_width > 0) w.restore_width = w.width;
+            if (w.pending_height > 0) w.restore_height = w.height;
+        }
+        // 0 means "you choose": the restore size, the default at first.
+        w.pickSize();
         try w.conn.request(w.xdg_surface, op.xdg_surface_ack_configure, .{try r.uint()});
         w.configure_uncommitted = true;
         w.configured = true;
@@ -2025,6 +2078,68 @@ test "injected events queue with the compositor's, in order" {
     try testing.expect(w.nextEvent().? == .resize);
     try testing.expectEqual(30, w.nextEvent().?.key.code);
     try testing.expectEqual(Event.close, w.nextEvent().?);
+    w.close();
+    f.join();
+}
+
+test "size limits, fullscreen and maximize go to xdg_toplevel with their args" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.setLimits(.{ .min_width = 320, .min_height = -1, .max_width = 100, .max_height = 0 });
+    try testing.expectEqual(WindowFrame.Limits{ .min_width = 320, .max_width = 320 }, w.limits);
+    try w.request(.fullscreen);
+    try w.request(.unfullscreen);
+    try w.request(.maximize);
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(0, w.toplevel, 8) orelse return error.NotSent, w.toplevel, 8); // set_min_size
+    try testing.expectEqual(320, try r.int());
+    try testing.expectEqual(0, try r.int()); // -1 made valid
+    r = try f.logged(f.find(0, w.toplevel, 7) orelse return error.NotSent, w.toplevel, 7); // set_max_size
+    try testing.expectEqual(320, try r.int()); // raised to the min
+    try testing.expectEqual(0, try r.int());
+    r = try f.logged(f.find(0, w.toplevel, 11) orelse return error.NotSent, w.toplevel, 11); // set_fullscreen(output)
+    try testing.expectEqual(0, try r.uint()); // null: the compositor picks the output
+    try testing.expect(f.find(0, w.toplevel, 12) != null); // unset_fullscreen
+    try testing.expect(f.find(0, w.toplevel, 9) != null); // set_maximized
+}
+
+test "the app's initial size is the first frame's when the compositor leaves it to the app" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .configure_size = .{ 0, 0 } };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.setLimits(.{ .max_height = 700 });
+    try w.setSize(1024, 768);
+    const fr = try w.frame();
+    try testing.expectEqual(1024, fr.width);
+    try testing.expectEqual(700, fr.height); // within the limits
+    try testing.expectEqual(1024, w.restore_width);
+    try testing.expectEqual(Event.Size{ .width = 1024, .height = 700, .scale = 1 }, w.reported_size);
+    try w.setSize(0, 1 << 20); // bogus: kept within 1 .. max_pixels, then the limits
+    try testing.expectEqual(1, w.width);
+    try testing.expectEqual(700, w.height);
+    w.close();
+    f.join();
+}
+
+test "a size the compositor sets wins over the app's; the restore size is the last floating one" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expectEqual(64, w.restore_width); // the first configure's, floating
+    try w.setSize(500, 400); // the compositor said 64x32: it wins
+    try testing.expectEqual(64, w.width);
+    try testing.expectEqual(500, w.restore_width);
+    try f.configure(1920, 1080, &.{1}, 43); // maximized
+    while (!w.state.maximized) _ = try w.wait(1000);
+    try testing.expectEqual(1920, w.width);
+    try testing.expectEqual(500, w.restore_width); // not the maximized size
+    try f.configure(0, 0, &.{}, 44); // unmaximized, size left to us
+    while (w.state.maximized) _ = try w.wait(1000);
+    try testing.expectEqual(500, w.width);
+    try testing.expectEqual(400, w.height);
     w.close();
     f.join();
 }
