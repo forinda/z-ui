@@ -179,10 +179,25 @@ fn describeValue(f: *Ui.Frame, rect: Rect, v: f32, opts: ProgressOptions) error{
 }
 
 /// Whether `rect`, just described, shows: in the window, not clipped
-/// away. Off it, nothing moving asks for frames.
+/// away (in the part of the clip inside the window). Off it, nothing
+/// moving asks for frames.
 fn onScreen(f: *const Ui.Frame, rect: Rect) bool {
     const n = f.semantics.nodes.items[f.semantics.nodes.items.len - 1];
-    return !n.state.clipped and rect.w > 0 and rect.h > 0 and rect.x < f.width and rect.y < f.height and rect.x + rect.w > 0 and rect.y + rect.h > 0;
+    if (n.state.clipped or !(rect.w > 0 and rect.h > 0)) return false;
+    var x0: f32 = 0;
+    var y0: f32 = 0;
+    var x1 = f.width;
+    var y1 = f.height;
+    // The clip drawing is cut to now, as `Frame.clip` finds it.
+    const from = if (f.open_layers.items.len > 0) f.open_layers.items[f.open_layers.items.len - 1].clips_from else 0;
+    if (f.clips.items.len > from) {
+        const c = f.clips.items[f.clips.items.len - 1];
+        x0 = @max(x0, c.x);
+        y0 = @max(y0, c.y);
+        x1 = @min(x1, c.x + c.w);
+        y1 = @min(y1, c.y + c.h);
+    }
+    return @max(x0, rect.x) < @min(x1, rect.x + rect.w) and @max(y0, rect.y) < @min(y1, rect.y + rect.h);
 }
 
 fn center(rect: Rect) DrawList.Point {
@@ -444,4 +459,16 @@ test "golden: spinners, an indeterminate bar and rings at a fixed time, dark, li
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);
     }
+}
+
+test "#499: a spinner in the clip and in the window, but not where they meet, asks for no frames" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    try f.add(.{ .push_clip = .{ .x = -40, .y = 0, .w = 30, .h = 50 } });
+    try spinner(&f, .{ .x = -40, .y = 10, .w = 60, .h = 32 }, .{});
+    try progress(&f, .{ .x = -40, .y = 10, .w = 60, .h = 8 }, null, .{});
+    try f.add(.pop_clip);
+    try testing.expect(!f.redraw and f.redraw_in == null);
 }
