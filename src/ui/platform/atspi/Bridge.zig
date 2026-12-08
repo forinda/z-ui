@@ -947,7 +947,9 @@ const Call = struct {
     /// (gtkatspicontext.c, `collect_relations`): what it points at (its
     /// `labelled_by`, `described_by`, `controls`), then the reverse of
     /// what points at it (label for, description for, controlled by).
-    /// A target no node has is left out. Linear in the nodes.
+    /// A target no node has is left out. Linear in the nodes, for many
+    /// id-less sources under one parent too (their paths are the
+    /// parent's plus an index counted on from the last one's).
     fn relations(c: *Call, i: u32) CallError!void {
         const nodes = c.view.nodes;
         const n = nodes[i];
@@ -971,8 +973,32 @@ const Call = struct {
                 try c.w.structure();
                 try c.w.uint32(rt[2]);
                 const a = try c.w.beginArray('(');
-                for (nodes, 0..) |m, j| if (@field(m, field) == n.id and exported(nodes, @intCast(j))) {
-                    try c.ref(.{ .node = @intCast(j) });
+                // The last id-less source's parent, path, index and node.
+                var last: ?struct { parent: ?u32, base: [max_path]u8, base_len: usize, raw: u32, at: u32 } = null;
+                for (nodes, 0..) |m, jj| if (@field(m, field) == n.id and exported(nodes, @intCast(jj))) {
+                    const j: u32 = @intCast(jj);
+                    if (m.id != .none) {
+                        try c.ref(.{ .node = j });
+                    } else {
+                        if (last != null and last.?.parent == m.parent) {
+                            const l = &last.?;
+                            var k = l.at + 1;
+                            l.raw += 1;
+                            while (k < j) : (k += 1) {
+                                if (builtin.is_test) test_scanned += 1;
+                                if (nodes[k].parent == m.parent) l.raw += 1;
+                            }
+                            l.at = j;
+                        } else {
+                            last = .{ .parent = m.parent, .base = undefined, .base_len = 0, .raw = rawIndex(nodes, j), .at = j };
+                            const l = &last.?;
+                            // A parent of an exported node is exported.
+                            const base: []const u8 = if (m.parent) |p| pathOf(.{ .node = p }, nodes, &l.base).? else path_prefix ++ "x";
+                            if (m.parent == null) @memcpy(l.base[0..base.len], base);
+                            l.base_len = base.len;
+                        }
+                        try c.refAt(.{ .node = j }, last.?.base[0..last.?.base_len], last.?.raw);
+                    }
                     if (c.w.out.items.len > max_reply) return c.tooBig();
                 };
                 try c.w.endArray(a);
@@ -3783,6 +3809,37 @@ test "relations: by node id, each with its reverse, as GetRelationSet gives them
         }
         try testing.expectEqual(null, set.peek());
     }
+}
+
+test "reverse relations from many id-less siblings: linear, each path right" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const n = 2_000;
+    const nodes = try testing.allocator.alloc(semantics.Node, n + 3);
+    defer testing.allocator.free(nodes);
+    // A group (1) of `n` id-less labels described by a tooltip (4), an
+    // id-less root between them, and the tooltip.
+    nodes[0] = mk(0x1, .group, "", .{}, null, 0);
+    for (nodes[1 .. n + 1]) |*nd| {
+        nd.* = mk(0, .label, "", .{}, 0, 1);
+        nd.described_by = @fromBackingInt(0x4);
+    }
+    nodes[n + 1] = mk(0, .label, "", .{}, null, 0);
+    nodes[n + 1].described_by = @fromBackingInt(0x4);
+    nodes[n + 2] = mk(0x4, .tooltip, "", .{}, null, 0);
+    test_scanned = 0;
+    var a = try h.ok(.{ .nodes = nodes }, path_prefix ++ "0000000000000004", accessible_iface, "GetRelationSet", "", .{});
+    defer a.deinit();
+    try testing.expect(test_scanned <= 2 * nodes.len);
+    var set = try a.reader.array();
+    var rel = try set.structure();
+    try testing.expectEqual(17, try rel.uint32()); // DESCRIPTION_FOR
+    var targets = try rel.array();
+    var buf: [max_path]u8 = undefined;
+    for (0..n) |k|
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, path_prefix ++ "0000000000000001_{d}", .{k}), try refOf(&targets));
+    try testing.expectEqualStrings(path_prefix ++ "x_1", try refOf(&targets));
+    try testing.expectEqual(null, targets.peek());
 }
 
 test "events: a row selected, a closed folder opened" {
