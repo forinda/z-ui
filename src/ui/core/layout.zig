@@ -14,6 +14,22 @@
 //! along the parent's direction (main axis) and across it (cross axis),
 //! or stretched across. A row may `wrap` its children onto more lines.
 //!
+//! A node may instead put its children on a grid (`Style.grid`, a subset
+//! of CSS Grid, https://www.w3.org/TR/css-grid-2/): columns and rows of
+//! `Track`s, each fixed, fit (sized by its cells) or a fraction of what's
+//! left (`fr`), between a min and a max; each child names its `Cell`
+//! (column, row, spans) and how it sits in that area (start, center, end
+//! or stretch). Tracks follow CSS's track sizing algorithm
+//! (https://www.w3.org/TR/css-grid-2/#algo-track-sizing): a fit track's
+//! base is its cells' least size and its limit their fit size; spanning
+//! cells add what they lack over the tracks they cover, fewest tracks
+//! first; with the grid's size known, fit tracks grow toward their limit,
+//! then fractions share the rest by weight. It runs in the same passes:
+//! columns in the width pass (tracks from the children up, filled from
+//! the parents down), so a cell's wrapped text is measured at its
+//! column's width (a spanning cell at its span's), then rows in the
+//! height pass.
+//!
 //! The algorithm is Clay's (https://github.com/nicbarker/clay): per axis,
 //! fit sizes from the children up, then grow or shrink from the parents
 //! down; then positions from the parents down. Nodes are stored in the
@@ -45,10 +61,22 @@
 //!   percentages). Percents over 100 count as 100.
 //! - Wrapped lines are packed at the start of the cross axis, a `gap`
 //!   apart (`align-content: flex-start`); `stretch` fills each line.
+//! - Grid: a spanning cell's extra goes evenly over the fit tracks it
+//!   covers (by weight over fractions, when it covers any), its least
+//!   size to their bases and its fit size to their limits in one step
+//!   each, where CSS has a step per kind of minimum and maximum. In a
+//!   `fit` grid (CSS's indefinite size) a fraction is its cells' fit
+//!   size, not a share of the largest one. Fit tracks don't stretch when
+//!   there are no fractions, and the tracks start at the content edge
+//!   (`justify-content`/`align-content: start`).
 // ponytail: only rows wrap: a wrapping column would need its children's
 // heights before their widths, the reverse of the passes (grid, #445,
 // covers two-dimensional layouts). Lines don't spread over the free
 // cross space (align-content): add a field when a layout needs it.
+// ponytail: grid cells are placed only where they say: no auto-placement
+// and no implicit tracks; a cell past the last track goes on it. Add a
+// row-major cursor (CSS's sparse auto-placement) when forms of many rows
+// want to skip numbering them.
 
 const std = @import("std");
 const Rect = @import("../render/DrawList.zig").Rect;
@@ -161,6 +189,74 @@ pub const Content = struct {
     height: *const fn (ctx: *const anyopaque, width: f32) f32,
 };
 
+/// One column or row of a grid, along its axis (CSS Grid's track).
+pub const Track = struct {
+    kind: Kind = .fit,
+    /// A `fixed` track's size in pixels; a `fraction` track's share of
+    /// what's left, against the other fractions (CSS's `fr`). NaN,
+    /// negative or infinite is 0.
+    value: f32 = 0,
+    /// Bounds on its size, in pixels. NaN min is 0, NaN max is none; min
+    /// wins when they cross.
+    min: f32 = 0,
+    max: f32 = std.math.inf(f32),
+
+    /// How a track is sized.
+    pub const Kind = enum {
+        /// Exactly `value`.
+        fixed,
+        /// Its cells: at least the widest one's minimum (text's longest
+        /// word), and up to the widest one's fit size when there's room
+        /// (CSS's `auto`).
+        fit,
+        /// At least its cells' minimum, then `value` shares of what the
+        /// other tracks leave (CSS's `minmax(auto, <value>fr)`).
+        fraction,
+    };
+
+    /// Sized by its cells.
+    pub const fit: Track = .{};
+
+    /// Exactly `v` pixels.
+    pub fn fixed(v: f32) Track {
+        return .{ .kind = .fixed, .value = v };
+    }
+
+    /// `weight` shares (CSS's `fr`) of what the other tracks leave.
+    pub fn fr(weight: f32) Track {
+        return .{ .kind = .fraction, .value = weight };
+    }
+};
+
+/// A node that lays its children out on a grid of columns and rows,
+/// in place of a row or column (`Style.grid`).
+pub const Grid = struct {
+    /// Left to right. None is one `fit` column. Borrowed until `solve`.
+    columns: []const Track = &.{},
+    /// Top to bottom. None is one `fit` row. Borrowed until `solve`.
+    rows: []const Track = &.{},
+    /// Between rows; null is `Style.gap`, which is between columns.
+    row_gap: ?f32 = null,
+};
+
+/// Where a child of a grid goes: the first column and row it covers,
+/// counted from 0, how many it spans, and where it sits in that area.
+pub const Cell = struct {
+    column: u32 = 0,
+    row: u32 = 0,
+    /// Columns covered; 0 counts as 1, and a span past the last column
+    /// ends there.
+    column_span: u32 = 1,
+    /// Rows covered, as `column_span`.
+    row_span: u32 = 1,
+    /// Across its columns (CSS's `justify-self`): `stretch` fills the
+    /// area when the child is sized `fit`; `fixed` children keep their
+    /// size and sit at the start.
+    justify: Align = .stretch,
+    /// Across its rows (CSS's `align-self`), as `justify`.
+    alignment: Align = .stretch,
+};
+
 /// How a node sizes itself and places its children.
 pub const Style = struct {
     dir: Dir = .row,
@@ -183,6 +279,12 @@ pub const Style = struct {
     /// width is its children on one line; it shrinks to its widest
     /// child's. A column ignores it.
     wrap: bool = false,
+    /// Lays the children out on these columns and rows (CSS Grid) in
+    /// place of `dir`, `wrap` and the alignments; each child says where
+    /// with its `cell`. `gap` is between columns.
+    grid: ?Grid = null,
+    /// Where this node goes in its parent's grid; ignored otherwise.
+    cell: Cell = .{},
 };
 
 /// A tree of nodes being laid out. Lives in an arena (the frame's): no
@@ -207,6 +309,26 @@ pub const Layout = struct {
         pos: [2]f32 = .{ 0, 0 },
         /// It starts a line of its wrapping parent (set in the width pass).
         line_start: bool = false,
+        /// A grid's columns and rows (from `node`), sized by `solve`.
+        tracks: [2][]TrackSize = .{ &.{}, &.{} },
+    };
+
+    /// A grid track as it's sized: CSS Grid's base size and growth limit.
+    const TrackSize = struct {
+        kind: Track.Kind,
+        /// A fraction's weight, made sane.
+        weight: f32,
+        min: f32,
+        max: f32,
+        /// A fixed track's size, made sane.
+        value: f32,
+        /// The least it may be (its cells' minimum); its solved size
+        /// after the grow pass.
+        base: f32 = 0,
+        /// The most its cells want (their fit sizes).
+        limit: f32 = 0,
+        /// Where it starts, from the grid's content edge.
+        start: f32 = 0,
     };
 
     /// Children of one node on one line: `first` up to `end` (the next
@@ -232,7 +354,11 @@ pub const Layout = struct {
     pub fn node(l: *Layout, parent: Node, style: Style) error{OutOfMemory}!Node {
         std.debug.assert(parent == .none or @backingInt(parent) < l.nodes.items.len);
         const n: Node = @fromBackingInt(@intCast(l.nodes.items.len));
-        try l.nodes.append(l.arena, .{ .style = style, .parent = parent });
+        var tracks: [2][]TrackSize = .{ &.{}, &.{} };
+        if (style.grid) |g| for (&tracks, [2][]const Track{ g.columns, g.rows }) |*t, given| {
+            t.* = try tracksFrom(l.arena, given);
+        };
+        try l.nodes.append(l.arena, .{ .style = style, .parent = parent, .tracks = tracks });
         if (parent != .none) {
             const p = l.get(parent);
             if (p.last_child == .none) p.first_child = n else l.get(p.last_child).next_sibling = n;
@@ -281,6 +407,7 @@ pub const Layout = struct {
             i -= 1;
             const d = &l.nodes.items[i];
             const s = sizeOf(d.style, a);
+            if (d.style.grid != null) l.sizeTracks(d, a);
             if (s.kind == .fixed) {
                 d.size[a] = s.value;
                 d.least[a] = s.value;
@@ -289,7 +416,15 @@ pub const Layout = struct {
             const pad = padSum(d.style.padding, a);
             var content: f32 = 0;
             var least: f32 = 0;
-            if (d.style.content != null and d.children == 0) {
+            if (d.style.grid != null) {
+                const gaps = gapOf(d.style, a) * @as(f32, @floatFromInt(d.tracks[a].len - 1));
+                content = gaps;
+                least = gaps;
+                for (d.tracks[a]) |t| {
+                    content += t.limit;
+                    least += t.base;
+                }
+            } else if (d.style.content != null and d.children == 0) {
                 const c = d.style.content.?;
                 content = if (a == 0) sane(c.max_width) else d.content_height;
                 least = if (a == 0) @min(sane(c.min_width), content) else d.content_height;
@@ -320,6 +455,10 @@ pub const Layout = struct {
         for (l.nodes.items) |*d| {
             if (d.children == 0) continue;
             const inner = d.size[a] - padSum(d.style.padding, a);
+            if (d.style.grid != null) {
+                l.fillTracks(d, a, inner);
+                continue;
+            }
             var c = d.first_child;
             while (c != .none) : (c = l.get(c).next_sibling) {
                 const cd = l.get(c);
@@ -481,6 +620,10 @@ pub const Layout = struct {
         for (l.nodes.items) |*d| {
             if (d.parent == .none) d.pos = origin;
             if (d.children == 0) continue;
+            if (d.style.grid != null) {
+                l.placeCells(d);
+                continue;
+            }
             const main = mainAxis(d.style);
             const cross = 1 - main;
             const p = d.style.padding;
@@ -500,6 +643,112 @@ pub const Layout = struct {
                 }
                 line_at += line + d.style.gap;
                 first = ln.end;
+            }
+        }
+    }
+
+    /// Sizes the tracks of the grid `d` along axis `a` from its cells'
+    /// fit and least sizes (CSS Grid's "resolve intrinsic track sizes"):
+    /// cells on one track first, then spanning cells, fewest tracks first.
+    fn sizeTracks(l: *Layout, d: *const Data, a: usize) void {
+        const tracks = d.tracks[a];
+        for (tracks) |*t| {
+            t.base = if (t.kind == .fixed) clampTrack(t.value, t.*) else t.min;
+            t.limit = t.base;
+        }
+        var c = d.first_child;
+        while (c != .none) : (c = l.get(c).next_sibling) {
+            const cd = l.get(c);
+            const span = spanOf(cd.style.cell, a, tracks.len);
+            if (span.count != 1) continue;
+            const t = &tracks[span.first];
+            if (t.kind == .fixed) continue;
+            t.base = @max(t.base, @min(cd.least[a], t.max));
+            t.limit = @max(t.limit, @min(cd.size[a], t.max));
+        }
+        // Each distinct span length in turn, so short spans claim their
+        // room before long ones spread over them.
+        var done: usize = 1;
+        while (true) {
+            var next: usize = std.math.maxInt(usize);
+            c = d.first_child;
+            while (c != .none) : (c = l.get(c).next_sibling) {
+                const count = spanOf(l.get(c).style.cell, a, tracks.len).count;
+                if (count > done) next = @min(next, count);
+            }
+            if (next == std.math.maxInt(usize)) break;
+            c = d.first_child;
+            while (c != .none) : (c = l.get(c).next_sibling) {
+                const cd = l.get(c);
+                const span = spanOf(cd.style.cell, a, tracks.len);
+                if (span.count != next) continue;
+                const covered = tracks[span.first..][0..span.count];
+                const gaps = gapOf(d.style, a) * @as(f32, @floatFromInt(span.count - 1));
+                // Over the fractions it covers, else over the fit tracks.
+                const to: Track.Kind = for (covered) |t| {
+                    if (t.kind == .fraction) break .fraction;
+                } else .fit;
+                var bases: f32 = gaps;
+                var limits: f32 = gaps;
+                for (covered) |t| {
+                    bases += t.base;
+                    limits += t.limit;
+                }
+                _ = share(covered, .base, .max, to, cd.least[a] - bases);
+                _ = share(covered, .limit, .max, to, cd.size[a] - limits);
+                for (covered) |*t| t.limit = @max(t.limit, t.base);
+            }
+            done = next;
+        }
+    }
+
+    /// Sizes the tracks of the grid `d` along axis `a` to `inner`: fit
+    /// tracks grow toward their cells' fit size, then fractions share
+    /// what's left, by weight, as `spread` does; then each cell takes its
+    /// area as `grow` does across a row.
+    fn fillTracks(l: *Layout, d: *const Data, a: usize, inner: f32) void {
+        const tracks = d.tracks[a];
+        const gap = gapOf(d.style, a);
+        var free = inner - gap * @as(f32, @floatFromInt(tracks.len - 1));
+        for (tracks) |t| free -= t.base;
+        if (free > epsilon) free -= share(tracks, .base, .limit, .fit, free);
+        if (free > epsilon) levelFractions(tracks, free);
+        var at: f32 = 0;
+        for (tracks) |*t| {
+            t.start = at;
+            at += t.base + gap;
+        }
+        var c = d.first_child;
+        while (c != .none) : (c = l.get(c).next_sibling) {
+            const cd = l.get(c);
+            const span = spanOf(cd.style.cell, a, tracks.len);
+            const last = tracks[span.first + span.count - 1];
+            const area = last.start + last.base - tracks[span.first].start;
+            const s = sizeOf(cd.style, a);
+            const stretch = alignOf(cd.style.cell, a) == .stretch;
+            if (s.kind == .percent) {
+                cd.size[a] = clamp(fraction(s) * area, s);
+            } else if (s.kind == .grow or (stretch and s.kind == .fit)) {
+                cd.size[a] = @max(cd.least[a], clamp(area, s));
+            } else if (s.kind == .fit and cd.size[a] > area) {
+                cd.size[a] = @max(cd.least[a], area);
+            }
+        }
+    }
+
+    /// Places the children of the grid `d` in their areas, aligned.
+    fn placeCells(l: *Layout, d: *const Data) void {
+        var c = d.first_child;
+        while (c != .none) : (c = l.get(c).next_sibling) {
+            const cd = l.get(c);
+            for (0..2) |a| {
+                const tracks = d.tracks[a];
+                const span = spanOf(cd.style.cell, a, tracks.len);
+                const first = tracks[span.first];
+                const last = tracks[span.first + span.count - 1];
+                const area = last.start + last.base - first.start;
+                const at = d.pos[a] + padStart(d.style.padding, a) + first.start;
+                cd.pos[a] = at + factor(alignOf(cd.style.cell, a)) * @max(0, area - cd.size[a]);
             }
         }
     }
@@ -549,6 +798,116 @@ const epsilon = 0.01;
 /// The most a weight counts for: weights summing past f32's range would
 /// leave nothing to share.
 const max_weight = 1e6;
+
+/// The most tracks a grid has on each axis; more are dropped.
+pub const max_tracks = 1000;
+
+/// Copies a grid's tracks into the arena, made sane: at most
+/// `max_tracks`, one `fit` track when there are none.
+fn tracksFrom(arena: std.mem.Allocator, given: []const Track) error{OutOfMemory}![]Layout.TrackSize {
+    const tracks = try arena.alloc(Layout.TrackSize, @max(1, @min(given.len, max_tracks)));
+    if (given.len == 0) {
+        tracks[0] = .{ .kind = .fit, .weight = 0, .min = 0, .max = std.math.inf(f32), .value = 0 };
+        return tracks;
+    }
+    for (tracks, given[0..tracks.len]) |*t, g| {
+        const min = sane(g.min);
+        t.* = .{
+            .kind = g.kind,
+            .weight = if (g.kind == .fraction) @min(sane(g.value), max_weight) else 0,
+            .min = min,
+            .max = if (std.math.isNan(g.max)) std.math.inf(f32) else @max(min, g.max),
+            .value = sane(g.value),
+        };
+    }
+    return tracks;
+}
+
+/// The tracks a cell covers along axis `a`, within the grid's `n`.
+fn spanOf(cell: Cell, a: usize, n: usize) struct { first: usize, count: usize } {
+    const first = @min(if (a == 0) cell.column else cell.row, n - 1);
+    const span = if (a == 0) cell.column_span else cell.row_span;
+    return .{ .first = first, .count = @max(1, @min(span, n - first)) };
+}
+
+fn alignOf(cell: Cell, a: usize) Align {
+    return if (a == 0) cell.justify else cell.alignment;
+}
+
+/// A grid's gap along axis `a` (between columns, or rows), made sane.
+fn gapOf(style: Style, a: usize) f32 {
+    return sane(if (a == 1) (style.grid.?.row_gap orelse style.gap) else style.gap);
+}
+
+fn clampTrack(v: f32, t: Layout.TrackSize) f32 {
+    return @max(t.min, @min(v, t.max));
+}
+
+/// Adds up to `extra` to the `field` of the tracks of kind `to`, by
+/// weight (fractions) or evenly (fit tracks; fractions all of weight 0),
+/// none past its `cap` field, what one can't take going to the others.
+/// Returns what was given.
+fn share(tracks: []Layout.TrackSize, comptime field: enum { base, limit }, comptime cap: enum { limit, max }, to: Track.Kind, extra: f32) f32 {
+    const f = @tagName(field);
+    var weighted = false;
+    for (tracks) |t| weighted = weighted or (t.kind == to and t.kind == .fraction and t.weight > 0);
+    var rem = extra;
+    var rounds: usize = 0;
+    // Each round fills at least one track to its cap or gives it all.
+    while (rem > epsilon and rounds <= tracks.len) : (rounds += 1) {
+        var weights: f32 = 0;
+        for (tracks) |t| {
+            if (t.kind == to and @field(t, f) < @field(t, @tagName(cap)) - epsilon) weights += shareWeight(t, weighted);
+        }
+        if (weights == 0) break;
+        const per = rem / weights;
+        for (tracks) |*t| {
+            if (t.kind != to) continue;
+            const add = @max(0, @min(per * shareWeight(t.*, weighted), @field(t, @tagName(cap)) - @field(t, f)));
+            @field(t, f) += add;
+            rem -= add;
+        }
+    }
+    return extra - rem;
+}
+
+fn shareWeight(t: Layout.TrackSize, weighted: bool) f32 {
+    return if (weighted) t.weight else 1;
+}
+
+/// Gives `rem` to the fraction tracks, by weight, lowest size per weight
+/// first, up to their max: CSS's "find the size of an fr", where a
+/// track whose base is over its share keeps its base.
+fn levelFractions(tracks: []Layout.TrackSize, rem_: f32) void {
+    var rem = rem_;
+    var rounds: usize = 0;
+    while (rem > epsilon and rounds <= 2 * tracks.len) : (rounds += 1) {
+        var lowest = std.math.inf(f32);
+        for (tracks) |t| {
+            if (fractionGrows(t)) lowest = @min(lowest, t.base / t.weight);
+        }
+        var next = std.math.inf(f32);
+        var weights: f32 = 0;
+        var room = std.math.inf(f32);
+        for (tracks) |t| {
+            if (!fractionGrows(t)) continue;
+            if (t.base <= lowest * t.weight + epsilon) {
+                weights += t.weight;
+                room = @min(room, (t.max - t.base) / t.weight);
+            } else next = @min(next, t.base / t.weight);
+        }
+        if (weights == 0) break;
+        const add = @min(next - lowest, rem / weights, room);
+        for (tracks) |*t| {
+            if (fractionGrows(t.*) and t.base <= lowest * t.weight + epsilon) t.base += add * t.weight;
+        }
+        rem -= add * weights;
+    }
+}
+
+fn fractionGrows(t: Layout.TrackSize) bool {
+    return t.kind == .fraction and t.weight > 0 and t.base < t.max - epsilon;
+}
 
 fn sizeOf(style: Style, a: usize) Size {
     return if (a == 0) style.width else style.height;
@@ -1224,6 +1583,241 @@ test "out of memory while a wrapping tree is built is an error, and nothing leak
             var l: Layout = .init(arena.allocator());
             const root = try l.node(.none, .{ .width = .percent(50), .wrap = true, .cross_align = .stretch });
             for (0..20) |i| _ = try l.node(root, .{ .width = if (i % 3 == 0) .growBy(2) else .fixed(30) });
+            l.solve(screen);
+        }
+    }.run;
+    try testing.checkAllAllocationFailures(testing.allocator, build, .{});
+}
+
+test "grid tracks: fixed, fit and fractions, a gap apart, inside the padding" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const root = try l.node(.none, .{ .width = .fixed(300), .padding = .all(10), .gap = 10, .grid = .{
+        .columns = &.{ .fixed(50), .fit, .fr(1), .fr(2) },
+        .rows = &.{ .fit, .fixed(20) },
+        .row_gap = 5,
+    } });
+    const a = try l.node(root, .{ .width = .fixed(30), .height = .fixed(12) });
+    const b = try l.node(root, .{ .width = .fixed(40), .height = .fixed(15), .cell = .{ .column = 1 } });
+    const c = try l.node(root, .{ .cell = .{ .column = 2 } });
+    const d = try l.node(root, .{ .cell = .{ .column = 3, .row = 1 } });
+    for (0..2) |_| {
+        l.solve(screen);
+        // 280 inside, 30 of gaps, 50 fixed, 40 fit: 160 for 1fr + 2fr.
+        try expectRect(&l, a, 10, 10, 30, 12); // fixed: at the start
+        try expectRect(&l, b, 70, 10, 40, 15);
+        try expectRect(&l, c, 120, 10, 53, 15); // fit: fills its cell
+        try expectRect(&l, d, 183, 30, 107, 20);
+        try expectRect(&l, root, 0, 0, 300, 60);
+    }
+}
+
+test "a fit track takes its widest cell when there's room, its longest word when not; fractions take what's left" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const words: Words = .{ .words = 10 };
+    for ([_]f32{ 150, 300 }, [_]f32{ 70, 100 }, [_]f32{ 20, 10 }) |width, text_w, text_h| {
+        var l: Layout = .init(arena.allocator());
+        const root = try l.node(.none, .{ .width = .fixed(width), .grid = .{ .columns = &.{ .fit, .fr(1) } } });
+        const text = try l.node(root, .{ .content = words.content() });
+        const box = try l.node(root, .{ .width = .fixed(80), .cell = .{ .column = 1 } });
+        l.solve(screen);
+        // 150: the fraction keeps its cell's 80, the text gets 70 of
+        // its 100. 300: the text has its 100, the fraction the rest.
+        try expectRect(&l, text, 0, 0, text_w, text_h);
+        try expectRect(&l, box, text_w, 0, 80, text_h);
+    }
+}
+
+test "a spanning cell is spread over the fit tracks it covers; over fractions, by weight" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    // A fit grid: 100 over fit, fit, fixed 30 and two gaps leaves 42 for
+    // the fit tracks, 21 each.
+    const fit = try l.node(.none, .{ .gap = 4, .grid = .{ .columns = &.{ .fit, .fit, .fixed(30) } } });
+    const a = try l.node(fit, .{ .width = .fixed(20), .height = .fixed(5) });
+    const c = try l.node(fit, .{ .height = .fixed(5), .cell = .{ .column = 1 } });
+    const wide = try l.node(fit, .{ .width = .fixed(100), .height = .fixed(5), .cell = .{ .row = 0, .column_span = 3 } });
+    // 150 in the first fraction, 240 over both: 90 more by weight 1:2,
+    // 180 and 60; the 60 left of 300 goes to the second: 180 and 120.
+    const frs = try l.node(.none, .{ .width = .fixed(300), .grid = .{ .columns = &.{ .fr(1), .fr(2) } } });
+    const first = try l.node(frs, .{ .width = .{ .min = 150 } });
+    const second = try l.node(frs, .{ .cell = .{ .column = 1 } });
+    _ = try l.node(frs, .{ .width = .fixed(240), .cell = .{ .column_span = 2 } });
+    l.solve(screen);
+    try expectRect(&l, a, 0, 0, 20, 5);
+    try expectRect(&l, c, 45, 0, 21, 5);
+    try expectRect(&l, wide, 0, 0, 100, 5);
+    try expectRect(&l, fit, 0, 0, 100, 5);
+    try expectRect(&l, first, 0, 0, 180, 0);
+    try expectRect(&l, second, 180, 0, 120, 0);
+}
+
+test "each cell is aligned in its area on its own; stretch fills it within the child's bounds" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    // Fixed tracks: a fraction would be no narrower than `rigid`'s 150.
+    const root = try l.node(.none, .{ .grid = .{ .columns = &.{.fixed(100)}, .rows = &.{.fixed(40)} } });
+    const small: Style = .{ .width = .fixed(20), .height = .fixed(10) };
+    var s = small;
+    s.cell = .{ .justify = .start, .alignment = .end };
+    const a = try l.node(root, s);
+    s.cell = .{ .justify = .center, .alignment = .center };
+    const b = try l.node(root, s);
+    s.cell = .{ .justify = .end, .alignment = .start };
+    const c = try l.node(root, s);
+    const filled = try l.node(root, .{});
+    const capped = try l.node(root, .{ .height = .{ .max = 8 } });
+    const grown = try l.node(root, .{ .width = .grow, .height = .grow, .cell = .{ .justify = .end, .alignment = .center } });
+    const half = try l.node(root, .{ .width = .percent(50), .height = .fixed(10), .cell = .{ .justify = .end } });
+    // Too big for its cell: shrinks to it when its min allows, else overflows.
+    const loose = try l.node(root, .{ .width = .{ .min = 0 }, .height = .fixed(5) });
+    _ = try l.node(loose, .{ .width = .fixed(150) });
+    const rigid = try l.node(root, .{ .height = .fixed(5) });
+    _ = try l.node(rigid, .{ .width = .fixed(150) });
+    l.solve(screen);
+    try expectRect(&l, a, 0, 30, 20, 10);
+    try expectRect(&l, b, 40, 15, 20, 10);
+    try expectRect(&l, c, 80, 0, 20, 10);
+    try expectRect(&l, filled, 0, 0, 100, 40);
+    try expectRect(&l, capped, 0, 0, 100, 8);
+    try expectRect(&l, grown, 0, 0, 100, 40);
+    try expectRect(&l, half, 50, 0, 50, 10);
+    try expectRect(&l, loose, 0, 0, 100, 5);
+    try expectRect(&l, rigid, 0, 0, 150, 5);
+}
+
+test "text in a cell wraps at its column's width, spanning text at the span's; rows follow" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const ten: Words = .{ .words = 10 };
+    const thirty: Words = .{ .words = 30 };
+    const root = try l.node(.none, .{ .width = .fixed(200), .grid = .{ .columns = &.{ .fixed(50), .fr(1) }, .rows = &.{ .fit, .fit } } });
+    const narrow = try l.node(root, .{ .content = ten.content() });
+    // Its longest word in the fraction, then the 140 left: 150, 2 lines.
+    const long = try l.node(root, .{ .content = thirty.content(), .cell = .{ .column = 1 } });
+    const spanning = try l.node(root, .{ .content = ten.content(), .cell = .{ .row = 1, .column_span = 2 } });
+    l.solve(screen);
+    try expectRect(&l, narrow, 0, 0, 50, 20);
+    try expectRect(&l, long, 50, 0, 150, 20);
+    try expectRect(&l, spanning, 0, 20, 200, 10);
+    try expectRect(&l, root, 0, 0, 200, 30);
+}
+
+test "tracks stay within their min and max" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const root = try l.node(.none, .{ .width = .fixed(200), .grid = .{ .columns = &.{
+        .{ .kind = .fit, .min = 30 },
+        .{ .kind = .fraction, .value = 1, .max = 50 },
+        .fr(1),
+        .{ .kind = .fixed, .value = 80, .max = 40 },
+    } } });
+    var cells: [4]Node = undefined;
+    for (&cells, 0..) |*c, i| c.* = try l.node(root, .{ .cell = .{ .column = @intCast(i) } });
+    _ = try l.node(cells[0], .{ .width = .fixed(10) });
+    l.solve(screen);
+    try expectRect(&l, cells[0], 0, 0, 30, 0);
+    try expectRect(&l, cells[1], 30, 0, 50, 0);
+    try expectRect(&l, cells[2], 80, 0, 80, 0); // the rest
+    try expectRect(&l, cells[3], 160, 0, 40, 0);
+}
+
+test "a fit grid is as big as its tracks; nested in a row, a growing grid gives the rest to its fraction" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    const form: Grid = .{ .columns = &.{ .fit, .fr(1) } };
+    const fit = try l.node(.none, .{ .gap = 5, .grid = form });
+    _ = try l.node(fit, .{ .width = .fixed(40), .height = .fixed(10) });
+    _ = try l.node(fit, .{ .width = .fixed(100), .height = .fixed(10), .cell = .{ .column = 1 } });
+    const row = try l.node(.none, .{ .width = .fixed(400), .padding = .all(2) });
+    const grown = try l.node(row, .{ .width = .grow, .gap = 5, .grid = form });
+    _ = try l.node(grown, .{ .width = .fixed(40), .height = .fixed(10) });
+    const field = try l.node(grown, .{ .height = .fixed(10), .cell = .{ .column = 1 } });
+    l.solve(screen);
+    try expectRect(&l, fit, 0, 0, 145, 10);
+    try expectRect(&l, grown, 2, 2, 396, 10);
+    try expectRect(&l, field, 47, 2, 351, 10);
+}
+
+test "grid cells tile at whole pixels: neighbouring tracks share their rounded edge" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]f32{ 100, 101, 97.5, 333 }) |size| {
+        var l: Layout = .init(arena.allocator());
+        const tracks: []const Track = &.{ .fr(1), .fr(2), .fr(1.5), .fr(3) };
+        const root = try l.node(.none, .{ .width = .fixed(size), .height = .fixed(size), .grid = .{ .columns = tracks, .rows = tracks } });
+        var cells: [4][4]Node = undefined;
+        for (0..4) |r| for (0..4) |c| {
+            cells[r][c] = try l.node(root, .{ .cell = .{ .column = @intCast(c), .row = @intCast(r) } });
+        };
+        l.solve(screen);
+        for (0..4) |i| {
+            var x: f32 = 0;
+            var y: f32 = 0;
+            for (0..4) |j| {
+                const across = l.rect(cells[i][j]);
+                const down = l.rect(cells[j][i]);
+                try testing.expectEqual(x, across.x);
+                try testing.expectEqual(y, down.y);
+                x += across.w;
+                y += down.h;
+            }
+            try testing.expectEqual(@round(size), x);
+            try testing.expectEqual(@round(size), y);
+        }
+    }
+}
+
+test "hostile grids: spans past the end or zero, NaN fractions and gaps, huge track counts, many cells" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    var l: Layout = .init(arena.allocator());
+    const root = try l.node(.none, .{ .width = .fixed(100), .gap = nan, .grid = .{
+        .columns = &.{ .fr(nan), .fr(-1), .fr(inf), .{ .kind = .fraction, .value = 1, .min = nan, .max = nan }, .fixed(nan) },
+        .row_gap = -inf,
+    } });
+    var cols: [5]Node = undefined;
+    for (&cols, 0..) |*c, i| c.* = try l.node(root, .{ .cell = .{ .column = @intCast(i) } });
+    const past = try l.node(root, .{ .cell = .{ .column = 99, .row = 1000, .column_span = 0, .row_span = 0 } });
+    const all = try l.node(root, .{ .cell = .{ .column = 2, .column_span = std.math.maxInt(u32), .row_span = std.math.maxInt(u32) } });
+    l.solve(screen);
+    for (cols[0..3]) |c| try testing.expectEqual(0, l.rect(c).w);
+    try expectRect(&l, cols[3], 0, 0, 100, 0);
+    try expectRect(&l, cols[4], 100, 0, 0, 0);
+    try expectRect(&l, past, 100, 0, 0, 0); // the last column and row
+    try expectRect(&l, all, 0, 0, 100, 0);
+    // More tracks than any grid needs: cut to `max_tracks`.
+    const many = try arena.allocator().alloc(Track, 100_000);
+    @memset(many, .fixed(1));
+    var m: Layout = .init(arena.allocator());
+    const big = try m.node(.none, .{ .grid = .{ .columns = many, .rows = many } });
+    const last = try m.node(big, .{ .width = .fixed(1), .height = .fixed(1), .cell = .{ .column = 99_999, .row = 99_999 } });
+    for (0..10_000) |i| _ = try m.node(big, .{ .cell = .{ .column = @intCast(i % 100), .row = @intCast(i / 100), .column_span = @intCast(i % 7) } });
+    m.solve(screen);
+    try expectRect(&m, big, 0, 0, max_tracks, max_tracks);
+    try expectRect(&m, last, max_tracks - 1, max_tracks - 1, 1, 1);
+    for (m.nodes.items[1..]) |d| try testing.expect(d.pos[0] + d.size[0] <= max_tracks + 0.01);
+}
+
+test "out of memory while a grid is built is an error, and nothing leaks" {
+    const build = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            var l: Layout = .init(arena.allocator());
+            const root = try l.node(.none, .{ .width = .grow, .gap = 4, .grid = .{ .columns = &.{ .fit, .fr(1) }, .rows = &.{ .fit, .fit, .fixed(30) } } });
+            for (0..6) |i| _ = try l.node(root, .{ .width = .fixed(30), .cell = .{ .column = @intCast(i % 2), .row = @intCast(i / 2) } });
+            const inner = try l.node(root, .{ .cell = .{ .row = 2, .column_span = 2 }, .grid = .{ .columns = &.{.fr(1)} } });
+            _ = try l.node(inner, .{ .height = .fixed(5) });
             l.solve(screen);
         }
     }.run;
