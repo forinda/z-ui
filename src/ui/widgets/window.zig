@@ -27,9 +27,6 @@ pub const Options = struct {
     key: u64 = 0,
 };
 
-/// Two presses closer than this (ms) and `slop` are a double click,
-/// unless the desktop says otherwise (`Frame.system.double_click_ms`).
-const double_ms = 400;
 /// How far (logical pixels) the pointer may wander while still clicking:
 /// further, and a press on the title bar becomes a move.
 const slop = 3;
@@ -90,7 +87,7 @@ pub fn dragArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         const p = i.pressed_at;
         st.done = false;
         st.from = .{ p.x, p.y };
-        if (st.primed and t != 0 and t -% st.time <= (f.system.double_click_ms orelse double_ms) and @abs(p.x - st.at[0]) <= near and @abs(p.y - st.at[1]) <= near) {
+        if (st.primed and t != 0 and t -% st.time <= common.doubleClickMs(f) and @abs(p.x - st.at[0]) <= near and @abs(p.y - st.at[1]) <= near) {
             st.primed = false;
             st.done = true;
             if (w.capabilities.maximize) f.window_request = if (w.state.maximized) .unmaximize else .maximize;

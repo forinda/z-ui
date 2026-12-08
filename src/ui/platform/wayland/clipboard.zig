@@ -33,6 +33,14 @@
 //! through a pipe like a paste, then a `drop` event says it is in
 //! (`dropData`) and the offer is finished.
 //!
+//! The primary selection (selected text, pasted by a middle click) is
+//! the same machinery over its own objects
+//! (https://wayland.app/protocols/primary-selection-unstable-v1,
+//! zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+//! zwp_primary_selection_source_v1, zwp_primary_selection_offer_v1):
+//! a `Clipboard` of kind `primary`, with that protocol's opcodes and no
+//! drags.
+//!
 //! Everything from the compositor is untrusted: unknown ids, missing fds
 //! and odd MIME types are ignored, and pasted or dropped data is cut at
 //! `max_paste`.
@@ -45,6 +53,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const Connection = @import("Connection.zig");
+const trace = @import("trace.zig");
 const wire = @import("wire.zig");
 const event = @import("../event.zig");
 const Queue = event.Queue;
@@ -53,31 +62,75 @@ const Event = @import("../event.zig").Event;
 const log = std.log.scoped(.wayland);
 
 pub const version = 3;
+/// The primary selection protocol's version we speak.
+pub const primary_version = 1;
+
+/// Which selection a `Clipboard` is: the clipboard (wl_data_device:
+/// copy, paste, drops) or the primary selection
+/// (zwp_primary_selection_device_v1: selected text, middle-click paste).
+pub const Kind = enum { clipboard, primary };
+
+/// Opcodes both protocols share in shape, numbered per protocol.
+const Ops = struct {
+    source_send: u16, // event
+    source_cancelled: u16, // event
+    device_set_selection: u16,
+    device_selection: u16, // event
+    offer_receive: u16,
+    offer_destroy: u16,
+    source: trace.Interface,
+    device: trace.Interface,
+    offer: trace.Interface,
+};
+
+const ops = std.EnumArray(Kind, Ops).init(.{
+    .clipboard = .{
+        .source_send = 1,
+        .source_cancelled = 2,
+        .device_set_selection = 1,
+        .device_selection = 5,
+        .offer_receive = 1,
+        .offer_destroy = 2,
+        .source = .wl_data_source,
+        .device = .wl_data_device,
+        .offer = .wl_data_offer,
+    },
+    .primary = .{
+        .source_send = 0,
+        .source_cancelled = 1,
+        .device_set_selection = 0,
+        .device_selection = 1,
+        .offer_receive = 0,
+        .offer_destroy = 1,
+        .source = .zwp_primary_selection_source_v1,
+        .device = .zwp_primary_selection_device_v1,
+        .offer = .zwp_primary_selection_offer_v1,
+    },
+});
 
 const op = struct {
-    const manager_create_data_source = 0;
-    const manager_get_data_device = 1;
+    // The same in both protocols.
+    const manager_create_source = 0;
+    const manager_get_device = 1;
     const display_sync = 0;
     const callback_done = 0; // event
     const source_offer = 0;
     const source_destroy = 1;
-    const source_send = 1; // event
-    const source_cancelled = 2; // event
-    const device_set_selection = 1;
-    const device_release = 2; // since v2
     const device_data_offer = 0; // event
+    const offer_offer = 0; // event
+    // The clipboard's only.
+    const device_release = 2; // since v2
     const device_enter = 1; // event
     const device_leave = 2; // event
     const device_motion = 3; // event
     const device_drop = 4; // event
-    const device_selection = 5; // event
     const offer_accept = 0;
     const offer_finish = 3; // since v3
     const offer_set_actions = 4; // since v3
     const action_copy = 1;
-    const offer_receive = 1;
-    const offer_destroy = 2;
-    const offer_offer = 0; // event
+    // The primary selection's only.
+    const primary_manager_destroy = 2;
+    const primary_device_destroy = 1;
 };
 
 /// MIME types for text, most wanted first.
@@ -146,6 +199,7 @@ const Dead = struct { source: u32 = 0, sync: u32 = 0 };
 
 pub const Clipboard = struct {
     gpa: std.mem.Allocator,
+    kind: Kind = .clipboard,
     manager: u32 = 0,
     device: u32 = 0,
     device_version: u32 = 0,
@@ -184,16 +238,22 @@ pub const Clipboard = struct {
     /// Lowest id a server-created object (an offer) can have.
     const server_ids = 0xff00_0000;
 
-    pub fn init(gpa: std.mem.Allocator) Clipboard {
-        return .{ .gpa = gpa };
+    /// A clipboard of `kind`, with no device until `start`.
+    pub fn init(gpa: std.mem.Allocator, kind: Kind) Clipboard {
+        return .{ .gpa = gpa, .kind = kind };
     }
 
-    /// Gets the seat's data device from the bound manager.
+    /// The opcodes and interfaces of its protocol.
+    fn protocol(cb: *const Clipboard) Ops {
+        return ops.get(cb.kind);
+    }
+
+    /// Gets the seat's device from the bound manager.
     pub fn start(cb: *Clipboard, c: *Connection, manager: u32, manager_version: u32, seat: u32) Error!void {
         cb.manager = manager;
         cb.device_version = manager_version;
-        cb.device = try c.newObject(.wl_data_device);
-        try c.request(manager, op.manager_get_data_device, .{ cb.device, seat });
+        cb.device = try c.newObject(cb.protocol().device);
+        try c.request(manager, op.manager_get_device, .{ cb.device, seat });
     }
 
     /// Destroys what is left (best effort: the compositor may be gone).
@@ -203,8 +263,14 @@ pub const Clipboard = struct {
         cb.endRead(&cb.read);
         cb.endRead(&cb.drop);
         for (cb.drops[0..cb.drops_len]) |d| cb.gpa.free(d.data);
-        for (cb.offers[0..cb.offers_len]) |o| c.request(o.id, op.offer_destroy, .{}) catch {};
-        if (cb.device != 0 and cb.device_version >= 2) c.request(cb.device, op.device_release, .{}) catch {};
+        for (cb.offers[0..cb.offers_len]) |o| c.request(o.id, cb.protocol().offer_destroy, .{}) catch {};
+        switch (cb.kind) {
+            .clipboard => if (cb.device != 0 and cb.device_version >= 2) c.request(cb.device, op.device_release, .{}) catch {},
+            .primary => {
+                if (cb.device != 0) c.request(cb.device, op.primary_device_destroy, .{}) catch {};
+                if (cb.manager != 0) c.request(cb.manager, op.primary_manager_destroy, .{}) catch {};
+            },
+        }
         cb.* = undefined;
     }
 
@@ -220,13 +286,13 @@ pub const Clipboard = struct {
         cb.text = owned;
         if (cb.manager == 0) return false;
         if (serial == 0) {
-            log.info("clipboard: copied before any input; other apps don't see it", .{});
+            log.info("{t}: copied before any input; other apps don't see it", .{cb.kind});
             return false;
         }
-        cb.source = try c.newObject(.wl_data_source);
-        try c.request(cb.manager, op.manager_create_data_source, .{cb.source});
+        cb.source = try c.newObject(cb.protocol().source);
+        try c.request(cb.manager, op.manager_create_source, .{cb.source});
         for (text_types) |t| try c.request(cb.source, op.source_offer, .{t});
-        try c.request(cb.device, op.device_set_selection, .{ cb.source, serial });
+        try c.request(cb.device, cb.protocol().device_set_selection, .{ cb.source, serial });
         return true;
     }
 
@@ -242,7 +308,7 @@ pub const Clipboard = struct {
         cb.endRead(&cb.read);
         var p: [2]linux.fd_t = undefined;
         if (linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.SystemResources;
-        c.request(offer.id, op.offer_receive, .{ text_types[t], Connection.Fd{ .fd = p[1] } }) catch |err| {
+        c.request(offer.id, cb.protocol().offer_receive, .{ text_types[t], Connection.Fd{ .fd = p[1] } }) catch |err| {
             _ = linux.close(p[0]);
             _ = linux.close(p[1]);
             return err;
@@ -280,13 +346,13 @@ pub const Clipboard = struct {
         for (&cb.writes, fds[2..]) |*w, f| {
             if (w.fd >= 0 and f.fd == w.fd and f.revents != 0) cb.writeSome(w, now);
             if (w.fd >= 0 and now >= w.deadline) {
-                log.info("clipboard: a paster took nothing for {d} ms; giving up on it", .{cb.write_timeout_ms});
+                log.info("{t}: a paster took nothing for {d} ms; giving up on it", .{ cb.kind, cb.write_timeout_ms });
                 cb.endWrite(w);
             }
         }
         if (cb.read.fd >= 0 and fds[0].fd == cb.read.fd and fds[0].revents != 0) cb.readSome(&cb.read, now);
         if (cb.read.fd >= 0 and now >= cb.read.deadline) {
-            log.warn("clipboard: the source sent nothing for {d} ms; pasting what came", .{paste_timeout_ms});
+            log.warn("{t}: the source sent nothing for {d} ms; pasting what came", .{ cb.kind, paste_timeout_ms });
             finishRead(&cb.read);
         }
         const dropped = cb.pumpDrop(fds[1], now, events);
@@ -371,7 +437,7 @@ pub const Clipboard = struct {
         const w = for (&cb.writes) |*w| {
             if (w.fd < 0) break w;
         } else {
-            log.warn("clipboard: {d} pastes in progress; refusing another", .{max_writes});
+            log.warn("{t}: {d} pastes in progress; refusing another", .{ cb.kind, max_writes });
             _ = linux.close(fd);
             return;
         };
@@ -384,7 +450,7 @@ pub const Clipboard = struct {
             return;
         }
         const owned = cb.gpa.dupe(u8, text) catch {
-            log.warn("clipboard: out of memory for a paste", .{});
+            log.warn("{t}: out of memory for a paste", .{cb.kind});
             _ = linux.close(fd);
             return;
         };
@@ -408,7 +474,7 @@ pub const Clipboard = struct {
                 .INTR => {},
                 .AGAIN => return,
                 else => |e| {
-                    log.info("clipboard: paster stopped reading ({t})", .{e});
+                    log.info("{t}: paster stopped reading ({t})", .{ cb.kind, e });
                     break;
                 },
             }
@@ -423,17 +489,27 @@ pub const Clipboard = struct {
         w.* = .{};
     }
 
-    /// Handles an event for one of the clipboard's objects; false when
-    /// `obj` isn't one.
     /// Handles an event for one of the data device's objects; false when
     /// `obj` isn't one. Drags come out as events in `events`, their
     /// points in pixels at `scale`; `now` is the time in ms.
     pub fn handle(cb: *Clipboard, c: *Connection, obj: u32, opcode: u16, r: *wire.Reader, events: *Queue, scale: f32, now: i64) Error!bool {
         if (obj == 0) return false;
         cb.conn = c;
+        const proto = cb.protocol();
         if (obj == cb.device) {
-            switch (opcode) {
-                op.device_data_offer => try cb.announce(c, try r.uint()),
+            if (opcode == op.device_data_offer) {
+                try cb.announce(c, try r.uint());
+            } else if (opcode == proto.device_selection) {
+                const id = try r.uint();
+                // Not ours any more, unless it is our source's offer
+                // (the compositor announces ours too): keep our text
+                // then, else it is someone else's.
+                if (cb.selection != 0 and cb.selection != id) cb.forget(c, cb.selection);
+                cb.selection = if (cb.find(id) != null) id else 0;
+                // Text copied only here (no source: before any input)
+                // gives way to a selection someone else made.
+                if (cb.source == 0 and cb.selection != 0) cb.dropSource(c);
+            } else if (cb.kind == .clipboard) switch (opcode) {
                 op.device_enter => {
                     const serial = try r.uint();
                     _ = try r.uint(); // surface: we have one
@@ -478,7 +554,7 @@ pub const Clipboard = struct {
                         cb.endDrag(c, events);
                         return true;
                     }
-                    c.request(cb.drag.offer, op.offer_receive, .{ mime, Connection.Fd{ .fd = p[1] } }) catch |err| {
+                    c.request(cb.drag.offer, proto.offer_receive, .{ mime, Connection.Fd{ .fd = p[1] } }) catch |err| {
                         _ = linux.close(p[0]);
                         _ = linux.close(p[1]);
                         return err;
@@ -488,25 +564,14 @@ pub const Clipboard = struct {
                     cb.drag.at = .{ .x = cb.drag.at.x * scale, .y = cb.drag.at.y * scale };
                     cb.drop = .{ .fd = p[0], .offer = cb.drag.offer, .deadline = now + paste_timeout_ms };
                 },
-                op.device_selection => {
-                    const id = try r.uint();
-                    // Not ours any more, unless it is our source's offer
-                    // (the compositor announces ours too): keep our text
-                    // then, else it is someone else's.
-                    if (cb.selection != 0 and cb.selection != id) cb.forget(c, cb.selection);
-                    cb.selection = if (cb.find(id) != null) id else 0;
-                    // Text copied only here (no source: before any input)
-                    // gives way to a selection someone else made.
-                    if (cb.source == 0 and cb.selection != 0) cb.dropSource(c);
-                },
                 else => {},
-            }
+            };
             return true;
         }
         for (&cb.dead) |*d| {
             if (d.source == 0) continue;
             if (obj == d.source) {
-                if (opcode == op.source_send) if (c.takeFd()) |fd| {
+                if (opcode == proto.source_send) if (c.takeFd()) |fd| {
                     _ = linux.close(fd);
                 };
                 return true;
@@ -517,17 +582,13 @@ pub const Clipboard = struct {
             }
         }
         if (obj == cb.source) {
-            switch (opcode) {
-                op.source_send => {
-                    _ = try r.string(); // mime: all ours are the same text
-                    // ponytail: fds aren't tied to their message; a send
-                    // without one (malformed) takes the next event's.
-                    const fd = c.takeFd() orelse return true;
-                    cb.startWrite(fd);
-                },
-                op.source_cancelled => cb.dropSource(c),
-                else => {},
-            }
+            if (opcode == proto.source_send) {
+                _ = try r.string(); // mime: all ours are the same text
+                // ponytail: fds aren't tied to their message; a send
+                // without one (malformed) takes the next event's.
+                const fd = c.takeFd() orelse return true;
+                cb.startWrite(fd);
+            } else if (opcode == proto.source_cancelled) cb.dropSource(c);
             return true;
         }
         if (cb.find(obj)) |o| {
@@ -595,7 +656,7 @@ pub const Clipboard = struct {
             };
         }
         if (cb.offers_len == max_offers) return; // can't happen: the selection and a drag are two
-        c.objects.put(id, .wl_data_offer);
+        c.objects.put(id, cb.protocol().offer);
         cb.offers[cb.offers_len] = .{ .id = id };
         cb.offers_len += 1;
     }
@@ -609,7 +670,7 @@ pub const Clipboard = struct {
     /// Destroys offer `id` and forgets it.
     fn forget(cb: *Clipboard, c: *Connection, id: u32) void {
         for (cb.offers[0..cb.offers_len], 0..) |o, i| if (o.id == id) {
-            c.request(id, op.offer_destroy, .{}) catch {};
+            c.request(id, cb.protocol().offer_destroy, .{}) catch {};
             if (cb.read.offer == id) cb.endRead(&cb.read);
             if (cb.drag.offer == id and !cb.drag.dropped) cb.drag = .{};
             cb.offers[i] = cb.offers[cb.offers_len - 1];

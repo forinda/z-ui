@@ -45,6 +45,7 @@ const badge_mod = @import("badge.zig");
 const segmented_mod = @import("segmented.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
+const progress_mod = @import("progress.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -82,8 +83,10 @@ pub const CheckOptions = check_mod.Options;
 
 pub const slider = slider_mod.slider;
 pub const SliderOptions = slider_mod.Options;
-pub const progress = slider_mod.progress;
-pub const ProgressOptions = slider_mod.ProgressOptions;
+pub const progress = progress_mod.progress;
+pub const progressRing = progress_mod.progressRing;
+pub const spinner = progress_mod.spinner;
+pub const ProgressOptions = progress_mod.ProgressOptions;
 
 pub const textInput = text_input_mod.textInput;
 pub const TextInputOptions = text_input_mod.Options;
@@ -392,6 +395,33 @@ test "golden: a tree list, a row selected and focused, dark and light" {
     }
 }
 
+test "golden: a tree list and a wrapped label at 1.25 and 1.5 scale, clipped between pixels" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const names = [_][]const u8{ "src", "ui", "list.zig", "editor", "build.zig" };
+    const depths = [_]usize{ 0, 1, 2, 1, 0 };
+    const nodes = [_]ListRow.Node{ .open, .open, .leaf, .closed, .leaf };
+    for ([_]f32{ 1.25, 1.5 }) |s| {
+        var sel: usize = 2;
+        var f = try t.frame(@round(200 * s), @round(130 * s), s);
+        // Logical pixels that land between device pixels: the list's
+        // scroll clip and the label's clip have fractional edges.
+        var l = try beginList(&f, @src(), .{ .x = 3 * s, .y = 3 * s, .w = 150 * s, .h = 63.3 * s }, names.len, &sel, .{ .label = "Files", .tree = true });
+        while (try l.next()) |row| {
+            try label(&f, try row.disclosure(depths[row.index], nodes[row.index]), names[row.index], .{});
+        }
+        _ = try l.end();
+        try label(&f, .{ .x = 7 * s, .y = 72 * s, .w = 125 * s, .h = 46.3 * s }, "A label clipped to its box, wrapping onto lines it cuts.", .{ .wrap = true });
+        const b = try t.render(&f);
+        defer std.testing.allocator.free(b.pixels);
+        if (s == 1.25) try golden.expectMatches(b, "widgets_scaled_125") else try golden.expectMatches(b, "widgets_scaled_150");
+    }
+}
+
 test "golden: a command palette filtering, dark and light" {
     const std = @import("std");
     const t_ui = @import("test_ui.zig");
@@ -413,7 +443,7 @@ test "golden: a command palette filtering, dark and light" {
         // Open, then type: the field focused, two matches, the first selected.
         for (0..3) |n| {
             if (n == 1) t_ui.typeText(&t.ui, "of");
-            if (n == 2) t.ui.clock_ms += 1000; // faded in (#413)
+            if (n == 2) t.ui.clock_ms += 1200; // faded in (#413), the caret a blink on
             var f = try t.frame(360, 160, 1);
             _ = try palette(&f, @src(), &open, std.testing.allocator, &query, &items, .{ .placeholder = "Run a command" });
             if (n < 2) {
