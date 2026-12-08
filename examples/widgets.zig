@@ -117,13 +117,20 @@ const App = struct {
         // what's in it gets a layout of its own. Here the text takes
         // what the Close button below it leaves.
         if (try w.beginDialog(f, @src(), &app.about_open, @round(320 * s), @round(160 * s), .{ .title = "About" })) |in| {
-            const about = "Every widget zui has, in one window.";
+            // Rich text: "zui" bold, a link the app opens when it's
+            // followed (`activated`), selectable to copy.
+            const about = "Every widget zui has, in one window. Docs: forinda.github.io/z-ui-website";
+            const spans = [_]w.RichSpan{
+                .{ .start = 13, .end = 16, .style = .{ .bold = true } },
+                .{ .start = 43, .end = 73, .link = "https://forinda.github.io/z-ui-website/" },
+            };
             var dl: L.Layout = .init(f.arena);
             const column = try dl.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .gap = gap, .cross_align = .end });
-            const text = try dl.node(column, .{ .width = .grow, .height = .grow, .content = try w.labelContent(f, about, .{ .wrap = true }) });
+            const text = try dl.node(column, .{ .width = .grow, .height = .grow, .content = try w.richLabelContent(f, about, &spans, .{}) });
             const close = try dl.node(column, .{ .width = .fixed(@round(80 * s)), .height = .fixed(h) });
             dl.solve(in);
-            try w.label(f, dl.rect(text), about, .{ .wrap = true });
+            const rich = try w.richLabel(f, @src(), dl.rect(text), about, &spans, .{ .selectable = true });
+            for (rich.activated) |k| _ = f.openUri(spans[k].link.?) catch |e| std.log.info("can't open the link: {t}", .{e});
             if (try w.button(f, @src(), dl.rect(close), "Close", .{ .kind = .primary })) app.about_open = false;
             try w.endDialog(f);
         }

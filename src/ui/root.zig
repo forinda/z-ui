@@ -55,7 +55,7 @@ pub const action = @import("core/action.zig");
 pub const Action = action.Action;
 /// A key with its modifiers: an action's shortcut ("Ctrl+S").
 pub const Shortcut = action.Shortcut;
-/// Widgets: label, icon, image, separator, spacer, button, checkbox,
+/// Widgets: label, rich label (spans, links, selectable), icon, image, separator, spacer, button, checkbox,
 /// switch, radio, slider, progress, text input, text area, popup, menus (context,
 /// dropdown, menu bar), dialog, tooltip, split, panel, tabs, status bar,
 /// list, palette, the window's title bar (`widgets/widgets.zig`).
@@ -353,6 +353,7 @@ test {
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
     _ = @import("widgets/progress.zig");
+    _ = @import("widgets/rich_label.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
     _ = @import("widgets/icon.zig");

@@ -46,6 +46,7 @@ const segmented_mod = @import("segmented.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
 const progress_mod = @import("progress.zig");
+const rich_label_mod = @import("rich_label.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -55,6 +56,12 @@ pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
 pub const LabelOptions = label_mod.Options;
 pub const Align = label_mod.Align;
+
+pub const richLabel = rich_label_mod.richLabel;
+pub const richLabelContent = rich_label_mod.content;
+pub const RichSpan = rich_label_mod.Span;
+pub const RichLabelOptions = rich_label_mod.Options;
+pub const RichLabelResult = rich_label_mod.Result;
 
 pub const icon = icon_mod.icon;
 pub const IconOptions = icon_mod.Options;
@@ -265,7 +272,7 @@ test "#416: every control with an Options.style draws in the style's colors, and
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
     const labels = [_][]const u8{ "One", "Two" };
-    for (0..13) |k| {
+    for (0..14) |k| {
         const from = f.list.commands.items.len;
         switch (k) {
             0 => _ = try button(&f, @src(), r, "B", .{ .style = st }),
@@ -280,6 +287,7 @@ test "#416: every control with an Options.style draws in the style's colors, and
             9 => _ = try tabs(&f, @src(), r, &labels, &choice, .{ .style = st }),
             10 => _ = try segmented(&f, @src(), r, &labels, &choice, .{ .style = st }),
             11 => _ = try toggleButton(&f, @src(), r, "G", &on, .{ .style = st }),
+            13 => _ = try richLabel(&f, @src(), r, "Rich", &.{.{ .start = 0, .end = 4, .link = "x" }}, .{ .style = st }),
             12 => {
                 var l = try beginList(&f, @src(), .{ .x = 10, .y = 10, .w = 200, .h = 100 }, 3, &choice, .{ .style = st });
                 while (try l.next()) |_| {}
