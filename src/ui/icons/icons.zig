@@ -307,7 +307,8 @@ fn points(out: *std.Io.Writer, cmd: []const u8, ps: []const path.Point) std.Io.W
 
 /// Writes `v` to a thousandth, as path data holds it.
 pub fn writeNumber(out: *std.Io.Writer, v: f32) std.Io.Writer.Error!void {
-    var r = @round(v * 1000) / 1000;
+    // In f64: any finite f32 times 1000 stays finite.
+    var r = @round(@as(f64, v) * 1000) / 1000;
     if (r == 0) r = 0; // no "-0"
     try out.print("{d}", .{r});
 }
@@ -468,6 +469,14 @@ test "a style sheet using what icons can't draw is refused; one using what they 
     var l = try fromSvg(testing.allocator, "<svg><style>.filter{fill:red}.m{font-family:mask;filter:none}</style><rect class='filter m' width='1' height='1'/></svg>", .{});
     defer l.deinit();
     try testing.expectEqual(Color.hex(0xff0000), l.icon.shapes[0].color.?);
+}
+
+test "huge finite coordinates are written finite" {
+    var l = try fromSvg(testing.allocator, "<svg viewBox='0 0 1e36 1e36'><path d='M0 0L1e36 0L0 1e36Z'/></svg>", .{});
+    defer l.deinit();
+    const segs = try segments(testing.allocator, l.icon.shapes[0].d);
+    defer testing.allocator.free(segs);
+    try testing.expectApproxEqRel(@as(f32, 1e36), segs[1].line.x, 1e-6);
 }
 
 test "an Iconify entry loads by name or alias; an unknown name is NotFound" {
