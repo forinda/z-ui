@@ -591,10 +591,13 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const was = st.open;
     try f.beginNode(.{ .id = .none, .role = .menubar, .label = opts.label, .bounds = rect });
     const titles = try f.arena.alloc(Rect, menus_.len);
+    // Each title's node: `expanded` is set once the menus below are done
+    // (a hover, Left/Right or Escape there changes which one is open).
+    const title_nodes = try f.arena.alloc(usize, menus_.len);
     const moved = if (f.pointer) |pt| if (f.pointer_before) |q| pt.x != q.x or pt.y != q.y else true else false;
     const underline = opts.keys and (st.alt_down or st.keyed != null);
     var x = rect.x;
-    for (marks, titles, tids, 0..) |mk, *t, tid, k| {
+    for (marks, titles, tids, title_nodes, 0..) |mk, *t, tid, *tn, k| {
         const w = @ceil(measure.width(f.faces, mk.text, text_px)) + 2 * pad;
         t.* = .{ .x = x, .y = rect.y, .w = @min(w, @max(0, rect.x + rect.w - x)), .h = rect.h };
         x += w;
@@ -611,7 +614,8 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             if (st.by_keys) st.keyed = k;
             st.start = null;
         }
-        try f.describe(.{ .id = tid, .role = .menuitem, .label = mk.text, .bounds = t.*, .expanded = st.open == k, .expandable = true, .has_popup = true });
+        tn.* = f.semantics.nodes.items.len;
+        try f.describe(.{ .id = tid, .role = .menuitem, .label = mk.text, .bounds = t.*, .expandable = true, .has_popup = true });
         const keyed = st.keyed == k and st.open == null;
         const lit = st.open == k or i.hovered or keyed;
         const radius = f.theme.radii.md * s;
@@ -667,6 +671,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         st.by_keys = false;
     } else if (was != null and st.open == null and !st.by_keys) giveBack(f, was_id, st.focus_before);
     if (st.open == null) st.by_keys = false;
+    for (title_nodes, 0..) |tn, k| f.semantics.nodes.items[tn].state.expanded = st.open == k;
     return chosen;
 }
 
@@ -1867,4 +1872,28 @@ test "#465: a menu bar's titles have popups, expanded while theirs is open; a dr
     f = try t.frame(400, 300, 1);
     _ = try size(&f, &selected);
     try testing.expect(stateOf(&f, .combobox, "Size").has_popup);
+}
+
+test "a menu bar: a title's expanded state is the frame's last word, after hover and Escape" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    const edit_title = node(&f, .menuitem, "Edit").?;
+    clickOn(&t, node(&f, .menuitem, "File").?);
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    // Hovering Edit moves the open menu there: only Edit is expanded.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = edit_title.x + 2, .y = edit_title.y + 2 } });
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    try testing.expect(!stateOf(&f, .menuitem, "File").expanded);
+    try testing.expect(stateOf(&f, .menuitem, "Edit").expanded);
+    // Escape closes the menu: no title is expanded.
+    t_ui.key(&t.ui, .escape);
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    try testing.expectEqual(null, node(&f, .menu, "Edit"));
+    try testing.expect(!stateOf(&f, .menuitem, "Edit").expanded);
 }
