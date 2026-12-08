@@ -925,3 +925,22 @@ test "widgets: laid out at any scale: menu bar on top, status bar at the bottom,
     try ui.run(testing.io, &w, &app, App.build);
     for (ui.semantics) |n| try testing.expect(n.bounds.w >= 0 and n.bounds.h >= 0);
 }
+
+test "widgets: the window's own theme, not the desktop's, under the sidebar's and Clear's styles: no contrast warnings" {
+    const gpa = testing.allocator;
+    // A light desktop with the example's dark choice, and the other way.
+    for ([_]bool{ false, true }) |light| {
+        var ui = zui.Ui.init(gpa);
+        defer ui.deinit();
+        ui.theme = if (light) zui.Theme.dark else zui.Theme.light; // the desktop's
+        var sans = try zui.Font.parse(zui.fonts.sans);
+        var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+        ui.faces = &faces;
+        var app: App = .{ .clicks = 2, .light = light };
+        var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer w.close();
+        try ui.run(testing.io, &w, &app, App.build);
+        // Styles laid over the app's theme pass the audit: none warned of.
+        try testing.expectEqual(0, ui.contrast_warned.len);
+    }
+}
