@@ -7,7 +7,7 @@
 //! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
-//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans, a gutter (line numbers, a breakpoint, change bars) and a find bar (Ctrl+F, Ctrl+H), a
+//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans, a gutter (line numbers, a breakpoint, change bars, fold chevrons) and a find bar (Ctrl+F, Ctrl+H), a
 //! sortable table, preference rows (a switch row, a combo row, an expander row), an about dialog, an info bar (change a setting), and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
@@ -58,6 +58,9 @@ const App = struct {
     breakpoint: ?usize = 2,
     /// A line number clicked: the line to select in the next build.
     select_line: ?usize = null,
+    /// The Code tab's folded blocks, by header line (a bit each): the
+    /// second function's starts folded.
+    folded: u64 = 1 << 5,
     /// The Code tab's find bar (Ctrl+F; Ctrl+H with the replace row) and
     /// the match it's at.
     find_bar: zui.widgets.Find = .{},
@@ -308,6 +311,10 @@ const code_text =
     \\    return w * h;
     \\}
     \\
+    \\fn perimeter(w: f32, h: f32) f32 {
+    \\    return 2 * (w + h);
+    \\}
+    \\
     \\const total = area(3, 4) + undefined_name;
 ;
 
@@ -392,18 +399,31 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // breakpoint (a click in the margin sets or clears it) and change
     // bars. The text area says which lines it shows; the gutter follows.
     const lines = std.mem.count(u8, text, "\n") + 1;
-    var bp_label: [40]u8 = undefined;
-    var markers: [3]w.GutterMarker = .{
+    var markers: std.ArrayList(w.GutterMarker) = .empty;
+    try markers.appendSlice(f.arena, &.{
         .{ .line = 1, .mark = .{ .bar = .changed } },
         .{ .line = 5, .mark = .{ .bar = .added }, .color = .hex(0x40a02b) },
-        undefined,
-    };
-    var n_markers: usize = 2;
+    });
     if (app.breakpoint) |bp| {
-        markers[2] = .{ .line = bp, .mark = .{ .icon = zui.icons.lucide.circle }, .color = f.theme.colors.invalid, .label = try std.fmt.bufPrint(&bp_label, "Breakpoint on line {d}", .{bp + 1}) };
-        n_markers = 3;
+        try markers.append(f.arena, .{ .line = bp, .mark = .{ .icon = zui.icons.lucide.circle }, .color = f.theme.colors.invalid, .label = try std.fmt.allocPrint(f.arena, "Breakpoint on line {d}", .{bp + 1}) });
     }
-    const gopts: w.GutterOptions = .{ .label = "Breakpoints", .markers = markers[0..n_markers] };
+    // Blocks fold: a chevron on each header, the folded ones' lines
+    // hidden. Which are folded is the app's; the area asks to open one
+    // (a click on its placeholder, a match inside), the keys to toggle.
+    const blocks = try blocksOf(f.arena, text);
+    const first_fold = markers.items.len;
+    var folds: std.ArrayList(w.TextAreaFold) = .empty;
+    for (blocks) |b| {
+        const folded = app.folded & bit(b.line) != 0;
+        if (folded) try folds.append(f.arena, b);
+        const verb = if (folded) "Unfold" else "Fold";
+        const name = if (b.end == b.line + 1)
+            try std.fmt.allocPrint(f.arena, "{s} line {d}", .{ verb, b.end + 1 })
+        else
+            try std.fmt.allocPrint(f.arena, "{s} lines {d} to {d}", .{ verb, b.line + 2, b.end + 1 });
+        try markers.append(f.arena, .{ .line = b.line, .mark = .{ .fold = folded }, .label = name });
+    }
+    const gopts: w.GutterOptions = .{ .label = "Breakpoints and folds", .markers = markers.items, .folds = true };
     const gw = w.gutterWidth(f, lines, gopts);
     // The current match selected (and scrolled to) when the bar moved;
     // a line number clicked selects its line.
@@ -413,14 +433,31 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // Below the bar: it slides in, and the text with it.
     const top = if (bar.height > 0) bar.height + @round(f.theme.spacing.sm * f.scale) else 0;
     const rest: Rect = .{ .x = body.x, .y = body.y + top, .w = body.w, .h = @max(0, body.h - top) };
-    const area = try w.textArea(f, @src(), .{ .x = rest.x + gw, .y = rest.y, .w = rest.w - gw, .h = rest.h }, app.gpa, &app.code, .{ .label = "Code", .read_only = true, .spans = spans.items, .select = select });
+    const area = try w.textArea(f, @src(), .{ .x = rest.x + gw, .y = rest.y, .w = rest.w - gw, .h = rest.h }, app.gpa, &app.code, .{ .label = "Code", .read_only = true, .spans = spans.items, .select = select, .folds = folds.items });
+    for (area.unfold) |k| app.folded &= ~bit(folds.items[k].line);
+    for (area.fold_toggles) |t| {
+        // The innermost block holding the caret's line (a header holds
+        // its own line).
+        var at: ?w.TextAreaFold = null;
+        for (blocks) |b| if (b.line <= t.line and t.line <= b.end) {
+            at = b;
+        };
+        if (at) |b| {
+            if (t.fold) app.folded |= bit(b.line) else app.folded &= ~bit(b.line);
+        }
+    }
     const g = try w.gutter(f, @src(), .{ .x = rest.x, .y = rest.y, .w = gw, .h = rest.h }, area.visible, gopts);
     for (g.clicks) |c| switch (c.on) {
         .number => {
             app.select_line = c.line;
             f.focus(area.id);
         },
-        .margin, .marker => app.breakpoint = if (app.breakpoint == c.line) null else c.line,
+        .marker => |k| if (k >= first_fold) {
+            app.folded ^= bit(c.line);
+        } else {
+            app.breakpoint = if (app.breakpoint == c.line) null else c.line;
+        },
+        .margin => app.breakpoint = if (app.breakpoint == c.line) null else c.line,
     };
     if (fb.revealed) return std.fmt.allocPrint(f.arena, "{d} matches", .{hits.len});
     return if (app.breakpoint != null) "1 problem, 1 breakpoint" else "1 problem";
@@ -447,6 +484,31 @@ fn findAll(arena: std.mem.Allocator, text: []const u8, fb: *const zui.widgets.Fi
         from = at + q.len;
     }
     return out.items;
+}
+
+/// The code's blocks, as an app's syntax tree would give them: a line
+/// ending in `{` to the line before the next one starting with `}` at
+/// its indent (the closing brace stays in view, as VS Code shows it). In
+/// the arena; lines past 64 aren't folded (`App.folded`'s bits).
+fn blocksOf(arena: std.mem.Allocator, text: []const u8) ![]const zui.widgets.TextAreaFold {
+    var starts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |ln| try starts.append(arena, ln);
+    const all = starts.items;
+    var out: std.ArrayList(zui.widgets.TextAreaFold) = .empty;
+    for (all, 0..) |ln, k| {
+        if (k >= 64 or !std.mem.endsWith(u8, std.mem.trimEnd(u8, ln, " "), "{")) continue;
+        const indent = ln.len - std.mem.trimStart(u8, ln, " ").len;
+        for (all[k + 1 ..], k + 1..) |close, c| if (close.len > indent and close[indent] == '}' and std.mem.trimStart(u8, close, " ").len == close.len - indent) {
+            if (c - 1 > k) try out.append(arena, .{ .line = k, .end = c - 1 });
+            break;
+        };
+    }
+    return out.items;
+}
+
+fn bit(line: usize) u64 {
+    return if (line < 64) @as(u64, 1) << @intCast(line) else 0;
 }
 
 /// Line `line` of `text` with its newline: what a click on its number
@@ -913,7 +975,8 @@ test "widgets: the Code tab is a read-only text area with colored spans and a wa
     // the line, newline and all, in the area, now focused.
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    click(&w3, .{ .x = area.bounds.x - 15, .y = bp.bounds.y - bp.bounds.h, .w = 1, .h = 1 });
+    // Left of the fold and bar columns: on the number.
+    click(&w3, .{ .x = area.bounds.x - 28, .y = bp.bounds.y - bp.bounds.h, .w = 1, .h = 1 });
     try ui.run(testing.io, &w3, &app, App.build);
     const sel = find(&ui, .text_input, "Code").?;
     try testing.expect(sel.state.focused);
@@ -984,6 +1047,52 @@ test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selec
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expect(find(&ui, .group, "Find") == null);
     try testing.expect(find(&ui, .text_input, "Code").?.state.focused);
+}
+
+test "widgets: the Code tab folds blocks: the second function starts folded; its chevron opens and closes it; a find match inside opens it" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.reduced_motion = true;
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    // Folded: its line isn't drawn; the text is all there for screen
+    // readers.
+    try testing.expectEqualStrings(code_text, find(&ui, .text_input, "Code").?.value);
+    try testing.expect(find(&ui, .button, "Fold lines 2 to 3") != null);
+    const unfold = find(&ui, .button, "Unfold line 7") orelse return error.NoFold;
+    try testing.expect(unfold.state.expandable and !unfold.state.expanded);
+    var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w1.close();
+    click(&w1, unfold.bounds);
+    try ui.run(testing.io, &w1, &app, App.build);
+    try testing.expectEqual(0, app.folded);
+    const fold = find(&ui, .button, "Fold line 7") orelse return error.NoFold;
+    try testing.expect(fold.state.expanded);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, fold.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expect(find(&ui, .button, "Unfold line 7") != null);
+    // Find a match inside it: it opens, the match selected.
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    w3.inject(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    w4.inject(.{ .text = .init("(w + h)") });
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expectEqual(0, app.folded);
+    const at = std.mem.indexOf(u8, code_text, "(w + h)").?;
+    try testing.expectEqual(at, find(&ui, .text_input, "Code").?.caret.?.anchor);
+    try testing.expect(find(&ui, .button, "Fold line 7") != null);
 }
 
 test "widgets: the Settings tab is preference rows: a switch row, a combo row, an expander row opening, a row opening About" {
