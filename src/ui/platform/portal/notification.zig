@@ -105,21 +105,35 @@ pub const Action = struct {
 
 /// Whether `n` may be sent: an id and every action 1 to `max_name`
 /// bytes, labels up to `max_name`, the title and body within theirs, at
-/// most `max_buttons`, no button named `fdo_default`, and all of it
-/// UTF-8 without NULs. `InvalidNotification` otherwise.
+/// most `max_buttons`, no button named `fdo_default`, no action starting
+/// with `exported_prefix`, and all of it UTF-8 without NULs.
+/// `InvalidNotification` otherwise.
 pub fn check(n: Notification) error{InvalidNotification}!void {
     if (n.id.len == 0 or n.buttons.len > max_buttons) return error.InvalidNotification;
     try text(n.id, max_name);
     try text(n.title, max_title);
     try text(n.body, max_body);
     try text(n.icon, max_name);
-    try text(n.default_action, max_name);
+    try action(n.default_action);
     try text(n.app_name, max_name);
     for (n.buttons) |b| {
         if (b.action.len == 0 or std.mem.eql(u8, b.action, fdo_default)) return error.InvalidNotification;
-        try text(b.action, max_name);
+        try action(b.action);
         try text(b.label, max_name);
     }
+}
+
+/// The portal activates an action named `app.<name>` through the app's
+/// `org.freedesktop.Application.ActivateAction("<name>")`, not the
+/// `ActionInvoked` signal `Frame.notification_actions` hears, so no
+/// action may start with it.
+// ponytail: no exported actions from notifications; an app that wants
+// one run by the portal (launching it if need be) needs a way to ask.
+pub const exported_prefix = "app.";
+
+fn action(name: []const u8) error{InvalidNotification}!void {
+    if (std.mem.startsWith(u8, name, exported_prefix)) return error.InvalidNotification;
+    try text(name, max_name);
 }
 
 fn text(s: []const u8, max: usize) error{InvalidNotification}!void {
@@ -327,4 +341,15 @@ test "the notification server's body: escaped body, default then buttons as acti
     var v = try e.variant();
     try testing.expectEqual(0, try v.byte());
     try testing.expectEqual(-1, try r.int32());
+}
+
+test "check: action names starting with app. are refused (the portal would activate them as exported actions)" {
+    const ok: Notification = .{ .id = "n", .title = "T", .default_action = "show", .buttons = &.{.{ .label = "Open", .action = "open" }} };
+    try check(ok);
+    var bad = ok;
+    bad.default_action = "app.show";
+    try testing.expectError(error.InvalidNotification, check(bad));
+    bad = ok;
+    bad.buttons = &.{.{ .label = "Open", .action = "app.open" }};
+    try testing.expectError(error.InvalidNotification, check(bad));
 }

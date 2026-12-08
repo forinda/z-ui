@@ -66,17 +66,22 @@ pub fn check(uri: []const u8) error{UnsafeUri}!Kind {
 }
 
 /// A `file:` URI's path, percent-decoded into `buf`; null if it isn't
-/// a local file, has a bad escape or a NUL, or doesn't fit.
+/// a local file, has a bad escape or a NUL, or doesn't fit. Local is
+/// `file:///path`, `file://localhost/path` or, with no authority at all,
+/// `file:/path` (RFC 8089).
 pub fn filePath(uri: []const u8, buf: []u8) ?[]const u8 {
-    const prefix = "file://";
+    const prefix = "file:";
     if (!std.ascii.startsWithIgnoreCase(uri, prefix)) return null;
-    const rest = uri[prefix.len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
-    const host = rest[0..slash];
-    if (host.len != 0 and !std.ascii.eqlIgnoreCase(host, "localhost")) return null;
+    var path = uri[prefix.len..];
+    if (std.mem.startsWith(u8, path, "//")) {
+        const rest = path[2..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+        const host = rest[0..slash];
+        if (host.len != 0 and !std.ascii.eqlIgnoreCase(host, "localhost")) return null;
+        path = rest[slash..];
+    } else if (path.len == 0 or path[0] != '/') return null;
     // The path ends at a fragment or a query (an escaped `%23` is a `#`
     // in the name).
-    const path = rest[slash..];
     const enc = path[0 .. std.mem.indexOfAny(u8, path, "#?") orelse path.len];
     var n: usize = 0;
     var i: usize = 0;
@@ -123,4 +128,16 @@ test "other schemes, no scheme, and control characters are refused" {
         "http:",
         "https://example.org/\xff",
     }) |u| try testing.expectError(error.UnsafeUri, check(u));
+}
+
+test "file URIs: with an empty or local host, or none at all (file:/path); others aren't local" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("/tmp/a b", filePath("file:///tmp/a%20b", &buf).?);
+    try testing.expectEqualStrings("/tmp/x", filePath("file://localhost/tmp/x", &buf).?);
+    try testing.expectEqualStrings("/tmp/report", filePath("file:/tmp/report", &buf).?);
+    try testing.expectEqualStrings("/tmp/r#1", filePath("FILE:/tmp/r%231#frag", &buf).?);
+    for ([_][]const u8{ "file://elsewhere/x", "file:tmp/x", "file:", "file:/a%00", "file:/a%2", "https:/tmp/x" }) |u|
+        try testing.expectEqual(null, filePath(u, &buf));
+    const long: [64]u8 = @splat('a');
+    try testing.expectEqual(null, filePath("file:/" ++ long, &buf));
 }

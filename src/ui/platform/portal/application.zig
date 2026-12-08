@@ -82,14 +82,25 @@ pub const Activation = struct {
     token: []const u8 = "",
 
     /// A deep copy in `gpa`.
+    /// On `OutOfMemory` nothing is left allocated.
     pub fn dupe(a: Activation, gpa: std.mem.Allocator) error{OutOfMemory}!Activation {
         const files = try gpa.alloc([]const u8, a.files.len);
-        for (files, a.files) |*to, from| to.* = try gpa.dupe(u8, from);
+        errdefer gpa.free(files);
+        var n: usize = 0;
+        errdefer for (files[0..n]) |f| gpa.free(f);
+        for (files, a.files) |*to, from| {
+            to.* = try gpa.dupe(u8, from);
+            n += 1;
+        }
+        const action = try gpa.dupe(u8, a.action);
+        errdefer gpa.free(action);
+        const parameter = if (a.parameter) |p| try gpa.dupe(u8, p) else null;
+        errdefer if (parameter) |p| gpa.free(p);
         return .{
             .kind = a.kind,
             .files = files,
-            .action = try gpa.dupe(u8, a.action),
-            .parameter = if (a.parameter) |p| try gpa.dupe(u8, p) else null,
+            .action = action,
+            .parameter = parameter,
             .token = try gpa.dupe(u8, a.token),
         };
     }
@@ -107,12 +118,14 @@ pub fn objectPath(id: []const u8, buf: *[max_path]u8) []const u8 {
     return buf[0 .. id.len + 1];
 }
 
-/// Appends the URI for a command-line argument: one with a scheme
-/// (`https://...`) as it is, else a path, made absolute from `cwd`, as a
+/// Appends the URI for a command-line argument: a link the running app
+/// would take (`open_uri.check`: `https://...`, `mailto:...`,
+/// `file:...`) as it is, else a path, made absolute from `cwd`, as a
 /// `file://` URI with every byte outside RFC 3986's unreserved set and
-/// `/` percent-encoded.
+/// `/` percent-encoded. A path stays a path even with `:` or `://` in it
+/// (`/tmp/a://b`, `notes:draft.txt`).
 pub fn appendUri(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cwd: []const u8, arg: []const u8) error{OutOfMemory}!void {
-    if (std.mem.indexOf(u8, arg, "://") != null) return out.appendSlice(gpa, arg);
+    if (arg.len > 0 and arg[0] != '/') if (open_uri.check(arg)) |_| return out.appendSlice(gpa, arg) else |_| {};
     try out.appendSlice(gpa, "file://");
     if (arg.len == 0 or arg[0] != '/') {
         try encodePath(gpa, out, cwd);
@@ -343,4 +356,34 @@ test "anyone may call: wrong signatures, too many files, long URIs, bad action n
         try writePlatformData(&w, "");
         try testing.expectError(error.Invalid, read(arena.allocator(), .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "ActivateAction", .signature = "sava{sv}" } }, .body = body.items }));
     }
+}
+
+test "an argument is a link only when it starts with a scheme we'd open; a path with :// in it is a path" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try appendUri(testing.allocator, &out, "/home/me", "mailto:team@example.org");
+    try testing.expectEqualStrings("mailto:team@example.org", out.items);
+    out.clearRetainingCapacity();
+    try appendUri(testing.allocator, &out, "/home/me", "/tmp/a://report");
+    try testing.expectEqualStrings("file:///tmp/a%3A//report", out.items);
+    out.clearRetainingCapacity();
+    try appendUri(testing.allocator, &out, "/home/me", "notes:draft.txt");
+    try testing.expectEqualStrings("file:///home/me/notes%3Adraft.txt", out.items);
+    out.clearRetainingCapacity();
+    try appendUri(testing.allocator, &out, "/home/me", "file:///tmp/x");
+    try testing.expectEqualStrings("file:///tmp/x", out.items);
+}
+
+fn dupeFree(gpa: std.mem.Allocator, a: Activation) !void {
+    const d = try a.dupe(gpa);
+    for (d.files) |f| gpa.free(f);
+    gpa.free(d.files);
+    gpa.free(d.action);
+    if (d.parameter) |p| gpa.free(p);
+    gpa.free(d.token);
+}
+
+test "Activation.dupe frees what it copied when an allocation fails" {
+    const a: Activation = .{ .kind = .action, .files = &.{ "/a", "https://b" }, .action = "x", .parameter = "p", .token = "t" };
+    try testing.checkAllAllocationFailures(testing.allocator, dupeFree, .{a});
 }
