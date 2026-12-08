@@ -236,6 +236,13 @@ fn flatten(gpa: std.mem.Allocator, text: []const u8, spans: []const Span) error{
         fn before(_: void, x: @This(), y: @This()) bool {
             return x.start < y.start;
         }
+        fn endsFirst(_: void, x: @This(), y: @This()) bool {
+            return x.end < y.end;
+        }
+        /// The later span first: it wins.
+        fn wins(_: void, x: @This(), y: @This()) std.math.Order {
+            return std.math.order(y.k, x.k);
+        }
     };
     var cuts: std.ArrayList(Cut) = .empty;
     defer cuts.deinit(gpa);
@@ -250,43 +257,50 @@ fn flatten(gpa: std.mem.Allocator, text: []const u8, spans: []const Span) error{
     }
     std.mem.sort(Cut, cuts.items, {}, Cut.before);
     std.mem.sort(usize, edges.items, {}, std.sort.asc(usize));
+    const ends = try gpa.dupe(Cut, cuts.items);
+    defer gpa.free(ends);
+    std.mem.sort(Cut, ends, {}, Cut.endsFirst);
 
-    // A sweep over the stretches between edges, with the spans over
-    // each (`active`): few at once, however many there are.
+    // A sweep over the stretches between edges. Per attribute a heap of
+    // the spans over the stretch that set it, the winner on top (those
+    // that ended popped as they come up); bold and italic a count. Each
+    // span goes in and out once: O(n log n), however they nest.
     var out: std.ArrayList(Flat) = .empty;
     errdefer out.deinit(gpa);
-    var active: std.ArrayList(Cut) = .empty;
-    defer active.deinit(gpa);
+    const Heap = std.PriorityQueue(Cut, void, Cut.wins);
+    var heaps: [3]Heap = .{ .empty, .empty, .empty }; // color, background, underline
+    defer for (&heaps) |*h| h.deinit(gpa);
+    var bold: usize = 0;
+    var italic: usize = 0;
     var next: usize = 0;
+    var gone: usize = 0;
     for (edges.items[0..edges.items.len -| 1], edges.items[@min(1, edges.items.len)..]) |a, b| {
         if (a == b) continue;
-        var n: usize = 0;
-        for (active.items) |c| if (c.end > a) {
-            active.items[n] = c;
-            n += 1;
-        };
-        active.shrinkRetainingCapacity(n);
-        while (next < cuts.items.len and cuts.items[next].start <= a) : (next += 1) try active.append(gpa, cuts.items[next]);
-        var fl: Flat = .{ .start = a, .end = b };
-        // The index + 1 of the span that set color, background, underline.
-        var by: [3]usize = .{ 0, 0, 0 };
-        for (active.items) |c| {
-            const sp = spans[c.k];
-            if (sp.color != null and c.k >= by[0]) {
-                fl.color = sp.color;
-                by[0] = c.k + 1;
-            }
-            if (sp.background != null and c.k >= by[1]) {
-                fl.background = sp.background;
-                by[1] = c.k + 1;
-            }
-            if (sp.underline.kind != .none and c.k >= by[2]) {
-                fl.underline = sp.underline;
-                by[2] = c.k + 1;
-            }
-            fl.style.bold = fl.style.bold or sp.bold;
-            fl.style.italic = fl.style.italic or sp.italic;
+        while (gone < ends.len and ends[gone].end <= a) : (gone += 1) {
+            const sp = spans[ends[gone].k];
+            bold -= @intFromBool(sp.bold);
+            italic -= @intFromBool(sp.italic);
         }
+        while (next < cuts.items.len and cuts.items[next].start <= a) : (next += 1) {
+            const c = cuts.items[next];
+            const sp = spans[c.k];
+            if (sp.color != null) try heaps[0].push(gpa, c);
+            if (sp.background != null) try heaps[1].push(gpa, c);
+            if (sp.underline.kind != .none) try heaps[2].push(gpa, c);
+            bold += @intFromBool(sp.bold);
+            italic += @intFromBool(sp.italic);
+        }
+        var by: [3]?Span = .{ null, null, null };
+        for (&heaps, &by) |*h, *won| {
+            while (h.peek()) |top| if (top.end <= a) {
+                _ = h.pop();
+            } else break;
+            if (h.peek()) |top| won.* = spans[top.k];
+        }
+        var fl: Flat = .{ .start = a, .end = b, .style = .{ .bold = bold > 0, .italic = italic > 0 } };
+        if (by[0]) |sp| fl.color = sp.color;
+        if (by[1]) |sp| fl.background = sp.background;
+        if (by[2]) |sp| fl.underline = sp.underline;
         if (fl.sameLook(.{ .start = a, .end = b })) continue;
         if (out.items.len > 0) {
             const last = &out.items[out.items.len - 1];
@@ -396,6 +410,9 @@ const State = struct {
     /// next (the same byte): after End, or a click past a line's end.
     upstream: bool = false,
     scroll: Scroll = .{},
+    /// The caret moved into a fold: it's scrolled to once a frame shows
+    /// its line (the caller opens the fold after the frame asked).
+    follow_pending: bool = false,
     preedit: Event.Preedit = .{},
     paste_pending: bool = false,
     /// A middle-click paste waits for the primary selection to be read.
@@ -1077,7 +1094,11 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const cp = l.caretOf(shown, .{ .at = caret_at, .up = st.upstream and pre.len == 0 });
     const cy: f64 = l.lines[cp.k].y;
     const cy32: f32 = l.lines[cp.k].y;
-    if (ed.follow) {
+    // A caret in a fold has no row of its own: its header is scrolled
+    // to now, and the caret once the fold opens.
+    const was_pending = st.follow_pending;
+    st.follow_pending = (ed.follow or was_pending) and l.foldAt(caret_at) != null;
+    if (ed.follow or (was_pending and !st.follow_pending)) {
         if (cy < st.scroll.y) st.scroll.y = cy;
         if (cy + l.line_h > st.scroll.y + inner.h) st.scroll.y = cy + l.line_h - inner.h;
         st.scroll.y = @max(0, st.scroll.y);
@@ -1775,6 +1796,59 @@ test "hostile spans: past the end, reversed, empty or mid-character are cut or d
     try expectFlats(&.{}, "abc", &.{.{ .start = 0, .end = 3 }});
 }
 
+test "flattening random spans gives what each byte's spans say, merged" {
+    var prng: std.Random.DefaultPrng = .init(521);
+    const rnd = prng.random();
+    const colors = [_]?Color{ null, red, blue };
+    const backs = [_]?Color{ null, yellow };
+    const lines = [_]Underline{ .{}, .{ .kind = .wavy, .color = red }, .{ .kind = .straight } };
+    var spans: [24]Span = undefined;
+    const text = "abcdefghijklmnopqrstuvwxyz0123456789";
+    for (0..200) |_| {
+        const n = rnd.uintLessThan(usize, spans.len + 1);
+        for (spans[0..n]) |*sp| sp.* = .{
+            .start = rnd.uintLessThan(usize, text.len + 4),
+            .end = rnd.uintLessThan(usize, text.len + 4),
+            .color = colors[rnd.uintLessThan(usize, colors.len)],
+            .background = backs[rnd.uintLessThan(usize, backs.len)],
+            .underline = lines[rnd.uintLessThan(usize, lines.len)],
+            .bold = rnd.boolean(),
+            .italic = rnd.uintLessThan(u8, 4) == 0,
+        };
+        // Byte by byte: the last span over it to set each attribute.
+        var want: std.ArrayList(Flat) = .empty;
+        defer want.deinit(testing.allocator);
+        for (0..text.len) |b| {
+            var fl: Flat = .{ .start = b, .end = b + 1 };
+            for (spans[0..n]) |sp| if (sp.start <= b and b < sp.end) {
+                if (sp.color != null) fl.color = sp.color;
+                if (sp.background != null) fl.background = sp.background;
+                if (sp.underline.kind != .none) fl.underline = sp.underline;
+                fl.style.bold = fl.style.bold or sp.bold;
+                fl.style.italic = fl.style.italic or sp.italic;
+            };
+            if (fl.sameLook(.{ .start = b, .end = b + 1 })) continue;
+            if (want.items.len > 0 and want.items[want.items.len - 1].end == b and want.items[want.items.len - 1].sameLook(fl)) {
+                want.items[want.items.len - 1].end = b + 1;
+            } else try want.append(testing.allocator, fl);
+        }
+        try expectFlats(want.items, text, spans[0..n]);
+    }
+}
+
+test "ten thousand nested spans over 20 KB flatten in one pass, not one per stretch" {
+    const gpa = testing.allocator;
+    const text = try gpa.alloc(u8, 20_000);
+    defer gpa.free(text);
+    @memset(text, 'a');
+    const spans = try gpa.alloc(Span, 10_000);
+    defer gpa.free(spans);
+    for (spans, 0..) |*sp, k| sp.* = .{ .start = k, .end = text.len - k, .color = red, .bold = true };
+    const got = try flatten(gpa, text, spans);
+    defer gpa.free(got);
+    try testing.expectEqualSlices(Flat, &.{.{ .start = 0, .end = text.len, .color = red, .style = .{ .bold = true } }}, got);
+}
+
 test "flattening spans out of memory anywhere fails cleanly" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: std.mem.Allocator) !void {
@@ -2266,6 +2340,43 @@ test "the caret put inside a fold by code asks for it open, and is kept there" {
     a.opts.folds = &.{};
     try a.frame();
     try testing.expectEqual(0, a.last.unfold.len);
+}
+
+test "a match selected deep in a fold is scrolled to once the caller opens the fold, a frame later; one in view at once" {
+    var a: Area = undefined;
+    const long = comptime blk: {
+        var t: []const u8 = "x {\n";
+        for (0..38) |_| t = t ++ "  y\n";
+        break :blk t ++ "  match\n}";
+    };
+    try a.init(long);
+    defer a.deinit();
+    a.opts.folds = &.{.{ .line = 0, .end = 40 }};
+    try a.frame();
+    const at = std.mem.indexOf(u8, a.text.items, "match").?;
+    a.opts.select = .{ .anchor = at, .caret = at + 5 };
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqualSlices(usize, &.{0}, a.last.unfold);
+    // The caller opens it after the area returned; the match comes in
+    // view on the next frame.
+    a.opts.folds = &.{};
+    try a.frame();
+    const l = try layout(&a.f, a.text.items, innerOf(&a.f, box).w, &.{}, &.{});
+    const y = l.lines[l.caretOf(a.text.items, .{ .at = at + 5 }).k].y;
+    const s = a.st().scroll.y;
+    try testing.expect(s > 0);
+    try testing.expect(y >= s and y + l.line_h <= s + innerOf(&a.f, box).h);
+    // Once there, the request is spent: a scroll away stays away.
+    a.st().scroll.y = 0;
+    try a.frame();
+    try testing.expectEqual(0, a.st().scroll.y);
+    // A selection in view scrolls in the frame it's given.
+    a.opts.select = .{ .anchor = 0, .caret = 1 };
+    a.st().scroll.y = 40;
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqual(0, a.st().scroll.y);
 }
 
 test "an undo that puts the caret inside a fold asks for it open" {

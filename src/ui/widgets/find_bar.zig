@@ -16,8 +16,8 @@
 //!         .query, .options => app.search(), // app.find.query, .match_case...
 //!         .next => app.step(1),
 //!         .previous => app.step(-1),
-//!         .replace => app.replaceOne(app.find.replacement.items),
-//!         .replace_all => app.replaceAll(app.find.replacement.items),
+//!         .replace => |t| app.replaceOne(t.query, t.replacement),
+//!         .replace_all => |t| app.replaceAll(t.query, t.replacement),
 //!         .closed => {},
 //!     };
 //!
@@ -42,7 +42,11 @@
 //!
 //! `Result.changes` lists what happened, in the order of the events that
 //! made it: typing then Enter is `query` then `next`, so the caller
-//! searches before it steps. Next, previous and the replaces come only
+//! searches before it steps. The fields take all of a frame's typing
+//! before the bar hears its keys, so a replace carries the query and
+//! the replacement as they were when it was asked (`Texts`): Enter in
+//! the replace field, then more typed in either field, replaces what
+//! was there at the Enter. Next, previous and the replaces come only
 //! when there is something to go to: a query, no error, and matches, or
 //! a query changed earlier in the frame (the count passed in is for the
 //! query before it). What comes after a close in the same frame is
@@ -150,8 +154,17 @@ pub const Options = struct {
     replace: bool = true,
 };
 
+/// The texts a replace was asked with: a field edited later in the same
+/// frame doesn't change them. In the frame's arena.
+pub const Texts = struct {
+    /// What to look for.
+    query: []const u8,
+    /// What to put in its place.
+    replacement: []const u8,
+};
+
 /// Something the user did in the bar.
-pub const Change = enum {
+pub const Change = union(enum) {
     /// `Find.query` changed: search again.
     query,
     /// An option (`match_case`, `whole_word`, `regex`) flipped.
@@ -160,10 +173,10 @@ pub const Change = enum {
     next,
     /// Go to the previous match.
     previous,
-    /// Replace the current match with `Find.replacement`.
-    replace,
-    /// Replace every match.
-    replace_all,
+    /// Replace the current match of `query` with `replacement`.
+    replace: Texts,
+    /// Replace every match of `query` with `replacement`.
+    replace_all: Texts,
     /// The bar closed: `Find.revealed` is false now.
     closed,
 };
@@ -310,14 +323,17 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         try common.chevron(f, chev_rect.x + chev_rect.w / 2, chev_rect.y + chev_rect.h / 2, turn, c.text);
     }
     const trailing = (field.x + field.w - toggle_rects[0].x) / s;
+    // The texts before this frame's typing, for a replace asked first.
+    const before: Texts = .{ .query = try f.arena.dupe(u8, find.query.items), .replacement = try f.arena.dupe(u8, find.replacement.items) };
     const fr = try text_input.textInput(f, field_src, field, gpa, &find.query, .{ .label = "Find", .placeholder = "Find", .trailing = trailing });
     for (toggles) |tg| ins[@backingInt(tg.part)] = try f.interact(partId(id, tg.part), toggle_rects[@backingInt(tg.part) - 1], .{ .click = true, .focus = true });
     inline for (.{ Part.previous, Part.next }, .{ prev_rect, next_rect }) |p, r| {
         if (can_go) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
     }
     ins[@backingInt(Part.close)] = try f.interact(partId(id, .close), close_rect, .{ .click = true, .focus = true });
+    var replace_changed = false;
     if (replacing) {
-        _ = try text_input.textInput(f, replace_src, replace_field, gpa, &find.replacement, .{ .label = "Replace", .placeholder = "Replace" });
+        replace_changed = (try text_input.textInput(f, replace_src, replace_field, gpa, &find.replacement, .{ .label = "Replace", .placeholder = "Replace" })).changed;
         inline for (.{ Part.replace, Part.replace_all }, .{ one_rect, all_rect }) |p, r| {
             if (can_go) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
         }
@@ -325,9 +341,14 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
 
     // Input, in event order, before the nodes that show its effects.
     const query_at: usize = if (fr.changed) firstEdit(f, ids.field) else std.math.maxInt(usize);
+    const replacement_at: usize = if (replace_changed) firstEdit(f, ids.replace) else std.math.maxInt(usize);
+    const after: Texts = .{
+        .query = if (fr.changed) try f.arena.dupe(u8, find.query.items) else before.query,
+        .replacement = if (replace_changed) try f.arena.dupe(u8, find.replacement.items) else before.replacement,
+    };
     var changes: std.ArrayList(Change) = .empty;
     if (find.revealed) {
-        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at };
+        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at, .replacement_at = replacement_at, .before = before, .after = after };
         try in_frame.run(&ins);
     }
     if (changes.items.len > 0 and changes.items[changes.items.len - 1] == .closed) {
@@ -423,7 +444,24 @@ const Events = struct {
     can_go: bool,
     /// The event that first edited the query; max for none.
     query_at: usize,
+    /// The event that first edited the replacement; max for none.
+    replacement_at: usize,
+    /// The texts before and after this frame's typing.
+    before: Texts,
+    after: Texts,
     closed: bool = false,
+
+    /// The texts as they were at event `n`.
+    // ponytail: a field edited both before and after `n` in one frame
+    // gives its text after both (the fields take a frame's typing at
+    // once); give the inputs the events in pieces if anyone types that
+    // fast.
+    fn textsAt(fr: *const Events, n: usize) Texts {
+        return .{
+            .query = if (fr.query_at < n) fr.after.query else fr.before.query,
+            .replacement = if (fr.replacement_at < n) fr.after.replacement else fr.before.replacement,
+        };
+    }
 
     fn run(fr: *Events, ins: []const Interaction) error{OutOfMemory}!void {
         const f = fr.f;
@@ -482,12 +520,13 @@ const Events = struct {
             .previous, .next, .replace, .replace_all => {
                 // Something to go to: matches for the query the count is
                 // for, or a query changed before this (searched first).
-                if (fr.find.query.items.len == 0 or !(fr.can_go or fr.query_at < n)) return;
+                const texts = fr.textsAt(n);
+                if (texts.query.len == 0 or !(fr.can_go or fr.query_at < n)) return;
                 try fr.add(switch (p) {
                     .previous => .previous,
                     .next => .next,
-                    .replace => .replace,
-                    else => .replace_all,
+                    .replace => .{ .replace = texts },
+                    else => .{ .replace_all = texts },
                 });
             },
             .close => {
@@ -701,8 +740,9 @@ const Scene = struct {
         try s.frame();
     }
 
-    fn expectChanges(s: *const Scene, want: []const Change) !void {
-        try testing.expectEqualSlices(Change, want, s.last.changes);
+    fn expectChanges(s: *const Scene, want: []const std.meta.Tag(Change)) !void {
+        try testing.expectEqual(want.len, s.last.changes.len);
+        for (want, s.last.changes) |w, c| try testing.expectEqual(w, std.meta.activeTag(c));
     }
 
     fn deinit(s: *Scene) void {
@@ -978,6 +1018,45 @@ test "#455: in the replace field Enter replaces one and Ctrl+Alt+Enter all; the 
     s.press(.button, "Replace All");
     try s.frame();
     try s.expectChanges(&.{.replace_all});
+}
+
+test "#455: a replace carries the texts it was asked with: typing after Enter in either field, in the same frame, doesn't change them" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "a");
+    try s.find.replacement.appendSlice(testing.allocator, "x");
+    try s.open(true);
+    s.press(.text_input, "Replace");
+    try s.frame();
+    // Enter, then more in the replacement.
+    t_ui.key(&s.t.ui, .enter);
+    t_ui.typeText(&s.t.ui, "y");
+    try s.frame();
+    try s.expectChanges(&.{.replace});
+    try testing.expectEqualStrings("a", s.last.changes[0].replace.query);
+    try testing.expectEqualStrings("x", s.last.changes[0].replace.replacement);
+    try testing.expectEqualStrings("xy", s.find.replacement.items);
+    // Ctrl+Alt+Enter, then a click on Find and more typed there: the
+    // query is the one before, and its change comes after.
+    t_ui.keyWith(&s.t.ui, .enter, .{ .ctrl = true, .alt = true });
+    s.press(.text_input, "Find");
+    t_ui.key(&s.t.ui, .end);
+    t_ui.typeText(&s.t.ui, "bc");
+    try s.frame();
+    try s.expectChanges(&.{ .replace_all, .query });
+    try testing.expectEqualStrings("a", s.last.changes[0].replace_all.query);
+    try testing.expectEqualStrings("xy", s.last.changes[0].replace_all.replacement);
+    try testing.expectEqualStrings("abc", s.find.query.items);
+    // Typed first, then Enter: the new texts.
+    s.press(.text_input, "Replace");
+    try s.frame();
+    t_ui.typeText(&s.t.ui, "z");
+    t_ui.key(&s.t.ui, .enter);
+    try s.frame();
+    try s.expectChanges(&.{.replace});
+    try testing.expectEqualStrings("abc", s.last.changes[0].replace.query);
+    try testing.expectEqualStrings("xyz", s.last.changes[0].replace.replacement);
 }
 
 test "#455: closed while a replace is pending: the replace, then closed; what comes after the close is dropped" {

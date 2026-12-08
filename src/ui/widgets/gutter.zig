@@ -227,13 +227,14 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     // A row band per line: its number, and the margin around it.
     for (lines.lines) |ln| {
         const band: Rect = .{ .x = rect.x, .y = ln.y, .w = rect.w, .h = lines.row_h * @as(f32, @floatFromInt(ln.rows)) };
-        const id = Id.of(gid, @src(), ln.index);
-        const i = try f.interact(id, band, .{ .click = true });
-        if (i.hovered or i.active) f.cursor = .pointer;
-        if (i.clicked) {
-            const x = i.pressed_at.x - rect.x;
-            const on: Part = if (x >= cols.num_x and x < cols.fold_x) .number else .margin;
-            try clicks.append(f.arena, .{ .at = releaseAt(f), .click = .{ .line = ln.index, .on = on } });
+        // The band is the margin; the number a region of its own over
+        // it, so a click is told by what it went down on, whatever
+        // frame it comes up in.
+        const num: Rect = .{ .x = rect.x + cols.num_x, .y = band.y, .w = cols.fold_x - cols.num_x, .h = band.h };
+        inline for (.{ Part.margin, Part.number }, .{ band, num }, 0..) |on, r, k| {
+            const i = try f.interact(Id.of(gid, @src(), ln.index * 2 + k), r, .{ .click = true });
+            if (i.hovered or i.active) f.cursor = .pointer;
+            if (i.clicked) try clicks.append(f.arena, .{ .at = releaseAt(f), .click = .{ .line = ln.index, .on = on } });
         }
         if (faces.len == 0) continue;
         const digits = try std.fmt.allocPrint(f.arena, "{d}", .{ln.index + 1});
@@ -506,6 +507,26 @@ test "a click on a number or the margin says which line; the pointer is a hand o
     try testing.expectEqualSlices(Click, &.{.{ .line = 2, .on = .margin }}, p.last.clicks);
     try p.frame();
     try testing.expectEqual(0, p.last.clicks.len);
+}
+
+test "a number pressed in one frame and released in the next is still a click on the number, as the margin's is on the margin" {
+    var p: Pair = undefined;
+    try p.init("a\nb\nc");
+    defer p.deinit();
+    try p.frame();
+    const r = p.rect();
+    const cols = columns(&p.f, 3, .{});
+    inline for (.{ .{ r.x + cols.num_x + cols.num_w / 2, Part.number }, .{ r.x + cols.icon_x + 2, Part.margin } }) |at| {
+        const x = at[0];
+        const y = p.yOf(1) + 2;
+        p.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+        p.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+        try p.frame();
+        try testing.expectEqual(0, p.last.clicks.len);
+        p.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
+        try p.frame();
+        try testing.expectEqualSlices(Click, &.{.{ .line = 1, .on = at[1] }}, p.last.clicks);
+    }
 }
 
 const breakpoint: Marker = .{ .line = 0, .mark = .{ .icon = lucide.circle }, .label = "Breakpoint on line 1" };
