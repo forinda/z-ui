@@ -85,7 +85,12 @@
 //!    `reset`);
 //! 2. the rules, then the checks;
 //! 3. the control's own check: a number field's text that isn't a
-//!    number (its node `invalid`), said as `control_message`.
+//!    number (its node `invalid`), said as `control_message`, while the
+//!    value at its path is the one it was built with (a row removed
+//!    after its fields takes it along).
+//! A server's answer given to `setErrors` before `finish` is about the
+//! values the submit sent (`sent`): an error at a value edited since
+//! the send is dropped at once.
 //! An issue at the empty path is about the whole form, and so is one at
 //! a path no field shows: both count against `valid` and are listed by
 //! the summary (`formErrors`).
@@ -98,7 +103,9 @@
 //!
 //! **Fields.** `field` puts #428's field (`widgets.beginField`) around
 //! the control the app builds in `Bound.control` with `Bound.value`,
-//! then `endField`. It gives the field the path's error, the required
+//! then `endField`. The control's id is scoped under the field's, so
+//! `reset` makes it new too: its own state (a number field's text, a
+//! caret) goes with the values. It gives the field the path's error, the required
 //! mark when a rule requires it, and a line for the message always
 //! (`fieldContent`), so an error coming doesn't move what's below.
 //! Touched and edited (`FieldState`) are kept by the field's widget
@@ -162,6 +169,10 @@
 // above is removed, one at `lines[1]` is cleared (its value changed or
 // is gone), never moved with its row. Key them by row identity if
 // servers answer about rows that move.
+// ponytail: a control's own invalid is tied to its row by the value at
+// its path: a row removed after its fields, and another with the same
+// value shifted into its index the same frame, takes it on for that
+// frame. Key built fields by row identity if that shows.
 // ponytail: rules check text; a number's rules see it formatted (`{d}`).
 // Typed rules (a range on an f64 without formatting) when a form needs
 // them.
@@ -283,6 +294,9 @@ pub fn Form(comptime T: type) type {
         submitted: bool = false,
         /// A submit gave true and `finish` wasn't called yet.
         submitting: bool = false,
+        /// A copy of the values that submit gave true for, while
+        /// `submitting`: what `setErrors` holds a server's answer to.
+        sent: ?T = null,
         /// External errors (`setErrors`), in `external_arena`.
         external: std.ArrayList(Kept) = .empty,
         external_arena: std.heap.ArenaAllocator,
@@ -461,8 +475,14 @@ pub fn Form(comptime T: type) type {
         pub fn deinit(form: *Self) void {
             freeValue(form.gpa, T, &form.values);
             freeValue(form.gpa, T, &form.start);
+            form.dropSent();
             form.external_arena.deinit();
             for (&form.frames) |*fr| fr.arena.deinit();
+        }
+
+        fn dropSent(form: *Self) void {
+            if (form.sent) |*v| freeValue(form.gpa, T, v);
+            form.sent = null;
         }
 
         /// Whether the values differ from where they started, deeply.
@@ -487,6 +507,7 @@ pub fn Form(comptime T: type) type {
             form.external = .empty;
             form.submitted = false;
             form.submitting = false;
+            form.dropSent();
             form.generation +%= 1;
             form.current = 0;
             form.left = 0;
@@ -497,8 +518,12 @@ pub fn Form(comptime T: type) type {
         /// Replaces the external errors with copies of `list` (paths
         /// from outside: one that leads nowhere is about the whole
         /// form). Each is cleared once its path's value changes; on out
-        /// of memory the old ones stay.
+        /// of memory the old ones stay. While `submitting` (before
+        /// `finish`), they are about the values that submit sent: one
+        /// at a value edited since is cleared at once, one at a value
+        /// kept stays.
         pub fn setErrors(form: *Self, list: []const External) error{OutOfMemory}!void {
+            const about: *const T = if (form.sent) |*v| v else &form.values;
             var arena: std.heap.ArenaAllocator = .init(form.gpa);
             errdefer arena.deinit();
             const a = arena.allocator();
@@ -507,7 +532,7 @@ pub fn Form(comptime T: type) type {
             for (list) |e| kept.appendAssumeCapacity(.{
                 .path = try dupePath(a, e.path),
                 .message = try a.dupe(u8, e.message),
-                .hash = hashAt(T, &form.values, e.path),
+                .hash = hashAt(T, about, e.path),
             });
             form.external_arena.deinit();
             form.external_arena = arena;
@@ -536,7 +561,9 @@ pub fn Form(comptime T: type) type {
             for (form.rules) |r| try r.visit(&form.values, arena, r.rules, &out);
             form.check_cache = null;
             try out.appendSlice(arena, try form.checkIssues(f));
-            for (form.fieldsBuilt()) |b| if (b.own_invalid) {
+            // A field whose value changed or went since it was built (its
+            // row removed, another shifted into its index) says nothing.
+            for (form.fieldsBuilt()) |b| if (b.own_invalid and hashAt(T, &form.values, b.path) == b.value) {
                 const said = for (out.items) |e| {
                     if (eqlPath(e.path, b.path)) break true;
                 } else false;
@@ -598,11 +625,15 @@ pub fn Form(comptime T: type) type {
                 .label_rect = opts.label_rect,
             });
             fld.shown_error = if (message != null and (form.shows(fld.state) or form.stepShows(p))) message else null;
+            // The control's id under the field's, which `reset` makes
+            // new: its own state (a number field's text) goes too.
+            try f.pushId(fld.id);
             return .{ .field = fld, .control = fld.control, .value = value, .path = p };
         }
 
         /// Ends what `field` started (`fld` is its `Bound`).
         pub fn endField(form: *Self, f: *Ui.Frame, fld: anytype) error{OutOfMemory}!void {
+            f.popId();
             form.sync(f);
             const nodes = f.semantics.nodes.items;
             const at = fld.field.label_node;
@@ -622,7 +653,7 @@ pub fn Form(comptime T: type) type {
             const invalid = own_invalid orelse return;
             const fr = &form.frames[form.cur];
             const a = fr.arena.allocator();
-            try fr.fields.append(a, .{ .path = try dupePath(a, fld.path), .control = control, .label = try a.dupe(u8, fld.field.label), .own_invalid = invalid });
+            try fr.fields.append(a, .{ .path = try dupePath(a, fld.path), .control = control, .label = try a.dupe(u8, fld.field.label), .own_invalid = invalid, .value = hashAt(T, &form.values, fld.path) });
             // The first invalid field of the step a Next or submit went
             // to, now built.
             if (form.pending) |k| if (control != .none and form.underStep(k, fld.path) and (fld.field.shown_error != null or invalid)) {
@@ -643,6 +674,9 @@ pub fn Form(comptime T: type) type {
             form.submitted = true;
             const errs = try form.errors(f);
             if (errs.len == 0) {
+                const sent = try dupeValue(form.gpa, T, form.values);
+                form.dropSent();
+                form.sent = sent;
                 form.submitting = true;
                 return true;
             }
@@ -662,10 +696,12 @@ pub fn Form(comptime T: type) type {
             return false;
         }
 
-        /// The submit `submit` started is over (sent, or refused: then
-        /// `setErrors`).
+        /// The submit `submit` started is over: sent, or refused (give
+        /// the answer to `setErrors` first, so it is about the values
+        /// sent).
         pub fn finish(form: *Self) void {
             form.submitting = false;
+            form.dropSent();
         }
 
         /// The current step, moved first to the nearest visible step
@@ -981,6 +1017,9 @@ pub const BuiltField = struct {
     label: []const u8,
     /// The control said its value is invalid itself.
     own_invalid: bool,
+    /// A hash of the value at `path` as the field was built: its
+    /// `own_invalid` holds only while the value there is the same.
+    value: ?u64 = null,
 };
 
 /// A compile error unless `V` is what a field or rule holds.
@@ -1976,6 +2015,110 @@ test "#530: a row removed in the frame its error shows takes its error with it; 
     var f = try s.t.frame(100, 100, 1);
     try testing.expectEqual(0, (try s.form.errors(&f)).len);
     try f.end();
+}
+
+test "#521: a server's answer is about the values sent: one at a value edited since is dropped, one at a value kept stays" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var form = try F.init(testing.allocator, .{}, .{ .rules = &order_rules, .checks = &.{orderChecks} });
+    defer form.deinit();
+    try put(&form, &form.values.customer.name, "Ada");
+    try put(&form, &form.values.customer.email, "taken@example.org");
+    try addLine(&form, 1, "Tea", 2);
+    const email: []const PathSegment = &.{ .{ .field = "customer" }, .{ .field = "email" } };
+    var f = try t.frame(100, 100, 1);
+    try testing.expect(try form.submit(&f));
+    try f.end();
+    // Edited while the answer was on its way: the answer is about the
+    // old address, and goes.
+    try put(&form, &form.values.customer.email, "new@example.org");
+    try form.setErrors(&.{.{ .path = email, .message = "Taken." }});
+    form.finish();
+    f = try t.frame(100, 100, 1);
+    try testing.expectEqual(0, (try form.errors(&f)).len);
+    try testing.expect(try form.submit(&f));
+    try f.end();
+    // Not edited: it stays, and stops the next submit.
+    try form.setErrors(&.{.{ .path = email, .message = "Taken." }});
+    form.finish();
+    f = try t.frame(100, 100, 1);
+    try testing.expect(hasError(try form.errors(&f), "customer.email", "Taken.", .external));
+    try testing.expect(!try form.submit(&f));
+    try f.end();
+}
+
+test "#521: a row removed after its number field said its text was invalid takes that with it; the row shifted into its place isn't blamed" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var form = try F.init(testing.allocator, .{}, .{ .rules = &order_rules });
+    defer form.deinit();
+    try put(&form, &form.values.customer.name, "Ada");
+    try put(&form, &form.values.customer.email, "ada@example.org");
+    try addLine(&form, 1, "Tea", 2);
+    try addLine(&form, 2, "Milk", 3);
+    const S = struct {
+        /// Builds every row's qty; removes row `remove` after its field,
+        /// then submits when `submit`.
+        fn frame(tu: *t_ui.TestUi, fm: *F, remove: ?usize, submit: bool, first: *Rect) !bool {
+            var f = try tu.frame(400, 400, 1);
+            var k: usize = 0;
+            while (k < fm.values.lines.items.len) : (k +%= 1) {
+                const ln = &fm.values.lines.items[k];
+                const r = try fm.field(&f, "lines[].qty", .{k}, .{ .x = 10, .y = 10 + @as(f32, @floatFromInt(k)) * 80, .w = 300, .h = 70 }, "Qty", .{ .key = ln.id });
+                _ = try number.numberField(&f, @src(), r.control, r.value, .{ .key = ln.id });
+                try fm.endField(&f, r);
+                if (k == 0) first.* = r.control;
+                if (remove == k) {
+                    removeLine(fm, k);
+                    k -%= 1;
+                }
+            }
+            const ok = if (submit) try fm.submit(&f) else false;
+            try f.end();
+            return ok;
+        }
+    };
+    var first: Rect = undefined;
+    _ = try S.frame(&t, &form, null, false, &first);
+    t_ui.click(&t.ui, first.x + first.w / 2, first.y + first.h / 2);
+    t_ui.typeText(&t.ui, "x");
+    _ = try S.frame(&t, &form, null, false, &first);
+    // Its text holds the submit back (a frame with no fields would
+    // drop the field's state: each frame builds them).
+    try testing.expect(!try S.frame(&t, &form, null, true, &first));
+    // Row 0 goes after its field; Milk takes index 0, its text fine.
+    try testing.expect(try S.frame(&t, &form, 0, true, &first));
+}
+
+test "#521: reset clears a bound control's own edits: a number field's invalid text goes with the values" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var form = try C.init(testing.allocator, .{}, .{});
+    defer form.deinit();
+    const S = struct {
+        fn frame(tu: *t_ui.TestUi, fm: *C, r: *Rect) !usize {
+            var f = try tu.frame(300, 200, 1);
+            const fld = try fm.field(&f, "qty", .{}, .{ .x = 0, .y = 0, .w = 200, .h = 80 }, "Count", .{});
+            _ = try number.numberField(&f, @src(), fld.control, fld.value, .{});
+            try fm.endField(&f, fld);
+            r.* = fld.control;
+            const n = (try fm.errors(&f)).len;
+            try f.end();
+            return n;
+        }
+    };
+    var r: Rect = undefined;
+    _ = try S.frame(&t, &form, &r);
+    t_ui.click(&t.ui, r.x + r.w / 2, r.y + r.h / 2);
+    t_ui.typeText(&t.ui, "x");
+    _ = try S.frame(&t, &form, &r);
+    try testing.expectEqual(1, try S.frame(&t, &form, &r));
+    try form.reset(null);
+    _ = try S.frame(&t, &form, &r);
+    try testing.expectEqual(0, try S.frame(&t, &form, &r));
 }
 
 test "#530: the summary is an alert listing each path's first error, the whole form's and unbuilt fields' first, then fields as built; each link focuses its field" {
