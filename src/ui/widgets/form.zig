@@ -1002,7 +1002,9 @@ const Item = struct { text: []const u8, control: Id, order: usize };
 /// The form's errors listed in `rect` (pixels), as an `alert` named "3
 /// problems to fix": each path's first error, those about the whole
 /// form or a field not built first, then the fields' in the order they
-/// were built ("Email: Enter an email address..."), each a link (click,
+/// were built ("Email: Enter an email address..."; a field in a list's
+/// row with the row's number from 1 after its label: "Link 2: ...", a
+/// row of a row's "Qty 3.2: ..."), each a link (click,
 /// Enter) that focuses its field. Every error after a submit, the
 /// external ones always; nothing drawn and no node when none.
 /// `form` is a `*Form(T)`. Lines past `rect` are left out.
@@ -1078,7 +1080,7 @@ fn summaryItems(f: *Ui.Frame, form: anytype) error{OutOfMemory}![]const Item {
             if (b.path.len > 0 and eqlPath(b.path, e.path)) break j;
         } else null;
         try items.append(f.arena, if (at) |j| .{
-            .text = if (built[j].label.len > 0) try std.fmt.allocPrint(f.arena, "{s}: {s}", .{ built[j].label, e.message }) else e.message,
+            .text = if (built[j].label.len > 0) try lineText(f.arena, built[j].label, e.path, e.message) else e.message,
             .control = built[j].control,
             .order = j + 1,
         } else .{ .text = e.message, .control = .none, .order = 0 });
@@ -1089,6 +1091,22 @@ fn summaryItems(f: *Ui.Frame, form: anytype) error{OutOfMemory}![]const Item {
         }
     }.less);
     return items.items;
+}
+
+/// A summary line: "Email: message"; a field in a list's row with the
+/// row's number after its label, from 1 ("Link 2: message"), rows in
+/// rows each ("Qty 3.2: message", row 3, its row 2).
+fn lineText(a: std.mem.Allocator, label: []const u8, path: []const PathSegment, message: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    w.writeAll(label) catch return error.OutOfMemory;
+    var first = true;
+    for (path) |seg| if (seg == .index) {
+        w.print("{s}{d}", .{ if (first) " " else ".", seg.index + 1 }) catch return error.OutOfMemory;
+        first = false;
+    };
+    w.print(": {s}", .{message}) catch return error.OutOfMemory;
+    return out.written();
 }
 
 /// What `kind` a type is in a form's values.
@@ -1994,6 +2012,33 @@ test "#530: the summary is an alert listing each path's first error, the whole f
     try s.frame();
     try s.frame();
     try testing.expectEqualStrings("Email", focusedNode(&s.f).?.label);
+}
+
+test "the summary names a row's field by its label and the row's number" {
+    const gpa = testing.allocator;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var form = try F.init(gpa, .{}, .{ .rules = &order_rules });
+    defer form.deinit();
+    try addLine(&form, 1, "", 1);
+    try addLine(&form, 2, "", 1);
+    for (0..2) |frame| {
+        var f = try t.frame(300, 400, 1);
+        for (0..2) |k| {
+            const a = try form.field(&f, "lines[].name", .{k}, .{ .x = 0, .y = @as(f32, @floatFromInt(k)) * 70, .w = 200, .h = 70 }, "Item", .{ .key = k });
+            _ = try text_input.textInput(&f, @src(), a.control, form.gpa, a.value, .{ .key = k });
+            try form.endField(&f, a);
+        }
+        try formErrors(&f, @src(), .{ .x = 0, .y = 160, .w = 300, .h = 200 }, &form, .{});
+        // The second frame shows what the first's submit found.
+        if (frame == 0) _ = try form.submit(&f) else {
+            try testing.expect(findNode(&f, .link, "Item 1: This is required.") != null);
+            try testing.expect(findNode(&f, .link, "Item 2: This is required.") != null);
+        }
+        try f.end();
+    }
+    try testing.expect(form.submitted);
 }
 
 test "#530: out of memory anywhere in a form's life comes back as an error, leaking nothing" {

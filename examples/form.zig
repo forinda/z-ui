@@ -339,7 +339,7 @@ test "form: labels fit their column, fields take the rest, the buttons span both
     try testing.expectEqual(0, app.sent);
     try testing.expect(find(&ui, .alert, "Doesn't match the password.") == error.NotFound);
     try testing.expect(try focused(&ui, .text_input, "Link"));
-    _ = try find(&ui, .link, "Link: This is required.");
+    _ = try find(&ui, .link, "Link 1: This is required.");
 
     // Removing the row (a click a frame: input routes one), then Send:
     // sent.
