@@ -143,7 +143,7 @@ pub fn toolbar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         // alone); Space, Enter or Down open it.
         if (common.activated(f, more_id, i) or common.keyPressed(f, more_id, i, &.{.down}, false)) st.open = !st.open or !i.clicked;
         try f.describe(.{ .id = more_id, .role = .button, .label = "More", .bounds = more_slot, .expanded = st.open, .has_popup = true });
-        try segmented.face(f, more_slot, "\u{2026}", false, i, false, false);
+        try segmented.face(f, more_id, more_slot, "\u{2026}", false, i, false, false);
     }
     f.endFocusGroup();
     // After the group: the menu's nodes aren't the toolbar's.
@@ -173,7 +173,7 @@ fn actionButton(f: *Ui.Frame, id: Id, slot: Rect, a: *const Action) !void {
         .pressed = a.checked orelse false,
         .shortcut = shortcut,
     });
-    try segmented.face(f, slot, textOf(a), a.checked orelse false, i, disabled, false);
+    try segmented.face(f, id, slot, textOf(a), a.checked orelse false, i, disabled, false);
 }
 
 /// A vertical line down the middle of `slot`, a quarter in from each end.
@@ -439,6 +439,7 @@ test "golden: a toolbar, wide and narrow with its overflow menu open" {
     // Clicked open, then a frame as it stays.
     for (0..3) |frame| {
         if (frame == 1) t_ui.click(&t.ui, 10 + 160 - 5, 20); // More
+        if (frame == 2) t.ui.clock_ms += 1000; // the menu faded in, More's hover too (#413)
         var f = try t.frame(220, 200, 1);
         try toolbar(&f, @src(), .{ .x = 10, .y = 10, .w = 160, .h = bar_h }, &row, .{ .label = "Main" });
         if (frame < 2) {

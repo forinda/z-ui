@@ -26,6 +26,7 @@ const std = @import("std");
 const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const Role = @import("../core/semantics.zig").Role;
+const common = @import("common.zig");
 
 /// Which side of its anchor a popup goes.
 pub const Side = enum { below, above, right, left };
@@ -89,6 +90,8 @@ const State = struct {
     nested_len: u8 = 0,
     nested_next: [max_nested]Rect = undefined,
     nested_next_len: u8 = 0,
+    /// Drawn in a group while it fades in: `endPopup` ends it.
+    fading: bool = false,
 
     // ponytail: popups nested deeper than this inside one count as
     // outside it (a press there closes it); raise it if menus go deeper.
@@ -134,7 +137,11 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     try f.pushLayer(.popup);
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
-    try f.add(.{ .shadow = .{ .rect = rect, .color = .hexa(0x00000060), .blur = 12 * f.scale, .radius = .all(radius) } });
+    const blur = 12 * f.scale;
+    // It fades in, shadow and all (`common.appear`); it takes input as
+    // soon as it's there, seen or not.
+    st.fading = try common.beginFade(f, common.grow(rect, 1.5 * blur + 1), try common.appear(f, .of(id, @src(), 0)));
+    try f.add(.{ .shadow = .{ .rect = rect, .color = .hexa(0x00000060), .blur = blur, .radius = .all(radius) } });
     try f.add(.{ .rect = .{ .rect = rect, .color = c.surface, .radius = .all(radius) } });
     try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     // Takes nothing itself, but nothing passes through it.
@@ -146,8 +153,9 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
 
 /// Ends the popup `beginPopup` started.
 pub fn endPopup(f: *Ui.Frame) error{OutOfMemory}!void {
-    _ = f.popups.pop();
+    const st: *State = @ptrCast(@alignCast(f.popups.pop().?)); // an endPopup without beginPopup
     f.endNode();
+    try common.endFade(f, st.fading);
     try f.popLayer();
 }
 
@@ -229,6 +237,72 @@ const Scene = struct {
     }
 };
 
+/// The opacity of the first group in `f`'s list, or null: none.
+fn groupOpacity(f: *const Ui.Frame) ?u8 {
+    return if (t_ui.first(f, .push_group)) |g| g.opacity else null;
+}
+
+test "#413: a popup fades in over GNOME's 200 ms, taking clicks all the while; then no group and no frames" {
+    var s: Scene = .{};
+    try s.t.init();
+    defer s.t.deinit();
+    s.open = true;
+    try s.frame();
+    // Its first frame: there, unseen. Its shadow is inside the group.
+    try testing.expectEqual(0, groupOpacity(&s.f).?);
+    const g = t_ui.first(&s.f, .push_group).?;
+    const shadow = t_ui.first(&s.f, .shadow).?;
+    try testing.expect(g.rect.x <= shadow.rect.x - shadow.blur and g.rect.y <= shadow.rect.y - shadow.blur);
+    try testing.expect(g.rect.x + g.rect.w >= shadow.rect.x + shadow.rect.w + shadow.blur);
+    try testing.expect(s.f.redraw);
+    s.t.ui.clock_ms = 100;
+    try s.frame();
+    const half = @import("../core/animate.zig").transition.tween.ease.at(0.5);
+    try testing.expectEqual(@as(u8, @intFromFloat(@round(255 * half))), groupOpacity(&s.f).?);
+    // Half seen, it blocks what's beneath as a shown one does.
+    try s.click(20, 45);
+    try testing.expect(!s.under_clicked);
+    s.open = true;
+    s.t.ui.clock_ms = 1000;
+    try s.frame();
+    try s.frame();
+    s.t.ui.clock_ms = 1200;
+    try s.frame();
+    try testing.expectEqual(null, groupOpacity(&s.f));
+    try testing.expect(!s.f.redraw);
+}
+
+test "#413: out of memory building or drawing a popup as it fades in comes back as an error, leaking nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const px = try gpa.alloc(u32, 200 * 100);
+            defer gpa.free(px);
+            var b: @import("../render/Bitmap.zig") = .{ .pixels = px, .width = 200, .height = 100, .stride = 200 };
+            var open = true;
+            for (0..3) |k| {
+                ui.clock_ms = @intCast(k * 60); // each frame mid-fade: through a group
+                var f = try ui.begin(200, 100, 1);
+                if (try beginPopup(&f, @src(), &open, r(10, 10, 40, 20), 80, 50, .{})) |_| try endPopup(&f);
+                try f.end();
+                try ui.render(&f, &b);
+            }
+        }
+    }.run, .{});
+}
+
+test "#413: under reduced motion a popup is there at once" {
+    var s: Scene = .{};
+    try s.t.init();
+    defer s.t.deinit();
+    s.t.ui.reduced_motion = true;
+    s.open = true;
+    try s.frame();
+    try testing.expectEqual(null, groupOpacity(&s.f));
+    try testing.expect(!s.f.redraw);
+}
+
 test "a popup that isn't open draws nothing" {
     var s: Scene = .{};
     try s.t.init();
@@ -242,6 +316,8 @@ test "an open popup is drawn over what's built after it, below its anchor, and t
     var s: Scene = .{ .open = true };
     try s.t.init();
     defer s.t.deinit();
+    try s.frame();
+    s.t.ui.clock_ms += 200; // faded in (#413)
     try s.frame();
     const in = s.inner.?;
     try testing.expect(in.y > Scene.anchor.y + Scene.anchor.h);

@@ -194,7 +194,7 @@ fn control(f: *Ui.Frame, id: @import("../core/id.zig").Id, box: Rect, c: Control
     const colors = f.theme.colors;
     const d = @round(box.h * 0.75);
     const back: Rect = .{ .x = box.x + (box.w - d) / 2, .y = box.y + (box.h - d) / 2, .w = d, .h = d };
-    try f.add(.{ .rect = .{ .rect = back, .color = if (i.hovered or i.active) colors.control_hover else colors.control, .radius = .all(d / 2) } });
+    try f.add(.{ .rect = .{ .rect = back, .color = try common.hoverFill(f, id, i), .radius = .all(d / 2) } });
     const lw = @max(1, @round(f.scale));
     const h = @round(4 * f.scale);
     const cx = @round(box.x + box.w / 2);

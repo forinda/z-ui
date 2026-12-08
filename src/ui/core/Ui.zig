@@ -900,6 +900,16 @@ pub const Frame = struct {
         if (out.moving) f.redraw = true;
         return out.value;
     }
+
+    /// As `animate`, but the first frame `key` is asked for starts at
+    /// `from` and moves to `target`, where `animate` would give `target`
+    /// at once: what appears fades or slides in (`animateFrom(key, 0, 1,
+    /// curve)` as it's first built). Under reduced motion, `target`.
+    pub fn animateFrom(f: *Frame, key: Id, from: f32, target: f32, curve: animation.Curve) Store.Error!f32 {
+        const s = try f.state(animation.State, key);
+        if (!s.started and std.math.isFinite(from)) s.* = .{ .started = true, .from = from, .target = from };
+        return f.animate(key, target, curve);
+    }
 };
 
 /// What the debug server's `stats` answers (`Ui.stats`): frames shown
@@ -3714,6 +3724,32 @@ test "animate under run: frames come while it moves, then the window idles" {
     // then nothing until the window's time ran out (the closing frame).
     try testing.expect(app.frames > 10 and app.frames < 20);
     try testing.expect(app.last_ms >= 210 and app.last_ms <= 240);
+}
+
+test "animateFrom: the first frame starts at from and moves; later frames as animate" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const key = Id.of(.none, @src(), 0);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(f.redraw);
+    ui.clock_ms = 50;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectApproxEqAbs(0.5, try f.animateFrom(key, 0, 1, .linear(100)), 1e-4);
+    ui.clock_ms = 100;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(1, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(!f.redraw);
+    // Not asked for a frame: dropped, so it starts over when asked again.
+    f = try ui.begin(10, 10, 1);
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(0, try f.animateFrom(key, 0, 1, .linear(100)));
+    // Reduced motion: there at once.
+    ui.reduced_motion = true;
+    f = try ui.begin(10, 10, 1);
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(1, try f.animateFrom(key, 0, 1, .linear(100)));
+    try testing.expect(!f.redraw);
 }
 
 test "reduced motion, the app's choice: animate gives the target at once and asks no frame" {

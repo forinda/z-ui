@@ -33,6 +33,33 @@ pub const Color = struct {
     pub fn hexa(rgba: u32) Color {
         return .{ .r = @truncate(rgba >> 24), .g = @truncate(rgba >> 16), .b = @truncate(rgba >> 8), .a = @truncate(rgba) };
     }
+
+    /// `a` to `b` by `t` (0..1, clamped), mixed in linear light as the
+    /// renderer blends: a fade from one to the other looks even. Its
+    /// ends are `a` and `b` exactly.
+    pub fn mix(a: Color, b: Color, t: f32) Color {
+        if (!(t > 0)) return a; // NaN too
+        if (t >= 1) return b;
+        const ch = struct {
+            fn light(x: u8, y: u8, k: f32) u8 {
+                const lx: f32 = @floatFromInt(decode(x));
+                const ly: f32 = @floatFromInt(decode(y));
+                return encode(@intFromFloat(@round(lx + (ly - lx) * k)));
+            }
+            fn straight(x: u8, y: u8, k: f32) u8 {
+                const fx: f32 = @floatFromInt(x);
+                const fy: f32 = @floatFromInt(y);
+                return @intFromFloat(@round(fx + (fy - fx) * k));
+            }
+        };
+        return .{ .r = ch.light(a.r, b.r, t), .g = ch.light(a.g, b.g, t), .b = ch.light(a.b, b.b, t), .a = ch.straight(a.a, b.a, t) };
+    }
+
+    /// `c` with its alpha times `t` (0..1, clamped): fading in or out.
+    pub fn fade(c: Color, t: f32) Color {
+        const k = if (t > 0) @min(t, 1) else 0; // NaN is 0
+        return .{ .r = c.r, .g = c.g, .b = c.b, .a = @intFromFloat(@round(@as(f32, @floatFromInt(c.a)) * k)) };
+    }
 };
 
 /// Linear light is stored as 0..linear_max (16 bits). Eight bits are not
@@ -89,6 +116,22 @@ test "sRGB decode and encode round trip every value" {
         const v: u8 = @intCast(i);
         try std.testing.expectEqual(v, encode(decode(v)));
     }
+}
+
+test "mix: in linear light, exact at the ends; fade scales alpha" {
+    const black: Color = .hex(0x000000);
+    const white: Color = .hex(0xffffff);
+    // Half way in light is sRGB 188, not 128.
+    try std.testing.expectEqual(Color.hex(0xbcbcbc), black.mix(white, 0.5));
+    try std.testing.expectEqual(black, black.mix(white, 0));
+    try std.testing.expectEqual(white, black.mix(white, 1));
+    try std.testing.expectEqual(white, black.mix(white, 7)); // clamped
+    try std.testing.expectEqual(black, black.mix(white, std.math.nan(f32)));
+    // Alpha mixes straight.
+    try std.testing.expectEqual(128, Color.hexa(0xffffff00).mix(white, 0.5).a);
+    try std.testing.expectEqual(Color.hexa(0x12345680), Color.hex(0x123456).fade(0.5));
+    try std.testing.expectEqual(0, white.fade(-1).a);
+    try std.testing.expectEqual(255, white.fade(2).a);
 }
 
 test "transfer function anchors" {

@@ -3,7 +3,24 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! What interactive widgets share: keyboard activation, the focus ring,
-//! the height of a control, and fixed sizes for layout.
+//! the height of a control, fixed sizes for layout, and transitions.
+//!
+//! Transitions are GNOME's: libadwaita's stylesheet gives its buttons,
+//! checks and switches `background 200ms $ease-out-quad`
+//! (`animate.transition`). They change only what's drawn: input goes
+//! where it would without them, from the first frame. Under reduced
+//! motion (`Frame.reduceMotion`) they snap, and once there they ask for
+//! no frames.
+//!
+//! Spec: https://gitlab.gnome.org/GNOME/libadwaita/-/blob/main/src/stylesheet/_common.scss
+
+// ponytail: things fade in, never out: a popup, menu, tooltip or toast
+// is gone the frame it closes (GTK's popovers close at once too), as
+// fading out would mean drawing it after it's gone, with no input. A
+// list's disclosure chevron and menu items' highlight don't move (GNOME
+// highlights menu items at once). Fading draws the popup through an
+// offscreen group for those 200 ms. Add fade-outs with a "closing" state
+// kept by the popup when one is asked for.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -13,6 +30,8 @@ const Key = @import("../platform/key.zig").Key;
 const Id = @import("../core/id.zig").Id;
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
+const animate = @import("../core/animate.zig");
+const Color = @import("../render/color.zig").Color;
 
 /// Whether event `k` of the frame was sent to widget `id`: it was
 /// focused when the event came (`Frame.targets`). In a frame built by
@@ -71,4 +90,58 @@ pub fn fixedContent(f: *Ui.Frame, w: f32, h: f32) error{OutOfMemory}!layout.Cont
 
 fn heightOf(ctx: *const anyopaque, _: f32) f32 {
     return @as(*const f32, @ptrCast(@alignCast(ctx))).*;
+}
+
+/// 0..1, gliding toward 1 while `on` and 0 while not, on the kit's
+/// transition (`animate.transition`): a hover color fading, a check
+/// coming. `key` is an id of its own (`Id.of(id, @src(), n)`).
+pub fn transition(f: *Ui.Frame, key: Id, on: bool) error{OutOfMemory}!f32 {
+    return glide(f, key, if (on) 1 else 0);
+}
+
+/// `target`, reached on the kit's transition from where the value was
+/// (a place sliding: a tab's underline). `key` as for `transition`.
+pub fn glide(f: *Ui.Frame, key: Id, target: f32) error{OutOfMemory}!f32 {
+    return f.animate(key, target, animate.transition) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateTypeMismatch => unreachable, // a key of its own
+    };
+}
+
+/// A control's background: control, fading to control_hover while it's
+/// under the pointer or held (`transition`). `id` is the control's.
+pub fn hoverFill(f: *Ui.Frame, id: Id, i: Interaction) error{OutOfMemory}!Color {
+    const c = f.theme.colors;
+    return c.control.mix(c.control_hover, try transition(f, .of(id, @src(), 0), i.hovered or i.active));
+}
+
+/// 0 the first frame `key` is asked for, rising to 1 on the kit's
+/// transition: what's just appeared fading in (`beginFade`). Asked for
+/// every frame it shows; left out a frame, it starts over.
+pub fn appear(f: *Ui.Frame, key: Id) error{OutOfMemory}!f32 {
+    return f.animateFrom(key, 0, 1, animate.transition) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateTypeMismatch => unreachable,
+    };
+}
+
+/// Draws what comes until `endFade` at opacity `t` (0..1), within
+/// `area`: a group (`push_group`) while `t` is short of 1, nothing at 1,
+/// so a settled widget draws as it would without it. Returns whether
+/// `endFade` is due.
+pub fn beginFade(f: *Ui.Frame, area: Rect, t: f32) error{OutOfMemory}!bool {
+    if (t >= 1) return false;
+    const k = if (t > 0) t else 0;
+    try f.add(.{ .push_group = .{ .rect = area, .opacity = @intFromFloat(@round(255 * k)) } });
+    return true;
+}
+
+/// Ends what `beginFade` started, when it returned true.
+pub fn endFade(f: *Ui.Frame, began: bool) error{OutOfMemory}!void {
+    if (began) try f.add(.pop_group);
+}
+
+/// `r` grown by `d` on every side: a shadow's reach.
+pub fn grow(r: Rect, d: f32) Rect {
+    return .{ .x = r.x - d, .y = r.y - d, .w = r.w + 2 * d, .h = r.h + 2 * d };
 }
