@@ -8,7 +8,7 @@
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
 //! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, a
-//! sortable table, an expander and an accordion, an info bar (change a setting), and a status bar. Drag the divider, press Tab to walk the focus, switch
+//! sortable table, preference rows (a switch row, a combo row, an expander row), an about dialog, an info bar (change a setting), and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
 //! Laid out with `zui.layout`, a layout a region: a container widget
@@ -61,11 +61,9 @@ const App = struct {
     selection: zui.widgets.Selection = .{},
     sort: ?zui.widgets.Sort = null,
     order: ?[]usize = null,
-    /// The Settings tab: the expander, and which accordion section is
-    /// open (one at a time).
+    /// The Settings tab: the expander row, and its switch row.
     advanced: bool = false,
     hidden: bool = false,
-    sections: [3]bool = .{ true, false, false },
     /// A setting changed: the Settings tab's info bar asks to restart.
     restart: bool = false,
     /// The Preview's document tabs, in their order: closed by their x,
@@ -119,28 +117,23 @@ const App = struct {
                 app.wrap = !app.wrap;
             },
         };
-        // A modal dialog: the rest of the window waits until it closes.
-        // A container widget gives the rect inside it once it's drawn:
-        // what's in it gets a layout of its own. Here the text takes
-        // what the Close button below it leaves.
-        if (try w.beginDialog(f, @src(), &app.about_open, @round(320 * s), @round(160 * s), .{ .title = "About" })) |in| {
-            // Rich text: "zui" bold, a link the app opens when it's
-            // followed (`activated`), selectable to copy.
-            const about = "Every widget zui has, in one window. Docs: forinda.github.io/z-ui-website";
-            const spans = [_]w.RichSpan{
-                .{ .start = 13, .end = 16, .style = .{ .bold = true } },
-                .{ .start = 43, .end = 73, .link = "https://forinda.github.io/z-ui-website/" },
-            };
-            var dl: L.Layout = .init(f.arena);
-            const column = try dl.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .gap = gap, .cross_align = .end });
-            const text = try dl.node(column, .{ .width = .grow, .height = .grow, .content = try w.richLabelContent(f, about, &spans, .{}) });
-            const close = try dl.node(column, .{ .width = .fixed(@round(80 * s)), .height = .fixed(h) });
-            dl.solve(in);
-            const rich = try w.richLabel(f, @src(), dl.rect(text), about, &spans, .{ .selectable = true });
-            for (rich.activated) |k| _ = f.openUri(spans[k].link.?) catch |e| std.log.info("can't open the link: {t}", .{e});
-            if (try w.button(f, @src(), dl.rect(close), "Close", .{ .kind = .primary })) app.about_open = false;
-            try w.endDialog(f);
-        }
+        // The about dialog (a modal dialog: the rest of the window waits
+        // until it closes): its pages hold the credits and the licenses,
+        // zui's own notices included. The website is a link the app
+        // opens when it's followed.
+        const about = try w.aboutDialog(f, @src(), &app.about_open, .{
+            .name = "widgets",
+            .icon = zui.icons.lucide.layout_grid,
+            .version = "0.3.0",
+            .developer = "The zui authors",
+            .website = website,
+            .copyright = "© 2026 the zui authors",
+            .license = "MPL-2.0",
+            .license_text = "This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.",
+            .developers = &.{"The zui authors"},
+            .release_notes = "Every widget zui has, in one window: now with preference rows and this dialog.",
+        }, .{});
+        if (about.website) _ = f.openUri(website) catch |e| std.log.info("can't open the link: {t}", .{e});
 
         // Sidebar and main area, with a divider to drag.
         const panes = try w.split(f, @src(), l.rect(middle), .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
@@ -251,33 +244,39 @@ const shrinks: zui.layout.Size = .{ .kind = .grow, .min = 0 };
 
 const restart_message = "Settings changed. Restart to use them?";
 
-/// The Settings tab: an info bar when a setting changed, an expander,
-/// then an accordion of three sections,
-/// one open at a time. Returns what the status bar says.
+/// zui's docs: the about dialog's website.
+const website = "https://forinda.github.io/z-ui-website/";
+
+/// The Settings tab: an info bar when a setting changed, then preference
+/// groups (libadwaita's rows): a switch row, a combo row, an expander
+/// row with a row under it, and rows leading elsewhere. Returns what the
+/// status bar says.
 fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     const w = zui.widgets;
-    const h = w.controlHeight(f);
-    const gap = @round(f.theme.spacing.md * f.scale);
-    const muted: w.LabelOptions = .{ .color = f.theme.colors.text_muted, .wrap = true };
-    // Placed by hand, one under the other: an expander's height moves
-    // while it opens and closes, and is known only once it's built
-    // (`e.height`), after a layout would have placed what's below it.
+    const gap = @round(f.theme.spacing.xl * f.scale);
+    // Placed by hand, one under the other: an expander row's height
+    // moves while it opens, and a group's height is known once it's
+    // built (`end`), after a layout would have placed what's below it.
     // An info bar over the rest while a setting waits for a restart:
     // it slides in and out, and what's below moves with it.
     const acts = [_]zui.Action{ .{ .name = "restart", .label = "Restart" }, .{ .name = "later", .label = "Later" } };
     const bar = try w.infoBar(f, @src(), body, restart_message, &app.restart, .{ .severity = .question, .actions = &acts, .closable = false });
     if (bar.pressed.len > 0) app.restart = false; // either answer: gone
-    const top = body.y + if (bar.height > 0) bar.height + gap else 0;
-    const e = try w.beginExpander(f, @src(), .{ .x = body.x, .y = top, .w = body.w, .h = h }, "Advanced", &app.advanced, .{ .content_height = 2 * 24 });
-    if (e.content) |r| if (try w.checkbox(f, @src(), .{ .x = r.x + 24 * f.scale, .y = r.y, .w = r.w - 24 * f.scale, .h = 24 * f.scale }, "Show hidden files", &app.hidden, .{})) {
-        app.restart = true;
-    };
-    try w.endExpander(f, e);
-    var a = try w.beginAccordion(f, @src(), .{ .x = body.x, .y = top + e.height + gap, .w = body.w, .h = 0 }, &app.sections, .{ .single = true });
-    const texts = [_][]const u8{ "Every widget is a function.", "Text is shaped by zui's own font engine.", "Down and Up move between these headers." };
-    for ([_][]const u8{ "General", "Fonts", "Keys" }, texts) |title, text|
-        if (try a.section(title, 32)) |r| try w.label(f, .{ .x = r.x + 24 * f.scale, .y = r.y, .w = @max(0, r.w - 24 * f.scale), .h = r.h }, text, muted);
-    _ = try a.end();
+    var y = body.y + if (bar.height > 0) bar.height + gap else 0;
+    // The whole switch row is the switch; a click on a combo row opens
+    // its choices; the expander row's sub-row is built only while open.
+    var g = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "Appearance", "How this window looks", .{});
+    _ = try g.switchRow(@src(), "Light theme", &app.light, .{ .subtitle = "Dark when off" });
+    var size: usize = @backingInt(app.size);
+    if (try g.comboRow(@src(), "Text size", &.{ "Small", "Medium", "Large" }, &size, .{})) app.size = @fromBackingInt(@intCast(size));
+    if (try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{ .subtitle = "Rarely changed" })) {
+        if (try g.switchRow(@src(), "Show hidden files", &app.hidden, .{})) app.restart = true;
+    }
+    try g.endExpanderRow();
+    y += try g.end() + gap;
+    var about = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "", "", .{});
+    if (try about.actionRow(@src(), "About this example", .{ .icon = zui.icons.lucide.info, .end_icon = zui.icons.lucide.chevron_right })) app.about_open = true;
+    _ = try about.end();
     return if (app.advanced) "Advanced shown" else "Advanced hidden";
 }
 
@@ -675,7 +674,8 @@ test "widgets: File › About opens a dialog; Close closes it" {
     click(&w3, (find(&ui, .menuitem, "About…") orelse return error.NoMenu).bounds);
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expect(app.about_open);
-    try testing.expect(find(&ui, .dialog, "About") != null);
+    try testing.expect(find(&ui, .dialog, "About widgets") != null);
+    try testing.expect(find(&ui, .button, "Legal") != null);
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
     click(&w4, find(&ui, .button, "Close").?.bounds);
@@ -716,7 +716,7 @@ test "widgets: the Notes tab is a text area; typing and Ctrl+Z" {
     try testing.expectEqualStrings("first\n", app.notes.items);
 }
 
-test "widgets: the Settings tab: an expander opens, the accordion keeps one section open" {
+test "widgets: the Settings tab is preference rows: a switch row, a combo row, an expander row opening, a row opening About" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
@@ -728,20 +728,29 @@ test "widgets: the Settings tab: an expander opens, the accordion keeps one sect
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
     try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .group, "Appearance") != null);
     const advanced = find(&ui, .button, "Advanced").?;
     try testing.expect(advanced.state.expandable and !advanced.state.expanded);
-    try testing.expect(find(&ui, .checkbox, "Show hidden files") == null); // closed: not built
+    try testing.expect(find(&ui, .@"switch", "Show hidden files") == null); // closed: not built
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
     click(&w2, advanced.bounds);
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expect(app.advanced);
-    try testing.expect(find(&ui, .checkbox, "Show hidden files") != null);
+    try testing.expect(find(&ui, .@"switch", "Show hidden files") != null);
+    // The whole switch row is the switch.
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    click(&w3, find(&ui, .button, "Keys").?.bounds);
+    click(&w3, find(&ui, .@"switch", "Light theme").?.bounds);
     try ui.run(testing.io, &w3, &app, App.build);
-    try testing.expectEqual([3]bool{ false, false, true }, app.sections);
+    try testing.expect(app.light);
+    try testing.expectEqualStrings("Medium", find(&ui, .combobox, "Text size").?.value);
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    click(&w4, find(&ui, .button, "About this example").?.bounds);
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expect(app.about_open);
+    try testing.expect(find(&ui, .dialog, "About widgets") != null);
 }
 
 test "widgets: changing a setting shows an info bar asking to restart; Restart takes it away" {
@@ -759,7 +768,7 @@ test "widgets: changing a setting shows an info bar asking to restart; Restart t
     try testing.expect(find(&ui, .status, restart_message) == null);
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
-    click(&w2, find(&ui, .checkbox, "Show hidden files").?.bounds);
+    click(&w2, find(&ui, .@"switch", "Show hidden files").?.bounds);
     try ui.run(testing.io, &w2, &app, App.build);
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
