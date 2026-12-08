@@ -57,6 +57,11 @@
 // put in order by event, a click's at its release; only one click a
 // frame is told (#534). Which options are picked is found by comparing
 // texts, picked × options each frame: fine for hundreds.
+// ponytail: whether the query was empty at a Backspace is worked out
+// from the frame's start and the text typed since, not the text input's
+// edits: a query emptied by Backspace earlier in the same frame still
+// counts as not empty (a chip stays). Have the text input tell its text
+// per event if that shows.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -259,10 +264,13 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
             if (try drawChip(f, id, chip, item.items, k, opts.disabled)) remove = k;
         }
         try f.add(.pop_clip);
-        if (remove) |k| try b.remove(k, releaseAt(f));
+        // Applied in event order with the keys below: the chip clicked
+        // by its text, so one Backspace already took does nothing.
+        if (remove) |k| b.chip_click = .{ .at = releaseAt(f), .text = try f.arena.dupe(u8, p.items[k].items) };
     }
 
     // The field.
+    const was_empty = text.items.len == 0;
     const field_node = f.semantics.nodes.items.len;
     const typed = try text_input.textInput(f, @src(), field_rect, gpa, text, .{
         .label = opts.label,
@@ -297,10 +305,13 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
     }
     try icon.icon(f, arrow, if (st.open) lucide.chevron_up else lucide.chevron_down, .{ .size = 16, .color = if (opts.disabled) c.text_muted else c.text });
 
-    // The keys sent to the field, in order.
+    // The keys sent to the field, in order. The text input has taken
+    // them all already: whether the query was empty at each is worked
+    // out from what it was before and the text typed since.
     try b.rank();
-    var empty_so_far = text.items.len == 0 and !typed.changed;
+    var empty_so_far = was_empty;
     if (!opts.disabled) for (f.events, 0..) |e, n| {
+        if (b.chip_click) |cc| if (cc.at < n) try b.removeClicked();
         if (!common.sentTo(f, n, typed.id, .{ .focused = f.input.?.focused == typed.id })) continue;
         switch (e) {
             .text => empty_so_far = false,
@@ -308,6 +319,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
             else => {},
         }
     };
+    if (b.chip_click != null) try b.removeClicked();
 
     // Leaving: the list closes; a combobox's text that names no option
     // goes, unless free text is allowed.
@@ -365,6 +377,15 @@ const Builder = struct {
     /// The options the text matches, best first.
     matches: []usize = &.{},
     out: std.ArrayList(Ordered) = .empty,
+    /// A chip's x clicked, not yet removed: by the event at `at`.
+    chip_click: ?struct { at: usize, text: []const u8 } = null,
+
+    /// The chip clicked removed, unless something before it took it.
+    fn removeClicked(b: *Builder) error{OutOfMemory}!void {
+        const cc = b.chip_click.?;
+        b.chip_click = null;
+        if (b.pickedAt(cc.text)) |k| try b.remove(k, cc.at);
+    }
 
     fn rank(b: *Builder) error{OutOfMemory}!void {
         b.matches = try fuzzy.rank(b.f.arena, b.text.items, b.options.len, Labels{ .options = b.options });
@@ -960,6 +981,41 @@ test "#427: multiSelect: a removal and a pick in one frame both come back, in or
     var buf: [16][]const u8 = undefined;
     try testing.expectEqual(1, x.chips(&buf).len);
     try testing.expectEqualStrings("Uganda", x.chips(&buf)[0]);
+}
+
+test "#521: multiSelect: Backspace, then a click on the chip it removed, in one frame: one chip goes, in event order" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.multi = true;
+    try x.setPicked(&.{ "Kenya", "Ghana" });
+    try x.focusField();
+    var x_btn: ?semantics.Node = null;
+    for (x.nodes.items) |n| if (n.role == .button and std.mem.eql(u8, n.label, "Remove Ghana")) {
+        x_btn = n;
+    };
+    const b = x_btn.?.bounds;
+    t_ui.key(&x.t.ui, .backspace);
+    t_ui.click(&x.t.ui, b.x + b.w / 2, b.y + b.h / 2);
+    try x.frame();
+    try expectChanges(&.{.{ .kind = .removed, .option = 6, .text = "Ghana" }}, x.changes.items);
+    var buf: [16][]const u8 = undefined;
+    try testing.expectEqual(1, x.chips(&buf).len);
+    try testing.expectEqualStrings("Kenya", x.chips(&buf)[0]);
+}
+
+test "#521: multiSelect: Backspace in the empty field, then typing, in one frame: the chip goes and the letter stays" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.multi = true;
+    try x.setPicked(&.{"Kenya"});
+    try x.focusField();
+    t_ui.key(&x.t.ui, .backspace);
+    t_ui.typeText(&x.t.ui, "x");
+    try x.frame();
+    try expectChanges(&.{.{ .kind = .removed, .option = 0, .text = "Kenya" }}, x.changes.items);
+    try testing.expectEqualStrings("x", x.text.items);
 }
 
 test "#427: multiSelect with allow_custom: Enter on typed text adds a chip of it, once" {
