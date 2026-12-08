@@ -186,4 +186,4 @@ fn generateIcons(b: *std.Build, tool: *std.Build.Step.Compile, zui: *std.Build.M
 }
 
 /// The apps in examples/, by file name.
-const example_names = [_][]const u8{ "hello", "todo", "widgets" };
+const example_names = [_][]const u8{ "hello", "todo", "widgets", "form" };
