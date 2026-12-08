@@ -38,7 +38,8 @@
 //! sees each chip's x as a "Remove …" button it can press.
 //!
 //! **Screen readers.** The field is a `combobox` node (typed in: it has
-//! a caret, so AT-SPI gives it editable text) with `has_popup`,
+//! a caret, so AT-SPI gives it editable text), the widget's first node
+//! (a multi-select's chips' x buttons come after it), with `has_popup`,
 //! `expanded` while the list shows, `controls` naming the list, a
 //! `list` of `list_item`s each labelled with its option (`checked` in a
 //! multi-select). AT-SPI has no active descendant: the active option is
@@ -78,6 +79,7 @@ const list = @import("list.zig");
 const popup = @import("popup.zig");
 const text_input = @import("text_input.zig");
 const Interaction = @import("../core/input.zig").Interaction;
+const semantics = @import("../core/semantics.zig");
 
 /// How a combobox is built.
 pub const Options = struct {
@@ -245,6 +247,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
     const was_open = st.open;
 
     // A multi-select's box, its chips, and where its field goes.
+    const first_node = f.semantics.nodes.items.len;
     var field_rect = rect;
     if (picked) |p| {
         const widths = try f.arena.alloc(f32, p.items.len);
@@ -271,7 +274,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
 
     // The field.
     const was_empty = text.items.len == 0;
-    const field_node = f.semantics.nodes.items.len;
+    var field_node = f.semantics.nodes.items.len;
     const typed = try text_input.textInput(f, @src(), field_rect, gpa, text, .{
         .label = opts.label,
         .placeholder = if (picked != null and picked.?.items.len > 0) "" else opts.placeholder,
@@ -280,6 +283,13 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         .frame = picked == null,
     });
     b.field = typed.id;
+    // The field's node first, before the chips' Remove buttons: the
+    // control's first node is what a form field binds to (`field.zig`).
+    // All are leaves under the same parent, so no index moves under one.
+    if (field_node > first_node and field_node < f.semantics.nodes.items.len) {
+        std.mem.rotate(semantics.Node, f.semantics.nodes.items[first_node .. field_node + 1], field_node - first_node);
+        field_node = first_node;
+    }
     b.changed = typed.changed;
     if (typed.changed) {
         st.open = true;
@@ -601,7 +611,6 @@ fn joined(arena: std.mem.Allocator, items: []const std.ArrayList(u8)) error{OutO
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
-const semantics = @import("../core/semantics.zig");
 
 const countries = [_][]const u8{ "Kenya", "Uganda", "Tanzania", "Rwanda", "Ethiopia", "Germany", "Ghana" };
 const at_rect: Rect = .{ .x = 20, .y = 20, .w = 240, .h = 32 };
