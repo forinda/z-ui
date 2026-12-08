@@ -159,6 +159,7 @@ pub fn actionOf(role: semantics.Role) ?Action {
         .list_item, .treeitem, .row => .{ .name = click, .localized = "Click", .description = "Selects the row" },
         .columnheader => .{ .name = click, .localized = "Click", .description = "Sorts by the column" },
         .combobox => .{ .name = "press", .localized = "Press", .description = "Opens the choices" },
+        .link => .{ .name = click, .localized = "Click", .description = "Follows the link" },
         else => null,
     };
 }
@@ -245,7 +246,7 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
             set.add(.focusable);
             set.add(.checkable);
         },
-        .tab, .menuitem => set.add(.focusable),
+        .tab, .menuitem, .link => set.add(.focusable),
         .text_input, .document, .spinbutton => {
             set.add(.focusable);
             set.add(.selectable_text);
@@ -402,4 +403,9 @@ test "selected, checkable, popups and busy: what GTK says for the ARIA states" {
 test "#465: a tree row clicks to select, as a list row does" {
     try testing.expectEqualStrings("Selects the row", actionOf(.treeitem).?.description);
     try testing.expectEqual(null, actionOf(.tree));
+}
+
+test "a link is focusable and clicks to follow" {
+    try testing.expect(statesOf(.link, .{}, 10, 10).has(.focusable));
+    try testing.expectEqualStrings("click", actionOf(.link).?.name);
 }
