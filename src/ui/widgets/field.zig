@@ -378,6 +378,7 @@ const Theme = @import("../core/theme.zig").Theme;
 const semantics = @import("../core/semantics.zig");
 const text_input = @import("text_input.zig");
 const number = @import("number.zig");
+const combobox = @import("combobox.zig");
 
 /// Two text fields, Name and Email (required, with a hint), stacked.
 const Scene = struct {
@@ -633,6 +634,39 @@ test "#428: a number field's own invalid text stays invalid in a field without a
             }
         }
     }
+}
+
+test "#521: a multi-select with chips in a field: the label, error and required go on its combobox, not a chip's Remove button" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var picked: std.ArrayList(std.ArrayList(u8)) = .empty;
+    defer {
+        for (picked.items) |*p| p.deinit(testing.allocator);
+        picked.deinit(testing.allocator);
+    }
+    var item: std.ArrayList(u8) = .empty;
+    try item.appendSlice(testing.allocator, "Kenya");
+    try picked.append(testing.allocator, item);
+    var query: std.ArrayList(u8) = .empty;
+    defer query.deinit(testing.allocator);
+    var f = try t.frame(400, 300, 1);
+    const fld = try beginField(&f, @src(), .{ .x = 10, .y = 10, .w = 300, .h = 90 }, "Tags", .{ .required = true, .@"error" = "Pick one more", .show = .always });
+    _ = try combobox.multiSelect(&f, @src(), fld.control, testing.allocator, &picked, &query, &.{ "Kenya", "Ghana" }, .{});
+    try endField(&f, fld);
+    try f.end();
+    var field: ?semantics.Node = null;
+    var remove: ?semantics.Node = null;
+    for (f.semantics.nodes.items) |n| switch (n.role) {
+        .combobox => field = n,
+        .button => remove = n,
+        else => {},
+    };
+    try testing.expectEqualStrings("Tags", field.?.label);
+    try testing.expect(field.?.state.required and field.?.state.invalid);
+    try testing.expect(field.?.labelled_by != .none);
+    try testing.expectEqualStrings("Remove Kenya", remove.?.label);
+    try testing.expect(!remove.?.state.required and !remove.?.state.invalid);
 }
 
 test "#428: content is the control's height with the label's and the message's lines; beside, the label goes in the rect given, level with the control" {
