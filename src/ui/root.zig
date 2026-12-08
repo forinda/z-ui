@@ -340,6 +340,7 @@ test {
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/segmented.zig");
     _ = @import("widgets/toolbar.zig");
+    _ = @import("widgets/expander.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
     _ = @import("widgets/icon.zig");

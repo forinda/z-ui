@@ -145,3 +145,22 @@ pub fn endFade(f: *Ui.Frame, began: bool) error{OutOfMemory}!void {
 pub fn grow(r: Rect, d: f32) Rect {
     return .{ .x = r.x - d, .y = r.y - d, .w = r.w + 2 * d, .h = r.h + 2 * d };
 }
+
+/// Draws a disclosure chevron centred on `cx`, `cy` (pixels): pointing
+/// right (`>`) at `t` 0, turned a quarter clockwise to point down (`v`)
+/// at 1 (a list's tree rows, an expander's header).
+pub fn chevron(f: *Ui.Frame, cx: f32, cy: f32, t: f32, color: Color) error{OutOfMemory}!void {
+    const d = @round(3 * f.scale);
+    const width = @max(1, @round(1.5 * f.scale));
+    // Exact at the ends: a settled chevron lands on the same pixels.
+    const q = if (t > 0) @min(t, 1) else 0; // NaN is 0
+    const cos: f32 = if (q == 0) 1 else if (q == 1) 0 else @cos(q * std.math.pi / 2);
+    const sin: f32 = if (q == 0) 0 else if (q == 1) 1 else @sin(q * std.math.pi / 2);
+    const ends = [3][2]f32{ .{ -d / 2, -d }, .{ d / 2, 0 }, .{ -d / 2, d } };
+    var p: [3]@import("../render/DrawList.zig").Point = undefined;
+    for (ends, &p) |e, *pt| pt.* = .{ .x = cx + e[0] * cos - e[1] * sin, .y = cy + e[0] * sin + e[1] * cos };
+    // Past half way drawn from the other end: as a list drew its open
+    // chevron, pixel for pixel.
+    if (q > 0.5) std.mem.swap(@TypeOf(p[0]), &p[0], &p[2]);
+    for (0..2) |k| try f.add(.{ .line = .{ .from = p[k], .to = p[k + 1], .width = width, .color = color } });
+}
