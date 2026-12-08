@@ -630,6 +630,15 @@ pub const Frame = struct {
         }
     }
 
+    /// Marks the node of `widget`, the last one described this frame,
+    /// busy (aria-busy: what it holds is being changed, not ready to
+    /// read): a region a spinner or an indeterminate bar loads. Nothing
+    /// when `widget` has no node yet.
+    pub fn setBusy(f: *Frame, widget: Id) void {
+        const n = f.lastNode(widget) orelse return;
+        n.state.busy = true;
+    }
+
     /// The last node described this frame with `id`; null for none.
     fn lastNode(f: *Frame, which: Id) ?*Semantics.Node {
         if (which == .none) return null;

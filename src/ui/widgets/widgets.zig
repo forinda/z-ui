@@ -45,6 +45,7 @@ const badge_mod = @import("badge.zig");
 const segmented_mod = @import("segmented.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
+const progress_mod = @import("progress.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -82,8 +83,10 @@ pub const CheckOptions = check_mod.Options;
 
 pub const slider = slider_mod.slider;
 pub const SliderOptions = slider_mod.Options;
-pub const progress = slider_mod.progress;
-pub const ProgressOptions = slider_mod.ProgressOptions;
+pub const progress = progress_mod.progress;
+pub const progressRing = progress_mod.progressRing;
+pub const spinner = progress_mod.spinner;
+pub const ProgressOptions = progress_mod.ProgressOptions;
 
 pub const textInput = text_input_mod.textInput;
 pub const TextInputOptions = text_input_mod.Options;
