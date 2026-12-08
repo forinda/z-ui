@@ -55,6 +55,9 @@ pub const semantics = @import("core/semantics.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
 pub const stats = @import("core/stats.zig");
+/// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
+/// `Bezier`) and their state.
+pub const animate = @import("core/animate.zig");
 /// Draw commands (rects, borders, shadows, lines, images, paths, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
 /// Vector paths for the draw list's `path` command: segments (`Builder`:
@@ -151,7 +154,8 @@ pub const atspi = struct {
 };
 
 /// The desktop portals (xdg-desktop-portal, Linux), over the session
-/// bus `Ui.connectDesktop` opens: the desktop's settings today.
+/// bus `Ui.connectDesktop` opens: settings, opening links, keeping awake,
+/// notifications, one instance per app.
 pub const portal = struct {
     /// The session bus connection the portals are reached over
     /// (`Ui.desktop`), polled by `Ui.run`.
@@ -161,7 +165,33 @@ pub const portal = struct {
     /// Opening links and files in their default apps: which links pass
     /// (`check`), how an open went (`Opened`, `Frame.opened`).
     pub const open_uri = @import("platform/portal/open_uri.zig");
+    /// What an app holds off while it works (`Frame.keepAwake`).
+    pub const inhibit = @import("platform/portal/inhibit.zig");
+    /// Notifications outside the window (`Frame.notify`): what one
+    /// says, its limits, the actions picked (`Frame.notification_actions`).
+    pub const notification = @import("platform/portal/notification.zig");
+    /// One instance per app (`Ui.singleInstance`): what another launch
+    /// asks (`Activation`, `Frame.activations`), the object path.
+    pub const application = @import("platform/portal/application.zig");
 };
+
+/// Where an app keeps its files: config, data, cache and state
+/// directories per app id (XDG on Linux), made on demand (`paths.dirs`,
+/// `paths.create`).
+pub const paths = @import("platform/paths.zig");
+
+/// A small typed settings store in a text file the user can edit:
+/// read with budgets, saved atomically (`Settings.load`, `save`).
+pub const Settings = @import("core/Settings.zig");
+
+/// A window's size and maximized state saved in a `Settings` store and
+/// given back at the next launch (`WindowState.load`, `apply`, `of`,
+/// `save`).
+pub const WindowState = @import("core/WindowState.zig");
+
+/// The smallest and largest size an app allows its window
+/// (`Window.setLimits`).
+pub const WindowLimits = @import("platform/frame.zig").Limits;
 
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
@@ -196,9 +226,11 @@ test {
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/cursor.zig");
     _ = @import("platform/frame.zig");
+    _ = @import("core/WindowState.zig");
     _ = @import("platform/app_id.zig");
     _ = @import("core/wake.zig");
     _ = @import("core/stats.zig");
+    _ = @import("core/animate.zig");
     _ = @import("widgets/table.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/png.zig");
@@ -234,6 +266,9 @@ test {
     _ = @import("platform/atspi/roles.zig");
     _ = @import("platform/portal/settings.zig");
     _ = @import("platform/portal/open_uri.zig");
+    _ = @import("platform/portal/inhibit.zig");
+    _ = @import("platform/portal/notification.zig");
+    _ = @import("platform/portal/application.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {

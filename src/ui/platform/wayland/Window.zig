@@ -123,8 +123,12 @@ const op = struct {
     const toplevel_show_window_menu = 4;
     const toplevel_move = 5;
     const toplevel_resize = 6;
+    const toplevel_set_max_size = 7;
+    const toplevel_set_min_size = 8;
     const toplevel_set_maximized = 9;
     const toplevel_unset_maximized = 10;
+    const toplevel_set_fullscreen = 11;
+    const toplevel_unset_fullscreen = 12;
     const toplevel_set_minimized = 13;
     const toplevel_configure = 0; // event
     const toplevel_close = 1; // event
@@ -142,6 +146,8 @@ const op = struct {
     const capability_maximize = 2;
     const capability_fullscreen = 3;
     const capability_minimize = 4;
+    const activation_destroy = 0;
+    const activation_activate = 2;
     const decoration_manager_destroy = 0;
     const decoration_manager_get_toplevel_decoration = 1;
     const decoration_destroy = 0;
@@ -168,9 +174,17 @@ toplevel: u32 = 0,
 
 /// Window size in logical pixels (surface coordinates), from the last
 /// configure; `Frame` has the buffer size in physical pixels. A configure of 0 means
-/// "you choose" and keeps the current size (default for the first).
+/// "you choose": the restore size (`setSize`, else the default), within `limits`.
 width: i32 = 0,
 height: i32 = 0,
+/// The size to go back to when not maximized, fullscreen or tiled
+/// (logical pixels): the last such configure's, or the app's (`setSize`).
+/// Used when a configure leaves the size to the app (0); saved by
+/// `zui.WindowState`.
+restore_width: i32 = default_width,
+restore_height: i32 = default_height,
+/// The size limits the app set (`setLimits`).
+limits: WindowFrame.Limits = .{},
 /// Size from xdg_toplevel.configure, applied at xdg_surface.configure.
 pending_width: i32 = 0,
 pending_height: i32 = 0,
@@ -190,6 +204,8 @@ pending_decorations: WindowFrame.Decorations = .client,
 decoration_manager: u32 = 0,
 /// zxdg_toplevel_decoration_v1 of the toplevel.
 decoration: u32 = 0,
+/// xdg_activation_v1, when the compositor has it (`activate`).
+activation: u32 = 0,
 
 /// Preferred scale in 120ths (120 = 1.0, 180 = 1.5), from
 /// wp_fractional_scale_v1 or 120 × wl_surface.preferred_buffer_scale.
@@ -420,6 +436,8 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
         try w.text_input.start(c, manager, w.seat);
     };
 
+    if (globals.activation) |g| w.activation = try w.bind(g, "xdg_activation_v1", 1);
+
     if (w.fractional_manager == 0 and w.compositor_bound < 6) {
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
     }
@@ -484,6 +502,7 @@ pub fn close(w: *Window) void {
     if (w.fractional_manager != 0) c.request(w.fractional_manager, op.fractional_manager_destroy, .{}) catch {};
     if (w.decoration != 0) c.request(w.decoration, op.decoration_destroy, .{}) catch {};
     if (w.decoration_manager != 0) c.request(w.decoration_manager, op.decoration_manager_destroy, .{}) catch {};
+    if (w.activation != 0) c.request(w.activation, op.activation_destroy, .{}) catch {};
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
     if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
@@ -599,6 +618,10 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
         .minimize => try c.request(w.toplevel, op.toplevel_set_minimized, .{}),
         .maximize => try c.request(w.toplevel, op.toplevel_set_maximized, .{}),
         .unmaximize => try c.request(w.toplevel, op.toplevel_unset_maximized, .{}),
+        // ponytail: no output picked (null: the compositor's choice); an
+        // output argument when apps can list monitors.
+        .fullscreen => try c.request(w.toplevel, op.toplevel_set_fullscreen, .{@as(u32, 0)}),
+        .unfullscreen => try c.request(w.toplevel, op.toplevel_unset_fullscreen, .{}),
         .close => w.events.push(.close),
         .move => if (w.seat != 0) try c.request(w.toplevel, op.toplevel_move, .{ w.seat, w.input_serial }),
         .resize => |edges| if (w.seat != 0) {
@@ -613,6 +636,38 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
     }
 }
 
+/// Sets the smallest and largest size the user may resize the window to
+/// (logical pixels, 0 for none; made valid by `Limits.sane`). The
+/// compositor enforces them from the next frame shown; a size zui picks
+/// (`setSize`, a configure of 0) is kept within them too.
+pub fn setLimits(w: *Window, limits: WindowFrame.Limits) Error!void {
+    w.limits = limits.sane();
+    try w.conn.request(w.toplevel, op.toplevel_set_min_size, .{ w.limits.min_width, w.limits.min_height });
+    try w.conn.request(w.toplevel, op.toplevel_set_max_size, .{ w.limits.max_width, w.limits.max_height });
+    w.pickSize();
+}
+
+/// Sets the size the window has when the compositor leaves it to the app
+/// (logical pixels): call it after `open`, before the first frame, for an
+/// initial size. Kept within `limits` and 1 .. `max_pixels`. A
+/// maximized, fullscreen or tiled window keeps the compositor's size
+/// and comes back to this one. Wayland has no way to place a window:
+/// where it opens is the compositor's choice.
+pub fn setSize(w: *Window, width: i32, height: i32) Error!void {
+    w.restore_width = std.math.clamp(width, 1, max_pixels);
+    w.restore_height = std.math.clamp(height, 1, max_pixels);
+    w.pickSize();
+}
+
+/// Applies the size the last configure left to the app (0 on a side):
+/// the restore size, within the limits; a resize event if it changed.
+fn pickSize(w: *Window) void {
+    const size = w.limits.clamp(w.restore_width, w.restore_height);
+    if (w.pending_width <= 0) w.width = size[0];
+    if (w.pending_height <= 0) w.height = size[1];
+    w.noteSize();
+}
+
 /// Sets the window's title (xdg_toplevel.set_title), cut to
 /// `max_title` bytes at a UTF-8 boundary: one message holds 4 KiB.
 // ponytail: xdg-shell wants UTF-8; a title that isn't (a file name with
@@ -621,6 +676,16 @@ pub fn setTitle(w: *Window, title: []const u8) Error!void {
     var n = @min(title.len, max_title);
     while (n > 0 and n < title.len and title[n] & 0xc0 == 0x80) n -= 1;
     try w.conn.request(w.toplevel, op.toplevel_set_title, .{title[0..n]});
+}
+
+/// Asks the compositor to bring the window to the front and focus it
+/// (xdg_activation_v1.activate) with `token`, one the compositor gave
+/// another client: the launcher's, passed on by a second launch
+/// (`Ui.singleInstance`). The compositor decides; without
+/// xdg-activation nothing is sent.
+pub fn activate(w: *Window, token: []const u8) Error!void {
+    if (w.activation == 0) return;
+    try w.conn.request(w.activation, op.activation_activate, .{ token, w.surface });
 }
 
 /// Longest title sent.
@@ -1172,6 +1237,7 @@ const Globals = struct {
     data_device_manager: ?Global = null,
     text_input_manager: ?Global = null,
     decoration_manager: ?Global = null,
+    activation: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -1222,6 +1288,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wl_data_device_manager")) globals.data_device_manager = g;
         if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) globals.text_input_manager = g;
         if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) globals.decoration_manager = g;
+        if (std.mem.eql(u8, interface, "xdg_activation_v1")) globals.activation = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
@@ -1283,9 +1350,14 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         w.decorations = w.pending_decorations;
         if (w.pending_width > 0) w.width = @min(w.pending_width, max_pixels);
         if (w.pending_height > 0) w.height = @min(w.pending_height, max_pixels);
-        // 0 means "you choose": keep the size we have, the default at first.
-        if (w.width == 0) w.width = default_width;
-        if (w.height == 0) w.height = default_height;
+        // A floating window's size is the one to come back to.
+        const st = w.state;
+        if (!st.maximized and !st.fullscreen and !st.tiled.any()) {
+            if (w.pending_width > 0) w.restore_width = w.width;
+            if (w.pending_height > 0) w.restore_height = w.height;
+        }
+        // 0 means "you choose": the restore size, the default at first.
+        w.pickSize();
         try w.conn.request(w.xdg_surface, op.xdg_surface_ack_configure, .{try r.uint()});
         w.configure_uncommitted = true;
         w.configured = true;
@@ -1374,6 +1446,9 @@ const Fake = struct {
     /// Send xdg_toplevel.wm_capabilities with these before the first
     /// configure. null = don't (an xdg_wm_base before v5).
     wm_capabilities: ?[]const u32 = null,
+    /// Advertise xdg_activation_v1.
+    activation: bool = false,
+    activation_id: u32 = 0,
     /// Advertise zwp_text_input_manager_v3.
     text_input: bool = false,
     text_input_manager: u32 = 0,
@@ -1456,6 +1531,7 @@ const Fake = struct {
                 if (f.data_device) try f.server.request(registry, 0, .{ @as(u32, 9), "wl_data_device_manager", 3 });
                 if (f.text_input) try f.server.request(registry, 0, .{ @as(u32, 10), "zwp_text_input_manager_v3", 1 });
                 if (f.decoration) try f.server.request(registry, 0, .{ @as(u32, 11), "zxdg_decoration_manager_v1", 1 });
+                if (f.activation) try f.server.request(registry, 0, .{ @as(u32, 12), "xdg_activation_v1", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
                 if (f.fractional_scale != 0) {
@@ -1477,6 +1553,7 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "wl_data_device_manager")) f.data_device_manager = id;
                 if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) f.text_input_manager = id;
                 if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) f.decoration_manager = id;
+                if (std.mem.eql(u8, interface, "xdg_activation_v1")) f.activation_id = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
                     if (f.seat_caps != 0) try f.server.request(id, 0, .{f.seat_caps}); // capabilities
@@ -2001,6 +2078,68 @@ test "injected events queue with the compositor's, in order" {
     try testing.expect(w.nextEvent().? == .resize);
     try testing.expectEqual(30, w.nextEvent().?.key.code);
     try testing.expectEqual(Event.close, w.nextEvent().?);
+    w.close();
+    f.join();
+}
+
+test "size limits, fullscreen and maximize go to xdg_toplevel with their args" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.setLimits(.{ .min_width = 320, .min_height = -1, .max_width = 100, .max_height = 0 });
+    try testing.expectEqual(WindowFrame.Limits{ .min_width = 320, .max_width = 320 }, w.limits);
+    try w.request(.fullscreen);
+    try w.request(.unfullscreen);
+    try w.request(.maximize);
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(0, w.toplevel, 8) orelse return error.NotSent, w.toplevel, 8); // set_min_size
+    try testing.expectEqual(320, try r.int());
+    try testing.expectEqual(0, try r.int()); // -1 made valid
+    r = try f.logged(f.find(0, w.toplevel, 7) orelse return error.NotSent, w.toplevel, 7); // set_max_size
+    try testing.expectEqual(320, try r.int()); // raised to the min
+    try testing.expectEqual(0, try r.int());
+    r = try f.logged(f.find(0, w.toplevel, 11) orelse return error.NotSent, w.toplevel, 11); // set_fullscreen(output)
+    try testing.expectEqual(0, try r.uint()); // null: the compositor picks the output
+    try testing.expect(f.find(0, w.toplevel, 12) != null); // unset_fullscreen
+    try testing.expect(f.find(0, w.toplevel, 9) != null); // set_maximized
+}
+
+test "the app's initial size is the first frame's when the compositor leaves it to the app" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .configure_size = .{ 0, 0 } };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.setLimits(.{ .max_height = 700 });
+    try w.setSize(1024, 768);
+    const fr = try w.frame();
+    try testing.expectEqual(1024, fr.width);
+    try testing.expectEqual(700, fr.height); // within the limits
+    try testing.expectEqual(1024, w.restore_width);
+    try testing.expectEqual(Event.Size{ .width = 1024, .height = 700, .scale = 1 }, w.reported_size);
+    try w.setSize(0, 1 << 20); // bogus: kept within 1 .. max_pixels, then the limits
+    try testing.expectEqual(1, w.width);
+    try testing.expectEqual(700, w.height);
+    w.close();
+    f.join();
+}
+
+test "a size the compositor sets wins over the app's; the restore size is the last floating one" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expectEqual(64, w.restore_width); // the first configure's, floating
+    try w.setSize(500, 400); // the compositor said 64x32: it wins
+    try testing.expectEqual(64, w.width);
+    try testing.expectEqual(500, w.restore_width);
+    try f.configure(1920, 1080, &.{1}, 43); // maximized
+    while (!w.state.maximized) _ = try w.wait(1000);
+    try testing.expectEqual(1920, w.width);
+    try testing.expectEqual(500, w.restore_width); // not the maximized size
+    try f.configure(0, 0, &.{}, 44); // unmaximized, size left to us
+    while (w.state.maximized) _ = try w.wait(1000);
+    try testing.expectEqual(500, w.width);
+    try testing.expectEqual(400, w.height);
     w.close();
     f.join();
 }
@@ -2650,6 +2789,29 @@ test "setAppId sends xdg_toplevel.set_app_id" {
     try testing.expectEqualStrings("io.github.forinda.swala", (try r.string()).?);
 }
 
+test "activate passes the token with the surface to xdg_activation_v1" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .activation = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.activate("launcher-token");
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(0, f.activation_id, op.activation_activate).?, f.activation_id, op.activation_activate);
+    try testing.expectEqualStrings("launcher-token", (try r.string()).?);
+    try testing.expectEqual(f.surface, try r.uint());
+    try testing.expect(f.find(0, f.activation_id, op.activation_destroy) != null);
+}
+
+test "without xdg-activation, activate sends nothing" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.activate("launcher-token");
+    w.close();
+    f.join();
+    try testing.expectEqual(0, f.activation_id);
+}
+
 test "an app id that isn't a reverse DNS name is refused, and not sent" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
@@ -3231,6 +3393,35 @@ test "a paster that stops reading is given up on, its slot freed" {
         try testing.expectEqual(.SUCCESS, linux.errno(n));
         if (n == 0) break;
     }
+    w.close();
+    f.join();
+}
+
+test "Ui.run with confirm_close: xdg_toplevel.close is asked; refused, it comes again, then answered" {
+    const Ui = @import("../../core/Ui.zig");
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.confirm_close = true;
+    const App = struct {
+        fake: *Fake,
+        toplevel: u32,
+        asked: u32 = 0,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            if (!fr.close_requested) return;
+            app.asked += 1;
+            // Refused the first time (a dialog would show); the user
+            // closes again from the compositor, and this time it goes.
+            if (app.asked == 1) try app.fake.server.request(app.toplevel, 1, .{}) else fr.closeWindow();
+        }
+    };
+    var app: App = .{ .fake = &f, .toplevel = w.toplevel };
+    try f.server.request(w.toplevel, 1, .{}); // xdg_toplevel.close
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(2, app.asked);
     w.close();
     f.join();
 }

@@ -1,0 +1,346 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! One instance per app (`Ui.singleInstance`): the pieces of
+//! `org.freedesktop.Application` that build and are tested everywhere:
+//! where the object lives (`objectPath`), the arguments a second launch
+//! sends (`appendUri`, `writeOpen`, `writePlatformData`), and what the
+//! running app makes of a call (`read` → `Activation`). The bus side is
+//! in `portal/Desktop.zig` (`claim`).
+//!
+//! The first instance owns the app id on the session bus and exports
+//! the interface at the path made from it; a second launch finds the
+//! name taken, calls `Open` with its files (or `Activate` with none) on
+//! the owner and exits. Anyone on the bus may call the exported object,
+//! so every call is checked: its signature, how many URIs and how long,
+//! which schemes (`open_uri.check`: a link the app would open itself),
+//! the action's name. The launcher's activation token (xdg-activation)
+//! rides along in the platform data, so the running window may take
+//! focus.
+//!
+//! Spec: https://specifications.freedesktop.org/desktop-entry-spec/latest/dbus.html
+//! (org.freedesktop.Application, the object path);
+//! https://wayland.app/protocols/xdg-activation-v1 (the token);
+//! https://www.rfc-editor.org/rfc/rfc8089 (file URIs).
+
+const std = @import("std");
+const wire = @import("../dbus/wire.zig");
+const open_uri = @import("open_uri.zig");
+const app_id = @import("../app_id.zig");
+
+/// The interface the first instance exports.
+pub const interface = "org.freedesktop.Application";
+/// The most URIs one `Open` may carry; more is refused whole. A second
+/// launch with more sends several calls.
+pub const max_files = 64;
+/// The longest URI taken (bytes).
+pub const max_uri = 4096;
+/// The longest action name or activation token taken.
+pub const max_action = 64;
+/// The longest activation token kept; a longer one is dropped.
+pub const max_token = 256;
+/// The longest string parameter of an action.
+pub const max_parameter = 4096;
+/// The longest object path: an app id and its leading slash.
+pub const max_path = app_id.max_len + 1;
+
+/// What `Ui.singleInstance` found: this launch is the app's instance
+/// (the first, or one of its own without a bus), or it handed its
+/// arguments to the one running and should exit.
+pub const Instance = enum { first, handed_off };
+
+/// What a call asked of the running app.
+pub const Kind = enum {
+    /// Come to the front: the app was launched again without files.
+    activate,
+    /// Open `files`.
+    open,
+    /// Run the app's `action` (a desktop file's `Actions=`, a
+    /// notification's), with its `parameter`.
+    action,
+};
+
+/// One call from another launch (`Frame.activations`), in the frame's
+/// arena.
+pub const Activation = struct {
+    kind: Kind,
+    /// For `open`: local files as absolute paths (a `file:` URI,
+    /// decoded), other links (`http`, `https`, `mailto`) as their URI.
+    /// A path starts with `/`, a URI never does. Links with other
+    /// schemes are left out.
+    files: []const []const u8 = &.{},
+    /// For `action`: its name.
+    action: []const u8 = "",
+    /// For `action`: its parameter when it is one string; null for none
+    /// or any other type.
+    // ponytail: string parameters only; read other variant types when an
+    // app's actions take them.
+    parameter: ?[]const u8 = null,
+    /// The launcher's xdg-activation token: what lets the window take
+    /// focus (`Ui.run` hands it to the window). Empty for none.
+    token: []const u8 = "",
+
+    /// A deep copy in `gpa`.
+    pub fn dupe(a: Activation, gpa: std.mem.Allocator) error{OutOfMemory}!Activation {
+        const files = try gpa.alloc([]const u8, a.files.len);
+        for (files, a.files) |*to, from| to.* = try gpa.dupe(u8, from);
+        return .{
+            .kind = a.kind,
+            .files = files,
+            .action = try gpa.dupe(u8, a.action),
+            .parameter = if (a.parameter) |p| try gpa.dupe(u8, p) else null,
+            .token = try gpa.dupe(u8, a.token),
+        };
+    }
+};
+
+/// The object path for `id` (a valid app id): a slash, then the id with
+/// `.` as `/` and `-` as `_`, as the Desktop Entry spec says.
+pub fn objectPath(id: []const u8, buf: *[max_path]u8) []const u8 {
+    buf[0] = '/';
+    for (id, buf[1..][0..id.len]) |c, *o| o.* = switch (c) {
+        '.' => '/',
+        '-' => '_',
+        else => c,
+    };
+    return buf[0 .. id.len + 1];
+}
+
+/// Appends the URI for a command-line argument: one with a scheme
+/// (`https://...`) as it is, else a path, made absolute from `cwd`, as a
+/// `file://` URI with every byte outside RFC 3986's unreserved set and
+/// `/` percent-encoded.
+pub fn appendUri(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cwd: []const u8, arg: []const u8) error{OutOfMemory}!void {
+    if (std.mem.indexOf(u8, arg, "://") != null) return out.appendSlice(gpa, arg);
+    try out.appendSlice(gpa, "file://");
+    if (arg.len == 0 or arg[0] != '/') {
+        try encodePath(gpa, out, cwd);
+        if (cwd.len == 0 or cwd[cwd.len - 1] != '/') try out.append(gpa, '/');
+    }
+    try encodePath(gpa, out, arg);
+}
+
+fn encodePath(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u8) error{OutOfMemory}!void {
+    for (path) |c| {
+        if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-._~/", c) != null) {
+            try out.append(gpa, c);
+        } else {
+            try out.print(gpa, "%{X:0>2}", .{c});
+        }
+    }
+}
+
+/// Writes `Open`'s body (as uris, a{sv} platform-data).
+pub fn writeOpen(w: *wire.Writer, uris: []const []const u8, token: []const u8) wire.Writer.Error!void {
+    const a = try w.beginArray('s');
+    for (uris) |u| try w.string(u);
+    try w.endArray(a);
+    try writePlatformData(w, token);
+}
+
+/// Writes the platform data (a{sv}): `activation-token` when there is
+/// one. All `Activate` sends.
+pub fn writePlatformData(w: *wire.Writer, token: []const u8) wire.Writer.Error!void {
+    const a = try w.beginArray('{');
+    if (token.len > 0) {
+        try w.structure();
+        try w.string("activation-token");
+        try w.variant("s");
+        try w.string(token);
+    }
+    try w.endArray(a);
+}
+
+/// What `read` refuses a call with: a method the interface hasn't
+/// (`UnknownMethod`), or arguments of the wrong types or past the
+/// limits (`Invalid`).
+pub const Error = error{ OutOfMemory, UnknownMethod, Invalid };
+
+/// Reads a call of `org.freedesktop.Application` (its member and
+/// body) into an `Activation` in `arena`. Untrusted: the signature must
+/// be the method's, at most `max_files` URIs of at most `max_uri` bytes,
+/// an action name of GAction's characters up to `max_action`. Links
+/// `open_uri.check` refuses, and `file:` URIs on other hosts, are left
+/// out; a token that isn't printable ASCII up to `max_token` is
+/// dropped.
+pub fn read(arena: std.mem.Allocator, m: wire.Message) Error!Activation {
+    const member = m.header.fields.member orelse return error.UnknownMethod;
+    const sig = m.header.fields.signature;
+    var r = m.reader();
+    var a: Activation = undefined;
+    if (std.mem.eql(u8, member, "Activate")) {
+        if (!std.mem.eql(u8, sig, "a{sv}")) return error.Invalid;
+        a = .{ .kind = .activate };
+    } else if (std.mem.eql(u8, member, "Open")) {
+        if (!std.mem.eql(u8, sig, "asa{sv}")) return error.Invalid;
+        a = .{ .kind = .open, .files = try readFiles(arena, &r) };
+    } else if (std.mem.eql(u8, member, "ActivateAction")) {
+        if (!std.mem.eql(u8, sig, "sava{sv}")) return error.Invalid;
+        const name = r.string() catch return error.Invalid;
+        if (!validAction(name)) return error.Invalid;
+        a = .{ .kind = .action, .action = try arena.dupe(u8, name) };
+        var params = r.array() catch return error.Invalid;
+        if (params.peek() != null) {
+            var v = params.variant() catch return error.Invalid;
+            if (v.peek() == 's') {
+                const p = v.string() catch return error.Invalid;
+                if (p.len > max_parameter) return error.Invalid;
+                a.parameter = try arena.dupe(u8, p);
+            }
+        }
+    } else return error.UnknownMethod;
+    a.token = try readToken(arena, &r);
+    return a;
+}
+
+fn readFiles(arena: std.mem.Allocator, r: *wire.Reader) Error![]const []const u8 {
+    var uris = r.array() catch return error.Invalid;
+    var files: std.ArrayList([]const u8) = .empty;
+    var n: usize = 0;
+    while (uris.peek() != null) : (n += 1) {
+        const uri = uris.string() catch return error.Invalid;
+        if (n >= max_files or uri.len > max_uri) return error.Invalid;
+        var buf: [max_uri]u8 = undefined;
+        const kind = open_uri.check(uri) catch continue;
+        const file = switch (kind) {
+            .file => open_uri.filePath(uri, &buf) orelse continue,
+            .uri => uri,
+        };
+        try files.append(arena, try arena.dupe(u8, file));
+    }
+    return files.items;
+}
+
+/// The `activation-token` in the platform data that ends every call;
+/// empty when there's none or it isn't a token we'd pass on.
+fn readToken(arena: std.mem.Allocator, r: *wire.Reader) Error![]const u8 {
+    var data = r.array() catch return error.Invalid;
+    while (data.peek() != null) {
+        var entry = data.structure() catch return error.Invalid;
+        const key = entry.string() catch return error.Invalid;
+        if (!std.mem.eql(u8, key, "activation-token")) continue;
+        var v = entry.variant() catch return error.Invalid;
+        if (v.peek() != 's') continue;
+        const t = v.string() catch return error.Invalid;
+        if (t.len == 0 or t.len > max_token) continue;
+        for (t) |c| if (c <= ' ' or c >= 0x7f) return "";
+        return arena.dupe(u8, t);
+    }
+    return "";
+}
+
+/// Whether `name` may be an action's: 1 to `max_action` of
+/// `A-Z a-z 0-9 - .`, as GAction names are.
+fn validAction(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_action) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '.') return false;
+    return true;
+}
+
+const testing = std.testing;
+
+test "the object path is the app id with dots as slashes, dashes as underscores" {
+    var buf: [max_path]u8 = undefined;
+    try testing.expectEqualStrings("/org/example/App", objectPath("org.example.App", &buf));
+    try testing.expectEqualStrings("/io/github/forinda/my_app", objectPath("io.github.forinda.my-app", &buf));
+}
+
+test "arguments become file URIs: relative to the cwd, percent-encoded; URIs pass as they are" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try appendUri(testing.allocator, &out, "/home/me", "a b#1%.txt");
+    try testing.expectEqualStrings("file:///home/me/a%20b%231%25.txt", out.items);
+    out.clearRetainingCapacity();
+    try appendUri(testing.allocator, &out, "/home/me", "/tmp/é");
+    try testing.expectEqualStrings("file:///tmp/%C3%A9", out.items);
+    out.clearRetainingCapacity();
+    try appendUri(testing.allocator, &out, "/", "x");
+    try testing.expectEqualStrings("file:///x", out.items);
+    out.clearRetainingCapacity();
+    try appendUri(testing.allocator, &out, "/home/me", "https://example.org/a");
+    try testing.expectEqualStrings("https://example.org/a", out.items);
+}
+
+/// Writes an `Open` body (as, a{sv}) for `uris` with `token`.
+fn openBody(body: *std.ArrayList(u8), uris: []const []const u8, token: []const u8) !wire.Message {
+    var w: wire.Writer = .init(testing.allocator, body);
+    try writeOpen(&w, uris, token);
+    return .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "Open", .signature = "asa{sv}" } }, .body = body.items };
+}
+
+test "Open: file URIs as paths, web links as they are, the activation token kept" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    const m = try openBody(&body, &.{ "file:///home/me/a%20b.txt", "https://example.org", "javascript:alert(1)", "file://elsewhere/x" }, "tok-1");
+    const a = try read(arena.allocator(), m);
+    try testing.expectEqual(.open, a.kind);
+    try testing.expectEqual(2, a.files.len);
+    try testing.expectEqualStrings("/home/me/a b.txt", a.files[0]);
+    try testing.expectEqualStrings("https://example.org", a.files[1]);
+    try testing.expectEqualStrings("tok-1", a.token);
+}
+
+test "Activate and ActivateAction: the token, the action and a string parameter" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try writePlatformData(&w, "");
+    var a = try read(arena.allocator(), .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "Activate", .signature = "a{sv}" } }, .body = body.items });
+    try testing.expectEqual(.activate, a.kind);
+    try testing.expectEqualStrings("", a.token);
+
+    body.clearRetainingCapacity();
+    w = .init(testing.allocator, &body);
+    try w.string("new-window");
+    const params = try w.beginArray('v');
+    try w.variant("s");
+    try w.string("/tmp");
+    try w.endArray(params);
+    try writePlatformData(&w, "t");
+    a = try read(arena.allocator(), .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "ActivateAction", .signature = "sava{sv}" } }, .body = body.items });
+    try testing.expectEqual(.action, a.kind);
+    try testing.expectEqualStrings("new-window", a.action);
+    try testing.expectEqualStrings("/tmp", a.parameter.?);
+    try testing.expectEqualStrings("t", a.token);
+}
+
+test "anyone may call: wrong signatures, too many files, long URIs, bad action names are refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    // Open with Activate's signature.
+    var m = try openBody(&body, &.{"file:///a"}, "");
+    m.header.fields.signature = "as";
+    try testing.expectError(error.Invalid, read(arena.allocator(), m));
+    m.header.fields.member = "Quit";
+    try testing.expectError(error.UnknownMethod, read(arena.allocator(), m));
+    // Past max_files.
+    body.clearRetainingCapacity();
+    const many: [max_files + 1][]const u8 = @splat("file:///a");
+    try testing.expectError(error.Invalid, read(arena.allocator(), try openBody(&body, &many, "")));
+    // A URI past max_uri.
+    body.clearRetainingCapacity();
+    const long: [max_uri]u8 = @splat('a');
+    try testing.expectError(error.Invalid, read(arena.allocator(), try openBody(&body, &.{"file:///" ++ long}, "")));
+    // A token that isn't printable ASCII is dropped, not kept.
+    body.clearRetainingCapacity();
+    const t = try read(arena.allocator(), try openBody(&body, &.{"file:///a"}, "a\nb"));
+    try testing.expectEqualStrings("", t.token);
+    // Action names: GAction's characters only.
+    const long_name: [max_action + 1]u8 = @splat('a');
+    for ([_][]const u8{ "", "a b", "a/b", &long_name }) |name| {
+        body.clearRetainingCapacity();
+        var w: wire.Writer = .init(testing.allocator, &body);
+        try w.string(name);
+        const p = try w.beginArray('v');
+        try w.endArray(p);
+        try writePlatformData(&w, "");
+        try testing.expectError(error.Invalid, read(arena.allocator(), .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "ActivateAction", .signature = "sava{sv}" } }, .body = body.items }));
+    }
+}

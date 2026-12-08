@@ -168,7 +168,8 @@ fn dottedName(name: []const u8, dash: bool, digit_first: bool) bool {
     return elements >= 2;
 }
 
-fn validString(s: []const u8) bool {
+/// Whether `s` may be a D-Bus string (s): UTF-8 without nul bytes.
+pub fn validString(s: []const u8) bool {
     return std.mem.findScalar(u8, s, 0) == null and std.unicode.utf8ValidateSlice(s);
 }
 
