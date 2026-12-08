@@ -563,7 +563,7 @@ test "#423: sections past the open slice stay closed; an empty accordion is no h
 }
 
 test "#423: out of memory building an accordion as it reveals comes back as an error, leaking nothing" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
         fn run(gpa: std.mem.Allocator) !void {
             var ui = Ui.init(gpa);
             defer ui.deinit();
