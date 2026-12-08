@@ -684,3 +684,53 @@ test "#413: under run, transitions ask for frames while they move and none after
         try std.testing.expect(t.ui.frames_shown < app.frames);
     }
 }
+
+test "#432 golden: tabs scrolled to the chosen one, a closable tab hovered, a tall menu scrolled with its bar; dark, light, high contrast" {
+    const std = @import("std");
+    const t_ui = @import("test_ui.zig");
+    const golden = @import("../render/golden.zig");
+    const Frame = @import("../core/Ui.zig").Frame;
+    const Rect = @import("../render/DrawList.zig").Rect;
+    const Scene = struct {
+        fn build(f: *Frame) !void {
+            const docs = [_][]const u8{ "Getting started", "Installation", "Configuration", "Keyboard shortcuts", "Release notes" };
+            var chosen: usize = 4;
+            _ = try tabBar(f, @src(), .{ .x = 0, .y = 0, .w = 230, .h = 32 }, &docs, &chosen, .{ .closable = true });
+            var first: usize = 0;
+            _ = try tabBar(f, @src(), .{ .x = 0, .y = 40, .w = 230, .h = 32 }, &.{ "main.zig", "Ui.zig", "README" }, &first, .{ .closable = true });
+            var options: [30][]const u8 = undefined;
+            for (&options, 0..) |*o, k| o.* = try std.fmt.allocPrint(f.arena, "Option {d}", .{k});
+            var sel: usize = 20;
+            const at: Rect = .{ .x = 250, .y = 160, .w = 130, .h = 30 };
+            _ = try dropdown(f, @src(), at, &options, &sel, .{ .label = "Many" });
+            try f.end();
+        }
+    };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true; // settled at once: no fades, no glides
+    const names = .{ "tabs_menu_scrolled_dark", "tabs_menu_scrolled_light", "tabs_menu_scrolled_high_contrast_dark", "tabs_menu_scrolled_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) .dark else .light;
+        t.ui.high_contrast = k >= 2;
+        var f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
+        t_ui.click(&t.ui, 315, 175); // opens the dropdown
+        f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
+        // The pointer on Ui.zig's tab: its close button shows.
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 130, .y = 56 } });
+        f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
+        f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
+        const b = try t.render(&f);
+        defer std.testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+        // Closed for the next theme.
+        t_ui.key(&t.ui, .escape);
+        f = try t.frame(400, 200, 1);
+        try Scene.build(&f);
+    }
+}

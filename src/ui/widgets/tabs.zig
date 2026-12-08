@@ -18,8 +18,12 @@
 //!
 //!     const r = try zui.widgets.tabBar(f, @src(), strip, names, &app.tab, .{ .closable = true, .reorder = true });
 //!     if (r.moved) |m| app.move(m.from, m.to);
-//!     // highest first, so the indexes still name the same tabs
-//!     for (sorted descending r.closed) |k| { app.remove(k); app.tab = zui.widgets.tabAfterClose(app.tab, k, count); count -= 1; }
+//!     const closed = try gpa.dupe(usize, r.closed);
+//!     std.mem.sort(usize, closed, {}, std.sort.desc(usize)); // the others keep their indexes
+//!     for (closed) |k| {
+//!         app.tab = zui.widgets.tabAfterClose(app.tab, k, app.docs.items.len);
+//!         app.remove(k);
+//!     }
 //!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/tabs/,
 //! https://gnome.pages.gitlab.gnome.org/libadwaita/doc/main/class.TabBar.html
