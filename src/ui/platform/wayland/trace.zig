@@ -15,7 +15,7 @@
 //! the protocol XML:
 //! https://gitlab.freedesktop.org/wayland/wayland/-/blob/main/protocol/wayland.xml
 //! and wayland-protocols (xdg-shell, xdg-decoration, viewporter,
-//! fractional-scale-v1).
+//! fractional-scale-v1, primary-selection-unstable-v1).
 //!
 //! `Objects` remembers which interface each live object id has, so a
 //! message can be named. `Fmt` decodes only when printed, so a trace
@@ -50,6 +50,10 @@ pub const Interface = enum {
     wl_data_source,
     wl_data_device,
     wl_data_offer,
+    zwp_primary_selection_device_manager_v1,
+    zwp_primary_selection_device_v1,
+    zwp_primary_selection_source_v1,
+    zwp_primary_selection_offer_v1,
     zwp_text_input_manager_v3,
     zwp_text_input_v3,
     zxdg_decoration_manager_v1,
@@ -104,6 +108,10 @@ pub fn requests(i: Interface) []const Message {
         .wl_data_source => comptime &.{ m("offer", "s"), m("destroy", ""), m("set_actions", "u") },
         .wl_data_device => comptime &.{ m("start_drag", "ooou"), m("set_selection", "ou"), m("release", "") },
         .wl_data_offer => comptime &.{ m("accept", "us"), m("receive", "sh"), m("destroy", ""), m("finish", ""), m("set_actions", "uu") },
+        .zwp_primary_selection_device_manager_v1 => comptime &.{ m("create_source", "n"), m("get_device", "no"), m("destroy", "") },
+        .zwp_primary_selection_device_v1 => comptime &.{ m("set_selection", "ou"), m("destroy", "") },
+        .zwp_primary_selection_source_v1 => comptime &.{ m("offer", "s"), m("destroy", "") },
+        .zwp_primary_selection_offer_v1 => comptime &.{ m("receive", "sh"), m("destroy", "") },
         .zwp_text_input_manager_v3 => comptime &.{ m("destroy", ""), m("get_text_input", "no") },
         .zxdg_decoration_manager_v1 => comptime &.{ m("destroy", ""), m("get_toplevel_decoration", "no") },
         .zxdg_toplevel_decoration_v1 => comptime &.{ m("destroy", ""), m("set_mode", "u"), m("unset_mode", "") },
@@ -132,7 +140,7 @@ pub fn events(i: Interface) []const Message {
         .wp_viewporter, .wp_viewport, .wp_fractional_scale_manager_v1 => comptime &.{},
         .wp_fractional_scale_v1 => comptime &.{m("preferred_scale", "u")},
         .wl_seat => comptime &.{ m("capabilities", "u"), m("name", "s") },
-        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1, .wl_data_device_manager, .zwp_text_input_manager_v3, .zxdg_decoration_manager_v1, .xdg_activation_v1 => &.{},
+        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1, .wl_data_device_manager, .zwp_primary_selection_device_manager_v1, .zwp_text_input_manager_v3, .zxdg_decoration_manager_v1, .xdg_activation_v1 => &.{},
         .zxdg_toplevel_decoration_v1 => comptime &.{m("configure", "u")},
         .zwp_text_input_v3 => comptime &.{
             m("enter", "o"),         m("leave", "o"),                    m("preedit_string", "sii"),
@@ -147,6 +155,9 @@ pub fn events(i: Interface) []const Message {
             m("motion", "uff"),   m("drop", ""),       m("selection", "o"),
         },
         .wl_data_offer => comptime &.{ m("offer", "s"), m("source_actions", "u"), m("action", "u") },
+        .zwp_primary_selection_device_v1 => comptime &.{ m("data_offer", "n"), m("selection", "o") },
+        .zwp_primary_selection_source_v1 => comptime &.{ m("send", "sh"), m("cancelled", "") },
+        .zwp_primary_selection_offer_v1 => comptime &.{m("offer", "s")},
         .wl_pointer => comptime &.{
             m("enter", "uoff"),       m("leave", "uo"),                   m("motion", "uff"),
             m("button", "uuuu"),      m("axis", "uuf"),                   m("frame", ""),

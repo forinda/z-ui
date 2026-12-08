@@ -87,7 +87,10 @@ pub const Command = union(enum) {
     /// the font draws it (its family has no such face).
     glyph: struct { font: u16, glyph: u16, size: f32, x: f32, y: f32, color: Color, synthetic: FontStyle = .{} },
     /// Restricts later commands to this rectangle (intersected with the
-    /// current clip) until the matching pop_clip.
+    /// current clip) until the matching pop_clip. Edges between pixels
+    /// (fractional scales, content scrolled by part of a pixel) cover
+    /// the pixels they cross in part, anti-aliased as a shape's edge;
+    /// edges on whole pixels cut there.
     push_clip: Rect,
     pop_clip,
     /// Draws the commands up to the matching pop_group on a layer of its

@@ -119,7 +119,7 @@ pub const Input = struct {
     /// pointer at `pointer_before`, in `scale_before`) to last frame's
     /// regions, and fills `targets` (one per event) with the widget each
     /// goes to: for a scroll, the topmost scroll region under the
-    /// pointer; for a left press, the widget pressed; for keys, text,
+    /// pointer; for a left or middle press, the widget pressed; for keys, text,
     /// preedits and pastes, the widget focused when it came (a Tab moves
     /// the rest); none for others.
     pub fn beginFrame(in: *Input, targets: []Id, events: []const Event, pointer_before: ?Event.Point, scale_before: f32, scale: f32) void {
@@ -144,6 +144,10 @@ pub const Input = struct {
             switch (e) {
                 .pointer_button => |b| if (b.button == .right) {
                     if (b.pressed) target.* = in.topmost(at, .context);
+                } else if (b.button == .middle) {
+                    // A middle-click paste: the widget pressed takes it
+                    // (and focus, if it wants), nothing else changes.
+                    if (b.pressed) target.* = in.topmost(at, .click);
                 } else if (b.button == .left) {
                     if (b.pressed) {
                         in.active = in.topmost(at, .click);
@@ -543,6 +547,24 @@ test "only the left button presses, clicks and focuses" {
         .{ .pointer_button = .{ .button = .right, .pressed = false, .x = 5, .y = 5 } },
     }, null);
     try testing.expectEqual(Interaction{ .hovered = true }, in.interaction(testId(11)));
+}
+
+test "a middle press goes to the widget under it (a middle-click paste), changing nothing else" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const regions = [_]Region{ focusable(11, 0), button };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    const targets = try step(&in, arena.allocator(), &regions, &.{
+        .{ .pointer_button = .{ .button = .middle, .pressed = true, .x = 5, .y = 5 } },
+        .{ .pointer_button = .{ .button = .middle, .pressed = false, .x = 5, .y = 5 } },
+        .{ .pointer_button = .{ .button = .middle, .pressed = true, .x = 90, .y = 90 } }, // nothing there
+    }, null);
+    try testing.expectEqualSlices(Id, &.{ testId(11), .none, .none }, targets);
+    try testing.expectEqual(Id.none, in.focused); // not pressed, held or focused
+    try testing.expectEqual(Id.none, in.active);
+    try testing.expectEqual(Id.none, in.pressed);
 }
 
 test "pressing a click-only widget keeps focus; pressing nothing clears it" {
