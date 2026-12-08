@@ -8,12 +8,15 @@
 //! can be any width: the labels keep theirs and the fields stretch.
 //!
 //! Each field is a `zui.widgets.beginField`/`endField` around its
-//! control, its label beside it in the grid's label column. Email is
-//! required: sending the form empty shows its error, and from then on
-//! the error follows what's typed (`ShowError.when_touched`: never while
-//! someone types a first time, as the GNOME HIG asks). The app checks
-//! the value; zui shows the message, marks the control invalid and has
-//! a screen reader say it.
+//! control, its label beside it in the grid's label column. The values
+//! are checked by `zui.validate`: Email is required and an email,
+//! Password at least 8 characters, and its confirmation required and
+//! the same. Errors show once a field is left or the form sent
+//! (`ShowError.when_touched`: never while someone types a first time, as
+//! the GNOME HIG asks), and from then on follow what's typed. Send checks
+//! the whole form (`validate.form`) and focuses the first field to fix.
+//! zui shows the message, marks the control invalid and has a screen
+//! reader say it.
 //!
 //! `zig build form` runs it (Linux, Wayland).
 
@@ -27,6 +30,8 @@ const App = struct {
     gpa: std.mem.Allocator,
     name: std.ArrayList(u8) = .empty,
     email: std.ArrayList(u8) = .empty,
+    password: std.ArrayList(u8) = .empty,
+    confirm: std.ArrayList(u8) = .empty,
     subscribe: bool = false,
     /// Send was pressed: errors show from then on.
     submitted: bool = false,
@@ -34,22 +39,21 @@ const App = struct {
     sent: u32 = 0,
 
     fn deinit(app: *App) void {
-        app.name.deinit(app.gpa);
-        app.email.deinit(app.gpa);
+        for ([_]*std.ArrayList(u8){ &app.name, &app.email, &app.password, &app.confirm }) |t| t.deinit(app.gpa);
     }
 
     fn clear(app: *App) void {
-        app.name.clearRetainingCapacity();
-        app.email.clearRetainingCapacity();
+        for ([_]*std.ArrayList(u8){ &app.name, &app.email, &app.password, &app.confirm }) |t| t.clearRetainingCapacity();
         app.subscribe = false;
         app.submitted = false;
     }
 
-    /// The app's validation: what's wrong with the email, or null.
-    fn emailError(app: *const App) ?[]const u8 {
-        if (app.email.items.len == 0) return "Enter an email.";
-        if (std.mem.indexOfScalar(u8, app.email.items, '@') == null) return "An email has an @ in it.";
-        return null;
+    const V = zui.validate;
+    const email_rules = [_]V.Rule{ .required, .maxLen(254), .email };
+    const password_rules = [_]V.Rule{ .required, .minLen(8) };
+
+    fn confirmRules(app: *const App) [2]V.Rule {
+        return .{ .required, .matches(app.password.items) };
     }
 
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
@@ -66,15 +70,16 @@ const App = struct {
         // The fields' options: the labels go beside, in the grid's first
         // column (`label_rect`, set once it's laid out).
         const beside: zui.DrawList.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
-        const name_opts: w.FieldOptions = .{ .label_rect = beside };
-        const email_opts: w.FieldOptions = .{
-            .label_rect = beside,
-            .required = true,
-            .hint = "We never share it.",
-            .@"error" = app.emailError(),
-            .show = .when_touched,
-            .submitted = app.submitted,
-        };
+        const confirm_rules = app.confirmRules();
+        const checked: w.FieldOptions = .{ .label_rect = beside, .required = true, .show = .when_touched, .submitted = app.submitted };
+        var email_opts = checked;
+        email_opts.hint = "We never share it.";
+        email_opts.@"error" = try V.check(f, app.email.items, &email_rules);
+        var password_opts = checked;
+        password_opts.hint = "At least 8 characters.";
+        password_opts.@"error" = try V.check(f, app.password.items, &password_rules);
+        var confirm_opts = checked;
+        confirm_opts.@"error" = try V.check(f, app.confirm.items, &confirm_rules);
 
         // Labels fit, fields take the rest; a row a field, then the
         // checkbox under the fields, then the buttons.
@@ -85,41 +90,55 @@ const App = struct {
             .gap = @round(f.theme.spacing.md * s),
             .grid = .{
                 .columns = &.{ .fit, .fr(1) },
-                .rows = &.{ .fit, .fit, .fit, .fit },
+                .rows = &.{ .fit, .fit, .fit, .fit, .fit, .fit },
                 .row_gap = gap,
             },
         });
-        const labels = [_][]const u8{ "Name", "Email" };
-        const opts = [_]w.FieldOptions{ name_opts, email_opts };
+        const labels = [_][]const u8{ "Name", "Email", "Password", "Confirm password" };
+        const opts = [_]w.FieldOptions{ .{ .label_rect = beside }, email_opts, password_opts, confirm_opts };
         var label_nodes: [labels.len]L.Node = undefined;
         var fields: [labels.len]L.Node = undefined;
         for (labels, opts, &label_nodes, &fields, 0..) |text, o, *ln, *fd, row| {
             ln.* = try l.node(grid, .{ .content = try w.fieldLabelContent(f, text, o), .cell = .{ .row = @intCast(row) } });
             fd.* = try l.node(grid, .{ .content = try w.fieldContent(f, text, try w.fixedContent(f, 0, h), o), .cell = .{ .column = 1, .row = @intCast(row) } });
         }
-        const check = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = 2 } });
+        const check = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = 4 } });
         // Across both columns, the buttons at its end.
-        const buttons = try l.node(grid, .{ .gap = gap, .main_align = .end, .cell = .{ .row = 3, .column_span = 2 } });
+        const buttons = try l.node(grid, .{ .gap = gap, .main_align = .end, .cell = .{ .row = 5, .column_span = 2 } });
         const cancel = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
         const send = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
         // In the window less its title bar, when zui draws one.
         l.solve(f.content);
 
-        var o = name_opts;
-        o.label_rect = l.rect(label_nodes[0]);
-        const name = try w.beginField(f, @src(), l.rect(fields[0]), "Name", o);
-        _ = try w.textInput(f, @src(), name.control, app.gpa, &app.name, .{ .max_len = 100 });
-        try w.endField(f, name);
-        o = email_opts;
-        o.label_rect = l.rect(label_nodes[1]);
-        const email = try w.beginField(f, @src(), l.rect(fields[1]), "Email", o);
-        _ = try w.textInput(f, @src(), email.control, app.gpa, &app.email, .{ .placeholder = "you@example.org", .max_len = 100 });
-        try w.endField(f, email);
+        // Each field's control, kept for `validate.form` to focus.
+        const texts = [_]*std.ArrayList(u8){ &app.name, &app.email, &app.password, &app.confirm };
+        var controls: [labels.len]zui.Id = undefined;
+        for (labels, opts, texts, fields, label_nodes, &controls, 0..) |text, field_opts, value, fd, ln, *control, k| {
+            // Built by one call in a loop: a key tells them apart.
+            var o = field_opts;
+            o.key = k;
+            o.label_rect = l.rect(ln);
+            const fld = try w.beginField(f, @src(), l.rect(fd), text, o);
+            control.* = (try w.textInput(f, @src(), fld.control, app.gpa, value, .{
+                .key = k,
+                .max_len = 100,
+                .password = value == &app.password or value == &app.confirm,
+                .placeholder = if (value == &app.email) "you@example.org" else "",
+            })).id;
+            try w.endField(f, fld);
+        }
         _ = try w.checkbox(f, @src(), l.rect(check), "Send me news", &app.subscribe, .{});
         if (try w.button(f, @src(), l.rect(cancel), "Clear", .{})) app.clear();
         if (try w.button(f, @src(), l.rect(send), "Send", .{ .kind = .primary })) {
             app.submitted = true;
-            if (app.emailError() == null) app.sent += 1;
+            // Built again: the password may have changed in this frame,
+            // after the rules above were made.
+            const confirm_now = app.confirmRules();
+            if (V.form(f, &.{
+                .{ .value = app.email.items, .rules = &email_rules, .control = controls[1] },
+                .{ .value = app.password.items, .rules = &password_rules, .control = controls[2] },
+                .{ .value = app.confirm.items, .rules = &confirm_now, .control = controls[3] },
+            })) app.sent += 1;
         }
     }
 };
@@ -159,7 +178,7 @@ fn click(w: *zui.headless.Window, r: zui.DrawList.Rect) void {
     w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
 }
 
-test "form: labels fit their column, fields take the rest, the buttons span both; Email is required, its error shown on send" {
+test "form: labels fit their column, fields take the rest, the buttons span both; errors show on leaving a field and on send, focus goes to the first to fix" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
@@ -170,7 +189,7 @@ test "form: labels fit their column, fields take the rest, the buttons span both
     defer app.deinit();
 
     for ([_]i32{ 400, 640 }) |width| {
-        var w: zui.headless.Window = try .open(gpa, width, 240, 1);
+        var w: zui.headless.Window = try .open(gpa, width, 360, 1);
         defer w.close();
         try ui.run(testing.io, &w, &app, App.build);
         const name_label = try find(&ui, .label, "Name");
@@ -191,38 +210,75 @@ test "form: labels fit their column, fields take the rest, the buttons span both
         try testing.expect(send.y > email.y);
     }
 
-    // Sending with no email: Email shows its error, is invalid, and the
-    // form isn't sent. The error's node is an alert: a screen reader says it.
-    var w2: zui.headless.Window = try .open(gpa, 640, 240, 1);
+    // Nothing shows while someone types a first time: "ada" isn't an
+    // email yet, but the field wasn't left.
+    var w2: zui.headless.Window = try .open(gpa, 640, 360, 1);
     defer w2.close();
-    click(&w2, try find(&ui, .text_input, "Name"));
-    w2.inject(.{ .text = .init("Ada") });
-    click(&w2, try find(&ui, .button, "Send"));
+    click(&w2, try find(&ui, .text_input, "Email"));
+    w2.inject(.{ .text = .init("ada") });
     try ui.run(testing.io, &w2, &app, App.build);
-    try testing.expectEqualStrings("Ada", app.name.items);
-    try testing.expectEqual(0, app.sent);
-    _ = try find(&ui, .alert, "Enter an email.");
-    try testing.expect(try invalid(&ui, "Email"));
+    try testing.expect(find(&ui, .alert, email_message) == error.NotFound);
+    try testing.expect(!try invalid(&ui, .text_input, "Email"));
 
-    // Typing an email (through its label): the error goes in the very
-    // frame that shows the typing (run builds a frame that took input
-    // again before showing it); then Send sends.
-    var w3: zui.headless.Window = try .open(gpa, 640, 240, 1);
+    // Leaving it (to Password) shows the error: an alert, the control
+    // invalid. Password, focused, says nothing yet.
+    var w3: zui.headless.Window = try .open(gpa, 640, 360, 1);
     defer w3.close();
-    click(&w3, try find(&ui, .label, "Email"));
-    w3.inject(.{ .text = .init("ada@example.org") });
+    click(&w3, try find(&ui, .password_input, "Password"));
+    w3.inject(.{ .text = .init("short") });
     try ui.run(testing.io, &w3, &app, App.build);
-    try testing.expect(find(&ui, .alert, "Enter an email.") == error.NotFound);
-    try testing.expect(!try invalid(&ui, "Email"));
-    var w4: zui.headless.Window = try .open(gpa, 640, 240, 1);
+    _ = try find(&ui, .alert, email_message);
+    try testing.expect(try invalid(&ui, .text_input, "Email"));
+    try testing.expect(!try invalid(&ui, .password_input, "Password"));
+
+    // Fixing the email clears its error as it's typed; sending with a
+    // short password and no confirmation: not sent, both say why, and
+    // the first to fix, Password, has focus.
+    var w4: zui.headless.Window = try .open(gpa, 640, 360, 1);
     defer w4.close();
+    click(&w4, try find(&ui, .label, "Email"));
+    w4.inject(.{ .text = .init("@example.org") });
     click(&w4, try find(&ui, .button, "Send"));
     try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expectEqualStrings("ada@example.org", app.email.items);
+    try testing.expectEqual(0, app.sent);
+    try testing.expect(find(&ui, .alert, email_message) == error.NotFound);
+    _ = try find(&ui, .alert, "At least 8 characters.");
+    _ = try find(&ui, .alert, "This is required.");
+    try testing.expect(try focused(&ui, .password_input, "Password"));
+
+    // A long enough password, a confirmation that differs: it says so.
+    var w5: zui.headless.Window = try .open(gpa, 640, 360, 1);
+    defer w5.close();
+    w5.inject(.{ .text = .init("-enough") });
+    click(&w5, try find(&ui, .password_input, "Confirm password"));
+    w5.inject(.{ .text = .init("short") });
+    click(&w5, try find(&ui, .button, "Send"));
+    try ui.run(testing.io, &w5, &app, App.build);
+    try testing.expectEqual(0, app.sent);
+    _ = try find(&ui, .alert, "Doesn't match.");
+    try testing.expect(try focused(&ui, .password_input, "Confirm password"));
+
+    // Matching: sent.
+    var w6: zui.headless.Window = try .open(gpa, 640, 360, 1);
+    defer w6.close();
+    w6.inject(.{ .text = .init("-enough") });
+    click(&w6, try find(&ui, .button, "Send"));
+    try ui.run(testing.io, &w6, &app, App.build);
+    try testing.expect(find(&ui, .alert, "Doesn't match.") == error.NotFound);
     try testing.expectEqual(1, app.sent);
 }
 
-/// Whether the text field `label` is marked invalid in the last frame.
-fn invalid(ui: *const zui.Ui, label: []const u8) !bool {
-    for (ui.semantics) |n| if (n.role == .text_input and std.mem.eql(u8, n.label, label)) return n.state.invalid;
+const email_message = "Enter an email address, like name@example.org.";
+
+/// Whether the node `role` `label` is focused in the last frame.
+fn focused(ui: *const zui.Ui, role: zui.semantics.Role, label: []const u8) !bool {
+    for (ui.semantics) |n| if (n.role == role and std.mem.eql(u8, n.label, label)) return n.state.focused;
+    return error.NotFound;
+}
+
+/// Whether the node `role` `label` is marked invalid in the last frame.
+fn invalid(ui: *const zui.Ui, role: zui.semantics.Role, label: []const u8) !bool {
+    for (ui.semantics) |n| if (n.role == role and std.mem.eql(u8, n.label, label)) return n.state.invalid;
     return error.NotFound;
 }

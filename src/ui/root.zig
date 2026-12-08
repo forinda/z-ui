@@ -63,6 +63,9 @@ pub const widgets = @import("widgets/widgets.zig");
 /// The semantic tree: what each widget is, says, how it is and where;
 /// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
 pub const semantics = @import("core/semantics.zig");
+/// Input validation: rules as plain values (`Rule`), checked by `check`
+/// (the first failing rule's message), and `form` for a whole form.
+pub const validate = @import("core/validate.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
 pub const stats = @import("core/stats.zig");
@@ -347,6 +350,7 @@ test {
     _ = @import("core/Ui.zig");
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
+    _ = @import("core/validate.zig");
     _ = @import("widgets/label.zig");
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/segmented.zig");
