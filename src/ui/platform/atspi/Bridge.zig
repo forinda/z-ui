@@ -850,7 +850,7 @@ const Call = struct {
             .accessible, .component => true,
             .application => false,
             .action => roles.actionOf(n.role) != null,
-            .text => atspi_text.hasText(n.role),
+            .text => atspi_text.hasTextNode(n),
             .value => n.range != null,
         };
     }
@@ -1553,7 +1553,7 @@ const Call = struct {
             },
             .node => |i| {
                 const n = c.view.nodes[i];
-                return roles.statesOf(n.role, n.state, n.bounds.w, n.bounds.h);
+                return roles.nodeStates(n);
             },
         }
     }
@@ -3963,4 +3963,28 @@ test "key bindings name keys by their GTK keysym names" {
         .{ "F12", ";;F12" },
         .{ "Ctrl+1", ";;<Control>1" },
     }) |c| try testing.expectEqualStrings(c[1], keyBinding(c[0], &buf));
+}
+
+test "#427: an editable combobox (a caret) is a combo box with text, editable, sending its edits; a dropdown isn't editable" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = [_]semantics.Node{
+        mk(0x1, .combobox, "Country", .{ .focused = true }, null, 0),
+        mk(0x2, .combobox, "Size", .{}, null, 0),
+    };
+    nodes[0].value = "Ke";
+    nodes[0].caret = .{ .at = 2, .anchor = 2 };
+    nodes[1].value = "Large";
+    const s = roles.nodeStates(nodes[0]);
+    for ([_]roles.State{ .editable, .single_line, .selectable_text, .focusable, .expandable }) |st| try testing.expect(s.has(st));
+    try testing.expect(!roles.nodeStates(nodes[1]).has(.editable));
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    try expectText(&h, .{ .nodes = &nodes }, p_one, 0, -1, "Ke");
+    nodes[0].value = "Ken";
+    nodes[0].caret = .{ .at = 3, .anchor = 3 };
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\0000000000000001 Object.TextChanged insert 2 +1 "n"
+        \\0000000000000001 Object.TextCaretMoved  3 i0
+        \\
+    );
 }
