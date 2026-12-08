@@ -35,7 +35,8 @@
 //!   time from the files `build.zig` gathers as the named path
 //!   `licenses`: an app showing this dialog ships them in its binary;
 //! - What's New: the release notes, as text.
-//! A page taller than the dialog scrolls (wheel, bar).
+//! A page taller than the dialog scrolls (wheel, bar); a control the
+//! focus comes to (Tab, Shift+Tab) is scrolled into view.
 //!
 //! libadwaita slides sub-pages in on a navigation view; here a page
 //! replaces the main one at once, a stack of two levels.
@@ -142,6 +143,9 @@ const State = struct {
     content_h: f32 = 0,
     /// Shown last frame.
     was_open: bool = false,
+    /// The widget focused last frame: one newly focused is scrolled
+    /// into view.
+    focused: Id = .none,
 };
 
 /// While `open.*`, the about dialog for `about`, modal; Escape or its
@@ -199,14 +203,24 @@ pub fn aboutDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
         .notes => try textSection(f, at, if (about.version.len > 0) try std.fmt.allocPrint(f.arena, "Version {s}", .{about.version}) else "What's New", about.release_notes),
     };
     try sc.end(f);
-    // What's scrolled out takes no input, nor Tab: input isn't clipped
-    // with drawing.
-    // ponytail: Tab doesn't scroll a row into view; it passes over rows
-    // wholly scrolled out (pages hold few controls).
-    if (f.input) |inp| for (inp.next.items[@min(regions, inp.next.items.len)..]) |*r| {
-        r.rect = cut(r.rect, view);
-        if (r.rect.w <= 0 or r.rect.h <= 0) r.tab_stop = false;
-    };
+    // What's scrolled out takes no pointer: input isn't clipped with
+    // drawing. It stays a Tab stop, and a control the focus comes to
+    // (Tab, Shift+Tab, Back) is scrolled into view, from the next frame.
+    if (f.input) |inp| {
+        for (inp.next.items[@min(regions, inp.next.items.len)..]) |*r| {
+            if (r.id == inp.focused and r.id != st.focused) {
+                const top: f64 = r.rect.y - view.y;
+                const below: f64 = r.rect.y + r.rect.h - (view.y + view.h);
+                const y = if (top < 0) sc.y + top else if (below > 0) sc.y + @min(below, top) else sc.y;
+                if (y != sc.y) {
+                    sc.y = std.math.clamp(y, 0, @max(0, st.content_h - view.h));
+                    f.redraw = true;
+                }
+            }
+            r.rect = cut(r.rect, view);
+        }
+        st.focused = inp.focused;
+    }
     try sc.bars(f, sid, bounds, f.theme.scrollbar());
     try dialog.endDialog(f);
     st.was_open = open.*;
@@ -475,6 +489,37 @@ test "#429: the keyboard walks it: Tab to a row, Enter opens its page, Enter on 
     try s.frame();
     try s.frame();
     try testing.expectEqualStrings("Legal", s.focused().?.label);
+}
+
+test "#429: in a short window Tab reaches the rows below the view, each scrolled into view as it gets the focus" {
+    var s: Scene = .{ .h = 200 };
+    try s.t.init();
+    defer s.t.deinit();
+    try s.frame();
+    try s.frame();
+    try testing.expect(s.node(.button, "Legal").?.state.clipped);
+    var tabs: usize = 0;
+    while (if (s.focused()) |n| !std.mem.eql(u8, n.label, "Legal") else true) : (tabs += 1) {
+        if (tabs > 8) return error.LegalNotReached;
+        t_ui.key(&s.t.ui, .tab);
+        try s.frame();
+    }
+    try s.frame();
+    const legal = s.node(.button, "Legal").?;
+    const view = s.node(.dialog, "About Demo").?.bounds;
+    try testing.expect(!legal.state.clipped);
+    try testing.expect(legal.bounds.y >= view.y and legal.bounds.y + legal.bounds.h <= view.y + view.h);
+    // Shift+Tab back up: the row above comes back into view too.
+    t_ui.keyWith(&s.t.ui, .tab, .{ .shift = true });
+    try s.frame();
+    try s.frame();
+    const up = s.focused().?;
+    try testing.expectEqualStrings("Credits", up.label);
+    try testing.expect(!up.state.clipped);
+    t_ui.key(&s.t.ui, .enter);
+    try s.frame();
+    try s.frame();
+    try testing.expect(s.node(.group, "Developers") != null);
 }
 
 test "#429: the website row asks the app to open the website" {
