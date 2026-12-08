@@ -39,33 +39,36 @@ const App = struct {
         const w = zui.widgets;
         const L = zui.layout;
         const s = f.scale;
+        const pad = @round(f.theme.spacing.lg * s);
+        const gap = @round(f.theme.spacing.sm * s);
         const h = w.controlHeight(f);
-        const labels = [_][]const u8{ "Name", "Email", "" };
+        // zui draws only what's built: the window's background first.
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
-        // Labels fit, fields take the rest; a row a field, then the buttons.
+        // Labels fit, fields take the rest; a row a field, then the
+        // checkbox under the fields, then the buttons.
         var l: L.Layout = .init(f.arena);
         const grid = try l.node(.none, .{
             .width = .grow,
-            .padding = .all(@round(f.theme.spacing.lg * s)),
+            .padding = .all(pad),
             .gap = @round(f.theme.spacing.md * s),
             .grid = .{
                 .columns = &.{ .fit, .fr(1) },
                 .rows = &.{ .fit, .fit, .fit, .fit },
-                .row_gap = @round(f.theme.spacing.sm * s),
+                .row_gap = gap,
             },
         });
+        // Labels for the two text fields; the checkbox (row 2) has its own.
+        const labels = [_][]const u8{ "Name", "Email" };
         var label_nodes: [labels.len]L.Node = undefined;
-        var fields: [labels.len]L.Node = undefined;
-        for (labels, &label_nodes, &fields, 0..) |text, *ln, *field, i| {
-            const row: u32 = @intCast(i);
-            ln.* = try l.node(grid, .{ .content = try w.labelContent(f, text, .{}), .cell = .{ .row = row, .alignment = .center } });
-            field.* = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = row } });
-        }
+        for (labels, &label_nodes, 0..) |text, *n, row| n.* = try l.node(grid, .{ .content = try w.labelContent(f, text, .{}), .cell = .{ .row = @intCast(row), .alignment = .center } });
+        var fields: [3]L.Node = undefined;
+        for (&fields, 0..) |*n, row| n.* = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = @intCast(row) } });
         // Across both columns, the buttons at its end.
-        const buttons = try l.node(grid, .{ .gap = @round(f.theme.spacing.sm * s), .main_align = .end, .cell = .{ .row = 3, .column_span = 2 } });
+        const buttons = try l.node(grid, .{ .gap = gap, .main_align = .end, .cell = .{ .row = 3, .column_span = 2 } });
         const cancel = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
         const send = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
+        // In the window less its title bar, when zui draws one.
         l.solve(f.content);
 
         for (labels, label_nodes) |text, n| try w.label(f, l.rect(n), text, .{});

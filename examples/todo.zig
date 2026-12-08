@@ -6,7 +6,8 @@
 //! to add, a checkbox per item, and a count in a status bar. Shows the
 //! app owning its data (the list, the text being typed) while widgets
 //! keep only what they need between frames. It follows the desktop's
-//! dark or light style and accent color (`Ui.connectDesktop`).
+//! dark or light style and accent color (`Ui.connectDesktop`), and is
+//! laid out by `zui.layout`: a padded column over a status bar.
 //!
 //! `zig build todo` runs it (Linux, Wayland).
 
@@ -43,36 +44,52 @@ const App = struct {
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         f.title = "todo";
         const w = zui.widgets;
+        const L = zui.layout;
         const s = f.scale;
         const pad = @round(f.theme.spacing.lg * s);
         const gap = @round(f.theme.spacing.sm * s);
         const h = w.controlHeight(f);
-        const button_w = @round(80 * s);
-        const status_h = @round(f.theme.text.small * s * 2);
-        // The window less its title bar, when zui draws one.
-        const c = f.content;
-        const bottom = c.y + c.h;
         // zui draws only what's built: the window's background first.
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
-        // The field and the Add button on the first row; Enter adds too.
-        const field: zui.DrawList.Rect = .{ .x = c.x + pad, .y = c.y + pad, .w = @max(0, c.w - 2 * pad - gap - button_w), .h = h };
-        const typed = try w.textInput(f, @src(), field, app.gpa, &app.draft, .{ .placeholder = "What needs doing?", .max_len = 200 });
-        const pressed = try w.button(f, @src(), .{ .x = field.x + field.w + gap, .y = field.y, .w = button_w, .h = h }, "Add", .{ .kind = .primary });
+        // The window: a padded column over the status bar. In it, the
+        // field and the Add button on a row, then a row per item. The
+        // column and the list may shrink past their items (`min = 0`):
+        // the status bar stays in the window, and items that don't fit
+        // are cut below.
+        const shrinks: L.Size = .{ .kind = .grow, .min = 0 };
+        var l: L.Layout = .init(f.arena);
+        const window = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow });
+        const body = try l.node(window, .{ .dir = .column, .width = .grow, .height = shrinks, .padding = .all(pad), .gap = pad });
+        const top = try l.node(body, .{ .width = .grow, .gap = gap });
+        const field = try l.node(top, .{ .width = .grow, .height = .fixed(h) });
+        const add_button = try l.node(top, .{ .width = .fixed(@round(80 * s)), .height = .fixed(h) });
+        const list = try l.node(body, .{ .dir = .column, .width = .grow, .height = shrinks, .gap = gap });
+        const rows = try f.arena.alloc(L.Node, app.items.items.len);
+        for (rows) |*row| row.* = try l.node(list, .{ .width = .grow, .height = .fixed(h) });
+        const status = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text.small * s * 2)) });
+        // In the window less its title bar, when zui draws one.
+        l.solve(f.content);
+
+        // Enter in the field adds too.
+        const typed = try w.textInput(f, @src(), l.rect(field), app.gpa, &app.draft, .{ .placeholder = "What needs doing?", .max_len = 200 });
+        const pressed = try w.button(f, @src(), l.rect(add_button), "Add", .{ .kind = .primary });
         if (typed.submitted or pressed) try app.add();
 
-        // One checkbox per item; a key per item tells their IDs apart.
-        var y = field.y + h + pad;
+        // One checkbox per item laid out; one just added shows in the
+        // next frame (zui builds a frame that took input again before
+        // showing it). A key per item tells their IDs apart.
+        const end = l.rect(list).y + l.rect(list).h;
         var done: usize = 0;
-        for (app.items.items, 0..) |*it, i| {
-            if (y + h > bottom - status_h) break; // ponytail: no scrolling; a long list is cut
-            _ = try w.checkbox(f, @src(), .{ .x = c.x + pad, .y = y, .w = c.w - 2 * pad, .h = h }, it.text, &it.done, .{ .key = i });
-            y += h + gap;
+        for (app.items.items[0..rows.len], rows, 0..) |*it, row, i| {
+            done += @intFromBool(it.done);
+            const r = l.rect(row);
+            if (r.y + r.h > end) continue; // ponytail: no scrolling; a long list is cut
+            _ = try w.checkbox(f, @src(), r, it.text, &it.done, .{ .key = i });
         }
-        for (app.items.items) |it| done += @intFromBool(it.done);
 
-        const count = try std.fmt.allocPrint(f.arena, "{d} of {d} done", .{ done, app.items.items.len });
-        try w.statusBar(f, .{ .x = c.x, .y = bottom - status_h, .w = c.w, .h = status_h }, &.{count}, &.{});
+        const count = try std.fmt.allocPrint(f.arena, "{d} of {d} done", .{ done, rows.len });
+        try w.statusBar(f, l.rect(status), &.{count}, &.{});
     }
 };
 
@@ -155,4 +172,52 @@ test "todo: type, add with Enter and the button, check one off" {
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expect(app.items.items[0].done and !app.items.items[1].done);
     try testing.expectEqualStrings("1 of 2 done", (find(&ui, .status, "") orelse return error.NoStatus).label);
+}
+
+test "todo: the field takes the row less Add, the items go down it until the status bar, at any size" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .gpa = gpa };
+    defer app.deinit();
+    for (0..12) |_| {
+        try app.draft.appendSlice(gpa, "Another thing");
+        try app.add();
+    }
+
+    for ([_]struct { w: i32, h: i32, scale: f32 }{ .{ .w = 480, .h = 320, .scale = 1 }, .{ .w = 960, .h = 640, .scale = 2 }, .{ .w = 700, .h = 200, .scale = 1 } }) |size| {
+        var w: zui.headless.Window = try .open(gpa, size.w, size.h, size.scale);
+        defer w.close();
+        try ui.run(testing.io, &w, &app, App.build);
+        const width: f32 = @floatFromInt(size.w);
+        const height: f32 = @floatFromInt(size.h);
+        const pad = zui.Theme.dark.spacing.lg * size.scale;
+        const gap = zui.Theme.dark.spacing.sm * size.scale;
+        const field = find(&ui, .text_input, "").?.bounds;
+        const add = find(&ui, .button, "Add").?.bounds;
+        const status = find(&ui, .status, "").?.bounds;
+        try testing.expectEqual(zui.DrawList.Rect{ .x = pad, .y = pad, .w = width - 2 * pad - gap - add.w, .h = field.h }, field);
+        try testing.expectEqual(zui.DrawList.Rect{ .x = width - pad - add.w, .y = pad, .w = 80 * size.scale, .h = field.h }, add);
+        try testing.expectEqual(zui.DrawList.Rect{ .x = 0, .y = height - status.h, .w = width, .h = @round(zui.Theme.dark.text.small * size.scale * 2) }, status);
+        // The items: one under the other, the first a padding below the
+        // field, the last above the status bar (the rest cut).
+        var y = field.y + field.h + pad;
+        var shown: usize = 0;
+        for (ui.semantics) |n| if (n.role == .checkbox) {
+            try testing.expectEqual(zui.DrawList.Rect{ .x = pad, .y = y, .w = width - 2 * pad, .h = field.h }, n.bounds);
+            try testing.expect(n.bounds.y + n.bounds.h <= status.y);
+            y += field.h + gap;
+            shown += 1;
+        };
+        try testing.expect(shown > 0 and shown < 12);
+    }
+
+    // Too narrow for anything: nothing is less than empty.
+    var w: zui.headless.Window = try .open(gpa, 20, 320, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    for (ui.semantics) |n| try testing.expect(n.bounds.w >= 0 and n.bounds.h >= 0);
 }
