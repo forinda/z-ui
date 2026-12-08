@@ -14,7 +14,7 @@
 //! the same. Errors show once a field is left or the form sent
 //! (`ShowError.when_touched`: never while someone types a first time, as
 //! the GNOME HIG asks), and from then on follow what's typed. Send checks
-//! the whole form (`validate.form`) and focuses the first field to fix.
+//! every field and focuses the first one to fix.
 //! zui shows the message, marks the control invalid and has a screen
 //! reader say it.
 //!
@@ -74,12 +74,12 @@ const App = struct {
         const checked: w.FieldOptions = .{ .label_rect = beside, .required = true, .show = .when_touched, .submitted = app.submitted };
         var email_opts = checked;
         email_opts.hint = "We never share it.";
-        email_opts.@"error" = try V.check(f, app.email.items, &email_rules);
+        email_opts.@"error" = try V.messageOf(f, V.check(app.email.items, &email_rules));
         var password_opts = checked;
         password_opts.hint = "At least 8 characters.";
-        password_opts.@"error" = try V.check(f, app.password.items, &password_rules);
+        password_opts.@"error" = try V.messageOf(f, V.check(app.password.items, &password_rules));
         var confirm_opts = checked;
-        confirm_opts.@"error" = try V.check(f, app.confirm.items, &confirm_rules);
+        confirm_opts.@"error" = try V.messageOf(f, V.check(app.confirm.items, &confirm_rules));
 
         // Labels fit, fields take the rest; a row a field, then the
         // checkbox under the fields, then the buttons.
@@ -131,14 +131,20 @@ const App = struct {
         if (try w.button(f, @src(), l.rect(cancel), "Clear", .{})) app.clear();
         if (try w.button(f, @src(), l.rect(send), "Send", .{ .kind = .primary })) {
             app.submitted = true;
-            // Built again: the password may have changed in this frame,
-            // after the rules above were made.
+            // Checked again: what was typed this frame came after the
+            // rules above were made. The first field to fix gets focus.
             const confirm_now = app.confirmRules();
-            if (V.form(f, &.{
-                .{ .value = app.email.items, .rules = &email_rules, .control = controls[1] },
-                .{ .value = app.password.items, .rules = &password_rules, .control = controls[2] },
-                .{ .value = app.confirm.items, .rules = &confirm_now, .control = controls[3] },
-            })) app.sent += 1;
+            const checks = [_]struct { []const u8, []const V.Rule, zui.Id }{
+                .{ app.email.items, &email_rules, controls[1] },
+                .{ app.password.items, &password_rules, controls[2] },
+                .{ app.confirm.items, &confirm_now, controls[3] },
+            };
+            for (checks) |c| {
+                if (V.check(c[0], c[1]) != null) {
+                    f.focus(c[2]);
+                    break;
+                }
+            } else app.sent += 1;
         }
     }
 };

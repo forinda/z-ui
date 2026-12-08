@@ -64,7 +64,7 @@ pub const widgets = @import("widgets/widgets.zig");
 /// built with `Frame.describe`, kept in `Ui.semantics`, printed by `write`.
 pub const semantics = @import("core/semantics.zig");
 /// Input validation: rules as plain values (`Rule`), checked by `check`
-/// (the first failing rule's message), and `form` for a whole form.
+/// and `checkAll` into zod-style `Issue`s (path, code, rule).
 pub const validate = @import("core/validate.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).

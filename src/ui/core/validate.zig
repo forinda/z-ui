@@ -13,21 +13,29 @@
 //!         .custom(.{ .check = notTaken, .ctx = app }, "That address is already registered."),
 //!     };
 //!     // per field, each frame:
-//!     const err = try zui.validate.check(f, app.email.items, &email_rules);
-//!     const fld = try w.beginField(f, @src(), rect, "Email", .{ .@"error" = err, .show = .when_touched, .submitted = app.submitted });
+//!     const issue = zui.validate.check(app.email.items, &email_rules);
+//!     const fld = try w.beginField(f, @src(), rect, "Email", .{
+//!         .@"error" = try zui.validate.messageOf(f, issue),
+//!         .show = .when_touched,
+//!         .submitted = app.submitted,
+//!     });
 //!
 //! A `Rule` is a plain value (a `Kind`, a tagged union, and an optional
 //! message), not comptime reflection over a struct: rules can be built
 //! at run time from configuration, and a project's own named rules are
 //! a `[]const Rule` it reuses, with nothing about them in zui.
 //!
-//! `check` gives the first failing rule's message, or null. Messages are
-//! English, with the rule's numbers filled in ("At least 8
-//! characters."), or the rule's own (`Rule.say`). When the message shows
+//! `check` gives the first failing rule's `Issue`, or null; `checkAll`
+//! every one, each with a path. An issue is zod's: a `path` to the value
+//! (`items[2].qty`, `formatPath`; empty for a value checked alone), a
+//! `code` (the rule that failed) and the rule with its parameters. Its
+//! text is rendered when asked (`message`, `messageOf`): English with
+//! the rule's numbers filled in ("At least 8 characters."), or the
+//! rule's own (`Rule.say`); a translation (#441) can be a lookup by code
+//! and parameters. When the message shows
 //! is the field's (`widgets.beginField`'s `show` and `submitted`): not
 //! while someone types a first time, once they leave the field or send
-//! the form. `form` checks a whole form on submit and focuses the first
-//! field to fix.
+//! the form.
 //!
 //! What each rule passes:
 //! - A value of only spaces counts as empty, and an empty value passes
@@ -65,12 +73,14 @@
 // IDNA to punycode, as browsers do before checking.
 // ponytail: a url's host is checked only for being there; check its
 // characters (WHATWG's forbidden host code points) if links get stored.
+// ponytail: paths are the caller's (`checkAll`); walking a whole form or
+// nested data, giving each value its path and focusing the first field
+// to fix, comes with the form engine.
 // ponytail: an override message is used as written; placeholders for the
 // rule's numbers come with translations (#441).
 
 const std = @import("std");
 const Ui = @import("Ui.zig");
-const Id = @import("id.zig").Id;
 const grapheme = @import("../text/grapheme.zig");
 const open_uri = @import("../platform/portal/open_uri.zig");
 
@@ -163,73 +173,131 @@ pub const Rule = struct {
         return .{ .kind = .{ .matches = other } };
     }
 
-    /// The app's own check `c`, saying `message` (borrowed) when it fails.
-    pub fn custom(c: Custom, message: []const u8) Rule {
-        return .{ .kind = .{ .custom = c }, .message = message };
+    /// The app's own check `c`, saying `words` (borrowed) when it fails.
+    pub fn custom(c: Custom, words: []const u8) Rule {
+        return .{ .kind = .{ .custom = c }, .message = words };
     }
 
-    /// This rule saying `message` (borrowed) instead of its default.
-    pub fn say(rule: Rule, message: []const u8) Rule {
+    /// This rule saying `words` (borrowed) instead of its default.
+    pub fn say(rule: Rule, words: []const u8) Rule {
         var r = rule;
-        r.message = message;
+        r.message = words;
         return r;
     }
 };
 
-/// The first failing rule's message for `value`, written into `buf`
-/// (cut at a character if it doesn't fit), or null when every rule
-/// passes. For checks outside a frame; `check` in one.
-pub fn checkBuf(buf: []u8, value: []const u8, rules: []const Rule) ?[]const u8 {
+/// What kind of problem an issue is: the rule that failed (as its
+/// `Kind`'s tag), or `bad_text` for text that isn't UTF-8. Stays the
+/// same when a rule's message is overridden, so code can tell issues
+/// apart without reading their text.
+pub const Code = enum { bad_text, required, min_len, max_len, range, one_of, email, url, integer, number, matches, custom };
+
+comptime {
+    // Every rule has the code of its name.
+    for (@typeInfo(Kind).@"union".field_names) |name| std.debug.assert(@hasField(Code, name));
+}
+
+/// One step of a path to a value: a field's name or an array index.
+pub const PathSegment = union(enum) {
+    /// Borrowed.
+    field: []const u8,
+    index: usize,
+};
+
+/// What's wrong with a value, as zod's issues: where (`path`, empty for
+/// a value checked alone), what (`code`) and the rule that failed, with
+/// its parameters and its own message if it has one (`rule`; null for
+/// `bad_text`). The text for the user is rendered when asked
+/// (`message`), so a translation can be a lookup by code and
+/// parameters. `{f}` prints "path: message", or the message alone.
+pub const Issue = struct {
+    /// From the checked root to the value; borrowed.
+    path: []const PathSegment = &.{},
+    code: Code,
+    /// The failing rule (a copy: its slices borrowed); null for
+    /// `bad_text`.
+    rule: ?Rule = null,
+
+    pub fn format(issue: Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (issue.path.len > 0) {
+            try formatPath(issue.path, w);
+            try w.writeAll(": ");
+        }
+        var scratch: [max_message]u8 = undefined;
+        try w.writeAll(textOf(issue, &scratch));
+    }
+};
+
+/// Writes `path` as zod and JavaScript do: names joined by dots, indexes
+/// in brackets (`items[2].qty`); nothing for an empty path.
+pub fn formatPath(path: []const PathSegment, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (path, 0..) |seg, k| switch (seg) {
+        .field => |name| {
+            if (k > 0) try w.writeByte('.');
+            try w.writeAll(name);
+        },
+        .index => |n| try w.print("[{d}]", .{n}),
+    };
+}
+
+/// The issue of the first rule `value` fails, or null when every rule
+/// passes (or there are none). The path is empty. Text that isn't UTF-8
+/// fails before any rule (`bad_text`). Nothing is allocated.
+pub fn check(value: []const u8, rules: []const Rule) ?Issue {
+    if (rules.len == 0) return null;
+    if (!std.unicode.utf8ValidateSlice(value)) return .{ .code = .bad_text };
+    for (rules) |r| if (!passes(r.kind, value)) return issueOf(r);
+    return null;
+}
+
+/// Appends an issue to `list` for every rule `value` fails, in the
+/// rules' order, each with `path` (borrowed: it must outlive the list).
+/// Text that isn't UTF-8 is one `bad_text` issue (no rule can read it).
+/// A caller wanting one issue per path shows the first.
+pub fn checkAll(gpa: std.mem.Allocator, list: *std.ArrayList(Issue), path: []const PathSegment, value: []const u8, rules: []const Rule) error{OutOfMemory}!void {
+    if (rules.len == 0) return;
+    if (!std.unicode.utf8ValidateSlice(value)) return list.append(gpa, .{ .path = path, .code = .bad_text });
+    for (rules) |r| if (!passes(r.kind, value)) {
+        var issue = issueOf(r);
+        issue.path = path;
+        try list.append(gpa, issue);
+    };
+}
+
+/// The issue's text for the user, written into `buf` (cut at a
+/// character if it doesn't fit; `max_message` bytes hold every default
+/// one): the rule's own message, else the default English with the
+/// rule's numbers filled in ("At least 8 characters.").
+pub fn message(issue: Issue, buf: []u8) []const u8 {
     var scratch: [max_message]u8 = undefined;
-    const text = failure(value, rules, &scratch) orelse return null;
-    var n = @min(buf.len, text.len);
-    while (n > 0 and n < text.len and text[n] & 0xc0 == 0x80) n -= 1;
-    @memcpy(buf[0..n], text[0..n]);
+    const t = textOf(issue, &scratch);
+    var n = @min(buf.len, t.len);
+    while (n > 0 and n < t.len and t[n] & 0xc0 == 0x80) n -= 1;
+    @memcpy(buf[0..n], t[0..n]);
     return buf[0..n];
 }
 
-/// The first failing rule's message for `value`, in the frame's arena,
-/// or null when every rule passes: what a field's `error` takes.
-pub fn check(f: *Ui.Frame, value: []const u8, rules: []const Rule) error{OutOfMemory}!?[]const u8 {
-    return checkAlloc(f.arena, value, rules);
+/// `issue`'s text in the frame's arena, or null for no issue: what a
+/// field's `error` takes.
+pub fn messageOf(f: *Ui.Frame, issue: ?Issue) error{OutOfMemory}!?[]const u8 {
+    return messageAlloc(f.arena, issue);
 }
 
-fn checkAlloc(arena: std.mem.Allocator, value: []const u8, rules: []const Rule) error{OutOfMemory}!?[]const u8 {
+fn messageAlloc(arena: std.mem.Allocator, issue: ?Issue) error{OutOfMemory}!?[]const u8 {
     var scratch: [max_message]u8 = undefined;
-    const text = failure(value, rules, &scratch) orelse return null;
-    return try arena.dupe(u8, text);
+    return try arena.dupe(u8, textOf(issue orelse return null, &scratch));
 }
 
-/// One field of a form, for `form`.
-pub const Entry = struct {
-    /// What was typed. Borrowed.
-    value: []const u8,
-    rules: []const Rule,
-    /// The control focused when this entry is the first to fail (a text
-    /// field's `Result.id`); none to focus nothing.
-    control: Id = .none,
-};
-
-/// Whether every entry passes: call it when the form is sent. When one
-/// fails, the first failing entry's control gets focus (none: focus
-/// stays), so the user starts on what to fix; each field shows its own
-/// error from its `submitted`.
-pub fn form(f: *Ui.Frame, entries: []const Entry) bool {
-    var scratch: [max_message]u8 = undefined;
-    for (entries) |e| if (failure(e.value, e.rules, &scratch) != null) {
-        if (e.control != .none and f.input != null) f.focus(e.control);
-        return false;
-    };
-    return true;
+fn issueOf(r: Rule) Issue {
+    // Every Kind is a Code (checked above).
+    return .{ .code = std.meta.stringToEnum(Code, @tagName(r.kind)).?, .rule = r };
 }
 
-/// The message of the first rule `value` fails (its own, or the default
-/// written into `scratch`), or null.
-fn failure(value: []const u8, rules: []const Rule, scratch: *[max_message]u8) ?[]const u8 {
-    if (rules.len == 0) return null;
-    if (!std.unicode.utf8ValidateSlice(value)) return bad_text_message;
-    for (rules) |r| if (!passes(r.kind, value)) return r.message orelse defaultMessage(r.kind, scratch);
-    return null;
+/// The issue's text: the rule's own, a fixed string or the default
+/// written into `scratch`.
+fn textOf(issue: Issue, scratch: *[max_message]u8) []const u8 {
+    const r = issue.rule orelse return bad_text_message;
+    return r.message orelse defaultMessage(r.kind, scratch);
 }
 
 fn passes(kind: Kind, value: []const u8) bool {
@@ -345,7 +413,15 @@ fn msg(value: []const u8, rules: []const Rule) ?[]const u8 {
     const S = struct {
         threadlocal var buf: [max_message]u8 = undefined;
     };
-    return checkBuf(&S.buf, value, rules);
+    const issue = check(value, rules) orelse return null;
+    return message(issue, &S.buf);
+}
+
+/// The code of the issue `rules` give `value`, or null.
+fn codeOf(value: []const u8, rules: []const Rule) ?Code {
+    const issue = check(value, rules) orelse return null;
+    std.debug.assert(issue.path.len == 0); // one value: no path
+    return issue.code;
 }
 
 /// The message `rules` give `value`; `error.NoMessage` if they pass.
@@ -563,13 +639,12 @@ test "#528: malformed UTF-8 fails with its own message, before any rule; no rule
 
 test "#528: a buffer too small for the message gets the message cut at a character, never overrun" {
     var small: [10]u8 = undefined;
-    const m = checkBuf(&small, "short", &.{.minLen(8)}) orelse return error.NoMessage;
-    try testing.expectEqualStrings("At least 8", m);
+    try testing.expectEqualStrings("At least 8", message(check("short", &.{.minLen(8)}) orelse return error.NoMessage, &small));
     // Cut before a character that doesn't fit whole, never inside it.
     var one: [1]u8 = undefined;
-    try testing.expectEqualStrings("", checkBuf(&one, "", &.{Rule.required.say("Écrivez.")}) orelse return error.NoMessage);
+    try testing.expectEqualStrings("", message(check("", &.{Rule.required.say("Écrivez.")}) orelse return error.NoMessage, &one));
     var tiny: [0]u8 = .{};
-    try testing.expectEqualStrings("", checkBuf(&tiny, "", &.{.required}) orelse return error.NoMessage);
+    try testing.expectEqualStrings("", message(check("", &.{.required}) orelse return error.NoMessage, &tiny));
 }
 
 test "#528: random bytes through every rule never panic, in time linear in their length" {
@@ -603,60 +678,96 @@ test "#528: random bytes through every rule never panic, in time linear in their
     try testing.expectEqualStrings("At most 5 characters.", try said(big, &.{.maxLen(5)}));
 }
 
-test "#528: check in a frame puts the message in the frame's arena; out of memory comes back as an error" {
-    const m = (try checkAlloc(testing.allocator, "x", &.{.minLen(8)})) orelse return error.NoMessage;
-    defer testing.allocator.free(m);
-    try testing.expectEqualStrings("At least 8 characters.", m);
+test "#528: an issue keeps its rule's parameters and override; its message is rendered when asked, into a buffer or the frame's arena" {
+    const issue = check("x", &.{.minLen(8)}) orelse return error.NoMessage;
+    try testing.expectEqual(Code.min_len, issue.code);
+    try testing.expectEqual(8, issue.rule.?.kind.min_len);
+    try testing.expect(issue.rule.?.message == null);
+    var buf: [max_message]u8 = undefined;
+    try testing.expectEqualStrings("At least 8 characters.", message(issue, &buf));
+    const said_own = check("x", &.{Rule.minLen(8).say("Longer.")}) orelse return error.NoMessage;
+    try testing.expectEqual(8, said_own.rule.?.kind.min_len);
+    try testing.expectEqualStrings("Longer.", message(said_own, &buf));
+    const bad = check("\xff", &.{.required}) orelse return error.NoMessage;
+    try testing.expect(bad.rule == null);
+    try testing.expectEqualStrings(bad_text_message, message(bad, &buf));
+    // In an arena (a frame's): out of memory comes back as an error.
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: std.mem.Allocator) !void {
-            const text = (try checkAlloc(gpa, "x", &.{.minLen(8)})) orelse return error.NoMessage;
-            gpa.free(text);
-            try testing.expect((try checkAlloc(gpa, "abcdefgh", &.{.minLen(8)})) == null);
+            const text = (try messageAlloc(gpa, check("x", &.{.minLen(8)}))) orelse return error.NoMessage;
+            defer gpa.free(text);
+            try testing.expectEqualStrings("At least 8 characters.", text);
+            try testing.expect((try messageAlloc(gpa, check("abcdefgh", &.{.minLen(8)}))) == null);
         }
     }.run, .{});
 }
 
-const t_ui = @import("../widgets/test_ui.zig");
-const text_input = @import("../widgets/text_input.zig");
+test "#528: checkAll keeps every failing rule's issue, in order, each with the path given; text that isn't UTF-8 is one issue" {
+    var list: std.ArrayList(Issue) = .empty;
+    defer list.deinit(testing.allocator);
+    const items: []const PathSegment = &.{ .{ .field = "items" }, .{ .index = 2 }, .{ .field = "qty" } };
+    try checkAll(testing.allocator, &list, items, "x", &.{ .required, .minLen(2), .integer, .range(1, 9) });
+    try testing.expectEqual(3, list.items.len);
+    for (list.items, [_]Code{ .min_len, .integer, .range }) |issue, code| {
+        try testing.expectEqual(code, issue.code);
+        try testing.expectEqual(items.ptr, issue.path.ptr);
+    }
+    // Appended after what's there: a form's fields go in one list.
+    try checkAll(testing.allocator, &list, &.{.{ .field = "email" }}, "\xffx", &.{ .required, .email, .minLen(9) });
+    try testing.expectEqual(4, list.items.len);
+    try testing.expectEqual(Code.bad_text, list.items[3].code);
+    try checkAll(testing.allocator, &list, &.{}, "fine", &.{.required});
+    try testing.expectEqual(4, list.items.len);
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var l: std.ArrayList(Issue) = .empty;
+            defer l.deinit(gpa);
+            try checkAll(gpa, &l, &.{}, "x", &.{ .minLen(2), .integer });
+        }
+    }.run, .{});
+}
 
-test "#528: form says whether every entry passes, and gives the first failing one's control focus" {
-    var t: t_ui.TestUi = undefined;
-    try t.init();
-    defer t.deinit();
-    var a: std.ArrayList(u8) = .empty;
-    defer a.deinit(testing.allocator);
-    var b: std.ArrayList(u8) = .empty;
-    defer b.deinit(testing.allocator);
-    try a.appendSlice(testing.allocator, "ok");
+test "#528: each rule's issue has its own code, overrides keep it; text that isn't UTF-8 is bad_text" {
+    try testing.expectEqual(Code.required, codeOf("", &.{.required}).?);
+    try testing.expectEqual(Code.min_len, codeOf("a", &.{.minLen(2)}).?);
+    try testing.expectEqual(Code.max_len, codeOf("abc", &.{.maxLen(2)}).?);
+    try testing.expectEqual(Code.range, codeOf("5", &.{.range(0, 1)}).?);
+    try testing.expectEqual(Code.one_of, codeOf("c", &.{.oneOf(&.{"a"})}).?);
+    try testing.expectEqual(Code.email, codeOf("x", &.{.email}).?);
+    try testing.expectEqual(Code.url, codeOf("x", &.{.url}).?);
+    try testing.expectEqual(Code.integer, codeOf("x", &.{.integer}).?);
+    try testing.expectEqual(Code.number, codeOf("x", &.{.number}).?);
+    try testing.expectEqual(Code.matches, codeOf("x", &.{.matches("y")}).?);
+    const No = struct {
+        fn no(_: ?*const anyopaque, _: []const u8) bool {
+            return false;
+        }
+    };
+    try testing.expectEqual(Code.custom, codeOf("x", &.{.custom(.{ .check = No.no }, "No.")}).?);
+    try testing.expectEqual(Code.min_len, codeOf("a", &.{Rule.minLen(2).say("Longer.")}).?);
+    try testing.expectEqual(Code.bad_text, codeOf("\xff", &.{.required}).?);
+    try testing.expect(codeOf("ok", &.{.required}) == null);
+}
 
-    var f = try t.frame(400, 200, 1);
-    const ra = try text_input.textInput(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, testing.allocator, &a, .{});
-    const rb = try text_input.textInput(&f, @src(), .{ .x = 0, .y = 40, .w = 200, .h = 30 }, testing.allocator, &b, .{});
-    // Two fields, the second empty and required: not sent, and the
-    // second focused even though the first was.
-    f.focus(ra.id);
-    try testing.expect(!form(&f, &.{
-        .{ .value = a.items, .rules = &.{.required}, .control = ra.id },
-        .{ .value = b.items, .rules = &.{ .required, .minLen(3) }, .control = rb.id },
-    }));
-    try testing.expectEqual(rb.id, f.input.?.focused);
-    try f.end();
-    // All passing: true, focus left alone.
-    var g = try t.frame(400, 200, 1);
-    _ = try text_input.textInput(&g, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, testing.allocator, &a, .{});
-    g.focus(ra.id);
-    try testing.expect(form(&g, &.{.{ .value = a.items, .rules = &.{.required}, .control = ra.id }}));
-    try testing.expectEqual(ra.id, g.input.?.focused);
-    try g.end();
-    // An entry with no control fails without moving focus; one after it
-    // with a control doesn't take focus over it either: the first
-    // failing one is the one to fix.
-    var h = try t.frame(400, 200, 1);
-    h.focus(ra.id);
-    try testing.expect(!form(&h, &.{
-        .{ .value = "", .rules = &.{.required} },
-        .{ .value = "", .rules = &.{.required}, .control = rb.id },
-    }));
-    try testing.expectEqual(ra.id, h.input.?.focused);
-    try h.end();
+test "#528: a path reads as zod formats it: names joined by dots, indexes in brackets" {
+    const Case = struct { path: []const PathSegment, text: []const u8 };
+    const cases = [_]Case{
+        .{ .path = &.{}, .text = "" },
+        .{ .path = &.{.{ .field = "email" }}, .text = "email" },
+        .{ .path = &.{ .{ .field = "address" }, .{ .field = "street" } }, .text = "address.street" },
+        .{ .path = &.{ .{ .field = "items" }, .{ .index = 2 }, .{ .field = "qty" } }, .text = "items[2].qty" },
+        .{ .path = &.{ .{ .index = 0 }, .{ .index = 11 } }, .text = "[0][11]" },
+    };
+    for (cases) |c| {
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try formatPath(c.path, &w);
+        try testing.expectEqualStrings(c.text, w.buffered());
+    }
+    // `{f}` on an issue: its path and message.
+    var issue = check("", &.{.required}).?;
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("This is required.", try std.fmt.bufPrint(&buf, "{f}", .{issue}));
+    issue.path = &.{ .{ .field = "items" }, .{ .index = 2 } };
+    try testing.expectEqualStrings("items[2]: This is required.", try std.fmt.bufPrint(&buf, "{f}", .{issue}));
 }
