@@ -893,11 +893,30 @@ pub fn claim(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const
         // The owner has some of them: running with them all would open
         // those twice. A refused batch wasn't taken; one that timed out
         // may have been (the owner slow, not gone): no answer can tell.
-        const how = if (e == error.CallFailed) "wasn't" else "may not have been";
+        const how = if (refused(e, d.conn.errorName())) "wasn't" else "may not have been";
         for (args[taken..]) |a| log.info("{s} {s} handed to {s}'s running instance ({t})", .{ a, how, id, e });
         return .handed_off;
     };
     return .handed_off;
+}
+
+/// Whether a failed call is known not to have been taken: an error
+/// reply, but not the bus's own for an answer that never came (NoReply,
+/// or a timeout), which the owner may yet have acted on.
+fn refused(e: Connection.Error, error_name: []const u8) bool {
+    if (e != error.CallFailed) return false;
+    const unanswered = [_][]const u8{ "org.freedesktop.DBus.Error.NoReply", "org.freedesktop.DBus.Error.Timeout", "org.freedesktop.DBus.Error.TimedOut" };
+    for (unanswered) |n| if (std.mem.eql(u8, error_name, n)) return false;
+    return true;
+}
+
+test "a call is refused only by an error reply that isn't the bus giving up on the answer" {
+    try testing.expect(refused(error.CallFailed, "org.freedesktop.DBus.Error.LimitsExceeded"));
+    try testing.expect(refused(error.CallFailed, "org.freedesktop.DBus.Error.ServiceUnknown"));
+    try testing.expect(!refused(error.CallFailed, "org.freedesktop.DBus.Error.NoReply"));
+    try testing.expect(!refused(error.CallFailed, "org.freedesktop.DBus.Error.Timeout"));
+    try testing.expect(!refused(error.CallFailed, "org.freedesktop.DBus.Error.TimedOut"));
+    try testing.expect(!refused(error.Timeout, ""));
 }
 
 fn alone(d: *Desktop, id: []const u8, e: Connection.Error) error{OutOfMemory}!Instance {
@@ -2045,6 +2064,27 @@ test "a second launch whose later batch is refused: handed off, not run again wi
         try t.bus2.replyError(second.message, "org.freedesktop.DBus.Error.LimitsExceeded", "too many");
     }
     try testing.expectEqual(.handed_off, try t.result.?);
+}
+
+test "a second launch whose later batch gets the bus's NoReply: handed off, the rest unconfirmed" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var args: [application.max_files + 1][]const u8 = undefined;
+    for (&args) |*a| a.* = "notes.txt";
+    t.args = &args;
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join();
+        try answerRequestName(&t.bus2, "org.example.App", .exists);
+        var first = try test_bus.waitMessage(&t.bus2);
+        defer first.deinit(testing.allocator);
+        try t.bus2.reply(first.message, .{}); // the first 64 taken
+        var second = try test_bus.waitMessage(&t.bus2);
+        defer second.deinit(testing.allocator);
+        try t.bus2.replyError(second.message, "org.freedesktop.DBus.Error.NoReply", "no answer");
+    }
+    try testing.expectEqual(.handed_off, try t.result.?);
+    try testing.expect(!refused(error.CallFailed, t.second.conn.errorName()));
 }
 
 test "an app id that isn't one is an instance of its own, nothing asked" {
