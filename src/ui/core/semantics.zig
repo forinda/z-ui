@@ -159,6 +159,9 @@ pub const State = struct {
     /// What it holds isn't valid (aria-invalid): text that isn't a
     /// number in a number field.
     invalid: bool = false,
+    /// Must be filled in before a form is sent (aria-required): a
+    /// field's control marked required (`widgets.beginField`).
+    required: bool = false,
     /// Wholly outside the clip it was described in (a cell scrolled out
     /// of its table): in the tree, but not on screen. Set by the frame.
     clipped: bool = false,
@@ -253,6 +256,7 @@ pub const Description = struct {
     has_popup: bool = false,
     busy: bool = false,
     invalid: bool = false,
+    required: bool = false,
     /// A toggle button that is in (aria-pressed). Other nodes are
     /// pressed while held down too; a toggle button only by this.
     pressed: bool = false,

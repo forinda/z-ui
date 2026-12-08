@@ -69,6 +69,10 @@ pub const Options = struct {
     /// Most groups (layers for opacity and clip paths); past it, opacity
     /// is folded into the shapes' paint and clip paths are dropped.
     max_groups: usize = 256,
+    /// The color `currentColor` starts as, before the document's own
+    /// `color` properties: what a page around it would give (an icon's
+    /// tint).
+    color: Color = .{ .r = 0, .g = 0, .b = 0 },
 };
 
 /// A rectangle in the document's user space.
@@ -107,6 +111,10 @@ pub const Document = struct {
     view_box: Box,
     /// How the viewBox fits a rectangle (preserveAspectRatio).
     fit: Fit,
+    /// Whether a group past the budget or depth was left out: its
+    /// opacity folded into each shape (overlaps show through), its clip
+    /// path dropped.
+    folded: bool = false,
 
     /// Frees the document.
     pub fn deinit(d: *Document) void {
@@ -218,7 +226,7 @@ pub fn parse(gpa: Allocator, bytes: []const u8, opts: Options) Error!Document {
         try css.append(a, '\n');
     };
     w.rules = try sheet(a, css.items);
-    const defaults: Style = .{};
+    const defaults: Style = .{ .color = opts.color };
     try w.element(0, &defaults, .identity, 1, true);
     return .{
         .arena = arena,
@@ -227,6 +235,7 @@ pub fn parse(gpa: Allocator, bytes: []const u8, opts: Options) Error!Document {
         .height = height,
         .view_box = vb,
         .fit = if (root.attr("preserveAspectRatio")) |s| fitOf(s) else .{},
+        .folded = w.folded,
     };
 }
 
@@ -428,6 +437,8 @@ const Walker = struct {
     /// Groups open now, and made in all.
     groups: usize = 0,
     groups_made: usize = 0,
+    /// A group wanted but not made (`Document.folded`).
+    folded: bool = false,
     /// Gradient elements' stops, read once each.
     stops: std.AutoHashMapUnmanaged(u32, []const path.Stop) = .empty,
     /// The elements `use` is drawing, innermost last.
@@ -666,7 +677,10 @@ const Walker = struct {
             try w.items.append(w.a, .{ .group = .{ .box = undefined, .clip = clip, .opacity = unit(own.opacity) } });
             w.groups += 1;
             w.groups_made += 1;
-        } else inner *= own.opacity;
+        } else {
+            inner *= own.opacity;
+            if (wanted) w.folded = true;
+        }
         switch (kind) {
             .svg, .g, .a => for (n.kids) |k| try w.element(k, &st, t, inner, false),
             .@"switch" => for (n.kids) |k| {
@@ -1503,9 +1517,9 @@ fn transformOf(s: []const u8) Transform {
         else if (std.mem.eql(u8, name, "scale") and (n == 1 or n == 2))
             .scaling(v[0], if (n == 2) v[1] else v[0])
         else if (std.mem.eql(u8, name, "rotate") and n == 1)
-            .rotation(v[0] * rad)
+            rotationDeg(v[0])
         else if (std.mem.eql(u8, name, "rotate") and n == 3)
-            Transform.translation(-v[1], -v[2]).then(.rotation(v[0] * rad)).then(.translation(v[1], v[2]))
+            Transform.translation(-v[1], -v[2]).then(rotationDeg(v[0])).then(.translation(v[1], v[2]))
         else if (std.mem.eql(u8, name, "skewX") and n == 1)
             .{ .c = @tan(v[0] * rad) }
         else if (std.mem.eql(u8, name, "skewY") and n == 1)
@@ -1514,6 +1528,26 @@ fn transformOf(s: []const u8) Transform {
             return .identity;
         t = m.then(t);
     }
+}
+
+/// A rotation by `deg` degrees; quarter turns exact (cos 90° in floats
+/// is -4.4e-8, not 0: a generated icon would carry it).
+fn rotationDeg(deg: f32) Transform {
+    if (@abs(deg) < 1e9 and @mod(deg, 90) == 0) {
+        const q: i64 = @mod(@as(i64, @intFromFloat(deg / 90)), 4);
+        const cos: f32 = switch (q) {
+            0 => 1,
+            2 => -1,
+            else => 0,
+        };
+        const sin: f32 = switch (q) {
+            1 => 1,
+            3 => -1,
+            else => 0,
+        };
+        return .{ .a = cos, .b = sin, .c = -sin, .d = cos };
+    }
+    return .rotation(deg * (std.math.pi / 180.0));
 }
 
 /// Path data (`d`) into `b`. A mistake ends the path there, keeping
@@ -1748,6 +1782,17 @@ test "colors: hex, rgb(), named, transparent, none, currentColor" {
     try testing.expectEqual(null, paintOf("notacolor"));
 }
 
+test "quarter turns are exact" {
+    try std.testing.expectEqual(Transform{ .a = 0, .b = 1, .c = -1, .d = 0 }, transformOf("rotate(90)"));
+    try std.testing.expectEqual(Transform{ .a = -1, .b = 0, .c = 0, .d = -1 }, transformOf("rotate(-180)"));
+    try std.testing.expectEqual(Transform{ .a = 0, .b = -1, .c = 1, .d = 0, .e = 0, .f = 24 }, transformOf("rotate(270 12 12)"));
+}
+
+test "a huge finite angle turns into finite coefficients" {
+    const t = transformOf("rotate(2e38)");
+    try testing.expect(std.math.isFinite(t.a) and std.math.isFinite(t.b) and std.math.isFinite(t.c) and std.math.isFinite(t.d));
+}
+
 test "transforms: each kind, in order" {
     const t = transformOf("translate(10 20) scale(2) rotate(90, 1, 1) skewX(0) matrix(1 0 0 1 3 4)");
     // (0, 0): +(3, 4), turned 90° about (1, 1) → (-2, 3), ×2, +(10, 20).
@@ -1916,6 +1961,13 @@ test "a group's layer covers only what it draws" {
     // The rects span 10–35 × 20–25, times 2, a pixel or two of margin.
     try testing.expect(g.rect.x >= 15 and g.rect.x <= 20 and g.rect.x + g.rect.w >= 70 and g.rect.x + g.rect.w <= 75);
     try testing.expect(g.rect.y >= 35 and g.rect.y <= 40 and g.rect.y + g.rect.h >= 50 and g.rect.y + g.rect.h <= 55);
+}
+
+test "currentColor starts as the color the caller gives, until the document sets its own" {
+    var doc = try parse(testing.allocator, "<svg viewBox='0 0 2 1'><rect width='1' height='1' fill='currentColor'/><rect x='1' width='1' height='1' fill='currentColor' color='#00f'/></svg>", .{ .color = .hex(0xff0000) });
+    defer doc.deinit();
+    try testing.expectEqual(Color.hex(0xff0000), doc.items[0].shape.paint.solid);
+    try testing.expectEqual(Color.hex(0x0000ff), doc.items[1].shape.paint.solid);
 }
 
 test "opacity on a shape painted once is folded into its paint, not a group" {

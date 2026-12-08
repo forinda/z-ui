@@ -29,8 +29,29 @@ mkdir -p src
 git -C "$root" show "$rev:examples/hello.zig" >src/main.zig
 zig build
 # zui's notices (the named path "licenses"), installed as the guide says.
-for f in unicode.txt x11-keysyms.txt Inter-OFL.txt JetBrainsMono-OFL.txt; do
+# Each as far as the commit has it: an older one is checked as it was.
+for f in unicode.txt x11-keysyms.txt lucide.txt Inter-OFL.txt JetBrainsMono-OFL.txt; do
+    git -C "$root" ls-tree -r --name-only "$rev" licenses src/ui/font/bundled | grep -q "/$f\$" || continue
     test -s "zig-out/share/licenses/hello/$f" || { echo "missing: share/licenses/hello/$f" >&2; exit 1; }
 done
 zig build test --summary all
+# The app's own icons (build.zig's `iconSet`), from a folder of SVGs;
+# a commit from before them has no `icons` step.
+if ! grep -q 'b.step("icons"' build.zig; then
+    echo "package ok"
+    exit 0
+fi
+mkdir icons
+echo '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2l3 7h7l-6 4 2 8-6-5-6 5 2-8-6-4h7z" fill="none" stroke="currentColor"/></svg>' >icons/star.svg
+cat >icons_test.zig <<'ZIG'
+const std = @import("std");
+const zui = @import("zui");
+test "the app's own icon and a bundled one" {
+    const star: zui.Icon = @import("icons").star;
+    try std.testing.expectEqual(24, star.width);
+    try std.testing.expectEqual(1, star.shapes.len);
+    try std.testing.expect(zui.icons.lucide.house.shapes.len > 0);
+}
+ZIG
+zig build icons --summary all
 echo "package ok"

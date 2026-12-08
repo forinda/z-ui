@@ -14,6 +14,47 @@ const DrawList = @import("../render/DrawList.zig");
 
 const testing = std.testing;
 
+/// `testing.allocator` that never grows a block in place, for
+/// `checkAllAllocationFailures` over whole frames. Whether a big block
+/// grows in place depends on what lies after it in memory (macOS's
+/// 16 KiB pages differ from Linux's), and a growth that fails falls back
+/// to an allocation, so the count `checkAllAllocationFailures` relies on
+/// would change from run to run (`NondeterministicMemoryUsage`).
+/// Refusing every growth makes it the same on every system.
+pub const no_growth: std.mem.Allocator = .{ .ptr = undefined, .vtable = &.{
+    .alloc = struct {
+        fn f(_: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            return testing.allocator.rawAlloc(len, a, ra);
+        }
+    }.f,
+    .resize = struct {
+        fn f(_: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
+            return len <= m.len and testing.allocator.rawResize(m, a, len, ra);
+        }
+    }.f,
+    .remap = struct {
+        fn f(_: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+            return if (len <= m.len) testing.allocator.rawRemap(m, a, len, ra) else null;
+        }
+    }.f,
+    .free = struct {
+        fn f(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+            testing.allocator.rawFree(m, a, ra);
+        }
+    }.f,
+} };
+
+test "no_growth refuses to grow a block in place and still shrinks, frees and leaks nothing" {
+    const b = try no_growth.alloc(u8, 64 << 10);
+    try testing.expect(!no_growth.resize(b, 128 << 10));
+    try testing.expect(no_growth.remap(b, 128 << 10) == null);
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(no_growth);
+    try list.appendNTimes(no_growth, 1, 100_000);
+    try testing.expectEqual(100_000, list.items.len);
+    no_growth.free(b);
+}
+
 pub const TestUi = struct {
     ui: Ui,
     sans: Font,

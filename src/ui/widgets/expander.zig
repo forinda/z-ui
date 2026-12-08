@@ -82,18 +82,48 @@ pub fn beginExpander(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
 /// Ends what `beginExpander` started (whether or not it's open).
 pub fn endExpander(f: *Ui.Frame, e: Expander) error{OutOfMemory}!void {
     if (e.content == null) return;
-    if (e.hidden) |h| {
-        try f.add(.pop_clip);
-        // Nor does Tab land on a control wholly in it; one shown again
-        // is a stop again next frame.
-        if (f.input) |in| for (in.next.items[@min(e.regions_from, in.next.items.len)..]) |*r| {
-            if (r.rect.y >= h.y) r.tab_stop = false;
-        };
-        // Built after the content, so over it: what isn't shown yet
-        // takes nothing (input isn't clipped with drawing).
-        _ = try f.interact(.of(e.id, @src(), 0), h, .{ .block = true });
-    }
+    try endReveal(f, .{ .id = e.id, .hidden = e.hidden, .regions_from = e.regions_from });
     f.endNode();
+}
+
+/// Content being revealed (`beginReveal`); give it to `endReveal`.
+pub const Reveal = struct {
+    /// Whose reveal: its blocking region's id derives from it.
+    id: Id,
+    /// The part not shown yet (pixels); null once all shows.
+    hidden: ?Rect = null,
+    /// Where the content's input regions start among those registered.
+    regions_from: usize = 0,
+};
+
+/// Starts revealing `content` (pixels, at its full height) down to its
+/// fraction `t` (0..1, the caller's `glide`): clips to the part shown.
+/// What's built until `endReveal` is the content. `id` is the owner's
+/// (an expander's header, an expander row). Returns the height shown.
+pub fn beginReveal(f: *Ui.Frame, id: Id, content: Rect, t: f32) error{OutOfMemory}!struct { Reveal, f32 } {
+    const shown = @round(content.h * t);
+    var r: Reveal = .{ .id = id };
+    if (f.input) |in| r.regions_from = in.next.items.len;
+    if (shown < content.h) {
+        try f.add(.{ .push_clip = .{ .x = content.x, .y = content.y, .w = content.w, .h = shown } });
+        r.hidden = .{ .x = content.x, .y = content.y + shown, .w = content.w, .h = content.h - shown };
+    }
+    return .{ r, shown };
+}
+
+/// Ends what `beginReveal` started: the part not shown yet takes no
+/// input, nor Tab.
+pub fn endReveal(f: *Ui.Frame, r: Reveal) error{OutOfMemory}!void {
+    const h = r.hidden orelse return;
+    try f.add(.pop_clip);
+    // Nor does Tab land on a control wholly in it; one shown again
+    // is a stop again next frame.
+    if (f.input) |in| for (in.next.items[@min(r.regions_from, in.next.items.len)..]) |*reg| {
+        if (reg.rect.y >= h.y) reg.tab_stop = false;
+    };
+    // Built after the content, so over it: what isn't shown yet
+    // takes nothing (input isn't clipped with drawing).
+    _ = try f.interact(.of(r.id, @src(), 0), h, .{ .block = true });
 }
 
 /// The header, and the content's node and clip when open. `toggles`:
@@ -135,16 +165,12 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, title: []const u8, open: *bool, conte
     if (!open.*) return e;
     const full = @max(0, @round(content_height * f.scale)); // NaN is 0
     const content: Rect = .{ .x = rect.x, .y = rect.y + rect.h, .w = rect.w, .h = full };
-    const shown = @round(full * t);
+    try f.beginNode(.{ .id = region, .role = .group, .label = title, .bounds = content, .labelled_by = id });
+    const r, const shown = try beginReveal(f, id, content, t);
     e.content = content;
     e.height = rect.h + shown;
-    if (f.input) |in| e.regions_from = in.next.items.len;
-    try f.beginNode(.{ .id = region, .role = .group, .label = title, .bounds = content, .labelled_by = id });
-    if (shown < full) {
-        const visible: Rect = .{ .x = content.x, .y = content.y, .w = content.w, .h = shown };
-        try f.add(.{ .push_clip = visible });
-        e.hidden = .{ .x = content.x, .y = content.y + shown, .w = content.w, .h = full - shown };
-    }
+    e.hidden = r.hidden;
+    e.regions_from = r.regions_from;
     return e;
 }
 
@@ -563,7 +589,7 @@ test "#423: sections past the open slice stay closed; an empty accordion is no h
 }
 
 test "#423: out of memory building an accordion as it reveals comes back as an error, leaking nothing" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
         fn run(gpa: std.mem.Allocator) !void {
             var ui = Ui.init(gpa);
             defer ui.deinit();

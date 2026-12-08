@@ -34,11 +34,14 @@ pub const Side = enum { below, above, right, left };
 /// A `w` × `h` rect on `side` of `anchor`, `gap` away, aligned with the
 /// anchor's start (left, or top for `right`/`left`). When it doesn't fit
 /// in `bounds` there and the opposite side has more room, it goes there;
-/// then it slides along, and shrinks, to stay inside `bounds`.
+/// fitting on neither, it shrinks to the room on the side it goes, so it
+/// never covers its anchor (a menu taller than that scrolls, as GTK's
+/// popovers do); then it slides along, and shrinks, to stay inside
+/// `bounds`.
 pub fn place(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32) Rect {
     const g = if (std.math.isFinite(gap)) gap else 0;
-    const width = within(w, 0, bounds.w);
-    const height = within(h, 0, bounds.h);
+    var width = within(w, 0, bounds.w);
+    var height = within(h, 0, bounds.h);
     const right = bounds.x + bounds.w;
     const bottom = bounds.y + bounds.h;
     var out: Rect = .{ .x = anchor.x, .y = anchor.y, .w = width, .h = height };
@@ -48,6 +51,8 @@ pub fn place(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32) R
             const room_above = anchor.y - g - bounds.y;
             const fits = if (side == .below) room_below >= height else room_above >= height;
             const below = if (fits) side == .below else if (side == .below) !(room_above > room_below) else room_below > room_above;
+            const room = if (below) room_below else room_above;
+            if (room > 0) height = @min(height, room);
             out.y = if (below) anchor.y + anchor.h + g else anchor.y - g - height;
         },
         .right, .left => {
@@ -55,9 +60,13 @@ pub fn place(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32) R
             const room_left = anchor.x - g - bounds.x;
             const fits = if (side == .right) room_right >= width else room_left >= width;
             const to_right = if (fits) side == .right else if (side == .right) !(room_left > room_right) else room_right > room_left;
+            const room = if (to_right) room_right else room_left;
+            if (room > 0) width = @min(width, room);
             out.x = if (to_right) anchor.x + anchor.w + g else anchor.x - g - width;
         },
     }
+    out.w = width;
+    out.h = height;
     out.x = within(out.x, bounds.x, right - width);
     out.y = within(out.y, bounds.y, bottom - height);
     return out;
@@ -173,6 +182,7 @@ fn contains(area: Rect, x: f32, y: f32) bool {
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
+const Theme = @import("../core/theme.zig").Theme;
 
 const window: Rect = .{ .x = 0, .y = 0, .w = 200, .h = 100 };
 
@@ -194,9 +204,12 @@ test "place: flips to the other side when it doesn't fit and that side has more 
     // Near the right edge: to the left.
     try testing.expectEqual(r(110, 10, 50, 20), place(r(160, 10, 30, 10), 50, 20, window, .right, 0));
     // Neither side fits: the roomier one (the one asked, on a tie),
-    // pushed inside the bounds.
-    try testing.expectEqual(r(20, 10, 50, 90), place(r(20, 45, 30, 10), 50, 90, window, .below, 0));
-    try testing.expectEqual(r(20, 0, 50, 90), place(r(20, 60, 30, 10), 50, 90, window, .below, 0));
+    // shrunk to its room (#432: never over the anchor).
+    try testing.expectEqual(r(20, 55, 50, 45), place(r(20, 45, 30, 10), 50, 90, window, .below, 0));
+    try testing.expectEqual(r(20, 0, 50, 60), place(r(20, 60, 30, 10), 50, 90, window, .below, 0));
+    try testing.expectEqual(r(180, 10, 20, 40), place(r(20, 10, 160, 10), 50, 40, window, .right, 0));
+    // No room either side (an anchor filling the window): inside it.
+    try testing.expectEqual(r(0, 0, 50, 100), place(window, 50, 300, window, .below, 0));
 }
 
 test "place: slides along to stay inside, shrinks to fit, and survives NaN" {
@@ -273,7 +286,7 @@ test "#413: a popup fades in over GNOME's 200 ms, taking clicks all the while; t
 }
 
 test "#413: out of memory building or drawing a popup as it fades in comes back as an error, leaking nothing" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
         fn run(gpa: std.mem.Allocator) !void {
             var ui = Ui.init(gpa);
             defer ui.deinit();
@@ -400,4 +413,23 @@ test "Escape closes the innermost popup only" {
     t_ui.key(&n.t.ui, .escape);
     try n.frame();
     try testing.expect(!n.open);
+}
+
+test "#416: a popup opened inside a scoped theme draws with it, in its own layer, as CSS and GTK cascade" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true; // no fade: the popup's commands as they are
+    var open = true;
+    var f = try t.frame(200, 100, 1);
+    try f.pushTheme(.light);
+    if (try beginPopup(&f, @src(), &open, r(10, 10, 30, 10), 80, 40, .{})) |_| try endPopup(&f);
+    f.popTheme();
+    try f.end();
+    // In the popup layer, put over the base by `end`: light's surface.
+    var surface = false;
+    for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, Theme.light.colors.surface)) {
+        surface = true;
+    };
+    try testing.expect(surface);
 }

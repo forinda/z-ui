@@ -31,6 +31,9 @@ pub const Kind = enum {
 
 /// How a button is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
     kind: Kind = .normal,
@@ -40,16 +43,21 @@ pub const Options = struct {
 
 /// A button with `text` centered in `rect` (pixels). True when pressed.
 pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
     try label.draw(f, rect, text, .{ .@"align" = .center, .color = fg });
     return pressed;
 }
 
-/// A button showing the glyph `cp`; `text` says what it does (for the
+/// A button showing `what`, a vector icon (`zui.icons.Icon`) or a code
+/// point, as `icon` takes them; `text` says what it does (for the
 /// semantic tree, as a tooltip would).
-pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, cp: u21, text: []const u8, opts: Options) error{OutOfMemory}!bool {
+pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, what: anytype, text: []const u8, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
-    try icon.icon(f, rect, cp, .{ .size = f.theme.text.title, .color = fg });
+    try icon.icon(f, rect, what, .{ .size = f.theme.text.title, .color = fg });
     return pressed;
 }
 
@@ -254,6 +262,17 @@ test "an icon button draws its glyph and is described by its label" {
     try testing.expectEqual(t.sans.glyphIndex('+'), t_ui.first(&f, .glyph).?.glyph);
     try testing.expectEqualStrings("Add", f.semantics.nodes.items[0].label);
     try testing.expectEqual(.button, f.semantics.nodes.items[0].role);
+}
+
+test "an icon button draws a vector icon in its text color" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try iconButton(&f, @src(), .{ .x = 0, .y = 0, .w = 30, .h = 30 }, @import("../icons/icons.zig").lucide.plus, "Add", .{ .kind = .primary });
+    try testing.expectEqual(f.theme.colors.on_accent, t_ui.first(&f, .path).?.paint.solid);
+    try testing.expectEqual(0, t_ui.glyphs(&f));
+    try testing.expectEqualStrings("Add", f.semantics.nodes.items[0].label);
 }
 
 test "a button's content: its label and padding wide, a control high" {

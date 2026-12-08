@@ -2,13 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! A tour of zui's widgets in one window: a sidebar of controls
-//! (a toolbar of actions, buttons, a checkbox, a switch, radios, a segmented control, a
+//! A tour of zui's widgets in one window: a sidebar of controls in a
+//! tone of its own (a style) (a toolbar of actions, buttons (one
+//! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
-//! tooltip, tabs, a popup menu, a progress bar and ring, a spinner, a tree, a text area, a
-//! sortable table, an expander and an accordion, and a status bar. Drag the divider, press Tab to walk the focus, switch
+//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans, a gutter (line numbers, a breakpoint, change bars, fold chevrons) and a find bar (Ctrl+F, Ctrl+H), a
+//! sortable table, preference rows (a switch row, a combo row, an expander row), an about dialog, an info bar (change a setting), and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
+//!
+//! Laid out with `zui.layout`, a layout a region: a container widget
+//! (the split, a panel, the dialog, the popup) gives the rect inside it
+//! once it's drawn, so what goes in it is laid out after.
 //!
 //! `zig build widgets` runs it (Linux, Wayland).
 
@@ -46,6 +51,20 @@ const App = struct {
     gpa: std.mem.Allocator = std.heap.page_allocator,
     notes: std.ArrayList(u8) = .empty,
     history: ?zui.widgets.TextHistory = null,
+    /// The Code tab's text, read only.
+    code: std.ArrayList(u8) = .empty,
+    /// The Code tab's breakpoint: a line, toggled by a click in the
+    /// gutter's margin or on it.
+    breakpoint: ?usize = 2,
+    /// A line number clicked: the line to select in the next build.
+    select_line: ?usize = null,
+    /// The Code tab's folded blocks, by header line (a bit each): the
+    /// second function's starts folded.
+    folded: u64 = 1 << 5,
+    /// The Code tab's find bar (Ctrl+F; Ctrl+H with the replace row) and
+    /// the match it's at.
+    find_bar: zui.widgets.Find = .{},
+    match: usize = 0,
     /// The Files tab: which folders are open, which entry of `files` is
     /// selected (an entry, not a row: rows move as folders open and close).
     open: [files.len]bool = .{ true, true, false, false, false, false, false },
@@ -56,20 +75,28 @@ const App = struct {
     selection: zui.widgets.Selection = .{},
     sort: ?zui.widgets.Sort = null,
     order: ?[]usize = null,
-    /// The Settings tab: the expander, and which accordion section is
-    /// open (one at a time).
+    /// The Settings tab: the expander row, and its switch row.
     advanced: bool = false,
     hidden: bool = false,
-    sections: [3]bool = .{ true, false, false },
+    /// A setting changed: the Settings tab's info bar asks to restart.
+    restart: bool = false,
+    /// The Preview's document tabs, in their order: closed by their x,
+    /// a middle click or Ctrl+W, dragged to new places.
+    docs: [6][]const u8 = .{ "README.md", "main.zig", "build.zig", "Ui.zig", "CHANGELOG.md", "LICENSE" },
+    doc_count: usize = 6,
+    doc: usize = 0,
 
     pub fn deinit(app: *App) void {
         app.notes.deinit(app.gpa);
+        app.code.deinit(app.gpa);
+        app.find_bar.deinit(app.gpa);
         if (app.history) |*h| h.deinit();
         if (app.order) |o| app.gpa.free(o);
     }
 
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         const w = zui.widgets;
+        const L = zui.layout;
         f.title = "widgets";
         // The theme is the frame's, for every widget built in it. The
         // switch below changes it after it was used: zui builds a frame
@@ -79,18 +106,26 @@ const App = struct {
         const pad = @round(f.theme.spacing.lg * s);
         const gap = @round(f.theme.spacing.sm * s);
         const h = w.controlHeight(f);
-        const status_h = @round(f.theme.text.small * s * 2);
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
-        // The window less its title bar, when zui draws one.
-        const c = f.content;
+        // The window: a menu bar, the panes, a status bar. The panes may
+        // shrink past what they hold (`min = 0`), so the status bar stays
+        // in the window.
+        var l: L.Layout = .init(f.arena);
+        const window = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow });
+        const bar = try l.node(window, .{ .width = .grow, .height = .fixed(h) });
+        const middle = try l.node(window, .{ .width = .grow, .height = shrinks });
+        const status_bar = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text.small * s * 2)) });
+        // In the window less its title bar, when zui draws one.
+        l.solve(f.content);
+
         // A menu bar along the top: each title opens its menu.
         const view = [_]w.MenuItem{ .{ .label = "Light theme", .checked = app.light }, .{ .label = "Wrap text", .checked = app.wrap } };
         const menus = [_]w.Menu{
             .{ .label = "File", .items = &.{.{ .label = "About…" }} },
             .{ .label = "View", .items = &view },
         };
-        if (try w.menuBar(f, @src(), .{ .x = c.x, .y = c.y, .w = c.w, .h = h }, &menus, .{ .label = "Menu" })) |choice| switch (choice.menu) {
+        if (try w.menuBar(f, @src(), l.rect(bar), &menus, .{ .label = "Menu" })) |choice| switch (choice.menu) {
             0 => app.about_open = true,
             else => if (choice.item == 0) {
                 app.light = !app.light;
@@ -98,27 +133,58 @@ const App = struct {
                 app.wrap = !app.wrap;
             },
         };
-        // A modal dialog: the rest of the window waits until it closes.
-        if (try w.beginDialog(f, @src(), &app.about_open, @round(320 * s), @round(160 * s), .{ .title = "About" })) |in| {
-            try w.label(f, .{ .x = in.x, .y = in.y, .w = in.w, .h = @max(0, in.h - h - gap) }, "Every widget zui has, in one window.", .{ .wrap = true });
-            if (try w.button(f, @src(), .{ .x = in.x + in.w - @round(80 * s), .y = in.y + in.h - h, .w = @round(80 * s), .h = h }, "Close", .{ .kind = .primary })) app.about_open = false;
-            try w.endDialog(f);
-        }
+        // The about dialog (a modal dialog: the rest of the window waits
+        // until it closes): its pages hold the credits and the licenses,
+        // zui's own notices included. The website is a link the app
+        // opens when it's followed.
+        const about = try w.aboutDialog(f, @src(), &app.about_open, .{
+            .name = "widgets",
+            .icon = zui.icons.lucide.layout_grid,
+            .version = "0.3.0",
+            .developer = "The zui authors",
+            .website = website,
+            .copyright = "© 2026 the zui authors",
+            .license = "MPL-2.0",
+            .license_text = "This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.",
+            .developers = &.{"The zui authors"},
+            .release_notes = "Every widget zui has, in one window: now with preference rows and this dialog.",
+        }, .{});
+        if (about.website) _ = f.openUri(website) catch |e| std.log.info("can't open the link: {t}", .{e});
 
         // Sidebar and main area, with a divider to drag.
-        const panes = try w.split(f, @src(), .{ .x = c.x, .y = c.y + h, .w = c.w, .h = c.h - h - status_h }, .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
+        const panes = try w.split(f, @src(), l.rect(middle), .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
 
-        // The sidebar: one control per row.
+        // The sidebar: a panel, a margin around it.
+        var pl: L.Layout = .init(f.arena);
+        const margin = try pl.node(.none, .{ .width = .grow, .height = .grow, .padding = .all(pad / 2) });
+        const side_panel = try pl.node(margin, .{ .width = .grow, .height = .grow });
+        pl.solve(panes[0]);
         // A panel begun holds the widgets built until it ends: a screen
         // reader finds them in it.
-        const side = try w.beginPanel(f, inset(panes[0], pad / 2), .{ .title = "Controls" });
-        var y = side.y;
-        const row = struct {
-            fn next(r: Rect, at: *f32, height: f32, space: f32) Rect {
-                defer at.* += height + space;
-                return .{ .x = r.x, .y = at.*, .w = r.w, .h = height };
-            }
-        }.next;
+        // In its own tone: a style on the panel holds for every widget
+        // in it (Catppuccin's crust on dark; on light a paler surface).
+        const dark = f.theme.scheme == .dark;
+        const tone: zui.Color = if (dark) .hex(0x11111b) else .hex(0xfafafc);
+        const side = try w.beginPanel(f, pl.rect(side_panel), .{ .title = "Controls", .style = .{ .colors = .{ .surface = tone } } });
+        // In it, one control a row; the two buttons share theirs.
+        var cl: L.Layout = .init(f.arena);
+        const controls = try cl.node(.none, .{ .dir = .column, .width = .grow, .gap = gap });
+        const control: L.Style = .{ .width = .grow, .height = .fixed(h) };
+        const tools = try cl.node(controls, control);
+        const pair = try cl.node(controls, .{ .width = .grow, .gap = gap });
+        const press = try cl.node(pair, control);
+        const clear = try cl.node(pair, control);
+        const wrap_box = try cl.node(controls, control);
+        const light_switch = try cl.node(controls, control);
+        var radios: [3]L.Node = undefined;
+        for (&radios) |*r| r.* = try cl.node(controls, control);
+        const segments = try cl.node(controls, control);
+        const toggles = try cl.node(controls, control);
+        const inbox = try cl.node(controls, control);
+        const volume = try cl.node(controls, control);
+        const meter = try cl.node(controls, .{ .width = .grow, .height = .fixed(@round(6 * s)) });
+        cl.solve(side);
+
         // A toolbar of actions: what doesn't fit goes into its "…" menu
         // (drag the divider). Checkable actions are toggle buttons.
         const acts = [_]zui.Action{
@@ -128,7 +194,7 @@ const App = struct {
             .{ .name = "about", .label = "About…" },
             .{ .name = "reset", .label = "Reset", .enabled = app.clicks > 0 },
         };
-        try w.toolbar(f, @src(), row(side, &y, h, gap), &.{ .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] }, .separator, .{ .action = &acts[3] }, .{ .action = &acts[4] } }, .{ .label = "Tools" });
+        try w.toolbar(f, @src(), cl.rect(tools), &.{ .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] }, .separator, .{ .action = &acts[3] }, .{ .action = &acts[4] } }, .{ .label = "Tools" });
         for (try zui.action.dispatch(f, &acts)) |i| switch (i) {
             0 => app.clicks += 1,
             1 => app.wrap = !app.wrap,
@@ -136,65 +202,98 @@ const App = struct {
             3 => app.about_open = true,
             else => app.clicks = 0,
         };
-        const half = @round((side.w - gap) / 2);
-        const buttons = row(side, &y, h, gap);
-        const press: Rect = .{ .x = buttons.x, .y = buttons.y, .w = half, .h = h };
-        if (try w.button(f, @src(), press, "Press me", .{})) app.clicks += 1;
-        try w.tooltip(f, @src(), press, "Counts the presses", .{});
-        _ = try w.button(f, @src(), .{ .x = buttons.x + half + gap, .y = buttons.y, .w = half, .h = h }, "Disabled", .{ .disabled = true });
-        _ = try w.checkbox(f, @src(), row(side, &y, h, gap), "Wrap text", &app.wrap, .{});
-        _ = try w.toggle(f, @src(), row(side, &y, h, gap), "Light theme", &app.light, .{});
+        if (try w.button(f, @src(), cl.rect(press), "Press me", .{})) app.clicks += 1;
+        try w.tooltip(f, @src(), cl.rect(press), "Counts the presses", .{});
+        // A destructive button: a primary one in red (a style), disabled
+        // while there's nothing to clear.
+        const red: zui.Color = if (dark) .hex(0xf38ba8) else .hex(0xa00c2c);
+        if (try w.button(f, @src(), cl.rect(clear), "Clear", .{
+            .kind = .primary,
+            .disabled = app.clicks == 0,
+            .style = .{ .colors = .{ .accent = red } },
+        })) app.clicks = 0;
+        _ = try w.checkbox(f, @src(), cl.rect(wrap_box), "Wrap text", &app.wrap, .{});
+        _ = try w.toggle(f, @src(), cl.rect(light_switch), "Light theme", &app.light, .{});
         // One Tab stop; the arrows choose.
         try f.beginFocusGroup(f.id(@src(), 0), .{ .role = .radio_group, .label = "Size" });
-        for ([_]Size{ .small, .medium, .large }, [_][]const u8{ "Small", "Medium", "Large" }, 0..) |size, text, i|
-            _ = try w.radio(f, @src(), row(side, &y, h, gap), text, &app.size, size, .{ .key = i });
+        for ([_]Size{ .small, .medium, .large }, [_][]const u8{ "Small", "Medium", "Large" }, radios, 0..) |size, text, r, i|
+            _ = try w.radio(f, @src(), cl.rect(r), text, &app.size, size, .{ .key = i });
         f.endFocusGroup();
         // One of n on one bar: a radio group drawn as segments.
-        _ = try w.segmented(f, @src(), row(side, &y, h, gap), &.{ "Left", "Center", "Right" }, &app.text_align, .{ .label = "Align" });
+        _ = try w.segmented(f, @src(), cl.rect(segments), &.{ "Left", "Center", "Right" }, &app.text_align, .{ .label = "Align" });
         // n of n: a toolbar of toggle buttons, the arrows move, Space toggles.
-        _ = try w.toggleGroup(f, @src(), row(side, &y, h, gap), &.{ "Bold", "Italic", "Underline" }, &app.style, .{ .label = "Text style" });
-        // A badge built straight after its widget is read with it.
-        const inbox = row(side, &y, h, gap);
-        _ = try w.toggleButton(f, @src(), inbox, "Inbox", &app.inbox, .{});
-        if (app.clicks > 0) _ = try w.badge(f, .{ .x = inbox.x, .y = inbox.y, .w = inbox.w - pad, .h = h }, .{ .count = app.clicks }, .{ .label = "presses", .on_accent = app.inbox });
-        _ = try w.slider(f, @src(), row(side, &y, h, gap), "Volume", &app.volume, 0, 100, .{ .step = 1 });
-        try w.progress(f, row(side, &y, @round(6 * s), gap), app.volume / 100, .{ .label = "Volume" });
+        _ = try w.toggleGroup(f, @src(), cl.rect(toggles), &.{ "Bold", "Italic", "Underline" }, &app.style, .{ .label = "Text style" });
+        // A badge built straight after its widget is read with it. It
+        // sits over the button's end, a padding in: placed by hand.
+        const r = cl.rect(inbox);
+        _ = try w.toggleButton(f, @src(), r, "Inbox", &app.inbox, .{});
+        if (app.clicks > 0) _ = try w.badge(f, .{ .x = r.x, .y = r.y, .w = r.w - pad, .h = r.h }, .{ .count = app.clicks }, .{ .label = "presses", .on_accent = app.inbox });
+        _ = try w.slider(f, @src(), cl.rect(volume), "Volume", &app.volume, 0, 100, .{ .step = 1 });
+        try w.progress(f, cl.rect(meter), app.volume / 100, .{ .label = "Volume" });
         w.endPanel(f);
 
-        // The main area: tabs over a panel, a menu button opening a popup.
-        const main_area = inset(panes[1], pad / 2);
-        const strip: Rect = .{ .x = main_area.x, .y = main_area.y, .w = main_area.w, .h = h };
+        // The main area: tabs over a panel, a margin around both.
+        var ml: L.Layout = .init(f.arena);
+        const main_area = try ml.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .padding = .all(pad / 2), .gap = gap });
+        const strip = try ml.node(main_area, .{ .width = .grow, .height = .fixed(h) });
+        const view_panel = try ml.node(main_area, .{ .width = .grow, .height = shrinks });
+        ml.solve(panes[1]);
         // The tab shown controls the panel below: a tab panel, by its id.
         const shown_id = f.id(@src(), 0);
-        _ = try w.tabs(f, @src(), strip, &.{ "Preview", "About", "Files", "Notes", "Table", "Settings" }, &app.tab, .{ .label = "Views", .panel = shown_id });
-        const body = try w.beginPanel(f, .{ .x = main_area.x, .y = strip.y + h + gap, .w = main_area.w, .h = @max(0, main_area.h - h - gap) }, .{ .id = shown_id, .role = .tab_panel });
+        _ = try w.tabs(f, @src(), ml.rect(strip), &.{ "Preview", "About", "Files", "Notes", "Table", "Settings", "Code" }, &app.tab, .{ .label = "Views", .panel = shown_id });
+        const body = try w.beginPanel(f, ml.rect(view_panel), .{ .id = shown_id, .role = .tab_panel });
         const status = switch (app.tab) {
             2 => try tree(app, f, body),
             4 => try table(app, f, body),
             3 => try notes(app, f, body),
             5 => try settings(app, f, body),
+            6 => try code(app, f, body),
             else => try preview(app, f, body, shown_id),
         };
         w.endPanel(f);
-        try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", status }, &.{if (app.light) "Light" else "Dark"});
+        try w.statusBar(f, l.rect(status_bar), &.{ "zui widgets", status }, &.{if (app.light) "Light" else "Dark"});
     }
 };
 
-/// The Settings tab: an expander, then an accordion of three sections,
-/// one open at a time. Returns what the status bar says.
+/// A size that grows into the room there is and may shrink past what
+/// its node holds (an explicit min: 0), so its siblings keep theirs.
+const shrinks: zui.layout.Size = .{ .kind = .grow, .min = 0 };
+
+const restart_message = "Settings changed. Restart to use them?";
+
+/// zui's docs: the about dialog's website.
+const website = "https://forinda.github.io/z-ui-website/";
+
+/// The Settings tab: an info bar when a setting changed, then preference
+/// groups (libadwaita's rows): a switch row, a combo row, an expander
+/// row with a row under it, and rows leading elsewhere. Returns what the
+/// status bar says.
 fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     const w = zui.widgets;
-    const h = w.controlHeight(f);
-    const gap = @round(f.theme.spacing.md * f.scale);
-    const muted: w.LabelOptions = .{ .color = f.theme.colors.text_muted, .wrap = true };
-    const e = try w.beginExpander(f, @src(), .{ .x = body.x, .y = body.y, .w = body.w, .h = h }, "Advanced", &app.advanced, .{ .content_height = 2 * 24 });
-    if (e.content) |r| _ = try w.checkbox(f, @src(), .{ .x = r.x + 24 * f.scale, .y = r.y, .w = r.w - 24 * f.scale, .h = 24 * f.scale }, "Show hidden files", &app.hidden, .{});
-    try w.endExpander(f, e);
-    var a = try w.beginAccordion(f, @src(), .{ .x = body.x, .y = body.y + e.height + gap, .w = body.w, .h = 0 }, &app.sections, .{ .single = true });
-    const texts = [_][]const u8{ "Every widget is a function.", "Text is shaped by zui's own font engine.", "Down and Up move between these headers." };
-    for ([_][]const u8{ "General", "Fonts", "Keys" }, texts) |title, text|
-        if (try a.section(title, 32)) |r| try w.label(f, .{ .x = r.x + 24 * f.scale, .y = r.y, .w = @max(0, r.w - 24 * f.scale), .h = r.h }, text, muted);
-    _ = try a.end();
+    const gap = @round(f.theme.spacing.xl * f.scale);
+    // Placed by hand, one under the other: an expander row's height
+    // moves while it opens, and a group's height is known once it's
+    // built (`end`), after a layout would have placed what's below it.
+    // An info bar over the rest while a setting waits for a restart:
+    // it slides in and out, and what's below moves with it.
+    const acts = [_]zui.Action{ .{ .name = "restart", .label = "Restart" }, .{ .name = "later", .label = "Later" } };
+    const bar = try w.infoBar(f, @src(), body, restart_message, &app.restart, .{ .severity = .question, .actions = &acts, .closable = false });
+    if (bar.pressed.len > 0) app.restart = false; // either answer: gone
+    var y = body.y + if (bar.height > 0) bar.height + gap else 0;
+    // The whole switch row is the switch; a click on a combo row opens
+    // its choices; the expander row's sub-row is built only while open.
+    var g = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "Appearance", "How this window looks", .{});
+    _ = try g.switchRow(@src(), "Light theme", &app.light, .{ .subtitle = "Dark when off" });
+    var size: usize = @backingInt(app.size);
+    if (try g.comboRow(@src(), "Text size", &.{ "Small", "Medium", "Large" }, &size, .{})) app.size = @fromBackingInt(@intCast(size));
+    if (try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{ .subtitle = "Rarely changed" })) {
+        if (try g.switchRow(@src(), "Show hidden files", &app.hidden, .{})) app.restart = true;
+    }
+    try g.endExpanderRow();
+    y += try g.end() + gap;
+    var about = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "", "", .{});
+    if (try about.actionRow(@src(), "About this example", .{ .icon = zui.icons.lucide.info, .end_icon = zui.icons.lucide.chevron_right })) app.about_open = true;
+    _ = try about.end();
     return if (app.advanced) "Advanced shown" else "Advanced hidden";
 }
 
@@ -206,27 +305,241 @@ fn notes(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     return std.fmt.allocPrint(f.arena, "{d} bytes", .{app.notes.items.len});
 }
 
+const code_text =
+    \\fn area(w: f32, h: f32) f32 {
+    \\    // width times height
+    \\    return w * h;
+    \\}
+    \\
+    \\fn perimeter(w: f32, h: f32) f32 {
+    \\    return 2 * (w + h);
+    \\}
+    \\
+    \\const total = area(3, 4) + undefined_name;
+;
+
+/// The Code tab: a read-only text area drawing spans an app gives each
+/// frame: colors from the theme's syntax styles, a diagnostic's wavy
+/// underline, and a find bar's matches (Ctrl+F; Ctrl+H to replace).
+/// Returns what the status bar says.
+fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
+    const w = zui.widgets;
+    if (app.code.items.len == 0) try app.code.appendSlice(app.gpa, code_text);
+    // A find bar over the text: the search is the app's, a plain
+    // substring here (case and whole word honoured).
+    const fb = &app.find_bar;
+    var hits = try findAll(f.arena, app.code.items, fb.query.items, fb);
+    const problem = if (fb.regex) "Regex isn't supported in this example" else "";
+    app.match = @min(app.match, hits.len -| 1);
+    const count: w.FindCount = .{ .current = if (hits.len > 0) app.match else null, .total = hits.len };
+    const bar = try w.findBar(f, @src(), body, app.gpa, fb, .{ .count = count, .problem = problem });
+    // What the bar asked, in order: search again, step, replace.
+    var go = false;
+    for (bar.changes) |c| switch (c) {
+        .query, .options => {
+            hits = try findAll(f.arena, app.code.items, fb.query.items, fb);
+            app.match = 0;
+            go = true;
+        },
+        .next, .previous => if (hits.len > 0) {
+            app.match = if (c == .next) (app.match + 1) % hits.len else (app.match + hits.len - 1) % hits.len;
+            go = true;
+        },
+        // The texts the replace was asked with: its matches are those of
+        // its query (the field may have changed since, later in the
+        // frame; that change comes as its own `.query`).
+        .replace => |t| {
+            hits = try findAll(f.arena, app.code.items, t.query, fb);
+            if (app.match < hits.len) {
+                const hit = hits[app.match];
+                try app.code.replaceRange(app.gpa, hit.at, hit.len, t.replacement);
+                hits = try findAll(f.arena, app.code.items, t.query, fb);
+                go = true;
+            }
+        },
+        .replace_all => |t| {
+            hits = try findAll(f.arena, app.code.items, t.query, fb);
+            var k = hits.len;
+            while (k > 0) {
+                k -= 1;
+                try app.code.replaceRange(app.gpa, hits[k].at, hits[k].len, t.replacement);
+            }
+            hits = &.{};
+        },
+        .closed => {},
+    };
+    // What shows is the matches of the query as it is now.
+    hits = try findAll(f.arena, app.code.items, fb.query.items, fb);
+    // F3 and Ctrl+G outside the bar step too (in it, the bar takes them);
+    // Ctrl+F opens it, Ctrl+H with the replace row. Keys read straight
+    // from the frame: the toolbar's `action.dispatch` already ran.
+    for (f.events) |e| if (e == .key and e.key.pressed) {
+        const m = e.key.mods;
+        switch (e.key.key) {
+            .f => if (m.ctrl and !m.shift and !m.alt) fb.show(false),
+            .h => if (m.ctrl and !m.shift and !m.alt) fb.show(true),
+            .f3, .g => if (fb.revealed and !bar.focused and hits.len > 0 and (e.key.key == .f3) != m.ctrl) {
+                app.match = if (m.shift) (app.match + hits.len - 1) % hits.len else (app.match + 1) % hits.len;
+                go = true;
+            },
+            else => {},
+        }
+    };
+    app.match = @min(app.match, hits.len -| 1);
+
+    const syn = f.theme.syntax;
+    const text = app.code.items;
+    var spans: std.ArrayList(w.TextAreaSpan) = .empty;
+    for ([_]struct { []const u8, zui.Theme.Syntax }{
+        .{ "fn", .keyword },     .{ "area", .function }, .{ "f32", .type }, .{ "// width times height", .comment },
+        .{ "return", .keyword }, .{ "const", .keyword }, .{ "3", .number }, .{ "4", .number },
+    }) |tok| if (std.mem.indexOf(u8, text, tok[0])) |at| {
+        const style = syn.get(tok[1]);
+        try spans.append(f.arena, .{ .start = at, .end = at + tok[0].len, .color = style.color, .bold = style.bold, .italic = style.italic });
+    };
+    if (std.mem.indexOf(u8, text, "undefined_name")) |at| {
+        try spans.append(f.arena, .{ .start = at, .end = at + "undefined_name".len, .underline = .{ .kind = .wavy, .color = f.theme.colors.invalid } });
+    }
+    // Matches behind the text (after the colors: their backgrounds
+    // win), the current one stronger.
+    for (hits, 0..) |hit, k| {
+        try spans.append(f.arena, .{ .start = hit.at, .end = hit.at + hit.len, .background = f.theme.colors.accent.fade(if (k == app.match) 0.6 else 0.25) });
+    }
+    // A gutter left of the text: numbers (a click selects the line), a
+    // breakpoint (a click in the margin sets or clears it) and change
+    // bars. The text area says which lines it shows; the gutter follows.
+    const lines = std.mem.count(u8, text, "\n") + 1;
+    var markers: std.ArrayList(w.GutterMarker) = .empty;
+    try markers.appendSlice(f.arena, &.{
+        .{ .line = 1, .mark = .{ .bar = .changed } },
+        .{ .line = 5, .mark = .{ .bar = .added }, .color = .hex(0x40a02b) },
+    });
+    if (app.breakpoint) |bp| {
+        try markers.append(f.arena, .{ .line = bp, .mark = .{ .icon = zui.icons.lucide.circle }, .color = f.theme.colors.invalid, .label = try std.fmt.allocPrint(f.arena, "Breakpoint on line {d}", .{bp + 1}) });
+    }
+    // Blocks fold: a chevron on each header, the folded ones' lines
+    // hidden. Which are folded is the app's; the area asks to open one
+    // (a click on its placeholder, a match inside), the keys to toggle.
+    const blocks = try blocksOf(f.arena, text);
+    const first_fold = markers.items.len;
+    var folds: std.ArrayList(w.TextAreaFold) = .empty;
+    for (blocks) |b| {
+        const folded = app.folded & bit(b.line) != 0;
+        if (folded) try folds.append(f.arena, b);
+        const verb = if (folded) "Unfold" else "Fold";
+        const name = if (b.end == b.line + 1)
+            try std.fmt.allocPrint(f.arena, "{s} line {d}", .{ verb, b.end + 1 })
+        else
+            try std.fmt.allocPrint(f.arena, "{s} lines {d} to {d}", .{ verb, b.line + 2, b.end + 1 });
+        try markers.append(f.arena, .{ .line = b.line, .mark = .{ .fold = folded }, .label = name });
+    }
+    const gopts: w.GutterOptions = .{ .label = "Breakpoints and folds", .markers = markers.items, .folds = true };
+    const gw = w.gutterWidth(f, lines, gopts);
+    // The current match selected (and scrolled to) when the bar moved;
+    // a line number clicked selects its line.
+    var select: ?w.TextAreaSelection = if (app.select_line) |line| lineRange(text, line) else null;
+    if (go and hits.len > 0) select = .{ .anchor = hits[app.match].at, .caret = hits[app.match].at + hits[app.match].len };
+    app.select_line = null;
+    // Below the bar: it slides in, and the text with it.
+    const top = if (bar.height > 0) bar.height + @round(f.theme.spacing.sm * f.scale) else 0;
+    const rest: Rect = .{ .x = body.x, .y = body.y + top, .w = body.w, .h = @max(0, body.h - top) };
+    const area = try w.textArea(f, @src(), .{ .x = rest.x + gw, .y = rest.y, .w = rest.w - gw, .h = rest.h }, app.gpa, &app.code, .{ .label = "Code", .read_only = true, .spans = spans.items, .select = select, .folds = folds.items });
+    for (area.unfold) |k| app.folded &= ~bit(folds.items[k].line);
+    for (area.fold_toggles) |t| {
+        // The innermost block holding the caret's line (a header holds
+        // its own line).
+        var at: ?w.TextAreaFold = null;
+        for (blocks) |b| if (b.line <= t.line and t.line <= b.end) {
+            at = b;
+        };
+        if (at) |b| {
+            if (t.fold) app.folded |= bit(b.line) else app.folded &= ~bit(b.line);
+        }
+    }
+    const g = try w.gutter(f, @src(), .{ .x = rest.x, .y = rest.y, .w = gw, .h = rest.h }, area.visible, gopts);
+    for (g.clicks) |c| switch (c.on) {
+        .number => {
+            app.select_line = c.line;
+            f.focus(area.id);
+        },
+        .marker => |k| if (k >= first_fold) {
+            app.folded ^= bit(c.line);
+        } else {
+            app.breakpoint = if (app.breakpoint == c.line) null else c.line;
+        },
+        .margin => app.breakpoint = if (app.breakpoint == c.line) null else c.line,
+    };
+    if (fb.revealed) return std.fmt.allocPrint(f.arena, "{d} matches", .{hits.len});
+    return if (app.breakpoint != null) "1 problem, 1 breakpoint" else "1 problem";
+}
+
+/// A match: where it starts and how long it is (bytes).
+const Hit = struct { at: usize, len: usize };
+
+/// Where `q` (a find bar's query) is in `text`, as a plain substring:
+/// the matches, in the arena. Case folded to ASCII unless `match_case`;
+/// with `whole_word` only matches not inside a word. None for a regex (this
+/// example has no engine) or an empty query.
+fn findAll(arena: std.mem.Allocator, text: []const u8, q: []const u8, fb: *const zui.widgets.Find) ![]Hit {
+    var out: std.ArrayList(Hit) = .empty;
+    if (q.len == 0 or fb.regex) return out.items;
+    var from: usize = 0;
+    while (from + q.len <= text.len) {
+        const at = (if (fb.match_case) std.mem.indexOfPos(u8, text, from, q) else std.ascii.findIgnoreCasePos(text, from, q)) orelse break;
+        const word = struct {
+            fn is(c: u8) bool {
+                return std.ascii.isAlphanumeric(c) or c == '_';
+            }
+        }.is;
+        const alone = (at == 0 or !word(text[at - 1])) and (at + q.len == text.len or !word(text[at + q.len]));
+        if (!fb.whole_word or alone) try out.append(arena, .{ .at = at, .len = q.len });
+        from = at + q.len;
+    }
+    return out.items;
+}
+
+/// The code's blocks, as an app's syntax tree would give them: a line
+/// ending in `{` to the line before the next one starting with `}` at
+/// its indent (the closing brace stays in view, as VS Code shows it). In
+/// the arena; lines past 64 aren't folded (`App.folded`'s bits).
+fn blocksOf(arena: std.mem.Allocator, text: []const u8) ![]const zui.widgets.TextAreaFold {
+    var starts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |ln| try starts.append(arena, ln);
+    const all = starts.items;
+    var out: std.ArrayList(zui.widgets.TextAreaFold) = .empty;
+    for (all, 0..) |ln, k| {
+        if (k >= 64 or !std.mem.endsWith(u8, std.mem.trimEnd(u8, ln, " "), "{")) continue;
+        const indent = ln.len - std.mem.trimStart(u8, ln, " ").len;
+        for (all[k + 1 ..], k + 1..) |close, c| if (close.len > indent and close[indent] == '}' and std.mem.trimStart(u8, close, " ").len == close.len - indent) {
+            if (c - 1 > k) try out.append(arena, .{ .line = k, .end = c - 1 });
+            break;
+        };
+    }
+    return out.items;
+}
+
+fn bit(line: usize) u64 {
+    return if (line < 64) @as(u64, 1) << @intCast(line) else 0;
+}
+
+/// Line `line` of `text` with its newline: what a click on its number
+/// selects.
+fn lineRange(text: []const u8, line: usize) zui.widgets.TextAreaSelection {
+    var start: usize = 0;
+    for (0..line) |_| start = (std.mem.indexOfScalarPos(u8, text, start, '\n') orelse return .{ .anchor = text.len, .caret = text.len }) + 1;
+    const end = if (std.mem.indexOfScalarPos(u8, text, start, '\n')) |i| i + 1 else text.len;
+    return .{ .anchor = start, .caret = end };
+}
+
 /// The Preview and About tabs: a menu button opening a popup, text, a
 /// context menu. Returns what the status bar says.
 fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     const w = zui.widgets;
+    const L = zui.layout;
     const s = f.scale;
     const h = w.controlHeight(f);
     const gap = @round(f.theme.spacing.sm * s);
-    const menu: Rect = .{ .x = body.x, .y = body.y, .w = @round(110 * s), .h = h };
-    if (try w.button(f, @src(), menu, "Insert…", .{})) app.menu_open = !app.menu_open;
-    // Beside it: the volume as a ring; while Working is on, a spinner and
-    // a bar of unknown length, the panel marked busy for screen readers.
-    var x = menu.x + menu.w + gap;
-    _ = try w.toggleButton(f, @src(), .{ .x = x, .y = body.y, .w = @round(90 * s), .h = h }, "Working", &app.working, .{});
-    x += @round(90 * s) + gap;
-    try w.progressRing(f, .{ .x = x, .y = body.y, .w = h, .h = h }, app.volume / 100, .{ .label = "Volume" });
-    x += h + gap;
-    if (app.working) {
-        try w.spinner(f, .{ .x = x, .y = body.y, .w = h, .h = h }, .{ .label = "Working", .busy = panel });
-        x += h + gap;
-        try w.progress(f, .{ .x = x, .y = body.y + @round((h - 6 * s) / 2), .w = @max(0, body.x + body.w - x), .h = @round(6 * s) }, null, .{ .label = "Working", .busy = panel });
-    }
     const text_size: f32 = switch (app.size) {
         .small => f.theme.text.small,
         .medium => f.theme.text.body,
@@ -236,13 +549,35 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
         try std.fmt.allocPrint(f.arena, "Pressed {d} times. Inserted: {s}. This text wraps at the panel's edge when \"Wrap text\" is checked, and ends in an ellipsis when not.", .{ app.clicks, app.picked })
     else
         "Every widget here is a function: it draws into a rectangle and returns what happened. The app keeps the values they change.";
-    const text_y = menu.y + h + gap;
-    const text_align: w.Align = switch (app.text_align) {
+    const text_opts: w.LabelOptions = .{ .wrap = app.wrap, .size = text_size, .@"align" = switch (app.text_align) {
         0 => .start,
         1 => .center,
         else => .end,
-    };
-    try w.label(f, .{ .x = body.x, .y = text_y, .w = body.w, .h = @max(0, body.y + body.h - text_y) }, text, .{ .wrap = app.wrap, .size = text_size, .@"align" = text_align });
+    } };
+
+    // A row of controls, centred on one line, over the text. In the
+    // row, the menu button, then the volume as a ring; while Working is
+    // on, a spinner and a bar of unknown length taking the rest.
+    var l: L.Layout = .init(f.arena);
+    const column = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .gap = gap });
+    const doc_strip = try l.node(column, .{ .width = .grow, .height = .fixed(h) });
+    const controls = try l.node(column, .{ .width = .grow, .gap = gap, .cross_align = .center });
+    const menu = try l.node(controls, .{ .width = .fixed(@round(110 * s)), .height = .fixed(h) });
+    const working = try l.node(controls, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
+    const ring = try l.node(controls, .{ .width = .fixed(h), .height = .fixed(h) });
+    const spinner = if (app.working) try l.node(controls, .{ .width = .fixed(h), .height = .fixed(h) }) else null;
+    const bar = if (app.working) try l.node(controls, .{ .width = .grow, .height = .fixed(@round(6 * s)) }) else null;
+    const words = try l.node(column, .{ .width = .grow, .content = try w.labelContent(f, text, text_opts) });
+    l.solve(body);
+
+    try documents(app, f, l.rect(doc_strip));
+    if (try w.button(f, @src(), l.rect(menu), "Insert…", .{})) app.menu_open = !app.menu_open;
+    _ = try w.toggleButton(f, @src(), l.rect(working), "Working", &app.working, .{});
+    try w.progressRing(f, l.rect(ring), app.volume / 100, .{ .label = "Volume" });
+    // The panel marked busy for screen readers while they show.
+    if (spinner) |n| try w.spinner(f, l.rect(n), .{ .label = "Working", .busy = panel });
+    if (bar) |n| try w.progress(f, l.rect(n), null, .{ .label = "Working", .busy = panel });
+    try w.label(f, l.rect(words), text, text_opts);
     // A right click in the panel inserts too.
     const inserts = [_][]const u8{ "A table", "An image", "A link" };
     const context = [_]w.MenuItem{ .{ .label = inserts[0] }, .{ .label = inserts[1] }, .{ .label = inserts[2] } };
@@ -251,18 +586,47 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     // The popup: built last of the main area, drawn above everything.
     // Its size is the outside: the items plus the popup's padding.
     const popup_pad = @round(f.theme.spacing.sm * s);
-    if (try w.beginPopup(f, @src(), &app.menu_open, menu, @round(160 * s), 3 * h + 2 * gap + 2 * popup_pad, .{ .label = "Insert" })) |in| {
-        for ([_][]const u8{ "A table", "An image", "A link" }, 0..) |item, i| {
-            const r: Rect = .{ .x = in.x, .y = in.y + @as(f32, @floatFromInt(i)) * (h + gap), .w = in.w, .h = h };
-            if (try w.button(f, @src(), r, item, .{ .key = i })) {
-                app.picked = item;
-                app.menu_open = false;
-            }
-        }
+    if (try w.beginPopup(f, @src(), &app.menu_open, l.rect(menu), @round(160 * s), 3 * h + 2 * gap + 2 * popup_pad, .{ .label = "Insert" })) |in| {
+        // Inside, its items one under the other.
+        var il: L.Layout = .init(f.arena);
+        const items = try il.node(.none, .{ .dir = .column, .width = .grow, .gap = gap });
+        var nodes: [inserts.len]L.Node = undefined;
+        for (&nodes) |*n| n.* = try il.node(items, .{ .width = .grow, .height = .fixed(h) });
+        il.solve(in);
+        for (inserts, nodes, 0..) |item, n, i| if (try w.button(f, @src(), il.rect(n), item, .{ .key = i })) {
+            app.picked = item;
+            app.menu_open = false;
+        };
         try w.endPopup(f);
     }
 
     return std.fmt.allocPrint(f.arena, "{d} presses", .{app.clicks});
+}
+
+/// The Preview's document tabs: they scroll when they don't fit, close
+/// and move. The strip says what was asked; the app does it.
+fn documents(app: *App, f: *zui.Ui.Frame, strip: Rect) !void {
+    const w = zui.widgets;
+    const r = try w.tabBar(f, @src(), strip, app.docs[0..app.doc_count], &app.doc, .{ .label = "Documents", .closable = true, .reorder = true });
+    if (r.moved) |m| {
+        const d = app.docs[m.from];
+        if (m.from < m.to) {
+            std.mem.copyForwards([]const u8, app.docs[m.from..m.to], app.docs[m.from + 1 .. m.to + 1]);
+        } else {
+            std.mem.copyBackwards([]const u8, app.docs[m.to + 1 .. m.from + 1], app.docs[m.to..m.from]);
+        }
+        app.docs[m.to] = d;
+    }
+    // Highest first: the indexes left still name the same tabs.
+    var closed: [6]usize = undefined;
+    const ks = closed[0..r.closed.len];
+    @memcpy(ks, r.closed);
+    std.mem.sort(usize, ks, {}, std.sort.desc(usize));
+    for (ks) |k| {
+        app.doc = w.tabAfterClose(app.doc, k, app.doc_count);
+        std.mem.copyForwards([]const u8, app.docs[k .. app.doc_count - 1], app.docs[k + 1 .. app.doc_count]);
+        app.doc_count -= 1;
+    }
 }
 
 /// The Table tab's rows: made up from their index.
@@ -390,11 +754,6 @@ fn tree(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
         }
     }
     return files[app.file].name;
-}
-
-/// `r` shrunk by `by` on every side.
-fn inset(r: zui.DrawList.Rect, by: f32) zui.DrawList.Rect {
-    return .{ .x = r.x + by, .y = r.y + by, .w = @max(0, r.w - 2 * by), .h = @max(0, r.h - 2 * by) };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -559,7 +918,8 @@ test "widgets: File › About opens a dialog; Close closes it" {
     click(&w3, (find(&ui, .menuitem, "About…") orelse return error.NoMenu).bounds);
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expect(app.about_open);
-    try testing.expect(find(&ui, .dialog, "About") != null);
+    try testing.expect(find(&ui, .dialog, "About widgets") != null);
+    try testing.expect(find(&ui, .button, "Legal") != null);
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
     click(&w4, find(&ui, .button, "Close").?.bounds);
@@ -600,7 +960,240 @@ test "widgets: the Notes tab is a text area; typing and Ctrl+Z" {
     try testing.expectEqualStrings("first\n", app.notes.items);
 }
 
-test "widgets: the Settings tab: an expander opens, the accordion keeps one section open" {
+test "widgets: the Code tab is a read-only text area with colored spans and a wavy underline" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const area = find(&ui, .text_input, "Code") orelse return error.NoTextArea;
+    try testing.expect(area.state.read_only and area.state.multiline);
+    try testing.expectEqualStrings(code_text, area.value);
+    // The gutter: the breakpoint is a button; a click on it clears it.
+    const bp = find(&ui, .button, "Breakpoint on line 3") orelse return error.NoBreakpoint;
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, bp.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(null, app.breakpoint);
+    try testing.expect(find(&ui, .button, "Breakpoint on line 3") == null);
+    // A click on line 2's number (left of the text, a row down) selects
+    // the line, newline and all, in the area, now focused.
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    // Left of the fold and bar columns: on the number.
+    click(&w3, .{ .x = area.bounds.x - 28, .y = bp.bounds.y - bp.bounds.h, .w = 1, .h = 1 });
+    try ui.run(testing.io, &w3, &app, App.build);
+    const sel = find(&ui, .text_input, "Code").?;
+    try testing.expect(sel.state.focused);
+    const second = lineRange(code_text, 1);
+    try testing.expectEqual(second.anchor, sel.caret.?.anchor);
+    try testing.expectEqual(second.caret, sel.caret.?.at);
+}
+
+test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selected, Enter to the next, regex refused, Replace All, Escape back to the code" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.reduced_motion = true; // the bar shows at once
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .group, "Find") == null);
+    // In the code first: where the focus goes back to.
+    var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w1.close();
+    click(&w1, find(&ui, .text_input, "Code").?.bounds);
+    try ui.run(testing.io, &w1, &app, App.build);
+    // Ctrl+F: the bar, its field focused; typing searches the code.
+    const steps = [_]struct { []const zui.Event, []const u8 }{
+        .{ &.{.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }}, "" },
+        .{ &.{.{ .text = .init("area") }}, "1 of 2" },
+        .{ &.{.{ .key = .{ .key = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "Regex isn't supported in this example" },
+        .{ &.{.{ .key = .{ .key = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "1 of 2" },
+        .{ &.{.{ .key = .{ .key = .enter, .code = 0, .pressed = true } }}, "2 of 2" },
+    };
+    for (steps) |step| {
+        var wk: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer wk.close();
+        for (step[0]) |e| wk.inject(e);
+        try ui.run(testing.io, &wk, &app, App.build);
+        try testing.expectEqualStrings("Find", (find(&ui, .text_input, "Find") orelse return error.NoFindBar).label);
+        try testing.expect(find(&ui, .text_input, "Find").?.state.focused);
+        try testing.expectEqualStrings(step[1], find(&ui, .status, "").?.label);
+    }
+    // The current match is selected in the code: the second "area".
+    const second = std.mem.lastIndexOf(u8, code_text, "area").?;
+    const in_code = find(&ui, .text_input, "Code").?;
+    try testing.expectEqual(second, in_code.caret.?.anchor);
+    try testing.expectEqual(second + 4, in_code.caret.?.at);
+    // Ctrl+H: the replace row; "size" for every "area".
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    w2.inject(.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    try ui.run(testing.io, &w2, &app, App.build);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    click(&w3, (find(&ui, .text_input, "Replace") orelse return error.NoReplace).bounds);
+    w3.inject(.{ .text = .init("size") });
+    w3.inject(.{ .key = .{ .key = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expect(std.mem.indexOf(u8, app.code.items, "area") == null);
+    try testing.expect(std.mem.indexOf(u8, app.code.items, "size(3, 4)") != null);
+    try testing.expectEqualStrings("No results", find(&ui, .status, "").?.label);
+    // Escape: closed, the focus back in the code.
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    w4.inject(.{ .key = .{ .key = .escape, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expect(find(&ui, .group, "Find") == null);
+    try testing.expect(find(&ui, .text_input, "Code").?.state.focused);
+}
+
+test "widgets: a Replace pressed before the find or replace field changes in the same frame replaces what it was pressed for" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.reduced_motion = true;
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    const frames = [_][]const zui.Event{
+        &.{},
+        &.{.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
+        &.{.{ .text = .init("area") }},
+    };
+    for (frames) |events| {
+        var wk: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer wk.close();
+        for (events) |e| wk.inject(e);
+        try ui.run(testing.io, &wk, &app, App.build);
+    }
+    var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w1.close();
+    click(&w1, (find(&ui, .text_input, "Replace") orelse return error.NoReplace).bounds);
+    w1.inject(.{ .text = .init("size") });
+    try ui.run(testing.io, &w1, &app, App.build);
+    // Enter in Replace, then more typed there: "size" goes in, not "sized".
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .text = .init("d") });
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expect(std.mem.startsWith(u8, app.code.items, "fn size(w: f32"));
+    // Enter in Replace, then the query made longer: the old match's
+    // four bytes go, not five.
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    w3.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    click(&w3, find(&ui, .text_input, "Find").?.bounds);
+    w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
+    w3.inject(.{ .text = .init("x") });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expectEqualStrings("areax", app.find_bar.query.items);
+    try testing.expect(std.mem.indexOf(u8, app.code.items, "sized(3, 4)") != null);
+}
+
+test "widgets: two Replaces, then the query changed, in one frame: both replace what they were pressed for" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.reduced_motion = true;
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    const frames = [_][]const zui.Event{
+        &.{},
+        &.{.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
+        &.{.{ .text = .init("area") }},
+    };
+    for (frames) |events| {
+        var wk: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer wk.close();
+        for (events) |e| wk.inject(e);
+        try ui.run(testing.io, &wk, &app, App.build);
+    }
+    var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w1.close();
+    click(&w1, (find(&ui, .text_input, "Replace") orelse return error.NoReplace).bounds);
+    w1.inject(.{ .text = .init("size") });
+    try ui.run(testing.io, &w1, &app, App.build);
+    const returns = std.mem.count(u8, app.code.items, "return");
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    click(&w2, find(&ui, .text_input, "Find").?.bounds);
+    w2.inject(.{ .key = .{ .key = .a, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w2.inject(.{ .text = .init("return") });
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqualStrings("return", app.find_bar.query.items);
+    try testing.expectEqual(0, std.mem.count(u8, app.code.items, "area"));
+    try testing.expectEqual(returns, std.mem.count(u8, app.code.items, "return"));
+}
+
+test "widgets: the Code tab folds blocks: the second function starts folded; its chevron opens and closes it; a find match inside opens it" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.reduced_motion = true;
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    // Folded: its line isn't drawn; the text is all there for screen
+    // readers.
+    try testing.expectEqualStrings(code_text, find(&ui, .text_input, "Code").?.value);
+    try testing.expect(find(&ui, .button, "Fold lines 2 to 3") != null);
+    const unfold = find(&ui, .button, "Unfold line 7") orelse return error.NoFold;
+    try testing.expect(unfold.state.expandable and !unfold.state.expanded);
+    var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w1.close();
+    click(&w1, unfold.bounds);
+    try ui.run(testing.io, &w1, &app, App.build);
+    try testing.expectEqual(0, app.folded);
+    const fold = find(&ui, .button, "Fold line 7") orelse return error.NoFold;
+    try testing.expect(fold.state.expanded);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, fold.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expect(find(&ui, .button, "Unfold line 7") != null);
+    // Find a match inside it: it opens, the match selected.
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    w3.inject(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    w4.inject(.{ .text = .init("(w + h)") });
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expectEqual(0, app.folded);
+    const at = std.mem.indexOf(u8, code_text, "(w + h)").?;
+    try testing.expectEqual(at, find(&ui, .text_input, "Code").?.caret.?.anchor);
+    try testing.expect(find(&ui, .button, "Fold line 7") != null);
+}
+
+test "widgets: the Settings tab is preference rows: a switch row, a combo row, an expander row opening, a row opening About" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
@@ -612,20 +1205,63 @@ test "widgets: the Settings tab: an expander opens, the accordion keeps one sect
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
     try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .group, "Appearance") != null);
     const advanced = find(&ui, .button, "Advanced").?;
     try testing.expect(advanced.state.expandable and !advanced.state.expanded);
-    try testing.expect(find(&ui, .checkbox, "Show hidden files") == null); // closed: not built
+    try testing.expect(find(&ui, .@"switch", "Show hidden files") == null); // closed: not built
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
     click(&w2, advanced.bounds);
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expect(app.advanced);
-    try testing.expect(find(&ui, .checkbox, "Show hidden files") != null);
+    try testing.expect(find(&ui, .@"switch", "Show hidden files") != null);
+    // The whole switch row is the switch.
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    click(&w3, find(&ui, .button, "Keys").?.bounds);
+    click(&w3, find(&ui, .@"switch", "Light theme").?.bounds);
     try ui.run(testing.io, &w3, &app, App.build);
-    try testing.expectEqual([3]bool{ false, false, true }, app.sections);
+    try testing.expect(app.light);
+    try testing.expectEqualStrings("Medium", find(&ui, .combobox, "Text size").?.value);
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    click(&w4, find(&ui, .button, "About this example").?.bounds);
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expect(app.about_open);
+    try testing.expect(find(&ui, .dialog, "About widgets") != null);
+}
+
+test "widgets: changing a setting shows an info bar asking to restart; Restart takes it away" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .tab = 5, .advanced = true };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .status, restart_message) == null);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .@"switch", "Show hidden files").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    try ui.run(testing.io, &w3, &app, App.build);
+    const bar = find(&ui, .status, restart_message) orelse return error.NoInfoBar;
+    // What was below moved down under it.
+    try testing.expect(find(&ui, .button, "Advanced").?.bounds.y >= bar.bounds.y + bar.bounds.h);
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    click(&w4, find(&ui, .button, "Restart").?.bounds);
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expect(!app.restart);
+    var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w5.close();
+    try ui.run(testing.io, &w5, &app, App.build);
+    try testing.expect(find(&ui, .status, restart_message) == null);
 }
 
 test "widgets: the popup's items fit inside it, at any scale" {
@@ -767,4 +1403,149 @@ test "widgets: groups hold their widgets; the tab shown controls its panel" {
         if (n.role == .label and std.mem.startsWith(u8, n.label, "Pressed")) break n;
     } else return error.NoText;
     try testing.expectEqual(@as(?u32, @intCast(panel)), text.parent);
+}
+
+test "widgets: Clear, a destructive button, is red and disabled until there are presses, then zeroes them; the sidebar has a tone of its own" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .clicks = 2 };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const clear = find(&ui, .button, "Clear") orelse return error.NoClear;
+    try testing.expect(!clear.state.disabled);
+    // Its middle is red (more red than green or blue, as no other
+    // control is).
+    const px = w.bitmap().pixels[@as(usize, @intFromFloat(clear.bounds.y + 3)) * 720 + @as(usize, @intFromFloat(clear.bounds.x + 6))];
+    const r: u8 = @truncate(px >> 16);
+    const g: u8 = @truncate(px >> 8);
+    try testing.expect(r > g + 60);
+    // The sidebar isn't the theme's surface.
+    const side = for (ui.semantics) |n| {
+        if (n.role == .group and std.mem.eql(u8, n.label, "Controls")) break n.bounds;
+    } else return error.NoControls;
+    const edge = w.bitmap().pixels[@as(usize, @intFromFloat(side.y + side.h - 4)) * 720 + @as(usize, @intFromFloat(side.x + 4))];
+    const s = zui.Theme.dark.colors.surface;
+    try testing.expect(edge != (@as(u32, 0xff000000) | @as(u32, s.r) << 16 | @as(u32, s.g) << 8 | s.b));
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, clear.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(0, app.clicks);
+    try testing.expect(find(&ui, .button, "Clear").?.state.disabled);
+}
+
+test "widgets: laid out at any scale: menu bar on top, status bar at the bottom, controls in their panel, the preview's text under its row" {
+    const gpa = testing.allocator;
+    for ([_]f32{ 1, 2 }) |scale| {
+        var ui = zui.Ui.init(gpa);
+        defer ui.deinit();
+        var sans = try zui.Font.parse(zui.fonts.sans);
+        var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+        ui.faces = &faces;
+        var app: App = .{ .working = true };
+        const width = 720 * scale;
+        const height = 480 * scale;
+        var w: zui.headless.Window = try .open(gpa, @intFromFloat(width), @intFromFloat(height), scale);
+        defer w.close();
+        try ui.run(testing.io, &w, &app, App.build);
+        const menu = find(&ui, .menubar, "Menu").?.bounds;
+        const status = find(&ui, .status, "").?.bounds;
+        try testing.expectEqual(zui.DrawList.Rect{ .x = 0, .y = 0, .w = width, .h = menu.h }, menu);
+        try testing.expectEqual(zui.DrawList.Rect{ .x = 0, .y = height - status.h, .w = width, .h = status.h }, status);
+        // Every control of the sidebar inside it, one under the other.
+        const controls = for (ui.semantics, 0..) |n, i| {
+            if (n.role == .group and std.mem.eql(u8, n.label, "Controls")) break i;
+        } else return error.NoControls;
+        const side = ui.semantics[controls].bounds;
+        try testing.expect(side.y >= menu.y + menu.h and side.y + side.h <= status.y);
+        var below: f32 = side.y;
+        for (ui.semantics) |n| if (n.parent == @as(u32, @intCast(controls))) {
+            try testing.expect(n.bounds.x >= side.x and n.bounds.x + n.bounds.w <= side.x + side.w);
+            try testing.expect(n.bounds.y >= below - 1 and n.bounds.y + n.bounds.h <= side.y + side.h);
+            below = n.bounds.y;
+        };
+        // The preview's row: the Insert button, Working, the ring, the
+        // spinner and the bar, centred on one line; the text right under
+        // it, as high as its lines.
+        const insert = find(&ui, .button, "Insert…").?.bounds;
+        const working = find(&ui, .toggle_button, "Working").?.bounds;
+        const bar = find(&ui, .progressbar, "Working").?.bounds;
+        try testing.expectEqual(insert.y, working.y);
+        try testing.expect(working.x > insert.x + insert.w);
+        try testing.expectApproxEqAbs(insert.y + insert.h / 2, bar.y + bar.h / 2, 1);
+        const text = for (ui.semantics) |n| {
+            if (n.role == .label and std.mem.startsWith(u8, n.label, "Pressed")) break n.bounds;
+        } else return error.NoText;
+        try testing.expectEqual(insert.x, text.x);
+        try testing.expectEqual(insert.y + insert.h + @round(zui.Theme.dark.spacing.sm * scale), text.y);
+        try testing.expect(text.h < 4 * insert.h);
+    }
+
+    // Too small for anything: nothing is less than empty.
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .working = true, .menu_open = true, .about_open = true };
+    var w: zui.headless.Window = try .open(gpa, 60, 40, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    for (ui.semantics) |n| try testing.expect(n.bounds.w >= 0 and n.bounds.h >= 0);
+}
+
+test "widgets: the window's own theme, not the desktop's, under the sidebar's and Clear's styles: no contrast warnings" {
+    const gpa = testing.allocator;
+    // A light desktop with the example's dark choice, and the other way.
+    for ([_]bool{ false, true }) |light| {
+        var ui = zui.Ui.init(gpa);
+        defer ui.deinit();
+        ui.theme = if (light) zui.Theme.dark else zui.Theme.light; // the desktop's
+        var sans = try zui.Font.parse(zui.fonts.sans);
+        var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+        ui.faces = &faces;
+        var app: App = .{ .clicks = 2, .light = light };
+        var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer w.close();
+        try ui.run(testing.io, &w, &app, App.build);
+        // Styles laid over the app's theme pass the audit: none warned of.
+        try testing.expectEqual(0, ui.contrast_warned.len);
+    }
+}
+
+test "widgets: the Preview's document tabs close by their x and a middle click, the choice moving to a neighbour" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{};
+    app.doc = 1; // main.zig
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .tab_list, "Documents") != null);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .button, "Close main.zig").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(5, app.doc_count);
+    try testing.expectEqualStrings("build.zig", app.docs[app.doc]); // the one after it
+    try testing.expect(find(&ui, .tab, "main.zig") == null);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    const readme = find(&ui, .tab, "README.md").?.bounds;
+    w3.inject(.{ .pointer_motion = .{ .x = readme.x + 5, .y = readme.y + 5 } });
+    w3.inject(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = readme.x + 5, .y = readme.y + 5 } });
+    w3.inject(.{ .pointer_button = .{ .button = .middle, .pressed = false, .x = readme.x + 5, .y = readme.y + 5 } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expectEqual(4, app.doc_count);
+    try testing.expectEqualStrings("build.zig", app.docs[app.doc]); // still chosen, now first
+    try testing.expectEqual(0, app.doc);
 }
