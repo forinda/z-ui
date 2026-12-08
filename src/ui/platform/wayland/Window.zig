@@ -438,12 +438,14 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
         const manager = try w.bind(g, "wl_data_device_manager", data_device.version);
         try w.clipboard.start(c, manager, @min(g.version, data_device.version), w.seat);
     };
-    if (globals.primary_manager) |g| if (w.seat != 0) {
-        const manager = try w.bind(g, "zwp_primary_selection_device_manager_v1", data_device.primary_version);
-        try w.primary.start(c, manager, data_device.primary_version, w.seat);
+    if (globals.primary_manager) |g| {
+        if (w.seat != 0) {
+            const manager = try w.bind(g, "zwp_primary_selection_device_manager_v1", data_device.primary_version);
+            try w.primary.start(c, manager, data_device.primary_version, w.seat);
+        }
     } else {
         log.info("no zwp_primary_selection_device_manager_v1: selected text pastes only in this window", .{});
-    };
+    }
     if (globals.text_input_manager) |g| if (w.seat != 0) {
         const manager = try w.bind(g, "zwp_text_input_manager_v3", 1);
         try w.text_input.start(c, manager, w.seat);
