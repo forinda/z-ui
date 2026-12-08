@@ -8,8 +8,11 @@
 //! the portal's object). It carries the Settings portal (the desktop's
 //! color scheme, accent, contrast, reduced motion, caret blink and
 //! double-click time, read once and then followed as they change), the
-//! OpenURI portal (`openUri`, `openFile`, `openDirectory`) and the
-//! Inhibit portal (`inhibit`: the screen kept on, sleep held off).
+//! OpenURI portal (`openUri`, `openFile`, `openDirectory`), the
+//! Inhibit portal (`inhibit`: the screen kept on, sleep held off) and
+//! notifications (`notify`, `withdraw`): through the Notification portal
+//! in a Flatpak, else the notification server itself
+//! (`org.freedesktop.Notifications`; notification.zig says why).
 //!
 //! Nothing blocks the frame loop. `open` connects and sends AddMatch
 //! (for `SettingChanged`) then `ReadAll`, in that order so no change
@@ -27,8 +30,24 @@
 //! names it. Nothing outlives the connection: the portal drops every
 //! inhibition of a caller that leaves the bus.
 //!
+//! Notifications: the app's id for each is kept with the server's (a
+//! number, from Notify's reply) and the action a click reports; an
+//! action or a close is taken only from the service that answered our
+//! last notification (its unique name), for a notification we sent and
+//! haven't withdrawn. One withdrawn before the server numbered it is
+//! closed when the number comes.
+//!
+//! Single instance (`claim`, application.zig): the app id asked of the
+//! bus at startup (blocking, `claim_timeout_ms`); the first instance
+//! answers `org.freedesktop.Application` at the id's path, every call
+//! checked, and keeps what other launches ask for the next frame; a
+//! second launch calls the owner's `Open` or `Activate` and goes.
+//!
 //! Spec: https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Inhibit.html;
+//! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html;
+//! https://specifications.freedesktop.org/notification-spec/latest/;
+//! https://specifications.freedesktop.org/desktop-entry-spec/latest/dbus.html;
 //! https://dbus.freedesktop.org/doc/dbus-specification.html (match rules).
 //!
 //! Linux only (the D-Bus client is).
@@ -40,6 +59,9 @@ const wire = @import("../dbus/wire.zig");
 const settings = @import("settings.zig");
 const open_uri = @import("open_uri.zig");
 const Inhibit = @import("inhibit.zig").Inhibit;
+const notification = @import("notification.zig");
+const application = @import("application.zig");
+const app_id = @import("../app_id.zig");
 const System = settings.System;
 const log = std.log.scoped(.portal);
 
@@ -75,6 +97,58 @@ awake: Inhibit = .{},
 /// the last; the others `stale`, closed once their reply names them.
 inhibits: std.ArrayList(Inhibitor) = .empty,
 
+/// Where `notify` sends; `open` picks it.
+notifier: Notifier = .server,
+/// Notifications sent and not withdrawn or closed, oldest first, at most
+/// `max_notes`.
+notes: std.ArrayList(Note) = .empty,
+/// Actions picked on them, oldest first, for the next frame
+/// (`Frame.notification_actions` takes them); at most `max_actions`.
+actions: std.ArrayList(notification.Action) = .empty,
+/// The AddMatch for the notifier's signals was sent (with the first
+/// notification).
+watching_notes: bool = false,
+/// The unique name of the service that last answered a notification:
+/// the only sender whose signals count. Empty on a peer-to-peer
+/// connection (tests).
+notifier_buf: [255]u8 = undefined,
+notifier_len: u8 = 0,
+/// A notification answered: signals count from now on.
+has_notifier: bool = false,
+
+/// The path `org.freedesktop.Application` is exported at (`claim`, the
+/// first instance); empty when it isn't.
+app_path_buf: [application.max_path]u8 = undefined,
+app_path_len: u16 = 0,
+/// Calls from other launches, oldest first, for the next frame
+/// (`Frame.activations` takes them); at most `max_activations`, in
+/// `activation_arena`.
+activations: std.ArrayList(application.Activation) = .empty,
+activation_arena: std.heap.ArenaAllocator.State = .init,
+
+/// What `claim` found.
+pub const Instance = application.Instance;
+
+/// Which service notifications go to: the Notification portal (a
+/// sandboxed app) or the notification server (an app on the host).
+pub const Notifier = enum { portal, server };
+
+/// A notification sent: the app's id for it, the action a click on it
+/// reports, and the notification server's id for it.
+const Note = struct {
+    /// Owned.
+    id: []u8,
+    /// Owned; empty for none.
+    default_action: []u8,
+    /// The Notify or AddNotification call on its way; 0 once answered.
+    serial: u32,
+    /// The notification server's id; 0 until it says.
+    server_id: u32 = 0,
+    /// Withdrawn or replaced before the server answered: closed once its
+    /// id comes.
+    stale: bool = false,
+};
+
 /// An Inhibit call: its serial until the portal answers with its Request
 /// object (`handle`).
 const Inhibitor = struct {
@@ -105,8 +179,45 @@ const settings_iface = "org.freedesktop.portal.Settings";
 const open_uri_iface = "org.freedesktop.portal.OpenURI";
 const inhibit_iface = "org.freedesktop.portal.Inhibit";
 const request_iface = "org.freedesktop.portal.Request";
+const notification_iface = "org.freedesktop.portal.Notification";
+const portal_notification_match = "type='signal',sender='" ++ bus_name ++ "',path='" ++ object_path ++ "',interface='" ++ notification_iface ++ "',member='ActionInvoked'";
+/// The notification server (an app on the host talks to it).
+const server_name = "org.freedesktop.Notifications";
+const server_path = "/org/freedesktop/Notifications";
+const server_iface = "org.freedesktop.Notifications";
+const server_match = "type='signal',sender='" ++ server_name ++ "',path='" ++ server_path ++ "',interface='" ++ server_iface ++ "'";
+/// The most notifications kept (their actions heard); past it the
+/// oldest is forgotten.
+// ponytail: an app with more live notifications than this loses the
+// actions of the oldest; a hash map by id if one needs more.
+const max_notes = 32;
+/// The most actions kept between frames; more are dropped.
+const max_actions = 32;
 const request_match = "type='signal',sender='" ++ bus_name ++ "',interface='" ++ request_iface ++ "',member='Response'";
 const match_rule = "type='signal',sender='" ++ bus_name ++ "',path='" ++ object_path ++ "',interface='" ++ settings_iface ++ "',member='SettingChanged'";
+/// How long `claim` waits for the bus to answer RequestName, and for
+/// the running instance to take the arguments.
+// ponytail: a running instance that hangs makes a second launch wait
+// this long, then run as an instance of its own (without the name).
+const claim_timeout_ms = 2000;
+/// The most activations kept between frames; past it calls are refused
+/// (`LimitsExceeded`).
+const max_activations = 16;
+const introspectable_iface = "org.freedesktop.DBus.Introspectable";
+const app_introspection =
+    \\<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+    \\ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+    \\<node>
+    \\  <interface name="org.freedesktop.Application">
+    \\    <method name="Activate"><arg type="a{sv}" name="platform_data" direction="in"/></method>
+    \\    <method name="Open"><arg type="as" name="uris" direction="in"/><arg type="a{sv}" name="platform_data" direction="in"/></method>
+    \\    <method name="ActivateAction"><arg type="s" name="action_name" direction="in"/><arg type="av" name="parameter" direction="in"/><arg type="a{sv}" name="platform_data" direction="in"/></method>
+    \\  </interface>
+    \\  <interface name="org.freedesktop.DBus.Introspectable"/>
+    \\  <interface name="org.freedesktop.DBus.Peer"/>
+    \\</node>
+    \\
+;
 /// How long `open` waits to connect to the session bus (handshake and
 /// Hello).
 const connect_timeout_ms = 2000;
@@ -135,6 +246,7 @@ pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, system:
         return null;
     };
     errdefer d.deinit();
+    if (sandboxed()) d.notifier = .portal;
     const deadline = nowMs() + settings_wait_ms;
     while (d.settings_serial != 0 and !d.gone) {
         _ = try d.poll(system);
@@ -170,6 +282,11 @@ pub fn deinit(d: *Desktop) void {
     for (d.inhibits.items) |i| d.gpa.free(i.handle);
     d.inhibits.deinit(d.gpa);
     d.opened.deinit(d.gpa);
+    for (d.notes.items) |n| d.freeNote(n);
+    d.notes.deinit(d.gpa);
+    d.actions.deinit(d.gpa);
+    d.activations.deinit(d.gpa);
+    d.activation_arena.promote(d.gpa).deinit();
     d.conn.deinit();
     d.* = undefined;
 }
@@ -222,6 +339,192 @@ pub fn openFile(d: *Desktop, path: []const u8) OpenError!u32 {
 /// older one answers with an error: `failed`). As `openFile`.
 pub fn openDirectory(d: *Desktop, path: []const u8) OpenError!u32 {
     return d.requestFd("OpenDirectory", path);
+}
+
+/// Shows `n` outside the window (`Frame.notify`), through the
+/// notification server or the portal (`notifier`). The same id again
+/// replaces it. Returns once sent; actions picked on it come in
+/// `actions`. `InvalidNotification` when `notification.check` refuses
+/// it: nothing is sent. A service that refuses it is logged at info.
+pub fn notify(d: *Desktop, n: notification.Notification) notification.Error!void {
+    try notification.check(n);
+    if (d.gone) return error.NoPortal;
+    try d.watchNotes();
+    // A notification already sent under this id is updated in place: the
+    // portal by its id, the server by its own (once it said it).
+    var reuse = d.findNote(n.id);
+    if (reuse) |i| if (d.notifier == .server and d.notes.items[i].serial != 0) {
+        d.notes.items[i].stale = true; // its id is on its way: closed when it comes
+        reuse = null;
+    };
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    const replaces = if (reuse) |i| d.notes.items[i].server_id else 0;
+    (switch (d.notifier) {
+        .portal => notification.writePortal(&w, n),
+        .server => notification.writeFdo(&w, n, replaces),
+    }) catch |e| return if (e == error.Invalid) error.InvalidNotification else error.OutOfMemory; // check said so
+    const default_action = try d.gpa.dupe(u8, n.default_action);
+    errdefer d.gpa.free(default_action);
+    if (reuse == null) try d.notes.ensureUnusedCapacity(d.gpa, 1);
+    const id: []u8 = if (reuse == null) try d.gpa.dupe(u8, n.id) else &.{};
+    errdefer d.gpa.free(id);
+    const serial = (switch (d.notifier) {
+        .portal => d.call(notification_iface, "AddNotification", .{ .signature = "sa{sv}", .bytes = body.items }),
+        .server => d.callServer("Notify", .{ .signature = "susssasa{sv}i", .bytes = body.items }),
+    }) catch |e| return d.notifyFailed(e);
+    if (reuse) |i| {
+        const note = &d.notes.items[i];
+        d.gpa.free(note.default_action);
+        note.default_action = default_action;
+        note.serial = serial;
+        return;
+    }
+    if (d.notes.items.len == max_notes) d.freeNote(d.notes.orderedRemove(0));
+    d.notes.appendAssumeCapacity(.{ .id = id, .default_action = default_action, .serial = serial });
+}
+
+/// Takes the notification `id` away (`Frame.withdraw`); its actions are
+/// no longer heard. One the server hasn't numbered yet is closed when
+/// it does. `InvalidNotification` for an id `notification.check` would
+/// refuse.
+pub fn withdraw(d: *Desktop, id: []const u8) notification.Error!void {
+    notification.check(.{ .id = id, .title = "" }) catch return error.InvalidNotification;
+    if (d.gone) return error.NoPortal;
+    if (d.notifier == .portal) {
+        // Sent whatever we know: a sandboxed app's notifications outlive it.
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(d.gpa);
+        var w: wire.Writer = .init(d.gpa, &body);
+        w.string(id) catch return error.OutOfMemory; // check said it's a string
+        _ = d.call(notification_iface, "RemoveNotification", .{ .signature = "s", .bytes = body.items }) catch |e| return d.notifyFailed(e);
+        if (d.findNote(id)) |i| d.freeNote(d.notes.orderedRemove(i));
+        return;
+    }
+    const i = d.findNote(id) orelse return;
+    const note = &d.notes.items[i];
+    if (note.server_id != 0) d.closeServer(note.server_id) catch |e| return d.notifyFailed(e);
+    if (note.serial != 0) note.stale = true else d.freeNote(d.notes.orderedRemove(i));
+}
+
+/// The live (not stale) note for `id`.
+fn findNote(d: *const Desktop, id: []const u8) ?usize {
+    for (d.notes.items, 0..) |note, i| if (!note.stale and std.mem.eql(u8, note.id, id)) return i;
+    return null;
+}
+
+fn freeNote(d: *Desktop, note: Note) void {
+    d.gpa.free(note.id);
+    d.gpa.free(note.default_action);
+}
+
+/// Sends the AddMatch for the notifier's signals, once.
+fn watchNotes(d: *Desktop) notification.Error!void {
+    if (d.watching_notes) return;
+    d.sendAddMatch(switch (d.notifier) {
+        .portal => portal_notification_match,
+        .server => server_match,
+    }) catch |e| return d.notifyFailed(e);
+    d.watching_notes = true;
+}
+
+/// Calls `member` on the notification server.
+fn callServer(d: *Desktop, member: []const u8, body: Connection.Body) Connection.Error!u32 {
+    return d.conn.call(.{ .destination = server_name, .path = server_path, .interface = server_iface, .member = member }, body);
+}
+
+/// Asks the notification server to close its notification `id`.
+fn closeServer(d: *Desktop, id: u32) Connection.Error!void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, id, .little); // the connection writes little-endian
+    _ = try d.callServer("CloseNotification", .{ .signature = "u", .bytes = &buf });
+}
+
+fn notifyFailed(d: *Desktop, e: Connection.Error) notification.Error {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+    _ = try d.lose(e);
+    return error.NoPortal;
+}
+
+/// The answer to a Notify or AddNotification: the server's id for it
+/// (closed at once if withdrawn meanwhile), or a refusal (logged at
+/// info, forgotten). False if `m` isn't one.
+fn takeNotifyReply(d: *Desktop, m: wire.Message) Connection.Error!bool {
+    const h = m.header;
+    const i = for (d.notes.items, 0..) |note, i| {
+        if (note.serial != 0 and note.serial == h.fields.reply_serial) break i;
+    } else return false;
+    if (h.kind == .@"error") {
+        log.info("the notification wasn't shown ({s})", .{h.fields.error_name orelse "?"});
+        d.freeNote(d.notes.orderedRemove(i));
+        return true;
+    }
+    const sender = h.fields.sender orelse "";
+    @memcpy(d.notifier_buf[0..sender.len], sender); // a bus name: at most 255 bytes (decode checks)
+    d.notifier_len = @intCast(sender.len);
+    d.has_notifier = true;
+    const note = &d.notes.items[i];
+    note.serial = 0;
+    if (d.notifier == .server) {
+        var r = m.reader();
+        note.server_id = r.uint32() catch {
+            log.info("the notification server's reply isn't (u)", .{});
+            d.freeNote(d.notes.orderedRemove(i));
+            return true;
+        };
+        if (note.stale) {
+            try d.closeServer(note.server_id);
+            d.freeNote(d.notes.orderedRemove(i));
+        }
+    }
+    return true;
+}
+
+/// A signal from the notifier: an action picked (the portal's
+/// `ActionInvoked(s id, s action, av)`, the server's
+/// `ActionInvoked(u id, s action)`, "default" for a click on the
+/// notification) or the server's `NotificationClosed(u id, u reason)`.
+/// Only from the service that answered our notifications, on its path.
+/// False if `m` isn't one.
+fn takeNoteSignal(d: *Desktop, m: wire.Message) Connection.Error!bool {
+    const f = m.header.fields;
+    const iface = f.interface orelse "";
+    const member = f.member orelse "";
+    const portal = std.mem.eql(u8, iface, notification_iface);
+    if (!portal and !std.mem.eql(u8, iface, server_iface)) return false;
+    if (!d.has_notifier or !std.mem.eql(u8, f.sender orelse "", d.notifier_buf[0..d.notifier_len])) return true;
+    if (!std.mem.eql(u8, f.path orelse "", if (portal) object_path else server_path)) return true;
+    if (portal != (d.notifier == .portal)) return true;
+    var r = m.reader();
+    if (portal) {
+        if (!std.mem.eql(u8, member, "ActionInvoked")) return true;
+        const id = r.string() catch return true;
+        const action = r.string() catch return true;
+        if (d.findNote(id) != null) try d.addAction(id, action);
+        return true;
+    }
+    const server_id = r.uint32() catch return true;
+    const i = for (d.notes.items, 0..) |note, i| {
+        if (!note.stale and note.server_id != 0 and note.server_id == server_id) break i;
+    } else return true;
+    const note = &d.notes.items[i];
+    if (std.mem.eql(u8, member, "ActionInvoked")) {
+        const action = r.string() catch return true;
+        try d.addAction(note.id, if (std.mem.eql(u8, action, notification.fdo_default)) note.default_action else action);
+    } else if (std.mem.eql(u8, member, "NotificationClosed")) {
+        // Gone from the screen: a later notify makes a new one.
+        if (note.serial != 0) note.server_id = 0 else d.freeNote(d.notes.orderedRemove(i));
+    }
+    return true;
+}
+
+/// Keeps a picked action for the next frame; an empty name (a click with
+/// no default action), one too long, or past `max_actions` is dropped.
+fn addAction(d: *Desktop, id: []const u8, name: []const u8) error{OutOfMemory}!void {
+    if (d.actions.items.len >= max_actions) return;
+    const a = notification.Action.init(id, name) orelse return;
+    try d.actions.append(d.gpa, a);
 }
 
 /// The window the portal's dialogs (an app chooser) belong to: none.
@@ -470,6 +773,7 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
         .method_return, .@"error" => {
             if (d.settings_serial == 0 or f.reply_serial != d.settings_serial) {
                 if (try d.takeInhibitReply(m)) return;
+                if (try d.takeNotifyReply(m)) return;
                 return d.takeOpenReply(m);
             }
             d.settings_serial = 0;
@@ -486,6 +790,7 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
         },
         .signal => {
             if (std.mem.eql(u8, f.interface orelse "", request_iface) and std.mem.eql(u8, f.member orelse "", "Response")) return d.takeResponse(m);
+            if (try d.takeNoteSignal(m)) return;
             if (!d.has_settings or !std.mem.eql(u8, f.sender orelse "", d.portal_buf[0..d.portal_len])) return;
             if (!std.mem.eql(u8, f.path orelse "", object_path) or
                 !std.mem.eql(u8, f.interface orelse "", settings_iface) or
@@ -493,9 +798,143 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
             var r = m.reader();
             _ = settings.readChange(system, &r) catch log.info("a SettingChanged that isn't (ssv): ignored", .{});
         },
-        .method_call => try d.conn.replyDefault(m),
+        .method_call => try d.serve(m),
         _ => {},
     }
+}
+
+/// Makes this launch the app's one instance, or hands its arguments to
+/// the one running. Asks the bus for `id` (an app id, which is a D-Bus
+/// name) without queueing: owned, the app exports
+/// `org.freedesktop.Application` at the path made from it and is the
+/// `first`; taken, `args` (files, relative to `cwd`, or URIs) go to
+/// the owner's `Open` (`Activate` when there are none), with the
+/// launcher's activation `token`, and the result is `handed_off`. Not
+/// an app id, a bus that doesn't answer within `claim_timeout_ms`, or an
+/// owner that refuses: `first` without the name (logged at info), so
+/// the app still runs. Blocks; call it before the window opens.
+pub fn claim(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u8, token: []const u8) error{OutOfMemory}!Instance {
+    if (!app_id.valid(id) or !wire.validBusName(id)) {
+        log.info("{s} isn't an app id: running as an instance of its own", .{id});
+        return .first;
+    }
+    if (d.gone) return .first;
+    const got = d.conn.requestName(id, .{ .do_not_queue = true }, claim_timeout_ms) catch |e| return d.alone(id, e);
+    switch (got) {
+        .primary_owner, .already_owner => {
+            d.exportApp(id);
+            return .first;
+        },
+        .exists => {},
+        else => {
+            log.info("the bus didn't give {s} ({d}): running as an instance of its own", .{ id, @backingInt(got) });
+            return .first;
+        },
+    }
+    d.handOff(id, args, cwd, token) catch |e| return d.alone(id, e);
+    return .handed_off;
+}
+
+fn alone(d: *Desktop, id: []const u8, e: Connection.Error) error{OutOfMemory}!Instance {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+    log.info("{s} isn't handed to its running instance ({t} {s}): running as an instance of its own", .{ id, e, if (e == error.CallFailed) d.conn.errorName() else "" });
+    return .first;
+}
+
+/// Answers `org.freedesktop.Application` at `id`'s path from now on.
+fn exportApp(d: *Desktop, id: []const u8) void {
+    const path = application.objectPath(id, &d.app_path_buf);
+    d.app_path_len = @intCast(path.len);
+}
+
+/// Calls the running instance's `Open` with `args` as URIs, at most
+/// `application.max_files` a call (`Activate` when there are none),
+/// waiting for each answer.
+fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u8, token: []const u8) Connection.Error!void {
+    var path_buf: [application.max_path]u8 = undefined;
+    const method: Connection.Method = .{ .destination = id, .path = application.objectPath(id, &path_buf), .interface = application.interface, .member = "Open" };
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    if (args.len == 0) {
+        try application.writePlatformData(&w, token);
+        var r = try d.conn.callWait(.{ .destination = method.destination, .path = method.path, .interface = method.interface, .member = "Activate" }, .{ .signature = "a{sv}", .bytes = body.items }, claim_timeout_ms);
+        r.deinit(d.gpa);
+        return;
+    }
+    var i: usize = 0;
+    while (i < args.len) {
+        var ends: [application.max_files]usize = undefined;
+        var n: usize = 0;
+        text.clearRetainingCapacity();
+        while (i < args.len and n < application.max_files) : (i += 1) {
+            const from = text.items.len;
+            try application.appendUri(d.gpa, &text, cwd, args[i]);
+            const uri = text.items[from..];
+            if (uri.len > application.max_uri or !wire.validString(uri)) {
+                log.info("{s} isn't handed on: not a file or a URI the app takes", .{args[i]});
+                text.shrinkRetainingCapacity(from);
+                continue;
+            }
+            ends[n] = text.items.len;
+            n += 1;
+        }
+        var uris: [application.max_files][]const u8 = undefined;
+        for (0..n) |k| uris[k] = text.items[if (k == 0) 0 else ends[k - 1]..ends[k]];
+        body.clearRetainingCapacity();
+        w = .init(d.gpa, &body);
+        try application.writeOpen(&w, uris[0..n], token);
+        var r = try d.conn.callWait(method, .{ .signature = "asa{sv}", .bytes = body.items }, claim_timeout_ms);
+        r.deinit(d.gpa);
+    }
+}
+
+/// A method call to us: `org.freedesktop.Application` on the exported
+/// path (anyone may call it: `application.read` checks the call), its
+/// introspection, else Peer or UnknownMethod (`replyDefault`).
+fn serve(d: *Desktop, m: wire.Message) Connection.Error!void {
+    const f = m.header.fields;
+    if (d.app_path_len == 0 or !std.mem.eql(u8, f.path orelse "", d.app_path_buf[0..d.app_path_len])) return d.conn.replyDefault(m);
+    const iface = f.interface orelse "";
+    const member = f.member orelse return;
+    if ((iface.len == 0 or std.mem.eql(u8, iface, introspectable_iface)) and std.mem.eql(u8, member, "Introspect") and f.signature.len == 0) {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(d.gpa);
+        var w: wire.Writer = .init(d.gpa, &body);
+        try w.string(app_introspection);
+        return d.conn.reply(m, .{ .signature = "s", .bytes = body.items });
+    }
+    if (iface.len != 0 and !std.mem.eql(u8, iface, application.interface)) return d.conn.replyDefault(m);
+    // Read in an arena of its own: a refused call leaves nothing behind.
+    var tmp: std.heap.ArenaAllocator = .init(d.gpa);
+    defer tmp.deinit();
+    const a = application.read(tmp.allocator(), m) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnknownMethod => return d.conn.replyDefault(m),
+        error.Invalid => {
+            log.info("a call of {s}.{s} with arguments we don't take, from {s}: refused", .{ application.interface, member, f.sender orelse "?" });
+            return d.conn.replyError(m, "org.freedesktop.DBus.Error.InvalidArgs", "arguments past the limits or of the wrong types");
+        },
+    };
+    if (d.activations.items.len >= max_activations) {
+        log.info("{d} activations wait for a frame: {s} refused", .{ d.activations.items.len, member });
+        return d.conn.replyError(m, "org.freedesktop.DBus.Error.LimitsExceeded", "too many activations waiting");
+    }
+    var arena = d.activation_arena.promote(d.gpa);
+    defer d.activation_arena = arena.state;
+    try d.activations.ensureUnusedCapacity(d.gpa, 1);
+    d.activations.appendAssumeCapacity(try a.dupe(arena.allocator()));
+    try d.conn.reply(m, .{});
+}
+
+/// Forgets the activations (`Frame.activations` copied them).
+pub fn clearActivations(d: *Desktop) void {
+    d.activations.clearRetainingCapacity();
+    var arena = d.activation_arena.promote(d.gpa);
+    _ = arena.reset(.retain_capacity);
+    d.activation_arena = arena.state;
 }
 
 fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
@@ -507,7 +946,18 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     // The portal drops a caller's inhibitions when it leaves the bus.
     for (d.inhibits.items) |i| d.gpa.free(i.handle);
     d.inhibits.clearRetainingCapacity();
+    // Notifications stay on the screen; their actions aren't heard.
+    for (d.notes.items) |n| d.freeNote(n);
+    d.notes.clearRetainingCapacity();
     return false;
+}
+
+/// Whether the app runs in a Flatpak sandbox (the file Flatpak puts at
+/// the root): its notifications go through the portal.
+// ponytail: Flatpak only; a Snap talks to the notification server, which
+// its `desktop` plug allows.
+fn sandboxed() bool {
+    return linux.errno(linux.access("/.flatpak-info", linux.F_OK)) == .SUCCESS;
 }
 
 fn nowMs() i64 {
@@ -928,4 +1378,472 @@ test "the bus gone while holding: nothing kept, nothing sent" {
     try testing.expectEqual(0, p.desktop.inhibits.items.len);
     try p.desktop.inhibit(.{ .sleep = true }, "y");
     try testing.expectEqual(0, p.desktop.inhibits.items.len);
+}
+
+/// Reads the AddMatch the first notification sends, for `rule`; answered.
+fn takeMatch(p: *Pair, rule: []const u8) !void {
+    var add = try test_bus.waitMessage(&p.bus);
+    defer add.deinit(testing.allocator);
+    try testing.expectEqualStrings("AddMatch", add.message.header.fields.member.?);
+    var r = add.message.reader();
+    try testing.expectEqualStrings(rule, try r.string());
+    try p.bus.reply(add.message, .{});
+}
+
+/// Reads a call of `member` on `interface` at `path`. Caller frees.
+fn takeCall(p: *Pair, path: []const u8, interface: []const u8, member: []const u8) !Connection.Received {
+    var m = try test_bus.waitMessage(&p.bus);
+    errdefer m.deinit(testing.allocator);
+    const f = m.message.header.fields;
+    try testing.expectEqualStrings(path, f.path.?);
+    try testing.expectEqualStrings(interface, f.interface.?);
+    try testing.expectEqualStrings(member, f.member.?);
+    return m;
+}
+
+/// Polls once and expects `want` (id, action) among the picked actions,
+/// taking them.
+fn expectActions(p: *Pair, want: []const [2][]const u8) !void {
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    const got = p.desktop.actions.items;
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, *g| {
+        try testing.expectEqualStrings(w[0], g.id());
+        try testing.expectEqualStrings(w[1], g.name());
+    }
+    p.desktop.actions.clearRetainingCapacity();
+}
+
+/// The portal's `ActionInvoked(s id, s action, av parameter)`.
+fn portalAction(p: *Pair, id: []const u8, action: []const u8) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.string(id);
+    try w.string(action);
+    try w.endArray(try w.beginArray('v'));
+    try p.bus.signal(object_path, notification_iface, "ActionInvoked", .{ .signature = "ssav", .bytes = body.items });
+}
+
+/// The notification server's `ActionInvoked(u id, s action)`, or
+/// `NotificationClosed(u id, u reason)` when `action` is null.
+fn serverSignal(p: *Pair, id: u32, action: ?[]const u8) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.uint32(id);
+    if (action) |a| try w.string(a) else try w.uint32(2);
+    if (action != null)
+        try p.bus.signal(server_path, server_iface, "ActionInvoked", .{ .signature = "us", .bytes = body.items })
+    else
+        try p.bus.signal(server_path, server_iface, "NotificationClosed", .{ .signature = "uu", .bytes = body.items });
+}
+
+/// Answers a Notify with the server's id for it.
+fn answerNotify(p: *Pair, m: wire.Message, id: u32) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.uint32(id);
+    try p.bus.reply(m, .{ .signature = "u", .bytes = body.items });
+}
+
+const build_done: notification.Notification = .{
+    .id = "build-done",
+    .title = "zui test",
+    .body = "Build done",
+    .default_action = "show",
+    .buttons = &.{.{ .label = "Open", .action = "open" }},
+};
+
+test "portal: AddNotification with the id, then the actions picked on it come back once" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.notifier = .portal;
+    try p.desktop.notify(build_done);
+    try takeMatch(&p, portal_notification_match);
+    var m = try takeCall(&p, object_path, notification_iface, "AddNotification");
+    defer m.deinit(testing.allocator);
+    try testing.expectEqualStrings("sa{sv}", m.message.header.fields.signature);
+    var r = m.message.reader();
+    try testing.expectEqualStrings("build-done", try r.string());
+    try p.bus.reply(m.message, .{});
+    try p.expectOpened(&.{});
+    try portalAction(&p, "build-done", "open");
+    try portalAction(&p, "someone-else", "open"); // not ours
+    try portalAction(&p, "build-done", "show");
+    try expectActions(&p, &.{ .{ "build-done", "open" }, .{ "build-done", "show" } });
+    try expectActions(&p, &.{});
+    try p.desktop.withdraw("build-done");
+    var rm = try takeCall(&p, object_path, notification_iface, "RemoveNotification");
+    defer rm.deinit(testing.allocator);
+    var rr = rm.message.reader();
+    try testing.expectEqualStrings("build-done", try rr.string());
+    try portalAction(&p, "build-done", "open"); // withdrawn: no longer ours
+    try expectActions(&p, &.{});
+}
+
+test "a signal from anyone but the service that answered is ignored" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.notifier = .portal;
+    try p.desktop.notify(build_done);
+    try portalAction(&p, "build-done", "open"); // before the portal answered
+    try expectActions(&p, &.{});
+    try takeMatch(&p, portal_notification_match);
+    var m = try takeCall(&p, object_path, notification_iface, "AddNotification");
+    defer m.deinit(testing.allocator);
+    try p.bus.reply(m.message, .{});
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    // The portal answered as ":1.7"; this test's bus sends no sender.
+    @memcpy(p.desktop.notifier_buf[0..4], ":1.7");
+    p.desktop.notifier_len = 4;
+    try portalAction(&p, "build-done", "open");
+    try expectActions(&p, &.{});
+}
+
+test "server: Notify, its id kept; the default action, buttons, replace and close" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try testing.expectEqual(.server, p.desktop.notifier); // a host app
+    try p.desktop.notify(build_done);
+    try takeMatch(&p, server_match);
+    var m = try takeCall(&p, server_path, server_iface, "Notify");
+    defer m.deinit(testing.allocator);
+    try testing.expectEqualStrings(server_name, m.message.header.fields.destination.?);
+    try testing.expectEqualStrings("susssasa{sv}i", m.message.header.fields.signature);
+    try answerNotify(&p, m.message, 41);
+    try serverSignal(&p, 41, "default");
+    try serverSignal(&p, 41, "open");
+    try serverSignal(&p, 40, "open"); // not ours
+    try expectActions(&p, &.{ .{ "build-done", "show" }, .{ "build-done", "open" } });
+    // The same id again replaces it.
+    try p.desktop.notify(build_done);
+    var again = try takeCall(&p, server_path, server_iface, "Notify");
+    defer again.deinit(testing.allocator);
+    var r = again.message.reader();
+    _ = try r.string();
+    try testing.expectEqual(41, try r.uint32());
+    try answerNotify(&p, again.message, 41);
+    try p.desktop.withdraw("build-done");
+    var close = try takeCall(&p, server_path, server_iface, "CloseNotification");
+    defer close.deinit(testing.allocator);
+    var cr = close.message.reader();
+    try testing.expectEqual(41, try cr.uint32());
+    try serverSignal(&p, 41, "open");
+    try expectActions(&p, &.{});
+    try testing.expectEqual(0, p.desktop.notes.items.len);
+}
+
+test "server: closed by the user, then the same id is a new notification" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try p.desktop.notify(build_done);
+    try takeMatch(&p, server_match);
+    var m = try takeCall(&p, server_path, server_iface, "Notify");
+    defer m.deinit(testing.allocator);
+    try answerNotify(&p, m.message, 5);
+    try serverSignal(&p, 5, null);
+    try expectActions(&p, &.{});
+    try testing.expectEqual(0, p.desktop.notes.items.len);
+    try p.desktop.notify(build_done);
+    var again = try takeCall(&p, server_path, server_iface, "Notify");
+    defer again.deinit(testing.allocator);
+    var r = again.message.reader();
+    _ = try r.string();
+    try testing.expectEqual(0, try r.uint32());
+}
+
+test "server: withdrawn before the server answered: closed when its id comes" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try p.desktop.notify(build_done);
+    try p.desktop.withdraw("build-done");
+    try takeMatch(&p, server_match);
+    var m = try takeCall(&p, server_path, server_iface, "Notify");
+    defer m.deinit(testing.allocator);
+    try expectQuiet(&p);
+    try answerNotify(&p, m.message, 9);
+    try expectActions(&p, &.{});
+    var close = try takeCall(&p, server_path, server_iface, "CloseNotification");
+    defer close.deinit(testing.allocator);
+    var cr = close.message.reader();
+    try testing.expectEqual(9, try cr.uint32());
+    try testing.expectEqual(0, p.desktop.notes.items.len);
+}
+
+test "notifying: refused ones send nothing; an error reply forgets it; no bus is NoPortal" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var bad = build_done;
+    bad.buttons = &.{ bad.buttons[0], bad.buttons[0], bad.buttons[0], bad.buttons[0] };
+    try testing.expectError(error.InvalidNotification, p.desktop.notify(bad));
+    try testing.expectError(error.InvalidNotification, p.desktop.withdraw(""));
+    try expectQuiet(&p);
+    try p.desktop.notify(build_done);
+    try takeMatch(&p, server_match);
+    var m = try takeCall(&p, server_path, server_iface, "Notify");
+    defer m.deinit(testing.allocator);
+    try p.bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "no server");
+    try expectActions(&p, &.{});
+    try testing.expectEqual(0, p.desktop.notes.items.len);
+    p.bus.deinit();
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectError(error.NoPortal, p.desktop.notify(build_done));
+}
+
+test "live: one test-labelled notification, shown and withdrawn at once (ZUI_NOTIFY_LIVE=1)" {
+    if (testing.environ.getPosix("ZUI_NOTIFY_LIVE") == null) return error.SkipZigTest;
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var s: System = .{};
+    var d = (try open(testing.allocator, &env, &s)) orelse return error.SkipZigTest;
+    defer d.deinit();
+    try d.notify(.{ .id = "zui-live", .title = "zui test", .body = "zui test notification, withdrawn at once", .app_name = "zui test", .buttons = &.{.{ .label = "zui test", .action = "test" }} });
+    const deadline = nowMs() + 2000;
+    while (d.notes.items.len > 0 and d.notes.items[0].serial != 0 and nowMs() < deadline) {
+        var fds = [_]linux.pollfd{.{ .fd = d.fd(), .events = linux.POLL.IN, .revents = 0 }};
+        _ = linux.poll(&fds, 1, 100);
+        _ = try d.poll(&s);
+    }
+    std.debug.print("\nnotify live: via {t}, server id {d}, from {s}\n", .{ d.notifier, if (d.notes.items.len > 0) d.notes.items[0].server_id else 0, d.notifier_buf[0..d.notifier_len] });
+    try testing.expect(d.notes.items.len == 1 and d.notes.items[0].serial == 0);
+    try d.withdraw("zui-live");
+    // Stay a moment, for the NotificationClosed (a bus monitor shows it).
+    const until = nowMs() + 500;
+    while (nowMs() < until) {
+        var fds = [_]linux.pollfd{.{ .fd = d.fd(), .events = linux.POLL.IN, .revents = 0 }};
+        _ = linux.poll(&fds, 1, 100);
+        _ = try d.poll(&s);
+    }
+}
+
+/// Calls `member` of org.freedesktop.Application at `path` on the
+/// desktop as another app would, lets it poll, and returns its answer.
+/// Caller frees.
+fn callApp(p: *Pair, path: []const u8, interface: []const u8, member: []const u8, body: Connection.Body) !Connection.Received {
+    const serial = try p.bus.call(.{ .path = path, .interface = interface, .member = member }, body);
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    const m = try test_bus.waitMessage(&p.bus);
+    try testing.expectEqual(serial, m.message.header.fields.reply_serial.?);
+    return m;
+}
+
+fn openArgs(body: *std.ArrayList(u8), uris: []const []const u8, token: []const u8) !Connection.Body {
+    body.clearRetainingCapacity();
+    var w: wire.Writer = .init(testing.allocator, body);
+    try application.writeOpen(&w, uris, token);
+    return .{ .signature = "asa{sv}", .bytes = body.items };
+}
+
+test "the first instance's object takes Open, Activate and ActivateAction, for the next frame" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.exportApp("org.example.App");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var r1 = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"file:///tmp/a%20b"}, "tok"));
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r1.message.header.kind);
+    body.clearRetainingCapacity();
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try application.writePlatformData(&w, "");
+    var r2 = try callApp(&p, "/org/example/App", application.interface, "Activate", .{ .signature = "a{sv}", .bytes = body.items });
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r2.message.header.kind);
+    const got = p.desktop.activations.items;
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(.open, got[0].kind);
+    try testing.expectEqualStrings("/tmp/a b", got[0].files[0]);
+    try testing.expectEqualStrings("tok", got[0].token);
+    try testing.expectEqual(.activate, got[1].kind);
+    p.desktop.clearActivations();
+    try testing.expectEqual(0, p.desktop.activations.items.len);
+}
+
+test "calls the object can't take are refused, and leave nothing for the app" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    // Not exported yet: nobody's object.
+    var r0 = try callApp(&p, "/org/example/App", application.interface, "Activate", .{});
+    defer r0.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.UnknownMethod", r0.message.header.fields.error_name.?);
+    p.desktop.exportApp("org.example.App");
+    var r1 = try callApp(&p, "/org/example/App", application.interface, "Open", .{ .signature = "s", .bytes = "\x01\x00\x00\x00a\x00" });
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.InvalidArgs", r1.message.header.fields.error_name.?);
+    var r2 = try callApp(&p, "/org/example/App", application.interface, "Quit", .{});
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.UnknownMethod", r2.message.header.fields.error_name.?);
+    var r3 = try callApp(&p, "/org/example/Other", application.interface, "Open", try openArgs(&body, &.{"file:///a"}, ""));
+    defer r3.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.UnknownMethod", r3.message.header.fields.error_name.?);
+    try testing.expectEqual(0, p.desktop.activations.items.len);
+    // Introspect and Ping are answered.
+    var r4 = try callApp(&p, "/org/example/App", "org.freedesktop.DBus.Introspectable", "Introspect", .{});
+    defer r4.deinit(testing.allocator);
+    var rr = r4.message.reader();
+    try testing.expect(std.mem.indexOf(u8, try rr.string(), application.interface) != null);
+    var r5 = try callApp(&p, "/org/example/App", "org.freedesktop.DBus.Peer", "Ping", .{});
+    defer r5.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r5.message.header.kind);
+}
+
+test "activations past the cap are refused, not kept" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.exportApp("org.example.App");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..max_activations) |_| {
+        var r = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"file:///a"}, ""));
+        r.deinit(testing.allocator);
+    }
+    var r = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"file:///a"}, ""));
+    defer r.deinit(testing.allocator);
+    try testing.expectEqualStrings("org.freedesktop.DBus.Error.LimitsExceeded", r.message.header.fields.error_name.?);
+    try testing.expectEqual(max_activations, p.desktop.activations.items.len);
+}
+
+/// Two instances on one fake bus: the test thread plays the bus,
+/// relaying the second instance's call to the first.
+const Two = struct {
+    first: Pair,
+    /// The second instance and the bus's end of its connection.
+    second: Desktop,
+    bus2: Connection,
+    result: ?error{OutOfMemory}!Instance = null,
+    args: []const []const u8 = &.{},
+
+    fn init() !Two {
+        var t: Two = .{ .first = try .init(), .second = undefined, .bus2 = undefined };
+        var sp: [2]linux.fd_t = undefined;
+        try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') } };
+        t.bus2 = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+        return t;
+    }
+
+    fn claimSecond(t: *Two) void {
+        t.result = t.second.claim("org.example.App", t.args, "/home/me", "tok-2");
+    }
+
+    fn deinit(t: *Two) void {
+        t.first.deinit();
+        t.second.deinit();
+        t.bus2.deinit();
+    }
+};
+
+/// Answers a RequestName on `bus` with `code`, after checking it asks
+/// for `name` without queueing.
+fn answerRequestName(bus: *Connection, name: []const u8, code: Connection.RequestNameReply) !void {
+    var m = try test_bus.waitMessage(bus);
+    defer m.deinit(testing.allocator);
+    try testing.expectEqualStrings("RequestName", m.message.header.fields.member.?);
+    var r = m.message.reader();
+    try testing.expectEqualStrings(name, try r.string());
+    try testing.expectEqual(@as(u32, @bitCast(Connection.NameFlags{ .do_not_queue = true })), try r.uint32());
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.uint32(@backingInt(code));
+    try bus.reply(m.message, .{ .signature = "u", .bytes = body.items });
+}
+
+test "a second instance hands its files to the first, which hears them in its next frame" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var read = try t.first.takeCalls();
+    defer read.deinit(testing.allocator);
+    // The first instance: the name is its own.
+    t.first.desktop.exportApp("org.example.App");
+    // The second: the name is taken; its Open goes to the owner.
+    t.args = &.{ "notes.txt", "/tmp/x y" };
+    const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+    try answerRequestName(&t.bus2, "org.example.App", .exists);
+    var open_call = try test_bus.waitMessage(&t.bus2);
+    defer open_call.deinit(testing.allocator);
+    const f = open_call.message.header.fields;
+    try testing.expectEqualStrings("org.example.App", f.destination.?);
+    try testing.expectEqualStrings("/org/example/App", f.path.?);
+    try testing.expectEqualStrings("Open", f.member.?);
+    // Relayed to the first instance, its answer back.
+    var answer = try callApp(&t.first, f.path.?, f.interface.?, f.member.?, .{ .signature = f.signature, .bytes = open_call.message.body });
+    defer answer.deinit(testing.allocator);
+    try t.bus2.reply(open_call.message, .{});
+    thread.join();
+    try testing.expectEqual(.handed_off, try t.result.?);
+    const got = t.first.desktop.activations.items;
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualSlices(u8, "/home/me/notes.txt", got[0].files[0]);
+    try testing.expectEqualSlices(u8, "/tmp/x y", got[0].files[1]);
+    try testing.expectEqualStrings("tok-2", got[0].token);
+}
+
+test "a second launch with no files activates the first" {
+    var t: Two = try .init();
+    defer t.deinit();
+    const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+    try answerRequestName(&t.bus2, "org.example.App", .exists);
+    var call_ = try test_bus.waitMessage(&t.bus2);
+    defer call_.deinit(testing.allocator);
+    try testing.expectEqualStrings("Activate", call_.message.header.fields.member.?);
+    try testing.expectEqualStrings("a{sv}", call_.message.header.fields.signature);
+    try t.bus2.reply(call_.message, .{});
+    thread.join();
+    try testing.expectEqual(.handed_off, try t.result.?);
+}
+
+test "the name is ours: the first instance; the owner refusing: an instance of its own" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+    try answerRequestName(&t.bus2, "org.example.App", .primary_owner);
+    thread.join();
+    try testing.expectEqual(.first, try t.result.?);
+    try testing.expectEqualStrings("/org/example/App", t.second.app_path_buf[0..t.second.app_path_len]);
+    // Again (another app id would be refused): the owner answers an error.
+    t.second.app_path_len = 0;
+    thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+    try answerRequestName(&t.bus2, "org.example.App", .exists);
+    var call_ = try test_bus.waitMessage(&t.bus2);
+    defer call_.deinit(testing.allocator);
+    try t.bus2.replyError(call_.message, "org.freedesktop.DBus.Error.NoReply", "hung");
+    thread.join();
+    try testing.expectEqual(.first, try t.result.?);
+    try testing.expectEqual(0, t.second.app_path_len);
+}
+
+test "an app id that isn't one is an instance of its own, nothing asked" {
+    var t: Two = try .init();
+    defer t.deinit();
+    try testing.expectEqual(.first, try t.second.claim("swala", &.{}, "/", ""));
+    try testing.expectEqual(0, t.second.app_path_len);
+    var fds = [_]linux.pollfd{.{ .fd = t.bus2.fd, .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(0, linux.poll(&fds, 1, 0));
 }
