@@ -144,7 +144,7 @@ const App = struct {
             lr[2] = try l.node(pair, .{ .content = try w.buttonContent(f, "Remove") });
         }
         const after: u16 = @intCast(1 + rows.len + links);
-        const add = try l.node(grid, .{ .content = try w.buttonContent(f, "Add a link"), .cell = .{ .column = 1, .row = after } });
+        const add = try l.node(grid, .{ .content = try w.buttonContent(f, "Add a link"), .cell = .{ .column = 1, .row = after, .justify = .start } });
         const check = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = after + 1 } });
         // Across both columns, the buttons at its end.
         const buttons = try l.node(grid, .{ .gap = gap, .main_align = .end, .cell = .{ .row = after + 2, .column_span = 2 } });
