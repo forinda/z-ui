@@ -20,6 +20,9 @@ const common = @import("common.zig");
 
 /// How a slider is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
     /// What a key moves it by, and what the value snaps to; null for a
@@ -34,6 +37,8 @@ pub const Options = struct {
 /// a NaN or out-of-range value is shown clamped and written once moved.
 /// `text` names it for the semantic tree.
 pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, value: *f32, min: f32, max: f32, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const id = f.id(src, opts.key);
     // NaN or infinite bounds (or a range too wide for f32): empty, at 0.
     const finite = std.math.isFinite(min) and std.math.isFinite(max) and std.math.isFinite(max - min);

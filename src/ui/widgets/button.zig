@@ -31,6 +31,9 @@ pub const Kind = enum {
 
 /// How a button is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
     kind: Kind = .normal,
@@ -40,6 +43,8 @@ pub const Options = struct {
 
 /// A button with `text` centered in `rect` (pixels). True when pressed.
 pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
     try label.draw(f, rect, text, .{ .@"align" = .center, .color = fg });
     return pressed;
@@ -49,6 +54,8 @@ pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 /// point, as `icon` takes them; `text` says what it does (for the
 /// semantic tree, as a tooltip would).
 pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, what: anytype, text: []const u8, opts: Options) error{OutOfMemory}!bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
     const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
     try icon.icon(f, rect, what, .{ .size = f.theme.text.title, .color = fg });
     return pressed;
