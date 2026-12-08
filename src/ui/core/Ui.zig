@@ -46,6 +46,7 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     opened: std.ArrayList(Opened) = .empty,
     actions: std.ArrayList(NotificationAction) = .empty,
     activations: std.ArrayList(Activation) = .empty,
+    chosen: std.ArrayList(Chosen) = .empty,
     pub fn deinit(_: *@This()) void {}
     pub fn notify(_: *@This(), _: Notification) notification.Error!void {
         return error.NoPortal;
@@ -59,6 +60,10 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     pub const openFile = openUri;
     pub const openDirectory = openUri;
     pub fn clearActivations(_: *@This()) void {}
+    pub fn chooseFile(_: *@This(), _: file_chooser.Mode, _: file_chooser.Options) file_chooser.Error!u32 {
+        return error.NoPortal;
+    }
+    pub fn clearChosen(_: *@This()) void {}
 };
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
@@ -66,6 +71,13 @@ pub const System = @import("../platform/portal/settings.zig").System;
 const open_uri = @import("../platform/portal/open_uri.zig");
 /// How an open went (`Frame.opened`).
 pub const Opened = open_uri.Opened;
+const file_chooser = @import("../platform/portal/file_chooser.zig");
+/// What a file dialog shows (`Frame.chooseFile`): title, filters, folder.
+pub const FileChooser = file_chooser.Options;
+/// Which file dialog (`Frame.chooseFile`): open, save or a folder.
+pub const FileChooserMode = file_chooser.Mode;
+/// What a file dialog chose (`Frame.chosen`).
+pub const Chosen = file_chooser.Chosen;
 /// What a frame keeps the session from doing (`Frame.keepAwake`).
 pub const Inhibit = @import("../platform/portal/inhibit.zig").Inhibit;
 const notification = @import("../platform/portal/notification.zig");
@@ -319,6 +331,9 @@ pub const Frame = struct {
     /// Opens (`openUri`, `openFile`, `openDirectory`) the portal answered
     /// since the last frame, oldest first.
     opened: []const Opened = &.{},
+    /// File dialogs (`chooseFile`) answered since the last frame, oldest
+    /// first, with the paths chosen; in the frame's arena.
+    chosen: []const Chosen = &.{},
     /// Actions the user picked on the app's notifications (`notify`)
     /// since the last frame, oldest first: each heard once.
     notification_actions: []const NotificationAction = &.{},
@@ -477,6 +492,19 @@ pub const Frame = struct {
         if (builtin.os.tag != .linux) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.openDirectory(path);
+    }
+
+    /// Shows the desktop's own file dialog (GTK's, KDE's) through the
+    /// FileChooser portal: `.open` existing files (several with
+    /// `multiple`), `.save` a path to write, `.folder` folders. Returns at
+    /// once with the dialog's id; a later frame's `chosen` has the
+    /// absolute paths (or cancelled, failed). `InvalidOptions` when a
+    /// string isn't UTF-8 without NULs or `current_folder` isn't absolute
+    /// (nothing sent); `NoPortal` without `Ui.connectDesktop` or off Linux.
+    pub fn chooseFile(f: *Frame, mode: FileChooserMode, options: FileChooser) file_chooser.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.chooseFile(mode, options);
     }
 
     /// Shows `n` outside the window: a title, a body, an icon, a
@@ -1142,7 +1170,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 for (d.activations.items[d.activated..]) |a| if (a.token.len > 0) try window.activate(a.token);
                 d.activated = d.activations.items.len;
             }
-            if (changed or d.opened.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) {
+            if (changed or d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) {
                 dirty = true;
                 built_hidden = false;
             }
@@ -1201,7 +1229,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             var quit = f.close_window;
-            if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or
+            if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or
                 f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
             {
                 // Input (or a portal's answer) may change what was drawn
@@ -1532,11 +1560,16 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const events = try arena.alloc(Event, n);
     // Answered opens go with the events: to the frame that sees input.
     var opened: []const Opened = &.{};
+    var chosen: []const Chosen = &.{};
     var actions: []const NotificationAction = &.{};
     var activations: []const Activation = &.{};
     if (ui.desktop) |*d| if (!ui.hold_events) {
         opened = try arena.dupe(Opened, d.opened.items);
         d.opened.clearRetainingCapacity();
+        const picks = try arena.alloc(Chosen, d.chosen.items.len);
+        for (picks, d.chosen.items) |*to, from| to.* = try from.dupe(arena);
+        chosen = picks;
+        d.clearChosen();
         actions = try arena.dupe(NotificationAction, d.actions.items);
         d.actions.clearRetainingCapacity();
         const acts = try arena.alloc(Activation, d.activations.items.len);
@@ -1599,6 +1632,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .time_ms = ui.clock_ms,
         .events = events,
         .opened = opened,
+        .chosen = chosen,
         .notification_actions = actions,
         .activations = activations,
         .desktop = if (ui.desktop) |*d| d else null,
@@ -2708,6 +2742,72 @@ test "without a desktop, opening says there's no portal" {
     try testing.expectError(error.NoPortal, f.openFile("/dev/null"));
     try testing.expectError(error.NoPortal, f.openDirectory("/dev/null"));
     try testing.expectEqual(0, f.opened.len);
+}
+
+test "without a desktop, choosing a file says there's no portal" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.NoPortal, f.chooseFile(.open, .{}));
+    try testing.expectEqual(0, f.chosen.len);
+}
+
+test "a file chosen from a frame: the portal's answer wakes the loop and the next frame has the paths" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const wire = @import("../platform/dbus/wire.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    const App = struct {
+        t: *TestDesktop,
+        frames: usize = 0,
+        id: u32 = 0,
+        heard: [4][]const Chosen = undefined,
+        fn build(app: *@This(), f: *Frame) !void {
+            const got = try f.arena.alloc(Chosen, f.chosen.len);
+            for (got, f.chosen) |*to, from| to.* = try from.dupe(f.arena);
+            app.heard[app.frames] = got;
+            app.frames += 1;
+            if (app.frames != 1) return;
+            app.id = try f.chooseFile(.open, .{ .title = "Open" });
+            // The portal: AddMatch, then OpenFile answered with its
+            // Request; the user picks a file.
+            var add = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            add.deinit(testing.allocator);
+            var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("OpenFile", call.message.header.fields.member.?);
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.objectPath("/org/freedesktop/portal/desktop/request/1_1/t");
+            try app.t.bus.reply(call.message, .{ .signature = "o", .bytes = body.items });
+            body.clearRetainingCapacity();
+            w = .init(testing.allocator, &body);
+            try w.uint32(0);
+            const dict = try w.beginArray('{');
+            try w.structure();
+            try w.string("uris");
+            try w.variant("as");
+            const uris = try w.beginArray('s');
+            try w.string("file:///home/me/notes%20today.txt");
+            try w.endArray(uris);
+            try w.endArray(dict);
+            try app.t.bus.signal("/org/freedesktop/portal/desktop/request/1_1/t", "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .t = &t };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(0, app.heard[0].len);
+    try testing.expectEqual(1, app.heard[1].len);
+    try testing.expectEqual(app.id, app.heard[1][0].id);
+    try testing.expectEqual(.chosen, app.heard[1][0].result);
+    try testing.expectEqualStrings("/home/me/notes today.txt", app.heard[1][0].paths[0]);
 }
 
 /// Sends the Settings portal's `SettingChanged` for color-scheme.
