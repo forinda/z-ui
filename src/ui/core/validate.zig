@@ -349,7 +349,7 @@ fn defaultMessage(kind: Kind, scratch: *[max_message]u8) []const u8 {
         else if (r.max) |max|
             std.fmt.bufPrint(scratch, "At most {d}.", .{max})
         else
-            unreachable) catch "Out of range.", // a range with no bounds never fails
+            return "Enter a number.") catch "Out of range.", // no bounds: only text that isn't a number fails
         .one_of => "Pick one of the choices.",
         .email => "Enter an email address, like name@example.org.",
         .url => "Enter a web address starting with https://.",
@@ -479,6 +479,9 @@ test "#528: range parses the trimmed text as a number: inside, on each bound, ju
     try testing.expect(!fails("-1e9", .range(null, 100)));
     // A number too long for the buffer: a message without it.
     try testing.expectEqualStrings("Out of range.", try said("0", &.{.range(1e300, null)}));
+    // No bounds: any number passes, anything else asks for a number.
+    try testing.expect(!fails("-1e9", .range(null, null)));
+    try testing.expectEqualStrings("Enter a number.", try said("ten", &.{.range(null, null)}));
 }
 
 test "#528: integer and number: trimmed, signs, what each refuses" {
