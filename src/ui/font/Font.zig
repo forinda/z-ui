@@ -36,6 +36,9 @@ line_gap: i16,
 long_loca: bool,
 /// post.isFixedPitch: the font says it is monospaced.
 fixed_pitch: bool,
+/// post's underline: where it goes and how thick, in design units;
+/// null when the font has no post table or gives no thickness.
+underline: ?Underline = null,
 /// Height of lowercase letters above the baseline, in design units:
 /// OS/2's sxHeight, or null when the font doesn't say (no OS/2 table, a
 /// version before 2, or one cut short). `GlyphCache.addFont` then
@@ -52,6 +55,10 @@ hmtx: []const u8,
 cmap: Cmap,
 /// Tables later stages read; null when absent.
 tables: Tables,
+
+/// post.underlinePosition (the underline's top from the baseline,
+/// negative below it) and post.underlineThickness, in design units.
+pub const Underline = struct { position: i16, thickness: i16 };
 
 /// Where each table the font uses sits in its bytes.
 pub const Tables = struct {
@@ -171,6 +178,7 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
         } else null,
         .x_height = if (findTable(data, dir, "OS/2")) |os2| xHeight(os2) else null,
         .fixed_pitch = if (findTable(data, dir, "post")) |post| (be(u32, post, 12) orelse 0) != 0 else false,
+        .underline = if (findTable(data, dir, "post")) |post| underlineOf(post) else null,
         .num_h_metrics = num_h_metrics,
         .hmtx = hmtx,
         .cmap = if (findTable(data, dir, "cmap")) |c| pickCmap(c) else .none,
@@ -597,6 +605,13 @@ fn findTable(data: []const u8, dir: []const u8, comptime name: *const [4]u8) ?[]
     return null;
 }
 
+/// post's underline; null when cut short or without a thickness.
+fn underlineOf(post: []const u8) ?Underline {
+    const thickness = be(i16, post, 10) orelse return null;
+    if (thickness <= 0) return null;
+    return .{ .position = be(i16, post, 8) orelse return null, .thickness = thickness };
+}
+
 /// OS/2's sxHeight (version 2 and later, at byte 86), when the table
 /// holds it and it is positive.
 /// Spec: https://learn.microsoft.com/typography/opentype/spec/os2#sxheight
@@ -713,6 +728,16 @@ test "rejects what is not a font" {
     try testing.expectError(error.InvalidFont, Font.parse("hello, world"));
     var ttc = "ttcf".* ++ @as([8]u8, @splat(0)); // a collection of no fonts
     try testing.expectError(error.InvalidFont, Font.parse(&ttc));
+}
+
+test "post's underline position and thickness are read; none without a thickness" {
+    var a: TestFont = .{ .underline_position = -150, .underline_thickness = 50 };
+    defer a.deinit();
+    const f = try Font.parse(try a.build(false));
+    try testing.expectEqual(@as(?Underline, .{ .position = -150, .thickness = 50 }), f.underline);
+    var b: TestFont = .{};
+    defer b.deinit();
+    try testing.expectEqual(null, (try Font.parse(try b.build(false))).underline);
 }
 
 test "a collection holds several faces, each parsed on its own" {

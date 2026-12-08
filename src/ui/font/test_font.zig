@@ -15,6 +15,9 @@ pub const TestFont = struct {
     family: []const u8 = "Test Sans",
     /// post.isFixedPitch.
     fixed_pitch: bool = false,
+    /// post.underlinePosition and underlineThickness, in font units.
+    underline_position: i16 = 0,
+    underline_thickness: i16 = 0,
     /// hhea vertical metrics, in font units.
     ascender: i16 = 800,
     descender: i16 = -200,
@@ -145,7 +148,9 @@ pub const TestFont = struct {
                 for (strings) |str| for (str) |c| try t.u16be(c); // ASCII as UTF-16BE
             } else if (std.mem.eql(u8, tag, "post")) {
                 try t.u32be(0x00030000); // version 3: no glyph names
-                try t.zeros(8); // italicAngle, underline position and thickness
+                try t.zeros(4); // italicAngle
+                try t.u16be(@bitCast(t.underline_position));
+                try t.u16be(@bitCast(t.underline_thickness));
                 try t.u32be(@intFromBool(t.fixed_pitch));
                 try t.zeros(16);
             } else if (std.mem.eql(u8, tag, "glyf")) {

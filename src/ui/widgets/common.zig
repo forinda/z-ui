@@ -28,6 +28,9 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const Interaction = @import("../core/input.zig").Interaction;
 const Key = @import("../platform/key.zig").Key;
 const Id = @import("../core/id.zig").Id;
+const fuzzy = @import("../text/fuzzy.zig");
+const zui_utf8 = @import("../text/utf8.zig");
+const text_run = @import("../text/run.zig");
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
 const animate = @import("../core/animate.zig");
@@ -198,4 +201,14 @@ pub fn chevron(f: *Ui.Frame, cx: f32, cy: f32, t: f32, color: Color) error{OutOf
     // chevron, pixel for pixel.
     if (q > 0.5) std.mem.swap(@TypeOf(p[0]), &p[0], &p[2]);
     for (0..2) |k| try f.add(.{ .line = .{ .from = p[k], .to = p[k + 1], .width = width, .color = color } });
+}
+
+/// The letters of `text` that `query` matches (`fuzzy.positions`), in
+/// the accent, for a label's `highlight`: what the palette and the
+/// combobox show of a filter. Empty when it doesn't match; in the arena.
+pub fn matched(f: *Ui.Frame, query: []const u8, text: []const u8) error{OutOfMemory}![]const text_run.Colored {
+    const at = try fuzzy.positions(f.arena, query, text) orelse return &.{};
+    const lit = try f.arena.alloc(text_run.Colored, at.len);
+    for (at, lit) |b, *h| h.* = .{ .start = @intCast(b), .end = @intCast(b + zui_utf8.decode(text[b..]).len), .color = f.theme.colors.accent };
+    return lit;
 }
