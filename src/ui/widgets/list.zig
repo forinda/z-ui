@@ -104,6 +104,8 @@ pub const Row = struct {
     /// The whole row; a tree row's content goes where `disclosure` says.
     rect: Rect,
     selected: bool,
+    /// The row's semantic node (its index in `Frame.semantics.nodes`).
+    node: usize,
 
     /// Whether a tree row has children, and if they show.
     pub const Node = enum { leaf, closed, open };
@@ -120,9 +122,7 @@ pub const Row = struct {
         const content_x = @min(arrow.x + arrow.w, r.rect.x + r.rect.w);
         const content: Rect = .{ .x = content_x, .y = r.rect.y, .w = @max(0, r.rect.x + r.rect.w - content_x), .h = r.rect.h };
         if (node == .leaf) return content;
-        // The row's node is the open one (`next` began it).
-        const open = f.semantics.open.items;
-        const row_node = &f.semantics.nodes.items[open[open.len - 1]];
+        const row_node = &f.semantics.nodes.items[r.node];
         row_node.state.expandable = true;
         row_node.state.expanded = node == .open;
         if (l.press) |p| if (p.row == r.index and p.x >= arrow.x and p.x < arrow.x + arrow.w) {
@@ -203,7 +203,8 @@ pub const List = struct {
         };
         try f.beginNode(.{ .role = if (l.grid) .row else if (l.tree) .treeitem else .list_item, .bounds = rect, .selected = selected });
         l.in_row = true;
-        return .{ .list = l, .index = k, .rect = rect, .selected = selected };
+        const open = f.semantics.open.items;
+        return .{ .list = l, .index = k, .rect = rect, .selected = selected, .node = open[open.len - 1] };
     }
 
     /// Where row `k` (in view, or the selection) starts on screen. Rows
@@ -503,6 +504,27 @@ test "#465: a tree list is a tree of tree items; folders say whether they are op
         else => {},
     };
     try testing.expectEqual(3, rows);
+}
+
+test "disclosure marks the row's node, even with a group begun inside the row" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var f = try t.frame(200, 100, 1);
+    var l = try beginList(&f, @src(), view, 1, &sel, .{ .row_h = test_row_h, .tree = true });
+    while (try l.next()) |row| {
+        try f.beginNode(.{ .role = .group, .bounds = row.rect });
+        _ = try row.disclosure(0, .closed);
+        f.endNode();
+    }
+    _ = try l.end();
+    try f.end();
+    for (f.semantics.nodes.items) |n| switch (n.role) {
+        .treeitem => try testing.expect(n.state.expandable),
+        .group => try testing.expect(!n.state.expandable),
+        else => {},
+    };
 }
 
 test "a click selects the row under it" {
