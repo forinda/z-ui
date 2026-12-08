@@ -46,6 +46,7 @@ const segmented_mod = @import("segmented.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
 const field_mod = @import("field.zig");
+const form_mod = @import("form.zig");
 const progress_mod = @import("progress.zig");
 const rich_label_mod = @import("rich_label.zig");
 const info_bar_mod = @import("info_bar.zig");
@@ -161,6 +162,12 @@ pub const Field = field_mod.Field;
 pub const FieldOptions = field_mod.Options;
 pub const FieldState = field_mod.FieldState;
 pub const ShowError = field_mod.Show;
+/// A form's errors listed in an `alert`, each focusing its field
+/// (`zui.Form`).
+pub const formErrors = form_mod.formErrors;
+/// The error summary's size for layout: as tall as its lines.
+pub const formErrorsContent = form_mod.formErrorsContent;
+pub const FormErrorsOptions = form_mod.SummaryOptions;
 pub const beginAccordion = expander_mod.beginAccordion;
 pub const Accordion = expander_mod.Accordion;
 pub const AccordionOptions = expander_mod.AccordionOptions;
