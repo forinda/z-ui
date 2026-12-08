@@ -277,7 +277,8 @@ pub const Input = struct {
 
     /// Moves focus to the next focusable region (the previous one with
     /// Shift), wrapping around; from no focus, to the first (last). A
-    /// focus group's members other than its Tab stop are passed over.
+    /// focus group's members other than its Tab stop are passed over, and
+    /// from inside a group all its other members are.
     fn cycleFocus(in: *Input, back: bool) void {
         const n = in.neighbours(null);
         if (!n.seen) {
@@ -302,15 +303,22 @@ pub const Input = struct {
     };
 
     /// The focusable regions around the focused one: those Tab may land
-    /// on (and the focused one) for a null `group`, else that focus
+    /// on (and the focused one; none of its group's others) for a null
+    /// `group`, else that focus
     /// group's members.
     pub fn neighbours(in: *const Input, group: ?Id) Neighbours {
         var n: Neighbours = .{};
-        for (in.regions.items[in.trapStart()..]) |r| {
+        const regions = in.regions.items[in.trapStart()..];
+        // Tab leaves the focused widget's group whole: its other members
+        // (its Tab stop too, until the group's end moves it) are passed over.
+        const own: Id = if (group != null or in.focused == .none) .none else for (regions) |r| {
+            if (r.id == in.focused) break r.group;
+        } else .none;
+        for (regions) |r| {
             if (!r.sense.focus) continue;
             if (group) |g| {
                 if (r.group != g) continue;
-            } else if (!r.tab_stop and r.id != in.focused) continue;
+            } else if (r.id != in.focused and (!r.tab_stop or (own != .none and r.group == own))) continue;
             if (n.first == .none) n.first = r.id;
             n.last = r.id;
             if (r.id == in.focused) {
@@ -579,6 +587,27 @@ test "pressing a click-only widget keeps focus; pressing nothing clears it" {
     try testing.expectEqual(testId(11), in.focused);
     _ = try step(&in, arena.allocator(), &regions, &.{ press(90, 90), release(90, 90) }, null);
     try testing.expectEqual(Id.none, in.focused);
+}
+
+test "Tab from a focus group's member, focused by a click that frame, leaves the group" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    var a = focusable(12, 20);
+    a.group = testId(99);
+    var b = focusable(13, 40);
+    b.group = testId(99);
+    b.tab_stop = false; // a, the group's Tab stop, isn't focused yet
+    const regions = [_]Region{ focusable(11, 0), a, b, focusable(14, 60) };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(45, 5), release(45, 5), shift_tab }, null);
+    try testing.expectEqual(testId(11), in.focused);
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(45, 5), release(45, 5), plain_tab }, null);
+    try testing.expectEqual(testId(14), in.focused);
+    // From outside, the group's Tab stop is still where Tab lands.
+    _ = try step(&in, arena.allocator(), &regions, &.{ press(5, 5), release(5, 5), plain_tab }, null);
+    try testing.expectEqual(testId(12), in.focused);
 }
 
 test "Tab with one focusable widget stays, with none does nothing; a widget can keep Tab" {
