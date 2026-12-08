@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! A tour of zui's widgets in one window: a sidebar of controls
-//! (buttons, a checkbox, a switch, radios, a segmented control, a
+//! (a toolbar of actions, buttons, a checkbox, a switch, radios, a segmented control, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
 //! tooltip, tabs, a popup menu, a progress bar, a tree, a text area, a
@@ -111,6 +111,23 @@ const App = struct {
                 return .{ .x = r.x, .y = at.*, .w = r.w, .h = height };
             }
         }.next;
+        // A toolbar of actions: what doesn't fit goes into its "…" menu
+        // (drag the divider). Checkable actions are toggle buttons.
+        const acts = [_]zui.Action{
+            .{ .name = "count", .label = "Count", .shortcut = .ctrl(.k) },
+            .{ .name = "wrap", .label = "Wrap", .checked = app.wrap },
+            .{ .name = "light", .label = "Light", .checked = app.light },
+            .{ .name = "about", .label = "About…" },
+            .{ .name = "reset", .label = "Reset", .enabled = app.clicks > 0 },
+        };
+        try w.toolbar(f, @src(), row(side, &y, h, gap), &.{ .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] }, .separator, .{ .action = &acts[3] }, .{ .action = &acts[4] } }, .{ .label = "Tools" });
+        for (try zui.action.dispatch(f, &acts)) |i| switch (i) {
+            0 => app.clicks += 1,
+            1 => app.wrap = !app.wrap,
+            2 => app.light = !app.light,
+            3 => app.about_open = true,
+            else => app.clicks = 0,
+        };
         const half = @round((side.w - gap) / 2);
         const buttons = row(side, &y, h, gap);
         const press: Rect = .{ .x = buttons.x, .y = buttons.y, .w = half, .h = h };
@@ -430,6 +447,18 @@ test "widgets: every kind is there, and they drive each other" {
     try testing.expectEqual([3]bool{ false, true, false }, app.style);
     try testing.expect(find(&ui, .toggle_button, "Italic").?.state.pressed);
 
+    // The toolbar's Wrap action turns wrapping off; what doesn't fit is
+    // in its More menu.
+    const wrap = find(&ui, .toggle_button, "Wrap").?;
+    try testing.expect(wrap.state.pressed);
+    try testing.expect(find(&ui, .button, "More") != null);
+    var w8: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w8.close();
+    click(&w8, wrap.bounds);
+    try ui.run(testing.io, &w8, &app, App.build);
+    try testing.expect(!app.wrap);
+    try testing.expect(!find(&ui, .toggle_button, "Wrap").?.state.pressed);
+
     // The menu button opens a popup; choosing an item closes it.
     const menu = find(&ui, .button, "Insert…").?.bounds;
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -625,7 +654,7 @@ test "widgets: groups hold their widgets; the tab shown controls its panel" {
         if (n.role == .group and std.mem.eql(u8, n.label, "Controls")) break i;
     } else return error.NoControls;
     for ([_]zui.semantics.Role{ .button, .checkbox, .@"switch", .radio_group, .toolbar, .slider, .progressbar }) |role| {
-        const n = find(&ui, role, "").?;
+        const n = find(&ui, role, if (role == .button) "Press me" else "").?;
         try testing.expectEqual(@as(?u32, @intCast(controls)), n.parent);
     }
     // The radios are in their group.

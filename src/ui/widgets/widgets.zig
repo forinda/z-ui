@@ -43,6 +43,7 @@ const tooltip_mod = @import("tooltip.zig");
 const window_mod = @import("window.zig");
 const badge_mod = @import("badge.zig");
 const segmented_mod = @import("segmented.zig");
+const toolbar_mod = @import("toolbar.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -121,6 +122,10 @@ pub const SegmentedOptions = segmented_mod.Options;
 pub const toggleButton = segmented_mod.toggleButton;
 pub const toggleGroup = segmented_mod.toggleGroup;
 pub const ToggleOptions = segmented_mod.ToggleOptions;
+
+pub const toolbar = toolbar_mod.toolbar;
+pub const ToolbarItem = toolbar_mod.Item;
+pub const ToolbarOptions = toolbar_mod.Options;
 
 pub const tabs = tabs_mod.tabs;
 pub const TabsOptions = tabs_mod.Options;

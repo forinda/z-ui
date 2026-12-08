@@ -362,7 +362,7 @@ fn resolve(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]c
     for (out) |*it| {
         if (it.items.len > 0) it.items = try resolve(arena, it.items);
         const a = it.action orelse continue;
-        it.label = a.label;
+        it.label = if (a.label.len > 0) a.label else a.icon; // icon-only: its name
         it.shortcut = if (a.shortcut) |sc| try std.fmt.allocPrint(arena, "{f}", .{sc}) else "";
         it.disabled = !a.enabled;
         it.checked = a.checked;
@@ -470,6 +470,16 @@ fn inside(r: Rect, area: Rect) bool {
     const x = r.x + r.w / 2;
     const y = r.y + r.h / 2;
     return x >= area.x and x < area.x + area.w and y >= area.y and y < area.y + area.h;
+}
+
+/// The menu of a control drawn by its caller (`owner`: a toolbar's
+/// more button): `items` in a popup below `anchor` while `open.*`, its
+/// first item highlighted; the keyboard goes back to `owner` when it
+/// closes. The owner opens it by setting `open`. Returns the item
+/// chosen (its action fired), in the frame it is.
+pub fn popupMenu(f: *Ui.Frame, owner: Id, anchor: Rect, open: *bool, items: []const Item, opts: Options) !?Pick {
+    const r = try menuPopup(f, Id.of(owner, @src(), opts.key), open, items, .{ .anchor = anchor, .label = opts.label, .start = step(items, null, 1), .focus_back = owner });
+    return .{ .item = r.chosen orelse return null, .sub = r.sub };
 }
 
 const DropState = struct { open: bool = false };

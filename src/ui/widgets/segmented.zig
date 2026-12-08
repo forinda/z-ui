@@ -159,7 +159,8 @@ fn inset(f: *const Ui.Frame, r: Rect) Rect {
 /// (control when `alone`), its label. On a track it is inset, so the
 /// focus ring, around the slot, has the track between it and an
 /// accent fill: a ring touching the fill would read as a bigger fill.
-fn face(f: *Ui.Frame, slot: Rect, text: []const u8, lit: bool, i: Interaction, disabled: bool, alone: bool) error{OutOfMemory}!void {
+/// Toolbar buttons are drawn the same way (toolbar.zig).
+pub fn face(f: *Ui.Frame, slot: Rect, text: []const u8, lit: bool, i: Interaction, disabled: bool, alone: bool) error{OutOfMemory}!void {
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const r = if (alone) slot else inset(f, slot);
