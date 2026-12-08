@@ -345,16 +345,19 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
             app.match = if (c == .next) (app.match + 1) % hits.len else (app.match + hits.len - 1) % hits.len;
             go = true;
         },
-        .replace => if (app.match < hits.len) {
-            try app.code.replaceRange(app.gpa, hits[app.match], fb.query.items.len, fb.replacement.items);
+        // The texts the replace was asked with; each match's own length
+        // (the query may have changed since, later in the frame).
+        .replace => |t| if (app.match < hits.len) {
+            const hit = hits[app.match];
+            try app.code.replaceRange(app.gpa, hit.at, hit.len, t.replacement);
             hits = try findAll(f.arena, app.code.items, fb);
             go = true;
         },
-        .replace_all => {
+        .replace_all => |t| {
             var k = hits.len;
             while (k > 0) {
                 k -= 1;
-                try app.code.replaceRange(app.gpa, hits[k], fb.query.items.len, fb.replacement.items);
+                try app.code.replaceRange(app.gpa, hits[k].at, hits[k].len, t.replacement);
             }
             hits = &.{};
         },
@@ -392,8 +395,8 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     }
     // Matches behind the text (after the colors: their backgrounds
     // win), the current one stronger.
-    for (hits, 0..) |at, k| {
-        try spans.append(f.arena, .{ .start = at, .end = at + fb.query.items.len, .background = f.theme.colors.accent.fade(if (k == app.match) 0.6 else 0.25) });
+    for (hits, 0..) |hit, k| {
+        try spans.append(f.arena, .{ .start = hit.at, .end = hit.at + hit.len, .background = f.theme.colors.accent.fade(if (k == app.match) 0.6 else 0.25) });
     }
     // A gutter left of the text: numbers (a click selects the line), a
     // breakpoint (a click in the margin sets or clears it) and change
@@ -428,7 +431,7 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // The current match selected (and scrolled to) when the bar moved;
     // a line number clicked selects its line.
     var select: ?w.TextAreaSelection = if (app.select_line) |line| lineRange(text, line) else null;
-    if (go and hits.len > 0) select = .{ .anchor = hits[app.match], .caret = hits[app.match] + fb.query.items.len };
+    if (go and hits.len > 0) select = .{ .anchor = hits[app.match].at, .caret = hits[app.match].at + hits[app.match].len };
     app.select_line = null;
     // Below the bar: it slides in, and the text with it.
     const top = if (bar.height > 0) bar.height + @round(f.theme.spacing.sm * f.scale) else 0;
@@ -463,13 +466,16 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     return if (app.breakpoint != null) "1 problem, 1 breakpoint" else "1 problem";
 }
 
-/// Where `fb.query` is in `text`, as a plain substring: the starts of the
-/// matches, in the arena. Case folded to ASCII unless `match_case`; with
+/// A match: where it starts and how long it is (bytes).
+const Hit = struct { at: usize, len: usize };
+
+/// Where `fb.query` is in `text`, as a plain substring: the matches, in
+/// the arena. Case folded to ASCII unless `match_case`; with
 /// `whole_word` only matches not inside a word. None for a regex (this
 /// example has no engine) or an empty query.
-fn findAll(arena: std.mem.Allocator, text: []const u8, fb: *const zui.widgets.Find) ![]usize {
+fn findAll(arena: std.mem.Allocator, text: []const u8, fb: *const zui.widgets.Find) ![]Hit {
     const q = fb.query.items;
-    var out: std.ArrayList(usize) = .empty;
+    var out: std.ArrayList(Hit) = .empty;
     if (q.len == 0 or fb.regex) return out.items;
     var from: usize = 0;
     while (from + q.len <= text.len) {
@@ -480,7 +486,7 @@ fn findAll(arena: std.mem.Allocator, text: []const u8, fb: *const zui.widgets.Fi
             }
         }.is;
         const alone = (at == 0 or !word(text[at - 1])) and (at + q.len == text.len or !word(text[at + q.len]));
-        if (!fb.whole_word or alone) try out.append(arena, at);
+        if (!fb.whole_word or alone) try out.append(arena, .{ .at = at, .len = q.len });
         from = at + q.len;
     }
     return out.items;
@@ -1047,6 +1053,52 @@ test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selec
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expect(find(&ui, .group, "Find") == null);
     try testing.expect(find(&ui, .text_input, "Code").?.state.focused);
+}
+
+test "widgets: a Replace pressed before the find or replace field changes in the same frame replaces what it was pressed for" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.reduced_motion = true;
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    const frames = [_][]const zui.Event{
+        &.{},
+        &.{.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
+        &.{.{ .text = .init("area") }},
+    };
+    for (frames) |events| {
+        var wk: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer wk.close();
+        for (events) |e| wk.inject(e);
+        try ui.run(testing.io, &wk, &app, App.build);
+    }
+    var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w1.close();
+    click(&w1, (find(&ui, .text_input, "Replace") orelse return error.NoReplace).bounds);
+    w1.inject(.{ .text = .init("size") });
+    try ui.run(testing.io, &w1, &app, App.build);
+    // Enter in Replace, then more typed there: "size" goes in, not "sized".
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .text = .init("d") });
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expect(std.mem.startsWith(u8, app.code.items, "fn size(w: f32"));
+    // Enter in Replace, then the query made longer: the old match's
+    // four bytes go, not five.
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    w3.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    click(&w3, find(&ui, .text_input, "Find").?.bounds);
+    w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
+    w3.inject(.{ .text = .init("x") });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expectEqualStrings("areax", app.find_bar.query.items);
+    try testing.expect(std.mem.indexOf(u8, app.code.items, "sized(3, 4)") != null);
 }
 
 test "widgets: the Code tab folds blocks: the second function starts folded; its chevron opens and closes it; a find match inside opens it" {
