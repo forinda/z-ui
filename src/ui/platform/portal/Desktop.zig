@@ -99,8 +99,8 @@ inhibits: std.ArrayList(Inhibitor) = .empty,
 
 /// Where `notify` sends; `open` picks it.
 notifier: Notifier = .server,
-/// Notifications sent and not withdrawn or closed, oldest first, at most
-/// `max_notes`.
+/// Notifications sent and not withdrawn or closed, oldest first: at most
+/// `max_notes` live, and the stale ones whose call is still on its way.
 notes: std.ArrayList(Note) = .empty,
 /// Actions picked on them, oldest first, for the next frame
 /// (`Frame.notification_actions` takes them); at most `max_actions`.
@@ -124,6 +124,10 @@ app_path_len: u16 = 0,
 /// (`Frame.activations` takes them); at most `max_activations`, in
 /// `activation_arena`.
 activations: std.ArrayList(application.Activation) = .empty,
+/// How many of `activations` had their token given to the window
+/// (`Ui.run`, as they come: a hidden window draws no frame to take
+/// them); 0 again when they're cleared.
+activated: usize = 0,
 activation_arena: std.heap.ArenaAllocator.State = .init,
 
 /// What `claim` found.
@@ -140,6 +144,11 @@ const Note = struct {
     id: []u8,
     /// Owned; empty for none.
     default_action: []u8,
+    /// While a replacement's Notify is on its way: the default action of
+    /// the notification the server still shows, which a click on it
+    /// reports (the server's signals keep their order with its reply).
+    /// Owned.
+    replaced_default: ?[]u8 = null,
     /// The Notify or AddNotification call on its way; 0 once answered.
     serial: u32,
     /// The notification server's id; 0 until it says.
@@ -187,9 +196,9 @@ const server_path = "/org/freedesktop/Notifications";
 const server_iface = "org.freedesktop.Notifications";
 const server_match = "type='signal',sender='" ++ server_name ++ "',path='" ++ server_path ++ "',interface='" ++ server_iface ++ "'";
 /// The most notifications kept (their actions heard); past it the
-/// oldest is forgotten.
+/// oldest is taken off the screen.
 // ponytail: an app with more live notifications than this loses the
-// actions of the oldest; a hash map by id if one needs more.
+// oldest; a hash map by id if one needs more.
 const max_notes = 32;
 /// The most actions kept between frames; more are dropped.
 const max_actions = 32;
@@ -251,7 +260,7 @@ pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, system:
     while (d.settings_serial != 0 and !d.gone) {
         _ = try d.poll(system);
         const left = deadline - nowMs();
-        if (d.settings_serial == 0 or left <= 0) break;
+        if (d.settings_serial == 0 or d.gone or left <= 0) break;
         var fds = [_]linux.pollfd{.{ .fd = d.conn.fd, .events = linux.POLL.IN, .revents = 0 }};
         _ = linux.poll(&fds, 1, @intCast(left));
     }
@@ -292,9 +301,15 @@ pub fn deinit(d: *Desktop) void {
 }
 
 /// The fd a frame loop waits on: readable when a message came. -1 once
-/// the bus is gone.
+/// the bus is gone (and the connection closed).
 pub fn fd(d: *const Desktop) linux.fd_t {
     return if (d.gone) -1 else d.conn.fd;
+}
+
+/// Whether calls wait to be sent (the bus is slow to read): `poll`
+/// sends them, so poll again soon.
+pub fn wantsWrite(d: *const Desktop) bool {
+    return !d.gone and d.conn.wantsWrite();
 }
 
 /// Calls `member` of `interface` on the portal's object with `body`;
@@ -367,7 +382,20 @@ pub fn notify(d: *Desktop, n: notification.Notification) notification.Error!void
     }) catch |e| return if (e == error.Invalid) error.InvalidNotification else error.OutOfMemory; // check said so
     const default_action = try d.gpa.dupe(u8, n.default_action);
     errdefer d.gpa.free(default_action);
-    if (reuse == null) try d.notes.ensureUnusedCapacity(d.gpa, 1);
+    if (reuse == null) {
+        // Full: the oldest is taken off the screen, which only its record
+        // can do, before the new one comes.
+        // ponytail: notes past the cap stay while their Notify's reply is
+        // on its way (to close them then); each is a call the bus has.
+        var live: usize = 0;
+        var oldest: ?usize = null;
+        for (d.notes.items, 0..) |note, k| if (!note.stale) {
+            live += 1;
+            if (oldest == null) oldest = k;
+        };
+        if (live >= max_notes) try d.takeAway(oldest.?);
+        try d.notes.ensureUnusedCapacity(d.gpa, 1);
+    }
     const id: []u8 = if (reuse == null) try d.gpa.dupe(u8, n.id) else &.{};
     errdefer d.gpa.free(id);
     const serial = (switch (d.notifier) {
@@ -376,12 +404,11 @@ pub fn notify(d: *Desktop, n: notification.Notification) notification.Error!void
     }) catch |e| return d.notifyFailed(e);
     if (reuse) |i| {
         const note = &d.notes.items[i];
-        d.gpa.free(note.default_action);
+        if (note.replaced_default == null) note.replaced_default = note.default_action else d.gpa.free(note.default_action);
         note.default_action = default_action;
         note.serial = serial;
         return;
     }
-    if (d.notes.items.len == max_notes) d.freeNote(d.notes.orderedRemove(0));
     d.notes.appendAssumeCapacity(.{ .id = id, .default_action = default_action, .serial = serial });
 }
 
@@ -403,7 +430,22 @@ pub fn withdraw(d: *Desktop, id: []const u8) notification.Error!void {
         return;
     }
     const i = d.findNote(id) orelse return;
+    try d.takeAway(i);
+}
+
+/// Takes note `i` off the screen and forgets it; the server's one not
+/// numbered yet is closed when its number comes.
+fn takeAway(d: *Desktop, i: usize) notification.Error!void {
     const note = &d.notes.items[i];
+    if (d.notifier == .portal) {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(d.gpa);
+        var w: wire.Writer = .init(d.gpa, &body);
+        w.string(note.id) catch return error.OutOfMemory; // checked when it was sent
+        _ = d.call(notification_iface, "RemoveNotification", .{ .signature = "s", .bytes = body.items }) catch |e| return d.notifyFailed(e);
+        d.freeNote(d.notes.orderedRemove(i));
+        return;
+    }
     if (note.server_id != 0) d.closeServer(note.server_id) catch |e| return d.notifyFailed(e);
     if (note.serial != 0) note.stale = true else d.freeNote(d.notes.orderedRemove(i));
 }
@@ -417,6 +459,7 @@ fn findNote(d: *const Desktop, id: []const u8) ?usize {
 fn freeNote(d: *Desktop, note: Note) void {
     d.gpa.free(note.id);
     d.gpa.free(note.default_action);
+    if (note.replaced_default) |a| d.gpa.free(a);
 }
 
 /// Sends the AddMatch for the notifier's signals, once.
@@ -466,6 +509,10 @@ fn takeNotifyReply(d: *Desktop, m: wire.Message) Connection.Error!bool {
     d.has_notifier = true;
     const note = &d.notes.items[i];
     note.serial = 0;
+    if (note.replaced_default) |a| { // the server shows the replacement now
+        d.gpa.free(a);
+        note.replaced_default = null;
+    }
     if (d.notifier == .server) {
         var r = m.reader();
         note.server_id = r.uint32() catch {
@@ -511,7 +558,7 @@ fn takeNoteSignal(d: *Desktop, m: wire.Message) Connection.Error!bool {
     const note = &d.notes.items[i];
     if (std.mem.eql(u8, member, "ActionInvoked")) {
         const action = r.string() catch return true;
-        try d.addAction(note.id, if (std.mem.eql(u8, action, notification.fdo_default)) note.default_action else action);
+        try d.addAction(note.id, if (std.mem.eql(u8, action, notification.fdo_default)) note.replaced_default orelse note.default_action else action);
     } else if (std.mem.eql(u8, member, "NotificationClosed")) {
         // Gone from the screen: a later notify makes a new one.
         if (note.serial != 0) note.server_id = 0 else d.freeNote(d.notes.orderedRemove(i));
@@ -594,21 +641,30 @@ fn sendAddMatch(d: *Desktop, rule: []const u8) Connection.Error!void {
 /// string is left out), releasing what was held before; none releases
 /// it all. The same as last time sends nothing, whatever the reason.
 /// The portal answers later (`poll`); a refusal is logged at info.
+/// What failed to go out (out of memory) is tried again on the next
+/// call, the same or not: `Ui` calls it every frame.
 // ponytail: a new reason alone isn't sent; send it again if apps show
 // progress in it.
 pub fn inhibit(d: *Desktop, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
-    if (what == d.awake) return;
-    d.awake = what;
+    try d.hold(what, reason);
+    d.awake = what; // only once it all went out
+}
+
+fn hold(d: *Desktop, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
     if (d.gone) return;
+    if (what != d.awake) for (d.inhibits.items) |*held| {
+        held.stale = true;
+    };
+    // Stale Requests are closed; those still on their way when theirs
+    // names them.
     var i: usize = 0;
     while (i < d.inhibits.items.len) {
-        const held = &d.inhibits.items[i];
-        if (held.handle.len == 0) {
-            held.stale = true;
+        const held = d.inhibits.items[i];
+        if (!held.stale or held.handle.len == 0) {
             i += 1;
         } else if (!try d.release(i)) return;
     }
-    if (what.none()) return;
+    if (what == d.awake or what.none()) return;
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
@@ -639,15 +695,15 @@ fn writeInhibit(w: *wire.Writer, what: Inhibit, reason: []const u8) wire.Writer.
     try w.endArray(options);
 }
 
-/// Closes inhibition `i`'s Request and forgets it. False when the bus
-/// went (`lose` forgot them all).
+/// Closes inhibition `i`'s Request and forgets it; kept when the Close
+/// couldn't be queued (out of memory), to be tried again. False when
+/// the bus went (`lose` forgot them all).
 fn release(d: *Desktop, i: usize) error{OutOfMemory}!bool {
-    const held = d.inhibits.swapRemove(i);
-    defer d.gpa.free(held.handle);
-    _ = d.conn.call(.{ .destination = bus_name, .path = held.handle, .interface = request_iface, .member = "Close" }, .{}) catch |e| {
+    _ = d.conn.call(.{ .destination = bus_name, .path = d.inhibits.items[i].handle, .interface = request_iface, .member = "Close" }, .{}) catch |e| {
         _ = try d.lose(e);
         return false;
     };
+    d.gpa.free(d.inhibits.swapRemove(i).handle);
     return true;
 }
 
@@ -831,7 +887,13 @@ pub fn claim(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const
             return .first;
         },
     }
-    d.handOff(id, args, cwd, token) catch |e| return d.alone(id, e);
+    var taken: usize = 0;
+    d.handOff(id, args, cwd, token, &taken) catch |e| {
+        if (taken == 0) return d.alone(id, e);
+        // The rest would open twice if this launch ran with them all.
+        log.info("{s} took {d} of {d} arguments, then didn't answer ({t}): the rest aren't opened", .{ id, taken, args.len, e });
+        return .handed_off;
+    };
     return .handed_off;
 }
 
@@ -849,8 +911,10 @@ fn exportApp(d: *Desktop, id: []const u8) void {
 
 /// Calls the running instance's `Open` with `args` as URIs, at most
 /// `application.max_files` a call (`Activate` when there are none),
-/// waiting for each answer.
-fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u8, token: []const u8) Connection.Error!void {
+/// waiting for each answer; `taken`: how many of `args` it confirmed.
+// ponytail: a first call that times out may still have been taken (the
+// owner slow, not gone): this launch then opens them too.
+fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u8, token: []const u8, taken: *usize) Connection.Error!void {
     var path_buf: [application.max_path]u8 = undefined;
     const method: Connection.Method = .{ .destination = id, .path = application.objectPath(id, &path_buf), .interface = application.interface, .member = "Open" };
     var body: std.ArrayList(u8) = .empty;
@@ -888,6 +952,7 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
         try application.writeOpen(&w, uris[0..n], token);
         var r = try d.conn.callWait(method, .{ .signature = "asa{sv}", .bytes = body.items }, claim_timeout_ms);
         r.deinit(d.gpa);
+        taken.* = i;
     }
 }
 
@@ -932,6 +997,7 @@ fn serve(d: *Desktop, m: wire.Message) Connection.Error!void {
 /// Forgets the activations (`Frame.activations` copied them).
 pub fn clearActivations(d: *Desktop) void {
     d.activations.clearRetainingCapacity();
+    d.activated = 0;
     var arena = d.activation_arena.promote(d.gpa);
     _ = arena.reset(.retain_capacity);
     d.activation_arena = arena.state;
@@ -941,6 +1007,10 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     if (e == error.OutOfMemory) return error.OutOfMemory;
     log.info("the session bus is gone ({t}): the desktop's settings aren't followed", .{e});
     d.gone = true;
+    // Hung up on our side too (a bus that stopped reading is still
+    // there): the bus drops our name and the portal our holds.
+    d.conn.deinit();
+    d.conn = .{ .gpa = d.gpa, .fd = -1, .unix_fds = false, .guid = @splat('0') };
     // Opens on their way won't hear back.
     while (d.opens.items.len > 0) try d.finish(d.opens.items.len - 1, .failed);
     // The portal drops a caller's inhibitions when it leaves the bus.
@@ -1150,6 +1220,17 @@ test "a bus that hangs up ends it quietly: fd -1, polls do nothing" {
     try testing.expect(p.desktop.gone);
     try testing.expectEqual(-1, p.desktop.fd());
     try testing.expect(!try p.desktop.poll(&s));
+}
+
+test "the bus given up while still connected: the connection is closed, deinit after is fine" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    _ = try p.desktop.lose(error.OutputFull);
+    try testing.expectEqual(-1, p.desktop.fd());
+    // The bus sees us leave: our name and holds go with us.
+    try testing.expectError(error.Disconnected, p.bus.receive());
 }
 
 const handle_a = "/org/freedesktop/portal/desktop/request/1_42/a";
@@ -1380,6 +1461,46 @@ test "the bus gone while holding: nothing kept, nothing sent" {
     try testing.expectEqual(0, p.desktop.inhibits.items.len);
 }
 
+test "keeping awake: a hold that couldn't be sent is sent on the next ask" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    p.desktop.gpa = failing.allocator();
+    try testing.expectError(error.OutOfMemory, p.desktop.inhibit(.{ .idle = true }, "Exporting"));
+    p.desktop.gpa = testing.allocator;
+    try expectQuiet(&p);
+    try p.desktop.inhibit(.{ .idle = true }, "Exporting"); // the same again: sent this time
+    try testing.expectEqual(1, p.desktop.inhibits.items.len);
+    var a = try takeInhibit(&p, 8, "Exporting");
+    defer a.deinit(testing.allocator);
+}
+
+test "keeping awake: a Close that couldn't be queued keeps the Request, closed on the next ask" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try p.desktop.inhibit(.{ .idle = true }, "x");
+    var a = try takeInhibit(&p, 8, "x");
+    defer a.deinit(testing.allocator);
+    try p.answerOpen(a.message, handle_a);
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    // The Close can't be queued: out of memory.
+    p.desktop.conn.out.clearAndFree(testing.allocator);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    p.desktop.conn.gpa = failing.allocator();
+    try testing.expectError(error.OutOfMemory, p.desktop.inhibit(.{}, ""));
+    p.desktop.conn.gpa = testing.allocator;
+    try testing.expectEqual(1, p.desktop.inhibits.items.len);
+    try p.desktop.inhibit(.{ .sleep = true }, "y");
+    try takeClose(&p, handle_a);
+    var b = try takeInhibit(&p, 4, "y");
+    defer b.deinit(testing.allocator);
+}
+
 /// Reads the AddMatch the first notification sends, for `rule`; answered.
 fn takeMatch(p: *Pair, rule: []const u8) !void {
     var add = try test_bus.waitMessage(&p.bus);
@@ -1541,6 +1662,57 @@ test "server: Notify, its id kept; the default action, buttons, replace and clos
     try serverSignal(&p, 41, "open");
     try expectActions(&p, &.{});
     try testing.expectEqual(0, p.desktop.notes.items.len);
+}
+
+test "server: a click on a notification being replaced reports the action it showed" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try p.desktop.notify(build_done);
+    try takeMatch(&p, server_match);
+    var m = try takeCall(&p, server_path, server_iface, "Notify");
+    defer m.deinit(testing.allocator);
+    try answerNotify(&p, m.message, 41);
+    try expectActions(&p, &.{});
+    var review = build_done;
+    review.default_action = "review";
+    try p.desktop.notify(review);
+    var again = try takeCall(&p, server_path, server_iface, "Notify");
+    defer again.deinit(testing.allocator);
+    try serverSignal(&p, 41, "default"); // sent before the server took the replacement
+    try expectActions(&p, &.{.{ "build-done", "show" }});
+    try answerNotify(&p, again.message, 41);
+    try serverSignal(&p, 41, "default");
+    try expectActions(&p, &.{.{ "build-done", "review" }});
+}
+
+test "server: past max_notes the oldest is closed, not left on the screen out of reach" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var id_buf: [8]u8 = undefined;
+    for (0..max_notes) |k| {
+        var n = build_done;
+        n.id = try std.fmt.bufPrint(&id_buf, "n{d}", .{k});
+        try p.desktop.notify(n);
+        if (k == 0) try takeMatch(&p, server_match);
+        var m = try takeCall(&p, server_path, server_iface, "Notify");
+        defer m.deinit(testing.allocator);
+        try answerNotify(&p, m.message, @intCast(k + 1));
+        try expectActions(&p, &.{});
+    }
+    var n = build_done;
+    n.id = "one-more";
+    try p.desktop.notify(n);
+    var close = try takeCall(&p, server_path, server_iface, "CloseNotification");
+    defer close.deinit(testing.allocator);
+    var cr = close.message.reader();
+    try testing.expectEqual(1, try cr.uint32()); // n0's
+    var m = try takeCall(&p, server_path, server_iface, "Notify");
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(max_notes, p.desktop.notes.items.len);
 }
 
 test "server: closed by the user, then the same id is a new notification" {
@@ -1784,19 +1956,21 @@ test "a second instance hands its files to the first, which hears them in its ne
     t.first.desktop.exportApp("org.example.App");
     // The second: the name is taken; its Open goes to the owner.
     t.args = &.{ "notes.txt", "/tmp/x y" };
-    const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
-    try answerRequestName(&t.bus2, "org.example.App", .exists);
-    var open_call = try test_bus.waitMessage(&t.bus2);
-    defer open_call.deinit(testing.allocator);
-    const f = open_call.message.header.fields;
-    try testing.expectEqualStrings("org.example.App", f.destination.?);
-    try testing.expectEqualStrings("/org/example/App", f.path.?);
-    try testing.expectEqualStrings("Open", f.member.?);
-    // Relayed to the first instance, its answer back.
-    var answer = try callApp(&t.first, f.path.?, f.interface.?, f.member.?, .{ .signature = f.signature, .bytes = open_call.message.body });
-    defer answer.deinit(testing.allocator);
-    try t.bus2.reply(open_call.message, .{});
-    thread.join();
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join(); // before `t` goes, whatever fails here
+        try answerRequestName(&t.bus2, "org.example.App", .exists);
+        var open_call = try test_bus.waitMessage(&t.bus2);
+        defer open_call.deinit(testing.allocator);
+        const f = open_call.message.header.fields;
+        try testing.expectEqualStrings("org.example.App", f.destination.?);
+        try testing.expectEqualStrings("/org/example/App", f.path.?);
+        try testing.expectEqualStrings("Open", f.member.?);
+        // Relayed to the first instance, its answer back.
+        var answer = try callApp(&t.first, f.path.?, f.interface.?, f.member.?, .{ .signature = f.signature, .bytes = open_call.message.body });
+        defer answer.deinit(testing.allocator);
+        try t.bus2.reply(open_call.message, .{});
+    }
     try testing.expectEqual(.handed_off, try t.result.?);
     const got = t.first.desktop.activations.items;
     try testing.expectEqual(1, got.len);
@@ -1808,35 +1982,62 @@ test "a second instance hands its files to the first, which hears them in its ne
 test "a second launch with no files activates the first" {
     var t: Two = try .init();
     defer t.deinit();
-    const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
-    try answerRequestName(&t.bus2, "org.example.App", .exists);
-    var call_ = try test_bus.waitMessage(&t.bus2);
-    defer call_.deinit(testing.allocator);
-    try testing.expectEqualStrings("Activate", call_.message.header.fields.member.?);
-    try testing.expectEqualStrings("a{sv}", call_.message.header.fields.signature);
-    try t.bus2.reply(call_.message, .{});
-    thread.join();
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join();
+        try answerRequestName(&t.bus2, "org.example.App", .exists);
+        var call_ = try test_bus.waitMessage(&t.bus2);
+        defer call_.deinit(testing.allocator);
+        try testing.expectEqualStrings("Activate", call_.message.header.fields.member.?);
+        try testing.expectEqualStrings("a{sv}", call_.message.header.fields.signature);
+        try t.bus2.reply(call_.message, .{});
+    }
     try testing.expectEqual(.handed_off, try t.result.?);
 }
 
 test "the name is ours: the first instance; the owner refusing: an instance of its own" {
     var t: Two = try .init();
     defer t.deinit();
-    var thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
-    try answerRequestName(&t.bus2, "org.example.App", .primary_owner);
-    thread.join();
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join();
+        try answerRequestName(&t.bus2, "org.example.App", .primary_owner);
+    }
     try testing.expectEqual(.first, try t.result.?);
     try testing.expectEqualStrings("/org/example/App", t.second.app_path_buf[0..t.second.app_path_len]);
     // Again (another app id would be refused): the owner answers an error.
     t.second.app_path_len = 0;
-    thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
-    try answerRequestName(&t.bus2, "org.example.App", .exists);
-    var call_ = try test_bus.waitMessage(&t.bus2);
-    defer call_.deinit(testing.allocator);
-    try t.bus2.replyError(call_.message, "org.freedesktop.DBus.Error.NoReply", "hung");
-    thread.join();
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join();
+        try answerRequestName(&t.bus2, "org.example.App", .exists);
+        var call_ = try test_bus.waitMessage(&t.bus2);
+        defer call_.deinit(testing.allocator);
+        try t.bus2.replyError(call_.message, "org.freedesktop.DBus.Error.NoReply", "hung");
+    }
     try testing.expectEqual(.first, try t.result.?);
     try testing.expectEqual(0, t.second.app_path_len);
+}
+
+test "a second launch whose later batch is refused: handed off, not run again with them all" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var args: [application.max_files + 1][]const u8 = undefined;
+    for (&args) |*a| a.* = "notes.txt";
+    t.args = &args;
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join();
+        try answerRequestName(&t.bus2, "org.example.App", .exists);
+        var first = try test_bus.waitMessage(&t.bus2);
+        defer first.deinit(testing.allocator);
+        try t.bus2.reply(first.message, .{}); // the first 64 taken
+        var second = try test_bus.waitMessage(&t.bus2);
+        defer second.deinit(testing.allocator);
+        try testing.expectEqualStrings("Open", second.message.header.fields.member.?);
+        try t.bus2.replyError(second.message, "org.freedesktop.DBus.Error.LimitsExceeded", "too many");
+    }
+    try testing.expectEqual(.handed_off, try t.result.?);
 }
 
 test "an app id that isn't one is an instance of its own, nothing asked" {
