@@ -1095,9 +1095,11 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const cy: f64 = l.lines[cp.k].y;
     const cy32: f32 = l.lines[cp.k].y;
     // A caret in a fold has no row of its own: its header is scrolled
-    // to now, and the caret once the fold opens.
+    // to now, and the caret once the fold opens. So is a caret below the
+    // fold the selection's other end opens: its row moves down.
     const was_pending = st.follow_pending;
-    st.follow_pending = (ed.follow or was_pending) and l.foldAt(caret_at) != null;
+    const opens_above = if (l0.foldAt(st.anchor)) |fs| fs.at < st.caret else false;
+    st.follow_pending = (ed.follow or was_pending) and (l.foldAt(caret_at) != null or opens_above);
     if (ed.follow or (was_pending and !st.follow_pending)) {
         if (cy < st.scroll.y) st.scroll.y = cy;
         if (cy + l.line_h > st.scroll.y + inner.h) st.scroll.y = cy + l.line_h - inner.h;
@@ -2377,6 +2379,32 @@ test "a match selected deep in a fold is scrolled to once the caller opens the f
     try a.frame();
     a.opts.select = null;
     try testing.expectEqual(0, a.st().scroll.y);
+}
+
+test "#521: a selection from inside a fold to a line below it: once the caller opens the fold, the caret is scrolled to" {
+    var a: Area = undefined;
+    const long = comptime blk: {
+        var t: []const u8 = "x {\n";
+        for (0..38) |_| t = t ++ "  y\n";
+        break :blk t ++ "  match\n}\nz";
+    };
+    try a.init(long);
+    defer a.deinit();
+    a.opts.folds = &.{.{ .line = 0, .end = 40 }};
+    try a.frame();
+    const at = std.mem.indexOf(u8, a.text.items, "match").?;
+    a.opts.select = .{ .anchor = at, .caret = a.text.items.len };
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqualSlices(usize, &.{0}, a.last.unfold);
+    // Folded, the caret's line is in view.
+    try testing.expectEqual(0, a.st().scroll.y);
+    a.opts.folds = &.{};
+    try a.frame();
+    const l = try layout(&a.f, a.text.items, innerOf(&a.f, box).w, &.{}, &.{});
+    const y = l.lines[l.caretOf(a.text.items, .{ .at = a.text.items.len }).k].y;
+    const s = a.st().scroll.y;
+    try testing.expect(y >= s and y + l.line_h <= s + innerOf(&a.f, box).h);
 }
 
 test "an undo that puts the caret inside a fold asks for it open" {
