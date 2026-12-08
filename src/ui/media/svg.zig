@@ -69,6 +69,10 @@ pub const Options = struct {
     /// Most groups (layers for opacity and clip paths); past it, opacity
     /// is folded into the shapes' paint and clip paths are dropped.
     max_groups: usize = 256,
+    /// The color `currentColor` starts as, before the document's own
+    /// `color` properties: what a page around it would give (an icon's
+    /// tint).
+    color: Color = .{ .r = 0, .g = 0, .b = 0 },
 };
 
 /// A rectangle in the document's user space.
@@ -218,7 +222,7 @@ pub fn parse(gpa: Allocator, bytes: []const u8, opts: Options) Error!Document {
         try css.append(a, '\n');
     };
     w.rules = try sheet(a, css.items);
-    const defaults: Style = .{};
+    const defaults: Style = .{ .color = opts.color };
     try w.element(0, &defaults, .identity, 1, true);
     return .{
         .arena = arena,
@@ -1916,6 +1920,13 @@ test "a group's layer covers only what it draws" {
     // The rects span 10–35 × 20–25, times 2, a pixel or two of margin.
     try testing.expect(g.rect.x >= 15 and g.rect.x <= 20 and g.rect.x + g.rect.w >= 70 and g.rect.x + g.rect.w <= 75);
     try testing.expect(g.rect.y >= 35 and g.rect.y <= 40 and g.rect.y + g.rect.h >= 50 and g.rect.y + g.rect.h <= 55);
+}
+
+test "currentColor starts as the color the caller gives, until the document sets its own" {
+    var doc = try parse(testing.allocator, "<svg viewBox='0 0 2 1'><rect width='1' height='1' fill='currentColor'/><rect x='1' width='1' height='1' fill='currentColor' color='#00f'/></svg>", .{ .color = .hex(0xff0000) });
+    defer doc.deinit();
+    try testing.expectEqual(Color.hex(0xff0000), doc.items[0].shape.paint.solid);
+    try testing.expectEqual(Color.hex(0x0000ff), doc.items[1].shape.paint.solid);
 }
 
 test "opacity on a shape painted once is folded into its paint, not a group" {
