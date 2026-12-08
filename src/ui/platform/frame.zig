@@ -5,7 +5,7 @@
 //! The window's frame: who draws the title bar and borders, what state
 //! the window is in (maximized, tiled, fullscreen), which controls the
 //! system supports, and what the app asks of it (move, resize, minimize,
-//! maximize, the window menu, close). Every backend has these; on Wayland
+//! maximize, fullscreen, the window menu, close, size limits). Every backend has these; on Wayland
 //! they map onto xdg-shell's xdg_toplevel and xdg-decoration:
 //! https://wayland.app/protocols/xdg-shell#xdg_toplevel
 //! https://wayland.app/protocols/xdg-decoration-unstable-v1
@@ -69,12 +69,82 @@ pub const Request = union(enum) {
     minimize,
     maximize,
     unmaximize,
+    /// Fill the screen the window is on, with no title bar or borders;
+    /// `State.fullscreen` says when the system did.
+    fullscreen,
+    unfullscreen,
     /// Open the system's window menu at this point (pixels).
     window_menu: Event.Point,
     /// Close, as the system's close button does: the app gets a `close`
     /// event.
     close,
 };
+
+/// Largest window side, in logical pixels (as Wayland buffers allow).
+pub const max_side = 16383;
+
+/// The smallest and largest size the app allows, in logical pixels; 0
+/// is no limit (xdg_toplevel's set_min_size and set_max_size). The
+/// system keeps the window within them when the user resizes it; a min
+/// equal to the max on a side makes that side fixed.
+pub const Limits = struct {
+    min_width: i32 = 0,
+    min_height: i32 = 0,
+    max_width: i32 = 0,
+    max_height: i32 = 0,
+
+    /// The limits made valid, as xdg-shell requires: negatives are 0,
+    /// sides over `max_side` cut to it, a max below its min raised to it.
+    pub fn sane(l: Limits) Limits {
+        const min_w = side(l.min_width);
+        const min_h = side(l.min_height);
+        const max_w = side(l.max_width);
+        const max_h = side(l.max_height);
+        return .{
+            .min_width = min_w,
+            .min_height = min_h,
+            .max_width = if (max_w != 0) @max(max_w, min_w) else 0,
+            .max_height = if (max_h != 0) @max(max_h, min_h) else 0,
+        };
+    }
+
+    fn side(n: i32) i32 {
+        return @min(@max(n, 0), max_side);
+    }
+
+    /// `width` × `height` within the limits.
+    pub fn clamp(l: Limits, width: i32, height: i32) [2]i32 {
+        return .{ within(width, l.min_width, l.max_width), within(height, l.min_height, l.max_height) };
+    }
+
+    fn within(n: i32, min: i32, max: i32) i32 {
+        const at_least = @max(n, min);
+        return if (max != 0) @min(at_least, max) else at_least;
+    }
+
+    /// Whether the width can't change (min and max equal).
+    pub fn fixedWidth(l: Limits) bool {
+        return l.max_width != 0 and l.max_width == l.min_width;
+    }
+
+    /// Whether the height can't change (min and max equal).
+    pub fn fixedHeight(l: Limits) bool {
+        return l.max_height != 0 and l.max_height == l.min_height;
+    }
+};
+
+test "limits are made valid, and sizes kept within them" {
+    const std = @import("std");
+    const l = (Limits{ .min_width = -5, .min_height = 200, .max_width = 1 << 20, .max_height = 100 }).sane();
+    try std.testing.expectEqual(Limits{ .min_width = 0, .min_height = 200, .max_width = max_side, .max_height = 200 }, l);
+    try std.testing.expect(l.fixedHeight());
+    try std.testing.expect(!l.fixedWidth());
+    try std.testing.expect(!(Limits{}).fixedWidth()); // 0 and 0: no limit, not fixed
+    try std.testing.expectEqual([2]i32{ 50, 200 }, l.clamp(50, 10));
+    const m: Limits = .{ .min_width = 300, .max_width = 600 };
+    try std.testing.expectEqual([2]i32{ 300, 10 }, m.clamp(100, 10));
+    try std.testing.expectEqual([2]i32{ 600, 9000 }, m.clamp(900, 9000));
+}
 
 test "edges have xdg_toplevel's resize_edge values" {
     const std = @import("std");
