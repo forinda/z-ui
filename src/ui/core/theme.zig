@@ -117,6 +117,10 @@ pub const Theme = struct {
         /// take, an error's message. At 4.5:1 on the background in the
         /// presets; a theme of its own picks one to match.
         invalid: Color = .hex(0xd20f39),
+        /// What needs care but isn't wrong: a warning's icon and edge
+        /// (an info bar). At 3:1 on the background and surface in the
+        /// presets.
+        warning: Color = .hex(0xdf8e1d),
     };
 
     /// Space between and inside things, smallest to largest.
@@ -198,6 +202,7 @@ pub const Theme = struct {
             .scrollbar = .hexa(0x6c7086d9), // was 0x60 alpha: raised to 3:1
             .scrollbar_hot = .hexa(0x9399b2a0),
             .invalid = .hex(0xf38ba8), // Mocha red
+            .warning = .hex(0xf9e2af), // Mocha yellow
         },
         .syntax = .init(.{
             .keyword = .{ .color = .hex(0xcba6f7) }, // mauve
@@ -246,6 +251,7 @@ pub const Theme = struct {
             .scrollbar = .hexa(0x7c7f93f6), // was 0x60 alpha: raised to 3:1
             .scrollbar_hot = .hexa(0x5c5f77ff), // was 0xa0: opaque, to stay darker than at rest
             .invalid = .hex(0xb80d32), // Latte red 0xd20f39, darkened to 4.5:1 on surface
+            .warning = .hex(0x8a5a0b), // Latte yellow 0xdf8e1d, darkened past 3:1 (4.6:1 on surface)
         },
         // Latte's hues, darkened where needed to 4.5:1 on the background.
         .syntax = .init(.{
@@ -487,7 +493,7 @@ pub const Theme = struct {
     /// marks), as Windows' contrast themes and GNOME's high contrast do
     /// it: pure black (dark) or white (light) behind, text the opposite,
     /// muted text and edges near it, opaque scrollbar thumbs, nothing
-    /// exempt. The neutrals are zui's; the theme's accent, error color
+    /// exempt. The neutrals are zui's; the theme's accent, error and warning colors
     /// and syntax colors keep their hues, lightened (dark) or darkened
     /// (light) until they read at 7:1 (the accent through `withAccent`).
     /// Spacing, radii, text sizes and the scheme stay; applying it twice
@@ -506,6 +512,7 @@ pub const Theme = struct {
         out.colors = if (is_dark) high_contrast_dark else high_contrast_light;
         const bgs = [_]Color{ out.colors.background, out.colors.surface };
         out.colors.invalid = raise(t.colors.invalid, &bgs, to, 7);
+        out.colors.warning = raise(t.colors.warning, &bgs, to, 7);
         for (std.enums.values(Syntax)) |k| {
             const s = out.syntax.getPtr(k);
             s.color = if (std.meta.eql(s.color, t.colors.text)) out.colors.text else raise(s.color, bgs[0..1], to, 7);
@@ -688,6 +695,7 @@ pub const ColorOverrides = struct {
     scrollbar: ?Color = null,
     scrollbar_hot: ?Color = null,
     invalid: ?Color = null,
+    warning: ?Color = null,
 };
 
 fn textPair(fg: Theme.Role, bg: Theme.Role) Theme.Pair {
@@ -741,6 +749,10 @@ const pair_table = blk: {
         // What's wrong: an error's message, an invalid field's outline.
         textPair(.invalid, .background),
         textPair(.invalid, .surface),
+        // What needs care: a warning's icon and edge (an info bar), on
+        // the bar and on what's around it.
+        markPair(.warning, .background),
+        markPair(.warning, .surface),
         // The caret at the end of text on any background.
         markPair(.caret, .background),
         markPair(.caret, .surface),
@@ -1016,6 +1028,21 @@ test "#426: a badge over the accent (the accent on on_accent) is an audited text
         if (std.meta.eql(p.fg, Theme.Ink{ .color = .accent }) and p.bg == .on_accent) found = p.criterion == .text and p.min == 4.5;
     }
     try testing.expect(found);
+}
+
+test "#425: the warning color is audited at 3:1 on background and surface, and the presets' is not the error color" {
+    var seen: usize = 0;
+    for (Theme.pairs) |p| if (std.meta.eql(p.fg, Theme.Ink{ .color = .warning })) {
+        try testing.expect(p.bg == .background or p.bg == .surface);
+        try testing.expectEqual(.non_text, p.criterion);
+        try testing.expectEqual(3, p.min);
+        seen += 1;
+    };
+    try testing.expectEqual(2, seen);
+    for ([_]Theme{ .dark, .light }) |t| {
+        try testing.expect(!std.meta.eql(t.colors.warning, t.colors.invalid));
+        try testing.expect(!std.meta.eql(t.colors.warning, Color.hex(0xdf8e1d)));
+    }
 }
 
 test "a style overrides only the colors it names" {
