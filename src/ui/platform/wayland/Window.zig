@@ -226,6 +226,11 @@ seat: u32 = 0,
 /// Other fds `wait` watches (the debug server's, the accessibility
 /// bus's, the session bus's for the portals): one readable ends the wait. -1 for none. `Ui.run` fills them.
 watch_fds: [max_watched]linux.fd_t = @splat(-1),
+/// The app's own fds (`Ui.sources`, core/Sources.zig), with what each
+/// is waited for (POLLIN, POLLOUT): the first `app_fds_len` count; one
+/// ready ends the wait. `Ui.run` fills them.
+app_fds: [max_app_fds]linux.pollfd = undefined,
+app_fds_len: usize = 0,
 /// The frame loop's wake fd (`Ui.wake`, core/wake.zig): readable when
 /// another thread asked for a frame; ends the wait. -1 for none.
 wake_fd: linux.fd_t = -1,
@@ -1066,14 +1071,17 @@ pub fn canDraw(w: *const Window) bool {
 /// handles them. Returns false on timeout. Sleeps in poll(2), so an idle
 /// app uses no CPU; pass the time until the next timer (caret blink,
 /// animation) as the timeout.
-/// Also wakes for `watch_fds` and `wake_fd`.
+/// Also wakes for `watch_fds`, `wake_fd` and `app_fds`.
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     const clip = 2 + max_watched; // where the clipboard's fds start
-    var fds: [clip + data_device.poll_len]linux.pollfd = undefined;
+    const app = clip + data_device.poll_len; // where the app's start
+    var all: [app + max_app_fds]linux.pollfd = undefined;
+    const fds = all[0 .. app + @min(w.app_fds_len, max_app_fds)];
+    @memcpy(fds[app..], w.app_fds[0 .. fds.len - app]);
     fds[0] = .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 };
     fds[1] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
     for (fds[2..clip], w.watch_fds) |*p, fd| p.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
-    fds[clip..].* = w.clipboard.pollFds(); // pastes and drops being read, pastes written
+    fds[clip..app].* = w.clipboard.pollFds(); // pastes and drops being read, pastes written
     // A held key's next repeat, or a paste's source given up on, cuts
     // the wait short.
     var timeout: i32 = timeout_ms orelse -1;
@@ -1083,7 +1091,7 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
         timeout = if (timeout < 0) soon else @min(timeout, soon);
     };
     while (true) {
-        const rc = linux.poll(&fds, fds.len, timeout);
+        const rc = linux.poll(fds.ptr, fds.len, timeout);
         switch (linux.errno(rc)) {
             .SUCCESS => break,
             .INTR => continue,
@@ -1095,14 +1103,17 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     const readable = fds[0].revents != 0;
     if (readable) try w.dispatch();
     const repeated = w.keys.tick(&w.events, now());
-    const pasted = w.clipboard.pump(fds[clip..], now(), &w.events);
+    const pasted = w.clipboard.pump(fds[clip..app], now(), &w.events);
     var woken = false;
     for (fds[1..clip]) |p| woken = woken or p.revents != 0;
+    for (fds[app..]) |p| woken = woken or p.revents != 0;
     return readable or repeated or pasted or woken;
 }
 
 /// How many fds `watch_fds` holds.
 pub const max_watched = 3;
+/// How many of the app's fds `app_fds` holds (`Sources.max_fds`).
+pub const max_app_fds = 16;
 
 /// Part of a buffer, in pixels.
 pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
@@ -3289,6 +3300,28 @@ test "wait wakes when a watched fd is readable (a debug request, a screen reader
     try testing.expect(!try w.wait(0));
     _ = linux.write(pipes[0][1], "x", 1);
     try testing.expect(try w.wait(1000));
+    w.close();
+    f.join();
+}
+
+test "wait wakes when one of the app's fds is ready: a pipe read, then written" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    defer _ = linux.close(p[0]);
+    defer _ = linux.close(p[1]);
+    w.app_fds[0] = .{ .fd = p[0], .events = linux.POLL.IN, .revents = 0 };
+    w.app_fds_len = 1;
+    try testing.expect(!try w.wait(0)); // nothing yet
+    _ = linux.write(p[1], "x", 1);
+    try testing.expect(try w.wait(1000));
+    // The write end, waited for writing: a pipe with room is ready.
+    w.app_fds[0] = .{ .fd = p[1], .events = linux.POLL.OUT, .revents = 0 };
+    try testing.expect(try w.wait(1000));
+    w.app_fds_len = 0; // none watched: the read end's byte doesn't count
+    try testing.expect(!try w.wait(0));
     w.close();
     f.join();
 }

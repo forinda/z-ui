@@ -55,6 +55,9 @@ pub const semantics = @import("core/semantics.zig");
 /// Performance numbers for the debug server's `stats`: frame times, a
 /// counting allocator for an app's areas, the app's `Hook` (`Ui.stats_hook`).
 pub const stats = @import("core/stats.zig");
+/// The app's timers, watched fds and posts from other threads, heard in
+/// frames (`Ui.sources`, `Ui.post`).
+pub const Sources = @import("core/Sources.zig");
 /// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
 /// `Bezier`) and their state.
 pub const animate = @import("core/animate.zig");
@@ -233,6 +236,7 @@ test {
     _ = @import("core/WindowState.zig");
     _ = @import("platform/app_id.zig");
     _ = @import("core/wake.zig");
+    _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("widgets/table.zig");

@@ -80,6 +80,8 @@ pub const Activation = application.Activation;
 /// What `singleInstance` found.
 pub const Instance = application.Instance;
 const Waker = @import("wake.zig");
+/// The app's timers, watched fds and posts (`Ui.sources`).
+pub const Sources = @import("Sources.zig");
 const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
 pub const Theme = @import("theme.zig").Theme;
@@ -142,6 +144,11 @@ accessibility: ?*Bridge = null,
 value_request: ?ValueRequest = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
+/// The app's timers (`Sources.addTimer`) and watched fds
+/// (`Sources.watchFd`), and what other threads posted (`post`): `run`
+/// waits on them with the window and each frame hears what came
+/// (`Frame.timers`, `Frame.fds`, `Frame.posts`). Also `Frame.sources`.
+sources: Sources,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
 drags: drag.Drags,
 /// The theme frames are built with (`Frame.theme`): set it to switch.
@@ -321,6 +328,18 @@ pub const Frame = struct {
     activations: []const Activation = &.{},
     /// The desktop portals, when `Ui.connectDesktop` reached them.
     desktop: ?*Desktop = null,
+    /// The app's timers that fired since the last frame, each heard
+    /// once (`Ui.sources`).
+    timers: []const Sources.Timer = &.{},
+    /// The app's watched fds that became ready since the last frame,
+    /// each heard once (`Sources.watchFd`): read or write them now.
+    fds: []const Sources.Fd = &.{},
+    /// What other threads posted since the last frame (`Ui.post`),
+    /// oldest first.
+    posts: []const Sources.Post = &.{},
+    /// Where timers start and fds are watched (`Ui.sources`); null in
+    /// frames built by hand.
+    sources: ?*Sources = null,
     /// What this frame asked to hold off (`keepAwake`), all its calls
     /// joined.
     keep_awake: Inhibit = .{},
@@ -839,7 +858,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .drags = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .sources = .init(gpa), .drags = .init(gpa) };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -1012,10 +1031,19 @@ pub fn wake(ui: *Ui) void {
     ui.waker.wake();
 }
 
+/// Hands `p` (a worker's result) to the next frame (`Frame.posts`) and
+/// wakes `run`. From any thread; never blocks for long, never
+/// allocates. `QueueFull` when `Sources.max_posts` wait.
+pub fn post(ui: *Ui, p: Sources.Post) error{QueueFull}!void {
+    try ui.sources.post(p);
+    ui.waker.wake();
+}
+
 /// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
     if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
+    ui.sources.deinit();
     ui.arena.deinit();
     ui.glyphs.deinit();
     ui.runs.deinit();
@@ -1073,6 +1101,16 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             dirty = true;
         };
         if (ui.waker.take()) dirty = true; // another thread asked for a frame
+        // The app's timers came due, its fds are ready or a worker
+        // posted: the next frame hears them.
+        // ponytail: heard only in a frame built, and a hidden window
+        // (minimized) gets no frame callback: they wait until it shows.
+        // Build off screen for them, as for the debug server, if an app
+        // needs to hear them while hidden.
+        if (ui.sources.tick(ui.clock_ms)) {
+            dirty = true;
+            built_hidden = false;
+        }
         if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.stats(), ui.pending.len)) {
             dirty = true;
             built_hidden = false;
@@ -1149,7 +1187,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const t0: std.Io.Timestamp = .now(io, .awake);
             var f = try ui.buildFrame(window, focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             var quit = f.close_window;
-            if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0) {
+            if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or
+                f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
+            {
                 // Input (or a portal's answer) may change what was drawn
                 // before the widget that took it (a theme switch, a
                 // dialog's own Close): build
@@ -1244,6 +1284,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             var timeout: ?i32 = if (deadline) |d| @intCast(std.math.clamp(d - clockMs(io, window), 0, std.math.maxInt(i32))) else null;
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            // The app's next timer.
+            if (ui.sources.nextDue()) |due| {
+                const left: i32 = @intCast(std.math.clamp(due - clockMs(io, window), 0, std.math.maxInt(i32)));
+                timeout = @min(timeout orelse left, left);
+            }
             // Calls the bus hasn't taken yet: try again soon.
             // ponytail: a retry every `retry_ms` while the bus is slow,
             // not POLLOUT on its fd; watch that if it ever shows.
@@ -1257,6 +1302,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 window.watch_fds[1] = if (ui.accessibility) |a| a.fd() else -1;
                 window.watch_fds[2] = if (ui.desktop) |*d| d.fd() else -1;
             }
+            // So does one of the app's fds (those not ready and unheard).
+            if (builtin.os.tag == .linux) if (@hasField(@TypeOf(window.*), "app_fds")) {
+                window.app_fds_len = ui.sources.armed(&window.app_fds).len;
+            };
             if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
         }
@@ -1481,6 +1530,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         activations = acts;
         d.clearActivations();
     };
+    // The app's timers, fds and posts go with the events too.
+    const heard: Sources.Heard = if (ui.hold_events) .{} else try ui.sources.take(arena);
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;
     if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
@@ -1537,6 +1588,10 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .notification_actions = actions,
         .activations = activations,
         .desktop = if (ui.desktop) |*d| d else null,
+        .timers = heard.timers,
+        .fds = heard.fds,
+        .posts = heard.posts,
+        .sources = &ui.sources,
         .pointer = ui.pointer,
         .pointer_before = before,
         .scale_before = scale_before,
@@ -2222,6 +2277,130 @@ test "a wake builds a frame, once however many came" {
     w.advance(80);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(2, app.frames);
+}
+
+test "a repeating timer is heard in frames at its beats on the headless clock, a one-shot once" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        beat: Sources.Timer,
+        once: Sources.Timer,
+        heard: [16]i64 = undefined,
+        n: usize = 0,
+        once_at: ?i64 = null,
+        builds: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.builds += 1;
+            for (f.timers) |t| {
+                if (t == app.beat and app.n < app.heard.len) {
+                    app.heard[app.n] = f.time_ms;
+                    app.n += 1;
+                }
+                if (t == app.once) {
+                    try testing.expectEqual(null, app.once_at);
+                    app.once_at = f.time_ms;
+                }
+            }
+            // Stopped from a frame, by the frame's own handle.
+            if (app.n == 3) f.sources.?.removeTimer(app.beat);
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{ .beat = try ui.sources.addTimer(100, true), .once = try ui.sources.addTimer(250, false) };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualSlices(i64, &.{ 100, 200, 300 }, app.heard[0..app.n]);
+    try testing.expectEqual(250, app.once_at);
+    try testing.expectEqual(0, ui.sources.timers.items.len);
+    // Not a frame a ms: the first, the beats, the one-shot, each built
+    // twice (with what it heard, then without), the close.
+    try testing.expect(app.builds <= 12);
+}
+
+test "a post and a pipe written before run are heard in the first frame, once each" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var p: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true })));
+    defer _ = linux.close(p[0]);
+    defer _ = linux.close(p[1]);
+    try ui.sources.watchFd(p[0], .{ .readable = true });
+    _ = linux.write(p[1], "x", 1);
+    try ui.post(.{ .kind = 3, .value = 42 });
+    const App = struct {
+        fd: i32,
+        posts: u32 = 0,
+        reads: u32 = 0,
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.posts) |q| {
+                try testing.expectEqual(Sources.Post{ .kind = 3, .value = 42 }, q);
+                app.posts += 1;
+            }
+            for (f.fds) |r| {
+                try testing.expectEqual(app.fd, r.fd);
+                try testing.expect(r.ready.readable);
+                var buf: [8]u8 = undefined;
+                _ = linux.read(r.fd, &buf, buf.len);
+                app.reads += 1;
+            }
+            if (app.frames == 1) {
+                try testing.expectEqual(1, f.posts.len);
+                try testing.expectEqual(1, f.fds.len);
+            }
+        }
+    };
+    var app: App = .{ .fd = p[0] };
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, app.posts);
+    try testing.expectEqual(1, app.reads);
+}
+
+test "a post from a frame is heard in the next frame" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        ui: *Ui,
+        frames: u32 = 0,
+        heard_in: ?u32 = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.events) |e| if (e == .close) return;
+            app.frames += 1;
+            if (f.posts.len > 0) app.heard_in = app.frames;
+            if (app.frames == 1) try app.ui.post(.{ .kind = 1 });
+            const x: f32 = @floatFromInt(app.frames % 4);
+            try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{ .ui = &ui };
+    w.advance(80);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(2, app.heard_in);
+}
+
+test "frames built by hand have no sources; begin hands over what came" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const hand: Frame = .{ .arena = testing.allocator, .width = 1, .height = 1, .scale = 1 };
+    try testing.expectEqual(null, hand.sources);
+    const t = try ui.sources.addTimer(0, false);
+    _ = ui.sources.tick(0);
+    const f = try ui.begin(1, 1, 1);
+    try testing.expectEqual(&ui.sources, f.sources.?);
+    try testing.expectEqualSlices(Sources.Timer, &.{t}, f.timers);
 }
 
 test "the theme follows the desktop: a SettingChanged on the bus, and the next frame is dark" {
