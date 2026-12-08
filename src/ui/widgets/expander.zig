@@ -22,7 +22,7 @@
 //! built: it takes no input and has no nodes. Opening, it is revealed
 //! over the kit's transition (`animate.transition`, GNOME's 200 ms),
 //! clipped to the growing height, the part not yet shown taking no
-//! input; the chevron turns a quarter, both ways. Under reduced motion
+//! input (nor Tab: a control wholly in it isn't a stop); the chevron turns a quarter, both ways. Under reduced motion
 //! both snap.
 //!
 //! In an accordion, Down and Up move focus to the next and previous
@@ -67,6 +67,8 @@ pub const Expander = struct {
     /// The part of the content not yet shown while it reveals: clipped,
     /// and kept from input (`endExpander`).
     hidden: ?Rect = null,
+    /// Where the content's input regions start among those registered.
+    regions_from: usize = 0,
 };
 
 /// An expander whose header is `rect` (pixels), showing `title`, its
@@ -82,6 +84,11 @@ pub fn endExpander(f: *Ui.Frame, e: Expander) error{OutOfMemory}!void {
     if (e.content == null) return;
     if (e.hidden) |h| {
         try f.add(.pop_clip);
+        // Nor does Tab land on a control wholly in it; one shown again
+        // is a stop again next frame.
+        if (f.input) |in| for (in.next.items[@min(e.regions_from, in.next.items.len)..]) |*r| {
+            if (r.rect.y >= h.y) r.tab_stop = false;
+        };
         // Built after the content, so over it: what isn't shown yet
         // takes nothing (input isn't clipped with drawing).
         _ = try f.interact(.of(e.id, @src(), 0), h, .{ .block = true });
@@ -131,6 +138,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, title: []const u8, open: *bool, conte
     const shown = @round(full * t);
     e.content = content;
     e.height = rect.h + shown;
+    if (f.input) |in| e.regions_from = in.next.items.len;
     try f.beginNode(.{ .id = region, .role = .group, .label = title, .bounds = content, .labelled_by = id });
     if (shown < full) {
         const visible: Rect = .{ .x = content.x, .y = content.y, .w = content.w, .h = shown };
@@ -144,7 +152,8 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, title: []const u8, open: *bool, conte
 pub const AccordionOptions = struct {
     /// Tells apart accordions built by the same call (in a loop).
     key: u64 = 0,
-    /// Opening a section closes the others.
+    /// Opening a section closes the others; given several open, only
+    /// the first stays.
     single: bool = false,
 };
 
@@ -191,6 +200,13 @@ pub const Accordion = struct {
     }
 };
 
+/// Whether last frame registered `header`.
+fn wasBuilt(f: *const Ui.Frame, header: Id) bool {
+    const in = f.input orelse return false;
+    for (in.regions.items) |r| if (r.id == header) return true;
+    return false;
+}
+
 fn headerId(accordion: Id, k: usize) Id {
     return .of(accordion, @src(), k);
 }
@@ -202,12 +218,14 @@ pub fn beginAccordion(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, re
     const id = f.id(src, opts.key);
     var a: Accordion = .{ .f = f, .id = id, .rect = rect, .open = open, .y = rect.y };
     // Every header has its say before any section is built: opening
-    // the last closes the first, which then isn't built open.
-    const n = open.len;
+    // the last closes the first, which then isn't built open. The arrows
+    // go through every header built last frame, past `open` too.
+    var n = open.len;
+    while (wasBuilt(f, headerId(id, n))) n += 1;
     for (0..n) |k| {
         const hid = headerId(id, k);
         const i = f.interaction(hid);
-        if (common.activated(f, hid, i)) {
+        if (k < open.len and common.activated(f, hid, i)) {
             const now = !open[k];
             if (now and opts.single) @memset(open, false);
             open[k] = now;
@@ -225,6 +243,14 @@ pub fn beginAccordion(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, re
         else
             null;
         if (to) |j| f.focus(headerId(id, j));
+    }
+    // One open at most: the one just opened, else the first.
+    if (opts.single) {
+        var kept: ?usize = if (a.toggled) |k| (if (open[k]) k else null) else null;
+        for (open, 0..) |*o, k| if (o.*) {
+            if (kept == null) kept = k;
+            if (kept.? != k) o.* = false;
+        };
     }
     return a;
 }
@@ -582,4 +608,76 @@ test "golden: an expander and an accordion, dark and light" {
             try golden.expectMatches(b, name);
         }
     }
+}
+
+test "#499: while it reveals, Tab passes over a control not shown yet, and Space can't press it" {
+    var s: Scene = .{};
+    try s.t.init();
+    defer s.t.deinit();
+    try s.frame();
+    t_ui.click(&s.t.ui, 50, 20); // opened, the header focused
+    try s.frame();
+    s.t.ui.clock_ms = 60;
+    try s.frame();
+    t_ui.key(&s.t.ui, .tab);
+    try s.frame();
+    try testing.expect(s.f.semantics.nodes.items[0].state.focused); // back on the header
+    t_ui.key(&s.t.ui, .space); // closes it, not Reset
+    try s.frame();
+    try testing.expect(!s.pressed and !s.open);
+    // Shown, Reset is a Tab stop again.
+    s.open = true;
+    try s.frame();
+    s.t.ui.clock_ms = 1000;
+    try s.frame();
+    t_ui.key(&s.t.ui, .tab);
+    try s.frame();
+    try testing.expect(s.f.semantics.nodes.items[2].state.focused);
+}
+
+test "#499: the arrows go through every header built, past the open slice" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var open = [1]bool{false};
+    var f: Ui.Frame = undefined;
+    const build2 = struct {
+        fn run(tt: *t_ui.TestUi, o: []bool) !Ui.Frame {
+            var fr = try tt.frame(200, 300, 1);
+            var a = try beginAccordion(&fr, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 300 }, o, .{});
+            _ = try a.section("One", 20);
+            _ = try a.section("Two", 20);
+            _ = try a.end();
+            return fr;
+        }
+    }.run;
+    f = try build2(&t, &open);
+    t_ui.key(&t.ui, .tab);
+    f = try build2(&t, &open);
+    try testing.expect(f.semantics.nodes.items[0].state.focused);
+    t_ui.key(&t.ui, .end);
+    f = try build2(&t, &open);
+    f = try build2(&t, &open);
+    try testing.expect(f.semantics.nodes.items[1].state.focused);
+    t_ui.key(&t.ui, .up);
+    f = try build2(&t, &open);
+    f = try build2(&t, &open);
+    try testing.expect(f.semantics.nodes.items[0].state.focused);
+    try testing.expectEqual([1]bool{false}, open);
+}
+
+test "#499: a single accordion given several open keeps only the first, before any click" {
+    var s: Stack = .{};
+    try s.t.init();
+    defer s.t.deinit();
+    s.t.ui.reduced_motion = true;
+    s.open = .{ false, true, true };
+    try s.frame(.{ .single = true });
+    try testing.expectEqual([3]bool{ false, true, false }, s.open);
+    try testing.expectEqual(null, s.shown[2]);
+    // A click opening another still wins.
+    s.open = .{ true, false, true };
+    t_ui.click(&s.t.ui, 50, s.headerY(1));
+    try s.frame(.{ .single = true });
+    try testing.expectEqual([3]bool{ false, true, false }, s.open);
 }
