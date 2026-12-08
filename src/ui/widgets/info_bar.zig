@@ -108,7 +108,7 @@ pub const Severity = enum {
     pub fn color(s: Severity, t: *const Theme) Color {
         return switch (s) {
             .info, .question => t.colors.accent,
-            .warning => t.colors.warning,
+            .warning => t.colors.warningColor(),
             .@"error" => t.colors.invalid,
         };
     }

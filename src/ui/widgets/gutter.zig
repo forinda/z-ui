@@ -266,7 +266,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             .bar => |ch| {
                 const color = m.color orelse switch (ch) {
                     .added => c.accent,
-                    .changed => c.warning,
+                    .changed => c.warningColor(),
                     .deleted => c.invalid,
                 };
                 const x = rect.x + cols.bar_x;

@@ -119,8 +119,14 @@ pub const Theme = struct {
         invalid: Color = .hex(0xd20f39),
         /// What needs care but isn't wrong: a warning's icon and edge
         /// (an info bar). At 3:1 on the background and surface in the
-        /// presets.
-        warning: Color = .hex(0xdf8e1d),
+        /// presets. Null (a theme that names none) is the accent, already
+        /// audited: read it with `warningColor`.
+        warning: ?Color = null,
+
+        /// The warning color: `warning`, else the accent.
+        pub fn warningColor(c: Colors) Color {
+            return c.warning orelse c.accent;
+        }
     };
 
     /// Space between and inside things, smallest to largest.
@@ -434,6 +440,7 @@ pub const Theme = struct {
 
     fn roleColor(t: *const Theme, r: Role) Color {
         return switch (r) {
+            .warning => t.colors.warningColor(),
             inline else => |k| @field(t.colors, @tagName(k)),
         };
     }
@@ -512,7 +519,8 @@ pub const Theme = struct {
         out.colors = if (is_dark) high_contrast_dark else high_contrast_light;
         const bgs = [_]Color{ out.colors.background, out.colors.surface };
         out.colors.invalid = raise(t.colors.invalid, &bgs, to, 7);
-        out.colors.warning = raise(t.colors.warning, &bgs, to, 7);
+        // None named: it follows the accent, raised below.
+        out.colors.warning = if (t.colors.warning) |w| raise(w, &bgs, to, 7) else null;
         for (std.enums.values(Syntax)) |k| {
             const s = out.syntax.getPtr(k);
             s.color = if (std.meta.eql(s.color, t.colors.text)) out.colors.text else raise(s.color, bgs[0..1], to, 7);
@@ -1040,9 +1048,37 @@ test "#425: the warning color is audited at 3:1 on background and surface, and t
     };
     try testing.expectEqual(2, seen);
     for ([_]Theme{ .dark, .light }) |t| {
-        try testing.expect(!std.meta.eql(t.colors.warning, t.colors.invalid));
-        try testing.expect(!std.meta.eql(t.colors.warning, Color.hex(0xdf8e1d)));
+        try testing.expect(!std.meta.eql(t.colors.warningColor(), t.colors.invalid));
+        try testing.expect(!std.meta.eql(t.colors.warningColor(), t.colors.accent));
     }
+}
+
+test "#425: a theme literal that names no warning color stays readable: its warnings take the accent" {
+    const l = Theme.light.colors;
+    var t = Theme.light;
+    t.colors = .{
+        .background = l.background,
+        .surface = l.surface,
+        .text = l.text,
+        .text_muted = l.text_muted,
+        .accent = l.accent,
+        .caret = l.caret,
+        .selection = l.selection,
+        .selection_unfocused = l.selection_unfocused,
+        .border = l.border,
+        .control = l.control,
+        .control_hover = l.control_hover,
+        .on_accent = l.on_accent,
+        .scrollbar = l.scrollbar,
+        .scrollbar_hot = l.scrollbar_hot,
+        .invalid = l.invalid,
+    };
+    try t.expectReadable();
+    try testing.expectEqual(l.accent, t.colors.warningColor());
+    // High contrast: still the accent, as raised.
+    const hc = t.highContrast();
+    try testing.expectEqual(hc.colors.accent, hc.colors.warningColor());
+    try hc.expectReadable();
 }
 
 test "a style overrides only the colors it names" {
