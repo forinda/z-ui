@@ -2,18 +2,26 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! A form laid out on a grid (`zui.layout`, `Style.grid`): a column of
-//! labels as wide as the longest one (`fit`), a column of fields taking
-//! the rest (`fr(1)`), and a row of buttons spanning both. The window
-//! can be any width: the labels keep theirs and the fields stretch.
+//! A form built on zui's form engine (`zui.Form`), laid out on a grid
+//! (`zui.layout`, `Style.grid`): a column of labels as wide as the
+//! longest one (`fit`), a column of fields taking the rest (`fr(1)`),
+//! the error summary and the buttons spanning both.
 //!
-//! Each field is a `zui.widgets.beginField`/`endField` around its
-//! control, its label beside it in the grid's label column. Email is
-//! required: sending the form empty shows its error, and from then on
-//! the error follows what's typed (`ShowError.when_touched`: never while
-//! someone types a first time, as the GNOME HIG asks). The app checks
-//! the value; zui shows the message, marks the control invalid and has
-//! a screen reader say it.
+//! The values are one struct, `Signup`, the form's; rules per path
+//! (`F.rule`): Email required and an email, Password at least 8
+//! characters, every link's address (`links[].url`) required and a web
+//! address. Country is a combobox (`widgets.combobox`): typing filters
+//! the countries, Down and Enter (or a click) pick one. A check across fields (`confirmMatches`) says when the
+//! confirmation differs from the password. Links are rows, added and
+//! removed; each has an id of its own, so its touched state stays with
+//! it when a row above goes.
+//!
+//! Errors show once a field is left or the form sent (`Show.blur`:
+//! never while someone types a first time, as the GNOME HIG asks), and
+//! from then on follow what's typed. Send checks everything, lists the
+//! problems at the top (`formErrors`, each a link to its field) and
+//! focuses the first field to fix. zui shows the message, marks the
+//! control invalid and has a screen reader say it.
 //!
 //! `zig build form` runs it (Linux, Wayland).
 
@@ -23,39 +31,75 @@ const zui = @import("zui");
 /// zui logs every Wayland message at `debug`; keep the terminal quiet.
 pub const std_options: std.Options = .{ .log_level = .info };
 
-const App = struct {
-    gpa: std.mem.Allocator,
-    name: std.ArrayList(u8) = .empty,
-    email: std.ArrayList(u8) = .empty,
+const Text = std.ArrayList(u8);
+
+/// A link to the person's site or profile: a row of the form.
+const Link = struct {
+    /// The row's own identity: its fields' `key`.
+    id: u64 = 0,
+    url: Text = .empty,
+};
+
+/// What the form edits.
+const Signup = struct {
+    name: Text = .empty,
+    /// One of `countries`, picked in a combobox (none: left empty).
+    country: Text = .empty,
+    email: Text = .empty,
+    password: Text = .empty,
+    confirm: Text = .empty,
+    links: std.ArrayList(Link) = .empty,
     subscribe: bool = false,
-    /// Send was pressed: errors show from then on.
-    submitted: bool = false,
+};
+
+const F = zui.Form(Signup);
+
+/// What Country offers: typing filters them.
+const countries = [_][]const u8{ "Argentina", "Australia", "Brazil", "Canada", "Egypt", "Ethiopia", "France", "Germany", "Ghana", "India", "Japan", "Kenya", "Mexico", "Nigeria", "Rwanda", "South Africa", "Tanzania", "Uganda", "United Kingdom", "United States" };
+
+const rules = [_]F.PathRules{
+    F.rule("email", &.{ .required, .maxLen(254), .email }),
+    F.rule("password", &.{ .required, .minLen(8) }),
+    F.rule("confirm", &.{.required}),
+    F.rule("links[].url", &.{ .required, .url }),
+};
+
+/// The confirmation is the password again: a check across two fields.
+fn confirmMatches(v: *const Signup, issues: *F.Issues) void {
+    if (v.confirm.items.len > 0 and !std.mem.eql(u8, v.password.items, v.confirm.items))
+        issues.fail("confirm", .{}, "Doesn't match the password.");
+}
+
+const App = struct {
+    form: F,
+    /// The next link's id.
+    next_id: u64 = 1,
     /// How many times the form was sent (with no errors).
     sent: u32 = 0,
 
+    fn init(gpa: std.mem.Allocator) !App {
+        return .{ .form = try .init(gpa, .{}, .{ .rules = &rules, .checks = &.{confirmMatches} }) };
+    }
+
     fn deinit(app: *App) void {
-        app.name.deinit(app.gpa);
-        app.email.deinit(app.gpa);
+        app.form.deinit();
     }
 
-    fn clear(app: *App) void {
-        app.name.clearRetainingCapacity();
-        app.email.clearRetainingCapacity();
-        app.subscribe = false;
-        app.submitted = false;
+    fn addLink(app: *App) !void {
+        try app.form.values.links.append(app.form.gpa, .{ .id = app.next_id });
+        app.next_id += 1;
     }
 
-    /// The app's validation: what's wrong with the email, or null.
-    fn emailError(app: *const App) ?[]const u8 {
-        if (app.email.items.len == 0) return "Enter an email.";
-        if (std.mem.indexOfScalar(u8, app.email.items, '@') == null) return "An email has an @ in it.";
-        return null;
+    fn removeLink(app: *App, k: usize) void {
+        var l = app.form.values.links.orderedRemove(k);
+        l.url.deinit(app.form.gpa);
     }
 
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         f.title = "form";
         const w = zui.widgets;
         const L = zui.layout;
+        const form = &app.form;
         const s = f.scale;
         const pad = @round(f.theme.spacing.lg * s);
         const gap = @round(f.theme.spacing.sm * s);
@@ -63,63 +107,101 @@ const App = struct {
         // zui draws only what's built: the window's background first.
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
-        // The fields' options: the labels go beside, in the grid's first
-        // column (`label_rect`, set once it's laid out).
-        const beside: zui.DrawList.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
-        const name_opts: w.FieldOptions = .{ .label_rect = beside };
-        const email_opts: w.FieldOptions = .{
-            .label_rect = beside,
-            .required = true,
-            .hint = "We never share it.",
-            .@"error" = app.emailError(),
-            .show = .when_touched,
-            .submitted = app.submitted,
+        // The labels go beside the fields, in the grid's first column
+        // (`label_rect`, set once it's laid out).
+        const beside: zui.form.FieldOptions = .{ .label_rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 } };
+        const Row = struct { path: []const u8, label: []const u8, hint: []const u8 = "" };
+        const rows = [_]Row{
+            .{ .path = "name", .label = "Name" },
+            .{ .path = "email", .label = "Email", .hint = "We never share it." },
+            .{ .path = "password", .label = "Password", .hint = "At least 8 characters." },
+            .{ .path = "confirm", .label = "Confirm password" },
         };
+        const links = form.values.links.items.len;
 
-        // Labels fit, fields take the rest; a row a field, then the
-        // checkbox under the fields, then the buttons.
+        // Rows: the summary, a row a field, a row a link, the add
+        // button, the checkbox, the buttons.
         var l: L.Layout = .init(f.arena);
+        const grid_rows = try f.arena.alloc(L.Track, 1 + rows.len + 1 + links + 3);
+        @memset(grid_rows, .fit);
         const grid = try l.node(.none, .{
             .width = .grow,
             .padding = .all(pad),
             .gap = @round(f.theme.spacing.md * s),
-            .grid = .{
-                .columns = &.{ .fit, .fr(1) },
-                .rows = &.{ .fit, .fit, .fit, .fit },
-                .row_gap = gap,
-            },
+            .grid = .{ .columns = &.{ .fit, .fr(1) }, .rows = grid_rows, .row_gap = gap },
         });
-        const labels = [_][]const u8{ "Name", "Email" };
-        const opts = [_]w.FieldOptions{ name_opts, email_opts };
-        var label_nodes: [labels.len]L.Node = undefined;
-        var fields: [labels.len]L.Node = undefined;
-        for (labels, opts, &label_nodes, &fields, 0..) |text, o, *ln, *fd, row| {
-            ln.* = try l.node(grid, .{ .content = try w.fieldLabelContent(f, text, o), .cell = .{ .row = @intCast(row) } });
-            fd.* = try l.node(grid, .{ .content = try w.fieldContent(f, text, try w.fixedContent(f, 0, h), o), .cell = .{ .column = 1, .row = @intCast(row) } });
+        const summary = try l.node(grid, .{ .width = .grow, .content = try w.formErrorsContent(f, form), .cell = .{ .column_span = 2 } });
+        const ctl = try w.fixedContent(f, 0, h);
+        var label_nodes: [rows.len]L.Node = undefined;
+        var field_nodes: [rows.len]L.Node = undefined;
+        for (rows, &label_nodes, &field_nodes, 1..) |r, *ln, *fd, row| {
+            var o = beside;
+            o.hint = r.hint;
+            ln.* = try l.node(grid, .{ .content = try w.fieldLabelContent(f, r.label, .{ .label_rect = o.label_rect, .required = form.requires(r.path) }), .cell = .{ .row = @intCast(row) } });
+            fd.* = try l.node(grid, .{ .content = try F.fieldContent(f, r.label, ctl, o), .cell = .{ .column = 1, .row = @intCast(row) } });
         }
-        const check = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = 2 } });
+        // Country: a combobox.
+        const country_row: u16 = 1 + rows.len;
+        const country_label = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Country", .{ .label_rect = beside.label_rect }), .cell = .{ .row = country_row } });
+        const country = try l.node(grid, .{ .content = try F.fieldContent(f, "Country", ctl, beside), .cell = .{ .column = 1, .row = country_row } });
+        // A link: its field and a Remove button, side by side.
+        const link_rows = try f.arena.alloc([3]L.Node, links);
+        for (link_rows, 0..) |*lr, k| {
+            const row: u16 = @intCast(1 + rows.len + 1 + k);
+            lr[0] = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Link", .{ .label_rect = beside.label_rect, .required = form.requires("links[].url") }), .cell = .{ .row = row } });
+            const pair = try l.node(grid, .{ .width = .grow, .gap = gap, .cell = .{ .column = 1, .row = row } });
+            lr[1] = try l.node(pair, .{ .width = .grow, .content = try F.fieldContent(f, "Link", ctl, beside) });
+            lr[2] = try l.node(pair, .{ .content = try w.buttonContent(f, "Remove") });
+        }
+        const after: u16 = @intCast(1 + rows.len + 1 + links);
+        const add = try l.node(grid, .{ .content = try w.buttonContent(f, "Add a link"), .cell = .{ .column = 1, .row = after, .justify = .start } });
+        const check = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = after + 1 } });
         // Across both columns, the buttons at its end.
-        const buttons = try l.node(grid, .{ .gap = gap, .main_align = .end, .cell = .{ .row = 3, .column_span = 2 } });
+        const buttons = try l.node(grid, .{ .gap = gap, .main_align = .end, .cell = .{ .row = after + 2, .column_span = 2 } });
         const cancel = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
         const send = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
         // In the window less its title bar, when zui draws one.
         l.solve(f.content);
 
-        var o = name_opts;
-        o.label_rect = l.rect(label_nodes[0]);
-        const name = try w.beginField(f, @src(), l.rect(fields[0]), "Name", o);
-        _ = try w.textInput(f, @src(), name.control, app.gpa, &app.name, .{ .max_len = 100 });
-        try w.endField(f, name);
-        o = email_opts;
-        o.label_rect = l.rect(label_nodes[1]);
-        const email = try w.beginField(f, @src(), l.rect(fields[1]), "Email", o);
-        _ = try w.textInput(f, @src(), email.control, app.gpa, &app.email, .{ .placeholder = "you@example.org", .max_len = 100 });
-        try w.endField(f, email);
-        _ = try w.checkbox(f, @src(), l.rect(check), "Send me news", &app.subscribe, .{});
-        if (try w.button(f, @src(), l.rect(cancel), "Clear", .{})) app.clear();
+        try w.formErrors(f, @src(), l.rect(summary), form, .{});
+        inline for (rows, 0..) |r, k| {
+            var o = beside;
+            o.hint = r.hint;
+            o.label_rect = l.rect(label_nodes[k]);
+            const fld = try form.field(f, r.path, .{}, l.rect(field_nodes[k]), r.label, o);
+            _ = try w.textInput(f, @src(), fld.control, form.gpa, fld.value, .{
+                .key = k,
+                .max_len = 100,
+                .password = k >= 2,
+                .placeholder = if (k == 1) "you@example.org" else "",
+            });
+            try form.endField(f, fld);
+        }
+        {
+            const fld = try form.field(f, "country", .{}, l.rect(country), "Country", .{ .label_rect = l.rect(country_label) });
+            _ = try w.combobox(f, @src(), fld.control, form.gpa, fld.value, &countries, .{ .label = "Country", .placeholder = "Type to search" });
+            try form.endField(f, fld);
+        }
+        var remove: ?usize = null;
+        for (link_rows, form.values.links.items, 0..) |lr, link, k| {
+            // Keyed by the row's id: its state stays with it.
+            const fld = try form.field(f, "links[].url", .{k}, l.rect(lr[1]), "Link", .{ .key = link.id, .label_rect = l.rect(lr[0]) });
+            _ = try w.textInput(f, @src(), fld.control, form.gpa, fld.value, .{ .key = link.id, .max_len = 200, .placeholder = "https://" });
+            try form.endField(f, fld);
+            if (try w.button(f, @src(), l.rect(lr[2]), "Remove", .{ .key = link.id })) remove = k;
+        }
+        // Removed once the rows are built: the loop above walks them.
+        if (remove) |k| app.removeLink(k);
+        if (try w.button(f, @src(), l.rect(add), "Add a link", .{})) try app.addLink();
+        _ = try w.checkbox(f, @src(), l.rect(check), "Send me news", &form.values.subscribe, .{});
+        if (try w.button(f, @src(), l.rect(cancel), "Clear", .{})) try form.reset(null);
         if (try w.button(f, @src(), l.rect(send), "Send", .{ .kind = .primary })) {
-            app.submitted = true;
-            if (app.emailError() == null) app.sent += 1;
+            // Checks everything (fields not built too) and focuses the
+            // first to fix; true when the values can go.
+            if (try form.submit(f)) {
+                app.sent += 1;
+                form.finish(); // sent at once here; a real send finishes later
+            }
         }
     }
 };
@@ -137,7 +219,7 @@ pub fn main(init: std.process.Init) !void {
     defer window.close();
     try ui.connectDesktop(init.environ_map);
 
-    var app: App = .{ .gpa = gpa };
+    var app: App = try .init(gpa);
     defer app.deinit();
     try ui.run(init.io, &window, &app, App.build);
 }
@@ -159,18 +241,18 @@ fn click(w: *zui.headless.Window, r: zui.DrawList.Rect) void {
     w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
 }
 
-test "form: labels fit their column, fields take the rest, the buttons span both; Email is required, its error shown on send" {
+test "form: labels fit their column, fields take the rest, the buttons span both; errors show on leaving a field and on send, focus goes to the first to fix" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
     var sans = try zui.Font.parse(zui.fonts.sans);
     var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
     ui.faces = &faces;
-    var app: App = .{ .gpa = gpa };
+    var app: App = try .init(gpa);
     defer app.deinit();
 
     for ([_]i32{ 400, 640 }) |width| {
-        var w: zui.headless.Window = try .open(gpa, width, 240, 1);
+        var w: zui.headless.Window = try .open(gpa, width, 360, 1);
         defer w.close();
         try ui.run(testing.io, &w, &app, App.build);
         const name_label = try find(&ui, .label, "Name");
@@ -191,38 +273,129 @@ test "form: labels fit their column, fields take the rest, the buttons span both
         try testing.expect(send.y > email.y);
     }
 
-    // Sending with no email: Email shows its error, is invalid, and the
-    // form isn't sent. The error's node is an alert: a screen reader says it.
-    var w2: zui.headless.Window = try .open(gpa, 640, 240, 1);
+    // Nothing shows while someone types a first time: "ada" isn't an
+    // email yet, but the field wasn't left.
+    var w2: zui.headless.Window = try .open(gpa, 640, 480, 1);
     defer w2.close();
-    click(&w2, try find(&ui, .text_input, "Name"));
-    w2.inject(.{ .text = .init("Ada") });
-    click(&w2, try find(&ui, .button, "Send"));
+    click(&w2, try find(&ui, .text_input, "Email"));
+    w2.inject(.{ .text = .init("ada") });
     try ui.run(testing.io, &w2, &app, App.build);
-    try testing.expectEqualStrings("Ada", app.name.items);
-    try testing.expectEqual(0, app.sent);
-    _ = try find(&ui, .alert, "Enter an email.");
-    try testing.expect(try invalid(&ui, "Email"));
+    try testing.expect(find(&ui, .alert, email_message) == error.NotFound);
+    try testing.expect(!try invalid(&ui, .text_input, "Email"));
 
-    // Typing an email (through its label): the error goes in the very
-    // frame that shows the typing (run builds a frame that took input
-    // again before showing it); then Send sends.
-    var w3: zui.headless.Window = try .open(gpa, 640, 240, 1);
+    // Leaving it (to Password) shows the error: an alert, the control
+    // invalid. Password, focused, says nothing yet.
+    var w3: zui.headless.Window = try .open(gpa, 640, 480, 1);
     defer w3.close();
-    click(&w3, try find(&ui, .label, "Email"));
-    w3.inject(.{ .text = .init("ada@example.org") });
+    click(&w3, try find(&ui, .password_input, "Password"));
+    w3.inject(.{ .text = .init("short") });
     try ui.run(testing.io, &w3, &app, App.build);
-    try testing.expect(find(&ui, .alert, "Enter an email.") == error.NotFound);
-    try testing.expect(!try invalid(&ui, "Email"));
-    var w4: zui.headless.Window = try .open(gpa, 640, 240, 1);
+    _ = try find(&ui, .alert, email_message);
+    try testing.expect(try invalid(&ui, .text_input, "Email"));
+    try testing.expect(!try invalid(&ui, .password_input, "Password"));
+
+    // Fixing the email clears its error as it's typed; sending with a
+    // short password and no confirmation: not sent, both say why, the
+    // summary at the top lists them, and the first to fix, Password,
+    // has focus.
+    var w4: zui.headless.Window = try .open(gpa, 640, 480, 1);
     defer w4.close();
+    click(&w4, try find(&ui, .label, "Email"));
+    w4.inject(.{ .text = .init("@example.org") });
     click(&w4, try find(&ui, .button, "Send"));
     try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expectEqual(0, app.sent);
+    try testing.expect(find(&ui, .alert, email_message) == error.NotFound);
+    _ = try find(&ui, .alert, "At least 8 characters.");
+    _ = try find(&ui, .alert, "This is required.");
+    _ = try find(&ui, .alert, "2 problems to fix");
+    _ = try find(&ui, .link, "Confirm password: This is required.");
+    try testing.expect(try focused(&ui, .password_input, "Password"));
+
+    // A long enough password, a confirmation that differs: the check
+    // across the two says so, at the confirmation.
+    var w5: zui.headless.Window = try .open(gpa, 640, 480, 1);
+    defer w5.close();
+    w5.inject(.{ .text = .init("-enough") });
+    click(&w5, try find(&ui, .password_input, "Confirm password"));
+    w5.inject(.{ .text = .init("short") });
+    click(&w5, try find(&ui, .button, "Send"));
+    try ui.run(testing.io, &w5, &app, App.build);
+    try testing.expectEqual(0, app.sent);
+    _ = try find(&ui, .alert, "Doesn't match the password.");
+    try testing.expect(try focused(&ui, .password_input, "Confirm password"));
+
+    // Matching, and a link row added: its address is required, so not
+    // sent, and focus goes to it.
+    var w6: zui.headless.Window = try .open(gpa, 640, 480, 1);
+    defer w6.close();
+    w6.inject(.{ .text = .init("-enough") });
+    click(&w6, try find(&ui, .button, "Add a link"));
+    try ui.run(testing.io, &w6, &app, App.build);
+    var w7: zui.headless.Window = try .open(gpa, 640, 480, 1);
+    defer w7.close();
+    click(&w7, try find(&ui, .button, "Send"));
+    try ui.run(testing.io, &w7, &app, App.build);
+    try testing.expectEqual(0, app.sent);
+    try testing.expect(find(&ui, .alert, "Doesn't match the password.") == error.NotFound);
+    try testing.expect(try focused(&ui, .text_input, "Link"));
+    _ = try find(&ui, .link, "Link: This is required.");
+
+    // Removing the row (a click a frame: input routes one), then Send:
+    // sent.
+    var w8: zui.headless.Window = try .open(gpa, 640, 480, 1);
+    defer w8.close();
+    click(&w8, try find(&ui, .button, "Remove"));
+    try ui.run(testing.io, &w8, &app, App.build);
+    try testing.expect(find(&ui, .text_input, "Link") == error.NotFound);
+    var w9: zui.headless.Window = try .open(gpa, 640, 480, 1);
+    defer w9.close();
+    click(&w9, try find(&ui, .button, "Send"));
+    try ui.run(testing.io, &w9, &app, App.build);
     try testing.expectEqual(1, app.sent);
+    try testing.expect(find(&ui, .alert, "1 problem to fix") == error.NotFound);
 }
 
-/// Whether the text field `label` is marked invalid in the last frame.
-fn invalid(ui: *const zui.Ui, label: []const u8) !bool {
-    for (ui.semantics) |n| if (n.role == .text_input and std.mem.eql(u8, n.label, label)) return n.state.invalid;
+const email_message = "Enter an email address, like name@example.org.";
+
+/// Whether the node `role` `label` is focused in the last frame.
+fn focused(ui: *const zui.Ui, role: zui.semantics.Role, label: []const u8) !bool {
+    for (ui.semantics) |n| if (n.role == role and std.mem.eql(u8, n.label, label)) return n.state.focused;
     return error.NotFound;
+}
+
+/// Whether the node `role` `label` is marked invalid in the last frame.
+fn invalid(ui: *const zui.Ui, role: zui.semantics.Role, label: []const u8) !bool {
+    for (ui.semantics) |n| if (n.role == role and std.mem.eql(u8, n.label, label)) return n.state.invalid;
+    return error.NotFound;
+}
+
+test "form: Country is a combobox filtering as it's typed; Down and Enter pick, text naming no country goes as the field is left" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = try .init(gpa);
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 640, 520, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    var w2: zui.headless.Window = try .open(gpa, 640, 520, 1);
+    defer w2.close();
+    click(&w2, try find(&ui, .combobox, "Country"));
+    w2.inject(.{ .text = .init("ken") });
+    w2.inject(.{ .key = .{ .key = .down, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqualStrings("Kenya", app.form.values.country.items);
+    var w3: zui.headless.Window = try .open(gpa, 640, 520, 1);
+    defer w3.close();
+    click(&w3, try find(&ui, .combobox, "Country"));
+    w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
+    w3.inject(.{ .text = .init("x") });
+    w3.inject(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expectEqualStrings("", app.form.values.country.items);
 }

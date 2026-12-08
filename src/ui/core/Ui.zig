@@ -212,6 +212,9 @@ text_area: ?Event.Area = null,
 /// Frames `run` has shown, and how long the last one took: for
 /// benchmarks and the numbers an app reports about itself.
 frames_shown: u64 = 0,
+/// Frames begun (`begin`), counting those built and not shown: each
+/// frame's `Frame.serial`.
+frames_begun: u64 = 0,
 last_frame: FrameTime = .{},
 /// The times of the last frames shown, for `stats`.
 frame_times: stats_.FrameTimes = .{},
@@ -274,6 +277,10 @@ const glyph_budget = 16 << 20;
 pub const Frame = struct {
     /// Scratch memory for this frame; freed all at once next frame.
     arena: std.mem.Allocator,
+    /// This frame's number, one past the last begun (`Ui.frames_begun`;
+    /// 1 for the first): tells a frame from the next one built, for
+    /// state an app keeps per frame (a form's fields built).
+    serial: u64 = 0,
     /// What the frame draws. While a layer is being built (`pushLayer`),
     /// that layer's commands; after `end`, the base and every layer.
     list: DrawList = .{},
@@ -1828,8 +1835,10 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     ui.runs.beginFrame();
     ui.icon_paths.beginFrame();
     _ = ui.auditTheme();
+    ui.frames_begun += 1;
     return .{
         .arena = arena,
+        .serial = ui.frames_begun,
         .width = width,
         .height = height,
         .scale = scale,
@@ -1891,6 +1900,15 @@ pub fn trackPointer(pointer: *?Event.Point, scale: *f32, e: Event) void {
 const testing = std.testing;
 /// Test-only: how many times `run` waited on the window.
 var test_waits: usize = 0;
+
+test "#530: each frame begun has a serial of its own, one past the last's: what a form tells frames apart by" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const a = try ui.begin(100, 100, 1);
+    const b = try ui.begin(100, 100, 1);
+    try testing.expect(a.serial != 0);
+    try testing.expectEqual(a.serial + 1, b.serial);
+}
 
 test "the pointer is rescaled when the scale changes" {
     var ui = Ui.init(testing.allocator);

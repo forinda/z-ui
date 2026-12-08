@@ -22,9 +22,7 @@ const Id = @import("../core/id.zig").Id;
 const Store = @import("../core/store.zig").Store;
 const Rect = @import("../render/DrawList.zig").Rect;
 const fuzzy = @import("../text/fuzzy.zig");
-const zui_utf8 = @import("../text/utf8.zig");
 const measure = @import("../text/measure.zig");
-const text_run = @import("../text/run.zig");
 const common = @import("common.zig");
 const label = @import("label.zig");
 const list = @import("list.zig");
@@ -144,9 +142,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     while (try l.next()) |row| {
         const item = items[matches[row.index]];
         const r: Rect = .{ .x = row.rect.x + pad_x, .y = row.rect.y, .w = @max(0, row.rect.w - 2 * pad_x), .h = row.rect.h };
-        const at = try fuzzy.positions(f.arena, query.items, item.label) orelse &.{};
-        const lit = try f.arena.alloc(text_run.Colored, at.len);
-        for (at, lit) |b, *h_| h_.* = .{ .start = @intCast(b), .end = @intCast(b + zui_utf8.decode(item.label[b..]).len), .color = c.accent };
+        const lit = try common.matched(f, query.items, item.label);
         if (item.detail.len > 0) {
             const dw = @min(r.w / 2, @ceil(measure.width(f.faces, item.detail, f.theme.text.small * s)));
             try label.label(f, .{ .x = r.x, .y = r.y, .w = @max(0, r.w - dw - pad_x), .h = r.h }, item.label, .{ .highlight = lit });
@@ -228,24 +224,21 @@ fn resolve(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]c
 }
 
 /// The indices of the items `query` matches (actions disabled left
-/// out), best first (ties in the
-/// items' order); in `arena`.
+/// out), best first (ties in the items' order); in `arena`.
 fn filter(arena: std.mem.Allocator, query: []const u8, items: []const Item) error{OutOfMemory}![]usize {
-    const Scored = struct { index: usize, score: f32 };
-    var scored: std.ArrayList(Scored) = .empty;
-    for (items, 0..) |item, k| {
-        if (item.action) |a| if (!a.enabled) continue;
-        if (fuzzy.score(query, item.label)) |sc| try scored.append(arena, .{ .index = k, .score = sc });
-    }
-    std.sort.pdq(Scored, scored.items, {}, struct {
-        fn better(_: void, a: Scored, b: Scored) bool {
-            return if (a.score != b.score) a.score > b.score else a.index < b.index;
-        }
-    }.better);
-    const out = try arena.alloc(usize, scored.items.len);
-    for (scored.items, out) |sc, *o| o.* = sc.index;
-    return out;
+    return fuzzy.rank(arena, query, items.len, Enabled{ .items = items });
 }
+
+/// The items' labels for `fuzzy.rank`, disabled actions' left out.
+const Enabled = struct {
+    items: []const Item,
+
+    pub fn label(e: Enabled, k: usize) ?[]const u8 {
+        const it = e.items[k];
+        if (it.action) |a| if (!a.enabled) return null;
+        return it.label;
+    }
+};
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");

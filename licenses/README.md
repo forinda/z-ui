@@ -19,4 +19,7 @@ b.installDirectory(.{
 });
 ```
 
-A generator that adds a new kind of data adds its notice here.
+The same files are embedded in zui for the about dialog's Legal page (`zui.widgets.notices`; `notice_files` in
+`build.zig`, each an import `notice/<file>`), so an app showing that dialog carries them in its binary too.
+
+A generator that adds a new kind of data adds its notice here, and to `notice_files`.

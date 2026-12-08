@@ -51,8 +51,8 @@
 //!   focuses nothing (and is drawn muted).
 //!
 //! Validation stays the app's: it checks the value and passes the
-//! message (`Options.error`; a later `zui.validate` gives the same
-//! string). zui decides only when it shows (`Options.show`): at once,
+//! message (`Options.error`; `zui.validate.check` gives it from rules).
+//! zui decides only when it shows (`Options.show`): at once,
 //! or, as the GNOME HIG and Material advise, not while someone types a
 //! first time: once the field was left (`FieldState.touched`) or the
 //! form sent (`Options.submitted`, the app's). After that it follows
