@@ -131,6 +131,7 @@ pub fn of(role: semantics.Role) Role {
         .toolbar => .tool_bar,
         .alert => .alert,
         .tab_panel => .panel,
+        .radio_group => .grouping,
     };
 }
 
@@ -320,6 +321,7 @@ test "every zui role maps to the AT-SPI role GTK gives its ARIA role" {
         .{ .toolbar, 63, "tool bar" },
         .{ .alert, 2, "alert" },
         .{ .tab_panel, 39, "panel" },
+        .{ .radio_group, 99, "grouping" },
     };
     // A role added to zui must be added here too.
     try testing.expectEqual(@typeInfo(semantics.Role).@"enum".field_names.len, table.len);

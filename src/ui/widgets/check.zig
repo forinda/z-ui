@@ -15,9 +15,11 @@
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/checkbox/,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/switch/,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/radio/
-// ponytail: radios don't move between each other with the arrow keys
-// (WAI-ARIA's radio group); each is a Tab stop. A group widget that
-// knows its radios would add that.
+//!
+//! Radios built inside a focus group (`Frame.beginFocusGroup` with the
+//! `radio_group` role) are one Tab stop, landing on the checked one, and
+//! the arrow keys move and choose at once (WAI-ARIA's radio group).
+//! Outside a group each radio is a Tab stop of its own.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -99,14 +101,17 @@ pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 }
 
 /// A circle, dotted when `current.*` is `value`, and `text` after it.
-/// Sets `current.*` to `value` and returns true when clicked or Space is
-/// pressed while it isn't already.
+/// Sets `current.*` to `value` and returns true when clicked, Space is
+/// pressed or, in a focus group, an arrow key moves to it, while it
+/// isn't already.
 pub fn radio(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, current: anytype, value: @TypeOf(current.*), opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const changed = !opts.disabled and common.toggled(f, id, i) and !std.meta.eql(current.*, value);
+    const picked = common.toggled(f, id, i) or f.focusMovedTo(id);
+    const changed = !opts.disabled and picked and !std.meta.eql(current.*, value);
     if (changed) current.* = value;
     const chosen = std.meta.eql(current.*, value);
+    if (chosen and !opts.disabled) f.focusGroupCurrent(id);
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .radio, .label = text, .bounds = rect, .disabled = opts.disabled, .checked = chosen });
     const circle = markRect(f, rect, 1);
     const c = f.theme.colors;
@@ -332,4 +337,46 @@ test "Space then Tab in one frame flips the box focused when Space came" {
         _ = try checkbox(&f, @src(), .{ .x = 10, .y = 40, .w = 100, .h = 24 }, "B", &b, .{});
     }
     try testing.expect(a and !b);
+}
+
+/// Three radios in a group, with a checkbox before them.
+fn sizes(t: *t_ui.TestUi, size: anytype) !Ui.Frame {
+    var f = try t.frame(200, 200, 1);
+    var on = false;
+    _ = try tick(&f, "Before", &on, .{});
+    try f.beginFocusGroup(f.id(@src(), 0), .{ .role = .radio_group, .label = "Size" });
+    _ = try choice(&f, 40, "Small", size, .small);
+    _ = try choice(&f, 70, "Medium", size, .medium);
+    _ = try choice(&f, 100, "Large", size, .large);
+    f.endFocusGroup();
+    return f;
+}
+
+test "#419: in a radio group, Tab lands on the checked radio and the arrows choose" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Size = enum { small, medium, large };
+    var size: Size = .medium;
+    _ = try sizes(&t, &size);
+    t_ui.key(&t.ui, .tab);
+    t_ui.key(&t.ui, .tab);
+    var f = try sizes(&t, &size);
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(.radio_group, n[1].role);
+    try testing.expect(n[3].state.focused and n[3].state.checked); // Medium
+    t_ui.key(&t.ui, .down);
+    f = try sizes(&t, &size);
+    try testing.expectEqual(.large, size);
+    try testing.expect(f.semantics.nodes.items[4].state.focused);
+    t_ui.key(&t.ui, .down); // wraps
+    _ = try sizes(&t, &size);
+    try testing.expectEqual(.small, size);
+    t_ui.key(&t.ui, .end);
+    _ = try sizes(&t, &size);
+    try testing.expectEqual(.large, size);
+    // Tab leaves the group: one stop, not three.
+    t_ui.key(&t.ui, .tab);
+    f = try sizes(&t, &size);
+    try testing.expect(f.semantics.nodes.items[0].state.focused); // wrapped to the checkbox
 }

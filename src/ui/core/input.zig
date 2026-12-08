@@ -62,6 +62,11 @@ pub const Region = struct {
     id: Id,
     rect: Rect,
     sense: Sense,
+    /// The focus group it is in (`Frame.beginFocusGroup`), or none.
+    group: Id = .none,
+    /// Tab may land on it. In a focus group only one member is (a
+    /// roving tabindex): the others are reached with the arrow keys.
+    tab_stop: bool = true,
 };
 
 /// How one widget is being interacted with this frame.
@@ -267,32 +272,52 @@ pub const Input = struct {
     }
 
     /// Moves focus to the next focusable region (the previous one with
-    /// Shift), wrapping around; from no focus, to the first (last).
+    /// Shift), wrapping around; from no focus, to the first (last). A
+    /// focus group's members other than its Tab stop are passed over.
     fn cycleFocus(in: *Input, back: bool) void {
-        var first: Id = .none;
-        var last: Id = .none;
-        var before: Id = .none; // the focusable region before the focused one
-        var after: Id = .none; // and after it
-        var seen = false;
+        const n = in.neighbours(null);
+        if (!n.seen) {
+            in.focused = if (back) n.last else n.first;
+        } else if (back) {
+            in.focused = if (n.before != .none) n.before else n.last;
+        } else {
+            in.focused = if (n.after != .none) n.after else n.first;
+        }
+    }
+
+    /// Around the focused widget, among last frame's focusable regions
+    /// (above the topmost trap).
+    pub const Neighbours = struct {
+        first: Id = .none,
+        last: Id = .none,
+        /// The one before the focused one, and after it.
+        before: Id = .none,
+        after: Id = .none,
+        /// The focused widget is among them.
+        seen: bool = false,
+    };
+
+    /// The focusable regions around the focused one: those Tab may land
+    /// on (and the focused one) for a null `group`, else that focus
+    /// group's members.
+    pub fn neighbours(in: *const Input, group: ?Id) Neighbours {
+        var n: Neighbours = .{};
         for (in.regions.items[in.trapStart()..]) |r| {
             if (!r.sense.focus) continue;
-            if (first == .none) first = r.id;
-            last = r.id;
+            if (group) |g| {
+                if (r.group != g) continue;
+            } else if (!r.tab_stop and r.id != in.focused) continue;
+            if (n.first == .none) n.first = r.id;
+            n.last = r.id;
             if (r.id == in.focused) {
-                seen = true;
-            } else if (!seen) {
-                before = r.id;
-            } else if (after == .none) {
-                after = r.id;
+                n.seen = true;
+            } else if (!n.seen) {
+                n.before = r.id;
+            } else if (n.after == .none) {
+                n.after = r.id;
             }
         }
-        if (!seen) {
-            in.focused = if (back) last else first;
-        } else if (back) {
-            in.focused = if (before != .none) before else last;
-        } else {
-            in.focused = if (after != .none) after else first;
-        }
+        return n;
     }
 };
 

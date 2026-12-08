@@ -112,8 +112,11 @@ const App = struct {
         _ = try w.button(f, @src(), .{ .x = buttons.x + half + gap, .y = buttons.y, .w = half, .h = h }, "Disabled", .{ .disabled = true });
         _ = try w.checkbox(f, @src(), row(side, &y, h, gap), "Wrap text", &app.wrap, .{});
         _ = try w.toggle(f, @src(), row(side, &y, h, gap), "Light theme", &app.light, .{});
+        // One Tab stop; the arrows choose.
+        try f.beginFocusGroup(f.id(@src(), 0), .{ .role = .radio_group, .label = "Size" });
         for ([_]Size{ .small, .medium, .large }, [_][]const u8{ "Small", "Medium", "Large" }, 0..) |size, text, i|
             _ = try w.radio(f, @src(), row(side, &y, h, gap), text, &app.size, size, .{ .key = i });
+        f.endFocusGroup();
         _ = try w.slider(f, @src(), row(side, &y, h, gap), "Volume", &app.volume, 0, 100, .{ .step = 1 });
         try w.progress(f, row(side, &y, @round(6 * s), gap), app.volume / 100, .{ .label = "Volume" });
         w.endPanel(f);
@@ -586,10 +589,15 @@ test "widgets: groups hold their widgets; the tab shown controls its panel" {
     const controls = for (nodes, 0..) |n, i| {
         if (n.role == .group and std.mem.eql(u8, n.label, "Controls")) break i;
     } else return error.NoControls;
-    for ([_]zui.semantics.Role{ .button, .checkbox, .@"switch", .radio, .slider, .progressbar }) |role| {
+    for ([_]zui.semantics.Role{ .button, .checkbox, .@"switch", .radio_group, .slider, .progressbar }) |role| {
         const n = find(&ui, role, "").?;
         try testing.expectEqual(@as(?u32, @intCast(controls)), n.parent);
     }
+    // The radios are in their group.
+    const group = for (nodes, 0..) |n, i| {
+        if (n.role == .radio_group) break i;
+    } else return error.NoGroup;
+    try testing.expectEqual(@as(?u32, @intCast(group)), find(&ui, .radio, "").?.parent);
     // The tab shown controls the tab panel, which holds the view.
     const tab = for (nodes) |n| {
         if (n.role == .tab and n.state.selected) break n;

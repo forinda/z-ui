@@ -275,6 +275,7 @@ test {
     _ = @import("core/id.zig");
     _ = @import("core/store.zig");
     _ = @import("core/input.zig");
+    _ = @import("core/focus_group.zig");
     _ = @import("platform/key.zig");
     _ = @import("platform/wayland/xkb.zig");
     _ = @import("platform/wayland/keyboard.zig");

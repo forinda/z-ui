@@ -111,6 +111,9 @@ pub const Role = enum {
     alert,
     /// What a tab shows; the tab `controls` it.
     tab_panel,
+    /// Radios choosing one value; its children are `radio`s
+    /// (`Frame.beginFocusGroup`).
+    radio_group,
 };
 
 /// How a widget is, this frame.

@@ -101,6 +101,8 @@ const Id = @import("id.zig").Id;
 const Store = @import("store.zig").Store;
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
+/// Focus groups: one Tab stop, arrows inside (`Frame.beginFocusGroup`).
+pub const focus_group = @import("focus_group.zig");
 const drag = @import("drag.zig");
 const log = std.log.scoped(.core);
 const Semantics = @import("semantics.zig");
@@ -419,6 +421,37 @@ pub const Frame = struct {
     /// `action.dispatch` ran: this frame's shortcuts and activations
     /// were heard.
     dispatched: bool = false,
+    /// The focus group being built (`beginFocusGroup`), or null.
+    focus_group: ?focus_group.Open = null,
+
+    /// Starts focus group `group`: the focusable widgets built until
+    /// `endFocusGroup` are one Tab stop, and the arrow keys move between
+    /// them (see `focus_group`). Its semantic node (`opts.role`) holds
+    /// theirs. One group at a time.
+    pub fn beginFocusGroup(f: *Frame, group: Id, opts: focus_group.Options) error{OutOfMemory}!void {
+        return focus_group.begin(f, group, opts);
+    }
+
+    /// Ends the group `beginFocusGroup` started.
+    pub fn endFocusGroup(f: *Frame) void {
+        focus_group.end(f);
+    }
+
+    /// Says `member` is the open group's chosen one (the checked radio):
+    /// Tab lands on it. Nothing without an open group.
+    pub fn focusGroupCurrent(f: *Frame, member: Id) void {
+        if (f.focus_group) |*g| if (member != .none) {
+            g.current = member;
+        };
+    }
+
+    /// Whether the arrow keys moved focus to `member` of the open group
+    /// this frame: a radio takes that as a choice, a toolbar button
+    /// doesn't.
+    pub fn focusMovedTo(f: *const Frame, member: Id) bool {
+        const g = f.focus_group orelse return false;
+        return member != .none and g.moved == member;
+    }
 
     /// Fires the action named `name` (`Action.name`): a menu item, a
     /// palette row or any widget the app builds ran it. The app hears it
