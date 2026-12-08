@@ -7,7 +7,7 @@
 //! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
-//! tooltip, tabs, a popup menu, a progress bar and ring, a spinner, a tree, a text area, a
+//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, a
 //! sortable table, an expander and an accordion, an info bar (change a setting), and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
@@ -68,6 +68,11 @@ const App = struct {
     sections: [3]bool = .{ true, false, false },
     /// A setting changed: the Settings tab's info bar asks to restart.
     restart: bool = false,
+    /// The Preview's document tabs, in their order: closed by their x,
+    /// a middle click or Ctrl+W, dragged to new places.
+    docs: [6][]const u8 = .{ "README.md", "main.zig", "build.zig", "Ui.zig", "CHANGELOG.md", "LICENSE" },
+    doc_count: usize = 6,
+    doc: usize = 0,
 
     pub fn deinit(app: *App) void {
         app.notes.deinit(app.gpa);
@@ -312,6 +317,7 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     // on, a spinner and a bar of unknown length taking the rest.
     var l: L.Layout = .init(f.arena);
     const column = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .gap = gap });
+    const doc_strip = try l.node(column, .{ .width = .grow, .height = .fixed(h) });
     const controls = try l.node(column, .{ .width = .grow, .gap = gap, .cross_align = .center });
     const menu = try l.node(controls, .{ .width = .fixed(@round(110 * s)), .height = .fixed(h) });
     const working = try l.node(controls, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
@@ -321,6 +327,7 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     const words = try l.node(column, .{ .width = .grow, .content = try w.labelContent(f, text, text_opts) });
     l.solve(body);
 
+    try documents(app, f, l.rect(doc_strip));
     if (try w.button(f, @src(), l.rect(menu), "Insert…", .{})) app.menu_open = !app.menu_open;
     _ = try w.toggleButton(f, @src(), l.rect(working), "Working", &app.working, .{});
     try w.progressRing(f, l.rect(ring), app.volume / 100, .{ .label = "Volume" });
@@ -351,6 +358,32 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     }
 
     return std.fmt.allocPrint(f.arena, "{d} presses", .{app.clicks});
+}
+
+/// The Preview's document tabs: they scroll when they don't fit, close
+/// and move. The strip says what was asked; the app does it.
+fn documents(app: *App, f: *zui.Ui.Frame, strip: Rect) !void {
+    const w = zui.widgets;
+    const r = try w.tabBar(f, @src(), strip, app.docs[0..app.doc_count], &app.doc, .{ .label = "Documents", .closable = true, .reorder = true });
+    if (r.moved) |m| {
+        const d = app.docs[m.from];
+        if (m.from < m.to) {
+            std.mem.copyForwards([]const u8, app.docs[m.from..m.to], app.docs[m.from + 1 .. m.to + 1]);
+        } else {
+            std.mem.copyBackwards([]const u8, app.docs[m.to + 1 .. m.from + 1], app.docs[m.to..m.from]);
+        }
+        app.docs[m.to] = d;
+    }
+    // Highest first: the indexes left still name the same tabs.
+    var closed: [6]usize = undefined;
+    const ks = closed[0..r.closed.len];
+    @memcpy(ks, r.closed);
+    std.mem.sort(usize, ks, {}, std.sort.desc(usize));
+    for (ks) |k| {
+        app.doc = w.tabAfterClose(app.doc, k, app.doc_count);
+        std.mem.copyForwards([]const u8, app.docs[k .. app.doc_count - 1], app.docs[k + 1 .. app.doc_count]);
+        app.doc_count -= 1;
+    }
 }
 
 /// The Table tab's rows: made up from their index.
@@ -997,4 +1030,36 @@ test "widgets: the window's own theme, not the desktop's, under the sidebar's an
         // Styles laid over the app's theme pass the audit: none warned of.
         try testing.expectEqual(0, ui.contrast_warned.len);
     }
+}
+
+test "widgets: the Preview's document tabs close by their x and a middle click, the choice moving to a neighbour" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{};
+    app.doc = 1; // main.zig
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .tab_list, "Documents") != null);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .button, "Close main.zig").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(5, app.doc_count);
+    try testing.expectEqualStrings("build.zig", app.docs[app.doc]); // the one after it
+    try testing.expect(find(&ui, .tab, "main.zig") == null);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    const readme = find(&ui, .tab, "README.md").?.bounds;
+    w3.inject(.{ .pointer_motion = .{ .x = readme.x + 5, .y = readme.y + 5 } });
+    w3.inject(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = readme.x + 5, .y = readme.y + 5 } });
+    w3.inject(.{ .pointer_button = .{ .button = .middle, .pressed = false, .x = readme.x + 5, .y = readme.y + 5 } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expectEqual(4, app.doc_count);
+    try testing.expectEqualStrings("build.zig", app.docs[app.doc]); // still chosen, now first
+    try testing.expectEqual(0, app.doc);
 }
