@@ -12,6 +12,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     zui.addOptions("build_options", buildOptions(b));
+    // The same notices, embedded for the about dialog's legal page
+    // (`widgets.notices`): `@embedFile("notice/<file>")`. Outside
+    // src/ui, so reached as imports.
+    for (notice_files) |path| zui.addAnonymousImport(b.fmt("notice/{s}", .{std.fs.path.basename(path)}), .{ .root_source_file = b.path(path) });
 
     // The notices for the third-party data zui compiles into an app, in one
     // folder for the app to install with its binary, in
@@ -113,6 +117,16 @@ pub fn build(b: *std.Build) void {
     gen_icons_tests.setCwd(b.path("."));
     test_step.dependOn(&gen_icons_tests.step);
 }
+
+/// The third-party notices zui compiles in (licenses/README.md), each
+/// embedded as `notice/<basename>`.
+const notice_files = [_][]const u8{
+    "licenses/unicode.txt",
+    "licenses/lucide.txt",
+    "licenses/x11-keysyms.txt",
+    "src/ui/font/bundled/Inter-OFL.txt",
+    "src/ui/font/bundled/JetBrainsMono-OFL.txt",
+};
 
 /// Where the vendored Lucide set (tools/icons/lucide.json) came from.
 const lucide_source = "iconify/icon-sets json/lucide.json at 57cb0e3 (2026-12-07)";

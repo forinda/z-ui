@@ -364,6 +364,8 @@ test {
     _ = @import("widgets/segmented.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
+    _ = @import("widgets/preferences.zig");
+    _ = @import("widgets/about.zig");
     _ = @import("widgets/field.zig");
     _ = @import("widgets/form.zig");
     _ = @import("widgets/progress.zig");

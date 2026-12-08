@@ -52,6 +52,8 @@ const step_indicator_mod = @import("step_indicator.zig");
 const progress_mod = @import("progress.zig");
 const rich_label_mod = @import("rich_label.zig");
 const info_bar_mod = @import("info_bar.zig");
+const preferences_mod = @import("preferences.zig");
+const about_mod = @import("about.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -177,6 +179,24 @@ pub const StepIndicatorOptions = step_indicator_mod.Options;
 pub const beginAccordion = expander_mod.beginAccordion;
 pub const Accordion = expander_mod.Accordion;
 pub const AccordionOptions = expander_mod.AccordionOptions;
+
+/// A settings page's group of rows (switch, combo, entry, spin,
+/// expander, action and button rows), as libadwaita's.
+pub const beginPreferencesGroup = preferences_mod.beginPreferencesGroup;
+pub const preferencesGroupContent = preferences_mod.preferencesGroupContent;
+pub const PreferencesGroup = preferences_mod.Group;
+pub const PreferencesGroupOptions = preferences_mod.GroupOptions;
+pub const PreferenceRowOptions = preferences_mod.RowOptions;
+pub const SpinRange = preferences_mod.Spin;
+/// An app's about dialog: name, version, credits, licenses (zui's own
+/// notices included), release notes.
+pub const aboutDialog = about_mod.aboutDialog;
+pub const About = about_mod.About;
+pub const AboutOptions = about_mod.AboutOptions;
+pub const AboutResult = about_mod.AboutResult;
+/// zui's third-party notices, embedded (what the about dialog shows).
+pub const notices = about_mod.notices;
+pub const Notice = about_mod.Notice;
 
 pub const tabs = tabs_mod.tabs;
 pub const TabsOptions = tabs_mod.Options;
