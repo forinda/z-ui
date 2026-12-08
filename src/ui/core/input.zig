@@ -55,6 +55,9 @@ pub const Sense = struct {
     /// Takes right presses (a context menu's area). A region that takes
     /// nothing else isn't hovered and leaves clicks to those beneath.
     context: bool = false,
+    /// A middle press focuses it (a text field's middle-click paste), so
+    /// keys and text after it in the same frame go to it.
+    paste: bool = false,
 };
 
 /// An interactive widget's area, in pixels.
@@ -146,8 +149,15 @@ pub const Input = struct {
                     if (b.pressed) target.* = in.topmost(at, .context);
                 } else if (b.button == .middle) {
                     // A middle-click paste: the widget pressed takes it
-                    // (and focus, if it wants), nothing else changes.
-                    if (b.pressed) target.* = in.topmost(at, .click);
+                    // (and focus, if it pastes: `Sense.paste`), nothing
+                    // else changes.
+                    if (b.pressed) {
+                        target.* = in.topmost(at, .click);
+                        if (target.* != .none and in.topmost(at, .paste) == target.*) {
+                            in.focused = target.*;
+                            in.focus_by_key = false;
+                        }
+                    }
                 } else if (b.button == .left) {
                     if (b.pressed) {
                         in.active = in.topmost(at, .click);
@@ -573,6 +583,35 @@ test "a middle press goes to the widget under it (a middle-click paste), changin
     try testing.expectEqual(Id.none, in.focused); // not pressed, held or focused
     try testing.expectEqual(Id.none, in.active);
     try testing.expectEqual(Id.none, in.pressed);
+}
+
+test "a middle press on a field that pastes there focuses it in routing: text after it goes there only" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var a: std.ArrayList(u8) = .empty;
+    defer a.deinit(testing.allocator);
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(testing.allocator);
+    const Two = struct {
+        fn frame(tu: *t_ui.TestUi, x: *std.ArrayList(u8), y: *std.ArrayList(u8)) !void {
+            var f = try tu.frame(300, 100, 1);
+            _ = try widgets.textInput(&f, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 30 }, testing.allocator, x, .{});
+            _ = try widgets.textInput(&f, @src(), .{ .x = 0, .y = 40, .w = 300, .h = 30 }, testing.allocator, y, .{});
+            try f.end();
+        }
+    };
+    try Two.frame(&t, &a, &b);
+    t_ui.click(&t.ui, 10, 10); // the first field focused
+    try Two.frame(&t, &a, &b);
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = 10, .y = 50 } });
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = false, .x = 10, .y = 50 } });
+    t_ui.typeText(&t.ui, "x");
+    try Two.frame(&t, &a, &b);
+    try testing.expectEqualStrings("", a.items);
+    try testing.expectEqualStrings("x", b.items);
 }
 
 test "pressing a click-only widget keeps focus; pressing nothing clears it" {
