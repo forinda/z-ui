@@ -196,6 +196,7 @@ pub const State = enum(u6) {
     single_line = 26,
     vertical = 29,
     visible = 30,
+    required = 33,
     invalid_entry = 36,
     selectable_text = 38,
     checkable = 41,
@@ -246,6 +247,7 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
     if (state.focused) set.add(.focused);
     if (state.pressed) set.add(.pressed);
     if (state.invalid) set.add(.invalid_entry);
+    if (state.required) set.add(.required);
     if (state.busy) set.add(.busy);
     if (state.has_popup) set.add(.has_popup);
     switch (role) {
@@ -364,6 +366,8 @@ test "states follow the node's role and state" {
 
     const field = statesOf(.text_input, .{ .invalid = true }, 100, 20);
     try testing.expect(field.has(.editable) and field.has(.single_line) and field.has(.invalid_entry) and !field.has(.multi_line));
+    try testing.expect(statesOf(.text_input, .{ .required = true }, 100, 20).has(.required));
+    try testing.expect(!field.has(.required));
     const area = statesOf(.text_input, .{ .multiline = true, .read_only = true }, 100, 100);
     try testing.expect(area.has(.read_only) and area.has(.multi_line) and !area.has(.editable));
     try testing.expect(statesOf(.document, .{}, 1, 1).has(.multi_line));

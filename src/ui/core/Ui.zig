@@ -717,6 +717,7 @@ pub const Frame = struct {
             .has_popup = d.has_popup,
             .busy = d.busy,
             .invalid = d.invalid,
+            .required = d.required,
             .pressed = d.pressed,
         };
         if (f.clip()) |c| how.clipped = !overlaps(c, d.bounds);
@@ -2424,7 +2425,7 @@ test "described states and relations reach the node; relate adds one later" {
     const tab = widgetId(&f, 0);
     const panel = widgetId(&f, 1);
     try f.describe(.{ .id = tab, .role = .tab, .bounds = rect, .selected = true, .controls = panel });
-    try f.describe(.{ .id = widgetId(&f, 2), .role = .menuitem, .bounds = rect, .checkable = true, .has_popup = true, .expandable = true, .busy = true });
+    try f.describe(.{ .id = widgetId(&f, 2), .role = .menuitem, .bounds = rect, .checkable = true, .has_popup = true, .expandable = true, .busy = true, .required = true });
     try f.beginNode(.{ .id = panel, .role = .tab_panel, .bounds = rect, .labelled_by = tab });
     f.endNode();
     f.relate(tab, .described_by, panel);
@@ -2433,7 +2434,7 @@ test "described states and relations reach the node; relate adds one later" {
     try testing.expectEqual(Semantics.State{ .selected = true }, n[0].state);
     try testing.expectEqual(panel, n[0].controls);
     try testing.expectEqual(panel, n[0].described_by);
-    try testing.expectEqual(Semantics.State{ .checkable = true, .has_popup = true, .expandable = true, .busy = true }, n[1].state);
+    try testing.expectEqual(Semantics.State{ .checkable = true, .has_popup = true, .expandable = true, .busy = true, .required = true }, n[1].state);
     try testing.expectEqual(tab, n[2].labelled_by);
     try testing.expectEqual(Id.none, n[2].controls);
 }
