@@ -37,9 +37,11 @@
 //!
 //! **Values.** `values` is the app's struct, owned by the form: `init`
 //! copies the one given, `deinit` frees it. Text is `std.ArrayList(u8)`
-//! (what `textInput` edits: give it `form.gpa`), rows are
-//! `std.ArrayList(Row)` of structs, and the rest bool, integers, floats,
-//! enums and optionals of them; nested structs hold more. `start` is
+//! (what `textInput` and `combobox` edit: give them `form.gpa`), a list
+//! of texts `std.ArrayList(std.ArrayList(u8))` (what `multiSelect`
+//! picks), rows are `std.ArrayList(Row)` of structs, and the rest bool,
+//! integers, floats, enums and optionals of them; nested structs hold
+//! more. `start` is
 //! a copy of where the values began: `changed` compares the two deeply,
 //! so typing and undoing it is clean again. `reset` puts the values back
 //! (or sets new ones) and forgets touched, edited, shown and server
@@ -63,7 +65,8 @@
 //! fields that weren't built this frame (a collapsed section, a row
 //! scrolled away, a tab not shown) and the required mark must be known
 //! from the rule. A row pattern's rules check every row. A value that
-//! isn't text is checked as text: a number as `{d}`, a bool as "true" or
+//! isn't text is checked as text: a list of texts as them joined by ", "
+//! (cut at 64 bytes: `required` means one picked), a number as `{d}`, a bool as "true" or
 //! "" (so `required` on a bool is "must be ticked"), an enum by its tag's
 //! name, null as "".
 //!
@@ -115,6 +118,38 @@
 //! fields' in the order they were built, each a link that focuses its
 //! field. It lists every error after a submit, the external ones always.
 //!
+//! **Steps.** `Options.steps` splits the form into steps (a sign-up's
+//! account, plan, billing), each listing its paths with `step`, read at
+//! compile time like `field`'s (`"lines[].qty"` every row's, `"lines"`
+//! every row whole), and a `visible` predicate to skip it. The steps are
+//! a table, not found from the fields built, because zui has no page
+//! tree and a step's fields aren't built until it shows; they live in
+//! `Form` itself, not in a wrapper, because `errors`, `valid`, `submit`
+//! and the summary all have to leave out hidden steps' paths and
+//! `submit` has to move between steps.
+//!
+//!     const steps = [_]F.Step{
+//!         F.step("account", "Account", &.{ "email", "password" }, null),
+//!         F.step("plan", "Plan", &.{"plan"}, null),
+//!         F.step("billing", "Billing", &.{"card"}, isPaid),
+//!     };
+//!     // each frame: build the fields of form.currentStep(), then
+//!     if (next_clicked) _ = try form.next(f);
+//!     _ = try form.nextOnEnter(f);
+//!
+//! `next` runs every check fresh, as `submit` does, but is stopped only
+//! by errors at the current step's paths; those then show and the first
+//! gets focus. `back` and `go` never check. One navigation a frame: the
+//! first `next`, `back` or `go` asked is the one heard (a double click,
+//! a click and Enter together). `steps` gives each visible step's place
+//! for `widgets.stepIndicator`. `submit` goes to the earliest visible
+//! step holding an error and focuses its first invalid field as soon as
+//! it's built (this frame, or the next: the step's fields come with it).
+//! Errors at paths only hidden steps hold don't count anywhere. When the
+//! current step is hidden (its predicate turns false), any call moves to
+//! the nearest visible one, the one before on a tie. The current step is
+//! a plain index, `current`: the app keeps it between runs if it wants.
+//!
 //! Spec: https://zod.dev/api#refinements (`superRefine`),
 //! https://zod.dev/error-formatting (issues and paths),
 //! https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constraints,
@@ -130,7 +165,13 @@
 // ponytail: rules check text; a number's rules see it formatted (`{d}`).
 // Typed rules (a range on an f64 without formatting) when a form needs
 // them.
-// ponytail: no multi-step forms (the next story), no async checks (E36),
+// ponytail: a step's checks are the form's, run at once; a check that
+// asks a server on Next (a name taken, a payment made) waits for async
+// checks (E36). Until then the app asks before `next` and answers with
+// `setErrors`, which stops Next at those paths.
+// ponytail: at most `max_steps` steps (a bit each); a list per step
+// when a form needs more.
+// ponytail: no async checks (E36),
 // no widget chosen by a value's type, no data shaped at run time
 // (zod's `safeParse(unknown)`).
 
@@ -139,6 +180,7 @@ const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
 const validate = @import("../core/validate.zig");
+const semantics = @import("../core/semantics.zig");
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
 const lucide = @import("../icons/lucide.zig");
@@ -209,8 +251,8 @@ pub const FieldOptions = struct {
 /// What a form path is checked as, at compile time.
 const Kind = enum { text, list, record, scalar };
 
-/// One step of a path: a field's name, or every row of a list.
-const Step = union(enum) { field: []const u8, each };
+/// One segment of a path: a field's name, or every row of a list.
+const Seg = union(enum) { field: []const u8, each };
 
 /// A form over values of type `T`: a struct of text
 /// (`std.ArrayList(u8)`), rows (`std.ArrayList(Row)`), nested structs,
@@ -255,6 +297,23 @@ pub fn Form(comptime T: type) type {
         /// Mixed into fields' ids: `reset` makes them new, forgetting
         /// touched and edited.
         generation: u64 = 0,
+        /// The steps (`Options.steps`); borrowed. Empty: one page.
+        step_list: []const Step = &.{},
+        /// The step shown: an index into `step_list`. The app's to keep
+        /// between runs; moved to the nearest visible step by any call
+        /// once its step is hidden (`currentStep`).
+        current: usize = 0,
+        /// Steps left with Next (bit per step).
+        left: u64 = 0,
+        /// Steps a Next was refused on: their errors show (bit per step).
+        refused: u64 = 0,
+        /// The frame (`Frame.serial`) a step was changed in: one
+        /// navigation a frame.
+        nav_serial: u64 = 0,
+        /// A step to focus the first invalid field of as its fields are
+        /// built (`endField`), armed in frame `pending_serial`.
+        pending: ?usize = null,
+        pending_serial: u64 = 0,
 
         const Kept = struct { path: []const PathSegment, message: []const u8, hash: ?u64 };
         const Built = struct { arena: std.heap.ArenaAllocator, fields: std.ArrayList(BuiltField) = .empty };
@@ -277,7 +336,40 @@ pub fn Form(comptime T: type) type {
             rules: []const PathRules = &.{},
             checks: []const Check = &.{},
             show: Show = .blur,
+            /// The steps of a multi-step form, in order (`step`); at
+            /// most `max_steps`. Borrowed. Empty: one page.
+            steps: []const Step = &.{},
         };
+
+        /// Whether a step shows for these values (a billing step only
+        /// for a paid plan).
+        pub const Visible = *const fn (values: *const T) bool;
+
+        /// One step of a multi-step form (`step`).
+        pub const Step = struct {
+            /// What `go` and `StepProgress` name it by.
+            id: []const u8,
+            /// What the step indicator shows.
+            title: []const u8,
+            /// The paths it holds, read at compile time (`step`).
+            paths: []const []const Seg,
+            /// Null: always shown.
+            visible: ?Visible = null,
+        };
+
+        /// Step `id` titled `title`, holding `paths` (checked against `T`
+        /// at compile time as `field`'s are, `"lines[].qty"` every row's,
+        /// `"lines"` every row whole), shown while `visible` says so
+        /// (null: always).
+        pub fn step(comptime id: []const u8, comptime title: []const u8, comptime paths: []const []const u8, visible: ?Visible) Step {
+            const parsed = comptime blk: {
+                var out: [paths.len][]const Seg = undefined;
+                for (paths, &out) |p, *o| o.* = stepsOf(T, p);
+                const final = out;
+                break :blk final;
+            };
+            return .{ .id = id, .title = title, .paths = &parsed, .visible = visible };
+        }
 
         /// What a check adds issues to, in the frame's arena.
         pub const Issues = struct {
@@ -291,9 +383,9 @@ pub fn Form(comptime T: type) type {
             /// "" for the whole form), with a row index for each `[]`;
             /// `message` is copied.
             pub fn fail(issues: *Issues, comptime path: []const u8, indexes: anytype, message: []const u8) void {
-                const steps = comptime stepsOf(T, path);
-                const idx = indexArray(steps, path, indexes);
-                issues.put(pathOf(issues.arena, steps, &idx), message);
+                const segs = comptime stepsOf(T, path);
+                const idx = indexArray(segs, path, indexes);
+                issues.put(pathOf(issues.arena, segs, &idx), message);
             }
 
             /// A `validate.Issue` (from `validate.check` in a check), its
@@ -337,12 +429,12 @@ pub fn Form(comptime T: type) type {
         /// path to text or a scalar, checked against `T` at compile
         /// time; rows' `[]` take every row.
         pub fn rule(comptime path: []const u8, rules: []const Rule) PathRules {
-            const steps = comptime stepsOf(T, path);
-            comptime leafOnly(Target(T, steps), path);
+            const segs = comptime stepsOf(T, path);
+            comptime leafOnly(Target(T, segs), path);
             return .{ .pattern = path, .rules = rules, .visit = struct {
                 fn visit(values: *const T, arena: std.mem.Allocator, r: []const Rule, out: *std.ArrayList(Error)) error{OutOfMemory}!void {
                     var prefix: std.ArrayList(PathSegment) = .empty;
-                    try visitRules(T, steps, values, arena, &prefix, r, out);
+                    try visitRules(T, segs, values, arena, &prefix, r, out);
                 }
             }.visit };
         }
@@ -350,6 +442,7 @@ pub fn Form(comptime T: type) type {
         /// A form starting at a copy of `values` (the caller keeps its
         /// own). Free with `deinit`.
         pub fn init(gpa: std.mem.Allocator, values: T, opts: Options) error{OutOfMemory}!Self {
+            std.debug.assert(opts.steps.len <= max_steps);
             var mine = try dupeValue(gpa, T, values);
             errdefer freeValue(gpa, T, &mine);
             return .{
@@ -359,6 +452,7 @@ pub fn Form(comptime T: type) type {
                 .rules = opts.rules,
                 .checks = opts.checks,
                 .show = opts.show,
+                .step_list = opts.steps,
                 .external_arena = .init(gpa),
                 .frames = .{ .{ .arena = .init(gpa) }, .{ .arena = .init(gpa) } },
             };
@@ -378,7 +472,7 @@ pub fn Form(comptime T: type) type {
 
         /// Puts the values back to `start`, or starts again at a copy of
         /// `new`; forgets touched, edited, submitted and external
-        /// errors. On out of memory nothing changes.
+        /// errors, and goes back to the first visible step. On out of memory nothing changes.
         pub fn reset(form: *Self, new: ?T) error{OutOfMemory}!void {
             var values = try dupeValue(form.gpa, T, new orelse form.start);
             errdefer freeValue(form.gpa, T, &values);
@@ -394,6 +488,10 @@ pub fn Form(comptime T: type) type {
             form.submitted = false;
             form.submitting = false;
             form.generation +%= 1;
+            form.current = 0;
+            form.left = 0;
+            form.refused = 0;
+            form.pending = null;
         }
 
         /// Replaces the external errors with copies of `list` (paths
@@ -428,6 +526,7 @@ pub fn Form(comptime T: type) type {
 
         /// Every error, by source (external, rules, checks, controls),
         /// built or not, in the frame's arena. Runs the checks again.
+        /// Errors at paths only hidden steps hold are left out.
         pub fn errors(form: *Self, f: *Ui.Frame) error{OutOfMemory}![]const Error {
             form.sync(f);
             form.prune();
@@ -443,6 +542,13 @@ pub fn Form(comptime T: type) type {
                 } else false;
                 if (!said) try out.append(arena, .{ .path = try dupePath(arena, b.path), .message = control_message, .source = .control });
             };
+            // Hidden steps' paths don't count.
+            var kept: usize = 0;
+            for (out.items) |e| if (!form.hiddenOnly(e.path)) {
+                out.items[kept] = e;
+                kept += 1;
+            };
+            out.items.len = kept;
             return out.items;
         }
 
@@ -454,13 +560,13 @@ pub fn Form(comptime T: type) type {
         /// The first error at `path` with `indexes` (what its field
         /// shows), shown or not; null for none. In the frame's arena.
         pub fn errorFor(form: *Self, f: *Ui.Frame, comptime path: []const u8, indexes: anytype) error{OutOfMemory}!?[]const u8 {
-            const steps = comptime stepsOf(T, path);
-            const V = Target(T, steps);
+            const segs = comptime stepsOf(T, path);
+            const V = Target(T, segs);
             comptime leafOnly(V, path);
-            const idx = indexArray(steps, path, indexes);
+            const idx = indexArray(segs, path, indexes);
             form.sync(f);
             form.prune();
-            return form.firstError(f, path, V, ptrAt(T, steps, &form.values, &idx), try pathOf(f.arena, steps, &idx));
+            return form.firstError(f, path, V, ptrAt(T, segs, &form.values, &idx), try pathOf(f.arena, segs, &idx));
         }
 
         /// A field for the value at `path` (a row index for each `[]`)
@@ -468,14 +574,14 @@ pub fn Form(comptime T: type) type {
         /// on `value`, then `endField`. The path's error, the required
         /// mark and touched come from the form.
         pub fn field(form: *Self, f: *Ui.Frame, comptime path: []const u8, indexes: anytype, rect: Rect, label: []const u8, opts: FieldOptions) error{OutOfMemory}!Bound(Target(T, stepsOf(T, path))) {
-            const steps = comptime stepsOf(T, path);
-            const V = Target(T, steps);
+            const segs = comptime stepsOf(T, path);
+            const V = Target(T, segs);
             comptime leafOnly(V, path);
-            const idx = indexArray(steps, path, indexes);
+            const idx = indexArray(segs, path, indexes);
             form.sync(f);
             form.prune();
-            const value = ptrAt(T, steps, &form.values, &idx);
-            const p = try pathOf(f.arena, steps, &idx);
+            const value = ptrAt(T, segs, &form.values, &idx);
+            const p = try pathOf(f.arena, segs, &idx);
             const message = try form.firstError(f, path, V, value, p);
             var h: std.hash.Wyhash = .init(form.generation);
             h.update(path);
@@ -491,7 +597,7 @@ pub fn Form(comptime T: type) type {
                 .required = form.requires(path),
                 .label_rect = opts.label_rect,
             });
-            fld.shown_error = if (message != null and form.shows(fld.state)) message else null;
+            fld.shown_error = if (message != null and (form.shows(fld.state) or form.stepShows(p))) message else null;
             return .{ .field = fld, .control = fld.control, .value = value, .path = p };
         }
 
@@ -517,13 +623,21 @@ pub fn Form(comptime T: type) type {
             const fr = &form.frames[form.cur];
             const a = fr.arena.allocator();
             try fr.fields.append(a, .{ .path = try dupePath(a, fld.path), .control = control, .label = try a.dupe(u8, fld.field.label), .own_invalid = invalid });
+            // The first invalid field of the step a Next or submit went
+            // to, now built.
+            if (form.pending) |k| if (control != .none and form.underStep(k, fld.path) and (fld.field.shown_error != null or invalid)) {
+                f.focus(control);
+                form.pending = null;
+            };
         }
 
         /// Checks everything and shows every error. True when the values
         /// can be used: the form is then `submitting` until `finish`.
         /// False with errors (the first field built with one gets focus:
         /// this frame's fields, else the last frame's) or while a submit
-        /// is under way.
+        /// is under way. With steps, the earliest visible step holding an
+        /// error becomes current and its first invalid field gets focus,
+        /// as soon as it's built (this frame or the next).
         pub fn submit(form: *Self, f: *Ui.Frame) error{OutOfMemory}!bool {
             if (form.submitting) return false;
             form.submitted = true;
@@ -532,6 +646,12 @@ pub fn Form(comptime T: type) type {
                 form.submitting = true;
                 return true;
             }
+            // To the earliest visible step holding an error.
+            for (0..form.step_list.len) |k| if (form.stepShown(k)) for (errs) |e| if (form.underStep(k, e.path)) {
+                form.current = k;
+                form.focusStep(f, k, errs);
+                return false;
+            };
             if (f.input != null) for (form.fieldsBuilt()) |b| {
                 if (b.control == .none) continue;
                 for (errs) |e| if (eqlPath(e.path, b.path)) {
@@ -546,6 +666,122 @@ pub fn Form(comptime T: type) type {
         /// `setErrors`).
         pub fn finish(form: *Self) void {
             form.submitting = false;
+        }
+
+        /// The current step, moved first to the nearest visible step
+        /// (the one before on a tie) when its own is hidden. 0 when the
+        /// form has no steps; unchanged when none is visible.
+        pub fn currentStep(form: *Self) usize {
+            form.settle();
+            return form.current;
+        }
+
+        /// Checks the current step: runs every check, as `submit` does,
+        /// but is stopped only by errors at its paths, which then show
+        /// and the first of which gets focus. True when it had none: it
+        /// is `done` and the next visible step is current (the last
+        /// stays). One navigation a frame: a second `next`, `back` or
+        /// `go` in the frame gives false and does nothing. A form
+        /// without steps: false. On out of memory nothing changes.
+        pub fn next(form: *Self, f: *Ui.Frame) error{OutOfMemory}!bool {
+            form.sync(f);
+            if (form.step_list.len == 0 or form.nav_serial == f.serial) return false;
+            const k = form.currentStep();
+            const errs = try form.errors(f);
+            form.nav_serial = f.serial;
+            for (errs) |e| if (form.underStep(k, e.path)) {
+                form.refused |= bit(k);
+                form.focusStep(f, k, errs);
+                return false;
+            };
+            form.left |= bit(k);
+            for (k + 1..form.step_list.len) |n| if (form.stepShown(n)) {
+                form.current = n;
+                break;
+            };
+            return true;
+        }
+
+        /// The visible step before the current one, unchecked; false on
+        /// the first, or after another navigation this frame.
+        pub fn back(form: *Self, f: *Ui.Frame) bool {
+            form.sync(f);
+            if (form.step_list.len == 0 or form.nav_serial == f.serial) return false;
+            var n = form.currentStep();
+            while (n > 0) {
+                n -= 1;
+                if (!form.stepShown(n)) continue;
+                form.current = n;
+                form.nav_serial = f.serial;
+                return true;
+            }
+            return false;
+        }
+
+        /// Makes visible step `id` current, unchecked; false when there
+        /// is none, it's hidden, or after another navigation this frame.
+        pub fn go(form: *Self, f: *Ui.Frame, id: []const u8) bool {
+            form.sync(f);
+            if (form.nav_serial == f.serial) return false;
+            for (form.step_list, 0..) |st, n| if (std.mem.eql(u8, st.id, id)) {
+                if (!form.stepShown(n)) return false;
+                form.current = n;
+                form.nav_serial = f.serial;
+                return true;
+            };
+            return false;
+        }
+
+        /// Enter pressed this frame means Next on a step that isn't the
+        /// last, unless it went to a multi-line text area or to
+        /// something Enter presses (a button, a link, a step of the
+        /// indicator). Call after the step's widgets: true when it
+        /// moved on (`next`).
+        pub fn nextOnEnter(form: *Self, f: *Ui.Frame) error{OutOfMemory}!bool {
+            form.sync(f);
+            if (form.step_list.len == 0) return false;
+            const k = form.currentStep();
+            const later = for (k + 1..form.step_list.len) |n| {
+                if (form.stepShown(n)) break true;
+            } else false;
+            if (!later) return false;
+            for (f.events, 0..) |e, n| {
+                if (e != .key or !e.key.pressed or e.key.repeat or e.key.key != .enter) continue;
+                const m = e.key.mods;
+                if (m.ctrl or m.alt or m.super or m.shift) continue;
+                const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |i| i.focused else Id.none;
+                if (to != .none) if (nodeById(f, to)) |node| if (entersItself(node)) continue;
+                return try form.next(f);
+            }
+            return false;
+        }
+
+        /// The visible steps, in order, with where each stands: in the
+        /// frame's arena.
+        pub fn steps(form: *Self, f: *Ui.Frame) error{OutOfMemory}![]const StepProgress {
+            form.sync(f);
+            const cur = form.currentStep();
+            const errs = try form.errors(f);
+            var out: std.ArrayList(StepProgress) = .empty;
+            for (form.step_list, 0..) |st, k| {
+                if (!form.stepShown(k)) continue;
+                const all = form.submitted or (form.left | form.refused) & bit(k) != 0;
+                var count: usize = 0;
+                next: for (errs, 0..) |e, j| {
+                    if (!form.underStep(k, e.path) or !(all or e.source == .external)) continue;
+                    for (errs[0..j]) |prev| if ((all or prev.source == .external) and eqlPath(prev.path, e.path)) continue :next;
+                    count += 1;
+                }
+                try out.append(f.arena, .{
+                    .index = k,
+                    .id = st.id,
+                    .title = st.title,
+                    .current = k == cur,
+                    .done = form.left & bit(k) != 0 and count == 0,
+                    .error_count = count,
+                });
+            }
+            return out.items;
         }
 
         /// The fields built this frame, or the last frame's when none
@@ -572,6 +808,76 @@ pub fn Form(comptime T: type) type {
             _ = fr.arena.reset(.retain_capacity);
             fr.fields = .empty;
             form.check_cache = null;
+            // A focus waits for the frame after the one that asked.
+            if (form.pending != null and f.serial > form.pending_serial +| 1) form.pending = null;
+            form.settle();
+        }
+
+        /// Whether step `k` shows for the values now.
+        fn stepShown(form: *const Self, k: usize) bool {
+            const v = form.step_list[k].visible orelse return true;
+            return v(&form.values);
+        }
+
+        /// The current step hidden (or past the end): to the nearest
+        /// visible one, the one before on a tie.
+        fn settle(form: *Self) void {
+            const n = form.step_list.len;
+            if (n == 0 or (form.current < n and form.stepShown(form.current))) return;
+            const from = @min(form.current, n - 1);
+            form.current = from;
+            for (0..n) |d| {
+                if (from >= d and form.stepShown(from - d)) {
+                    form.current = from - d;
+                    return;
+                }
+                if (from + d < n and form.stepShown(from + d)) {
+                    form.current = from + d;
+                    return;
+                }
+            }
+        }
+
+        /// Whether step `k` holds `path`.
+        fn underStep(form: *const Self, k: usize, path: []const PathSegment) bool {
+            for (form.step_list[k].paths) |pat| if (covers(pat, path)) return true;
+            return false;
+        }
+
+        /// Whether `path` is held by steps, all of them hidden.
+        fn hiddenOnly(form: *const Self, path: []const PathSegment) bool {
+            var held = false;
+            for (0..form.step_list.len) |k| if (form.underStep(k, path)) {
+                if (form.stepShown(k)) return false;
+                held = true;
+            };
+            return held;
+        }
+
+        /// Whether errors at `path` show because of its step: it was
+        /// left with Next, or a Next was refused on it.
+        fn stepShows(form: *const Self, path: []const PathSegment) bool {
+            for (0..form.step_list.len) |k| if ((form.left | form.refused) & bit(k) != 0 and form.underStep(k, path)) return true;
+            return false;
+        }
+
+        /// Focuses step `k`'s first field built with an error in `errs`,
+        /// or, when none of its fields is built yet, the first invalid
+        /// one as it is (`endField`, this frame or the next).
+        fn focusStep(form: *Self, f: *Ui.Frame, k: usize, errs: []const Error) void {
+            if (f.input == null) return;
+            // This frame's: a field not built this frame has lost focus
+            // by the next.
+            for (form.frames[form.cur].fields.items) |b| {
+                if (b.control == .none or !form.underStep(k, b.path)) continue;
+                for (errs) |e| if (eqlPath(e.path, b.path)) {
+                    f.focus(b.control);
+                    form.pending = null;
+                    return;
+                };
+            }
+            form.pending = k;
+            form.pending_serial = f.serial;
         }
 
         /// Drops external errors whose path's value changed.
@@ -618,6 +924,55 @@ pub fn Form(comptime T: type) type {
     };
 }
 
+/// Most steps a form takes.
+pub const max_steps = 64;
+
+/// Where a visible step stands (`Form.steps`).
+pub const StepProgress = struct {
+    /// Its index in the form's steps (`Options.steps`), hidden ones
+    /// counted.
+    index: usize,
+    id: []const u8,
+    title: []const u8,
+    /// The step shown.
+    current: bool,
+    /// Left with Next and free of errors now.
+    done: bool,
+    /// The paths under it with an error that shows: once it was left or
+    /// a Next refused on it, after a submit, and a server's always.
+    error_count: usize,
+};
+
+fn bit(k: usize) u64 {
+    return @as(u64, 1) << @intCast(k);
+}
+
+/// Whether `pattern` (a step's path, `[]` any row) holds `path`: it
+/// leads there or to something holding it.
+fn covers(pattern: []const Seg, path: []const PathSegment) bool {
+    if (path.len < pattern.len) return false;
+    for (pattern, path[0..pattern.len]) |s, p| switch (s) {
+        .field => |n| if (p != .field or !std.mem.eql(u8, n, p.field)) return false,
+        .each => if (p != .index) return false,
+    };
+    return true;
+}
+
+/// The node of widget `id` in this frame's tree; null when not built.
+fn nodeById(f: *const Ui.Frame, id: Id) ?semantics.Node {
+    for (f.semantics.nodes.items) |n| if (n.id == id) return n;
+    return null;
+}
+
+/// Whether Enter on `node` is its own: a new line, or a press.
+fn entersItself(node: semantics.Node) bool {
+    if (node.state.multiline) return true;
+    return switch (node.role) {
+        .button, .toggle_button, .link, .menuitem, .combobox, .list_item, .tab, .treeitem, .document => true,
+        else => false,
+    };
+}
+
 /// A field a form built (`fieldsBuilt`): what the summary links to.
 pub const BuiltField = struct {
     path: []const PathSegment,
@@ -631,7 +986,8 @@ pub const BuiltField = struct {
 /// A compile error unless `V` is what a field or rule holds.
 fn leafOnly(comptime V: type, comptime path: []const u8) void {
     const k = kindOf(V);
-    if (k != .text and k != .scalar) @compileError("zui.Form: \"" ++ path ++ "\" is a " ++ @typeName(V) ++ ": a field and its rules hold text or a scalar");
+    if (k == .list and kindOf(Elem(V)) == .text) return; // a multi-select's texts
+    if (k != .text and k != .scalar) @compileError("zui.Form: \"" ++ path ++ "\" is a " ++ @typeName(V) ++ ": a field and its rules hold text, a list of texts or a scalar");
 }
 
 /// How the summary is built.
@@ -713,7 +1069,7 @@ fn summaryItems(f: *Ui.Frame, form: anytype) error{OutOfMemory}![]const Item {
     next: for (errs, 0..) |e, k| {
         const listed = struct {
             fn listed(fm: anytype, x: Error) bool {
-                return fm.submitted or x.source == .external;
+                return fm.submitted or x.source == .external or fm.stepShows(x.path);
             }
         }.listed;
         if (!listed(form, e)) continue;
@@ -752,14 +1108,14 @@ fn Elem(comptime S: type) type {
     return @typeInfo(@FieldType(S, "items")).pointer.child;
 }
 
-const Parsed = struct { steps: []const Step = &.{}, err: ?[]const u8 = null };
+const Parsed = struct { steps: []const Seg = &.{}, err: ?[]const u8 = null };
 
 /// `path` read against `S`: its steps, or what's wrong with it. Names
 /// joined by dots, `[]` after a list for every row; "" is the whole
 /// value.
 fn parsePath(comptime S: type, comptime path: []const u8) Parsed {
     comptime {
-        var steps: []const Step = &.{};
+        var steps: []const Seg = &.{};
         if (path.len == 0) return .{};
         var cur = S;
         var i = 0;
@@ -775,12 +1131,12 @@ fn parsePath(comptime S: type, comptime path: []const u8) Parsed {
             }
             if (!@hasField(cur, name)) return .{ .err = "no field \"" ++ name ++ "\" in " ++ @typeName(cur) };
             cur = @FieldType(cur, name);
-            steps = steps ++ [_]Step{.{ .field = name }};
+            steps = steps ++ [_]Seg{.{ .field = name }};
             while (i < path.len and path[i] == '[') : (i += 2) {
                 if (i + 1 >= path.len or path[i + 1] != ']') return .{ .err = "indexes are given at run time: write []" };
                 if (kindOf(cur) != .list) return .{ .err = "\"" ++ path[0..i] ++ "\" isn't a list" };
                 cur = Elem(cur);
-                steps = steps ++ [_]Step{.each};
+                steps = steps ++ [_]Seg{.each};
             }
             if (i == path.len) return .{ .steps = steps };
             if (path[i] != '.') return .{ .err = "a name after []: write [].name" };
@@ -790,14 +1146,14 @@ fn parsePath(comptime S: type, comptime path: []const u8) Parsed {
 }
 
 /// `path`'s steps; a compile error naming what's wrong.
-fn stepsOf(comptime S: type, comptime path: []const u8) []const Step {
+fn stepsOf(comptime S: type, comptime path: []const u8) []const Seg {
     const p = comptime parsePath(S, path);
     if (p.err) |e| @compileError("zui.Form: " ++ e ++ " (in \"" ++ path ++ "\")");
     return p.steps;
 }
 
 /// The type a path's steps lead to.
-fn Target(comptime S: type, comptime steps: []const Step) type {
+fn Target(comptime S: type, comptime steps: []const Seg) type {
     var cur = S;
     for (steps) |s| cur = switch (s) {
         .field => |n| @FieldType(cur, n),
@@ -807,7 +1163,7 @@ fn Target(comptime S: type, comptime steps: []const Step) type {
 }
 
 /// How many row indexes a path takes.
-fn rowCount(comptime steps: []const Step) usize {
+fn rowCount(comptime steps: []const Seg) usize {
     var n: usize = 0;
     for (steps) |s| n += @intFromBool(s == .each);
     return n;
@@ -815,7 +1171,7 @@ fn rowCount(comptime steps: []const Step) usize {
 
 /// `indexes` (a tuple of integers) as an array, its count checked
 /// against `steps` at compile time.
-fn indexArray(comptime steps: []const Step, comptime path: []const u8, indexes: anytype) [rowCount(steps)]usize {
+fn indexArray(comptime steps: []const Seg, comptime path: []const u8, indexes: anytype) [rowCount(steps)]usize {
     const n = comptime rowCount(steps);
     if (@typeInfo(@TypeOf(indexes)).@"struct".field_names.len != n)
         @compileError(std.fmt.comptimePrint("zui.Form: \"{s}\" takes {d} row index(es)", .{ path, n }));
@@ -826,7 +1182,7 @@ fn indexArray(comptime steps: []const Step, comptime path: []const u8, indexes: 
 
 /// The value at `steps` with the rows `idx`, in `v`. A row index past
 /// the list's end is the caller's bug (a safety panic).
-fn ptrAt(comptime S: type, comptime steps: []const Step, v: *S, idx: []const usize) *Target(S, steps) {
+fn ptrAt(comptime S: type, comptime steps: []const Seg, v: *S, idx: []const usize) *Target(S, steps) {
     if (steps.len == 0) return v;
     return switch (steps[0]) {
         .field => |n| ptrAt(@FieldType(S, n), steps[1..], &@field(v, n), idx),
@@ -835,7 +1191,7 @@ fn ptrAt(comptime S: type, comptime steps: []const Step, v: *S, idx: []const usi
 }
 
 /// The path `steps` with rows `idx`, in `arena`.
-fn pathOf(arena: std.mem.Allocator, comptime steps: []const Step, idx: []const usize) error{OutOfMemory}![]const PathSegment {
+fn pathOf(arena: std.mem.Allocator, comptime steps: []const Seg, idx: []const usize) error{OutOfMemory}![]const PathSegment {
     const out = try arena.alloc(PathSegment, steps.len);
     var k: usize = 0;
     inline for (steps, 0..) |s, j| switch (s) {
@@ -850,7 +1206,7 @@ fn pathOf(arena: std.mem.Allocator, comptime steps: []const Step, idx: []const u
 
 /// Every value at `steps` in `v`, checked by `rules`: their issues
 /// appended to `out`, each with its path (`prefix` and the rest).
-fn visitRules(comptime S: type, comptime steps: []const Step, v: *const S, arena: std.mem.Allocator, prefix: *std.ArrayList(PathSegment), rules: []const Rule, out: *std.ArrayList(Error)) error{OutOfMemory}!void {
+fn visitRules(comptime S: type, comptime steps: []const Seg, v: *const S, arena: std.mem.Allocator, prefix: *std.ArrayList(PathSegment), rules: []const Rule, out: *std.ArrayList(Error)) error{OutOfMemory}!void {
     if (steps.len == 0) {
         var buf: [64]u8 = undefined;
         var found: std.ArrayList(validate.Issue) = .empty;
@@ -882,6 +1238,18 @@ fn messageText(arena: std.mem.Allocator, issue: validate.Issue) error{OutOfMemor
 /// past `buf`), a bool "true" or "", an enum its tag's name, null "".
 fn textOf(comptime S: type, v: S, buf: *[64]u8) []const u8 {
     if (comptime kindOf(S) == .text) return v.items;
+    if (comptime kindOf(S) == .list) {
+        // A multi-select's texts, joined: `required` is "pick one".
+        // ponytail: cut at 64 bytes, so a length rule past that sees
+        // 64; a count rule (pick at most n) when asked.
+        var n: usize = 0;
+        for (v.items, 0..) |item, k| for ([_][]const u8{ if (k > 0) ", " else "", item.items }) |part| {
+            const take = @min(part.len, buf.len - n);
+            @memcpy(buf[n..][0..take], part[0..take]);
+            n += take;
+        };
+        return buf[0..n];
+    }
     return switch (@typeInfo(S)) {
         .bool => if (v) "true" else "",
         .int => std.fmt.bufPrint(buf, "{d}", .{v}) catch unreachable, // an int fits 64 bytes
@@ -1023,7 +1391,6 @@ const testing = std.testing;
 const t_ui = @import("test_ui.zig");
 const golden = @import("../render/golden.zig");
 const Theme = @import("../core/theme.zig").Theme;
-const semantics = @import("../core/semantics.zig");
 const text_input = @import("text_input.zig");
 const number = @import("number.zig");
 
@@ -1693,4 +2060,542 @@ test "golden: a form's error summary, dark, light and high contrast" {
         try form.reset(null);
         try put(&form, &form.values.customer.email, "a");
     }
+}
+
+const Plan = enum { free, paid };
+const Wiz = struct {
+    email: Text = .empty,
+    plan: Plan = .free,
+    lines: std.ArrayList(Line) = .empty,
+    card: Text = .empty,
+};
+const W = Form(Wiz);
+
+fn paid(v: *const Wiz) bool {
+    return v.plan == .paid;
+}
+
+/// Account, plan (with its rows), billing (only when paid), review.
+const wiz_steps = [_]W.Step{
+    W.step("account", "Account", &.{"email"}, null),
+    W.step("plan", "Plan", &.{ "plan", "lines[].qty" }, null),
+    W.step("billing", "Billing", &.{"card"}, paid),
+    W.step("review", "Review", &.{}, null),
+};
+const wiz_rules = [_]W.PathRules{
+    W.rule("email", &.{ .required, .email }),
+    W.rule("lines[].qty", &.{.range(1, 99)}),
+    W.rule("card", &.{.required}),
+};
+
+/// No rows: about the whole form, on no step.
+fn wizChecks(v: *const Wiz, issues: *W.Issues) void {
+    if (v.lines.items.len == 0) issues.fail("", .{}, "Add a line.");
+}
+
+const Nav = union(enum) { next, back, go: []const u8, submit };
+
+/// The current step's fields, then what `navs` asks, in order.
+const WizScene = struct {
+    t: t_ui.TestUi = undefined,
+    f: Ui.Frame = undefined,
+    form: W = undefined,
+    navs: []const Nav = &.{},
+    results: [3]bool = @splat(false),
+    /// Enter means Next, asked after the widgets: what it gave.
+    enter: bool = false,
+    entered: bool = false,
+    /// A button and a text area after the fields.
+    extras: bool = false,
+    area: Text = .empty,
+
+    fn init(s: *WizScene, opts: W.Options) !void {
+        s.* = .{};
+        try s.t.init();
+        s.form = try W.init(testing.allocator, .{}, opts);
+        try s.form.values.lines.append(s.form.gpa, .{ .id = 1, .qty = 0 });
+    }
+
+    fn deinit(s: *WizScene) void {
+        s.area.deinit(testing.allocator);
+        s.form.deinit();
+        s.t.deinit();
+    }
+
+    fn frame(s: *WizScene) !void {
+        s.f = try s.t.frame(400, 400, 1);
+        const f = &s.f;
+        const form = &s.form;
+        switch (form.currentStep()) {
+            0 => {
+                const a = try form.field(f, "email", .{}, .{ .x = 10, .y = 10, .w = 300, .h = 70 }, "Email", .{});
+                _ = try text_input.textInput(f, @src(), a.control, form.gpa, a.value, .{});
+                try form.endField(f, a);
+            },
+            1 => for (form.values.lines.items, 0..) |ln, k| {
+                const r = try form.field(f, "lines[].qty", .{k}, .{ .x = 10, .y = 10 + @as(f32, @floatFromInt(k)) * 70, .w = 300, .h = 70 }, "Qty", .{ .key = ln.id });
+                _ = try number.numberField(f, @src(), r.control, r.value, .{ .key = ln.id });
+                try form.endField(f, r);
+            },
+            2 => {
+                const a = try form.field(f, "card", .{}, .{ .x = 10, .y = 10, .w = 300, .h = 70 }, "Card", .{});
+                _ = try text_input.textInput(f, @src(), a.control, form.gpa, a.value, .{});
+                try form.endField(f, a);
+            },
+            else => {},
+        }
+        if (s.extras) {
+            _ = try @import("button.zig").button(f, @src(), .{ .x = 10, .y = 300, .w = 80, .h = 30 }, "Help", .{});
+            _ = try @import("text_area.zig").textArea(f, @src(), .{ .x = 100, .y = 300, .w = 200, .h = 60 }, testing.allocator, &s.area, .{});
+        }
+        for (s.navs, 0..) |n, k| s.results[k] = switch (n) {
+            .next => try form.next(f),
+            .back => form.back(f),
+            .go => |id| form.go(f, id),
+            .submit => try form.submit(f),
+        };
+        s.navs = &.{};
+        if (s.enter) s.entered = try form.nextOnEnter(f);
+        s.enter = false;
+        try f.end();
+    }
+
+    fn click(s: *WizScene, r: Rect) void {
+        t_ui.click(&s.t.ui, r.x + r.w / 2, r.y + r.h / 2);
+    }
+
+    fn nav(s: *WizScene, navs: []const Nav) !void {
+        s.navs = navs;
+        try s.frame();
+    }
+};
+
+const wiz_opts: W.Options = .{ .rules = &wiz_rules, .steps = &wiz_steps };
+
+test "#531: a step's paths are read at compile time; Next is stopped only by the current step's errors, which then show and the first gets focus" {
+    var s: WizScene = undefined;
+    try s.init(wiz_opts);
+    defer s.deinit();
+    try testing.expectEqual(3, wiz_steps[1].paths[1].len); // lines, [], qty
+    try s.frame();
+    // Account: no email. Refused; plan's row (qty 0) and billing don't
+    // count. Its error shows and Email gets focus.
+    try s.nav(&.{.next});
+    try testing.expect(!s.results[0]);
+    try testing.expectEqual(0, s.form.currentStep());
+    try s.frame();
+    try testing.expect(findNode(&s.f, .alert, "This is required.") != null);
+    try testing.expectEqualStrings("Email", focusedNode(&s.f).?.label);
+    // Fixed: on to Plan, Account done.
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    try s.nav(&.{.next});
+    try testing.expect(s.results[0]);
+    try testing.expectEqual(1, s.form.currentStep());
+    // Plan's row was never shown an error: nothing until a Next there.
+    try s.frame();
+    try testing.expect(findNode(&s.f, .alert, "Between 1 and 99.") == null);
+    try s.nav(&.{.next});
+    try testing.expect(!s.results[0]);
+    try s.frame();
+    try testing.expect(findNode(&s.f, .alert, "Between 1 and 99.") != null);
+    try testing.expectEqualStrings("Qty", focusedControl(&s.f).?.label);
+    // Fixed: billing is hidden (free), so on to Review.
+    s.form.values.lines.items[0].qty = 2;
+    try s.nav(&.{.next});
+    try testing.expect(s.results[0]);
+    try testing.expectEqual(3, s.form.currentStep());
+    // The last: Next checks it and stays.
+    try s.nav(&.{.next});
+    try testing.expect(s.results[0]);
+    try testing.expectEqual(3, s.form.currentStep());
+}
+
+test "#531: Next runs the checks fresh: a value changed after they ran this frame is what it sees" {
+    var s: WizScene = undefined;
+    try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .checks = &.{struct {
+        fn c(v: *const Wiz, issues: *W.Issues) void {
+            if (std.mem.eql(u8, v.email.items, "taken@example.org")) issues.fail("email", .{}, "Taken.");
+        }
+    }.c} });
+    defer s.deinit();
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    var f = try s.t.frame(100, 100, 1);
+    try testing.expectEqual(null, try s.form.errorFor(&f, "email", .{})); // checks ran
+    try put(&s.form, &s.form.values.email, "taken@example.org");
+    try testing.expect(!try s.form.next(&f));
+    try f.end();
+    // And the other way: taken when they ran, free when Next asks.
+    f = try s.t.frame(100, 100, 1);
+    try testing.expectEqualStrings("Taken.", (try s.form.errorFor(&f, "email", .{})).?);
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    try testing.expect(try s.form.next(&f));
+    try f.end();
+}
+
+test "#531: back and go never check; go to a hidden or unknown step, back on the first, do nothing; reset goes back to the first" {
+    var s: WizScene = undefined;
+    try s.init(wiz_opts);
+    defer s.deinit();
+    try s.frame();
+    // Account has errors: go jumps over them, showing none.
+    try s.nav(&.{.{ .go = "review" }});
+    try testing.expect(s.results[0]);
+    try testing.expectEqual(3, s.form.currentStep());
+    try s.nav(&.{.back});
+    try testing.expect(s.results[0]);
+    try testing.expectEqual(1, s.form.currentStep()); // billing is hidden
+    try s.nav(&.{.back});
+    try testing.expect(s.results[0]);
+    try s.frame();
+    try testing.expectEqual(0, s.form.currentStep());
+    try testing.expect(findNode(&s.f, .alert, "This is required.") == null);
+    try testing.expect(!s.form.submitted);
+    try s.nav(&.{.back});
+    try testing.expect(!s.results[0]);
+    try s.nav(&.{.{ .go = "billing" }});
+    try testing.expect(!s.results[0]);
+    try s.nav(&.{.{ .go = "nowhere" }});
+    try testing.expect(!s.results[0]);
+    try testing.expectEqual(0, s.form.currentStep());
+    // Reset: the first visible step, nothing left or refused.
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    try s.nav(&.{.next});
+    try testing.expectEqual(1, s.form.currentStep());
+    try s.form.reset(null);
+    try testing.expectEqual(0, s.form.currentStep());
+    var f = try s.t.frame(100, 100, 1);
+    for (try s.form.steps(&f)) |p| try testing.expect(!p.done and p.error_count == 0);
+    try f.end();
+}
+
+test "#531: a hidden step leaves the progress and submit; the current step hidden moves to the nearest visible one, the one before on a tie" {
+    var s: WizScene = undefined;
+    try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .checks = &.{wizChecks} });
+    defer s.deinit();
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    s.form.values.lines.items[0].qty = 1;
+    s.form.values.plan = .paid;
+    var f = try s.t.frame(100, 100, 1);
+    try testing.expectEqual(4, (try s.form.steps(&f)).len);
+    try testing.expect(hasError(try s.form.errors(&f), "card", "This is required.", .rule));
+    try f.end();
+    try s.nav(&.{.{ .go = "billing" }});
+    try testing.expectEqual(2, s.form.currentStep());
+    // Free: billing hidden while current. Plan and Review are as near;
+    // the one before wins. Its card error no longer counts.
+    s.form.values.plan = .free;
+    try testing.expectEqual(1, s.form.currentStep());
+    f = try s.t.frame(100, 100, 1);
+    const p = try s.form.steps(&f);
+    try testing.expectEqual(3, p.len);
+    try testing.expectEqualStrings("review", p[2].id);
+    try testing.expectEqual(3, p[2].index);
+    try testing.expect(!hasError(try s.form.errors(&f), "card", "This is required.", .rule));
+    try testing.expect(try s.form.submit(&f));
+    try f.end();
+    // Nearest when only one side has one: the step after.
+    s.form.finish();
+    s.form.values.plan = .paid;
+    s.form.current = 2;
+    const first_hidden = [_]W.Step{ W.step("billing", "Billing", &.{"card"}, paid), W.step("account", "Account", &.{"email"}, null) };
+    s.form.step_list = &first_hidden;
+    s.form.current = 0;
+    s.form.values.plan = .free;
+    try testing.expectEqual(1, s.form.currentStep());
+    // None visible: stays.
+    s.form.step_list = first_hidden[0..1];
+    s.form.current = 0;
+    try testing.expectEqual(0, s.form.currentStep());
+    f = try s.t.frame(100, 100, 1);
+    try testing.expectEqual(0, (try s.form.steps(&f)).len);
+    try f.end();
+}
+
+test "#531: submit jumps to the earliest step holding an error and focuses its first invalid field once built; errors on no step stay put" {
+    var s: WizScene = undefined;
+    try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .checks = &.{wizChecks} });
+    defer s.deinit();
+    try addWizLine(&s.form, 2, 5);
+    // Errors on Account (email) and Plan (row 0): from Review, to Account.
+    try s.nav(&.{.{ .go = "review" }});
+    try s.nav(&.{.submit});
+    try testing.expect(!s.results[0]);
+    try testing.expectEqual(0, s.form.currentStep());
+    try s.frame(); // Account's fields built: Email gets focus
+    try s.frame();
+    try testing.expectEqualStrings("Email", focusedNode(&s.f).?.label);
+    // Email fixed: on Review again, the first invalid row on Plan.
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    try s.nav(&.{.{ .go = "review" }});
+    s.form.values.lines.items[0].qty = 3;
+    s.form.values.lines.items[1].qty = 0;
+    try s.nav(&.{.submit});
+    try testing.expectEqual(1, s.form.currentStep());
+    try s.frame();
+    try s.frame();
+    try testing.expect(std.meta.eql(nthNode(&s.f, .spinbutton, "Qty", 1).bounds, focusedControl(&s.f).?.bounds));
+    // No focus waits past the frame after: the app showed another step
+    // instead, and Plan's fields, built later, aren't focused by the old
+    // submit.
+    try s.nav(&.{.{ .go = "review" }});
+    try s.nav(&.{.submit});
+    try testing.expectEqual(1, s.form.currentStep());
+    s.form.current = 3;
+    try s.frame();
+    try s.frame();
+    s.form.current = 1;
+    try s.frame();
+    try s.frame();
+    try testing.expect(focusedNode(&s.f) == null);
+    // Only an error about the whole form (no rows): no step holds it.
+    s.form.values.lines.clearRetainingCapacity();
+    try s.nav(&.{.{ .go = "review" }});
+    try s.nav(&.{.submit});
+    try testing.expect(!s.results[0]);
+    try testing.expectEqual(3, s.form.currentStep());
+}
+
+/// The focused control: a number field's own node, not its text's.
+fn focusedControl(f: *const Ui.Frame) ?semantics.Node {
+    const n = focusedNode(f) orelse return null;
+    if (n.label.len == 0) if (n.parent) |p| return f.semantics.nodes.items[p];
+    return n;
+}
+
+fn textAreaNode(f: *const Ui.Frame) semantics.Node {
+    for (f.semantics.nodes.items) |n| if (n.state.multiline) return n;
+    unreachable; // the scene builds one
+}
+
+fn addWizLine(form: *W, id: u64, qty: f64) !void {
+    try form.values.lines.append(form.gpa, .{ .id = id, .qty = qty });
+}
+
+fn nthNode(f: *const Ui.Frame, role: semantics.Role, label: []const u8, k: usize) semantics.Node {
+    var n: usize = 0;
+    for (f.semantics.nodes.items) |node| if (node.role == role and std.mem.eql(u8, node.label, label)) {
+        if (n == k) return node;
+        n += 1;
+    };
+    unreachable; // the tests build that many
+}
+
+test "#531: progress: each visible step's place, current, done once left with Next and valid, errors counted once they show" {
+    var s: WizScene = undefined;
+    try s.init(wiz_opts);
+    defer s.deinit();
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    try s.nav(&.{.next});
+    var f = try s.t.frame(100, 100, 1);
+    var p = try s.form.steps(&f);
+    try testing.expectEqual(3, p.len);
+    try testing.expect(p[0].done and !p[0].current and p[0].error_count == 0);
+    try testing.expectEqualStrings("Account", p[0].title);
+    try testing.expect(p[1].current and !p[1].done);
+    // Plan's row is wrong but not shown yet.
+    try testing.expectEqual(0, p[1].error_count);
+    try f.end();
+    // Account broken again after it was left: not done, its error counts.
+    try put(&s.form, &s.form.values.email, "ada");
+    f = try s.t.frame(100, 100, 1);
+    p = try s.form.steps(&f);
+    try testing.expect(!p[0].done);
+    try testing.expectEqual(1, p[0].error_count);
+    try f.end();
+    // A submit shows every step's.
+    try s.nav(&.{.submit});
+    f = try s.t.frame(100, 100, 1);
+    p = try s.form.steps(&f);
+    try testing.expectEqual(1, p[1].error_count);
+    try testing.expect(p[0].current);
+    try f.end();
+}
+
+test "#531: Enter means Next on a step that isn't the last; not from a text area or a button, not with Ctrl, not on the last step" {
+    var s: WizScene = undefined;
+    try s.init(wiz_opts);
+    defer s.deinit();
+    s.extras = true;
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    try s.frame();
+    // In the email field.
+    s.click(findNode(&s.f, .text_input, "Email").?.bounds);
+    try s.frame();
+    t_ui.key(&s.t.ui, .enter);
+    s.enter = true;
+    try s.frame();
+    try testing.expect(s.entered);
+    try testing.expectEqual(1, s.form.currentStep());
+    // On the button: it presses the button.
+    try s.nav(&.{.back});
+    s.click(findNode(&s.f, .button, "Help").?.bounds);
+    try s.frame();
+    t_ui.key(&s.t.ui, .enter);
+    s.enter = true;
+    try s.frame();
+    try testing.expect(!s.entered);
+    try testing.expectEqual(0, s.form.currentStep());
+    // In the text area: a new line.
+    s.click(textAreaNode(&s.f).bounds);
+    try s.frame();
+    t_ui.key(&s.t.ui, .enter);
+    s.enter = true;
+    try s.frame();
+    try testing.expect(!s.entered);
+    try testing.expectEqual(0, s.form.currentStep());
+    // Ctrl+Enter isn't Enter.
+    s.click(findNode(&s.f, .text_input, "Email").?.bounds);
+    try s.frame();
+    s.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+    s.enter = true;
+    try s.frame();
+    try testing.expect(!s.entered);
+    // In a number field: Next.
+    s.form.values.lines.items[0].qty = 1;
+    try s.nav(&.{.{ .go = "plan" }});
+    try s.frame();
+    s.click(findNode(&s.f, .spinbutton, "Qty").?.bounds);
+    try s.frame();
+    t_ui.key(&s.t.ui, .enter);
+    s.enter = true;
+    try s.frame();
+    try testing.expect(s.entered);
+    try testing.expectEqual(3, s.form.currentStep());
+    // On the last step: nothing.
+    t_ui.key(&s.t.ui, .enter);
+    s.enter = true;
+    try s.frame();
+    try testing.expect(!s.entered);
+    try testing.expectEqual(3, s.form.currentStep());
+}
+
+test "#531: one navigation a frame: two Nexts move one step, Next then Back moves on, a refused Next keeps the frame's Back from going" {
+    var s: WizScene = undefined;
+    try s.init(wiz_opts);
+    defer s.deinit();
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    s.form.values.lines.items[0].qty = 1;
+    try s.nav(&.{ .next, .next });
+    try testing.expectEqual([2]bool{ true, false }, s.results[0..2].*);
+    try testing.expectEqual(1, s.form.currentStep());
+    try s.nav(&.{ .back, .next });
+    try testing.expectEqual([2]bool{ true, false }, s.results[0..2].*);
+    try testing.expectEqual(0, s.form.currentStep());
+    try s.nav(&.{ .next, .back, .{ .go = "review" } });
+    try testing.expectEqual([3]bool{ true, false, false }, s.results);
+    try testing.expectEqual(1, s.form.currentStep());
+    // Refused: Plan with a bad row, then Back: still Plan.
+    s.form.values.lines.items[0].qty = 0;
+    try s.nav(&.{ .next, .back });
+    try testing.expectEqual([2]bool{ false, false }, s.results[0..2].*);
+    try testing.expectEqual(1, s.form.currentStep());
+    // The next frame takes one again.
+    try s.nav(&.{.back});
+    try testing.expect(s.results[0]);
+}
+
+test "#531: out of memory in a multi-step form's life comes back as an error, leaking nothing and moving no step" {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            var form = try W.init(gpa, .{ .plan = .paid }, .{ .rules = &wiz_rules, .steps = &wiz_steps, .checks = &.{wizChecks} });
+            defer form.deinit();
+            try addWizLine(&form, 1, 0);
+            try form.setErrors(&.{.{ .path = &.{.{ .field = "card" }}, .message = "Declined." }});
+            for (0..3) |k| {
+                var f = try ui.begin(300, 400, 1);
+                const before = form.currentStep();
+                const a = try form.field(&f, "email", .{}, .{ .x = 0, .y = 0, .w = 200, .h = 70 }, "Email", .{});
+                _ = try text_input.textInput(&f, @src(), a.control, form.gpa, a.value, .{});
+                try form.endField(&f, a);
+                _ = try form.steps(&f);
+                _ = form.next(&f) catch |e| {
+                    try testing.expectEqual(before, form.currentStep());
+                    return e;
+                };
+                _ = try form.nextOnEnter(&f);
+                if (k == 1) _ = try form.submit(&f);
+                if (k == 2) _ = form.go(&f, "plan");
+                try f.end();
+            }
+        }
+    }.run, .{});
+}
+
+test "#531: a server's answer (setErrors) at a step's path stops its Next, until the value changes" {
+    var s: WizScene = undefined;
+    try s.init(wiz_opts);
+    defer s.deinit();
+    try put(&s.form, &s.form.values.email, "ada@example.org");
+    try s.form.setErrors(&.{.{ .path = &.{.{ .field = "email" }}, .message = "Taken." }});
+    try s.nav(&.{.next});
+    try testing.expect(!s.results[0]);
+    try s.frame();
+    try testing.expect(findNode(&s.f, .alert, "Taken.") != null);
+    try put(&s.form, &s.form.values.email, "ada2@example.org");
+    try s.nav(&.{.next});
+    try testing.expect(s.results[0]);
+}
+
+const Trip = struct {
+    country: Text = .empty,
+    /// A multi-select's choices: a list of texts.
+    visiting: std.ArrayList(Text) = .empty,
+};
+const TripForm = Form(Trip);
+const trip_rules = [_]TripForm.PathRules{
+    TripForm.rule("country", &.{.required}),
+    TripForm.rule("visiting", &.{ .required, .maxLen(20) }),
+};
+
+test "#427: a combobox's text and a multi-select's list of texts are fields; rules read the list as its texts joined" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var form = try TripForm.init(testing.allocator, .{}, .{ .rules = &trip_rules });
+    defer form.deinit();
+    const combobox_mod = @import("combobox.zig");
+    const opts = [_][]const u8{ "Kenya", "Uganda", "Tanzania" };
+    var query: Text = .empty;
+    defer query.deinit(testing.allocator);
+    {
+        var f = try ui.begin(400, 300, 1);
+        const a = try form.field(&f, "country", .{}, .{ .x = 0, .y = 0, .w = 200, .h = 70 }, "Country", .{});
+        _ = try combobox_mod.combobox(&f, @src(), a.control, form.gpa, a.value, &opts, .{ .label = "Country" });
+        try form.endField(&f, a);
+        const b = try form.field(&f, "visiting", .{}, .{ .x = 0, .y = 80, .w = 200, .h = 90 }, "Visiting", .{});
+        _ = try combobox_mod.multiSelect(&f, @src(), b.control, form.gpa, b.value, &query, &opts, .{ .label = "Visiting" });
+        try form.endField(&f, b);
+        try testing.expect(!try form.submit(&f));
+        const errs = try form.errors(&f);
+        try testing.expectEqual(2, errs.len);
+        try f.end();
+    }
+    try put(&form, &form.values.country, "Kenya");
+    var one: Text = .empty;
+    try one.appendSlice(form.gpa, "Uganda");
+    try form.values.visiting.append(form.gpa, one);
+    {
+        var f = try ui.begin(400, 300, 1);
+        try testing.expectEqual(0, (try form.errors(&f)).len);
+        try f.end();
+    }
+    var two: Text = .empty;
+    try two.appendSlice(form.gpa, "Tanzania");
+    try form.values.visiting.append(form.gpa, two);
+    {
+        var f = try ui.begin(400, 300, 1);
+        // "Uganda, Tanzania" is 16; a third makes it too long.
+        try testing.expectEqual(0, (try form.errors(&f)).len);
+        try f.end();
+    }
+    var three: Text = .empty;
+    try three.appendSlice(form.gpa, "Kenya");
+    try form.values.visiting.append(form.gpa, three);
+    {
+        var f = try ui.begin(400, 300, 1);
+        try testing.expectEqual(1, (try form.errors(&f)).len);
+        try f.end();
+    }
+    try testing.expect(form.changed());
 }

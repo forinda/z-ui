@@ -68,6 +68,12 @@ pub const Options = struct {
     /// count) as it is while a drag is on (`Frame.dragged`), or `moved`
     /// may name another row.
     reorder: bool = false,
+    /// Takes focus and keys (a Tab stop). Off, only clicks: a list a
+    /// field drives (a combobox's), the focus staying in the field.
+    focusable: bool = true,
+    /// No row is selected, drawn or described: `selected` only names the
+    /// row kept in view (a combobox's list before an option is active).
+    none_selected: bool = false,
 };
 
 /// A row dragged to a new place: `from` is its index now, `to` its
@@ -260,7 +266,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     };
     // The scroll region under the list's: wheel events pass down to it.
     try scroll.update(f, scroll_id, bounds);
-    const i = try f.interact(id, rect, .{ .click = true, .focus = true });
+    const i = try f.interact(id, rect, .{ .click = true, .focus = opts.focusable });
 
     var result: Result = .{};
     var press: @FieldType(List, "press") = null;
@@ -364,6 +370,8 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         a.* = @min(a.*, count -| 1);
         break :blk a.*;
     } else selected.*;
+    // None selected: an empty range (low past high).
+    const low, const high = if (opts.none_selected) .{ 1, 0 } else .{ @min(anchor, selected.*), @max(anchor, selected.*) };
 
     // ponytail: past 2^53 / row_h rows an f64 offset can't name every
     // row; scrolling there moves in steps of several rows.
@@ -383,8 +391,8 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         .grid = opts.grid,
         .tree = opts.tree,
         .row_w = row_w,
-        .low = @min(anchor, selected.*),
-        .high = @max(anchor, selected.*),
+        .low = low,
+        .high = high,
         .row_h = row_h,
         .scroll = scroll,
         .bounds = bounds,
@@ -883,4 +891,62 @@ test "reorder: the gap after the last row of the longest list a usize counts" {
     try x.frame(n, .{ .reorder = true });
     x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 40 } });
     try x.frame(n, .{ .reorder = true });
+}
+
+test "#427: a list a field drives takes no focus: a click picks a row, the field keeps the keys, Tab passes it by" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var field: Id = .none;
+    var after: Id = .none;
+    var pressed: ?usize = null;
+    const Build = struct {
+        fn run(tu: *t_ui.TestUi, s: *usize, fld: *Id, aft: *Id, p: *?usize) !void {
+            var f = try tu.frame(200, 200, 1);
+            fld.* = f.id(@src(), 0);
+            _ = try f.interact(fld.*, .{ .x = 0, .y = 150, .w = 100, .h = 20 }, .{ .click = true, .focus = true });
+            var l = try beginList(&f, @src(), view, 5, s, .{ .row_h = test_row_h, .focusable = false });
+            while (try l.next()) |_| {}
+            p.* = (try l.end()).pressed;
+            aft.* = f.id(@src(), 1);
+            _ = try f.interact(aft.*, .{ .x = 100, .y = 150, .w = 100, .h = 20 }, .{ .click = true, .focus = true });
+            try f.end();
+        }
+    };
+    try Build.run(&t, &sel, &field, &after, &pressed);
+    t_ui.click(&t.ui, 10, 160); // the field
+    try Build.run(&t, &sel, &field, &after, &pressed);
+    try testing.expectEqual(field, t.ui.input.focused);
+    t_ui.click(&t.ui, 50, 45); // row 2
+    try Build.run(&t, &sel, &field, &after, &pressed);
+    try testing.expectEqual(2, pressed.?);
+    try testing.expectEqual(field, t.ui.input.focused);
+    t_ui.key(&t.ui, .tab);
+    try Build.run(&t, &sel, &field, &after, &pressed);
+    try testing.expectEqual(after, t.ui.input.focused);
+}
+
+test "#427: with none_selected no row is drawn or described selected, yet the one named is kept in view" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var built: std.ArrayList(usize) = .empty;
+    defer built.deinit(testing.allocator);
+    for (0..2) |k| {
+        if (k == 1) sel = 8; // moved by the field's keys
+        built.clearRetainingCapacity();
+        var f = try t.frame(200, 100, 1);
+        var l = try beginList(&f, @src(), view, 10, &sel, .{ .row_h = test_row_h, .none_selected = true });
+        while (try l.next()) |row| {
+            try testing.expect(!row.selected);
+            try built.append(testing.allocator, row.index);
+        }
+        _ = try l.end();
+        try f.end();
+        for (f.semantics.nodes.items) |n| try testing.expect(!n.state.selected);
+        for (f.list.commands.items) |c| if (c == .rect) try testing.expect(!std.meta.eql(c.rect.color, f.theme.colors.selection) and !std.meta.eql(c.rect.color, f.theme.colors.selection_unfocused));
+    }
+    try testing.expect(std.mem.indexOfScalar(usize, built.items, 8) != null);
 }

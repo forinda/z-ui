@@ -287,6 +287,20 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
     return set;
 }
 
+/// The states of node `n`: `statesOf` its role, state and size; a
+/// combobox with a caret is typed in (an editable combobox, ARIA 1.2's
+/// combobox on a textbox): editable single-line text too, as Firefox
+/// and Chromium give it.
+pub fn nodeStates(n: semantics.Node) States {
+    var set = statesOf(n.role, n.state, n.bounds.w, n.bounds.h);
+    if (n.role == .combobox and n.caret != null) {
+        set.add(.selectable_text);
+        set.add(.single_line);
+        set.add(if (n.state.read_only) .read_only else .editable);
+    }
+    return set;
+}
+
 const testing = std.testing;
 
 test "every zui role maps to the AT-SPI role GTK gives its ARIA role" {

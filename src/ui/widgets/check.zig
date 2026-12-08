@@ -90,19 +90,7 @@ pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     if (changed) on.* = !on.*;
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .@"switch", .label = text, .bounds = rect, .disabled = opts.disabled, .checked = on.* });
     const track = markRect(f, rect, 1.8);
-    const c = f.theme.colors;
-    // The knob slides to its end and the track fades to the accent
-    // (`common.transition`).
-    const t = try common.transition(f, .of(id, @src(), 0), on.*);
-    const off_color = if (!opts.disabled and i.hovered) c.control_hover else c.control;
-    const track_color = if (opts.disabled) c.control else off_color.mix(c.accent, t);
-    try f.add(.{ .rect = .{ .rect = track, .color = track_color, .radius = .all(track.h / 2) } });
-    if (t < 1) try f.add(.{ .border = .{ .rect = track, .color = c.border.fade(1 - t), .width = edge(f), .radius = .all(track.h / 2) } });
-    const pad = @max(2, @round(2 * f.scale));
-    const d = track.h - 2 * pad;
-    const knob: Rect = .{ .x = track.x + pad + (track.w - 2 * pad - d) * t, .y = track.y + pad, .w = d, .h = d };
-    const knob_color = if (opts.disabled) c.text_muted else c.text.mix(c.on_accent, t);
-    try f.add(.{ .rect = .{ .rect = knob, .color = knob_color, .radius = .all(d / 2) } });
+    try switchFace(f, id, track, on.*, i.hovered, opts.disabled);
     if (i.focused) try common.focusRing(f, track, track.h / 2);
     try text_after(f, rect, track, text, opts);
     return changed;
@@ -144,6 +132,30 @@ pub fn radio(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
     if (i.focused) try common.focusRing(f, circle, circle.w / 2);
     try text_after(f, rect, circle, text, opts);
     return changed;
+}
+
+/// A switch's track: its width and height (pixels), as tall as body
+/// text.
+pub fn switchSize(f: *const Ui.Frame) [2]f32 {
+    const r = markRect(f, .{ .x = 0, .y = 0, .w = 0, .h = 0 }, 1.8);
+    return .{ r.w, r.h };
+}
+
+/// Draws a switch's track and knob in `track` (pixels), on or off, for
+/// a widget `id` drawing one of its own (a switch row): the knob slides
+/// and the track fades to the accent (`common.transition`).
+pub fn switchFace(f: *Ui.Frame, id: @import("../core/id.zig").Id, track: Rect, on: bool, hovered: bool, disabled: bool) error{OutOfMemory}!void {
+    const c = f.theme.colors;
+    const t = try common.transition(f, .of(id, @src(), 0), on);
+    const off_color = if (!disabled and hovered) c.control_hover else c.control;
+    const track_color = if (disabled) c.control else off_color.mix(c.accent, t);
+    try f.add(.{ .rect = .{ .rect = track, .color = track_color, .radius = .all(track.h / 2) } });
+    if (t < 1) try f.add(.{ .border = .{ .rect = track, .color = c.border.fade(1 - t), .width = edge(f), .radius = .all(track.h / 2) } });
+    const pad = @max(2, @round(2 * f.scale));
+    const d = track.h - 2 * pad;
+    const knob: Rect = .{ .x = track.x + pad + (track.w - 2 * pad - d) * t, .y = track.y + pad, .w = d, .h = d };
+    const knob_color = if (disabled) c.text_muted else c.text.mix(c.on_accent, t);
+    try f.add(.{ .rect = .{ .rect = knob, .color = knob_color, .radius = .all(d / 2) } });
 }
 
 fn route(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, opts: Options) error{OutOfMemory}!Interaction {

@@ -10,7 +10,8 @@
 //! The values are one struct, `Signup`, the form's; rules per path
 //! (`F.rule`): Email required and an email, Password at least 8
 //! characters, every link's address (`links[].url`) required and a web
-//! address. A check across fields (`confirmMatches`) says when the
+//! address. Country is a combobox (`widgets.combobox`): typing filters
+//! the countries, Down and Enter (or a click) pick one. A check across fields (`confirmMatches`) says when the
 //! confirmation differs from the password. Links are rows, added and
 //! removed; each has an id of its own, so its touched state stays with
 //! it when a row above goes.
@@ -42,6 +43,8 @@ const Link = struct {
 /// What the form edits.
 const Signup = struct {
     name: Text = .empty,
+    /// One of `countries`, picked in a combobox (none: left empty).
+    country: Text = .empty,
     email: Text = .empty,
     password: Text = .empty,
     confirm: Text = .empty,
@@ -50,6 +53,9 @@ const Signup = struct {
 };
 
 const F = zui.Form(Signup);
+
+/// What Country offers: typing filters them.
+const countries = [_][]const u8{ "Argentina", "Australia", "Brazil", "Canada", "Egypt", "Ethiopia", "France", "Germany", "Ghana", "India", "Japan", "Kenya", "Mexico", "Nigeria", "Rwanda", "South Africa", "Tanzania", "Uganda", "United Kingdom", "United States" };
 
 const rules = [_]F.PathRules{
     F.rule("email", &.{ .required, .maxLen(254), .email }),
@@ -116,7 +122,7 @@ const App = struct {
         // Rows: the summary, a row a field, a row a link, the add
         // button, the checkbox, the buttons.
         var l: L.Layout = .init(f.arena);
-        const grid_rows = try f.arena.alloc(L.Track, 1 + rows.len + links + 3);
+        const grid_rows = try f.arena.alloc(L.Track, 1 + rows.len + 1 + links + 3);
         @memset(grid_rows, .fit);
         const grid = try l.node(.none, .{
             .width = .grow,
@@ -134,16 +140,20 @@ const App = struct {
             ln.* = try l.node(grid, .{ .content = try w.fieldLabelContent(f, r.label, .{ .label_rect = o.label_rect, .required = form.requires(r.path) }), .cell = .{ .row = @intCast(row) } });
             fd.* = try l.node(grid, .{ .content = try F.fieldContent(f, r.label, ctl, o), .cell = .{ .column = 1, .row = @intCast(row) } });
         }
+        // Country: a combobox.
+        const country_row: u16 = 1 + rows.len;
+        const country_label = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Country", .{ .label_rect = beside.label_rect }), .cell = .{ .row = country_row } });
+        const country = try l.node(grid, .{ .content = try F.fieldContent(f, "Country", ctl, beside), .cell = .{ .column = 1, .row = country_row } });
         // A link: its field and a Remove button, side by side.
         const link_rows = try f.arena.alloc([3]L.Node, links);
         for (link_rows, 0..) |*lr, k| {
-            const row: u16 = @intCast(1 + rows.len + k);
+            const row: u16 = @intCast(1 + rows.len + 1 + k);
             lr[0] = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Link", .{ .label_rect = beside.label_rect, .required = form.requires("links[].url") }), .cell = .{ .row = row } });
             const pair = try l.node(grid, .{ .width = .grow, .gap = gap, .cell = .{ .column = 1, .row = row } });
             lr[1] = try l.node(pair, .{ .width = .grow, .content = try F.fieldContent(f, "Link", ctl, beside) });
             lr[2] = try l.node(pair, .{ .content = try w.buttonContent(f, "Remove") });
         }
-        const after: u16 = @intCast(1 + rows.len + links);
+        const after: u16 = @intCast(1 + rows.len + 1 + links);
         const add = try l.node(grid, .{ .content = try w.buttonContent(f, "Add a link"), .cell = .{ .column = 1, .row = after, .justify = .start } });
         const check = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = after + 1 } });
         // Across both columns, the buttons at its end.
@@ -165,6 +175,11 @@ const App = struct {
                 .password = k >= 2,
                 .placeholder = if (k == 1) "you@example.org" else "",
             });
+            try form.endField(f, fld);
+        }
+        {
+            const fld = try form.field(f, "country", .{}, l.rect(country), "Country", .{ .label_rect = l.rect(country_label) });
+            _ = try w.combobox(f, @src(), fld.control, form.gpa, fld.value, &countries, .{ .label = "Country", .placeholder = "Type to search" });
             try form.endField(f, fld);
         }
         var remove: ?usize = null;
@@ -353,4 +368,34 @@ fn focused(ui: *const zui.Ui, role: zui.semantics.Role, label: []const u8) !bool
 fn invalid(ui: *const zui.Ui, role: zui.semantics.Role, label: []const u8) !bool {
     for (ui.semantics) |n| if (n.role == role and std.mem.eql(u8, n.label, label)) return n.state.invalid;
     return error.NotFound;
+}
+
+test "form: Country is a combobox filtering as it's typed; Down and Enter pick, text naming no country goes as the field is left" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = try .init(gpa);
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 640, 520, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    var w2: zui.headless.Window = try .open(gpa, 640, 520, 1);
+    defer w2.close();
+    click(&w2, try find(&ui, .combobox, "Country"));
+    w2.inject(.{ .text = .init("ken") });
+    w2.inject(.{ .key = .{ .key = .down, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqualStrings("Kenya", app.form.values.country.items);
+    var w3: zui.headless.Window = try .open(gpa, 640, 520, 1);
+    defer w3.close();
+    click(&w3, try find(&ui, .combobox, "Country"));
+    w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
+    w3.inject(.{ .text = .init("x") });
+    w3.inject(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expectEqualStrings("", app.form.values.country.items);
 }
