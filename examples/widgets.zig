@@ -6,8 +6,8 @@
 //! (a toolbar of actions, buttons, a checkbox, a switch, radios, a segmented control, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
-//! tooltip, tabs, a popup menu, a progress bar, a tree, a text area, a
-//! sortable table and a status bar. Drag the divider, press Tab to walk the focus, switch
+//! tooltip, tabs, a popup menu, a progress bar and ring, a spinner, a tree, a text area, a
+//! sortable table, an expander and an accordion, and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
 //! `zig build widgets` runs it (Linux, Wayland).
@@ -34,6 +34,9 @@ const App = struct {
     /// The toggle button with a badge: the inbox shown or not.
     inbox: bool = false,
     volume: f32 = 30,
+    /// The Preview tab's Working button: a spinner and an indeterminate
+    /// bar while it's on.
+    working: bool = false,
     menu_open: bool = false,
     picked: []const u8 = "nothing yet",
     clicks: u32 = 0,
@@ -53,6 +56,11 @@ const App = struct {
     selection: zui.widgets.Selection = .{},
     sort: ?zui.widgets.Sort = null,
     order: ?[]usize = null,
+    /// The Settings tab: the expander, and which accordion section is
+    /// open (one at a time).
+    advanced: bool = false,
+    hidden: bool = false,
+    sections: [3]bool = .{ true, false, false },
 
     pub fn deinit(app: *App) void {
         app.notes.deinit(app.gpa);
@@ -158,18 +166,37 @@ const App = struct {
         const strip: Rect = .{ .x = main_area.x, .y = main_area.y, .w = main_area.w, .h = h };
         // The tab shown controls the panel below: a tab panel, by its id.
         const shown_id = f.id(@src(), 0);
-        _ = try w.tabs(f, @src(), strip, &.{ "Preview", "About", "Files", "Notes", "Table" }, &app.tab, .{ .label = "Views", .panel = shown_id });
+        _ = try w.tabs(f, @src(), strip, &.{ "Preview", "About", "Files", "Notes", "Table", "Settings" }, &app.tab, .{ .label = "Views", .panel = shown_id });
         const body = try w.beginPanel(f, .{ .x = main_area.x, .y = strip.y + h + gap, .w = main_area.w, .h = @max(0, main_area.h - h - gap) }, .{ .id = shown_id, .role = .tab_panel });
         const status = switch (app.tab) {
             2 => try tree(app, f, body),
             4 => try table(app, f, body),
             3 => try notes(app, f, body),
-            else => try preview(app, f, body),
+            5 => try settings(app, f, body),
+            else => try preview(app, f, body, shown_id),
         };
         w.endPanel(f);
         try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", status }, &.{if (app.light) "Light" else "Dark"});
     }
 };
+
+/// The Settings tab: an expander, then an accordion of three sections,
+/// one open at a time. Returns what the status bar says.
+fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
+    const w = zui.widgets;
+    const h = w.controlHeight(f);
+    const gap = @round(f.theme.spacing.md * f.scale);
+    const muted: w.LabelOptions = .{ .color = f.theme.colors.text_muted, .wrap = true };
+    const e = try w.beginExpander(f, @src(), .{ .x = body.x, .y = body.y, .w = body.w, .h = h }, "Advanced", &app.advanced, .{ .content_height = 2 * 24 });
+    if (e.content) |r| _ = try w.checkbox(f, @src(), .{ .x = r.x + 24 * f.scale, .y = r.y, .w = r.w - 24 * f.scale, .h = 24 * f.scale }, "Show hidden files", &app.hidden, .{});
+    try w.endExpander(f, e);
+    var a = try w.beginAccordion(f, @src(), .{ .x = body.x, .y = body.y + e.height + gap, .w = body.w, .h = 0 }, &app.sections, .{ .single = true });
+    const texts = [_][]const u8{ "Every widget is a function.", "Text is shaped by zui's own font engine.", "Down and Up move between these headers." };
+    for ([_][]const u8{ "General", "Fonts", "Keys" }, texts) |title, text|
+        if (try a.section(title, 32)) |r| try w.label(f, .{ .x = r.x + 24 * f.scale, .y = r.y, .w = @max(0, r.w - 24 * f.scale), .h = r.h }, text, muted);
+    _ = try a.end();
+    return if (app.advanced) "Advanced shown" else "Advanced hidden";
+}
 
 /// The Notes tab: a text area, wrapped lines, undo with Ctrl+Z. Returns
 /// what the status bar says.
@@ -181,13 +208,25 @@ fn notes(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
 
 /// The Preview and About tabs: a menu button opening a popup, text, a
 /// context menu. Returns what the status bar says.
-fn preview(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
+fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     const w = zui.widgets;
     const s = f.scale;
     const h = w.controlHeight(f);
     const gap = @round(f.theme.spacing.sm * s);
     const menu: Rect = .{ .x = body.x, .y = body.y, .w = @round(110 * s), .h = h };
     if (try w.button(f, @src(), menu, "Insert…", .{})) app.menu_open = !app.menu_open;
+    // Beside it: the volume as a ring; while Working is on, a spinner and
+    // a bar of unknown length, the panel marked busy for screen readers.
+    var x = menu.x + menu.w + gap;
+    _ = try w.toggleButton(f, @src(), .{ .x = x, .y = body.y, .w = @round(90 * s), .h = h }, "Working", &app.working, .{});
+    x += @round(90 * s) + gap;
+    try w.progressRing(f, .{ .x = x, .y = body.y, .w = h, .h = h }, app.volume / 100, .{ .label = "Volume" });
+    x += h + gap;
+    if (app.working) {
+        try w.spinner(f, .{ .x = x, .y = body.y, .w = h, .h = h }, .{ .label = "Working", .busy = panel });
+        x += h + gap;
+        try w.progress(f, .{ .x = x, .y = body.y + @round((h - 6 * s) / 2), .w = @max(0, body.x + body.w - x), .h = @round(6 * s) }, null, .{ .label = "Working", .busy = panel });
+    }
     const text_size: f32 = switch (app.size) {
         .small => f.theme.text.small,
         .medium => f.theme.text.body,
@@ -475,6 +514,31 @@ test "widgets: every kind is there, and they drive each other" {
     try testing.expectEqualStrings("A table", app.picked);
 }
 
+test "widgets: Working shows a spinner and an indeterminate bar, the panel busy; off, they go" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{};
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("30%", find(&ui, .progressbar, "Volume").?.value);
+    try testing.expect(find(&ui, .progressbar, "Working") == null);
+    const working = find(&ui, .toggle_button, "Working").?.bounds;
+    for (0..2) |k| {
+        var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer w2.close();
+        click(&w2, working);
+        try ui.run(testing.io, &w2, &app, App.build);
+        try testing.expectEqual(k == 0, app.working);
+        try testing.expectEqual(k == 0, find(&ui, .progressbar, "Working") != null);
+        try testing.expectEqual(k == 0, find(&ui, .tab_panel, "").?.state.busy);
+    }
+}
+
 test "widgets: File › About opens a dialog; Close closes it" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
@@ -534,6 +598,34 @@ test "widgets: the Notes tab is a text area; typing and Ctrl+Z" {
     w3.inject(.{ .key = .{ .key = .z, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqualStrings("first\n", app.notes.items);
+}
+
+test "widgets: the Settings tab: an expander opens, the accordion keeps one section open" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .tab = 5 };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const advanced = find(&ui, .button, "Advanced").?;
+    try testing.expect(advanced.state.expandable and !advanced.state.expanded);
+    try testing.expect(find(&ui, .checkbox, "Show hidden files") == null); // closed: not built
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, advanced.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expect(app.advanced);
+    try testing.expect(find(&ui, .checkbox, "Show hidden files") != null);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    click(&w3, find(&ui, .button, "Keys").?.bounds);
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expectEqual([3]bool{ false, false, true }, app.sections);
 }
 
 test "widgets: the popup's items fit inside it, at any scale" {

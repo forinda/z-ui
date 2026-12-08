@@ -33,11 +33,46 @@ const measure = @import("../text/measure.zig");
 const animate = @import("../core/animate.zig");
 const Color = @import("../render/color.zig").Color;
 
+/// Two presses closer than this (ms) are a double click: the desktop's
+/// time (`Frame.system.double_click_ms`), else GTK's default, 400.
+pub fn doubleClickMs(f: *const Ui.Frame) u32 {
+    return f.system.double_click_ms orelse 400;
+}
+
 /// Whether event `k` of the frame was sent to widget `id`: it was
 /// focused when the event came (`Frame.targets`). In a frame built by
 /// hand, without targets, whether the widget is focused now (`i`).
 pub fn sentTo(f: *const Ui.Frame, k: usize, id: Id, i: Interaction) bool {
     if (f.targets.len != f.events.len) return i.focused;
+    return id != .none and f.targets[k] == id;
+}
+
+/// Makes `sel` (the text from byte `at` of a field's) the primary
+/// selection when it is a new selection: `last` (the field's state) is
+/// a hash of the one offered last, 0 for none. An empty selection sets
+/// nothing (the primary selection stays, as GTK's) but resets `last`, so
+/// selecting the same text again offers it again.
+pub fn offerPrimary(f: *Ui.Frame, last: *u64, sel: []const u8, at: usize) error{OutOfMemory}!void {
+    if (sel.len == 0) {
+        last.* = 0;
+        return;
+    }
+    const h = std.hash.Wyhash.hash(at, sel) | 1;
+    if (h == last.*) return;
+    last.* = h;
+    _ = try f.copyPrimary(sel);
+}
+
+/// Whether event `k`, a middle press, landed on widget `id` (a
+/// middle-click paste): it was the press's target. In a frame built by
+/// hand, without targets, whether the widget is hovered (`i`).
+pub fn middlePressed(f: *const Ui.Frame, k: usize, id: Id, i: Interaction) bool {
+    const b = switch (f.events[k]) {
+        .pointer_button => |b| b,
+        else => return false,
+    };
+    if (b.button != .middle or !b.pressed) return false;
+    if (f.targets.len != f.events.len) return i.hovered;
     return id != .none and f.targets[k] == id;
 }
 
@@ -144,4 +179,23 @@ pub fn endFade(f: *Ui.Frame, began: bool) error{OutOfMemory}!void {
 /// `r` grown by `d` on every side: a shadow's reach.
 pub fn grow(r: Rect, d: f32) Rect {
     return .{ .x = r.x - d, .y = r.y - d, .w = r.w + 2 * d, .h = r.h + 2 * d };
+}
+
+/// Draws a disclosure chevron centred on `cx`, `cy` (pixels): pointing
+/// right (`>`) at `t` 0, turned a quarter clockwise to point down (`v`)
+/// at 1 (a list's tree rows, an expander's header).
+pub fn chevron(f: *Ui.Frame, cx: f32, cy: f32, t: f32, color: Color) error{OutOfMemory}!void {
+    const d = @round(3 * f.scale);
+    const width = @max(1, @round(1.5 * f.scale));
+    // Exact at the ends: a settled chevron lands on the same pixels.
+    const q = if (t > 0) @min(t, 1) else 0; // NaN is 0
+    const cos: f32 = if (q == 0) 1 else if (q == 1) 0 else @cos(q * std.math.pi / 2);
+    const sin: f32 = if (q == 0) 0 else if (q == 1) 1 else @sin(q * std.math.pi / 2);
+    const ends = [3][2]f32{ .{ -d / 2, -d }, .{ d / 2, 0 }, .{ -d / 2, d } };
+    var p: [3]@import("../render/DrawList.zig").Point = undefined;
+    for (ends, &p) |e, *pt| pt.* = .{ .x = cx + e[0] * cos - e[1] * sin, .y = cy + e[0] * sin + e[1] * cos };
+    // Past half way drawn from the other end: as a list drew its open
+    // chevron, pixel for pixel.
+    if (q > 0.5) std.mem.swap(@TypeOf(p[0]), &p[0], &p[2]);
+    for (0..2) |k| try f.add(.{ .line = .{ .from = p[k], .to = p[k + 1], .width = width, .color = color } });
 }

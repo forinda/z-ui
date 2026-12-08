@@ -117,6 +117,9 @@ pub const Role = enum {
     /// A button that stays in or out: `pressed` while in (aria-pressed),
     /// as in a toolbar's bold and italic.
     toggle_button,
+    /// A one-line field whose text is hidden (a password): its value is
+    /// a bullet per character, never the text.
+    password_input,
 };
 
 /// How a widget is, this frame.

@@ -2,19 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Slider (a value in a range, set by dragging or keys) and progress bar.
+//! Slider: a value in a range, set by dragging or keys.
 //!
 //!     _ = try zui.widgets.slider(f, @src(), rect, "Volume", &volume, 0, 10, .{ .step = 1 });
-//!     try zui.widgets.progress(f, rect, done / total, .{ .label = "Indexing" });
 //!
 //! A slider's thumb follows the pointer while held; a press on the track
 //! jumps there. Focused, the arrows move it a step, Page Up/Down ten,
 //! Home/End to the ends.
 //!
-//! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/slider/,
-//! https://www.w3.org/TR/wai-aria-1.2/#progressbar
-// ponytail: horizontal only, and no indeterminate progress bar (it needs
-// an animation clock); both join when something needs them.
+//! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/slider/
+// ponytail: horizontal only; vertical joins when something needs it.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -136,23 +133,6 @@ fn decimals(step: f64) u8 {
     return d;
 }
 
-/// How a progress bar is built.
-pub const ProgressOptions = struct {
-    /// What is in progress, for the semantic tree.
-    label: []const u8 = "",
-};
-
-/// A bar filled to `fraction` (0 to 1; outside it or NaN, clamped).
-pub fn progress(f: *Ui.Frame, rect: Rect, fraction: f32, opts: ProgressOptions) error{OutOfMemory}!void {
-    const t = clamp(fraction, 0, 1);
-    const percent: u8 = @intFromFloat(@round(t * 100));
-    try f.describe(.{ .role = .progressbar, .label = opts.label, .value = try std.fmt.allocPrint(f.arena, "{d}%", .{percent}), .bounds = rect, .range = .{ .min = 0, .max = 100, .value = 100 * t } });
-    const c = f.theme.colors;
-    const radius: @import("../render/DrawList.zig").Radii = .all(@min(rect.h / 2, f.theme.radii.md * f.scale));
-    try f.add(.{ .rect = .{ .rect = rect, .color = c.control, .radius = radius } });
-    try f.add(.{ .rect = .{ .rect = .{ .x = rect.x, .y = rect.y, .w = rect.w * t, .h = rect.h }, .color = c.accent, .radius = radius } });
-}
-
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
 
@@ -267,25 +247,6 @@ test "a slider with an empty or backwards range, or a NaN value, stays put and d
     v = 1;
     var f = try t.frame(200, 100, 1);
     _ = try slider(&f, @src(), at, "Backwards", &v, 10, 0, .{});
-}
-
-test "a progress bar fills its fraction and says it in percent" {
-    var t: t_ui.TestUi = undefined;
-    try t.init();
-    defer t.deinit();
-    for ([_]struct { f32, f32, []const u8 }{ .{ 0.42, 42, "42%" }, .{ 1.5, 100, "100%" }, .{ -1, 0, "0%" }, .{ std.math.nan(f32), 0, "0%" } }) |c| {
-        var f = try t.frame(200, 100, 1);
-        try progress(&f, at, c[0], .{ .label = "Indexing" });
-        const n = f.semantics.nodes.items[0];
-        try testing.expectEqual(.progressbar, n.role);
-        try testing.expectEqualStrings("Indexing", n.label);
-        try testing.expectEqualStrings(c[2], n.value);
-        var fill: f32 = 0;
-        for (f.list.commands.items) |cmd| if (cmd == .rect and std.meta.eql(cmd.rect.color, f.theme.colors.accent)) {
-            fill = cmd.rect.rect.w;
-        };
-        try testing.expectApproxEqAbs(c[1], fill, 0.01);
-    }
 }
 
 test "a slider with NaN or infinite bounds treats its range as empty: no panic, no NaN written" {
