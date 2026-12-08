@@ -26,7 +26,9 @@ pub const std_options: std.Options = .{ .log_level = .info };
 
 const Size = enum { small, medium, large };
 
-const App = struct {
+/// The app's state; `build` draws a frame from it. Public so zui's
+/// benchmarks (tools/bench) build its frames.
+pub const App = struct {
     sidebar: f32 = 0.4,
     tab: usize = 0,
     wrap: bool = true,
@@ -86,6 +88,7 @@ const App = struct {
     doc_count: usize = 6,
     doc: usize = 0,
 
+    /// Frees what the app holds.
     pub fn deinit(app: *App) void {
         app.notes.deinit(app.gpa);
         app.code.deinit(app.gpa);

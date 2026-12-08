@@ -19,13 +19,16 @@ pub const std_options: std.Options = .{ .log_level = .info };
 
 const Item = struct { text: []u8, done: bool = false };
 
-const App = struct {
+/// The app's state; `build` draws a frame from it. Public so zui's
+/// benchmarks (tools/bench) build its frames.
+pub const App = struct {
     gpa: std.mem.Allocator,
     /// What's typed in the field: the app's, edited by `textInput`.
     draft: std.ArrayList(u8) = .empty,
     items: std.ArrayList(Item) = .empty,
 
-    fn deinit(app: *App) void {
+    /// Frees what the app holds.
+    pub fn deinit(app: *App) void {
         for (app.items.items) |it| app.gpa.free(it.text);
         app.items.deinit(app.gpa);
         app.draft.deinit(app.gpa);

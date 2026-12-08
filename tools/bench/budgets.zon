@@ -1,0 +1,38 @@
+// Budgets for `zig build bench -- --check tools/bench/budgets.zon`, what
+// CI runs on ubuntu-latest (tools/bench/budget.zig says how they're held).
+//
+// - ms: the fastest sample may take at most this. Set to 10 times the
+//   fastest of two runs on a desktop (Ryzen 5 5600G, Linux), rounded up, at
+//   least 0.05 ms: shared runners are slower and noisy, so only a step
+//   change (an O(n^2), a cache that stopped hitting) fails it. Smaller
+//   changes show with `--compare`.
+// - kb: peak KiB in use, exact on any machine: the measured peak plus a
+//   quarter, rounded up to 64 KiB.
+//
+// A change that moves a number past its budget on purpose changes the
+// budget here, in the same pull request, with the new numbers in it.
+.{
+    .{ .name = "build_hello", .ms = 0.052, .kb = 5056 },
+    .{ .name = "render_hello", .ms = 2.8, .kb = 5056 },
+    .{ .name = "build_todo", .ms = 0.063, .kb = 5120 },
+    .{ .name = "render_todo", .ms = 3.1, .kb = 5184 },
+    .{ .name = "build_widgets", .ms = 0.86, .kb = 5632 },
+    .{ .name = "render_widgets", .ms = 11, .kb = 5696 },
+    .{ .name = "damage_widgets", .ms = 0.2, .kb = 5888 },
+    .{ .name = "build_form", .ms = 0.49, .kb = 5376 },
+    .{ .name = "render_form", .ms = 5.9, .kb = 5440 },
+    .{ .name = "build_signup", .ms = 0.16, .kb = 5248 },
+    .{ .name = "render_signup", .ms = 3.5, .kb = 5248 },
+    .{ .name = "render_widgets_2x", .ms = 13, .kb = 5760 },
+    .{ .name = "shape_latin", .ms = 420, .kb = 832 },
+    .{ .name = "shape_code", .ms = 610, .kb = 832 },
+    .{ .name = "wrap_latin", .ms = 6.2, .kb = 576 },
+    .{ .name = "layout_rows", .ms = 3, .kb = 3392 },
+    .{ .name = "decode_png", .ms = 180, .kb = 4608 },
+    .{ .name = "decode_jpeg", .ms = 110, .kb = 5056 },
+    .{ .name = "parse_svg", .ms = 12, .kb = 3520 },
+    .{ .name = "open_pdf", .ms = 22, .kb = 7936 },
+    .{ .name = "render_svg", .ms = 250, .kb = 8384 },
+    .{ .name = "render_pdf", .ms = 170, .kb = 19648 },
+    .{ .name = "render_image_down", .ms = 37, .kb = 3072 },
+}

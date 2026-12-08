@@ -30,6 +30,24 @@ jobs:
       - name: Test
         run: zig build test --summary all
 
+  bench:
+    # zui's benchmarks held to their budgets (tools/bench/budgets.zon:
+    # generous times, exact memory; tools/bench/budget.zig says why).
+    # The results are kept as an artifact, for `--compare`.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Benchmarks
+        run: zig build bench -- --check tools/bench/budgets.zon > bench.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench
+          path: bench.jsonl
+
   package:
     # A fresh app built against zui fetched as a package, the way the
     # getting started guide says: a release can't ship a broken

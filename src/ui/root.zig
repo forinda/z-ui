@@ -84,6 +84,9 @@ pub const Sources = @import("core/Sources.zig");
 pub const animate = @import("core/animate.zig");
 /// Draw commands (rects, borders, shadows, lines, images, paths, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
+/// Dirty rectangles: what changes between two draw lists (`damage.diff`),
+/// for a renderer of its own or a benchmark.
+pub const damage = @import("render/damage.zig");
 /// Vector paths for the draw list's `path` command: segments (`Builder`:
 /// lines, curves, arcs), fills, strokes, gradients, transforms.
 pub const path = @import("render/path.zig");

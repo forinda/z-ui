@@ -18,7 +18,8 @@ pub const std_options: std.Options = .{ .log_level = .info };
 /// The app's state, kept across frames. zui is immediate mode: `build`
 /// draws the whole window from it every frame, and widgets report what
 /// happened to them (a button returns true on the frame it's pressed).
-const App = struct {
+/// Public so zui's benchmarks build its frames too.
+pub const App = struct {
     clicks: u32 = 0,
 
     /// Draws a frame. Sizes are in pixels: the theme's are logical, so

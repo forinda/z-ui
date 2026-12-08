@@ -6,16 +6,8 @@ pub fn build(b: *std.Build) void {
 
     // zui: the framework, exposed as a package module (apps such as swala
     // depend on it through build.zig.zon).
-    const zui = b.addModule("zui", .{
-        .root_source_file = b.path("src/ui/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    zui.addOptions("build_options", buildOptions(b));
-    // The same notices, embedded for the about dialog's legal page
-    // (`widgets.notices`): `@embedFile("notice/<file>")`. Outside
-    // src/ui, so reached as imports.
-    for (notice_files) |path| zui.addAnonymousImport(b.fmt("notice/{s}", .{std.fs.path.basename(path)}), .{ .root_source_file = b.path(path) });
+    const zui = zuiModule(b, target, optimize);
+    b.modules.put(b.graph.arena, "zui", zui) catch @panic("OOM");
 
     // The notices for the third-party data zui compiles into an app, in one
     // folder for the app to install with its binary, in
@@ -74,6 +66,18 @@ pub fn build(b: *std.Build) void {
         run_tests.setCwd(b.path("."));
         test_step.dependOn(&run_tests.step);
     }
+    // bench: zui's benchmarks (tools/bench), always a release build,
+    // whatever -Doptimize says (zui and the examples too): numbers from
+    // debug builds mislead. Tested, small, with everything else.
+    const bench_zui = zuiModule(b, target, .ReleaseFast);
+    const bench = b.addExecutable(.{ .name = "bench", .root_module = benchModule(b, bench_zui, target, .ReleaseFast) });
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.setCwd(b.path("."));
+    run_bench.addPassthruArgs();
+    b.step("bench", "Run zui's benchmarks (release build): JSON lines on stdout, a table on stderr").dependOn(&run_bench.step);
+    const bench_tests = b.addRunArtifact(b.addTest(.{ .root_module = benchModule(b, zui, target, optimize) }));
+    bench_tests.setCwd(b.path("."));
+    test_step.dependOn(&bench_tests.step);
     // Tools that run in CI are tested with everything else.
     const changelog = b.createModule(.{ .root_source_file = b.path("tools/changelog.zig"), .target = target, .optimize = optimize });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = changelog })).step);
@@ -116,6 +120,39 @@ pub fn build(b: *std.Build) void {
     }) }));
     gen_icons_tests.setCwd(b.path("."));
     test_step.dependOn(&gen_icons_tests.step);
+}
+
+/// zui's module (src/ui/root.zig) for `target`, built with `optimize`.
+fn zuiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const zui = b.createModule(.{
+        .root_source_file = b.path("src/ui/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    zui.addOptions("build_options", buildOptions(b));
+    // The same notices, embedded for the about dialog's legal page
+    // (`widgets.notices`): `@embedFile("notice/<file>")`. Outside
+    // src/ui, so reached as imports.
+    for (notice_files) |path| zui.addAnonymousImport(b.fmt("notice/{s}", .{std.fs.path.basename(path)}), .{ .root_source_file = b.path(path) });
+    return zui;
+}
+
+/// tools/bench/main.zig on `zui`, with the examples it builds frames of
+/// (each `@import`ed by its name).
+fn benchModule(b: *std.Build, zui: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const m = b.createModule(.{
+        .root_source_file = b.path("tools/bench/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    });
+    for (example_names) |name| m.addImport(name, b.createModule(.{
+        .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    }));
+    return m;
 }
 
 /// The third-party notices zui compiles in (licenses/README.md), each
