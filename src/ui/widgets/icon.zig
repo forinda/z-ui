@@ -256,7 +256,7 @@ test "an icon loaded at run time draws as a generated one: own colors kept, curr
 }
 
 test "out of memory while drawing a vector icon is an error, leaking nothing" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
         fn run(gpa: std.mem.Allocator) !void {
             var ui = Ui.init(gpa);
             defer ui.deinit();

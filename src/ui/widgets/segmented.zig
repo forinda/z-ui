@@ -504,7 +504,7 @@ test "golden: segmented control, toggle group and badges, dark, light and high c
 }
 
 test "#426: out of memory anywhere in two frames of all three comes back as an error, leaking nothing" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
         fn run(gpa: std.mem.Allocator) !void {
             var ui = Ui.init(gpa);
             defer ui.deinit();

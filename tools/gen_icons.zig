@@ -140,17 +140,17 @@ pub fn main(init: std.process.Init) !void {
     var quiet = false;
     var files: [2][]const u8 = undefined;
     var n: usize = 0;
-    const args = init.minimal.args.vector;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
-        const arg = std.mem.span(args[i]);
+        const arg: []const u8 = args[i];
         if (std.mem.eql(u8, arg, "--svg-dir")) {
             svg_dir = true;
         } else if (std.mem.eql(u8, arg, "--quiet")) {
             quiet = true;
         } else if ((std.mem.eql(u8, arg, "--import") or std.mem.eql(u8, arg, "--source")) and i + 1 < args.len) {
             i += 1;
-            if (arg[2] == 'i') opts.icon_import = std.mem.span(args[i]) else opts.source = std.mem.span(args[i]);
+            if (arg[2] == 'i') opts.icon_import = args[i] else opts.source = args[i];
         } else if (n < 2) {
             files[n] = arg;
             n += 1;
