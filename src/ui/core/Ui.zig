@@ -3192,6 +3192,7 @@ test "#416: a scoped theme takes the desktop's accent while following it; a styl
 }
 
 test "#416: a style under its contrast minimum is warned of once, not every frame; the enclosing theme's own failures aren't" {
+    if (builtin.mode != .debug) return error.SkipZigTest; // warned only in Debug builds (`enterTheme`)
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     var bad = Theme.dark;
