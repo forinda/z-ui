@@ -150,6 +150,8 @@ pub const State = struct {
     start_ms: i64 = 0,
     /// Where it's going.
     target: f32 = 0,
+    /// The curve the move is on: a move keeps it until a new target.
+    curve: Curve = .linear(0),
 };
 
 /// A value at a time: where it is, how fast it's moving (units a
@@ -157,15 +159,17 @@ pub const State = struct {
 pub const Sample = struct { value: f32, velocity: f32 = 0, moving: bool = false };
 
 /// Moves `s` toward `target` along `curve` and gives its value at
-/// `now_ms`. A new target starts from the value at `now_ms`; once
-/// there, `moving` is false and the value is `target` exactly.
+/// `now_ms`. A new target starts from the value at `now_ms` (on the
+/// curve it was moving along) and takes `curve`; a move under way keeps
+/// the curve it began with. Once there, `moving` is false and the value
+/// is `target` exactly.
 pub fn update(s: *State, target: f32, curve: Curve, now_ms: i64) Sample {
     if (!s.started or !std.math.isFinite(target)) {
         s.* = .{ .started = true, .from = target, .target = target };
         return .{ .value = target };
     }
     if (target != s.target) {
-        const now = sample(s.*, curve, now_ms);
+        const now = sample(s.*, s.curve, now_ms);
         s.* = .{
             .started = true,
             .moving = true,
@@ -173,9 +177,10 @@ pub fn update(s: *State, target: f32, curve: Curve, now_ms: i64) Sample {
             .velocity = if (curve == .damped) now.velocity else 0,
             .start_ms = now_ms,
             .target = target,
+            .curve = curve,
         };
     }
-    const out = sample(s.*, curve, now_ms);
+    const out = sample(s.*, s.curve, now_ms);
     if (!out.moving) s.* = .{ .started = true, .from = target, .target = target };
     return out;
 }
@@ -326,6 +331,17 @@ test "retargeting mid-flight starts from where the value is; a spring keeps its 
     try testing.expectApproxEqAbs(mid.velocity, turned.velocity, 1e-3);
     try testing.expect(update(&sp, 0, curve, 60).value > mid.value); // still going up
     try testing.expectEqual(0, update(&sp, 0, curve, 2000).value);
+}
+
+test "a new curve with a new target starts from where the old curve had it" {
+    var s: State = .{};
+    _ = run(&s, 0, .linear(100), 0);
+    _ = run(&s, 100, .linear(100), 0);
+    try testing.expectApproxEqAbs(50, run(&s, 100, .linear(100), 50), 1e-4);
+    // A tween turned into a spring: from 50, at rest.
+    const turned = update(&s, 0, .spring(400), 50);
+    try testing.expectApproxEqAbs(50, turned.value, 1e-4);
+    try testing.expectEqual(0, turned.velocity);
 }
 
 test "a spring over a huge time stays finite and settles" {
