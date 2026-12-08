@@ -211,7 +211,7 @@ const Writer = struct {
             \\const Icon = {s};
             \\
             \\
-        , .{ if (opts.source.len > 0) " from " else "", opts.source, about, opts.icon_import });
+        , .{ if (opts.source.len > 0) " from " else "", try oneLine(w.a, opts.source), try oneLine(w.a, about), opts.icon_import });
     }
 
     /// `n` as a Zig name: `-` as `_`.
@@ -291,10 +291,36 @@ fn shape(out: *std.Io.Writer, s: icons.Shape) std.Io.Writer.Error!void {
     if (!std.meta.eql(t, path.Transform.identity)) {
         try out.writeAll(", .transform = .{");
         var first = true;
-        inline for (.{ "a", "b", "c", "d", "e", "f" }) |name| try field(out, &first, "." ++ name ++ " = ", @field(t, name));
+        // Exactly, not to a thousandth as coordinates: a scale of .0001
+        // is no hair.
+        inline for (.{ "a", "b", "c", "d", "e", "f" }) |name| {
+            try sep(out, &first);
+            const v = @field(t, name);
+            try out.print("." ++ name ++ " = {d}", .{if (v == 0) 0 else v}); // no "-0"
+        }
         try out.writeAll(" }");
     }
     try out.writeAll(" },\n");
+}
+
+/// `s` as text in one `//!` line: line breaks and other control
+/// characters (U+0085, U+2028 and U+2029 too, which Zig refuses in
+/// source) as spaces, bytes that aren't UTF-8 as `?`.
+fn oneLine(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(a, s.len); // never longer
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const cp = if (i + n <= s.len) std.unicode.utf8Decode(s[i .. i + n]) catch null else null;
+        const c = cp orelse {
+            out.appendAssumeCapacity('?');
+            i += 1;
+            continue;
+        };
+        if (c < 0x20 or (c >= 0x7f and c <= 0x9f) or c == 0x2028 or c == 0x2029) out.appendAssumeCapacity(' ') else out.appendSliceAssumeCapacity(s[i .. i + n]);
+        i += n;
+    }
+    return out.items;
 }
 
 fn sep(out: *std.Io.Writer, first: *bool) std.Io.Writer.Error!void {
@@ -431,6 +457,33 @@ test "a folder of SVG files becomes a set, named after the files" {
     ) != null);
     try testing.expectEqual(1, report.icons);
     try testing.expectEqualStrings("bad", report.skipped[0].name);
+}
+
+test "line breaks in a set's metadata stay inside the header's comments" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var report = try fromIconify(testing.allocator,
+        \\{"prefix":"t","info":{"name":"N\nconst x = 1;","author":{"name":"A\r\nB\u2028C"},"license":{"title":"L\u0085M","spdx":"\u0007"}},
+        \\ "icons":{"a":{"body":"<path d=\"M0 0h1v1z\"/>"}}}
+    , &out.writer, .{ .source = "x\ny" });
+    defer report.deinit();
+    const text = try testing.allocator.dupeSentinel(u8, out.written(), 0);
+    defer testing.allocator.free(text);
+    var tree = try std.zig.Ast.parse(testing.allocator, text, .{});
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(0, tree.errors.len);
+    try testing.expect(std.mem.indexOf(u8, text, "from x y;") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "N const x = 1; by A  B C") != null);
+}
+
+test "transform coefficients are written exactly, not to a thousandth" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var report = try fromSvgs(testing.allocator, &.{
+        .{ .name = "tiny", .bytes = "<svg viewBox='0 0 24 24'><path transform='scale(.0001)' d='M0 0L240000 0L0 240000Z'/></svg>" },
+    }, &out.writer, .{});
+    defer report.deinit();
+    try testing.expect(std.mem.indexOf(u8, out.written(), ".transform = .{ .a = 0.0001, .b = 0, .c = 0, .d = 0.0001, .e = 0, .f = 0 }") != null);
 }
 
 test "the generated path data decodes" {

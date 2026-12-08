@@ -1507,9 +1507,9 @@ fn transformOf(s: []const u8) Transform {
         else if (std.mem.eql(u8, name, "scale") and (n == 1 or n == 2))
             .scaling(v[0], if (n == 2) v[1] else v[0])
         else if (std.mem.eql(u8, name, "rotate") and n == 1)
-            .rotation(v[0] * rad)
+            rotationDeg(v[0])
         else if (std.mem.eql(u8, name, "rotate") and n == 3)
-            Transform.translation(-v[1], -v[2]).then(.rotation(v[0] * rad)).then(.translation(v[1], v[2]))
+            Transform.translation(-v[1], -v[2]).then(rotationDeg(v[0])).then(.translation(v[1], v[2]))
         else if (std.mem.eql(u8, name, "skewX") and n == 1)
             .{ .c = @tan(v[0] * rad) }
         else if (std.mem.eql(u8, name, "skewY") and n == 1)
@@ -1518,6 +1518,26 @@ fn transformOf(s: []const u8) Transform {
             return .identity;
         t = m.then(t);
     }
+}
+
+/// A rotation by `deg` degrees; quarter turns exact (cos 90° in floats
+/// is -4.4e-8, not 0: a generated icon would carry it).
+fn rotationDeg(deg: f32) Transform {
+    if (@abs(deg) < 1e9 and @mod(deg, 90) == 0) {
+        const q: i64 = @mod(@as(i64, @intFromFloat(deg / 90)), 4);
+        const cos: f32 = switch (q) {
+            0 => 1,
+            2 => -1,
+            else => 0,
+        };
+        const sin: f32 = switch (q) {
+            1 => 1,
+            3 => -1,
+            else => 0,
+        };
+        return .{ .a = cos, .b = sin, .c = -sin, .d = cos };
+    }
+    return .rotation(deg * std.math.pi / 180.0);
 }
 
 /// Path data (`d`) into `b`. A mistake ends the path there, keeping
@@ -1750,6 +1770,12 @@ test "colors: hex, rgb(), named, transparent, none, currentColor" {
     try testing.expectEqualStrings("g", paintOf("url(#g) red").?.url.id);
     try testing.expectEqual(null, paintOf("#ggg"));
     try testing.expectEqual(null, paintOf("notacolor"));
+}
+
+test "quarter turns are exact" {
+    try std.testing.expectEqual(Transform{ .a = 0, .b = 1, .c = -1, .d = 0 }, transformOf("rotate(90)"));
+    try std.testing.expectEqual(Transform{ .a = -1, .b = 0, .c = 0, .d = -1 }, transformOf("rotate(-180)"));
+    try std.testing.expectEqual(Transform{ .a = 0, .b = -1, .c = 1, .d = 0, .e = 0, .f = 24 }, transformOf("rotate(270 12 12)"));
 }
 
 test "transforms: each kind, in order" {
