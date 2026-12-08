@@ -47,6 +47,7 @@ pub const Role = enum(u32) {
     table = 55,
     table_cell = 56,
     text = 61,
+    toggle_button = 62,
     tool_tip = 64,
     application = 75,
     table_row = 90,
@@ -84,6 +85,7 @@ pub const Role = enum(u32) {
             .list_item => "list item",
             .tree_item => "tree item",
             .tool_bar => "tool bar",
+            .toggle_button => "toggle button",
             .dialog, .frame, .image, .label, .list, .menu, .button, .separator, .slider, .table, .text, .application, .grouping, .@"switch", .tree, .link, .alert, .panel => @tagName(r),
         };
     }
@@ -132,6 +134,7 @@ pub fn of(role: semantics.Role) Role {
         .alert => .alert,
         .tab_panel => .panel,
         .radio_group => .grouping,
+        .toggle_button => .toggle_button,
     };
 }
 
@@ -152,6 +155,7 @@ pub fn actionOf(role: semantics.Role) ?Action {
     const click = "click";
     return switch (role) {
         .button => .{ .name = click, .localized = "Click", .description = "Clicks the button" },
+        .toggle_button => .{ .name = click, .localized = "Click", .description = "Toggles the button" },
         .checkbox => .{ .name = "toggle", .localized = "Toggle", .description = "Toggles the check box" },
         .@"switch" => .{ .name = "toggle", .localized = "Toggle", .description = "Toggles the switch" },
         .radio => .{ .name = click, .localized = "Click", .description = "Selects the option" },
@@ -242,7 +246,7 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
     if (state.busy) set.add(.busy);
     if (state.has_popup) set.add(.has_popup);
     switch (role) {
-        .button, .slider, .list, .tree, .grid, .combobox => set.add(.focusable),
+        .button, .toggle_button, .slider, .list, .tree, .grid, .combobox => set.add(.focusable),
         .checkbox, .@"switch", .radio => {
             set.add(.focusable);
             set.add(.checkable);
@@ -322,6 +326,7 @@ test "every zui role maps to the AT-SPI role GTK gives its ARIA role" {
         .{ .alert, 2, "alert" },
         .{ .tab_panel, 39, "panel" },
         .{ .radio_group, 99, "grouping" },
+        .{ .toggle_button, 62, "toggle button" },
     };
     // A role added to zui must be added here too.
     try testing.expectEqual(@typeInfo(semantics.Role).@"enum".field_names.len, table.len);

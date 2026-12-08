@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! A tour of zui's widgets in one window: a sidebar of controls
-//! (buttons, a checkbox, a switch, radios, a slider) beside a panel
+//! (buttons, a checkbox, a switch, radios, a segmented control, a
+//! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
 //! tooltip, tabs, a popup menu, a progress bar, a tree, a text area, a
 //! sortable table and a status bar. Drag the divider, press Tab to walk the focus, switch
@@ -26,6 +27,12 @@ const App = struct {
     wrap: bool = true,
     light: bool = false,
     size: Size = .medium,
+    /// The segmented control: how the preview's text is aligned.
+    text_align: usize = 0,
+    /// The toggle group: bold, italic and underline, each on or off.
+    style: [3]bool = .{ false, false, false },
+    /// The toggle button with a badge: the inbox shown or not.
+    inbox: bool = false,
     volume: f32 = 30,
     menu_open: bool = false,
     picked: []const u8 = "nothing yet",
@@ -117,6 +124,14 @@ const App = struct {
         for ([_]Size{ .small, .medium, .large }, [_][]const u8{ "Small", "Medium", "Large" }, 0..) |size, text, i|
             _ = try w.radio(f, @src(), row(side, &y, h, gap), text, &app.size, size, .{ .key = i });
         f.endFocusGroup();
+        // One of n on one bar: a radio group drawn as segments.
+        _ = try w.segmented(f, @src(), row(side, &y, h, gap), &.{ "Left", "Center", "Right" }, &app.text_align, .{ .label = "Align" });
+        // n of n: a toolbar of toggle buttons, the arrows move, Space toggles.
+        _ = try w.toggleGroup(f, @src(), row(side, &y, h, gap), &.{ "Bold", "Italic", "Underline" }, &app.style, .{ .label = "Text style" });
+        // A badge built straight after its widget is read with it.
+        const inbox = row(side, &y, h, gap);
+        _ = try w.toggleButton(f, @src(), inbox, "Inbox", &app.inbox, .{});
+        if (app.clicks > 0) _ = try w.badge(f, .{ .x = inbox.x, .y = inbox.y, .w = inbox.w - pad, .h = h }, .{ .count = app.clicks }, .{ .label = "presses", .on_accent = app.inbox });
         _ = try w.slider(f, @src(), row(side, &y, h, gap), "Volume", &app.volume, 0, 100, .{ .step = 1 });
         try w.progress(f, row(side, &y, @round(6 * s), gap), app.volume / 100, .{ .label = "Volume" });
         w.endPanel(f);
@@ -166,7 +181,12 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     else
         "Every widget here is a function: it draws into a rectangle and returns what happened. The app keeps the values they change.";
     const text_y = menu.y + h + gap;
-    try w.label(f, .{ .x = body.x, .y = text_y, .w = body.w, .h = @max(0, body.y + body.h - text_y) }, text, .{ .wrap = app.wrap, .size = text_size });
+    const text_align: w.Align = switch (app.text_align) {
+        0 => .start,
+        1 => .center,
+        else => .end,
+    };
+    try w.label(f, .{ .x = body.x, .y = text_y, .w = body.w, .h = @max(0, body.y + body.h - text_y) }, text, .{ .wrap = app.wrap, .size = text_size, .@"align" = text_align });
     // A right click in the panel inserts too.
     const inserts = [_][]const u8{ "A table", "An image", "A link" };
     const context = [_]w.MenuItem{ .{ .label = inserts[0] }, .{ .label = inserts[1] }, .{ .label = inserts[2] } };
@@ -369,7 +389,7 @@ test "widgets: every kind is there, and they drive each other" {
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
     try ui.run(testing.io, &w, &app, App.build);
-    for ([_]zui.semantics.Role{ .button, .checkbox, .@"switch", .radio, .slider, .progressbar, .tab_list, .tab, .status, .group }) |role|
+    for ([_]zui.semantics.Role{ .button, .checkbox, .@"switch", .radio, .radio_group, .toolbar, .toggle_button, .slider, .progressbar, .tab_list, .tab, .status, .group }) |role|
         if (find(&ui, role, "") == null) {
             std.debug.print("no {t}\n", .{role});
             return error.Missing;
@@ -394,6 +414,21 @@ test "widgets: every kind is there, and they drive each other" {
     click(&w3, large);
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqual(Size.large, app.size);
+
+    // A segment aligns the preview; a toggle turns on alone.
+    const right = find(&ui, .radio, "Right").?.bounds;
+    var w6: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w6.close();
+    click(&w6, right);
+    try ui.run(testing.io, &w6, &app, App.build);
+    try testing.expectEqual(2, app.text_align);
+    const italic = find(&ui, .toggle_button, "Italic").?.bounds;
+    var w7: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w7.close();
+    click(&w7, italic);
+    try ui.run(testing.io, &w7, &app, App.build);
+    try testing.expectEqual([3]bool{ false, true, false }, app.style);
+    try testing.expect(find(&ui, .toggle_button, "Italic").?.state.pressed);
 
     // The menu button opens a popup; choosing an item closes it.
     const menu = find(&ui, .button, "Insert…").?.bounds;
@@ -589,7 +624,7 @@ test "widgets: groups hold their widgets; the tab shown controls its panel" {
     const controls = for (nodes, 0..) |n, i| {
         if (n.role == .group and std.mem.eql(u8, n.label, "Controls")) break i;
     } else return error.NoControls;
-    for ([_]zui.semantics.Role{ .button, .checkbox, .@"switch", .radio_group, .slider, .progressbar }) |role| {
+    for ([_]zui.semantics.Role{ .button, .checkbox, .@"switch", .radio_group, .toolbar, .slider, .progressbar }) |role| {
         const n = find(&ui, role, "").?;
         try testing.expectEqual(@as(?u32, @intCast(controls)), n.parent);
     }

@@ -41,6 +41,8 @@ const menu_mod = @import("menu.zig");
 const dialog_mod = @import("dialog.zig");
 const tooltip_mod = @import("tooltip.zig");
 const window_mod = @import("window.zig");
+const badge_mod = @import("badge.zig");
+const segmented_mod = @import("segmented.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -109,6 +111,16 @@ pub const beginPanel = pane_mod.beginPanel;
 pub const endPanel = pane_mod.endPanel;
 pub const PanelOptions = pane_mod.PanelOptions;
 pub const statusBar = pane_mod.statusBar;
+
+pub const badge = badge_mod.badge;
+pub const Badge = badge_mod.Badge;
+pub const BadgeOptions = badge_mod.Options;
+
+pub const segmented = segmented_mod.segmented;
+pub const SegmentedOptions = segmented_mod.Options;
+pub const toggleButton = segmented_mod.toggleButton;
+pub const toggleGroup = segmented_mod.toggleGroup;
+pub const ToggleOptions = segmented_mod.ToggleOptions;
 
 pub const tabs = tabs_mod.tabs;
 pub const TabsOptions = tabs_mod.Options;

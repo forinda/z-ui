@@ -655,12 +655,13 @@ pub const Frame = struct {
             .has_popup = d.has_popup,
             .busy = d.busy,
             .invalid = d.invalid,
+            .pressed = d.pressed,
         };
         if (f.clip()) |c| how.clipped = !overlaps(c, d.bounds);
         if (f.input) |in| if (d.id != .none) {
             const i = in.interaction(d.id);
             how.hovered = i.hovered;
-            how.pressed = i.active;
+            how.pressed = i.active or d.pressed;
             how.focused = i.focused;
         };
         const i = try f.semantics.add(f.arena, d, how);
@@ -2232,6 +2233,14 @@ test "described widgets get their state from input routing, nested under open no
     try testing.expectEqual(Semantics.State{ .hovered = true, .pressed = true }, n[1].state);
     try testing.expectEqual(Semantics.State{ .disabled = true }, n[2].state);
     try testing.expectEqual(0, n[2].parent.?);
+}
+
+test "#426: a toggle button described pressed is pressed, without the pointer" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(100, 100, 1);
+    try f.describe(.{ .id = widgetId(&f, 0), .role = .toggle_button, .label = "Bold", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .pressed = true });
+    try testing.expectEqual(Semantics.State{ .pressed = true }, f.semantics.nodes.items[0].state);
 }
 
 test "described states and relations reach the node; relate adds one later" {

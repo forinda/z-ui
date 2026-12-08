@@ -337,6 +337,8 @@ test {
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
     _ = @import("widgets/label.zig");
+    _ = @import("widgets/badge.zig");
+    _ = @import("widgets/segmented.zig");
     _ = @import("widgets/list.zig");
     _ = @import("widgets/palette.zig");
     _ = @import("widgets/icon.zig");
