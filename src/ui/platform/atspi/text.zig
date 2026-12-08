@@ -40,10 +40,22 @@ pub fn isField(role: semantics.Role) bool {
     return role == .text_input or role == .password_input or role == .document;
 }
 
+/// Whether node `n`'s text is its value: a field's (`isField`), or an
+/// editable combobox's (one with a caret).
+pub fn isFieldNode(n: semantics.Node) bool {
+    return isField(n.role) or (n.role == .combobox and n.caret != null);
+}
+
+/// Whether node `n` has AT-SPI's Text interface: its role's
+/// (`hasText`), or an editable combobox.
+pub fn hasTextNode(n: semantics.Node) bool {
+    return hasText(n.role) or isFieldNode(n);
+}
+
 /// The text a node's Text interface reads: a field's value, else its
 /// label.
 pub fn of(n: semantics.Node) []const u8 {
-    return if (isField(n.role)) n.value else n.label;
+    return if (isFieldNode(n)) n.value else n.label;
 }
 
 /// Bytes the character at byte `i` of `s` takes: a valid sequence's
