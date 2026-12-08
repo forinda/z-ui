@@ -136,7 +136,7 @@ fn fieldKeeps(f: *const Ui.Frame, n: usize, e: Event.Key) bool {
     if (to == .none) return false;
     const field = for (f.semantics.nodes.items) |node| {
         if (node.id == to) break switch (node.role) {
-            .text_input, .document, .spinbutton => true,
+            .text_input, .password_input, .document, .spinbutton => true,
             else => false,
         };
     } else false;
@@ -303,10 +303,11 @@ const TextApp = struct {
     text: std.ArrayList(u8) = .empty,
     got: std.ArrayList(usize) = .empty,
     acts: []const Action,
+    password: bool = false,
 
     fn frame(a: *TextApp) !void {
         var f = try a.t.frame(300, 100, 1);
-        _ = try widgets.textInput(&f, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 30 }, testing.allocator, &a.text, .{});
+        _ = try widgets.textInput(&f, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 30 }, testing.allocator, &a.text, .{ .password = a.password });
         a.got.clearRetainingCapacity();
         try a.got.appendSlice(testing.allocator, try dispatch(&f, a.acts));
         try f.end();
@@ -353,6 +354,25 @@ test "a focused text field keeps the keys it uses; other shortcuts still fire" {
     t_ui.key(&a.t.ui, .s);
     try a.frame();
     try testing.expectEqualSlices(usize, &.{0}, a.got.items);
+}
+
+test "a password field keeps the keys a text field keeps" {
+    const acts = [_]Action{
+        .{ .name = "plain", .label = "Plain S", .shortcut = .{ .key = .s } },
+        .{ .name = "undo", .label = "Undo", .shortcut = .ctrl(.z) },
+    };
+    var a: TextApp = .{ .acts = &acts, .password = true };
+    try a.t.init();
+    defer a.deinit();
+    try a.frame();
+    t_ui.click(&a.t.ui, 10, 10);
+    try a.frame();
+    t_ui.key(&a.t.ui, .s);
+    t_ui.typeText(&a.t.ui, "s");
+    t_ui.keyWith(&a.t.ui, .z, .{ .ctrl = true });
+    try a.frame();
+    try testing.expectEqualStrings("s", a.text.items);
+    try testing.expectEqual(0, a.got.items.len);
 }
 
 test "the desktop's activation of an action by name runs it, unless disabled" {

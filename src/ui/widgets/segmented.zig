@@ -39,6 +39,7 @@ const Id = @import("../core/id.zig").Id;
 const Interaction = @import("../core/input.zig").Interaction;
 const label = @import("label.zig");
 const common = @import("common.zig");
+const Color = @import("../render/color.zig").Color;
 
 /// How a segmented control or toggle group is built.
 pub const Options = struct {
@@ -75,13 +76,31 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         const i = try route(f, id, slotOf(rect, labels.len, k), opts.disabled);
         if (!opts.disabled and (common.toggled(f, id, i) or f.focusMovedTo(id))) current.* = k;
     }
+    // The fill slides from the segment chosen before: its place among
+    // the segments glides (`common.glide`), so a bar that moves or
+    // resizes takes it along at once. Settled, each segment draws its
+    // own.
+    const at = if (labels.len > 0) try common.glide(f, .of(gid, @src(), 0), @floatFromInt(current.*)) else 0;
+    const sliding = labels.len > 0 and at != @as(f32, @floatFromInt(current.*));
+    if (sliding) {
+        const last: f32 = @floatFromInt(labels.len - 1);
+        const p = std.math.clamp(at, 0, last);
+        const k0: usize = @intFromFloat(@floor(p));
+        const a = inset(f, slotOf(rect, labels.len, k0));
+        const b = inset(f, slotOf(rect, labels.len, @min(k0 + 1, labels.len - 1)));
+        const t = p - @floor(p);
+        const r: Rect = .{ .x = a.x + (b.x - a.x) * t, .y = a.y, .w = a.w + (b.w - a.w) * t, .h = a.h };
+        const c = f.theme.colors;
+        try f.add(.{ .rect = .{ .rect = r, .color = if (opts.disabled) c.border else c.accent, .radius = .all(f.theme.radii.md * f.scale) } });
+    }
     for (labels, 0..) |text, k| {
         const id = memberId(gid, k);
         const chosen = current.* == k;
         if (chosen and !opts.disabled) f.focusGroupCurrent(id);
         const slot = slotOf(rect, labels.len, k);
         try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .radio, .label = text, .bounds = slot, .disabled = opts.disabled, .checked = chosen });
-        try face(f, slot, text, chosen, if (opts.disabled) .{} else f.interaction(id), opts.disabled, false);
+        const lit: f32 = if (chosen) 1 else 0;
+        try draw(f, id, slot, text, if (sliding) 0 else lit, lit, if (opts.disabled) .{} else f.interaction(id), opts.disabled, false);
     }
     f.endFocusGroup();
     return current.* != old and labels.len > 0;
@@ -120,7 +139,7 @@ fn toggle(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, on: *bool, disable
     const flipped = !disabled and common.activated(f, id, i);
     if (flipped) on.* = !on.*;
     try f.describe(.{ .id = if (disabled) .none else id, .role = .toggle_button, .label = text, .bounds = slot, .disabled = disabled, .pressed = on.* });
-    try face(f, slot, text, on.*, i, disabled, alone);
+    try face(f, id, slot, text, on.*, i, disabled, alone);
     return flipped;
 }
 
@@ -154,19 +173,32 @@ fn inset(f: *const Ui.Frame, r: Rect) Rect {
     return .{ .x = r.x + d, .y = r.y + d, .w = @max(0, r.w - 2 * d), .h = @max(0, r.h - 2 * d) };
 }
 
-/// A segment or toggle in `slot`: the accent behind it while lit
+/// A segment or toggle `id` in `slot`: the accent behind it while lit
 /// (chosen, on), control_hover under the pointer, else the track
-/// (control when `alone`), its label. On a track it is inset, so the
-/// focus ring, around the slot, has the track between it and an
-/// accent fill: a ring touching the fill would read as a bigger fill.
-fn face(f: *Ui.Frame, slot: Rect, text: []const u8, lit: bool, i: Interaction, disabled: bool, alone: bool) error{OutOfMemory}!void {
+/// (control when `alone`), its label; each change fades
+/// (`common.transition`). On a track it is inset, so the focus ring,
+/// around the slot, has the track between it and an accent fill: a ring
+/// touching the fill would read as a bigger fill. Toolbar buttons are
+/// drawn the same way (toolbar.zig).
+pub fn face(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, lit: bool, i: Interaction, disabled: bool, alone: bool) error{OutOfMemory}!void {
+    const t = try common.transition(f, .of(id, @src(), 0), lit);
+    try draw(f, id, slot, text, t, t, i, disabled, alone);
+}
+
+/// `face` with the accent fill at `fill` (0..1: none to all) and the
+/// label `ink` of the way from the text color to on_accent.
+fn draw(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, fill: f32, ink: f32, i: Interaction, disabled: bool, alone: bool) error{OutOfMemory}!void {
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const r = if (alone) slot else inset(f, slot);
-    const fill: ?@import("../render/color.zig").Color = if (lit) (if (disabled) c.border else c.accent) else if (i.hovered or i.active) c.control_hover else if (alone) c.control else null;
-    if (fill) |color| try f.add(.{ .rect = .{ .rect = r, .color = color, .radius = .all(radius) } });
+    const hot = try common.transition(f, .of(id, @src(), 0), i.hovered or i.active);
+    // Beneath the accent: the hover color fading in, on the track or
+    // over the control's own background.
+    const under: ?Color = if (alone) c.control.mix(c.control_hover, hot) else if (hot > 0) c.control_hover.fade(hot) else null;
+    if (fill < 1) if (under) |color| try f.add(.{ .rect = .{ .rect = r, .color = color, .radius = .all(radius) } });
+    if (fill > 0) try f.add(.{ .rect = .{ .rect = r, .color = (if (disabled) c.border else c.accent).fade(fill), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, slot, radius);
-    const fg = if (disabled) c.text_muted else if (lit) c.on_accent else c.text;
+    const fg = if (disabled) c.text_muted else c.text.mix(c.on_accent, ink);
     try label.draw(f, r, text, .{ .@"align" = .center, .color = fg });
 }
 
@@ -196,8 +228,10 @@ test "#426: a click chooses a segment; the chosen one is filled with the accent"
     var span: usize = 0;
     _ = try spanBar(&t, &span, .{ .label = "Span" });
     t_ui.click(&t.ui, 100, 20); // the middle third
-    const f = try spanBar(&t, &span, .{ .label = "Span" });
+    var f = try spanBar(&t, &span, .{ .label = "Span" });
     try testing.expect(changed);
+    t.ui.clock_ms += 200; // the fill slid there (#413)
+    f = try spanBar(&t, &span, .{ .label = "Span" });
     try testing.expectEqual(1, span);
     const n = f.semantics.nodes.items;
     try testing.expectEqual(.radio_group, n[1].role);
@@ -232,6 +266,34 @@ test "#426: a click chooses a segment; the chosen one is filled with the accent"
     t_ui.click(&t.ui, 100, 20);
     _ = try spanBar(&t, &span, .{});
     try testing.expect(!changed);
+}
+
+fn fillOf(f: *const Ui.Frame) ?Rect {
+    for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.accent)) return c.rect.rect;
+    return null;
+}
+
+test "#413: the chosen segment's fill slides to the new one over GNOME's 200 ms" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var span: usize = 0;
+    var f = try spanBar(&t, &span, .{});
+    const from = fillOf(&f).?;
+    t_ui.click(&t.ui, 170, 20); // the last third
+    f = try spanBar(&t, &span, .{});
+    try testing.expectEqual(2, span);
+    try testing.expectEqual(from, fillOf(&f).?); // where it was
+    try testing.expect(f.redraw);
+    t.ui.clock_ms = 100;
+    f = try spanBar(&t, &span, .{});
+    const half = @import("../core/animate.zig").transition.tween.ease.at(0.5);
+    try testing.expectApproxEqAbs(from.x + 120 * half, fillOf(&f).?.x, 0.01);
+    try testing.expectEqual(from.w, fillOf(&f).?.w);
+    t.ui.clock_ms = 200;
+    f = try spanBar(&t, &span, .{});
+    try testing.expectEqual(from.x + 120, fillOf(&f).?.x);
+    try testing.expect(!f.redraw);
 }
 
 test "#426: Tab lands on the chosen segment, and the arrows move and choose" {
@@ -362,6 +424,9 @@ test "#426: a toggle button on its own: in and drawn in the accent while on" {
     f = try t.frame(200, 100, 1);
     try testing.expect(try wrapButton(&f, &on, .{}));
     try testing.expect(on);
+    t.ui.clock_ms += 200; // faded in (#413)
+    f = try t.frame(200, 100, 1);
+    _ = try wrapButton(&f, &on, .{});
     const n = f.semantics.nodes.items[0];
     try testing.expectEqual(.toggle_button, n.role);
     try testing.expectEqualStrings("Wrap", n.label);

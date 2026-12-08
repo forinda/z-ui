@@ -84,8 +84,11 @@ text_area: ?Event.Area = null,
 text_areas_set: u32 = 0,
 /// The clipboard's text, set by `setClipboard`; null when empty.
 clip: ?[]u8 = null,
+/// The primary selection's text, set by `setPrimary`; null when empty.
+prim: ?[]u8 = null,
 /// Whether pastes wait (`holdPaste`), as another app's text being read
-/// would: `readClipboard` gives null until `releasePaste`.
+/// would: `readClipboard` and `readPrimary` give null until
+/// `releasePaste`.
 paste_held: bool = false,
 /// New pixels since the last `present` (a resize): the next frame must
 /// paint all of them, even if it draws the same as the last.
@@ -163,6 +166,7 @@ pub fn open(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!W
 pub fn close(w: *Window) void {
     w.gpa.free(w.pixels);
     if (w.clip) |c| w.gpa.free(c);
+    if (w.prim) |c| w.gpa.free(c);
     for (w.drops[0..w.drops_len]) |d| w.gpa.free(d.data);
     w.* = undefined;
 }
@@ -406,6 +410,21 @@ pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
     return if (w.clip) |c| try gpa.dupe(u8, c) else null;
 }
 
+/// Makes `text` the primary selection (kept in memory).
+pub fn setPrimary(w: *Window, text: []const u8) Error!bool {
+    const owned = try w.gpa.dupe(u8, text);
+    if (w.prim) |c| w.gpa.free(c);
+    w.prim = owned;
+    return true;
+}
+
+/// The primary selection's text, in a new allocation; null when empty.
+/// While pastes are held, null.
+pub fn readPrimary(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    if (w.paste_held) return null;
+    return if (w.prim) |c| try gpa.dupe(u8, c) else null;
+}
+
 /// Makes pastes wait, as reading another app's text does on Wayland.
 pub fn holdPaste(w: *Window) void {
     w.paste_held = true;
@@ -463,6 +482,11 @@ pub fn takeDrop(w: *Window) void {
 /// The clipboard's text, as a test sees it.
 pub fn clipboard(w: *const Window) ?[]const u8 {
     return w.clip;
+}
+
+/// The primary selection's text, as a test sees it.
+pub fn primarySelection(w: *const Window) ?[]const u8 {
+    return w.prim;
 }
 
 /// Sets the cursor shape (recorded: `cursor`).
