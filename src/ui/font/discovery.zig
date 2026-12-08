@@ -26,6 +26,7 @@
 //! Font files are untrusted: malformed ones are skipped, never fatal.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Font = @import("Font.zig");
 const names = @import("names.zig");
 const paths = @import("../platform/paths.zig");
@@ -141,6 +142,12 @@ pub fn scanCached(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8, 
     defer stamps.deinit(gpa);
     var cat = try scanStamped(gpa, io, dirs, &stamps);
     errdefer cat.deinit();
+    // A directory or font that couldn't be read may become readable with
+    // no mtime to show it (chmod): that catalog is this run's only.
+    if (stamps.partial) {
+        log.debug("{s}: not cached: some fonts couldn't be read", .{path});
+        return cat;
+    }
     try writeCache(gpa, io, dir, path, dirs, &cat, &stamps);
     return cat;
 }
@@ -150,7 +157,12 @@ pub fn scanCached(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8, 
 /// still what a scan would find. Roots come first in `dirs`, in order.
 const Stamps = struct {
     dirs: std.ArrayList(Stamp) = .empty,
+    /// Font files; `Stamp.missing` for a font name that isn't a regular
+    /// file (a dangling link), so its target appearing is a change.
     files: std.ArrayList(Stamp) = .empty,
+    /// Something couldn't be read (a directory not opened, a font not
+    /// opened): the catalog may lack what a later scan finds.
+    partial: bool = false,
 
     fn deinit(s: *Stamps, gpa: std.mem.Allocator) void {
         s.dirs.deinit(gpa);
@@ -182,6 +194,12 @@ fn scanStamped(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8, sta
     for (dirs) |root| {
         var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| {
             log.debug("skip {s}: {s}", .{ root, @errorName(err) });
+            // Missing or not a directory is stamped (`dirTime`); any
+            // other failure may pass with no mtime to show it.
+            if (stamps) |s| switch (err) {
+                error.FileNotFound, error.NotDir => {},
+                else => s.partial = true,
+            };
             continue;
         };
         log.debug("scanning {s}", .{root});
@@ -192,35 +210,47 @@ fn scanStamped(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8, sta
             // An unreadable directory is left out; the walk goes on.
             const entry = (walker.next(io) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
+                else => {
+                    if (stamps) |s| s.partial = true;
+                    continue;
+                },
             }) orelse break;
             switch (entry.kind) {
                 .directory => {
                     if (stamps) |s| {
-                        const st = entry.dir.statFile(io, entry.basename, .{}) catch continue;
+                        const st = entry.dir.statFile(io, entry.basename, .{}) catch {
+                            s.partial = true;
+                            continue;
+                        };
                         var stamp: Stamp = .of(st);
                         stamp.path = try joinPath(a, root, entry.path);
                         try s.dirs.append(gpa, stamp);
                     }
                     walker.enter(io, entry) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => {},
+                        else => if (stamps) |s| {
+                            s.partial = true;
+                        },
                     };
                 },
                 .file, .sym_link => {
                     if (!isFontFile(entry.basename)) continue;
-                    // Only regular files: opening a FIFO would wait.
-                    const st = entry.dir.statFile(io, entry.basename, .{}) catch continue;
-                    if (st.kind != .file) continue;
-                    const file = entry.dir.openFile(io, entry.basename, .{}) catch continue;
-                    defer file.close(io);
                     const path = try joinPath(a, root, entry.path);
+                    const opened = openRegular(io, entry.dir, entry.basename) catch |err| {
+                        if (stamps) |s| switch (err) {
+                            // Not a font file (yet): stamped as missing.
+                            error.FileNotFound, error.NotDir, error.SymLinkLoop, error.NotAFile => try s.files.append(gpa, .{ .path = path, .mtime = Stamp.missing }),
+                            else => s.partial = true,
+                        };
+                        continue;
+                    };
+                    defer opened.file.close(io);
                     if (stamps) |s| {
-                        var stamp: Stamp = .of(st);
+                        var stamp: Stamp = .of(opened.stat);
                         stamp.path = path;
                         try s.files.append(gpa, stamp);
                     }
-                    try addFile(&cat, gpa, io, file, path);
+                    try addFile(&cat, gpa, io, opened.file, path);
                 },
                 else => {},
             }
@@ -245,7 +275,12 @@ fn dirTime(io: std.Io, path: []const u8) i64 {
 fn fresh(io: std.Io, stamps: *const Stamps) bool {
     for (stamps.dirs.items) |s| if (dirTime(io, s.path) != s.mtime) return false;
     for (stamps.files.items) |s| {
-        const st = std.Io.Dir.cwd().statFile(io, s.path, .{}) catch return false;
+        // Not a regular file is as stamped only if stamped missing.
+        const st = std.Io.Dir.cwd().statFile(io, s.path, .{}) catch
+            if (s.mtime == Stamp.missing) continue else return false;
+        if (st.kind != .file) {
+            if (s.mtime == Stamp.missing) continue else return false;
+        }
         const now: Stamp = .of(st);
         if (now.mtime != s.mtime or now.size != s.size) return false;
     }
@@ -271,26 +306,26 @@ const max_cache = 16 << 20;
 /// The catalog from the cache at `path`, if it is there, whole, for
 /// `dirs` and fresh; null otherwise (scan).
 fn readCache(gpa: std.mem.Allocator, io: std.Io, path: []const u8, dirs: []const []const u8) error{OutOfMemory}!?Catalog {
-    // Only a regular file: opening a FIFO would wait for a writer.
-    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+    const opened = openRegular(io, std.Io.Dir.cwd(), path) catch |err| {
         log.debug("{s}: {s}", .{ path, @errorName(err) });
         return null;
     };
-    if (st.kind != .file or st.size > max_cache) {
+    defer opened.file.close(io);
+    if (opened.stat.size > max_cache) {
         log.debug("{s}: not a cache file", .{path});
         return null;
     }
     var cat: Catalog = .{ .arena = .init(gpa), .cached = true };
     errdefer cat.deinit();
     const a = cat.arena.allocator();
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_cache)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            log.debug("{s}: {s}", .{ path, @errorName(err) });
-            cat.deinit();
-            return null;
-        },
+    const buf = try a.alloc(u8, @intCast(opened.stat.size));
+    // Cut short or grown since the stat: the CRC tells.
+    const got = opened.file.readPositionalAll(io, buf, 0) catch |err| {
+        log.debug("{s}: {s}", .{ path, @errorName(err) });
+        cat.deinit();
+        return null;
     };
+    const bytes = buf[0..got];
     var stamps: Stamps = .{};
     defer stamps.deinit(gpa);
     if (!try parseCache(gpa, bytes, dirs, &cat, &stamps)) {
@@ -645,20 +680,74 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, sources: []const Source, home: ?
     return l;
 }
 
-const MapError = std.Io.File.OpenError || std.Io.File.StatError || std.Io.File.MemoryMap.CreateError || error{ NotAFile, Empty, TooBig };
+const MapError = OpenRegularError || std.Io.File.MemoryMap.CreateError || error{ Empty, TooBig };
 
-/// `path` mapped read-only. Only regular files: opening a FIFO would
-/// wait for a writer. The file is closed; the mapping stays.
+/// `path` mapped read-only, if it is a regular file (`openRegular`).
+/// The file is closed; the mapping stays.
 fn mapFile(io: std.Io, path: []const u8) MapError!std.Io.File.MemoryMap {
-    const st = try std.Io.Dir.cwd().statFile(io, path, .{});
-    if (st.kind != .file) return error.NotAFile;
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    // Stat again: the path may have been swapped since.
-    const size = (try file.stat(io)).size;
+    const opened = try openRegular(io, std.Io.Dir.cwd(), path);
+    defer opened.file.close(io);
+    const size = opened.stat.size;
     if (size == 0) return error.Empty;
     if (size > max_font_file) return error.TooBig;
-    return file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true }, .populate = false });
+    return opened.file.createMemoryMap(io, .{ .len = @intCast(size), .protection = .{ .read = true }, .populate = false });
+}
+
+const OpenRegularError = std.Io.File.OpenError || std.Io.File.StatError || error{NotAFile};
+
+/// A file opened for reading and its `stat`, taken on the handle.
+const Opened = struct { file: std.Io.File, stat: std.Io.File.Stat };
+
+/// `sub_path` in `dir` opened for reading if it is a regular file (a
+/// link to one too); `NotAFile` otherwise. On Linux it is opened without
+/// blocking and its type checked on the handle, so a FIFO put in its
+/// place never waits for a writer.
+fn openRegular(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) OpenRegularError!Opened {
+    const file: std.Io.File = if (builtin.os.tag == .linux) try openNonblocking(dir, sub_path) else file: {
+        // ponytail: elsewhere the type is checked by path first, so a
+        // FIFO swapped in between the stat and the open still waits;
+        // a nonblocking open per system (O_NONBLOCK on macOS) fixes it.
+        if ((try dir.statFile(io, sub_path, .{})).kind != .file) return error.NotAFile;
+        break :file try dir.openFile(io, sub_path, .{});
+    };
+    errdefer file.close(io);
+    const st = try file.stat(io);
+    if (st.kind != .file) return error.NotAFile;
+    if (builtin.os.tag == .linux) {
+        // A regular file: blocking reads from here, as the rest expect.
+        const linux = std.os.linux;
+        const flags = linux.fcntl(file.handle, linux.F.GETFL, 0);
+        const nonblock: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+        if (linux.errno(flags) != .SUCCESS or linux.errno(linux.fcntl(file.handle, linux.F.SETFL, flags & ~nonblock)) != .SUCCESS)
+            return error.Unexpected;
+    }
+    return .{ .file = file, .stat = st };
+}
+
+/// `openat` with O_NONBLOCK: opening a FIFO returns at once.
+fn openNonblocking(dir: std.Io.Dir, sub_path: []const u8) std.Io.File.OpenError!std.Io.File {
+    const linux = std.os.linux;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&buf, "{s}", .{sub_path}, 0) catch return error.NameTooLong;
+    while (true) {
+        const rc = linux.openat(dir.handle, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+        return switch (linux.errno(rc)) {
+            .SUCCESS => .{ .handle = @intCast(rc), .flags = .{ .nonblocking = false } },
+            .INTR => continue,
+            .NOENT => error.FileNotFound,
+            .NOTDIR => error.NotDir,
+            .ACCES => error.AccessDenied,
+            .PERM => error.PermissionDenied,
+            .LOOP => error.SymLinkLoop,
+            .NAMETOOLONG => error.NameTooLong,
+            .ISDIR => error.IsDir,
+            .MFILE => error.ProcessFdQuotaExceeded,
+            .NFILE => error.SystemFdQuotaExceeded,
+            .NOMEM => error.SystemResources,
+            .NXIO, .NODEV => error.NoDevice,
+            else => error.Unexpected,
+        };
+    }
 }
 
 fn generic(name: []const u8) ?Source {
@@ -868,12 +957,15 @@ test "scan sees CFF (.otf) fonts as drawable, so families find them" {
 /// a cached catalog with a scanned one.
 fn describe(cat: *const Catalog, out: *std.ArrayList(u8)) !void {
     const lines = try testing.allocator.alloc([]u8, cat.entries.items.len);
+    var made: usize = 0; // only those are freed
     defer {
-        for (lines) |l| testing.allocator.free(l);
+        for (lines[0..made]) |l| testing.allocator.free(l);
         testing.allocator.free(lines);
     }
-    for (cat.entries.items, lines) |e, *l|
+    for (cat.entries.items, lines) |e, *l| {
         l.* = try std.fmt.allocPrint(testing.allocator, "{s}|{s}|{s}|{d}|{}|{}\n", .{ e.family, e.style, e.path, e.face, e.fixed_pitch, e.outlines });
+        made += 1;
+    }
     std.mem.sort([]u8, lines, {}, struct {
         fn lt(_: void, a: []u8, b: []u8) bool {
             return std.mem.lessThan(u8, a, b);
@@ -1079,4 +1171,70 @@ test "out of memory while loading is an error, never a leak" {
             l.deinit();
         }
     }.run, .{sources});
+}
+
+test "a directory that couldn't be opened leaves no cache to reuse" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // chmod
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const io = testing.io;
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    var lbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    const locked = try std.fmt.bufPrintSentinel(&lbuf, ".zig-cache/tmp/{s}/a/b", .{tmp.sub_path}, 0);
+    const linux = std.os.linux;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.chmod(locked, 0)));
+    defer _ = linux.chmod(locked, 0o755);
+    // Root reads it anyway: nothing to check.
+    if (tmp.dir.openDir(io, "a/b", .{ .iterate = true })) |d| {
+        d.close(io);
+        return error.SkipZigTest;
+    } else |_| {}
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, false); // not kept: a partial catalog
+    // Readable again (the directory's mtime unchanged): its fonts seen.
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.chmod(locked, 0o755)));
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+}
+
+test "a font link whose target appears later is a rescan" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const io = testing.io;
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    // The link's target is outside the scanned directories.
+    tmp.dir.symLink(io, "../elsewhere/Later.ttf", "a/Later.ttf", .{}) catch return error.SkipZigTest;
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+    var t: test_font.TestFont = .{ .family = "Later Sans" };
+    defer t.deinit();
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/Later.ttf", .data = try t.build(false) });
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+}
+
+test "scan skips a FIFO named like a font without waiting, and caches" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest; // mknodat
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    var fbuf: [256]u8 = undefined;
+    const fifo = try std.fmt.bufPrintSentinel(&fbuf, ".zig-cache/tmp/{s}/a/Pipe.ttf", .{tmp.sub_path}, 0);
+    const linux = std.os.linux;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)));
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
 }
