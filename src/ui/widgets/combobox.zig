@@ -267,17 +267,22 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         if (remove) |k| b.chip_click = .{ .at = releaseAt(f), .text = try f.arena.dupe(u8, p.items[k].items) };
     }
 
-    // The field.
+    // The field. Its keys come to `onKey` as it takes them, so the
+    // combobox's edits (Escape, picks) and the field's go in event order.
     var field_node = f.semantics.nodes.items.len;
-    const typed = try text_input.textInput(f, @src(), field_rect, gpa, text, .{
+    const field_src = @src();
+    b.field = f.id(field_src, 0);
+    b.seen = try f.arena.dupe(u8, text.items);
+    try b.rank();
+    const typed = try text_input.textInput(f, field_src, field_rect, gpa, text, .{
         .label = opts.label,
         .placeholder = if (picked != null and picked.?.items.len > 0) "" else opts.placeholder,
         .disabled = opts.disabled,
         .trailing = if (picked == null) arrow_w / s else 0,
         .frame = picked == null,
-        .texts = picked != null, // Backspace in an empty query takes a chip
+        .on_key = if (opts.disabled) null else .{ .ctx = &b, .call = Builder.onKey },
     });
-    b.field = typed.id;
+    std.debug.assert(b.field == typed.id);
     // The field's node first, before the chips' Remove buttons: the
     // control's first node is what a form field binds to (`field.zig`).
     // All are leaves under the same parent, so no index moves under one.
@@ -285,11 +290,9 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         std.mem.rotate(semantics.Node, f.semantics.nodes.items[first_node .. field_node + 1], field_node - first_node);
         field_node = first_node;
     }
-    b.changed = typed.changed;
-    if (typed.changed) {
-        st.open = true;
-        st.active = null;
-    }
+    if (typed.changed) b.changed = true;
+    // Typed after the last key.
+    try b.typed();
     if (picked != null and f.input.?.focused == typed.id) try common.focusRing(f, rect, radius);
     for (f.events, 0..) |e, n| if (e == .pointer_button and e.pointer_button.pressed and e.pointer_button.button == .left and n < f.targets.len and f.targets[n] == typed.id) {
         b.field_pressed = true;
@@ -310,14 +313,6 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
     }
     try icon.icon(f, arrow, if (st.open) lucide.chevron_up else lucide.chevron_down, .{ .size = 16, .color = if (opts.disabled) c.text_muted else c.text });
 
-    // The keys sent to the field, in order. The text input has taken
-    // them all already; it says what the query was at each (`texts`).
-    try b.rank();
-    if (!opts.disabled) for (f.events, 0..) |e, n| {
-        if (b.chip_click) |cc| if (cc.at < n) try b.removeClicked();
-        if (!common.sentTo(f, n, typed.id, .{ .focused = f.input.?.focused == typed.id })) continue;
-        if (e == .key and e.key.pressed) try b.key(e.key, n, n < typed.texts.len and typed.texts[n].len == 0);
-    };
     if (b.chip_click != null) try b.removeClicked();
 
     // Leaving: the list closes; a combobox's text that names no option
@@ -378,6 +373,27 @@ const Builder = struct {
     out: std.ArrayList(Ordered) = .empty,
     /// A chip's x clicked, not yet removed: by the event at `at`.
     chip_click: ?struct { at: usize, text: []const u8 } = null,
+    /// The text as the combobox last saw it: a change from it is typing.
+    seen: []const u8 = "",
+
+    /// Key `k`, event `n`, as the field takes it (`text_input.Options.on_key`).
+    fn onKey(ctx: *anyopaque, n: usize, k: @import("../platform/event.zig").Event.Key) text_input.KeyHook.Error!void {
+        const b: *Builder = @ptrCast(@alignCast(ctx));
+        if (b.chip_click) |cc| if (cc.at < n) try b.removeClicked();
+        try b.typed();
+        try b.key(k, n);
+        // Its own edits aren't typing.
+        if (!std.mem.eql(u8, b.seen, b.text.items)) b.seen = try b.f.arena.dupe(u8, b.text.items);
+    }
+
+    /// Typed since last seen: the list opens on the new matches.
+    fn typed(b: *Builder) error{OutOfMemory}!void {
+        if (std.mem.eql(u8, b.seen, b.text.items)) return;
+        b.seen = try b.f.arena.dupe(u8, b.text.items);
+        b.st.open = true;
+        b.st.active = null;
+        try b.rank();
+    }
 
     /// The chip clicked removed, unless something before it took it.
     fn removeClicked(b: *Builder) error{OutOfMemory}!void {
@@ -412,7 +428,7 @@ const Builder = struct {
     }
 
     /// Option `option` (or, null, the text typed) picked by event `at`.
-    fn pick(b: *Builder, option: ?usize, at: usize) !void {
+    fn pick(b: *Builder, option: ?usize, at: usize) text_input.KeyHook.Error!void {
         const f = b.f;
         try b.out.ensureUnusedCapacity(f.arena, 1);
         const chosen = try f.arena.dupe(u8, if (option) |k| b.options[k] else b.text.items);
@@ -457,9 +473,8 @@ const Builder = struct {
         b.out.appendAssumeCapacity(.{ .at = at, .change = .{ .kind = .removed, .option = b.optionOf(gone), .text = gone } });
     }
 
-    /// Key `k`, event `n`, sent to the field.
-    /// `empty`: the query was empty when it came.
-    fn key(b: *Builder, k: @import("../platform/event.zig").Event.Key, n: usize, empty: bool) !void {
+    /// Key `k`, event `n`, sent to the field, before the field acts on it.
+    fn key(b: *Builder, k: @import("../platform/event.zig").Event.Key, n: usize) text_input.KeyHook.Error!void {
         const st = b.st;
         const m = k.mods;
         if (m.ctrl or m.super) return;
@@ -507,7 +522,7 @@ const Builder = struct {
                 b.f.escape_taken = true;
                 try b.rank();
             },
-            .backspace => if (b.picked) |p| if (empty and p.items.len > 0) {
+            .backspace => if (b.picked) |p| if (b.text.items.len == 0 and p.items.len > 0) {
                 try b.remove(p.items.len - 1, n);
             },
             else => {},
@@ -1033,6 +1048,77 @@ test "#521: multiSelect: two Backspaces in one frame, the first emptying the que
     try expectChanges(&.{.{ .kind = .removed, .option = 6, .text = "Ghana" }}, x.changes.items);
     var buf: [16][]const u8 = undefined;
     try testing.expectEqual(1, x.chips(&buf).len);
+}
+
+test "#521: multiSelect: Escape clearing the query (caret at its start, list closed), then Backspace, in one frame: the chip goes" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.multi = true;
+    try x.setPicked(&.{"Kenya"});
+    try x.focusField();
+    t_ui.typeText(&x.t.ui, "Gh");
+    t_ui.key(&x.t.ui, .escape); // closes the list
+    t_ui.key(&x.t.ui, .home);
+    try x.frame();
+    t_ui.key(&x.t.ui, .escape); // clears the query
+    t_ui.key(&x.t.ui, .backspace);
+    try x.frame();
+    try testing.expectEqualStrings("", x.text.items);
+    try expectChanges(&.{.{ .kind = .removed, .option = 0, .text = "Kenya" }}, x.changes.items);
+}
+
+test "#521: multiSelect: Escape clearing the query, then typing, in one frame: what was typed after stays" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.multi = true;
+    try x.focusField();
+    t_ui.typeText(&x.t.ui, "Gh");
+    t_ui.key(&x.t.ui, .escape);
+    try x.frame();
+    t_ui.key(&x.t.ui, .escape);
+    t_ui.typeText(&x.t.ui, "K");
+    try x.frame();
+    try testing.expectEqualStrings("K", x.text.items);
+}
+
+test "#521: multiSelect: a pick by Enter clears the query; Backspace, then typing, after it in the same frame see it empty" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.multi = true;
+    try x.setPicked(&.{"Ghana"});
+    try x.focusField();
+    t_ui.typeText(&x.t.ui, "Ken");
+    try x.frame();
+    t_ui.key(&x.t.ui, .down);
+    t_ui.key(&x.t.ui, .enter); // picks Kenya, the query cleared
+    t_ui.key(&x.t.ui, .backspace); // the query empty: Kenya goes again
+    t_ui.typeText(&x.t.ui, "U");
+    try x.frame();
+    try expectChanges(&.{
+        .{ .kind = .picked, .option = 0, .text = "Kenya" },
+        .{ .kind = .removed, .option = 0, .text = "Kenya" },
+    }, x.changes.items);
+    var buf: [16][]const u8 = undefined;
+    try testing.expectEqual(1, x.chips(&buf).len);
+    try testing.expectEqualStrings("U", x.text.items);
+}
+
+test "#521: a combobox's pick by Enter sets its text; typing after it in the same frame goes on from there" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.focusField();
+    t_ui.typeText(&x.t.ui, "Ken");
+    try x.frame();
+    t_ui.key(&x.t.ui, .down);
+    t_ui.key(&x.t.ui, .enter);
+    t_ui.typeText(&x.t.ui, "!");
+    try x.frame();
+    try expectChanges(&.{.{ .kind = .picked, .option = 0, .text = "Kenya" }}, x.changes.items);
+    try testing.expectEqualStrings("Kenya!", x.text.items);
 }
 
 test "#427: multiSelect with allow_custom: Enter on typed text adds a chip of it, once" {

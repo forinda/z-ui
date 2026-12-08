@@ -112,6 +112,21 @@ pub const Options = struct {
     /// order and needs the text at each: the field takes all of a
     /// frame's events before its caller sees them.
     texts: bool = false,
+    /// Called with each key sent to the field (and its event's index)
+    /// before the field acts on it, the text as it is then: for a caller
+    /// whose keys edit the text too (a combobox's Escape, its picks), so
+    /// its edits and the field's go in the order the keys came. The
+    /// caret and anchor are kept within what it leaves.
+    on_key: ?KeyHook = null,
+};
+
+/// A caller's key handler, run by the field in event order (`Options.on_key`).
+pub const KeyHook = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, n: usize, k: Event.Key) Error!void,
+
+    /// What a hook fails with: what getting widget state fails with.
+    pub const Error = error{ OutOfMemory, StateTypeMismatch };
 };
 
 /// What happened to the field this frame.
@@ -346,6 +361,11 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
                 },
                 .key => |k| if (k.pressed) {
                     input = true;
+                    if (opts.on_key) |h| {
+                        try h.call(h.ctx, n, k);
+                        st.caret = boundary(text.items, st.caret);
+                        st.anchor = boundary(text.items, st.anchor);
+                    }
                     try ed.key(k);
                 },
                 else => {},
