@@ -416,17 +416,20 @@ pub const Theme = struct {
     /// mixed toward white (a dark theme) or black (a light one) in sRGB,
     /// in steps of 1/64, and the first mix that passes them all is
     /// taken. That moves only its lightness: the hue stays, so the
-    /// desktop's orange is still orange, lighter or darker. All white or
-    /// black if nothing short of it passes.
+    /// desktop's orange is still orange, lighter or darker. If nothing
+    /// that way passes, the other way (darker on dark) is tried; if that
+    /// fails too, the theme keeps its own accent.
     pub fn withAccent(t: Theme, accent: Color) Theme {
         const toward: u8 = if (t.scheme == .dark) 255 else 0;
         var out = t;
-        var k: u16 = 0;
-        while (k <= 64) : (k += 1) {
-            out.colors.accent = mix(accent, toward, k);
-            if (out.accentReads()) break;
+        for ([_]u8{ toward, 255 - toward }) |to| {
+            var k: u16 = 0;
+            while (k <= 64) : (k += 1) {
+                out.colors.accent = mix(accent, to, k);
+                if (out.accentReads()) return out;
+            }
         }
-        return out;
+        return t;
     }
 
     fn accentReads(t: *const Theme) bool {
@@ -660,4 +663,18 @@ test "a desktop accent under its minimum is lightened (dark) or darkened (light)
         if (base.scheme == .dark) try testing.expect(a.g > orange.g) else try testing.expect(a.r < orange.r);
         try testing.expect(a.r > a.g and a.g > a.b);
     }
+}
+
+test "an accent that reads neither way mixed keeps a readable one, never one that fails" {
+    // Black behind everything, a mid gray accent with white on it: both
+    // directions just over 4.5:1. White as the desktop's accent can't be
+    // lightened into reading on black.
+    var base: Theme = .dark;
+    inline for (.{ "background", "surface", "control", "control_hover", "selection", "selection_unfocused" }) |r|
+        @field(base.colors, r) = .hex(0x000000);
+    base.colors.accent = .hex(0x757575);
+    base.colors.on_accent = .hex(0xffffff);
+    try testing.expect(base.accentReads());
+    const t = base.withAccent(.hex(0xffffff));
+    try testing.expect(t.accentReads());
 }
