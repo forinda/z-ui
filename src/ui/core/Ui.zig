@@ -690,7 +690,8 @@ pub const Frame = struct {
         if (f.input) |in| if (d.id != .none) {
             const i = in.interaction(d.id);
             how.hovered = i.hovered;
-            how.pressed = i.active or d.pressed;
+            // A toggle button's pressed is whether it is on, not held.
+            how.pressed = d.pressed or (i.active and d.role != .toggle_button);
             how.focused = i.focused;
         };
         const i = try f.semantics.add(f.arena, d, how);
@@ -1217,6 +1218,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     var deadline: ?i64 = null;
     // The accessibility bridge left calls or replies for the next turn.
     var a11y_busy = false;
+    // Timers the app started before now count from here.
+    ui.sources.start(clockMs(io, window));
     while (true) {
         ui.clock_ms = clockMs(io, window);
         if (deadline) |d| if (ui.clock_ms >= d) {
@@ -2294,6 +2297,21 @@ test "#426: a toggle button described pressed is pressed, without the pointer" {
     try testing.expectEqual(Semantics.State{ .pressed = true }, f.semantics.nodes.items[0].state);
 }
 
+test "a toggle button held down while off is not pressed: its state is its own, not the pointer's" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .click = true });
+    ui.addEvent(.{ .pointer_enter = .{ .x = 15, .y = 15 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 15, .y = 15 } });
+    f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), rect, .{ .click = true });
+    try testing.expect(f.interaction(widgetId(&f, 0)).active);
+    try f.describe(.{ .id = widgetId(&f, 0), .role = .toggle_button, .label = "Bold", .bounds = rect });
+    try testing.expectEqual(Semantics.State{ .hovered = true }, f.semantics.nodes.items[0].state);
+}
+
 test "described states and relations reach the node; relate adds one later" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -2477,6 +2495,31 @@ test "a repeating timer is heard in frames at its beats on the headless clock, a
     // Not a frame a ms: the first, the beats, the one-shot, each built
     // twice (with what it heard, then without), the close.
     try testing.expect(app.builds <= 12);
+}
+
+test "a timer started before run counts from run's first clock, not from zero" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    // The system clock starts anywhere: here a minute in.
+    w.clock = 60_000;
+    w.until = 60_000;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        once: Sources.Timer,
+        at: ?i64 = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.timers) |t| if (t == app.once) {
+                app.at = f.time_ms;
+            };
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{ .once = try ui.sources.addTimer(1000, false) };
+    w.advance(2000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(61_000, app.at);
 }
 
 test "a post and a pipe written before run are heard in the first frame, once each" {

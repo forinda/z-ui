@@ -261,7 +261,7 @@ fn barWidth(f: *const Ui.Frame) f32 {
 pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
-    const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true });
+    const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .paste = !opts.read_only });
     if (i.hovered or i.active) f.cursor = .text;
     st.caret = edit.boundary(text.items, st.caret);
     st.anchor = edit.boundary(text.items, st.anchor);
@@ -281,7 +281,7 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
             // A middle-click paste: the primary selection at the point,
             // the area focused, the clipboard left alone.
             took_focus = true;
-            f.focusAfter(id, n);
+            f.focus(id); // routing already did (`Sense.paste`), unless built by hand
             ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
             if (try f.pastePrimary()) |s| {
                 if (try ed.insert(s)) ed.result.changed = true;

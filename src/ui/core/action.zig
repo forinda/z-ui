@@ -24,7 +24,8 @@
 //! when the key went to a focused text field that uses it: typing (any
 //! key without Ctrl, Alt or Super, but Escape and the function keys)
 //! and the fields' own Ctrl keys (select all, clipboard, undo, word
-//! moves). Ctrl+S in a field still saves; Ctrl+C there copies.
+//! moves; Page Up and Down in a text area). Ctrl+S in a field still
+//! saves; Ctrl+C there copies.
 //!
 //! Shortcut text follows the keys' names on Linux desktops ("Ctrl+S",
 //! "Ctrl+Shift+Z", "F3"); screen readers hear it through the semantic
@@ -134,17 +135,19 @@ fn held(m: Mods) Mods {
 fn fieldKeeps(f: *const Ui.Frame, n: usize, e: Event.Key) bool {
     const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |i| i.focused else Id.none;
     if (to == .none) return false;
-    const field = for (f.semantics.nodes.items) |node| {
-        if (node.id == to) break switch (node.role) {
-            .text_input, .password_input, .document, .spinbutton => true,
-            else => false,
-        };
-    } else false;
-    if (!field) return false;
+    const node = for (f.semantics.nodes.items) |node| {
+        if (node.id == to) break node;
+    } else return false;
+    switch (node.role) {
+        .text_input, .password_input, .document, .spinbutton => {},
+        else => return false,
+    }
     const m = e.mods;
     if (m.alt or m.super) return false;
     if (m.ctrl) return switch (e.key) {
         .a, .c, .x, .v, .z, .y, .left, .right, .up, .down, .home, .end, .backspace, .delete, .enter => true,
+        // A text area moves by pages with Ctrl held too; one-line fields leave them.
+        .page_up, .page_down => node.state.multiline,
         else => false,
     };
     return switch (e.key) {
@@ -304,10 +307,15 @@ const TextApp = struct {
     got: std.ArrayList(usize) = .empty,
     acts: []const Action,
     password: bool = false,
+    area: bool = false,
 
     fn frame(a: *TextApp) !void {
         var f = try a.t.frame(300, 100, 1);
-        _ = try widgets.textInput(&f, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 30 }, testing.allocator, &a.text, .{ .password = a.password });
+        const r: @import("../render/DrawList.zig").Rect = .{ .x = 0, .y = 0, .w = 300, .h = 30 };
+        if (a.area)
+            _ = try widgets.textArea(&f, @src(), r, testing.allocator, &a.text, .{})
+        else
+            _ = try widgets.textInput(&f, @src(), r, testing.allocator, &a.text, .{ .password = a.password });
         a.got.clearRetainingCapacity();
         try a.got.appendSlice(testing.allocator, try dispatch(&f, a.acts));
         try f.end();
@@ -373,6 +381,28 @@ test "a password field keeps the keys a text field keeps" {
     try a.frame();
     try testing.expectEqualStrings("s", a.text.items);
     try testing.expectEqual(0, a.got.items.len);
+}
+
+test "Ctrl+Page Up and Down stay in a text area, which moves by them, and not in a one-line field" {
+    const acts = [_]Action{
+        .{ .name = "prev", .label = "Previous Tab", .shortcut = .ctrl(.page_up) },
+        .{ .name = "next", .label = "Next Tab", .shortcut = .ctrl(.page_down) },
+    };
+    for ([_]bool{ true, false }) |area| {
+        var a: TextApp = .{ .acts = &acts, .area = area };
+        try a.t.init();
+        defer a.deinit();
+        try a.frame();
+        t_ui.click(&a.t.ui, 10, 10);
+        try a.frame();
+        t_ui.keyWith(&a.t.ui, .page_up, .{ .ctrl = true });
+        t_ui.keyWith(&a.t.ui, .page_down, .{ .ctrl = true });
+        try a.frame();
+        if (area)
+            try testing.expectEqual(0, a.got.items.len)
+        else
+            try testing.expectEqualSlices(usize, &.{ 0, 1 }, a.got.items);
+    }
 }
 
 test "the desktop's activation of an action by name runs it, unless disabled" {

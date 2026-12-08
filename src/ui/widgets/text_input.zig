@@ -225,7 +225,7 @@ fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) er
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
-    const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .scroll = opts.scroll });
+    const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .scroll = opts.scroll, .paste = true });
     if (i.hovered or i.active) f.cursor = .text;
     st.caret = boundary(text.items, st.caret);
     st.anchor = boundary(text.items, st.anchor);
@@ -276,7 +276,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
             // the selection when the point is in it if someone asks.
             input = true;
             took_focus = true;
-            f.focusAfter(id, n);
+            f.focus(id); // routing already did (`Sense.paste`), unless built by hand
             ed.move((try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password))[0], false);
             if (try f.pastePrimary()) |s| {
                 if (try ed.pasted(s)) ed.result.changed = true;
