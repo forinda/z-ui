@@ -249,9 +249,12 @@ pub fn resizeBorders(f: *Ui.Frame) error{OutOfMemory}!void {
         .{ .{ .x = 0, .y = H - b, .w = k, .h = b }, .{ .bottom = true, .left = true }, .nesw_resize },
         .{ .{ .x = 0, .y = H - k, .w = b, .h = k }, .{ .bottom = true, .left = true }, .nesw_resize },
     };
-    const tiled: u4 = @bitCast(w.state.tiled);
+    // Tiled sides, and sides that can't move (min = max), have none.
+    var none = w.state.tiled;
+    if (w.limits.fixedWidth()) none = .{ .top = none.top, .bottom = none.bottom, .left = true, .right = true };
+    if (w.limits.fixedHeight()) none = .{ .top = true, .bottom = true, .left = none.left, .right = none.right };
     for (zones, 0..) |z, n| {
-        if (@as(u4, @bitCast(z[1])) & tiled != 0) continue;
+        if (@as(u4, @bitCast(z[1])) & @as(u4, @bitCast(none)) != 0) continue;
         const id = f.id(@src(), n);
         const i = try f.interact(id, z[0], .{ .click = true, .block = true });
         if (i.hovered or i.active) f.cursor = z[2];
@@ -535,6 +538,10 @@ test "no borders when maximized, fullscreen, decorated by the system, or on tile
         .{ .{ .decorations = .server }, 1, 50 },
         .{ .{ .decorations = .client, .state = .{ .tiled = .{ .left = true } } }, 1, 50 },
         .{ .{ .decorations = .client, .state = .{ .tiled = .{ .left = true, .top = true } } }, 2, 2 },
+        // A fixed width has no side borders; a fixed height no top or bottom.
+        .{ .{ .decorations = .client, .limits = .{ .min_width = 200, .max_width = 200 } }, 1, 50 },
+        .{ .{ .decorations = .client, .limits = .{ .min_width = 200, .max_width = 200 } }, 199, 50 },
+        .{ .{ .decorations = .client, .limits = .{ .min_height = 100, .max_height = 100 } }, 100, 1 },
     };
     for (cases) |c| {
         var f = try t.frame(200, 100, 1);
