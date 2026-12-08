@@ -22,6 +22,7 @@ const common = @import("common.zig");
 const label = @import("label.zig");
 const popup = @import("popup.zig");
 const Action = @import("../core/action.zig").Action;
+const Scroll = @import("../core/scroll.zig").Scroll;
 
 /// One entry of a menu.
 pub const Item = struct {
@@ -120,9 +121,10 @@ const Open = struct {
 /// The menu `id` while `open`: a popup with `items`, highlighted by the
 /// pointer or Up/Down/Home/End, chosen by a click or Enter/Space (which
 /// closes it). It takes the keyboard while open and gives it back after.
-// ponytail: no scrolling: a menu taller than the window has rows past its
-// edge. A scroll view in the popup, keeping the highlight in view, when
-// menus that long show up.
+/// Taller than the room `popup.place` leaves it, it scrolls, as GTK 4's
+/// GtkPopoverMenu does (its items in a scrolled window): the wheel, an
+/// overlay scrollbar, and the highlight kept in view as it opens and as
+/// keys move it.
 fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open) !Result {
     const items = try resolve(f.arena, items_in);
     const st = try f.state(MenuState, id);
@@ -137,6 +139,8 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         if (st.was_open) try close(f, id, st, o);
         return .{};
     }
+    // Opening, or keys moving the highlight: it is scrolled into view.
+    var reveal = !st.was_open;
     if (!st.was_open) {
         st.* = .{ .was_open = true, .highlight = o.start, .focus_before = f.input.?.focused };
         if (!o.nested) f.focus(id);
@@ -150,10 +154,15 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
         switch (e.key.key) {
-            .down => st.highlight = step(items, st.highlight, 1),
-            .up => st.highlight = step(items, st.highlight, -1),
-            .home => st.highlight = step(items, null, 1),
-            .end => st.highlight = step(items, null, -1),
+            .down, .up, .home, .end => |k| {
+                st.highlight = switch (k) {
+                    .down => step(items, st.highlight, 1),
+                    .up => step(items, st.highlight, -1),
+                    .home => step(items, null, 1),
+                    else => step(items, null, -1),
+                };
+                reveal = true;
+            },
             .enter, .space => if (!e.key.repeat) {
                 if (subOf(subs, items, st.highlight)) |k| {
                     try openSub(f, id, st, k, step(items[k].items, null, 1), true);
@@ -188,6 +197,21 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         try close(f, id, st, o);
         return .{};
     };
+    // Taller than the room it got: its items scroll in `in`.
+    const scroll_id = Id.of(id, @src(), 0);
+    const sc = try f.state(Scroll, scroll_id);
+    const bounds: Scroll.Bounds = .{ .hit = in, .view = in, .content_w = in.w, .content_h = h - 2 * pad, .step = 3 * row_h, .bar = @round(10 * s) };
+    const scrolls = bounds.content_h > in.h;
+    if (!scrolls or !st.was_open) sc.* = .{};
+    if (scrolls) {
+        try sc.update(f, scroll_id, bounds);
+        if (reveal) if (st.highlight) |k| if (k < items.len) {
+            var top: f64 = 0;
+            for (items[0..k]) |it| top += if (it.separator) sep_h else row_h;
+            if (top < sc.y) sc.y = top;
+            if (top + row_h > sc.y + in.h) sc.y = top + row_h - in.h;
+        };
+    }
     // The menu itself takes the keyboard (its items don't).
     _ = try f.interact(id, .{ .x = in.x - pad, .y = in.y - pad, .w = in.w + 2 * pad, .h = in.h + 2 * pad }, .{ .focus = true });
     const moved = if (f.pointer) |p| if (f.pointer_before) |q| p.x != q.x or p.y != q.y else true else false;
@@ -206,7 +230,8 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
             try openSub(f, id, st, k, null, false);
         } else try closeSub(f, id, st);
     };
-    var y = in.y;
+    if (scrolls) try sc.begin(f, in);
+    var y = in.y - @as(f32, @floatCast(sc.y));
     for (items, 0..) |it, k| {
         if (it.separator) {
             const ly = @round(y + sep_h / 2) + 0.5;
@@ -218,7 +243,11 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         const row: Rect = .{ .x = in.x, .y = y, .w = in.w, .h = row_h };
         y += row_h;
         const item_id = itemId(f, k);
-        const i = try f.interact(item_id, row, .{ .click = !it.disabled });
+        // Rows scrolled out take nothing; one half out, presses on its
+        // part in view.
+        const top = @max(row.y, in.y);
+        const bottom = @min(row.y + row.h, in.y + in.h);
+        const i = if (!scrolls) try f.interact(item_id, row, .{ .click = !it.disabled }) else if (bottom > top) try f.interact(item_id, .{ .x = row.x, .y = top, .w = row.w, .h = bottom - top }, .{ .click = !it.disabled }) else @import("../core/input.zig").Interaction{};
         const has_sub = subs and it.items.len > 0;
         const sub_shown = st.sub == k and st.sub_open;
         try f.describe(.{ .id = if (it.disabled) .none else item_id, .role = .menuitem, .label = it.label, .bounds = row, .disabled = it.disabled, .checked = it.checked orelse false, .checkable = it.checked != null, .expanded = sub_shown, .expandable = has_sub, .has_popup = has_sub, .shortcut = it.shortcut });
@@ -254,6 +283,10 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
                 res.move = 1; // a menu bar moves on
             }
         }
+    }
+    if (scrolls) {
+        try sc.end(f);
+        try sc.bars(f, scroll_id, bounds, f.theme.scrollbar());
     }
     try popup.endPopup(f);
     f.popId();
@@ -2066,4 +2099,119 @@ test "choosing an action's item runs it once; a disabled action's item runs noth
     t_ui.key(&t.ui, .enter);
     f = try t.frame(400, 300, 1);
     try testing.expectEqualSlices(usize, &.{3}, try actCtx(&f, &act_items));
+}
+
+// #432: menus taller than the room they get scroll, as GTK 4's
+// GtkPopoverMenu does (its content in a GtkScrolledWindow).
+
+/// Forty options: far more than a 300 px window holds.
+const many = blk: {
+    var out: [40][]const u8 = undefined;
+    for (&out, 0..) |*o, k| o.* = std.fmt.comptimePrint("Option {d}", .{k});
+    break :blk out;
+};
+
+/// A dropdown at the window's bottom edge, its options many.
+fn tall(f: *Ui.Frame, selected: *usize) !bool {
+    const r = try dropdown(f, @src(), .{ .x = 20, .y = 260, .w = 120, .h = 30 }, &many, selected, .{ .label = "Many" });
+    try f.end();
+    return r;
+}
+
+/// Whether the item labeled `name` lies wholly inside the open menu.
+fn shown(f: *const Ui.Frame, name: []const u8) bool {
+    const m = node(f, .menu, "Many") orelse return false;
+    const it = node(f, .menuitem, name) orelse return false;
+    return it.y >= m.y and it.y + it.h <= m.y + m.h;
+}
+
+fn wheelAt(t: *t_ui.TestUi, x: f32, y: f32, steps: f32) void {
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 0, .steps_y = steps } });
+}
+
+test "#432: a menu taller than the window, opened by keys at its bottom edge, fits in it and keeps the highlight in view" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    t_ui.key(&t.ui, .tab);
+    f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    t_ui.key(&t.ui, .down);
+    f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    const m = node(&f, .menu, "Many").?;
+    try testing.expect(m.y >= 0 and m.y + m.h <= 260); // above the dropdown, in the window
+    try testing.expect(shown(&f, "Option 0"));
+    try testing.expect(!shown(&f, "Option 39"));
+    // A scrollbar says there is more.
+    try testing.expect(node(&f, .scrollbar, "vertical") != null);
+    t_ui.key(&t.ui, .end);
+    f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    try testing.expectEqual(39, highlighted(&f).?);
+    try testing.expect(shown(&f, "Option 39"));
+    try testing.expect(!shown(&f, "Option 0"));
+    t_ui.key(&t.ui, .down); // wraps to the first
+    f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    try testing.expect(shown(&f, "Option 0"));
+    t_ui.key(&t.ui, .up);
+    t_ui.key(&t.ui, .enter);
+    f = try t.frame(400, 300, 1);
+    try testing.expect(try tall(&f, &sel));
+    try testing.expectEqual(39, sel);
+}
+
+test "#432: a tall menu opens with its current choice in view" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 30;
+    var f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    clickOn(&t, node(&f, .combobox, "Many").?);
+    f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    try testing.expect(shown(&f, "Option 30"));
+}
+
+test "#432: the wheel scrolls a tall menu; a click chooses the item under it, not one scrolled away; rows out of view take none" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    clickOn(&t, node(&f, .combobox, "Many").?);
+    f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    const m = node(&f, .menu, "Many").?;
+    const first_y = node(&f, .menuitem, "Option 0").?.y;
+    wheelAt(&t, m.x + 20, m.y + 40, 2);
+    f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    try testing.expect(node(&f, .menuitem, "Option 0").?.y < first_y);
+    try testing.expect(!shown(&f, "Option 0"));
+    // Scrolled past the end: it stops there.
+    wheelAt(&t, m.x + 20, m.y + 40, 100);
+    f = try t.frame(400, 300, 1);
+    _ = try tall(&f, &sel);
+    const last = node(&f, .menuitem, "Option 39").?;
+    try testing.expectApproxEqAbs(m.y + m.h - @round(f.theme.spacing.sm), last.y + last.h, 1);
+    clickOn(&t, last);
+    f = try t.frame(400, 300, 1);
+    try testing.expect(try tall(&f, &sel));
+    try testing.expectEqual(39, sel);
+}
+
+test "#432: a menu that fits draws no scrollbar" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try openContext(&t);
+    try testing.expectEqual(null, node(&f, .scrollbar, "vertical"));
 }
