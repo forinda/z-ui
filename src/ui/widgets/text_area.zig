@@ -29,8 +29,28 @@
 //! Input methods get the caret's rect (`Frame.text_area`); the preedit
 //! shows underlined at the caret.
 //!
+//! Spans (`Options.spans`, given each frame) draw byte ranges their own
+//! way: a color, bold or italic, a straight or wavy underline, a
+//! background; an app's syntax colors (`Theme.syntax`), search hits and
+//! diagnostics. They are resolved into stretches that don't overlap
+//! (`flatten`: the last span to set an attribute wins). Bold and italic
+//! change the glyphs, so they shape the paragraph (`Frame.textRunStyled`,
+//! cached by styles alone); the rest is paint over the cached run, so
+//! recoloring every frame reshapes nothing. Painted per line: span
+//! backgrounds, the selection over them (as editors draw search hits),
+//! the text (selected text in the theme's text color, as on any
+//! selection), then underlines, one per piece `hit.selection` gives
+//! (a span over a wrap or a change of direction has several).
+//!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/textbox/ (a textbox,
 //! multiline).
+// ponytail: spans are visual only: AT-SPI's Text.GetAttributeRun
+// doesn't report them. Add when a screen reader user asks for colors
+// or diagnostics read out (atspi/Bridge.zig, from `flatten`'s stretches).
+// ponytail: underlines take the primary face's post metrics, not each
+// fallback face's; a wave starts at its piece's left edge, not on a
+// grid, so it shifts as the span grows. Disabled areas draw span colors
+// as given.
 // ponytail: lays out every paragraph every frame, each shaped and
 // wrapped once and then cached (an edit reshapes its paragraph): fine
 // for notes and pages of text, not megabytes (swala's rope); lines in
@@ -41,6 +61,7 @@ const std = @import("std");
 const Ui = @import("../core/Ui.zig");
 const Id = @import("../core/id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
+const Color = @import("../render/color.zig").Color;
 const Event = @import("../platform/event.zig").Event;
 const Interaction = @import("../core/input.zig").Interaction;
 const Scroll = @import("../core/scroll.zig").Scroll;
@@ -75,7 +96,134 @@ pub const Options = struct {
     /// Where edits are kept for undo and redo; none, no undo. The caller
     /// keeps it with the text, and clears it when changing the text.
     history: ?*edit.TextHistory = null,
+    /// Ranges drawn their own way (`Span`), given each frame; borrowed
+    /// for the call. Offsets are into `text` as passed: ones left stale
+    /// by an edit are cut to the text, never a fault.
+    spans: []const Span = &.{},
 };
+
+/// Bytes `start..end` of the text drawn their own way: a syntax color,
+/// bold or italic, a search hit's background, a diagnostic's wavy
+/// underline. Offsets are into the whole text. Spans may overlap, in
+/// any order: for each of color, background and underline the last
+/// span setting it wins (put search hits after syntax colors); bold and
+/// italic hold where any span sets them. A span is cut to the text, its
+/// ends moved back to a character's start; one left empty or reversed
+/// is dropped.
+pub const Span = struct {
+    start: usize,
+    end: usize,
+    /// The text's color here; null leaves it to spans below, else the
+    /// theme's.
+    color: ?Color = null,
+    /// Bold and italic change the glyphs: the paragraph is shaped
+    /// again (`Frame.textRunStyled`). Color, underline and background
+    /// don't.
+    bold: bool = false,
+    italic: bool = false,
+    underline: Underline = .{},
+    /// Drawn behind the text and under the selection.
+    background: ?Color = null,
+};
+
+/// A line under a span's text, where the font says (post table).
+pub const Underline = struct {
+    kind: Kind = .none,
+    /// Null for the text's color there.
+    color: ?Color = null,
+
+    /// How the line is drawn.
+    pub const Kind = enum { none, straight, wavy };
+};
+
+/// A stretch of text in one look: spans resolved (`flatten`).
+const Flat = struct {
+    start: usize,
+    end: usize,
+    color: ?Color = null,
+    style: measure.Style = .{},
+    underline: Underline = .{},
+    background: ?Color = null,
+
+    fn sameLook(a: Flat, b: Flat) bool {
+        return std.meta.eql(a.color, b.color) and a.style == b.style and std.meta.eql(a.underline, b.underline) and std.meta.eql(a.background, b.background);
+    }
+};
+
+/// `spans` resolved over `text` (see `Span`): sorted stretches that
+/// don't overlap, each in the look the spans over it give. Caller frees.
+fn flatten(gpa: std.mem.Allocator, text: []const u8, spans: []const Span) error{OutOfMemory}![]Flat {
+    // Each span cut to the text, with its index: its priority.
+    const Cut = struct {
+        start: usize,
+        end: usize,
+        k: usize,
+        fn before(_: void, x: @This(), y: @This()) bool {
+            return x.start < y.start;
+        }
+    };
+    var cuts: std.ArrayList(Cut) = .empty;
+    defer cuts.deinit(gpa);
+    var edges: std.ArrayList(usize) = .empty;
+    defer edges.deinit(gpa);
+    for (spans, 0..) |sp, k| {
+        const a = edit.boundary(text, sp.start);
+        const b = edit.boundary(text, sp.end);
+        if (a >= b) continue;
+        try cuts.append(gpa, .{ .start = a, .end = b, .k = k });
+        try edges.appendSlice(gpa, &.{ a, b });
+    }
+    std.mem.sort(Cut, cuts.items, {}, Cut.before);
+    std.mem.sort(usize, edges.items, {}, std.sort.asc(usize));
+
+    // A sweep over the stretches between edges, with the spans over
+    // each (`active`): few at once, however many there are.
+    var out: std.ArrayList(Flat) = .empty;
+    errdefer out.deinit(gpa);
+    var active: std.ArrayList(Cut) = .empty;
+    defer active.deinit(gpa);
+    var next: usize = 0;
+    for (edges.items[0..edges.items.len -| 1], edges.items[@min(1, edges.items.len)..]) |a, b| {
+        if (a == b) continue;
+        var n: usize = 0;
+        for (active.items) |c| if (c.end > a) {
+            active.items[n] = c;
+            n += 1;
+        };
+        active.shrinkRetainingCapacity(n);
+        while (next < cuts.items.len and cuts.items[next].start <= a) : (next += 1) try active.append(gpa, cuts.items[next]);
+        var fl: Flat = .{ .start = a, .end = b };
+        // The index + 1 of the span that set color, background, underline.
+        var by: [3]usize = .{ 0, 0, 0 };
+        for (active.items) |c| {
+            const sp = spans[c.k];
+            if (sp.color != null and c.k >= by[0]) {
+                fl.color = sp.color;
+                by[0] = c.k + 1;
+            }
+            if (sp.background != null and c.k >= by[1]) {
+                fl.background = sp.background;
+                by[1] = c.k + 1;
+            }
+            if (sp.underline.kind != .none and c.k >= by[2]) {
+                fl.underline = sp.underline;
+                by[2] = c.k + 1;
+            }
+            fl.style.bold = fl.style.bold or sp.bold;
+            fl.style.italic = fl.style.italic or sp.italic;
+        }
+        if (fl.sameLook(.{ .start = a, .end = b })) continue;
+        if (out.items.len > 0) {
+            const last = &out.items[out.items.len - 1];
+            if (last.end == a and last.sameLook(fl)) {
+                last.end = b;
+                continue;
+            }
+        }
+        try out.append(gpa, fl);
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 /// What happened to the area this frame.
 pub const Result = struct {
@@ -182,10 +330,11 @@ const Layout = struct {
     }
 };
 
-/// The text's lines at `width`, in the body text size. Each paragraph
-/// is shaped on its own (cached by its text), so an edit reshapes only
-/// the paragraph it's in.
-fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout {
+/// The text's lines at `width`, in the body text size, bold and italic
+/// where `flats` say. Each paragraph is shaped on its own (cached by its
+/// text and its styles, not its colors), so an edit reshapes only the
+/// paragraph it's in, and a recolor nothing.
+fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat) error{OutOfMemory}!Layout {
     const size = f.theme.text.body * f.scale;
     var lines: std.ArrayList(Line) = .empty;
     // The faces the text's glyphs come from, for the line height.
@@ -198,7 +347,7 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout 
         const end = if (nl) |i| (if (i > start and text[i - 1] == '\r') i - 1 else i) else text.len;
         const para = text[start..end];
         const dir = bidi.paragraphDirection(para);
-        const pr = try f.textRun(f.faces, para, size, dir);
+        const pr = try f.textRunStyled(f.faces, para, size, dir, try stylesIn(f.arena, flats, start, end));
         for (pr.glyphs) |g| if (g.font != last_font) {
             last_font = g.font;
             if (std.mem.indexOfScalar(u16, used.items, g.font) == null) try used.append(f.arena, g.font);
@@ -209,7 +358,7 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout 
             const last = k + 1 == wrapped.len;
             // A line's run is its own text: the paragraph's, when it's
             // all one line.
-            const r = if (w.start == 0 and w.end == para.len) pr else try f.textRun(f.faces, para[w.start..w.end], size, dir);
+            const r = if (w.start == 0 and w.end == para.len) pr else try f.textRunStyled(f.faces, para[w.start..w.end], size, dir, try stylesIn(f.arena, flats, start + w.start, start + w.end));
             try lines.append(f.arena, .{
                 .start = start + w.start,
                 .end = start + w.end,
@@ -228,6 +377,63 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32) error{OutOfMemory}!Layout 
     const glyph_top = @round((line_h - glyph_h) / 2);
     for (lines.items, 0..) |*ln, k| ln.y = line_h * @as(f32, @floatFromInt(k));
     return .{ .lines = lines.items, .line_h = line_h, .glyph_top = glyph_top, .baseline = glyph_top + @round(m.ascent), .glyph_h = glyph_h };
+}
+
+/// The stretches of `flats` (sorted, apart) reaching into `from..to`.
+fn within(flats: []const Flat, from: usize, to: usize) []const Flat {
+    var lo: usize = 0;
+    var hi = flats.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (flats[mid].end <= from) lo = mid + 1 else hi = mid;
+    }
+    var end = lo;
+    while (end < flats.len and flats[end].start < to) end += 1;
+    return flats[lo..end];
+}
+
+/// The bold and italic of `flats` in `text[from..to]`, from 0 there:
+/// what shapes it. Colors are left out so a recolor shapes nothing.
+fn stylesIn(arena: std.mem.Allocator, flats: []const Flat, from: usize, to: usize) error{OutOfMemory}![]const text_run.Colored {
+    var out: std.ArrayList(text_run.Colored) = .empty;
+    for (within(flats, from, to)) |fl| if (fl.style != measure.Style{}) try out.append(arena, .{
+        .start = @intCast(@max(fl.start, from) - from),
+        .end = @intCast(@min(fl.end, to) - from),
+        .color = .hex(0),
+        .style = fl.style,
+    });
+    return out.items;
+}
+
+/// The colors of `flats` in `text[from..to]`, from 0 there, for
+/// `drawColored`: each its own (`base` without one), and bytes
+/// `sel_lo..sel_hi` (selected) in `base`, as the theme draws text on a
+/// selection.
+fn colorsIn(arena: std.mem.Allocator, flats: []const Flat, from: usize, to: usize, base: Color, sel_lo: usize, sel_hi: usize) error{OutOfMemory}![]const text_run.Colored {
+    var out: std.ArrayList(text_run.Colored) = .empty;
+    for (within(flats, from, to)) |fl| {
+        const color = fl.color orelse continue;
+        const a = @max(fl.start, from);
+        const b = @min(fl.end, to);
+        const cuts = [_]usize{ a, std.math.clamp(sel_lo, a, b), std.math.clamp(sel_hi, a, b), b };
+        for (0..3) |p| if (cuts[p] < cuts[p + 1]) try out.append(arena, .{
+            .start = @intCast(cuts[p] - from),
+            .end = @intCast(cuts[p + 1] - from),
+            .color = if (p == 1) base else color,
+        });
+    }
+    return out.items;
+}
+
+/// `flats` moved for a preedit of `n` bytes shown at `at`: what starts
+/// at or after it moves past it; one around it takes it in.
+fn shifted(arena: std.mem.Allocator, flats: []const Flat, at: usize, n: usize) error{OutOfMemory}![]const Flat {
+    const out = try arena.dupe(Flat, flats);
+    for (out) |*fl| {
+        if (fl.start >= at) fl.start += n;
+        if (fl.end > at) fl.end += n;
+    }
+    return out;
 }
 
 /// Line metrics of the primary face and every other face in `used` (by
@@ -361,9 +567,16 @@ const Editor = struct {
     follow: bool = false,
     /// The text laid out as it is now; null after an edit.
     lay: ?Layout = null,
+    /// `opts.spans` resolved over the text as it is now (`flatten`),
+    /// with `lay`.
+    flats: []const Flat = &.{},
 
     fn lines(ed: *Editor) error{OutOfMemory}!Layout {
-        if (ed.lay == null) ed.lay = try layout(ed.f, ed.text.items, ed.width);
+        if (ed.lay == null) {
+            // Spans given for the text before an edit are cut to it.
+            ed.flats = try flatten(ed.f.arena, ed.text.items, ed.opts.spans);
+            ed.lay = try layout(ed.f, ed.text.items, ed.width, ed.flats);
+        }
         return ed.lay.?;
     }
 
@@ -552,7 +765,9 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const pre = st.preedit.slice();
     const shown = if (pre.len == 0) text else try std.mem.concat(f.arena, u8, &.{ text[0..st.caret], pre, text[st.caret..] });
     const caret_at = st.caret + if (pre.len == 0) 0 else @as(usize, st.preedit.cursor orelse st.preedit.len);
-    const l = if (pre.len == 0) try ed.lines() else try layout(f, shown, inner.w);
+    const l0 = try ed.lines();
+    const flats = if (pre.len == 0) ed.flats else try shifted(f.arena, ed.flats, st.caret, pre.len);
+    const l = if (pre.len == 0) l0 else try layout(f, shown, inner.w, flats);
 
     // Scroll: the wheel and the bar, then the caret back in view if it
     // moved.
@@ -578,15 +793,24 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const oy = inner.y - @as(f32, @floatCast(st.scroll.y));
 
     try f.add(.{ .push_clip = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - 2 * edge), .h = @max(0, rect.h - 2 * edge) } });
-    const lo = @min(st.caret, st.anchor);
-    const hi = @max(st.caret, st.anchor);
+    // No selection shows while an input method composes.
+    const lo = if (pre.len == 0) @min(st.caret, st.anchor) else 0;
+    const hi = if (pre.len == 0) @max(st.caret, st.anchor) else 0;
     const sel_color = if (i.focused) c.selection else c.selection_unfocused;
     const nl_w = @round(f.theme.text.body * f.scale / 3);
+    const base = if (ed.opts.disabled) c.text_muted else c.text;
+    const under = underlineAt(f);
     for (l.lines) |ln| {
         const top = oy + ln.y;
         if (top + l.line_h < rect.y or top > rect.y + rect.h) continue;
         const line_text = shown[ln.start..ln.end];
-        if (pre.len == 0 and lo < hi and lo <= ln.end and hi > ln.start) {
+        const here_flats = within(flats, ln.start, ln.end);
+        // Span backgrounds (search hits) under the selection, as editors
+        // draw them.
+        for (here_flats) |fl| if (fl.background) |bg| for (try piecesOf(f.arena, ln, line_text, fl)) |sp| {
+            try f.add(.{ .rect = .{ .rect = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = bg } });
+        };
+        if (lo < hi and lo <= ln.end and hi > ln.start) {
             const a = @max(lo, ln.start) - ln.start;
             const b = @min(hi, ln.end) - ln.start;
             if (a < b) for (try hit.selection(f.arena, ln.run, line_text, a, b)) |sp| {
@@ -597,7 +821,13 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
                 try f.add(.{ .rect = .{ .rect = .{ .x = ox + ln.x + ln.run.width, .y = top + l.glyph_top, .w = nl_w, .h = l.glyph_h }, .color = sel_color } });
             }
         }
-        try text_run.draw(&f.list, f.arena, ln.run, ox + ln.x, top + l.baseline, if (ed.opts.disabled) c.text_muted else c.text);
+        const colored = try colorsIn(f.arena, here_flats, ln.start, ln.end, base, lo, hi);
+        try text_run.drawColored(&f.list, f.arena, ln.run, ox + ln.x, top + l.baseline, base, colored, -std.math.inf(f32), std.math.inf(f32));
+        // Underlines over the text, each piece on its own.
+        for (here_flats) |fl| if (fl.underline.kind != .none) for (try piecesOf(f.arena, ln, line_text, fl)) |sp| {
+            const color = fl.underline.color orelse fl.color orelse base;
+            try drawUnderline(f, fl.underline.kind, ox + ln.x + sp.x0, ox + ln.x + sp.x1, top + l.baseline, top + l.line_h, under, color);
+        };
     }
     if (shown.len == 0) {
         try label.draw(f, .{ .x = ox, .y = oy, .w = inner.w, .h = l.line_h }, ed.opts.placeholder, .{ .color = c.text_muted });
@@ -614,6 +844,50 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     try f.add(.pop_clip);
     try st.scroll.bars(f, scroll_id, bounds, f.theme.scrollbar());
     if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
+}
+
+/// What of `fl` shows on line `ln` (its text `line_text`): a span on
+/// screen for each piece, several where the direction changes.
+fn piecesOf(arena: std.mem.Allocator, ln: Line, line_text: []const u8, fl: Flat) error{OutOfMemory}![]const hit.Span {
+    const a = @max(fl.start, ln.start) - ln.start;
+    const b = @min(fl.end, ln.end) - ln.start;
+    if (a >= b) return &.{};
+    return hit.selection(arena, ln.run, line_text, a, b);
+}
+
+/// The primary face's underline at the body size, in whole pixels.
+fn underlineAt(f: *const Ui.Frame) measure.Underline {
+    const u = measure.underline(f.faces[0].font, f.theme.text.body * f.scale);
+    return .{ .top = @round(u.top), .thickness = @max(1, @round(u.thickness)) };
+}
+
+/// An underline from `x0` to `x1` under the baseline at `baseline`: a
+/// line, or a wave of quadratic curves (`u.thickness` up and down, a
+/// crest every 3 thicknesses) around where the line would be, lifted to
+/// stay above `bottom` (the line box's): it never reaches the next line.
+fn drawUnderline(f: *Ui.Frame, kind: Underline.Kind, x0: f32, x1: f32, baseline: f32, bottom: f32, u: measure.Underline, color: Color) error{OutOfMemory}!void {
+    const t = u.thickness;
+    switch (kind) {
+        .none => {},
+        .straight => {
+            const y = baseline + u.top + t / 2;
+            try f.add(.{ .line = .{ .from = .{ .x = x0, .y = y }, .to = .{ .x = x1, .y = y }, .width = t, .color = color } });
+        },
+        .wavy => {
+            const mid = @min(baseline + u.top + t / 2, bottom - 1.5 * t);
+            const half = 3 * t;
+            var b = @import("../render/path.zig").Builder.init(f.arena);
+            try b.moveTo(.{ .x = x0, .y = mid });
+            var x = x0;
+            var up = true;
+            while (x < x1) : (up = !up) {
+                const to = @min(x1, x + half);
+                try b.quadTo(.{ .x = (x + to) / 2, .y = if (up) mid - 2 * t else mid + 2 * t }, .{ .x = to, .y = mid });
+                x = to;
+            }
+            try f.add(.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = color }, .stroke = .{ .width = t } } });
+        },
+    }
 }
 
 const testing = std.testing;
@@ -698,7 +972,7 @@ const Area = struct {
 
     /// The laid out lines of the text as the area shows it.
     fn lines(a: *Area) !Layout {
-        return layout(&a.f, a.text.items, innerOf(&a.f, box).w);
+        return layout(&a.f, a.text.items, innerOf(&a.f, box).w, try flatten(a.f.arena, a.text.items, a.opts.spans));
     }
 };
 
@@ -1064,7 +1338,7 @@ test "CRLF ends a paragraph as LF does: no empty line between" {
     try t.init();
     defer t.deinit();
     var f = try t.frame(400, 300, 1);
-    const l = try layout(&f, "A\r\nB", 1000);
+    const l = try layout(&f, "A\r\nB", 1000, &.{});
     try testing.expectEqual(2, l.lines.len);
     try testing.expectEqual(1, l.lines[0].end);
     try testing.expectEqual(3, l.lines[1].start);
@@ -1103,5 +1377,298 @@ test "#499: a clipboard paste and a middle-click paste read at once each go in w
         a.t.ui.addEvent(.paste);
         try a.frame();
         try testing.expectEqual(2, a.text.items.len);
+    }
+}
+
+fn expectFlats(want: []const Flat, text: []const u8, spans: []const Span) !void {
+    const got = try flatten(testing.allocator, text, spans);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(Flat, want, got);
+}
+
+test "overlapping spans: the last to set color, background or underline wins; bold holds where any sets it" {
+    const wavy: Underline = .{ .kind = .wavy, .color = red };
+    const text = "abcdefghijklmnopqrst";
+    try expectFlats(&.{
+        .{ .start = 0, .end = 3, .color = red },
+        .{ .start = 3, .end = 5, .color = red, .background = yellow },
+        .{ .start = 5, .end = 8, .color = blue, .style = .{ .bold = true }, .background = yellow },
+        .{ .start = 8, .end = 12, .color = blue, .style = .{ .bold = true } },
+        .{ .start = 12, .end = 15, .color = blue, .style = .{ .bold = true }, .underline = wavy },
+        .{ .start = 15, .end = 20, .underline = wavy },
+    }, text, &.{
+        .{ .start = 0, .end = 10, .color = red },
+        .{ .start = 5, .end = 15, .color = blue, .bold = true },
+        .{ .start = 3, .end = 8, .background = yellow },
+        .{ .start = 12, .end = 20, .underline = wavy },
+    });
+    // Order is priority, not position: the earlier-starting span given
+    // last wins where they meet; a later span without bold keeps it.
+    try expectFlats(&.{
+        .{ .start = 0, .end = 10, .color = red, .style = .{ .bold = true } },
+        .{ .start = 10, .end = 15, .color = blue, .style = .{ .bold = true } },
+    }, text, &.{
+        .{ .start = 5, .end = 15, .color = blue, .bold = true },
+        .{ .start = 0, .end = 10, .color = red, .bold = true },
+    });
+    try expectFlats(&.{
+        .{ .start = 0, .end = 2, .style = .{ .italic = true } },
+        .{ .start = 2, .end = 4, .color = red, .style = .{ .italic = true } },
+        .{ .start = 4, .end = 6, .color = red },
+    }, text, &.{
+        .{ .start = 0, .end = 4, .italic = true },
+        .{ .start = 2, .end = 6, .color = red },
+    });
+}
+
+test "hostile spans: past the end, reversed, empty or mid-character are cut or dropped" {
+    // "é" is bytes 1..3.
+    try expectFlats(&.{
+        .{ .start = 1, .end = 6, .color = red },
+    }, "héllo", &.{
+        .{ .start = 3, .end = 2, .color = red },
+        .{ .start = 2, .end = 999, .color = red },
+        .{ .start = 900, .end = 999, .color = red },
+        .{ .start = 4, .end = 4, .color = red },
+        .{ .start = std.math.maxInt(usize), .end = 0, .color = red },
+    });
+    try expectFlats(&.{}, "", &.{.{ .start = 0, .end = 5, .color = red }});
+    // A span with nothing to draw leaves no stretch.
+    try expectFlats(&.{}, "abc", &.{.{ .start = 0, .end = 3 }});
+}
+
+test "flattening spans out of memory anywhere fails cleanly" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            const spans = [_]Span{
+                .{ .start = 0, .end = 10, .color = red },
+                .{ .start = 5, .end = 15, .bold = true },
+                .{ .start = 3, .end = 8, .background = yellow },
+            };
+            gpa.free(try flatten(gpa, "abcdefghijklmnopqrst", &spans));
+        }
+    }.run, .{});
+}
+
+/// The colors of the glyph commands drawn, in order.
+fn glyphColors(f: *const Ui.Frame) ![]Color {
+    var out: std.ArrayList(Color) = .empty;
+    for (f.list.commands.items) |c| if (c == .glyph) try out.append(f.arena, c.glyph.color);
+    return out.items;
+}
+
+/// How many commands of a kind are drawn in `color`.
+fn countColored(f: *const Ui.Frame, comptime tag: std.meta.Tag(@import("../render/DrawList.zig").Command), color: Color) usize {
+    var n: usize = 0;
+    for (f.list.commands.items) |c| if (c == tag) {
+        const col = switch (tag) {
+            .rect => c.rect.color,
+            .line => c.line.color,
+            .path => c.path.paint.solid,
+            else => unreachable,
+        };
+        n += @intFromBool(std.meta.eql(col, color));
+    };
+    return n;
+}
+
+const red: Color = .hex(0xff0000);
+const blue: Color = .hex(0x0000ff);
+const yellow: Color = .hex(0xffff00);
+
+test "spans recolored each frame cost no reshaping; bold reshapes only its paragraph" {
+    var a: Area = undefined;
+    try a.init("let x = 1;\nsecond line\nthird line");
+    defer a.deinit();
+    a.opts.spans = &.{.{ .start = 0, .end = 3, .color = red }};
+    try a.frame();
+    try a.frame();
+    const before = a.t.ui.runs.misses;
+    a.opts.spans = &.{ .{ .start = 0, .end = 3, .color = blue }, .{ .start = 11, .end = 17, .background = yellow, .underline = .{ .kind = .wavy } } };
+    try a.frame();
+    try testing.expectEqual(before, a.t.ui.runs.misses);
+    try testing.expectEqual(blue, (try glyphColors(&a.f))[0]);
+    a.opts.spans = &.{.{ .start = 0, .end = 3, .color = blue, .bold = true }};
+    try a.frame();
+    try testing.expectEqual(1, a.t.ui.runs.misses - before);
+}
+
+test "span colors on the glyphs; selected text in the theme's text color; backgrounds under the selection" {
+    var a: Area = undefined;
+    try a.init("abc def");
+    defer a.deinit();
+    a.opts.spans = &.{.{ .start = 0, .end = 3, .color = red, .background = yellow }};
+    a.st().anchor = 1;
+    a.st().caret = 5;
+    try a.frame();
+    const c = a.f.theme.colors;
+    const cols = try glyphColors(&a.f);
+    try testing.expectEqual(red, cols[0]);
+    for (cols[1..5]) |col| try testing.expectEqual(c.text, col);
+    try testing.expectEqual(c.text, cols[6]);
+    var bg: ?usize = null;
+    var sel: ?usize = null;
+    for (a.f.list.commands.items, 0..) |cmd, k| if (cmd == .rect) {
+        if (std.meta.eql(cmd.rect.color, yellow)) bg = k;
+        if (std.meta.eql(cmd.rect.color, c.selection)) sel = k;
+    };
+    try testing.expect(bg.? < sel.?);
+}
+
+test "underlines: straight is a line, wavy a path, one per piece across wrapped lines and a change of direction" {
+    var a: Area = undefined;
+    try a.init("the quick brown fox jumps over the lazy dog and keeps running far away");
+    defer a.deinit();
+    a.opts.spans = &.{.{ .start = 0, .end = 3, .color = red, .underline = .{ .kind = .straight } }};
+    try a.frame();
+    try testing.expectEqual(1, countColored(&a.f, .line, red)); // the text's color
+    const l = try a.lines();
+    try testing.expect(l.lines.len > 1);
+    a.opts.spans = &.{.{ .start = 4, .end = a.text.items.len, .underline = .{ .kind = .wavy, .color = blue } }};
+    try a.frame();
+    try testing.expectEqual(l.lines.len, countColored(&a.f, .path, blue));
+    // Under the baseline, within the line.
+    const inner = innerOf(&a.f, box);
+    var k: f32 = 0;
+    for (a.f.list.commands.items) |cmd| if (cmd == .path) {
+        const y = cmd.path.segments[0].move.y - inner.y - k * l.line_h;
+        try testing.expect(y > l.baseline and y + 1.5 <= l.line_h);
+        k += 1;
+    };
+    // Into a right-to-left word: two pieces on one line.
+    a.text.clearRetainingCapacity();
+    try a.text.appendSlice(testing.allocator, "abc שלום def");
+    a.opts.spans = &.{.{ .start = 2, .end = 7, .underline = .{ .kind = .wavy, .color = blue } }};
+    try a.frame();
+    try testing.expectEqual(2, countColored(&a.f, .path, blue));
+}
+
+test "spans left stale by typing are cut to the text: past the end, after everything is deleted" {
+    var a: Area = undefined;
+    try a.init("hello world");
+    defer a.deinit();
+    a.opts.spans = &.{ .{ .start = 6, .end = 11, .color = red, .bold = true, .underline = .{ .kind = .wavy } }, .{ .start = 40, .end = 90, .background = yellow } };
+    try a.frame();
+    try testing.expectEqual(1, countColored(&a.f, .path, red));
+    // Everything selected and deleted in one frame, the spans as they were.
+    t_ui.keyWith(&a.t.ui, .a, .{ .ctrl = true });
+    t_ui.key(&a.t.ui, .backspace);
+    try a.frame();
+    try testing.expectEqualStrings("", a.text.items);
+    try testing.expectEqual(0, countColored(&a.f, .path, red));
+    try a.typed("hey");
+    try testing.expectEqual(0, countColored(&a.f, .path, red));
+}
+
+test "while an input method composes, spans after the caret keep their text" {
+    var a: Area = undefined;
+    try a.init("ab cd");
+    defer a.deinit();
+    a.opts.spans = &.{.{ .start = 3, .end = 5, .color = red }};
+    a.place(2);
+    a.t.ui.addEvent(.{ .preedit = .init("xy", null) });
+    try a.frame();
+    const cols = try glyphColors(&a.f);
+    try testing.expectEqual(7, cols.len);
+    for (cols[0..5]) |col| try testing.expectEqual(a.f.theme.colors.text, col);
+    try testing.expectEqual(red, cols[5]);
+    try testing.expectEqual(red, cols[6]);
+}
+
+test "a span changed on one line damages only that line" {
+    var a: Area = undefined;
+    try a.init("first\nsecond\nthird\nfourth");
+    defer a.deinit();
+    a.opts.spans = &.{.{ .start = 13, .end = 18, .color = red }};
+    try a.frame();
+    const l = try a.lines();
+    a.f = try a.t.frame(300, 200, 1);
+    a.opts.history = &a.history;
+    _ = try textArea(&a.f, here, box, testing.allocator, &a.text, a.opts);
+    const prev = try testing.allocator.dupe(@import("../render/DrawList.zig").Command, a.f.list.commands.items);
+    defer testing.allocator.free(prev);
+    try a.f.end();
+    a.opts.spans = &.{.{ .start = 13, .end = 18, .color = blue, .background = yellow }};
+    try a.frame();
+    const damage = @import("../render/damage.zig");
+    const region = damage.diff(prev, a.f.list.commands.items, .{ .x0 = 0, .y0 = 0, .x1 = 300, .y1 = 200 }, a.t.ui.glyphs.fonts.items).?;
+    const inner = innerOf(&a.f, box);
+    const b = region.bounds().?;
+    // Line 2 ("third") only.
+    try testing.expect(@as(f32, @floatFromInt(b.y0)) >= inner.y + 2 * l.line_h - 1);
+    try testing.expect(@as(f32, @floatFromInt(b.y1)) <= inner.y + 3 * l.line_h + 1);
+}
+
+test "out of memory anywhere in frames with spans comes back as an error, leaking nothing" {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const sans = try Font.parse(@import("../font/bundled.zig").sans);
+            var faces = [_]Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+            ui.faces = &faces;
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(gpa);
+            try text.appendSlice(gpa, "the quick brown fox jumps over the lazy dog\nשלום abc");
+            const spans = [_]Span{
+                .{ .start = 4, .end = 9, .color = red, .bold = true },
+                .{ .start = 10, .end = 50, .underline = .{ .kind = .wavy, .color = blue } },
+                .{ .start = 0, .end = 20, .background = yellow },
+            };
+            for (0..3) |k| {
+                if (k == 1) t_ui.click(&ui, 20, 15);
+                if (k == 2) t_ui.keyWith(&ui, .a, .{ .ctrl = true });
+                var f = try ui.begin(300, 200, 1);
+                _ = try textArea(&f, here, box, gpa, &text, .{ .spans = &spans });
+                try f.end();
+            }
+        }
+    }.run, .{});
+}
+
+test "golden: syntax spans across a wrap and a right-to-left string, wavy underlines, a search hit under the selection; dark, light and high contrast" {
+    const golden = @import("../render/golden.zig");
+    const Theme = @import("../core/theme.zig").Theme;
+    const names = .{ "text_area_spans_dark", "text_area_spans_light", "text_area_spans_high_contrast_dark", "text_area_spans_high_contrast_light" };
+    const code = "fn greet() {\n  say(\"שלום עולם\", 42); // a comment that wraps onto the next line\n}";
+    const at = struct {
+        fn f(s: []const u8) usize {
+            return std.mem.indexOf(u8, code, s).?;
+        }
+    }.f;
+    inline for (names, 0..) |name, k| {
+        var a: Area = undefined;
+        try a.init(code);
+        defer a.deinit();
+        a.t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        a.t.ui.high_contrast = k >= 2;
+        // The selection from inside the search hit ("onto") on.
+        a.st().anchor = at("onto") + 2;
+        a.st().caret = at("next");
+        a.f = try a.t.frame(300, 200, 1);
+        const syn = a.f.theme.syntax;
+        const tok = struct {
+            fn f(s: []const u8, style: Theme.TokenStyle) Span {
+                return .{ .start = at(s), .end = at(s) + s.len, .color = style.color, .bold = style.bold, .italic = style.italic };
+            }
+        }.f;
+        const spans = [_]Span{
+            tok("fn", syn.get(.keyword)),
+            tok("greet", syn.get(.function)),
+            tok("say", syn.get(.function)),
+            tok("\"שלום עולם\"", syn.get(.string)),
+            tok("42", syn.get(.number)),
+            tok("// a comment that wraps onto the next line", syn.get(.comment)),
+            // A diagnostic from inside the string past it, and one over
+            // the wrap.
+            .{ .start = at("עולם"), .end = at("42") + 2, .underline = .{ .kind = .wavy, .color = a.f.theme.colors.invalid } },
+            .{ .start = at("wraps"), .end = at("next") + 4, .underline = .{ .kind = .wavy, .color = a.f.theme.colors.accent } },
+            .{ .start = at("onto"), .end = at("onto") + 4, .background = a.f.theme.colors.accent.fade(0.35) },
+            .{ .start = at("greet"), .end = at("greet") + 5, .underline = .{ .kind = .straight } },
+        };
+        _ = try textArea(&a.f, here, box, testing.allocator, &a.text, .{ .spans = &spans });
+        const b = try a.t.render(&a.f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
     }
 }

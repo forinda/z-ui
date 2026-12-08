@@ -124,6 +124,8 @@ pub const ToastOptions = toast_mod.ShowOptions;
 pub const textArea = text_area_mod.textArea;
 pub const TextAreaOptions = text_area_mod.Options;
 pub const TextAreaResult = text_area_mod.Result;
+pub const TextAreaSpan = text_area_mod.Span;
+pub const TextAreaUnderline = text_area_mod.Underline;
 pub const TextHistory = edit_mod.TextHistory;
 
 pub const beginPopup = popup_mod.beginPopup;

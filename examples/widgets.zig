@@ -7,7 +7,7 @@
 //! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
-//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, a
+//! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans, a
 //! sortable table, preference rows (a switch row, a combo row, an expander row), an about dialog, an info bar (change a setting), and a status bar. Drag the divider, press Tab to walk the focus, switch
 //! theme with the switch.
 //!
@@ -51,6 +51,8 @@ const App = struct {
     gpa: std.mem.Allocator = std.heap.page_allocator,
     notes: std.ArrayList(u8) = .empty,
     history: ?zui.widgets.TextHistory = null,
+    /// The Code tab's text, read only.
+    code: std.ArrayList(u8) = .empty,
     /// The Files tab: which folders are open, which entry of `files` is
     /// selected (an entry, not a row: rows move as folders open and close).
     open: [files.len]bool = .{ true, true, false, false, false, false, false },
@@ -74,6 +76,7 @@ const App = struct {
 
     pub fn deinit(app: *App) void {
         app.notes.deinit(app.gpa);
+        app.code.deinit(app.gpa);
         if (app.history) |*h| h.deinit();
         if (app.order) |o| app.gpa.free(o);
     }
@@ -224,13 +227,14 @@ const App = struct {
         ml.solve(panes[1]);
         // The tab shown controls the panel below: a tab panel, by its id.
         const shown_id = f.id(@src(), 0);
-        _ = try w.tabs(f, @src(), ml.rect(strip), &.{ "Preview", "About", "Files", "Notes", "Table", "Settings" }, &app.tab, .{ .label = "Views", .panel = shown_id });
+        _ = try w.tabs(f, @src(), ml.rect(strip), &.{ "Preview", "About", "Files", "Notes", "Table", "Settings", "Code" }, &app.tab, .{ .label = "Views", .panel = shown_id });
         const body = try w.beginPanel(f, ml.rect(view_panel), .{ .id = shown_id, .role = .tab_panel });
         const status = switch (app.tab) {
             2 => try tree(app, f, body),
             4 => try table(app, f, body),
             3 => try notes(app, f, body),
             5 => try settings(app, f, body),
+            6 => try code(app, f, body),
             else => try preview(app, f, body, shown_id),
         };
         w.endPanel(f);
@@ -286,6 +290,48 @@ fn notes(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     if (app.history == null) app.history = .init(app.gpa);
     _ = try zui.widgets.textArea(f, @src(), body, app.gpa, &app.notes, .{ .placeholder = "Write a note", .history = &app.history.? });
     return std.fmt.allocPrint(f.arena, "{d} bytes", .{app.notes.items.len});
+}
+
+const code_text =
+    \\fn area(w: f32, h: f32) f32 {
+    \\    // width times height
+    \\    return w * h;
+    \\}
+    \\
+    \\const total = area(3, 4) + undefined_name;
+;
+
+/// The Code tab: a read-only text area drawing spans an app gives each
+/// frame: colors from the theme's syntax styles, a search hit's
+/// background, a diagnostic's wavy underline. Returns what the status
+/// bar says.
+fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
+    if (app.code.items.len == 0) try app.code.appendSlice(app.gpa, code_text);
+    const syn = f.theme.syntax;
+    const Tok = struct {
+        fn of(word: []const u8, style: zui.Theme.TokenStyle) zui.widgets.TextAreaSpan {
+            const at = std.mem.indexOf(u8, code_text, word).?;
+            return .{ .start = at, .end = at + word.len, .color = style.color, .bold = style.bold, .italic = style.italic };
+        }
+    };
+    const missing = std.mem.indexOf(u8, code_text, "undefined_name").?;
+    const hit = std.mem.indexOf(u8, code_text, "area(3").?;
+    const spans = [_]zui.widgets.TextAreaSpan{
+        Tok.of("fn", syn.get(.keyword)),
+        Tok.of("area", syn.get(.function)),
+        Tok.of("f32", syn.get(.type)),
+        Tok.of("// width times height", syn.get(.comment)),
+        Tok.of("return", syn.get(.keyword)),
+        Tok.of("const", syn.get(.keyword)),
+        .{ .start = hit + 5, .end = hit + 6, .color = syn.get(.number).color },
+        .{ .start = hit + 8, .end = hit + 9, .color = syn.get(.number).color },
+        // A search for "area(3" (after the colors: its background wins),
+        // and the name that isn't defined.
+        .{ .start = hit, .end = hit + 6, .background = f.theme.colors.accent.fade(0.35) },
+        .{ .start = missing, .end = missing + "undefined_name".len, .underline = .{ .kind = .wavy, .color = f.theme.colors.invalid } },
+    };
+    _ = try zui.widgets.textArea(f, @src(), body, app.gpa, &app.code, .{ .label = "Code", .read_only = true, .spans = &spans });
+    return "1 match, 1 problem";
 }
 
 /// The Preview and About tabs: a menu button opening a popup, text, a
@@ -714,6 +760,23 @@ test "widgets: the Notes tab is a text area; typing and Ctrl+Z" {
     w3.inject(.{ .key = .{ .key = .z, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqualStrings("first\n", app.notes.items);
+}
+
+test "widgets: the Code tab is a read-only text area with colored spans, a search hit and a wavy underline" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .tab = 6, .gpa = gpa };
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const area = find(&ui, .text_input, "Code") orelse return error.NoTextArea;
+    try testing.expect(area.state.read_only and area.state.multiline);
+    try testing.expectEqualStrings(code_text, area.value);
 }
 
 test "widgets: the Settings tab is preference rows: a switch row, a combo row, an expander row opening, a row opening About" {
