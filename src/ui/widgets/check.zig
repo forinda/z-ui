@@ -248,6 +248,22 @@ test "a switch flips like a checkbox, its knob moving to the end when on" {
     try testing.expectEqual(f.theme.colors.accent, t_ui.first(&f, .rect).?.color); // the track
 }
 
+test "under reduced motion the switch's knob jumps to its end" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.system.reduced_motion = true;
+    var on = false;
+    var f = try t.frame(200, 100, 1);
+    _ = try sw(&f, &on);
+    const off_knob = lastRect(&f).rect;
+    t_ui.click(&t.ui, 15, 20);
+    f = try t.frame(200, 100, 1);
+    try testing.expect(try sw(&f, &on));
+    try testing.expect(lastRect(&f).rect.x > off_knob.x); // there at once
+    try testing.expect(!f.redraw);
+}
+
 fn lastRect(f: *const Ui.Frame) @FieldType(@import("../render/DrawList.zig").Command, "rect") {
     var r: ?@FieldType(@import("../render/DrawList.zig").Command, "rect") = null;
     for (f.list.commands.items) |c| if (c == .rect) {

@@ -43,7 +43,10 @@ pub const Options = struct {
 
 /// Plays `anim` in `rect`: from when it was first built, each frame for
 /// its delay, looping as it says. Built every frame while shown; one not
-/// built for a frame starts over when it's back.
+/// built for a frame starts over when it's back. It keeps playing under
+/// reduced motion (`Frame.reduceMotion`), as GNOME's apps keep GIFs
+/// playing: what it shows is the app's content, not zui's motion. An app
+/// that wants a still then draws `anim.frames[0]` with `image`.
 pub fn animation(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, anim: *const Animation, opts: Options) (error{OutOfMemory} || Store.Error)!void {
     const st = try f.state(struct { start: ?i64 = null, last: i64 = 0 }, f.id(src, opts.key));
     // A clock that went back since the last frame (a test's, a system
