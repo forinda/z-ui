@@ -6,7 +6,8 @@
 //! rested on it a moment, or once the keyboard (Tab) has focused it;
 //! gone when the pointer leaves or presses, the focus moves on, or Escape
 //! is pressed. The widget's semantic node is described by the text, so a
-//! screen reader reads it with the widget. The wait asks the frame loop
+//! screen reader reads it with the widget, and, while it shows, by the
+//! tooltip's node (`described_by`). The wait asks the frame loop
 //! for a frame when it's over (`Frame.redraw_in`), so an idle window
 //! stays idle. WAI-ARIA tooltip pattern:
 //! https://www.w3.org/WAI/ARIA/apg/patterns/tooltip/
@@ -56,7 +57,8 @@ const State = struct {
 // exactly the size of an interactive region built before it binds to it.
 // A widget id argument would end the guessing.
 pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) (error{OutOfMemory} || Store.Error)!void {
-    const st = try f.state(State, f.id(src, opts.key));
+    const tip_id = f.id(src, opts.key);
+    const st = try f.state(State, tip_id);
     const in = f.input.?;
     const widget = widgetAt(in, rect);
     if (widget != .none) try f.describeBy(widget, text);
@@ -109,7 +111,8 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const c = f.theme.colors;
     try f.add(.{ .rect = .{ .rect = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
     try label.draw(f, box, text, .{ .size = f.theme.text.small, .color = c.background, .@"align" = .center });
-    try f.describe(.{ .role = .tooltip, .label = text, .bounds = box });
+    try f.describe(.{ .id = tip_id, .role = .tooltip, .label = text, .bounds = box });
+    f.relate(widget, .described_by, tip_id);
     try f.popLayer();
     st.shown = true;
 }
@@ -358,4 +361,27 @@ test "a popup over a keyboard-focused widget hides its tooltip too" {
     _ = try Keyed.build(&t, 100);
     const f = try Keyed.build(&t, 5000);
     try testing.expectEqual(null, shown(&f));
+}
+
+test "#465: a tooltip shown describes its widget by relation too; hidden, only by text" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = false;
+    _ = try Keyed.build(&t, 0);
+    t_ui.key(&t.ui, .tab); // focuses Save
+    var f = try Keyed.build(&t, 100);
+    const Id_ = @import("../core/id.zig").Id;
+    var save: ?@import("../core/semantics.zig").Node = null;
+    for (f.semantics.nodes.items) |n| if (n.role == .button and std.mem.eql(u8, n.label, "Save")) {
+        save = n;
+    };
+    try testing.expectEqual(Id_.none, save.?.described_by);
+    f = try Keyed.build(&t, 600);
+    var tip_id: Id_ = .none;
+    for (f.semantics.nodes.items) |n| if (n.role == .tooltip) {
+        tip_id = n.id;
+    };
+    try testing.expect(tip_id != .none);
+    for (f.semantics.nodes.items) |n| if (n.role == .button and std.mem.eql(u8, n.label, "Save")) try testing.expectEqual(tip_id, n.described_by);
 }

@@ -17,13 +17,19 @@
 //!
 //! Roles follow WAI-ARIA's (https://www.w3.org/TR/wai-aria-1.2/#role_definitions),
 //! the vocabulary every platform accessibility API maps from.
+//!
+//! Relations name another node by its id (`Node.labelled_by`,
+//! `described_by`, `controls`): what labels it, what describes it, what
+//! it controls (a tab its panel). Readers of the tree give the reverse
+//! too (the panel is controlled by the tab).
 // ponytail: screen readers read the tree over AT-SPI (platform/atspi),
 // and hear its changes from a diff of each frame's tree against the last
 // (atspi/events.zig: by path, nothing core-side yet; UIA and
 // NSAccessibility will want it here, #466). Actions are clicks the
-// bridge makes from the node's bounds; values in a range and a field's
-// caret are here (`range`, `caret`). No relations, no selected state
-// (#465). Every new widget must describe itself.
+// bridge makes from the node's bounds (no expand or scroll-into-view of
+// their own); values in a range and a field's caret are here (`range`,
+// `caret`). A relation names one node, by id: a node without an id
+// can't be a target. Every new widget must describe itself.
 
 const std = @import("std");
 const Id = @import("id.zig").Id;
@@ -59,7 +65,8 @@ pub const Role = enum {
     progressbar,
     /// A row of tabs; its children are `tab`s.
     tab_list,
-    /// One tab: `checked` when it is the one shown.
+    /// One tab: `selected` when it is the one shown; it `controls` the
+    /// `tab_panel` it shows.
     tab,
     /// A bar of status messages (a status bar).
     status,
@@ -67,7 +74,9 @@ pub const Role = enum {
     menubar,
     /// A list of commands or choices in a popup.
     menu,
-    /// One entry of a menu or menu bar; `checked` when it shows a check.
+    /// One entry of a menu or menu bar; `checkable` when it can show a
+    /// check, `checked` when it does; `has_popup` and `expandable` when
+    /// it opens a menu (`expanded` while open).
     menuitem,
     /// A control showing one choice of several, opening a list of them
     /// (a dropdown, or select); its value is the choice.
@@ -87,6 +96,21 @@ pub const Role = enum {
     columnheader,
     /// One cell of a grid's row.
     gridcell,
+    /// A list of rows that open and close (a file tree); its children
+    /// are `treeitem`s.
+    tree,
+    /// One row of a tree: `expandable` when it has children, `expanded`
+    /// while they show, `selected` when chosen.
+    treeitem,
+    /// A link to somewhere else.
+    link,
+    /// A row of controls, usually buttons.
+    toolbar,
+    /// An important message to hear at once (an error); `status` is for
+    /// the ones that can wait.
+    alert,
+    /// What a tab shows; the tab `controls` it.
+    tab_panel,
 };
 
 /// How a widget is, this frame.
@@ -96,17 +120,32 @@ pub const State = struct {
     pressed: bool = false,
     focused: bool = false,
     disabled: bool = false,
-    /// A checkbox or radio that is checked, a switch that is on; the tab
-    /// shown, a list or table row selected.
+    /// A checkbox or radio that is checked, a switch that is on, a menu
+    /// item showing its check.
     checked: bool = false,
+    /// Can be checked, checked or not (aria-checked false, not absent):
+    /// a menu item that shows a check when on. Checkboxes, switches and
+    /// radios are by their role.
+    checkable: bool = false,
+    /// Chosen among its siblings (aria-selected): the tab shown, a list,
+    /// tree or table row selected.
+    selected: bool = false,
     /// A text input taking several lines (aria-multiline).
     multiline: bool = false,
     /// A text input that can be read and selected, not edited
     /// (aria-readonly).
     read_only: bool = false,
     /// A menu item whose submenu is open, a combobox whose choices are
-    /// (aria-expanded).
+    /// (aria-expanded true).
     expanded: bool = false,
+    /// Can be expanded, open or not (aria-expanded false, not absent): a
+    /// closed submenu owner, a tree row with children.
+    expandable: bool = false,
+    /// Opens a menu or list of choices (aria-haspopup): a submenu
+    /// owner, a menu bar title, a dropdown.
+    has_popup: bool = false,
+    /// Being changed, not ready to read (aria-busy).
+    busy: bool = false,
     /// What it holds isn't valid (aria-invalid): text that isn't a
     /// number in a number field.
     invalid: bool = false,
@@ -143,7 +182,19 @@ pub const Node = struct {
     /// Where the caret and selection are in `value`, for a text field;
     /// null for others.
     caret: ?Caret = null,
+    /// The node that labels this one (aria-labelledby); `.none` for none.
+    labelled_by: Id = .none,
+    /// The node that describes this one (aria-describedby): a tooltip
+    /// shown. `.none` for none.
+    described_by: Id = .none,
+    /// The node this one controls (aria-controls): a tab's panel.
+    /// `.none` for none.
+    controls: Id = .none,
 };
+
+/// How one node points at another (`Frame.relate`): the fields of
+/// `Node` by those names.
+pub const Relation = enum { labelled_by, described_by, controls };
 
 /// A value in a range: what a screen reader reads and sets (AT-SPI's
 /// Value interface, aria-valuemin/max/now).
@@ -170,7 +221,8 @@ pub const Caret = struct {
 };
 
 /// What a widget says about itself (`Frame.describe`). Its state comes
-/// from input routing by `id`; `disabled` from the widget.
+/// from input routing by `id`; `disabled` and the other flags, `State`'s
+/// fields of those names, from the widget; the relations are `Node`'s.
 pub const Description = struct {
     id: Id = .none,
     role: Role,
@@ -179,12 +231,20 @@ pub const Description = struct {
     bounds: Rect,
     disabled: bool = false,
     checked: bool = false,
+    checkable: bool = false,
+    selected: bool = false,
     multiline: bool = false,
     read_only: bool = false,
     expanded: bool = false,
+    expandable: bool = false,
+    has_popup: bool = false,
+    busy: bool = false,
     invalid: bool = false,
     range: ?Range = null,
     caret: ?Caret = null,
+    labelled_by: Id = .none,
+    described_by: Id = .none,
+    controls: Id = .none,
 };
 
 /// A frame's nodes, being built.
@@ -209,6 +269,9 @@ pub const Tree = struct {
             .depth = depth,
             .range = d.range,
             .caret = d.caret,
+            .labelled_by = d.labelled_by,
+            .described_by = d.described_by,
+            .controls = d.controls,
         });
         return @intCast(t.nodes.items.len - 1);
     }

@@ -5,7 +5,8 @@
 //! A to-do list on zui: a text field to type into, a button and Enter
 //! to add, a checkbox per item, and a count in a status bar. Shows the
 //! app owning its data (the list, the text being typed) while widgets
-//! keep only what they need between frames.
+//! keep only what they need between frames. It follows the desktop's
+//! dark or light style and accent color (`Ui.connectDesktop`).
 //!
 //! `zig build todo` runs it (Linux, Wayland).
 
@@ -84,8 +85,10 @@ pub fn main(init: std.process.Init) !void {
     var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
     ui.faces = &faces;
 
-    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "todo");
+    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "todo", null);
     defer window.close();
+    // Dark or light, and the accent, as the desktop has them, live.
+    try ui.connectDesktop(init.environ_map);
 
     var app: App = .{ .gpa = gpa };
     defer app.deinit();

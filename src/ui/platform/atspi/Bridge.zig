@@ -27,6 +27,11 @@
 //! items), and is what the debug server does; the bridge says false when
 //! something else is on top at the centre.
 //!
+//! Relations (`GetRelationSet`) are the nodes' (`labelled_by`,
+//! `described_by`, `controls`), each target by the id it names, and
+//! their reverse (label for, description for, controlled by), found by
+//! a pass over the nodes; the types as GTK maps the ARIA relations.
+//!
 //! Text offsets are characters (code points), as AT-SPI counts them; the
 //! tree's are UTF-8 bytes (`text.zig` turns one into the other).
 //!
@@ -76,8 +81,8 @@
 // ponytail: no EditableText (writing a field's text from outside needs
 // the caret placed first: text injection alone can't); no SetCaretOffset,
 // SetSelection, GetOffsetAtPoint or text attributes. The Cache interface
-// answers empty: clients walk the tree. Selection (choosing list rows
-// from outside) waits for the selected state (#465).
+// answers empty: clients walk the tree. No Selection interface (choosing
+// list rows from outside: rows say `selected`, a click selects one).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -746,6 +751,20 @@ fn errorName(e: CallError) []const u8 {
     };
 }
 
+/// Each relation a node has, with its AT-SPI type (`AtspiRelationType`,
+/// atspi-constants.h) and the type of its reverse.
+const relation_types = [_]struct { semantics.Relation, u32, u32 }{
+    .{ .labelled_by, 2, 1 }, // LABELLED_BY, LABEL_FOR
+    .{ .described_by, 18, 17 }, // DESCRIBED_BY, DESCRIPTION_FOR
+    .{ .controls, 3, 4 }, // CONTROLLER_FOR, CONTROLLED_BY
+};
+
+/// The first node with id `id`; null for none.
+fn nodeWithId(nodes: []const semantics.Node, id: Id) ?u32 {
+    for (nodes, 0..) |n, i| if (n.id == id) return @intCast(i);
+    return null;
+}
+
 /// Answers one message: a method call on one of our objects. Of the
 /// rest, what the registry says about listeners is kept.
 fn answer(b: *Bridge, m: wire.Message, view: View) Connection.Error!void {
@@ -878,7 +897,9 @@ const Call = struct {
         }
         if (eql(member, "GetRelationSet")) {
             try c.expect("");
-            try c.w.endArray(try c.w.beginArray('('));
+            const a = try c.w.beginArray('(');
+            if (c.obj == .node) try c.relations(c.obj.node);
+            try c.w.endArray(a);
             return "a(ua(so))";
         }
         if (eql(member, "GetRole")) {
@@ -920,6 +941,69 @@ const Call = struct {
             return "as";
         }
         return null;
+    }
+
+    /// Writes node `i`'s relations, `(ua(so))` each, as GTK names them
+    /// (gtkatspicontext.c, `collect_relations`): what it points at (its
+    /// `labelled_by`, `described_by`, `controls`), then the reverse of
+    /// what points at it (label for, description for, controlled by).
+    /// A target no node has is left out. Linear in the nodes, for many
+    /// id-less sources under one parent too (their paths are the
+    /// parent's plus an index counted on from the last one's).
+    fn relations(c: *Call, i: u32) CallError!void {
+        const nodes = c.view.nodes;
+        const n = nodes[i];
+        inline for (relation_types) |rt| {
+            const to = @field(n, @tagName(rt[0]));
+            if (to != .none) if (nodeWithId(nodes, to)) |j| {
+                try c.w.structure();
+                try c.w.uint32(rt[1]);
+                const a = try c.w.beginArray('(');
+                try c.ref(.{ .node = j });
+                try c.w.endArray(a);
+            };
+        }
+        if (n.id == .none) return;
+        inline for (relation_types) |rt| {
+            const field = @tagName(rt[0]);
+            const any = for (nodes) |m| {
+                if (@field(m, field) == n.id) break true;
+            } else false;
+            if (any) {
+                try c.w.structure();
+                try c.w.uint32(rt[2]);
+                const a = try c.w.beginArray('(');
+                // The last id-less source's parent, path, index and node.
+                var last: ?struct { parent: ?u32, base: [max_path]u8, base_len: usize, raw: u32, at: u32 } = null;
+                for (nodes, 0..) |m, jj| if (@field(m, field) == n.id and exported(nodes, @intCast(jj))) {
+                    const j: u32 = @intCast(jj);
+                    if (m.id != .none) {
+                        try c.ref(.{ .node = j });
+                    } else {
+                        if (last != null and last.?.parent == m.parent) {
+                            const l = &last.?;
+                            var k = l.at + 1;
+                            l.raw += 1;
+                            while (k < j) : (k += 1) {
+                                if (builtin.is_test) test_scanned += 1;
+                                if (nodes[k].parent == m.parent) l.raw += 1;
+                            }
+                            l.at = j;
+                        } else {
+                            last = .{ .parent = m.parent, .base = undefined, .base_len = 0, .raw = rawIndex(nodes, j), .at = j };
+                            const l = &last.?;
+                            // A parent of an exported node is exported.
+                            const base: []const u8 = if (m.parent) |p| pathOf(.{ .node = p }, nodes, &l.base).? else path_prefix ++ "x";
+                            if (m.parent == null) @memcpy(l.base[0..base.len], base);
+                            l.base_len = base.len;
+                        }
+                        try c.refAt(.{ .node = j }, last.?.base[0..last.?.base_len], last.?.raw);
+                    }
+                    if (c.w.out.items.len > max_reply) return c.tooBig();
+                };
+                try c.w.endArray(a);
+            }
+        }
     }
 
     fn application(c: *Call, member: []const u8) CallError!?[]const u8 {
@@ -3682,4 +3766,92 @@ test "DoAction says false for what a user couldn't click, and past max_requests"
         try testing.expect(!try a.reader.boolean());
     }
     try testing.expectEqual(0, h.bridge.takeRequests().len);
+}
+
+test "relations: by node id, each with its reverse, as GetRelationSet gives them" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = [_]semantics.Node{
+        mk(0x1, .tab, "Files", .{ .selected = true }, null, 0),
+        mk(0x2, .tab_panel, "", .{}, null, 0),
+        mk(0x3, .button, "Save", .{}, null, 0),
+        mk(0x4, .tooltip, "Saves it", .{}, null, 0),
+        mk(0x5, .text_input, "", .{}, null, 0),
+        mk(0x6, .label, "Name", .{}, null, 0),
+        mk(0x7, .button, "Gone", .{}, null, 0),
+    };
+    nodes[0].controls = @fromBackingInt(0x2);
+    nodes[2].described_by = @fromBackingInt(0x4);
+    nodes[4].labelled_by = @fromBackingInt(0x6);
+    nodes[6].controls = @fromBackingInt(0x9); // no such node: left out
+    const view: View = .{ .nodes = &nodes };
+    const p = path_prefix ++ "000000000000000";
+    // Each object: its relations' types (AtspiRelationType) and targets.
+    const Want = struct { []const u8, []const u32, []const []const u8 };
+    for ([_]Want{
+        .{ p ++ "1", &.{3}, &.{p ++ "2"} }, // CONTROLLER_FOR
+        .{ p ++ "2", &.{4}, &.{p ++ "1"} }, // CONTROLLED_BY
+        .{ p ++ "3", &.{18}, &.{p ++ "4"} }, // DESCRIBED_BY
+        .{ p ++ "4", &.{17}, &.{p ++ "3"} }, // DESCRIPTION_FOR
+        .{ p ++ "5", &.{2}, &.{p ++ "6"} }, // LABELLED_BY
+        .{ p ++ "6", &.{1}, &.{p ++ "5"} }, // LABEL_FOR
+        .{ p ++ "7", &.{}, &.{} },
+    }) |want| {
+        var a = try h.ok(view, want[0], accessible_iface, "GetRelationSet", "", .{});
+        defer a.deinit();
+        var set = try a.reader.array();
+        for (want[1], want[2]) |kind, target| {
+            var rel = try set.structure();
+            try testing.expectEqual(kind, try rel.uint32());
+            var targets = try rel.array();
+            try testing.expectEqualStrings(target, try refOf(&targets));
+            try testing.expectEqual(null, targets.peek());
+        }
+        try testing.expectEqual(null, set.peek());
+    }
+}
+
+test "reverse relations from many id-less siblings: linear, each path right" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const n = 2_000;
+    const nodes = try testing.allocator.alloc(semantics.Node, n + 3);
+    defer testing.allocator.free(nodes);
+    // A group (1) of `n` id-less labels described by a tooltip (4), an
+    // id-less root between them, and the tooltip.
+    nodes[0] = mk(0x1, .group, "", .{}, null, 0);
+    for (nodes[1 .. n + 1]) |*nd| {
+        nd.* = mk(0, .label, "", .{}, 0, 1);
+        nd.described_by = @fromBackingInt(0x4);
+    }
+    nodes[n + 1] = mk(0, .label, "", .{}, null, 0);
+    nodes[n + 1].described_by = @fromBackingInt(0x4);
+    nodes[n + 2] = mk(0x4, .tooltip, "", .{}, null, 0);
+    test_scanned = 0;
+    var a = try h.ok(.{ .nodes = nodes }, path_prefix ++ "0000000000000004", accessible_iface, "GetRelationSet", "", .{});
+    defer a.deinit();
+    try testing.expect(test_scanned <= 2 * nodes.len);
+    var set = try a.reader.array();
+    var rel = try set.structure();
+    try testing.expectEqual(17, try rel.uint32()); // DESCRIPTION_FOR
+    var targets = try rel.array();
+    var buf: [max_path]u8 = undefined;
+    for (0..n) |k|
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, path_prefix ++ "0000000000000001_{d}", .{k}), try refOf(&targets));
+    try testing.expectEqualStrings(path_prefix ++ "x_1", try refOf(&targets));
+    try testing.expectEqual(null, targets.peek());
+}
+
+test "events: a row selected, a closed folder opened" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = [_]semantics.Node{mk(0xd, .treeitem, "src", .{ .expandable = true }, null, 0)};
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    nodes[0].state.selected = true;
+    nodes[0].state.expanded = true;
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000d Object.StateChanged expanded 1 "0"
+        \\000000000000000d Object.StateChanged selected 1 "0"
+        \\
+    );
 }

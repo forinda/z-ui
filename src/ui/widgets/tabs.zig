@@ -22,6 +22,7 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const measure = @import("../text/measure.zig");
 const label = @import("label.zig");
 const common = @import("common.zig");
+const Id = @import("../core/id.zig").Id;
 
 /// How a tab strip is built.
 pub const Options = struct {
@@ -29,6 +30,10 @@ pub const Options = struct {
     key: u64 = 0,
     /// What the tabs choose between, for the semantic tree.
     label: []const u8 = "",
+    /// The panel the chosen tab shows, by its id (`beginPanel`'s
+    /// `PanelOptions.id`): the chosen tab controls it. `.none`: none
+    /// described.
+    panel: Id = .none,
 };
 
 /// A strip of tabs across `rect`, one per label, each as wide as its
@@ -78,7 +83,7 @@ pub fn tabs(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, 
     for (labels, rects, 0..) |text, r, k| {
         const chosen = k == selected.*;
         const hovered = f.interaction(f.id(src, k)).hovered;
-        try f.describe(.{ .id = f.id(src, k), .role = .tab, .label = text, .bounds = r, .checked = chosen });
+        try f.describe(.{ .id = f.id(src, k), .role = .tab, .label = text, .bounds = r, .selected = chosen, .controls = if (chosen) opts.panel else .none });
         if (hovered and !chosen) try f.add(.{ .rect = .{ .rect = r, .color = c.control } });
         try label.draw(f, r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
         if (chosen) {
@@ -171,7 +176,7 @@ test "the chosen tab is underlined in the accent, in the text color; the others 
     try testing.expectEqual(8 + 6, muted);
 }
 
-test "tabs say what they are: a tab list of tabs, the chosen one checked" {
+test "tabs say what they are: a tab list of tabs, the chosen one selected" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
@@ -186,8 +191,20 @@ test "tabs say what they are: a tab list of tabs, the chosen one checked" {
         try testing.expectEqual(.tab, tab.role);
         try testing.expectEqual(1, tab.depth);
         try testing.expectEqualStrings(names[k], tab.label);
-        try testing.expectEqual(k == 2, tab.state.checked);
+        try testing.expectEqual(k == 2, tab.state.selected);
+        try testing.expect(!tab.state.checked);
     }
+}
+
+test "#465: the chosen tab controls the panel it shows" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 1;
+    var f = try t.frame(300, 100, 1);
+    const shows = f.id(@src(), 0);
+    _ = try tabs(&f, @src(), strip, &names, &sel, .{ .panel = shows });
+    for (f.semantics.nodes.items[1..], 0..) |tab, k| try testing.expectEqual(if (k == 1) shows else Id.none, tab.controls);
 }
 
 test "tabs wider than their strip are clipped to it; a choice past the end is pulled back; none is fine" {

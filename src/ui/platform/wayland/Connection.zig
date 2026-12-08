@@ -51,29 +51,36 @@ pub const Message = struct {
     bytes: []const u8,
 };
 
-/// Resolves the compositor socket path the same way libwayland does:
-/// absolute WAYLAND_DISPLAY is used as is, otherwise it is relative to
-/// XDG_RUNTIME_DIR; WAYLAND_DISPLAY defaults to "wayland-0".
-pub fn socketPath(buf: []u8, runtime_dir: ?[]const u8, display: ?[]const u8) error{ NoRuntimeDir, NameTooLong }![]const u8 {
+/// Resolves the compositor socket path as libwayland does: an absolute
+/// WAYLAND_DISPLAY is used as is, otherwise it is relative to
+/// XDG_RUNTIME_DIR; without WAYLAND_DISPLAY, "wayland-0", as libwayland
+/// does. `NoDisplay` without XDG_RUNTIME_DIR for a relative name.
+pub fn socketPath(buf: []u8, runtime_dir: ?[]const u8, display: ?[]const u8) error{ NoDisplay, NameTooLong }![]const u8 {
     const name = display orelse "wayland-0";
     if (std.fs.path.isAbsolute(name)) {
         if (name.len > buf.len) return error.NameTooLong;
         @memcpy(buf[0..name.len], name);
         return buf[0..name.len];
     }
-    const dir = runtime_dir orelse return error.NoRuntimeDir;
+    const dir = runtime_dir orelse return error.NoDisplay;
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch error.NameTooLong;
 }
 
-/// Connects to the compositor socket at `path`.
-pub fn connect(path: []const u8) (Error || error{NameTooLong})!Connection {
+/// Connects to the compositor socket at `path`. `ConnectionRefused`
+/// when nothing is there, or nothing listening (refused or reset): no
+/// compositor at that name.
+pub fn connect(path: []const u8) (Error || error{ NameTooLong, ConnectionRefused })!Connection {
     var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
     if (path.len >= addr.path.len) return error.NameTooLong;
     @memcpy(addr.path[0..path.len], path);
 
     const fd: linux.fd_t = @intCast(try check(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0)));
     errdefer _ = linux.close(fd);
-    _ = try check(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)));
+    const rc = linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un));
+    switch (linux.errno(rc)) {
+        .NOENT, .CONNREFUSED, .CONNRESET => return error.ConnectionRefused,
+        else => _ = try check(rc),
+    }
     return fromFd(fd);
 }
 
@@ -276,9 +283,10 @@ fn check(rc: usize) Error!usize {
 test "socketPath joins XDG_RUNTIME_DIR and WAYLAND_DISPLAY" {
     var buf: [108]u8 = undefined;
     try std.testing.expectEqualStrings("/run/user/1000/wayland-1", try socketPath(&buf, "/run/user/1000", "wayland-1"));
+    // No WAYLAND_DISPLAY: "wayland-0", as libwayland does.
     try std.testing.expectEqualStrings("/run/user/1000/wayland-0", try socketPath(&buf, "/run/user/1000", null));
     try std.testing.expectEqualStrings("/tmp/wl", try socketPath(&buf, null, "/tmp/wl"));
-    try std.testing.expectError(error.NoRuntimeDir, socketPath(&buf, null, "wayland-0"));
+    try std.testing.expectError(error.NoDisplay, socketPath(&buf, null, "wayland-0"));
 }
 
 test "new ids count up from 2 (1 is wl_display)" {

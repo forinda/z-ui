@@ -215,7 +215,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items: []const Item, o: Open) !R
         const i = try f.interact(item_id, row, .{ .click = !it.disabled });
         const has_sub = subs and it.items.len > 0;
         const sub_shown = st.sub == k and st.sub_open;
-        try f.describe(.{ .id = if (it.disabled) .none else item_id, .role = .menuitem, .label = it.label, .bounds = row, .disabled = it.disabled, .checked = it.checked orelse false, .expanded = sub_shown });
+        try f.describe(.{ .id = if (it.disabled) .none else item_id, .role = .menuitem, .label = it.label, .bounds = row, .disabled = it.disabled, .checked = it.checked orelse false, .checkable = it.checked != null, .expanded = sub_shown, .expandable = has_sub, .has_popup = has_sub });
         if (i.clicked and !it.disabled) {
             if (has_sub) {
                 try openSub(f, id, st, k, null, false);
@@ -448,7 +448,7 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const i = try f.interact(id, rect, .{ .click = true, .focus = true });
     // A click toggles it (the open menu leaves its anchor's clicks alone).
     if (common.activated(f, id, i) or common.keyPressed(f, id, i, &.{.down}, false)) st.open = !st.open or !i.clicked;
-    try f.describe(.{ .id = id, .role = .combobox, .label = opts.label, .value = current, .bounds = rect, .expanded = st.open });
+    try f.describe(.{ .id = id, .role = .combobox, .label = opts.label, .value = current, .bounds = rect, .expanded = st.open, .has_popup = true });
 
     const c = f.theme.colors;
     const s = f.scale;
@@ -591,15 +591,17 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const was = st.open;
     try f.beginNode(.{ .id = .none, .role = .menubar, .label = opts.label, .bounds = rect });
     const titles = try f.arena.alloc(Rect, menus_.len);
+    // Each title's node: `expanded` is set once the menus below are done
+    // (a hover, Left/Right or Escape there changes which one is open).
+    const title_nodes = try f.arena.alloc(usize, menus_.len);
     const moved = if (f.pointer) |pt| if (f.pointer_before) |q| pt.x != q.x or pt.y != q.y else true else false;
     const underline = opts.keys and (st.alt_down or st.keyed != null);
     var x = rect.x;
-    for (marks, titles, tids, 0..) |mk, *t, tid, k| {
+    for (marks, titles, tids, title_nodes, 0..) |mk, *t, tid, *tn, k| {
         const w = @ceil(measure.width(f.faces, mk.text, text_px)) + 2 * pad;
         t.* = .{ .x = x, .y = rect.y, .w = @min(w, @max(0, rect.x + rect.w - x)), .h = rect.h };
         x += w;
         const i = try f.interact(tid, t.*, .{ .click = true });
-        try f.describe(.{ .id = tid, .role = .menuitem, .label = mk.text, .bounds = t.* });
         if (i.clicked) {
             st.open = if (st.open == k) null else k;
             st.by_keys = false;
@@ -612,6 +614,8 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             if (st.by_keys) st.keyed = k;
             st.start = null;
         }
+        tn.* = f.semantics.nodes.items.len;
+        try f.describe(.{ .id = tid, .role = .menuitem, .label = mk.text, .bounds = t.*, .expandable = true, .has_popup = true });
         const keyed = st.keyed == k and st.open == null;
         const lit = st.open == k or i.hovered or keyed;
         const radius = f.theme.radii.md * s;
@@ -667,6 +671,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         st.by_keys = false;
     } else if (was != null and st.open == null and !st.by_keys) giveBack(f, was_id, st.focus_before);
     if (st.open == null) st.by_keys = false;
+    for (title_nodes, 0..) |tn, k| f.semantics.nodes.items[tn].state.expanded = st.open == k;
     return chosen;
 }
 
@@ -1810,4 +1815,85 @@ test "review of #480: a dropdown says it's expanded while its choices are open" 
     _ = try size(&f, &selected);
     try testing.expectEqual(null, node(&f, .menu, "Size"));
     try testing.expect(!comboExpanded(&f));
+}
+
+const view_items = [_]Item{
+    .{ .label = "Wrap", .checked = false },
+    .{ .label = "Ruler", .checked = true },
+    .{ .label = "Plain" },
+    .{ .label = "Zoom", .items = &.{ .{ .label = "In" }, .{ .label = "Out" } } },
+};
+
+fn viewCtx(f: *Ui.Frame) !?Pick {
+    const r = try contextMenu(f, @src(), whole, &view_items, .{ .label = "View" });
+    try f.end();
+    return r;
+}
+
+fn stateOf(f: *const Ui.Frame, role: @import("../core/semantics.zig").Role, name: []const u8) @import("../core/semantics.zig").State {
+    for (f.semantics.nodes.items) |n| if (n.role == role and std.mem.eql(u8, n.label, name)) return n.state;
+    return .{ .disabled = true }; // no such node: matches nothing a test wants
+}
+
+test "#465: items that can show a check are checkable, checked or not; a submenu owner has a popup, expandable" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    _ = try viewCtx(&f);
+    rightClick(&t, 50, 40);
+    f = try t.frame(400, 300, 1);
+    _ = try viewCtx(&f);
+    const wrap = stateOf(&f, .menuitem, "Wrap");
+    try testing.expect(wrap.checkable and !wrap.checked);
+    const ruler = stateOf(&f, .menuitem, "Ruler");
+    try testing.expect(ruler.checkable and ruler.checked);
+    const plain = stateOf(&f, .menuitem, "Plain");
+    try testing.expect(!plain.checkable and !plain.has_popup and !plain.expandable);
+    const zoom = stateOf(&f, .menuitem, "Zoom");
+    try testing.expect(zoom.has_popup and zoom.expandable and !zoom.expanded);
+}
+
+test "#465: a menu bar's titles have popups, expanded while theirs is open; a dropdown has one too" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    const file = stateOf(&f, .menuitem, "File");
+    try testing.expect(file.has_popup and file.expandable and !file.expanded);
+    clickOn(&t, node(&f, .menuitem, "File").?);
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    try testing.expect(stateOf(&f, .menuitem, "File").expanded);
+    try testing.expect(!stateOf(&f, .menuitem, "Edit").expanded);
+
+    var selected: usize = 0;
+    f = try t.frame(400, 300, 1);
+    _ = try size(&f, &selected);
+    try testing.expect(stateOf(&f, .combobox, "Size").has_popup);
+}
+
+test "a menu bar: a title's expanded state is the frame's last word, after hover and Escape" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    const edit_title = node(&f, .menuitem, "Edit").?;
+    clickOn(&t, node(&f, .menuitem, "File").?);
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    // Hovering Edit moves the open menu there: only Edit is expanded.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = edit_title.x + 2, .y = edit_title.y + 2 } });
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    try testing.expect(!stateOf(&f, .menuitem, "File").expanded);
+    try testing.expect(stateOf(&f, .menuitem, "Edit").expanded);
+    // Escape closes the menu: no title is expanded.
+    t_ui.key(&t.ui, .escape);
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    try testing.expectEqual(null, node(&f, .menu, "Edit"));
+    try testing.expect(!stateOf(&f, .menuitem, "Edit").expanded);
 }

@@ -21,12 +21,12 @@
 //! children, flattened): `Row.disclosure` indents a row by its depth and
 //! draws the arrow that opens or closes it, and with `Options.tree`
 //! Right and Left ask to open and close the selected row (`Result.expand`,
-//! `Result.collapse`); the caller changes its tree.
+//! `Result.collapse`); the caller changes its tree. With `Options.tree`
+//! the list is a `tree` of `treeitem`s in the semantic tree, a row with
+//! children `expandable`, and `expanded` while open.
 //!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/listbox/,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/treeview/
-// ponytail: tree rows are plain `list_item`s in the semantic tree, with
-// no `treeitem` role or open state; tree roles come with #465.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -104,6 +104,8 @@ pub const Row = struct {
     /// The whole row; a tree row's content goes where `disclosure` says.
     rect: Rect,
     selected: bool,
+    /// The row's semantic node (its index in `Frame.semantics.nodes`).
+    node: usize,
 
     /// Whether a tree row has children, and if they show.
     pub const Node = enum { leaf, closed, open };
@@ -120,6 +122,9 @@ pub const Row = struct {
         const content_x = @min(arrow.x + arrow.w, r.rect.x + r.rect.w);
         const content: Rect = .{ .x = content_x, .y = r.rect.y, .w = @max(0, r.rect.x + r.rect.w - content_x), .h = r.rect.h };
         if (node == .leaf) return content;
+        const row_node = &f.semantics.nodes.items[r.node];
+        row_node.state.expandable = true;
+        row_node.state.expanded = node == .open;
         if (l.press) |p| if (p.row == r.index and p.x >= arrow.x and p.x < arrow.x + arrow.w) {
             l.result.toggle = r.index;
         };
@@ -153,6 +158,7 @@ pub const List = struct {
     count: usize,
     selected: usize,
     grid: bool,
+    tree: bool,
     /// How wide each row is (pixels).
     row_w: f32,
     /// The rows selected: from `low` to `high`, both in.
@@ -195,9 +201,10 @@ pub const List = struct {
         } else if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
             try f.add(.{ .rect = .{ .rect = rect, .color = c.control } });
         };
-        try f.beginNode(.{ .role = if (l.grid) .row else .list_item, .bounds = rect, .checked = selected });
+        try f.beginNode(.{ .role = if (l.grid) .row else if (l.tree) .treeitem else .list_item, .bounds = rect, .selected = selected });
         l.in_row = true;
-        return .{ .list = l, .index = k, .rect = rect, .selected = selected };
+        const open = f.semantics.open.items;
+        return .{ .list = l, .index = k, .rect = rect, .selected = selected, .node = open[open.len - 1] };
     }
 
     /// Where row `k` (in view, or the selection) starts on screen. Rows
@@ -370,7 +377,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const offset: f32 = @floatCast(scroll.y - @as(f64, @floatFromInt(first)) * row_h);
     const in_view: usize = @intFromFloat(@ceil((rect.h + @max(0, offset)) / row_h));
     const last = first + @min(in_view, count - first);
-    try f.beginNode(.{ .id = id, .role = if (opts.grid) .grid else .list, .label = opts.label, .bounds = whole });
+    try f.beginNode(.{ .id = id, .role = if (opts.grid) .grid else if (opts.tree) .tree else .list, .label = opts.label, .bounds = whole });
     try f.add(.{ .push_clip = rect });
     return .{
         .f = f,
@@ -380,6 +387,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         .count = count,
         .selected = selected.*,
         .grid = opts.grid,
+        .tree = opts.tree,
         .row_w = row_w,
         .low = @min(anchor, selected.*),
         .high = @max(anchor, selected.*),
@@ -472,6 +480,53 @@ test "only the rows in view are built, of a million" {
     try testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5, 6, 7 }, x.built.items);
 }
 
+test "#465: a tree list is a tree of tree items; folders say whether they are open" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 2;
+    var f = try t.frame(200, 100, 1);
+    var l = try beginList(&f, @src(), view, 3, &sel, .{ .row_h = test_row_h, .tree = true, .label = "Files" });
+    const kinds = [_]Row.Node{ .open, .leaf, .closed };
+    while (try l.next()) |row| _ = try row.disclosure(0, kinds[row.index]);
+    _ = try l.end();
+    try f.end();
+    var rows: usize = 0;
+    for (f.semantics.nodes.items) |n| switch (n.role) {
+        .tree => try testing.expectEqualStrings("Files", n.label),
+        .treeitem => {
+            try testing.expectEqual(rows == 2, n.state.selected);
+            try testing.expectEqual(kinds[rows] != .leaf, n.state.expandable);
+            try testing.expectEqual(kinds[rows] == .open, n.state.expanded);
+            rows += 1;
+        },
+        .list, .list_item => return error.TestNotATree,
+        else => {},
+    };
+    try testing.expectEqual(3, rows);
+}
+
+test "disclosure marks the row's node, even with a group begun inside the row" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var f = try t.frame(200, 100, 1);
+    var l = try beginList(&f, @src(), view, 1, &sel, .{ .row_h = test_row_h, .tree = true });
+    while (try l.next()) |row| {
+        try f.beginNode(.{ .role = .group, .bounds = row.rect });
+        _ = try row.disclosure(0, .closed);
+        f.endNode();
+    }
+    _ = try l.end();
+    try f.end();
+    for (f.semantics.nodes.items) |n| switch (n.role) {
+        .treeitem => try testing.expect(n.state.expandable),
+        .group => try testing.expect(!n.state.expandable),
+        else => {},
+    };
+}
+
 test "a click selects the row under it" {
     var x: Fixture = undefined;
     try x.init();
@@ -515,7 +570,7 @@ test "focused, the keys move the selection and keep it in view; Enter activates"
     try testing.expectEqual(0, x.sel);
 }
 
-test "the semantic tree: a list of items, the selected one checked" {
+test "the semantic tree: a list of items, the selected one selected" {
     var x: Fixture = undefined;
     try x.init();
     defer x.deinit();
@@ -531,7 +586,8 @@ test "the semantic tree: a list of items, the selected one checked" {
             try testing.expectEqualStrings("Files", n.label);
         },
         .list_item => {
-            try testing.expectEqual(items == 1, n.state.checked);
+            try testing.expectEqual(items == 1, n.state.selected);
+            try testing.expect(!n.state.checked);
             items += 1;
         },
         else => {},

@@ -29,7 +29,7 @@ pub const Granularity = enum(u32) { char, word, sentence, line, paragraph };
 /// by characters, words and lines.
 pub fn hasText(role: semantics.Role) bool {
     return switch (role) {
-        .label, .text_input, .document, .status, .tooltip => true,
+        .label, .text_input, .document, .status, .alert, .tooltip => true,
         else => false,
     };
 }
@@ -240,4 +240,9 @@ test "a change is what lies between the common start and end, on character bound
         try testing.expectEqualStrings(c[2], c[0][d.prefix .. c[0].len - d.suffix]);
         try testing.expectEqualStrings(c[3], c[1][d.prefix .. c[1].len - d.suffix]);
     }
+}
+
+test "#465: an alert's text is read as a status's is" {
+    try testing.expect(hasText(.alert) and hasText(.status));
+    try testing.expect(!hasText(.tab_panel));
 }

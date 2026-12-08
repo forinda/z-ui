@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const Rect = zui.DrawList.Rect;
 
 /// zui logs every Wayland message at `debug`; keep the terminal quiet.
 pub const std_options: std.Options = .{ .log_level = .info };
@@ -54,7 +55,6 @@ const App = struct {
 
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         const w = zui.widgets;
-        const Rect = zui.DrawList.Rect;
         f.title = "widgets";
         // The theme is the frame's, for every widget built in it. The
         // switch below changes it after it was used: zui builds a frame
@@ -94,7 +94,9 @@ const App = struct {
         const panes = try w.split(f, @src(), .{ .x = c.x, .y = c.y + h, .w = c.w, .h = c.h - h - status_h }, .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
 
         // The sidebar: one control per row.
-        const side = try w.panel(f, inset(panes[0], pad / 2), .{ .title = "Controls" });
+        // A panel begun holds the widgets built until it ends: a screen
+        // reader finds them in it.
+        const side = try w.beginPanel(f, inset(panes[0], pad / 2), .{ .title = "Controls" });
         var y = side.y;
         const row = struct {
             fn next(r: Rect, at: *f32, height: f32, space: f32) Rect {
@@ -114,57 +116,75 @@ const App = struct {
             _ = try w.radio(f, @src(), row(side, &y, h, gap), text, &app.size, size, .{ .key = i });
         _ = try w.slider(f, @src(), row(side, &y, h, gap), "Volume", &app.volume, 0, 100, .{ .step = 1 });
         try w.progress(f, row(side, &y, @round(6 * s), gap), app.volume / 100, .{ .label = "Volume" });
+        w.endPanel(f);
 
         // The main area: tabs over a panel, a menu button opening a popup.
         const main_area = inset(panes[1], pad / 2);
         const strip: Rect = .{ .x = main_area.x, .y = main_area.y, .w = main_area.w, .h = h };
-        _ = try w.tabs(f, @src(), strip, &.{ "Preview", "About", "Files", "Notes", "Table" }, &app.tab, .{ .label = "Views" });
-        const body = try w.panel(f, .{ .x = main_area.x, .y = strip.y + h + gap, .w = main_area.w, .h = @max(0, main_area.h - h - gap) }, .{});
-        if (app.tab == 2) return tree(app, f, body, status_h);
-        if (app.tab == 4) return table(app, f, body, status_h);
-        if (app.tab == 3) {
-            // A text area: wrapped lines, undo with Ctrl+Z.
-            if (app.history == null) app.history = .init(app.gpa);
-            _ = try w.textArea(f, @src(), body, app.gpa, &app.notes, .{ .placeholder = "Write a note", .history = &app.history.? });
-            const count = try std.fmt.allocPrint(f.arena, "{d} bytes", .{app.notes.items.len});
-            return w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", count }, &.{if (app.light) "Light" else "Dark"});
-        }
-        const menu: Rect = .{ .x = body.x, .y = body.y, .w = @round(110 * s), .h = h };
-        if (try w.button(f, @src(), menu, "Insert…", .{})) app.menu_open = !app.menu_open;
-        const text_size: f32 = switch (app.size) {
-            .small => f.theme.text.small,
-            .medium => f.theme.text.body,
-            .large => f.theme.text.title,
+        // The tab shown controls the panel below: a tab panel, by its id.
+        const shown_id = f.id(@src(), 0);
+        _ = try w.tabs(f, @src(), strip, &.{ "Preview", "About", "Files", "Notes", "Table" }, &app.tab, .{ .label = "Views", .panel = shown_id });
+        const body = try w.beginPanel(f, .{ .x = main_area.x, .y = strip.y + h + gap, .w = main_area.w, .h = @max(0, main_area.h - h - gap) }, .{ .id = shown_id, .role = .tab_panel });
+        const status = switch (app.tab) {
+            2 => try tree(app, f, body),
+            4 => try table(app, f, body),
+            3 => try notes(app, f, body),
+            else => try preview(app, f, body),
         };
-        const text = if (app.tab == 0)
-            try std.fmt.allocPrint(f.arena, "Pressed {d} times. Inserted: {s}. This text wraps at the panel's edge when \"Wrap text\" is checked, and ends in an ellipsis when not.", .{ app.clicks, app.picked })
-        else
-            "Every widget here is a function: it draws into a rectangle and returns what happened. The app keeps the values they change.";
-        const text_y = menu.y + h + gap;
-        try w.label(f, .{ .x = body.x, .y = text_y, .w = body.w, .h = @max(0, body.y + body.h - text_y) }, text, .{ .wrap = app.wrap, .size = text_size });
-        // A right click in the panel inserts too.
-        const inserts = [_][]const u8{ "A table", "An image", "A link" };
-        const context = [_]w.MenuItem{ .{ .label = inserts[0] }, .{ .label = inserts[1] }, .{ .label = inserts[2] } };
-        if (try w.contextMenu(f, @src(), body, &context, .{ .label = "Insert" })) |p| app.picked = inserts[p.item];
-
-        // The popup: built last of the main area, drawn above everything.
-        // Its size is the outside: the items plus the popup's padding.
-        const popup_pad = @round(f.theme.spacing.sm * s);
-        if (try w.beginPopup(f, @src(), &app.menu_open, menu, @round(160 * s), 3 * h + 2 * gap + 2 * popup_pad, .{ .label = "Insert" })) |in| {
-            for ([_][]const u8{ "A table", "An image", "A link" }, 0..) |item, i| {
-                const r: Rect = .{ .x = in.x, .y = in.y + @as(f32, @floatFromInt(i)) * (h + gap), .w = in.w, .h = h };
-                if (try w.button(f, @src(), r, item, .{ .key = i })) {
-                    app.picked = item;
-                    app.menu_open = false;
-                }
-            }
-            try w.endPopup(f);
-        }
-
-        const clicks = try std.fmt.allocPrint(f.arena, "{d} presses", .{app.clicks});
-        try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", clicks }, &.{if (app.light) "Light" else "Dark"});
+        w.endPanel(f);
+        try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", status }, &.{if (app.light) "Light" else "Dark"});
     }
 };
+
+/// The Notes tab: a text area, wrapped lines, undo with Ctrl+Z. Returns
+/// what the status bar says.
+fn notes(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
+    if (app.history == null) app.history = .init(app.gpa);
+    _ = try zui.widgets.textArea(f, @src(), body, app.gpa, &app.notes, .{ .placeholder = "Write a note", .history = &app.history.? });
+    return std.fmt.allocPrint(f.arena, "{d} bytes", .{app.notes.items.len});
+}
+
+/// The Preview and About tabs: a menu button opening a popup, text, a
+/// context menu. Returns what the status bar says.
+fn preview(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
+    const w = zui.widgets;
+    const s = f.scale;
+    const h = w.controlHeight(f);
+    const gap = @round(f.theme.spacing.sm * s);
+    const menu: Rect = .{ .x = body.x, .y = body.y, .w = @round(110 * s), .h = h };
+    if (try w.button(f, @src(), menu, "Insert…", .{})) app.menu_open = !app.menu_open;
+    const text_size: f32 = switch (app.size) {
+        .small => f.theme.text.small,
+        .medium => f.theme.text.body,
+        .large => f.theme.text.title,
+    };
+    const text = if (app.tab == 0)
+        try std.fmt.allocPrint(f.arena, "Pressed {d} times. Inserted: {s}. This text wraps at the panel's edge when \"Wrap text\" is checked, and ends in an ellipsis when not.", .{ app.clicks, app.picked })
+    else
+        "Every widget here is a function: it draws into a rectangle and returns what happened. The app keeps the values they change.";
+    const text_y = menu.y + h + gap;
+    try w.label(f, .{ .x = body.x, .y = text_y, .w = body.w, .h = @max(0, body.y + body.h - text_y) }, text, .{ .wrap = app.wrap, .size = text_size });
+    // A right click in the panel inserts too.
+    const inserts = [_][]const u8{ "A table", "An image", "A link" };
+    const context = [_]w.MenuItem{ .{ .label = inserts[0] }, .{ .label = inserts[1] }, .{ .label = inserts[2] } };
+    if (try w.contextMenu(f, @src(), body, &context, .{ .label = "Insert" })) |p| app.picked = inserts[p.item];
+
+    // The popup: built last of the main area, drawn above everything.
+    // Its size is the outside: the items plus the popup's padding.
+    const popup_pad = @round(f.theme.spacing.sm * s);
+    if (try w.beginPopup(f, @src(), &app.menu_open, menu, @round(160 * s), 3 * h + 2 * gap + 2 * popup_pad, .{ .label = "Insert" })) |in| {
+        for ([_][]const u8{ "A table", "An image", "A link" }, 0..) |item, i| {
+            const r: Rect = .{ .x = in.x, .y = in.y + @as(f32, @floatFromInt(i)) * (h + gap), .w = in.w, .h = h };
+            if (try w.button(f, @src(), r, item, .{ .key = i })) {
+                app.picked = item;
+                app.menu_open = false;
+            }
+        }
+        try w.endPopup(f);
+    }
+
+    return std.fmt.allocPrint(f.arena, "{d} presses", .{app.clicks});
+}
 
 /// The Table tab's rows: made up from their index.
 const table_rows = 10_000;
@@ -175,7 +195,8 @@ fn rowSize(k: usize) usize {
 }
 
 /// The Table tab: ten thousand rows, sorted by a click on a title.
-fn table(app: *App, f: *zui.Ui.Frame, body: zui.DrawList.Rect, status_h: f32) !void {
+/// Returns what the status bar says.
+fn table(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     const w = zui.widgets;
     if (app.order == null) {
         const o = try app.gpa.alloc(usize, table_rows);
@@ -214,8 +235,7 @@ fn table(app: *App, f: *zui.Ui.Frame, body: zui.DrawList.Rect, status_h: f32) !v
         };
         std.sort.pdq(usize, order, s, By.less);
     };
-    const picked = try std.fmt.allocPrint(f.arena, "{d} selected", .{@max(app.selection.at, app.selection.anchor) - @min(app.selection.at, app.selection.anchor) + 1});
-    try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", picked }, &.{if (app.light) "Light" else "Dark"});
+    return std.fmt.allocPrint(f.arena, "{d} selected", .{@max(app.selection.at, app.selection.anchor) - @min(app.selection.at, app.selection.anchor) + 1});
 }
 
 /// The Files tab's tree: each entry's depth; a folder holds the deeper
@@ -260,7 +280,7 @@ fn shown(app: *const App, out: *[files.len]usize) []usize {
     return out[0..n];
 }
 
-fn tree(app: *App, f: *zui.Ui.Frame, body: zui.DrawList.Rect, status_h: f32) !void {
+fn tree(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     const w = zui.widgets;
     var buf: [files.len]usize = undefined;
     const rows = shown(app, &buf);
@@ -290,7 +310,7 @@ fn tree(app: *App, f: *zui.Ui.Frame, body: zui.DrawList.Rect, status_h: f32) !vo
             if (p > 0) app.file = rows[p - 1];
         }
     }
-    try w.statusBar(f, .{ .x = f.content.x, .y = f.content.y + f.content.h - status_h, .w = f.content.w, .h = status_h }, &.{ "zui widgets", files[app.file].name }, &.{if (app.light) "Light" else "Dark"});
+    return files[app.file].name;
 }
 
 /// `r` shrunk by `by` on every side.
@@ -307,7 +327,7 @@ pub fn main(init: std.process.Init) !void {
     var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
     ui.faces = &faces;
 
-    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "widgets");
+    var window = try zui.Window.openFromEnv(gpa, init.environ_map, "widgets", null);
     defer window.close();
     // Screen readers (Orca) read the widgets when the accessibility bus is there.
     var a11y = try zui.atspi.Bridge.open(gpa, init.environ_map, "widgets");
@@ -484,7 +504,7 @@ test "widgets: the Files tab is a tree; clicks and keys open and close folders" 
     try ui.run(testing.io, &w, &app, App.build);
     // src and ui open, widgets closed: src, ui, widgets, editor, build.zig.
     var items: usize = 0;
-    for (ui.semantics) |n| items += @intFromBool(n.role == .list_item);
+    for (ui.semantics) |n| items += @intFromBool(n.role == .treeitem);
     try testing.expectEqual(5, items);
     // "widgets" (row 2): a click selects it, Enter opens it.
     const label = find(&ui, .label, "widgets").?.bounds;
@@ -547,4 +567,40 @@ test "widgets: the Table tab: a grid; a click on Size sorts the rows by it" {
     try testing.expectEqualStrings("ascending", find(&ui, .columnheader, "Size").?.value);
     try testing.expect(find(&ui, .label, "0 KB") != null); // file 0, the smallest
     try testing.expect(find(&ui, .label, "file 1") == null); // 7919 KB, far down now
+}
+
+test "widgets: groups hold their widgets; the tab shown controls its panel" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{};
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const nodes = ui.semantics;
+    // The Controls panel: the buttons, checkbox, switch, radios, slider
+    // and progress bar are its children.
+    const controls = for (nodes, 0..) |n, i| {
+        if (n.role == .group and std.mem.eql(u8, n.label, "Controls")) break i;
+    } else return error.NoControls;
+    for ([_]zui.semantics.Role{ .button, .checkbox, .@"switch", .radio, .slider, .progressbar }) |role| {
+        const n = find(&ui, role, "").?;
+        try testing.expectEqual(@as(?u32, @intCast(controls)), n.parent);
+    }
+    // The tab shown controls the tab panel, which holds the view.
+    const tab = for (nodes) |n| {
+        if (n.role == .tab and n.state.selected) break n;
+    } else return error.NoTab;
+    const panel = for (nodes, 0..) |n, i| {
+        if (n.role == .tab_panel) break i;
+    } else return error.NoPanel;
+    try testing.expect(tab.controls != .none);
+    try testing.expectEqual(nodes[panel].id, tab.controls);
+    const text = for (nodes) |n| {
+        if (n.role == .label and std.mem.startsWith(u8, n.label, "Pressed")) break n;
+    } else return error.NoText;
+    try testing.expectEqual(@as(?u32, @intCast(panel)), text.parent);
 }

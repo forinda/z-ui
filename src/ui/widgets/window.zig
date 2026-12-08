@@ -27,9 +27,8 @@ pub const Options = struct {
     key: u64 = 0,
 };
 
-/// Two presses closer than this (ms) and `slop` are a double click.
-// ponytail: fixed; the desktop's setting (GNOME's double-click time)
-// would come from the platform once there's a settings reader.
+/// Two presses closer than this (ms) and `slop` are a double click,
+/// unless the desktop says otherwise (`Frame.system.double_click_ms`).
 const double_ms = 400;
 /// How far (logical pixels) the pointer may wander while still clicking:
 /// further, and a press on the title bar becomes a move.
@@ -91,7 +90,7 @@ pub fn dragArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         const p = i.pressed_at;
         st.done = false;
         st.from = .{ p.x, p.y };
-        if (st.primed and t != 0 and t -% st.time <= double_ms and @abs(p.x - st.at[0]) <= near and @abs(p.y - st.at[1]) <= near) {
+        if (st.primed and t != 0 and t -% st.time <= (f.system.double_click_ms orelse double_ms) and @abs(p.x - st.at[0]) <= near and @abs(p.y - st.at[1]) <= near) {
             st.primed = false;
             st.done = true;
             if (w.capabilities.maximize) f.window_request = if (w.state.maximized) .unmaximize else .maximize;
@@ -250,9 +249,12 @@ pub fn resizeBorders(f: *Ui.Frame) error{OutOfMemory}!void {
         .{ .{ .x = 0, .y = H - b, .w = k, .h = b }, .{ .bottom = true, .left = true }, .nesw_resize },
         .{ .{ .x = 0, .y = H - k, .w = b, .h = k }, .{ .bottom = true, .left = true }, .nesw_resize },
     };
-    const tiled: u4 = @bitCast(w.state.tiled);
+    // Tiled sides, and sides that can't move (min = max), have none.
+    var none = w.state.tiled;
+    if (w.limits.fixedWidth()) none = .{ .top = none.top, .bottom = none.bottom, .left = true, .right = true };
+    if (w.limits.fixedHeight()) none = .{ .top = true, .bottom = true, .left = none.left, .right = none.right };
     for (zones, 0..) |z, n| {
-        if (@as(u4, @bitCast(z[1])) & tiled != 0) continue;
+        if (@as(u4, @bitCast(z[1])) & @as(u4, @bitCast(none)) != 0) continue;
         const id = f.id(@src(), n);
         const i = try f.interact(id, z[0], .{ .click = true, .block = true });
         if (i.hovered or i.active) f.cursor = z[2];
@@ -444,6 +446,22 @@ test "a double click on the title bar maximizes, or restores; slow clicks don't"
     try testing.expectEqual(null, f.window_request);
 }
 
+test "the desktop's double-click time is used when it has one" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.system.double_click_ms = 800; // slow hands
+    var f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    press(&t, 50, 20, 1000);
+    f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    press(&t, 50, 20, 1700);
+    f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    try testing.expectEqual(.maximize, f.window_request.?);
+}
+
 test "a right click on the title bar opens the window menu where it was" {
     var t: t_ui.TestUi = undefined;
     try t.init();
@@ -520,6 +538,10 @@ test "no borders when maximized, fullscreen, decorated by the system, or on tile
         .{ .{ .decorations = .server }, 1, 50 },
         .{ .{ .decorations = .client, .state = .{ .tiled = .{ .left = true } } }, 1, 50 },
         .{ .{ .decorations = .client, .state = .{ .tiled = .{ .left = true, .top = true } } }, 2, 2 },
+        // A fixed width has no side borders; a fixed height no top or bottom.
+        .{ .{ .decorations = .client, .limits = .{ .min_width = 200, .max_width = 200 } }, 1, 50 },
+        .{ .{ .decorations = .client, .limits = .{ .min_width = 200, .max_width = 200 } }, 199, 50 },
+        .{ .{ .decorations = .client, .limits = .{ .min_height = 100, .max_height = 100 } }, 100, 1 },
     };
     for (cases) |c| {
         var f = try t.frame(200, 100, 1);
