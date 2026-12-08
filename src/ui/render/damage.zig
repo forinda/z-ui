@@ -309,7 +309,12 @@ const Clips = struct {
                 c.edges = c.edges.cut(rc);
                 c.clip = c.edges.span(c.clip);
             },
-            .push_group => |g| try c.follow(.{ .push_clip = g.rect }),
+            // The renderer rounds a group's rect to whole pixels.
+            .push_group => |g| {
+                const x0 = @round(g.rect.x);
+                const y0 = @round(g.rect.y);
+                try c.follow(.{ .push_clip = .{ .x = x0, .y = y0, .w = @round(g.rect.x + g.rect.w) - x0, .h = @round(g.rect.y + g.rect.h) - y0 } });
+            },
             .pop_clip, .pop_group => {
                 if (c.depth == 0) return error.UnbalancedClip;
                 c.depth -= 1;
@@ -319,8 +324,13 @@ const Clips = struct {
         }
     }
 
+    /// The same clip, reached through the same clips: each soft clip's
+    /// edge pixels are mixed back at its pop by its own coverage, so an
+    /// outer clip moved changes what draws under the inner one.
     fn same(a: Clips, b: Clips) bool {
-        return std.meta.eql(a.clip, b.clip) and std.meta.eql(a.edges, b.edges);
+        if (a.depth != b.depth or !std.meta.eql(a.clip, b.clip) or !std.meta.eql(a.edges, b.edges)) return false;
+        for (a.stack[0..a.depth], b.stack[0..b.depth]) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
     }
 };
 
@@ -362,9 +372,10 @@ fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, synthetic: Font
     if (font < fonts.len) {
         const f = &fonts[font];
         const box = f.glyphBox(glyph) orelse return .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 }; // no ink
-        const k = size / @as(f32, @floatFromInt(f.units_per_em));
-        // Hinted at the size the glyph cache draws: whole 1/64 px.
-        const k_hinted = raster.scaleY(f, @round(size * 64) / 64, true);
+        // At the size the glyph cache draws: whole 1/64 px.
+        const drawn = @round(size * 64) / 64;
+        const k = drawn / @as(f32, @floatFromInt(f.units_per_em));
+        const k_hinted = raster.scaleY(f, drawn, true);
         const y_max: f32 = @floatFromInt(box.y_max);
         const y_min: f32 = @floatFromInt(box.y_min);
         // A synthetic italic leans the box: its top right, its bottom
@@ -372,7 +383,7 @@ fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, synthetic: Font
         const slant: f32 = if (synthetic.italic) raster.italic_slant else 0;
         const x0 = x + (@as(f32, @floatFromInt(box.x_min)) + slant * @min(0, y_min)) * k - 1;
         const x1 = x + (@as(f32, @floatFromInt(box.x_max)) + slant * @max(0, y_max)) * k + 1 +
-            if (synthetic.bold) @ceil(raster.boldStrength(size)) else 0;
+            if (synthetic.bold) @ceil(raster.boldStrength(drawn)) else 0;
         const y0 = y - @max(y_max * k, y_max * k_hinted) - 1;
         const y1 = y - @min(y_min * k, y_min * k_hinted) + 1;
         return .around(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
@@ -712,4 +723,79 @@ test "a hinted glyph's bounds cover every row it inks" {
         const y = top + @as(i32, @intCast(row));
         if (inked) try testing.expect(y >= area.y0 and y < area.y1);
     }
+}
+
+test "a glyph's bounds reach as far as the glyph cache's quantized size inks" {
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(@import("../font/bundled.zig").mono));
+    const font = &cache.fonts.items[id];
+    // A font whose glyphs reach hundreds of ems (as an accepted font's
+    // can: a units per em of 16, coordinates in the thousands): the
+    // 1/128 px the cache rounds the size up by moves their far edges
+    // pixels.
+    font.units_per_em = 1;
+    const g = font.glyphIndex('M');
+    const size: f32 = 32.5001 / 64.0; // drawn at 33/64
+    for ([_]FontStyle{ .{}, .{ .italic = true }, .{ .bold = true } }) |style| {
+        const p = (try cache.getStyled(id, g, size, 10, style)).?;
+        const area = bounds(.{ .glyph = .{ .font = id, .glyph = g, .size = size, .x = 10, .y = 400, .color = white, .synthetic = style } }, cache.fonts.items).?;
+        const top: i32 = 400 - p.mask.top;
+        for (0..p.mask.height) |row| for (0..p.mask.width) |col| {
+            if (p.mask.coverage[row * p.mask.width + col] == 0) continue;
+            const x = p.x + @as(i32, @intCast(col));
+            const y = top + @as(i32, @intCast(row));
+            try testing.expect(x >= area.x0 and x < area.x1 and y >= area.y0 and y < area.y1);
+        };
+    }
+}
+
+/// Test-only: column `x` of row 0 as the software renderer draws `cmds`
+/// on a transparent 10 × 10 bitmap.
+fn renderedAt(cmds: []const Command, x: usize) !u32 {
+    const Bitmap = @import("Bitmap.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    var px: [100]u32 = @splat(0);
+    var b: Bitmap = .{ .pixels = &px, .width = 10, .height = 10, .stride = 10 };
+    var r = try @import("Rasterizer.zig").init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    try @import("software.zig").render(testing.allocator, cmds, &b, &r, &cache);
+    return px[x];
+}
+
+test "a clip under another clip is a change when the outer one moves, though their cut is the same" {
+    // The outer clip's edge pixel is mixed back at its own pop, by its
+    // own coverage: the pixel changes, the inner clip's edges don't.
+    const before = [_]Command{
+        .{ .push_clip = .{ .x = 245.0 / 256.0, .y = 0, .w = 2 - 245.0 / 256.0, .h = 1 } },
+        .{ .push_clip = .{ .x = 246.0 / 256.0, .y = 0, .w = 2 - 246.0 / 256.0, .h = 1 } },
+        rect(0, 0, 2, 1),
+        .pop_clip,
+        .pop_clip,
+    };
+    var after = before;
+    after[0] = .{ .push_clip = .{ .x = 13.0 / 256.0, .y = 0, .w = 2 - 13.0 / 256.0, .h = 1 } };
+    try testing.expect(try renderedAt(&before, 0) != try renderedAt(&after, 0));
+    const r = diff(&before, &after, test_screen, &.{}) orelse return error.NoDamage;
+    try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 1 }, r.bounds().?);
+    try testing.expectEqual(null, diff(&after, &after, test_screen, &.{}));
+}
+
+test "a group's rect clips at whole pixels, as the renderer rounds it" {
+    // The group rounds to x 1..8; the clip inside it moves within pixel 1.
+    const before = [_]Command{
+        .{ .push_group = .{ .rect = .{ .x = 1.4, .y = 0, .w = 6.6, .h = 10 }, .opacity = 255 } },
+        .{ .push_clip = .{ .x = 1.1, .y = 0, .w = 6.9, .h = 10 } },
+        rect(0, 0, 10, 10),
+        .pop_clip,
+        .pop_group,
+    };
+    var after = before;
+    after[1] = .{ .push_clip = .{ .x = 1.3, .y = 0, .w = 6.7, .h = 10 } };
+    try testing.expect(try renderedAt(&before, 1) != try renderedAt(&after, 1));
+    const r = diff(&before, &after, test_screen, &.{}) orelse return error.NoDamage;
+    try testing.expectEqual(Area{ .x0 = 1, .y0 = 0, .x1 = 8, .y1 = 10 }, r.bounds().?);
 }
