@@ -1,42 +1,76 @@
 #!/bin/sh
 # PreToolUse hook (Bash) for the read-only agents (planner, reviewers): lets through only commands that read.
-# Each `|` stage must start with an allowed reader; redirects, `;`, `&`, `$(` and backquotes are refused, so
-# nothing can write a file or chain another command. Exit 2 blocks the call and tells the agent why.
+# An allowlist, failing closed: no shell syntax but `|` between stages and plain quotes; each stage a known reader
+# whose every flag is checked (long options by any abbreviation). Exit 2 blocks the call and tells the agent why.
 set -f
 input=$(cat)
-if command -v jq >/dev/null 2>&1; then
-	cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
-else
-	cmd=$(printf '%s' "$input" | sed -nE 's/.*"command"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' | head -n 1)
-fi
 refuse() {
-	echo "read-only agent: $1. Allowed: git diff/log/show/status/blame/ls-files/rev-parse/merge-base, gh api (reads), gh issue/pr view, gh pr diff, curl -fsS from raw.githubusercontent.com/forinda, grep, rg, ls, cat, head, tail, wc, sort, find (no -delete/-exec), joined by |." >&2
+	echo "read-only agent: $1. Allowed, joined by |: git diff/log/show/status/blame/ls-files/rev-parse/merge-base; gh api <path> (--paginate, --slurp, --jq/-q, -H); gh issue|pr view|list, gh pr diff; curl -fsSL <https://raw.githubusercontent.com/forinda/...>; grep, ls, cat, head, tail, wc; find without actions." >&2
 	exit 2
 }
+command -v jq >/dev/null 2>&1 || refuse "jq is needed to read the command"
+cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
+nl='
+'
+cr=$(printf '\r')
 case $cmd in
-*'>'* | *';'* | *'&'* | *'$('* | *'`'*) refuse "no redirects, ';', '&', '\$(' or backquotes" ;;
+*"$nl"* | *"$cr"*) refuse "one line only" ;;
+*'>'* | *'<'* | *';'* | *'&'* | *'$'* | *'`'* | *'('* | *')'* | *'{'* | *'}'* | *'\'*) refuse "no shell syntax but |" ;;
 esac
-printf '%s\n' "$cmd" | tr '|' '\n' | while IFS= read -r stage; do
-	# shellcheck disable=SC2086
+# denied NAME OPTION...: NAME (before any =) is OPTION or an abbreviation of it of 4 or more characters.
+denied() {
+	name=${1%%=*}
+	shift
+	[ ${#name} -ge 4 ] || return 1
+	for opt; do case $opt in "$name"*) return 0 ;; esac; done
+	return 1
+}
+printf '%s\n' "$cmd" | tr -d "\"'" | tr '|' '\n' | while IFS= read -r stage; do
 	set -- $stage
-	case $1 in
+	[ $# -gt 0 ] || exit 1
+	tool=$1
+	shift
+	case $tool in
 	git)
-		case $2 in diff | log | show | status | blame | ls-files | rev-parse | merge-base) ;; *) exit 1 ;; esac
-		case " $* " in *' --output'*) exit 1 ;; esac ;;
+		case $1 in diff | log | show | status | blame | ls-files | rev-parse | merge-base) ;; *) exit 1 ;; esac
+		for a; do denied "$a" --output --ext-diff && exit 1; done ;;
 	gh)
-		case $2 in
-		api) case " $* " in *' -X '* | *' --method '* | *' -f '* | *' -F '* | *' --field '* | *' --raw-field '* | *' --input '*) exit 1 ;; esac ;;
-		issue | pr) case $3 in view | diff | list) ;; *) exit 1 ;; esac ;;
+		case $1 in
+		api)
+			shift
+			want= paths=0
+			for a; do
+				if [ -n "$want" ]; then want=; continue; fi
+				case $a in
+				--paginate | --slurp | --silent | -i | --include) ;;
+				--jq | -q | -H | --header) want=1 ;;
+				--jq=* | --header=*) ;;
+				-*) exit 1 ;;
+				graphql | */graphql) exit 1 ;;
+				*) paths=$((paths + 1)) ;;
+				esac
+			done
+			[ "$paths" = 1 ] || exit 1 ;;
+		issue | pr)
+			case $2 in view | list) ;; diff) [ "$1" = pr ] || exit 1 ;; *) exit 1 ;; esac
+			for a; do case $a in -w | --web | --w*) exit 1 ;; esac; done ;;
 		*) exit 1 ;;
 		esac ;;
 	curl)
-		case " $* " in *' -o '* | *' -O '* | *' --output '* | *' -T '* | *' -d '* | *' --data'*) exit 1 ;; esac
-		case " $* " in *' https://raw.githubusercontent.com/forinda/'*) ;; *) exit 1 ;; esac ;;
-	find) case " $* " in *' -delete '* | *' -exec'* | *' -ok'* | *' -fprint'* | *' -fls '*) exit 1 ;; esac ;;
-	sort) case " $* " in *' -o'* | *' --output'*) exit 1 ;; esac ;;
-	grep | rg | ls | cat | head | tail | wc) ;;
-	'') ;;
+		urls=0
+		for a; do
+			case $a in
+			-f | -s | -S | -L | -fs | -sS | -fsS | -fsSL | -fSs | -sSf | --fail | --silent | --show-error | --location) ;;
+			https://raw.githubusercontent.com/forinda/*) urls=$((urls + 1)) ;;
+			*) exit 1 ;;
+			esac
+		done
+		[ "$urls" = 1 ] || exit 1 ;;
+	find)
+		for a; do case $a in -delete | -exec* | -ok* | -fprint* | -fls | -execdir | -okdir) exit 1 ;; esac; done ;;
+	grep | ls | cat | head | tail | wc) ;;
 	*) exit 1 ;;
 	esac
-done || refuse "a command that may write"
+	: # the stage passed (the loop's status is its last command's)
+done || refuse "a command that may write or run something"
 exit 0

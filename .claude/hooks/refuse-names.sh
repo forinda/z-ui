@@ -19,9 +19,11 @@ cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
 printf '%s' "$cmd" | grep -Eq "$gate" || exit 0
 text=$cmd
 next=
-# ponytail: words split on spaces, so a message file whose path has spaces is not read; a shell parser if needed.
-for word in $cmd; do
-	word=$(printf '%s' "$word" | tr -d "\"'")
+# The command's words as the shell would split them, quotes and all, by xargs (which runs printf, never a shell):
+# a quoted path with spaces is one word. Unbalanced quotes (a command the shell would refuse too): split on spaces.
+words=$(printf '%s' "$cmd" | xargs printf '%s\n' 2>/dev/null) ||
+	words=$(printf '%s' "$cmd" | tr -d "\"'" | tr ' ' '\n')
+while IFS= read -r word; do
 	file=
 	if [ -n "$next" ]; then
 		file=$word
@@ -36,7 +38,9 @@ for word in $cmd; do
 	case $word in *=@*) file=${word#*=@} ;; esac
 	[ -n "$file" ] && [ -f "$file" ] && text="$text
 $(cat "$file")"
-done
+done <<EOF
+$words
+EOF
 if printf '%s' "$text" | grep -Eiq 'kview|clarusjs'; then
 	echo 'Refused: the commit or gh text names a project outside this work. Take the name out.' >&2
 	exit 2
