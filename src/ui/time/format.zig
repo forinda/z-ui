@@ -668,7 +668,10 @@ fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Na
         },
         'z', 'O', 'X', 'x' => {
             const z = v.zone orelse return error.InvalidPattern;
+            // ISO's X and x can't write seconds: rounded to the minute.
+            // A localized GMT offset can: exact, as TR35 allows.
             const off = roundedToMinute(z.offset_s);
+            const exact = z.offset_s;
             switch (letter) {
                 'z' => switch (count) {
                     1...3 => {
@@ -678,19 +681,20 @@ fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Na
                         if (a.len >= 3 and a.len <= 6 and for (a) |ch| {
                             if (!std.ascii.isAlphabetic(ch)) break false;
                         } else true) return sink.put(.zone, a);
-                        return utcOffset(sink, names, off, false);
+                        return utcOffset(sink, names, exact, false);
                     },
-                    4 => return utcOffset(sink, names, off, true),
+                    4 => return utcOffset(sink, names, exact, true),
                     else => return error.InvalidPattern,
                 },
                 'O' => return switch (count) {
-                    1 => utcOffset(sink, names, off, false),
-                    4 => utcOffset(sink, names, off, true),
+                    1 => utcOffset(sink, names, exact, false),
+                    4 => utcOffset(sink, names, exact, true),
                     else => error.InvalidPattern,
                 },
                 else => {
                     if (count > 3) return error.InvalidPattern;
-                    if (letter == 'X' and off == 0) return sink.put(.zone, "Z");
+                    // Z only for UTC itself, not an offset rounded to 0.
+                    if (letter == 'X' and exact == 0) return sink.put(.zone, "Z");
                     const a = @abs(off);
                     var buf: [16]u8 = undefined;
                     buf[0] = if (off < 0) '-' else '+';
@@ -711,7 +715,7 @@ fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Na
     }
 }
 
-/// "UTC", "UTC+3", "UTC+5:30"; `long`: "UTC+03:00".
+/// "UTC", "UTC+3", "UTC+5:30", "UTC+0:09:21"; `long`: "UTC+03:00".
 fn utcOffset(sink: *Sink, names: *const Names, off: i32, long: bool) Sink.Err!void {
     var buf: [64]u8 = undefined;
     if (names.utc.len > 48) return error.InvalidPattern;
@@ -727,6 +731,11 @@ fn utcOffset(sink: *Sink, names: *const Names, off: i32, long: bool) Sink.Err!vo
             buf[len] = ':';
             len += 1;
             len += digits(buf[len..], a / 60 % 60, 2);
+        }
+        if (a % 60 != 0) {
+            buf[len] = ':';
+            len += 1;
+            len += digits(buf[len..], a % 60, 2);
         }
     }
     return sink.put(.zone, buf[0..len]);
@@ -1083,4 +1092,18 @@ test "#582 review: u is the signed year at any count; an abbreviation is a name 
         try testing.expect(std.mem.startsWith(u8, w.buffered(), "UTC"));
     }
     try expectPattern("23:59:59", "HH:mm:ss", PlainTime{ .hour = 31, .minute = 63, .second = 63 });
+}
+
+test "review of #589: an offset of seconds is never shown as UTC" {
+    // 20 seconds behind UTC: a localized GMT offset writes the seconds,
+    // an ISO one rounds to +00 but never says Z.
+    const behind = try Zone.parsePosix("ABC0:00:20");
+    const z = try ZonedDateTime.fromLocal(.{ .date = dec9, .time = morning }, &behind, .compatible);
+    try expectPattern("UTC-0:00:20", "O", z);
+    try expectPattern("UTC-00:00:20", "OOOO", z);
+    try expectPattern("+00", "X", z);
+    try expectPattern("+00:00", "XXX", z);
+    const utc_z = try ZonedDateTime.fromLocal(.{ .date = dec9, .time = morning }, &Zone.utc, .compatible);
+    try expectPattern("Z", "XXX", utc_z);
+    try expectPattern("UTC", "O", utc_z);
 }
