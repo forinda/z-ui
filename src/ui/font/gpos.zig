@@ -406,8 +406,15 @@ const Ctx = struct {
         // exit and the later one is drawn its entry back; right to left
         // (pen still left to right on screen, glyphs reversed) the other
         // way round.
+        // Glyphs the lookup passed over between the two keep their
+        // advances (marks lose theirs after GPOS): the one first on
+        // screen gives up as much, so the anchors still meet.
+        var between: i32 = 0;
+        for (p + 1..i) |j| if (!c.gdef.isMark(c.items[j].glyph)) {
+            between += out[j].advance;
+        };
         if (!c.rtl) {
-            out[p].advance = exit[0] + out[p].x_offset;
+            out[p].advance = exit[0] + out[p].x_offset - between;
             const d = entry[0] + out[i].x_offset;
             out[i].advance -= d;
             out[i].x_offset -= d;
@@ -415,7 +422,7 @@ const Ctx = struct {
             const d = exit[0] + out[p].x_offset;
             out[p].advance -= d;
             out[p].x_offset -= d;
-            out[i].advance = entry[0] + out[i].x_offset;
+            out[i].advance = entry[0] + out[i].x_offset - between;
         }
         // Across: one glyph hangs from the other. The RightToLeft flag
         // (0x1) makes the later glyph the root, as Arabic needs (its
@@ -941,6 +948,31 @@ test "cursive attachment, right to left with the RightToLeft flag: the first gly
     // RightToLeft flag hangs the earlier glyph from the later: y =
     // entry - exit, so the last glyph stays on the baseline.
     try expectPlaced(&.{ .{ 590, -10, -400 }, .{ 570, -10, -200 }, .{ 580, 0, 0 } }, try positions(gpa, &f, &.{ 3, 3, 3 }, .{ .rtl = true }));
+}
+
+test "cursive attachment over a skipped glyph with an advance: the anchors still meet, both ways" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const joins: []const Join = &.{.{ .glyph = 3, .entry = .{ 50, 100 }, .exit = .{ 550, 300 } }};
+    for ([_]bool{ false, true }) |rtl| {
+        // IgnoreLigatures: the ligature (glyph 2, 600 wide) between the
+        // two 3s is passed over.
+        const f = try test_otl.fontWith(gpa, .{ .gpos = try gposTable(gpa, &.{.{ .tag = "curs", .lookups = &.{0} }}, &.{
+            .{ .kind = 3, .flag = 0x4, .subtables = &.{try cursive(gpa, joins)} },
+        }), .gdef = try gdef(gpa) });
+        const ps = try positions(gpa, &f, &.{ 3, 2, 3 }, .{ .rtl = rtl });
+        // Pens on screen: left to right in logical order, or reversed.
+        var pen: [3]i32 = undefined;
+        var x: i32 = 0;
+        for (0..3) |k| {
+            const at = if (rtl) 2 - k else k;
+            pen[at] = x;
+            x += ps[at].advance;
+        }
+        // The earlier glyph's exit meets the later's entry.
+        try testing.expectEqual(pen[0] + ps[0].x_offset + 550, pen[2] + ps[2].x_offset + 50);
+    }
 }
 
 test "contextual positioning: context and chained context, formats 1-3, through extensions" {
