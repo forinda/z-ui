@@ -83,6 +83,14 @@ fn sameName(comptime a: []const u8, comptime b: []const u8) bool {
     }
 }
 
+/// Whether `cp` shows as an emoji (in color) by default, without VS16
+/// after it: Emoji_Presentation (UTS #51,
+/// https://www.unicode.org/reports/tr51/#Emoji_Properties). "😀" does;
+/// "❤" (U+2764) is text unless U+FE0F follows.
+pub fn emojiPresentation(cp: u21) bool {
+    return bitsOf(cp) & 0x80 != 0;
+}
+
 const Props = struct {
     gcb: Gcb,
     pictographic: bool,
@@ -90,6 +98,12 @@ const Props = struct {
 };
 
 fn props(cp: u21) Props {
+    const bits = bitsOf(cp);
+    return .{ .gcb = @fromBackingInt(@intCast(@as(u4, @truncate(bits)))), .pictographic = bits & 0x10 != 0, .incb = @fromBackingInt(@intCast(@as(u2, @truncate(bits >> 5)))) };
+}
+
+/// The tables' byte for `cp` (bit layout: tools/gen_grapheme.zig).
+fn bitsOf(cp: u21) u8 {
     // Binary search for the range holding cp.
     var lo: usize = 0;
     var hi: usize = tables.ranges.len;
@@ -106,7 +120,7 @@ fn props(cp: u21) Props {
             break;
         }
     }
-    return .{ .gcb = @fromBackingInt(@intCast(@as(u4, @truncate(bits)))), .pictographic = bits & 0x10 != 0, .incb = @fromBackingInt(@intCast(@as(u2, @truncate(bits >> 5)))) };
+    return bits;
 }
 
 /// What the rules that look further back than one code point need to know
@@ -217,4 +231,9 @@ test "Unicode GraphemeBreakTest conformance" {
         checked += 1;
     }
     try testing.expect(checked > 700);
+}
+
+test "Emoji_Presentation: what shows as emoji without a selector" {
+    for ([_]u21{ 0x1F600, 0x231A, 0x1F1E6, 0x1F3FB, 0x1F468, 0x2B50 }) |cp| try std.testing.expect(emojiPresentation(cp));
+    for ([_]u21{ 'A', '#', '1', 0x2764, 0x2640, 0x200D, 0xFE0F, 0xA9 }) |cp| try std.testing.expect(!emojiPresentation(cp));
 }

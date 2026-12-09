@@ -468,11 +468,11 @@ test "stats: frame times with percentiles, cache sizes and hit rates, and what t
     try testing.expect(total.get("max").?.integer >= total.get("p50").?.integer);
     for ([_][]const u8{ "build_us", "render_us", "present_us" }) |name| try testing.expect(frames.get(name) != null);
     const caches = r.get("caches").?.object;
-    for ([_][]const u8{ "glyphs", "runs" }) |name| {
+    for ([_][]const u8{ "glyphs", "runs", "images" }) |name| {
         const c = caches.get(name).?.object;
         for ([_][]const u8{ "entries", "hits", "misses" }) |field| try testing.expect(c.get(field).?.integer >= 0);
     }
-    try testing.expect(caches.get("glyphs").?.object.get("bytes") != null);
+    for ([_][]const u8{ "glyphs", "images" }) |name| for ([_][]const u8{ "bytes", "budget" }) |field| try testing.expect(caches.get(name).?.object.get(field) != null);
     try testing.expect(caches.get("widget_state").?.object.get("entries") != null);
     try testing.expectEqual(7, r.get("app").?.object.get("parse_count").?.integer);
 }

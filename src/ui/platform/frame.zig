@@ -9,8 +9,56 @@
 //! they map onto xdg-shell's xdg_toplevel and xdg-decoration:
 //! https://wayland.app/protocols/xdg-shell#xdg_toplevel
 //! https://wayland.app/protocols/xdg-decoration-unstable-v1
+//!
+//! Popups on surfaces of their own (`Popup`, `Place`): menus, dropdowns
+//! and tooltips placed by the system next to an anchor, past the
+//! window's edge if need be (xdg_popup with an xdg_positioner):
+//! https://wayland.app/protocols/xdg-shell#xdg_popup
 
 const Event = @import("event.zig").Event;
+/// A rectangle in pixels (the draw list's).
+pub const Rect = @import("../render/DrawList.zig").Rect;
+
+/// Which side of its anchor a popup goes.
+pub const Side = enum { below, above, right, left };
+
+/// A popup the window shows on a surface of its own, placed by the
+/// system (`syncPopups` of a window that has them): everything in the
+/// window's pixels.
+pub const Popup = struct {
+    /// Which popup: the same from frame to frame while it is open; not 0.
+    key: u64,
+    /// The popup it opens from (a submenu's menu), by key; 0 for the
+    /// window itself.
+    parent: u64 = 0,
+    /// What it goes next to (a button, a menu's row).
+    anchor: Rect,
+    /// The size it asks for (its box); the system may give less.
+    width: f32,
+    height: f32,
+    /// The side of `anchor` it goes, aligned with the anchor's start;
+    /// flipped to the other side, slid along or shrunk where it wouldn't
+    /// fit on the screen.
+    side: Side = .below,
+    /// Space between it and `anchor`.
+    gap: f32 = 0,
+    /// Takes the pointer and keyboard while open (a menu): a press
+    /// outside the app closes it (`Place.done`). A tooltip takes none.
+    grab: bool = false,
+    /// Room drawn around the box on every side (a shadow), outside where
+    /// it is placed.
+    margin: f32 = 0,
+};
+
+/// Where the system put a popup (`Popup`): its box in the window's
+/// pixels (outside the window, maybe), or `done` once the system
+/// closed it (a press outside the app while it had the grab).
+pub const Place = struct {
+    key: u64,
+    /// Null until the system placed it.
+    box: ?Rect = null,
+    done: bool = false,
+};
 
 /// Who draws the title bar and the window's borders.
 pub const Decorations = enum {

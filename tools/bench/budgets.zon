@@ -7,7 +7,9 @@
 //   change (an O(n^2), a cache that stopped hitting) fails it. Smaller
 //   changes show with `--compare`.
 // - kb: peak KiB in use, exact on any machine: the measured peak plus a
-//   quarter, rounded up to 64 KiB.
+//   quarter, rounded up to 64 KiB. Renders draw on threads, one per core
+//   (up to 8), as `Ui.run` does: their peaks vary a little with the
+//   cores and with timing, well within the quarter.
 //
 // A change that moves a number past its budget on purpose changes the
 // budget here, in the same pull request, with the new numbers in it.
@@ -24,9 +26,9 @@
     .{ .name = "build_signup", .ms = 0.16, .kb = 5248 },
     .{ .name = "render_signup", .ms = 3.5, .kb = 5248 },
     .{ .name = "render_widgets_2x", .ms = 13, .kb = 5760 },
-    .{ .name = "shape_latin", .ms = 420, .kb = 832 },
-    .{ .name = "shape_code", .ms = 610, .kb = 832 },
-    .{ .name = "wrap_latin", .ms = 6.2, .kb = 576 },
+    .{ .name = "shape_latin", .ms = 420, .kb = 1664 },
+    .{ .name = "shape_code", .ms = 610, .kb = 1664 },
+    .{ .name = "wrap_latin", .ms = 6.2, .kb = 704 },
     .{ .name = "layout_rows", .ms = 3, .kb = 3392 },
     .{ .name = "decode_png", .ms = 180, .kb = 4608 },
     .{ .name = "decode_jpeg", .ms = 110, .kb = 5056 },
@@ -34,5 +36,5 @@
     .{ .name = "open_pdf", .ms = 22, .kb = 7936 },
     .{ .name = "render_svg", .ms = 250, .kb = 8384 },
     .{ .name = "render_pdf", .ms = 170, .kb = 19648 },
-    .{ .name = "render_image_down", .ms = 37, .kb = 3072 },
+    .{ .name = "render_image_down", .ms = 1.1, .kb = 3200 },
 }

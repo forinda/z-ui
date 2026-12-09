@@ -17,6 +17,12 @@ const Rasterizer = @import("../render/Rasterizer.zig");
 const raster = @import("rasterize.zig");
 const TextContrast = @import("../render/TextContrast.zig");
 const FontStyle = @import("../render/DrawList.zig").FontStyle;
+const Color = @import("../render/color.zig").Color;
+const Bitmap = @import("../render/Bitmap.zig");
+const DrawList = @import("../render/DrawList.zig");
+const software = @import("../render/software.zig");
+const media_png = @import("../media/png.zig");
+const color = @import("color.zig");
 
 const log = std.log.scoped(.font);
 const GlyphCache = @This();
@@ -38,6 +44,9 @@ budget: usize,
 oversize: ?raster.GlyphBitmap = null,
 hits: u64 = 0,
 misses: u64 = 0,
+/// Times the cache was cleared (`clear`, or over budget): masks looked
+/// up before one are gone.
+clears: u64 = 0,
 /// The coverage tables the renderer draws these glyphs through, so dark
 /// text on light weighs as much as light on dark. Set to
 /// `TextContrast.init(...)` to tune, `.off` for plain linear light;
@@ -75,6 +84,9 @@ const Key = struct {
     /// Drawn with its x-height snapped (`hint_max_px`).
     hinted: bool,
     synthetic: FontStyle,
+    /// The text's color (straight RGBA, above bit 32 set) for a glyph of
+    /// COLR layers, whose 0xFFFF entry is drawn in it; 0 for others.
+    fg: u64 = 0,
 };
 
 /// A cached mask and the pixel column its left edge goes at.
@@ -125,6 +137,17 @@ pub fn get(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32) r
 /// `synthetic`: its family has no such face; `rasterize.glyphStyled`).
 /// Each style is cached on its own.
 pub fn getStyled(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32, synthetic: FontStyle) raster.Error!?Placed {
+    return c.getPainted(font, glyph, size_px, pen_x, synthetic, .{ .r = 0, .g = 0, .b = 0 });
+}
+
+/// `getStyled` for a glyph command drawn in `fg`: a color glyph
+/// (`Font.isColorGlyph`) comes as an image (`GlyphBitmap.color`), its
+/// COLR layers in their palette's colors and `fg` for the text's; a CBDT
+/// image decoded and scaled into the glyph's box. Color glyphs aren't
+/// made bold or slanted. Other glyphs are as `getStyled` gives them
+/// (that is `getPainted` in black).
+pub fn getPainted(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: f32, synthetic_in: FontStyle, fg: Color) raster.Error!?Placed {
+    var synthetic = synthetic_in;
     if (!(size_px > 0 and size_px <= max_size and @abs(pen_x) <= max_pen)) {
         if (!c.warned_bad_number) log.warn("glyph {d} of font {d} at {d} px, pen {d}: not a size and position; drawn as nothing", .{ glyph, font, size_px, pen_x });
         c.warned_bad_number = true;
@@ -139,7 +162,18 @@ pub fn getStyled(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: 
     const size_64: u32 = @intFromFloat(@round(size_px * 64));
     const drawn_px: f32 = @as(f32, @floatFromInt(size_64)) / 64;
     const hinted = drawn_px <= c.hint_max_px;
-    const key: Key = .{ .font = font, .glyph = glyph, .size = size_64, .quarter = quarter, .hinted = hinted, .synthetic = synthetic };
+    // A font with color glyphs: whether this is one (a lookup or two in
+    // its tables), and the text's color where its layers may use it.
+    var fg_key: u64 = 0;
+    var is_color = false;
+    if (font < c.fonts.items.len and c.fonts.items[font].hasColor()) {
+        const f = &c.fonts.items[font];
+        const layered = f.colorLayers(glyph) != null;
+        is_color = layered or f.colorBitmap(glyph, 0) != null;
+        if (is_color) synthetic = .{};
+        if (layered) fg_key = 1 << 32 | @as(u64, fg.r) << 24 | @as(u64, fg.g) << 16 | @as(u64, fg.b) << 8 | fg.a;
+    }
+    const key: Key = .{ .font = font, .glyph = glyph, .size = size_64, .quarter = quarter, .hinted = hinted, .synthetic = synthetic, .fg = fg_key };
 
     if (c.map.getPtr(key)) |entry| {
         c.hits += 1;
@@ -152,7 +186,12 @@ pub fn getStyled(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: 
     // A glyph the font can't give us (malformed, or an operator we don't
     // run) has no ink, and is cached so: one bad glyph doesn't stop the
     // rest of a frame from drawing.
-    var bitmap = raster.glyphStyled(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, drawn_px, @as(f32, @floatFromInt(quarter)) / 4, hinted, synthetic) catch |err| switch (err) {
+    const subpixel = @as(f32, @floatFromInt(quarter)) / 4;
+    const drawn = if (is_color)
+        c.colorGlyph(&c.fonts.items[font], glyph, drawn_px, subpixel, hinted, fg)
+    else
+        raster.glyphStyled(c.gpa, &c.rasterizer.?, &c.fonts.items[font], glyph, drawn_px, subpixel, hinted, synthetic);
+    var bitmap = drawn catch |err| switch (err) {
         error.InvalidFont, error.Unsupported, error.GlyphTooLarge => blk: {
             log.warn("glyph {d} of font {d}: {s}; drawn as nothing", .{ glyph, font, @errorName(err) });
             break :blk null;
@@ -160,7 +199,7 @@ pub fn getStyled(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: 
         else => |e| return e,
     };
     errdefer if (bitmap) |*b| b.deinit(c.gpa);
-    const size = if (bitmap) |b| b.coverage.len else 0;
+    const size = if (bitmap) |b| b.coverage.len + 4 * (if (b.color) |px| px.len else 0) else 0;
     // ponytail: clears everything when full; a re-fill costs one frame of
     // rasterizing. Switch to LRU eviction if profiles show thrashing.
     log.debug("rasterized glyph {d} of font {d} at {d:.2} px ({d} bytes)", .{ glyph, font, drawn_px, size });
@@ -178,6 +217,88 @@ pub fn getStyled(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x: 
     return if (entry.value_ptr.*) |*g| .{ .mask = g, .x = whole + g.left } else null;
 }
 
+/// Most pixels a color bitmap glyph's PNG may have, checked from its
+/// header before any are decoded: strikes are at most 255 px a side.
+pub const max_bitmap_pixels = 512 * 512;
+
+/// A color glyph drawn into an image: its COLR layers composited bottom
+/// first (each a mask from its outline, filled with its palette color or
+/// `fg`), or its CBDT image decoded and scaled into its box.
+fn colorGlyph(c: *GlyphCache, f: *const Font, glyph: u16, size_px: f32, subpixel_x: f32, hinted: bool, fg: Color) raster.Error!?raster.GlyphBitmap {
+    const gpa = c.gpa;
+    if (f.colorLayers(glyph)) |layers| {
+        var masks: std.ArrayList(raster.GlyphBitmap) = .empty;
+        defer {
+            for (masks.items) |*m| m.deinit(gpa);
+            masks.deinit(gpa);
+        }
+        var colors: std.ArrayList(Color) = .empty;
+        defer colors.deinit(gpa);
+        // The layers' box, in pixels: left and right of the pen, top and
+        // bottom up from the baseline.
+        var x0: i32 = std.math.maxInt(i32);
+        var x1: i32 = std.math.minInt(i32);
+        var y1: i32 = std.math.minInt(i32);
+        var y0: i32 = std.math.maxInt(i32);
+        for (0..layers.len()) |i| {
+            const layer = layers.at(i);
+            try masks.ensureUnusedCapacity(gpa, 1);
+            const m = try raster.glyph(gpa, &c.rasterizer.?, f, layer.glyph, size_px, subpixel_x, hinted) orelse continue;
+            masks.appendAssumeCapacity(m);
+            try colors.append(gpa, color.paletteColor(f.tables.cpal, layer.palette) orelse fg);
+            x0 = @min(x0, m.left);
+            x1 = @max(x1, m.left + @as(i32, @intCast(m.width)));
+            y1 = @max(y1, m.top);
+            y0 = @min(y0, m.top - @as(i32, @intCast(m.height)));
+        }
+        if (masks.items.len == 0) return null;
+        const w: usize = @intCast(@as(i64, x1) - x0);
+        const h: usize = @intCast(@as(i64, y1) - y0);
+        if (w * h > raster.max_pixels) return error.GlyphTooLarge;
+        const px = try gpa.alloc(u32, w * h);
+        errdefer gpa.free(px);
+        @memset(px, 0);
+        var image: Bitmap = .{ .pixels = px, .width = @intCast(w), .height = @intCast(h), .stride = w };
+        for (masks.items, colors.items) |m, col| image.blendMask(m.left - x0, y1 - m.top, m.width, m.height, m.coverage, col);
+        return .{ .width = w, .height = h, .left = x0, .top = y1, .coverage = try gpa.alloc(u8, 0), .color = px };
+    }
+    const b = f.colorBitmap(glyph, size_px) orelse return null;
+    const png = media_png.decode(gpa, b.png, .{ .max_pixels = max_bitmap_pixels }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidFont,
+    };
+    defer png.deinit(gpa);
+    // The image's box at this size, from the pen, y down from the baseline.
+    const k = size_px / @as(f32, @floatFromInt(@max(1, b.ppem)));
+    const m = b.metrics;
+    const rect: DrawList.Rect = .{
+        .x = subpixel_x + @as(f32, @floatFromInt(m.bearing_x)) * k,
+        .y = -@as(f32, @floatFromInt(m.bearing_y)) * k,
+        .w = @as(f32, @floatFromInt(m.width)) * k,
+        .h = @as(f32, @floatFromInt(m.height)) * k,
+    };
+    const left = @floor(rect.x);
+    const top = @floor(rect.y);
+    const w_f = @ceil(rect.x + rect.w) - left;
+    const h_f = @ceil(rect.y + rect.h) - top;
+    if (!(w_f >= 1 and h_f >= 1)) return null;
+    if (w_f * h_f > raster.max_pixels) return error.GlyphTooLarge;
+    const w: usize = @intFromFloat(w_f);
+    const h: usize = @intFromFloat(h_f);
+    const px = try gpa.alloc(u32, w * h);
+    errdefer gpa.free(px);
+    @memset(px, 0);
+    var image: Bitmap = .{ .pixels = px, .width = @intCast(w), .height = @intCast(h), .stride = w };
+    // Scaled as any image is drawn: in linear light, averaged when
+    // shrunk past 2× (Noto's 109 px strike drawn at 14 px).
+    const cmd: DrawList.Command = .{ .image = .{ .rect = .{ .x = rect.x - left, .y = rect.y - top, .w = rect.w, .h = rect.h }, .width = png.width, .height = png.height, .pixels = png.pixels } };
+    software.render(gpa, &.{cmd}, &image, &c.rasterizer.?, c) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidFont,
+    };
+    return .{ .width = w, .height = h, .left = @intFromFloat(left), .top = @intFromFloat(-top), .coverage = try gpa.alloc(u8, 0), .color = px };
+}
+
 fn dropOversize(c: *GlyphCache) void {
     if (c.oversize) |*g| g.deinit(c.gpa);
     c.oversize = null;
@@ -190,6 +311,7 @@ pub fn clear(c: *GlyphCache) void {
     while (it.next()) |v| if (v.*) |*g| g.deinit(c.gpa);
     c.map.clearRetainingCapacity();
     c.bytes = 0;
+    c.clears += 1;
 }
 
 const testing = std.testing;
@@ -399,4 +521,90 @@ test "a font added without sxHeight gets its x-height measured from 'x'" {
     sans.x_height = null;
     const id = try c.addFont(sans);
     try testing.expect(c.fonts.items[id].x_height != null);
+}
+
+const black: Color = .{ .r = 0, .g = 0, .b = 0 };
+
+/// Test helper: the color pixel at (`x`, `y`) up from the baseline.
+fn colorAt(p: Placed, pen: i32, x: i32, y_up: i32) u32 {
+    const g = p.mask;
+    const col = x - (p.x - pen);
+    const row = g.top - 1 - y_up;
+    return g.color.?[@as(usize, @intCast(row)) * g.width + @as(usize, @intCast(col))];
+}
+
+test "a COLR glyph is its layers, each in its palette color; 0xFFFF is the text's color" {
+    const data = try @import("test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    var c = GlyphCache.init(testing.allocator, 1 << 20);
+    defer c.deinit();
+    const id = try c.addFont(try Font.parse(data));
+    const blue: Color = .{ .r = 0, .g = 0, .b = 255 };
+    // At 100 px: the square is 10 × 10 px, the triangle 30 × 40.
+    const p = (try c.getPainted(id, 5, 100, 0, .{}, blue)).?;
+    try testing.expectEqual(0, p.mask.coverage.len);
+    try testing.expectEqual(0xffff0000, colorAt(p, 0, 5, 5)); // the square, on top
+    try testing.expectEqual(0xff0000ff, colorAt(p, 0, 15, 10)); // the triangle below it
+    try testing.expectEqual(0, colorAt(p, 0, 29, 39)); // outside both
+    // Another text color is another entry; the same is a hit.
+    const green = (try c.getPainted(id, 5, 100, 0, .{}, .{ .r = 0, .g = 255, .b = 0 })).?;
+    try testing.expectEqual(0xff00ff00, colorAt(green, 0, 15, 10));
+    _ = try c.getPainted(id, 5, 100, 0, .{}, blue);
+    try testing.expectEqual(2, c.misses);
+    try testing.expectEqual(1, c.hits);
+}
+
+test "a CBDT glyph is its PNG scaled into its box; the text's color doesn't change it" {
+    const data = try @import("test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    var c = GlyphCache.init(testing.allocator, 1 << 20);
+    defer c.deinit();
+    const id = try c.addFont(try Font.parse(data));
+    // 4 px at 4 ppem drawn at 8: 8 × 8 px from the pen, on the baseline.
+    const p = (try c.getPainted(id, 3, 8, 10, .{}, .{ .r = 255, .g = 0, .b = 0 })).?;
+    try testing.expectEqual(10, p.x);
+    try testing.expectEqual(8, p.mask.width);
+    try testing.expectEqual(8, p.mask.height);
+    try testing.expectEqual(8, p.mask.top);
+    const green = @import("../render/Bitmap.zig").pack(.{ .r = 0, .g = 255, .b = 0, .a = 128 });
+    for (p.mask.color.?) |px| try testing.expectEqual(green, px);
+    // Bytes: the image's.
+    try testing.expectEqual(4 * 64, c.bytes);
+    _ = try c.getPainted(id, 3, 8, 10, .{}, .{ .r = 0, .g = 0, .b = 255 });
+    try testing.expectEqual(1, c.hits);
+}
+
+test "a bitmap glyph's PNG bigger than the cap isn't decoded: it draws nothing" {
+    const gpa = testing.allocator;
+    const test_font = @import("test_font.zig");
+    // A PNG header that says 600 × 500 (its pixels never come).
+    var png: std.ArrayList(u8) = .empty;
+    defer png.deinit(gpa);
+    try png.appendSlice(gpa, "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x02\x58\x00\x00\x01\xf4\x08\x06\x00\x00\x00");
+    try png.appendSlice(gpa, &std.mem.toBytes(std.mem.nativeToBig(u32, std.hash.Crc32.hash(png.items[12..29]))));
+    const b = try test_font.bitmapTables(gpa, 4, 3, &.{.{ .width = 255, .height = 255, .bearing_y = 4, .advance = 4, .png = png.items }}, .offsets32, false);
+    defer gpa.free(b.cblc);
+    defer gpa.free(b.cbdt);
+    var t: TestFont = .{ .extra = &.{ .{ .tag = "CBLC", .data = b.cblc }, .{ .tag = "CBDT", .data = b.cbdt } } };
+    defer t.deinit();
+    var c = GlyphCache.init(gpa, 1 << 20);
+    defer c.deinit();
+    const id = try c.addFont(try Font.parse(try t.build(true)));
+    try testing.expectEqual(null, try c.getPainted(id, 3, 8, 0, .{}, black));
+    try testing.expect((try c.getPainted(id, 1, 8, 0, .{}, black)) != null);
+}
+
+test "color glyphs fail cleanly on every allocation" {
+    const data = try @import("test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const font = try Font.parse(data);
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: std.mem.Allocator, fnt: Font) !void {
+            var c = GlyphCache.init(gpa, 1 << 20);
+            defer c.deinit();
+            const id = try c.addFont(fnt);
+            _ = try c.getPainted(id, 5, 40, 0, .{}, black);
+            _ = try c.getPainted(id, 3, 8, 0, .{}, black);
+        }
+    }.f, .{font});
 }

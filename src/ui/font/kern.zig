@@ -13,14 +13,17 @@
 //! - the older `kern` table (version 0, format 0 subtables: sorted
 //!   pairs), read only when GPOS has no `kern` feature, as HarfBuzz does.
 //!
+//! The `kern` features are the ones the language system for the text's
+//! script names (otl.langSys; `Kerning` finds them once per run).
+//!
 //! Fonts are untrusted: every read is bounds-checked, and data that
 //! doesn't fit reads as "no kerning".
 //!
 //! Spec: https://learn.microsoft.com/typography/opentype/spec/gpos
 //! (PairPos, ExtensionPos), .../chapter2 (coverage, class definitions,
 //! feature and lookup lists), .../kern
-// ponytail: the script and language system are ignored (every `kern`
-// feature's lookups apply); only the first glyph's XAdvance is used
+// ponytail: each script's default language system only; only the first
+// glyph's XAdvance is used
 // (placements, the second glyph's value record and device tables are not);
 // lookup flags don't skip marks between the pair; Apple's kern version 1
 // is not read; past 256 lookup indices named by kern features, the rest
@@ -36,50 +39,86 @@ const sub = otl.sub;
 const be = otl.be;
 
 /// The x advance change between `left` and `right` side by side in `f`,
-/// in font units: negative pulls `right` closer.
+/// in font units: negative pulls `right` closer. Latin text's kerning;
+/// `Kerning` for another script's, or many pairs.
 pub fn pair(f: *const Font, left: u16, right: u16) i32 {
-    if (f.tables.gpos) |t| if (gpos(t, left, right)) |k| return k;
-    if (f.tables.kern) |t| return kernTable(t, left, right);
-    return 0;
+    return Kerning.init(f, &.{"latn".*}).pair(left, right);
 }
 
 /// Lookups a font's `kern` features name, counting each feature's list
 /// (repeats included), at most this many: a real font has a handful.
 const max_lookups = 256;
 
-/// GPOS kerning, null when the table has no `kern` feature.
-fn gpos(table: []const u8, left: u16, right: u16) ?i32 {
+/// A font's kerning for one script, its lookups found once: shaping
+/// kerns every pair of a run with one.
+pub const Kerning = struct {
+    font: *const Font,
+    /// Where the pairs come from: GPOS (its `kern` features' lookups for
+    /// the script), else the `kern` table.
+    source: enum { none, gpos, kern_table } = .none,
+    lookups: [max_lookups]u16 = undefined,
+    count: usize = 0,
+
+    /// `f`'s kerning for text in the script of OpenType tags `tags`
+    /// (`text.script.otTags`; `gsub.Options.script` says how they're
+    /// looked for).
+    pub fn init(f: *const Font, tags: []const [4]u8) Kerning {
+        var k: Kerning = .{ .font = f };
+        if (f.tables.gpos) |t| if (gposLookups(t, tags, &k.lookups)) |n| {
+            k.source = .gpos;
+            k.count = n;
+            return k;
+        };
+        if (f.tables.kern != null) k.source = .kern_table;
+        return k;
+    }
+
+    /// The x advance change between `left` and `right`, in font units.
+    pub fn pair(k: *const Kerning, left: u16, right: u16) i32 {
+        return switch (k.source) {
+            .none => 0,
+            .gpos => gposPair(k.font.tables.gpos.?, k.lookups[0..k.count], left, right),
+            .kern_table => kernTable(k.font.tables.kern.?, left, right),
+        };
+    }
+};
+
+/// The lookups of the `kern` features `table`'s language system for
+/// `tags` (`otl.langSys`) names, each once, in lookup order, into `out`;
+/// how many. Null when the table has no `kern` feature at all: kerning
+/// is left to the `kern` table.
+fn gposLookups(table: []const u8, tags: []const [4]u8, out: *[max_lookups]u16) ?usize {
     const features = sub(table, 0, be(u16, table, 6) orelse return null) orelse return null;
-    const lookups = sub(table, 0, be(u16, table, 8) orelse return null) orelse return null;
-    // The lookups of every `kern` feature, each once, in lookup order.
-    var wanted: [max_lookups]u16 = undefined;
-    var count: usize = 0;
-    var found = false;
     const feature_count = be(u16, features, 0) orelse return null;
+    var found = false;
     for (0..feature_count) |i| {
         const rec = 2 + 6 * i;
         if (rec + 6 > features.len) break;
-        if (!std.mem.eql(u8, features[rec..][0..4], "kern")) continue;
-        found = true;
-        const feature = sub(features, 0, be(u16, features, rec + 4).?) orelse continue;
-        const n = be(u16, feature, 2) orelse continue;
-        for (0..n) |j| {
-            const index = be(u16, feature, 4 + 2 * j) orelse break;
-            if (count == max_lookups) break;
-            wanted[count] = index;
-            count += 1;
-        }
+        if (std.mem.eql(u8, features[rec..][0..4], "kern")) found = true;
     }
     if (!found) return null;
-    std.mem.sort(u16, wanted[0..count], {}, std.sort.asc(u16));
+    return otl.featureLookups(table, tags, &.{"kern".*}, false, out).len;
+}
+
+/// The pair's kerning through `lookups`: every lookup that has it adds.
+fn gposPair(table: []const u8, lookups: []const u16, left: u16, right: u16) i32 {
+    const list = sub(table, 0, be(u16, table, 8) orelse return 0) orelse return 0;
+    const n = be(u16, list, 0) orelse return 0;
     var total: i32 = 0;
-    for (wanted[0..count], 0..) |index, i| {
-        if (i > 0 and wanted[i - 1] == index) continue; // named twice: once
-        const lookup = sub(lookups, 0, be(u16, lookups, 2 + 2 * @as(usize, index)) orelse continue) orelse continue;
-        if (index >= (be(u16, lookups, 0) orelse 0)) continue;
+    for (lookups) |index| {
+        if (index >= n) continue;
+        const lookup = sub(list, 0, be(u16, list, 2 + 2 * @as(usize, index)) orelse continue) orelse continue;
         total += lookupPair(lookup, left, right);
     }
     return total;
+}
+
+/// GPOS kerning for text in the script of `tags`, null when the table
+/// has no `kern` feature.
+fn gpos(table: []const u8, tags: []const [4]u8, left: u16, right: u16) ?i32 {
+    var lookups: [max_lookups]u16 = undefined;
+    const n = gposLookups(table, tags, &lookups) orelse return null;
+    return gposPair(table, lookups[0..n], left, right);
 }
 
 /// The first of a lookup's subtables that has the pair (as a shaper
@@ -101,6 +140,26 @@ fn lookupPair(lookup: []const u8, left: u16, right: u16) i32 {
 /// A PairPos subtable's x advance change for the pair; null when the
 /// subtable doesn't have it.
 fn pairPos(table: []const u8, left: u16, right: u16) ?i32 {
+    const v = pairValues(table, left, right) orelse return null;
+    return xAdvance(v.data, v.first, v.format1);
+}
+
+/// Where a pair's two value records are in a PairPos subtable.
+pub const PairValues = struct {
+    /// The bytes both records are in.
+    data: []const u8,
+    /// Offsets of the first and second glyph's records in `data`.
+    first: usize,
+    second: usize,
+    /// Their value formats (which fields each has).
+    format1: u16,
+    format2: u16,
+};
+
+/// The value records a PairPos subtable (formats 1 and 2) has for
+/// `left` then `right`; null when it doesn't have the pair or can't be
+/// read. The records may still run past the end: read them checked.
+pub fn pairValues(table: []const u8, left: u16, right: u16) ?PairValues {
     const format = be(u16, table, 0) orelse return null;
     const coverage = sub(table, 0, be(u16, table, 2) orelse return null) orelse return null;
     const index = coverageIndex(coverage, left) orelse return null;
@@ -122,7 +181,7 @@ fn pairPos(table: []const u8, left: u16, right: u16) ?i32 {
                 const mid = (lo + hi) / 2;
                 const at = 2 + mid * record;
                 const second = be(u16, set, at) orelse return null;
-                if (second == right) return xAdvance(set, at + 2, vf1);
+                if (second == right) return .{ .data = set, .first = at + 2, .second = at + 2 + size1, .format1 = vf1, .format2 = vf2 };
                 if (second < right) lo = mid + 1 else hi = mid;
             }
             return null;
@@ -133,15 +192,15 @@ fn pairPos(table: []const u8, left: u16, right: u16) ?i32 {
             const count1 = be(u16, table, 12) orelse return null;
             const count2 = be(u16, table, 14) orelse return null;
             if (class1 >= count1 or class2 >= count2) return null;
-            const record = size1 + size2;
-            return xAdvance(table, 16 + (@as(usize, class1) * count2 + class2) * record, vf1);
+            const at = 16 + (@as(usize, class1) * count2 + class2) * (size1 + size2);
+            return .{ .data = table, .first = at, .second = at + size1, .format1 = vf1, .format2 = vf2 };
         },
         else => return null,
     }
 }
 
 /// A value record's size in bytes: two per field its format has.
-fn valueSize(format: u16) usize {
+pub fn valueSize(format: u16) usize {
     return 2 * @as(usize, @popCount(format & 0xff));
 }
 
@@ -214,28 +273,40 @@ const Bytes = struct {
     }
 };
 
-/// A GPOS table: features `kern` (lookups 0, 1) and `mark` (lookup 2).
-/// Lookup 0: PairPos format 1, coverage [1, 3]: 1+2 → -50, 3+2 → -30
-/// (value format XPlacement|XAdvance, so XAdvance is the second field).
-/// Lookup 1: an extension wrapping PairPos format 2: class 1 = glyph 1,
-/// second class 1 = glyphs 2..4 → -10. Lookup 2 (not kern): 1+2 → -999.
+/// A GPOS table: features `mark` (lookup 2), `kern` (lookups 0, 1) and
+/// another `kern` (lookup 2); script DFLT has the first two, grek the
+/// last. Lookup 0: PairPos format 1, coverage [1, 3]: 1+2 → -50, 3+2 →
+/// -30 (value format XPlacement|XAdvance, so XAdvance is the second
+/// field). Lookup 1: an extension wrapping PairPos format 2: class 1 =
+/// glyph 1, second class 1 = glyphs 2..4 → -10. Lookup 2: 1+2 → -999.
 fn testGpos(b: *Bytes) !void {
     try b.u16s(&.{ 1, 0, 0, 0, 0 }); // version 1.0, script/feature/lookup lists patched
-    // ScriptList: empty.
-    b.patch(4, b.at());
+    // ScriptList: DFLT, grek, each a default LangSys right after.
+    const sl = b.at();
+    b.patch(4, sl);
+    try b.u16s(&.{2});
+    try b.buf.appendSlice(testing.allocator, "DFLT");
     try b.u16s(&.{0});
-    // FeatureList: mark, kern.
+    try b.buf.appendSlice(testing.allocator, "grek");
+    try b.u16s(&.{0});
+    b.patch(sl + 2 + 4, b.at() - sl);
+    try b.u16s(&.{ 4, 0, 0, 0xffff, 2, 0, 1 }); // Script: LangSys at 4, none other; LangSys: features 0, 1
+    b.patch(sl + 2 + 6 + 4, b.at() - sl);
+    try b.u16s(&.{ 4, 0, 0, 0xffff, 1, 2 }); // features: 2
+    // FeatureList: mark, kern, kern.
     const fl = b.at();
     b.patch(6, fl);
-    try b.u16s(&.{2});
-    try b.buf.appendSlice(testing.allocator, "mark");
-    try b.u16s(&.{0});
-    try b.buf.appendSlice(testing.allocator, "kern");
-    try b.u16s(&.{0});
+    try b.u16s(&.{3});
+    for ([_]*const [4]u8{ "mark", "kern", "kern" }) |tag| {
+        try b.buf.appendSlice(testing.allocator, tag);
+        try b.u16s(&.{0});
+    }
     b.patch(fl + 2 + 4, b.at() - fl);
     try b.u16s(&.{ 0, 1, 2 }); // mark: lookup 2
     b.patch(fl + 2 + 6 + 4, b.at() - fl);
     try b.u16s(&.{ 0, 2, 1, 0 }); // kern: lookups 1, 0 (applied in list order either way)
+    b.patch(fl + 2 + 12 + 4, b.at() - fl);
+    try b.u16s(&.{ 0, 1, 2 }); // grek's kern: lookup 2
     // LookupList.
     const ll = b.at();
     b.patch(8, ll);
@@ -284,11 +355,28 @@ test "GPOS: the kern feature's pair lookups add up, formats 1 and 2, through ext
     defer b.deinit();
     try testGpos(&b);
     const t = b.buf.items;
-    try testing.expectEqual(-60, gpos(t, 1, 2)); // -50 (format 1) + -10 (format 2)
-    try testing.expectEqual(-30, gpos(t, 3, 2)); // format 1 only: 3 is class 0
-    try testing.expectEqual(-10, gpos(t, 1, 4)); // format 2 only
-    try testing.expectEqual(0, gpos(t, 2, 1)); // not covered
-    try testing.expectEqual(0, gpos(t, 1, 1)); // a pair whose advance isn't changed
+    try testing.expectEqual(-60, gpos(t, &.{}, 1, 2)); // -50 (format 1) + -10 (format 2)
+    try testing.expectEqual(-30, gpos(t, &.{}, 3, 2)); // format 1 only: 3 is class 0
+    try testing.expectEqual(-10, gpos(t, &.{}, 1, 4)); // format 2 only
+    try testing.expectEqual(0, gpos(t, &.{}, 2, 1)); // not covered
+    try testing.expectEqual(0, gpos(t, &.{}, 1, 1)); // a pair whose advance isn't changed
+}
+
+test "GPOS: each script kerns with its own language system's kern features" {
+    var b: Bytes = .{};
+    defer b.deinit();
+    try testGpos(&b);
+    const t = b.buf.items;
+    try testing.expectEqual(-999, gpos(t, &.{"grek".*}, 1, 2));
+    // A script the font doesn't list: DFLT's.
+    try testing.expectEqual(-60, gpos(t, &.{"cyrl".*}, 1, 2));
+    try testing.expectEqual(-60, gpos(t, &.{ "dev3".*, "dev2".* }, 1, 2));
+    // Found once, used for many pairs.
+    var font: Font = undefined;
+    font.tables = .{ .gpos = t };
+    const k: Kerning = .init(&font, &.{"grek".*});
+    try testing.expectEqual(-999, k.pair(1, 2));
+    try testing.expectEqual(0, k.pair(1, 4));
 }
 
 test "GPOS: a kern lookup far down the lookup list counts" {
@@ -296,8 +384,10 @@ test "GPOS: a kern lookup far down the lookup list counts" {
     // 84, 120...: lookups 0..99 here are empty, the kern feature names 100.
     var b: Bytes = .{};
     defer b.deinit();
-    try b.u16s(&.{ 1, 0, 10, 12, 0 }); // lookup list patched
-    try b.u16s(&.{0}); // ScriptList: empty
+    try b.u16s(&.{ 1, 0, 10, 30, 0 }); // lookup list patched
+    try b.u16s(&.{1}); // ScriptList: DFLT, its default LangSys naming feature 0
+    try b.buf.appendSlice(testing.allocator, "DFLT");
+    try b.u16s(&.{ 8, 4, 0, 0, 0xffff, 1, 0 });
     try b.u16s(&.{1}); // FeatureList: kern
     try b.buf.appendSlice(testing.allocator, "kern");
     try b.u16s(&.{ 8, 0, 1, 100 }); // feature right after the record: lookup 100
@@ -312,14 +402,14 @@ test "GPOS: a kern lookup far down the lookup list counts" {
     b.patch(first + 200, b.at() - ll);
     try b.u16s(&.{ 2, 0, 1, 8 });
     try pairFormat1(&b, &.{ -50, -30 });
-    try testing.expectEqual(-50, gpos(b.buf.items, 1, 2));
+    try testing.expectEqual(-50, gpos(b.buf.items, &.{}, 1, 2));
 }
 
 test "GPOS without a kern feature leaves it to the kern table" {
     var b: Bytes = .{};
     defer b.deinit();
     try b.u16s(&.{ 1, 0, 10, 12, 14, 0, 0, 0 }); // empty script, feature and lookup lists
-    try testing.expectEqual(null, gpos(b.buf.items, 1, 2));
+    try testing.expectEqual(null, gpos(b.buf.items, &.{}, 1, 2));
 }
 
 test "kern table: format 0 pairs in horizontal subtables" {
@@ -355,15 +445,15 @@ test "malformed kerning data is no kerning, never a crash" {
     defer b.deinit();
     try testGpos(&b);
     // Every truncation and every single-byte corruption.
-    for (0..b.buf.items.len) |n| _ = gpos(b.buf.items[0..n], 1, 2);
+    for (0..b.buf.items.len) |n| _ = gpos(b.buf.items[0..n], &.{"grek".*}, 1, 2);
     const copy = try testing.allocator.dupe(u8, b.buf.items);
     defer testing.allocator.free(copy);
     for (0..copy.len) |i| {
         const old = copy[i];
         for ([_]u8{ 0, 1, 0x7f, 0xff }) |v| {
             copy[i] = v;
-            _ = gpos(copy, 1, 2);
-            _ = gpos(copy, 3, 4);
+            _ = gpos(copy, &.{}, 1, 2);
+            _ = gpos(copy, &.{}, 3, 4);
             _ = kernTable(copy, 1, 2);
         }
         copy[i] = old;
