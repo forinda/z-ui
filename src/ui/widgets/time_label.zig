@@ -1,0 +1,246 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Time label: when something happened, relative to now: "5 minutes
+//! ago" (`ago`, an activity feed) or "Yesterday at 14:05" (`calendar`,
+//! a file list), by `time.relative` in the frame's zone at its wall
+//! clock (`Frame.now`, `Frame.zone`).
+//!
+//!     try zui.widgets.timeLabel(f, @src(), rect, file.modified, .{ .kind = .calendar });
+//!
+//! The relative text is the node's name, as drawn (a name that differs
+//! from the text breaks find, braille and Label in Name, WCAG 2.5.3);
+//! the absolute date and time in words ("Wednesday 9 December 2026 at
+//! 14:05") is its description and a tooltip, the timestamp Atlassian
+//! asks always be within reach; AT-SPI has no `<time>` element. The
+//! node is a plain label, never a `status` or `alert`: a time that
+//! moves on is not news.
+//!
+//! The text changes only where `time.relative` says it does, so a
+//! screen reader hears a name change (an AT-SPI event) only then, and
+//! a frame is asked for (`redraw_in`) only at the earliest change of
+//! all the labels a frame builds: a list of 10,000 asks one.
+//!
+//! ponytail: the frame clock (`redraw_in`) stops in a suspend and
+//! ignores the wall clock being set, so a label waits at most a minute
+//! (as the calendar does for midnight); #594's `Frame.redrawAt(Instant)`
+//! on a CLOCK_REALTIME timer ends that.
+//!
+//! Spec: https://atlassian.design/foundations/content/date-time,
+//! https://primer.style/product/components/relative-time/guidelines
+
+const std = @import("std");
+const Ui = @import("../core/Ui.zig");
+const Rect = @import("../render/DrawList.zig").Rect;
+const Color = @import("../render/color.zig").Color;
+const Store = @import("../core/store.zig").Store;
+const layout = @import("../core/layout.zig");
+const time = @import("../time/time.zig");
+const label = @import("label.zig");
+const tooltip = @import("tooltip.zig");
+
+/// Which text: `ago` ("5 minutes ago", `time.relative.ago`) or
+/// `calendar` ("Yesterday at 14:05", `time.relative.calendar`).
+pub const Kind = enum { ago, calendar };
+
+/// How a time label reads and is drawn.
+pub const Options = struct {
+    kind: Kind = .ago,
+    /// Tells apart labels built by the same call (in a loop).
+    key: u64 = 0,
+    /// Width, grain, clock and names (`time.relative.Options`).
+    relative: time.relative.Options = .{},
+    /// Text size in logical pixels; null for the theme's body size.
+    size: ?f32 = null,
+    /// Null for the theme's text color.
+    color: ?Color = null,
+    @"align": label.Align = .start,
+};
+
+/// The longest a label waits for a frame: the frame clock doesn't
+/// follow the wall clock through a suspend or a clock set.
+const max_wait_ms = 60 * 1000;
+
+/// Draws when `at` was, relative to the frame's wall clock, into
+/// `rect`: a `label` node named by the text and described by the
+/// absolute date and time, shown as a tooltip too; asks a frame for
+/// when the text next changes.
+pub fn timeLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, at: time.Instant, opts: Options) (error{OutOfMemory} || Store.Error || time.FormatError)!void {
+    const id = f.id(src, opts.key);
+    const r = try relativeText(f, at, opts);
+    try f.describe(.{ .id = id, .role = .label, .label = r.text, .bounds = rect });
+    const absolute = try absoluteText(f, at, opts);
+    try f.describeBy(id, absolute);
+    try label.draw(f, rect, r.text, .{ .size = opts.size, .color = opts.color, .@"align" = opts.@"align" });
+    // Its own key: labels built by one call in a loop each have one.
+    try tooltip.tooltip(f, @src(), rect, absolute, .{ .key = @backingInt(id) });
+    if (r.next) |next| {
+        // The earliest change of all a frame's labels; at most a minute.
+        const left = @divFloor(next.ns - f.now().ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+        const ms: u32 = @intCast(std.math.clamp(left, 1, max_wait_ms));
+        f.redraw_in = @min(f.redraw_in orelse ms, ms);
+    }
+}
+
+/// A time label's size for layout: `labelContent` of its text now.
+pub fn content(f: *Ui.Frame, at: time.Instant, opts: Options) (error{OutOfMemory} || time.FormatError)!layout.Content {
+    return label.content(f, (try relativeText(f, at, opts)).text, .{ .size = opts.size });
+}
+
+const Text = struct { text: []const u8, next: ?time.Instant };
+
+/// The relative text, in the frame's arena.
+fn relativeText(f: *Ui.Frame, at: time.Instant, opts: Options) (error{OutOfMemory} || time.FormatError)!Text {
+    var out: std.Io.Writer.Allocating = .init(f.arena);
+    const write = switch (opts.kind) {
+        .ago => &time.relative.ago,
+        .calendar => &time.relative.calendar,
+    };
+    const r = write(&out.writer, at, f.now(), f.zone(), opts.relative) catch |e| return switch (e) {
+        error.WriteFailed => error.OutOfMemory,
+        else => |x| x,
+    };
+    return .{ .text = out.written(), .next = r.next };
+}
+
+/// "Wednesday 9 December 2026 at 14:05", in the frame's zone.
+fn absoluteText(f: *Ui.Frame, at: time.Instant, opts: Options) (error{OutOfMemory} || time.FormatError)![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(f.arena);
+    const here: time.ZonedDateTime = .{ .instant = at, .zone = f.zone() };
+    time.format(&out.writer, here, .{ .date = .full, .time = .short, .clock = opts.relative.clock, .names = opts.relative.names }) catch |e| return switch (e) {
+        error.WriteFailed => error.OutOfMemory,
+        else => |x| x,
+    };
+    return out.written();
+}
+
+const testing = std.testing;
+const t_ui = @import("test_ui.zig");
+
+const box: Rect = .{ .x = 10, .y = 10, .w = 240, .h = 24 };
+const min_ns: i96 = 60 * std.time.ns_per_s;
+const h_ns: i96 = 60 * min_ns;
+
+/// 2026-12-09 12:00 UTC, a Wednesday.
+const noon: time.Instant = .{ .ns = 1796817600 * std.time.ns_per_s };
+
+fn node(f: *const Ui.Frame) ?*const @import("../core/semantics.zig").Node {
+    for (f.semantics.nodes.items) |*n| if (n.role == .label) return n;
+    return null;
+}
+
+test "#586: the relative text is the label's name, the absolute date and time its description" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    var f = try t.frame(400, 300, 1);
+    try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 5 * min_ns }, .{});
+    try f.end();
+    const n = node(&f).?;
+    try testing.expectEqualStrings("5 minutes ago", n.label);
+    try testing.expectEqualStrings("Wednesday 9 December 2026 at 11:55", n.description);
+    // It turns to 6 at 5.5 minutes: 30 s on.
+    try testing.expectEqual(@as(?u32, 30 * 1000), f.redraw_in);
+
+    f = try t.frame(400, 300, 1);
+    try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 20 * h_ns }, .{ .kind = .calendar, .relative = .{ .clock = .h12 } });
+    try f.end();
+    try testing.expectEqualStrings("Yesterday at 4:00 PM", node(&f).?.label);
+    try testing.expectEqualStrings("Tuesday 8 December 2026 at 4:00 PM", node(&f).?.description);
+    // Midnight is 12 hours on: a minute at most.
+    try testing.expectEqual(@as(?u32, 60 * 1000), f.redraw_in);
+}
+
+test "#586: a label whose text never changes asks no frame" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    var f = try t.frame(400, 300, 1);
+    try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 800 * 24 * h_ns }, .{ .kind = .calendar });
+    try f.end();
+    try testing.expectEqualStrings("30 Sep 2024", node(&f).?.label);
+    try testing.expectEqual(null, f.redraw_in);
+}
+
+test "#586: a list of 1,000 labels asks one frame, at the earliest change of them all" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    var f = try t.frame(400, 300, 1);
+    for (0..1000) |i| {
+        // 3 minutes ago and every minute back, each turning 30 s on;
+        // the 20th 12 s further back, turning 18 s on.
+        const ago_ns = 3 * min_ns + @as(i96, @intCast(i)) * min_ns + @as(i96, if (i == 20) 12 * std.time.ns_per_s else 0);
+        try timeLabel(&f, @src(), .{ .x = 0, .y = @floatFromInt(i * 20), .w = 200, .h = 20 }, .{ .ns = noon.ns - ago_ns }, .{ .key = i });
+    }
+    try f.end();
+    try testing.expectEqual(@as(?u32, 18 * 1000), f.redraw_in);
+    var labels: usize = 0;
+    for (f.semantics.nodes.items) |n| labels += @intFromBool(n.role == .label);
+    try testing.expectEqual(1000, labels);
+}
+
+test "#586: between boundaries no text changes and no AT-SPI event is sent; at one, the name changes" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const events = @import("../platform/atspi/events.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var tracker: events.Tracker = .{};
+    defer tracker.deinit(testing.allocator);
+    var out: std.ArrayList(events.Event) = .empty;
+    defer out.deinit(testing.allocator);
+    const at: time.Instant = .{ .ns = noon.ns - 5 * min_ns };
+    // At 5 minutes, then every second to 5 min 29 s: "5 minutes ago";
+    // at 5.5 minutes, "6 minutes ago", a name change.
+    var s: i96 = 0;
+    while (s <= 30) : (s += 1) {
+        t.ui.wall = .{ .ns = noon.ns + s * std.time.ns_per_s };
+        var f = try t.frame(400, 300, 1);
+        try timeLabel(&f, @src(), box, at, .{});
+        try f.end();
+        try testing.expectEqualStrings(if (s < 30) "5 minutes ago" else "6 minutes ago", node(&f).?.label);
+        out.clearRetainingCapacity();
+        try tracker.diff(testing.allocator, f.semantics.nodes.items, true, &out);
+        if (s > 0 and s < 30) try testing.expectEqual(0, out.items.len);
+    }
+    var named = false;
+    for (out.items) |e| named = named or (e.kind == .property and std.mem.eql(u8, e.detail, "accessible-name"));
+    try testing.expect(named);
+}
+
+test "#586: resting the pointer on a label shows the absolute time as a tooltip" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+    for ([_]i64{ 0, 1000 }) |ms| {
+        t.ui.clock_ms = ms;
+        var f = try t.frame(400, 300, 1);
+        try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 5 * min_ns }, .{});
+        try f.end();
+        if (ms == 0) continue;
+        var tip: ?[]const u8 = null;
+        for (f.semantics.nodes.items) |n| if (n.role == .tooltip) {
+            tip = n.label;
+        };
+        try testing.expectEqualStrings("Wednesday 9 December 2026 at 11:55", tip.?);
+    }
+}
+
+test "#586: content fits the text now, for layout" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    var f = try t.frame(400, 300, 1);
+    const short = try content(&f, noon, .{});
+    const long = try content(&f, .{ .ns = noon.ns - 20 * h_ns }, .{ .kind = .calendar });
+    try testing.expect(short.max_width > 0 and long.max_width > short.max_width);
+    try f.end();
+}
