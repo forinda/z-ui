@@ -28,6 +28,7 @@ const Color = @import("../render/color.zig").Color;
 const software = @import("../render/software.zig");
 const Damage = @import("../render/damage.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
+const ImageCache = @import("../render/ImageCache.zig");
 const TextContrast = @import("../render/TextContrast.zig");
 const text_run = @import("../text/run.zig");
 const icons = @import("../icons/icons.zig");
@@ -119,6 +120,10 @@ gpa: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
 /// Rasterized glyphs; add fonts here and use the ids in glyph commands.
 glyphs: GlyphCache,
+/// Images drawn shrunk past 2×, averaged once and kept (`ImageCache`):
+/// at most `image_budget` bytes, entries for images a frame shown
+/// doesn't draw dropped.
+images: ImageCache,
 /// Shaped text runs kept across frames (`Frame.textRun`).
 runs: text_run.Cache,
 /// Vector icons' outlines kept across frames (`Frame.iconPath`).
@@ -276,6 +281,8 @@ pub const WindowFrame = struct {
 
 /// Glyph cache memory budget.
 const glyph_budget = 16 << 20;
+/// Image cache memory budget: a 2048 × 2048 picture shrunk once.
+const image_budget = 16 << 20;
 
 /// One frame being built. Everything in it, the draw list included, is
 /// valid until the next `begin`.
@@ -1074,6 +1081,7 @@ pub const Stats = struct {
         try w.objectField("caches");
         try w.write(.{
             .glyphs = .{ .entries = ui.glyphs.count(), .bytes = ui.glyphs.bytes, .budget = ui.glyphs.budget, .hits = ui.glyphs.hits, .misses = ui.glyphs.misses },
+            .images = .{ .entries = ui.images.count(), .bytes = ui.images.bytes, .budget = ui.images.budget, .hits = ui.images.hits, .misses = ui.images.misses },
             .runs = .{ .entries = ui.runs.count(), .hits = ui.runs.hits, .misses = ui.runs.misses },
             .widget_state = .{ .entries = ui.store.entries.count() },
         });
@@ -1092,7 +1100,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .sources = .init(gpa), .drags = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .sources = .init(gpa), .drags = .init(gpa) };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -1279,6 +1287,7 @@ pub fn deinit(ui: *Ui) void {
     ui.sources.deinit();
     ui.arena.deinit();
     ui.glyphs.deinit();
+    ui.images.deinit();
     ui.runs.deinit();
     ui.icon_paths.deinit();
     ui.store.deinit();
@@ -1303,7 +1312,7 @@ pub fn render(ui: *Ui, f: *const Frame, target: *Bitmap) software.Error!void {
 /// Draws the part of a built frame in `area` into `target`.
 pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) software.Error!void {
     if (ui.rasterizer == null) ui.rasterizer = try Rasterizer.init(ui.gpa, 1, 1);
-    try software.renderThreaded(ui.gpa, f.list.commands.items, target, area, &ui.rasterizer.?, &ui.glyphs, &ui.render_threads);
+    try software.renderThreaded(ui.gpa, f.list.commands.items, target, area, &ui.rasterizer.?, &ui.glyphs, &ui.images, &ui.render_threads);
 }
 
 /// Runs the frame loop on `window` until the user closes it (or, with
@@ -1470,6 +1479,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
                 for (region.slice()) |a| try ui.renderArea(&f, &b, a);
             }
+            ui.images.sweep(f.list.commands.items);
             const t2: std.Io.Timestamp = .now(io, .awake);
             if (area) |region| {
                 const WindowArea = @TypeOf(window.*).Area;
@@ -2053,6 +2063,36 @@ test "renders split across threads only when asked, in tests; on threads, the sa
     try ui.render(&f, &b);
     try testing.expectEqual(7, ui.render_threads.bands); // as many as 64K pixels take
     try testing.expectEqualSlices(u32, one, many);
+}
+
+test "run keeps a shrunk image averaged while frames draw it, and drops it after the first that doesn't" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 32, 32, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        frames: u32 = 0,
+        photo: [64 * 64]u32 = @splat(0xff3584e4),
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            // Seen, averaged into the cache, found there (moved a pixel a
+            // frame, so each is drawn); then gone.
+            if (app.frames <= 3) {
+                const at: f32 = @floatFromInt(app.frames);
+                try f.add(.{ .image = .{ .rect = .{ .x = at, .y = 2, .w = 8, .h = 8 }, .width = 64, .height = 64, .pixels = &app.photo } });
+            }
+            if (app.frames < 5) f.redraw = true;
+        }
+    };
+    var app: App = .{};
+    w.advance(1000); // time for the frames
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(app.frames >= 5);
+    try testing.expectEqual(1, ui.images.hits);
+    try testing.expectEqual(0, ui.images.count());
+    try testing.expectEqual(0, ui.images.bytes);
 }
 
 test "widget ids are stable across frames and differ by scope" {

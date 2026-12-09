@@ -36,5 +36,5 @@
     .{ .name = "open_pdf", .ms = 22, .kb = 7936 },
     .{ .name = "render_svg", .ms = 250, .kb = 8384 },
     .{ .name = "render_pdf", .ms = 170, .kb = 19648 },
-    .{ .name = "render_image_down", .ms = 37, .kb = 3072 },
+    .{ .name = "render_image_down", .ms = 1.1, .kb = 3200 },
 }

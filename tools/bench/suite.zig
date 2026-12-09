@@ -16,7 +16,8 @@
 //!   the software renderer (no damage: every pixel); `render_widgets_2x`
 //!   at 2560×1600, scale 2 (HiDPI); `render_svg` and `render_pdf` the
 //!   SVG and PDF below drawn at 1024 px; `render_image_down` an 800×600
-//!   photo shrunk 4× (the averaging path).
+//!   photo shrunk 4×: averaged into the image cache in warm-up, then
+//!   found there (its pixels hashed, the cached ones drawn).
 //! - damage: `damage_widgets`, the dirty rectangles between the widgets
 //!   frame and a copy with one rect changed in the middle.
 //! - text: `shape_latin` (a 16 KiB paragraph in Inter), `shape_code`
