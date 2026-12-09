@@ -227,6 +227,25 @@ pub const Zone = struct {
         return Instant.fromEpochNanoseconds(@as(i128, t) * ns_per_s + @mod(ns, ns_per_s));
     }
 
+    /// The first instant of `date` on this zone's wall clock: midnight,
+    /// or the end of a gap midnight falls in; a date skipped whole
+    /// starts where the next one does. `error.OutOfRange` past the
+    /// range.
+    pub fn startOfDay(z: *const Zone, date: PlainDate) error{OutOfRange}!Instant {
+        const midnight = @as(i64, date.clamped().epochDays()) * s_per_day;
+        const p = z.possible(midnight);
+        var t = p.times[0];
+        if (p.count == 0) {
+            // Midnight skipped: the day starts at the transition, which
+            // is past midnight read with the offset after it and not
+            // past it read with the one before.
+            t = midnight - p.before;
+            const from = Instant.fromEpochSeconds(midnight - p.after) catch return error.OutOfRange;
+            if (z.nextTransition(from)) |tr| t = @min(t, tr.epochSeconds());
+        }
+        return Instant.fromEpochSeconds(t);
+    }
+
     /// The first instant after `after` where the offset or abbreviation
     /// changes; null when it never does (or not within `Instant`'s
     /// range).
@@ -391,18 +410,7 @@ pub const ZonedDateTime = struct {
     /// end of a gap that midnight falls in (Santiago, 6 September 2026:
     /// 01:00). `error.OutOfRange` past the range.
     pub fn startOfDay(z: ZonedDateTime) error{OutOfRange}!ZonedDateTime {
-        const midnight = @as(i64, z.local().date.epochDays()) * s_per_day;
-        const p = z.zone.possible(midnight);
-        var t = p.times[0];
-        if (p.count == 0) {
-            // Midnight skipped: the day starts at the transition, which
-            // is past midnight read with the offset after it and not
-            // past it read with the one before.
-            t = midnight - p.before;
-            const from = Instant.fromEpochSeconds(midnight - p.after) catch return error.OutOfRange;
-            if (z.zone.nextTransition(from)) |tr| t = @min(t, tr.epochSeconds());
-        }
-        return .{ .instant = try Instant.fromEpochSeconds(t), .zone = z.zone };
+        return .{ .instant = try z.zone.startOfDay(z.local().date), .zone = z.zone };
     }
 
     /// Which comes first (the zones aside).
@@ -435,10 +443,7 @@ pub const ZonedDateTime = struct {
         const p = try iso.parse(text);
         const named = p.zone orelse return error.Invalid;
         if (!names(zone, named)) return error.ZoneMismatch;
-        const time = p.time orelse {
-            const noon = zone.instantOf(.{ .date = p.date, .time = .{ .hour = 12 } }, .compatible) catch return error.OutOfRange;
-            return (ZonedDateTime{ .instant = noon, .zone = zone }).startOfDay();
-        };
+        const time = p.time orelse return .{ .instant = try zone.startOfDay(p.date), .zone = zone };
         const ns = localNanoseconds(.{ .date = p.date, .time = time });
         if (p.utc) return .{ .instant = try Instant.fromEpochNanoseconds(ns), .zone = zone };
         if (p.offset_s) |written_offset| {

@@ -1552,9 +1552,7 @@ pub const Frame = struct {
     /// range.
     pub fn nextLocalMidnight(f: *const Frame) time.Instant {
         const tomorrow = f.today().add(.{ .days = 1 }, .constrain) catch return .max;
-        const noon = f.local_zone.instantOf(.{ .date = tomorrow, .time = .{ .hour = 12 } }, .compatible) catch return .max;
-        const day: time.ZonedDateTime = .{ .instant = noon, .zone = f.local_zone };
-        return (day.startOfDay() catch return .max).instant;
+        return f.local_zone.startOfDay(tomorrow) catch .max;
     }
 
     /// Whether motion is cut out this frame: the app's choice
@@ -6231,6 +6229,18 @@ test "#572: Frame.nextLocalMidnight: the next day's first instant, after the gap
     ui.wall = time.Instant.max;
     f = try ui.begin(4, 4, 1);
     try testing.expectEqual(time.Instant.max, f.nextLocalMidnight());
+    try f.end();
+}
+
+test "review of #589: nextLocalMidnight is tomorrow's midnight even when tomorrow's noon is skipped" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    // Clocks jump a whole day forward at 10:00 on Sunday 4 October
+    // 2026: its midnight is there, its noon isn't.
+    ui.local_zone = .{ .zone = try time.Zone.parsePosix("AAA0BBB-24,M10.1.0/10,M11.1.0/10") };
+    ui.wall = .{ .ns = testUtcNs(.{ .year = 2026, .month = 10, .day = 3 }, 12, 0) };
+    var f = try ui.begin(4, 4, 1);
+    try testing.expectEqual(testUtcNs(.{ .year = 2026, .month = 10, .day = 4 }, 0, 0), f.nextLocalMidnight().ns);
     try f.end();
 }
 
