@@ -33,7 +33,9 @@ const posix_tz = @import("posix_tz.zig");
 /// The largest file read, in bytes (the biggest zone is under 4 KiB).
 pub const max_bytes = 256 * 1024;
 
-/// A TZif file, checked; borrows its bytes.
+/// A TZif file, checked; borrows its bytes. Made by `parse`; fields
+/// written afterwards that don't fit the bytes give UTC with no
+/// abbreviation, never a panic.
 pub const Tzif = struct {
     bytes: []const u8,
     /// 4 in a version 1 file, else 8.
@@ -75,6 +77,7 @@ pub const Tzif = struct {
 
     /// The local time at `t` seconds since 1970-01-01 UTC. Borrows `z`.
     pub fn at(z: *const Tzif, t: i64) posix_tz.Local {
+        if (!z.fits()) return .{ .offset_s = 0, .dst = false, .abbreviation = "" };
         // RFC 8536 section 3.2: type 0 before the first transition; the
         // footer, else the last transition's type, after the last.
         if (z.time_count == 0 or t >= z.time(z.time_count - 1)) {
@@ -87,6 +90,10 @@ pub const Tzif = struct {
     /// The first moment after `t` (seconds since 1970-01-01 UTC) where
     /// the offset or abbreviation changes; null when they never do.
     pub fn next(z: *const Tzif, t: i64) ?i64 {
+        if (!z.fits()) return null;
+        // ponytail: transitions that change nothing are walked one by
+        // one, at most a 256 KiB file's (~29k); mark the ones that
+        // change something at parse time if that is ever slow.
         var i = z.transitionsUpTo(t);
         var before = z.localType(if (i == 0) 0 else z.index(i - 1));
         while (i < z.time_count) : (i += 1) {
@@ -97,6 +104,21 @@ pub const Tzif = struct {
         const f = &(z.footer orelse return null);
         const from = if (z.time_count == 0) t else @max(t, z.time(z.time_count - 1));
         return posix_tz.next(f, from);
+    }
+
+    /// Whether the arrays the fields say are within `bytes` (they are
+    /// after `parse`; the fields are public).
+    fn fits(z: *const Tzif) bool {
+        if (z.time_size != 4 and z.time_size != 8) return false;
+        if (z.type_count == 0 or z.char_count == 0) return false;
+        const end = struct {
+            fn of(from: usize, count: u64, size: u64) u128 {
+                return @as(u128, from) + @as(u128, count) * size;
+            }
+        }.of;
+        const len = z.bytes.len;
+        return end(z.times, z.time_count, z.time_size) <= len and end(z.indexes, z.time_count, 1) <= len and
+            end(z.types, z.type_count, 6) <= len and end(z.chars, z.char_count, 1) <= len;
     }
 
     /// How many transitions are at or before `t`, by binary search.
@@ -124,17 +146,17 @@ pub const Tzif = struct {
         return z.bytes[z.indexes + i];
     }
 
-    /// Local time type `i`; `i` under `type_count`, its abbreviation
-    /// checked NUL-terminated.
+    /// Local time type `i`, `z` fitting its bytes.
     fn localType(z: *const Tzif, i: u32) posix_tz.Local {
-        const record = z.bytes[z.types + @as(usize, i) * 6 ..][0..6];
+        // `parse` checked the index and abbreviation; kept in bounds
+        // anyway, the fields being public.
+        const record = z.bytes[z.types + @as(usize, @min(i, z.type_count - 1)) * 6 ..][0..6];
         const chars = z.bytes[z.chars..][0..z.char_count];
-        const from = record[5];
-        const len = std.mem.indexOfScalar(u8, chars[from..], 0).?; // checked by parse
+        const rest = chars[@min(record[5], chars.len)..];
         return .{
             .offset_s = std.mem.readInt(i32, record[0..4], .big),
             .dst = record[4] == 1,
-            .abbreviation = chars[from..][0..len],
+            .abbreviation = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse rest.len],
         };
     }
 };

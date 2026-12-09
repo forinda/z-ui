@@ -133,11 +133,11 @@ pub const Zone = struct {
     /// Coordinated Universal Time, `UTC`.
     pub const utc: Zone = .{ .rule = .{ .fixed = 0 }, .name = "UTC" };
 
-    /// A zone always `offset_s` seconds east of UTC (kept under a day
-    /// either way, as Temporal's); its `id` and abbreviation are the
-    /// offset, `+05:30`.
+    /// A zone always `offset_s` seconds east of UTC, rounded to the
+    /// minute and kept under a day either way, as Temporal's offset
+    /// zones; its `id` and abbreviation are the offset, `+05:30`.
     pub fn fixed(offset_s: i32) Zone {
-        const offset = std.math.clamp(offset_s, -(s_per_day - 1), s_per_day - 1);
+        const offset = std.math.clamp(roundedToMinute(offset_s), -(s_per_day - 60), s_per_day - 60);
         var z: Zone = .{ .rule = .{ .fixed = offset }, .name = "" };
         var w: std.Io.Writer = .fixed(&z.offset_id);
         iso.formatOffset(offset, &w) catch unreachable; // at most "+23:59:59"
@@ -355,12 +355,14 @@ pub const ZonedDateTime = struct {
         return a.instant.compare(b.instant);
     }
 
-    /// RFC 9557: the wall time, the offset, the zone's id,
-    /// `2026-03-29T03:30:00+02:00[Europe/Paris]`; an offset with
-    /// seconds written with them. For `{f}`; read back by `parse`.
+    /// RFC 9557: the wall time, the offset rounded to the minute (as
+    /// Temporal and RFC 3339 write it: Paris's 1891 LMT, +00:09:21, is
+    /// `+00:09`), the zone's id, `2026-03-29T03:30:00+02:00[Europe/Paris]`.
+    /// For `{f}`; read back by `parse`, but for a `parsePosix` zone,
+    /// whose id (the TZ string) isn't an annotation RFC 9557 takes.
     pub fn format(z: ZonedDateTime, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{f}", .{z.local()});
-        try iso.formatOffset(z.offset(), w);
+        try iso.formatOffset(roundedToMinute(z.offset()), w);
         try w.print("[{s}]", .{z.zone.id()});
     }
 
@@ -368,7 +370,8 @@ pub const ZonedDateTime = struct {
     /// (`iso.parse`) with a zone annotation naming `zone` (case aside;
     /// an offset annotation the fixed zone of that offset). An offset
     /// written must be the zone's at that wall time (Temporal's offset
-    /// option `reject`), which also picks between a repeated time's
+    /// option `reject`; one without seconds matched to the minute, as
+    /// `format` writes it), which also picks between a repeated time's
     /// two; `Z` is that instant whatever the wall time; with neither,
     /// `.compatible`. A date alone is its `startOfDay`. No annotation is
     /// `error.Invalid`; one naming another zone, or an offset the zone
@@ -384,9 +387,17 @@ pub const ZonedDateTime = struct {
         const ns = localNanoseconds(.{ .date = p.date, .time = time });
         if (p.utc) return .{ .instant = try Instant.fromEpochNanoseconds(ns), .zone = zone };
         if (p.offset_s) |written_offset| {
-            const instant = try Instant.fromEpochNanoseconds(ns - @as(i128, written_offset) * ns_per_s);
-            if (zone.offsetAt(instant) != written_offset) return error.ZoneMismatch;
-            return .{ .instant = instant, .zone = zone };
+            // Temporal's match-minutes: an offset without seconds is
+            // the zone's rounded. ponytail: `+01:00:00` counts as
+            // without seconds; iso.parse would have to say which.
+            const s: i64 = @intCast(@divFloor(ns, ns_per_s));
+            const p2 = zone.possible(s);
+            for (p2.times[0..p2.count]) |t| {
+                const o = s - t;
+                if (o == written_offset or (@mod(written_offset, 60) == 0 and roundedToMinute(@intCast(o)) == written_offset))
+                    return .{ .instant = try Instant.fromEpochNanoseconds(@as(i128, t) * ns_per_s + @mod(ns, ns_per_s)), .zone = zone };
+            }
+            return error.ZoneMismatch;
         }
         return .{ .instant = zone.instantOf(.{ .date = p.date, .time = time }, .compatible) catch return error.OutOfRange, .zone = zone };
     }
@@ -400,6 +411,13 @@ fn names(zone: *const Zone, annotation: []const u8) bool {
         return zone.rule == .fixed and zone.rule.fixed == offset;
     }
     return std.ascii.eqlIgnoreCase(annotation, zone.id());
+}
+
+/// `offset_s` rounded to the minute, halves away from zero (Temporal's
+/// half-expand).
+fn roundedToMinute(offset_s: i32) i32 {
+    const m = @divTrunc(@as(i64, offset_s) + (if (offset_s < 0) @as(i64, -30) else 30), 60);
+    return @intCast(std.math.clamp(m * 60, std.math.minInt(i32) + 60, std.math.maxInt(i32) - 7));
 }
 
 /// A wall time in nanoseconds since 1970-01-01 as if UTC; any fields
@@ -526,7 +544,7 @@ test "#581: format and parse round trip; offsets pick between a repeated time's 
         "2026-10-25T02:30:00+01:00[Europe/Paris]",
         "2026-10-25T02:30:00+02:00[Europe/Paris]",
         "2026-12-09T09:30:00.5+01:00[Europe/Paris]",
-        "1800-01-01T00:00:00+00:09:21[Europe/Paris]",
+        "1800-01-01T00:00:00+00:09[Europe/Paris]",
     }) |source| {
         const z = try ZonedDateTime.parse(source, &paris);
         try testing.expectEqualStrings(source, try written(z, &buf));
@@ -538,6 +556,10 @@ test "#581: format and parse round trip; offsets pick between a repeated time's 
         .{ "2026-03-29[Europe/Paris]", "2026-03-29T00:00:00+01:00[Europe/Paris]" },
     };
     for (read) |c| try testing.expectEqualStrings(c[1], try written(try ZonedDateTime.parse(c[0], &paris), &buf));
+    // An offset with seconds is matched exactly, one without to the
+    // minute (Temporal's match-minutes); written rounded to the minute.
+    try testing.expectEqualStrings("1800-01-01T00:00:00+00:09[Europe/Paris]", try written(try ZonedDateTime.parse("1800-01-01T00:00:00+00:09:21[Europe/Paris]", &paris), &buf));
+    try testing.expectError(error.ZoneMismatch, ZonedDateTime.parse("1800-01-01T00:00:00+00:09:20[Europe/Paris]", &paris));
     try testing.expectError(error.ZoneMismatch, ZonedDateTime.parse("2026-07-14T12:00+01:00[Europe/Paris]", &paris));
     try testing.expectError(error.ZoneMismatch, ZonedDateTime.parse("2026-03-29T02:30+01:00[Europe/Paris]", &paris));
     try testing.expectError(error.ZoneMismatch, ZonedDateTime.parse("2026-07-14T12:00[Europe/London]", &paris));
@@ -582,7 +604,10 @@ test "#581: ids, abbreviations and transitions of each kind of zone" {
     try testing.expectEqualStrings("-03:30", minus.abbreviationAt(jan));
     try testing.expectEqual(-12600, minus.offsetAt(jan));
     try testing.expectEqualStrings("+00:00", Zone.fixed(0).id());
-    try testing.expectEqualStrings("+23:59:59", Zone.fixed(std.math.maxInt(i32)).id());
+    // Rounded to the minute, as Temporal's offset zones.
+    try testing.expectEqualStrings("+23:59", Zone.fixed(std.math.maxInt(i32)).id());
+    try testing.expectEqualStrings("+05:30", Zone.fixed(19815).id());
+    try testing.expectEqualStrings("-05:31", Zone.fixed(-19830).id());
 
     const ny = try Zone.parsePosix("EST5EDT,M3.2.0,M11.1.0");
     try testing.expectEqualStrings("EST5EDT,M3.2.0,M11.1.0", ny.id());
@@ -605,6 +630,25 @@ test "#581: parseTzif frees what it took on every allocation failure, and refuse
     const second = std.mem.indexOfPos(u8, paris.file, 4, "TZif").?;
     std.mem.writeInt(u32, bytes[second + 32 ..][0..4], std.math.maxInt(u32), .big);
     try testing.expectError(error.Malformed, Zone.parseTzif(testing.failing_allocator, "x", bytes[0..paris.file.len]));
+}
+
+test "#581: a TZif zone's fields written after parse never panic" {
+    var paris = try testZone("Europe/Paris");
+    defer paris.deinit(testing.allocator);
+    const f = paris.rule.tzif;
+    var copies: [6]Zone = @splat(paris);
+    copies[0].rule.tzif.time_count +%= 1;
+    copies[1].rule.tzif.chars = std.math.maxInt(usize);
+    copies[2].rule.tzif.type_count = std.math.maxInt(u32);
+    copies[3].rule.tzif.bytes = f.bytes[0..100];
+    copies[4].rule.tzif.char_count = 0;
+    copies[5].rule.tzif.time_size = 3;
+    for (&copies) |*z| for ([_]i64{ std.math.minInt(i64), 0, 1_800_000_000, std.math.maxInt(i64) }) |t| {
+        const i: Instant = .{ .ns = @as(i96, t) * ns_per_s };
+        _ = z.offsetAt(i);
+        _ = z.abbreviationAt(i);
+        _ = z.nextTransition(i);
+    };
 }
 
 test "#581: any field values never panic" {
