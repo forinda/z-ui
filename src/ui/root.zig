@@ -55,6 +55,9 @@ pub const action = @import("core/action.zig");
 pub const Action = action.Action;
 /// A key with its modifiers: an action's shortcut ("Ctrl+S").
 pub const Shortcut = action.Shortcut;
+/// The tray icon a frame shows (`Frame.tray`): title, icon, tooltip,
+/// status, a menu of `widgets.menu.Item`s.
+pub const Tray = Ui.Tray;
 /// Widgets: label, rich label (spans, links, selectable), icon, image, separator, spacer, button, checkbox,
 /// switch, radio, slider, progress, text input, text area, popup, menus (context,
 /// dropdown, menu bar), dialog, tooltip, split, panel, tabs, status bar,
@@ -92,6 +95,8 @@ pub const damage = @import("render/damage.zig");
 pub const path = @import("render/path.zig");
 /// A color: straight sRGB with alpha (`Color.hex`, `Color.hexa`).
 pub const Color = @import("render/color.zig").Color;
+/// A color as hue, saturation and value (`Color.toHsv`, `Color.fromHsv`).
+pub const Hsv = @import("render/color.zig").Hsv;
 /// CPU pixel buffer, premultiplied ARGB8888 (`pack` turns a `Color` into
 /// a pixel); what a headless window's frames are drawn into.
 pub const Bitmap = @import("render/Bitmap.zig");
@@ -214,12 +219,18 @@ pub const portal = struct {
     /// One instance per app (`Ui.singleInstance`): what another launch
     /// asks (`Activation`, `Frame.activations`), the object path.
     pub const application = @import("platform/portal/application.zig");
+    /// The tray icon (`Frame.tray`): a StatusNotifierItem and its
+    /// dbusmenu, what the host may ask, what the user did (`Event`).
+    pub const tray = @import("platform/portal/tray.zig");
 };
 
 /// Where an app keeps its files: config, data, cache and state
 /// directories per app id (XDG on Linux), made on demand (`paths.dirs`,
 /// `paths.create`).
 pub const paths = @import("platform/paths.zig");
+/// Clipboard formats: MIME type names (`text`, `html`, `png`, `jpeg`),
+/// `Item` for `Frame.copyData`, `Data` from `Frame.pasteData`, `valid`.
+pub const clipboard = @import("platform/formats.zig");
 
 /// A small typed settings store in a text file the user can edit:
 /// read with budgets, saved atomically (`Settings.load`, `save`).
@@ -269,6 +280,7 @@ test {
     _ = @import("platform/frame.zig");
     _ = @import("core/WindowState.zig");
     _ = @import("platform/app_id.zig");
+    _ = @import("platform/formats.zig");
     _ = @import("core/wake.zig");
     _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");
@@ -316,6 +328,8 @@ test {
     _ = @import("platform/portal/notification.zig");
     _ = @import("platform/portal/application.zig");
     _ = @import("platform/portal/file_chooser.zig");
+    _ = @import("platform/portal/tray.zig");
+    _ = @import("core/tray.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
@@ -328,6 +342,7 @@ test {
         _ = @import("platform/dbus/auth.zig");
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
+        _ = @import("platform/portal/TrayItem.zig");
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
@@ -372,6 +387,8 @@ test {
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/step_indicator.zig");
     _ = @import("widgets/segmented.zig");
+    _ = @import("widgets/color_picker.zig");
+    _ = @import("widgets/date_picker.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
     _ = @import("widgets/preferences.zig");

@@ -65,6 +65,8 @@ const file_chooser = @import("file_chooser.zig");
 const Inhibit = @import("inhibit.zig").Inhibit;
 const notification = @import("notification.zig");
 const application = @import("application.zig");
+const TrayItem = @import("TrayItem.zig");
+const tray_wire = @import("tray.zig");
 const app_id = @import("../app_id.zig");
 const System = settings.System;
 const log = std.log.scoped(.portal);
@@ -137,6 +139,9 @@ activations: std.ArrayList(application.Activation) = .empty,
 /// them); 0 again when they're cleared.
 activated: usize = 0,
 activation_arena: std.heap.ArenaAllocator.State = .init,
+/// The tray icon (`setTray`, `Frame.tray`): its item, whether a tray
+/// shows it, what the user did with it (`tray.events`).
+tray: TrayItem,
 
 /// What `claim` found.
 pub const Instance = application.Instance;
@@ -282,7 +287,7 @@ pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, system:
 /// `SettingChanged`, then `ReadAll`; `poll` takes their answers. Closes
 /// `conn` on failure.
 pub fn start(gpa: std.mem.Allocator, conn: Connection) Connection.Error!Desktop {
-    var d: Desktop = .{ .gpa = gpa, .conn = conn };
+    var d: Desktop = .{ .gpa = gpa, .conn = conn, .tray = .{ .gpa = gpa } };
     errdefer d.deinit();
     try d.sendAddMatch(match_rule);
     var body: std.ArrayList(u8) = .empty;
@@ -309,6 +314,7 @@ pub fn deinit(d: *Desktop) void {
     d.actions.deinit(d.gpa);
     d.activations.deinit(d.gpa);
     d.activation_arena.promote(d.gpa).deinit();
+    d.tray.deinit();
     d.conn.deinit();
     d.* = undefined;
 }
@@ -888,6 +894,7 @@ pub fn poll(d: *Desktop, system: *System) error{OutOfMemory}!bool {
 
 /// One message: the settings, a change, or a call we don't serve.
 fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
+    if (try d.tray.take(&d.conn, m)) return;
     const h = m.header;
     const f = h.fields;
     switch (h.kind) {
@@ -1085,6 +1092,18 @@ fn serve(d: *Desktop, m: wire.Message) Connection.Error!void {
     try d.conn.reply(m, .{});
 }
 
+/// Shows `item` in the tray, or takes the tray icon away (null): the
+/// first item registers with the StatusNotifierWatcher, later ones send
+/// what changed (TrayItem.zig). Without a watcher it isn't shown
+/// (`tray.shown`), logged at info. `Ui` calls it after each frame of the
+/// main window with what the frame asked (`Frame.tray`).
+pub fn setTray(d: *Desktop, item: ?tray_wire.Item) error{OutOfMemory}!void {
+    if (d.gone) return;
+    d.tray.set(&d.conn, item) catch |e| {
+        _ = try d.lose(e);
+    };
+}
+
 /// Forgets the activations (`Frame.activations` copied them).
 pub fn clearActivations(d: *Desktop) void {
     d.activations.clearRetainingCapacity();
@@ -1110,6 +1129,8 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     // Notifications stay on the screen; their actions aren't heard.
     for (d.notes.items) |n| d.freeNote(n);
     d.notes.clearRetainingCapacity();
+    // The bus dropped the tray item's name, and the item with it.
+    d.tray.lose();
     return false;
 }
 
@@ -1896,6 +1917,33 @@ test "live: one test-labelled notification, shown and withdrawn at once (ZUI_NOT
     }
 }
 
+test "live: a test-labelled tray item, registered, read by the host, then taken away (ZUI_TRAY_LIVE=1)" {
+    if (testing.environ.getPosix("ZUI_TRAY_LIVE") == null) return error.SkipZigTest;
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var s: System = .{};
+    var d = (try open(testing.allocator, &env, &s)) orelse return error.SkipZigTest;
+    defer d.deinit();
+    const menu = [_]tray_wire.Entry{.{ .label = "zui test entry", .action = "test", .item = 0 }};
+    try d.setTray(.{ .id = "zui-test", .title = "zui test", .icon_name = "dialog-information", .tooltip = "zui test", .menu = &menu });
+    // Long enough for the host to read the item and its menu.
+    const until = nowMs() + 3000;
+    while (nowMs() < until) {
+        var fds = [_]linux.pollfd{.{ .fd = d.fd(), .events = linux.POLL.IN, .revents = 0 }};
+        _ = linux.poll(&fds, 1, 100);
+        _ = try d.poll(&s);
+    }
+    std.debug.print("\ntray live: {t} as {s}, events {d}\n", .{ d.tray.phase, d.tray.name_buf[0..d.tray.name_len], d.tray.events.items.len });
+    try testing.expect(d.tray.shown());
+    try d.setTray(null);
+    const after = nowMs() + 300;
+    while (nowMs() < after) {
+        var fds = [_]linux.pollfd{.{ .fd = d.fd(), .events = linux.POLL.IN, .revents = 0 }};
+        _ = linux.poll(&fds, 1, 100);
+        _ = try d.poll(&s);
+    }
+}
+
 /// Calls `member` of org.freedesktop.Application at `path` on the
 /// desktop as another app would, lets it poll, and returns its answer.
 /// Caller frees.
@@ -2006,7 +2054,7 @@ const Two = struct {
         var t: Two = .{ .first = try .init(), .second = undefined, .bus2 = undefined };
         var sp: [2]linux.fd_t = undefined;
         try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
-        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') } };
+        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') }, .tray = .{ .gpa = testing.allocator } };
         t.bus2 = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
         return t;
     }

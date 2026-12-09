@@ -287,12 +287,22 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
     return set;
 }
 
+/// The action of node `n`: its role's (`actionOf`); a grid cell with
+/// an id (a calendar's day) clicks to select, a table's cells (no id)
+/// have none.
+pub fn actionOfNode(n: semantics.Node) ?Action {
+    if (n.role == .gridcell) return if (n.id != .none) .{ .name = "click", .localized = "Click", .description = "Selects the cell" } else null;
+    return actionOf(n.role);
+}
+
 /// The states of node `n`: `statesOf` its role, state and size; a
 /// combobox with a caret is typed in (an editable combobox, ARIA 1.2's
 /// combobox on a textbox): editable single-line text too, as Firefox
-/// and Chromium give it.
+/// and Chromium give it. A grid cell with an id (a calendar's day) is
+/// focusable; a table's cells, described without one, are not.
 pub fn nodeStates(n: semantics.Node) States {
     var set = statesOf(n.role, n.state, n.bounds.w, n.bounds.h);
+    if (n.role == .gridcell and n.id != .none) set.add(.focusable);
     if (n.role == .combobox and n.caret != null) {
         set.add(.selectable_text);
         set.add(.single_line);
@@ -439,4 +449,20 @@ test "#465: a tree row clicks to select, as a list row does" {
 test "a link is focusable and clicks to follow" {
     try testing.expect(statesOf(.link, .{}, 10, 10).has(.focusable));
     try testing.expectEqualStrings("click", actionOf(.link).?.name);
+}
+
+test "#431: a grid cell clicks to select, and one with an id (a calendar's day) is focusable" {
+    const day: semantics.Node = .{ .id = @import("../../core/id.zig").Id.of(.none, @src(), 1), .role = .gridcell, .label = "", .value = "", .state = .{}, .parent = null, .depth = 0, .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } };
+    try testing.expect(nodeStates(day).has(.focusable));
+    try testing.expectEqualStrings("click", actionOfNode(day).?.name);
+    try testing.expectEqualStrings("Selects the cell", actionOfNode(day).?.description);
+    // A table's cell, or a calendar's other month's: no id, no click.
+    var plain = day;
+    plain.id = .none;
+    try testing.expect(!nodeStates(plain).has(.focusable));
+    try testing.expectEqual(null, actionOfNode(plain));
+    try testing.expectEqual(null, actionOf(.gridcell));
+    // Other roles as `actionOf`.
+    plain.role = .button;
+    try testing.expectEqualStrings("click", actionOfNode(plain).?.name);
 }
