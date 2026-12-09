@@ -35,6 +35,19 @@
 //! through a pipe like a paste, then a `drop` event says it is in
 //! (`dropData`) and the offer is finished.
 //!
+//! Drags out to other clients (`startDrag`): a `wl_data_source` of their
+//! own offering the payload's formats and actions (`set_actions`: copy,
+//! move, ask), then `wl_data_device.start_drag` from the press, with an
+//! icon surface if the app gave one. Other clients read it through
+//! `send` as they would the selection. The source hears `action` (what
+//! the target and the user chose), then `dnd_finished` (a `drag_end`
+//! event: copy or move) or `cancelled` (refused, dropped nowhere); either
+//! way it is destroyed. Over our own surface the drag comes back as an
+//! offer like another client's, but it is ours (only one drag goes at a
+//! time): it is accepted as the first type we offered when the app's
+//! targets take it, and its drop is a `drop` event with nothing read (the
+//! app has its data) and the offer finished.
+//!
 //! The primary selection (selected text, pasted by a middle click) is
 //! the same machinery over its own objects
 //! (https://wayland.app/protocols/primary-selection-unstable-v1,
@@ -47,9 +60,9 @@
 //! and odd MIME types are ignored (`formats.valid`; an offer keeps
 //! `max_offer_types` bytes of them), and pasted or dropped data is cut at
 //! `max_paste`.
-// ponytail: drags from this app to others aren't offered (no
-// `start_drag`), and only copy is asked for (no move). Each paste in
-// progress holds its own copy of the
+// ponytail: drops from other clients ask for copy only (no move), and
+// a drag out needs version 3 (results come only from then). Each paste
+// in progress holds its own copy of the
 // data (at most `max_writes` at once; more are refused, and a paster that
 // takes nothing for `write_timeout_ms` is given up on); share the copy
 // (counted) if big images make that show. One paste is read at a time:
@@ -136,6 +149,13 @@ const op = struct {
     const offer_finish = 3; // since v3
     const offer_set_actions = 4; // since v3
     const action_copy = 1;
+    const action_move = 2;
+    const device_start_drag = 0;
+    const source_set_actions = 2; // since v3
+    const source_dnd_finished = 4; // event, since v3
+    const source_action = 5; // event, since v3
+    const surface_destroy = 0;
+    const buffer_destroy = 0;
     // The primary selection's only.
     const primary_manager_destroy = 2;
     const primary_device_destroy = 1;
@@ -214,6 +234,19 @@ const Drag = struct {
     accepted: ?[]const u8 = null,
     /// It was dropped: its data is being read.
     dropped: bool = false,
+    /// It is our own drag out, back over our surface.
+    own: bool = false,
+};
+
+/// Our drag out to other clients, while it goes.
+const Out = struct {
+    source: u32 = 0,
+    items: ?formats.Items = null,
+    /// Its icon's surface and buffer; 0 for none.
+    icon: u32 = 0,
+    icon_buffer: u32 = 0,
+    /// The action chosen last (`action` event).
+    action: u32 = 0,
 };
 
 /// Our text being written to a paster.
@@ -246,6 +279,10 @@ const Read = struct {
 /// the destroy.
 const Dead = struct { source: u32 = 0, sync: u32 = 0 };
 
+/// wl_data_device.enter's opcode: a drag from another app entered one of
+/// our surfaces (its second argument), for the window to route it.
+pub const device_enter_opcode = op.device_enter;
+
 pub const Clipboard = struct {
     gpa: std.mem.Allocator,
     kind: Kind = .clipboard,
@@ -271,6 +308,8 @@ pub const Clipboard = struct {
     read: Read = .{},
     /// A drag from another client in progress, and its drop's data.
     drag: Drag = .{},
+    /// Our drag out, while it goes.
+    out: Out = .{},
     drop: Read = .{},
     /// Drops read in full, oldest first, until the app takes each
     /// (`takeDrop`): a new drag doesn't lose one the app hasn't seen.
@@ -308,6 +347,7 @@ pub const Clipboard = struct {
     /// Destroys what is left (best effort: the compositor may be gone).
     pub fn deinit(cb: *Clipboard, c: *Connection) void {
         cb.dropSource(c);
+        cb.endOut(c);
         for (&cb.writes) |*w| cb.endWrite(w);
         cb.endRead(&cb.read);
         cb.endRead(&cb.drop);
@@ -351,6 +391,35 @@ pub const Clipboard = struct {
     pub fn offerAll(c: *Connection, source: u32, items: *const formats.Items) Error!void {
         var types = items.types();
         while (types.next()) |t| try c.request(source, op.source_offer, .{t});
+    }
+
+    /// Starts a drag out from `origin` (our surface) as of the press
+    /// with `serial`: a source offering `items` (taken: freed when the
+    /// drag ends, also on error) for `actions`, and `icon` (with its
+    /// `icon_buffer`, also taken; 0 for none) under the pointer. A drag
+    /// out still going is cancelled first. Needs a data device of
+    /// version 3 (the caller checks).
+    pub fn startDrag(cb: *Clipboard, c: *Connection, items: formats.Items, actions: Event.DragActions, origin: u32, icon: u32, icon_buffer: u32, serial: u32) Error!void {
+        cb.endOut(c);
+        cb.out = .{ .items = items, .icon = icon, .icon_buffer = icon_buffer };
+        errdefer cb.endOut(c);
+        const source = try c.newObject(.wl_data_source);
+        try c.request(cb.manager, op.manager_create_source, .{source});
+        cb.out.source = source;
+        try offerAll(c, source, &cb.out.items.?);
+        // The protocol's action bits are copy 1, move 2, ask 4: ours.
+        try c.request(source, op.source_set_actions, .{@as(u32, @as(u3, @bitCast(actions)))});
+        try c.request(cb.device, op.device_start_drag, .{ source, origin, icon, serial });
+    }
+
+    /// Ends our drag out, if one goes: its source destroyed (kept for
+    /// late `send`s, as a selection's), its icon too. No event.
+    pub fn endOut(cb: *Clipboard, c: *Connection) void {
+        if (cb.out.source != 0) cb.bury(c, cb.out.source);
+        if (cb.out.icon_buffer != 0) c.request(cb.out.icon_buffer, op.buffer_destroy, .{}) catch {};
+        if (cb.out.icon != 0) c.request(cb.out.icon, op.surface_destroy, .{}) catch {};
+        if (cb.out.items) |it| it.deinit(cb.gpa);
+        cb.out = .{};
     }
 
     /// The selection's data in the first of `wanted` (best first) it has,
@@ -615,13 +684,17 @@ pub const Clipboard = struct {
                     }
                     cb.endDrag(c, events);
                     const o = cb.find(id) orelse return true; // no data, or not announced
-                    if (o.text == null and !o.uris) {
+                    // While our drag out goes, a drag here is it.
+                    const own = cb.out.source != 0;
+                    if (!own and o.text == null and !o.uris) {
                         cb.forget(c, id); // nothing we take
                         return true;
                     }
                     cb.endRead(&cb.drop);
-                    cb.drag = .{ .offer = id, .serial = serial, .at = .{ .x = x, .y = y } };
-                    if (cb.device_version >= 3) try c.request(id, op.offer_set_actions, .{ @as(u32, op.action_copy), @as(u32, op.action_copy) });
+                    cb.drag = .{ .offer = id, .serial = serial, .at = .{ .x = x, .y = y }, .own = own };
+                    // Our own may be a move only: either suits a drop here.
+                    const actions: u32 = if (own) op.action_copy | op.action_move else op.action_copy;
+                    if (cb.device_version >= 3) try c.request(id, op.offer_set_actions, .{ actions, @as(u32, op.action_copy) });
                     events.push(.{ .drag_enter = .{ .x = x * scale, .y = y * scale, .text = o.text != null, .uris = o.uris } });
                 },
                 op.device_motion => {
@@ -639,6 +712,13 @@ pub const Clipboard = struct {
                         cb.endDrag(c, events);
                         return true;
                     };
+                    if (cb.drag.own) { // the app has its data: nothing to read
+                        events.push(.{ .drop = .{ .x = cb.drag.at.x * scale, .y = cb.drag.at.y * scale } });
+                        if (cb.device_version >= 3) try c.request(cb.drag.offer, op.offer_finish, .{});
+                        cb.forget(c, cb.drag.offer);
+                        cb.drag = .{};
+                        return true;
+                    }
                     var p: [2]linux.fd_t = undefined;
                     if (linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) {
                         log.warn("drag and drop: no pipe for the drop's data; dropping nothing", .{});
@@ -672,6 +752,26 @@ pub const Clipboard = struct {
                 return true;
             }
         }
+        if (obj == cb.out.source) {
+            switch (opcode) {
+                ops.get(.clipboard).source_send => {
+                    const mime = (try r.string()) orelse "";
+                    const fd = c.takeFd() orelse return true;
+                    cb.startWrite(fd, if (cb.out.items) |it| it.find(mime) else null);
+                },
+                op.source_action => cb.out.action = try r.uint(),
+                op.source_dnd_finished => {
+                    events.push(.{ .drag_end = if (cb.out.action == op.action_move) .move else .copy });
+                    cb.endOut(c);
+                },
+                ops.get(.clipboard).source_cancelled => {
+                    events.push(.{ .drag_end = .cancelled });
+                    cb.endOut(c);
+                },
+                else => {}, // target, dnd_drop_performed
+            }
+            return true;
+        }
         if (obj == cb.source) {
             if (opcode == proto.source_send) {
                 const mime = (try r.string()) orelse "";
@@ -698,13 +798,21 @@ pub const Clipboard = struct {
         if (cb.drag.offer == 0 or cb.drag.dropped) return;
         const o = cb.find(cb.drag.offer) orelse return;
         const mime: ?[]const u8 = if (kind) |k|
-            (if (std.mem.eql(u8, k, uri_list) and o.uris) uri_list else if (std.mem.eql(u8, k, "text/plain") and o.text != null) text_types[o.text.?] else null)
+            (if (cb.drag.own) cb.ownType() else if (std.mem.eql(u8, k, uri_list) and o.uris) uri_list else if (std.mem.eql(u8, k, "text/plain") and o.text != null) text_types[o.text.?] else null)
         else
             null;
         const same = if (mime) |m| (if (cb.drag.accepted) |a| std.mem.eql(u8, a, m) else false) else cb.drag.accepted == null;
         if (same) return;
         cb.drag.accepted = mime;
         try c.request(cb.drag.offer, op.offer_accept, .{ cb.drag.serial, mime });
+    }
+
+    /// The first type our drag out offers (it lives as long as the
+    /// drag): what a drop of it here is accepted as.
+    fn ownType(cb: *const Clipboard) ?[]const u8 {
+        const it = if (cb.out.items) |*i| i else return null;
+        var types = it.types();
+        return types.next();
     }
 
     /// The oldest drop the app hasn't taken.
@@ -768,18 +876,21 @@ pub const Clipboard = struct {
     }
 
     fn dropSource(cb: *Clipboard, c: *Connection) void {
-        if (cb.source != 0) {
-            c.request(cb.source, op.source_destroy, .{}) catch {};
-            // The sync's callback says the compositor has seen the destroy.
-            const sync = c.newObject(.wl_callback) catch 0;
-            if (sync != 0) c.request(1, op.display_sync, .{sync}) catch {};
-            if (cb.dead[cb.dead_next].source != 0) log.debug("clipboard: forgetting a destroyed source early", .{});
-            cb.dead[cb.dead_next] = .{ .source = cb.source, .sync = sync };
-            cb.dead_next = (cb.dead_next + 1) % cb.dead.len;
-        }
+        if (cb.source != 0) cb.bury(c, cb.source);
         cb.source = 0;
         if (cb.items) |it| it.deinit(cb.gpa);
         cb.items = null;
+    }
+
+    /// Destroys `source`, kept as dead until the compositor has seen it.
+    fn bury(cb: *Clipboard, c: *Connection, source: u32) void {
+        c.request(source, op.source_destroy, .{}) catch {};
+        // The sync's callback says the compositor has seen the destroy.
+        const sync = c.newObject(.wl_callback) catch 0;
+        if (sync != 0) c.request(1, op.display_sync, .{sync}) catch {};
+        if (cb.dead[cb.dead_next].source != 0) log.debug("clipboard: forgetting a destroyed source early", .{});
+        cb.dead[cb.dead_next] = .{ .source = source, .sync = sync };
+        cb.dead_next = (cb.dead_next + 1) % cb.dead.len;
     }
 };
 
