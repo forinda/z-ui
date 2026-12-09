@@ -55,6 +55,9 @@ pub const Parsed = struct {
     /// The offset from UTC in seconds, east positive; null when none
     /// was written (or `Z`).
     offset_s: ?i32 = null,
+    /// The offset was written with seconds (`+00:09:21`, `+00:09:00`):
+    /// Temporal matches one without them to the minute only.
+    offset_seconds: bool = false,
     /// `Z` was written: the time is UTC, its local offset unknown.
     utc: bool = false,
     /// The zone annotation's text (`Europe/Paris`, `+01:00`), unresolved.
@@ -80,7 +83,10 @@ pub fn parse(text: []const u8) ParseError!Parsed {
         if (s.eatAny("Zz") != null) {
             out.utc = true;
         } else if (s.peekAny("+-")) {
+            const start = s.i;
             out.offset_s = try readOffset(&s, true);
+            // `+HH:MM` and `+HHMM` are at most 6 bytes; `+HHMMSS` 7.
+            out.offset_seconds = s.i - start > 6;
         }
     }
     const notes = try readAnnotations(&s);

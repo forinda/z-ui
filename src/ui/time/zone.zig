@@ -436,13 +436,12 @@ pub const ZonedDateTime = struct {
         if (p.utc) return .{ .instant = try Instant.fromEpochNanoseconds(ns), .zone = zone };
         if (p.offset_s) |written_offset| {
             // Temporal's match-minutes: an offset without seconds is
-            // the zone's rounded. ponytail: `+01:00:00` counts as
-            // without seconds; iso.parse would have to say which.
+            // the zone's rounded; one with them (`+00:09:00`) exact.
             const s: i64 = @intCast(@divFloor(ns, ns_per_s));
             const p2 = zone.possible(s);
             for (p2.times[0..p2.count]) |t| {
                 const o = s - t;
-                if (o == written_offset or (@mod(written_offset, 60) == 0 and roundedToMinute(@intCast(o)) == written_offset))
+                if (o == written_offset or (!p.offset_seconds and roundedToMinute(@intCast(o)) == written_offset))
                     return .{ .instant = try Instant.fromEpochNanoseconds(@as(i128, t) * ns_per_s + @mod(ns, ns_per_s)), .zone = zone };
             }
             return error.ZoneMismatch;
@@ -812,4 +811,13 @@ test "#572: Instant.now reads the real clock" {
     const got = Instant.now(testing.io);
     const after = std.Io.Clock.real.now(testing.io).nanoseconds;
     try testing.expect(before <= got.ns and got.ns <= after);
+}
+
+test "review of #589: an offset written with seconds must be the zone's to the second" {
+    var paris = try testZone("Europe/Paris");
+    defer paris.deinit(testing.allocator);
+    _ = try ZonedDateTime.parse("1800-01-01T12:00+00:09[Europe/Paris]", &paris);
+    _ = try ZonedDateTime.parse("1800-01-01T12:00+00:09:21[Europe/Paris]", &paris);
+    try testing.expectError(error.ZoneMismatch, ZonedDateTime.parse("1800-01-01T12:00+00:09:00[Europe/Paris]", &paris));
+    try testing.expectError(error.ZoneMismatch, ZonedDateTime.parse("1800-01-01T12:00+000900[Europe/Paris]", &paris));
 }
