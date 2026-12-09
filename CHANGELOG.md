@@ -10,6 +10,117 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- **time:** calendar values in zui.time, and the date picker on them ([#589](https://github.com/forinda/z-ui/pull/589))
+- **time:** months and weeks: a month's grid and text, stepping through days, the nth weekday, ISO week dates ([#591](https://github.com/forinda/z-ui/pull/591))
+- **time:** ISO 8601 text: reading dates, times, offsets, annotations and durations, writing durations ([#592](https://github.com/forinda/z-ui/pull/592))
+- **time:** time zones from TZif files and POSIX TZ strings: Instant, Zone, ZonedDateTime ([#593](https://github.com/forinda/z-ui/pull/593))
+- **time:** now, today and the system's time zone; the date picker's today from the system ([#595](https://github.com/forinda/z-ui/pull/595))
+- **time:** formatting dates and times for people: styles, fields, parts, patterns ([#596](https://github.com/forinda/z-ui/pull/596))
+- **time:** relative time ("yesterday at 14:05", "5 minutes ago") and a time label widget ([#597](https://github.com/forinda/z-ui/pull/597))
+- **time:** date ranges ("3 – 5 Jan 2026") and durations ("1 hour, 30 minutes") for people ([#599](https://github.com/forinda/z-ui/pull/599))
+- **time:** typing dates in words ("tomorrow", "next fri", "12 dec"), the date field reading them back ([#600](https://github.com/forinda/z-ui/pull/600))
+- **core:** date and time rules in zui.validate ([#601](https://github.com/forinda/z-ui/pull/601))
+- **core:** follow the system's time zone and clock changes: timedate1, a wall-clock timer, Frame.redrawAt ([#602](https://github.com/forinda/z-ui/pull/602))
+- **build:** zui's own benchmarks in CI, with budgets ([#548](https://github.com/forinda/z-ui/pull/548))
+- **text:** script runs (UAX #24), each shaped with its own script's features ([#552](https://github.com/forinda/z-ui/pull/552))
+- **font:** GPOS lookups: marks, cursive attachment, contextual positioning ([#553](https://github.com/forinda/z-ui/pull/553))
+- **text:** Arabic shaping: joining forms and the Arabic features ([#554](https://github.com/forinda/z-ui/pull/554))
+- **font:** color emoji: CBDT/CBLC bitmaps and COLRv0/CPAL layers ([#555](https://github.com/forinda/z-ui/pull/555))
+- **widgets:** several carets and selections in textArea ([#556](https://github.com/forinda/z-ui/pull/556))
+- **core:** clipboard formats: several MIME types, HTML and images ([#558](https://github.com/forinda/z-ui/pull/558))
+- **wayland:** drag out to other apps: files, text and images ([#559](https://github.com/forinda/z-ui/pull/559))
+- **core:** several windows per app ([#560](https://github.com/forinda/z-ui/pull/560))
+- **wayland:** native popups: menus, dropdowns and tooltips as xdg_popup surfaces ([#565](https://github.com/forinda/z-ui/pull/565))
+- **portal:** a tray icon with a menu (StatusNotifierItem) ([#568](https://github.com/forinda/z-ui/pull/568))
+- **widgets:** a color picker, inline or under a color button ([#571](https://github.com/forinda/z-ui/pull/571))
+- **widgets:** a date and time picker ([#576](https://github.com/forinda/z-ui/pull/576))
+- **icons:** Lucide bundled, Iconify sets and SVG folders as Zig icons, run-time icons from SVG ([#521](https://github.com/forinda/z-ui/pull/521))
+- **core:** per-widget styles and scoped themes ([#522](https://github.com/forinda/z-ui/pull/522))
+- **core:** flex wrap, percent sizes, grow weights and stretch ([#523](https://github.com/forinda/z-ui/pull/523))
+- **layout:** grid: fixed, fit and fr tracks, spans, gaps and per-cell alignment ([#524](https://github.com/forinda/z-ui/pull/524))
+- **examples:** hello, todo and widgets laid out by zui.layout ([#525](https://github.com/forinda/z-ui/pull/525))
+- **widgets:** rich label: spans with style, links and selectable text ([#526](https://github.com/forinda/z-ui/pull/526))
+- **widgets:** info bar: a message above content with a severity, actions and a close ([#527](https://github.com/forinda/z-ui/pull/527))
+- **widgets:** form fields: a label, hint, error and required mark around any control ([#529](https://github.com/forinda/z-ui/pull/529))
+- **core:** input validation: a standard set of rules apps extend ([#533](https://github.com/forinda/z-ui/pull/533))
+- **widgets:** form engine: values, paths, rules, errors and submit ([#535](https://github.com/forinda/z-ui/pull/535))
+- **widgets:** multi-step forms and a step indicator ([#536](https://github.com/forinda/z-ui/pull/536))
+- **widgets:** combobox and multi-select ([#537](https://github.com/forinda/z-ui/pull/537))
+- **widgets:** tall menus scroll; tabs overflow, close and reorder ([#538](https://github.com/forinda/z-ui/pull/538))
+- **widgets:** preference rows and an about dialog ([#540](https://github.com/forinda/z-ui/pull/540))
+- **widgets:** styled spans in textArea: colors, bold and italic, underlines, backgrounds ([#541](https://github.com/forinda/z-ui/pull/541))
+- **widgets:** a gutter beside the text area: line numbers and markers ([#542](https://github.com/forinda/z-ui/pull/542))
+- **widgets:** a find bar: query, toggles, the caller's count, next and previous, replace ([#543](https://github.com/forinda/z-ui/pull/543))
+- **widgets:** folding in textArea: caller-given line ranges, a placeholder, fold chevrons in the gutter ([#544](https://github.com/forinda/z-ui/pull/544))
+- **text:** bold and italic: bundled JetBrains Mono Bold and Italic, styled runs, made-up fallback ([#499](https://github.com/forinda/z-ui/pull/499))
+- **font:** faster startup: the font catalog cached, faces mapped and read when first used ([#500](https://github.com/forinda/z-ui/pull/500))
+- **core:** the app's own timers, fds and worker results in the frame loop ([#501](https://github.com/forinda/z-ui/pull/501))
+- **core:** actions: one command for menus, the palette, shortcuts and the desktop ([#502](https://github.com/forinda/z-ui/pull/502))
+- **portal:** file dialogs: open, save and choose a folder through the FileChooser portal ([#503](https://github.com/forinda/z-ui/pull/503))
+- **core:** focus groups: radios and toolbars as one Tab stop, arrows inside ([#506](https://github.com/forinda/z-ui/pull/506))
+- **widgets:** badge, segmented control and toggle group ([#507](https://github.com/forinda/z-ui/pull/507))
+- **widgets:** toolbar of actions, the ones that don't fit in a more menu ([#508](https://github.com/forinda/z-ui/pull/508))
+- **widgets:** transitions: hover fades, checks, sliding underlines, popups and toasts fade in ([#509](https://github.com/forinda/z-ui/pull/509))
+- **widgets:** expander and accordion, revealed with a glide ([#510](https://github.com/forinda/z-ui/pull/510))
+- **widgets:** spinner, indeterminate progress and a progress ring ([#511](https://github.com/forinda/z-ui/pull/511))
+- **widgets:** text field undo, password mode, word and Shift+click select, caret blink ([#512](https://github.com/forinda/z-ui/pull/512))
+- **wayland:** primary selection: select to copy, middle-click to paste ([#513](https://github.com/forinda/z-ui/pull/513))
+- **render:** anti-aliased clip edges between pixels ([#514](https://github.com/forinda/z-ui/pull/514))
+- **portal:** follow the desktop's color scheme, accent and settings ([#489](https://github.com/forinda/z-ui/pull/489))
+- **portal:** open links and files in their default app ([#490](https://github.com/forinda/z-ui/pull/490))
+- **portal:** keep the screen on and the computer awake while working ([#491](https://github.com/forinda/z-ui/pull/491))
+- **portal:** notifications with actions ([#492](https://github.com/forinda/z-ui/pull/492))
+- **portal:** single instance: a second launch hands its files to the first ([#493](https://github.com/forinda/z-ui/pull/493))
+- **core:** settings and data paths: XDG directories and a typed settings store ([#494](https://github.com/forinda/z-ui/pull/494))
+- **core:** the app can refuse a close (confirm_close, close_requested, closeWindow) ([#495](https://github.com/forinda/z-ui/pull/495))
+- **wayland:** window size limits, fullscreen, an initial size and saved geometry ([#496](https://github.com/forinda/z-ui/pull/496))
+- **core:** animated values: tween, cubic-bezier easing and spring per key ([#497](https://github.com/forinda/z-ui/pull/497))
+- **core:** reduced motion: animations snap when the desktop or the app says so ([#498](https://github.com/forinda/z-ui/pull/498))
+- **atspi:** Action, Value and Text: screen readers press, set and read widgets ([#486](https://github.com/forinda/z-ui/pull/486))
+- **atspi:** export the semantic tree to screen readers over AT-SPI2 ([#480](https://github.com/forinda/z-ui/pull/480))
+- **atspi:** focus, state, name, value and children changes as AT-SPI events ([#481](https://github.com/forinda/z-ui/pull/481))
+- **render:** text contrast and gamma for glyph coverage, so light themes read as heavy as dark ([#483](https://github.com/forinda/z-ui/pull/483))
+- **font:** light vertical autohinting: x-height on the pixel grid at small sizes ([#484](https://github.com/forinda/z-ui/pull/484))
+- **core:** contrast audit for themes: every pair zui draws, checked against WCAG ([#485](https://github.com/forinda/z-ui/pull/485))
+- **dbus:** wire format, bus address and SASL EXTERNAL, from the spec ([#475](https://github.com/forinda/z-ui/pull/475))
+- **dbus:** connection: calls, replies, signals, exported objects, fds ([#477](https://github.com/forinda/z-ui/pull/477))
+
+### Changed
+
+- **Breaking:** **High contrast**: frames draw with `Theme.highContrast()` of the app's theme when `ui.high_contrast` says so, or,
+  while it is null, when the desktop asks for more contrast (`ui.system.contrast`): an app's `true` or `false` wins over
+  the desktop's setting. Pure black or white behind, text at 7:1 (WCAG 1.4.6) on the pairs the audit checks, edges and
+  marks at 4.5:1, the accent and syntax hues kept; syntax colors are raised against the background only, not against a
+  selection behind them. A theme's `level` (`.aa`, `.aaa`) sets what `audit` asks; `Theme.Criterion` gained
+  `.text_enhanced` (1.4.6), so an exhaustive switch on it needs that arm. Audit lines now read `… is 4.48:1, under 4.5:1
+  (WCAG 1.4.3; #777777 on #ffffff)`. ([#505](https://github.com/forinda/z-ui/pull/505))
+- **Breaking:** **`Window.openFromEnv` says why it failed**: `error.NoDisplay` (no `XDG_RUNTIME_DIR` for a relative name, or no
+  `WAYLAND_DISPLAY` and nothing at `wayland-0`; it was `NoRuntimeDir`), `error.ConnectionRefused` (no compositor at the
+  socket; it was `Disconnected`) and `error.MissingGlobal`, the global named in a `Window.Diagnostics`. `openFromEnv`
+  and `Window.open` take it last: write `openFromEnv(gpa, env, title, null)`, or pass `&diag` to read
+  `diag.missing_global`. ([#487](https://github.com/forinda/z-ui/pull/487))
+- **Breaking:** **Semantic tree**: a tab shown and a list, tree or table row selected now say `selected` (was `checked`); a list with
+  `tree` is a `tree` of `treeitem`s. Read `state.selected` where you read `state.checked` for these, and describe your
+  own tabs and rows with `.selected = ...`. New: states `checkable`, `expandable`, `has_popup`, `busy`; roles `tree`,
+  `treeitem`, `link`, `toolbar`, `alert`, `tab_panel`; relations `labelled_by`, `described_by`, `controls` (and
+  `Frame.relate`), exported over AT-SPI; `beginPanel`/`endPanel` for a panel that holds its widgets; `TabsOptions.panel`. ([#488](https://github.com/forinda/z-ui/pull/488))
+- **render:** SIMD blending and rows across threads ([#550](https://github.com/forinda/z-ui/pull/550))
+- **render:** cache shrunk images instead of averaging every redraw ([#551](https://github.com/forinda/z-ui/pull/551))
+
+### Fixed
+
+- **build:** a change file deleted and added again is the later pull request's ([#549](https://github.com/forinda/z-ui/pull/549))
+- **font:** a font changed within a timestamp's granularity of the scan is a rescan ([#557](https://github.com/forinda/z-ui/pull/557))
+- **build:** the read-only hook takes only GitHub REST paths and known gh flags ([#575](https://github.com/forinda/z-ui/pull/575))
+- **build:** the read-only hook refuses unquoted glob characters ([#574](https://github.com/forinda/z-ui/pull/574))
+- **build:** the read-only hook splits words as the shell does ([#573](https://github.com/forinda/z-ui/pull/573))
+- **build:** stacked pull requests each get a changelog line ([#547](https://github.com/forinda/z-ui/pull/547))
+- **wayland:** a paster gone before we write is EPIPE, never SIGPIPE ([#504](https://github.com/forinda/z-ui/pull/504))
+
 ## [0.3.0] - 2026-12-07
 
 ### Added
@@ -93,7 +204,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/forinda/z-ui/releases/tag/v0.4.0
 [0.3.0]: https://github.com/forinda/z-ui/releases/tag/v0.3.0
 [0.2.0]: https://github.com/forinda/z-ui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/forinda/z-ui/releases/tag/v0.1.0
