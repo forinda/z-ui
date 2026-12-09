@@ -153,6 +153,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
     var prev: Face = undefined; // the last glyph's face
     var scripts: script.Iterator = .init(text);
     var script_run: script.Run = .{ .start = 0, .end = 0, .script = .zyyy };
+    var clusters: grapheme.Iterator = .{ .bytes = text };
     var at: usize = 0;
     while (at < text.len) {
         // A stretch of code points of one script whose glyphs come from
@@ -175,8 +176,8 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         }.f;
         const level = levelAt(levels, at);
         const d = utf8.decode(text[at..]);
-        const f, const g, const made = pickAt(faces, text, at, d, level, styleAt(spans, @intCast(at)));
-        const stretch_start = at;
+        const style = styleAt(spans, @intCast(at));
+        const f, const g, const made = pickAt(faces, text, at, d, level, style);
         var hides = ignorable(d.cp);
         stretch.clearRetainingCapacity();
         try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
@@ -198,7 +199,8 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
                 try stretch.append(gpa, .{ .glyph = own, .byte = @intCast(at - e.len), .form = formAt(joins, forms.items, at - e.len - script_run.start) });
                 continue;
             }
-            const f2, const g2, const made2 = pickAt(faces, text, at, e, level, styleAt(spans, @intCast(at)));
+            const style2 = styleAt(spans, @intCast(at));
+            const f2, const g2, const made2 = pickAt(faces, text, at, e, level, style2);
             if (f2.id != f.id or made2 != made) {
                 // Inside a grapheme cluster (a skin tone, a keycap, the
                 // emoji after a ZWJ, a mark) it stays in the cluster's
@@ -206,7 +208,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
                 // the whole sequence, as HarfBuzz's users pick fonts
                 // per cluster.
                 const own = f.font.glyphIndex(cpAt(e.cp, level));
-                if (own == 0 or !insideCluster(text, stretch_start, at)) break;
+                if (own == 0 or !insideCluster(&clusters, at)) break;
                 try stretch.append(gpa, .{ .glyph = own, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
                 at += e.len;
                 continue;
@@ -281,13 +283,20 @@ fn pickAt(faces: []const Face, text: []const u8, at: usize, d: utf8.Decoded, lev
     return measure.pickPresented(faces, cp, style, measure.presentation(cp, next));
 }
 
-/// Whether byte `at` of `text` is inside a grapheme cluster (not at its
-/// start), counting clusters from byte `from`, a cluster's start.
-fn insideCluster(text: []const u8, from: usize, at: usize) bool {
-    var it: grapheme.Iterator = .{ .bytes = text, .i = from };
-    while (it.i < at) _ = it.next();
+/// Whether byte `at` of the text `it` walks is inside a grapheme cluster
+/// (not at its start). `it` goes on from where the last call left it,
+/// clusters counted from the text's start: `at` never goes back, so a
+/// line is walked once, whatever faces it changes between.
+fn insideCluster(it: *grapheme.Iterator, at: usize) bool {
+    while (it.i < at) {
+        if (@import("builtin").is_test) test_cluster_steps += 1;
+        _ = it.next();
+    }
     return it.i != at;
 }
+
+/// Test-only: clusters stepped over by `insideCluster`.
+var test_cluster_steps: u64 = 0;
 
 /// Whether `cp` is a default ignorable code point (DerivedCoreProperties.txt,
 /// Unicode 17), less the Hangul fillers and the shorthand format
@@ -1651,6 +1660,49 @@ test "an emoji ZWJ sequence, a skin tone or a keycap is one glyph, from the font
         defer testing.allocator.free(alone.glyphs);
         try testing.expectEqual(case[1], alone.glyphs[0].font);
     }
+}
+
+test "a face change doesn't restart grapheme clusters: U S C is a flag and a letter" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var t: TestFont = .{};
+    defer t.deinit();
+    const data = try t.build(false);
+    // Face 0 has U and C, face 1 S and C.
+    var a = try Font.parse(data);
+    a.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x1F1E8, 2 }, .{ 0x1F1FA, 1 } }) };
+    var b = try Font.parse(data);
+    b.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x1F1E8, 2 }, .{ 0x1F1F8, 1 } }) };
+    const faces = [_]Face{ .{ .font = &a, .id = 0 }, .{ .font = &b, .id = 1 } };
+    const run = try shape(testing.allocator, &faces, "\u{1F1FA}\u{1F1F8}\u{1F1E8}", 10, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(3, run.glyphs.len);
+    // C starts a cluster of its own: the first face that has it.
+    try testing.expectEqual(0, run.glyphs[2].font);
+}
+
+test "a long line of marks a fallback face maps is shaped without going back over it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var t: TestFont = .{};
+    defer t.deinit();
+    const data = try t.build(false);
+    // The primary maps only the acute; the fallback both.
+    var a = try Font.parse(data);
+    a.cmap = .{ .format12 = try cmap12(gpa, &.{.{ 0x301, 1 }}) };
+    var b = try Font.parse(data);
+    b.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 'x', 2 }, .{ 0x301, 1 } }) };
+    const faces = [_]Face{ .{ .font = &a, .id = 0 }, .{ .font = &b, .id = 1 } };
+    const n = 2000;
+    const text = try gpa.alloc(u8, 3 * n);
+    for (0..n) |i| @memcpy(text[3 * i ..][0..3], "x\u{301}");
+    test_cluster_steps = 0;
+    const run = try shape(gpa, &faces, text, 10, null);
+    try testing.expectEqual(2 * n, run.glyphs.len);
+    for (run.glyphs) |g| try testing.expectEqual(1, g.font);
+    try testing.expect(test_cluster_steps <= 2 * n);
 }
 
 test "Noto Color Emoji, where installed: sequences are one glyph each, drawn in color" {
