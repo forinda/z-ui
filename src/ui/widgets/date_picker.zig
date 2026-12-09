@@ -64,6 +64,7 @@ const lucide = @import("../icons/lucide.zig");
 const measure = @import("../text/measure.zig");
 
 const civil = @import("../time/calendar.zig");
+const civil_month = @import("../time/month.zig");
 const PlainDate = civil.PlainDate;
 const PlainTime = civil.PlainTime;
 const Weekday = civil.Weekday;
@@ -360,11 +361,10 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, opts: Options, in
                 if (in.focused == yearId(gid, @intCast(y))) st.year = clampYear(y, opts);
             }
         } else {
-            const n0 = firstShown(st.focus, opts.first_weekday);
-            for (0..42) |k| {
-                const d = fromDays(n0 + @as(i32, @intCast(k)));
-                if (d.month == st.focus.month and inRange(d, opts) and in.focused == dayId(gid, d.epochDays())) st.focus = d;
-            }
+            const weeks = monthOf(st.focus).weeks(opts.first_weekday);
+            for (weeks.days) |row| for (row) |day| if (day) |d| {
+                if (inRange(d, opts) and in.focused == dayId(gid, d.epochDays())) st.focus = d;
+            };
         }
     }
     // The app's value (or a fresh popup) puts the keyboard's day on it.
@@ -456,12 +456,10 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, opts: Options, in
             }
         } else {
             const shown = st.focus;
-            const n0 = firstShown(shown, opts.first_weekday);
-            for (0..42) |k| {
-                const d = fromDays(n0 + @as(i32, @intCast(k)));
-                if (d.month != shown.month or !inRange(d, opts)) continue;
-                if (f.interaction(dayId(gid, d.epochDays())).clicked) click = d;
-            }
+            const weeks = monthOf(shown).weeks(opts.first_weekday);
+            for (weeks.days) |row| for (row) |day| if (day) |d| {
+                if (inRange(d, opts) and f.interaction(dayId(gid, d.epochDays())).clicked) click = d;
+            };
         }
     }
     const click_at = lastRelease(f);
@@ -586,17 +584,18 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, opts: Options, in
             try label.draw(f, r, day_names[wd][0..2], .{ .@"align" = .center, .color = c.text_muted });
         }
         f.endNode();
-        const n0 = firstShown(month, opts.first_weekday);
-        for (0..6) |row| {
+        // Six rows, the month's 4 to 6 and empty ones after: the grid
+        // keeps its height from month to month.
+        const weeks = monthOf(month).weeks(opts.first_weekday);
+        for (weeks.days, 0..) |week, row| {
             try f.beginNode(.{ .role = .row, .bounds = l.rect(cells[7 + row * 7]) });
             for (0..7) |k| {
                 const r = l.rect(cells[7 + row * 7 + k]);
-                const d = fromDays(n0 + @as(i32, @intCast(row * 7 + k)));
-                if (d.month != month.month) {
+                const d = week[k] orelse {
                     // Another month's day: an empty cell.
                     try f.describe(.{ .role = .gridcell, .bounds = r, .disabled = opts.disabled });
                     continue;
-                }
+                };
                 const live = !opts.disabled and inRange(d, opts);
                 var num: [2]u8 = undefined;
                 const txt = std.fmt.bufPrint(&num, "{d}", .{d.day}) catch unreachable;
@@ -707,12 +706,9 @@ fn cell(f: *Ui.Frame, id: Id, r: Rect, name: []const u8, txt: []const u8, k: Cel
     try label.draw(f, r, txt, .{ .@"align" = .center, .color = if (k.selected) c.on_accent else if (k.live or k.disabled) c.text else c.text_muted });
 }
 
-/// Days since 1970 of the first cell of `d`'s month: the week holding
-/// its first day, from `first`.
-fn firstShown(d: PlainDate, first: Weekday) i32 {
-    const one: PlainDate = .{ .year = d.year, .month = d.month, .day = 1 };
-    const wd: i32 = @mod(@as(i32, @backingInt(one.weekday())) - @backingInt(first), 7);
-    return one.epochDays() - wd;
+/// The month `d` is in.
+fn monthOf(d: PlainDate) civil_month.Month {
+    return .{ .year = d.year, .month = d.month };
 }
 
 /// What the date is for: its label, else "Date".
@@ -1209,6 +1205,26 @@ test "#431: a calendar says its month, weekdays and days to screen readers" {
         try testing.expectEqualStrings("Sunday", n.label);
         break;
     };
+}
+
+test "#590: the first and last months shown hold each of their days once, other cells empty" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // 0001-01-01 is a Monday: with Sunday first a cell comes before it;
+    // 9999-12-31 is a Friday: two cells come after it.
+    for ([_]struct { PlainDate, Weekday, []const u8 }{
+        .{ ymd(1, 1, 1), .sunday, "Monday 1 January 1" },
+        .{ ymd(9999, 12, 31), .monday, "Friday 31 December 9999" },
+    }) |c| {
+        var v: ?PlainDate = c[0];
+        const got = try cal(&t, &v, .{ .first_weekday = c[1] });
+        var n: usize = 0;
+        for (got[0].semantics.nodes.items) |node| if (std.mem.eql(u8, node.label, c[2])) {
+            n += 1;
+        };
+        try testing.expectEqual(1, n);
+    }
 }
 
 test "#431: keyboard only: one Tab stop, arrows, Home, End and pages move the focus; Enter picks; Tab goes on" {
