@@ -103,6 +103,10 @@ paste_held: bool = false,
 fresh: bool = false,
 /// Milliseconds since `open`, and how far `wait` may take it.
 clock: i64 = 0,
+/// The wall clock (`Frame.now`) when `clock` is 0, in nanoseconds since
+/// 1970-01-01 UTC; it moves with `clock`. 0 by default: the first of
+/// January 1970, a day no test's calendar shows unless it asks.
+wall_ns: i96 = 0,
 until: i64 = 0,
 /// The time given ran out and `wait` closed the window: that close is
 /// the end of the run, not one an app asked to confirm can refuse

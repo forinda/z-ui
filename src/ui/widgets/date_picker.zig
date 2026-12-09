@@ -6,7 +6,7 @@
 //! popup dialog from a date field (`dateField`), and a time field of
 //! hours and minutes (`timeField`).
 //!
-//!     _ = try zui.widgets.dateField(f, @src(), rect, &app.due, .{ .label = "Due", .today = app.today });
+//!     _ = try zui.widgets.dateField(f, @src(), rect, &app.due, .{ .label = "Due" });
 //!     _ = try zui.widgets.timeField(f, @src(), rect2, &app.at, .{});
 //!
 //! The calendar is a grid of the month's weeks (APG's date picker
@@ -17,11 +17,12 @@
 //! nothing: Enter, Space or a click picks the day. Days outside `min` to
 //! `max` are dimmed, disabled and passed over; the header's buttons
 //! (previous and next year and month) are disabled when all of their
-//! month is outside. Today, which the app gives (zui keeps no clock), has
-//! a two-tone ring, as the color picker's chosen swatch. The month's
-//! title is a button opening a grid of 20 years in the days' place (the
-//! arrows a year or a row of 4, Page Up/Down 20, Enter or a click picks
-//! the year: its same month; Escape goes back unchanged): a far year is
+//! month is outside. Today (the frame's, `Frame.today`, unless the app
+//! gives its own) has a two-tone ring, as the color picker's chosen
+//! swatch, moving at local midnight. The month's title is a button
+//! opening a grid of 20 years in the days' place (the arrows a year or
+//! a row of 4, Page Up/Down 20, Enter or a click picks the year: its
+//! same month; Escape goes back unchanged): a far year is
 //! a few presses away.
 //!
 //! A date field holds the date as ISO 8601 text (`YYYY-MM-DD`), taken
@@ -65,6 +66,7 @@ const measure = @import("../text/measure.zig");
 
 const civil = @import("../time/calendar.zig");
 const civil_month = @import("../time/month.zig");
+const time = @import("../time/time.zig");
 const PlainDate = civil.PlainDate;
 const PlainTime = civil.PlainTime;
 const Weekday = civil.Weekday;
@@ -103,8 +105,11 @@ pub const Options = struct {
     /// shown dimmed and disabled, typed ones are invalid.
     min: ?PlainDate = null,
     max: ?PlainDate = null,
-    /// Today, from the app (zui keeps no wall clock or time zone; #572
-    /// is to read it from the system): its day gets a ring and "Today".
+    /// Today: its day gets a ring and "Today", and a fresh calendar with
+    /// no value starts on it. Null: the frame's (`Frame.today`: the
+    /// system's clock in the zone `Ui.loadLocalZone` read, else UTC),
+    /// and a shown calendar asks a frame at the next local midnight
+    /// (`Frame.nextLocalMidnight`), so the ring moves overnight.
     today: ?PlainDate = null,
     /// The day weeks start on (ISO 8601: Monday).
     first_weekday: Weekday = .monday,
@@ -344,7 +349,15 @@ fn head(st: *const State, k: usize, opts: Options) struct { target: PlainDate, y
 /// The calendar `pid` over `rect`. `in_popup`: the dialog around it has
 /// the name. `grab`: the popup just opened: start on the value and take
 /// the focus.
-fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, opts: Options, in_popup: bool, grab: bool) !Body {
+fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options, in_popup: bool, grab: bool) !Body {
+    var opts = app_opts;
+    if (opts.today == null) {
+        // The wall clock's: a frame at the next midnight moves the ring.
+        opts.today = f.today();
+        const left = @divFloor(f.nextLocalMidnight().ns - f.now().ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+        const ms: u32 = @intCast(std.math.clamp(left, 1, std.math.maxInt(u32)));
+        f.redraw_in = @min(f.redraw_in orelse ms, ms);
+    }
     const st = try f.state(State, pid);
     const gid = gridId(pid);
     const in = f.input.?;
@@ -1540,9 +1553,10 @@ test "#431: a cell under the pointer takes the hover fill" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
+    // No value: the month of today, the test Ui's wall clock's 1970-01-01.
     var v: ?PlainDate = null;
     var got = try cal(&t, &v, .{});
-    const r = nodeNamed(&got[0], "Wednesday 12 January 2000").?.bounds;
+    const r = nodeNamed(&got[0], "Monday 12 January 1970").?.bounds;
     t.ui.addEvent(.{ .pointer_motion = .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 } });
     _ = try cal(&t, &v, .{});
     got = try cal(&t, &v, .{});
@@ -1570,7 +1584,7 @@ test "#431: a disabled calendar and field take nothing, are disabled in the tree
     try testing.expect(!nodeNamed(&g2[0], button_name).?.state.expanded);
 }
 
-test "#431: under reduced motion an open popup asks for no frames" {
+test "#431: under reduced motion an open popup asks for no frames but the one at midnight (#572)" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
@@ -1579,7 +1593,8 @@ test "#431: under reduced motion an open popup asks for no frames" {
     try openField(&t, &v, .{});
     const got = try field(&t, &v, .{});
     try testing.expect(nodeNamed(&got[0], button_name).?.state.expanded);
-    try testing.expectEqual(null, got[0].redraw_in);
+    // The test Ui's wall clock is 1970-01-01 00:00 UTC.
+    try testing.expectEqual(@as(?u32, 24 * 3600 * 1000), got[0].redraw_in);
     try testing.expect(!got[0].redraw);
 }
 
@@ -2328,4 +2343,60 @@ test "#431 fix 16: out of memory anywhere over frames opening and moving in the 
         if (!fa.has_induced_failure) break;
     }
     try testing.expect(i > 100);
+}
+
+/// `t`'s Ui in Paris (the tz tests' fixture) at `date` `hour`:`minute`
+/// UTC.
+fn wallInParis(t: *t_ui.TestUi, date: PlainDate, hour: i64, minute: i64) !void {
+    if (t.ui.local_zone == null) t.ui.local_zone = .{
+        .zone = try time.Zone.parseTzif(testing.allocator, "Europe/Paris", @embedFile("../time/testdata/zoneinfo/Europe_Paris")),
+    };
+    t.ui.wall = .{ .ns = (@as(i96, date.epochDays()) * 86_400 + hour * 3600 + minute * 60) * std.time.ns_per_s };
+}
+
+test "#572: today by default is the frame's; across midnight in Paris the ring moves, a frame asked for it only while shown" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // 23:30 in Paris on the 9th.
+    try wallInParis(&t, ymd(2026, 12, 9), 22, 30);
+    var v: ?PlainDate = null;
+    var got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Wednesday 9 December 2026").?.description);
+    try testing.expectEqual(@as(?u32, 30 * 60 * 1000), got[0].redraw_in);
+    try got[0].end();
+    // Past midnight: the 10th.
+    try wallInParis(&t, ymd(2026, 12, 9), 23, 0);
+    got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Thursday 10 December 2026").?.description);
+    try testing.expect(!std.mem.eql(u8, "Today", nodeNamed(&got[0], "Wednesday 9 December 2026").?.description));
+    try testing.expectEqual(@as(?u32, 24 * 3600 * 1000), got[0].redraw_in);
+    try got[0].end();
+    // A closed date field shows no calendar: no frame at midnight.
+    const closed = try field(&t, &v, .{});
+    try testing.expectEqual(null, closed[0].redraw_in);
+    // The app's own today: its own, no frame asked.
+    got = try cal(&t, &v, .{ .today = ymd(2026, 12, 15) });
+    try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Tuesday 15 December 2026").?.description);
+    try testing.expectEqual(null, got[0].redraw_in);
+    try got[0].end();
+}
+
+test "golden: today from the wall clock, dark, light and high contrast" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // Noon in Paris on 9 December 2026; 20 December chosen.
+    try wallInParis(&t, ymd(2026, 12, 9), 11, 0);
+    const names = .{ "date_picker_wall_today_dark", "date_picker_wall_today_light", "date_picker_wall_today_high_contrast_dark" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k == 1) Theme.light else Theme.dark;
+        t.ui.high_contrast = k == 2;
+        var v: ?PlainDate = ymd(2026, 12, 20);
+        var f = try t.frame(272, 284, 1);
+        _ = try calendar(&f, @src(), box, &v, .{});
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
 }

@@ -94,6 +94,15 @@ pub const Instant = struct {
         return fromEpochNanoseconds(t.nanoseconds);
     }
 
+    /// Now, by the system's real-time clock (`std.Io.Clock.real`: the
+    /// wall clock, which NTP and the user may move either way).
+    pub fn now(io: std.Io) Instant {
+        const ns = std.Io.Clock.real.now(io).nanoseconds;
+        // A clock set past Temporal's range (±10^8 days) is held at its
+        // end.
+        return .{ .ns = std.math.clamp(ns, -max_ns, max_ns) };
+    }
+
     /// As a `std.Io.Timestamp` of the real clock.
     pub fn toTimestamp(i: Instant) std.Io.Timestamp {
         return .{ .nanoseconds = i.ns };
@@ -678,4 +687,11 @@ test "#581: any field values never panic" {
             _ = zone.instantOf(local, how) catch {};
         };
     };
+}
+
+test "#572: Instant.now reads the real clock" {
+    const before = std.Io.Clock.real.now(testing.io).nanoseconds;
+    const got = Instant.now(testing.io);
+    const after = std.Io.Clock.real.now(testing.io).nanoseconds;
+    try testing.expect(before <= got.ns and got.ns <= after);
 }

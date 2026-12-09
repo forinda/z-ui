@@ -88,6 +88,11 @@ pub const Disambiguation = zone.Disambiguation;
 pub const tzif = @import("tzif.zig");
 /// POSIX TZ strings (`EST5EDT,M3.2.0,M11.1.0`).
 pub const posix_tz = @import("posix_tz.zig");
+/// The system's time zone (`loadLocal`): `$TZ`, `/etc/localtime`.
+pub const local = @import("local.zig");
+/// The system's time zone, found from `TZ` and `TZDIR`; UTC when it
+/// can't be read. Caller frees with `Local.deinit`.
+pub const loadLocal = local.loadLocal;
 
 test {
     _ = calendar;
@@ -96,4 +101,5 @@ test {
     _ = zone;
     _ = tzif;
     _ = posix_tz;
+    _ = local;
 }
