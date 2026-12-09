@@ -43,8 +43,8 @@ pub const App = struct {
     volume: f32 = 30,
     /// The color button: a color picked in a popup, with its opacity.
     ink: zui.Color = .hex(0x3584e4),
-    due: ?zui.widgets.Date = .{ .year = 2026, .month = 12, .day = 18 },
-    at: zui.widgets.Time = .{ .hour = 9, .minute = 30 },
+    due: ?zui.time.PlainDate = .{ .year = 2026, .month = 12, .day = 18 },
+    at: zui.time.PlainTime = .{ .hour = 9, .minute = 30 },
     /// The Preview tab's Working button: a spinner and an indeterminate
     /// bar while it's on.
     working: bool = false,
@@ -322,7 +322,7 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     dl.solve(.{ .x = body.x, .y = y, .w = body.w, .h = @max(0, body.y + body.h - y) });
     // Today fixed, so the screenshots and benchmarks stay the same; an
     // app passes its own (zui keeps no clock).
-    const today: w.Date = .{ .year = 2026, .month = 12, .day = 9 };
+    const today: zui.time.PlainDate = .{ .year = 2026, .month = 12, .day = 9 };
     const df = try w.beginField(f, @src(), dl.rect(due), "Due", .{});
     _ = try w.dateField(f, @src(), df.control, &app.due, .{ .label = "Due", .today = today, .min = today, .max = .{ .year = 2027, .month = 12, .day = 31 } });
     try w.endField(f, df);

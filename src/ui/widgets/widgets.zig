@@ -193,14 +193,10 @@ pub const dateField = date_picker_mod.dateField;
 pub const timeField = date_picker_mod.timeField;
 pub const dateFieldContent = date_picker_mod.dateFieldContent;
 pub const timeFieldContent = date_picker_mod.timeFieldContent;
-pub const Date = date_picker_mod.Date;
-pub const Time = date_picker_mod.Time;
-pub const Weekday = date_picker_mod.Weekday;
 pub const DateOptions = date_picker_mod.Options;
 pub const DateResult = date_picker_mod.Result;
 pub const TimeOptions = date_picker_mod.TimeOptions;
 pub const parseDate = date_picker_mod.parseDate;
-pub const formatDate = date_picker_mod.formatDate;
 
 pub const toolbar = toolbar_mod.toolbar;
 pub const ToolbarItem = toolbar_mod.Item;
