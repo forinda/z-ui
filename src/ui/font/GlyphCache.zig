@@ -221,6 +221,21 @@ pub fn getPainted(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x:
 /// header before any are decoded: strikes are at most 255 px a side.
 pub const max_bitmap_pixels = 512 * 512;
 
+/// A CBDT image's box at `size_px` from a pen at `x`, y down from the
+/// baseline: its strike's metrics scaled each way by that way's ppem.
+/// Damage bounds take it from here too (`damage.zig`).
+pub fn bitmapRect(b: color.Bitmap, size_px: f32, x: f32) DrawList.Rect {
+    const ky = size_px / @as(f32, @floatFromInt(@max(1, b.ppem)));
+    const kx = size_px / @as(f32, @floatFromInt(@max(1, b.ppem_x)));
+    const m = b.metrics;
+    return .{
+        .x = x + @as(f32, @floatFromInt(m.bearing_x)) * kx,
+        .y = -@as(f32, @floatFromInt(m.bearing_y)) * ky,
+        .w = @as(f32, @floatFromInt(m.width)) * kx,
+        .h = @as(f32, @floatFromInt(m.height)) * ky,
+    };
+}
+
 /// Most pixels a COLR glyph's layer masks may hold together: work and
 /// memory bounded however many layers cover the same box.
 pub const max_layer_pixels = 4 * raster.max_pixels;
@@ -278,14 +293,7 @@ fn colorGlyph(c: *GlyphCache, f: *const Font, glyph: u16, size_px: f32, subpixel
     };
     defer png.deinit(gpa);
     // The image's box at this size, from the pen, y down from the baseline.
-    const k = size_px / @as(f32, @floatFromInt(@max(1, b.ppem)));
-    const m = b.metrics;
-    const rect: DrawList.Rect = .{
-        .x = subpixel_x + @as(f32, @floatFromInt(m.bearing_x)) * k,
-        .y = -@as(f32, @floatFromInt(m.bearing_y)) * k,
-        .w = @as(f32, @floatFromInt(m.width)) * k,
-        .h = @as(f32, @floatFromInt(m.height)) * k,
-    };
+    const rect = bitmapRect(b, size_px, subpixel_x);
     const left = @floor(rect.x);
     const top = @floor(rect.y);
     const w_f = @ceil(rect.x + rect.w) - left;
@@ -581,6 +589,26 @@ test "a CBDT glyph is its PNG scaled into its box; the text's color doesn't chan
     try testing.expectEqual(4 * 64, c.bytes);
     _ = try c.getPainted(id, 3, 8, 10, .{}, .{ .r = 0, .g = 0, .b = 255 });
     try testing.expectEqual(1, c.hits);
+}
+
+test "a CBDT strike wider or narrower than it is tall scales each way by its own size" {
+    const gpa = testing.allocator;
+    const test_font = @import("test_font.zig");
+    var px: [20 * 20]u32 = @splat(0xff00ff00);
+    const png = try @import("../render/png.zig").encode(gpa, .{ .pixels = &px, .width = 20, .height = 20, .stride = 20 });
+    defer gpa.free(png);
+    const b = try test_font.bitmapTables(gpa, 20, 3, &.{.{ .width = 20, .height = 20, .bearing_y = 20, .advance = 20, .png = png }}, .offsets32, false);
+    defer gpa.free(b.cblc);
+    defer gpa.free(b.cbdt);
+    b.cblc[8 + 44] = 10; // ppemX: 10 px an em across, 20 down
+    var t: TestFont = .{ .extra = &.{ .{ .tag = "CBLC", .data = b.cblc }, .{ .tag = "CBDT", .data = b.cbdt } } };
+    defer t.deinit();
+    var c = GlyphCache.init(gpa, 1 << 20);
+    defer c.deinit();
+    const id = try c.addFont(try Font.parse(try t.build(true)));
+    const p = (try c.getPainted(id, 3, 20, 0, .{}, black)).?;
+    try testing.expectEqual(40, p.mask.width);
+    try testing.expectEqual(20, p.mask.height);
 }
 
 test "a bitmap glyph's PNG bigger than the cap isn't decoded: it draws nothing" {

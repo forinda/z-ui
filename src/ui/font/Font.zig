@@ -335,7 +335,9 @@ pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
         return box;
     }
     if (f.colorBitmap(glyph, std.math.inf(f32))) |b| {
-        const k = @as(f32, @floatFromInt(f.units_per_em)) / @as(f32, @floatFromInt(@max(1, b.ppem)));
+        const upem: f32 = @floatFromInt(f.units_per_em);
+        const k = upem / @as(f32, @floatFromInt(@max(1, b.ppem)));
+        const kx = upem / @as(f32, @floatFromInt(@max(1, b.ppem_x)));
         const m = b.metrics;
         const x0: f32 = @floatFromInt(m.bearing_x);
         const y1: f32 = @floatFromInt(m.bearing_y);
@@ -345,9 +347,9 @@ pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
             }
         }.round;
         return .{
-            .x_min = units(@floor(x0 * k)),
+            .x_min = units(@floor(x0 * kx)),
             .y_min = units(@floor((y1 - @as(f32, @floatFromInt(m.height))) * k)),
-            .x_max = units(@ceil((x0 + @as(f32, @floatFromInt(m.width))) * k)),
+            .x_max = units(@ceil((x0 + @as(f32, @floatFromInt(m.width))) * kx)),
             .y_max = units(@ceil(y1 * k)),
         };
     }

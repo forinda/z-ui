@@ -46,8 +46,11 @@ pub const Metrics = struct {
 
 /// A glyph's image in one strike.
 pub const Bitmap = struct {
-    /// The strike's size: pixels per em the image is drawn for.
+    /// The strike's size: pixels per em the image is drawn for, down
+    /// (ppemY: the strike is picked by it) and across (ppemX, the same
+    /// in most fonts).
     ppem: u8,
+    ppem_x: u8,
     metrics: Metrics,
     /// The PNG file, borrowed from the font's CBDT table.
     png: []const u8,
@@ -74,9 +77,13 @@ pub fn bitmap(cblc: []const u8, cbdt: []const u8, glyph: u16, ppem: f32) ?Bitmap
             const better = if (fits and best_fits) strike_ppem < b.ppem else if (fits != best_fits) fits else strike_ppem > b.ppem;
             if (!better) continue;
         }
-        const array = sub(cblc, be(u32, size, 0).?) orelse continue;
-        const found = inStrike(array, be(u32, size, 8).?, cbdt, glyph) orelse continue;
-        best = .{ .ppem = strike_ppem, .metrics = found.metrics, .png = found.png };
+        // Its index, only as long as the record says (a short one
+        // doesn't read on into the next strike's).
+        const at = be(u32, size, 0).?;
+        const len = be(u32, size, 4).?;
+        if (at > cblc.len or len > cblc.len - at) continue;
+        const found = inStrike(cblc[at..][0..len], be(u32, size, 8).?, cbdt, glyph) orelse continue;
+        best = .{ .ppem = strike_ppem, .ppem_x = size[44], .metrics = found.metrics, .png = found.png };
     }
     return best;
 }
@@ -354,7 +361,8 @@ test "the strike picked is the smallest at least the size, else the largest" {
 
 /// Test helper: a CBLC with `x`'s strike then `y`'s (each one strike, as
 /// `bitmapTables` builds them, their images at the same CBDT offsets).
-fn twoStrikes(x: []const u8, y: []const u8) ![]u8 {
+/// Caller frees with `testing.allocator`.
+pub fn twoStrikes(x: []const u8, y: []const u8) ![]u8 {
     const index_x = x[56..];
     const index_y = y[56..];
     const out = try testing.allocator.alloc(u8, 8 + 96 + index_x.len + index_y.len);
@@ -367,6 +375,22 @@ fn twoStrikes(x: []const u8, y: []const u8) ![]u8 {
     @memcpy(out[104..][0..index_x.len], index_x);
     @memcpy(out[104 + index_x.len ..], index_y);
     return out;
+}
+
+test "a strike's index is read only as far as its record declares" {
+    const one = [_]test_font.BitmapGlyph{.{ .width = 4, .height = 4, .bearing_y = 4, .advance = 4, .png = pngOf(1) }};
+    const a = try test_font.bitmapTables(testing.allocator, 20, 1, &one, .offsets32, false);
+    defer testing.allocator.free(a.cblc);
+    defer testing.allocator.free(a.cbdt);
+    const b = try test_font.bitmapTables(testing.allocator, 40, 1, &one, .offsets32, false);
+    defer testing.allocator.free(b.cblc);
+    defer testing.allocator.free(b.cbdt);
+    const cblc = try twoStrikes(a.cblc, b.cblc);
+    defer testing.allocator.free(cblc);
+    // The first strike says its index is 4 bytes: too short for its
+    // one record, whatever follows it.
+    std.mem.writeInt(u32, cblc[12..16], 4, .big);
+    try testing.expectEqual(40, bitmap(cblc, a.cbdt, 1, 12).?.ppem);
 }
 
 test "every truncated or damaged color table reads safely" {
