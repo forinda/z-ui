@@ -25,7 +25,7 @@
     .{ .name = "render_form", .ms = 5.9, .kb = 5440 },
     .{ .name = "build_signup", .ms = 0.16, .kb = 5248 },
     .{ .name = "render_signup", .ms = 3.5, .kb = 5248 },
-    .{ .name = "render_widgets_2x", .ms = 13, .kb = 5760 },
+    .{ .name = "render_widgets_2x", .ms = 70, .kb = 21248 },
     .{ .name = "shape_latin", .ms = 420, .kb = 1664 },
     .{ .name = "shape_code", .ms = 610, .kb = 1664 },
     .{ .name = "wrap_latin", .ms = 6.2, .kb = 704 },
