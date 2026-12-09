@@ -85,19 +85,12 @@ pub const Kerning = struct {
 
 /// The lookups of the `kern` features `table`'s language system for
 /// `tags` (`otl.langSys`) names, each once, in lookup order, into `out`;
-/// how many. Null when the table has no `kern` feature at all: kerning
-/// is left to the `kern` table.
+/// how many. Null when there are none for the script (no `kern` feature
+/// in its language system, as HarfBuzz decides): kerning is left to the
+/// `kern` table.
 fn gposLookups(table: []const u8, tags: []const [4]u8, out: *[max_lookups]u16) ?usize {
-    const features = sub(table, 0, be(u16, table, 6) orelse return null) orelse return null;
-    const feature_count = be(u16, features, 0) orelse return null;
-    var found = false;
-    for (0..feature_count) |i| {
-        const rec = 2 + 6 * i;
-        if (rec + 6 > features.len) break;
-        if (std.mem.eql(u8, features[rec..][0..4], "kern")) found = true;
-    }
-    if (!found) return null;
-    return otl.featureLookups(table, tags, &.{"kern".*}, false, out).len;
+    const n = otl.featureLookups(table, tags, &.{"kern".*}, false, out).len;
+    return if (n == 0) null else n;
 }
 
 /// The pair's kerning through `lookups`: every lookup that has it adds.
@@ -410,6 +403,24 @@ test "GPOS without a kern feature leaves it to the kern table" {
     defer b.deinit();
     try b.u16s(&.{ 1, 0, 10, 12, 14, 0, 0, 0 }); // empty script, feature and lookup lists
     try testing.expectEqual(null, gpos(b.buf.items, &.{}, 1, 2));
+}
+
+test "a script whose language system has no kern lookups kerns with the kern table" {
+    var b: Bytes = .{};
+    defer b.deinit();
+    try testGpos(&b);
+    // DFLT's language system: only `mark` (feature 0); grek keeps its kern.
+    const sl = std.mem.readInt(u16, b.buf.items[4..6], .big);
+    b.patch(sl + 2 + 12 + 4 + 4, 1);
+    var k: Bytes = .{};
+    defer k.deinit();
+    try k.u16s(&.{ 0, 1, 0, 14 + 6, 0x0001, 1, 0, 0, 0, 1, 2 }); // version 0, one subtable: 1+2
+    try k.i16s(&.{-40});
+    var font: Font = undefined;
+    font.tables = .{ .gpos = b.buf.items, .kern = k.buf.items };
+    try testing.expectEqual(-40, Kerning.init(&font, &.{"latn".*}).pair(1, 2));
+    // A script with kern lookups keeps to them.
+    try testing.expectEqual(-999, Kerning.init(&font, &.{"grek".*}).pair(1, 2));
 }
 
 test "kern table: format 0 pairs in horizontal subtables" {
