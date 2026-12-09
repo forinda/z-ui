@@ -114,6 +114,8 @@ pub const fonts = struct {
     pub const discovery = @import("font/discovery.zig");
     /// Family and style names from a font's `name` table.
     pub const names = @import("font/names.zig");
+    /// Color glyphs (emoji): CBDT/CBLC images, COLR layers and CPAL palettes.
+    pub const color = @import("font/color.zig");
 };
 /// Text: measuring and drawing (`Face`, `width`, `lineMetrics`), shaped
 /// runs, hit testing, wrapping, and Unicode (`utf8`, `grapheme`, `bidi`,
@@ -344,6 +346,7 @@ test {
     _ = @import("font/cff.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");
+    _ = @import("font/color.zig");
     _ = @import("font/bundled.zig");
     _ = @import("font/names.zig");
     _ = @import("font/discovery.zig");
