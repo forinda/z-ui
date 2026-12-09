@@ -56,8 +56,9 @@ const ns_per_day: i64 = 24 * ns_per_hour;
 
 const min_year = -271821;
 const max_year = 275760;
-const min_days = -100_000_001;
-const max_days = 100_000_000;
+/// `PlainDate.min` and `PlainDate.max` in days since 1970-01-01.
+pub const min_days = -100_000_001;
+pub const max_days = 100_000_000;
 
 /// A day of the proleptic Gregorian calendar, with no time zone.
 ///
@@ -413,6 +414,51 @@ pub const Duration = struct {
         return if (pos) 1 else if (neg) -1 else 0;
     }
 
+    /// ISO 8601: `P1Y2M3W4DT5H6M7.5S`, `-P1D`, `PT0S` when zero; units
+    /// that are zero left out, nanoseconds written as seconds' fraction
+    /// (its trailing zeros cut), so `.{ .nanoseconds = 3_500_000_000 }`
+    /// is `PT3.5S`. For `{f}`; read back by `iso.parseDuration`.
+    /// Mixed signs write each field with its own sign (`P1DT-1H`),
+    /// seconds and nanoseconds as their sum (`PT-1.5S`): text
+    /// `parseDuration` refuses unless every sign written agrees.
+    /// Seconds and nanoseconds summing past an `i64` of seconds are
+    /// written but read back `error.OutOfRange`.
+    pub fn format(d: Duration, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const sign_ = d.sign() catch null;
+        if ((sign_ orelse 0) < 0) try w.writeByte('-');
+        try w.writeByte('P');
+        const date = [_]struct { i32, u8 }{ .{ d.years, 'Y' }, .{ d.months, 'M' }, .{ d.weeks, 'W' }, .{ d.days, 'D' } };
+        var dated = false;
+        for (date) |f| if (f[0] != 0) {
+            try writeField(w, sign_, f[0], f[1]);
+            dated = true;
+        };
+        // Seconds and nanoseconds together: nanoseconds needn't be
+        // under a second.
+        const total = @as(i128, d.seconds) * ns_per_second + d.nanoseconds;
+        const ns = @abs(total);
+        const second: u128 = ns_per_second;
+        if (d.hours == 0 and d.minutes == 0 and ns == 0 and dated) return;
+        try w.writeByte('T');
+        if (d.hours != 0) try writeField(w, sign_, d.hours, 'H');
+        if (d.minutes != 0) try writeField(w, sign_, d.minutes, 'M');
+        if (ns == 0 and (d.hours != 0 or d.minutes != 0)) return;
+        if (sign_ == null and total < 0) try w.writeByte('-');
+        try w.print("{d}", .{ns / second});
+        if (ns % second != 0) {
+            var buf: [9]u8 = undefined;
+            const digits = std.fmt.bufPrint(&buf, "{d:0>9}", .{ns % second}) catch unreachable; // under 10^9: 9 digits
+            try w.print(".{s}", .{std.mem.trimEnd(u8, digits, "0")});
+        }
+        try w.writeByte('S');
+    }
+
+    /// One field: its size after a sign written in front (`sign_` known),
+    /// else with its own sign.
+    fn writeField(w: *std.Io.Writer, sign_: ?i2, value: anytype, unit: u8) std.Io.Writer.Error!void {
+        if (sign_ == null) try w.print("{d}{c}", .{ value, unit }) else try w.print("{d}{c}", .{ @abs(value), unit });
+    }
+
     /// Every field negated (a field at its type's minimum becomes its
     /// maximum).
     pub fn negated(d: Duration) Duration {
@@ -423,12 +469,12 @@ pub const Duration = struct {
 };
 
 /// Whether `year` has 29 February.
-fn leap(year: i64) bool {
+pub fn leap(year: i64) bool {
     return @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
 }
 
 /// The days in `month` (1 to 12) of `year`.
-fn monthLength(year: i64, month: u4) u5 {
+pub fn monthLength(year: i64, month: u4) u5 {
     return switch (month) {
         2 => if (leap(year)) 29 else 28,
         4, 6, 9, 11 => 30,
@@ -438,7 +484,7 @@ fn monthLength(year: i64, month: u4) u5 {
 
 /// Days since 1970-01-01, Hinnant's `days_from_civil`, in `i64` so any
 /// `i32` year fits; floor division keeps it right before year 0.
-fn civilToDays(year: i64, month: u4, day: u5) i64 {
+pub fn civilToDays(year: i64, month: u4, day: u5) i64 {
     const m: i64 = month;
     const y = year - @intFromBool(m <= 2);
     const era = @divFloor(y, 400);
@@ -450,7 +496,7 @@ fn civilToDays(year: i64, month: u4, day: u5) i64 {
 
 /// The day `n` days after 1970-01-01, Hinnant's `civil_from_days`; `n`
 /// within the range, or a week either side (ISO weeks at its ends).
-fn daysToCivil(n: i64) PlainDate {
+pub fn daysToCivil(n: i64) PlainDate {
     const z = n + 719468;
     const era = @divFloor(z, 146097);
     const doe = z - era * 146097;
@@ -495,7 +541,7 @@ fn regulate(year: i64, month: i64, day: i64, overflow: Overflow) error{OutOfRang
 
 /// `by`'s hours and smaller in nanoseconds (no `i64` field overflows
 /// an `i128` sum).
-fn timeNanoseconds(by: Duration) i128 {
+pub fn timeNanoseconds(by: Duration) i128 {
     return @as(i128, by.hours) * ns_per_hour + @as(i128, by.minutes) * ns_per_minute + @as(i128, by.seconds) * ns_per_second + by.nanoseconds;
 }
 
@@ -513,7 +559,7 @@ fn addParts(date: PlainDate, by: Duration, extra_days: i128, overflow: Overflow)
 
 /// `ns` spread over hours, minutes, seconds and nanoseconds from
 /// `largest` down (hours for a day or larger), all of one sign.
-fn spread(out: *Duration, ns: i128, largest: Unit) void {
+pub fn spread(out: *Duration, ns: i128, largest: Unit) void {
     var rest = ns;
     if (@backingInt(largest) <= @backingInt(Unit.hour)) {
         out.hours = @intCast(@divTrunc(rest, ns_per_hour));

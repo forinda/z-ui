@@ -6,7 +6,7 @@
 //! popup dialog from a date field (`dateField`), and a time field of
 //! hours and minutes (`timeField`).
 //!
-//!     _ = try zui.widgets.dateField(f, @src(), rect, &app.due, .{ .label = "Due", .today = app.today });
+//!     _ = try zui.widgets.dateField(f, @src(), rect, &app.due, .{ .label = "Due" });
 //!     _ = try zui.widgets.timeField(f, @src(), rect2, &app.at, .{});
 //!
 //! The calendar is a grid of the month's weeks (APG's date picker
@@ -17,21 +17,32 @@
 //! nothing: Enter, Space or a click picks the day. Days outside `min` to
 //! `max` are dimmed, disabled and passed over; the header's buttons
 //! (previous and next year and month) are disabled when all of their
-//! month is outside. Today, which the app gives (zui keeps no clock), has
-//! a two-tone ring, as the color picker's chosen swatch. The month's
-//! title is a button opening a grid of 20 years in the days' place (the
-//! arrows a year or a row of 4, Page Up/Down 20, Enter or a click picks
-//! the year: its same month; Escape goes back unchanged): a far year is
+//! month is outside. Today (the frame's, `Frame.today`, unless the app
+//! gives its own) has a two-tone ring, as the color picker's chosen
+//! swatch, moving at local midnight. The month's title is a button
+//! opening a grid of 20 years in the days' place (the arrows a year or
+//! a row of 4, Page Up/Down 20, Enter or a click picks the year: its
+//! same month; Escape goes back unchanged): a far year is
 //! a few presses away.
 //!
-//! A date field holds the date as ISO 8601 text (`YYYY-MM-DD`), taken
-//! on Enter or when the field is left (`parseDate`): a date in range,
-//! or empty for none; other text stays, marked invalid (a 2 px edge and
-//! the alert icon), and changes nothing. Alt+Down or the button at its end opens the
-//! calendar in a popup dialog on the field's date: Tab stays inside it,
-//! a pick closes it, Escape or a press outside closes it with nothing
-//! changed, and the focus goes back to the button unless the press put
-//! it on another control.
+//! A date field reads what is typed in words or numbers
+//! (`zui.time.natural`: "tomorrow", "next fri", "12 dec", "13/02/2027",
+//! `2026-12-09`) against today, and tells what it reads as it is typed,
+//! in words ("Friday 18 December 2026"): in its node's description and,
+//! built in a `beginField` given as `Options.field`, on the field's
+//! message line (Drupal's Freeform Date, GOV.UK: a wrong reading is a
+//! visible typo, not a stored error). The value is taken on Enter or
+//! when the field is left: a date in range, or empty for none; text it
+//! can't read, or a date out of range, stays, marked invalid (a 2 px
+//! edge and the alert icon, the field's error saying why: "On or after
+//! 3 December 2026"), and changes nothing. A numeric date that reads
+//! two ways (1/2/2027) is read day first, and the other reading is
+//! offered as a link ("Did you mean 2 Jan 2027?") until the value
+//! changes. The text taken shows as `YYYY-MM-DD`. Alt+Down or the
+//! button at its end opens the calendar in a popup dialog on the
+//! field's date: Tab stays inside it, a pick closes it, Escape or a
+//! press outside closes it with nothing changed, and the focus goes
+//! back to the button unless the press put it on another control.
 //!
 //! Values are `zui.time`'s `PlainDate` and `PlainTime` (no time zones);
 //! the picker keeps to years 1 to 9999, so a year fits its four digits.
@@ -44,7 +55,9 @@
 // ponytail: English month and day names, Monday first and ISO text only
 // (locales are E31, #439); arrows not swapped for right to left (#440);
 // no seconds shown; 12 or 24 hours the app's choice (the desktop's clock
-// format is #577); a lenient date parser of its own until #588; no range selection, week numbers or per-day callback;
+// format is #577); no range selection, week numbers or per-day callback;
+// the other reading's link shares the field's one message line: a
+// narrow field cuts it (a second line would move what is below);
 // hours and minutes clamp, not wrap.
 
 const std = @import("std");
@@ -56,6 +69,7 @@ const common = @import("common.zig");
 const label = @import("label.zig");
 const button = @import("button.zig");
 const tooltip = @import("tooltip.zig");
+const field_mod = @import("field.zig");
 const text_input = @import("text_input.zig");
 const number = @import("number.zig");
 const popup = @import("popup.zig");
@@ -65,6 +79,8 @@ const measure = @import("../text/measure.zig");
 
 const civil = @import("../time/calendar.zig");
 const civil_month = @import("../time/month.zig");
+const time = @import("../time/time.zig");
+const natural = @import("../time/natural.zig");
 const PlainDate = civil.PlainDate;
 const PlainTime = civil.PlainTime;
 const Weekday = civil.Weekday;
@@ -103,14 +119,36 @@ pub const Options = struct {
     /// shown dimmed and disabled, typed ones are invalid.
     min: ?PlainDate = null,
     max: ?PlainDate = null,
-    /// Today, from the app (zui keeps no wall clock or time zone; #572
-    /// is to read it from the system): its day gets a ring and "Today".
+    /// Today: its day gets a ring and "Today", and a fresh calendar with
+    /// no value starts on it. Null: the frame's (`Frame.today`: the
+    /// system's clock in the local zone, `Ui.local_zone`, else UTC),
+    /// and a shown calendar asks a frame at the next local midnight
+    /// (`Frame.nextLocalMidnight`, by `Frame.redrawAt`: through a
+    /// suspend, and when the clock is set or the zone changes), so the
+    /// ring moves overnight.
     today: ?PlainDate = null,
     /// The day weeks start on (ISO 8601: Monday).
     first_weekday: Weekday = .monday,
     /// Shown, but takes no pointer, keys or focus.
     disabled: bool = false,
+    /// How a date field reads what is typed without a year, a week or
+    /// a day (`zui.time.natural`): the next one (a due date), the last
+    /// one (a birth date: two-digit years in the last 100), or the
+    /// nearer.
+    prefer: natural.Prefer = .future,
+    /// The order a date field reads numeric dates in; null: day first,
+    /// and a date that reads both ways (1/2/2027) offers the other.
+    numeric: ?natural.NumericOrder = null,
+    /// The `beginField` a date field is built in: its message line
+    /// shows what the text reads as, in words, or why it was refused
+    /// (as the field's error), and a link to a numeric date's other
+    /// reading ("Did you mean 2 Jan 2027?"). Give the field
+    /// `date_field_hint` as its hint, so the line has its room.
+    field: ?*field_mod.Field = null,
 };
+
+/// A date field's hint (GOV.UK's): what it reads, by example.
+pub const date_field_hint = "For example, 27 March 2027, tomorrow or next Friday";
 
 /// What happened to a calendar or date field this frame.
 pub const Result = struct {
@@ -150,6 +188,14 @@ const FieldState = struct {
     last: ?PlainDate = null,
     seen: bool = false,
     open: bool = false,
+    /// The other reading of the text last taken (`taken`), offered
+    /// while the value is still that.
+    other: ?PlainDate = null,
+    taken: ?PlainDate = null,
+    /// The date last told in the description, kept while typed text
+    /// doesn't read; the focus was in the field (text, button, offer).
+    said: ?PlainDate = null,
+    inside: bool = false,
     /// A pick closed the popup after its trap was in this frame's
     /// regions: the next frame's routing drops the focus the trap held,
     /// so the button takes it again then.
@@ -241,10 +287,11 @@ fn eql(a: ?PlainDate, b: ?PlainDate) bool {
     return std.meta.eql(a, b);
 }
 
-/// Why `d` is out of `opts`' range, or `.none` when it isn't.
+/// Why `d` is out of `opts`' range (within the picker's years), or
+/// `.none` when it isn't.
 fn refusalOf(d: PlainDate, opts: Options) Refusal {
-    if (opts.min) |m| if (d.epochDays() < m.epochDays()) return .before;
-    if (opts.max) |m| if (d.epochDays() > m.epochDays()) return .after;
+    if (d.epochDays() < lowest(opts).epochDays()) return .before;
+    if (d.epochDays() > highest(opts).epochDays()) return .after;
     return .none;
 }
 
@@ -344,7 +391,17 @@ fn head(st: *const State, k: usize, opts: Options) struct { target: PlainDate, y
 /// The calendar `pid` over `rect`. `in_popup`: the dialog around it has
 /// the name. `grab`: the popup just opened: start on the value and take
 /// the focus.
-fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, opts: Options, in_popup: bool, grab: bool) !Body {
+fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options, in_popup: bool, grab: bool) !Body {
+    var opts = app_opts;
+    if (opts.today == null) {
+        // The wall clock's: a frame at the next midnight moves the ring,
+        // none at the end of the range (no next midnight).
+        opts.today = f.today();
+        // On the wall clock: through a suspend, and again when the clock
+        // is set.
+        const next = f.nextLocalMidnight();
+        if (next.ns > f.now().ns and next.ns < time.Instant.max.ns) f.redrawAt(next);
+    }
     const st = try f.state(State, pid);
     const gid = gridId(pid);
     const in = f.input.?;
@@ -743,7 +800,8 @@ fn setText(st: *FieldState, v: ?PlainDate) void {
     } else st.len = 0;
 }
 
-/// A text field over `rect` (pixels) holding `value` as `YYYY-MM-DD`,
+/// A text field over `rect` (pixels) holding `value`, reading dates
+/// typed in words or numbers, shown back as `YYYY-MM-DD`,
 /// with a calendar button at its end opening a calendar in a popup
 /// dialog. Typed text is taken on Enter or when the field is left: a
 /// date in range, or nothing for no date; other text stays, marked
@@ -757,6 +815,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const id = f.id(src, opts.key);
     const st = try f.state(FieldState, id);
     const name = nameOf(opts);
+    const today = opts.today orelse f.today();
     const before = value.*;
     if (!st.seen or !eql(st.last, value.*)) {
         st.editing = false;
@@ -782,7 +841,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     var alt_down = false;
     const r = try text_input.textInput(f, comptime fieldSrc(), rect, std.mem.Allocator.failing, &text, .{
         .label = name,
-        .placeholder = "YYYY-MM-DD",
+        .placeholder = if (opts.field == null) "tomorrow, 27 Mar" else "",
         .max_len = max_len,
         .disabled = opts.disabled,
         .trailing = (bs + inset) / f.scale + alert_size + 4,
@@ -796,17 +855,19 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     }
     // Enter, or leaving the field: a date in range, or none.
     if (st.editing and (r.submitted or !fi.focused or !f.interaction(tid).focused)) {
-        const t = std.mem.trim(u8, st.buf[0..st.len], " \t");
         st.checked = true;
-        if (t.len == 0) {
+        if (std.mem.trim(u8, st.buf[0..st.len], " \t").len == 0) {
             value.* = null;
             st.editing = false;
-        } else if (parseDate(t)) |d| {
-            if (inRange(d, opts)) {
-                value.* = d;
+        } else if (readText(st, opts, today)) |rd| {
+            st.refused = refusalOf(rd.date, opts);
+            if (st.refused == .none) {
+                value.* = rd.date;
                 st.editing = false;
-            } else st.refused = refusalOf(d, opts);
-        } else st.refused = .format;
+                st.other = if (rd.other) |o| (if (refusalOf(o, opts) == .none) o else null) else null;
+                st.taken = rd.date;
+            }
+        } else |_| st.refused = .format;
     }
 
     // The calendar button.
@@ -865,17 +926,44 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     st.last = value.*;
     // Checked text: told by this frame's limits, which may have moved.
     if (st.editing and st.checked and st.refused != .format) {
-        st.refused = if (parseDate(std.mem.trim(u8, st.buf[0..st.len], " \t"))) |d| refusalOf(d, opts) else .format;
+        st.refused = if (readText(st, opts, today)) |rd| refusalOf(rd.date, opts) else |_| .format;
     }
     const invalid = st.editing and st.refused != .none;
-    // The format, or why the text was refused.
+    // The other reading is offered until the focus leaves the field,
+    // its button and the offer.
+    const oid: Id = .of(id, comptime offerSrc(), 0);
+    const focused = f.input.?.focused;
+    const inside = focused != .none and (focused == tid or focused == bid or focused == oid or try holds(f, pid, focused));
+    if (st.inside and !inside) st.other = null;
+    st.inside = inside;
+    // What the text reads as, in words: the node's description and the
+    // field's message line. While typing, text that doesn't read (yet)
+    // or reads out of range leaves the last reading said, so a screen
+    // reader isn't told of each half-typed date; a refusal comes on
+    // Enter or leaving.
+    var other: ?PlainDate = null;
+    if (!st.editing) {
+        st.said = value.*;
+        if (st.other != null and eql(value.*, st.taken)) other = st.other;
+    } else if (!invalid and st.len > 0) {
+        if (readText(st, opts, today)) |rd| {
+            if (refusalOf(rd.date, opts) == .none) {
+                st.said = rd.date;
+                if (rd.other) |o| if (refusalOf(o, opts) == .none) {
+                    other = o;
+                };
+            }
+        } else |_| {}
+    }
+    if (opts.disabled) other = null;
+    const reading: ?[]const u8 = if (invalid) switch (st.refused) {
+        .before => try std.fmt.allocPrint(f.arena, "Must be on or after {f}", .{longWords(lowest(opts))}),
+        .after => try std.fmt.allocPrint(f.arena, "Must be on or before {f}", .{longWords(highest(opts))}),
+        else => not_a_date,
+    } else if (st.said) |d| (if (other) |o| try std.fmt.allocPrint(f.arena, "{f}, or {f}", .{ wordsOf(d), wordsOf(o) }) else try words(f.arena, d)) else null;
     const tn = &f.semantics.nodes.items[tnode];
     tn.state.invalid = invalid;
-    tn.description = if (!invalid) "YYYY-MM-DD" else switch (st.refused) {
-        .before => try std.fmt.allocPrint(f.arena, "Before {f}", .{opts.min.?}),
-        .after => try std.fmt.allocPrint(f.arena, "After {f}", .{opts.max.?}),
-        else => "Not a date in YYYY-MM-DD",
-    };
+    tn.description = reading orelse if (opts.field) |fld| fld.opts.hint else date_field_hint;
     if (invalid) {
         // Not by colour alone: a 2 px edge and the alert icon.
         const c = f.theme.colors;
@@ -888,7 +976,101 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     bn.state.has_popup = true;
     bn.state.expanded = st.open;
     bn.description = if (value.*) |d| try words(f.arena, d) else "No date";
+    // The field's message line, where it has room (a hint or an error).
+    const fld = opts.field orelse return .{ .changed = !eql(before, value.*), .id = id };
+    if (fld.opts.hint.len == 0 and fld.opts.@"error" == null) return .{ .changed = !eql(before, value.*), .id = id };
+    if (reading) |m| fld.opts.hint = m;
+    if (invalid and fld.shown_error == null) fld.shown_error = reading;
+    if (other == null or fld.shown_error != null) return .{ .changed = !eql(before, value.*), .id = id };
+    // The other reading: a button drawn as a link after the date shown
+    // short, "1 Feb 2027  Did you mean 2 Jan 2027?".
+    const o = other.?;
+    fld.opts.hint = try std.fmt.allocPrint(f.arena, "{f}", .{shortWords(st.said.?)});
+    const offer = try std.fmt.allocPrint(f.arena, "Did you mean {f}?", .{shortWords(o)});
+    const m = fld.message_rect;
+    const small = f.theme.text.small;
+    const tw = if (f.faces.len > 0) measure.width(f.faces, fld.opts.hint, small * f.scale) else 0;
+    const ow = if (f.faces.len > 0) measure.width(f.faces, offer, small * f.scale) else 0;
+    const x = @min(m.x + m.w, m.x + tw + @round(f.theme.spacing.sm * f.scale));
+    const orect: Rect = .{ .x = x, .y = m.y, .w = @max(0, @min(ow, m.x + m.w - x)), .h = m.h };
+    const oi = try f.interact(oid, orect, .{ .click = true, .focus = true });
+    try f.describe(.{ .id = oid, .role = .button, .label = offer, .bounds = orect });
+    f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = try words(f.arena, o);
+    const c = f.theme.colors;
+    try label.draw(f, orect, offer, .{ .size = small, .color = c.accent });
+    try f.add(.{ .rect = .{ .rect = .{ .x = orect.x, .y = orect.y + orect.h - @max(1, @round(f.scale)), .w = orect.w, .h = @max(1, @round(f.scale)) }, .color = c.accent } });
+    if (oi.focused) try common.focusRing(f, orect, f.theme.radii.sm * f.scale);
+    if (common.activated(f, oid, oi)) {
+        // Taken: the value, and the focus back on the text showing it.
+        value.* = o;
+        st.editing = false;
+        st.refused = .none;
+        st.other = null;
+        st.last = o;
+        st.said = o;
+        setText(st, o);
+        tn.value = try f.arena.dupe(u8, st.buf[0..st.len]);
+        tn.description = try words(f.arena, o);
+        fld.opts.hint = tn.description;
+        f.focus(tid);
+    }
     return .{ .changed = !eql(before, value.*), .id = id };
+}
+
+fn offerSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+/// A refusal of text that reads as no date.
+const not_a_date = "Not a date: try 27 March 2027 or tomorrow";
+
+/// What `st`'s text reads as.
+fn readText(st: *const FieldState, opts: Options, today: PlainDate) natural.Error!natural.Reading {
+    return natural.parse(st.buf[0..st.len], .{ .today = today, .first_weekday = opts.first_weekday, .prefer = opts.prefer, .numeric = opts.numeric });
+}
+
+/// The first and last days a date field takes: its limits, within the
+/// picker's years.
+fn lowest(opts: Options) PlainDate {
+    const m = opts.min orelse return first_day;
+    return if (m.epochDays() < first_day.epochDays()) first_day else m;
+}
+
+fn highest(opts: Options) PlainDate {
+    const m = opts.max orelse return last_day;
+    return if (m.epochDays() > last_day.epochDays()) last_day else m;
+}
+
+/// A date as "3 December 2026" (`long`) or "3 Dec 2026", for `{f}`.
+const Spelled = struct {
+    d: PlainDate,
+    long: bool,
+    pub fn format(s: Spelled, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const d = s.d.clamped();
+        const m = month_names[d.month - 1];
+        try w.print("{d} {s} {d}", .{ d.day, if (s.long) m else m[0..3], d.year });
+    }
+};
+
+fn wordsOf(d: PlainDate) Words {
+    return .{ .d = d };
+}
+
+/// "Wednesday 9 December 2026", for `{f}`.
+const Words = struct {
+    d: PlainDate,
+    pub fn format(s: Words, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const d = s.d.clamped();
+        try w.print("{s} {d} {s} {d}", .{ day_names[@backingInt(d.weekday())], d.day, month_names[d.month - 1], d.year });
+    }
+};
+
+fn longWords(d: PlainDate) Spelled {
+    return .{ .d = d, .long = true };
+}
+
+fn shortWords(d: PlainDate) Spelled {
+    return .{ .d = d, .long = false };
 }
 
 fn altDown(ctx: *anyopaque, _: usize, k: @import("../platform/event.zig").Event.Key) text_input.KeyHook.Error!void {
@@ -899,14 +1081,34 @@ fn altDown(ctx: *anyopaque, _: usize, k: @import("../platform/event.zig").Event.
 const button_label = "Choose Date";
 
 /// The size a date field wants, for layout: a date's text, the alert
-/// icon's room and the calendar button, a control high.
+/// icon's room and the calendar button, a control high; at most as
+/// wide as its hint on a field's message line (`date_field_hint`), at
+/// least as wide as what that line says: a date in words, the other
+/// reading offered, a refusal.
 pub fn dateFieldContent(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.Content {
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const s = f.scale;
     const ch = common.controlHeight(f);
     const tw = if (f.faces.len > 0) measure.width(f.faces, "8888-88-88", f.theme.text.body * s) else 0;
-    return common.fixedContent(f, @ceil(tw + 2 * f.theme.spacing.md * s + (alert_size + 4) * s + ch), ch);
+    const boxed = @ceil(tw + 2 * f.theme.spacing.md * s + (alert_size + 4) * s + ch);
+    const small = f.theme.text.small * s;
+    // The widest of what the message line says: a reading, the other
+    // reading offered after one shown short, a refusal after the icon.
+    var said: f32 = 0;
+    if (f.faces.len > 0) {
+        const gap = @round(f.theme.spacing.sm * s);
+        said = @max(
+            measure.width(f.faces, "Wednesday 30 September 2026", small),
+            measure.width(f.faces, "22 Sep 2027", small) + gap + measure.width(f.faces, "Did you mean 22 Sep 2027?", small),
+            @round(14 * s) + gap + measure.width(f.faces, "Must be on or before 30 September 2026", small),
+            @round(14 * s) + gap + measure.width(f.faces, not_a_date, small),
+        );
+    }
+    const hint = if (f.faces.len > 0) measure.width(f.faces, date_field_hint, small) else 0;
+    var c = try common.fixedContent(f, @ceil(@max(boxed, said)), ch);
+    c.max_width = @ceil(@max(boxed, said, hint));
+    return c;
 }
 
 /// How a time field is built.
@@ -918,9 +1120,9 @@ pub const TimeOptions = struct {
     /// What the time is for, for the semantic tree; "Time" when empty.
     label: []const u8 = "",
     /// Hours 1 to 12 and an AM/PM part after the minutes; the value
-    /// stays 24 hours (12 AM is 0). The app picks (the desktop's clock
-    /// format is #577).
-    hour12: bool = false,
+    /// stays 24 hours (12 AM is 0). Null: the clock `time.resolveClock`
+    /// picks (the desktop's, #577, then English's 24 hours).
+    hour12: ?bool = null,
     /// Shown, but takes no focus or keys.
     disabled: bool = false,
 };
@@ -939,7 +1141,7 @@ pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layo
     defer f.popTheme();
     const gap = @round(f.theme.spacing.xs * f.scale);
     var w = 2 * partWidth(f, "88") + @round(6 * f.scale) + 2 * gap;
-    if (opts.hour12) w += gap + partWidth(f, "PM");
+    if (hour12Of(opts)) w += gap + partWidth(f, "PM");
     return common.fixedContent(f, w, common.controlHeight(f));
 }
 
@@ -948,6 +1150,7 @@ pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layo
 /// between, two digits each, a group for screen readers reading the
 /// time ("09:30", "9:30 AM"). True when it changed `value`.
 pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *PlainTime, opts: TimeOptions) !bool {
+    const hour12 = hour12Of(opts);
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const id = f.id(src, opts.key);
@@ -957,16 +1160,16 @@ pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const hn = try l.node(row, .{ .width = .grow, .height = .grow });
     const cn = try l.node(row, .{ .width = .fixed(@round(6 * f.scale)), .height = .grow });
     const mn = try l.node(row, .{ .width = .grow, .height = .grow });
-    const pn = if (opts.hour12) try l.node(row, .{ .width = .fixed(partWidth(f, "PM")), .height = .grow }) else null;
+    const pn = if (hour12) try l.node(row, .{ .width = .fixed(partWidth(f, "PM")), .height = .grow }) else null;
     l.solve(rect);
     const group = f.semantics.nodes.items.len;
     try f.beginNode(.{ .role = .group, .label = if (opts.label.len > 0) opts.label else "Time", .bounds = rect, .disabled = opts.disabled });
     try f.pushId(id);
     var pm = value.hour >= 12;
     const h12: u5 = if (value.hour % 12 == 0) 12 else value.hour % 12;
-    var h: f64 = @floatFromInt(if (opts.hour12) h12 else value.hour);
+    var h: f64 = @floatFromInt(if (hour12) h12 else value.hour);
     var m: f64 = @floatFromInt(value.minute);
-    const lo: f64, const hi: f64 = if (opts.hour12) .{ 1, 12 } else .{ 0, 23 };
+    const lo: f64, const hi: f64 = if (hour12) .{ 1, 12 } else .{ 0, 23 };
     const a = try number.numberField(f, @src(), l.rect(hn), &h, .{ .label = "Hours", .min = lo, .max = hi, .min_digits = 2, .disabled = opts.disabled });
     try label.draw(f, l.rect(cn), ":", .{ .@"align" = .center });
     const b = try number.numberField(f, @src(), l.rect(mn), &m, .{ .label = "Minutes", .min = 0, .max = 59, .min_digits = 2, .disabled = opts.disabled });
@@ -976,7 +1179,7 @@ pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     f.endNode();
     const hh: u5 = @intFromFloat(std.math.clamp(@round(h), lo, hi));
     const out: PlainTime = .{
-        .hour = if (opts.hour12) hh % 12 + @as(u5, if (pm) 12 else 0) else hh,
+        .hour = if (hour12) hh % 12 + @as(u5, if (pm) 12 else 0) else hh,
         .minute = @intFromFloat(std.math.clamp(@round(m), 0, 59)),
         // Not shown, but the app's: kept.
         .second = value.second,
@@ -985,12 +1188,17 @@ pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const changed = (a or b or flipped) and !std.meta.eql(out, value.*);
     value.* = out;
     // The time as read: "09:30", or "9:30 AM".
-    const oh12: u5 = if (out.hour % 12 == 0) 12 else out.hour % 12;
-    f.semantics.nodes.items[group].description = if (opts.hour12)
-        try std.fmt.allocPrint(f.arena, "{d}:{d:0>2} {s}", .{ oh12, out.minute, if (out.hour >= 12) "PM" else "AM" })
-    else
-        try std.fmt.allocPrint(f.arena, "{d:0>2}:{d:0>2}", .{ out.hour, out.minute });
+    var buf: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    time.format(&w, out, .{ .fields = .{ .hour = true, .minute = true }, .clock = if (hour12) .h12 else .h23 }) catch unreachable; // English's hm and Hm fit
+    f.semantics.nodes.items[group].description = try f.arena.dupe(u8, w.buffered());
     return changed;
+}
+
+/// Whether a time field shows the 12-hour clock: the app's choice,
+/// else `time.resolveClock`'s.
+fn hour12Of(opts: TimeOptions) bool {
+    return opts.hour12 orelse (time.resolveClock(null, &time.english) == .h12);
 }
 
 /// The AM/PM part over `rect`: a spin button of two values. Up, Down,
@@ -1025,48 +1233,6 @@ fn amPm(f: *Ui.Frame, rect: Rect, pm: *bool, disabled: bool) !bool {
     return pm.* != was;
 }
 
-/// `text` as a date: `YYYY-MM-DD` (ISO 8601's calendar date) or
-/// `YYYYMMDD` (its basic format), spaces around it trimmed, month and
-/// day of 1 or 2 digits with dashes (`2026-1-5`); null
-/// for anything else, a day the month lacks (`2027-02-29`) or year 0.
-pub fn parseDate(text: []const u8) ?PlainDate {
-    // Longest: 4 + 1 + 2 + 1 + 2.
-    const t = std.mem.trim(u8, text, " \t");
-    if (t.len > 10) return null;
-    if (t.len == 8 and std.mem.indexOfScalar(u8, t, '-') == null) {
-        // ISO 8601's basic format: YYYYMMDD.
-        const y = digits(t[0..4], 4, 4) orelse return null;
-        const m = digits(t[4..6], 2, 2) orelse return null;
-        const d = digits(t[6..8], 2, 2) orelse return null;
-        if (m > 12 or d > 31) return null;
-        return dateOf(y, m, d);
-    }
-    var it = std.mem.splitScalar(u8, t, '-');
-    const y = digits(it.next() orelse return null, 4, 4) orelse return null;
-    const m = digits(it.next() orelse return null, 1, 2) orelse return null;
-    const d = digits(it.next() orelse return null, 1, 2) orelse return null;
-    if (it.next() != null or m > 12 or d > 31) return null;
-    return dateOf(y, m, d);
-}
-
-/// The day `y`-`m`-`d` within the picker's years 1 to 9999, or null.
-fn dateOf(y: u16, m: u16, d: u16) ?PlainDate {
-    if (y < 1) return null;
-    return PlainDate.from(y, m, d, .reject) catch null;
-}
-
-/// `s` as a number of `lo` to `hi` ASCII digits; null otherwise
-/// (`parseUnsigned` would take `+` and `_`).
-fn digits(s: []const u8, lo: usize, hi: usize) ?u16 {
-    if (s.len < lo or s.len > hi) return null;
-    var n: u16 = 0;
-    for (s) |c| {
-        if (c < '0' or c > '9') return null;
-        n = n * 10 + (c - '0');
-    }
-    return n;
-}
-
 const testing = std.testing;
 
 test "#579: the picker keeps to years 1 to 9999: days and months clamp there" {
@@ -1080,39 +1246,13 @@ test "#579: the picker keeps to years 1 to 9999: days and months clamp there" {
     try testing.expectEqual(PlainDate{ .year = 1, .month = 1, .day = 31 }, addMonths(d, std.math.minInt(i32)));
 }
 
-test "#431: parseDate takes YYYY-MM-DD, short months and days, spaces around" {
-    const want = PlainDate{ .year = 2026, .month = 12, .day = 9 };
-    try testing.expectEqual(@as(?PlainDate, want), parseDate("2026-12-09"));
-    try testing.expectEqual(@as(?PlainDate, want), parseDate("  2026-12-9 \t"));
-    try testing.expectEqual(@as(?PlainDate, .{ .year = 2026, .month = 1, .day = 5 }), parseDate("2026-1-5"));
-    try testing.expectEqual(@as(?PlainDate, .{ .year = 1, .month = 1, .day = 1 }), parseDate("0001-01-01"));
-    try testing.expectEqual(@as(?PlainDate, .{ .year = 2028, .month = 2, .day = 29 }), parseDate("2028-02-29"));
-}
-
-test "#431: parseDate refuses days the month lacks, year 0, signs, other separators and huge or broken text" {
-    for ([_][]const u8{
-        "",            "2027-02-29",  "2026-13-01",  "2026-00-10",    "0000-01-01",    "+026-01-01",
-        "2026_1-01",   "2026-+1-01",  "202612091",   "2026-12-09x",   "2026-12-09-",   "2026-12-",
-        "26-12-09",    "2026-123-01", "2026-12-001", "\xff026-12-09", "2026-12-0\xc3", "10000-01-01",
-        "2026 -12-09",
-    }) |s| {
-        if (parseDate(s)) |d| {
-            std.debug.print("took {s}: {any}\n", .{ s, d });
-            return error.TestUnexpectedResult;
-        }
-    }
-    const huge = try testing.allocator.alloc(u8, 1 << 20);
-    defer testing.allocator.free(huge);
-    @memset(huge, '1');
-    try testing.expectEqual(null, parseDate(huge));
-}
-
-test "#579: a date written with {f} parses back, years 1 to 9999" {
+test "#579: a date written with {f} (the field's text) reads back, years 1 to 9999" {
     var n = first_day.epochDays();
     while (n <= last_day.epochDays()) : (n += 1009) {
         const d = fromDays(n);
-        var buf: [16]u8 = undefined;
-        try testing.expectEqual(@as(?PlainDate, d), parseDate(try std.fmt.bufPrint(&buf, "{f}", .{d})));
+        var st: FieldState = .{};
+        setText(&st, d);
+        try testing.expectEqual(d, (try readText(&st, .{}, d)).date);
     }
 }
 
@@ -1540,9 +1680,10 @@ test "#431: a cell under the pointer takes the hover fill" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
+    // No value: the month of today, the test Ui's wall clock's 1970-01-01.
     var v: ?PlainDate = null;
     var got = try cal(&t, &v, .{});
-    const r = nodeNamed(&got[0], "Wednesday 12 January 2000").?.bounds;
+    const r = nodeNamed(&got[0], "Monday 12 January 1970").?.bounds;
     t.ui.addEvent(.{ .pointer_motion = .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 } });
     _ = try cal(&t, &v, .{});
     got = try cal(&t, &v, .{});
@@ -1570,7 +1711,7 @@ test "#431: a disabled calendar and field take nothing, are disabled in the tree
     try testing.expect(!nodeNamed(&g2[0], button_name).?.state.expanded);
 }
 
-test "#431: under reduced motion an open popup asks for no frames" {
+test "#431: under reduced motion an open popup asks for no frames but the one at midnight (#572)" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
@@ -1579,6 +1720,8 @@ test "#431: under reduced motion an open popup asks for no frames" {
     try openField(&t, &v, .{});
     const got = try field(&t, &v, .{});
     try testing.expect(nodeNamed(&got[0], button_name).?.state.expanded);
+    // Midnight is a day away: a frame then, on the wall clock.
+    try testing.expectEqual(@as(?time.Instant, got[0].nextLocalMidnight()), got[0].redraw_at);
     try testing.expectEqual(null, got[0].redraw_in);
     try testing.expect(!got[0].redraw);
 }
@@ -1699,11 +1842,11 @@ test "#431 fix 5: the date field's node tells the format, and why text was refus
     const opts: Options = .{ .label = "Due", .min = ymd(2026, 12, 3), .max = ymd(2027, 1, 31) };
     var v: ?PlainDate = ymd(2026, 12, 9);
     var got = try field(&t, &v, opts);
-    try testing.expectEqualStrings("YYYY-MM-DD", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
     const cases = [_][2][]const u8{
-        .{ "zz", "Not a date in YYYY-MM-DD" },
-        .{ "2026-12-01", "Before 2026-12-03" },
-        .{ "2027-02-01", "After 2027-01-31" },
+        .{ "zz", not_a_date },
+        .{ "2026-12-01", "Must be on or after 3 December 2026" },
+        .{ "2027-02-01", "Must be on or before 31 January 2027" },
     };
     for (cases) |c| {
         try typeInField(&t, &v, opts, c[0]);
@@ -1711,6 +1854,252 @@ test "#431 fix 5: the date field's node tells the format, and why text was refus
         got = try field(&t, &v, opts);
         try testing.expectEqualStrings(c[1], nodeOf(&got[0], .text_input, "Due").?.description);
     }
+}
+
+/// A date field in a `beginField` "Due" with the date hint; the frame
+/// ended.
+fn inField(t: *t_ui.TestUi, v: *?PlainDate, opts: Options) !struct { Ui.Frame, Result } {
+    var got = try inFieldFrame(t, v, opts);
+    try got[0].end();
+    return got;
+}
+
+/// `inField`, the frame not ended.
+fn inFieldFrame(t: *t_ui.TestUi, v: *?PlainDate, opts: Options) !struct { Ui.Frame, Result } {
+    var f = try t.frame(400, 100, 1);
+    var fld = try field_mod.beginField(&f, @src(), .{ .x = 10, .y = 10, .w = 380, .h = 80 }, "Due", .{ .hint = date_field_hint });
+    var o = opts;
+    o.field = &fld;
+    const r = try dateField(&f, @src(), fld.control, v, o);
+    try field_mod.endField(&f, fld);
+    return .{ f, r };
+}
+
+/// Clicks `inField`'s text, selects it all and types `text`.
+fn typeInto(t: *t_ui.TestUi, v: *?PlainDate, opts: Options, text: []const u8) !void {
+    const got = try inField(t, v, opts);
+    try clickNode(t, &got[0], "Due");
+    _ = try inField(t, v, opts);
+    t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
+    t_ui.typeText(&t.ui, text);
+}
+
+test "#588: the field reads words as they are typed, tells the reading in its description, and takes it on Enter" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9) };
+    var v: ?PlainDate = null;
+    var got = try field(&t, &v, opts);
+    try testing.expectEqualStrings(date_field_hint, nodeOf(&got[0], .text_input, "Due").?.description);
+    try typeInField(&t, &v, opts, "next fri");
+    got = try field(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, null), v);
+    try testing.expectEqualStrings("Friday 18 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expect(!nodeOf(&got[0], .text_input, "Due").?.state.invalid);
+    // Not a date yet: the last reading stays said, no error, nothing
+    // told for each key.
+    try typeInField(&t, &v, opts, "next f");
+    got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("Friday 18 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expect(!nodeOf(&got[0], .text_input, "Due").?.state.invalid);
+    try typeInField(&t, &v, opts, "12 Dec 2027");
+    t_ui.key(&t.ui, .enter);
+    got = try field(&t, &v, opts);
+    try testing.expect(got[1].changed);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 12, 12)), v);
+    try testing.expectEqualStrings("Sunday 12 December 2027", nodeOf(&got[0], .text_input, "Due").?.description);
+    // A birth date: the past, two-digit years in the last 100.
+    var past = opts;
+    past.prefer = .past;
+    try typeInField(&t, &v, past, "13/02/74");
+    t_ui.key(&t.ui, .enter);
+    _ = try field(&t, &v, past);
+    try testing.expectEqual(@as(?PlainDate, ymd(1974, 2, 13)), v);
+    // Past the picker's years: refused.
+    try typeInField(&t, &v, opts, "1 jan 10000");
+    t_ui.key(&t.ui, .enter);
+    got = try field(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(1974, 2, 13)), v);
+    try testing.expectEqualStrings("Must be on or before 31 December 9999", nodeOf(&got[0], .text_input, "Due").?.description);
+}
+
+test "#588: in a form field the reading is the message line, the control's described_by; a refusal is its error" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9) };
+    var v: ?PlainDate = ymd(2026, 12, 9);
+    var got = try inField(&t, &v, opts);
+    const msg = nodeOf(&got[0], .label, "Wednesday 9 December 2026") orelse return error.TestUnexpectedResult;
+    const ctl = nodeOf(&got[0], .text_input, "Due").?;
+    try testing.expectEqual(msg.id, ctl.described_by);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", ctl.description);
+    try typeInto(&t, &v, opts, "tomorrow");
+    got = try inField(&t, &v, opts);
+    try testing.expect(nodeOf(&got[0], .label, "Thursday 10 December 2026") != null);
+    try typeInto(&t, &v, opts, "zz");
+    t_ui.key(&t.ui, .enter);
+    got = try inField(&t, &v, opts);
+    try testing.expect(nodeOf(&got[0], .alert, not_a_date) != null);
+    try testing.expect(nodeOf(&got[0], .text_input, "Due").?.state.invalid);
+    v = null;
+    got = try inField(&t, &v, opts);
+    try testing.expect(nodeOf(&got[0], .label, date_field_hint) != null);
+}
+
+test "#588: a numeric date that reads two ways offers the other, taken by a click and by keys" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9) };
+    var v: ?PlainDate = null;
+    _ = try inField(&t, &v, opts);
+    try typeInto(&t, &v, opts, "1/2/2027");
+    var got = try inField(&t, &v, opts);
+    try testing.expectEqualStrings("Monday 1 February 2027, or Saturday 2 January 2027", nodeOf(&got[0], .text_input, "Due").?.description);
+    const offer = nodeOf(&got[0], .button, "Did you mean 2 Jan 2027?") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Saturday 2 January 2027", offer.description);
+    t_ui.key(&t.ui, .enter);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 2, 1)), v);
+    const link = nodeOf(&got[0], .button, "Did you mean 2 Jan 2027?").?.bounds;
+    t_ui.click(&t.ui, link.x + link.w / 2, link.y + link.h / 2);
+    got = try inField(&t, &v, opts);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 1, 2)), v);
+    try testing.expect(!offered(&got[0]));
+    try testing.expectEqualStrings("Saturday 2 January 2027", nodeOf(&got[0], .text_input, "Due").?.description);
+    // The focus back on the text, which shows the date taken.
+    try testing.expectEqualStrings("Due", focusedLabel(&got[0]));
+
+    // By keys: Tab takes the text, Tab again past the calendar button
+    // to the link, Enter.
+    try typeInto(&t, &v, opts, "3/4/2027");
+    t_ui.key(&t.ui, .tab);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 4, 3)), v);
+    t_ui.key(&t.ui, .tab);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqualStrings("Did you mean 4 Mar 2027?", focusedLabel(&got[0]));
+    t_ui.key(&t.ui, .enter);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 3, 4)), v);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqualStrings("Due", focusedLabel(&got[0]));
+
+    // One reading, or the app's order: nothing offered.
+    try typeInto(&t, &v, opts, "13/02/2027");
+    got = try inField(&t, &v, opts);
+    try testing.expect(!offered(&got[0]));
+    var us = opts;
+    us.numeric = .mdy;
+    try typeInto(&t, &v, us, "1/2/2027");
+    t_ui.key(&t.ui, .enter);
+    got = try inField(&t, &v, us);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 1, 2)), v);
+    try testing.expect(!offered(&got[0]));
+}
+
+fn offered(f: *const Ui.Frame) bool {
+    for (f.semantics.nodes.items) |n| if (std.mem.startsWith(u8, n.label, "Did you mean")) return true;
+    return false;
+}
+
+test "review of #588: the other reading goes once the focus leaves the field, and isn't offered while disabled" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9) };
+    var v: ?PlainDate = null;
+    _ = try inField(&t, &v, opts);
+    try typeInto(&t, &v, opts, "1/2/2027");
+    t_ui.key(&t.ui, .enter);
+    var got = try inField(&t, &v, opts);
+    try testing.expect(offered(&got[0]));
+    // Elsewhere: gone, and not back when the focus returns.
+    t.ui.input.focused = .none;
+    _ = try inField(&t, &v, opts);
+    got = try inField(&t, &v, opts);
+    try testing.expect(!offered(&got[0]));
+    try clickNode(&t, &got[0], "Due");
+    got = try inField(&t, &v, opts);
+    try testing.expect(!offered(&got[0]));
+    // Disabled: none.
+    try typeInto(&t, &v, opts, "3/4/2027");
+    t_ui.key(&t.ui, .enter);
+    got = try inField(&t, &v, opts);
+    try testing.expect(offered(&got[0]));
+    var off = opts;
+    off.disabled = true;
+    got = try inField(&t, &v, off);
+    try testing.expect(!offered(&got[0]));
+}
+
+test "review of #588: typing a date tells a screen reader its reading once, not a half-typed date or error per key" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9), .min = ymd(2026, 12, 9) };
+    var v: ?PlainDate = null;
+    _ = try field(&t, &v, opts);
+    try typeInField(&t, &v, opts, "");
+    var said: [8][]const u8 = undefined;
+    var n: usize = 0;
+    var last: []const u8 = "";
+    const typed = "13/02/2027";
+    for (0..typed.len) |k| {
+        t_ui.typeText(&t.ui, typed[k .. k + 1]);
+        const got = try field(&t, &v, opts);
+        const d = nodeOf(&got[0], .text_input, "Due").?.description;
+        try testing.expect(!nodeOf(&got[0], .text_input, "Due").?.state.invalid);
+        if (!std.mem.eql(u8, d, last)) {
+            said[n] = try testing.allocator.dupe(u8, d);
+            n += 1;
+            last = said[n - 1];
+        }
+    }
+    defer for (said[0..n]) |x| testing.allocator.free(x);
+    // The hint, then the date once it reads ("13/02/20" is 2020, before
+    // the first day: not said).
+    try testing.expectEqual(2, n);
+    try testing.expectEqualStrings(date_field_hint, said[0]);
+    try testing.expectEqualStrings("Saturday 13 February 2027", said[1]);
+}
+
+test "golden: a date field's message line offering the other reading, light, dark and high contrast dark" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const names = .{ "date_field_offer_light", "date_field_offer_dark", "date_field_offer_high_contrast_dark" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k == 0) Theme.light else Theme.dark;
+        t.ui.high_contrast = k == 2;
+        var v: ?PlainDate = null;
+        const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9), .key = k };
+        try typeInto(&t, &v, opts, "1/2/2027");
+        t_ui.key(&t.ui, .enter);
+        _ = try inField(&t, &v, opts);
+        var got = try inFieldFrame(&t, &v, opts);
+        const b = try t.render(&got[0]);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+        t.ui.input.focused = .none;
+    }
+}
+
+test "review of #588: a field with no hint has no message line: the reading is only the description" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?PlainDate = ymd(2026, 12, 9);
+    var f = try t.frame(400, 420, 1);
+    var fld = try field_mod.beginField(&f, @src(), .{ .x = 10, .y = 10, .w = 380, .h = 60 }, "Due", .{});
+    _ = try dateField(&f, @src(), fld.control, &v, .{ .label = "Due", .field = &fld });
+    try field_mod.endField(&f, fld);
+    try f.end();
+    try testing.expect(nodeOf(&f, .label, "Wednesday 9 December 2026") == null);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", nodeOf(&f, .text_input, "Due").?.description);
 }
 
 test "review of #548: limits changed after a refusal: the reason follows them, a limit gone no longer refuses" {
@@ -1723,30 +2112,31 @@ test "review of #548: limits changed after a refusal: the reason follows them, a
     try typeInField(&t, &v, opts, "2026-12-01");
     t_ui.key(&t.ui, .enter);
     var got = try field(&t, &v, opts);
-    try testing.expectEqualStrings("Before 2026-12-03", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("Must be on or after 3 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
     var o2 = opts;
     o2.min = ymd(2026, 12, 2);
     got = try field(&t, &v, o2);
-    try testing.expectEqualStrings("Before 2026-12-02", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("Must be on or after 2 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
     o2.min = null; // past dates allowed now
     got = try field(&t, &v, o2);
     const n = nodeOf(&got[0], .text_input, "Due").?;
-    try testing.expectEqualStrings("YYYY-MM-DD", n.description);
+    // Taken once it is sent again; until then, what it reads as.
+    try testing.expectEqualStrings("Tuesday 1 December 2026", n.description);
     try testing.expect(!n.state.invalid);
     // The limit back: the submitted text is refused again, at once.
     got = try field(&t, &v, opts);
-    try testing.expectEqualStrings("Before 2026-12-03", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("Must be on or after 3 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
     try testing.expect(nodeOf(&got[0], .text_input, "Due").?.state.invalid);
     try testing.expectEqual(ymd(2026, 12, 9), v);
 
     try typeInField(&t, &v, opts, "2027-02-01");
     t_ui.key(&t.ui, .enter);
     got = try field(&t, &v, opts);
-    try testing.expectEqualStrings("After 2027-01-31", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("Must be on or before 31 January 2027", nodeOf(&got[0], .text_input, "Due").?.description);
     o2 = opts;
     o2.max = null;
     got = try field(&t, &v, o2);
-    try testing.expectEqualStrings("YYYY-MM-DD", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("Monday 1 February 2027", nodeOf(&got[0], .text_input, "Due").?.description);
 }
 
 test "#431 fix 6: today chosen: its ring on the accent fill is on_accent, no unaudited pair" {
@@ -1906,12 +2296,6 @@ test "#431 fix 11: hours show two digits (09:30)" {
     const got = try timeFrame(&t, &v);
     try testing.expectEqualStrings("09", nodeNamed(&got[0], "Hours").?.value);
     try testing.expectEqualStrings("05", nodeNamed(&got[0], "Minutes").?.value);
-}
-
-test "#431 fix 12: parseDate takes ISO basic YYYYMMDD" {
-    try testing.expectEqual(@as(?PlainDate, ymd(2026, 12, 9)), parseDate("20261209"));
-    try testing.expectEqual(@as(?PlainDate, null), parseDate("2026129"));
-    try testing.expectEqual(@as(?PlainDate, null), parseDate("20270229"));
 }
 
 /// Opens the inline calendar's year view by Tab to its title and Enter.
@@ -2328,4 +2712,122 @@ test "#431 fix 16: out of memory anywhere over frames opening and moving in the 
         if (!fa.has_induced_failure) break;
     }
     try testing.expect(i > 100);
+}
+
+/// Midnight in Paris after `date`, in winter (UTC+1): 23:00 UTC on
+/// `date`, in ns since 1970.
+fn parisMidnight(date: PlainDate) i96 {
+    return (@as(i96, date.epochDays()) * 86_400 + 23 * 3600) * std.time.ns_per_s;
+}
+
+/// `t`'s Ui in Paris (the tz tests' fixture) at `date` `hour`:`minute`
+/// UTC.
+fn wallInParis(t: *t_ui.TestUi, date: PlainDate, hour: i64, minute: i64) !void {
+    if (t.ui.local_zone == null) t.ui.local_zone = .{
+        .zone = try time.Zone.parseTzif(testing.allocator, "Europe/Paris", @embedFile("../time/testdata/zoneinfo/Europe_Paris")),
+    };
+    t.ui.wall = .{ .ns = (@as(i96, date.epochDays()) * 86_400 + hour * 3600 + minute * 60) * std.time.ns_per_s };
+}
+
+test "#572: today by default is the frame's; across midnight in Paris the ring moves, a frame asked for it only while shown" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // 23:30 in Paris on the 9th.
+    try wallInParis(&t, ymd(2026, 12, 9), 22, 30);
+    var v: ?PlainDate = null;
+    var got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Wednesday 9 December 2026").?.description);
+    // Midnight in 30 minutes: a frame then, on the wall clock (23:00 UTC).
+    try testing.expectEqual(@as(?time.Instant, .{ .ns = parisMidnight(ymd(2026, 12, 9)) }), got[0].redraw_at);
+    try testing.expectEqual(null, got[0].redraw_in);
+    try got[0].end();
+    // Past midnight: the 10th.
+    try wallInParis(&t, ymd(2026, 12, 9), 23, 0);
+    got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Thursday 10 December 2026").?.description);
+    try testing.expect(!std.mem.eql(u8, "Today", nodeNamed(&got[0], "Wednesday 9 December 2026").?.description));
+    try testing.expectEqual(@as(?time.Instant, .{ .ns = parisMidnight(ymd(2026, 12, 10)) }), got[0].redraw_at);
+    try got[0].end();
+    // Thirty seconds before midnight: a frame at midnight.
+    try wallInParis(&t, ymd(2026, 12, 10), 22, 59);
+    t.ui.wall.ns += 30 * std.time.ns_per_s;
+    got = try cal(&t, &v, .{});
+    try testing.expectEqual(@as(?time.Instant, .{ .ns = parisMidnight(ymd(2026, 12, 10)) }), got[0].redraw_at);
+    try got[0].end();
+    // A closed date field shows no calendar: no frame at midnight.
+    const closed = try field(&t, &v, .{});
+    try testing.expectEqual(null, closed[0].redraw_at);
+    // The app's own today: its own, no frame asked.
+    got = try cal(&t, &v, .{ .today = ymd(2026, 12, 15) });
+    try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Tuesday 15 December 2026").?.description);
+    try testing.expectEqual(null, got[0].redraw_at);
+    try got[0].end();
+}
+
+test "#594: a wall clock stepped past midnight (a suspend) moves today at once, no awake time passing" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    try wallInParis(&t, ymd(2026, 12, 9), 21, 0);
+    var w: Headless = try .open(testing.allocator, 300, 340, 1);
+    defer w.close();
+    // 22:00 in Paris on the 9th, two hours before midnight.
+    w.wall_ns = t.ui.wall.ns;
+    const App = struct {
+        w: *Headless,
+        v: ?PlainDate = null,
+        // Today and the frame clock in the second frame.
+        today: ?PlainDate = null,
+        clock: i64 = 0,
+        frames: usize = 0,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            app.frames += 1;
+            _ = try calendar(f, @src(), box, &app.v, .{});
+            if (app.frames == 2) {
+                app.today = f.today();
+                app.clock = f.time_ms;
+            }
+            // The machine sleeps three hours: the wall clock jumps, the
+            // frame clock doesn't.
+            if (app.frames == 1) app.w.wall_ns += 3 * 3600 * std.time.ns_per_s;
+        }
+    };
+    var app: App = .{ .w = &w };
+    w.advance(90 * 1000);
+    try t.ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(ymd(2026, 12, 10), app.today);
+    try testing.expect(app.clock < 1000);
+    try testing.expectEqual(3, app.frames); // the second, then the close
+}
+
+test "#572: at the end of the range there is no next midnight: no frame asked" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = time.Instant.max;
+    var v: ?PlainDate = null;
+    var got = try cal(&t, &v, .{});
+    try testing.expectEqual(null, got[0].redraw_at);
+    try got[0].end();
+}
+
+test "golden: today from the wall clock, dark, light and high contrast" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // Noon in Paris on 9 December 2026; 20 December chosen.
+    try wallInParis(&t, ymd(2026, 12, 9), 11, 0);
+    const names = .{ "date_picker_wall_today_dark", "date_picker_wall_today_light", "date_picker_wall_today_high_contrast_dark" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k == 1) Theme.light else Theme.dark;
+        t.ui.high_contrast = k == 2;
+        var v: ?PlainDate = ymd(2026, 12, 20);
+        var f = try t.frame(272, 284, 1);
+        _ = try calendar(&f, @src(), box, &v, .{});
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
 }

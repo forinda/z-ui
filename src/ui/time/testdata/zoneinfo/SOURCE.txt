@@ -1,0 +1,15 @@
+Test zones from the tz database, release 2026f (Ubuntu's tzdata
+2026f-0ubuntu0.26.04.1, /usr/share/zoneinfo), copied unchanged with '/'
+in their names written '_'. The tz database is in the public domain:
+https://www.iana.org/time-zones, https://data.iana.org/time-zones/tz-link.html
+
+../zdump/<zone>.txt lists each zone as zdump sees it, one line per
+instant, "seconds-since-1970 offset-east abbreviation":
+
+  zdump -v -c 1800,2041 Europe/Paris
+
+(glibc 2.43's zdump), each "UT = ... isdst=N gmtoff=N" line between 1800
+and 2041 read back into seconds. ../zdump/posix.txt is the same for TZ
+strings from 2037 to 2040, the string and a tab first:
+
+  zdump -v -c 2037,2041 'EST5EDT,M3.2.0,M11.1.0' ...

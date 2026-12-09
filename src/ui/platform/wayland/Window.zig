@@ -59,6 +59,7 @@ const WindowFrame = @import("../frame.zig");
 const app_id = @import("../app_id.zig");
 const Keyboard = @import("keyboard.zig").Keyboard;
 const Bitmap = @import("../../render/Bitmap.zig");
+const wall_timer = @import("../wall_timer.zig");
 const linux = std.os.linux;
 
 const Window = @This();
@@ -264,6 +265,9 @@ seat: u32 = 0,
 /// Other fds `wait` watches (the debug server's, the accessibility
 /// bus's, the session bus's for the portals): one readable ends the wait. -1 for none. `Ui.run` fills them.
 watch_fds: [max_watched]linux.fd_t = @splat(-1),
+/// The wall-clock timer (`setWallTimer`: `Frame.redrawAt`), a timerfd
+/// `wait` watches too; the first window's.
+wall: wall_timer.Timer = .{},
 /// The app's own fds (`Ui.sources`, core/Sources.zig), with what each
 /// is waited for (POLLIN, POLLOUT): the first `app_fds_len` count; one
 /// ready ends the wait. `Ui.run` fills them.
@@ -308,6 +312,10 @@ cursor_sent: u32 = 0,
 /// its strings in `cursor_env_mem`, ours).
 cursor_env: xcursor.Env = .{},
 cursor_env_mem: []u8 = &.{},
+/// `TZ`, `TZDIR` and `DBUS_SYSTEM_BUS_ADDRESS` as `openFromEnv` found
+/// them (copies, ours), for the local zone `Ui.run` reads and follows
+/// (`zoneEnv`); null when opened by `open`.
+zone_env: ?std.process.Environ.Map = null,
 /// The cursor surface the theme's images go on, and the buffer on it.
 cursor_surface: u32 = 0,
 cursor_buffer: u32 = 0,
@@ -507,7 +515,28 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
         .xdg_data_home = env.get("XDG_DATA_HOME"),
         .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
     });
+    w.zone_env = .init(gpa);
+    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
     return w;
+}
+
+/// The environment the local zone is read from (`Ui.run`, when the app
+/// hasn't read it with `Ui.loadLocalZone`) and the system bus it is
+/// followed on: `openFromEnv`'s `TZ`, `TZDIR` and
+/// `DBUS_SYSTEM_BUS_ADDRESS`; null when opened by `open`.
+pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
+    return if (w.zone_env) |*m| m else null;
+}
+
+/// Arms the wall-clock timer for `at` (ns since 1970), or disarms it
+/// (null): `wait` wakes then, or when the clock is set.
+pub fn setWallTimer(self: *Window, at: ?i96) void {
+    self.root().wall.arm(at);
+}
+
+/// What the wall-clock timer says (`wall_timer.Timer.take`).
+pub fn takeWallTimer(self: *Window) wall_timer.Wake {
+    return self.root().wall.take();
 }
 
 /// Creates a top-level window on `conn`, which it takes ownership of
@@ -770,6 +799,8 @@ pub fn close(w: *Window) void {
     if (w.cursor_surface != 0) c.request(w.cursor_surface, op.surface_destroy, .{}) catch {};
     w.dropCursorImages();
     w.keys.gpa.free(w.cursor_env_mem);
+    if (w.zone_env) |*m| m.deinit();
+    w.wall.deinit();
     if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
     if (w.keyboard != 0 and w.seat_bound >= 3) c.request(w.keyboard, op.keyboard_release, .{}) catch {};
@@ -1543,10 +1574,12 @@ pub fn canDraw(w: *const Window) bool {
 /// handles them. Returns false on timeout. Sleeps in poll(2), so an idle
 /// app uses no CPU; pass the time until the next timer (caret blink,
 /// animation) as the timeout.
-/// Also wakes for `watch_fds`, `wake_fd` and `app_fds`.
+/// Also wakes for `watch_fds`, `wake_fd`, `app_fds` and the wall-clock
+/// timer (`setWallTimer`).
 pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     const w = self.root(); // one connection waited on for every window
-    const clip = 2 + max_watched; // where the clipboard's fds start
+    const timer = 2 + max_watched; // the wall-clock timer's
+    const clip = timer + 1; // where the clipboard's fds start
     const prim = clip + data_device.poll_len; // the primary selection's
     const app = prim + data_device.poll_len; // where the app's start
     var all: [app + max_app_fds]linux.pollfd = undefined;
@@ -1554,7 +1587,8 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     @memcpy(fds[app..], w.app_fds[0 .. fds.len - app]);
     fds[0] = .{ .fd = w.link().fd, .events = linux.POLL.IN, .revents = 0 };
     fds[1] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
-    for (fds[2..clip], w.watch_fds) |*p, fd| p.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
+    for (fds[2..timer], w.watch_fds) |*p, fd| p.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
+    fds[timer] = .{ .fd = w.wall.fd, .events = linux.POLL.IN, .revents = 0 };
     fds[clip..prim].* = w.clipboard.pollFds(); // pastes and drops being read, pastes written
     fds[prim..app].* = w.primary.pollFds();
     // A held key's next repeat, or a paste's source given up on, cuts
@@ -1590,7 +1624,7 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
 }
 
 /// How many fds `watch_fds` holds.
-pub const max_watched = 3;
+pub const max_watched = 4;
 /// How many of the app's fds `app_fds` holds (`Sources.max_fds`).
 pub const max_app_fds = 16;
 
@@ -4891,6 +4925,25 @@ test "wait wakes when a watched fd is readable (a debug request, a screen reader
     try testing.expect(!try w.wait(0));
     _ = linux.write(pipes[0][1], "x", 1);
     try testing.expect(try w.wait(1000));
+    w.close();
+    f.join();
+}
+
+test "wait wakes when the wall-clock timer's time comes, and says so once" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    const now_ns = @as(i96, ts.sec) * std.time.ns_per_s + ts.nsec;
+    w.setWallTimer(now_ns + std.time.ns_per_s * 3600);
+    try testing.expect(!try w.wait(0)); // an hour off
+    try testing.expectEqual(.none, w.takeWallTimer());
+    w.setWallTimer(now_ns + 20 * std.time.ns_per_ms);
+    try testing.expect(try w.wait(5000));
+    try testing.expectEqual(.due, w.takeWallTimer());
+    try testing.expectEqual(.none, w.takeWallTimer());
+    try testing.expect(!try w.wait(0));
     w.close();
     f.join();
 }
