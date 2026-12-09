@@ -44,6 +44,9 @@ owner_buf: [255]u8 = undefined,
 owner_len: u8 = 0,
 /// `GetNameOwner`'s serial until its answer came; 0 after.
 owner_serial: u32 = 0,
+/// A stray signal was logged: the rest aren't (any local user may send
+/// them).
+warned: bool = false,
 
 /// timedated's bus name.
 pub const bus_name = "org.freedesktop.timedate1";
@@ -139,6 +142,8 @@ fn take(t: *Timedate, m: wire.Message) bool {
     switch (h.kind) {
         .method_return, .@"error" => {
             if (t.owner_serial == 0 or f.reply_serial != t.owner_serial) return false; // AddMatch's
+            // From the bus (none on a peer-to-peer link: tests).
+            if (f.sender) |from| if (!std.mem.eql(u8, from, "org.freedesktop.DBus")) return false;
             t.owner_serial = 0;
             // An error: NameHasNoOwner, timedated not started yet.
             if (h.kind == .method_return) {
@@ -164,7 +169,9 @@ fn take(t: *Timedate, m: wire.Message) bool {
                 !std.mem.eql(u8, f.interface orelse "", "org.freedesktop.DBus.Properties") or
                 !std.mem.eql(u8, f.path orelse "", object_path)) return false;
             if (t.owner_len == 0 or !std.mem.eql(u8, sender, t.owner())) {
-                log.info("a PropertiesChanged for timedate1 not from timedated (from {s}): ignored", .{if (sender.len > 0) sender else "?"});
+                // Once: anyone on the system bus may send these.
+                if (!t.warned) log.info("a PropertiesChanged for timedate1 not from timedated (from {s}): ignored, and any more", .{if (sender.len > 0) sender else "?"});
+                t.warned = true;
                 return false;
             }
             return timezoneChanged(m) catch {

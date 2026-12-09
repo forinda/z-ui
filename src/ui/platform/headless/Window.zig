@@ -388,8 +388,10 @@ pub fn activate(w: *Window, token: []const u8) Error!void {
 }
 
 /// The wall clock now, in ns since 1970: `wall_ns` moved by `clock`.
+/// Within `Instant`'s range, as `Ui.run` reads it.
 pub fn wallNow(w: *const Window) i96 {
-    return w.wall_ns +| @as(i96, w.clock) * std.time.ns_per_ms;
+    const max_ns: i96 = 100_000_000 * @as(i96, std.time.ns_per_day);
+    return std.math.clamp(w.wall_ns +| @as(i96, w.clock) * std.time.ns_per_ms, -max_ns, max_ns);
 }
 
 /// Sets the wall clock to `ns` (since 1970) with no awake time passing,
@@ -406,6 +408,8 @@ pub fn setWall(w: *Window, ns: i96) void {
 /// clock reaches it.
 pub fn setWallTimer(w: *Window, at: ?i96) void {
     w.wall_timer = at;
+    // Disarmed: a clock set no longer heard, as a timerfd set to zero.
+    if (at == null) w.wall_set = false;
 }
 
 /// What the wall-clock timer says: the clock set while it was armed,
@@ -708,8 +712,8 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     }
     // The wall-clock timer: when the wall reaches it, to the next ms.
     if (w.wall_timer) |at| {
-        const left = @max(0, at - w.wallNow());
-        const ms: i64 = @intCast(@min(@divFloor(left + std.time.ns_per_ms - 1, std.time.ns_per_ms), std.math.maxInt(i64) / 2));
+        const left = @max(0, at -| w.wallNow());
+        const ms: i64 = @intCast(@min(@divFloor(left, std.time.ns_per_ms) + @intFromBool(@mod(left, std.time.ns_per_ms) != 0), std.math.maxInt(i64) / 2));
         due = if (due) |d| @min(d, w.clock +| ms) else w.clock +| ms;
     }
     // ponytail: key repeat (`pressKey`) on the first window only; inject
@@ -1081,4 +1085,28 @@ test "the clipboard keeps every format of a copy and gives the best a paste asks
     // A bad copy leaves the clipboard as it was.
     try testing.expectError(error.InvalidFormat, w.setClipboardData(&.{}));
     try testing.expectEqualStrings("x", w.clipboard().?);
+}
+
+test "#594: the wall set while the timer is armed says so once; disarmed first, nothing, and wait moves on" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    _ = w.nextEvent(); // the first resize
+    w.advance(1000);
+    w.setWallTimer(10 * std.time.ns_per_s);
+    w.setWall(5 * std.time.ns_per_s);
+    try testing.expect(try w.wait(0));
+    try testing.expectEqual(.clock_changed, w.takeWallTimer());
+    try testing.expectEqual(.none, w.takeWallTimer());
+    // Set while armed, then disarmed before it's read: nothing pending.
+    w.setWallTimer(10 * std.time.ns_per_s);
+    w.setWall(6 * std.time.ns_per_s);
+    w.setWallTimer(null);
+    try testing.expect(!try w.wait(0));
+    try testing.expectEqual(.none, w.takeWallTimer());
+    // Armed for 50 ms on: wait jumps the clock there.
+    w.setWallTimer(w.wallNow() + 50 * std.time.ns_per_ms);
+    const before = w.clock;
+    try testing.expect(try w.wait(null));
+    try testing.expectEqual(before + 50, w.clock);
+    try testing.expectEqual(.due, w.takeWallTimer());
 }

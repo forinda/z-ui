@@ -291,7 +291,8 @@ zone_options: time.local.Options = .{},
 /// The local zone comes from `/etc/localtime` (`TZ` unset when it was
 /// read): `run` follows its changes, through timedate1 on the system bus
 /// (`timedate`) or, without it, by checking the file every
-/// `zone_recheck_ms`.
+/// `zone_recheck_ms` (with the bus too: a link moved by hand, a bus
+/// without timedated).
 zone_follows: bool = false,
 /// timedate1 on the system bus: `run` connects once, on a system
 /// window, when the zone is followed; null without a bus (logged at
@@ -644,8 +645,9 @@ pub const Frame = struct {
     /// Set by `redrawAt`: a frame at this wall-clock time.
     redraw_at: ?time.Instant = null,
     /// The local zone was read again (the system's changed) or the wall
-    /// clock was set (NTP, the user, a resume) since this window's last
-    /// frame: what was worked out from `now` or `zone` may be stale.
+    /// clock was set (NTP, the user) while a frame waited on `redrawAt`,
+    /// since this window's last frame: what was worked out from `now` or
+    /// `zone` may be stale.
     zone_changed: bool = false,
     /// When the frame is built, in milliseconds from an arbitrary start
     /// (`Ui.clock_ms`): a headless window's clock, else the system's.
@@ -1526,10 +1528,15 @@ pub const Frame = struct {
     /// Asks a frame at `at` on the wall clock (midnight, when a
     /// relative time next changes): unlike `redraw_in`, it comes at
     /// that time however long the machine slept, and at once when the
-    /// clock is set (`zone_changed`), with no wakeups in between. The
-    /// soonest asked wins.
+    /// clock is set while it waits (`zone_changed`), with no wakeups in
+    /// between. The soonest asked wins; a time not after now is a frame
+    /// at once, as `redraw` (ask it every frame and every frame is
+    /// built); one past the range is the range's end.
     pub fn redrawAt(f: *Frame, at: time.Instant) void {
-        f.redraw_at = if (f.redraw_at) |a| (if (a.ns <= at.ns) a else at) else at;
+        const t = std.math.clamp(at.ns, time.Instant.min.ns, time.Instant.max.ns);
+        // Through a local: the result must not alias what it reads.
+        const soonest: i96 = if (f.redraw_at) |a| @min(a.ns, t) else t;
+        f.redraw_at = .{ .ns = soonest };
     }
 
     /// Today's date on the wall: `now` in `zone`.
@@ -1802,23 +1809,29 @@ fn syncTray(ui: *Ui, d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
 /// changed, checked every `zone_recheck_ms`; frames hear it
 /// (`Frame.zone_changed`).
 pub fn loadLocalZone(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfMemory}!void {
+    // Stamped first: a change while it's read shows at the next check.
+    const stamp = time.local.stamp(ui.zone_options.localtime);
     const found = try time.loadLocal(ui.gpa, env, ui.zone_options);
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     ui.local_zone = found;
     ui.zone_follows = builtin.os.tag == .linux and env.get("TZ") == null;
-    if (ui.zone_follows) ui.zone_stamp = time.local.stamp(ui.zone_options.localtime);
+    ui.zone_stamp = stamp;
 }
 
 /// The local zone followed (`zone_follows`): timedate1 said it changed,
-/// or (no bus) `/etc/localtime` changed since it was last checked, every
-/// `zone_recheck_ms`: read it again. True when it was.
+/// or `/etc/localtime` changed since it was last checked, every
+/// `zone_recheck_ms` (a bus without timedated, a link moved by hand):
+/// read it again. True when it was. timedate1 is read whether followed
+/// or not, so its fd never stays readable.
 fn followZone(ui: *Ui) error{OutOfMemory}!bool {
-    if (builtin.os.tag != .linux or !ui.zone_follows) return false;
-    if (ui.timedate) |*t| if (!t.gone) {
-        if (!try t.poll()) return false;
+    if (builtin.os.tag != .linux) return false;
+    const said = if (ui.timedate) |*t| try t.poll() else false;
+    if (!ui.zone_follows) return false;
+    if (said) {
+        ui.zone_checked_ms = ui.clock_ms;
         try ui.reloadZone();
         return true;
-    };
+    }
     const last = ui.zone_checked_ms orelse {
         ui.zone_checked_ms = ui.clock_ms;
         return false;
@@ -2188,12 +2201,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 if (ui.timedate) |*t| if (t.wantsWrite()) {
                     timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
                 };
-                // No timedate1: the next check of /etc/localtime.
-                const bus = if (ui.timedate) |*t| !t.gone else false;
-                if (!bus) if (ui.zone_checked_ms) |last| {
+                // The next check of /etc/localtime.
+                if (ui.zone_checked_ms) |last| {
                     const left: i32 = @intCast(std.math.clamp(last +| zone_recheck_ms -| now, 0, std.math.maxInt(i32)));
                     timeout = @min(timeout orelse left, left);
-                };
+                }
             }
             // A debug request, a screen reader's call or the desktop's
             // settings wake the loop.
@@ -6531,4 +6543,76 @@ test "#594: no system bus: /etc/localtime checked every few minutes, a change re
     try testing.expectEqualStrings("America/New_York", app.ids[1]);
     try testing.expectEqual(zone_recheck_ms, app.clocks[1]);
     try testing.expect(app.changed[1]);
+}
+
+test "#594 review: timedate's messages are read even once the zone isn't followed (TZ set), and change nothing" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Headless = @import("../platform/headless/Window.zig");
+    var zones: TestZones = try .init();
+    defer zones.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.zone_options = zones.opts();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try ui.loadLocalZone(&env);
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    ui.timedate = try Timedate.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    @memcpy(ui.timedate.?.owner_buf[0..4], ":1.7");
+    ui.timedate.?.owner_len = 4;
+    var bus: ZoneApp.Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    // The app picks a zone of its own: no longer followed.
+    try env.put("TZ", "UTC0");
+    try ui.loadLocalZone(&env);
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var app: ZoneApp = .{ .zones = &zones, .bus = &bus };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, ZoneApp.build);
+    for (app.ids[0..app.n]) |id| try testing.expectEqualStrings("UTC0", id);
+    // Read: a frame loop polling it wouldn't wake again and again.
+    var p = [_]linux.pollfd{.{ .fd = sp[0], .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(0, linux.poll(&p, 1, 0));
+}
+
+test "#594 review: a bus without timedated: /etc/localtime still checked every few minutes" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Headless = @import("../platform/headless/Window.zig");
+    var zones: TestZones = try .init();
+    defer zones.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.zone_options = zones.opts();
+    var none: std.process.Environ.Map = .init(testing.allocator);
+    defer none.deinit();
+    try ui.loadLocalZone(&none);
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    ui.timedate = try Timedate.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: ZoneApp.Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var app: ZoneApp = .{ .zones = &zones }; // the link moved by hand: no signal
+    w.advance(10 * 60 * 1000);
+    try ui.run(std.testing.io, &w, &app, ZoneApp.build);
+    try testing.expectEqual(3, app.n);
+    try testing.expectEqualStrings("America/New_York", app.ids[1]);
+    try testing.expectEqual(zone_recheck_ms, app.clocks[1]);
+}
+
+test "#594 review: redrawAt past the range is the range's end; the soonest wins" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(4, 4, 1);
+    f.redrawAt(.{ .ns = std.math.maxInt(i96) });
+    try testing.expectEqual(time.Instant.max, f.redraw_at.?);
+    f.redrawAt(.{ .ns = 5 });
+    f.redrawAt(.{ .ns = 7 });
+    try testing.expectEqual(time.Instant{ .ns = 5 }, f.redraw_at.?);
+    try f.end();
 }

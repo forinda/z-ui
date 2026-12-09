@@ -56,9 +56,12 @@ pub const Timer = struct {
             }
             t.fd = @intCast(rc);
         }
-        // Zero disarms; a time at or before the epoch is one long gone:
-        // the first nanosecond fires at once all the same.
-        const ns: i96 = if (at) |a| @max(1, a) else 0;
+        // Disarmed with no flags: off the kernel's cancel list too, so a
+        // clock set no longer makes the fd readable.
+        const a = at orelse return t.disarm();
+        // A time at or before the epoch is one long gone: the first
+        // nanosecond fires at once all the same.
+        const ns: i96 = @max(1, a);
         const spec: linux.itimerspec = .{
             .it_interval = .{ .sec = 0, .nsec = 0 },
             .it_value = .{ .sec = @intCast(@min(@divFloor(ns, std.time.ns_per_s), std.math.maxInt(isize))), .nsec = @intCast(@mod(ns, std.time.ns_per_s)) },
@@ -66,29 +69,42 @@ pub const Timer = struct {
         const rc = linux.timerfd_settime(t.fd, .{ .ABSTIME = true, .CANCEL_ON_SET = true }, &spec, null);
         if (linux.errno(rc) != .SUCCESS) {
             log.info("the wall-clock timer can't be set ({t})", .{linux.errno(rc)});
-            t.at = null;
+            t.disarm(); // the old expiry may still be armed
             return;
         }
         t.at = at;
     }
 
     /// Reads the timer without blocking: due (and disarmed), the clock
-    /// set (and disarmed: `arm` again), or nothing yet.
+    /// set (and disarmed: `arm` again), or nothing yet. Read whenever
+    /// there's an fd, armed or not as far as we know, so a readable fd
+    /// is always drained (one left readable would wake every poll).
     pub fn take(t: *Timer) Wake {
-        if (builtin.os.tag != .linux or t.fd < 0 or t.at == null) return .none;
+        if (builtin.os.tag != .linux or t.fd < 0) return .none;
         var count: u64 = 0;
         const rc = linux.read(t.fd, std.mem.asBytes(&count), @sizeOf(u64));
+        const armed = t.at != null;
         switch (linux.errno(rc)) {
             .SUCCESS => {
-                t.at = null;
-                return .due;
+                t.disarm(); // off the cancel list: a later clock set wakes nothing
+                return if (armed) .due else .none;
             },
             .CANCELED => {
-                t.at = null;
-                return .clock_changed;
+                // The kernel keeps the expiry armed after ECANCELED:
+                // disarm it, or it fires later for a time no frame asked.
+                t.disarm();
+                return if (armed) .clock_changed else .none;
             },
             else => return .none, // EAGAIN: not yet
         }
+    }
+
+    /// Disarms with no flags (it_value 0), which also takes the fd off
+    /// the kernel's cancel-on-set list.
+    fn disarm(t: *Timer) void {
+        const zero: linux.itimerspec = .{ .it_interval = .{ .sec = 0, .nsec = 0 }, .it_value = .{ .sec = 0, .nsec = 0 } };
+        _ = linux.timerfd_settime(t.fd, .{}, &zero, null);
+        t.at = null;
     }
 
     /// Closes the fd.
@@ -124,4 +140,19 @@ test "a wall timer set for a time gone fires at once; one set for later doesn't,
     t.arm(1);
     t.arm(null);
     try testing.expectEqual(.none, t.take());
+}
+
+test "a timer the kernel still holds after we let it go is drained, never left readable" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var t: Timer = .{};
+    defer t.deinit();
+    t.arm(nowNs() + 20 * std.time.ns_per_ms);
+    // As after a read we didn't count (ECANCELED, a failed set): the
+    // kernel's expiry stands, ours doesn't.
+    t.at = null;
+    t.arm(null); // the same as ours: nothing sent
+    var p = [_]linux.pollfd{.{ .fd = t.fd, .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(1, linux.poll(&p, 1, 1000));
+    try testing.expectEqual(.none, t.take()); // no frame asked for it
+    try testing.expectEqual(0, linux.poll(&p, 1, 0)); // drained
 }
