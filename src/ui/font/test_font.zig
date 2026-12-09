@@ -96,7 +96,8 @@ pub const TestFont = struct {
             &.{ "cmap", "head", "hhea", "hmtx", "maxp", "name", "post" }
         else
             &.{ "cmap", "head", "hhea", "hmtx", "maxp", "name", "post", "glyf", "loca" };
-        var tag_buf: [16]*const [4]u8 = undefined;
+        const tag_buf = try testing.allocator.alloc(*const [4]u8, base.len + 1 + t.extra.len);
+        defer testing.allocator.free(tag_buf);
         @memcpy(tag_buf[0..base.len], base);
         var n_tags = base.len;
         if (t.os2 != null) {
@@ -507,4 +508,15 @@ pub fn colorFont(gpa: std.mem.Allocator) ![]u8 {
     } };
     defer t.deinit();
     return gpa.dupe(u8, try t.build(true));
+}
+
+test "a test font holds as many extra tables as it is given" {
+    const tags = [_]*const [4]u8{ "Xaa0", "Xaa1", "Xaa2", "Xaa3", "Xaa4", "Xaa5", "Xaa6", "Xaa7" };
+    var extra: [tags.len]TestFont.Table = undefined;
+    for (&extra, tags) |*e, tag| e.* = .{ .tag = tag, .data = "data" };
+    var t: TestFont = .{ .os2 = &os2Table(500), .extra = &extra };
+    defer t.deinit();
+    const font = try t.build(false);
+    try testing.expectEqual(9 + 1 + tags.len, std.mem.readInt(u16, font[4..6], .big));
+    try testing.expectEqualStrings("Xaa7", font[12 + 16 * 17 ..][0..4]);
 }
