@@ -132,6 +132,8 @@ pub const TextAreaSelection = text_area_mod.Selection;
 pub const TextAreaVisible = text_area_mod.Visible;
 pub const TextAreaFold = text_area_mod.Fold;
 pub const TextAreaFoldToggle = text_area_mod.FoldToggle;
+/// Most carets a text area holds.
+pub const text_area_max_carets = text_area_mod.max_carets;
 pub const VisibleLine = text_area_mod.VisibleLine;
 pub const gutter = gutter_mod.gutter;
 pub const gutterWidth = gutter_mod.gutterWidth;
