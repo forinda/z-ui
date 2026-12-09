@@ -22,8 +22,9 @@
 //! edges are where they'd be; only pixel writes stay in the band. So
 //! the pixels are the same, bit for bit, whatever the bands; no two
 //! threads touch the same pixel. Glyph masks are looked up before the
-//! threads start, which then only read them. Blending goes several
-//! pixels at a time (`Bitmap.blendRow`, `@Vector`).
+//! threads start, which then only read them, and so are images shrunk
+//! past 2× (`ImageCache`: averaged once, the same pixels after). Blending
+//! goes several pixels at a time (`Bitmap.blendRow`, `@Vector`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -35,6 +36,7 @@ const Color = @import("color.zig").Color;
 const srgb = @import("color.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
 const TextContrast = @import("TextContrast.zig");
+const ImageCache = @import("ImageCache.zig");
 
 const raster = @import("../font/rasterize.zig");
 
@@ -56,7 +58,7 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
 /// Like `render`, but changes only the pixels in `area` (the damage
 /// from `damage.diff`): everything draws clipped to it.
 pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
-    try drawRows(gpa, cmds, target, area, .{ .y0 = area.y0, .y1 = area.y1 }, r, .{ .cache = glyphs });
+    try drawRows(gpa, cmds, target, area, .{ .y0 = area.y0, .y1 = area.y1 }, r, .{ .cache = glyphs }, &.{});
 }
 
 /// Most threads one render is split across.
@@ -100,24 +102,34 @@ pub const Threads = struct {
 /// Like `renderArea`, the area split into bands of rows drawn at once on
 /// `threads`, the caller's drawing the first: the same pixels, sooner.
 /// Small areas, and frames whose glyphs don't all fit the glyph cache,
-/// are drawn on the caller's thread alone.
-pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache, threads: *Threads) Error!void {
+/// are drawn on the caller's thread alone. Images shrunk past 2× are
+/// drawn from `images` (averaged into it the second time one is drawn
+/// unchanged), before the threads start: the same pixels again.
+pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache, images: *ImageCache, threads: *Threads) Error!void {
     threads.bands = 1;
-    const io = threads.io orelse return renderArea(gpa, cmds, target, area, r, glyphs);
     const clip = clipOf(area, target);
+    // Most frames draw no image: nothing to look up.
+    const has_images = for (cmds) |cmd| {
+        if (cmd == .image) break true;
+    } else false;
+    const shrunk = try gpa.alloc(?ImageCache.Shrunk, if (has_images) cmds.len else 0);
+    defer gpa.free(shrunk);
+    try prepareImages(cmds, clip, images, shrunk);
+    const alone: Rows = .{ .y0 = area.y0, .y1 = area.y1 };
+    const io = threads.io orelse return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
     const height: usize = @intCast(clip.y1 - clip.y0);
     const wanted = threads.wanted();
     // Two bands a thread: one held up (another process has its core)
     // leaves its second band to the others.
     const bands = @min(2 * wanted, height / min_band_rows, height * @as(usize, @intCast(clip.x1 - clip.x0)) / min_band_pixels);
-    if (wanted <= 1 or bands <= 1) return renderArea(gpa, cmds, target, area, r, glyphs);
+    if (wanted <= 1 or bands <= 1) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
     const workers = @min(wanted, bands);
 
     // Threads drawing at once only read the glyph cache: every glyph
     // they may draw is looked up first.
     const placed = try gpa.alloc(?Mask, cmds.len);
     defer gpa.free(placed);
-    if (!try prefetch(cmds, clip, glyphs, placed)) return renderArea(gpa, cmds, target, area, r, glyphs);
+    if (!try prefetch(cmds, clip, glyphs, placed)) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
     while (threads.rasterizers.items.len < workers - 1) {
         var extra = try Rasterizer.init(gpa, 1, 1);
         errdefer extra.deinit(gpa);
@@ -136,6 +148,7 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
         .height = height,
         .bands = bands,
         .glyphs = .{ .found = .{ .cache = glyphs, .placed = placed } },
+        .shrunk = shrunk,
     };
     var each: [max_threads]Worker = undefined;
     for (each[0..workers], 0..) |*w, i| w.* = .{ .split = &split, .r = if (i == 0) r else &threads.rasterizers.items[i - 1] };
@@ -167,6 +180,7 @@ const Split = struct {
     height: usize,
     bands: usize,
     glyphs: Glyphs,
+    shrunk: []const ?ImageCache.Shrunk,
     /// The next band no thread has taken.
     next: std.atomic.Value(usize) = .init(0),
     /// Each band's, written by the thread that drew it.
@@ -188,7 +202,7 @@ const Worker = struct {
         while (true) {
             const i = s.next.fetchAdd(1, .monotonic);
             if (i >= s.bands) return;
-            s.results[i] = drawRows(s.gpa, s.cmds, s.target, s.area, s.rows(i), w.r, s.glyphs);
+            s.results[i] = drawRows(s.gpa, s.cmds, s.target, s.area, s.rows(i), w.r, s.glyphs, s.shrunk);
         }
     }
 };
@@ -205,11 +219,72 @@ fn prefetch(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache, pla
         if (cmd != .glyph) continue;
         const c = cmd.glyph;
         if (!glyphNear(c, clip)) continue;
-        const q = try glyphs.getStyled(c.font, c.glyph, c.size, c.x, c.synthetic) orelse continue;
+        const q = try glyphs.getPainted(c.font, c.glyph, c.size, c.x, c.synthetic, c.color) orelse continue;
         if (glyphs.oversize) |*o| if (q.mask == o) return false;
         p.* = .of(q);
     }
     return glyphs.clears == clears;
+}
+
+/// Looks up in `images` every image command shrunk past 2× that may draw
+/// in `clip`, averaging it into the cache the second time it's seen
+/// unchanged: `shrunk` holds what was found, by command index, for the
+/// render to draw from (on several threads at once: they only read).
+// ponytail: the pixels are hashed on every draw (Wyhash, ~0.1 ms per
+// megapixel), as damage does; an image id or generation on the command
+// if that shows. And the first average of each is on the caller's
+// thread alone; split across the threads if images change size often.
+fn prepareImages(cmds: []const DrawList.Command, clip: Clip, images: *ImageCache, shrunk: []?ImageCache.Shrunk) error{OutOfMemory}!void {
+    images.stamp += 1;
+    if (shrunk.len == 0) return;
+    for (cmds, shrunk) |cmd, *s| {
+        s.* = null;
+        if (cmd != .image) continue;
+        const c = cmd.image;
+        if (c.width == 0 or c.height == 0 or c.filter != .linear or !(c.rect.w > 0 and c.rect.h > 0)) continue;
+        const sx = @as(f32, @floatFromInt(c.width)) / c.rect.w;
+        const sy = @as(f32, @floatFromInt(c.height)) / c.rect.h;
+        if (!std.math.isFinite(sx) or !std.math.isFinite(sy) or !(sx > 2 or sy > 2)) continue;
+        const key = ImageCache.keyOf(c) orelse continue;
+        // The pixels it draws, as `drawScaled` finds them: none in the clip, nothing to do.
+        if (toPixel(@ceil(c.rect.x + c.rect.w - 0.5)) <= clip.x0 or toPixel(@ceil(c.rect.x - 0.5)) >= clip.x1 or
+            toPixel(@ceil(c.rect.y + c.rect.h - 0.5)) <= clip.y0 or toPixel(@ceil(c.rect.y - 0.5)) >= clip.y1) continue;
+        // Kept from the whole pixel the rect starts in, as far as its
+        // fraction and size reach, a pixel spare each side (the edges
+        // found from x itself may round the other way).
+        const ox = toPixel(@floor(c.rect.x));
+        const oy = toPixel(@floor(c.rect.y));
+        const fx = c.rect.x - @floor(c.rect.x);
+        const fy = c.rect.y - @floor(c.rect.y);
+        const x0 = toPixel(@ceil(fx - 0.5)) - 1;
+        const y0 = toPixel(@ceil(fy - 0.5)) - 1;
+        const x1 = toPixel(@ceil(fx + c.rect.w - 0.5)) + 1;
+        const y1 = toPixel(@ceil(fy + c.rect.h - 0.5)) + 1;
+        const cols: usize = @intCast(x1 - x0);
+        const nrows: usize = @intCast(y1 - y0);
+        // Bigger than the whole cache: not worth a hash.
+        if (@as(f64, @floatFromInt(cols)) * @as(f64, @floatFromInt(nrows)) * @sizeOf(u32) > @as(f64, @floatFromInt(images.budget))) continue;
+        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(c.pixels[0 .. c.width * c.height]));
+        switch (try images.lookup(key, hash, ox, oy, x0, y0, cols, nrows)) {
+            .none => {},
+            .hit => |h| s.* = h,
+            .build => |px| {
+                // As `drawScaled` averages target pixel (x, y): x - rect.x
+                // is (x - ox) - fx, exactly (both are the one f32 nearest
+                // the same number), so the pixels are the same, bit for bit.
+                for (0..nrows) |j| {
+                    const ry: f32 = @floatFromInt(y0 + @as(i32, @intCast(j)));
+                    const down: Taps = .init((ry - fy) * sy, sy, c.height);
+                    for (0..cols) |i| {
+                        const rx: f32 = @floatFromInt(x0 + @as(i32, @intCast(i)));
+                        const across: Taps = .init((rx - fx) * sx, sx, c.width);
+                        px[j * cols + i] = averaged(c.pixels, c.width, across, down);
+                    }
+                }
+                s.* = .{ .x0 = ox + x0, .y0 = oy + y0, .cols = cols, .rows = nrows, .pixels = px };
+            },
+        }
+    }
 }
 
 /// Whether a glyph command may draw in `clip`. Far off it (a line
@@ -333,7 +408,9 @@ const Glyphs = union(enum) {
 /// drawn whole (a shape is rasterized on the same canvas, a clip's
 /// edges are where they'd be), and only change pixels in `band`, so
 /// bands drawn at once on several threads never touch the same pixel.
-fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, band: Rows, r: *Rasterizer, glyphs: Glyphs) Error!void {
+/// Images shrunk past 2× are drawn from `shrunk` (by command index;
+/// empty or null: averaged here).
+fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, band: Rows, r: *Rasterizer, glyphs: Glyphs, shrunk: []const ?ImageCache.Shrunk) Error!void {
     // Each entry: the clip and exact edges to go back to, whether a
     // group pushed it (pop_group's), and a soft clip's saved edge pixels.
     var stack: [max_clips]Pushed = undefined;
@@ -531,18 +608,28 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
                     const y = top + @as(i32, @intCast(iy)) - drawn.y0;
                     view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
                 };
-            } else drawScaled(&view, drawn, c.rect, c.width, c.height, c.pixels, c.filter);
+            } else drawScaled(&view, drawn, c.rect, c.width, c.height, c.pixels, c.filter, if (ci < shrunk.len) shrunk[ci] else null);
         },
         .path => |c| try drawPath(gpa, r, &scratch, &view, clip, drawn, c),
         .glyph => |c| {
             if (!glyphNear(c, clip)) continue;
             const p: Mask = switch (glyphs) {
-                .cache => |cache| Mask.of(try cache.getStyled(c.font, c.glyph, c.size, c.x, c.synthetic) orelse continue),
+                .cache => |cache| Mask.of(try cache.getPainted(c.font, c.glyph, c.size, c.x, c.synthetic, c.color) orelse continue),
                 // Looked up before for every glyph near `area`, which
                 // holds every clip.
                 .found => |f| f.placed[ci] orelse continue,
             };
             const top = toPixel(c.y) - p.mask.top;
+            // A color glyph (emoji) is an image: its own colors, never
+            // through the text contrast tables.
+            if (p.mask.color) |px| {
+                const x0 = p.x - drawn.x0;
+                const y0 = top - drawn.y0;
+                for (0..p.mask.height) |iy| for (0..p.mask.width) |ix| {
+                    view.blendPremultiplied(x0 + @as(i32, @intCast(ix)), y0 + @as(i32, @intCast(iy)), px[iy * p.mask.width + ix]);
+                };
+                continue;
+            }
             view.blendMaskRamp(p.x - drawn.x0, top - drawn.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color, glyphs.contrast().table(c.color));
         },
     };
@@ -635,11 +722,9 @@ fn pathCoverage(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, clip:
 /// inside samples the image at the matching point (`linear`: between
 /// the four nearest pixels), or, shrunk by more than 2×, averages every
 /// image pixel it covers, so none is skipped. Pixels are mixed in linear
-/// light, as the renderer blends.
-// ponytail: the average reads every covered pixel each time it's drawn:
-// a large image drawn small costs its whole size per redraw. A mip chain
-// cached per image (hashed, as damage does) if that shows.
-fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, height: usize, pixels: []const u32, filter: DrawList.Filter) void {
+/// light, as the renderer blends. The averaged pixels come from `shrunk`
+/// where it has them (`ImageCache`: the same, worked out before).
+fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, height: usize, pixels: []const u32, filter: DrawList.Filter, shrunk: ?ImageCache.Shrunk) void {
     if (!(rect.w > 0 and rect.h > 0)) return;
     const w: f32 = @floatFromInt(width);
     const h: f32 = @floatFromInt(height);
@@ -659,6 +744,10 @@ fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, heig
             const down: Taps = .init((@as(f32, @floatFromInt(y)) - rect.y) * sy, sy, height);
             var x = x0;
             while (x < x1) : (x += 1) {
+                if (shrunk) |sh| if (sh.at(x, y)) |px| {
+                    view.blendPremultiplied(x - clip.x0, y - clip.y0, px);
+                    continue;
+                };
                 const across: Taps = .init((@as(f32, @floatFromInt(x)) - rect.x) * sx, sx, width);
                 view.blendPremultiplied(x - clip.x0, y - clip.y0, averaged(pixels, width, across, down));
             }
@@ -2351,14 +2440,24 @@ test "drawn in bands of rows, a frame is the same as drawn whole, pixel for pixe
         try renderArea(testing.allocator, cmds, &a, area, &r, &cache);
         const band: i32 = 1 + rnd.intRangeAtMost(i32, 0, 20);
         var y: i32 = 0;
-        while (y < h) : (y += band) try drawRows(testing.allocator, cmds, &b, area, .{ .y0 = y, .y1 = y + band }, &r, .{ .cache = &cache });
+        while (y < h) : (y += band) try drawRows(testing.allocator, cmds, &b, area, .{ .y0 = y, .y1 = y + band }, &r, .{ .cache = &cache }, &.{});
         try testing.expectEqualSlices(u32, &whole, &banded);
     }
 }
 
 /// Test helper: draws `cmds` into two bitmaps, on one thread and on
-/// `threads`, and checks they're the same.
+/// `threads`, and checks they're the same. Drawn on threads three
+/// times, so shrunk images are drawn averaged, put in an image cache and
+/// found in it.
 fn expectThreadedSame(cmds: []const DrawList.Command, w: i32, h: i32, area: damage.Area, cache: *GlyphCache, threads: *Threads) !void {
+    var images: ImageCache = .init(testing.allocator, 1 << 20);
+    defer images.deinit();
+    for (0..3) |_| try expectCachedSame(cmds, w, h, area, cache, &images, threads);
+}
+
+/// Test helper: draws `cmds` into two bitmaps, on one thread, averaging,
+/// and on `threads` with `images`, and checks they're the same.
+fn expectCachedSame(cmds: []const DrawList.Command, w: i32, h: i32, area: damage.Area, cache: *GlyphCache, images: *ImageCache, threads: *Threads) !void {
     const n: usize = @intCast(w * h);
     const one = try testing.allocator.alloc(u32, n);
     defer testing.allocator.free(one);
@@ -2371,8 +2470,117 @@ fn expectThreadedSame(cmds: []const DrawList.Command, w: i32, h: i32, area: dama
     var r = try Rasterizer.init(testing.allocator, 1, 1);
     defer r.deinit(testing.allocator);
     try renderArea(testing.allocator, cmds, &a, area, &r, cache);
-    try renderThreaded(testing.allocator, cmds, &b, area, &r, cache, threads);
+    try renderThreaded(testing.allocator, cmds, &b, area, &r, cache, images, threads);
     try testing.expectEqualSlices(u32, one, many);
+}
+
+/// Test image: `w` × `h` pixels of noise, some see-through.
+fn noise(gpa: std.mem.Allocator, rnd: std.Random, w: usize, h: usize) ![]u32 {
+    const px = try gpa.alloc(u32, w * h);
+    for (px) |*p| {
+        const a: u32 = if (rnd.boolean()) 255 else rnd.int(u8);
+        var v = a << 24;
+        for (0..3) |ch| v |= (rnd.int(u32) % (a + 1)) << @intCast(8 * ch);
+        p.* = v;
+    }
+    return px;
+}
+
+test "a shrunk image drawn from the image cache is the same as averaged, moved by whole pixels too" {
+    var prng: std.Random.DefaultPrng = .init(0x463);
+    const rnd = prng.random();
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var images: ImageCache = .init(testing.allocator, 1 << 20);
+    defer images.deinit();
+    var threads: Threads = .{ .count = 1 };
+    defer threads.deinit(testing.allocator);
+    const px = try noise(testing.allocator, rnd, 64, 48);
+    defer testing.allocator.free(px);
+    const rects = [_]DrawList.Rect{
+        .{ .x = 3, .y = 5, .w = 13, .h = 9 },
+        .{ .x = 3.25, .y = 5.75, .w = 13.2, .h = 9.9 },
+        .{ .x = -2.625, .y = 1.375, .w = 7.1, .h = 3.3 },
+        .{ .x = 4.3, .y = 2.7, .w = 9.6, .h = 8.1 }, // fractions f32 can't hold: moved, they round anew
+        .{ .x = 0.5, .y = 0.5, .w = 16, .h = 120 }, // narrower, taller: shrunk one way only
+    };
+    for (rects) |rc| for ([_]f32{ 0, 7, 11, -3 }) |move| {
+        const moved: DrawList.Rect = .{ .x = rc.x + move, .y = rc.y + move, .w = rc.w, .h = rc.h };
+        const cmds = [_]DrawList.Command{.{ .image = .{ .rect = moved, .width = 64, .height = 48, .pixels = px } }};
+        // The whole target, and an area cutting the image.
+        try expectCachedSame(&cmds, 48, 48, .{ .x0 = 0, .y0 = 0, .x1 = 48, .y1 = 48 }, &glyphs, &images, &threads);
+        try expectCachedSame(&cmds, 48, 48, .{ .x0 = 9, .y0 = 8, .x1 = 30, .y1 = 20 }, &glyphs, &images, &threads);
+    };
+    // One entry per rect: moves by whole pixels find it, unless they
+    // change the fraction (4.3 + 7 isn't 11.3 in f32, by a bit).
+    try testing.expect(images.count() > rects.len - 1 and images.count() <= rects.len + 3);
+    try testing.expect(images.hits >= (rects.len - 1) * 6);
+    try testing.expect(images.bytes > 0 and images.bytes <= images.budget);
+}
+
+test "a shrunk image drawn from the image cache on four threads is the same as on one, averaging" {
+    var prng: std.Random.DefaultPrng = .init(0x4633);
+    const rnd = prng.random();
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var images: ImageCache = .init(testing.allocator, 1 << 20);
+    defer images.deinit();
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(testing.allocator);
+    const px = try noise(testing.allocator, rnd, 600, 450);
+    defer testing.allocator.free(px);
+    const cmds = [_]DrawList.Command{
+        .{ .push_clip = .{ .x = 10.5, .y = 4.25, .w = 200, .h = 170 } },
+        .{ .image = .{ .rect = .{ .x = 4.4, .y = 2.6, .w = 150.3, .h = 112.5 }, .width = 600, .height = 450, .pixels = px } },
+        .pop_clip,
+        .{ .image = .{ .rect = .{ .x = 160, .y = 100, .w = 75, .h = 56 }, .width = 600, .height = 450, .pixels = px } },
+    };
+    for (0..3) |_| {
+        try expectCachedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &glyphs, &images, &threads);
+        try testing.expectEqual(6, threads.bands);
+    }
+    try testing.expectEqual(2, images.count());
+    try testing.expectEqual(2, images.hits);
+}
+
+test "an image rebuilt in the same memory is averaged again, not drawn from the cache" {
+    var prng: std.Random.DefaultPrng = .init(0x4634);
+    const rnd = prng.random();
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var images: ImageCache = .init(testing.allocator, 1 << 20);
+    defer images.deinit();
+    var threads: Threads = .{ .count = 1 };
+    defer threads.deinit(testing.allocator);
+    const px = try noise(testing.allocator, rnd, 40, 40);
+    defer testing.allocator.free(px);
+    const cmds = [_]DrawList.Command{.{ .image = .{ .rect = .{ .x = 1, .y = 1, .w = 10, .h = 10 }, .width = 40, .height = 40, .pixels = px } }};
+    for (0..3) |_| try expectCachedSame(&cmds, 16, 16, .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 16 }, &glyphs, &images, &threads);
+    try testing.expectEqual(1, images.hits);
+    px[123] ^= 0x00ffffff;
+    try expectCachedSame(&cmds, 16, 16, .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 16 }, &glyphs, &images, &threads);
+    try testing.expectEqual(1, images.hits);
+}
+
+test "an image cache too small for an image: averaged as before, the budget held" {
+    var prng: std.Random.DefaultPrng = .init(0x4635);
+    const rnd = prng.random();
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var images: ImageCache = .init(testing.allocator, 256);
+    defer images.deinit();
+    var threads: Threads = .{ .count = 1 };
+    defer threads.deinit(testing.allocator);
+    const px = try noise(testing.allocator, rnd, 80, 80);
+    defer testing.allocator.free(px);
+    const cmds = [_]DrawList.Command{
+        .{ .image = .{ .rect = .{ .x = 1, .y = 1, .w = 20, .h = 20 }, .width = 80, .height = 80, .pixels = px } },
+        .{ .image = .{ .rect = .{ .x = 0, .y = 30, .w = 1e30, .h = 2 }, .width = 80, .height = 80, .pixels = px } },
+        .{ .image = .{ .rect = .{ .x = 22, .y = 1, .w = 5, .h = 5 }, .width = 80, .height = 80, .pixels = px } },
+    };
+    for (0..3) |_| try expectCachedSame(&cmds, 32, 32, .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 }, &glyphs, &images, &threads);
+    try testing.expect(images.bytes <= 256);
+    try testing.expectEqual(1, images.hits); // the small one only
 }
 
 test "on four threads, a frame is drawn as on one, pixel for pixel" {
@@ -2464,17 +2672,24 @@ test "out of memory drawing on threads is an error, nothing leaked" {
             _ = try cache.addFont(try Font.parse(try t.build(false)));
             var threads: Threads = .{ .count = 4, .io = testing.io };
             defer threads.deinit(gpa);
+            var images: ImageCache = .init(gpa, 1 << 20);
+            defer images.deinit();
+            var photo: [32 * 32]u32 = undefined;
+            for (&photo, 0..) |*p, i| p.* = 0xff000000 | @as(u32, @intCast(i * 997 % 0xffffff));
             var circle: path.Builder = .init(gpa);
             defer circle.deinit();
             try circle.ellipse(.{ .x = 64, .y = 64 }, 50, 60);
-            try renderThreaded(gpa, &.{
+            const cmds = [_]DrawList.Command{
                 .{ .push_clip = .{ .x = 0.5, .y = 0.5, .w = 120, .h = 120 } },
                 .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 128, .h = 128 }, .opacity = 200, .clip = .{ .segments = circle.segments.items, .paint = .{ .solid = white } } } },
                 .{ .rect = .{ .rect = .{ .x = 2.5, .y = 2.5, .w = 100, .h = 120 }, .color = white, .radius = .all(9) } },
                 .{ .glyph = .{ .font = 0, .glyph = 2, .size = 40, .x = 10, .y = 70, .color = white } },
                 .pop_group,
                 .pop_clip,
-            }, &b, .{ .x0 = 0, .y0 = 0, .x1 = 128, .y1 = 128 }, &r, &cache, &threads);
+                .{ .image = .{ .rect = .{ .x = 3.5, .y = 90, .w = 8, .h = 8 }, .width = 32, .height = 32, .pixels = &photo } },
+            };
+            // Seen, averaged into the cache, found there.
+            for (0..3) |_| try renderThreaded(gpa, &cmds, &b, .{ .x0 = 0, .y0 = 0, .x1 = 128, .y1 = 128 }, &r, &cache, &images, &threads);
         }
     };
     // Threads change where blocks land, so whether one grows in place:
@@ -2509,4 +2724,90 @@ test "square-cornered rects and borders at fractional edges: filled without a ca
         square.fillSquare(rc, if (hole) |in| if (in.w > 0 and in.h > 0) in else null else null, c);
         try testing.expectEqualSlices(u32, &want, &got);
     }
+}
+
+test "color glyphs draw in their own colors, never through the text contrast tables" {
+    const gpa = testing.allocator;
+    const data = try @import("../font/test_font.zig").colorFont(gpa);
+    defer gpa.free(data);
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(data));
+    const ink = Color.hex(0x202020);
+    const cmds = [_]DrawList.Command{
+        // COLR at 20 px: the square 2 × 2 px in red over the triangle (6
+        // × 8) in the text's color. CBDT at 8: 8 × 8 of see-through green.
+        .{ .glyph = .{ .font = id, .glyph = 5, .size = 20, .x = 4, .y = 20, .color = ink } },
+        .{ .glyph = .{ .font = id, .glyph = 3, .size = 8, .x = 20, .y = 20, .color = ink } },
+    };
+    var shown: [2][40 * 24]u32 = undefined;
+    for ([_]TextContrast{ .default, .off }, &shown) |contrast, *px| {
+        cache.clear();
+        cache.contrast = contrast;
+        @memset(px, 0xffffffff);
+        var b: Bitmap = .{ .pixels = px, .width = 40, .height = 24, .stride = 40 };
+        try render(gpa, &cmds, &b, &r, &cache);
+    }
+    try testing.expectEqualSlices(u32, &shown[0], &shown[1]);
+    const px = &shown[0];
+    try testing.expectEqual(0xffff0000, px[19 * 40 + 4]); // the square
+    try testing.expectEqual(Bitmap.pack(ink), px[19 * 40 + 8]); // the triangle beside it
+    var white_px = [_]u32{0xffffffff};
+    var expected: Bitmap = .{ .pixels = &white_px, .width = 1, .height = 1, .stride = 1 };
+    expected.blendPremultiplied(0, 0, Bitmap.pack(.{ .r = 0, .g = 255, .b = 0, .a = 128 }));
+    for (12..20) |y| for (20..28) |x| try testing.expectEqual(expected.pixels[0], px[y * 40 + x]);
+    try testing.expectEqual(0xffffffff, px[11 * 40 + 20]); // above it
+}
+
+test "color glyphs on four threads are drawn as on one" {
+    const gpa = testing.allocator;
+    const data = try @import("../font/test_font.zig").colorFont(gpa);
+    defer gpa.free(data);
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(data));
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(gpa);
+    var cmds: [200]DrawList.Command = undefined;
+    for (&cmds, 0..) |*c, i| c.* = .{ .glyph = .{
+        .font = id,
+        .glyph = if (i % 3 == 0) 3 else if (i % 3 == 1) 5 else 1,
+        .size = 10 + @as(f32, @floatFromInt(i % 7)) * 3,
+        .x = @as(f32, @floatFromInt(i % 20)) * 12.25,
+        .y = 20 + @as(f32, @floatFromInt(i / 20)) * 17,
+        .color = Color.hex(@intCast(0x102030 * (i % 5))),
+    } };
+    try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
+}
+
+test "golden: color glyphs beside text, on light and dark" {
+    const gpa = testing.allocator;
+    const data = try @import("../font/test_font.zig").colorFont(gpa);
+    defer gpa.free(data);
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const text_id = try cache.addFont(sans);
+    const color_id = try cache.addFont(try Font.parse(data));
+    const w = 96;
+    const h = 64;
+    var px: [w * h]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    for ([_]struct { u32, Color }{ .{ 0xfffafafa, Color.hex(0x1e1e2e) }, .{ 0xff1e1e2e, Color.hex(0xf0f0f0) } }, 0..) |scheme, row| {
+        const y: f32 = @floatFromInt(26 + 32 * row);
+        var half = b.view(0, @intCast(32 * row), w, @intCast(32 * (row + 1)));
+        half.clear(.{ .r = @truncate(scheme[0] >> 16), .g = @truncate(scheme[0] >> 8), .b = @truncate(scheme[0]) });
+        var list: DrawList = .{};
+        defer list.deinit(gpa);
+        _ = try @import("../text/measure.zig").draw(&list, gpa, &.{.{ .font = &sans, .id = text_id }}, "Hi", 4, y, 18, scheme[1]);
+        try list.add(gpa, .{ .glyph = .{ .font = color_id, .glyph = 5, .size = 50, .x = 30, .y = y, .color = scheme[1] } });
+        try list.add(gpa, .{ .glyph = .{ .font = color_id, .glyph = 3, .size = 18, .x = 52.3, .y = y, .color = scheme[1] } });
+        try list.add(gpa, .{ .glyph = .{ .font = color_id, .glyph = 3, .size = 9, .x = 75, .y = y, .color = scheme[1] } });
+        try render(gpa, list.commands.items, &b, &r, &cache);
+    }
+    try golden.expectMatches(b, "color_glyphs");
 }

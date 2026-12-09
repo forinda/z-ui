@@ -17,8 +17,18 @@
 //! what is beneath. `place` puts it on the side asked, flipped to the
 //! other when that has more room, slid and shrunk to stay in the window.
 //!
+//! Where the window has popups of its own (Wayland: xdg_popup,
+//! `Frame.popup_native`), it goes on a surface of its own: the system
+//! places it next to the anchor (flipped, slid or shrunk the same way,
+//! but against the screen, so it may pass the window's edge), it grabs
+//! the pointer and keyboard, and a press outside the app closes it
+//! (`Frame.popupPlace` says `done`). Its widgets, input and semantic
+//! nodes stay the window's, in the window's pixels. Elsewhere (the
+//! headless window, a compositor without them) it is a layer in the
+//! window, as above.
+//!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/ (Escape,
-//! dismissal)
+//! dismissal); https://wayland.app/protocols/xdg-shell#xdg_popup
 // ponytail: focus doesn't move into the popup or back to the anchor when
 // it closes; menus (#60) do that for their items.
 
@@ -27,9 +37,10 @@ const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const Role = @import("../core/semantics.zig").Role;
 const common = @import("common.zig");
+const platform_frame = @import("../platform/frame.zig");
 
 /// Which side of its anchor a popup goes.
-pub const Side = enum { below, above, right, left };
+pub const Side = platform_frame.Side;
 
 /// A `w` × `h` rect on `side` of `anchor`, `gap` away, aligned with the
 /// anchor's start (left, or top for `right`/`left`). When it doesn't fit
@@ -108,13 +119,21 @@ const State = struct {
 };
 
 /// While `open`, starts a popup `w` × `h` (pixels) next to `anchor`
-/// (`place`, in the window) and returns the rect inside its padding for
+/// (`place`, in the window; or where the system put it, on a surface
+/// of its own) and returns the rect inside its padding for
 /// its content; end it with `endPopup`. Null, drawing nothing, when it
 /// is closed or closes this frame (Escape, a press outside).
 pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, anchor: Rect, w: f32, h: f32, opts: Options) (error{OutOfMemory} || @import("../core/store.zig").Store.Error)!?Rect {
     if (!open.*) return null;
     const id = f.id(src, opts.key);
+    const key = @backingInt(id);
     const st = try f.state(State, id);
+    // On a surface of its own, the system closed it: a press outside
+    // the app while it had the grab, as a press outside it.
+    if (f.popupPlace(key)) |p| if (p.done) {
+        open.* = false;
+        return null;
+    };
     st.nested = st.nested_next;
     st.nested_len = st.nested_next_len;
     st.nested_next_len = 0;
@@ -133,7 +152,13 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     if (!open.*) return null;
 
     const screen: Rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height };
-    const rect = place(anchor, w, h, screen, opts.side, @round(f.theme.spacing.xs * f.scale));
+    const gap = @round(f.theme.spacing.xs * f.scale);
+    // On a surface of its own the system places it, past the window's
+    // edge if need be; until it has, where it would go in the window.
+    var rect = place(anchor, w, h, screen, opts.side, gap);
+    if (f.popupPlace(key)) |p| if (p.box) |b| {
+        rect = b;
+    };
     st.rect = rect;
     for (f.popups.items) |p| {
         const outer: *State = @ptrCast(@alignCast(p));
@@ -143,10 +168,12 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
         }
     }
     try f.popups.append(f.arena, st);
-    try f.pushLayer(.popup);
+    const blur = 12 * f.scale;
+    // A menu takes the pointer and keys while open (a grab); its shadow
+    // is drawn on its surface around it.
+    _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = opts.side, .gap = gap, .grab = true, .margin = @ceil(1.5 * blur + 1) });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
-    const blur = 12 * f.scale;
     // It fades in, shadow and all (`common.appear`); it takes input as
     // soon as it's there, seen or not.
     st.fading = try common.beginFade(f, common.grow(rect, 1.5 * blur + 1), try common.appear(f, .of(id, @src(), 0)));
@@ -227,6 +254,8 @@ const Scene = struct {
     under_clicked: bool = false,
     inner: ?Rect = null,
     f: Ui.Frame = undefined,
+    /// The window shows popups on surfaces of their own, placed here.
+    native: ?[]const platform_frame.Place = null,
 
     const anchor = r(10, 10, 40, 20);
     const under = r(10, 40, 100, 40); // beneath where the popup opens
@@ -234,6 +263,10 @@ const Scene = struct {
     fn frame(s: *Scene) !void {
         s.f = try s.t.frame(200, 100, 1);
         const f = &s.f;
+        if (s.native) |places| {
+            f.popup_native = true;
+            f.popup_places = places;
+        }
         s.inner = try beginPopup(f, @src(), &s.open, anchor, 80, 50, .{ .label = "Menu" });
         if (s.inner) |_| {
             try f.add(.{ .rect = .{ .rect = r(0, 0, 1, 1), .color = .hex(0x123456) } });
@@ -314,6 +347,43 @@ test "#413: under reduced motion a popup is there at once" {
     try s.frame();
     try testing.expectEqual(null, groupOpacity(&s.f));
     try testing.expect(!s.f.redraw);
+}
+
+test "#392: with popups of the window's own: one is asked for next to its anchor, grabbing, its shadow as its margin; drawn where the system put it, past the window's edge; closed when the system closes it" {
+    var s: Scene = .{ .open = true, .native = &.{} };
+    try s.t.init();
+    defer s.t.deinit();
+    s.t.ui.reduced_motion = true;
+    try s.frame();
+    try testing.expectEqual(1, s.f.popup_asks.items.len);
+    const ask = s.f.popup_asks.items[0];
+    try testing.expect(ask.key != 0 and ask.grab);
+    try testing.expectEqual(Scene.anchor, ask.anchor);
+    try testing.expectEqual(80, ask.width);
+    try testing.expectEqual(50, ask.height);
+    try testing.expectEqual(Side.below, ask.side);
+    try testing.expectEqual(@round(s.f.theme.spacing.xs), ask.gap);
+    const shadow = t_ui.firstIn(s.f.native_layers.items[0].list.commands.items, .shadow).?;
+    try testing.expect(ask.margin >= 1.5 * shadow.blur);
+    // Its layer is its own: the window draws only what is under it.
+    try testing.expectEqual(1, s.f.list.commands.items.len);
+    try testing.expectEqual(1, s.f.native_layers.items.len);
+    // Placed by the system, half past the window's bottom edge.
+    const box = r(150, 80, 80, 50);
+    s.native = &.{.{ .key = ask.key, .box = box }};
+    try s.frame();
+    const pad = @round(s.f.theme.spacing.sm);
+    try testing.expectEqual(r(150 + pad, 80 + pad, 80 - 2 * pad, 50 - 2 * pad), s.inner.?);
+    try testing.expectEqual(box, t_ui.firstIn(s.f.native_layers.items[0].list.commands.items, .rect).?.rect);
+    // A press in it there is its own.
+    try s.click(160, 95);
+    try testing.expect(s.open);
+    // The system closed it (a press outside the app): it closes.
+    s.native = &.{.{ .key = ask.key, .box = box, .done = true }};
+    try s.frame();
+    try testing.expect(!s.open);
+    try testing.expectEqual(null, s.inner);
+    try testing.expectEqual(0, s.f.popup_asks.items.len);
 }
 
 test "a popup that isn't open draws nothing" {

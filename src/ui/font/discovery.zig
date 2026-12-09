@@ -43,6 +43,10 @@ pub const Entry = struct {
     fixed_pitch: bool,
     /// Has outlines we can draw (TrueType glyf or CFF); see Font.hasOutlines.
     outlines: bool,
+    /// Has color glyphs we can draw (CBDT images, or COLR layers over
+    /// outlines; see Font.hasColor): an emoji font. Drawable without
+    /// outlines.
+    color: bool = false,
 };
 
 /// Every face found by `scan`. Strings live in the catalog's arena.
@@ -287,17 +291,17 @@ fn fresh(io: std.Io, stamps: *const Stamps) bool {
     return true;
 }
 
-/// The cache file, version 1, little-endian:
+/// The cache file, version 2, little-endian:
 ///
-///     "zuifont1"  magic and version
+///     "zuifont2"  magic and version
 ///     u32         CRC-32 of everything after it
 ///     u32 roots, u32 dirs; dirs × (str path, i64 mtime): roots first
 ///     u32 files; files × (str path, i64 mtime, u64 size)
 ///     u32 faces; faces × (u32 file, str family, str style, u32 face,
-///                         u8 flags: 1 fixed pitch, 2 outlines)
+///                         u8 flags: 1 fixed pitch, 2 outlines, 4 color)
 ///
 /// where `str` is a u16 length and that many bytes.
-const cache_magic = "zuifont1";
+const cache_magic = "zuifont2";
 
 /// Biggest cache file read: far past a system with every font there is
 /// (~100 bytes a face).
@@ -371,7 +375,7 @@ fn parseCache(gpa: std.mem.Allocator, bytes: []const u8, dirs: []const []const u
         const style = r.str() orelse return false;
         const face = r.int(u32) orelse return false;
         const flags = r.int(u8) orelse return false;
-        if (face >= Font.max_faces or flags > 3) return false;
+        if (face >= Font.max_faces or flags > 7) return false;
         try cat.entries.append(a, .{
             .family = family,
             .style = style,
@@ -379,6 +383,7 @@ fn parseCache(gpa: std.mem.Allocator, bytes: []const u8, dirs: []const []const u
             .face = face,
             .fixed_pitch = flags & 1 != 0,
             .outlines = flags & 2 != 0,
+            .color = flags & 4 != 0,
         });
     }
     return r.pos == body.len;
@@ -462,7 +467,7 @@ fn encodeCache(w: *std.Io.Writer, roots: usize, cat: *const Catalog, stamps: *co
         try writeStr(w, e.family);
         try writeStr(w, e.style);
         try w.writeInt(u32, e.face, .little);
-        try w.writeInt(u8, @as(u8, @intFromBool(e.fixed_pitch)) | @as(u8, @intFromBool(e.outlines)) << 1, .little);
+        try w.writeInt(u8, @as(u8, @intFromBool(e.fixed_pitch)) | @as(u8, @intFromBool(e.outlines)) << 1 | @as(u8, @intFromBool(e.color)) << 2, .little);
     }
 }
 
@@ -515,6 +520,7 @@ fn addFile(cat: *Catalog, gpa: std.mem.Allocator, io: std.Io, file: std.Io.File,
             .face = @intCast(i),
             .fixed_pitch = info.fixed_pitch,
             .outlines = info.outlines,
+            .color = info.color,
         });
     }
 }
@@ -523,6 +529,7 @@ const FaceInfo = struct {
     name: []u8,
     fixed_pitch: bool,
     outlines: bool,
+    color: bool,
 
     fn deinit(f: *FaceInfo, gpa: std.mem.Allocator) void {
         gpa.free(f.name);
@@ -548,6 +555,9 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
     var glyf = false;
     var loca = false;
     var cff = false; // CFF or CFF2; load checks it parses
+    var cbdt = false;
+    var cblc = false;
+    var colr = false;
     for (0..n) |i| {
         const rec = dir[16 * i ..][0..16];
         const where: [2]u32 = .{ std.mem.readInt(u32, rec[8..12], .big), std.mem.readInt(u32, rec[12..16], .big) };
@@ -556,6 +566,9 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
         if (std.mem.eql(u8, rec[0..4], "glyf")) glyf = true;
         if (std.mem.eql(u8, rec[0..4], "loca")) loca = true;
         if (std.mem.eql(u8, rec[0..4], "CFF ") or std.mem.eql(u8, rec[0..4], "CFF2")) cff = true;
+        if (std.mem.eql(u8, rec[0..4], "CBDT")) cbdt = true;
+        if (std.mem.eql(u8, rec[0..4], "CBLC")) cblc = true;
+        if (std.mem.eql(u8, rec[0..4], "COLR")) colr = true;
     }
     const name_rec = name orelse return null;
     const name_data = try gpa.alloc(u8, @min(name_rec[1], max_name_table));
@@ -568,13 +581,17 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
         if (p[1] >= 16 and (file.readPositionalAll(io, &pb, p[0]) catch 0) == 16)
             fixed_pitch = std.mem.readInt(u32, pb[12..16], .big) != 0;
     }
-    return .{ .name = name_data[0..got], .fixed_pitch = fixed_pitch, .outlines = (glyf and loca) or cff };
+    const outlines = (glyf and loca) or cff;
+    // COLR layers are outlines: without them it draws nothing.
+    return .{ .name = name_data[0..got], .fixed_pitch = fixed_pitch, .outlines = outlines, .color = (cbdt and cblc) or (colr and outlines) };
 }
 
 /// Appends the sources named by `setting` to `out`, in order, then
 /// `last` unless already there. Unknown family names and fonts we cannot
-/// draw are skipped. `catalog` null means discovery is off. Paths borrow
-/// from `setting` or the catalog.
+/// draw are skipped. `emoji` names the system's color emoji font, as in
+/// CSS (`findEmoji`): put it after the text fonts ("Inter, emoji") so
+/// emoji the text fonts lack come in color. `catalog` null means
+/// discovery is off. Paths borrow from `setting` or the catalog.
 pub fn resolve(gpa: std.mem.Allocator, catalog: ?*const Catalog, setting: []const u8, last: Source, out: *std.ArrayList(Source)) error{OutOfMemory}!void {
     var it = std.mem.splitScalar(u8, setting, ',');
     while (it.next()) |raw| {
@@ -585,7 +602,7 @@ pub fn resolve(gpa: std.mem.Allocator, catalog: ?*const Catalog, setting: []cons
         else if (isPath(entry))
             .{ .file = .{ .path = entry } }
         else if (catalog) |c|
-            (findFamily(c, entry) orelse continue)
+            ((if (std.ascii.eqlIgnoreCase(entry, "emoji")) findEmoji(c) else findFamily(c, entry)) orelse continue)
         else
             continue;
         try out.append(gpa, source);
@@ -626,7 +643,7 @@ pub const Loaded = struct {
 const max_font_file = 64 << 20;
 
 /// Loads each source. Files that are missing, malformed or have no
-/// outlines we can draw are skipped with a warning, so a bad entry in a
+/// outlines or color glyphs we can draw are skipped with a warning, so a bad entry in a
 /// setting falls through to the next. A path starting with `~/` is under
 /// `home`.
 ///
@@ -666,7 +683,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, sources: []const Source, home: ?
                 map.destroy(io);
                 continue;
             };
-            if (!font.hasOutlines()) {
+            if (!font.hasOutlines() and !font.hasColor()) {
                 log.warn("{s}: no drawable outlines", .{path});
                 map.destroy(io);
                 continue;
@@ -764,13 +781,28 @@ fn isPath(entry: []const u8) bool {
 fn findFamily(c: *const Catalog, family: []const u8) ?Source {
     var best: ?Entry = null;
     for (c.entries.items) |e| {
-        if (!e.outlines or !std.ascii.eqlIgnoreCase(e.family, family)) continue;
+        if (!(e.outlines or e.color) or !std.ascii.eqlIgnoreCase(e.family, family)) continue;
         if (best == null) best = e;
         for ([_][]const u8{ "Regular", "Book", "Normal", "Roman" }) |s| {
             if (std.ascii.eqlIgnoreCase(e.style, s)) return .{ .file = .{ .path = e.path, .face = e.face } };
         }
     }
     const e = best orelse return null;
+    return .{ .file = .{ .path = e.path, .face = e.face } };
+}
+
+/// The color font for emoji: the first color face whose family says
+/// "emoji" (Noto Color Emoji, Twemoji), else the first color face.
+// ponytail: catalog order, not a ranking; a setting naming the family
+// ("Noto Color Emoji") picks one when several are installed.
+fn findEmoji(c: *const Catalog) ?Source {
+    var first: ?Entry = null;
+    for (c.entries.items) |e| {
+        if (!e.color) continue;
+        if (std.ascii.findIgnoreCase(e.family, "emoji") != null) return .{ .file = .{ .path = e.path, .face = e.face } };
+        if (first == null) first = e;
+    }
+    const e = first orelse return null;
     return .{ .file = .{ .path = e.path, .face = e.face } };
 }
 
@@ -938,6 +970,75 @@ test "load reads each source, skips unreadable ones, expands ~" {
     try testing.expectEqualStrings("JetBrains Mono", names.family(fonts[2].tables.name.?, &nb).?);
 }
 
+/// Test helper: writes a font of color images only, family `family`, to
+/// `name` in `tmp`.
+fn writeColorFont(tmp: *testing.TmpDir, name: []const u8, family: []const u8) !void {
+    const png = [_]u8{ 0x89, 'P', 'N', 'G' };
+    const b = try test_font.bitmapTables(testing.allocator, 20, 3, &.{.{ .width = 20, .height = 18, .bearing_y = 16, .advance = 22, .png = &png }}, .offsets32, false);
+    defer testing.allocator.free(b.cblc);
+    defer testing.allocator.free(b.cbdt);
+    var t: test_font.TestFont = .{ .family = family, .no_outlines = true, .extra = &.{ .{ .tag = "CBLC", .data = b.cblc }, .{ .tag = "CBDT", .data = b.cbdt } } };
+    defer t.deinit();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = try t.build(true) });
+}
+
+test "a font of color images only is drawable: found by name or as `emoji`, cached, loaded" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "fonts");
+    try writeColorFont(&tmp, "fonts/Emoji.ttf", "Test Color Emoji");
+    var t: test_font.TestFont = .{};
+    defer t.deinit();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fonts/Test.ttf", .data = try t.build(false) });
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "fonts", &buf)};
+    var cat = try scan(testing.allocator, testing.io, dirs);
+    defer cat.deinit();
+    const emoji = for (cat.entries.items) |e| {
+        if (std.mem.eql(u8, e.family, "Test Color Emoji")) break e;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(emoji.color and !emoji.outlines);
+
+    var out: std.ArrayList(Source) = .empty;
+    defer out.deinit(testing.allocator);
+    try resolve(testing.allocator, &cat, "Test Color Emoji, sans, emoji", .bundled_mono, &out);
+    try testing.expectEqual(4, out.items.len);
+    try testing.expectEqualStrings(emoji.path, out.items[0].file.path);
+    try testing.expectEqual(Source.bundled_sans, out.items[1]);
+    try testing.expectEqualStrings(emoji.path, out.items[2].file.path);
+    try testing.expect(wantsCatalog("sans, emoji"));
+
+    var loaded = try load(testing.allocator, testing.io, out.items[0..1], null);
+    defer loaded.deinit();
+    try testing.expectEqual(1, loaded.fonts.items.len);
+    try testing.expect(loaded.fonts.items[0].hasColor());
+
+    // The color flag goes through the cache.
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+}
+
+test "`emoji` is the catalog's color font named for emoji, else its first color font, else nothing" {
+    var cat: Catalog = .{ .arena = .init(testing.allocator) };
+    defer cat.deinit();
+    const a = cat.arena.allocator();
+    var out: std.ArrayList(Source) = .empty;
+    defer out.deinit(testing.allocator);
+    try cat.entries.append(a, .{ .family = "Sans", .style = "Regular", .path = "/f/Sans.ttf", .face = 0, .fixed_pitch = false, .outlines = true });
+    try resolve(testing.allocator, &cat, "emoji", .bundled_sans, &out);
+    try testing.expectEqual(1, out.items.len); // none: just the fallback
+    try cat.entries.append(a, .{ .family = "Color Icons", .style = "Regular", .path = "/f/Icons.ttf", .face = 0, .fixed_pitch = false, .outlines = true, .color = true });
+    out.clearRetainingCapacity();
+    try resolve(testing.allocator, &cat, "emoji", .bundled_sans, &out);
+    try testing.expectEqualStrings("/f/Icons.ttf", out.items[0].file.path);
+    try cat.entries.append(a, .{ .family = "Noto Color Emoji", .style = "Regular", .path = "/f/Noto.ttf", .face = 0, .fixed_pitch = false, .outlines = false, .color = true });
+    out.clearRetainingCapacity();
+    try resolve(testing.allocator, &cat, "EMOJI", .bundled_sans, &out);
+    try testing.expectEqualStrings("/f/Noto.ttf", out.items[0].file.path);
+}
+
 test "scan sees CFF (.otf) fonts as drawable, so families find them" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -963,7 +1064,7 @@ fn describe(cat: *const Catalog, out: *std.ArrayList(u8)) !void {
         testing.allocator.free(lines);
     }
     for (cat.entries.items, lines) |e, *l| {
-        l.* = try std.fmt.allocPrint(testing.allocator, "{s}|{s}|{s}|{d}|{}|{}\n", .{ e.family, e.style, e.path, e.face, e.fixed_pitch, e.outlines });
+        l.* = try std.fmt.allocPrint(testing.allocator, "{s}|{s}|{s}|{d}|{}|{}|{}\n", .{ e.family, e.style, e.path, e.face, e.fixed_pitch, e.outlines, e.color });
         made += 1;
     }
     std.mem.sort([]u8, lines, {}, struct {
