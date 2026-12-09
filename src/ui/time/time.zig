@@ -37,6 +37,7 @@
 //! https://howardhinnant.github.io/date_algorithms.html
 
 const calendar = @import("calendar.zig");
+const month = @import("month.zig");
 
 /// A day of the week, Monday first.
 pub const Weekday = calendar.Weekday;
@@ -54,7 +55,20 @@ pub const PlainTime = calendar.PlainTime;
 pub const PlainDateTime = calendar.PlainDateTime;
 /// An amount of calendar time, its fields of one sign.
 pub const Duration = calendar.Duration;
+/// A month of a year: its weeks (`weeks`) and `cal`'s text (`{f}`).
+pub const Month = month.Month;
+/// Dates `start` to `end`, a step apart: made by `days`.
+pub const Days = month.Days;
+/// Dates from `start` to `end`, both included, each `start` and a whole
+/// number of steps.
+pub const days = month.days;
+/// The nth weekday of a month (n 1 to 5), or counted from its end (-1
+/// the last); null when it has none.
+pub const nthWeekday = month.nthWeekday;
+/// The day of an ISO 8601 week date.
+pub const fromWeek = month.fromWeek;
 
 test {
     _ = calendar;
+    _ = month;
 }
