@@ -19,7 +19,8 @@
 //! environment is untrusted: a name with `..`, a NUL or over 255 bytes
 //! is refused before any file is opened. Files are read whole and
 //! capped (`tzif.max_bytes`); only regular files, checked before they
-//! are opened (a device or FIFO never is) and again once open.
+//! are opened (a device or FIFO at the path isn't opened) and again on
+//! the open file, which is what is read.
 //!
 //! Spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap08.html
 //! (`TZ`), https://www.gnu.org/software/libc/manual/html_node/TZ-Variable.html,
@@ -122,7 +123,13 @@ fn fromName(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, opts: O
 /// The TZif file at `path`, named `name`; null when it can't be read
 /// or isn't TZif.
 fn fromFile(gpa: std.mem.Allocator, name: []const u8, path: [:0]const u8) error{OutOfMemory}!?Zone {
-    // A device or FIFO isn't opened at all ($TZ=/dev/watchdog).
+    // A device or FIFO isn't opened at all ($TZ=/dev/watchdog). The path
+    // is resolved again by `read`: one swapped for a device in between
+    // (by someone who can already write where it points) is opened
+    // non-blocking and never as our terminal, then refused by `read`'s
+    // check of the open file before a byte is read. Pinning the inode
+    // (O_PATH, then /proc/self/fd) would close even that, at the cost of
+    // needing /proc.
     if (!files.isRegular(path)) return null;
     // One byte past the cap: a file that long is refused by the parser.
     const bytes = try files.read(gpa, path, tzif.max_bytes + 1) orelse return null;
