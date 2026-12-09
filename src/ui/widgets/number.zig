@@ -5,8 +5,9 @@
 //! Number field: a text field holding a number. Typed digits set it,
 //! Up/Down and the wheel (whole notches, while focused: a page's scroll
 //! passes over it) step it onto the step's grid, and it stays within min and max.
-//! Text that isn't a number is kept, marked invalid, until it's fixed;
-//! the value keeps its last good number meanwhile. Off the keyboard
+//! Text that isn't a number is kept, marked invalid (a 2 px edge and
+//! the alert icon, room for which is kept at the field's end), until
+//! it's fixed; the value keeps its last good number meanwhile. Off the keyboard
 //! (blur, Enter) the text shows the value formatted.
 //!
 //! WAI-ARIA spinbutton pattern:
@@ -19,6 +20,11 @@ const common = @import("common.zig");
 const text_input = @import("text_input.zig");
 const Id = @import("../core/id.zig").Id;
 const Interaction = @import("../core/input.zig").Interaction;
+const icon = @import("icon.zig");
+const lucide = @import("../icons/lucide.zig");
+
+/// The invalid field's alert icon, logical pixels (a field's error's).
+const alert_size = 14;
 
 /// How a number field is built.
 pub const Options = struct {
@@ -96,7 +102,7 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // past it, so it never allocates.
     var text: std.ArrayList(u8) = .initBuffer(&st.buf);
     text.items.len = st.len;
-    const r = try text_input.textInput(f, field_src, rect, std.mem.Allocator.failing, &text, .{ .label = opts.label, .max_len = max_len, .disabled = opts.disabled, .scroll = !opts.disabled and i.focused });
+    const r = try text_input.textInput(f, field_src, rect, std.mem.Allocator.failing, &text, .{ .label = opts.label, .max_len = max_len, .disabled = opts.disabled, .scroll = !opts.disabled and i.focused, .trailing = alert_size + 4 });
     st.len = text.items.len;
     f.popId();
 
@@ -119,8 +125,13 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     n.range = .{ .min = opts.min, .max = opts.max, .value = value.*, .step = opts.step };
     f.endNode();
     if (invalid) {
-        const w = @max(1, @round(f.scale));
-        try f.add(.{ .border = .{ .rect = rect, .color = f.theme.colors.invalid, .width = w, .radius = .all(f.theme.radii.md * f.scale) } });
+        // Not by colour alone: a 2 px edge and the alert icon, as a
+        // field's error shows.
+        const c = f.theme.colors;
+        try f.add(.{ .border = .{ .rect = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
+        const sz = alert_size * f.scale;
+        const ic: Rect = .{ .x = rect.x + rect.w - sz - @round(f.theme.spacing.sm * f.scale), .y = @round(rect.y + (rect.h - sz) / 2), .w = sz, .h = sz };
+        try icon.icon(f, ic, lucide.circle_alert, .{ .size = alert_size, .weight = 1.5, .color = c.invalid });
     }
     return value.* != before and !(std.math.isNan(value.*) and std.math.isNan(before));
 }
@@ -465,4 +476,27 @@ test "tiny steps step; huge values don't overflow to infinity" {
     try x.frame();
     try testing.expectEqual(1e-18, x.value);
     try testing.expect(std.math.isFinite(onGrid(1e300 + 1e-308, .{ .step = 1e-308 })));
+}
+
+test "#431: invalid text shows a 2 px edge and the alert icon, not just a red line" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    try x.focus();
+    t_ui.typeText(&x.t.ui, "x");
+    try x.frame();
+    const c = x.f.theme.colors;
+    var edge = false;
+    var icon_red = false;
+    for (x.f.list.commands.items) |cmd| switch (cmd) {
+        .border => |b| if (std.meta.eql(b.color, c.invalid) and b.width >= 2) {
+            edge = true;
+        },
+        .path => |p| if (p.paint == .solid and std.meta.eql(p.paint.solid, c.invalid)) {
+            icon_red = true;
+        },
+        else => {},
+    };
+    try testing.expect(edge);
+    try testing.expect(icon_red);
 }
