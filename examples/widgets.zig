@@ -43,6 +43,8 @@ pub const App = struct {
     volume: f32 = 30,
     /// The color button: a color picked in a popup, with its opacity.
     ink: zui.Color = .hex(0x3584e4),
+    due: ?zui.widgets.Date = .{ .year = 2026, .month = 12, .day = 18 },
+    at: zui.widgets.Time = .{ .hour = 9, .minute = 30 },
     /// The Preview tab's Working button: a spinner and an indeterminate
     /// bar while it's on.
     working: bool = false,
@@ -306,7 +308,23 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     y += try g.end() + gap;
     var about = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "", "", .{});
     if (try about.actionRow(@src(), "About this example", .{ .icon = zui.icons.lucide.info, .end_icon = zui.icons.lucide.chevron_right })) app.about_open = true;
-    _ = try about.end();
+    y += try about.end() + gap;
+    // A labelled row: a date field (its calendar in a popup dialog) and
+    // a time field.
+    const L = zui.layout;
+    const h = w.controlHeight(f);
+    var dl: L.Layout = .init(f.arena);
+    const row = try dl.node(.none, .{ .width = .grow, .height = .fixed(h), .gap = @round(f.theme.spacing.sm * f.scale) });
+    const due_label = try dl.node(row, .{ .content = try w.labelContent(f, "Due", .{}), .height = .fixed(h) });
+    const due = try dl.node(row, .{ .width = .fixed(@round(150 * f.scale)), .height = .fixed(h) });
+    const at = try dl.node(row, .{ .width = .fixed(@round(110 * f.scale)), .height = .fixed(h) });
+    dl.solve(.{ .x = body.x, .y = y, .w = body.w, .h = h });
+    try w.label(f, dl.rect(due_label), "Due", .{});
+    // Today fixed, so the screenshots and benchmarks stay the same; an
+    // app passes its own (zui keeps no clock).
+    const today: w.Date = .{ .year = 2026, .month = 12, .day = 9 };
+    _ = try w.dateField(f, @src(), dl.rect(due), &app.due, .{ .label = "Due", .today = today, .min = today, .max = .{ .year = 2027, .month = 12, .day = 31 } });
+    _ = try w.timeField(f, @src(), dl.rect(at), &app.at, .{ .label = "Due time" });
     return if (app.advanced) "Advanced shown" else "Advanced hidden";
 }
 
@@ -1241,6 +1259,12 @@ test "widgets: the Settings tab is preference rows: a switch row, a combo row, a
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expect(app.about_open);
     try testing.expect(find(&ui, .dialog, "About widgets") != null);
+    // #431: a date field and a time field in a row under the groups.
+    const due = find(&ui, .text_input, "Due").?;
+    try testing.expectEqualStrings("2026-12-18", due.value);
+    const at = find(&ui, .group, "Due time").?;
+    try testing.expectEqual(due.bounds.y, at.bounds.y);
+    try testing.expect(due.bounds.y > find(&ui, .button, "About this example").?.bounds.y);
 }
 
 test "widgets: changing a setting shows an info bar asking to restart; Restart takes it away" {
