@@ -20,6 +20,12 @@
 //! time given call for, then returns. Runs are deterministic: the same
 //! input and steps give the same frames.
 //!
+//! The wall clock (`wall_ns`) moves with `clock`; `setWall` sets it as
+//! a user or NTP would (no awake time passes), and the wall-clock timer
+//! (`setWallTimer`, a Wayland window's timerfd) fires when the wall
+//! reaches its time, or says the clock changed when it is set while
+//! armed (`takeWallTimer`).
+//!
 //! Several windows: `openWindow` on one opens another of the same app
 //! (`Ui.openWindow`), as a Wayland window opens a second toplevel on its
 //! connection. They share the first one's clock; its `wait` waits for
@@ -34,6 +40,7 @@ const WindowFrame = @import("../frame.zig");
 const app_id = @import("../app_id.zig");
 const formats = @import("../formats.zig");
 const Bitmap = @import("../../render/Bitmap.zig");
+const WallWake = @import("../wall_timer.zig").Wake;
 
 const Window = @This();
 
@@ -103,6 +110,20 @@ paste_held: bool = false,
 fresh: bool = false,
 /// Milliseconds since `open`, and how far `wait` may take it.
 clock: i64 = 0,
+/// The wall clock (`Frame.now`) when `clock` is 0, in nanoseconds since
+/// 1970-01-01 UTC; it moves with `clock`. 0 by default: the first of
+/// January 1970, a day no test's calendar shows unless it asks.
+wall_ns: i96 = 0,
+/// The environment `Ui.run` reads the local zone from (`TZ`, `TZDIR`)
+/// when the app hasn't (`Ui.loadLocalZone`); null by default: frames in
+/// UTC, whatever the machine running the tests. Borrowed.
+zone_env: ?*const std.process.Environ.Map = null,
+/// The wall-clock timer (`setWallTimer`), in ns since 1970; null when
+/// disarmed.
+wall_timer: ?i96 = null,
+/// The wall clock was set while the timer was armed (`setWall`): the
+/// next `takeWallTimer` says so.
+wall_set: bool = false,
 until: i64 = 0,
 /// The time given ran out and `wait` closed the window: that close is
 /// the end of the run, not one an app asked to confirm can refuse
@@ -364,6 +385,50 @@ pub fn setAppId(w: *Window, id: []const u8) error{InvalidAppId}!void {
 pub fn activate(w: *Window, token: []const u8) Error!void {
     w.token_len = @min(token.len, w.token_buf.len);
     @memcpy(w.token_buf[0..w.token_len], token[0..w.token_len]);
+}
+
+/// The wall clock now, in ns since 1970: `wall_ns` moved by `clock`.
+/// Within `Instant`'s range, as `Ui.run` reads it.
+pub fn wallNow(w: *const Window) i96 {
+    const max_ns: i96 = 100_000_000 * @as(i96, std.time.ns_per_day);
+    return std.math.clamp(w.wall_ns +| @as(i96, w.clock) * std.time.ns_per_ms, -max_ns, max_ns);
+}
+
+/// Sets the wall clock to `ns` (since 1970) with no awake time passing,
+/// as NTP stepping it or the user setting the time would: an armed
+/// wall-clock timer says so (`takeWallTimer`), as a timerfd armed with
+/// `TFD_TIMER_CANCEL_ON_SET` does, and `wait` returns at once.
+pub fn setWall(w: *Window, ns: i96) void {
+    w.wall_ns = ns -| @as(i96, w.clock) * std.time.ns_per_ms;
+    if (w.wall_timer != null) w.wall_set = true;
+}
+
+/// Arms the wall-clock timer for `at` (ns since 1970), or disarms it
+/// (null), as a Wayland window's timerfd: `wait` wakes when the wall
+/// clock reaches it.
+pub fn setWallTimer(w: *Window, at: ?i96) void {
+    w.wall_timer = at;
+    // Disarmed: a clock set no longer heard, as a timerfd set to zero.
+    if (at == null) w.wall_set = false;
+}
+
+/// What the wall-clock timer says: the clock set while it was armed,
+/// its time come, or nothing yet; disarmed by the first two.
+pub fn takeWallTimer(w: *Window) WallWake {
+    const at = w.wall_timer orelse return .none;
+    if (w.wall_set) {
+        w.wall_set = false;
+        w.wall_timer = null;
+        return .clock_changed;
+    }
+    if (w.wallNow() < at) return .none;
+    w.wall_timer = null;
+    return .due;
+}
+
+/// The environment the local zone is read from (`Ui.run`): `zone_env`.
+pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
+    return w.zone_env;
 }
 
 /// The token last given to `activate`, if any.
@@ -635,7 +700,7 @@ fn askFrame(w: *Window) void {
 // the app sleeps).
 pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     const w = self.root(); // its clock, and every window's callbacks
-    if (w.events.len > 0) return true;
+    if (w.events.len > 0 or w.wall_set) return true;
     for (w.others.items) |o| if (o.events.len > 0) return true;
     const limit = if (timeout_ms) |t| @min(w.until, w.clock +| @max(0, t)) else w.until;
     var due: ?i64 = w.frame_due;
@@ -644,6 +709,12 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     };
     if (w.held != null and w.repeat_rate > 0) {
         due = if (due) |d| @min(d, w.next_repeat) else w.next_repeat;
+    }
+    // The wall-clock timer: when the wall reaches it, to the next ms.
+    if (w.wall_timer) |at| {
+        const left = @max(0, at -| w.wallNow());
+        const ms: i64 = @intCast(@min(@divFloor(left, std.time.ns_per_ms) + @intFromBool(@mod(left, std.time.ns_per_ms) != 0), std.math.maxInt(i64) / 2));
+        due = if (due) |d| @min(d, w.clock +| ms) else w.clock +| ms;
     }
     // ponytail: key repeat (`pressKey`) on the first window only; inject
     // repeats into the others.
@@ -1014,4 +1085,28 @@ test "the clipboard keeps every format of a copy and gives the best a paste asks
     // A bad copy leaves the clipboard as it was.
     try testing.expectError(error.InvalidFormat, w.setClipboardData(&.{}));
     try testing.expectEqualStrings("x", w.clipboard().?);
+}
+
+test "#594: the wall set while the timer is armed says so once; disarmed first, nothing, and wait moves on" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    _ = w.nextEvent(); // the first resize
+    w.advance(1000);
+    w.setWallTimer(10 * std.time.ns_per_s);
+    w.setWall(5 * std.time.ns_per_s);
+    try testing.expect(try w.wait(0));
+    try testing.expectEqual(.clock_changed, w.takeWallTimer());
+    try testing.expectEqual(.none, w.takeWallTimer());
+    // Set while armed, then disarmed before it's read: nothing pending.
+    w.setWallTimer(10 * std.time.ns_per_s);
+    w.setWall(6 * std.time.ns_per_s);
+    w.setWallTimer(null);
+    try testing.expect(!try w.wait(0));
+    try testing.expectEqual(.none, w.takeWallTimer());
+    // Armed for 50 ms on: wait jumps the clock there.
+    w.setWallTimer(w.wallNow() + 50 * std.time.ns_per_ms);
+    const before = w.clock;
+    try testing.expect(try w.wait(null));
+    try testing.expectEqual(before + 50, w.clock);
+    try testing.expectEqual(.due, w.takeWallTimer());
 }

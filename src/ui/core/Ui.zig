@@ -40,12 +40,18 @@ const icons = @import("../icons/icons.zig");
 const bidi = @import("../text/bidi.zig");
 const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
+const time = @import("../time/time.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
 /// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
 /// and NSAccessibility: #331, #332), and Linux's isn't compiled.
 const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
     pub const retry_ms = 10;
+};
+/// timedate1 on the system bus, on Linux (platform/dbus/Timedate.zig).
+/// Elsewhere a stand-in: the zone isn't followed there (#584, #585).
+const Timedate = if (builtin.os.tag == .linux) @import("../platform/dbus/Timedate.zig") else struct {
+    pub fn deinit(_: *@This()) void {}
 };
 /// The desktop portals' connection on Linux (platform/portal/Desktop.zig).
 /// Elsewhere a stand-in: no portals there.
@@ -267,6 +273,36 @@ stats_hook: ?stats_.Hook = null,
 faces: []const Face = &.{},
 /// The time frames are built at (`Frame.time_ms`), in ms; `run` sets it.
 clock_ms: i64 = 0,
+/// The wall clock frames are built at (`Frame.now`): a headless
+/// window's (`wall_ns` moved by its clock), else the system's real-time
+/// clock; `run` sets it.
+wall: time.Instant = .{ .ns = 0 },
+/// The frame being built hears `Frame.zone_changed` (its window's
+/// `Loop.zone_changed`, set by `run`).
+zone_news: bool = false,
+/// The system's time zone (`Frame.zone`): read by `run` from its
+/// window's environment (`openFromEnv`'s `TZ`, `TZDIR`) unless the app
+/// read it first (`loadLocalZone`); null is UTC. Owned; freed by
+/// `deinit`.
+local_zone: ?time.local.Local = null,
+/// Where the system's zone files are (`/etc/localtime`, the tz
+/// database); tests point them at a tree of their own.
+zone_options: time.local.Options = .{},
+/// The local zone comes from `/etc/localtime` (`TZ` unset when it was
+/// read): `run` follows its changes, through timedate1 on the system bus
+/// (`timedate`) or, without it, by checking the file every
+/// `zone_recheck_ms` (with the bus too: a link moved by hand, a bus
+/// without timedated).
+zone_follows: bool = false,
+/// timedate1 on the system bus: `run` connects once, on a system
+/// window, when the zone is followed; null without a bus (logged at
+/// info). Polled by `run`.
+timedate: ?Timedate = null,
+timedate_tried: bool = false,
+/// `/etc/localtime`'s link and file as last read (`time.local.stamp`),
+/// and when it was last checked on the frame clock.
+zone_stamp: u64 = 0,
+zone_checked_ms: ?i64 = null,
 /// Who draws the window's title bar when the system doesn't (GNOME):
 /// zui or the app (`TitleBar`).
 title_bar: TitleBar = .auto,
@@ -512,6 +548,12 @@ const Loop = struct {
     window_frame: WindowFrame = .{},
     /// When a frame asked to be built next (`Frame.redraw_in`).
     deadline: ?i64 = null,
+    /// When on the wall clock a frame asked to be built (`Frame.redrawAt`),
+    /// in ns since 1970.
+    wall_deadline: ?i96 = null,
+    /// The zone or the wall clock changed since its last frame shown
+    /// (`Frame.zone_changed`).
+    zone_changed: bool = false,
     /// The window's `popup_changes` last heard: a popup placed or closed
     /// by the system needs a frame.
     popup_changes: u32 = 0,
@@ -600,9 +642,20 @@ pub const Frame = struct {
     /// Set by the app to get a frame this many milliseconds from now
     /// (a tooltip's delay, a caret's blink); the soonest asked wins.
     redraw_in: ?u32 = null,
+    /// Set by `redrawAt`: a frame at this wall-clock time.
+    redraw_at: ?time.Instant = null,
+    /// The local zone was read again (the system's changed) or the wall
+    /// clock was set (NTP, the user) while a frame waited on `redrawAt`,
+    /// since this window's last frame: what was worked out from `now` or
+    /// `zone` may be stale.
+    zone_changed: bool = false,
     /// When the frame is built, in milliseconds from an arbitrary start
     /// (`Ui.clock_ms`): a headless window's clock, else the system's.
     time_ms: i64 = 0,
+    /// The wall clock when the frame is built (`Ui.wall`); `now` reads it.
+    wall: time.Instant = .{ .ns = 0 },
+    /// The local time zone (`Ui.local_zone`, else UTC); `zone` reads it.
+    local_zone: *const time.Zone = &time.Zone.utc,
     /// The colors, spacings, radii and text sizes to draw with
     /// (`Ui.theme`, or its `highContrast` when `Ui.high_contrast` or
     /// the desktop asks).
@@ -1458,6 +1511,52 @@ pub const Frame = struct {
         return f.store.?.get(T, widget);
     }
 
+    /// The wall clock when the frame is built: the system's real-time
+    /// clock in `Ui.run`, a headless window's `wall_ns` moved by its
+    /// clock.
+    pub fn now(f: *const Frame) time.Instant {
+        return f.wall;
+    }
+
+    /// The local time zone (`Ui.local_zone`: read by `run` or
+    /// `Ui.loadLocalZone`); UTC when not loaded.
+    /// Borrows the `Ui`.
+    pub fn zone(f: *const Frame) *const time.Zone {
+        return f.local_zone;
+    }
+
+    /// Asks a frame at `at` on the wall clock (midnight, when a
+    /// relative time next changes): unlike `redraw_in`, it comes at
+    /// that time however long the machine slept, and at once when the
+    /// clock is set while it waits (`zone_changed`), with no wakeups in
+    /// between. The soonest asked wins; a time not after now is a frame
+    /// at once, as `redraw` (ask it every frame and every frame is
+    /// built); one past the range is the range's end.
+    pub fn redrawAt(f: *Frame, at: time.Instant) void {
+        const t = std.math.clamp(at.ns, time.Instant.min.ns, time.Instant.max.ns);
+        // Through a local: the result must not alias what it reads.
+        const soonest: i96 = if (f.redraw_at) |a| @min(a.ns, t) else t;
+        f.redraw_at = .{ .ns = soonest };
+    }
+
+    /// Today's date on the wall: `now` in `zone`.
+    pub fn today(f: *const Frame) time.PlainDate {
+        const here: time.ZonedDateTime = .{ .instant = f.wall, .zone = f.local_zone };
+        return here.local().date;
+    }
+
+    /// When the day after `today` starts in `zone`: its first instant,
+    /// 00:00 or, where clocks skip midnight, the end of the gap
+    /// (Temporal's `startOfDay`). What a label that names the day
+    /// ("Today") asks a frame for (`redrawAt`). `Instant.max` past the
+    /// range.
+    pub fn nextLocalMidnight(f: *const Frame) time.Instant {
+        const tomorrow = f.today().add(.{ .days = 1 }, .constrain) catch return .max;
+        const noon = f.local_zone.instantOf(.{ .date = tomorrow, .time = .{ .hour = 12 } }, .compatible) catch return .max;
+        const day: time.ZonedDateTime = .{ .instant = noon, .zone = f.local_zone };
+        return (day.startOfDay() catch return .max).instant;
+    }
+
     /// Whether motion is cut out this frame: the app's choice
     /// (`Ui.reduced_motion`) when it made one, else the desktop's
     /// (`System.reduceMotion`: reduced motion, or animations off).
@@ -1697,6 +1796,65 @@ fn syncTray(ui: *Ui, d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
     });
 }
 
+/// Reads the system's time zone (`time.loadLocal`: `TZ` and `TZDIR` in
+/// `env`, else `/etc/localtime`) for `Frame.zone`, `Frame.today` and
+/// the date picker's "Today"; called again, reads it again. `run` reads
+/// it once from its window's environment (`Window.openFromEnv`) when
+/// the app hasn't: call this to read another environment, or again
+/// after a change. Where it can't be read (logged at info; Windows and
+/// macOS until #584 and #585), frames are in UTC. Reads one small
+/// file, at once. With `TZ` unset in `env` the zone is
+/// `/etc/localtime`'s, and `run` follows it (`zone_follows`): read again
+/// when timedate1 on the system bus says it changed, else when the file
+/// changed, checked every `zone_recheck_ms`; frames hear it
+/// (`Frame.zone_changed`).
+pub fn loadLocalZone(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfMemory}!void {
+    // Stamped first: a change while it's read shows at the next check.
+    const stamp = time.local.stamp(ui.zone_options.localtime);
+    const found = try time.loadLocal(ui.gpa, env, ui.zone_options);
+    if (ui.local_zone) |*l| l.deinit(ui.gpa);
+    ui.local_zone = found;
+    ui.zone_follows = builtin.os.tag == .linux and env.get("TZ") == null;
+    ui.zone_stamp = stamp;
+}
+
+/// The local zone followed (`zone_follows`): timedate1 said it changed,
+/// or `/etc/localtime` changed since it was last checked, every
+/// `zone_recheck_ms` (a bus without timedated, a link moved by hand):
+/// read it again. True when it was. timedate1 is read whether followed
+/// or not, so its fd never stays readable.
+fn followZone(ui: *Ui) error{OutOfMemory}!bool {
+    if (builtin.os.tag != .linux) return false;
+    const said = if (ui.timedate) |*t| try t.poll() else false;
+    if (!ui.zone_follows) return false;
+    if (said) {
+        ui.zone_checked_ms = ui.clock_ms;
+        try ui.reloadZone();
+        return true;
+    }
+    const last = ui.zone_checked_ms orelse {
+        ui.zone_checked_ms = ui.clock_ms;
+        return false;
+    };
+    if (ui.clock_ms -| last < zone_recheck_ms) return false;
+    ui.zone_checked_ms = ui.clock_ms;
+    if (time.local.stamp(ui.zone_options.localtime) == ui.zone_stamp) return false;
+    try ui.reloadZone();
+    return true;
+}
+
+/// Reads the followed zone again: `/etc/localtime` (`TZ` was unset).
+fn reloadZone(ui: *Ui) error{OutOfMemory}!void {
+    var none: std.process.Environ.Map = .init(ui.gpa);
+    defer none.deinit();
+    try ui.loadLocalZone(&none);
+    log.info("the time zone changed: {s}", .{ui.local_zone.?.zone.id()});
+}
+
+/// How often, on the frame clock, `run` checks `/etc/localtime` for a
+/// change when there's no timedate1 to say so: 5 minutes.
+pub const zone_recheck_ms = 5 * 60 * 1000;
+
 /// Connects to the desktop's portals over the session bus named in
 /// `env`, reads its settings into `system` and follows them from then
 /// on (`run` polls; `theme` follows unless `follow_system` is off), and
@@ -1813,6 +1971,8 @@ pub fn post(ui: *Ui, p: Sources.Post) error{QueueFull}!void {
 
 /// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
+    if (ui.local_zone) |*l| l.deinit(ui.gpa);
+    if (ui.timedate) |*t| t.deinit();
     ui.windows.deinit();
     if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
@@ -1885,11 +2045,28 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
         ui.render_threads.io = null;
     };
+    // The system's zone, once, from the window's environment, unless
+    // the app read it (`loadLocalZone`).
+    if (ui.local_zone == null and @hasDecl(W, "zoneEnv")) if (window.zoneEnv()) |env| try ui.loadLocalZone(env);
+    // Followed (from /etc/localtime) on a system window: timedate1 on the
+    // system bus says when it changes. Once; a headless window's tests
+    // bring their own bus.
+    if (builtin.os.tag == .linux and ui.zone_follows and ui.timedate == null and !ui.timedate_tried and
+        @hasDecl(W, "zoneEnv") and !@hasField(W, "wall_ns"))
+    {
+        ui.timedate_tried = true;
+        if (window.zoneEnv()) |env| ui.timedate = try Timedate.open(ui.gpa, env);
+    }
     // Other windows left open by an earlier run were of this type.
     for (ui.windows.open.items) |x| std.debug.assert(x.kind == kindOf(W));
     ui.windows.close_main = false;
     while (true) {
         ui.clock_ms = clockMs(io, window);
+        ui.wall = wallOf(io, window);
+        // The wall-clock timer (`Frame.redrawAt`): its time came (`turn`
+        // sees the deadline passed), or the clock was set: every window
+        // is built again and hears it, asking its times anew.
+        if (@hasDecl(W, "takeWallTimer")) if (window.takeWallTimer() == .clock_changed) ui.timeChanged(&main);
         if (ui.windows.close_main) return;
         try ui.openQueued(window);
         if (ui.waker.take()) ui.markAll(&main); // another thread asked for a frame
@@ -1925,6 +2102,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0) main.touch();
         };
+        // The system's zone changed: every window is built in it, and
+        // hears so.
+        if (try ui.followZone()) ui.timeChanged(&main);
         // Screen readers ask about the frame shown, whose tree this is.
         a11y_busy = false; // the app may have taken the bridge away
         if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
@@ -1998,6 +2178,14 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             };
             if (ui.windows.queued.items.len > 0 or (redo_main and window.canDraw())) timeout = 0;
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            // The soonest frame a window asked for on the wall clock.
+            if (@hasDecl(W, "setWallTimer")) {
+                var at = main.wall_deadline;
+                for (ui.windows.open.items) |x| if (x.loop.wall_deadline) |d| {
+                    at = @min(at orelse d, d);
+                };
+                window.setWallTimer(at);
+            }
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
@@ -2009,12 +2197,23 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (d.wantsWrite()) {
                 timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             };
+            if (builtin.os.tag == .linux and ui.zone_follows) {
+                if (ui.timedate) |*t| if (t.wantsWrite()) {
+                    timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+                };
+                // The next check of /etc/localtime.
+                if (ui.zone_checked_ms) |last| {
+                    const left: i32 = @intCast(std.math.clamp(last +| zone_recheck_ms -| now, 0, std.math.maxInt(i32)));
+                    timeout = @min(timeout orelse left, left);
+                }
+            }
             // A debug request, a screen reader's call or the desktop's
             // settings wake the loop.
             if (@hasField(W, "watch_fds")) {
                 window.watch_fds[0] = if (ui.debug) |d| d.epoll else -1;
                 window.watch_fds[1] = if (ui.accessibility) |a| a.fd() else -1;
                 window.watch_fds[2] = if (ui.desktop) |*d| d.fd() else -1;
+                window.watch_fds[3] = if (builtin.os.tag == .linux) if (ui.timedate) |*t| t.fd() else -1 else -1;
             }
             // So does one of the app's fds (those not ready and unheard).
             if (builtin.os.tag == .linux) if (@hasField(W, "app_fds")) {
@@ -2135,6 +2334,20 @@ fn showPopups(ui: *Ui, window: anytype, f: *const Frame) !void {
     try window.syncPopups(f.popup_asks.items);
 }
 
+/// The zone or the wall clock changed: every window is built again and
+/// hears it (`Frame.zone_changed`); the wall-clock times they asked for
+/// are asked again by those frames.
+fn timeChanged(ui: *Ui, main: *Loop) void {
+    main.touch();
+    main.zone_changed = true;
+    main.wall_deadline = null;
+    for (ui.windows.open.items) |x| {
+        x.loop.touch();
+        x.loop.zone_changed = true;
+        x.loop.wall_deadline = null;
+    }
+}
+
 /// Every window needs a new frame (a wake, a theme change).
 fn markAll(ui: *Ui, main: *Loop) void {
     main.dirty = true;
@@ -2157,6 +2370,10 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     loop.acted = false;
     if (loop.deadline) |d| if (ui.clock_ms >= d) {
         loop.deadline = null;
+        loop.dirty = true;
+    };
+    if (loop.wall_deadline) |d| if (ui.wall.ns >= d) {
+        loop.wall_deadline = null;
         loop.dirty = true;
     };
     // Every event gets a frame for now (resize included); widgets
@@ -2206,6 +2423,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // is off (~100 ns); gate on the log level if that ever shows.
         const px = try window.frame();
         const t0: std.Io.Timestamp = .now(io, .awake);
+        ui.zone_news = loop.zone_changed;
+        defer ui.zone_news = false;
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
         if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or
@@ -2288,6 +2507,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         });
         loop.dirty = f.redraw or ui.pending.len > 0; // events held back: another frame
         if (f.redraw_in) |later| loop.deadline = @min(loop.deadline orelse std.math.maxInt(i64), ui.clock_ms +| later);
+        if (f.redraw_at) |at| loop.wall_deadline = @min(loop.wall_deadline orelse std.math.maxInt(i96), at.ns);
+        loop.zone_changed = false;
     } else if (loop.dirty and is_main) if (ui.debug) |d| if ((d.wantsFrame() and !loop.built_hidden) or d.starved(window, ui.pending.len)) {
         // Compositors send no frame callbacks to hidden windows
         // (minimized, another workspace): a screenshot or wait_idle,
@@ -2508,6 +2729,14 @@ fn clockMs(io: std.Io, window: anytype) i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds(), std.time.ns_per_ms));
 }
 
+/// The wall clock for `window`: a headless window's `wall_ns` moved by
+/// its clock, else the system's real-time clock.
+fn wallOf(io: std.Io, window: anytype) time.Instant {
+    if (!@hasField(@TypeOf(window.*), "wall_ns")) return .now(io);
+    const at = @as(i128, window.wall_ns) +| @as(i128, window.clock) * std.time.ns_per_ms;
+    return .{ .ns = @intCast(std.math.clamp(at, time.Instant.min.ns, time.Instant.max.ns)) };
+}
+
 /// The window's frame as `Frame.window` gives it; a window that doesn't
 /// say is decorated by the system.
 fn windowFrameOf(window: anytype) WindowFrame {
@@ -2676,6 +2905,9 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .scale = scale,
         .content = .{ .x = 0, .y = 0, .w = width, .h = height },
         .time_ms = ui.clock_ms,
+        .wall = ui.wall,
+        .zone_changed = ui.zone_news,
+        .local_zone = if (ui.local_zone) |*l| &l.zone else &time.Zone.utc,
         .events = events,
         .opened = opened,
         .chosen = chosen,
@@ -5908,4 +6140,479 @@ fn openQueuedOutOfMemory(gpa: std.mem.Allocator) !void {
 
 test "#230: opening the windows asked for, out of memory anywhere, leaves nothing behind" {
     try testing.checkAllAllocationFailures(testing.allocator, openQueuedOutOfMemory, .{});
+}
+
+/// A `Local` of a fixture zone: `Europe_Paris` from the tz tests.
+fn testParis() !time.local.Local {
+    return .{ .zone = try time.Zone.parseTzif(testing.allocator, "Europe/Paris", @embedFile("../time/testdata/zoneinfo/Europe_Paris")) };
+}
+
+/// Nanoseconds since 1970 of `date` at `hour`:`minute` UTC.
+fn testUtcNs(date: time.PlainDate, hour: i64, minute: i64) i96 {
+    return (@as(i96, date.epochDays()) * 86_400 + hour * 3600 + minute * 60) * std.time.ns_per_s;
+}
+
+test "#572: Frame.today follows the headless window's wall clock in the local zone, UTC until one is loaded" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    // 9 December 2026, 22:30 UTC: 23:30 in Paris.
+    w.wall_ns = testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 22, 30);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.local_zone = try testParis();
+    const App = struct {
+        days: [8]time.PlainDate = undefined,
+        n: usize = 0,
+        zone_id: []const u8 = "",
+        fn build(app: *@This(), f: *Frame) !void {
+            if (app.n < app.days.len) {
+                app.days[app.n] = f.today();
+                app.n += 1;
+            }
+            app.zone_id = f.zone().id();
+            // A frame every 20 minutes.
+            f.redraw_in = 20 * 60 * 1000;
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    w.advance(45 * 60 * 1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("Europe/Paris", app.zone_id);
+    try testing.expect(app.n >= 3);
+    try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 12, .day = 9 }, app.days[0]);
+    try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 12, .day = 10 }, app.days[app.n - 1]);
+
+    // No zone: UTC, still the 9th at 23:15 UTC.
+    var ui2 = Ui.init(testing.allocator);
+    defer ui2.deinit();
+    var w2: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w2.close();
+    w2.wall_ns = w.wall_ns;
+    var app2: App = .{};
+    w2.advance(45 * 60 * 1000);
+    try ui2.run(std.testing.io, &w2, &app2, App.build);
+    try testing.expectEqualStrings("UTC", app2.zone_id);
+    try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 12, .day = 9 }, app2.days[app2.n - 1]);
+}
+
+test "#572: Frame.nextLocalMidnight: the next day's first instant, after the gap where midnight is skipped" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.local_zone = try testParis();
+    // 28 March 2026 in Paris (clocks go forward on the 29th at 02:00):
+    // midnight is 23:00 UTC, an hour ahead.
+    ui.wall = .{ .ns = testUtcNs(.{ .year = 2026, .month = 3, .day = 28 }, 12, 0) };
+    var f = try ui.begin(4, 4, 1);
+    try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 3, .day = 28 }, f.today());
+    try testing.expectEqual(testUtcNs(.{ .year = 2026, .month = 3, .day = 28 }, 23, 0), f.nextLocalMidnight().ns);
+    try f.end();
+    // A zone whose clocks skip midnight (DST from 00:00, as Brazil's
+    // did): the 4th of October 2026 starts at 01:00 local, 03:00 UTC.
+    ui.local_zone.?.deinit(testing.allocator);
+    ui.local_zone = .{ .zone = try time.Zone.parsePosix("<-03>3<-02>,M10.1.0/0,M2.3.0/0") };
+    ui.wall = .{ .ns = testUtcNs(.{ .year = 2026, .month = 10, .day = 3 }, 15, 0) };
+    f = try ui.begin(4, 4, 1);
+    try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 10, .day = 3 }, f.today());
+    try testing.expectEqual(testUtcNs(.{ .year = 2026, .month = 10, .day = 4 }, 3, 0), f.nextLocalMidnight().ns);
+    try f.end();
+    // Clocks go forward at 23:30 on Sunday 4 October 2026, to 00:30 on
+    // the 5th: the 5th starts at 00:30 local (02:30 UTC), Temporal's
+    // start of day, not 00:00 moved forward by the gap (01:00).
+    ui.local_zone.?.deinit(testing.allocator);
+    ui.local_zone = .{ .zone = try time.Zone.parsePosix("<-03>3<-02>,M10.1.0/23:30,M2.3.0/0") };
+    ui.wall = .{ .ns = testUtcNs(.{ .year = 2026, .month = 10, .day = 4 }, 15, 0) };
+    f = try ui.begin(4, 4, 1);
+    try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 10, .day = 4 }, f.today());
+    try testing.expectEqual(testUtcNs(.{ .year = 2026, .month = 10, .day = 5 }, 2, 30), f.nextLocalMidnight().ns);
+    try f.end();
+    // At the end of the range: the last instant.
+    ui.wall = time.Instant.max;
+    f = try ui.begin(4, 4, 1);
+    try testing.expectEqual(time.Instant.max, f.nextLocalMidnight());
+    try f.end();
+}
+
+test "#572: run reads the local zone from the window's environment when the app hasn't" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    // The tz tests' fixtures as the zoneinfo tree.
+    try env.put("TZDIR", "src/ui/time/testdata/zoneinfo");
+    try env.put("TZ", "Europe_Paris");
+    w.zone_env = &env;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        zone_id: []const u8 = "",
+        fn build(app: *@This(), f: *Frame) !void {
+            app.zone_id = f.zone().id();
+        }
+    };
+    var app: App = .{};
+    w.advance(10);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("Europe_Paris", app.zone_id);
+    // Read once: the app's own (`loadLocalZone`) is kept.
+    try env.put("TZ", "EST5EDT,M3.2.0,M11.1.0");
+    try ui.loadLocalZone(&env);
+    try env.put("TZ", "UTC0");
+    w.advance(10);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("EST5EDT,M3.2.0,M11.1.0", app.zone_id);
+}
+
+test "#572: loadLocalZone reads TZ for the frames' zone, again when called again" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("TZ", "EST5EDT,M3.2.0,M11.1.0");
+    try ui.loadLocalZone(&env);
+    // The environment's text may go: the zone keeps its own.
+    try env.put("TZ", "<+0530>-5:30");
+    var f = try ui.begin(4, 4, 1);
+    try testing.expectEqualStrings("EST5EDT,M3.2.0,M11.1.0", f.zone().id());
+    try f.end();
+    try ui.loadLocalZone(&env);
+    f = try ui.begin(4, 4, 1);
+    try testing.expectEqualStrings("<+0530>-5:30", f.zone().id());
+    try testing.expectEqual(19800, f.zone().offsetAt(.{ .ns = 0 }));
+    try f.end();
+}
+
+test "#594: Frame.redrawAt: a frame when the wall clock reaches the time, by the frame clock or the wall set past it" {
+    const Headless = @import("../platform/headless/Window.zig");
+    const App = struct {
+        w: *Headless,
+        days: [8]time.PlainDate = undefined,
+        clocks: [8]i64 = undefined,
+        n: usize = 0,
+        /// Where the wall is set in the first frame; null: left alone.
+        set_to: ?i96 = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (app.n < app.days.len) {
+                app.days[app.n] = f.today();
+                app.clocks[app.n] = f.time_ms;
+                app.n += 1;
+            }
+            // Only the next midnight: no frame clock asked.
+            f.redrawAt(f.nextLocalMidnight());
+            if (app.n == 1) if (app.set_to) |at| app.w.setWall(at);
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    // 23:59 UTC: a frame at midnight, a minute of frame clock on.
+    {
+        var w: Headless = try .open(testing.allocator, 4, 4, 1);
+        defer w.close();
+        w.wall_ns = testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 23, 59);
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var app: App = .{ .w = &w };
+        w.advance(10 * 60 * 1000);
+        try ui.run(std.testing.io, &w, &app, App.build);
+        try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 12, .day = 9 }, app.days[0]);
+        try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 12, .day = 10 }, app.days[1]);
+        try testing.expectEqual(60 * 1000, app.clocks[1]);
+        // The next one asked for is a day on: only the close's frame.
+        try testing.expectEqual(3, app.n);
+    }
+    // A suspend: the wall set an hour on with no awake time passing.
+    {
+        var w: Headless = try .open(testing.allocator, 4, 4, 1);
+        defer w.close();
+        w.wall_ns = testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 23, 59);
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var app: App = .{ .w = &w, .set_to = testUtcNs(.{ .year = 2026, .month = 12, .day = 10 }, 0, 59) };
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, App.build);
+        try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 12, .day = 10 }, app.days[1]);
+        try testing.expect(app.clocks[1] < 1000);
+    }
+}
+
+test "#594: the wall clock set while a frame waits on it: the next frame is built and hears it (zone_changed)" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    w.wall_ns = testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 12, 0);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        w: *Headless,
+        changed: [8]bool = undefined,
+        n: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (app.n < app.changed.len) {
+                app.changed[app.n] = f.zone_changed;
+                app.n += 1;
+            }
+            f.redrawAt(f.nextLocalMidnight());
+            if (app.n == 1) f.redraw_in = 100;
+            // Set back an hour (the user fixing the time) once the timer
+            // is armed: set before, a timerfd hears nothing.
+            if (app.n == 2) app.w.setWall(testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 11, 0));
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{ .w = &w };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(4, app.n); // the first, a later one, the clock set, the close
+    try testing.expectEqualSlices(bool, &.{ false, false, true, false }, app.changed[0..4]);
+}
+
+/// A zoneinfo tree in a temporary directory, `localtime` a link to
+/// `zoneinfo/Europe/Paris`; `opts` points at it.
+const TestZones = struct {
+    tmp: testing.TmpDir,
+    local_buf: [512]u8 = undefined,
+
+    fn init() !TestZones {
+        var z: TestZones = .{ .tmp = testing.tmpDir(.{}) };
+        errdefer z.tmp.cleanup();
+        try z.tmp.dir.createDirPath(testing.io, "zoneinfo/Europe");
+        try z.tmp.dir.createDirPath(testing.io, "zoneinfo/America");
+        try z.tmp.dir.writeFile(testing.io, .{ .sub_path = "zoneinfo/Europe/Paris", .data = @embedFile("../time/testdata/zoneinfo/Europe_Paris") });
+        try z.tmp.dir.writeFile(testing.io, .{ .sub_path = "zoneinfo/America/New_York", .data = @embedFile("../time/testdata/zoneinfo/America_New_York") });
+        try z.tmp.dir.symLink(testing.io, "zoneinfo/Europe/Paris", "localtime", .{});
+        return z;
+    }
+
+    fn opts(z: *TestZones) time.local.Options {
+        return .{ .localtime = std.fmt.bufPrintSentinel(&z.local_buf, ".zig-cache/tmp/{s}/localtime", .{z.tmp.sub_path}, 0) catch unreachable };
+    }
+
+    /// `localtime` now links to New York, as timedated sets it.
+    fn moveToNewYork(z: *TestZones) !void {
+        try z.tmp.dir.deleteFile(testing.io, "localtime");
+        try z.tmp.dir.symLink(testing.io, "zoneinfo/America/New_York", "localtime", .{});
+    }
+
+    fn deinit(z: *TestZones) void {
+        z.tmp.cleanup();
+    }
+};
+
+/// What frames saw of the zone: its name, today, whether it changed.
+const ZoneApp = struct {
+    zones: *TestZones,
+    /// Sends timedated's signal, after the link moved, in the first frame.
+    bus: ?*Connection = null,
+    /// Who the signal is from.
+    sender: []const u8 = ":1.7",
+    /// Copies: the zone (and its name) goes when it's read again.
+    ids: [8][]const u8 = undefined,
+    id_bufs: [8][64]u8 = undefined,
+    days: [8]time.PlainDate = undefined,
+    changed: [8]bool = undefined,
+    clocks: [8]i64 = undefined,
+    n: usize = 0,
+    const Connection = @import("../platform/dbus/Connection.zig");
+
+    fn build(app: *ZoneApp, f: *Frame) !void {
+        if (app.n < app.ids.len) {
+            const id = f.zone().id();
+            app.ids[app.n] = app.id_bufs[app.n][0..id.len];
+            @memcpy(app.id_bufs[app.n][0..id.len], id);
+            app.days[app.n] = f.today();
+            app.changed[app.n] = f.zone_changed;
+            app.clocks[app.n] = f.time_ms;
+            app.n += 1;
+        }
+        if (app.n == 1) {
+            try app.zones.moveToNewYork();
+            if (app.bus) |b| try timedatedSays(b, app.sender);
+        }
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+    }
+
+    /// `sender` says timedate1's Timezone changed.
+    fn timedatedSays(bus: *Connection, sender: []const u8) !void {
+        const wire = @import("../platform/dbus/wire.zig");
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &body);
+        try w.string("org.freedesktop.timedate1");
+        const a = try w.beginArray('{');
+        try w.structure();
+        try w.string("Timezone");
+        try w.variant("s");
+        try w.string("America/New_York");
+        try w.endArray(a);
+        const inv = try w.beginArray('s');
+        try w.endArray(inv);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try wire.encode(testing.allocator, &out, .{
+            .header = .{ .kind = .signal, .serial = 7, .fields = .{ .path = "/org/freedesktop/timedate1", .interface = "org.freedesktop.DBus.Properties", .member = "PropertiesChanged", .sender = sender, .signature = "sa{sv}as" } },
+            .body = body.items,
+        });
+        try @import("../platform/dbus/test_bus.zig").writeAll(bus.fd, out.items);
+    }
+};
+
+test "#594: timedated says the zone changed: it is read again, and the next frame's zone and today follow it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Headless = @import("../platform/headless/Window.zig");
+    var zones: TestZones = try .init();
+    defer zones.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.zone_options = zones.opts();
+    var none: std.process.Environ.Map = .init(testing.allocator);
+    defer none.deinit();
+    try ui.loadLocalZone(&none); // TZ unset: /etc/localtime, followed
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    ui.timedate = try Timedate.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    // timedated is :1.7 (its GetNameOwner answer, taken as heard).
+    @memcpy(ui.timedate.?.owner_buf[0..4], ":1.7");
+    ui.timedate.?.owner_len = 4;
+    var bus: ZoneApp.Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    // 9 December, 23:30 UTC: the 10th in Paris, the 9th in New York.
+    w.wall_ns = testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 23, 30);
+    var app: ZoneApp = .{ .zones = &zones, .bus = &bus };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, ZoneApp.build);
+    try testing.expectEqual(3, app.n); // the first, the zone changed, the close
+    try testing.expectEqualStrings("Europe/Paris", app.ids[0]);
+    try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 12, .day = 10 }, app.days[0]);
+    try testing.expectEqualStrings("America/New_York", app.ids[1]);
+    try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 12, .day = 9 }, app.days[1]);
+    try testing.expectEqualSlices(bool, &.{ false, true, false }, app.changed[0..3]);
+}
+
+test "#594: a PropertiesChanged from another sender reads nothing again" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Headless = @import("../platform/headless/Window.zig");
+    var zones: TestZones = try .init();
+    defer zones.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.zone_options = zones.opts();
+    var none: std.process.Environ.Map = .init(testing.allocator);
+    defer none.deinit();
+    try ui.loadLocalZone(&none);
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    ui.timedate = try Timedate.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    @memcpy(ui.timedate.?.owner_buf[0..4], ":1.7");
+    ui.timedate.?.owner_len = 4;
+    var bus: ZoneApp.Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var app: ZoneApp = .{ .zones = &zones, .bus = &bus, .sender = ":1.66" };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, ZoneApp.build);
+    for (app.ids[0..app.n]) |id| try testing.expectEqualStrings("Europe/Paris", id);
+    for (app.changed[0..app.n]) |c| try testing.expect(!c);
+}
+
+test "#594: no system bus: /etc/localtime checked every few minutes, a change read again" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var zones: TestZones = try .init();
+    defer zones.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.zone_options = zones.opts();
+    var none: std.process.Environ.Map = .init(testing.allocator);
+    defer none.deinit();
+    try ui.loadLocalZone(&none);
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    w.wall_ns = testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 23, 30);
+    var app: ZoneApp = .{ .zones = &zones };
+    w.advance(10 * 60 * 1000);
+    try ui.run(std.testing.io, &w, &app, ZoneApp.build);
+    try testing.expectEqual(3, app.n); // the first, the check that found it, the close
+    try testing.expectEqualStrings("America/New_York", app.ids[1]);
+    try testing.expectEqual(zone_recheck_ms, app.clocks[1]);
+    try testing.expect(app.changed[1]);
+}
+
+test "#594 review: timedate's messages are read even once the zone isn't followed (TZ set), and change nothing" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Headless = @import("../platform/headless/Window.zig");
+    var zones: TestZones = try .init();
+    defer zones.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.zone_options = zones.opts();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try ui.loadLocalZone(&env);
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    ui.timedate = try Timedate.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    @memcpy(ui.timedate.?.owner_buf[0..4], ":1.7");
+    ui.timedate.?.owner_len = 4;
+    var bus: ZoneApp.Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    // The app picks a zone of its own: no longer followed.
+    try env.put("TZ", "UTC0");
+    try ui.loadLocalZone(&env);
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var app: ZoneApp = .{ .zones = &zones, .bus = &bus };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, ZoneApp.build);
+    for (app.ids[0..app.n]) |id| try testing.expectEqualStrings("UTC0", id);
+    // Read: a frame loop polling it wouldn't wake again and again.
+    var p = [_]linux.pollfd{.{ .fd = sp[0], .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(0, linux.poll(&p, 1, 0));
+}
+
+test "#594 review: a bus without timedated: /etc/localtime still checked every few minutes" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Headless = @import("../platform/headless/Window.zig");
+    var zones: TestZones = try .init();
+    defer zones.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.zone_options = zones.opts();
+    var none: std.process.Environ.Map = .init(testing.allocator);
+    defer none.deinit();
+    try ui.loadLocalZone(&none);
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    ui.timedate = try Timedate.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: ZoneApp.Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var app: ZoneApp = .{ .zones = &zones }; // the link moved by hand: no signal
+    w.advance(10 * 60 * 1000);
+    try ui.run(std.testing.io, &w, &app, ZoneApp.build);
+    try testing.expectEqual(3, app.n);
+    try testing.expectEqualStrings("America/New_York", app.ids[1]);
+    try testing.expectEqual(zone_recheck_ms, app.clocks[1]);
+}
+
+test "#594 review: redrawAt past the range is the range's end; the soonest wins" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(4, 4, 1);
+    f.redrawAt(.{ .ns = std.math.maxInt(i96) });
+    try testing.expectEqual(time.Instant.max, f.redraw_at.?);
+    f.redrawAt(.{ .ns = 5 });
+    f.redrawAt(.{ .ns = 7 });
+    try testing.expectEqual(time.Instant{ .ns = 5 }, f.redraw_at.?);
+    try f.end();
 }
