@@ -789,6 +789,33 @@ test "#580: dates round trip through format and parseDate over the whole range" 
     try testing.expectEqual(dt, try parseDateTime(w.buffered()));
 }
 
+test "#580: times round trip through format and parseTime: every hour, fractions of 1 to 9 digits" {
+    for (0..24) |h| {
+        var ns: u32 = 0;
+        for (0..10) |digits| {
+            // `digits` significant digits of fraction, the last one 7.
+            if (digits > 0) ns = ns + 7 * std.math.pow(u32, 10, @intCast(9 - digits));
+            const t = hms(@intCast(h), 59, 58, @intCast(ns));
+            var buf: [32]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try w.print("{f}", .{t});
+            try testing.expectEqual(t, try parseTime(w.buffered()));
+        }
+    }
+}
+
+test "#580: date-times round trip through format and parseDateTime at the range's ends" {
+    for ([_]PlainDateTime{
+        .{ .date = PlainDate.min, .time = .{} },
+        .{ .date = PlainDate.max, .time = hms(23, 59, 59, 999_999_999) },
+    }) |dt| {
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("{f}", .{dt});
+        try testing.expectEqual(dt, try parseDateTime(w.buffered()));
+    }
+}
+
 /// Calls every parser on `text`: each gives a value or an error.
 fn parseAll(text: []const u8) void {
     _ = parse(text) catch {};
@@ -819,9 +846,14 @@ test "#580: every prefix of an accepted string, and thousands of byte mutations,
             var len = seed.len;
             for (0..1 + r.uintLessThan(usize, 4)) |_| {
                 const at = r.uintLessThan(usize, len);
-                switch (r.uintLessThan(u2, 3)) {
+                switch (r.uintLessThan(u3, 4)) {
                     0 => buf[at] = alphabet[r.uintLessThan(usize, alphabet.len)],
                     1 => buf[at] = r.int(u8),
+                    2 => if (len < buf.len) {
+                        std.mem.copyBackwards(u8, buf[at + 1 .. len + 1], buf[at..len]);
+                        buf[at] = alphabet[r.uintLessThan(usize, alphabet.len)];
+                        len += 1;
+                    },
                     else => len = at + 1,
                 }
             }
