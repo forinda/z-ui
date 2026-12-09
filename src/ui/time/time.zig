@@ -39,6 +39,11 @@
 const calendar = @import("calendar.zig");
 const month = @import("month.zig");
 
+/// ISO 8601 text: `parse`, `parseDate`, `parseTime`, `parseDateTime`,
+/// `parseDuration`, `parseOffset`, `formatOffset`. For files and APIs,
+/// not people.
+pub const iso = @import("iso.zig");
+
 /// A day of the week, Monday first.
 pub const Weekday = calendar.Weekday;
 /// What a date that doesn't exist becomes: `constrain` or `reject`.
@@ -71,4 +76,5 @@ pub const fromWeek = month.fromWeek;
 test {
     _ = calendar;
     _ = month;
+    _ = iso;
 }

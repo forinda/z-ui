@@ -127,7 +127,8 @@ pub const fonts = struct {
 /// `linebreak`, `category`), fuzzy matching.
 pub const text = @import("text/text.zig");
 /// Dates and times with no time zone, after Temporal: `PlainDate`,
-/// `PlainTime`, `PlainDateTime`, `Duration`, ISO weeks.
+/// `PlainTime`, `PlainDateTime`, `Duration`, ISO weeks, ISO 8601 text
+/// (`iso`).
 pub const time = @import("time/time.zig");
 /// Vector icons generated into Zig: `Icon`, `Shape`, the bundled
 /// Lucide set (`icons.lucide.folder`), drawn by `widgets.icon`.

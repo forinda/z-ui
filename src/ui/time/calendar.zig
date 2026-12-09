@@ -413,6 +413,38 @@ pub const Duration = struct {
         return if (pos) 1 else if (neg) -1 else 0;
     }
 
+    /// ISO 8601: `P1Y2M3W4DT5H6M7.5S`, `-P1D`, `PT0S` when zero; units
+    /// that are zero left out, nanoseconds written as seconds' fraction
+    /// (its trailing zeros cut), so `.{ .nanoseconds = 3_500_000_000 }`
+    /// is `PT3.5S`. For `{f}`; read back by `iso.parseDuration`.
+    /// Mixed signs write each field's size with no sign.
+    pub fn format(d: Duration, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if ((d.sign() catch 0) < 0) try w.writeByte('-');
+        try w.writeByte('P');
+        const date = [_]struct { i32, u8 }{ .{ d.years, 'Y' }, .{ d.months, 'M' }, .{ d.weeks, 'W' }, .{ d.days, 'D' } };
+        var dated = false;
+        for (date) |f| if (f[0] != 0) {
+            try w.print("{d}{c}", .{ @abs(f[0]), f[1] });
+            dated = true;
+        };
+        // Seconds and nanoseconds together: nanoseconds needn't be
+        // under a second.
+        const ns = @abs(@as(i128, d.seconds) * ns_per_second + d.nanoseconds);
+        const second: u128 = ns_per_second;
+        if (d.hours == 0 and d.minutes == 0 and ns == 0 and dated) return;
+        try w.writeByte('T');
+        if (d.hours != 0) try w.print("{d}H", .{@abs(d.hours)});
+        if (d.minutes != 0) try w.print("{d}M", .{@abs(d.minutes)});
+        if (ns == 0 and (d.hours != 0 or d.minutes != 0)) return;
+        try w.print("{d}", .{ns / second});
+        if (ns % second != 0) {
+            var buf: [9]u8 = undefined;
+            const digits = std.fmt.bufPrint(&buf, "{d:0>9}", .{ns % second}) catch unreachable; // under 10^9: 9 digits
+            try w.print(".{s}", .{std.mem.trimEnd(u8, digits, "0")});
+        }
+        try w.writeByte('S');
+    }
+
     /// Every field negated (a field at its type's minimum becomes its
     /// maximum).
     pub fn negated(d: Duration) Duration {
