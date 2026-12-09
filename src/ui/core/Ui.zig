@@ -1490,13 +1490,15 @@ pub const Frame = struct {
     }
 
     /// When the day after `today` starts in `zone`: its first instant,
-    /// 00:00 or, where clocks skip midnight, the first time after the
-    /// gap (Temporal's `compatible`). What a label that names the day
+    /// 00:00 or, where clocks skip midnight, the end of the gap
+    /// (Temporal's `startOfDay`). What a label that names the day
     /// ("Today") asks a frame for (`redraw_in`). `Instant.max` past the
     /// range.
     pub fn nextLocalMidnight(f: *const Frame) time.Instant {
         const tomorrow = f.today().add(.{ .days = 1 }, .constrain) catch return .max;
-        return f.local_zone.instantOf(.{ .date = tomorrow, .time = .{} }, .compatible) catch .max;
+        const noon = f.local_zone.instantOf(.{ .date = tomorrow, .time = .{ .hour = 12 } }, .compatible) catch return .max;
+        const day: time.ZonedDateTime = .{ .instant = noon, .zone = f.local_zone };
+        return (day.startOfDay() catch return .max).instant;
     }
 
     /// Whether motion is cut out this frame: the app's choice
@@ -6048,6 +6050,16 @@ test "#572: Frame.nextLocalMidnight: the next day's first instant, after the gap
     f = try ui.begin(4, 4, 1);
     try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 10, .day = 3 }, f.today());
     try testing.expectEqual(testUtcNs(.{ .year = 2026, .month = 10, .day = 4 }, 3, 0), f.nextLocalMidnight().ns);
+    try f.end();
+    // Clocks go forward at 23:30 on Sunday 4 October 2026, to 00:30 on
+    // the 5th: the 5th starts at 00:30 local (02:30 UTC), Temporal's
+    // start of day, not 00:00 moved forward by the gap (01:00).
+    ui.local_zone.?.deinit(testing.allocator);
+    ui.local_zone = .{ .zone = try time.Zone.parsePosix("<-03>3<-02>,M10.1.0/23:30,M2.3.0/0") };
+    ui.wall = .{ .ns = testUtcNs(.{ .year = 2026, .month = 10, .day = 4 }, 15, 0) };
+    f = try ui.begin(4, 4, 1);
+    try testing.expectEqual(time.PlainDate{ .year = 2026, .month = 10, .day = 4 }, f.today());
+    try testing.expectEqual(testUtcNs(.{ .year = 2026, .month = 10, .day = 5 }, 2, 30), f.nextLocalMidnight().ns);
     try f.end();
     // At the end of the range: the last instant.
     ui.wall = time.Instant.max;
