@@ -132,7 +132,19 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
     var work: u64 = 0;
     if (f.tables.gpos) |table| if (sub(table, 0, be(u16, table, 8) orelse table.len)) |list| {
         var wanted: [max_lookups]u16 = undefined;
-        const lookups = otl.featureLookups(table, options.script, &features, true, &wanted);
+        var listed_buf: [max_lookups]u16 = undefined;
+        var kern_buf: [max_lookups]u16 = undefined;
+        // The required feature's lookups `kern.Kerning` applies (a
+        // required `kern` also listed) aren't applied here as well.
+        const listed = otl.featureLookups(table, options.script, &features, false, &listed_buf);
+        const kerned = otl.featureLookups(table, options.script, &.{"kern".*}, false, &kern_buf);
+        const all = otl.featureLookups(table, options.script, &features, true, &wanted);
+        var n: usize = 0;
+        for (all) |l| if (!sortedHas(kerned, l) or sortedHas(listed, l)) {
+            all[n] = l;
+            n += 1;
+        };
+        const lookups = all[0..n];
         // Real fonts try a handful of subtables and rules per glyph and
         // lookup; a font built to make far more work stops there.
         const budget: u64 = 4096 + 64 * @as(u64, lookups.len) * items.len;
@@ -220,6 +232,15 @@ fn resolve(out: []Position, rtl: bool) void {
             out[i].kind = .none;
         }
     }
+}
+
+/// Whether `list` (sorted, as `otl.featureLookups` gives) holds `v`.
+fn sortedHas(list: []const u16, v: u16) bool {
+    return std.sort.binarySearch(u16, list, v, struct {
+        fn order(a: u16, b: u16) std.math.Order {
+            return std.math.order(a, b);
+        }
+    }.order) != null;
 }
 
 /// State while applying lookups to one buffer.
@@ -745,6 +766,18 @@ test "pair adjustment: both glyphs' records; the second's moves on past it" {
     // after it: in 1 1 2 the second 1 doesn't pair with the 2.
     try expectPlaced(&.{ .{ 590, 0, 0 }, .{ 600, 0, 0 }, .{ 600, 0, 0 } }, try positions(gpa, &f, &.{ 1, 1, 2 }, .{}));
     try expectPlaced(&.{ .{ 580, 0, 5 }, .{ 600, 7, 0 }, .{ 590, 0, 0 }, .{ 600, 0, 0 } }, try positions(gpa, &f, &.{ 1, 2, 1, 1 }, .{}));
+}
+
+test "a required kern feature is kern.zig's too: applied once, not here as well" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const table = try test_otl.layoutScripts(gpa, &.{.{ .tag = "DFLT", .features = &.{0}, .required = 0 }}, &.{.{ .tag = "kern", .lookups = &.{0} }}, &.{
+        .{ .kind = 2, .subtables = &.{try pairPos(gpa, 1, &.{.{ 2, .{ 0, 0, -40 }, .{ 0, 0, 0 } }})} },
+    });
+    const f = try test_otl.fontWith(gpa, .{ .gpos = table });
+    try testing.expectEqual(-40, kern.Kerning.init(&f, &.{"DFLT".*}).pair(1, 2));
+    try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 600, 0, 0 } }, try positions(gpa, &f, &.{ 1, 2 }, .{}));
 }
 
 test "kern is kern.zig's: its lookups aren't applied here" {
