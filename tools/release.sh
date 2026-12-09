@@ -120,13 +120,30 @@ build_log() {
         fi
     done <"$scratch/main"
     # Who brought each change file, oldest first: $scratch/own/<commit>.
+    # A file a merge adds is someone else's only if a merge inside it
+    # (reached through its second parent, not already on its first)
+    # added it first: a file deleted and added again later is the later
+    # pull request's.
     mkdir "$scratch/own"
-    : >"$scratch/seen"
+    : >"$scratch/claims"
     sed -n '1!G;h;$p' "$scratch/commits" >"$scratch/oldest"
     while read -r c; do
         changes_added "$c^1" "$c"
-        grep -vxF -f "$scratch/seen" "$scratch/added" >"$scratch/own/$c" || true
-        cat "$scratch/own/$c" >>"$scratch/seen"
+        : >"$scratch/own/$c"
+        while read -r f; do
+            inside=""
+            while read -r cf k; do
+                [ "$cf" = "$f" ] || continue
+                git merge-base --is-ancestor "$k" "$c" || continue
+                if git rev-parse -q --verify "$c^1" >/dev/null &&
+                    git merge-base --is-ancestor "$k" "$c^1"; then continue; fi
+                inside=1
+            done <"$scratch/claims"
+            if [ -z "$inside" ]; then
+                echo "$f" >>"$scratch/own/$c"
+                echo "$f $c" >>"$scratch/claims"
+            fi
+        done <"$scratch/added"
     done <"$scratch/oldest"
     : >"$scratch/log"
     : >"$scratch/files"
@@ -135,8 +152,9 @@ build_log() {
         cp "$scratch/own/$c" "$scratch/added"
         while read -r f; do
             # The file as main has it now (fixed after its pull request), or
-            # as it came if it's gone since.
-            if git cat-file -e "HEAD:$f" 2>/dev/null; then
+            # as it came if it's gone since or main's is a later one's.
+            last=$(grep "^$f " "$scratch/claims" | tail -n 1 | cut -d' ' -f2)
+            if [ "$last" = "$c" ] && git cat-file -e "HEAD:$f" 2>/dev/null; then
                 git show "HEAD:$f" >>"$scratch/log"
                 echo "$f" >>"$scratch/files"
             else
