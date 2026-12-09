@@ -9,7 +9,9 @@
 //! TC39's Temporal; ISO 8601's proleptic Gregorian
 //! calendar, counted by Howard Hinnant's day algorithms. Text for
 //! people comes from `format` ("9 Dec 2026", `format.zig`) and
-//! `relative` ("5 minutes ago", "Yesterday at 14:05"), for files from
+//! `relative` ("5 minutes ago", "Yesterday at 14:05"), ranges and
+//! durations from `formatRange` and `formatDuration` ("3 – 5 Jan 2026",
+//! "1 hour, 30 minutes", `range.zig`), for files from
 //! `iso`; names are English (locales are E31, #439).
 //!
 //! Which calendar. The Gregorian calendar began on 15 October 1582,
@@ -130,6 +132,17 @@ pub const FormatError = fmt.Error;
 /// `calendar` ("Yesterday at 14:05"), each saying when its text next
 /// changes.
 pub const relative = @import("relative.zig");
+const range = @import("range.zig");
+/// Two values written once, their shared fields once: "3 – 5 Jan
+/// 2026", "09:00 – 11:30"; "to" in place of the dash for screen readers.
+pub const formatRange = range.formatRange;
+/// A `Duration` as "1 hour, 30 minutes", "1 hr, 30 min", "1h 30m" or
+/// "1:30:00".
+pub const formatDuration = range.formatDuration;
+/// What joins a range's ends: `dash` where drawn, `to` in descriptions.
+pub const RangeJoiner = range.Joiner;
+/// How `formatDuration` writes: long, short, narrow, digital.
+pub const DurationStyle = range.DurationStyle;
 
 test {
     _ = calendar;
@@ -141,4 +154,5 @@ test {
     _ = local;
     _ = fmt;
     _ = relative;
+    _ = range;
 }
