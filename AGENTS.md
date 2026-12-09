@@ -196,5 +196,5 @@ The UI reviewers read the [Desktop UI review checklist](https://forinda.github.i
 
 ## Commits and PRs
 
-Conventional commits with a scope (`feat(wayland):`, `fix(font):`, `docs:`, `test:`…). AI attribution lines
-(`Co-Authored-By`, "Generated with") are fine.
+Conventional commits with a scope (`feat(wayland):`, `fix(font):`, `docs:`, `test:`…). No AI attribution lines
+(`Co-Authored-By`, "Generated with") in commits or PRs.

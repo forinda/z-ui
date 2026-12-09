@@ -86,18 +86,11 @@ Behaviour or what's built changed: a pull request in forinda/z-ui-website (read 
 
 ## 8. Commit and pull request
 
-- Conventional commits with a scope (`feat(widgets):`, `fix(wayland):`…), written for app authors. Each commit ends
-  with the attribution lines:
-
-  ```text
-  Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-  ```
-
-  or the attribution lines the session gives, which win.
+- Conventional commits with a scope (`feat(widgets):`, `fix(wayland):`…), written for app authors. No AI
+  attribution lines (no `Co-Authored-By`, no "Generated with").
 - The PR body says `Closes #<N>`, names the docs PR ("Docs: forinda/z-ui-website#M"), and the docs PR names this one
   ("Documents forinda/z-ui#P"). Edit a body with
-  `gh api -X PATCH repos/OWNER/REPO/pulls/P -F body=@file` (`gh pr edit` fails here). PR bodies end with
-  "🤖 Generated with [Claude Code](https://claude.com/claude-code)" and the session URL.
+  `gh api -X PATCH repos/OWNER/REPO/pulls/P -F body=@file` (`gh pr edit` fails here). No AI attribution in PR bodies.
 
 ## 9. Report
 
