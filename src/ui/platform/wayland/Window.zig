@@ -870,9 +870,12 @@ pub fn readClipboardData(w: *Window, gpa: std.mem.Allocator, wanted: []const []c
 
 /// Tells the app dragging over the window whether its drop would be
 /// taken, and as what kind (`text/uri-list` or `text/plain`); null for
-/// not here. Sent only when it changes.
+/// not here. Sent only when it changes. Only the window the drag is
+/// over says: the others' frames leave it as it is.
 pub fn acceptDrag(w: *Window, kind: ?[]const u8) Error!void {
-    return w.root().clipboard.acceptDrag(w.link(), kind);
+    const first = w.root();
+    if ((first.drag_on orelse first.focusWindow()) != w) return;
+    return first.clipboard.acceptDrag(w.link(), kind);
 }
 
 /// The oldest drop on the window by another app the app hasn't taken
@@ -4621,6 +4624,27 @@ test "#548: our drag from one window dropped on another: its data is read, as an
     try f.server.request(f.data_device_id, 4, .{}); // drop
     try waitFor(&w, .drop);
     try testing.expectEqualStrings("words", w.dropData().?.data);
+    w.close();
+    o.close();
+    f.join();
+}
+
+test "#548: only the window a drag is over says whether it takes it" {
+    var f: Fake = undefined;
+    var w: Window = undefined;
+    const o = try twoDragWindows(&f, &w);
+    const offer: u32 = 0xff00_0011;
+    try enterOffer(&f, offer, "text/plain", 70, o.surface);
+    try settle(&w);
+    try o.acceptDrag("text/plain");
+    try settle(&w);
+    const accepted = f.find(0, offer, 0).?;
+    try w.acceptDrag(null); // the other window, building with no drag
+    try settle(&w);
+    try testing.expectEqual(null, f.find(accepted + 1, offer, 0));
+    try o.acceptDrag(null); // the window under it may still refuse
+    try settle(&w);
+    try testing.expect(f.find(accepted + 1, offer, 0) != null);
     w.close();
     o.close();
     f.join();
