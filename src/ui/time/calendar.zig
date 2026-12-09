@@ -60,6 +60,11 @@ const min_days = -100_000_001;
 const max_days = 100_000_000;
 
 /// A day of the proleptic Gregorian calendar, with no time zone.
+///
+/// Its fields are public, so it can hold a day that isn't one (month 0,
+/// 31 February, a year past the range). No method panics on any field
+/// values; what one gives for a date that isn't `valid` is unspecified
+/// (beyond what `epochDays` says), but always a value or an error.
 pub const PlainDate = struct {
     /// -271821 to 275760; 0 is 1 BC.
     year: i32,
@@ -110,7 +115,8 @@ pub const PlainDate = struct {
     }
 
     /// 1 for 1 January to 365 or 366 for 31 December.
-    pub fn dayOfYear(d: PlainDate) u9 {
+    pub fn dayOfYear(date: PlainDate) u9 {
+        const d = date.clamped();
         return @intCast(civilToDays(d.year, d.month, d.day) - civilToDays(d.year, 1, 1) + 1);
     }
 
@@ -121,7 +127,8 @@ pub const PlainDate = struct {
     /// Its ISO 8601 week: weeks start on Monday, week 1 holds the
     /// year's first Thursday, so a day at the start or end of a year
     /// can be in the other year's week (2021-01-03: week 53 of 2020).
-    pub fn weekOfYear(d: PlainDate) Week {
+    pub fn weekOfYear(date: PlainDate) Week {
+        const d = date.clamped();
         const n = civilToDays(d.year, d.month, d.day);
         // The week's Thursday decides its year.
         const thursday = n - @backingInt(d.weekday()) + 3;
@@ -157,7 +164,9 @@ pub const PlainDate = struct {
     /// while the date stepped to doesn't pass `other`, then days; or
     /// weeks and days; or days (also for hours and smaller).
     /// `d.add(d.until(other, u), .constrain)` is `other`.
-    pub fn until(d: PlainDate, other: PlainDate, largest: Unit) Duration {
+    pub fn until(date: PlainDate, other_date: PlainDate, largest: Unit) Duration {
+        const d = date.clamped();
+        const other = other_date.clamped();
         const a = civilToDays(d.year, d.month, d.day);
         const b = civilToDays(other.year, other.month, other.day);
         switch (largest) {
@@ -208,26 +217,39 @@ pub const PlainDate = struct {
 
     /// The first day of its week, weeks starting on `first`; `min` if
     /// that is before it.
-    pub fn startOfWeek(d: PlainDate, first: Weekday) PlainDate {
+    pub fn startOfWeek(date: PlainDate, first: Weekday) PlainDate {
+        const d = date.clamped();
         const back = @mod(@as(i64, @backingInt(d.weekday())) - @backingInt(first), 7);
         return daysToCivil(@max(min_days, civilToDays(d.year, d.month, d.day) - back));
     }
 
     /// The last day of its week, weeks starting on `first`; `max` if
     /// that is after it.
-    pub fn endOfWeek(d: PlainDate, first: Weekday) PlainDate {
+    pub fn endOfWeek(date: PlainDate, first: Weekday) PlainDate {
+        const d = date.clamped();
         const back = @mod(@as(i64, @backingInt(d.weekday())) - @backingInt(first), 7);
         return daysToCivil(@min(max_days, civilToDays(d.year, d.month, d.day) - back + 6));
     }
 
     /// The first of its month; `min` in `min`'s month.
-    pub fn startOfMonth(d: PlainDate) PlainDate {
+    pub fn startOfMonth(date: PlainDate) PlainDate {
+        const d = date.clamped();
         return daysToCivil(@max(min_days, civilToDays(d.year, d.month, 1)));
     }
 
     /// The last of its month; `max` in `max`'s month.
-    pub fn endOfMonth(d: PlainDate) PlainDate {
+    pub fn endOfMonth(date: PlainDate) PlainDate {
+        const d = date.clamped();
         return daysToCivil(@min(max_days, civilToDays(d.year, d.month, d.daysInMonth())));
+    }
+
+    /// The nearest day that is one: month to 1..12, day to its month,
+    /// then into `min`..`max`. A `valid` date is itself.
+    fn clamped(d: PlainDate) PlainDate {
+        const y = std.math.clamp(d.year, min_year, max_year);
+        const m: u4 = std.math.clamp(d.month, 1, 12);
+        const day: u5 = std.math.clamp(d.day, 1, monthLength(y, m));
+        return daysToCivil(std.math.clamp(civilToDays(y, m, day), min_days, max_days));
     }
 
     /// ISO 8601: `YYYY-MM-DD`, years outside 0 to 9999 with a sign and
@@ -243,6 +265,10 @@ pub const PlainDate = struct {
 };
 
 /// A time of day, 24 hours, to the nanosecond; no time zone.
+///
+/// As `PlainDate`, no method panics on fields past their range (hour
+/// 31, a nanosecond field over 999,999,999); what they give is
+/// unspecified.
 pub const PlainTime = struct {
     /// 0 to 23.
     hour: u5 = 0,
@@ -273,9 +299,10 @@ pub const PlainTime = struct {
     pub fn format(t: PlainTime, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{d:0>2}:{d:0>2}:{d:0>2}", .{ t.hour, t.minute, t.second });
         if (t.nanosecond == 0) return;
-        var buf: [9]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "{d:0>9}", .{t.nanosecond}) catch unreachable; // nine digits at most
-        try w.print(".{s}", .{std.mem.trimEnd(u8, &buf, "0")});
+        // Ten digits: a u30 past 999,999,999 is written whole.
+        var buf: [10]u8 = undefined;
+        const digits = std.fmt.bufPrint(&buf, "{d:0>9}", .{t.nanosecond}) catch unreachable; // a u30 has 10 digits at most
+        try w.print(".{s}", .{std.mem.trimEnd(u8, digits, "0")});
     }
 
     /// Nanoseconds since midnight.
@@ -325,18 +352,20 @@ pub const PlainDateTime = struct {
         // Temporal's DifferenceISODateTime.
         var time: i128 = other.time.ofDay() - dt.time.ofDay();
         const time_sign = std.math.sign(time);
-        const date_sign: i128 = switch (other.date.compare(dt.date)) {
+        const from = dt.date.clamped();
+        const to = other.date.clamped();
+        const date_sign: i128 = switch (to.compare(from)) {
             .lt => -1,
             .eq => 0,
             .gt => 1,
         };
-        var end = civilToDays(other.date.year, other.date.month, other.date.day);
+        var end = civilToDays(to.year, to.month, to.day);
         if (time_sign != 0 and time_sign == -date_sign) {
             end -= @intCast(date_sign);
             time += date_sign * ns_per_day;
         }
         const date_largest: Unit = if (@backingInt(largest) > @backingInt(Unit.day)) .day else largest;
-        var out = dt.date.until(daysToCivil(end), date_largest);
+        var out = from.until(daysToCivil(end), date_largest);
         if (@backingInt(largest) > @backingInt(Unit.day)) {
             time += @as(i128, out.days) * ns_per_day;
             out.days = 0;
@@ -472,7 +501,8 @@ fn timeNanoseconds(by: Duration) i128 {
 
 /// Temporal's AddISODate: `by`'s years and months (the day regulated),
 /// then its weeks, days and `extra_days`; only the result checked.
-fn addParts(d: PlainDate, by: Duration, extra_days: i128, overflow: Overflow) error{OutOfRange}!PlainDate {
+fn addParts(date: PlainDate, by: Duration, extra_days: i128, overflow: Overflow) error{OutOfRange}!PlainDate {
+    const d = date.clamped();
     const y, const m = stepMonths(d.year, d.month, @as(i64, by.years) * 12 + by.months);
     const len = monthLength(y, m);
     if (overflow == .reject and d.day > len) return error.OutOfRange;
@@ -648,8 +678,11 @@ test "#579: ISO weeks at the year's edges, and week 1 and the last week of every
     try testing.expectEqual(PlainDate.Week{ .year = 2021, .week = 1 }, ymd(2021, 1, 4).weekOfYear());
     try testing.expectEqual(PlainDate.Week{ .year = 2025, .week = 1 }, ymd(2024, 12, 30).weekOfYear());
     try testing.expectEqual(PlainDate.Week{ .year = 2026, .week = 50 }, ymd(2026, 12, 9).weekOfYear());
-    _ = PlainDate.min.weekOfYear();
-    _ = PlainDate.max.weekOfYear();
+    // At the range's ends: the week of -271821-04-22 and of
+    // +275760-09-11, their Thursdays (day 112 of a common year, day 255
+    // of a leap one).
+    try testing.expectEqual(PlainDate.Week{ .year = -271821, .week = 16 }, PlainDate.min.weekOfYear());
+    try testing.expectEqual(PlainDate.Week{ .year = 275760, .week = 37 }, PlainDate.max.weekOfYear());
     var y: i32 = 1970;
     while (y <= 9999) : (y += 1) {
         try testing.expectEqual(PlainDate.Week{ .year = y, .week = 1 }, ymd(y, 1, 4).weekOfYear());
@@ -684,7 +717,7 @@ test "#579: 31 January and a month is the end of February with constrain, and ou
     try testing.expectEqual(ymd(2027, 3, 1), try d.add(.{ .months = 1, .days = 1 }, .constrain));
 }
 
-test "#579: add weeks, days and whole days of hours; mixed signs refused; out of range and back in is fine" {
+test "#579: add weeks, days and whole days of hours; mixed signs refused; years and months up to the range's edges and past them" {
     const d = ymd(2026, 12, 9);
     try testing.expectEqual(ymd(2026, 12, 30), try d.add(.{ .weeks = 3 }, .reject));
     try testing.expectEqual(ymd(2027, 1, 1), try d.add(.{ .days = 23 }, .reject));
@@ -697,7 +730,7 @@ test "#579: add weeks, days and whole days of hours; mixed signs refused; out of
     try testing.expectEqual(ymd(2026, 12, 10), try d.add(.{ .days = 0, .hours = 12, .minutes = 12 * 60 }, .reject));
     try testing.expectError(error.MixedSigns, d.add(.{ .months = 1, .days = -1 }, .constrain));
     try testing.expectError(error.MixedSigns, d.add(.{ .hours = 1, .nanoseconds = -1 }, .constrain));
-    // A year past the end, then back by days.
+    // Years and months onto the range's edges, and a month past them.
     try testing.expectEqual(ymd(275760, 9, 1), try ymd(275759, 9, 1).add(.{ .years = 1 }, .reject));
     try testing.expectError(error.OutOfRange, ymd(275760, 9, 1).add(.{ .months = 1 }, .reject));
     try testing.expectEqual(PlainDate.min, try ymd(-271821, 5, 19).add(.{ .months = -1 }, .reject));
@@ -750,6 +783,12 @@ test "#579: until counts as Temporal does, for each largest unit; since is until
     try P.ex(ymd(2026, 12, 9), ymd(2027, 1, 1), .hour, .{ .days = 23 });
     try P.ex(ymd(2028, 3, 1), ymd(2026, 12, 9), .year, .{ .years = -1, .months = -2, .days = -23 });
     try P.ex(PlainDate.min, PlainDate.max, .day, .{ .days = 200_000_001 });
+    // The whole range: +275760-04-19 is 547,581 years on, 08-19 four
+    // months more, then 25 days to 09-13.
+    try P.ex(PlainDate.min, PlainDate.max, .year, .{ .years = 547_581, .months = 4, .days = 25 });
+    try P.ex(PlainDate.min, PlainDate.max, .month, .{ .months = 547_581 * 12 + 4, .days = 25 });
+    try testing.expectEqual(PlainDate.max, try PlainDate.min.add(PlainDate.min.until(PlainDate.max, .year), .reject));
+    try testing.expectEqual(PlainDate.max, try PlainDate.min.add(PlainDate.min.until(PlainDate.max, .month), .reject));
     // since isn't other.until(d): from 31 March back to 29 February is
     // -P1M, from 29 February on to 31 March is P1M2D.
     try testing.expectEqual(Duration{ .months = 1, .days = 2 }, ymd(2020, 2, 29).until(ymd(2020, 3, 31), .month));
@@ -768,6 +807,19 @@ test "#579: until then add gives back the date, for each largest unit, over mont
                 const b = try PlainDate.fromEpochDays(j);
                 for ([_]Unit{ .year, .month, .week, .day }) |u| {
                     const by = a.until(b, u);
+                    // Largest: one more month the same way (the day not
+                    // cut) passes b (Temporal's ISODateSurpasses); fewer
+                    // than 7 days left over weeks.
+                    const sign: i64 = switch (a.compare(b)) {
+                        .lt => 1,
+                        .gt => -1,
+                        .eq => 0,
+                    };
+                    if (sign != 0 and (u == .year or u == .month)) {
+                        const y, const m = stepMonths(a.year, a.month, @as(i64, by.years) * 12 + by.months + sign);
+                        try testing.expect(sign * @as(i64, cmpYmd(y, m, a.day, b)) > 0);
+                    }
+                    if (u == .week) try testing.expect(@abs(by.days) < 7);
                     const back = try a.add(by, .constrain);
                     if (!std.meta.eql(back, b)) {
                         std.debug.print("{f} until {f} ({t}) = {any}, added back {f}\n", .{ a, b, u, by, back });
@@ -822,6 +874,10 @@ test "#579: PlainTime adds round the clock and says how many days it went past m
         _ = try top.add(.{ .hours = v, .minutes = v, .seconds = v, .nanoseconds = v });
         _ = try (PlainTime{}).add(.{ .hours = v, .minutes = v, .seconds = v, .nanoseconds = v });
     }
+    // 9,223,372,036,854,775,807 ns is 106,751 days, 23:47:16.854775807.
+    const far = try (PlainTime{}).add(.{ .nanoseconds = std.math.maxInt(i64) });
+    try testing.expectEqual(106_751, far.days);
+    try testing.expectEqual(PlainTime{ .hour = 23, .minute = 47, .second = 16, .nanosecond = 854_775_807 }, far.time);
     try testing.expectEqual(.lt, (PlainTime{ .hour = 9, .minute = 30 }).compare(.{ .hour = 9, .minute = 30, .nanosecond = 1 }));
     try testing.expectEqual(.gt, (PlainTime{ .hour = 10 }).compare(.{ .hour = 9, .minute = 59 }));
     try testing.expectEqual(.eq, (PlainTime{ .hour = 10 }).compare(.{ .hour = 10 }));
@@ -885,6 +941,45 @@ test "#579: PlainDateTime adds with the time's carry, until borrows a day, and a
     var w: std.Io.Writer = .fixed(&buf);
     try w.print("{f}", .{d});
     try testing.expectEqualStrings("2026-03-04T01:02:03.000000004", w.buffered());
+}
+
+test "#579: any field values, valid or not, never panic: dates with month 0 or 15, day 0 or 31 February, years at i32's ends" {
+    const years = [_]i32{ std.math.minInt(i32), -271822, 0, 2026, 275761, std.math.maxInt(i32) };
+    const months = [_]u4{ 0, 1, 2, 12, 15 };
+    const days = [_]u5{ 0, 1, 29, 31 };
+    var dates: [years.len * months.len * days.len]PlainDate = undefined;
+    var n: usize = 0;
+    for (years) |y| for (months) |m| for (days) |d| {
+        dates[n] = .{ .year = y, .month = m, .day = d };
+        n += 1;
+    };
+    const top = PlainTime{ .hour = 31, .minute = 63, .second = 63, .nanosecond = std.math.maxInt(u30) };
+    var buf: [64]u8 = undefined;
+    for (dates) |d| {
+        _ = .{ d.valid(), d.epochDays(), d.weekday(), d.dayOfYear(), d.weekOfYear(), d.daysInMonth(), d.inLeapYear() };
+        _ = .{ d.startOfMonth(), d.endOfMonth() };
+        for (std.enums.values(Weekday)) |wd| _ = .{ d.startOfWeek(wd), d.endOfWeek(wd) };
+        for ([_]Duration{ .{}, .{ .months = 1 }, .{ .years = -1, .days = -40 }, .{ .hours = std.math.maxInt(i64) } }) |by| {
+            for ([_]Overflow{ .constrain, .reject }) |o| {
+                _ = d.add(by, o) catch {};
+                _ = (PlainDateTime{ .date = d, .time = top }).add(by, o) catch {};
+            }
+        }
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("{f} {f}", .{ d, PlainDateTime{ .date = d, .time = top } });
+        for (dates) |e| {
+            _ = .{ d.daysBetween(e), d.compare(e) };
+            for (std.enums.values(Unit)) |u| {
+                _ = .{ d.until(e, u), d.since(e, u) };
+                _ = (PlainDateTime{ .date = d, .time = top }).until(.{ .date = e }, u);
+            }
+        }
+    }
+    _ = .{ top.compare(.{}), try top.add(.{ .nanoseconds = std.math.maxInt(i64) }) };
+    // A nanosecond field past 999,999,999 is written in full, never cut.
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{PlainTime{ .hour = 31, .minute = 63, .nanosecond = 1_000_000_000 }});
+    try testing.expectEqualStrings("31:63:00.1", w.buffered());
 }
 
 test "#579: a duration's sign, and negated" {
