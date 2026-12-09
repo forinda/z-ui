@@ -1087,7 +1087,9 @@ test "a font of color images only is drawable: found by name or as `emoji`, cach
     try testing.expectEqual(1, loaded.fonts.items.len);
     try testing.expect(loaded.fonts.items[0].hasColor());
 
-    // The color flag goes through the cache.
+    // The color flag goes through the cache (the fonts aged past `racy_ns`,
+    // so a cache written now trusts them).
+    try age(&tmp, "fonts", longAgo(0));
     const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
     try expectCachedScan(dirs, cache_dir, false);
     try expectCachedScan(dirs, cache_dir, true);
