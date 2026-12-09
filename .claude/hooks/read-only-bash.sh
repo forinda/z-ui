@@ -25,8 +25,18 @@ denied() {
 	for opt; do case $opt in "$name"*) return 0 ;; esac; done
 	return 1
 }
-printf '%s\n' "$cmd" | tr -d "\"'" | tr '|' '\n' | while IFS= read -r stage; do
-	set -- $stage
+printf '%s\n' "$cmd" | tr '|' '\n' | while IFS= read -r stage; do
+	# The stage's words as the shell splits them (quotes honoured; xargs runs printf, never a shell), one a
+	# line, an empty argument an empty line. Unbalanced quotes (a quoted |, cut above) or an empty argument:
+	# refused.
+	words=$(printf '%s' "$stage" | xargs printf '%s\n' 2>/dev/null) || exit 1
+	set --
+	while IFS= read -r w; do
+		[ -n "$w" ] || exit 1
+		set -- "$@" "$w"
+	done <<WORDS
+$words
+WORDS
 	[ $# -gt 0 ] || exit 1
 	tool=$1
 	shift
@@ -40,7 +50,11 @@ printf '%s\n' "$cmd" | tr -d "\"'" | tr '|' '\n' | while IFS= read -r stage; do
 			shift
 			want= paths=0
 			for a; do
-				if [ -n "$want" ]; then want=; continue; fi
+				if [ -n "$want" ]; then
+					case $a in -*) exit 1 ;; esac # a value, never another flag
+					want=
+					continue
+				fi
 				case $a in
 				--paginate | --slurp | --silent | -i | --include) ;;
 				--jq | -q | -H | --header) want=1 ;;
@@ -50,7 +64,7 @@ printf '%s\n' "$cmd" | tr -d "\"'" | tr '|' '\n' | while IFS= read -r stage; do
 				*) paths=$((paths + 1)) ;;
 				esac
 			done
-			[ "$paths" = 1 ] || exit 1 ;;
+			[ -z "$want" ] && [ "$paths" = 1 ] || exit 1 ;;
 		issue | pr)
 			case $2 in view | list) ;; diff) [ "$1" = pr ] || exit 1 ;; *) exit 1 ;; esac
 			for a; do case $a in -w | --web | --w*) exit 1 ;; esac; done ;;
