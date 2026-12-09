@@ -1632,8 +1632,8 @@ fn dragOut(ui: *Ui, window: anytype, pointer: ?Event.Point, width: f32, height: 
 }
 
 /// How many of `q`'s events one frame takes: all of them, unless a drop
-/// (or a left release) is followed by another drop or a new drag from
-/// another app; then those up to it.
+/// (or a left release) is followed by another drop, a new drag from
+/// another app or a drag out's end; then those up to it.
 fn takes(q: *const event.Queue) usize {
     var ended = false;
     for (0..q.len) |k| switch (q.items[(q.head + k) % event.Queue.capacity]) {
@@ -1645,6 +1645,9 @@ fn takes(q: *const event.Queue) usize {
             ended = true;
         },
         .drag_enter => if (ended) return k,
+        // A drag out brought back and dropped: its targets take the drop
+        // before the platform's end of it is heard.
+        .drag_end => if (ended) return k,
         else => {},
     };
     return q.len;
@@ -3339,6 +3342,24 @@ test "a drag out brought back over the window is the app's own: its target takes
     try app.frame(&ui, &w, &.{.{ .drop = .{ .x = 5, .y = 1 } }});
     try testing.expect(app.dropped);
     w.finishDrag(.copy); // the platform's own end of the drop
+    try app.frame(&ui, &w, &.{});
+    try testing.expect(!app.dragging);
+    try testing.expectEqual(null, app.ended);
+}
+
+test "review of #548: a drag out brought back dropped, its platform end in the same batch: the target takes it, the source hears no end" {
+    var w: DragOutApp.Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: DragOutApp = .{ .kind = "text/plain", .data = "words" };
+    try app.dragOut(&ui, &w);
+    try app.frame(&ui, &w, &.{.pointer_leave});
+    try app.frame(&ui, &w, &.{.{ .drag_enter = .{ .x = 5, .y = 1, .text = true } }});
+    w.inject(.{ .drop = .{ .x = 5, .y = 1 } });
+    w.finishDrag(.copy);
+    try app.frame(&ui, &w, &.{});
+    try testing.expect(app.dropped);
     try app.frame(&ui, &w, &.{});
     try testing.expect(!app.dragging);
     try testing.expectEqual(null, app.ended);
