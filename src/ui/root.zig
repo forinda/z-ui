@@ -354,6 +354,7 @@ test {
     _ = @import("text/case.zig");
     _ = @import("text/category.zig");
     _ = @import("text/script.zig");
+    _ = @import("text/joining.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");
