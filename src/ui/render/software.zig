@@ -219,7 +219,7 @@ fn prefetch(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache, pla
         if (cmd != .glyph) continue;
         const c = cmd.glyph;
         if (!glyphNear(c, clip)) continue;
-        const q = try glyphs.getStyled(c.font, c.glyph, c.size, c.x, c.synthetic) orelse continue;
+        const q = try glyphs.getPainted(c.font, c.glyph, c.size, c.x, c.synthetic, c.color) orelse continue;
         if (glyphs.oversize) |*o| if (q.mask == o) return false;
         p.* = .of(q);
     }
@@ -614,12 +614,22 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
         .glyph => |c| {
             if (!glyphNear(c, clip)) continue;
             const p: Mask = switch (glyphs) {
-                .cache => |cache| Mask.of(try cache.getStyled(c.font, c.glyph, c.size, c.x, c.synthetic) orelse continue),
+                .cache => |cache| Mask.of(try cache.getPainted(c.font, c.glyph, c.size, c.x, c.synthetic, c.color) orelse continue),
                 // Looked up before for every glyph near `area`, which
                 // holds every clip.
                 .found => |f| f.placed[ci] orelse continue,
             };
             const top = toPixel(c.y) - p.mask.top;
+            // A color glyph (emoji) is an image: its own colors, never
+            // through the text contrast tables.
+            if (p.mask.color) |px| {
+                const x0 = p.x - drawn.x0;
+                const y0 = top - drawn.y0;
+                for (0..p.mask.height) |iy| for (0..p.mask.width) |ix| {
+                    view.blendPremultiplied(x0 + @as(i32, @intCast(ix)), y0 + @as(i32, @intCast(iy)), px[iy * p.mask.width + ix]);
+                };
+                continue;
+            }
             view.blendMaskRamp(p.x - drawn.x0, top - drawn.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color, glyphs.contrast().table(c.color));
         },
     };
@@ -2714,4 +2724,89 @@ test "square-cornered rects and borders at fractional edges: filled without a ca
         square.fillSquare(rc, if (hole) |in| if (in.w > 0 and in.h > 0) in else null else null, c);
         try testing.expectEqualSlices(u32, &want, &got);
     }
+}
+
+test "color glyphs draw in their own colors, never through the text contrast tables" {
+    const gpa = testing.allocator;
+    const data = try @import("../font/test_font.zig").colorFont(gpa);
+    defer gpa.free(data);
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(data));
+    const ink = Color.hex(0x202020);
+    const cmds = [_]DrawList.Command{
+        // COLR at 20 px: the square 2 × 2 px in red over the triangle (6
+        // × 8) in the text's color. CBDT at 8: 8 × 8 of see-through green.
+        .{ .glyph = .{ .font = id, .glyph = 5, .size = 20, .x = 4, .y = 20, .color = ink } },
+        .{ .glyph = .{ .font = id, .glyph = 3, .size = 8, .x = 20, .y = 20, .color = ink } },
+    };
+    var shown: [2][40 * 24]u32 = undefined;
+    for ([_]TextContrast{ .default, .off }, &shown) |contrast, *px| {
+        cache.clear();
+        cache.contrast = contrast;
+        @memset(px, 0xffffffff);
+        var b: Bitmap = .{ .pixels = px, .width = 40, .height = 24, .stride = 40 };
+        try render(gpa, &cmds, &b, &r, &cache);
+    }
+    try testing.expectEqualSlices(u32, &shown[0], &shown[1]);
+    const px = &shown[0];
+    try testing.expectEqual(0xffff0000, px[19 * 40 + 4]); // the square
+    try testing.expectEqual(Bitmap.pack(ink), px[19 * 40 + 8]); // the triangle beside it
+    var expected: Bitmap = .{ .pixels = @constCast(&[_]u32{0xffffffff}), .width = 1, .height = 1, .stride = 1 };
+    expected.blendPremultiplied(0, 0, Bitmap.pack(.{ .r = 0, .g = 255, .b = 0, .a = 128 }));
+    for (12..20) |y| for (20..28) |x| try testing.expectEqual(expected.pixels[0], px[y * 40 + x]);
+    try testing.expectEqual(0xffffffff, px[11 * 40 + 20]); // above it
+}
+
+test "color glyphs on four threads are drawn as on one" {
+    const gpa = testing.allocator;
+    const data = try @import("../font/test_font.zig").colorFont(gpa);
+    defer gpa.free(data);
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(data));
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(gpa);
+    var cmds: [200]DrawList.Command = undefined;
+    for (&cmds, 0..) |*c, i| c.* = .{ .glyph = .{
+        .font = id,
+        .glyph = if (i % 3 == 0) 3 else if (i % 3 == 1) 5 else 1,
+        .size = 10 + @as(f32, @floatFromInt(i % 7)) * 3,
+        .x = @as(f32, @floatFromInt(i % 20)) * 12.25,
+        .y = 20 + @as(f32, @floatFromInt(i / 20)) * 17,
+        .color = Color.hex(@intCast(0x102030 * (i % 5))),
+    } };
+    try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
+}
+
+test "golden: color glyphs beside text, on light and dark" {
+    const gpa = testing.allocator;
+    const data = try @import("../font/test_font.zig").colorFont(gpa);
+    defer gpa.free(data);
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const text_id = try cache.addFont(sans);
+    const color_id = try cache.addFont(try Font.parse(data));
+    const w = 96;
+    const h = 64;
+    var px: [w * h]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    for ([_]struct { u32, Color }{ .{ 0xfffafafa, Color.hex(0x1e1e2e) }, .{ 0xff1e1e2e, Color.hex(0xf0f0f0) } }, 0..) |scheme, row| {
+        const y: f32 = @floatFromInt(26 + 32 * row);
+        var half = b.view(0, @intCast(32 * row), w, @intCast(32 * (row + 1)));
+        half.clear(.{ .r = @truncate(scheme[0] >> 16), .g = @truncate(scheme[0] >> 8), .b = @truncate(scheme[0]) });
+        var list: DrawList = .{};
+        defer list.deinit(gpa);
+        _ = try @import("../text/measure.zig").draw(&list, gpa, &.{.{ .font = &sans, .id = text_id }}, "Hi", 4, y, 18, scheme[1]);
+        try list.add(gpa, .{ .glyph = .{ .font = color_id, .glyph = 5, .size = 50, .x = 30, .y = y, .color = scheme[1] } });
+        try list.add(gpa, .{ .glyph = .{ .font = color_id, .glyph = 3, .size = 18, .x = 52.3, .y = y, .color = scheme[1] } });
+        try list.add(gpa, .{ .glyph = .{ .font = color_id, .glyph = 3, .size = 9, .x = 75, .y = y, .color = scheme[1] } });
+        try render(gpa, list.commands.items, &b, &r, &cache);
+    }
+    try golden.expectMatches(b, "color_glyphs");
 }
