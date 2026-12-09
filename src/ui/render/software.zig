@@ -2754,7 +2754,8 @@ test "color glyphs draw in their own colors, never through the text contrast tab
     const px = &shown[0];
     try testing.expectEqual(0xffff0000, px[19 * 40 + 4]); // the square
     try testing.expectEqual(Bitmap.pack(ink), px[19 * 40 + 8]); // the triangle beside it
-    var expected: Bitmap = .{ .pixels = @constCast(&[_]u32{0xffffffff}), .width = 1, .height = 1, .stride = 1 };
+    var white_px = [_]u32{0xffffffff};
+    var expected: Bitmap = .{ .pixels = &white_px, .width = 1, .height = 1, .stride = 1 };
     expected.blendPremultiplied(0, 0, Bitmap.pack(.{ .r = 0, .g = 255, .b = 0, .a = 128 }));
     for (12..20) |y| for (20..28) |x| try testing.expectEqual(expected.pixels[0], px[y * 40 + x]);
     try testing.expectEqual(0xffffffff, px[11 * 40 + 20]); // above it
