@@ -65,9 +65,8 @@ pub const Local = struct {
 /// file header says; UTC (logged at info) when it can't be read, and on
 /// systems other than Linux.
 /// ponytail: Linux only; Windows and macOS give UTC until #584 and #585.
-/// ponytail: read once, when called; following a change while running
-/// is #594 (timedate1's `PropertiesChanged` on the system bus, or
-/// watching /etc/localtime).
+/// Read once, when called: `Ui.run` follows a change (timedate1 on the
+/// system bus, else `stamp` every few minutes) by calling it again.
 pub fn loadLocal(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, opts: Options) error{OutOfMemory}!Local {
     if (builtin.os.tag != .linux) {
         log.info("the system's time zone is read on Linux only: UTC", .{});
@@ -142,6 +141,30 @@ fn zoneName(path: []const u8) ?[]const u8 {
     const rest = path[at + "zoneinfo/".len ..];
     const name = if (std.mem.startsWith(u8, rest, "posix/")) rest["posix/".len..] else rest;
     return if (name.len > 0) name else null;
+}
+
+/// A fingerprint of the zone file at `path` (`/etc/localtime`): where
+/// its link points and the file's identity, size and change time. It
+/// changes when the link is moved to another zone or the file is
+/// replaced or rewritten; cheap enough to check every few minutes
+/// (`Ui.run` without timedate1). 0 off Linux.
+pub fn stamp(path: [:0]const u8) u64 {
+    if (builtin.os.tag != .linux) return 0;
+    var h: std.hash.Wyhash = .init(0);
+    var link: [4096]u8 = undefined;
+    const rc = std.os.linux.readlink(path, &link, link.len);
+    if (std.os.linux.errno(rc) == .SUCCESS and rc <= link.len) h.update(link[0..rc]);
+    var st: std.os.linux.Statx = undefined;
+    const mask: std.os.linux.STATX = .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true };
+    if (std.os.linux.errno(std.os.linux.statx(std.os.linux.AT.FDCWD, path, 0, mask, &st)) == .SUCCESS) {
+        h.update(std.mem.asBytes(&st.ino));
+        h.update(std.mem.asBytes(&st.dev_major));
+        h.update(std.mem.asBytes(&st.dev_minor));
+        h.update(std.mem.asBytes(&st.size));
+        h.update(std.mem.asBytes(&st.mtime));
+        h.update(std.mem.asBytes(&st.ctime));
+    } else h.update("missing");
+    return h.final();
 }
 
 const testing = std.testing;
@@ -380,4 +403,23 @@ test "the local zone's today: Paris after 22:00 UTC in summer is tomorrow" {
     const at: zone.Instant = .{ .ns = (@as(i128, 1_782_907_200) + 10 * 3600 + 1800) * std.time.ns_per_s };
     const local: zone.ZonedDateTime = .{ .instant = at, .zone = &l.zone };
     try testing.expectEqual(calendar.PlainDate{ .year = 2026, .month = 7, .day = 2 }, local.local().date);
+}
+
+test "stamp changes when /etc/localtime is linked to another zone or rewritten, not otherwise" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var t = try Tree.init();
+    defer t.deinit();
+    try t.tmp.dir.symLink(testing.io, "zoneinfo/Europe/Paris", "localtime", .{});
+    const paris_stamp = stamp(t.path("localtime"));
+    try testing.expectEqual(paris_stamp, stamp(t.path("localtime")));
+    try t.tmp.dir.deleteFile(testing.io, "localtime");
+    try t.tmp.dir.symLink(testing.io, "zoneinfo/America/New_York", "localtime", .{});
+    try testing.expect(stamp(t.path("localtime")) != paris_stamp);
+    // A copy rewritten in place (no link): its size changes.
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "copy", .data = paris });
+    const before = stamp(t.path("copy"));
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "copy", .data = new_york });
+    try testing.expect(stamp(t.path("copy")) != before);
+    // Missing is a stamp of its own.
+    try testing.expect(stamp(t.path("none")) != before);
 }

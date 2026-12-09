@@ -46,6 +46,8 @@
 const std = @import("std");
 const calendar = @import("calendar.zig");
 const zone_mod = @import("zone.zig");
+const relative = @import("relative.zig");
+const range = @import("range.zig");
 const PlainDate = calendar.PlainDate;
 const PlainTime = calendar.PlainTime;
 const PlainDateTime = calendar.PlainDateTime;
@@ -128,6 +130,10 @@ pub const Names = struct {
     date_time_patterns: [4][]const u8,
     /// The field sets `Fields` can ask for.
     skeletons: []const Skeleton,
+    /// Relative time's words ("yesterday", "5 minutes ago").
+    relative: relative.Words,
+    /// Ranges' joiners and durations' units ("1 hour, 30 minutes").
+    range: range.Words,
 };
 
 /// English, day first (en-GB's order, no commas), plain ASCII spaces.
@@ -174,11 +180,13 @@ pub const english: Names = .{
         .{ .fields = "Hms", .pattern = "HH:mm:ss" },
         .{ .fields = "ms", .pattern = "mm:ss" },
     },
+    .relative = relative.english,
+    .range = range.english,
 };
 
-const Kind = struct { date: bool = false, time: bool = false, zone: bool = false };
+pub const Kind = struct { date: bool = false, time: bool = false, zone: bool = false };
 
-fn kindOf(comptime V: type) Kind {
+pub fn kindOf(comptime V: type) Kind {
     return switch (V) {
         PlainDate => .{ .date = true },
         PlainTime => .{ .time = true },
@@ -276,14 +284,14 @@ pub fn formatParts(parts: []Part, buf: []u8, value: anytype, opts: Options(@Type
 pub fn formatPattern(w: *std.Io.Writer, pattern: []const u8, value: anytype, names: *const Names) (std.Io.Writer.Error || error{InvalidPattern})!void {
     _ = kindOf(@TypeOf(value));
     var sink: Sink = .{ .w = w };
-    run(&sink, pattern, valueOf(value), names, .{}, null) catch |e| return switch (e) {
+    run(&sink, pattern, valueOf(value), names, .{}) catch |e| return switch (e) {
         error.NoSpaceLeft => unreachable,
         else => |x| x,
     };
 }
 
 /// Where text goes: a writer, or parts in a buffer.
-const Sink = struct {
+pub const Sink = struct {
     w: ?*std.Io.Writer = null,
     parts: []Part = &.{},
     buf: []u8 = &.{},
@@ -292,9 +300,9 @@ const Sink = struct {
     /// Where the last part's text starts in `buf`.
     last: usize = 0,
 
-    const Err = std.Io.Writer.Error || error{ NoSpaceLeft, InvalidPattern };
+    pub const Err = std.Io.Writer.Error || error{ NoSpaceLeft, InvalidPattern };
 
-    fn put(s: *Sink, field: Part.Field, text: []const u8) Err!void {
+    pub fn put(s: *Sink, field: Part.Field, text: []const u8) Err!void {
         if (text.len == 0) return;
         if (s.w) |w| return w.writeAll(text);
         if (text.len > s.buf.len - s.used) return error.NoSpaceLeft;
@@ -314,13 +322,13 @@ const Sink = struct {
 
 /// A value's fields, whatever its type; fields past their range kept
 /// safe (a date clamped).
-const Value = struct {
+pub const Value = struct {
     date: ?PlainDate = null,
     time: ?PlainTime = null,
     zone: ?struct { offset_s: i32, abbreviation: []const u8 } = null,
 };
 
-fn valueOf(v: anytype) Value {
+pub fn valueOf(v: anytype) Value {
     return switch (@TypeOf(v)) {
         PlainDate => .{ .date = v.clamped() },
         PlainTime => .{ .time = clampedTime(v) },
@@ -340,15 +348,33 @@ fn clampedTime(t: PlainTime) PlainTime {
 
 /// Field widths a skeleton's pattern is written at, overriding the
 /// pattern's own (ICU's adjustFieldTypes): counts of letters, 0 keeps.
-const Adjust = struct { weekday: u8 = 0, month: u8 = 0, day: u8 = 0, year: u8 = 0 };
+pub const Adjust = struct { weekday: u8 = 0, month: u8 = 0, day: u8 = 0, year: u8 = 0 };
 
 fn formatTo(sink: *Sink, comptime V: type, value: V, opts: Options(V)) (Sink.Err || error{UnsupportedFields})!void {
-    const k = comptime kindOf(V);
     const v = valueOf(value);
+    const this_year = if (comptime kindOf(V).date) (if (opts.omit_current_year) |t| t.clamped().year == v.date.?.year else false) else false;
+    const p = try plan(V, opts, this_year);
+    var t: Tokens = .init(p);
+    while (try t.next()) |tok| try emit(sink, tok, v, opts.names, p.adjust);
+}
+
+/// What a value is written by, once its options are read: `top` (a
+/// date's or a time's pattern, or the glue joining both, `subs` its
+/// `{0}` and `{1}`), then `tail` (a zone asked for by `Fields`).
+/// `range.zig` walks it too.
+pub const Plan = struct {
+    top: []const u8,
+    subs: ?[2][]const u8 = null,
+    tail: []const u8 = "",
+    adjust: Adjust = .{},
+};
+
+/// The patterns `opts` asks for; `this_year`: the year is left out.
+pub fn plan(comptime V: type, opts: Options(V), this_year: bool) error{UnsupportedFields}!Plan {
+    const k = comptime kindOf(V);
     const names = opts.names;
     const clock: Clock = if (k.time) resolveClock(opts.clock, names) else .h23;
     const ci: usize = if (clock == .h12) 0 else 1;
-    const this_year = if (k.date) (if (opts.omit_current_year) |t| t.clamped().year == v.date.?.year else false) else false;
     if (opts.fields) |f| {
         var date_key: [8]u8 = undefined;
         var dn: usize = 0;
@@ -403,12 +429,10 @@ fn formatTo(sink: *Sink, comptime V: type, value: V, opts: Options(V)) (Sink.Err
         const date_pat = if (dn > 0) try skeleton(names, date_key[0..dn]) else null;
         const time_pat = if (tn > 0) try skeleton(names, time_key[0..tn]) else null;
         if (date_pat == null and time_pat == null) return error.UnsupportedFields;
-        try join(sink, v, names, adjust, date_pat, time_pat, names.date_time_patterns[glue]);
-        if (zone_style) |zs| {
-            try sink.put(.literal, " ");
-            try run(sink, if (zs == .offset) "O" else "z", v, names, .{}, null);
-        }
-        return;
+        var p = joinPatterns(date_pat, time_pat, names.date_time_patterns[glue]);
+        p.adjust = adjust;
+        if (zone_style) |zs| p.tail = if (zs == .offset) " O" else " z";
+        return p;
     }
     var date_style: ?Style = if (k.date) opts.date else null;
     var time_style: ?Style = if (k.time) opts.time else null;
@@ -422,13 +446,13 @@ fn formatTo(sink: *Sink, comptime V: type, value: V, opts: Options(V)) (Sink.Err
         const t: Style = if (!k.zone and (s == .full or s == .long)) .medium else s;
         break :blk names.time_patterns[ci][@backingInt(t)];
     } else null;
-    try join(sink, v, names, .{}, date_pat, time_pat, names.date_time_patterns[@backingInt(date_style orelse .short)]);
+    return joinPatterns(date_pat, time_pat, names.date_time_patterns[@backingInt(date_style orelse .short)]);
 }
 
 /// The date's and the time's patterns, joined by `glue` when both.
-fn join(sink: *Sink, v: Value, names: *const Names, adjust: Adjust, date_pat: ?[]const u8, time_pat: ?[]const u8, glue: []const u8) Sink.Err!void {
-    if (date_pat != null and time_pat != null) return run(sink, glue, v, names, adjust, .{ time_pat.?, date_pat.? });
-    try run(sink, date_pat orelse time_pat.?, v, names, adjust, null);
+fn joinPatterns(date_pat: ?[]const u8, time_pat: ?[]const u8, glue: []const u8) Plan {
+    if (date_pat != null and time_pat != null) return .{ .top = glue, .subs = .{ time_pat.?, date_pat.? } };
+    return .{ .top = date_pat orelse time_pat.? };
 }
 
 fn skeleton(names: *const Names, key: []const u8) error{UnsupportedFields}![]const u8 {
@@ -436,52 +460,119 @@ fn skeleton(names: *const Names, key: []const u8) error{UnsupportedFields}![]con
     return error.UnsupportedFields;
 }
 
-/// Runs a pattern into `sink`: literals and quoted text as they are,
-/// each run of a letter a field. `subs`: a glue pattern's `{0}` and
-/// `{1}`, themselves run without subs.
-fn run(sink: *Sink, pattern: []const u8, v: Value, names: *const Names, adjust: Adjust, subs: ?[2][]const u8) Sink.Err!void {
-    if (pattern.len > max_pattern) return error.InvalidPattern;
-    var i: usize = 0;
-    while (i < pattern.len) {
-        const c = pattern[i];
-        if (c == '\'') {
-            if (i + 1 < pattern.len and pattern[i + 1] == '\'') {
-                try sink.put(.literal, "'");
-                i += 2;
-                continue;
-            }
-            i += 1;
-            while (true) {
-                const end = std.mem.indexOfScalarPos(u8, pattern, i, '\'') orelse return error.InvalidPattern;
-                try sink.put(.literal, pattern[i..end]);
-                i = end + 1;
-                // `''` inside quotes is a quote, and the quoting goes on.
-                if (i < pattern.len and pattern[i] == '\'') {
-                    try sink.put(.literal, "'");
-                    i += 1;
+/// A piece of a pattern: text as it is, or a run of one field letter.
+pub const Token = union(enum) {
+    literal: []const u8,
+    field: struct { letter: u8, count: usize },
+};
+
+/// A plan's tokens in order: literals and quoted text, each run of a
+/// letter a field, a glue's `{0}` and `{1}` walked in place (themselves
+/// without subs), then the tail. Each pattern is untrusted: over
+/// `max_pattern` bytes or with an unclosed quote it is
+/// `error.InvalidPattern`.
+pub const Tokens = struct {
+    levels: [2]Level,
+    depth: usize = 1,
+    subs: ?[2][]const u8,
+    tail: ?[]const u8,
+
+    const Level = struct {
+        p: []const u8,
+        i: usize = 0,
+        quoted: bool = false,
+    };
+    const Item = union(enum) { token: Token, sub: u1 };
+
+    pub fn init(p: Plan) Tokens {
+        return .{ .levels = .{ .{ .p = p.top }, undefined }, .subs = p.subs, .tail = p.tail };
+    }
+
+    pub fn next(t: *Tokens) error{InvalidPattern}!?Token {
+        while (true) {
+            const l = &t.levels[t.depth - 1];
+            const item = try step(l, t.depth == 1 and t.subs != null) orelse {
+                if (t.depth == 2) {
+                    t.depth = 1;
                     continue;
                 }
-                break;
+                const tail = t.tail orelse return null;
+                t.tail = null;
+                t.subs = null;
+                l.* = .{ .p = tail };
+                continue;
+            };
+            switch (item) {
+                .token => |tok| return tok,
+                .sub => |k| {
+                    t.levels[1] = .{ .p = t.subs.?[k] };
+                    t.depth = 2;
+                },
             }
-            continue;
         }
-        if (subs) |s| if (c == '{' and i + 2 < pattern.len and pattern[i + 2] == '}' and (pattern[i + 1] == '0' or pattern[i + 1] == '1')) {
-            try run(sink, s[pattern[i + 1] - '0'], v, names, adjust, null);
-            i += 3;
-            continue;
-        };
-        if (std.ascii.isAlphabetic(c)) {
-            var n: usize = 1;
-            while (i + n < pattern.len and pattern[i + n] == c) n += 1;
-            try putField(sink, c, n, v, names, adjust);
-            i += n;
-            continue;
-        }
-        var end = i + 1;
-        while (end < pattern.len and !std.ascii.isAlphabetic(pattern[end]) and pattern[end] != '\'' and !(subs != null and pattern[end] == '{')) end += 1;
-        try sink.put(.literal, pattern[i..end]);
-        i = end;
     }
+
+    fn step(l: *Level, subs: bool) error{InvalidPattern}!?Item {
+        const p = l.p;
+        if (p.len > max_pattern) return error.InvalidPattern;
+        while (true) {
+            if (l.i >= p.len) return if (l.quoted) error.InvalidPattern else null;
+            const i = l.i;
+            if (l.quoted) {
+                const end = std.mem.indexOfScalarPos(u8, p, i, '\'') orelse return error.InvalidPattern;
+                if (end > i) {
+                    l.i = end;
+                    return .{ .token = .{ .literal = p[i..end] } };
+                }
+                // `''` inside quotes is a quote, and the quoting goes on.
+                if (i + 1 < p.len and p[i + 1] == '\'') {
+                    l.i = i + 2;
+                    return .{ .token = .{ .literal = "'" } };
+                }
+                l.i = i + 1;
+                l.quoted = false;
+                continue;
+            }
+            const c = p[i];
+            if (c == '\'') {
+                if (i + 1 < p.len and p[i + 1] == '\'') {
+                    l.i = i + 2;
+                    return .{ .token = .{ .literal = "'" } };
+                }
+                l.i = i + 1;
+                l.quoted = true;
+                continue;
+            }
+            if (subs and c == '{' and i + 2 < p.len and p[i + 2] == '}' and (p[i + 1] == '0' or p[i + 1] == '1')) {
+                l.i = i + 3;
+                return .{ .sub = @intCast(p[i + 1] - '0') };
+            }
+            if (std.ascii.isAlphabetic(c)) {
+                var n: usize = 1;
+                while (i + n < p.len and p[i + n] == c) n += 1;
+                l.i = i + n;
+                return .{ .token = .{ .field = .{ .letter = c, .count = n } } };
+            }
+            var end = i + 1;
+            while (end < p.len and !std.ascii.isAlphabetic(p[end]) and p[end] != '\'' and !(subs and p[end] == '{')) end += 1;
+            l.i = end;
+            return .{ .token = .{ .literal = p[i..end] } };
+        }
+    }
+};
+
+/// One token into `sink`.
+pub fn emit(sink: *Sink, tok: Token, v: Value, names: *const Names, adjust: Adjust) Sink.Err!void {
+    switch (tok) {
+        .literal => |text| try sink.put(.literal, text),
+        .field => |f| try putField(sink, f.letter, f.count, v, names, adjust),
+    }
+}
+
+/// Runs a pattern into `sink` with no subs.
+fn run(sink: *Sink, pattern: []const u8, v: Value, names: *const Names, adjust: Adjust) Sink.Err!void {
+    var t: Tokens = .init(.{ .top = pattern });
+    while (try t.next()) |tok| try emit(sink, tok, v, names, adjust);
 }
 
 /// One field: `count` of `letter`, as TR35's date field symbol table.
@@ -654,7 +745,7 @@ fn digits(out: []u8, n: u64, width: usize) usize {
 }
 
 /// An offset rounded to the minute, as `zone.zig` writes them.
-fn roundedToMinute(s: i32) i32 {
+pub fn roundedToMinute(s: i32) i32 {
     const m = @divTrunc(@as(i64, s) + (if (s < 0) @as(i64, -30) else 30), 60);
     return @intCast(std.math.clamp(m * 60, -(24 * 3600 - 60), 24 * 3600 - 60));
 }
