@@ -16,7 +16,8 @@
 //! English data: the hours, minutes and seconds go together ("09:00 –
 //! 09:30", never "09:00 – 30"); a numeric date is written whole at both
 //! ends ("03/01/2026 – 05/01/2026"); a weekday keeps its month ("Saturday
-//! 3 January – Monday 5 January 2026"). An end at midnight, shown
+//! 3 January – Monday 5 January 2026"), as Node 26's en-GB `formatRange`
+//! writes them. An end at midnight, shown
 //! without its time, is exclusive and counts as the day before
 //! (Android's `formatDateRange`): 10 Nov 00:00 to 12 Nov 00:00 is "10 –
 //! 11 Nov". The ends are written as given, the later first if so.
@@ -114,43 +115,52 @@ pub fn formatRange(w: *std.Io.Writer, a: anytype, b: @TypeOf(a), opts: fmt.Optio
     const names = opts.names;
     const va = fmt.valueOf(a);
     var vb = fmt.valueOf(b);
-    const this_year = if (k.date) (if (opts.omit_current_year) |t| blk: {
-        const y = t.clamped().year;
-        break :blk va.date.?.year == y and vb.date.?.year == y;
-    } else false) else false;
-    const p = try fmt.plan(V, opts, this_year);
 
-    // What the pattern shows.
+    // What the pattern shows; the time letters don't depend on the year.
     var shows_time = false;
     var weekday = false;
     var numeric_month = false;
+    var p = try fmt.plan(V, opts, false);
     var t: fmt.Tokens = .init(p);
     while (try t.next()) |tok| switch (tok) {
         .literal => {},
         .field => |f| switch (level(f.letter)) {
             2, 3 => shows_time = true,
-            else => if (f.letter == 'E') {
-                weekday = true;
-            } else if (f.letter == 'M' or f.letter == 'L') {
-                numeric_month = (if (p.adjust.month != 0) p.adjust.month else f.count) <= 2;
-            },
+            else => {},
         },
     };
     // An end at midnight shown without its time is exclusive: the day
     // before (Android).
-    if (k.time and !shows_time) {
+    // ponytail: midnight, not the zone's start of day: an end at 01:00
+    // where a zone's day starts then (a change at midnight, Santiago)
+    // isn't taken as exclusive; compare with `startOfDay` if it matters.
+    if (k.date and k.time and !shows_time) {
         const ad = va.date.?;
         const bd = vb.date.?;
         if (std.meta.eql(vb.time.?, PlainTime{}) and bd.epochDays() > ad.epochDays())
             vb.date = PlainDate.fromEpochDays(bd.epochDays() - 1) catch bd;
     }
+    // This year left out only when both ends are in it.
+    if (k.date) if (opts.omit_current_year) |today| {
+        const y = today.clamped().year;
+        if (va.date.?.year == y and vb.date.?.year == y) p = try fmt.plan(V, opts, true);
+    };
+    t = .init(p);
+    while (try t.next()) |tok| switch (tok) {
+        .literal => {},
+        .field => |f| if (f.letter == 'E') {
+            weekday = true;
+        } else if (f.letter == 'M' or f.letter == 'L') {
+            numeric_month = (if (p.adjust.month != 0) p.adjust.month else f.count) <= 2;
+        },
+    };
 
     // The greatest field that differs, at the precision shown.
     var greatest: u8 = 0;
     t = .init(p);
     while (try t.next()) |tok| switch (tok) {
         .literal => {},
-        .field => |f| if (differs(f.letter, va, vb)) {
+        .field => |f| if (differs(f.letter, f.count, va, vb)) {
             greatest = @max(greatest, level(f.letter));
         },
     };
@@ -160,8 +170,8 @@ pub fn formatRange(w: *std.Io.Writer, a: anytype, b: @TypeOf(a), opts: fmt.Optio
         while (try t.next()) |tok| try emitTo(&sink, tok, va, names, p.adjust);
         return;
     }
-    // A weekday keeps its month; a numeric date is written whole (ICU's
-    // English intervals).
+    // A weekday keeps its month; a numeric date is written whole (as
+    // Node 26's en-GB `formatRange`).
     if (greatest == day_level and weekday) greatest = month_level;
     if (greatest >= day_level and greatest < year_level and numeric_month) greatest = year_level;
 
@@ -211,13 +221,15 @@ fn level(letter: u8) u8 {
     };
 }
 
-/// Whether the two values differ in what `letter` shows.
-fn differs(letter: u8, a: Value, b: Value) bool {
+/// Whether the two values differ in what `count` of `letter` shows.
+fn differs(letter: u8, count: usize, a: Value, b: Value) bool {
     switch (level(letter)) {
         7 => {
             const za = a.zone orelse return false;
             const zb = b.zone orelse return false;
-            return za.offset_s != zb.offset_s or !std.mem.eql(u8, za.abbreviation, zb.abbreviation);
+            // Offsets are written to the minute; `z` may write the name.
+            if (fmt.roundedToMinute(za.offset_s) != fmt.roundedToMinute(zb.offset_s)) return true;
+            return letter == 'z' and count <= 3 and !std.mem.eql(u8, za.abbreviation, zb.abbreviation);
         },
         year_level, month_level, day_level => {
             const da = a.date orelse return false;
@@ -237,7 +249,11 @@ fn differs(letter: u8, a: Value, b: Value) bool {
                 'h', 'H', 'K', 'k' => ta.hour != tb.hour,
                 'm' => ta.minute != tb.minute,
                 's' => ta.second != tb.second,
-                else => ta.nanosecond != tb.nanosecond,
+                else => blk: {
+                    // The first `count` digits, as written.
+                    const step = std.math.pow(u32, 10, @intCast(9 - @min(count, 9)));
+                    break :blk ta.nanosecond / step != tb.nanosecond / step;
+                },
             };
         },
         else => return false,
@@ -367,6 +383,8 @@ test "#587: the joiner is an en dash where drawn and \"to\" for screen readers" 
     try expectRange("3 Jan to 5 Feb 2026", ymd(2026, 1, 3), ymd(2026, 2, 5), .{}, .to);
     try expectRange("09:00 to 11:30", hm(9, 0), hm(11, 30), .{}, .to);
     try expectRange("3 Jan 2026", ymd(2026, 1, 3), ymd(2026, 1, 3), .{}, .to);
+    try expectRange("9:00 AM to 1:30 PM", hm(9, 0), hm(13, 30), .{ .clock = .h12 }, .to);
+    try expectRange("3 Jan 2026, 09:00 to 5 Jan 2026, 11:30", at(ymd(2026, 1, 3), 9, 0), at(ymd(2026, 1, 5), 11, 30), .{ .date = .medium, .time = .short }, .to);
 }
 
 test "#587: time ranges: hours, minutes and seconds together, AM/PM once when shared" {
@@ -404,6 +422,8 @@ test "#587: date and time ranges; an exclusive end at midnight, shown without it
         .{ at(nov, 0, 0), at(ymd(2026, 11, 12), 0, 1), .{ .date = .medium }, "10 \u{2013} 12 Nov 2026" },
         .{ at(nov, 0, 0), at(ymd(2026, 11, 12), 0, 0), .{ .date = .medium, .time = .short }, "10 Nov 2026, 00:00 \u{2013} 12 Nov 2026, 00:00" },
         .{ at(nov, 0, 0), at(nov, 0, 0), .{ .date = .medium }, "10 Nov 2026" },
+        // This year left out once the end is the day before.
+        .{ at(ymd(2026, 12, 30), 0, 0), at(ymd(2027, 1, 1), 0, 0), .{ .date = .medium, .omit_current_year = ymd(2026, 12, 9) }, "30 \u{2013} 31 Dec" },
         // An end before its start isn't moved.
         .{ at(ymd(2026, 11, 12), 9, 0), at(nov, 0, 0), .{ .date = .medium }, "12 \u{2013} 10 Nov 2026" },
     };
@@ -430,6 +450,12 @@ test "#587: field values that aren't a date or time are written safely" {
     try formatRange(&w, PlainTime{ .hour = 31 }, PlainTime{}, .{ .clock = .h12 }, .dash);
     // A broken pattern in the app's own names is an error, never a panic.
     var names = fmt.english;
+    for ([_][]const u8{ "'x'", "d", "", "y" }) |pat| {
+        names.time_patterns[1][3] = pat;
+        w = .fixed(&buf);
+        formatRange(&w, PlainTime{}, PlainTime{ .hour = 3 }, .{ .names = &names }, .dash) catch {};
+    }
+    names = fmt.english;
     names.date_patterns[2] = "d 'MMM";
     w = .fixed(&buf);
     try testing.expectError(error.InvalidPattern, formatRange(&w, ymd(2026, 1, 3), ymd(2026, 1, 5), .{ .names = &names }, .dash));
@@ -484,6 +510,8 @@ test "#587: negative durations: one minus in front; mixed signs refused" {
         .{ .{ .seconds = -1, .nanoseconds = -500_000_000 }, .digital, "-0:00:01.5" },
         // The most negative of each field.
         .{ .{ .years = std.math.minInt(i32) }, .narrow, "-2147483648y" },
+        .{ .{ .years = std.math.minInt(i32), .hours = std.math.minInt(i64) }, .long, "-2147483648 years, 9223372036854775808 hours" },
+        .{ .{ .weeks = std.math.minInt(i32), .nanoseconds = std.math.minInt(i64) }, .short, "-2147483648 wks, 9223372036854 ms, 775 \u{3bc}s, 808 ns" },
         .{ .{ .hours = std.math.minInt(i64), .seconds = std.math.minInt(i64), .nanoseconds = std.math.minInt(i64) }, .digital, "-9223372036854775808:00:9223372046078147844.854775808" },
     };
     for (cases) |c| try expectDuration(c[2], c[0], c[1]);
@@ -514,5 +542,22 @@ test "#587: every byte mutation of an app's patterns gives text or an error, nev
         formatRange(&w, a, b, .{ .date = .medium, .time = .short, .names = &names }, .dash) catch {};
         w = .fixed(&buf);
         formatRange(&w, a.local().date, b.local().date, .{ .names = &names }, .to) catch {};
+        w = .fixed(&buf);
+        formatRange(&w, a.local().time, b.local().time, .{ .names = &names }, .to) catch {};
+        w = .fixed(&buf);
+        formatRange(&w, a.local(), b.local(), .{ .date = .medium, .names = &names }, .to) catch {};
     }
+}
+
+test "#587: equal at the precision shown: fractions to their digits, offsets to the minute" {
+    var names = fmt.english;
+    names.time_patterns[1][3] = "HH:mm:ss.SS";
+    const a: PlainTime = .{ .hour = 9, .second = 5, .nanosecond = 120_000_000 };
+    try expectRange("09:00:05.12", a, .{ .hour = 9, .second = 5, .nanosecond = 125_000_000 }, .{ .names = &names }, .dash);
+    try expectRange("09:00:05.12 \u{2013} 09:00:05.13", a, .{ .hour = 9, .second = 5, .nanosecond = 130_000_000 }, .{ .names = &names }, .dash);
+    const z1 = Zone.fixed(3600);
+    const z2 = Zone.fixed(3610);
+    const x = try ZonedDateTime.fromLocal(at(ymd(2026, 1, 3), 9, 0), &z1, .compatible);
+    const y = try ZonedDateTime.fromLocal(at(ymd(2026, 1, 3), 11, 0), &z2, .compatible);
+    try expectRange("09:00 \u{2013} 11:00 UTC+1", x, y, .{ .fields = .{ .hour = true, .minute = true, .zone = .offset } }, .dash);
 }

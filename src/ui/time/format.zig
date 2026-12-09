@@ -745,7 +745,7 @@ fn digits(out: []u8, n: u64, width: usize) usize {
 }
 
 /// An offset rounded to the minute, as `zone.zig` writes them.
-fn roundedToMinute(s: i32) i32 {
+pub fn roundedToMinute(s: i32) i32 {
     const m = @divTrunc(@as(i64, s) + (if (s < 0) @as(i64, -30) else 30), 60);
     return @intCast(std.math.clamp(m * 60, -(24 * 3600 - 60), 24 * 3600 - 60));
 }
