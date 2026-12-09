@@ -32,8 +32,10 @@
 //! glyph; `apply` then works out each one's offset from its own pen,
 //! parents first (HarfBuzz's "attachment chains"). Marks (GDEF class 3)
 //! take no advance, so a mark sits over its base and the next letter
-//! starts after the base, as HarfBuzz zeroes them; marks follow their
-//! base in either direction, which is how run.zig lays them out.
+//! starts after the base, as HarfBuzz zeroes them. Left to right a mark
+//! is drawn from the pen after its base; right to left a base and its
+//! marks show in reverse, so from the base's own pen (`Options.rtl`),
+//! which is how run.zig lays them out.
 //!
 //! Kerning is kern.zig's (`kern` features, per pair): this file leaves
 //! the `kern` feature alone.
@@ -163,7 +165,7 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
     for (items, out) |it, *p| if (c.gdef.isMark(it.glyph)) {
         p.advance = 0;
     };
-    resolve(out);
+    resolve(out, options.rtl);
     return work;
 }
 
@@ -171,7 +173,10 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
 /// offset from its parent's drawn place, less the pen's way from the
 /// parent to it; a cursive glyph's y from its parent's. Parents first;
 /// a chain longer than `max_steps` is cut (its top stays as it is).
-fn resolve(out: []Position) void {
+/// Right to left the glyphs show in reverse, so the pen's way from a
+/// parent to a mark after it is the advances after the parent up to
+/// and with the mark, not the parent's own (as HarfBuzz works it out).
+fn resolve(out: []Position, rtl: bool) void {
     for (0..out.len) |start| {
         if (out[start].attach == 0) continue;
         // The way up to a resolved glyph or a root, then down it.
@@ -198,7 +203,11 @@ fn resolve(out: []Position) void {
             switch (out[i].kind) {
                 .mark => {
                     var x = out[i].x_offset + parent.x_offset;
-                    if (j < i) {
+                    if (rtl) {
+                        if (j < i) {
+                            for (out[j + 1 .. i + 1]) |p| x += p.advance;
+                        } else for (out[i + 1 .. j + 1]) |p| x -= p.advance;
+                    } else if (j < i) {
                         for (out[j..i]) |p| x -= p.advance;
                     } else for (out[i..j]) |p| x += p.advance;
                     out[i].x_offset = x;
@@ -773,6 +782,19 @@ test "mark-to-base: the mark's anchor on its base's, past other marks" {
     // A base the lookup doesn't cover (4), or none at all: nothing.
     try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 0, 0, 0 } }, try positions(gpa, &f, &.{ 4, 5 }, .{}));
     try expectPlaced(&.{.{ 0, 0, 0 }}, try positions(gpa, &f, &.{5}, .{}));
+}
+
+test "right to left, a mark's offset is from its base's pen, as HarfBuzz gives it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try markFont(gpa, 0, 0, try gdef(gpa));
+    // Right to left a base's marks are drawn from its pen (its left
+    // edge on screen: run.zig puts them there), so the base's advance
+    // isn't taken off: 300 - 100, 700 - 500.
+    try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 0, 200, 200 } }, try positions(gpa, &f, &.{ 1, 5 }, .{ .rtl = true }));
+    // Mark on mark: 5 on the base, 7 on 5 (5's anchor (120, 900)).
+    try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 0, 200, 200 }, .{ 0, 320, 1100 } }, try positions(gpa, &f, &.{ 1, 5, 7 }, .{ .rtl = true }));
 }
 
 test "mark-to-base: a base moved by an earlier lookup takes its marks along" {

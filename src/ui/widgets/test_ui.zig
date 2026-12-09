@@ -100,7 +100,13 @@ pub fn glyphs(f: *const Ui.Frame) usize {
 
 /// The first command of kind `tag` in `f`'s draw list.
 pub fn first(f: *const Ui.Frame, comptime tag: std.meta.Tag(DrawList.Command)) ?@FieldType(DrawList.Command, @tagName(tag)) {
-    for (f.list.commands.items) |c| if (c == tag) return @field(c, @tagName(tag));
+    return firstIn(f.list.commands.items, tag);
+}
+
+/// The first command of kind `tag` in `cmds` (a popup's own layer:
+/// `Frame.native_layers`), or null.
+pub fn firstIn(cmds: []const DrawList.Command, comptime tag: std.meta.Tag(DrawList.Command)) ?@FieldType(DrawList.Command, @tagName(tag)) {
+    for (cmds) |c| if (c == tag) return @field(c, @tagName(tag));
     return null;
 }
 

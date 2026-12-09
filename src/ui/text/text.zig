@@ -9,8 +9,9 @@
 //! - `run`: shaped runs, glyphs placed once and drawn;
 //! - `hit`: carets and selections on a run;
 //! - `wrap`: a run cut into lines;
-//! - `utf8`, `grapheme`, `bidi`, `linebreak`, `category`, `script`:
-//!   Unicode, from decoding to the annexes (UAX #29, #9, #14, #44, #24);
+//! - `utf8`, `grapheme`, `bidi`, `linebreak`, `category`, `script`,
+//!   `joining`: Unicode, from decoding to the annexes (UAX #29, #9, #14,
+//!   #44, #24) and cursive joining (§9.2);
 //! - `fuzzy`: fuzzy matching, for palettes and finders.
 //!
 //! Spec: https://www.unicode.org/reports/ (the annexes each file follows).
@@ -30,6 +31,12 @@ pub const styled = measure.styled;
 /// `pick` in a style: the face for it in the first family with the code
 /// point, the glyph, and the style left to make up.
 pub const pickStyled = measure.pickStyled;
+/// How a code point asks to be shown: as a color emoji or as text (UTS #51).
+pub const Presentation = measure.Presentation;
+/// A code point's presentation from itself and the variation selector after it.
+pub const presentation = measure.presentation;
+/// The face, glyph and made-up style for a code point shown as `Presentation` asks.
+pub const pickPresented = measure.pickPresented;
 /// Ascent, descent and line height of a font at a size.
 pub const LineMetrics = measure.LineMetrics;
 /// `font`'s line metrics at `size` pixels.
@@ -70,5 +77,8 @@ pub const linebreak = @import("linebreak.zig");
 pub const category = @import("category.zig");
 /// Scripts (UAX #24) of code points, and text cut into runs of one script.
 pub const script = @import("script.zig");
+/// Cursive joining (Arabic, Syriac, ...): each letter's form by its
+/// neighbours, for the shaper.
+pub const joining = @import("joining.zig");
 /// Fuzzy matching: subsequence scores and match positions.
 pub const fuzzy = @import("fuzzy.zig");

@@ -42,7 +42,7 @@ pub const Event = union(enum) {
     resize: Size,
     /// The user asked to close the window.
     close,
-    /// The clipboard (or primary selection) text a paste asked for has
+    /// The clipboard (or primary selection) data a paste asked for has
     /// been read (from another app, in the background): paste again to
     /// take it.
     paste,
@@ -56,12 +56,25 @@ pub const Event = union(enum) {
     /// It was dropped at a point, and its data has been read (the app
     /// gets it through its drop target).
     drop: Point,
+    /// The app's drag out to other apps (`Window.startDrag`) ended: how
+    /// the app it was dropped on took it, or cancelled (refused, dropped
+    /// nowhere, Escape).
+    drag_end: DragEnd,
 
     /// A point in pixels.
     pub const Point = struct { x: f32, y: f32 };
 
     /// Where a drag from another app came in, and what it offers.
     pub const DragEnter = struct { x: f32, y: f32, text: bool = false, uris: bool = false };
+
+    /// How a drag out to other apps ended (`drag_end`).
+    pub const DragEnd = enum { cancelled, copy, move };
+
+    /// What another app may do with a drag out (`Window.startDrag`):
+    /// copy it, move it (the app deletes its own after a `move` end), or
+    /// ask the user which (the compositor's menu; the answer is a copy or
+    /// a move).
+    pub const DragActions = packed struct(u3) { copy: bool = true, move: bool = false, ask: bool = false };
 
     /// A pointer button pressed or released at a point.
     pub const Button = struct {

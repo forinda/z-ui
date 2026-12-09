@@ -174,7 +174,7 @@ pub const Feature = struct { tag: *const [4]u8, lookups: []const u16 };
 /// A GSUB or GPOS table: one script (`script`, default LangSys using every
 /// feature), the features, the lookups.
 pub fn layoutTable(gpa: std.mem.Allocator, script: *const [4]u8, features: []const Feature, lookups: []const Lookup) ![]const u8 {
-    var all: [8]u16 = undefined;
+    var all: [16]u16 = undefined;
     for (0..features.len) |i| all[i] = @intCast(i);
     return layoutScripts(gpa, &.{.{ .tag = script, .features = all[0..features.len] }}, features, lookups);
 }
@@ -214,7 +214,7 @@ pub fn layoutScripts(gpa: std.mem.Allocator, scripts: []const Script, features: 
     {
         var f = bytes(gpa);
         try f.u16s(&.{@intCast(features.len)});
-        var fields: [8]usize = undefined;
+        var fields: [16]usize = undefined;
         for (features, 0..) |ft, i| {
             try f.buf.appendSlice(gpa, ft.tag);
             fields[i] = try f.offset();

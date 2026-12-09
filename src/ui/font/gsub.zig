@@ -24,9 +24,14 @@
 //! (text/script.zig), and `Options.script` names its OpenType tags; the
 //! font's entry for the first it has, else `DFLT`, `dflt` or `latn`
 //! (otl.langSys, as HarfBuzz picks), gives the features applied. This
-//! is the seam a script's own shaper (Arabic joining forms, Indic
-//! reordering) hooks into: it picks the features by script before the
-//! lookups run.
+//! is the seam a script's own shaper hooks into. Joining scripts
+//! (Arabic, Syriac, ...: `Options.joining`) apply theirs in stages, as
+//! HarfBuzz's Arabic shaper does: `ccmp` and `locl`; then each of
+//! `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2`, `init` alone, at the
+//! glyphs whose `Item.form` (text/joining.zig) it names; then `rlig`
+//! (lam-alef); then `rclt` and `calt`; then `mset`, `liga`, `clig`.
+//! Within a stage lookups go in lookup order; a stage sees what the one
+//! before made.
 //!
 //! Fonts are untrusted: reads are bounds-checked, nested lookups are
 //! limited in depth, and the buffer's growth and the work per call are
@@ -37,10 +42,10 @@
 // ponytail: each script's default language system (no language input
 // picks another: languages and locales, E31); the features are the
 // default horizontal ones HarfBuzz turns on (ccmp, locl, rlig, rclt,
-// calt, clig, liga), with no per-range on/off; no script's own features
-// (Arabic's init/medi/fina, Indic's) or shaper (#403, #404); alternate
-// (3) lookups are not applied. Enough for Latin, Greek, Cyrillic and
-// code ligatures.
+// calt, clig, liga), and the joining ones, with no per-range on/off; no
+// Indic shaper (#404); alternate (3) lookups are not applied. ZWJ and
+// ZWNJ are matched like any glyph (HarfBuzz passes over ZWJ in most
+// features' contexts).
 
 const std = @import("std");
 const Font = @import("Font.zig");
@@ -48,9 +53,16 @@ const otl = @import("otl.zig");
 const sub = otl.sub;
 const be = otl.be;
 
-/// One glyph of the buffer substitution works on, and the byte of the
-/// text it came from (its cluster).
-pub const Item = struct { glyph: u16, byte: u32 };
+/// One glyph of the buffer substitution works on, the byte of the text
+/// it came from (its cluster), and its joining form (text/joining.zig):
+/// which of the joining features (`isol`, `fina`, ...) apply to it when
+/// `Options.joining` is on.
+pub const Item = struct { glyph: u16, byte: u32, form: Form = .none };
+
+/// A cursive script's joining form, named by the feature that gives it:
+/// isolated, final (Syriac's second and third final for Alaph), medial
+/// (second medial), initial; `none` for characters that don't join.
+pub const Form = enum(u3) { none, isol, fina, fin2, fin3, medi, med2, init };
 
 /// Which optional features apply. The required ones (`ccmp`, `locl`,
 /// `rlig`, `rclt`) always do.
@@ -62,6 +74,11 @@ pub const Options = struct {
     /// (`text.script.otTags`); then `DFLT`, `dflt` and `latn`, as
     /// HarfBuzz looks. Empty: the font's default script.
     script: []const [4]u8 = &.{"latn".*},
+    /// The text joins (Arabic, Syriac, ...: `text.joining`): the
+    /// features apply in the stages HarfBuzz's Arabic shaper has, each of
+    /// `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2` and `init` to the
+    /// glyphs of its `Item.form` only.
+    joining: bool = false,
 };
 
 /// Lookups the chosen features may name: a real font names a few
@@ -81,13 +98,24 @@ pub fn apply(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
 fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), options: Options) error{OutOfMemory}!u64 {
     const table = f.tables.gsub orelse return 0;
     if (items.items.len == 0) return 0;
+    // Each stage's lookups, one after the other in `wanted`.
+    const stages: []const Stage = if (options.joining) &joining_stages else &default_stages;
     var wanted: [max_lookups]u16 = undefined;
-    const lookups = chosenLookups(table, options, &wanted);
+    var ends: [joining_stages.len]usize = undefined;
+    var used: usize = 0;
+    for (stages, 0..) |stage, k| {
+        var tags: [8][4]u8 = undefined;
+        @memcpy(tags[0..stage.tags.len], stage.tags);
+        if (options.ligatures) @memcpy(tags[stage.tags.len..][0..stage.ligatures.len], stage.ligatures);
+        const n = stage.tags.len + if (options.ligatures) stage.ligatures.len else 0;
+        used += otl.featureLookups(table, options.script, tags[0..n], k == 0, wanted[used..]).len;
+        ends[k] = used;
+    }
     const list = sub(table, 0, be(u16, table, 8) orelse return 0) orelse return 0;
     // Real fonts try a handful of subtables and rules per glyph and
     // lookup; 64 is plenty (JetBrains Mono's 157 lookups match HarfBuzz on
     // long lines), and a font built to make far more work stops there.
-    const budget: u64 = 4096 + 64 * @as(u64, lookups.len) * items.items.len;
+    const budget: u64 = 4096 + 64 * @as(u64, used) * items.items.len;
     var c: Ctx = .{
         .gpa = gpa,
         .list = list,
@@ -96,27 +124,64 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
         .max_len = @max(64, items.items.len * 8),
         .budget = budget,
     };
-    for (lookups) |index| {
-        if (c.lookupKind(index) == 8) {
-            // Reverse chaining: right to left, one glyph each.
-            var i = items.items.len;
-            while (i > 0 and c.budget > 0) {
-                i -= 1;
-                _ = try c.applyAt(index, i, 0);
+    var start: usize = 0;
+    for (stages, ends[0..stages.len]) |stage, end| {
+        defer start = end;
+        for (wanted[start..end]) |index| {
+            if (c.lookupKind(index) == 8) {
+                // Reverse chaining: right to left, one glyph each.
+                var i = items.items.len;
+                while (i > 0 and c.budget > 0) {
+                    i -= 1;
+                    if (stage.form == .none or items.items[i].form == stage.form) _ = try c.applyAt(index, i, 0);
+                }
+                continue;
             }
-            continue;
+            var i: usize = 0;
+            while (i < items.items.len and c.budget > 0) {
+                if (stage.form != .none and items.items[i].form != stage.form) {
+                    i += 1;
+                    continue;
+                }
+                i = try c.applyAt(index, i, 0) orelse i + 1;
+            }
         }
-        var i: usize = 0;
-        while (i < items.items.len and c.budget > 0) i = try c.applyAt(index, i, 0) orelse i + 1;
     }
     return budget - c.budget;
 }
 
-/// The lookups of the features we apply, sorted, each once.
-fn chosenLookups(table: []const u8, options: Options, out: *[max_lookups]u16) []const u16 {
-    const all = [_][4]u8{ "ccmp".*, "locl".*, "rlig".*, "rclt".*, "calt".*, "clig".*, "liga".* };
-    return otl.featureLookups(table, options.script, if (options.ligatures) &all else all[0..4], true, out);
-}
+/// Features applied together, their lookups in lookup order: `tags`
+/// always, `ligatures` when `Options.ligatures` is on; with a `form`,
+/// only at glyphs of that joining form. The first stage also applies the
+/// language system's required feature.
+const Stage = struct { tags: []const [4]u8, ligatures: []const [4]u8 = &.{}, form: Form = .none };
+
+/// Every script but the joining ones: one stage.
+const default_stages = [_]Stage{
+    .{ .tags = &.{ "ccmp".*, "locl".*, "rlig".*, "rclt".* }, .ligatures = &.{ "calt".*, "clig".*, "liga".* } },
+};
+
+/// Joining scripts, as HarfBuzz's Arabic shaper orders them: the
+/// composition features, each joining form's feature on its own, the
+/// required ligatures (lam-alef), contextual alternates, then the rest
+/// (`mset`: mark positioning by substitution).
+// ponytail: no `stch` (Syriac's stretched abbreviation mark is drawn
+// unstretched), and no fallback shaping for fonts without these features
+// (HarfBuzz builds them from the presentation forms in a font's cmap):
+// such text draws in isolated forms.
+const joining_stages = [_]Stage{
+    .{ .tags = &.{ "ccmp".*, "locl".* } },
+    .{ .tags = &.{"isol".*}, .form = .isol },
+    .{ .tags = &.{"fina".*}, .form = .fina },
+    .{ .tags = &.{"fin2".*}, .form = .fin2 },
+    .{ .tags = &.{"fin3".*}, .form = .fin3 },
+    .{ .tags = &.{"medi".*}, .form = .medi },
+    .{ .tags = &.{"med2".*}, .form = .med2 },
+    .{ .tags = &.{"init".*}, .form = .init },
+    .{ .tags = &.{"rlig".*} },
+    .{ .tags = &.{"rclt".*}, .ligatures = &.{"calt".*} },
+    .{ .tags = &.{"mset".*}, .ligatures = &.{ "liga".*, "clig".* } },
+};
 
 /// State while applying lookups to one buffer.
 const Ctx = struct {
@@ -217,8 +282,9 @@ const Ctx = struct {
         if (n == 0 or 2 + 2 * @as(usize, n) > seq.len) return null;
         if (c.glyphs().len + n - 1 > c.max_len) return null;
         const byte = c.glyphs()[i].byte;
+        const form = c.glyphs()[i].form;
         c.glyphs()[i].glyph = be(u16, seq, 2).?;
-        for (1..n) |j| try c.items.insert(c.gpa, i + j, .{ .glyph = be(u16, seq, 2 + 2 * j).?, .byte = byte });
+        for (1..n) |j| try c.items.insert(c.gpa, i + j, .{ .glyph = be(u16, seq, 2 + 2 * j).?, .byte = byte, .form = form });
         return i + n;
     }
 
@@ -395,6 +461,118 @@ fn run(gpa: std.mem.Allocator, f: *const Font, glyphs: []const u16, options: Opt
     }
     if (out_bytes) |p| p.* = bs;
     return out;
+}
+
+/// `run` with a joining form per glyph and `Options.joining` on.
+fn runForms(gpa: std.mem.Allocator, f: *const Font, glyphs: []const u16, forms: []const Form, options: Options) ![]const u16 {
+    var items: std.ArrayList(Item) = .empty;
+    for (glyphs, forms, 0..) |g, form, i| try items.append(gpa, .{ .glyph = g, .byte = @intCast(i), .form = form });
+    var o = options;
+    o.joining = true;
+    try apply(gpa, f, &items, o);
+    const out = try gpa.alloc(u16, items.items.len);
+    for (items.items, out) |it, *g| g.* = it.glyph;
+    return out;
+}
+
+test "joining: each form's feature applies to the glyphs of that form only" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubTable(gpa, "arab", &.{
+        .{ .tag = "isol", .lookups = &.{0} },
+        .{ .tag = "fina", .lookups = &.{1} },
+        .{ .tag = "medi", .lookups = &.{2} },
+        .{ .tag = "init", .lookups = &.{3} },
+        .{ .tag = "fin2", .lookups = &.{4} },
+        .{ .tag = "fin3", .lookups = &.{5} },
+        .{ .tag = "med2", .lookups = &.{6} },
+    }, &.{
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{1}, 10)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{1}, 20)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{1}, 30)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{1}, 40)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{1}, 50)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{1}, 60)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{1}, 70)} },
+    }), null);
+    const opts: Options = .{ .script = &.{"arab".*} };
+    try testing.expectEqualSlices(u16, &.{ 11, 41, 31, 21, 1, 51, 61, 71 }, try runForms(gpa, &f, &.{ 1, 1, 1, 1, 1, 1, 1, 1 }, &.{ .isol, .init, .medi, .fina, .none, .fin2, .fin3, .med2 }, opts));
+    // Without joining, the form features aren't applied at all.
+    try testing.expectEqualSlices(u16, &.{ 1, 1 }, try run(gpa, &f, &.{ 1, 1 }, opts, null));
+}
+
+test "joining: features apply stage by stage in HarfBuzz's order, not lookup order" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // Lam (3) alef (2): init and fina give their joined forms (5, 6),
+    // then rlig makes the lam-alef ligature (7) of them, then calt
+    // turns it into 8 and liga 8 into 9. mset shares liga's stage, in
+    // lookup order: its 9 → 10 came before there was a 9. The lookups
+    // are listed backwards: by lookup order alone nothing would match.
+    const f = try fontWith(gpa, try gsubTable(gpa, "arab", &.{
+        .{ .tag = "mset", .lookups = &.{0} },
+        .{ .tag = "liga", .lookups = &.{1} },
+        .{ .tag = "calt", .lookups = &.{2} },
+        .{ .tag = "rlig", .lookups = &.{3} },
+        .{ .tag = "init", .lookups = &.{4} },
+        .{ .tag = "fina", .lookups = &.{5} },
+        .{ .tag = "ccmp", .lookups = &.{6} },
+    }, &.{
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{9}, &.{10})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{8}, &.{9})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{7}, &.{8})} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{5}, &.{&.{.{ .glyph = 7, .components = &.{6} }}})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{3}, &.{5})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{2}, &.{6})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{4}, &.{3})} }, // ccmp first: 4 → lam
+    }), null);
+    const opts: Options = .{ .script = &.{"arab".*} };
+    try testing.expectEqualSlices(u16, &.{9}, try runForms(gpa, &f, &.{ 4, 2 }, &.{ .init, .fina }, opts));
+    // Ligatures off: no calt or liga, still rlig.
+    var off = opts;
+    off.ligatures = false;
+    try testing.expectEqualSlices(u16, &.{7}, try runForms(gpa, &f, &.{ 4, 2 }, &.{ .init, .fina }, off));
+}
+
+test "joining: a decomposed glyph keeps its form; a ligature the first component's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubTable(gpa, "arab", &.{
+        .{ .tag = "ccmp", .lookups = &.{ 0, 1 } },
+        .{ .tag = "init", .lookups = &.{2} },
+    }, &.{
+        .{ .kind = 2, .subtables = &.{try multiple(gpa, &.{1}, &.{&.{ 1, 2 }})} }, // 1 → 1 2
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{4}, &.{&.{.{ .glyph = 3, .components = &.{5} }}})} }, // 4 5 → 3
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{ 1, 2, 3 }, 100)} },
+    }), null);
+    const opts: Options = .{ .script = &.{"arab".*} };
+    try testing.expectEqualSlices(u16, &.{ 101, 102, 5 }, try runForms(gpa, &f, &.{ 1, 5 }, &.{ .init, .fina }, opts));
+    try testing.expectEqualSlices(u16, &.{103}, try runForms(gpa, &f, &.{ 4, 5 }, &.{ .init, .fina }, opts));
+    try testing.expectEqualSlices(u16, &.{3}, try runForms(gpa, &f, &.{ 4, 5 }, &.{ .fina, .init }, opts));
+}
+
+test "joining: running out of memory anywhere leaves no leak" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try fontWith(a, try gsubTable(a, "arab", &.{
+        .{ .tag = "init", .lookups = &.{0} },
+    }, &.{
+        .{ .kind = 2, .subtables = &.{try multiple(a, &.{1}, &.{&.{ 1, 2, 3 }})} },
+    }), null);
+    try testing.checkAllAllocationFailures(gpa, struct {
+        fn go(g: std.mem.Allocator, font: *const Font) !void {
+            var items: std.ArrayList(Item) = .empty;
+            defer items.deinit(g);
+            try items.appendSlice(g, &.{ .{ .glyph = 1, .byte = 0, .form = .init }, .{ .glyph = 1, .byte = 2, .form = .fina } });
+            try apply(g, font, &items, .{ .script = &.{"arab".*}, .joining = true });
+            try testing.expectEqual(4, items.items.len);
+        }
+    }.go, .{&f});
 }
 
 test "single substitutions, both formats, in lookup order" {

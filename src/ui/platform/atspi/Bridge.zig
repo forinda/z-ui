@@ -849,7 +849,7 @@ const Call = struct {
         return switch (i) {
             .accessible, .component => true,
             .application => false,
-            .action => roles.actionOf(n.role) != null,
+            .action => roles.actionOfNode(n) != null,
             .text => atspi_text.hasTextNode(n),
             .value => n.range != null,
         };
@@ -1197,10 +1197,10 @@ const Call = struct {
         };
     }
 
-    // Action: one per node that has it (`roles.actionOf`), a click.
+    // Action: one per node that has it (`roles.actionOfNode`), a click.
 
     fn action(c: *Call, member: []const u8) CallError!?[]const u8 {
-        const a = roles.actionOf(c.asNode().?.role).?; // `has(.action)`
+        const a = roles.actionOfNode(c.asNode().?).?; // `has(.action)`
         var buf: [max_binding]u8 = undefined;
         const binding = keyBinding(c.asNode().?.shortcut, &buf);
         if (eql(member, "GetNActions")) {
@@ -3489,6 +3489,36 @@ test "DoAction on a checkbox toggles it" {
     const got = try h.signals();
     defer testing.allocator.free(got);
     try testing.expect(std.mem.find(u8, got, "Object.StateChanged checked 1 \"0\"\n") != null);
+}
+
+test "#431: DoAction on a calendar's day picks it" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 300, 300, 1);
+    defer w.close();
+    w.advance(500);
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.accessibility = &h.bridge;
+    const App = struct {
+        h: *Harness,
+        day: ?widgets.Date = .{ .year = 2026, .month = 12, .day = 9 },
+        serial: u32 = 0,
+        fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
+            _ = try widgets.calendar(f, @src(), .{ .x = 0, .y = 0, .w = 280, .h = 280 }, &app.day, .{});
+            if (app.serial != 0) return;
+            const id = for (f.semantics.nodes.items) |n| {
+                if (std.mem.eql(u8, n.label, "Thursday 17 December 2026")) break n.id;
+            } else return error.TestUnexpectedResult;
+            var buf: [max_path]u8 = undefined;
+            app.serial = try callAsync(app.h, idPath(id, &buf), action_iface, "DoAction", "i", .{@as(i32, 0)});
+        }
+    };
+    var app: App = .{ .h = &h };
+    try t.ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(try boolReply(&h, app.serial));
+    try testing.expectEqual(@as(?widgets.Date, .{ .year = 2026, .month = 12, .day = 17 }), app.day);
 }
 
 test "GrabFocus moves the keyboard focus to the widget" {
