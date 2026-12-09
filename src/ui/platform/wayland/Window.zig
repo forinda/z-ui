@@ -740,9 +740,14 @@ pub fn close(w: *Window) void {
         gpa.destroy(w);
         return;
     }
-    w.closePopups();
+    // Every popup first, the newest first (a submenu before its menu,
+    // a toplevel's before it): closing one takes it out of `others`.
+    var i = w.others.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (i < w.others.items.len and w.others.items[i].role != null) w.others.items[i].close();
+    }
     for (w.others.items) |o| {
-        o.closePopups();
         o.destroyToplevel();
         o.orphaned = true;
     }
@@ -5233,6 +5238,21 @@ test "#392: at a fractional scale the positioner gets logical pixels; the place 
     try testing.expectEqual(39, pf.y); // (30 - 4) × 1.5
     w.close();
     f.join();
+}
+
+test "#548: the first window's close with a second window's popup open: the popup goes first, nothing freed is visited" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    const o = try w.openWindow("second", 30, 20);
+    try o.syncPopups(&.{menu_ask});
+    try settle(&w); // the fake has the popup
+    try testing.expectEqual(2, w.others.items.len); // the second window, then its popup
+    const popup = f.others[1].popup;
+    w.close();
+    f.join();
+    o.close();
+    try testing.expect(f.find(0, popup, op.popup_destroy).? < f.find(0, f.others[0].toplevel, op.toplevel_destroy).?);
 }
 
 test "#392: without xdg_wm_base v3 (reposition) or a seat there are no popups of the compositor's" {
