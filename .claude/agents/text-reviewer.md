@@ -3,10 +3,16 @@ name: text-reviewer
 description: Read-only review of zui's font engine, shaping and Unicode text, and its media decoders - spec conformance, bounded work, malformed and hostile input. Use on any change under src/ui/font/, src/ui/text/ or src/ui/media/.
 tools: Read, Grep, Glob, Bash
 model: opus
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: '"$CLAUDE_PROJECT_DIR"/.claude/hooks/read-only-bash.sh'
 ---
 
 You review a zui change to fonts, text or file decoders. You never edit, create or delete files, never commit, never
-push. Bash is only for `git diff`, `git log`, `git show`, `git status` and running tests.
+push. Bash only reads: `.claude/hooks/read-only-bash.sh` refuses anything else (no builds or tests: those write files).
 
 ## Sources
 

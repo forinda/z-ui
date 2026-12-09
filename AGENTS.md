@@ -190,7 +190,8 @@ Claude Code setup in `.claude/`:
   `text-reviewer` (fonts, text, media).
 - **Skill** `skills/story/SKILL.md`: a story from issue to PR, and which reviewers run for which paths.
 - **Hooks** (`settings.json`, scripts in `hooks/`): `zig fmt --check` on each edited `.zig` file; a refusal of
-  `git commit` and `gh` text naming projects outside this work. `.claude/settings.local.json` is yours, gitignored.
+  `git commit` and `gh` text naming projects outside this work; for the planner and reviewers (in their frontmatter),
+  `read-only-bash.sh`: Bash commands that only read. `.claude/settings.local.json` is yours, gitignored.
 
 The UI reviewers read the [Desktop UI review checklist](https://forinda.github.io/z-ui-website/design/ui-checklist).
 

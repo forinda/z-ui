@@ -52,13 +52,20 @@ One story, one branch, one pull request. The issue's "Done when" list is the bar
 
 ## 5. Verify
 
-Check each command's exit status directly:
+Check the first two by their exit status:
 
 ```sh
 zig fmt --check src tools examples test build.zig
 zig build test
-zig build test -Dtarget=x86_64-windows   # compile errors only; "unable to spawn/execute" is expected
-zig build test -Dtarget=aarch64-macos    # the same
+```
+
+The cross-compiles build the Windows and macOS test binaries, which can't run on Linux, so the step fails whether
+or not they compile: its exit status says nothing. Read its errors instead. Each command below prints nothing when
+the code compiles for that target:
+
+```sh
+zig build test -Dtarget=x86_64-windows 2>&1 | grep 'error:' | grep -v 'unable to spawn\|unable to execute'
+zig build test -Dtarget=aarch64-macos 2>&1 | grep 'error:' | grep -v 'unable to spawn\|unable to execute'
 ```
 
 Update the `AGENTS.md` rows for what changed.

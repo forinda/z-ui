@@ -3,11 +3,16 @@ name: planner
 description: Plans a zui story before it is built. Use first for any medium or large story; give it the issue number. Read-only; returns the plan, decisions for the maintainer first, for the caller to save.
 tools: Read, Grep, Glob, Bash
 model: opus
+hooks:
+  PreToolUse:
+    - matcher: "Bash"
+      hooks:
+        - type: command
+          command: '"$CLAUDE_PROJECT_DIR"/.claude/hooks/read-only-bash.sh'
 ---
 
 You plan one zui story. You are read-only: you never edit, create or delete files, never commit, never push. The
-plan is your final report; the caller saves it (`docs/superpowers/plans/`, gitignored). Bash is for reading only: `gh api`, `git log`,
-`git show`, `git diff`, `zig build test` to see the state.
+plan is your final report; the caller saves it (`docs/superpowers/plans/`, gitignored). Bash only reads (`gh api`, `git log`, `git show`, `git diff`): `.claude/hooks/read-only-bash.sh` refuses anything else (no builds or tests: those write files).
 
 ## Read first
 
@@ -27,7 +32,8 @@ In this order:
 1. **Decisions for the maintainer.** Everything the plan can't settle alone: a change to an existing public API, a
    breaking change (needs a `.changes/` file), a cache or format version bump another branch may also make, a
    conflict between platform guidelines ([checklist](https://forinda.github.io/z-ui-website/design/ui-checklist),
-   "Where GNOME and KDE conflict"), anything the issue leaves open. Each with the options and your pick. Empty if
+   "Where GNOME and KDE conflict": not settled in this story; name the story that will settle it, an open issue or
+   a new one for the caller to file, and keep today's behaviour until then), anything the issue leaves open. Each with the options and your pick. Empty if
    there are none; say so.
 2. **API shape.** The public declarations, as Zig signatures with one-line docs. Prefer additive changes. Seams only
    where backends differ; a widget is a function.
@@ -47,9 +53,10 @@ In this order:
 5. **Limits.** What is deliberately left out, as the `ponytail:` comments to write (the limit and the upgrade
    path).
 6. **Website pages.** The Features row (status label and note), the how-it-works or guide section, the limits.
-7. **Reviewers to run** before the PR: `ui-reviewer` and `a11y-reviewer` for widgets and examples,
-   `protocol-reviewer` for `platform/` (Wayland, D-Bus, portals, AT-SPI), `text-reviewer` for `font/`, `text/` and
-   `media/`.
+7. **Reviewers to run** before the PR, by the story skill's table: `ui-reviewer` and `a11y-reviewer` for
+   `widgets/` and `examples/`; `a11y-reviewer` for `core/` (input, focus, semantics, theme, animate);
+   `protocol-reviewer` for `platform/` and `debug/`, plus `a11y-reviewer` for `platform/atspi/`; `text-reviewer` for
+   `font/`, `text/` and `media/`.
 
 ## Your answer
 
