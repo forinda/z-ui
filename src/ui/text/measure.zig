@@ -59,7 +59,8 @@ pub fn underline(font: *const Font, size: f32) Underline {
 
 /// Line metrics for `text` set with `faces`: the tallest ascent and
 /// deepest descent of the primary face and every fallback face the text
-/// draws a code point from, and the larger line gap. So glyphs from a
+/// draws a code point from (as shaping picks it: a color emoji's face
+/// before a text face that has it plain), and the larger line gap. So glyphs from a
 /// taller fallback (CJK, emoji, symbols) fit in the line box.
 ///
 /// A view with one line height for every line (a code editor) uses the
@@ -68,9 +69,18 @@ pub fn underline(font: *const Font, size: f32) Underline {
 pub fn lineMetricsFor(faces: []const Face, text: []const u8, size: f32) LineMetrics {
     var m = lineMetrics(faces[0].font, size);
     var gap = m.height - m.ascent - m.descent;
-    var it: utf8.Iterator = .{ .bytes = text };
-    while (it.next()) |cp| {
-        const f, _ = pick(faces, cp);
+    var at: usize = 0;
+    while (at < text.len) {
+        const d = utf8.decode(text[at..]);
+        at += d.len;
+        // The face shaping takes it from (`run.shape`): an emoji or text
+        // as it and a variation selector after it ask.
+        const rest = text[at..];
+        const next: ?u21 = if (std.mem.startsWith(u8, rest, "\u{FE0E}")) 0xFE0E else if (std.mem.startsWith(u8, rest, "\u{FE0F}")) 0xFE0F else null;
+        // Emoji_Presentation code points are all in 231A..2B55 and from
+        // 1F004 on: most text needs no table lookup.
+        const plain = next == null and (d.cp < 0x231A or (d.cp > 0x2B55 and d.cp < 0x1F004));
+        const f, _, _ = if (plain) pickStyled(faces, d.cp, .{}) else pickPresented(faces, d.cp, .{}, presentation(d.cp, next));
         if (f.font == faces[0].font) continue;
         const o = lineMetrics(f.font, size);
         m.ascent = @max(m.ascent, o.ascent);
@@ -410,6 +420,25 @@ test "an emoji takes a face with it in color; text a face with it in none" {
     const backwards = [_]Face{ faces[1], faces[0] };
     try testing.expectEqual(0, pickPresented(&backwards, 0x1F600, .{}, .text)[0].id);
     try testing.expectEqual(1, pickPresented(&backwards, 0x1F600, .{}, .any)[0].id);
+}
+
+test "a line is as tall as the face shaping draws an emoji from, a taller color one" {
+    var t1: TestFont = .{};
+    defer t1.deinit();
+    const text_font = try Font.parse(try t1.build(true)); // U+1F600, no color
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    var color_font = try Font.parse(data); // U+1F600 in color
+    color_font.ascender = 1500;
+    const faces = [_]Face{ .{ .font = &text_font, .id = 0 }, .{ .font = &color_font, .id = 1 } };
+    const run = try @import("run.zig").shape(testing.allocator, &faces, "\u{1F600}", 10, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(1, run.glyphs[0].font);
+    try testing.expectEqual(lineMetrics(&color_font, 10).ascent, lineMetricsFor(&faces, "\u{1F600}", 10).ascent);
+    // Asked for as text: the text face's line.
+    try testing.expectEqual(lineMetrics(&text_font, 10), lineMetricsFor(&faces, "\u{1F600}\u{FE0E}", 10));
+    // Empty: the primary's.
+    try testing.expectEqual(lineMetrics(&text_font, 10), lineMetricsFor(&faces, "", 10));
 }
 
 test "golden: bundled fonts drawn through the software renderer" {
