@@ -97,6 +97,7 @@ pub fn parseDate(text: []const u8) ParseError!PlainDate {
 /// and day (`1214`, `12-14`) or a year and month (`202112`, `2021-12`)
 /// is `error.Invalid`. `Z` is `error.Invalid`, as for `parseDate`.
 pub fn parseTime(text: []const u8) ParseError!PlainTime {
+    if (text.len > max_text) return error.Invalid;
     if (parse(text)) |p| {
         if (p.utc) return error.Invalid;
         return p.time orelse error.Invalid;
@@ -837,4 +838,17 @@ test "#580: 10,000-digit fields, huge durations and text over max_text are refus
     var i: usize = 10;
     while (i + 9 <= annotations.len) : (i += 9) @memcpy(annotations[i..][0..9], "[foo=bar]");
     try testing.expectEqual(ymd(2020, 1, 1), try parseDate(annotations[0..i]));
+}
+
+test "#580: every parser refuses text over max_text, even text whose start it would take" {
+    // `09:30` and whole annotations, just past max_text: a time once cut.
+    var long: [5 + 9 * (max_text / 9 + 1)]u8 = undefined;
+    @memcpy(long[0..5], "09:30");
+    for (5..long.len) |i| long[i] = "[foo=bar]"[(i - 5) % 9];
+    try testing.expectError(error.Invalid, parseTime(&long));
+    try testing.expectError(error.Invalid, parse(&long));
+    try testing.expectError(error.Invalid, parseDate(&long));
+    try testing.expectError(error.Invalid, parseDateTime(&long));
+    try testing.expectError(error.Invalid, parseDuration(&long));
+    try testing.expectError(error.Invalid, parseOffset(&long));
 }
