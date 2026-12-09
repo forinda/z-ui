@@ -153,7 +153,15 @@ pub fn blendMask(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: 
 
 /// `blendMask` with each coverage first looked up in `ramp` (a
 /// `TextContrast` table; `null` uses it as it is): how glyphs are drawn.
-pub fn blendMaskRamp(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color, ramp: ?*const [256]u8) void {
+pub fn blendMaskRamp(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color, ramp_in: ?*const [256]u8) void {
+    // Zero coverage paints nothing, whatever the ramp says (the built-in
+    // ones say 0: no copy).
+    var zeroed: [256]u8 = undefined;
+    const ramp = if (ramp_in) |t| if (t[0] == 0) t else blk: {
+        zeroed = t.*;
+        zeroed[0] = 0;
+        break :blk &zeroed;
+    } else null;
     // The mask's rows and columns inside the bitmap, found once.
     const w: i64 = @intCast(width);
     const h: i64 = @intCast(height);
@@ -302,6 +310,18 @@ test "zero coverage and transparent colors leave the pixel alone" {
     b.blend(0, 0, Color.hex(0xffffff), 0);
     b.blend(0, 0, Color.hexa(0xffffff00), 255);
     try std.testing.expectEqual(0xff102030, b.get(0, 0));
+}
+
+test "zero coverage is no paint, whatever a ramp makes of it" {
+    var px: [9]u32 = @splat(0xff000000);
+    var b: Bitmap = .{ .pixels = &px, .width = 9, .height = 1, .stride = 9 };
+    const full: [256]u8 = @splat(255);
+    // Nine pixels: eight at once, then one alone.
+    b.blendMaskRamp(0, 0, 9, 1, &@as([9]u8, @splat(0)), .{ .r = 255, .g = 0, .b = 0, .a = 255 }, &full);
+    for (px) |p| try std.testing.expectEqual(0xff000000, p);
+    // A covered pixel still goes through the ramp.
+    b.blendMaskRamp(0, 0, 1, 1, &.{1}, .{ .r = 255, .g = 0, .b = 0, .a = 255 }, &full);
+    try std.testing.expectEqual(0xffff0000, px[0]);
 }
 
 test "blending onto transparent keeps the source's alpha" {
