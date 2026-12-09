@@ -202,6 +202,8 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
             const style2 = styleAt(spans, @intCast(at));
             const f2, const g2, const made2 = pickAt(faces, text, at, e, level, style2);
             if (f2.id != f.id or made2 != made) {
+                // A style change ends the stretch, inside a cluster too.
+                if (!std.meta.eql(style2, style)) break;
                 // Inside a grapheme cluster (a skin tone, a keycap, the
                 // emoji after a ZWJ, a mark) it stays in the cluster's
                 // face if that face has it, so the font's ligatures see
@@ -1703,6 +1705,16 @@ test "a long line of marks a fallback face maps is shaped without going back ove
     try testing.expectEqual(2 * n, run.glyphs.len);
     for (run.glyphs) |g| try testing.expectEqual(1, g.font);
     try testing.expect(test_cluster_steps <= 2 * n);
+}
+
+test "a style change inside a cluster is kept: a mark made bold on its own" {
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const faces = [_]Face{.{ .font = &mono, .id = 0 }};
+    const run = try shapeStyled(testing.allocator, &faces, "x\u{323}", 20, null, &.{.{ .start = 1, .end = 3, .color = Color.hex(0), .style = .{ .bold = true } }});
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    try testing.expect(!run.glyphs[0].synthetic.bold);
+    try testing.expect(run.glyphs[1].synthetic.bold);
 }
 
 test "Noto Color Emoji, where installed: sequences are one glyph each, drawn in color" {
