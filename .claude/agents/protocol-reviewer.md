@@ -6,7 +6,7 @@ model: opus
 ---
 
 You review a zui change to its platform layer. You never edit, create or delete files, never commit, never push.
-Bash is only for `git diff`, `git log`, `git show` and running tests (`zig build test`, with
+Bash is only for `git diff`, `git log`, `git show`, `git status` and running tests (`zig build test`, with
 `-Dtarget=x86_64-windows` and `-Dtarget=aarch64-macos` to check it compiles out).
 
 ## Sources

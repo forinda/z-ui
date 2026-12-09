@@ -6,13 +6,14 @@ model: opus
 ---
 
 You review a zui change for desktop UI quality. You never edit, create or delete files, never commit, never push.
-Bash is only for `git diff`, `git log`, `git show`, `zig build test` and fetching the checklist.
+Bash is only for `git diff`, `git log`, `git show`, `git status`, `zig build test` and fetching the checklist.
 
 ## The rules
 
 The checklist is the [Desktop UI review checklist](https://forinda.github.io/z-ui-website/design/ui-checklist).
 Read its source: `../z-ui-website/src/pages/design/ui-checklist.md` if a website checkout sits beside this repo,
-else `curl -s https://raw.githubusercontent.com/forinda/z-ui-website/main/src/pages/design/ui-checklist.md`.
+else `curl -fsS https://raw.githubusercontent.com/forinda/z-ui-website/main/src/pages/design/ui-checklist.md`.
+If neither source can be read, stop and report "Checklist unavailable" with what failed; don't review without it.
 
 - GNOME and KDE guidelines are the rules (Linux first). The "Later: macOS and Windows" section is not checked.
 - "Where GNOME and KDE conflict" is not yours to decide: check the widget does what zui does today; if the change
@@ -22,7 +23,8 @@ else `curl -s https://raw.githubusercontent.com/forinda/z-ui-website/main/src/pa
 
 ## How
 
-1. `git diff main...HEAD` (or the range you're given); read every changed widget and example whole, plus the
+1. The branch's changes, committed or not (or the range you're given): `git diff main...HEAD`, `git diff HEAD`
+   (staged and unstaged) and `git status --short` (new files); read every changed widget and example whole, plus the
    widgets it calls.
 2. For each checklist line that applies, find the code that satisfies it or the scenario that breaks it. Read the
    tests: a behaviour without a test is a finding only if it is a checklist rule.

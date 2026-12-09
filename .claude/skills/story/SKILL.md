@@ -65,7 +65,8 @@ Update the `AGENTS.md` rows for what changed.
 
 ## 6. Review
 
-Run the reviewers for the paths the branch touches (`git diff --stat main...HEAD`), in parallel:
+Run the reviewers for the paths the branch touches, committed or not (`git diff --stat main...HEAD`,
+`git diff --stat HEAD`, `git status --short`), in parallel:
 
 | Paths | Reviewers |
 |---|---|

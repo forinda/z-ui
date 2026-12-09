@@ -1,21 +1,37 @@
 #!/bin/sh
-# PreToolUse hook (Bash): refuses a `git commit` or `gh` command whose text, or a file it names (a message or
-# body file), mentions a project outside this work. Exit 2 blocks the command and tells Claude why.
+# PreToolUse hook (Bash): refuses a `git commit` or `gh` command whose text, or a message or body file it passes
+# (git -F/--file, gh --body-file, gh api field=@file), mentions a project outside this work. Exit 2 blocks the
+# command and tells Claude why. Other files a command names (pathspecs) are not read.
 set -f # words of the command are not globs
 input=$(cat)
-if command -v jq >/dev/null 2>&1; then
-	cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
-else
-	cmd=$input # no jq: the whole JSON, which holds the command
+gate='(^|[^[:alnum:]_.-])(git[[:space:]].*commit|gh)([[:space:]]|$)'
+if ! command -v jq >/dev/null 2>&1; then
+	# Without a JSON parser the command can't be told from the call's other fields: only what could be a
+	# commit or gh command is held, with the reason.
+	printf '%s' "$input" | grep -Eq "$gate" || exit 0
+	echo 'refuse-names: jq is needed to check git commit and gh commands; install jq.' >&2
+	exit 2
 fi
-printf '%s' "$cmd" | grep -Eq '(^|[^[:alnum:]_.-])(git[[:space:]].*commit|gh)([[:space:]]|$)' || exit 0
+cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
+printf '%s' "$cmd" | grep -Eq "$gate" || exit 0
 text=$cmd
-for word in $cmd; do # message and body files: -F file, --body-file file, body=@file
-	word=${word#*=@}
-	word=${word#@}
-	word=${word%%[\"\\]*} # without jq a word can end in the JSON's quotes
-	[ -f "$word" ] && text="$text
-$(cat "$word")"
+next=
+# ponytail: words split on spaces, so a message file whose path has spaces is not read; a shell parser if needed.
+for word in $cmd; do
+	word=$(printf '%s' "$word" | tr -d "\"'")
+	file=
+	if [ -n "$next" ]; then
+		file=$word
+		next=
+	fi
+	case $word in
+	-F | --file | --body-file) next=1 ;;
+	--file=* | --body-file=*) file=${word#*=} ;;
+	esac
+	case $file in *=@*) file=${file#*=@} ;; @*) file=${file#@} ;; esac
+	case $word in *=@*) file=${word#*=@} ;; esac
+	[ -n "$file" ] && [ -f "$file" ] && text="$text
+$(cat "$file")"
 done
 if printf '%s' "$text" | grep -Eiq 'kview|clarusjs'; then
 	echo 'Refused: the commit or gh text names a project outside this work. Take the name out.' >&2
