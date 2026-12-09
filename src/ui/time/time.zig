@@ -27,8 +27,9 @@
 //! numbered astronomically, year 0 being 1 BC and -1 being 2 BC, so 0
 //! and -4 are leap years. A date before 1582 (or before a country's
 //! switch) is therefore computed, not the day its documents give: those
-//! are usually Julian. Shakespeare and Cervantes both died on
-//! "23 April 1616", ten days apart: England was Julian, Spain Gregorian.
+//! are usually Julian. Shakespeare died on 23 April 1616 in England's
+//! Julian calendar, which is 3 May 1616 here: the two were ten days
+//! apart from 1582 to 1700.
 //! ISO 8601 asks that years before 1583 be exchanged only by mutual
 //! agreement.
 //! ponytail: no Julian or other historical calendars; an app of

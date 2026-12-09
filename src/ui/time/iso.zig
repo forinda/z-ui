@@ -18,6 +18,13 @@
 //! honour `error.Unsupported`. Nothing allocates; a zone annotation is
 //! returned as a slice of the text, not resolved.
 //!
+//! ponytail: two departures from Temporal's subset. An offset's
+//! fraction of a second (`+01:00:00.5`) is `error.Invalid`: `offset_s`
+//! is whole seconds; an `offset_ns: i64` would lift it. Durations are
+//! read up to their fields' types, not IsValidDuration's limits (years,
+//! months, weeks under 2^32, the time in all under 2^53 seconds): a
+//! check of the total after `parseDuration` would make them Temporal's.
+//!
 //! Spec: https://www.rfc-editor.org/rfc/rfc3339,
 //! https://www.rfc-editor.org/rfc/rfc9557 (annotations),
 //! https://tc39.es/proposal-temporal/#sec-temporal-iso8601grammar,
@@ -97,6 +104,7 @@ pub fn parseDate(text: []const u8) ParseError!PlainDate {
 /// and day (`1214`, `12-14`) or a year and month (`202112`, `2021-12`)
 /// is `error.Invalid`. `Z` is `error.Invalid`, as for `parseDate`.
 pub fn parseTime(text: []const u8) ParseError!PlainTime {
+    if (text.len > max_text) return error.Invalid;
     if (parse(text)) |p| {
         if (p.utc) return error.Invalid;
         return p.time orelse error.Invalid;
@@ -720,6 +728,12 @@ test "#580: Duration.format writes ISO 8601, PT0S when zero" {
     try expectFormat("-P2147483648Y", Duration{ .years = std.math.minInt(i32) });
     try expectFormat("PT9223372036854775807.999999999S", Duration{ .seconds = std.math.maxInt(i64), .nanoseconds = 999_999_999 });
     try expectFormat("-PT9223372036854775808.999999999S", Duration{ .seconds = std.math.minInt(i64), .nanoseconds = -999_999_999 });
+    // Seconds past an i64 once nanoseconds are added: written, not read back.
+    var past: [64]u8 = undefined;
+    var pw: std.Io.Writer = .fixed(&past);
+    try pw.print("{f}", .{Duration{ .seconds = std.math.maxInt(i64), .nanoseconds = 1_000_000_000 }});
+    try testing.expectEqualStrings("PT9223372036854775808S", pw.buffered());
+    try testing.expectError(error.OutOfRange, parseDuration(pw.buffered()));
     // Mixed signs: something, no panic.
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -775,6 +789,33 @@ test "#580: dates round trip through format and parseDate over the whole range" 
     try testing.expectEqual(dt, try parseDateTime(w.buffered()));
 }
 
+test "#580: times round trip through format and parseTime: every hour, fractions of 1 to 9 digits" {
+    for (0..24) |h| {
+        var ns: u32 = 0;
+        for (0..10) |digits| {
+            // `digits` significant digits of fraction, the last one 7.
+            if (digits > 0) ns = ns + 7 * std.math.pow(u32, 10, @intCast(9 - digits));
+            const t = hms(@intCast(h), 59, 58, @intCast(ns));
+            var buf: [32]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try w.print("{f}", .{t});
+            try testing.expectEqual(t, try parseTime(w.buffered()));
+        }
+    }
+}
+
+test "#580: date-times round trip through format and parseDateTime at the range's ends" {
+    for ([_]PlainDateTime{
+        .{ .date = PlainDate.min, .time = .{} },
+        .{ .date = PlainDate.max, .time = hms(23, 59, 59, 999_999_999) },
+    }) |dt| {
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("{f}", .{dt});
+        try testing.expectEqual(dt, try parseDateTime(w.buffered()));
+    }
+}
+
 /// Calls every parser on `text`: each gives a value or an error.
 fn parseAll(text: []const u8) void {
     _ = parse(text) catch {};
@@ -805,9 +846,14 @@ test "#580: every prefix of an accepted string, and thousands of byte mutations,
             var len = seed.len;
             for (0..1 + r.uintLessThan(usize, 4)) |_| {
                 const at = r.uintLessThan(usize, len);
-                switch (r.uintLessThan(u2, 3)) {
+                switch (r.uintLessThan(u3, 4)) {
                     0 => buf[at] = alphabet[r.uintLessThan(usize, alphabet.len)],
                     1 => buf[at] = r.int(u8),
+                    2 => if (len < buf.len) {
+                        std.mem.copyBackwards(u8, buf[at + 1 .. len + 1], buf[at..len]);
+                        buf[at] = alphabet[r.uintLessThan(usize, alphabet.len)];
+                        len += 1;
+                    },
                     else => len = at + 1,
                 }
             }
@@ -837,4 +883,45 @@ test "#580: 10,000-digit fields, huge durations and text over max_text are refus
     var i: usize = 10;
     while (i + 9 <= annotations.len) : (i += 9) @memcpy(annotations[i..][0..9], "[foo=bar]");
     try testing.expectEqual(ymd(2020, 1, 1), try parseDate(annotations[0..i]));
+}
+
+test "#580: every parser refuses text over max_text, even text whose start it would take" {
+    // `09:30` and whole annotations, just past max_text: a time once cut.
+    var long: [5 + 9 * (max_text / 9 + 1)]u8 = undefined;
+    @memcpy(long[0..5], "09:30");
+    for (5..long.len) |i| long[i] = "[foo=bar]"[(i - 5) % 9];
+    try testing.expectError(error.Invalid, parseTime(&long));
+    try testing.expectError(error.Invalid, parse(&long));
+    try testing.expectError(error.Invalid, parseDate(&long));
+    try testing.expectError(error.Invalid, parseDateTime(&long));
+    try testing.expectError(error.Invalid, parseDuration(&long));
+    try testing.expectError(error.Invalid, parseOffset(&long));
+}
+
+test "#580: a duration with mixed signs is written as text parseDuration refuses, or as its value" {
+    try expectFormat("P1DT-1H", Duration{ .days = 1, .hours = -1 });
+    try expectFormat("PT-1.5S", Duration{ .seconds = -2, .nanoseconds = 500_000_000 });
+    const mixed = [_]Duration{
+        .{ .days = 1, .hours = -1 },
+        .{ .seconds = -2, .nanoseconds = 500_000_000 },
+        .{ .seconds = 2, .nanoseconds = -500_000_000 },
+        .{ .years = -1, .months = 1 },
+        .{ .days = 1, .seconds = 1, .nanoseconds = -1_000_000_000 },
+        .{ .years = 1, .days = -1, .seconds = std.math.minInt(i64), .nanoseconds = std.math.maxInt(i64) },
+        .{ .years = std.math.minInt(i32), .weeks = std.math.maxInt(i32), .minutes = std.math.minInt(i64) },
+    };
+    for (mixed) |d| {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("{f}", .{d});
+        const back = parseDuration(w.buffered()) catch continue;
+        // Read back: the same amount, field by field once seconds and
+        // nanoseconds are taken together.
+        inline for (.{ "years", "months", "weeks", "days", "hours", "minutes" }) |name|
+            try testing.expectEqual(@field(d, name), @field(back, name));
+        try testing.expectEqual(
+            @as(i128, d.seconds) * std.time.ns_per_s + d.nanoseconds,
+            @as(i128, back.seconds) * std.time.ns_per_s + back.nanoseconds,
+        );
+    }
 }

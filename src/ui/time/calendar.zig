@@ -346,8 +346,8 @@ pub const PlainDateTime = struct {
     /// `largest`: the dates' difference as `PlainDate.until` (a day
     /// borrowed when the times go the other way), then hours, minutes,
     /// seconds and nanoseconds; with `largest` an hour or smaller the
-    /// days are counted in it too. Nanoseconds that don't fit an `i64`
-    /// (`largest` `.nanosecond` over 292 years) go to seconds.
+    /// days are counted in it too. Nanoseconds past `maxInt(i64)` either
+    /// way (`largest` `.nanosecond` over 292 years) go to seconds.
     /// `dt.add(dt.until(other, u), .constrain)` is `other`.
     pub fn until(dt: PlainDateTime, other: PlainDateTime, largest: Unit) Duration {
         // Temporal's DifferenceISODateTime.
@@ -418,25 +418,32 @@ pub const Duration = struct {
     /// that are zero left out, nanoseconds written as seconds' fraction
     /// (its trailing zeros cut), so `.{ .nanoseconds = 3_500_000_000 }`
     /// is `PT3.5S`. For `{f}`; read back by `iso.parseDuration`.
-    /// Mixed signs write each field's size with no sign.
+    /// Mixed signs write each field with its own sign (`P1DT-1H`),
+    /// seconds and nanoseconds as their sum (`PT-1.5S`): text
+    /// `parseDuration` refuses unless every sign written agrees.
+    /// Seconds and nanoseconds summing past an `i64` of seconds are
+    /// written but read back `error.OutOfRange`.
     pub fn format(d: Duration, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if ((d.sign() catch 0) < 0) try w.writeByte('-');
+        const sign_ = d.sign() catch null;
+        if ((sign_ orelse 0) < 0) try w.writeByte('-');
         try w.writeByte('P');
         const date = [_]struct { i32, u8 }{ .{ d.years, 'Y' }, .{ d.months, 'M' }, .{ d.weeks, 'W' }, .{ d.days, 'D' } };
         var dated = false;
         for (date) |f| if (f[0] != 0) {
-            try w.print("{d}{c}", .{ @abs(f[0]), f[1] });
+            try writeField(w, sign_, f[0], f[1]);
             dated = true;
         };
         // Seconds and nanoseconds together: nanoseconds needn't be
         // under a second.
-        const ns = @abs(@as(i128, d.seconds) * ns_per_second + d.nanoseconds);
+        const total = @as(i128, d.seconds) * ns_per_second + d.nanoseconds;
+        const ns = @abs(total);
         const second: u128 = ns_per_second;
         if (d.hours == 0 and d.minutes == 0 and ns == 0 and dated) return;
         try w.writeByte('T');
-        if (d.hours != 0) try w.print("{d}H", .{@abs(d.hours)});
-        if (d.minutes != 0) try w.print("{d}M", .{@abs(d.minutes)});
+        if (d.hours != 0) try writeField(w, sign_, d.hours, 'H');
+        if (d.minutes != 0) try writeField(w, sign_, d.minutes, 'M');
         if (ns == 0 and (d.hours != 0 or d.minutes != 0)) return;
+        if (sign_ == null and total < 0) try w.writeByte('-');
         try w.print("{d}", .{ns / second});
         if (ns % second != 0) {
             var buf: [9]u8 = undefined;
@@ -444,6 +451,12 @@ pub const Duration = struct {
             try w.print(".{s}", .{std.mem.trimEnd(u8, digits, "0")});
         }
         try w.writeByte('S');
+    }
+
+    /// One field: its size after a sign written in front (`sign_` known),
+    /// else with its own sign.
+    fn writeField(w: *std.Io.Writer, sign_: ?i2, value: anytype, unit: u8) std.Io.Writer.Error!void {
+        if (sign_ == null) try w.print("{d}{c}", .{ value, unit }) else try w.print("{d}{c}", .{ @abs(value), unit });
     }
 
     /// Every field negated (a field at its type's minimum becomes its
@@ -556,8 +569,9 @@ pub fn spread(out: *Duration, ns: i128, largest: Unit) void {
         out.minutes = @intCast(@divTrunc(rest, ns_per_minute));
         rest = @rem(rest, ns_per_minute);
     }
-    // Nanoseconds alone hold 292 years; past that, whole seconds.
-    if (largest != .nanosecond or rest > std.math.maxInt(i64) or rest < std.math.minInt(i64)) {
+    // Nanoseconds alone hold 292 years; past that, whole seconds. By
+    // magnitude: -2^63 too, so every result negates (`since`).
+    if (largest != .nanosecond or @abs(rest) > std.math.maxInt(i64)) {
         out.seconds = @intCast(@divTrunc(rest, ns_per_second));
         rest = @rem(rest, ns_per_second);
     }
@@ -974,6 +988,21 @@ test "#579: PlainDateTime adds with the time's carry, until borrows a day, and a
     var w: std.Io.Writer = .fixed(&buf);
     try w.print("{f}", .{d});
     try testing.expectEqualStrings("2026-03-04T01:02:03.000000004", w.buffered());
+}
+
+test "review of #589: 2^63 ns either way goes to seconds, so since is until negated and gives back the later time" {
+    const earlier = PlainDateTime{ .date = daysToCivil(0) };
+    const later = PlainDateTime{ .date = daysToCivil(106751), .time = .{ .hour = 23, .minute = 47, .second = 16, .nanosecond = 854_775_808 } };
+    try testing.expectEqual(Duration{ .seconds = -9_223_372_036, .nanoseconds = -854_775_808 }, later.until(earlier, .nanosecond));
+    try testing.expectEqual(later, try earlier.add(later.since(earlier, .nanosecond), .constrain));
+    try testing.expectEqual(earlier, try later.add(later.until(earlier, .nanosecond), .constrain));
+    const times = [_]PlainTime{ .{}, .{ .hour = 13, .nanosecond = 5 }, later.time };
+    const dates = [_]PlainDate{ daysToCivil(0), daysToCivil(106751), ymd(2024, 2, 29), PlainDate.min, PlainDate.max };
+    for (dates) |d1| for (times) |t1| for (dates) |d2| for (times) |t2| {
+        const x = PlainDateTime{ .date = d1, .time = t1 };
+        const y = PlainDateTime{ .date = d2, .time = t2 };
+        for (std.enums.values(Unit)) |u| try testing.expectEqual(x.until(y, u).negated(), x.since(y, u));
+    };
 }
 
 test "#579: any field values, valid or not, never panic: dates with month 0 or 15, day 0 or 31 February, years at i32's ends" {
