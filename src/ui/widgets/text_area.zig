@@ -780,6 +780,8 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
 
     var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .opts = opts, .width = inner.w, .view_h = inner.h };
     ed.result.id = id;
+    // The text changed under the carets: those it brought together are one.
+    if (st.more_n > 0) ed.merge();
     // Where code puts it, even in a fold: it asks the fold open below.
     if (opts.select) |sel| {
         st.more_n = 0;
@@ -801,11 +803,14 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
                     ed.place(.{ .at = fs.at }, false);
                     continue;
                 }
+                // A middle-click paste still being read was for where
+                // the caret was: this press puts it elsewhere.
+                st.primary_pending = false;
                 // Alt adds a caret there (the main one, which a drag
                 // moves); a plain click leaves one.
                 if (b.mods.alt) ed.pushMain() else st.more_n = 0;
                 try ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
-                try ed.merge();
+                ed.merge();
                 st.dragging = true;
             } else if (!b.pressed) st.dragging = false;
         } else if (!opts.disabled and !opts.read_only and common.middlePressed(f, n, id, i)) {
@@ -821,6 +826,8 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         },
         .pointer_motion => |m| if (st.dragging) {
             try ed.moveTo(try ed.pointAt(inner, m.x, m.y), true);
+            // Merged before an edit later in the frame uses the ranges.
+            if (st.more_n > 0) ed.merge();
         },
         .pointer_leave => st.dragging = false,
         else => if (!opts.disabled and common.sentTo(f, n, id, i)) switch (e) {
@@ -849,7 +856,7 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     };
     if (!i.active) st.dragging = false;
     // A drag or code may have taken the main caret over another.
-    if (st.more_n > 0) try ed.merge();
+    if (st.more_n > 0) ed.merge();
     // The caret or the selection's other end inside a fold (put there by
     // code, an undo, an edit the caller's folds don't know of yet): ask
     // for it open. A selection of everything doesn't.
@@ -1099,7 +1106,7 @@ const Editor = struct {
             st.more[st.more_n] = .{ .caret = edit.boundary(ed.text.items, c.caret), .anchor = edit.boundary(ed.text.items, c.anchor) };
             st.more_n += 1;
         }
-        try ed.merge();
+        ed.merge();
         ed.lay = null;
         ed.follow = true;
         ed.result.changed = true;
@@ -1108,18 +1115,25 @@ const Editor = struct {
     /// Every caret, the main one marked, in text order (by where its
     /// selection starts). In the arena.
     fn marks(ed: *Editor) error{OutOfMemory}![]Mark {
+        var buf: [max_carets]Mark = undefined;
+        return ed.f.arena.dupe(Mark, ed.marksInto(&buf));
+    }
+
+    /// `marks` into `buf`: nothing allocated.
+    fn marksInto(ed: *Editor, buf: *[max_carets]Mark) []Mark {
         const st = ed.st;
-        const out = try ed.f.arena.alloc(Mark, st.more_n + 1);
+        const out = buf[0 .. st.more_n + 1];
         out[0] = .{ .cur = ed.save(), .main = true };
         for (st.more[0..st.more_n], out[1..]) |c, *mk| mk.* = .{ .cur = c };
         std.mem.sort(Mark, out, {}, Mark.before);
         return out;
     }
 
-    /// The carets as `ms` (in text order) has them, those that meet
-    /// merged: two at one place, a caret at a selection's end, selections
-    /// that overlap.
+    /// The carets as `ms` has them, put in text order (moves can cross
+    /// them), those that meet merged: two at one place, a caret at a
+    /// selection's end, selections that overlap.
     fn setMarks(ed: *Editor, ms: []Mark) void {
+        std.mem.sort(Mark, ms, {}, Mark.before);
         var n: usize = 0;
         for (ms) |mk| {
             if (n > 0) {
@@ -1151,9 +1165,11 @@ const Editor = struct {
         };
     }
 
-    /// The carets sorted and merged (`setMarks`).
-    fn merge(ed: *Editor) error{OutOfMemory}!void {
-        ed.setMarks(try ed.marks());
+    /// The carets sorted and merged (`setMarks`); nothing allocated, so
+    /// it never fails after an edit is made.
+    fn merge(ed: *Editor) void {
+        var buf: [max_carets]Mark = undefined;
+        ed.setMarks(ed.marksInto(&buf));
     }
 
     /// The main caret into the state's own fields.
@@ -1191,7 +1207,7 @@ const Editor = struct {
         ed.pushMain();
         ed.place(p, false);
         ed.st.goal_x = goal;
-        try ed.merge();
+        ed.merge();
     }
 
     /// Ctrl+D: with nothing selected, the word at the main caret (or
@@ -1308,6 +1324,10 @@ const Editor = struct {
     /// True when the text changed. Out of memory changes nothing.
     fn replaceAll(ed: *Editor, s: []const u8, cuts: []Spot) error{OutOfMemory}!bool {
         for (1..cuts.len) |k| {
+            // One reaching past the next's start stops there (a Ctrl+Delete
+            // over the next caret's selection); one reaching back into the
+            // one before (a Ctrl+Backspace) starts where it ends.
+            cuts[k - 1].hi = @max(cuts[k - 1].lo, @min(cuts[k - 1].hi, cuts[k].lo));
             cuts[k].lo = @max(cuts[k].lo, cuts[k - 1].hi);
             cuts[k].hi = @max(cuts[k].hi, cuts[k].lo);
         }
@@ -1355,7 +1375,8 @@ const Editor = struct {
             ed.text.replaceRangeAssumeCapacity(c.lo, c.hi - c.lo, s);
         }
         // Each caret after what it put, moved by the edits before it.
-        const ms = try ed.f.arena.alloc(Mark, cuts.len);
+        var buf: [max_carets]Mark = undefined;
+        const ms = buf[0..cuts.len];
         var delta: isize = 0;
         for (cuts, ms) |c, *mk| {
             const at: usize = @intCast(@as(isize, @intCast(c.lo + s.len)) + delta);
@@ -3217,6 +3238,118 @@ test "out of memory anywhere in frames with several carets comes back as an erro
             }
         }
     }.run, .{});
+}
+
+test "review of #548: carets that cross as they move stay apart; those that meet still merge" {
+    var a: Area = undefined;
+    try a.init("abcdef\nab\nab");
+    defer a.deinit();
+    // The main caret aims far right (an earlier Up over a long line);
+    // the other, after it, aims at its own column: Up puts them the
+    // other way round.
+    a.place(7);
+    a.st().goal_x = 1e6;
+    a.st().more[0] = .{ .caret = 8, .anchor = 8 };
+    a.st().more_n = 1;
+    try a.key(.up);
+    try expectCarets(&a, &.{ 1, 6 });
+    try testing.expectEqual(6, a.caret());
+    // Down twice: both at the last line's end, one.
+    try a.key(.down);
+    try a.key(.down);
+    try a.key(.end);
+    try expectCarets(&a, &.{12});
+}
+
+test "review of #548: an undo or redo at several carets that runs out of memory after it is made still says changed" {
+    var a: Area = undefined;
+    try a.init("ab\ncd");
+    defer a.deinit();
+    try altClick(&a, 1);
+    try a.frame();
+    try a.typed("x");
+    try testing.expectEqualStrings("xab\nxcd", a.text.items);
+    for ([_]bool{ true, false }) |undo| {
+        const arena = a.f.arena;
+        var failing = std.testing.FailingAllocator.init(arena, .{ .fail_index = 0 });
+        a.f.arena = failing.allocator();
+        var ed: Editor = .{ .f = &a.f, .gpa = testing.allocator, .text = &a.text, .st = a.st(), .opts = .{ .history = &a.history }, .width = 100, .view_h = 100 };
+        try ed.history(undo);
+        a.f.arena = arena;
+        try testing.expect(ed.result.changed);
+        try testing.expectEqualStrings(if (undo) "ab\ncd" else "xab\nxcd", a.text.items);
+        try expectCarets(&a, if (undo) &.{ 0, 3 } else &.{ 1, 5 });
+    }
+}
+
+test "review of #548: an edit at several carets out of memory at any point changes nothing, or is made whole" {
+    var a: Area = undefined;
+    try a.init("ab\ncd");
+    defer a.deinit();
+    try altClick(&a, 1);
+    try a.frame();
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var failing = std.testing.FailingAllocator.init(a.f.arena, .{ .fail_index = i });
+        const arena = a.f.arena;
+        a.f.arena = failing.allocator();
+        defer a.f.arena = arena;
+        var ed: Editor = .{ .f = &a.f, .gpa = testing.allocator, .text = &a.text, .st = a.st(), .opts = .{ .history = &a.history }, .width = 100, .view_h = 100 };
+        const got = ed.insert("x");
+        a.f.arena = arena;
+        if (got) |changed| {
+            try testing.expect(changed);
+            try testing.expectEqualStrings("xab\nxcd", a.text.items);
+            try expectCarets(&a, &.{ 1, 5 });
+            break;
+        } else |_| {
+            try testing.expectEqualStrings("ab\ncd", a.text.items);
+            try testing.expectEqual(0, a.history.edits.items.len);
+        }
+    }
+}
+
+test "review of #548: Ctrl+Delete at a caret before another's selection stops at that selection" {
+    var a: Area = undefined;
+    try a.init("abcdef gh");
+    defer a.deinit();
+    a.place(0);
+    a.st().more[0] = .{ .caret = 4, .anchor = 2 };
+    a.st().more_n = 1;
+    try a.keyWith(.delete, .{ .ctrl = true });
+    try testing.expectEqualStrings("ef gh", a.text.items);
+}
+
+test "review of #548: a middle-click paste still being read goes in where it was clicked only, not at a caret added since" {
+    var a: Area = undefined;
+    try a.init("one\ntwo");
+    defer a.deinit();
+    try a.prim.text.appendSlice(testing.allocator, "P");
+    a.prim.pending = true;
+    const p = try rowPoint(&a, 0, 1);
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = p.x, .y = p.y } });
+    try a.frame();
+    try altClick(&a, 1);
+    try a.frame();
+    a.prim.pending = false;
+    a.t.ui.addEvent(.paste);
+    try a.frame();
+    try testing.expect(std.mem.count(u8, a.text.items, "P") <= 1);
+}
+
+test "review of #548: a drag over another caret's selection then typing in the same frame: merged first" {
+    var a: Area = undefined;
+    try a.init("foo foo");
+    defer a.deinit();
+    a.place(7);
+    a.st().more[0] = .{ .caret = 3, .anchor = 0 };
+    a.st().more_n = 1;
+    a.st().dragging = true;
+    const p = try rowPoint(&a, 0, 0);
+    a.t.ui.addEvent(.{ .pointer_motion = .{ .x = p.x - 5, .y = p.y } });
+    t_ui.typeText(&a.t.ui, "x");
+    try a.frame();
+    try testing.expectEqualStrings("x", a.text.items);
 }
 
 test "golden: three selections (one over a colored span) and a caret alone; dark and light" {
