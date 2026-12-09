@@ -213,6 +213,13 @@ pub fn openSession(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
     return openFd(gpa, fd, deadline);
 }
 
+/// Connects to the system bus (`env`'s `DBUS_SYSTEM_BUS_ADDRESS`, else
+/// `address.system_default`), authenticates and says Hello, all within
+/// `timeout_ms`. Caller `deinit`s.
+pub fn openSystem(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, timeout_ms: u32) OpenError!Connection {
+    return openAddress(gpa, address.system(env.get("DBUS_SYSTEM_BUS_ADDRESS")), timeout_ms);
+}
+
 /// Connects to the bus at `bus_address` (a D-Bus address, each entry tried
 /// in turn: `unix:path=/run/user/1000/at-spi/bus,guid=...`),
 /// authenticates and says Hello, all within `timeout_ms` (a bus that
