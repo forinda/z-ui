@@ -4581,6 +4581,51 @@ test "a drag out back over the window: the app's drag, accepted as its own type,
     f.join();
 }
 
+/// A window with a pointer and a data device (`w`, opened in place: the
+/// second points at it), a second one opened from it, and a press on
+/// the second (the serial a drag out needs).
+fn twoDragWindows(f: *Fake, w: *Window) !*Window {
+    f.* = .{ .server = undefined, .client = undefined, .seat_caps = 3, .data_device = true };
+    w.* = try openWithPointer(f);
+    errdefer w.close();
+    const o = try w.openWindow("second", 30, 20);
+    try f.server.request(w.pointer, 0, .{ @as(u32, 65), o.surface, fx(1), fx(1) }); // enter
+    try f.server.request(w.pointer, 3, .{ @as(u32, 66), @as(u32, 0), @as(u32, 0x110), @as(u32, 1) }); // button: left down
+    try settle(w);
+    while (w.nextEvent()) |_| {}
+    while (o.nextEvent()) |_| {}
+    return o;
+}
+
+/// Announces `offer` with `mime` and enters it on `surface`.
+fn enterOffer(f: *Fake, offer: u32, mime: []const u8, serial: u32, surface: u32) !void {
+    try f.server.request(f.data_device_id, 0, .{offer}); // data_offer
+    try f.server.request(offer, 0, .{mime});
+    try f.server.request(f.data_device_id, 1, .{ serial, surface, fx(1), fx(1), offer }); // enter
+}
+
+test "#548: our drag from one window dropped on another: its data is read, as another app's" {
+    var f: Fake = undefined;
+    var w: Window = undefined;
+    const o = try twoDragWindows(&f, &w);
+    try testing.expect(try o.startDrag(&.{.{ .mime = "text/plain", .data = "words" }}, .{ .move = true }, null));
+    f.paste_text = "words"; // the fake writes for our source
+    const offer: u32 = 0xff00_0010;
+    try enterOffer(&f, offer, "text/plain;charset=utf-8", 70, w.surface);
+    try settle(&w);
+    try testing.expect(nextOf(&w, .drag_enter) != null);
+    try settle(&w); // the fake has seen set_actions
+    var r = try f.logged(f.find(0, offer, 4).?, offer, 4); // set_actions: ours may be a move
+    try testing.expectEqual(3, try r.uint());
+    try w.acceptDrag("text/plain");
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try waitFor(&w, .drop);
+    try testing.expectEqualStrings("words", w.dropData().?.data);
+    w.close();
+    o.close();
+    f.join();
+}
+
 fn waitFor(w: *Window, comptime tag: std.meta.Tag(Event)) !void {
     for (0..500) |_| {
         while (w.nextEvent()) |e| if (e == tag) return;

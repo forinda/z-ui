@@ -42,11 +42,13 @@
 //! `send` as they would the selection. The source hears `action` (what
 //! the target and the user chose), then `dnd_finished` (a `drag_end`
 //! event: copy or move) or `cancelled` (refused, dropped nowhere); either
-//! way it is destroyed. Over our own surface the drag comes back as an
+//! way it is destroyed. Over our own surfaces the drag comes back as an
 //! offer like another client's, but it is ours (only one drag goes at a
-//! time): it is accepted as the first type we offered when the app's
-//! targets take it, and its drop is a `drop` event with nothing read (the
-//! app has its data) and the offer finished.
+//! time; copy or move both suit it). Over the surface it started from it
+//! is accepted as the first type we offered when the app's targets take
+//! it, and its drop is a `drop` event with nothing read (the app has its
+//! data) and the offer finished; over another window's it is read like
+//! another client's drop.
 //!
 //! The primary selection (selected text, pasted by a middle click) is
 //! the same machinery over its own objects
@@ -242,6 +244,8 @@ const Drag = struct {
 const Out = struct {
     source: u32 = 0,
     items: ?formats.Items = null,
+    /// The surface it started from: a drop there has its data.
+    origin: u32 = 0,
     /// Its icon's surface and buffer; 0 for none.
     icon: u32 = 0,
     icon_buffer: u32 = 0,
@@ -401,7 +405,7 @@ pub const Clipboard = struct {
     /// version 3 (the caller checks).
     pub fn startDrag(cb: *Clipboard, c: *Connection, items: formats.Items, actions: Event.DragActions, origin: u32, icon: u32, icon_buffer: u32, serial: u32) Error!void {
         cb.endOut(c);
-        cb.out = .{ .items = items, .icon = icon, .icon_buffer = icon_buffer };
+        cb.out = .{ .items = items, .origin = origin, .icon = icon, .icon_buffer = icon_buffer };
         errdefer cb.endOut(c);
         const source = try c.newObject(.wl_data_source);
         try c.request(cb.manager, op.manager_create_source, .{source});
@@ -672,7 +676,7 @@ pub const Clipboard = struct {
             } else if (cb.kind == .clipboard) switch (opcode) {
                 op.device_enter => {
                     const serial = try r.uint();
-                    _ = try r.uint(); // surface: we have one
+                    const surface = try r.uint();
                     const x: f32 = @floatCast((try r.fixed()).toFloat());
                     const y: f32 = @floatCast((try r.fixed()).toFloat());
                     const id = try r.uint();
@@ -684,8 +688,11 @@ pub const Clipboard = struct {
                     }
                     cb.endDrag(c, events);
                     const o = cb.find(id) orelse return true; // no data, or not announced
-                    // While our drag out goes, a drag here is it.
-                    const own = cb.out.source != 0;
+                    // While our drag out goes, a drag here is it; over
+                    // the surface it started from the app has its data,
+                    // over another window's it is read like any other.
+                    const ours = cb.out.source != 0;
+                    const own = ours and surface == cb.out.origin;
                     if (!own and o.text == null and !o.uris) {
                         cb.forget(c, id); // nothing we take
                         return true;
@@ -693,7 +700,7 @@ pub const Clipboard = struct {
                     cb.endRead(&cb.drop);
                     cb.drag = .{ .offer = id, .serial = serial, .at = .{ .x = x, .y = y }, .own = own };
                     // Our own may be a move only: either suits a drop here.
-                    const actions: u32 = if (own) op.action_copy | op.action_move else op.action_copy;
+                    const actions: u32 = if (ours) op.action_copy | op.action_move else op.action_copy;
                     if (cb.device_version >= 3) try c.request(id, op.offer_set_actions, .{ actions, @as(u32, op.action_copy) });
                     events.push(.{ .drag_enter = .{ .x = x * scale, .y = y * scale, .text = o.text != null, .uris = o.uris } });
                 },
