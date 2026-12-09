@@ -214,12 +214,23 @@ fn calendarSize(f: *const Ui.Frame) [2]f32 {
 /// `value`. The arrows, Home, End and Page Up/Down move the keyboard's
 /// day; Enter, Space or a click picks it. The month's title opens a
 /// grid of years.
-pub fn calendar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?PlainDate, opts: Options) !Result {
+pub fn calendar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?PlainDate, app_opts: Options) !Result {
+    const opts = regulated(app_opts);
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const id = f.id(src, opts.key);
     const r = try body(f, id, rect, value, opts, false, false);
     return .{ .changed = r.changed, .id = id };
+}
+
+/// `opts` with `min`, `max` and `today` made days (an app's struct
+/// literal may hold month 0 or 31 February): the nearest day each.
+fn regulated(opts: Options) Options {
+    var o = opts;
+    inline for (.{ "min", "max", "today" }) |name| {
+        if (@field(o, name)) |d| @field(o, name) = d.clamped();
+    }
+    return o;
 }
 
 /// What `body` did.
@@ -289,7 +300,9 @@ fn titleSrc() std.builtin.SourceLocation {
 }
 
 /// `d` in words: "Wednesday 9 December 2026".
-fn words(arena: std.mem.Allocator, d: PlainDate) error{OutOfMemory}![]const u8 {
+fn words(arena: std.mem.Allocator, date: PlainDate) error{OutOfMemory}![]const u8 {
+    // The app's value may be no day at all (month 0): its nearest.
+    const d = date.clamped();
     return std.fmt.allocPrint(arena, "{s} {d} {s} {d}", .{ day_names[@backingInt(d.weekday())], d.day, month_names[d.month - 1], d.year });
 }
 
@@ -725,7 +738,9 @@ fn buttonSrc() std.builtin.SourceLocation {
 
 fn setText(st: *FieldState, v: ?PlainDate) void {
     if (v) |d| {
-        const s = std.fmt.bufPrint(&st.buf, "{f}", .{d}) catch unreachable; // years 1 to 9999: 10 bytes
+        // The app's value as given, any year: 17 bytes at most
+        // ("-2147483648-15-31"), under max_len.
+        const s = std.fmt.bufPrint(&st.buf, "{f}", .{d}) catch unreachable; // 17 of max_len's 32 bytes at most
         st.len = s.len;
     } else st.len = 0;
 }
@@ -735,8 +750,10 @@ fn setText(st: *FieldState, v: ?PlainDate) void {
 /// dialog. Typed text is taken on Enter or when the field is left: a
 /// date in range, or nothing for no date; other text stays, marked
 /// invalid, and changes nothing. In the popup a pick closes it; Escape
-/// or a press outside closes it with nothing changed.
-pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?PlainDate, opts: Options) !Result {
+/// or a press outside closes it with nothing changed. A value outside
+/// years 1 to 9999 is shown as given, but the calendar keeps to them.
+pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?PlainDate, app_opts: Options) !Result {
+    const opts = regulated(app_opts);
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const id = f.id(src, opts.key);
@@ -1790,6 +1807,46 @@ test "#431 fix 10: Alt+Down in the date field opens its calendar" {
     const got = try field(&t, &v, .{});
     try testing.expect(nodeNamed(&got[0], button_name).?.state.expanded);
     try testing.expectEqualStrings("Wednesday 9 December 2026", focusedLabel(&got[0]));
+}
+
+test "#579: dates outside years 1 to 9999 or not days at all, as value, min, max or today: no panic; the field shows the value, the keyboard's day stays in 1 to 9999" {
+    const odd = [_]PlainDate{
+        ymd(0, 6, 15),                            ymd(10000, 1, 1),
+        .{ .year = -5, .month = 3, .day = 1 },    .{ .year = 2026, .month = 0, .day = 9 },
+        .{ .year = 2026, .month = 15, .day = 0 }, .{ .year = 2026, .month = 2, .day = 31 },
+    };
+    for (odd) |d| {
+        for (0..4) |slot| {
+            var t: t_ui.TestUi = undefined;
+            try t.init();
+            defer t.deinit();
+            var v: ?PlainDate = if (slot == 0) d else ymd(2026, 12, 9);
+            const opts: Options = switch (slot) {
+                0 => .{ .label = "Due" },
+                1 => .{ .label = "Due", .min = d },
+                2 => .{ .label = "Due", .max = d },
+                else => .{ .label = "Due", .today = d },
+            };
+            _ = try cal(&t, &v, opts);
+            _ = try cal(&t, &v, opts);
+            var t2: t_ui.TestUi = undefined;
+            try t2.init();
+            defer t2.deinit();
+            var v2 = v;
+            _ = try field(&t2, &v2, opts);
+            t_ui.click(&t2.ui, field_rect.x + 4, field_rect.y + 4);
+            _ = try field(&t2, &v2, opts);
+            t_ui.keyWith(&t2.ui, .down, .{ .alt = true });
+            _ = try field(&t2, &v2, opts);
+            const got = try field(&t2, &v2, opts);
+            if (slot == 0 and d.valid()) {
+                var buf: [16]u8 = undefined;
+                try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{f}", .{d}), nodeNamed(&got[0], "Due").?.value);
+            }
+            if (slot == 0 and d.year == 0) try testing.expectEqualStrings("Monday 1 January 1", focusedLabel(&got[0]));
+            if (slot == 0 and d.year == 10000) try testing.expectEqualStrings("Friday 31 December 9999", focusedLabel(&got[0]));
+        }
+    }
 }
 
 test "#431 fix 11: hours show two digits (09:30)" {

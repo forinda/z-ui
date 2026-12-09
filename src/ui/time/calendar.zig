@@ -245,7 +245,7 @@ pub const PlainDate = struct {
 
     /// The nearest day that is one: month to 1..12, day to its month,
     /// then into `min`..`max`. A `valid` date is itself.
-    fn clamped(d: PlainDate) PlainDate {
+    pub fn clamped(d: PlainDate) PlainDate {
         const y = std.math.clamp(d.year, min_year, max_year);
         const m: u4 = std.math.clamp(d.month, 1, 12);
         const day: u5 = std.math.clamp(d.day, 1, monthLength(y, m));
