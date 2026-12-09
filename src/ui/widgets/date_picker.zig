@@ -1,0 +1,2244 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Date and time picker: a month calendar, inline (`calendar`) or in a
+//! popup dialog from a date field (`dateField`), and a time field of
+//! hours and minutes (`timeField`).
+//!
+//!     _ = try zui.widgets.dateField(f, @src(), rect, &app.due, .{ .label = "Due", .today = app.today });
+//!     _ = try zui.widgets.timeField(f, @src(), rect2, &app.at, .{});
+//!
+//! The calendar is a grid of the month's weeks (APG's date picker
+//! dialog): one Tab stop, the keyboard's day. The arrows move it a day
+//! or a week, Home and End to the week's first and last day, Page
+//! Up/Down a month and Shift+Page Up/Down a year (31 January and a month
+//! is the last of February); the month shown follows it. Moving picks
+//! nothing: Enter, Space or a click picks the day. Days outside `min` to
+//! `max` are dimmed, disabled and passed over; the header's buttons
+//! (previous and next year and month) are disabled when all of their
+//! month is outside. Today, which the app gives (zui keeps no clock), has
+//! a two-tone ring, as the color picker's chosen swatch. The month's
+//! title is a button opening a grid of 20 years in the days' place (the
+//! arrows a year or a row of 4, Page Up/Down 20, Enter or a click picks
+//! the year: its same month; Escape goes back unchanged): a far year is
+//! a few presses away.
+//!
+//! A date field holds the date as ISO 8601 text (`YYYY-MM-DD`), taken
+//! on Enter or when the field is left (`parseDate`): a date in range,
+//! or empty for none; other text stays, marked invalid (a 2 px edge and
+//! the alert icon), and changes nothing. Alt+Down or the button at its end opens the
+//! calendar in a popup dialog on the field's date: Tab stays inside it,
+//! a pick closes it, Escape or a press outside closes it with nothing
+//! changed, and the focus goes back to the button unless the press put
+//! it on another control.
+//!
+//! Dates are the proleptic Gregorian calendar, years 1 to 9999, counted
+//! in days from 1970 by Howard Hinnant's algorithms; there are no time
+//! zones.
+//!
+//! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/examples/datepicker-dialog/,
+//! https://www.w3.org/WAI/ARIA/apg/patterns/grid/,
+//! https://www.iso.org/iso-8601-date-and-time-format.html,
+//! https://howardhinnant.github.io/date_algorithms.html
+// ponytail: English month and day names, Monday first and ISO text only
+// (locales are E31, #439); arrows not swapped for right to left (#440);
+// no seconds; 12 or 24 hours the app's choice (the desktop's clock
+// format is #572); no range selection, week numbers or per-day callback;
+// hours and minutes clamp, not wrap.
+
+const std = @import("std");
+const Ui = @import("../core/Ui.zig");
+const Id = @import("../core/id.zig").Id;
+const Rect = @import("../render/DrawList.zig").Rect;
+const layout = @import("../core/layout.zig");
+const common = @import("common.zig");
+const label = @import("label.zig");
+const button = @import("button.zig");
+const tooltip = @import("tooltip.zig");
+const text_input = @import("text_input.zig");
+const number = @import("number.zig");
+const popup = @import("popup.zig");
+const icon = @import("icon.zig");
+const lucide = @import("../icons/lucide.zig");
+const measure = @import("../text/measure.zig");
+
+/// A day of the proleptic Gregorian calendar, years 1 to 9999, with no
+/// time zone.
+pub const Date = struct {
+    /// 1 to 9999.
+    year: u16,
+    /// 1 to 12.
+    month: u4,
+    /// 1 to the month's length.
+    day: u5,
+
+    /// The first and last days it takes.
+    pub const first: Date = .{ .year = 1, .month = 1, .day = 1 };
+    pub const last: Date = .{ .year = 9999, .month = 12, .day = 31 };
+
+    /// Days since 1970-01-01 (negative before), Hinnant's
+    /// `days_from_civil`.
+    pub fn days(d: Date) i32 {
+        const m: i32 = d.month;
+        const y: i32 = @as(i32, d.year) - @intFromBool(m <= 2);
+        const era = @divFloor(y, 400);
+        const yoe = y - era * 400;
+        const doy = @divFloor(153 * (if (m > 2) m - 3 else m + 9) + 2, 5) + @as(i32, d.day) - 1;
+        const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+        return era * 146097 + doe - 719468;
+    }
+
+    /// The day `n` days after 1970-01-01, clamped to `first`..`last`
+    /// (Hinnant's `civil_from_days`).
+    pub fn fromDays(n: i32) Date {
+        const z = std.math.clamp(n, first.days(), last.days()) + 719468;
+        const era = @divFloor(z, 146097);
+        const doe = z - era * 146097;
+        const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+        const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+        const mp = @divFloor(5 * doy + 2, 153);
+        const day = doy - @divFloor(153 * mp + 2, 5) + 1;
+        const month = if (mp < 10) mp + 3 else mp - 9;
+        const year = yoe + era * 400 + @intFromBool(month <= 2);
+        return .{ .year = @intCast(year), .month = @intCast(month), .day = @intCast(day) };
+    }
+
+    /// Its day of the week, 0 for Monday to 6 for Sunday.
+    pub fn weekday(d: Date) u3 {
+        // 1970-01-01 was a Thursday.
+        return @intCast(@mod(d.days() + 3, 7));
+    }
+
+    /// `n` months later (earlier when negative), the day cut to the
+    /// month's length (31 January and a month: 28 or 29 February),
+    /// stopping at `first`'s and `last`'s months.
+    pub fn addMonths(d: Date, n: i32) Date {
+        const m0 = @as(i64, d.year) * 12 + d.month - 1;
+        const m = std.math.clamp(m0 + n, 12, 9999 * 12 + 11);
+        const year: u16 = @intCast(@divFloor(m, 12));
+        const month: u4 = @intCast(@mod(m, 12) + 1);
+        return .{ .year = year, .month = month, .day = @min(d.day, monthDays(year, month)) };
+    }
+
+    /// Whether it is a day of the calendar, within `first`..`last`.
+    pub fn valid(d: Date) bool {
+        return d.year >= 1 and d.year <= 9999 and d.month >= 1 and d.month <= 12 and d.day >= 1 and d.day <= monthDays(d.year, d.month);
+    }
+};
+
+/// A time of day, 24 hours, to the minute; no time zone.
+pub const Time = struct {
+    /// 0 to 23.
+    hour: u5 = 0,
+    /// 0 to 59.
+    minute: u6 = 0,
+};
+
+/// The day a calendar's weeks start on.
+pub const Weekday = enum(u3) { monday, tuesday, wednesday, thursday, friday, saturday, sunday };
+
+/// How a calendar or date field is built.
+pub const Options = struct {
+    /// Overrides for the theme's tokens: colors, radius, padding,
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    style: Ui.Style = .{},
+    /// Tells apart widgets built by the same call (in a loop).
+    key: u64 = 0,
+    /// What the date is for ("Due"), for the semantic tree; "Date"
+    /// when empty.
+    label: []const u8 = "",
+    /// The first and last days that can be picked: days outside are
+    /// shown dimmed and disabled, typed ones are invalid.
+    min: ?Date = null,
+    max: ?Date = null,
+    /// Today, from the app (zui keeps no wall clock or time zone; #572
+    /// is to read it from the system): its day gets a ring and "Today".
+    today: ?Date = null,
+    /// The day weeks start on (ISO 8601: Monday).
+    first_weekday: Weekday = .monday,
+    /// Shown, but takes no pointer, keys or focus.
+    disabled: bool = false,
+};
+
+/// What happened to a calendar or date field this frame.
+pub const Result = struct {
+    /// The date changed (written to the caller's value).
+    changed: bool = false,
+    /// The widget's id (a date field's: its text field's scope).
+    id: Id = .none,
+};
+
+/// A calendar's state: the day the keyboard is on (its month shown),
+/// and the value it last saw, to tell the app's changes apart.
+const State = struct {
+    focus: Date = .{ .year = 2000, .month = 1, .day = 1 },
+    last: ?Date = null,
+    seen: bool = false,
+    /// The year grid shows in place of the days, the keyboard on
+    /// `year`.
+    years: bool = false,
+    year: u16 = 2000,
+    /// The header buttons' and the title's ids, for `holds`.
+    heads: [5]Id = @splat(.none),
+};
+
+/// A date field's state: the text while it is the user's, and its popup.
+const FieldState = struct {
+    buf: [max_len]u8 = undefined,
+    len: usize = 0,
+    /// The text is the user's (typed), not the value formatted.
+    editing: bool = false,
+    /// Enter or leaving found no date in range in it: marked invalid,
+    /// and why.
+    refused: Refusal = .none,
+    last: ?Date = null,
+    seen: bool = false,
+    open: bool = false,
+    /// A pick closed the popup after its trap was in this frame's
+    /// regions: the next frame's routing drops the focus the trap held,
+    /// so the button takes it again then.
+    refocus: bool = false,
+};
+
+/// Why typed text was refused.
+const Refusal = enum { none, format, before, after };
+
+/// Longest text a date field holds, in bytes.
+const max_len = 32;
+/// The invalid field's alert icon, logical pixels (as the color picker's).
+const alert_size = 14;
+
+const month_names = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+const day_names = [_][]const u8{ "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" };
+const head_names = [_][]const u8{ "Previous Year", "Previous Month", "Next Month", "Next Year" };
+const head_months = [_]i32{ -12, -1, 1, 12 };
+/// The header buttons in the year grid: a page of 20 years, or five.
+const year_head_names = [_][]const u8{ "Previous 100 Years", "Previous 20 Years", "Next 20 Years", "Next 100 Years" };
+const head_years = [_]i32{ -100, -20, 20, 100 };
+/// The keys doing what each header button does, for its tooltip.
+const head_keys = [_][]const u8{ "Shift+Page Up", "Page Up", "Page Down", "Shift+Page Down" };
+/// Years in the year grid: 4 columns of 5 rows.
+const page_years = 20;
+const year_cols = 4;
+
+/// The heights and widths a calendar is made of (pixels): cells sized
+/// by the text's line, the header as wide as the widest month's title.
+fn metrics(f: *const Ui.Frame) struct { ch: f32, gap: f32, xs: f32, cell_w: f32, cell_h: f32, title_w: f32 } {
+    const s = f.scale;
+    const ch = common.controlHeight(f);
+    const cell_h = @max(@round(32 * s), ch);
+    var title_w: f32 = 0;
+    if (f.faces.len > 0) {
+        const size = f.theme.text.body * s;
+        for (month_names) |m| title_w = @max(title_w, measure.width(f.faces, m, size));
+        title_w += measure.width(f.faces, " 8888", size);
+    }
+    // The chevron and the room around the text.
+    title_w = @ceil(title_w + chevron_size * s + 3 * f.theme.spacing.sm * s);
+    return .{ .ch = ch, .gap = @round(f.theme.spacing.sm * s), .xs = @round(f.theme.spacing.xs * s), .cell_w = @max(@round(36 * s), @round(cell_h * 9 / 8)), .cell_h = cell_h, .title_w = title_w };
+}
+
+/// The title button's chevron, logical pixels.
+const chevron_size = 14;
+
+/// The size a calendar wants, for layout: seven columns of cells and
+/// the header over seven rows, all growing with the text size.
+pub fn calendarContent(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.Content {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
+    const w, const h = calendarSize(f);
+    return common.fixedContent(f, w, h);
+}
+
+fn calendarSize(f: *const Ui.Frame) [2]f32 {
+    const m = metrics(f);
+    return .{ @max(7 * m.cell_w, 4 * m.ch + 4 * m.xs + m.title_w), m.ch + m.gap + 7 * m.cell_h };
+}
+
+/// An inline calendar over `rect` (pixels), a month at a time, editing
+/// `value`. The arrows, Home, End and Page Up/Down move the keyboard's
+/// day; Enter, Space or a click picks it. The month's title opens a
+/// grid of years.
+pub fn calendar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?Date, opts: Options) !Result {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
+    const id = f.id(src, opts.key);
+    const r = try body(f, id, rect, value, opts, false, false);
+    return .{ .changed = r.changed, .id = id };
+}
+
+/// What `body` did.
+const Body = struct { changed: bool = false, picked: bool = false };
+
+fn eql(a: ?Date, b: ?Date) bool {
+    return std.meta.eql(a, b);
+}
+
+fn inRange(d: Date, opts: Options) bool {
+    const n = d.days();
+    if (opts.min) |m| if (n < m.days()) return false;
+    if (opts.max) |m| if (n > m.days()) return false;
+    return true;
+}
+
+fn clampTo(d: Date, opts: Options) Date {
+    var n = d.days();
+    if (opts.min) |m| n = @max(n, m.days());
+    if (opts.max) |m| n = @min(n, m.days());
+    return Date.fromDays(n);
+}
+
+/// The first and last years with a day in range.
+fn yearRange(opts: Options) [2]u16 {
+    return .{ if (opts.min) |m| m.year else 1, if (opts.max) |m| m.year else 9999 };
+}
+
+fn clampYear(y: i32, opts: Options) u16 {
+    const lo, const hi = yearRange(opts);
+    return @intCast(std.math.clamp(y, lo, hi));
+}
+
+/// The first year of `y`'s page of the year grid (0 for the first,
+/// which has no year 0).
+fn pageOf(y: i32) i32 {
+    return y - @mod(y, page_years);
+}
+
+/// Day cell `n` (days since 1970) of grid `gid`: one call site.
+fn dayId(gid: Id, n: i32) Id {
+    return .of(gid, @src(), @as(u32, @bitCast(n)));
+}
+
+/// Year cell `y` of grid `gid`.
+fn yearId(gid: Id, y: u16) Id {
+    return .of(gid, @src(), y);
+}
+
+fn gridId(pid: Id) Id {
+    return .of(pid, @src(), 0);
+}
+
+fn headSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+fn titleSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+/// `d` in words: "Wednesday 9 December 2026".
+fn words(arena: std.mem.Allocator, d: Date) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(arena, "{s} {d} {s} {d}", .{ day_names[d.weekday()], d.day, month_names[d.month - 1], d.year });
+}
+
+/// The index of the last left button release this frame (a click's).
+fn lastRelease(f: *const Ui.Frame) usize {
+    var at: usize = 0;
+    for (f.events, 0..) |e, n| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) {
+        at = n;
+    };
+    return at;
+}
+
+/// The id the keyboard is on: the day, or the year in the year grid.
+fn current(st: *const State, gid: Id) Id {
+    return if (st.years) yearId(gid, st.year) else dayId(gid, st.focus.days());
+}
+
+/// Header button `k` as the state is: where it goes, and whether it is
+/// disabled (it would go nowhere, or all of where it goes is outside
+/// `min` to `max`).
+fn head(st: *const State, k: usize, opts: Options) struct { target: Date, year: u16, off: bool } {
+    if (st.years) {
+        const y = std.math.clamp(@as(i32, st.year) + head_years[k], 1, 9999);
+        const lo, const hi = yearRange(opts);
+        const p = pageOf(y);
+        const off = pageOf(st.year) == p or p + page_years - 1 < lo or p > hi;
+        return .{ .target = st.focus, .year = clampYear(y, opts), .off = off };
+    }
+    const target = st.focus.addMonths(head_months[k]);
+    const same = target.year == st.focus.year and target.month == st.focus.month;
+    const outside = if (head_months[k] < 0)
+        (if (opts.min) |mn| (Date{ .year = target.year, .month = target.month, .day = monthDays(target.year, target.month) }).days() < mn.days() else false)
+    else
+        (if (opts.max) |mx| (Date{ .year = target.year, .month = target.month, .day = 1 }).days() > mx.days() else false);
+    return .{ .target = clampTo(target, opts), .year = st.year, .off = same or outside };
+}
+
+/// The calendar `pid` over `rect`. `in_popup`: the dialog around it has
+/// the name. `grab`: the popup just opened: start on the value and take
+/// the focus.
+fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?Date, opts: Options, in_popup: bool, grab: bool) !Body {
+    const st = try f.state(State, pid);
+    const gid = gridId(pid);
+    const in = f.input.?;
+    const before = value.*;
+    var out: Body = .{};
+    // A day or year other than the keyboard's, focused from outside (a
+    // screen reader's GrabFocus): the keyboard's from now on.
+    if (!opts.disabled and in.focused != .none) {
+        if (st.years) {
+            const p = pageOf(st.year);
+            for (0..page_years) |k| {
+                const y = p + @as(i32, @intCast(k));
+                if (y < 1 or y > 9999) continue;
+                if (in.focused == yearId(gid, @intCast(y))) st.year = clampYear(y, opts);
+            }
+        } else {
+            const n0 = firstShown(st.focus, opts.first_weekday);
+            for (0..42) |k| {
+                const d = Date.fromDays(n0 + @as(i32, @intCast(k)));
+                if (d.month == st.focus.month and inRange(d, opts) and in.focused == dayId(gid, d.days())) st.focus = d;
+            }
+        }
+    }
+    // The app's value (or a fresh popup) puts the keyboard's day on it.
+    const had_focus = !opts.disabled and in.focused == current(st, gid);
+    if (!st.seen or grab or !eql(st.last, value.*)) {
+        if (value.*) |v| {
+            st.focus = v;
+        } else if (opts.today) |t| {
+            st.focus = t;
+        } else st.focus = .{ .year = st.focus.year, .month = 1, .day = 1 };
+        st.seen = true;
+        st.last = value.*;
+        st.years = false;
+    }
+    st.focus = clampTo(st.focus, opts);
+    st.year = clampYear(st.year, opts);
+    if (had_focus or (grab and !opts.disabled)) f.focus(current(st, gid));
+
+    const m = metrics(f);
+    const dim = opts.disabled and try common.beginFade(f, rect, 0.5);
+    const c = f.theme.colors;
+
+    // Laid out: a header row (two buttons, the month, two buttons) over
+    // a 7 × 7 grid (weekdays, then six weeks).
+    var l: layout.Layout = .init(f.arena);
+    const col = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .gap = m.gap });
+    const hrow = try l.node(col, .{ .width = .grow, .height = .fixed(m.ch), .gap = m.xs });
+    var heads: [4]layout.Node = undefined;
+    for (0..2) |k| heads[k] = try l.node(hrow, .{ .width = .fixed(m.ch), .height = .fixed(m.ch) });
+    const title = try l.node(hrow, .{ .width = .grow, .height = .fixed(m.ch) });
+    for (2..4) |k| heads[k] = try l.node(hrow, .{ .width = .fixed(m.ch), .height = .fixed(m.ch) });
+    const cols: [7]layout.Track = @splat(.fr(1));
+    const rows = try f.arena.dupe(layout.Track, &(@as([7]layout.Track, @splat(.fixed(m.cell_h)))));
+    const grid = try l.node(col, .{ .width = .grow, .grid = .{ .columns = &cols, .rows = rows } });
+    var cells: [49]layout.Node = undefined;
+    for (&cells, 0..) |*n, k| n.* = try l.node(grid, .{ .cell = .{ .column = @intCast(k % 7), .row = @intCast(k / 7) } });
+    l.solve(rect);
+
+    // The header's buttons move the month shown (not the value), or in
+    // the year grid a page of years.
+    try f.pushId(pid);
+    try f.beginNode(.{ .role = .group, .label = if (in_popup) "" else nameOf(opts), .bounds = rect, .disabled = opts.disabled });
+    const icons = [_]@TypeOf(lucide.chevron_left){ lucide.chevrons_left, lucide.chevron_left, lucide.chevron_right, lucide.chevrons_right };
+    var title_node: usize = 0;
+    var title_i: @import("../core/input.zig").Interaction = .{};
+    const tid = f.id(comptime titleSrc(), 0);
+    st.heads[4] = tid;
+    for (0..4) |k| {
+        if (k == 2) {
+            // The title: a button opening and closing the year grid; its
+            // label and look come once the keys have moved the month.
+            const tr = l.rect(title);
+            if (!opts.disabled) title_i = try f.interact(tid, tr, .{ .click = true, .focus = true });
+            title_node = f.semantics.nodes.items.len;
+            try f.describe(.{ .id = if (opts.disabled) .none else tid, .role = .button, .bounds = tr, .disabled = opts.disabled, .expandable = true, .expanded = st.years });
+            try tooltip.tooltip(f, @src(), tr, "Choose Year", .{});
+            if (!opts.disabled and common.activated(f, tid, title_i)) {
+                st.years = !st.years;
+                st.year = clampYear(st.focus.year, opts);
+                f.focus(current(st, gid));
+            }
+        }
+        const h = head(st, k, opts);
+        const r = l.rect(heads[k]);
+        const name = if (st.years) year_head_names[k] else head_names[k];
+        st.heads[k] = f.id(comptime headSrc(), k);
+        if (try button.iconButton(f, comptime headSrc(), r, icons[k], name, .{ .key = k, .disabled = opts.disabled or h.off })) {
+            st.focus = h.target;
+            st.year = h.year;
+            // Disabled by its own press (the end of the range): its
+            // region goes, so the focus goes to the grid.
+            if (head(st, k, opts).off and in.focused == st.heads[k]) f.focus(current(st, gid));
+        }
+        try tooltip.tooltip(f, @src(), r, try std.fmt.allocPrint(f.arena, "{s} ({s})", .{ name, head_keys[k] }), .{ .key = k });
+    }
+    f.popId();
+
+    // Clicks on last frame's days or years, then keys, in the order
+    // they came.
+    var click: ?Date = null;
+    var click_year: ?u16 = null;
+    if (!opts.disabled) {
+        if (st.years) {
+            const p = pageOf(st.year);
+            for (0..page_years) |k| {
+                const y = p + @as(i32, @intCast(k));
+                if (y < 1 or y > 9999 or clampYear(y, opts) != y) continue;
+                if (f.interaction(yearId(gid, @intCast(y))).clicked) click_year = @intCast(y);
+            }
+        } else {
+            const shown = st.focus;
+            const n0 = firstShown(shown, opts.first_weekday);
+            for (0..42) |k| {
+                const d = Date.fromDays(n0 + @as(i32, @intCast(k)));
+                if (d.month != shown.month or !inRange(d, opts)) continue;
+                if (f.interaction(dayId(gid, d.days())).clicked) click = d;
+            }
+        }
+    }
+    const click_at = lastRelease(f);
+    var cur = current(st, gid);
+    if (!opts.disabled) for (f.events, 0..) |e, n| {
+        if (n == click_at) {
+            if (click) |d| {
+                st.focus = d;
+                value.* = d;
+                out.picked = true;
+                cur = dayId(gid, d.days());
+                f.focusAfter(cur, n);
+                continue;
+            }
+            if (click_year) |y| if (st.years) {
+                pickYear(st, y, opts);
+                cur = current(st, gid);
+                f.focusAfter(cur, n);
+                continue;
+            };
+        }
+        if (e != .key or !e.key.pressed) continue;
+        const to_title = common.sentTo(f, n, tid, title_i);
+        if (!common.sentTo(f, n, cur, in.interaction(cur)) and !(st.years and to_title)) continue;
+        const mods = e.key.mods;
+        if (mods.ctrl or mods.alt or mods.super) continue;
+        if (st.years) {
+            // Escape goes back to the days, unchanged.
+            if (e.key.key == .escape) {
+                if (f.escape_taken) continue;
+                f.escape_taken = true;
+                st.years = false;
+                cur = current(st, gid);
+                f.focusAfter(cur, n);
+                continue;
+            }
+            if (to_title) continue;
+            const y: i32 = st.year;
+            const col_at = @mod(y, year_cols);
+            const next: i32 = switch (e.key.key) {
+                .right => y + 1,
+                .left => y - 1,
+                .down => y + year_cols,
+                .up => y - year_cols,
+                .home => y - col_at,
+                .end => y - col_at + year_cols - 1,
+                .page_up => y - @as(i32, if (mods.shift) 100 else page_years),
+                .page_down => y + @as(i32, if (mods.shift) 100 else page_years),
+                .enter, .space => {
+                    if (!e.key.repeat) {
+                        pickYear(st, st.year, opts);
+                        cur = current(st, gid);
+                        f.focusAfter(cur, n);
+                    }
+                    continue;
+                },
+                else => continue,
+            };
+            st.year = clampYear(next, opts);
+        } else {
+            const d = st.focus;
+            const wd: i32 = @mod(@as(i32, d.weekday()) - @backingInt(opts.first_weekday), 7);
+            const next: Date = switch (e.key.key) {
+                .right => Date.fromDays(d.days() + 1),
+                .left => Date.fromDays(d.days() - 1),
+                .down => Date.fromDays(d.days() + 7),
+                .up => Date.fromDays(d.days() - 7),
+                .home => Date.fromDays(d.days() - wd),
+                .end => Date.fromDays(d.days() + 6 - wd),
+                .page_up => d.addMonths(if (mods.shift) -12 else -1),
+                .page_down => d.addMonths(if (mods.shift) 12 else 1),
+                .enter, .space => {
+                    if (!e.key.repeat) {
+                        value.* = d;
+                        out.picked = true;
+                    }
+                    continue;
+                },
+                else => continue,
+            };
+            st.focus = clampTo(next, opts);
+        }
+        const id = current(st, gid);
+        if (id != cur) {
+            f.focusAfter(id, n);
+            cur = id;
+        }
+    };
+    st.last = value.*;
+
+    // The title, as the month now is: a new month a new status node,
+    // announced as it comes.
+    const month = st.focus;
+    const title_text = try std.fmt.allocPrint(f.arena, "{s} {d}", .{ month_names[month.month - 1], month.year });
+    const tr = l.rect(title);
+    {
+        const tn = &f.semantics.nodes.items[title_node];
+        tn.label = title_text;
+        tn.state.expanded = st.years;
+        const radius = f.theme.radii.md * f.scale;
+        if (!opts.disabled) try f.add(.{ .rect = .{ .rect = tr, .color = try common.hoverFill(f, tid, title_i), .radius = .all(radius) } });
+        if (title_i.focused) try common.focusRing(f, tr, radius);
+        const cs = chevron_size * f.scale;
+        const tw = if (f.faces.len > 0) measure.width(f.faces, title_text, f.theme.text.body * f.scale) else 0;
+        const gap = @round(f.theme.spacing.xs * f.scale);
+        const x0 = @round(tr.x + (tr.w - tw - gap - cs) / 2);
+        try label.draw(f, .{ .x = x0, .y = tr.y, .w = tw + 1, .h = tr.h }, title_text, .{});
+        const ic: Rect = .{ .x = x0 + tw + gap, .y = @round(tr.y + (tr.h - cs) / 2), .w = cs, .h = cs };
+        try icon.icon(f, ic, if (st.years) lucide.chevron_up else lucide.chevron_down, .{ .size = chevron_size, .color = c.text });
+    }
+    try f.describe(.{ .id = .of(pid, @src(), @as(u32, month.year) * 12 + month.month), .role = .status, .label = title_text, .bounds = tr });
+
+    if (st.years) {
+        try yearGrid(f, st, gid, l.rect(grid), value.*, opts);
+    } else {
+        try f.beginNode(.{ .role = .grid, .label = title_text, .bounds = l.rect(grid), .disabled = opts.disabled });
+        try f.beginNode(.{ .role = .row, .bounds = l.rect(cells[0]) });
+        for (0..7) |k| {
+            const r = l.rect(cells[k]);
+            const wd = (k + @backingInt(opts.first_weekday)) % 7;
+            try f.describe(.{ .role = .columnheader, .label = day_names[wd], .bounds = r });
+            try label.draw(f, r, day_names[wd][0..2], .{ .@"align" = .center, .color = c.text_muted });
+        }
+        f.endNode();
+        const n0 = firstShown(month, opts.first_weekday);
+        for (0..6) |row| {
+            try f.beginNode(.{ .role = .row, .bounds = l.rect(cells[7 + row * 7]) });
+            for (0..7) |k| {
+                const r = l.rect(cells[7 + row * 7 + k]);
+                const d = Date.fromDays(n0 + @as(i32, @intCast(row * 7 + k)));
+                if (d.month != month.month) {
+                    // Another month's day: an empty cell.
+                    try f.describe(.{ .role = .gridcell, .bounds = r, .disabled = opts.disabled });
+                    continue;
+                }
+                const live = !opts.disabled and inRange(d, opts);
+                var num: [2]u8 = undefined;
+                const txt = std.fmt.bufPrint(&num, "{d}", .{d.day}) catch unreachable;
+                try cell(f, dayId(gid, d.days()), r, try words(f.arena, d), txt, .{
+                    .live = live,
+                    .current = std.meta.eql(d, month),
+                    .selected = eql(value.*, d),
+                    .today = eql(opts.today, d),
+                    .today_word = "Today",
+                    .disabled = opts.disabled,
+                });
+            }
+            f.endNode();
+        }
+        f.endNode();
+    }
+    f.endNode();
+    try common.endFade(f, dim);
+    out.changed = !eql(before, value.*);
+    return out;
+}
+
+/// Year `y` picked in the year grid: back to the days, the same month of
+/// that year (the day cut to it, kept within `min` to `max`).
+fn pickYear(st: *State, y: u16, opts: Options) void {
+    st.focus = clampTo(st.focus.addMonths((@as(i32, y) - st.focus.year) * 12), opts);
+    st.years = false;
+}
+
+/// The year grid in `rect`: 4 columns of 5 rows, the page holding the
+/// keyboard's year.
+fn yearGrid(f: *Ui.Frame, st: *const State, gid: Id, rect: Rect, value: ?Date, opts: Options) !void {
+    _ = value;
+    const p = pageOf(st.year);
+    const first_y: i32 = @max(1, p);
+    const last_y: i32 = @min(9999, p + page_years - 1);
+    const name = try std.fmt.allocPrint(f.arena, "Years {d}–{d}", .{ first_y, last_y });
+    try f.beginNode(.{ .role = .grid, .label = name, .bounds = rect, .disabled = opts.disabled });
+    const rows = page_years / year_cols;
+    for (0..rows) |row| {
+        const y0 = @round(rect.y + rect.h * @as(f32, @floatFromInt(row)) / rows);
+        const y1 = @round(rect.y + rect.h * @as(f32, @floatFromInt(row + 1)) / rows);
+        try f.beginNode(.{ .role = .row, .bounds = .{ .x = rect.x, .y = y0, .w = rect.w, .h = y1 - y0 } });
+        for (0..year_cols) |k| {
+            const x0 = @round(rect.x + rect.w * @as(f32, @floatFromInt(k)) / year_cols);
+            const x1 = @round(rect.x + rect.w * @as(f32, @floatFromInt(k + 1)) / year_cols);
+            const r: Rect = .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+            const y = p + @as(i32, @intCast(row * year_cols + k));
+            if (y < 1 or y > 9999) {
+                try f.describe(.{ .role = .gridcell, .bounds = r, .disabled = opts.disabled });
+                continue;
+            }
+            const yy: u16 = @intCast(y);
+            const txt = try std.fmt.allocPrint(f.arena, "{d}", .{yy});
+            try cell(f, yearId(gid, yy), r, txt, txt, .{
+                .live = !opts.disabled and clampYear(y, opts) == y,
+                .current = yy == st.year,
+                .selected = yy == st.focus.year,
+                .today = if (opts.today) |t| t.year == yy else false,
+                .today_word = "This year",
+                .disabled = opts.disabled,
+            });
+        }
+        f.endNode();
+    }
+    f.endNode();
+}
+
+/// How a day or year cell shows.
+const Cell = struct {
+    /// Can be picked: in range, the calendar enabled.
+    live: bool,
+    /// The keyboard's: the grid's one Tab stop.
+    current: bool,
+    selected: bool,
+    today: bool,
+    today_word: []const u8,
+    disabled: bool,
+};
+
+/// A day or year cell `id` over `r`, read as `name`, showing `txt`.
+fn cell(f: *Ui.Frame, id: Id, r: Rect, name: []const u8, txt: []const u8, k: Cell) !void {
+    const c = f.theme.colors;
+    const w = @max(1, @round(f.scale));
+    const radius = f.theme.radii.md * f.scale;
+    const i = if (k.live) try f.interact(id, r, .{ .click = true, .focus = k.current }) else @import("../core/input.zig").Interaction{};
+    try f.describe(.{ .id = if (k.live) id else .none, .role = .gridcell, .label = name, .bounds = r, .selected = k.selected, .disabled = !k.live });
+    if (k.today) f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = k.today_word;
+    // Drawn 4 px inside the cell: the focus ring, in the 2 px band at
+    // the cell's edge, stands apart from the selected cell's fill.
+    const in_r = common.grow(r, -4 * w);
+    if (k.selected) {
+        try f.add(.{ .rect = .{ .rect = in_r, .color = c.accent, .radius = .all(radius) } });
+    } else if (i.hovered) {
+        try f.add(.{ .rect = .{ .rect = in_r, .color = c.control_hover, .radius = .all(radius) } });
+    }
+    if (k.today) {
+        if (k.selected) {
+            // On the accent: a ring in its text color, inside the fill.
+            try f.add(.{ .border = .{ .rect = common.grow(in_r, -2 * w), .color = c.on_accent, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
+        } else {
+            // The color picker's two tones.
+            try f.add(.{ .border = .{ .rect = in_r, .color = c.text, .width = 2 * w, .radius = .all(radius) } });
+            try f.add(.{ .border = .{ .rect = common.grow(in_r, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
+        }
+    }
+    if (i.focused) try common.focusRing(f, common.grow(r, -2 * w), radius);
+    try label.draw(f, r, txt, .{ .@"align" = .center, .color = if (k.selected) c.on_accent else if (k.live or k.disabled) c.text else c.text_muted });
+}
+
+/// Days since 1970 of the first cell of `d`'s month: the week holding
+/// its first day, from `first`.
+fn firstShown(d: Date, first: Weekday) i32 {
+    const one: Date = .{ .year = d.year, .month = d.month, .day = 1 };
+    const wd: i32 = @mod(@as(i32, one.weekday()) - @backingInt(first), 7);
+    return one.days() - wd;
+}
+
+/// What the date is for: its label, else "Date".
+fn nameOf(opts: Options) []const u8 {
+    return if (opts.label.len > 0) opts.label else "Date";
+}
+
+/// Whether `id` is one of calendar `pid`'s focusable parts.
+fn holds(f: *Ui.Frame, pid: Id, id: Id) !bool {
+    const st = try f.state(State, pid);
+    if (id == current(st, gridId(pid))) return true;
+    for (st.heads) |h| if (h == id) return true;
+    return false;
+}
+
+fn fieldSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+fn buttonSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+fn setText(st: *FieldState, v: ?Date) void {
+    if (v) |d| {
+        var buf: [10]u8 = undefined;
+        const s = formatDate(&buf, d);
+        @memcpy(st.buf[0..s.len], s);
+        st.len = s.len;
+    } else st.len = 0;
+}
+
+/// A text field over `rect` (pixels) holding `value` as `YYYY-MM-DD`,
+/// with a calendar button at its end opening a calendar in a popup
+/// dialog. Typed text is taken on Enter or when the field is left: a
+/// date in range, or nothing for no date; other text stays, marked
+/// invalid, and changes nothing. In the popup a pick closes it; Escape
+/// or a press outside closes it with nothing changed.
+pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?Date, opts: Options) !Result {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
+    const id = f.id(src, opts.key);
+    const st = try f.state(FieldState, id);
+    const name = nameOf(opts);
+    const before = value.*;
+    if (!st.seen or !eql(st.last, value.*)) {
+        st.editing = false;
+        st.seen = true;
+    }
+    if (!st.editing) setText(st, value.*);
+
+    const inset = @round(3 * f.scale);
+    const bs = @max(0, rect.h - 2 * inset);
+    const brect: Rect = .{ .x = rect.x + rect.w - inset - bs, .y = rect.y + inset, .w = bs, .h = bs };
+    try f.pushId(id);
+    const tid = f.id(comptime fieldSrc(), 0);
+    const bid = f.id(comptime buttonSrc(), 0);
+    if (st.refocus) {
+        st.refocus = false;
+        if (f.input.?.focused == .none and !opts.disabled) f.focus(bid);
+    }
+    const fi = f.interaction(tid);
+    const tnode = f.semantics.nodes.items.len;
+    var text: std.ArrayList(u8) = .initBuffer(&st.buf);
+    text.items.len = st.len;
+    // Alt+Down opens the calendar, as a combobox's list.
+    var alt_down = false;
+    const r = try text_input.textInput(f, comptime fieldSrc(), rect, std.mem.Allocator.failing, &text, .{
+        .label = name,
+        .placeholder = "YYYY-MM-DD",
+        .max_len = max_len,
+        .disabled = opts.disabled,
+        .trailing = (bs + inset) / f.scale + alert_size + 4,
+        .on_key = if (opts.disabled) null else .{ .ctx = &alt_down, .call = altDown },
+    });
+    st.len = text.items.len;
+    if (r.changed) {
+        st.editing = true;
+        st.refused = .none;
+    }
+    // Enter, or leaving the field: a date in range, or none.
+    if (st.editing and (r.submitted or !fi.focused or !f.interaction(tid).focused)) {
+        const t = std.mem.trim(u8, st.buf[0..st.len], " \t");
+        if (t.len == 0) {
+            value.* = null;
+            st.editing = false;
+        } else if (parseDate(t)) |d| {
+            if (inRange(d, opts)) {
+                value.* = d;
+                st.editing = false;
+            } else st.refused = if (opts.min != null and d.days() < opts.min.?.days()) .before else .after;
+        } else st.refused = .format;
+    }
+
+    // The calendar button.
+    const bnode = f.semantics.nodes.items.len;
+    const was_open = st.open;
+    var grab = false;
+    if (try button.iconButton(f, comptime buttonSrc(), brect, lucide.calendar, button_label, .{ .disabled = opts.disabled })) {
+        st.open = !st.open;
+        grab = st.open;
+    }
+    try tooltip.tooltip(f, @src(), brect, button_label ++ " (Alt+Down)", .{});
+    if (alt_down and !st.open) {
+        st.open = true;
+        grab = true;
+    }
+    if (opts.disabled) st.open = false;
+    const pid: Id = .of(id, @src(), 0);
+    // Escape in the year grid goes back to the days, before the popup
+    // would take it and close.
+    var back = false;
+    if (st.open and !grab) {
+        const cs = try f.state(State, pid);
+        if (cs.years) for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape and !f.escape_taken) {
+            f.escape_taken = true;
+            cs.years = false;
+            back = true;
+        };
+    }
+    const cw, const chh = calendarSize(f);
+    const pad2 = 2 * @round(f.theme.spacing.sm * f.scale);
+    if (try popup.beginPopup(f, @src(), &st.open, rect, cw + pad2, chh + pad2, .{ .role = .dialog, .label = name })) |inner| {
+        // A dialog: Tab and Shift+Tab stay inside and wrap.
+        _ = try f.interact(.of(pid, @src(), 0), common.grow(inner, pad2 / 2), .{ .block = true, .trap = true });
+        const b = try body(f, pid, inner, value, opts, true, grab);
+        if (back) f.focus(current(try f.state(State, pid), gridId(pid)));
+        try popup.endPopup(f);
+        if (b.picked) {
+            st.open = false;
+            st.refocus = true;
+        }
+    }
+    f.popId();
+    if (was_open and !st.open) {
+        // The focus back, unless a press outside put it on another
+        // control.
+        const now = f.input.?.focused;
+        if (!opts.disabled and (now == .none or try holds(f, pid, now))) f.focus(bid);
+    }
+    // A pick replaces stale text, shown at once.
+    if (!eql(before, value.*)) {
+        st.editing = false;
+        st.refused = .none;
+        setText(st, value.*);
+        f.semantics.nodes.items[tnode].value = try f.arena.dupe(u8, st.buf[0..st.len]);
+    }
+    st.last = value.*;
+    const invalid = st.editing and st.refused != .none;
+    // The format, or why the text was refused.
+    const tn = &f.semantics.nodes.items[tnode];
+    tn.state.invalid = invalid;
+    var b10: [10]u8 = undefined;
+    tn.description = if (!invalid) "YYYY-MM-DD" else switch (st.refused) {
+        .before => try std.fmt.allocPrint(f.arena, "Before {s}", .{formatDate(&b10, opts.min.?)}),
+        .after => try std.fmt.allocPrint(f.arena, "After {s}", .{formatDate(&b10, opts.max.?)}),
+        else => "Not a date in YYYY-MM-DD",
+    };
+    if (invalid) {
+        // Not by colour alone: a 2 px edge and the alert icon.
+        const c = f.theme.colors;
+        try f.add(.{ .border = .{ .rect = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
+        const sz = alert_size * f.scale;
+        const ic: Rect = .{ .x = brect.x - sz - @round(4 * f.scale), .y = @round(rect.y + (rect.h - sz) / 2), .w = sz, .h = sz };
+        try icon.icon(f, ic, lucide.circle_alert, .{ .size = alert_size, .weight = 1.5, .color = c.invalid });
+    }
+    const bn = &f.semantics.nodes.items[bnode];
+    bn.state.has_popup = true;
+    bn.state.expanded = st.open;
+    bn.description = if (value.*) |d| try words(f.arena, d) else "No date";
+    return .{ .changed = !eql(before, value.*), .id = id };
+}
+
+fn altDown(ctx: *anyopaque, _: usize, k: @import("../platform/event.zig").Event.Key) text_input.KeyHook.Error!void {
+    if (k.key == .down and k.mods.alt and !k.mods.ctrl and !k.mods.shift) @as(*bool, @ptrCast(ctx)).* = true;
+}
+
+/// The date field's button's name.
+const button_label = "Choose Date";
+
+/// The size a date field wants, for layout: a date's text, the alert
+/// icon's room and the calendar button, a control high.
+pub fn dateFieldContent(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.Content {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
+    const s = f.scale;
+    const ch = common.controlHeight(f);
+    const tw = if (f.faces.len > 0) measure.width(f.faces, "8888-88-88", f.theme.text.body * s) else 0;
+    return common.fixedContent(f, @ceil(tw + 2 * f.theme.spacing.md * s + (alert_size + 4) * s + ch), ch);
+}
+
+/// How a time field is built.
+pub const TimeOptions = struct {
+    /// Overrides for the theme's tokens (`Ui.Style`).
+    style: Ui.Style = .{},
+    /// Tells apart widgets built by the same call (in a loop).
+    key: u64 = 0,
+    /// What the time is for, for the semantic tree; "Time" when empty.
+    label: []const u8 = "",
+    /// Hours 1 to 12 and an AM/PM part after the minutes; the value
+    /// stays 24 hours (12 AM is 0). The app picks (the desktop's clock
+    /// format is #572).
+    hour12: bool = false,
+    /// Shown, but takes no focus or keys.
+    disabled: bool = false,
+};
+
+/// The width of a part showing `text` (pixels): its text and a text
+/// field's padding.
+fn partWidth(f: *const Ui.Frame, text: []const u8) f32 {
+    const tw = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text.body * f.scale) else 0;
+    return @ceil(tw + 2 * f.theme.spacing.md * f.scale);
+}
+
+/// The size a time field wants, for layout: two digits each for hours
+/// and minutes, the colon, and AM/PM with `hour12`.
+pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layout.Content {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
+    const gap = @round(f.theme.spacing.xs * f.scale);
+    var w = 2 * partWidth(f, "88") + @round(6 * f.scale) + 2 * gap;
+    if (opts.hour12) w += gap + partWidth(f, "PM");
+    return common.fixedContent(f, w, common.controlHeight(f));
+}
+
+/// A time field over `rect` (pixels): hours (0 to 23, or 1 to 12 and
+/// AM/PM) and minutes (0 to 59) as two number fields with a colon
+/// between, two digits each, a group for screen readers reading the
+/// time ("09:30", "9:30 AM"). True when it changed `value`.
+pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *Time, opts: TimeOptions) !bool {
+    try f.pushStyle(opts.style);
+    defer f.popTheme();
+    const id = f.id(src, opts.key);
+    const gap = @round(f.theme.spacing.xs * f.scale);
+    var l: layout.Layout = .init(f.arena);
+    const row = try l.node(.none, .{ .width = .grow, .height = .grow, .gap = gap });
+    const hn = try l.node(row, .{ .width = .grow, .height = .grow });
+    const cn = try l.node(row, .{ .width = .fixed(@round(6 * f.scale)), .height = .grow });
+    const mn = try l.node(row, .{ .width = .grow, .height = .grow });
+    const pn = if (opts.hour12) try l.node(row, .{ .width = .fixed(partWidth(f, "PM")), .height = .grow }) else null;
+    l.solve(rect);
+    const group = f.semantics.nodes.items.len;
+    try f.beginNode(.{ .role = .group, .label = if (opts.label.len > 0) opts.label else "Time", .bounds = rect, .disabled = opts.disabled });
+    try f.pushId(id);
+    var pm = value.hour >= 12;
+    const h12: u5 = if (value.hour % 12 == 0) 12 else value.hour % 12;
+    var h: f64 = @floatFromInt(if (opts.hour12) h12 else value.hour);
+    var m: f64 = @floatFromInt(value.minute);
+    const lo: f64, const hi: f64 = if (opts.hour12) .{ 1, 12 } else .{ 0, 23 };
+    const a = try number.numberField(f, @src(), l.rect(hn), &h, .{ .label = "Hours", .min = lo, .max = hi, .min_digits = 2, .disabled = opts.disabled });
+    try label.draw(f, l.rect(cn), ":", .{ .@"align" = .center });
+    const b = try number.numberField(f, @src(), l.rect(mn), &m, .{ .label = "Minutes", .min = 0, .max = 59, .min_digits = 2, .disabled = opts.disabled });
+    var flipped = false;
+    if (pn) |n| flipped = try amPm(f, l.rect(n), &pm, opts.disabled);
+    f.popId();
+    f.endNode();
+    const hh: u5 = @intFromFloat(std.math.clamp(@round(h), lo, hi));
+    const out: Time = .{
+        .hour = if (opts.hour12) hh % 12 + @as(u5, if (pm) 12 else 0) else hh,
+        .minute = @intFromFloat(std.math.clamp(@round(m), 0, 59)),
+    };
+    const changed = (a or b or flipped) and !std.meta.eql(out, value.*);
+    value.* = out;
+    // The time as read: "09:30", or "9:30 AM".
+    const oh12: u5 = if (out.hour % 12 == 0) 12 else out.hour % 12;
+    f.semantics.nodes.items[group].description = if (opts.hour12)
+        try std.fmt.allocPrint(f.arena, "{d}:{d:0>2} {s}", .{ oh12, out.minute, if (out.hour >= 12) "PM" else "AM" })
+    else
+        try std.fmt.allocPrint(f.arena, "{d:0>2}:{d:0>2}", .{ out.hour, out.minute });
+    return changed;
+}
+
+/// The AM/PM part over `rect`: a spin button of two values. Up, Down,
+/// Space or a click flips it, A and P set it. True when it changed.
+fn amPm(f: *Ui.Frame, rect: Rect, pm: *bool, disabled: bool) !bool {
+    const id = f.id(@src(), 0);
+    const i = if (disabled) @import("../core/input.zig").Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
+    const was = pm.*;
+    if (!disabled) {
+        if (i.clicked) pm.* = !pm.*;
+        for (f.events, 0..) |e, n| {
+            if (e != .key or !e.key.pressed or !common.sentTo(f, n, id, i)) continue;
+            const mods = e.key.mods;
+            if (mods.ctrl or mods.alt or mods.super) continue;
+            switch (e.key.key) {
+                .up, .down, .space => pm.* = !pm.*,
+                .a => pm.* = false,
+                .p => pm.* = true,
+                else => {},
+            }
+        }
+    }
+    const text = if (pm.*) "PM" else "AM";
+    try f.describe(.{ .id = if (disabled) .none else id, .role = .spinbutton, .label = "AM/PM", .value = text, .bounds = rect, .disabled = disabled });
+    const c = f.theme.colors;
+    const radius = f.theme.radii.md * f.scale;
+    // Framed as the number fields beside it.
+    try f.add(.{ .rect = .{ .rect = rect, .color = if (disabled) c.surface else c.background, .radius = .all(radius) } });
+    try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    if (i.focused) try common.focusRing(f, rect, radius);
+    try label.draw(f, rect, text, .{ .@"align" = .center, .color = if (disabled) c.text_muted else c.text });
+    return pm.* != was;
+}
+
+/// `text` as a date: `YYYY-MM-DD` (ISO 8601's calendar date) or
+/// `YYYYMMDD` (its basic format), spaces around it trimmed, month and
+/// day of 1 or 2 digits with dashes (`2026-1-5`); null
+/// for anything else, a day the month lacks (`2027-02-29`) or year 0.
+pub fn parseDate(text: []const u8) ?Date {
+    // Longest: 4 + 1 + 2 + 1 + 2.
+    const t = std.mem.trim(u8, text, " \t");
+    if (t.len > 10) return null;
+    if (t.len == 8 and std.mem.indexOfScalar(u8, t, '-') == null) {
+        // ISO 8601's basic format: YYYYMMDD.
+        const y = digits(t[0..4], 4, 4) orelse return null;
+        const m = digits(t[4..6], 2, 2) orelse return null;
+        const d = digits(t[6..8], 2, 2) orelse return null;
+        if (m > 12 or d > 31) return null;
+        const date: Date = .{ .year = y, .month = @intCast(m), .day = @intCast(d) };
+        return if (date.valid()) date else null;
+    }
+    var it = std.mem.splitScalar(u8, t, '-');
+    const y = digits(it.next() orelse return null, 4, 4) orelse return null;
+    const m = digits(it.next() orelse return null, 1, 2) orelse return null;
+    const d = digits(it.next() orelse return null, 1, 2) orelse return null;
+    if (it.next() != null or m > 12 or d > 31) return null;
+    const date: Date = .{ .year = y, .month = @intCast(m), .day = @intCast(d) };
+    return if (date.valid()) date else null;
+}
+
+/// `s` as a number of `lo` to `hi` ASCII digits; null otherwise
+/// (`parseUnsigned` would take `+` and `_`).
+fn digits(s: []const u8, lo: usize, hi: usize) ?u16 {
+    if (s.len < lo or s.len > hi) return null;
+    var n: u16 = 0;
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+        n = n * 10 + (c - '0');
+    }
+    return n;
+}
+
+/// `d` as `YYYY-MM-DD` in `buf`.
+pub fn formatDate(buf: *[10]u8, d: Date) []const u8 {
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ d.year, d.month, d.day }) catch unreachable;
+}
+
+/// The days in `month` of `year`.
+fn monthDays(year: u16, month: u4) u5 {
+    return std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month)));
+}
+
+const testing = std.testing;
+
+test "#431: days and fromDays round trip over years 1 to 9999, 1970-01-01 is day 0" {
+    try testing.expectEqual(0, (Date{ .year = 1970, .month = 1, .day = 1 }).days());
+    try testing.expectEqual(11017, (Date{ .year = 2000, .month = 3, .day = 1 }).days());
+    try testing.expectEqual(-25508, (Date{ .year = 1900, .month = 3, .day = 1 }).days());
+    const lo = (Date{ .year = 1, .month = 1, .day = 1 }).days();
+    const hi = (Date{ .year = 9999, .month = 12, .day = 31 }).days();
+    try testing.expectEqual(-719162, lo);
+    try testing.expectEqual(2932896, hi);
+    var n = lo;
+    while (n <= hi) : (n += 97) try testing.expectEqual(n, Date.fromDays(n).days());
+    try testing.expectEqual(hi, Date.fromDays(hi).days());
+    // Clamped to the range.
+    try testing.expectEqual(Date{ .year = 1, .month = 1, .day = 1 }, Date.fromDays(lo - 5));
+    try testing.expectEqual(Date{ .year = 9999, .month = 12, .day = 31 }, Date.fromDays(std.math.maxInt(i32)));
+}
+
+test "#431: leap years, weekdays and month lengths" {
+    try testing.expect(!(Date{ .year = 1900, .month = 2, .day = 29 }).valid());
+    try testing.expect((Date{ .year = 2000, .month = 2, .day = 29 }).valid());
+    try testing.expect((Date{ .year = 2024, .month = 2, .day = 29 }).valid());
+    try testing.expect(!(Date{ .year = 2026, .month = 4, .day = 31 }).valid());
+    try testing.expect(!(Date{ .year = 0, .month = 1, .day = 1 }).valid());
+    try testing.expect(!(Date{ .year = 2026, .month = 13, .day = 1 }).valid());
+    try testing.expect(!(Date{ .year = 2026, .month = 1, .day = 0 }).valid());
+    try testing.expectEqual(2, (Date{ .year = 2026, .month = 12, .day = 9 }).weekday()); // Wednesday
+    try testing.expectEqual(0, (Date{ .year = 1, .month = 1, .day = 1 }).weekday()); // Monday
+    try testing.expectEqual(3, (Date{ .year = 1970, .month = 1, .day = 1 }).weekday()); // Thursday
+}
+
+test "#431: addMonths clamps the day to the month and stops at years 1 and 9999" {
+    const d = Date{ .year = 2027, .month = 1, .day = 31 };
+    try testing.expectEqual(Date{ .year = 2027, .month = 2, .day = 28 }, d.addMonths(1));
+    try testing.expectEqual(Date{ .year = 2028, .month = 2, .day = 29 }, d.addMonths(13));
+    try testing.expectEqual(Date{ .year = 2026, .month = 12, .day = 31 }, d.addMonths(-1));
+    try testing.expectEqual(Date{ .year = 2027, .month = 12, .day = 31 }, (Date{ .year = 2026, .month = 12, .day = 31 }).addMonths(12));
+    try testing.expectEqual(Date{ .year = 1, .month = 1, .day = 31 }, d.addMonths(-100_000));
+    try testing.expectEqual(Date{ .year = 9999, .month = 12, .day = 31 }, d.addMonths(std.math.maxInt(i32)));
+}
+
+test "#431: parseDate takes YYYY-MM-DD, short months and days, spaces around" {
+    const want = Date{ .year = 2026, .month = 12, .day = 9 };
+    try testing.expectEqual(@as(?Date, want), parseDate("2026-12-09"));
+    try testing.expectEqual(@as(?Date, want), parseDate("  2026-12-9 \t"));
+    try testing.expectEqual(@as(?Date, .{ .year = 2026, .month = 1, .day = 5 }), parseDate("2026-1-5"));
+    try testing.expectEqual(@as(?Date, .{ .year = 1, .month = 1, .day = 1 }), parseDate("0001-01-01"));
+    try testing.expectEqual(@as(?Date, .{ .year = 2028, .month = 2, .day = 29 }), parseDate("2028-02-29"));
+}
+
+test "#431: parseDate refuses days the month lacks, year 0, signs, other separators and huge or broken text" {
+    for ([_][]const u8{
+        "",            "2027-02-29",  "2026-13-01",  "2026-00-10",    "0000-01-01",    "+026-01-01",
+        "2026_1-01",   "2026-+1-01",  "202612091",   "2026-12-09x",   "2026-12-09-",   "2026-12-",
+        "26-12-09",    "2026-123-01", "2026-12-001", "\xff026-12-09", "2026-12-0\xc3", "10000-01-01",
+        "2026 -12-09",
+    }) |s| {
+        if (parseDate(s)) |d| {
+            std.debug.print("took {s}: {any}\n", .{ s, d });
+            return error.TestUnexpectedResult;
+        }
+    }
+    const huge = try testing.allocator.alloc(u8, 1 << 20);
+    defer testing.allocator.free(huge);
+    @memset(huge, '1');
+    try testing.expectEqual(null, parseDate(huge));
+}
+
+test "#431: formatDate writes ISO with zeros, and parses back" {
+    var buf: [10]u8 = undefined;
+    try testing.expectEqualStrings("0001-01-05", formatDate(&buf, .{ .year = 1, .month = 1, .day = 5 }));
+    try testing.expectEqualStrings("2026-12-09", formatDate(&buf, .{ .year = 2026, .month = 12, .day = 9 }));
+    var n = Date.first.days();
+    while (n <= Date.last.days()) : (n += 1009) {
+        const d = Date.fromDays(n);
+        try testing.expectEqual(@as(?Date, d), parseDate(formatDate(&buf, d)));
+    }
+}
+
+const t_ui = @import("test_ui.zig");
+const golden = @import("../render/golden.zig");
+const Key = @import("../platform/key.zig").Key;
+const Node = @import("../core/semantics.zig").Node;
+const Theme = @import("../core/theme.zig").Theme;
+
+fn ymd(y: u16, m: u4, d: u5) Date {
+    return .{ .year = y, .month = m, .day = d };
+}
+
+const box: Rect = .{ .x = 10, .y = 10, .w = 252, .h = 264 };
+
+/// A calendar over `box` and a button "After" below it.
+fn cal(t: *t_ui.TestUi, v: *?Date, opts: Options) !struct { Ui.Frame, Result } {
+    var f = try t.frame(300, 340, 1);
+    const r = try calendar(&f, @src(), box, v, opts);
+    _ = try @import("button.zig").button(&f, @src(), .{ .x = 10, .y = 300, .w = 80, .h = 30 }, "After", .{});
+    return .{ f, r };
+}
+
+const field_rect: Rect = .{ .x = 10, .y = 10, .w = 200, .h = 30 };
+
+/// A date field, a slider "Other" beside it; the frame ended.
+fn field(t: *t_ui.TestUi, v: *?Date, opts: Options) !struct { Ui.Frame, Result } {
+    var f = try t.frame(400, 420, 1);
+    const r = try dateField(&f, @src(), field_rect, v, opts);
+    var other: f32 = 5;
+    _ = try @import("slider.zig").slider(&f, @src(), .{ .x = 300, .y = 10, .w = 90, .h = 20 }, "Other", &other, 0, 10, .{});
+    try f.end();
+    return .{ f, r };
+}
+
+fn nodeNamed(f: *const Ui.Frame, name: []const u8) ?Node {
+    for (f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, name)) return n;
+    return null;
+}
+
+fn focusedLabel(f: *const Ui.Frame) []const u8 {
+    for (f.semantics.nodes.items) |n| if (n.state.focused) return n.label;
+    return "";
+}
+
+fn clickNode(t: *t_ui.TestUi, f: *const Ui.Frame, name: []const u8) !void {
+    const n = nodeNamed(f, name) orelse return error.TestUnexpectedResult;
+    t_ui.click(&t.ui, n.bounds.x + n.bounds.w / 2, n.bounds.y + n.bounds.h / 2);
+}
+
+/// The field's calendar button.
+const button_name = button_label;
+
+test "#431: a calendar says its month, weekdays and days to screen readers" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    const opts: Options = .{ .today = ymd(2026, 12, 15), .min = ymd(2026, 12, 3), .max = ymd(2026, 12, 28) };
+    var got = try cal(&t, &v, opts);
+    const f = &got[0];
+    const grid = nodeOf(f, .grid, "December 2026") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(.grid, grid.role);
+    var heads: usize = 0;
+    var cells: std.ArrayList(Node) = .empty;
+    defer cells.deinit(testing.allocator);
+    var first_head: []const u8 = "";
+    for (f.semantics.nodes.items) |n| switch (n.role) {
+        .columnheader => {
+            if (heads == 0) first_head = n.label;
+            heads += 1;
+        },
+        .gridcell => try cells.append(testing.allocator, n),
+        else => {},
+    };
+    try testing.expectEqual(7, heads);
+    try testing.expectEqualStrings("Monday", first_head);
+    try testing.expectEqual(42, cells.items.len);
+    // 1 December 2026 is a Tuesday: the second column; the Monday before empty.
+    try testing.expectEqualStrings("", cells.items[0].label);
+    try testing.expectEqualStrings("Tuesday 1 December 2026", cells.items[1].label);
+    const sel = nodeNamed(f, "Wednesday 9 December 2026").?;
+    try testing.expect(sel.state.selected and !sel.state.disabled);
+    try testing.expectEqualStrings("Today", nodeNamed(f, "Tuesday 15 December 2026").?.description);
+    try testing.expect(nodeNamed(f, "Wednesday 2 December 2026").?.state.disabled);
+    try testing.expect(nodeNamed(f, "Tuesday 29 December 2026").?.state.disabled);
+    try testing.expect(!nodeNamed(f, "Thursday 10 December 2026").?.state.selected);
+    for ([_][]const u8{ "Previous Year", "Previous Month", "Next Month", "Next Year" }) |b|
+        try testing.expectEqual(.button, nodeNamed(f, b).?.role);
+    got = try cal(&t, &v, .{ .first_weekday = .sunday });
+    for (got[0].semantics.nodes.items) |n| if (n.role == .columnheader) {
+        try testing.expectEqualStrings("Sunday", n.label);
+        break;
+    };
+}
+
+test "#431: keyboard only: one Tab stop, arrows, Home, End and pages move the focus; Enter picks; Tab goes on" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    _ = try cal(&t, &v, .{});
+    // Header buttons and the title first, then the grid's one stop.
+    for (0..6) |_| {
+        t_ui.key(&t.ui, .tab);
+        _ = try cal(&t, &v, .{});
+    }
+    var got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("Wednesday 9 December 2026", focusedLabel(&got[0]));
+    const steps = [_]struct { Key, bool, []const u8 }{
+        .{ .right, false, "Thursday 10 December 2026" },
+        .{ .down, false, "Thursday 17 December 2026" },
+        .{ .home, false, "Monday 14 December 2026" },
+        .{ .end, false, "Sunday 20 December 2026" },
+        .{ .left, false, "Saturday 19 December 2026" },
+        .{ .up, false, "Saturday 12 December 2026" },
+        .{ .page_down, false, "Tuesday 12 January 2027" },
+        .{ .page_up, true, "Monday 12 January 2026" },
+    };
+    for (steps) |s| {
+        t_ui.keyWith(&t.ui, s[0], .{ .shift = s[1] });
+        got = try cal(&t, &v, .{});
+        try testing.expectEqualStrings(s[2], focusedLabel(&got[0]));
+        try testing.expect(!got[1].changed);
+    }
+    try testing.expect(nodeNamed(&got[0], "January 2026") != null);
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 9)), v);
+    t_ui.key(&t.ui, .enter);
+    got = try cal(&t, &v, .{});
+    try testing.expect(got[1].changed);
+    try testing.expectEqual(@as(?Date, ymd(2026, 1, 12)), v);
+    try testing.expect(nodeNamed(&got[0], "Monday 12 January 2026").?.state.selected);
+    t_ui.key(&t.ui, .tab);
+    got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("After", focusedLabel(&got[0]));
+    // 31 January and a month: the last of February.
+    v = ymd(2027, 1, 31);
+    _ = try cal(&t, &v, .{});
+    for (0..6) |_| t_ui.key(&t.ui, .tab);
+    _ = try cal(&t, &v, .{});
+    t_ui.key(&t.ui, .page_down);
+    got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("Sunday 28 February 2027", focusedLabel(&got[0]));
+}
+
+test "#431: two events in one frame go in order: Right then Enter picks the next day; a click then Enter picks the clicked day once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    _ = try cal(&t, &v, .{});
+    for (0..6) |_| t_ui.key(&t.ui, .tab);
+    var got = try cal(&t, &v, .{});
+    t_ui.key(&t.ui, .right);
+    t_ui.key(&t.ui, .enter);
+    got = try cal(&t, &v, .{});
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 10)), v);
+    try clickNode(&t, &got[0], "Monday 21 December 2026");
+    t_ui.key(&t.ui, .enter);
+    got = try cal(&t, &v, .{});
+    try testing.expect(got[1].changed);
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 21)), v);
+    got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("Monday 21 December 2026", focusedLabel(&got[0]));
+}
+
+test "#431: min and max: arrows stop at the ends, clicks outside do nothing, month buttons past them disabled" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .min = ymd(2026, 12, 3), .max = ymd(2027, 1, 10) };
+    var v: ?Date = ymd(2026, 12, 3);
+    var got = try cal(&t, &v, opts);
+    try testing.expect(nodeNamed(&got[0], "Previous Month").?.state.disabled);
+    try testing.expect(nodeNamed(&got[0], "Previous Year").?.state.disabled);
+    try testing.expect(nodeNamed(&got[0], "Next Year").?.state.disabled);
+    try testing.expect(!nodeNamed(&got[0], "Next Month").?.state.disabled);
+    try clickNode(&t, &got[0], "Wednesday 2 December 2026");
+    got = try cal(&t, &v, opts);
+    try testing.expect(!got[1].changed);
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 3)), v);
+    for (0..3) |_| t_ui.key(&t.ui, .tab); // the title, Next Month, then the grid: disabled buttons take no Tab
+    got = try cal(&t, &v, opts);
+    try testing.expectEqualStrings("Thursday 3 December 2026", focusedLabel(&got[0]));
+    t_ui.key(&t.ui, .left);
+    t_ui.key(&t.ui, .page_up);
+    got = try cal(&t, &v, opts);
+    try testing.expectEqualStrings("Thursday 3 December 2026", focusedLabel(&got[0]));
+    t_ui.keyWith(&t.ui, .page_down, .{ .shift = true });
+    got = try cal(&t, &v, opts);
+    try testing.expectEqualStrings("Sunday 10 January 2027", focusedLabel(&got[0]));
+}
+
+fn typeInField(t: *t_ui.TestUi, v: *?Date, opts: Options, text: []const u8) !void {
+    t_ui.click(&t.ui, field_rect.x + 4, field_rect.y + 4);
+    _ = try field(t, v, opts);
+    t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
+    t_ui.typeText(&t.ui, text);
+}
+
+test "#431: the field takes a date on Enter or when left; other text is marked invalid with the icon and changes nothing; empty is no date" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .min = ymd(2026, 12, 3) };
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("2026-12-09", nodeNamed(&got[0], "Due").?.value);
+    try typeInField(&t, &v, opts, " 2026-12-24 ");
+    t_ui.key(&t.ui, .enter);
+    got = try field(&t, &v, opts);
+    try testing.expect(got[1].changed);
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 24)), v);
+    try typeInField(&t, &v, opts, "2026-12-25");
+    t_ui.key(&t.ui, .tab);
+    got = try field(&t, &v, opts);
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 25)), v);
+    for ([_][]const u8{ "zz", "2026-12-01" }) |bad| {
+        try typeInField(&t, &v, opts, bad);
+        t_ui.key(&t.ui, .enter);
+        got = try field(&t, &v, opts);
+        try testing.expect(!got[1].changed);
+        try testing.expectEqual(@as(?Date, ymd(2026, 12, 25)), v);
+        try testing.expect(nodeNamed(&got[0], "Due").?.state.invalid);
+        try testing.expectEqualStrings(bad, nodeNamed(&got[0], "Due").?.value);
+        var icon_red = false;
+        for (got[0].list.commands.items) |cmd| if (cmd == .path and cmd.path.paint == .solid and std.meta.eql(cmd.path.paint.solid, got[0].theme.colors.invalid)) {
+            icon_red = true;
+        };
+        try testing.expect(icon_red);
+    }
+    try typeInField(&t, &v, opts, "");
+    t_ui.key(&t.ui, .backspace);
+    t_ui.key(&t.ui, .enter);
+    got = try field(&t, &v, opts);
+    try testing.expectEqual(@as(?Date, null), v);
+    try testing.expect(!nodeNamed(&got[0], "Due").?.state.invalid);
+    try testing.expectEqualStrings("No date", nodeNamed(&got[0], button_name).?.description);
+}
+
+/// Clicks the field's calendar button, at its end.
+fn clickButton(t: *t_ui.TestUi) void {
+    t_ui.click(&t.ui, field_rect.x + field_rect.w - 15, field_rect.y + 15);
+}
+
+/// Opens the field's popup: Tab to the field, Tab to its button, Space.
+fn openField(t: *t_ui.TestUi, v: *?Date, opts: Options) !void {
+    _ = try field(t, v, opts);
+    t_ui.key(&t.ui, .tab);
+    _ = try field(t, v, opts);
+    t_ui.key(&t.ui, .tab);
+    _ = try field(t, v, opts);
+    t_ui.key(&t.ui, .space);
+    _ = try field(t, v, opts);
+    _ = try field(t, v, opts);
+}
+
+test "#431: the popup opens on Space with the date focused; Tab wraps inside; Escape closes with nothing changed and the focus back" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due" };
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try field(&t, &v, opts);
+    var b = nodeNamed(&got[0], button_name).?;
+    try testing.expect(b.state.has_popup and !b.state.expanded);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", b.description);
+    try openField(&t, &v, opts);
+    got = try field(&t, &v, opts);
+    try testing.expect(nodeNamed(&got[0], button_name).?.state.expanded);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", focusedLabel(&got[0]));
+    // Only the dialog has the name inside the popup.
+    var named: usize = 0;
+    for (got[0].semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, "Due")) {
+        named += 1;
+        try testing.expect(n.role == .dialog or n.role == .text_input);
+    };
+    try testing.expectEqual(2, named);
+    // Four header buttons, the title and the grid: six stops, round again.
+    t_ui.key(&t.ui, .tab);
+    got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("Previous Year", focusedLabel(&got[0]));
+    for (0..5) |_| t_ui.key(&t.ui, .tab);
+    got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", focusedLabel(&got[0]));
+    t_ui.keyWith(&t.ui, .tab, .{ .shift = true });
+    got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("Next Year", focusedLabel(&got[0]));
+    t_ui.keyWith(&t.ui, .tab, .{ .shift = false });
+    t_ui.key(&t.ui, .right);
+    got = try field(&t, &v, opts);
+    t_ui.key(&t.ui, .escape);
+    got = try field(&t, &v, opts);
+    b = nodeNamed(&got[0], button_name).?;
+    try testing.expect(!b.state.expanded);
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 9)), v);
+    got = try field(&t, &v, opts);
+    try testing.expectEqualStrings(button_name, focusedLabel(&got[0]));
+}
+
+test "#431: a pick closes the popup, the field shows it the same frame, stale text goes, the focus back on the button" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{};
+    var v: ?Date = ymd(2026, 12, 9);
+    _ = try field(&t, &v, opts);
+    try typeInField(&t, &v, opts, "zz");
+    t_ui.key(&t.ui, .enter);
+    var got = try field(&t, &v, opts);
+    try testing.expect(nodeNamed(&got[0], "Date").?.state.invalid);
+    clickButton(&t);
+    _ = try field(&t, &v, opts);
+    got = try field(&t, &v, opts);
+    var dialog = false;
+    for (got[0].semantics.nodes.items) |n| dialog = dialog or (n.role == .dialog and std.mem.eql(u8, n.label, "Date"));
+    try testing.expect(dialog);
+    t_ui.key(&t.ui, .right);
+    t_ui.key(&t.ui, .enter);
+    got = try field(&t, &v, opts);
+    try testing.expect(got[1].changed);
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 10)), v);
+    const fld = nodeNamed(&got[0], "Date").?; // the field's node comes first
+    try testing.expectEqual(.text_input, fld.role);
+    try testing.expectEqualStrings("2026-12-10", fld.value);
+    try testing.expect(!fld.state.invalid);
+    try testing.expect(!nodeNamed(&got[0], button_name).?.state.expanded);
+    got = try field(&t, &v, opts);
+    try testing.expectEqualStrings(button_name, focusedLabel(&got[0]));
+}
+
+test "#431: Enter on typed text then a click on the button, one frame: the typed date stands and the popup opens on it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try field(&t, &v, .{});
+    try typeInField(&t, &v, .{}, "2027-03-14");
+    t_ui.key(&t.ui, .enter);
+    clickButton(&t);
+    _ = try field(&t, &v, .{});
+    try testing.expectEqual(@as(?Date, ymd(2027, 3, 14)), v);
+    got = try field(&t, &v, .{});
+    try testing.expectEqualStrings("Sunday 14 March 2027", focusedLabel(&got[0]));
+}
+
+test "#431: a press outside on another control keeps the focus there" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    try openField(&t, &v, .{});
+    t_ui.click(&t.ui, 340, 20);
+    _ = try field(&t, &v, .{});
+    const got = try field(&t, &v, .{});
+    try testing.expectEqualStrings("Other", focusedLabel(&got[0]));
+    try testing.expect(!nodeNamed(&got[0], button_name).?.state.expanded);
+}
+
+/// Whether a border in `color` lies within `r`.
+fn borderIn(f: *const Ui.Frame, r: Rect, color: @import("../render/color.zig").Color) bool {
+    for (f.list.commands.items) |cmd| if (cmd == .border and std.meta.eql(cmd.border.color, color) and
+        cmd.border.rect.x >= r.x - 0.5 and cmd.border.rect.x + cmd.border.rect.w <= r.x + r.w + 0.5 and
+        cmd.border.rect.y >= r.y - 0.5 and cmd.border.rect.y + cmd.border.rect.h <= r.y + r.h + 0.5)
+    {
+        return true;
+    };
+    return false;
+}
+
+fn rectIn(f: *const Ui.Frame, r: Rect, color: @import("../render/color.zig").Color) bool {
+    for (f.list.commands.items) |cmd| if (cmd == .rect and std.meta.eql(cmd.rect.color, color) and
+        cmd.rect.rect.x >= r.x - 0.5 and cmd.rect.rect.x + cmd.rect.rect.w <= r.x + r.w + 0.5)
+    {
+        if (cmd.rect.rect.y >= r.y - 0.5 and cmd.rect.rect.y + cmd.rect.rect.h <= r.y + r.h + 0.5) return true;
+    };
+    return false;
+}
+
+test "#431: today's cell has the two-tone ring, light and dark" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]Theme{ Theme.light, Theme.dark }) |theme| {
+        t.ui.theme = theme;
+        for ([_]u5{ 15, 9 }) |today| {
+            var v: ?Date = ymd(2026, 12, 9);
+            const got = try cal(&t, &v, .{ .today = ymd(2026, 12, today) });
+            const c = got[0].theme.colors;
+            const name = if (today == 9) "Wednesday 9 December 2026" else "Tuesday 15 December 2026";
+            const r = nodeNamed(&got[0], name).?.bounds;
+            // On the accent fill the ring is on_accent (fix 6's test).
+            if (today == 15) {
+                try testing.expect(borderIn(&got[0], r, c.text));
+                try testing.expect(borderIn(&got[0], r, c.surface));
+            }
+            try testing.expect(rectIn(&got[0], nodeNamed(&got[0], "Wednesday 9 December 2026").?.bounds, c.accent));
+            // No ring elsewhere.
+            try testing.expect(!borderIn(&got[0], nodeNamed(&got[0], "Thursday 10 December 2026").?.bounds, c.text));
+        }
+    }
+}
+
+test "#431: a cell under the pointer takes the hover fill" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = null;
+    var got = try cal(&t, &v, .{});
+    const r = nodeNamed(&got[0], "Wednesday 12 January 2000").?.bounds;
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 } });
+    _ = try cal(&t, &v, .{});
+    got = try cal(&t, &v, .{});
+    try testing.expect(rectIn(&got[0], r, got[0].theme.colors.control_hover));
+}
+
+test "#431: a disabled calendar and field take nothing, are disabled in the tree and dimmed" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try cal(&t, &v, .{ .disabled = true });
+    try testing.expect(t_ui.first(&got[0], .push_group).?.opacity < 255);
+    try testing.expect(nodeNamed(&got[0], "Wednesday 9 December 2026").?.state.disabled);
+    try testing.expect(nodeNamed(&got[0], "Previous Month").?.state.disabled);
+    try clickNode(&t, &got[0], "Thursday 10 December 2026");
+    t_ui.key(&t.ui, .tab);
+    got = try cal(&t, &v, .{ .disabled = true });
+    try testing.expectEqualStrings("After", focusedLabel(&got[0]));
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 9)), v);
+    var g2 = try field(&t, &v, .{ .disabled = true });
+    try testing.expect(nodeNamed(&g2[0], button_name).?.state.disabled);
+    try clickNode(&t, &g2[0], button_name);
+    g2 = try field(&t, &v, .{ .disabled = true });
+    try testing.expect(!nodeNamed(&g2[0], button_name).?.state.expanded);
+}
+
+test "#431: under reduced motion an open popup asks for no frames" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var v: ?Date = ymd(2026, 12, 9);
+    try openField(&t, &v, .{});
+    const got = try field(&t, &v, .{});
+    try testing.expect(nodeNamed(&got[0], button_name).?.state.expanded);
+    try testing.expectEqual(null, got[0].redraw_in);
+    try testing.expect(!got[0].redraw);
+}
+
+fn timeFrame(t: *t_ui.TestUi, v: *Time) !struct { Ui.Frame, bool } {
+    var f = try t.frame(300, 100, 1);
+    const r = try timeField(&f, @src(), .{ .x = 10, .y = 10, .w = 160, .h = 30 }, v, .{});
+    return .{ f, r };
+}
+
+test "#431: a time field is a group of two spin buttons, hours 0 to 23 and minutes 0 to 59, typed values clamped" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Time = .{ .hour = 9, .minute = 30 };
+    var got = try timeFrame(&t, &v);
+    try testing.expectEqual(.group, nodeNamed(&got[0], "Time").?.role);
+    const h = nodeNamed(&got[0], "Hours").?;
+    try testing.expectEqual(.spinbutton, h.role);
+    try testing.expectEqual(23, h.range.?.max);
+    try testing.expectEqual(59, nodeNamed(&got[0], "Minutes").?.range.?.max);
+    t_ui.key(&t.ui, .tab);
+    _ = try timeFrame(&t, &v);
+    t_ui.key(&t.ui, .up);
+    got = try timeFrame(&t, &v);
+    try testing.expect(got[1]);
+    try testing.expectEqual(Time{ .hour = 10, .minute = 30 }, v);
+    t_ui.key(&t.ui, .tab);
+    _ = try timeFrame(&t, &v);
+    t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
+    t_ui.typeText(&t.ui, "75");
+    got = try timeFrame(&t, &v);
+    try testing.expectEqual(Time{ .hour = 10, .minute = 59 }, v);
+}
+
+fn nodeOf(f: *const Ui.Frame, role: @import("../core/semantics.zig").Role, name: []const u8) ?Node {
+    for (f.semantics.nodes.items) |n| if (n.role == role and std.mem.eql(u8, n.label, name)) return n;
+    return null;
+}
+
+fn focusNode(t: *t_ui.TestUi, f: *const Ui.Frame, name: []const u8) !void {
+    t.ui.input.focused = (nodeNamed(f, name) orelse return error.TestUnexpectedResult).id;
+}
+
+test "#431 fix 1: Enter on the last enabled Next Year, which then disables itself, leaves the focus on the current day; arrows go on" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .max = ymd(2027, 12, 31) };
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try cal(&t, &v, opts);
+    try testing.expect(!nodeNamed(&got[0], "Next Year").?.state.disabled);
+    try focusNode(&t, &got[0], "Next Year");
+    t_ui.key(&t.ui, .enter);
+    got = try cal(&t, &v, opts);
+    got = try cal(&t, &v, opts);
+    try testing.expect(nodeNamed(&got[0], "Next Year").?.state.disabled);
+    try testing.expectEqualStrings("Thursday 9 December 2027", focusedLabel(&got[0]));
+    t_ui.key(&t.ui, .right);
+    got = try cal(&t, &v, opts);
+    try testing.expectEqualStrings("Friday 10 December 2027", focusedLabel(&got[0]));
+    // The popup's calendar too.
+    var w: ?Date = ymd(2026, 12, 9);
+    try openField(&t, &w, opts);
+    var g2 = try field(&t, &w, opts);
+    try focusNode(&t, &g2[0], "Next Year");
+    t_ui.key(&t.ui, .enter);
+    _ = try field(&t, &w, opts);
+    g2 = try field(&t, &w, opts);
+    try testing.expectEqualStrings("Thursday 9 December 2027", focusedLabel(&g2[0]));
+}
+
+test "#431 fix 2: a day other than the keyboard's focused from outside (a screen reader's GrabFocus) takes the keys" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    const got0 = try cal(&t, &v, .{});
+    try focusNode(&t, &got0[0], "Monday 14 December 2026");
+    t_ui.key(&t.ui, .right);
+    var got = try cal(&t, &v, .{});
+    got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("Tuesday 15 December 2026", focusedLabel(&got[0]));
+}
+
+test "#431 fix 4: a month changed by a header button is a new status node, announced" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try cal(&t, &v, .{});
+    const before = nodeOf(&got[0], .status, "December 2026") orelse return error.TestUnexpectedResult;
+    try focusNode(&t, &got[0], "Next Month");
+    t_ui.key(&t.ui, .enter);
+    got = try cal(&t, &v, .{});
+    const after = nodeOf(&got[0], .status, "January 2027") orelse return error.TestUnexpectedResult;
+    try testing.expect(after.id != before.id and after.id != .none);
+}
+
+test "#431 fix 5: the date field's node tells the format, and why text was refused" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .min = ymd(2026, 12, 3), .max = ymd(2027, 1, 31) };
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("YYYY-MM-DD", nodeOf(&got[0], .text_input, "Due").?.description);
+    const cases = [_][2][]const u8{
+        .{ "zz", "Not a date in YYYY-MM-DD" },
+        .{ "2026-12-01", "Before 2026-12-03" },
+        .{ "2027-02-01", "After 2027-01-31" },
+    };
+    for (cases) |c| {
+        try typeInField(&t, &v, opts, c[0]);
+        t_ui.key(&t.ui, .enter);
+        got = try field(&t, &v, opts);
+        try testing.expectEqualStrings(c[1], nodeOf(&got[0], .text_input, "Due").?.description);
+    }
+}
+
+test "#431 fix 6: today chosen: its ring on the accent fill is on_accent, no unaudited pair" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]Theme{ Theme.light, Theme.dark }) |theme| {
+        t.ui.theme = theme;
+        var v: ?Date = ymd(2026, 12, 9);
+        const got = try cal(&t, &v, .{ .today = ymd(2026, 12, 9) });
+        const c = got[0].theme.colors;
+        const r = nodeNamed(&got[0], "Wednesday 9 December 2026").?.bounds;
+        try testing.expect(borderIn(&got[0], r, c.on_accent));
+        try testing.expect(!borderIn(&got[0], r, c.text));
+        try testing.expect(!borderIn(&got[0], r, c.surface));
+    }
+}
+
+test "#431 fix 7, 8: tooltips carry the keys: header buttons and the calendar button" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    _ = try cal(&t, &v, .{});
+    var got = try cal(&t, &v, .{});
+    const want = [_][2][]const u8{
+        .{ "Previous Year", "Previous Year (Shift+Page Up)" },
+        .{ "Previous Month", "Previous Month (Page Up)" },
+        .{ "Next Month", "Next Month (Page Down)" },
+        .{ "Next Year", "Next Year (Shift+Page Down)" },
+    };
+    for (want) |w| try testing.expectEqualStrings(w[1], nodeNamed(&got[0], w[0]).?.description);
+    // The calendar button's, shown once the keyboard is on it.
+    t.ui.input.focused = .none;
+    _ = try field(&t, &v, .{});
+    for (0..2) |_| t_ui.key(&t.ui, .tab);
+    _ = try field(&t, &v, .{});
+    t.ui.clock_ms = 5000;
+    _ = try field(&t, &v, .{});
+    const g2 = try field(&t, &v, .{});
+    try testing.expect(nodeOf(&g2[0], .tooltip, "Choose Date (Alt+Down)") != null);
+    _ = &got;
+}
+
+test "#431 fix 9: the calendar grows with the text, the widest month's title unclipped" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(800, 800, 1);
+    const small = try calendarContent(&f, .{});
+    const opts: Options = .{ .style = .{ .text_size = 24 } };
+    const big = try calendarContent(&f, opts);
+    try testing.expect(big.max_width > small.max_width);
+    try testing.expect(big.height(big.ctx, big.max_width) > small.height(small.ctx, small.max_width));
+    try f.end();
+    var v: ?Date = ymd(2026, 9, 9);
+    f = try t.frame(800, 800, 1);
+    const r: Rect = .{ .x = 0, .y = 0, .w = big.max_width, .h = big.height(big.ctx, big.max_width) };
+    _ = try calendar(&f, @src(), r, &v, opts);
+    const title = nodeOf(&f, .button, "September 2026") orelse return error.TestUnexpectedResult;
+    const tw = @import("../text/measure.zig").width(f.faces, "September 2026", 24);
+    try testing.expect(title.bounds.w >= tw + 16);
+    try f.end();
+}
+
+test "#431 fix 10: Alt+Down in the date field opens its calendar" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    _ = try field(&t, &v, .{});
+    t_ui.click(&t.ui, field_rect.x + 4, field_rect.y + 4);
+    _ = try field(&t, &v, .{});
+    t_ui.keyWith(&t.ui, .down, .{ .alt = true });
+    _ = try field(&t, &v, .{});
+    const got = try field(&t, &v, .{});
+    try testing.expect(nodeNamed(&got[0], button_name).?.state.expanded);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", focusedLabel(&got[0]));
+}
+
+test "#431 fix 11: hours show two digits (09:30)" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Time = .{ .hour = 9, .minute = 5 };
+    const got = try timeFrame(&t, &v);
+    try testing.expectEqualStrings("09", nodeNamed(&got[0], "Hours").?.value);
+    try testing.expectEqualStrings("05", nodeNamed(&got[0], "Minutes").?.value);
+}
+
+test "#431 fix 12: parseDate takes ISO basic YYYYMMDD" {
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 9)), parseDate("20261209"));
+    try testing.expectEqual(@as(?Date, null), parseDate("2026129"));
+    try testing.expectEqual(@as(?Date, null), parseDate("20270229"));
+}
+
+/// Opens the inline calendar's year view by Tab to its title and Enter.
+fn openYears(t: *t_ui.TestUi, v: *?Date, opts: Options) !struct { Ui.Frame, Result } {
+    const got = try cal(t, v, opts);
+    try focusNode(t, &got[0], "December 2026");
+    t_ui.key(&t.ui, .enter);
+    _ = try cal(t, v, opts);
+    return cal(t, v, opts);
+}
+
+test "#431 fix 16: the month title opens a year grid by key and click; the title says so" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try cal(&t, &v, .{ .today = ymd(2025, 3, 1) });
+    _ = try cal(&t, &v, .{});
+    got = try cal(&t, &v, .{});
+    const title = nodeOf(&got[0], .button, "December 2026") orelse return error.TestUnexpectedResult;
+    try testing.expect(title.state.expandable and !title.state.expanded);
+    try testing.expectEqualStrings("Choose Year", title.description);
+    // Tab: the title is a stop between the month buttons.
+    t.ui.input.focused = .none;
+    for (0..3) |_| t_ui.key(&t.ui, .tab);
+    got = try cal(&t, &v, .{});
+    try testing.expectEqualStrings("December 2026", focusedLabel(&got[0]));
+    t_ui.key(&t.ui, .enter);
+    _ = try cal(&t, &v, .{});
+    got = try cal(&t, &v, .{});
+    const grid = nodeOf(&got[0], .grid, "Years 2020–2039") orelse return error.TestUnexpectedResult;
+    _ = grid;
+    try testing.expectEqualStrings("2026", focusedLabel(&got[0]));
+    try testing.expect(nodeOf(&got[0], .gridcell, "2026").?.state.selected);
+    try testing.expect(nodeOf(&got[0], .gridcell, "2026").?.id != .none);
+    try testing.expect(nodeOf(&got[0], .button, "December 2026").?.state.expanded);
+    // A click on the title goes back, another opens again.
+    try clickNode(&t, &got[0], "December 2026");
+    got = try cal(&t, &v, .{});
+    try testing.expect(nodeOf(&got[0], .grid, "December 2026") != null);
+    try clickNode(&t, &got[0], "December 2026");
+    got = try cal(&t, &v, .{});
+    try testing.expect(nodeOf(&got[0], .grid, "Years 2020–2039") != null);
+}
+
+test "#431 fix 16: in the year grid arrows move by 1 and 4, Page by 20, Home and End to the row's ends, header buttons page" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try openYears(&t, &v, .{});
+    const steps = [_]struct { Key, bool, []const u8 }{
+        .{ .right, false, "2027" },
+        .{ .down, false, "2031" },
+        .{ .left, false, "2030" },
+        .{ .up, false, "2026" },
+        .{ .page_up, false, "2006" },
+        .{ .home, false, "2004" },
+        .{ .end, false, "2007" },
+        .{ .page_down, false, "2027" },
+        .{ .page_up, true, "1927" },
+    };
+    for (steps) |s| {
+        t_ui.keyWith(&t.ui, s[0], .{ .shift = s[1] });
+        got = try cal(&t, &v, .{});
+        try testing.expectEqualStrings(s[2], focusedLabel(&got[0]));
+    }
+    try testing.expect(nodeOf(&got[0], .grid, "Years 1920–1939") != null);
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 9)), v);
+    try testing.expectEqualStrings("Next 20 Years (Page Down)", nodeNamed(&got[0], "Next 20 Years").?.description);
+    try clickNode(&t, &got[0], "Next 20 Years");
+    got = try cal(&t, &v, .{});
+    try testing.expect(nodeOf(&got[0], .grid, "Years 1940–1959") != null);
+}
+
+test "#431 fix 16: a year far back picked by Page Up lands on its same month, the focus on the day" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?Date = ymd(2028, 2, 29);
+    var got = try cal(&t, &v, .{});
+    try focusNode(&t, &got[0], "February 2028");
+    t_ui.key(&t.ui, .enter);
+    _ = try cal(&t, &v, .{});
+    for (0..3) |_| t_ui.key(&t.ui, .page_up);
+    t_ui.key(&t.ui, .left);
+    t_ui.key(&t.ui, .enter);
+    _ = try cal(&t, &v, .{});
+    got = try cal(&t, &v, .{});
+    try testing.expect(nodeOf(&got[0], .grid, "February 1967") != null);
+    try testing.expectEqualStrings("Tuesday 28 February 1967", focusedLabel(&got[0]));
+    try testing.expectEqual(@as(?Date, ymd(2028, 2, 29)), v);
+    // A click on a year too.
+    try focusNode(&t, &got[0], "February 1967");
+    t_ui.key(&t.ui, .enter);
+    _ = try cal(&t, &v, .{});
+    got = try cal(&t, &v, .{});
+    try clickNode(&t, &got[0], "1975");
+    _ = try cal(&t, &v, .{});
+    got = try cal(&t, &v, .{});
+    try testing.expect(nodeOf(&got[0], .grid, "February 1975") != null);
+}
+
+test "#431 fix 16: min and max disable years; Escape goes back to the days unchanged, inline and in the popup" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .min = ymd(2021, 6, 1), .max = ymd(2030, 1, 31) };
+    var v: ?Date = ymd(2026, 12, 9);
+    var got = try openYears(&t, &v, opts);
+    try testing.expect(nodeOf(&got[0], .gridcell, "2020").?.state.disabled);
+    try testing.expect(!nodeOf(&got[0], .gridcell, "2021").?.state.disabled);
+    try testing.expect(!nodeOf(&got[0], .gridcell, "2030").?.state.disabled);
+    try testing.expect(nodeOf(&got[0], .gridcell, "2031").?.state.disabled);
+    try testing.expect(nodeNamed(&got[0], "Next 20 Years").?.state.disabled);
+    t_ui.key(&t.ui, .right);
+    t_ui.key(&t.ui, .escape);
+    _ = try cal(&t, &v, opts);
+    got = try cal(&t, &v, opts);
+    try testing.expect(nodeOf(&got[0], .grid, "December 2026") != null);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", focusedLabel(&got[0]));
+    // The popup: Escape leaves the years, the popup stays.
+    var w: ?Date = ymd(2026, 12, 9);
+    try openField(&t, &w, .{});
+    var g2 = try field(&t, &w, .{});
+    try focusNode(&t, &g2[0], "December 2026");
+    t_ui.key(&t.ui, .enter);
+    _ = try field(&t, &w, .{});
+    g2 = try field(&t, &w, .{});
+    try testing.expect(nodeOf(&g2[0], .grid, "Years 2020–2039") != null);
+    t_ui.key(&t.ui, .escape);
+    _ = try field(&t, &w, .{});
+    g2 = try field(&t, &w, .{});
+    try testing.expect(nodeNamed(&g2[0], button_name).?.state.expanded);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", focusedLabel(&g2[0]));
+    // A year picked in the popup doesn't close it.
+    try focusNode(&t, &g2[0], "December 2026");
+    t_ui.key(&t.ui, .enter);
+    _ = try field(&t, &w, .{});
+    t_ui.key(&t.ui, .left);
+    t_ui.key(&t.ui, .enter);
+    _ = try field(&t, &w, .{});
+    g2 = try field(&t, &w, .{});
+    try testing.expect(nodeNamed(&g2[0], button_name).?.state.expanded);
+    try testing.expectEqualStrings("Tuesday 9 December 2025", focusedLabel(&g2[0]));
+    try testing.expectEqual(@as(?Date, ymd(2026, 12, 9)), w);
+}
+
+test "#431 fix 13: date and time fields' content fits their text, the digits unclipped" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 400, 1);
+    defer f.end() catch {};
+    const size = f.theme.text.body;
+    const pad = 2 * f.theme.spacing.sm;
+    const dc = try dateFieldContent(&f, .{});
+    try testing.expect(dc.max_width >= measure.width(f.faces, "2026-12-09", size) + pad + common.controlHeight(&f));
+    try testing.expectEqual(common.controlHeight(&f), dc.height(dc.ctx, dc.max_width));
+    const tc = try timeFieldContent(&f, .{});
+    const digits_w = measure.width(f.faces, "23", size);
+    // Two fields, each its digits and padding.
+    try testing.expect(tc.max_width >= 2 * (digits_w + pad));
+    const t12 = try timeFieldContent(&f, .{ .hour12 = true });
+    try testing.expect(t12.max_width >= tc.max_width + measure.width(f.faces, "PM", size) + pad);
+    // Built at that width, the hours' text isn't clipped.
+    var v: Time = .{ .hour = 23, .minute = 59 };
+    _ = try timeField(&f, @src(), .{ .x = 0, .y = 0, .w = tc.max_width, .h = common.controlHeight(&f) }, &v, .{});
+    const clip = t_ui.first(&f, .push_clip).?;
+    try testing.expect(clip.w >= digits_w);
+}
+
+fn time12(t: *t_ui.TestUi, v: *Time) !struct { Ui.Frame, bool } {
+    var f = try t.frame(300, 100, 1);
+    const r = try timeField(&f, @src(), .{ .x = 10, .y = 10, .w = 220, .h = 30 }, v, .{ .hour12 = true });
+    try f.end();
+    return .{ f, r };
+}
+
+test "#431 fix 17: a 12-hour time field shows 12:15 AM, 12:00 PM, 11:59 PM, the group reading it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const cases = [_]struct { Time, []const u8, []const u8, []const u8 }{
+        .{ .{ .hour = 0, .minute = 15 }, "12", "AM", "12:15 AM" },
+        .{ .{ .hour = 12, .minute = 0 }, "12", "PM", "12:00 PM" },
+        .{ .{ .hour = 23, .minute = 59 }, "11", "PM", "11:59 PM" },
+        .{ .{ .hour = 9, .minute = 30 }, "09", "AM", "9:30 AM" },
+    };
+    for (cases) |c| {
+        var v = c[0];
+        const got = try time12(&t, &v);
+        try testing.expectEqualStrings(c[1], nodeOf(&got[0], .spinbutton, "Hours").?.value);
+        try testing.expectEqualStrings(c[2], nodeOf(&got[0], .spinbutton, "AM/PM").?.value);
+        try testing.expectEqualStrings(c[3], nodeOf(&got[0], .group, "Time").?.description);
+        try testing.expectEqual(c[0], v);
+    }
+    var v: Time = .{ .hour = 9, .minute = 30 };
+    const got = try timeFrame(&t, &v);
+    try testing.expectEqualStrings("09:30", nodeOf(&got[0], .group, "Time").?.description);
+}
+
+test "#431 fix 17: AM/PM flips by Up, Down, Space, a click, A and P; Tab goes hours, minutes, AM/PM; typed 12 AM is 0" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Time = .{ .hour = 9, .minute = 30 };
+    _ = try time12(&t, &v);
+    for ([_][]const u8{ "Hours", "Minutes", "AM/PM" }) |want| {
+        t_ui.key(&t.ui, .tab);
+        const got = try time12(&t, &v);
+        try testing.expectEqualStrings(want, focusedLabel(&got[0]));
+    }
+    const steps = [_]struct { Key, u5 }{ .{ .up, 21 }, .{ .down, 9 }, .{ .space, 21 }, .{ .a, 9 }, .{ .a, 9 }, .{ .p, 21 } };
+    for (steps) |s| {
+        t_ui.key(&t.ui, s[0]);
+        const got = try time12(&t, &v);
+        try testing.expectEqual(s[1], v.hour);
+        _ = got;
+    }
+    var got = try time12(&t, &v);
+    try clickNode(&t, &got[0], "AM/PM");
+    got = try time12(&t, &v);
+    try testing.expect(got[1]);
+    try testing.expectEqual(9, v.hour);
+    // Typed 12 with AM: midnight; 13 clamps to 12.
+    const hours = nodeOf(&got[0], .spinbutton, "Hours").?;
+    t_ui.click(&t.ui, hours.bounds.x + 4, hours.bounds.y + 4);
+    _ = try time12(&t, &v);
+    t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
+    t_ui.typeText(&t.ui, "12");
+    _ = try time12(&t, &v);
+    try testing.expectEqual(Time{ .hour = 0, .minute = 30 }, v);
+    t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
+    t_ui.typeText(&t.ui, "13");
+    _ = try time12(&t, &v);
+    try testing.expectEqual(Time{ .hour = 0, .minute = 30 }, v);
+}
+
+test "#431 fix 17: out of memory anywhere in frames of a 12-hour time field comes back as an error, leaking nothing" {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const sans = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").sans);
+            var faces = [_]@import("../text/measure.zig").Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+            ui.faces = &faces;
+            var v: Time = .{ .hour = 9, .minute = 30 };
+            for (0..3) |k| {
+                if (k == 1) t_ui.click(&ui, 200, 25);
+                if (k == 2) t_ui.key(&ui, .up);
+                var f = try ui.begin(300, 100, 1);
+                _ = try timeField(&f, @src(), .{ .x = 10, .y = 10, .w = 220, .h = 30 }, &v, .{ .hour12 = true });
+                try f.end();
+            }
+        }
+    }.run, .{});
+}
+
+/// A calendar and an open date field, for goldens and the memory test.
+fn showcase(f: *Ui.Frame) !void {
+    var v: ?Date = ymd(2026, 12, 9);
+    _ = try calendar(f, @src(), box, &v, .{ .today = ymd(2026, 12, 15), .min = ymd(2026, 12, 3), .max = ymd(2026, 12, 28) });
+    var w: ?Date = ymd(2026, 12, 9);
+    _ = try dateField(f, @src(), .{ .x = 280, .y = 10, .w = 160, .h = 30 }, &w, .{ .today = ymd(2026, 12, 9), .label = "Due" });
+    var tm: Time = .{ .hour = 9, .minute = 30 };
+    _ = try timeField(f, @src(), .{ .x = 280, .y = 50, .w = 160, .h = 30 }, &tm, .{});
+}
+
+test "golden: date picker, dark, light and high contrast" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const names = .{ "date_picker_dark", "date_picker_light", "date_picker_high_contrast_dark", "date_picker_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        t.ui.high_contrast = k >= 2;
+        for (0..3) |frame| {
+            // The calendar's grid focused: its header's buttons are all
+            // disabled (min and max in one month), so the title and the
+            // grid: two Tabs.
+            if (frame == 1) for (0..2) |_| t_ui.key(&t.ui, .tab);
+            var f = try t.frame(460, 280, 1);
+            try showcase(&f);
+            if (frame < 2) {
+                try f.end();
+                continue;
+            }
+            const b = try t.render(&f);
+            defer testing.allocator.free(b.pixels);
+            try golden.expectMatches(b, name);
+        }
+        t.ui.input.focused = .none;
+    }
+}
+
+test "golden: the date field's popup open, today the day chosen, light, dark and high contrast" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const names = .{ "date_picker_popup_light", "date_picker_popup_dark", "date_picker_popup_high_contrast_light", "date_picker_popup_high_contrast_dark" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) Theme.light else Theme.dark;
+        t.ui.high_contrast = k >= 2;
+        var v: ?Date = ymd(2026, 12, 9);
+        const opts: Options = .{ .today = ymd(2026, 12, 9), .label = "Due", .key = k };
+        for (0..3) |frame| {
+            if (frame == 1) clickButton(&t);
+            t.ui.clock_ms = @intCast(frame * 1000); // past the popup's fade
+            var f = try t.frame(300, 330, 1);
+            _ = try dateField(&f, @src(), field_rect, &v, opts);
+            if (frame < 2) {
+                try f.end();
+                continue;
+            }
+            const b = try t.render(&f);
+            defer testing.allocator.free(b.pixels);
+            try golden.expectMatches(b, name);
+        }
+        t.ui.input.focused = .none;
+    }
+}
+
+test "golden: the year grid, light, dark and high contrast dark" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const names = .{ "date_picker_years_light", "date_picker_years_dark", "date_picker_years_high_contrast_dark" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k == 0) Theme.light else Theme.dark;
+        t.ui.high_contrast = k == 2;
+        var v: ?Date = ymd(2026, 12, 9);
+        const opts: Options = .{ .today = ymd(2025, 6, 1), .min = ymd(2012, 1, 1), .max = ymd(2036, 12, 31), .key = k };
+        for (0..3) |frame| {
+            // The title clicked: the years, the keyboard on 2026.
+            if (frame == 1) t_ui.click(&t.ui, box.x + box.w / 2, box.y + 15);
+            var f = try t.frame(280, 290, 1);
+            _ = try calendar(&f, @src(), box, &v, opts);
+            if (frame < 2) {
+                try f.end();
+                continue;
+            }
+            const b = try t.render(&f);
+            defer testing.allocator.free(b.pixels);
+            try golden.expectMatches(b, name);
+        }
+        t.ui.input.focused = .none;
+    }
+}
+
+test "golden: a 12-hour time field, light and dark" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const names = .{ "date_picker_time12_light", "date_picker_time12_dark" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k == 0) Theme.light else Theme.dark;
+        var v: Time = .{ .hour = 21, .minute = 5 };
+        var f = try t.frame(240, 50, 1);
+        _ = try timeField(&f, @src(), .{ .x = 10, .y = 10, .w = 160, .h = 30 }, &v, .{ .hour12 = true, .key = k });
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
+}
+
+test "#431: out of memory anywhere in two frames of a calendar, an open date field and a time field comes back as an error, leaking nothing" {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const sans = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").sans);
+            var faces = [_]@import("../text/measure.zig").Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+            ui.faces = &faces;
+            for (0..2) |k| {
+                if (k == 1) t_ui.click(&ui, 430, 25);
+                var f = try ui.begin(460, 420, 1);
+                try showcase(&f);
+                try f.end();
+            }
+        }
+    }.run, .{});
+}
+
+test "#431 fix 16: out of memory anywhere over frames opening and moving in the year grid comes back as an error, leaking nothing" {
+    // Not `checkAllAllocationFailures`: the days' text runs dropped when
+    // the years show compact the run cache, and a failure there is
+    // swallowed on purpose (the cache works as it is).
+    const R = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const sans = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").sans);
+            var faces = [_]@import("../text/measure.zig").Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+            ui.faces = &faces;
+            for (0..4) |k| {
+                if (k == 1) t_ui.click(&ui, box.x + box.w / 2, box.y + 15);
+                if (k == 2) t_ui.key(&ui, .right);
+                if (k == 3) t_ui.key(&ui, .enter);
+                var f = try ui.begin(300, 340, 1);
+                var v: ?Date = ymd(2026, 12, 9);
+                _ = try calendar(&f, @src(), box, &v, .{ .today = ymd(2026, 12, 9) });
+                try f.end();
+            }
+        }
+    };
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(t_ui.no_growth, .{ .fail_index = i });
+        R.run(fa.allocator()) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        if (!fa.has_induced_failure) break;
+    }
+    try testing.expect(i > 100);
+}
