@@ -279,6 +279,10 @@ const Read = struct {
 /// the destroy.
 const Dead = struct { source: u32 = 0, sync: u32 = 0 };
 
+/// wl_data_device.enter's opcode: a drag from another app entered one of
+/// our surfaces (its second argument), for the window to route it.
+pub const device_enter_opcode = op.device_enter;
+
 pub const Clipboard = struct {
     gpa: std.mem.Allocator,
     kind: Kind = .clipboard,

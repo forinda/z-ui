@@ -93,7 +93,8 @@ pub const Action = struct {
 
 /// The actions triggered this frame, as indices into `actions`, in the
 /// order they came: shortcuts pressed, then what surfaces fired
-/// (`Frame.fire`), then the desktop's activations naming one. Disabled
+/// (`Frame.fire`), then tray menu entries chosen (`Frame.tray_events`),
+/// then the desktop's activations naming one. Disabled
 /// actions and unknown names are left out. Call it once a frame, after
 /// the widgets are built (a text field focused this frame keeps its
 /// keys); a second call gives only what fired since the first. The
@@ -107,12 +108,14 @@ pub fn dispatch(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]cons
     // Keys and activations once a frame; what fires after, each call.
     const events = if (f.dispatched) &.{} else f.events;
     const activations = if (f.dispatched) &.{} else f.activations;
+    const tray = if (f.dispatched) &.{} else f.tray_events;
     for (events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key)) {
         for (actions, 0..) |a, k| if (a.enabled) if (a.shortcut) |s| if (s.matches(e.key)) {
             try out.append(f.arena, k);
         };
     };
     for (f.fired.items) |name| if (named(actions, name)) |k| try out.append(f.arena, k);
+    for (tray) |*e| if (e.* == .chosen) if (named(actions, e.chosen.action())) |k| try out.append(f.arena, k);
     for (activations) |a| if (a.kind == .action) if (named(actions, a.action)) |k| try out.append(f.arena, k);
     f.fired.clearRetainingCapacity();
     f.dispatched = true;
