@@ -12,11 +12,14 @@
 //! frame after frame. A run not asked for during a frame is dropped when
 //! the next frame begins, like widget state (core/store.zig).
 //!
-//! Shaping: each code point's glyph from the first face that has it, then
-//! each face's stretch of glyphs through its substitutions (GSUB:
-//! ligatures, contextual alternates; see font/gsub.zig), then advances
-//! from hmtx, kerned with the next glyph: a glyph's `advance` includes
-//! its kerning, so the next glyph starts where its box ends. A ligature
+//! Shaping: the text cut into runs of one script (script.zig, UAX #24),
+//! each code point's glyph from the first face that has it, then each
+//! stretch of one script and face through the substitutions of that
+//! script's features (GSUB: ligatures, contextual alternates; see
+//! font/gsub.zig), then advances
+//! from hmtx, kerned with the next glyph of the same face and script
+//! (the script's `kern` features): a glyph's `advance` includes its
+//! kerning, so the next glyph starts where its box ends. A ligature
 //! keeps the byte of its first character; hit.zig splits its width
 //! between the characters it covers.
 //!
@@ -33,7 +36,8 @@
 //! in visual order. `glyphs` stays in byte order, so x no longer rises
 //! with it once `rtl` is set.
 // ponytail: no complex scripts (reordering, positioning marks: GPOS mark
-// attachment); shaping proper fills the same `Run` later (E3). Marks in
+// attachment, #402; Arabic joining, #403): a script's shaper goes where
+// each stretch meets `gsub.apply`, with the stretch's script in hand. Marks in
 // right-to-left text sit after their base as in left-to-right text.
 
 const std = @import("std");
@@ -44,6 +48,8 @@ const measure = @import("measure.zig");
 const utf8 = @import("utf8.zig");
 const gsub = @import("../font/gsub.zig");
 const bidi = @import("bidi.zig");
+const script = @import("script.zig");
+const kern = @import("../font/kern.zig");
 const Face = measure.Face;
 const compact = @import("../hash_map.zig").compact;
 
@@ -116,39 +122,47 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
 
     var pen: f32 = 0;
     var prev: Face = undefined; // the last glyph's face
+    var scripts: script.Iterator = .init(text);
+    var script_run: script.Run = .{ .start = 0, .end = 0, .script = .zyyy };
     var at: usize = 0;
     while (at < text.len) {
-        // A stretch of code points whose glyphs come from one face, at
-        // one level.
+        // A stretch of code points of one script whose glyphs come from
+        // one face, at one level.
+        if (at >= script_run.end) script_run = scripts.next().?;
         const level = levelAt(levels, at);
         const d = utf8.decode(text[at..]);
         const f, const g, const made = measure.pickStyled(faces, cpAt(d.cp, level), styleAt(spans, @intCast(at)));
         stretch.clearRetainingCapacity();
         try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at) });
         at += d.len;
-        while (at < text.len and levelAt(levels, at) == level) {
+        while (at < script_run.end and levelAt(levels, at) == level) {
             const e = utf8.decode(text[at..]);
             const f2, const g2, const made2 = measure.pickStyled(faces, cpAt(e.cp, level), styleAt(spans, @intCast(at)));
             if (f2.id != f.id or made2 != made) break;
             try stretch.append(gpa, .{ .glyph = g2, .byte = @intCast(at) });
             at += e.len;
         }
-        try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures });
+        const tags = script.otTags(script_run.script);
+        try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags });
+        const kerning: ?kern.Kerning = if (f.font.fixed_pitch) null else .init(f.font, tags);
+        const units = size / @as(f32, @floatFromInt(f.font.units_per_em));
         for (stretch.items) |item| {
             var adv = measure.advance(f.font, item.glyph, size);
             if (glyphs.items.len > 0) {
                 const last = &glyphs.items[glyphs.items.len - 1];
-                // Kerning within one direction only: across a change the
-                // two aren't neighbours on screen. Pairs are kerned as
-                // they show, and the left one's advance takes it: right
-                // to left, the new glyph shows left of the last.
-                if (last.level == level) {
+                // Kerning within one face, script and direction only:
+                // across a change of direction the two aren't neighbours
+                // on screen. Pairs are kerned as they show, and the left
+                // one's advance takes it: right to left, the new glyph
+                // shows left of the last.
+                if (kerning) |*k| if (last.level == level and prev.id == f.id and last.byte >= script_run.start) {
+                    const left, const right = if (level & 1 == 0) .{ last.glyph, item.glyph } else .{ item.glyph, last.glyph };
+                    const px = @as(f32, @floatFromInt(k.pair(left, right))) * units;
                     if (level & 1 == 0) {
-                        const k = measure.kern(prev, last.glyph, f, item.glyph, size);
-                        last.advance += k;
-                        pen += k;
-                    } else adv += measure.kern(f, item.glyph, prev, last.glyph, size);
-                }
+                        last.advance += px;
+                        pen += px;
+                    } else adv += px;
+                };
             }
             prev = f;
             try glyphs.append(gpa, .{ .font = f.id, .glyph = item.glyph, .x = pen, .advance = adv, .byte = item.byte, .level = level, .synthetic = made });
@@ -657,6 +671,35 @@ test "substitution happens within each face's stretch of text" {
     try testing.expectEqual(881, run.glyphs[2].glyph);
 }
 
+test "each script's run is shaped with its own script's features" {
+    // A GSUB table whose latn script's liga turns A (1) into B (2), and
+    // whose grek script's turns α (7) into β (5).
+    const words = [_]u16{
+        1, 0, 10, 48, 74, // version, script, feature and lookup lists
+        2, 0x6772, 0x656b, 14, 0x6c61, 0x746e, 26, // ScriptList: grek, latn
+        4, 0, 0, 0xffff, 1, 1, // grek: default LangSys, feature 1
+        4, 0, 0, 0xffff, 1, 0, // latn: feature 0
+        2, 0x6c69, 0x6761, 14, 0x6c69, 0x6761, 20, // FeatureList: liga, liga
+        0, 1, 0, // lookup 0
+        0, 1, 1, // lookup 1
+        2, 6, 26, // LookupList
+        1, 0, 1, 8, 1, 6, 1, 1, 1, 1, // single, +1, coverage: glyph 1
+        1, 0, 1, 8, 1, 6, 0xfffe, 1, 1, 7, // single, -2, coverage: glyph 7
+    };
+    var table: [words.len * 2]u8 = undefined;
+    for (words, 0..) |w, i| std.mem.writeInt(u16, table[2 * i ..][0..2], w, .big);
+    var t: TestFont = .{};
+    defer t.deinit();
+    var f = try Font.parse(try t.build(false));
+    f.tables.gsub = &table;
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "A\u{3B1}A (\u{3B1})", 10, null);
+    defer testing.allocator.free(run.glyphs);
+    var got: [7]u16 = undefined;
+    for (run.glyphs, &got) |g, *v| v.* = g.glyph;
+    // Spaces and brackets go with the Latin around them; none is mapped.
+    try testing.expectEqualSlices(u16, &.{ 2, 5, 2, 0, 0, 5, 0 }, got[0..run.glyphs.len]);
+}
+
 test "right-to-left text: Hebrew inside Latin is placed right to left, by level" {
     var t: TestFont = .{};
     defer t.deinit();
@@ -906,4 +949,63 @@ test "golden: bold and italic, the bundled mono's own faces and made-up ones" {
     defer r.deinit(testing.allocator);
     try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
     try golden.expectMatches(b, "text_bold_italic");
+}
+
+test "Greek and Cyrillic kern through their own scripts in Inter" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    // Inter's GPOS lists grek and cyrl scripts, each with its kern feature.
+    for ([_][]const u8{ "\u{3A4}\u{3BF}", "\u{423}\u{43E}" }) |pair| {
+        const run = try shape(testing.allocator, &faces, pair, 20, null);
+        defer testing.allocator.free(run.glyphs);
+        try testing.expect(run.glyphs[0].advance < measure.advance(&sans, run.glyphs[0].glyph, 20));
+    }
+    // Across a change of script, no kerning: "T" then "\u{3BF}" are two runs.
+    const run = try shape(testing.allocator, &faces, "T\u{3BF}", 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(measure.advance(&sans, run.glyphs[0].glyph, 20), run.glyphs[0].advance);
+}
+
+test "golden: Latin, Greek and Cyrillic in one line, each run in its own script" {
+    const bundled = @import("../font/bundled.zig");
+    const Bitmap = @import("../render/Bitmap.zig");
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const software = @import("../render/software.zig");
+    const golden = @import("../render/golden.zig");
+
+    const w = 460;
+    const h = 72;
+    var px: [w * h]u32 = @splat(0xffffffff);
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    const mono = try Font.parse(bundled.mono);
+    const sans = try Font.parse(bundled.sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const mono_faces = [_]Face{.{ .font = &mono, .id = try cache.addFont(mono) }};
+    const sans_faces = [_]Face{.{ .font = &sans, .id = try cache.addFont(sans) }};
+    const text = "AVATAR \u{3A4}\u{3BF} \u{393}\u{3B5}\u{3B9}\u{3AC} (\u{423}\u{43E} \u{41F}\u{440}\u{438}\u{432}\u{435}\u{442}) ffi -> !=";
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    for ([_][]const Face{ &sans_faces, &mono_faces }, [_]f32{ 26, 58 }) |faces, y| {
+        const run = try shape(testing.allocator, faces, text, 18, null);
+        defer testing.allocator.free(run.glyphs);
+        try draw(&list, testing.allocator, &run, 6, y, Color.hex(0x1e1e2e));
+    }
+
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+    try golden.expectMatches(b, "text_scripts");
+}
+
+test "shaping mixed scripts survives running out of memory anywhere" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: std.mem.Allocator, fs: []const Face) !void {
+            const run = try shape(gpa, fs, "Hi \u{3A4}\u{3BF} (\u{41C}\u{438}\u{440}) \u{5D0}\u{5D1}", 16, null);
+            gpa.free(run.glyphs);
+        }
+    }.f, .{@as([]const Face, &faces)});
 }

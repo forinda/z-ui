@@ -198,6 +198,10 @@ pub fn advance(font: *const Font, glyph: u16, size: f32) f32 {
 /// `b` set next to it, in pixels at `size`. Glyphs from different faces
 /// (a fallback beside the primary) aren't kerned, nor are fixed-pitch
 /// fonts': code stays on its column grid.
+// ponytail: Latin's kern features for any pair (no script itemization:
+// widths of single-script labels); run.zig kerns each script with its own
+// and not across a change of script. Shape a run where mixed scripts
+// matter.
 pub fn kern(a: Face, left: u16, b: Face, right: u16, size: f32) f32 {
     if (a.id != b.id or a.font.fixed_pitch) return 0;
     return @as(f32, @floatFromInt(kerning.pair(a.font, left, right))) * scale(a.font, size);

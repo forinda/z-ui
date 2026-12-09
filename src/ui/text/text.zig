@@ -9,8 +9,8 @@
 //! - `run`: shaped runs, glyphs placed once and drawn;
 //! - `hit`: carets and selections on a run;
 //! - `wrap`: a run cut into lines;
-//! - `utf8`, `grapheme`, `bidi`, `linebreak`, `category`: Unicode, from
-//!   decoding to the annexes (UAX #29, #9, #14, #44);
+//! - `utf8`, `grapheme`, `bidi`, `linebreak`, `category`, `script`:
+//!   Unicode, from decoding to the annexes (UAX #29, #9, #14, #44, #24);
 //! - `fuzzy`: fuzzy matching, for palettes and finders.
 //!
 //! Spec: https://www.unicode.org/reports/ (the annexes each file follows).
@@ -68,5 +68,7 @@ pub const bidi = @import("bidi.zig");
 pub const linebreak = @import("linebreak.zig");
 /// General categories of code points: `category.of(cp)`.
 pub const category = @import("category.zig");
+/// Scripts (UAX #24) of code points, and text cut into runs of one script.
+pub const script = @import("script.zig");
 /// Fuzzy matching: subsequence scores and match positions.
 pub const fuzzy = @import("fuzzy.zig");

@@ -69,6 +69,29 @@ pub fn classOf(table: []const u8, glyph: u16) u16 {
     }
 }
 
+/// The default language system of a GSUB or GPOS table's script for
+/// the text: the first of `tags` the font has, else `DFLT`, else the
+/// misspelt `dflt` some fonts have, else `latn` (old fonts put every
+/// script's features there), as HarfBuzz picks; null when the font has
+/// none of them or the script has no default language system.
+pub fn langSys(table: []const u8, tags: []const [4]u8) ?[]const u8 {
+    const scripts = sub(table, 0, be(u16, table, 4) orelse return null) orelse return null;
+    const n = be(u16, scripts, 0) orelse return null;
+    const fallback = [_][4]u8{ "DFLT".*, "dflt".*, "latn".* };
+    for ([_][]const [4]u8{ tags, &fallback }) |list| for (list) |want| {
+        for (0..n) |i| {
+            const rec = 2 + 6 * i;
+            if (rec + 6 > scripts.len) break;
+            if (!std.mem.eql(u8, scripts[rec..][0..4], &want)) continue;
+            const script = sub(scripts, 0, be(u16, scripts, rec + 4).?) orelse return null;
+            const off = be(u16, script, 0) orelse return null;
+            if (off == 0) return null;
+            return sub(script, 0, off);
+        }
+    };
+    return null;
+}
+
 /// `bytes[off..]`, null when `off` is past the end.
 pub fn sub(bytes: []const u8, base: usize, off: usize) ?[]const u8 {
     const at = std.math.add(usize, base, off) catch return null;

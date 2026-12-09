@@ -18,19 +18,27 @@
 //! (7) wrapping any of them. Lookup flags skip base glyphs, ligatures or
 //! marks (by their GDEF class) while matching.
 //!
+//! The script's features: each run of text has one script
+//! (text/script.zig), and `Options.script` names its OpenType tags; the
+//! font's entry for the first it has, else `DFLT`, `dflt` or `latn`
+//! (otl.langSys, as HarfBuzz picks), gives the features applied. This
+//! is the seam a script's own shaper (Arabic joining forms, Indic
+//! reordering) hooks into: it picks the features by script before the
+//! lookups run.
+//!
 //! Fonts are untrusted: reads are bounds-checked, nested lookups are
 //! limited in depth, and the buffer's growth and the work per call are
 //! bounded; malformed data substitutes nothing.
 //!
 //! Spec: https://learn.microsoft.com/typography/opentype/spec/gsub,
 //! .../chapter2 (script, feature and lookup lists, contexts), .../gdef
-// ponytail: one script for the whole text: latn, else DFLT (no script
-// itemization; HarfBuzz's pick for Latin text), its default language
-// system; the features are the default horizontal ones HarfBuzz turns on
-// (ccmp, locl, rlig, rclt, calt, clig, liga), with no per-range on/off;
-// alternate (3) lookups, mark filtering sets and mark attachment classes
-// are not applied. Enough for Latin, Greek, Cyrillic
-// and code ligatures; complex scripts need shaping proper (E3).
+// ponytail: each script's default language system (no language input
+// picks another: languages and locales, E31); the features are the
+// default horizontal ones HarfBuzz turns on (ccmp, locl, rlig, rclt,
+// calt, clig, liga), with no per-range on/off; no script's own features
+// (Arabic's init/medi/fina, Indic's) or shaper (#403, #404); alternate
+// (3) lookups, mark filtering sets and mark attachment classes are not
+// applied. Enough for Latin, Greek, Cyrillic and code ligatures.
 
 const std = @import("std");
 const Font = @import("Font.zig");
@@ -48,6 +56,10 @@ pub const Options = struct {
     /// `liga`, `clig` and `calt`: ligatures and contextual alternates,
     /// code ligatures among them.
     ligatures: bool = true,
+    /// The text's OpenType script tags, the ones to look for first first
+    /// (`text.script.otTags`); then `DFLT`, `dflt` and `latn`, as
+    /// HarfBuzz looks. Empty: the font's default script.
+    script: []const [4]u8 = &.{"latn".*},
 };
 
 /// Lookups the chosen features may name: a real font names a few
@@ -101,11 +113,8 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
 
 /// The lookups of the features we apply, sorted, each once.
 fn chosenLookups(table: []const u8, options: Options, out: *[max_lookups]u16) []const u16 {
-    const scripts = sub(table, 0, be(u16, table, 4) orelse return &.{}) orelse return &.{};
     const features = sub(table, 0, be(u16, table, 6) orelse return &.{}) orelse return &.{};
-    const script = pickScript(scripts) orelse return &.{};
-    const lang = sub(script, 0, be(u16, script, 0) orelse return &.{}) orelse return &.{}; // default LangSys
-    if (be(u16, script, 0) == 0) return &.{};
+    const lang = otl.langSys(table, options.script) orelse return &.{};
     var n: usize = 0;
     const required = be(u16, lang, 2) orelse return &.{};
     const count = be(u16, lang, 4) orelse return &.{};
@@ -140,27 +149,6 @@ fn wantedFeature(tag: *const [4]u8, options: Options) bool {
     if (!options.ligatures) return false;
     for ([_]*const [4]u8{ "calt", "clig", "liga" }) |t| if (std.mem.eql(u8, tag, t)) return true;
     return false;
-}
-
-/// The script table to use: latn, else DFLT (or the misspelt dflt some
-/// fonts have), else none: another script's features are not for this
-/// text.
-fn pickScript(scripts: []const u8) ?[]const u8 {
-    const n = be(u16, scripts, 0) orelse return null;
-    var pick: ?usize = null;
-    for ([_]*const [4]u8{ "latn", "DFLT", "dflt" }) |want| {
-        for (0..n) |i| {
-            const rec = 2 + 6 * i;
-            if (rec + 6 > scripts.len) break;
-            if (std.mem.eql(u8, scripts[rec..][0..4], want)) {
-                pick = i;
-                break;
-            }
-        }
-        if (pick != null) break;
-    }
-    const i = pick orelse return null;
-    return sub(scripts, 0, be(u16, scripts, 2 + 6 * i + 4) orelse return null);
 }
 
 /// State while applying lookups to one buffer.
@@ -1151,6 +1139,45 @@ test "latn comes before DFLT, as HarfBuzz picks for Latin text; the required fea
         .{ .tag = "latn", .features = &.{0}, .required = 1 },
     }, features, lookups), null);
     try testing.expectEqualSlices(u16, &.{ 6, 9 }, try run(gpa, &f, &.{ 5, 8 }, .{}, null));
+}
+
+test "each script's own features: its tags first, then DFLT, dflt, latn" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // liga: 5 → 6 for Latin, 5 → 7 for Cyrillic, 5 → 8 for the default
+    // script, 5 → 9 for Devanagari's newer tag.
+    const features: []const Feature = &.{
+        .{ .tag = "liga", .lookups = &.{0} },
+        .{ .tag = "liga", .lookups = &.{1} },
+        .{ .tag = "liga", .lookups = &.{2} },
+        .{ .tag = "liga", .lookups = &.{3} },
+    };
+    const lookups: []const Lookup = &.{
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{5}, 1)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{5}, 2)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{5}, 3)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{5}, 4)} },
+    };
+    const f = try fontWith(gpa, try gsubScripts(gpa, &.{
+        .{ .tag = "DFLT", .features = &.{2} },
+        .{ .tag = "cyrl", .features = &.{1} },
+        .{ .tag = "dev2", .features = &.{3} },
+        .{ .tag = "latn", .features = &.{0} },
+    }, features, lookups), null);
+    try testing.expectEqualSlices(u16, &.{6}, try run(gpa, &f, &.{5}, .{ .script = &.{"latn".*} }, null));
+    try testing.expectEqualSlices(u16, &.{7}, try run(gpa, &f, &.{5}, .{ .script = &.{"cyrl".*} }, null));
+    // Greek isn't in the font: the default script's.
+    try testing.expectEqualSlices(u16, &.{8}, try run(gpa, &f, &.{5}, .{ .script = &.{"grek".*} }, null));
+    try testing.expectEqualSlices(u16, &.{8}, try run(gpa, &f, &.{5}, .{ .script = &.{} }, null));
+    try testing.expectEqualSlices(u16, &.{9}, try run(gpa, &f, &.{5}, .{ .script = &.{ "dev3".*, "dev2".*, "deva".* } }, null));
+    // No DFLT: latn's, as HarfBuzz falls back for old fonts.
+    const g = try fontWith(gpa, try gsubScripts(gpa, &.{
+        .{ .tag = "cyrl", .features = &.{1} },
+        .{ .tag = "latn", .features = &.{0} },
+    }, features, lookups), null);
+    try testing.expectEqualSlices(u16, &.{6}, try run(gpa, &g, &.{5}, .{ .script = &.{"grek".*} }, null));
+    try testing.expectEqualSlices(u16, &.{7}, try run(gpa, &g, &.{5}, .{ .script = &.{"cyrl".*} }, null));
 }
 
 test "records after a nested lookup that changed the length index the changed input" {
