@@ -81,7 +81,7 @@ Run the reviewers for the paths the branch touches, committed or not (`git diff 
 | `src/ui/core/` (input, focus, semantics, theme, animate) | `a11y-reviewer` |
 | `src/ui/platform/` (Wayland, D-Bus, portals), `src/ui/debug/` | `protocol-reviewer` |
 | `src/ui/platform/atspi/` | `protocol-reviewer`, `a11y-reviewer` |
-| `src/ui/font/`, `src/ui/text/`, `src/ui/media/` | `text-reviewer` |
+| `src/ui/font/`, `src/ui/text/`, `src/ui/media/`, `src/ui/time/` | `text-reviewer` |
 
 Fix each finding with a test first, or say in the PR why it stands. Decisions they raise go to the maintainer.
 

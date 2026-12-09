@@ -1,6 +1,6 @@
 ---
 name: text-reviewer
-description: Read-only review of zui's font engine, shaping and Unicode text, and its media decoders - spec conformance, bounded work, malformed and hostile input. Use on any change under src/ui/font/, src/ui/text/ or src/ui/media/.
+description: Read-only review of zui's font engine, shaping and Unicode text, its media decoders and its calendar values - spec conformance, bounded work, malformed and hostile input. Use on any change under src/ui/font/, src/ui/text/, src/ui/media/ or src/ui/time/.
 tools: Read, Grep, Glob, Bash
 model: opus
 hooks:

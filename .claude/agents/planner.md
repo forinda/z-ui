@@ -56,7 +56,7 @@ In this order:
 7. **Reviewers to run** before the PR, by the story skill's table: `ui-reviewer` and `a11y-reviewer` for
    `widgets/` and `examples/`; `a11y-reviewer` for `core/` (input, focus, semantics, theme, animate);
    `protocol-reviewer` for `platform/` and `debug/`, plus `a11y-reviewer` for `platform/atspi/`; `text-reviewer` for
-   `font/`, `text/` and `media/`.
+   `font/`, `text/`, `media/` and `time/`.
 
 ## Your answer
 
