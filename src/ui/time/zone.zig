@@ -19,7 +19,9 @@
 //! Arithmetic follows Temporal too: a `Duration`'s years to days move
 //! the wall clock (a day after 12:00 the day before a change is 12:00,
 //! 23 or 25 hours later), its hours and smaller move exact time (24
-//! hours is 24 hours).
+//! hours is 24 hours). `until` counts back the same way: days and
+//! larger on the wall clock (12:00 to 12:00 the next day is P1D, though
+//! 23 hours), the rest in exact time.
 //!
 //! Spec: https://tc39.es/proposal-temporal/#sec-temporal-zoneddatetime-objects,
 //! https://www.rfc-editor.org/rfc/rfc9557 (`[Zone]` in text)
@@ -316,14 +318,51 @@ pub const ZonedDateTime = struct {
         return .{ .instant = try Instant.fromEpochNanoseconds(@as(i128, start) + calendar.timeNanoseconds(by)), .zone = z.zone };
     }
 
-    /// The exact time from `z` to `other` in hours and smaller (a
-    /// `largest` above hours counts in hours). ponytail: no days and
-    /// larger, which follow the wall clock; Temporal's
-    /// `ZonedDateTime.until` in calendar units when an app needs it.
+    /// The time from `z` to `other` (negative when `other` is earlier),
+    /// as Temporal's `ZonedDateTime.until` without rounding. With
+    /// `largest` a day or larger, on `z`'s zone's wall clock: whole
+    /// years, months, weeks and days as `PlainDate.until` counts them
+    /// (a day across a DST change is 23 or 25 hours), to the last date
+    /// whose wall time of `z` (`.compatible`) doesn't pass `other`, then
+    /// the exact time left in hours and smaller. With `largest` an hour
+    /// or smaller, exact time. `z.add(z.until(other, u), .constrain)` is
+    /// `other`. Where the wall clock would leave the range, exact time
+    /// in hours.
     pub fn until(z: ZonedDateTime, other: ZonedDateTime, largest: Unit) Duration {
+        const ns1 = z.instant.clamped();
+        const ns2 = other.instant.clamped();
         var out: Duration = .{};
-        const unit: Unit = if (@backingInt(largest) < @backingInt(Unit.hour)) .hour else largest;
-        calendar.spread(&out, @as(i128, other.instant.clamped()) - z.instant.clamped(), unit);
+        if (@backingInt(largest) >= @backingInt(Unit.hour) or ns1 == ns2) {
+            calendar.spread(&out, @as(i128, ns2) - ns1, largest);
+            return out;
+        }
+        // Temporal's DifferenceZonedDateTime.
+        const from = z.local();
+        const to: ZonedDateTime = .{ .instant = other.instant, .zone = z.zone };
+        const end = to.local();
+        var rest: i128 = @as(i128, ns2) - ns1;
+        if (from.date.compare(end.date) != .eq) {
+            const sign: i64 = if (ns2 > ns1) 1 else -1;
+            const time_sign: i64 = switch (end.time.compare(from.time)) {
+                .lt => -1,
+                .eq => 0,
+                .gt => 1,
+            };
+            var correction: i64 = if (time_sign == -sign) 1 else 0;
+            const max_correction: i64 = if (sign == 1) 2 else 1;
+            while (correction <= max_correction) : (correction += 1) {
+                const days = @as(i64, end.date.epochDays()) - correction * sign;
+                if (days < calendar.min_days or days > calendar.max_days) break;
+                const date = calendar.daysToCivil(@intCast(days));
+                const at = z.zone.instantOf(.{ .date = date, .time = from.time }, .compatible) catch break;
+                const left = @as(i128, ns2) - at.ns;
+                if (std.math.sign(left) == -sign) continue;
+                out = from.date.until(date, largest);
+                rest = left;
+                break;
+            }
+        }
+        calendar.spread(&out, rest, .hour);
         return out;
     }
 
@@ -508,7 +547,6 @@ test "#581: a day across a DST change keeps the wall time, 24 hours doesn't; unt
     try testing.expectEqualStrings("2026-03-29T12:00:00+02:00[Europe/Paris]", try written(day, &buf));
     const hours = try noon.add(.{ .hours = 24 }, .constrain);
     try testing.expectEqualStrings("2026-03-29T13:00:00+02:00[Europe/Paris]", try written(hours, &buf));
-    try testing.expectEqual(Duration{ .hours = 23 }, noon.until(day, .day));
     try testing.expectEqual(Duration{ .minutes = -23 * 60 }, noon.since(day, .minute));
     try testing.expectEqual(Duration{ .hours = -23 }, day.until(noon, .hour));
     // A month back from the gap's wall time lands in it: compatible.
@@ -519,6 +557,83 @@ test "#581: a day across a DST change keeps the wall time, 24 hours doesn't; unt
     try testing.expectError(error.MixedSigns, noon.add(.{ .days = 1, .hours = -1 }, .constrain));
     try testing.expectError(error.OutOfRange, noon.add(.{ .years = 300_000 }, .constrain));
     try testing.expectError(error.OutOfRange, noon.add(.{ .hours = std.math.maxInt(i64) }, .constrain));
+}
+
+/// `a.until(b, largest)` is `want`, and adding it to `a` gives `b`.
+fn expectUntil(a: ZonedDateTime, b: ZonedDateTime, largest: Unit, want: Duration) !void {
+    const d = a.until(b, largest);
+    try testing.expectEqual(want, d);
+    try testing.expectEqual(b.instant, (try a.add(d, .constrain)).instant);
+}
+
+test "#581: until counts wall-clock days and larger, as Temporal: a day across a change is 23 or 25 hours" {
+    var paris = try testZone("Europe/Paris");
+    defer paris.deinit(testing.allocator);
+    const at = struct {
+        fn f(zone: *const Zone, local: PlainDateTime, how: Disambiguation) !ZonedDateTime {
+            return ZonedDateTime.fromLocal(local, zone, how);
+        }
+    }.f;
+    const noon = try at(&paris, dt(2026, 3, 28, 12, 0), .reject);
+    const next = try at(&paris, dt(2026, 3, 29, 12, 0), .reject);
+    try expectUntil(noon, next, .day, .{ .days = 1 });
+    try expectUntil(noon, next, .week, .{ .days = 1 });
+    try expectUntil(noon, next, .year, .{ .days = 1 });
+    try expectUntil(noon, next, .hour, .{ .hours = 23 });
+    try expectUntil(next, noon, .day, .{ .days = -1 });
+    try testing.expectEqual(Duration{ .days = -1 }, noon.since(next, .day));
+    // An hour short of the wall time: no day, 22 hours.
+    try expectUntil(noon, try at(&paris, dt(2026, 3, 29, 11, 0), .reject), .day, .{ .hours = 22 });
+    // Fall back: the day is 25 hours.
+    const fall = try at(&paris, dt(2026, 10, 24, 12, 0), .reject);
+    try expectUntil(fall, try at(&paris, dt(2026, 10, 25, 12, 0), .reject), .day, .{ .days = 1 });
+    try expectUntil(fall, try at(&paris, dt(2026, 10, 25, 12, 0), .reject), .hour, .{ .hours = 25 });
+    // Across the overlap: the repeated 02:30's second is a day and an
+    // hour on, its first a day; the two an hour apart on the same day.
+    const before = try at(&paris, dt(2026, 10, 24, 2, 30), .reject);
+    const first = try at(&paris, dt(2026, 10, 25, 2, 30), .earlier);
+    const second = try at(&paris, dt(2026, 10, 25, 2, 30), .later);
+    try expectUntil(before, first, .day, .{ .days = 1 });
+    try expectUntil(before, second, .day, .{ .days = 1, .hours = 1 });
+    try expectUntil(first, second, .day, .{ .hours = 1 });
+    // Back from the second: a day back at its wall time is `before`,
+    // so a day (25 hours), not the day and hour forward was.
+    try expectUntil(second, before, .day, .{ .days = -1 });
+    // Months across the gap: 02:30 a month on is 03:30; 03:00 is short
+    // of it, so a month and 23.5 hours.
+    const feb = try at(&paris, dt(2026, 2, 28, 2, 30), .reject);
+    try expectUntil(feb, try at(&paris, dt(2026, 3, 29, 3, 30), .reject), .month, .{ .months = 1, .days = 1 });
+    try expectUntil(feb, try at(&paris, dt(2026, 3, 29, 3, 0), .reject), .month, .{ .months = 1, .hours = 23, .minutes = 30 });
+    try expectUntil(feb, try at(&paris, dt(2027, 3, 29, 3, 30), .reject), .year, .{ .years = 1, .months = 1, .days = 1, .hours = 1 });
+    try expectUntil(feb, try at(&paris, dt(2026, 3, 29, 3, 30), .reject), .week, .{ .weeks = 4, .days = 1 });
+}
+
+test "#581: until and add round trip in every unit over many pairs, in zones with gaps, overlaps and a skipped day" {
+    var paris = try testZone("Europe/Paris");
+    defer paris.deinit(testing.allocator);
+    var apia = try testZone("Pacific/Apia");
+    defer apia.deinit(testing.allocator);
+    var howe = try testZone("Australia/Lord_Howe");
+    defer howe.deinit(testing.allocator);
+    const zones = [_]*const Zone{ &paris, &apia, &howe, &Zone.utc };
+    // Pairs around changes (Paris spring and fall, Apia's skipped day,
+    // Lord Howe's half hours), near each other or a year or so apart.
+    const centres = [_]i64{ 1_774_746_000, 1_792_890_000, 1_325_239_200, 1_791_043_200, 1_775_350_800 };
+    var prng: std.Random.DefaultPrng = .init(581);
+    const r = prng.random();
+    for (zones) |zone| for (0..400) |_| {
+        const c = centres[r.uintLessThan(usize, centres.len)];
+        const a: ZonedDateTime = .{ .instant = try Instant.fromEpochSeconds(c + r.intRangeAtMost(i64, -3 * s_per_day, 3 * s_per_day)), .zone = zone };
+        const reach: i64 = if (r.boolean()) 2 * s_per_day else 400 * s_per_day;
+        const b: ZonedDateTime = .{ .instant = try Instant.fromEpochSeconds(c + r.intRangeAtMost(i64, -reach, reach)), .zone = zone };
+        for (std.enums.values(Unit)) |u| {
+            const d = a.until(b, u);
+            try testing.expectEqual(b.instant, (try a.add(d, .constrain)).instant);
+            const back = a.since(b, u);
+            try testing.expectEqual(d, back.negated());
+            _ = try d.sign();
+        }
+    };
 }
 
 test "#581: startOfDay is midnight, or the end of a gap midnight falls in" {
@@ -668,7 +783,10 @@ test "#581: any field values never panic" {
         _ = z.add(.{ .days = 1 }, .constrain) catch {};
         _ = z.add(.{ .years = std.math.minInt(i32), .hours = std.math.minInt(i64) }, .constrain) catch {};
         _ = z.startOfDay() catch {};
-        _ = z.until(.{ .instant = far[0], .zone = zone }, .year);
+        for (far) |j| for (std.enums.values(Unit)) |u| {
+            _ = z.until(.{ .instant = j, .zone = zone }, u);
+            _ = z.since(.{ .instant = j, .zone = zone }, u);
+        };
         for ([_]PlainDateTime{
             .{ .date = .{ .year = std.math.maxInt(i32), .month = 15, .day = 31 }, .time = .{ .hour = 31, .minute = 63, .nanosecond = std.math.maxInt(u30) } },
             .{ .date = .{ .year = std.math.minInt(i32), .month = 0, .day = 0 } },
