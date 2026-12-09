@@ -253,7 +253,7 @@ pub const Drags = struct {
     pub fn payload(d: *const Drags) ?Payload {
         const a = d.active orelse return null;
         const kind: []const u8 = if (!a.outside) a.kind else a.received orelse if (a.uris) uri_kind else text_kind;
-        return .{ .kind = kind, .data = a.data };
+        return .{ .kind = kind, .data = a.data, .actions = a.actions, .icon = a.icon };
     }
 };
 
@@ -616,4 +616,14 @@ test "a drag's icon is copied when it starts (stride dropped); out of memory lea
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Try.run, .{icon});
+}
+
+test "review of #548: the drag in progress's payload keeps its actions and icon" {
+    var px = [_]u32{ 1, 2, 3, 4 };
+    var d: Drags = .init(testing.allocator);
+    defer d.deinit();
+    try d.start(.none, .{ .kind = "image/png", .data = "png", .icon = .{ .pixels = &px, .width = 2, .height = 2, .stride = 2 }, .actions = .{ .copy = false, .move = true } });
+    const p = d.payload().?;
+    try testing.expectEqual(Actions{ .copy = false, .move = true }, p.actions);
+    try testing.expectEqualSlices(u32, &px, p.icon.?.pixels);
 }

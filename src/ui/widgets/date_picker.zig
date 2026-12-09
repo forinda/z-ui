@@ -275,6 +275,13 @@ fn eql(a: ?Date, b: ?Date) bool {
     return std.meta.eql(a, b);
 }
 
+/// Why `d` is out of `opts`' range, or `.none` when it isn't.
+fn refusalOf(d: Date, opts: Options) Refusal {
+    if (opts.min) |m| if (d.days() < m.days()) return .before;
+    if (opts.max) |m| if (d.days() > m.days()) return .after;
+    return .none;
+}
+
 fn inRange(d: Date, opts: Options) bool {
     const n = d.days();
     if (opts.min) |m| if (n < m.days()) return false;
@@ -829,7 +836,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
             if (inRange(d, opts)) {
                 value.* = d;
                 st.editing = false;
-            } else st.refused = if (opts.min != null and d.days() < opts.min.?.days()) .before else .after;
+            } else st.refused = refusalOf(d, opts);
         } else st.refused = .format;
     }
 
@@ -887,6 +894,10 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         f.semantics.nodes.items[tnode].value = try f.arena.dupe(u8, st.buf[0..st.len]);
     }
     st.last = value.*;
+    // Refused by a limit: told by this frame's limits, which may have moved.
+    if (st.refused == .before or st.refused == .after) {
+        st.refused = if (parseDate(std.mem.trim(u8, st.buf[0..st.len], " \t"))) |d| refusalOf(d, opts) else .format;
+    }
     const invalid = st.editing and st.refused != .none;
     // The format, or why the text was refused.
     const tn = &f.semantics.nodes.items[tnode];
@@ -1731,6 +1742,37 @@ test "#431 fix 5: the date field's node tells the format, and why text was refus
         got = try field(&t, &v, opts);
         try testing.expectEqualStrings(c[1], nodeOf(&got[0], .text_input, "Due").?.description);
     }
+}
+
+test "review of #548: limits changed after a refusal: the reason follows them, a limit gone no longer refuses" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .min = ymd(2026, 12, 3), .max = ymd(2027, 1, 31) };
+    var v: ?Date = ymd(2026, 12, 9);
+    _ = try field(&t, &v, opts);
+    try typeInField(&t, &v, opts, "2026-12-01");
+    t_ui.key(&t.ui, .enter);
+    var got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("Before 2026-12-03", nodeOf(&got[0], .text_input, "Due").?.description);
+    var o2 = opts;
+    o2.min = ymd(2026, 12, 2);
+    got = try field(&t, &v, o2);
+    try testing.expectEqualStrings("Before 2026-12-02", nodeOf(&got[0], .text_input, "Due").?.description);
+    o2.min = null; // past dates allowed now
+    got = try field(&t, &v, o2);
+    const n = nodeOf(&got[0], .text_input, "Due").?;
+    try testing.expectEqualStrings("YYYY-MM-DD", n.description);
+    try testing.expect(!n.state.invalid);
+
+    try typeInField(&t, &v, opts, "2027-02-01");
+    t_ui.key(&t.ui, .enter);
+    got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("After 2027-01-31", nodeOf(&got[0], .text_input, "Due").?.description);
+    o2 = opts;
+    o2.max = null;
+    got = try field(&t, &v, o2);
+    try testing.expectEqualStrings("YYYY-MM-DD", nodeOf(&got[0], .text_input, "Due").?.description);
 }
 
 test "#431 fix 6: today chosen: its ring on the accent fill is on_accent, no unaudited pair" {

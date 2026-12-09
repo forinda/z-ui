@@ -155,7 +155,8 @@ tray_icon: tray_.IconCache = .{},
 rasterizer: ?Rasterizer = null,
 /// How renders split across threads (`software.Threads`): one band of
 /// rows per core by default, drawn at once with threads from `run`'s
-/// Io, the same pixels sooner. Tests draw on one thread unless they set
+/// Io (each run its own; an `io` the app sets is kept), the same pixels
+/// sooner. Tests draw on one thread unless they set
 /// `count`; so does a single-threaded build.
 render_threads: software.Threads = .{ .count = if (builtin.is_test) 1 else null },
 /// Events for the next frame (`addEvent`): bounded, motion merged.
@@ -236,6 +237,11 @@ high_contrast_theme: ?[2]Theme = null,
 /// The session bus connection the desktop portals are reached over, when
 /// `connectDesktop` made one; `run` polls it. Linux only.
 desktop: ?Desktop = null,
+/// What this window's last frame asked to hold off (`Frame.keepAwake`)
+/// and its reason (in this window's arena, kept until its next frame);
+/// per window (`PerWindow`): the desktop holds what any window asks.
+keep_awake: Inhibit = .{},
+awake_reason: []const u8 = "",
 /// The theme last audited for contrast (`auditTheme`): a failing theme
 /// is warned about once, not every frame.
 audited_theme: ?Theme = null,
@@ -460,6 +466,8 @@ const PerWindow = struct {
     close_asked: bool = false,
     value_request: ?ValueRequest = null,
     popup_damage: PopupDamage = .empty,
+    keep_awake: Inhibit = .{},
+    awake_reason: []const u8 = "",
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
@@ -1009,7 +1017,9 @@ pub const Frame = struct {
     /// video"). Call it in every frame while the work goes on, as a
     /// widget is drawn every frame: the first frame `run` builds without
     /// it lets the session go again, so nothing stays held after the
-    /// work or the app. Calls in one frame are joined, the first reason
+    /// work or the app. Each window holds its own: another window's
+    /// frames take nothing from it, and a window closing lets go of its
+    /// own. Calls in one frame are joined, the first reason
     /// kept. Through the Inhibit portal (`Ui.connectDesktop`); without
     /// one, or off Linux, nothing is held.
     // ponytail: the portal only; a compositor whose portal has no
@@ -1563,7 +1573,9 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     try build(ctx, &f);
     if (!ui.hold_events) ui.value_request = null;
     // Held while frames ask (`keepAwake`), let go when one doesn't.
-    if (builtin.os.tag == .linux) if (ui.desktop) |*d| try d.inhibit(f.keep_awake, f.awake_reason);
+    ui.keep_awake = f.keep_awake;
+    ui.awake_reason = f.awake_reason;
+    try ui.syncAwake();
     // The tray shows what the main window's frames ask (`Frame.tray`).
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == .main) try ui.syncTray(d, &f);
     // The window's frame goes over the app's, taking presses first.
@@ -1580,6 +1592,22 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     ui.semantics = f.semantics.nodes.items;
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
+}
+
+/// Holds off what any window's last frame asked (`Frame.keepAwake`):
+/// the union, with the first reason among them, this window's first.
+/// The window being built has its own in `ui`, every other open one in
+/// its `PerWindow` (the main one's too, while another's is in `ui`).
+fn syncAwake(ui: *Ui) error{OutOfMemory}!void {
+    if (builtin.os.tag != .linux) return;
+    const d = if (ui.desktop) |*d| d else return;
+    var what = ui.keep_awake;
+    var reason = ui.awake_reason;
+    for (ui.windows.open.items) |x| if (!x.state.keep_awake.none()) {
+        what = what.with(x.state.keep_awake);
+        if (reason.len == 0) reason = x.state.awake_reason;
+    };
+    try d.inhibit(what, reason);
 }
 
 /// Hands the app's drag to the platform once the pointer leaves the
@@ -1604,8 +1632,8 @@ fn dragOut(ui: *Ui, window: anytype, pointer: ?Event.Point, width: f32, height: 
 }
 
 /// How many of `q`'s events one frame takes: all of them, unless a drop
-/// (or a left release) is followed by another drop or a new drag from
-/// another app; then those up to it.
+/// (or a left release) is followed by another drop, a new drag from
+/// another app or a drag out's end; then those up to it.
 fn takes(q: *const event.Queue) usize {
     var ended = false;
     for (0..q.len) |k| switch (q.items[(q.head + k) % event.Queue.capacity]) {
@@ -1617,6 +1645,9 @@ fn takes(q: *const event.Queue) usize {
             ended = true;
         },
         .drag_enter => if (ended) return k,
+        // A drag out brought back and dropped: its targets take the drop
+        // before the platform's end of it is heard.
+        .drag_end => if (ended) return k,
         else => {},
     };
     return q.len;
@@ -1847,8 +1878,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     var a11y_busy = false;
     // Timers the app started before now count from here.
     ui.sources.start(clockMs(io, window));
-    // Renders split across `io`'s threads, unless the app set its own.
-    if (ui.render_threads.io == null) ui.render_threads.io = io;
+    // Renders split across `io`'s threads, unless the app set its own;
+    // this run's alone: a later run may come with another (this one gone).
+    const run_io = ui.render_threads.io == null;
+    if (run_io) ui.render_threads.io = io;
+    defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
+        ui.render_threads.io = null;
+    };
     // Other windows left open by an earlier run were of this type.
     for (ui.windows.open.items) |x| std.debug.assert(x.kind == kindOf(W));
     ui.windows.close_main = false;
@@ -1916,6 +1952,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const x = ui.windows.open.items[i];
             if (x.close_now) {
                 ui.windows.closeAt(i);
+                try ui.syncAwake(); // what it asked goes with it
                 continue;
             }
             ui.building = x.id;
@@ -1925,6 +1962,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             ui.building = .main;
             if (try closed) {
                 ui.windows.closeAt(i);
+                try ui.syncAwake();
                 continue;
             }
             if (x.loop.acted) {
@@ -3088,6 +3126,41 @@ test "a frame that took input is built again before it is shown: what the input 
     try testing.expectEqual(0xffffffff, w.bitmap().pixels[0]);
 }
 
+test "review of #548: each run renders through its own Io, unless the app set one" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        ui: *Ui,
+        seen: ?*anyopaque = null,
+        fn build(app: *@This(), _: *Frame) !void {
+            app.seen = app.ui.render_threads.io.?.userdata;
+        }
+    };
+    var app: App = .{ .ui = &ui };
+    {
+        // An earlier run's Io, gone before the next run.
+        var first: std.Io.Threaded = .init_single_threaded;
+        defer first.deinit();
+        w.advance(100);
+        try ui.run(first.io(), &w, &app, App.build);
+        try testing.expectEqual(first.io().userdata, app.seen);
+    }
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(std.testing.io.userdata, app.seen);
+    // One the app set stays.
+    var own: std.Io.Threaded = .init_single_threaded;
+    defer own.deinit();
+    ui.render_threads.io = own.io();
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(own.io().userdata, app.seen);
+    try testing.expectEqual(own.io().userdata, ui.render_threads.io.?.userdata);
+}
+
 test "run drives a headless window: injected clicks change what's drawn, then it closes" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -3123,8 +3196,6 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     try testing.expectEqual(2, app.clicks);
     try testing.expectEqual(3, app.frames); // the events' frame, again without them (what they changed), then the closing one
     try testing.expectEqual(1, w.presented); // the closing frame isn't shown
-    // Threads for renders come from `run`'s Io, if asked for.
-    try testing.expect(ui.render_threads.io != null);
     // Its timing is kept: one frame shown, its parts measured.
     try testing.expectEqual(1, ui.frames_shown);
     const t = ui.last_frame;
@@ -3271,6 +3342,24 @@ test "a drag out brought back over the window is the app's own: its target takes
     try app.frame(&ui, &w, &.{.{ .drop = .{ .x = 5, .y = 1 } }});
     try testing.expect(app.dropped);
     w.finishDrag(.copy); // the platform's own end of the drop
+    try app.frame(&ui, &w, &.{});
+    try testing.expect(!app.dragging);
+    try testing.expectEqual(null, app.ended);
+}
+
+test "review of #548: a drag out brought back dropped, its platform end in the same batch: the target takes it, the source hears no end" {
+    var w: DragOutApp.Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: DragOutApp = .{ .kind = "text/plain", .data = "words" };
+    try app.dragOut(&ui, &w);
+    try app.frame(&ui, &w, &.{.pointer_leave});
+    try app.frame(&ui, &w, &.{.{ .drag_enter = .{ .x = 5, .y = 1, .text = true } }});
+    w.inject(.{ .drop = .{ .x = 5, .y = 1 } });
+    w.finishDrag(.copy);
+    try app.frame(&ui, &w, &.{});
+    try testing.expect(app.dropped);
     try app.frame(&ui, &w, &.{});
     try testing.expect(!app.dragging);
     try testing.expectEqual(null, app.ended);
@@ -3981,6 +4070,57 @@ test "kept awake while frames ask: Inhibit after the first, its Request closed a
     defer close.deinit(testing.allocator);
     try testing.expectEqualStrings("Close", close.message.header.fields.member.?);
     try testing.expectEqualStrings(handle, close.message.header.fields.path.?);
+}
+
+test "review of #548: another window's frame not asking leaves the main window's keepAwake held" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    const App = struct {
+        frames: [2]u32 = .{ 0, 0 },
+        fn build(app: *@This(), f: *Frame) !void {
+            const k: usize = if (f.window_id == .main) 0 else 1;
+            app.frames[k] += 1;
+            // The main window exports; the other (settings) never asks.
+            if (k == 0) try f.keepAwake(.{ .idle = true }, "Exporting");
+            f.redraw_in = 100;
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    _ = try ui.openWindow(.{ .width = 4, .height = 4 });
+    win.advance(1000);
+    var app: App = .{};
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.frames[0] > 2 and app.frames[1] > 2);
+    // One Inhibit, never let go: the other window's frames take nothing
+    // from it.
+    var inhibits: usize = 0;
+    while (true) {
+        var m = (try bus.next()) orelse blk: {
+            bus.receive() catch break;
+            break :blk (try bus.next()) orelse break;
+        };
+        defer m.deinit(testing.allocator);
+        const member = m.message.header.fields.member orelse "";
+        try testing.expect(!std.mem.eql(u8, member, "Close"));
+        if (std.mem.eql(u8, member, "Inhibit")) inhibits += 1;
+    }
+    try testing.expectEqual(1, inhibits);
 }
 
 test "the tray: registered after the first frame asking, a click and a menu choice heard in a frame, gone with the first not asking" {
