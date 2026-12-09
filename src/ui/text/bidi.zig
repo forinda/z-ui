@@ -482,7 +482,9 @@ fn pairedBrackets(gpa: std.mem.Allocator, seq: []const u32, seq_original: []cons
     }
 }
 
-fn bracket(cp: u21) ?tables.Bracket {
+/// The paired bracket entry for `cp` (BidiBrackets.txt), null when it is
+/// no paired bracket.
+pub fn bracket(cp: u21) ?tables.Bracket {
     const Ctx = struct {
         fn order(c: u21, b: tables.Bracket) std.math.Order {
             return std.math.order(c, b.cp);

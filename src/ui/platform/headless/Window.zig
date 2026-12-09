@@ -19,6 +19,12 @@
 //! headless window builds the frames that the injected events and the
 //! time given call for, then returns. Runs are deterministic: the same
 //! input and steps give the same frames.
+//!
+//! Several windows: `openWindow` on one opens another of the same app
+//! (`Ui.openWindow`), as a Wayland window opens a second toplevel on its
+//! connection. They share the first one's clock; its `wait` waits for
+//! all of them (each window's frame callbacks), and its time running out
+//! closes only it.
 
 const std = @import("std");
 const event = @import("../event.zig");
@@ -26,6 +32,7 @@ const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
 const WindowFrame = @import("../frame.zig");
 const app_id = @import("../app_id.zig");
+const formats = @import("../formats.zig");
 const Bitmap = @import("../../render/Bitmap.zig");
 
 const Window = @This();
@@ -82,8 +89,9 @@ app_id_len: ?usize = null,
 /// said so.
 text_area: ?Event.Area = null,
 text_areas_set: u32 = 0,
-/// The clipboard's text, set by `setClipboard`; null when empty.
-clip: ?[]u8 = null,
+/// The clipboard's formats, set by `setClipboard` or
+/// `setClipboardData`; null when empty.
+clip: ?formats.Items = null,
 /// The primary selection's text, set by `setPrimary`; null when empty.
 prim: ?[]u8 = null,
 /// Whether pastes wait (`holdPaste`), as another app's text being read
@@ -126,7 +134,25 @@ accepted_len: ?usize = null,
 drops: [event.max_drops]Dropped = undefined,
 drops_len: usize = 0,
 
+/// The app's drag out to other apps (`startDrag`), until a test ends it
+/// as the other app would (`finishDrag`) or the app cancels it
+/// (`cancelDrag`); and how many drags out the app cancelled.
+outgoing: ?Outgoing = null,
+drags_cancelled: u32 = 0,
+
+/// The window this one was opened from (`openWindow`): its clock is
+/// this one's, and its `wait` waits for both; null for the first.
+parent: ?*Window = null,
+/// The windows opened from this one and not closed yet.
+others: std.ArrayList(*Window) = .empty,
+/// Its first window closed before it: `close` frees it and nothing more.
+orphaned: bool = false,
+
 const Dropped = struct { kind: []const u8, data: []u8 };
+
+/// A drag out, as the other app sees it: its formats (`items.find`), what
+/// it may do, and its icon's size.
+pub const Outgoing = struct { items: formats.Items, actions: Event.DragActions, icon: ?struct { width: i32, height: i32 } };
 
 /// Most areas `damaged` keeps; past that, the window counts as all
 /// damaged (as a compositor might).
@@ -162,13 +188,50 @@ pub fn open(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!W
     return w;
 }
 
-/// Frees the window's memory.
+/// Opens another window of the same app, `width` × `height` logical
+/// pixels at this one's scale, titled `title`, with its first resize
+/// queued; on the first window's clock. Close it with `close`, which
+/// frees it (before or after the first window's).
+pub fn openWindow(w: *Window, title_text: []const u8, width: i32, height: i32) Error!*Window {
+    const first = w.root();
+    const gpa = first.gpa;
+    try first.others.ensureUnusedCapacity(gpa, 1);
+    const o = try gpa.create(Window);
+    errdefer gpa.destroy(o);
+    o.* = .{ .gpa = gpa, .parent = first, .clock = first.clock, .frame_ms = first.frame_ms, .offers_decorations = first.offers_decorations };
+    try o.resize(pixelSide(width, first.scale), pixelSide(height, first.scale), first.scale);
+    try o.setTitle(title_text);
+    o.titles_set = 0;
+    first.others.appendAssumeCapacity(o);
+    return o;
+}
+
+/// The window whose clock this one runs on: the first one opened.
+fn root(w: *const Window) *Window {
+    return w.parent orelse @constCast(w);
+}
+
+/// Frees the window's memory. A window opened from another
+/// (`openWindow`) is freed too; the first window's closing leaves the
+/// others to it (`orphaned`).
 pub fn close(w: *Window) void {
+    if (w.parent) |p| if (!w.orphaned) {
+        for (p.others.items, 0..) |o, i| if (o == w) {
+            _ = p.others.swapRemove(i);
+            break;
+        };
+    };
+    for (w.others.items) |o| o.orphaned = true;
+    w.others.deinit(w.gpa);
+    const own = w.parent != null;
+    const gpa = w.gpa;
     w.gpa.free(w.pixels);
-    if (w.clip) |c| w.gpa.free(c);
+    if (w.clip) |c| c.deinit(w.gpa);
     if (w.prim) |c| w.gpa.free(c);
     for (w.drops[0..w.drops_len]) |d| w.gpa.free(d.data);
+    if (w.outgoing) |o| o.items.deinit(w.gpa);
     w.* = undefined;
+    if (own) gpa.destroy(w);
 }
 
 /// Changes the size or scale, as a user dragging the window edge would
@@ -397,17 +460,35 @@ pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
 
 /// Puts `text` on the clipboard (kept in memory).
 pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
-    const owned = try w.gpa.dupe(u8, text);
-    if (w.clip) |c| w.gpa.free(c);
+    return w.setClipboardData(&.{.{ .mime = formats.text, .data = text }}) catch |err| switch (err) {
+        error.InvalidFormat => unreachable, // formats.text is valid
+        else => |e| e,
+    };
+}
+
+/// The clipboard's text, in a new allocation; null when empty or it has
+/// none. While pastes are held, null.
+pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return if (try w.readClipboardData(gpa, &.{formats.text})) |d| d.data else null;
+}
+
+/// Puts the same thing on the clipboard in several formats (kept in
+/// memory), as the Wayland window's `setClipboardData`; invalid items
+/// leave it as it was.
+pub fn setClipboardData(w: *Window, items: []const formats.Item) (Error || formats.Error)!bool {
+    const owned = try formats.Items.init(w.gpa, items);
+    if (w.clip) |c| c.deinit(w.gpa);
     w.clip = owned;
     return true; // the only clipboard there is
 }
 
-/// The clipboard's text, in a new allocation; null when empty.
-/// While pastes are held, null.
-pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+/// The clipboard's data in the first of `wanted` (best first) it has, in
+/// a new allocation; null when it has none of them. While pastes are
+/// held, null.
+pub fn readClipboardData(w: *Window, gpa: std.mem.Allocator, wanted: []const []const u8) Error!?formats.Data {
     if (w.paste_held) return null;
-    return if (w.clip) |c| try gpa.dupe(u8, c) else null;
+    const got = (w.clip orelse return null).pick(wanted) orelse return null;
+    return .{ .mime = got.mime, .data = try gpa.dupe(u8, got.data) };
 }
 
 /// Makes `text` the primary selection (kept in memory).
@@ -465,6 +546,33 @@ pub fn dropFrom(w: *Window, data: []const u8, x: f32, y: f32) Error!void {
     w.inject(.{ .drop = .{ .x = x, .y = y } });
 }
 
+/// Hands a drag to other apps, as Wayland's `start_drag`: kept
+/// (`outgoing`) until a test ends it (`finishDrag`); true. A drag out
+/// still going is cancelled first.
+pub fn startDrag(w: *Window, items: []const formats.Item, actions: Event.DragActions, icon: ?Bitmap) (Error || formats.Error)!bool {
+    const owned = try formats.Items.init(w.gpa, items);
+    w.cancelDrag();
+    w.outgoing = .{ .items = owned, .actions = actions, .icon = if (icon) |b| .{ .width = b.width, .height = b.height } else null };
+    return true;
+}
+
+/// Cancels the drag out (Escape), with no `drag_end`: the app ended it.
+pub fn cancelDrag(w: *Window) void {
+    const o = w.outgoing orelse return;
+    o.items.deinit(w.gpa);
+    w.outgoing = null;
+    w.drags_cancelled += 1;
+}
+
+/// Ends the drag out as the app it was dropped on (or the compositor)
+/// would: copied, moved, or refused (`cancelled`); a `drag_end` event.
+pub fn finishDrag(w: *Window, outcome: Event.DragEnd) void {
+    const o = w.outgoing orelse return;
+    o.items.deinit(w.gpa);
+    w.outgoing = null;
+    w.inject(.{ .drag_end = outcome });
+}
+
 /// The oldest drop the app hasn't taken (`takeDrop`).
 pub fn dropData(w: *const Window) ?event.Dropped {
     if (w.drops_len == 0) return null;
@@ -481,7 +589,13 @@ pub fn takeDrop(w: *Window) void {
 
 /// The clipboard's text, as a test sees it.
 pub fn clipboard(w: *const Window) ?[]const u8 {
-    return w.clip;
+    return w.clipboardAs(formats.text);
+}
+
+/// The clipboard's data in `mime` (plain text by any of its names), as
+/// a test sees it; null when it has none.
+pub fn clipboardAs(w: *const Window, mime: []const u8) ?[]const u8 {
+    return (w.clip orelse return null).find(mime);
 }
 
 /// The primary selection's text, as a test sees it.
@@ -519,17 +633,30 @@ fn askFrame(w: *Window) void {
 // ponytail: the time between two runs is idle, so a pending frame
 // callback fires when the budget ends (a real compositor fires it while
 // the app sleeps).
-pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
+pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
+    const w = self.root(); // its clock, and every window's callbacks
     if (w.events.len > 0) return true;
+    for (w.others.items) |o| if (o.events.len > 0) return true;
     const limit = if (timeout_ms) |t| @min(w.until, w.clock +| @max(0, t)) else w.until;
     var due: ?i64 = w.frame_due;
+    for (w.others.items) |o| if (o.frame_due) |f| {
+        due = if (due) |d| @min(d, f) else f;
+    };
     if (w.held != null and w.repeat_rate > 0) {
         due = if (due) |d| @min(d, w.next_repeat) else w.next_repeat;
     }
+    // ponytail: key repeat (`pressKey`) on the first window only; inject
+    // repeats into the others.
+    defer for (w.others.items) |o| {
+        o.clock = w.clock;
+    };
     if (due) |d| if (d <= limit) {
         w.clock = @max(w.clock, d);
         if (w.frame_due) |f| if (f <= w.clock) {
             w.frame_due = null;
+        };
+        for (w.others.items) |o| if (o.frame_due) |f| if (f <= w.clock) {
+            o.frame_due = null;
         };
         if (w.held != null and w.repeat_rate > 0 and w.next_repeat <= w.clock) {
             w.held.?.repeat = true;
@@ -542,6 +669,7 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     w.clock = @max(w.clock, limit);
     if (timeout_ms != null and limit < w.until) return false; // timed out
     w.frame_due = null;
+    for (w.others.items) |o| o.frame_due = null;
     w.ended = true;
     w.events.push(.close);
     return true;
@@ -583,6 +711,74 @@ test "resizing clears the pixels and says so; sizes are clamped" {
     for (f.pixels) |p| try testing.expectEqual(0, p);
     try w.resize(3, 2, std.math.nan(f32)); // NaN scale: 1
     try testing.expectEqual(1, w.reported_size.scale);
+}
+
+test "a window opened from another: its own size, title and events, on the first one's clock" {
+    var w: Window = try .open(testing.allocator, 8, 4, 2);
+    defer w.close();
+    _ = w.nextEvent();
+    w.advance(100);
+    _ = try w.wait(10);
+    const o = try w.openWindow("Settings", 3, 2);
+    defer o.close();
+    try testing.expectEqual(Event{ .resize = .{ .width = 6, .height = 4, .scale = 2 } }, o.nextEvent().?);
+    try testing.expectEqualStrings("Settings", o.title());
+    try testing.expectEqual(10, o.clock);
+    o.inject(.pointer_leave);
+    try testing.expectEqual(null, w.nextEvent());
+    try testing.expectEqual(Event.pointer_leave, o.nextEvent().?);
+}
+
+test "the first window's wait fires every window's frame callback, and wakes for any one's events" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    _ = w.nextEvent();
+    const o = try w.openWindow("", 4, 4);
+    defer o.close();
+    _ = o.nextEvent();
+    w.advance(100);
+    try o.present(try o.frame(), null);
+    try testing.expect(!o.canDraw());
+    try testing.expect(try w.wait(null)); // o's callback, at 16
+    try testing.expect(o.canDraw());
+    try testing.expectEqual(16, w.clock);
+    try testing.expectEqual(16, o.clock);
+    o.inject(.pointer_leave);
+    try testing.expect(try o.wait(null)); // a window's wait is the first one's
+    try testing.expectEqual(16, w.clock);
+    _ = o.nextEvent();
+    _ = try w.wait(null); // time runs out: the first window closes, alone
+    try testing.expectEqual(Event.close, w.nextEvent().?);
+    try testing.expectEqual(null, o.nextEvent());
+    try testing.expectEqual(100, o.clock);
+}
+
+test "windows close in any order: the first one's closing leaves the others to free themselves" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    const a = try w.openWindow("a", 2, 2);
+    const b = try w.openWindow("b", 2, 2);
+    a.close();
+    try testing.expectEqual(1, w.others.items.len);
+    w.close();
+    b.close(); // after the first: frees itself, nothing more
+}
+
+test "opening a window out of memory leaves nothing behind" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    w.gpa = failing.allocator();
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        failing = .init(testing.allocator, .{ .fail_index = i });
+        w.gpa = failing.allocator();
+        const o = w.openWindow("x", 2, 2) catch continue;
+        o.close();
+        break;
+    }
+    w.gpa = testing.allocator;
+    try testing.expect(i > 0);
+    try testing.expectEqual(0, w.others.items.len);
 }
 
 test "waiting with no input left closes the window" {
@@ -792,4 +988,30 @@ test "requests are recorded; maximize and close act at once" {
     try w.request(.close);
     try testing.expectEqualSlices(WindowFrame.Request, &.{ .move, .maximize, .unmaximize, .close }, w.requests());
     try testing.expectEqual(.close, std.meta.activeTag(w.nextEvent().?));
+}
+
+test "the clipboard keeps every format of a copy and gives the best a paste asks for" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    try testing.expect(try w.setClipboardData(&.{
+        .{ .mime = formats.html, .data = "<i>x</i>" },
+        .{ .mime = "text/plain", .data = "x" },
+    }));
+    try testing.expectEqualStrings("<i>x</i>", w.clipboardAs("text/html").?);
+    try testing.expectEqualStrings("x", w.clipboard().?);
+    const got = (try w.readClipboardData(testing.allocator, &.{ formats.png, formats.html })).?;
+    defer testing.allocator.free(got.data);
+    try testing.expectEqualStrings(formats.html, got.mime);
+    try testing.expectEqualStrings("<i>x</i>", got.data);
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, &.{formats.png}));
+    // Held, as another app's data being read: nothing until released.
+    w.holdPaste();
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, &.{formats.html}));
+    w.releasePaste();
+    const text = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("x", text);
+    // A bad copy leaves the clipboard as it was.
+    try testing.expectError(error.InvalidFormat, w.setClipboardData(&.{}));
+    try testing.expectEqualStrings("x", w.clipboard().?);
 }

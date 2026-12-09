@@ -23,3 +23,6 @@ The same files are embedded in zui for the about dialog's Legal page (`zui.widge
 `build.zig`, each an import `notice/<file>`), so an app showing that dialog carries them in its binary too.
 
 A generator that adds a new kind of data adds its notice here, and to `notice_files`.
+
+Fonts under `testdata` (Noto Sans Arabic in `src/ui/text/testdata/fonts/`, its license beside it) are for zui's own
+tests: never compiled into an app, so neither here nor in `notice_files`.
