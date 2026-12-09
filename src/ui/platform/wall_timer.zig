@@ -43,22 +43,28 @@ pub const Timer = struct {
 
     /// Arms the timer for `at` (ns since 1970 UTC; a time gone fires at
     /// once), or disarms it (null). The same time as armed does nothing.
-    pub fn arm(t: *Timer, at: ?i96) void {
-        if (builtin.os.tag != .linux) return;
-        if (t.at == at) return;
+    /// False when a time couldn't be armed (no timerfd): the caller
+    /// wakes for it some other way.
+    pub fn arm(t: *Timer, at: ?i96) bool {
+        if (builtin.os.tag != .linux) return at == null;
+        if (t.at == at) return true;
         if (t.fd < 0) {
-            if (at == null or t.failed) return;
+            if (at == null) return true;
+            if (t.failed) return false;
             const rc = linux.timerfd_create(.REALTIME, .{ .NONBLOCK = true, .CLOEXEC = true });
             if (linux.errno(rc) != .SUCCESS) {
                 log.info("no wall-clock timer ({t}): frames at a time of day wait on the frame clock", .{linux.errno(rc)});
                 t.failed = true;
-                return;
+                return false;
             }
             t.fd = @intCast(rc);
         }
         // Disarmed with no flags: off the kernel's cancel list too, so a
         // clock set no longer makes the fd readable.
-        const a = at orelse return t.disarm();
+        const a = at orelse {
+            t.disarm();
+            return true;
+        };
         // A time at or before the epoch is one long gone: the first
         // nanosecond fires at once all the same.
         const ns: i96 = @max(1, a);
@@ -70,9 +76,10 @@ pub const Timer = struct {
         if (linux.errno(rc) != .SUCCESS) {
             log.info("the wall-clock timer can't be set ({t})", .{linux.errno(rc)});
             t.disarm(); // the old expiry may still be armed
-            return;
+            return false;
         }
         t.at = at;
+        return true;
     }
 
     /// Reads the timer without blocking: due (and disarmed), the clock
@@ -127,18 +134,18 @@ test "a wall timer set for a time gone fires at once; one set for later doesn't,
     var t: Timer = .{};
     defer t.deinit();
     try testing.expectEqual(.none, t.take()); // never armed
-    t.arm(nowNs() + std.time.ns_per_s * 3600);
+    _ = t.arm(nowNs() + std.time.ns_per_s * 3600);
     try testing.expect(t.fd >= 0);
     try testing.expectEqual(.none, t.take());
-    t.arm(nowNs() - std.time.ns_per_s);
+    _ = t.arm(nowNs() - std.time.ns_per_s);
     var p = [_]linux.pollfd{.{ .fd = t.fd, .events = linux.POLL.IN, .revents = 0 }};
     try testing.expectEqual(1, linux.poll(&p, 1, 1000));
     try testing.expectEqual(.due, t.take());
     try testing.expectEqual(null, t.at);
     try testing.expectEqual(.none, t.take()); // once
     // Re-armed for a time gone, then disarmed before it's read: nothing.
-    t.arm(1);
-    t.arm(null);
+    _ = t.arm(1);
+    _ = t.arm(null);
     try testing.expectEqual(.none, t.take());
 }
 
@@ -146,11 +153,11 @@ test "a timer the kernel still holds after we let it go is drained, never left r
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var t: Timer = .{};
     defer t.deinit();
-    t.arm(nowNs() + 20 * std.time.ns_per_ms);
+    _ = t.arm(nowNs() + 20 * std.time.ns_per_ms);
     // As after a read we didn't count (ECANCELED, a failed set): the
     // kernel's expiry stands, ours doesn't.
     t.at = null;
-    t.arm(null); // the same as ours: nothing sent
+    _ = t.arm(null); // the same as ours: nothing sent
     var p = [_]linux.pollfd{.{ .fd = t.fd, .events = linux.POLL.IN, .revents = 0 }};
     try testing.expectEqual(1, linux.poll(&p, 1, 1000));
     try testing.expectEqual(.none, t.take()); // no frame asked for it

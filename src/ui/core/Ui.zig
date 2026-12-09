@@ -2067,11 +2067,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     ui.windows.close_main = false;
     while (true) {
         ui.clock_ms = clockMs(io, window);
-        ui.wall = wallOf(io, window);
         // The wall-clock timer (`Frame.redrawAt`): its time came (`turn`
         // sees the deadline passed), or the clock was set: every window
-        // is built again and hears it, asking its times anew.
+        // is built again and hears it, asking its times anew. Taken
+        // before the wall clock is read, so a step between the two is
+        // in what the frames see.
         if (@hasDecl(W, "takeWallTimer")) if (window.takeWallTimer() == .clock_changed) ui.timeChanged(&main);
+        ui.wall = wallOf(io, window);
         if (ui.windows.close_main) return;
         try ui.openQueued(window);
         if (ui.waker.take()) ui.markAll(&main); // another thread asked for a frame
@@ -2194,7 +2196,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 for (ui.windows.open.items) |x| if (x.loop.wall_deadline) |d| {
                     at = @min(at orelse d, d);
                 };
-                window.setWallTimer(at);
+                // No timer to wake for it: the frame clock, for as long
+                // as the wall clock has left (a suspend makes it late).
+                if (!window.setWallTimer(at)) if (at) |d| {
+                    const left_ns = @max(0, d -| ui.wall.ns);
+                    const left: i32 = @intCast(@min(@divFloor(left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms), std.math.maxInt(i32)));
+                    timeout = @min(timeout orelse left, left);
+                };
             }
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
@@ -6423,6 +6431,33 @@ test "review of #589: a zone loaded by the app while frames wait on the wall clo
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(4, app.n); // the first, a later one, the zone loaded, the close
     try testing.expectEqualSlices(bool, &.{ false, false, true, false }, app.changed[0..4]);
+}
+
+test "review of #589: with no wall-clock timer, a frame asked at a time of day comes by the frame clock" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    w.wall_ns = testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 12, 0);
+    w.wall_timer_fails = true;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        times: [8]i64 = undefined,
+        n: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (app.n < app.times.len) {
+                app.times[app.n] = f.time_ms;
+                app.n += 1;
+            }
+            if (app.n == 1) f.redrawAt(.{ .ns = f.now().ns + 200 * std.time.ns_per_ms });
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(3, app.n); // the first, the one asked for, the close
+    try testing.expectEqual(app.times[0] + 200, app.times[1]);
 }
 
 /// A zoneinfo tree in a temporary directory, `localtime` a link to

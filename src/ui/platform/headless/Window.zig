@@ -124,6 +124,9 @@ wall_timer: ?i96 = null,
 /// The wall clock was set while the timer was armed (`setWall`): the
 /// next `takeWallTimer` says so.
 wall_set: bool = false,
+/// The wall-clock timer can't be made, as a timerfd that fails:
+/// `setWallTimer` arms nothing and says so.
+wall_timer_fails: bool = false,
 until: i64 = 0,
 /// The time given ran out and `wait` closed the window: that close is
 /// the end of the run, not one an app asked to confirm can refuse
@@ -388,8 +391,10 @@ pub fn activate(w: *Window, token: []const u8) Error!void {
 }
 
 /// The wall clock now, in ns since 1970: `wall_ns` moved by `clock`.
-/// Within `Instant`'s range, as `Ui.run` reads it.
-pub fn wallNow(w: *const Window) i96 {
+/// Within `Instant`'s range, as `Ui.run` reads it. The first window's,
+/// as are the rest of the wall clock and its timer.
+pub fn wallNow(self: *const Window) i96 {
+    const w = self.root();
     const max_ns: i96 = 100_000_000 * @as(i96, std.time.ns_per_day);
     return std.math.clamp(w.wall_ns +| @as(i96, w.clock) * std.time.ns_per_ms, -max_ns, max_ns);
 }
@@ -398,23 +403,28 @@ pub fn wallNow(w: *const Window) i96 {
 /// as NTP stepping it or the user setting the time would: an armed
 /// wall-clock timer says so (`takeWallTimer`), as a timerfd armed with
 /// `TFD_TIMER_CANCEL_ON_SET` does, and `wait` returns at once.
-pub fn setWall(w: *Window, ns: i96) void {
+pub fn setWall(self: *Window, ns: i96) void {
+    const w = self.root();
     w.wall_ns = ns -| @as(i96, w.clock) * std.time.ns_per_ms;
     if (w.wall_timer != null) w.wall_set = true;
 }
 
 /// Arms the wall-clock timer for `at` (ns since 1970), or disarms it
 /// (null), as a Wayland window's timerfd: `wait` wakes when the wall
-/// clock reaches it.
-pub fn setWallTimer(w: *Window, at: ?i96) void {
+/// clock reaches it. False when it can't be armed (`wall_timer_fails`).
+pub fn setWallTimer(self: *Window, at: ?i96) bool {
+    const w = self.root();
+    if (w.wall_timer_fails) return at == null;
     w.wall_timer = at;
     // Disarmed: a clock set no longer heard, as a timerfd set to zero.
     if (at == null) w.wall_set = false;
+    return true;
 }
 
 /// What the wall-clock timer says: the clock set while it was armed,
 /// its time come, or nothing yet; disarmed by the first two.
-pub fn takeWallTimer(w: *Window) WallWake {
+pub fn takeWallTimer(self: *Window) WallWake {
+    const w = self.root();
     const at = w.wall_timer orelse return .none;
     if (w.wall_set) {
         w.wall_set = false;
@@ -1092,21 +1102,39 @@ test "#594: the wall set while the timer is armed says so once; disarmed first, 
     defer w.close();
     _ = w.nextEvent(); // the first resize
     w.advance(1000);
-    w.setWallTimer(10 * std.time.ns_per_s);
+    _ = w.setWallTimer(10 * std.time.ns_per_s);
     w.setWall(5 * std.time.ns_per_s);
     try testing.expect(try w.wait(0));
     try testing.expectEqual(.clock_changed, w.takeWallTimer());
     try testing.expectEqual(.none, w.takeWallTimer());
     // Set while armed, then disarmed before it's read: nothing pending.
-    w.setWallTimer(10 * std.time.ns_per_s);
+    _ = w.setWallTimer(10 * std.time.ns_per_s);
     w.setWall(6 * std.time.ns_per_s);
-    w.setWallTimer(null);
+    _ = w.setWallTimer(null);
     try testing.expect(!try w.wait(0));
     try testing.expectEqual(.none, w.takeWallTimer());
     // Armed for 50 ms on: wait jumps the clock there.
-    w.setWallTimer(w.wallNow() + 50 * std.time.ns_per_ms);
+    _ = w.setWallTimer(w.wallNow() + 50 * std.time.ns_per_ms);
     const before = w.clock;
     try testing.expect(try w.wait(null));
     try testing.expectEqual(before + 50, w.clock);
     try testing.expectEqual(.due, w.takeWallTimer());
+}
+
+test "review of #589: the wall clock and its timer are the first window's, from any window" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    _ = w.nextEvent();
+    const o = try w.openWindow("", 4, 4);
+    defer o.close();
+    _ = o.nextEvent();
+    w.advance(1000);
+    w.setWall(7 * std.time.ns_per_s);
+    try testing.expectEqual(w.wallNow(), o.wallNow());
+    // Armed from the other window: the first one's wait wakes for it.
+    _ = o.setWallTimer(w.wallNow() + 50 * std.time.ns_per_ms);
+    const before = w.clock;
+    try testing.expect(try w.wait(null));
+    try testing.expectEqual(before + 50, w.clock);
+    try testing.expectEqual(.due, o.takeWallTimer());
 }

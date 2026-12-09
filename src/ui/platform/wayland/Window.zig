@@ -529,9 +529,10 @@ pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
 }
 
 /// Arms the wall-clock timer for `at` (ns since 1970), or disarms it
-/// (null): `wait` wakes then, or when the clock is set.
-pub fn setWallTimer(self: *Window, at: ?i96) void {
-    self.root().wall.arm(at);
+/// (null): `wait` wakes then, or when the clock is set. False when it
+/// can't be armed (no timerfd).
+pub fn setWallTimer(self: *Window, at: ?i96) bool {
+    return self.root().wall.arm(at);
 }
 
 /// What the wall-clock timer says (`wall_timer.Timer.take`).
@@ -4936,10 +4937,10 @@ test "wait wakes when the wall-clock timer's time comes, and says so once" {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.REALTIME, &ts);
     const now_ns = @as(i96, ts.sec) * std.time.ns_per_s + ts.nsec;
-    w.setWallTimer(now_ns + std.time.ns_per_s * 3600);
+    _ = w.setWallTimer(now_ns + std.time.ns_per_s * 3600);
     try testing.expect(!try w.wait(0)); // an hour off
     try testing.expectEqual(.none, w.takeWallTimer());
-    w.setWallTimer(now_ns + 20 * std.time.ns_per_ms);
+    _ = w.setWallTimer(now_ns + 20 * std.time.ns_per_ms);
     try testing.expect(try w.wait(5000));
     try testing.expectEqual(.due, w.takeWallTimer());
     try testing.expectEqual(.none, w.takeWallTimer());
