@@ -11,8 +11,9 @@
 //! - `$TZ` a name (`Europe/Paris`, `:Europe/Paris`): the file of that
 //!   name under `$TZDIR`, else `/usr/share/zoneinfo`; an absolute path
 //!   (`/srv/zones/Paris`) is read as given;
-//! - anything else (and no leading `:`): a POSIX TZ string
-//!   (`EST5EDT,M3.2.0,M11.1.0`).
+//! - anything else, with a leading `:` or not: a POSIX TZ string
+//!   (`EST5EDT,M3.2.0,M11.1.0`), as glibc reads it when no file has
+//!   that name.
 //!
 //! What can't be read or isn't a zone gives UTC, logged at info. The
 //! environment is untrusted: a name with `..`, a NUL or over 255 bytes
@@ -77,17 +78,17 @@ pub fn loadLocal(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, op
         log.info("{s} isn't a time zone that can be read: UTC", .{opts.localtime});
         return .{ .zone = .utc };
     };
-    // POSIX: empty is UTC; a leading colon is the implementation's (a
-    // file, for glibc and musl).
-    const colon = tz.len > 0 and tz[0] == ':';
-    const name = if (colon) tz[1..] else tz;
+    // POSIX: empty is UTC; a leading colon is the implementation's:
+    // glibc drops it and reads a file, then a POSIX string.
+    const name = if (tz.len > 0 and tz[0] == ':') tz[1..] else tz;
     if (name.len == 0) return .{ .zone = .utc };
     if (try fromName(gpa, env, opts, name)) |z| return .{ .zone = z };
-    if (!colon) if (Zone.parsePosix(name)) |_| {
+    // glibc: a POSIX string, colon or not, once no file has the name.
+    if (Zone.parsePosix(name)) |_| {
         const text = try gpa.dupe(u8, name);
         // Parsed once already: the same text parses again.
         return .{ .zone = Zone.parsePosix(text) catch unreachable, .text = text };
-    } else |_| {};
+    } else |_| {}
     log.info("TZ names no time zone that can be read ({d} bytes): UTC", .{tz.len});
     return .{ .zone = .utc };
 }
@@ -270,7 +271,7 @@ test "TZ an absolute path: read as given, named after zoneinfo/" {
     try testing.expectEqual(-4 * 3600, julyOffset(&l));
 }
 
-test "TZ a POSIX string: its rules, named by it; with a colon it is a name only" {
+test "TZ a POSIX string: its rules, named by it; with a colon too, no file of that name being found (glibc)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var t = try Tree.init();
     defer t.deinit();
@@ -280,7 +281,8 @@ test "TZ a POSIX string: its rules, named by it; with a colon it is a name only"
     try testing.expectEqual(-4 * 3600, julyOffset(&l));
     var colon = try load(&t, ":EST5EDT,M3.2.0,M11.1.0");
     defer colon.deinit(testing.allocator);
-    try expectUtc(&colon);
+    try testing.expectEqualStrings("EST5EDT,M3.2.0,M11.1.0", colon.zone.id());
+    try testing.expectEqual(-4 * 3600, julyOffset(&colon));
 }
 
 test "TZ names with .., a NUL or over 255 bytes are refused: UTC, nothing outside the tree read" {
