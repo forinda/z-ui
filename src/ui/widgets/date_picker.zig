@@ -192,6 +192,10 @@ const FieldState = struct {
     /// Enter or leaving found no date in range in it: marked invalid,
     /// and why.
     refused: Refusal = .none,
+    /// The text was checked (Enter or leaving) and not typed in since:
+    /// limits that move check it again, so a limit that let it pass
+    /// for a frame refuses it again when it comes back.
+    checked: bool = false,
     last: ?Date = null,
     seen: bool = false,
     open: bool = false,
@@ -825,10 +829,12 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     if (r.changed) {
         st.editing = true;
         st.refused = .none;
+        st.checked = false;
     }
     // Enter, or leaving the field: a date in range, or none.
     if (st.editing and (r.submitted or !fi.focused or !f.interaction(tid).focused)) {
         const t = std.mem.trim(u8, st.buf[0..st.len], " \t");
+        st.checked = true;
         if (t.len == 0) {
             value.* = null;
             st.editing = false;
@@ -894,8 +900,8 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         f.semantics.nodes.items[tnode].value = try f.arena.dupe(u8, st.buf[0..st.len]);
     }
     st.last = value.*;
-    // Refused by a limit: told by this frame's limits, which may have moved.
-    if (st.refused == .before or st.refused == .after) {
+    // Checked text: told by this frame's limits, which may have moved.
+    if (st.editing and st.checked and st.refused != .format) {
         st.refused = if (parseDate(std.mem.trim(u8, st.buf[0..st.len], " \t"))) |d| refusalOf(d, opts) else .format;
     }
     const invalid = st.editing and st.refused != .none;
@@ -1764,6 +1770,11 @@ test "review of #548: limits changed after a refusal: the reason follows them, a
     const n = nodeOf(&got[0], .text_input, "Due").?;
     try testing.expectEqualStrings("YYYY-MM-DD", n.description);
     try testing.expect(!n.state.invalid);
+    // The limit back: the submitted text is refused again, at once.
+    got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("Before 2026-12-03", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expect(nodeOf(&got[0], .text_input, "Due").?.state.invalid);
+    try testing.expectEqual(ymd(2026, 12, 9), v);
 
     try typeInField(&t, &v, opts, "2027-02-01");
     t_ui.key(&t.ui, .enter);
