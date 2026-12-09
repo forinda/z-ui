@@ -5,7 +5,7 @@
 set -f
 input=$(cat)
 refuse() {
-	echo "read-only agent: $1. Allowed, joined by |: git diff/log/show/status/blame/ls-files/rev-parse/merge-base; gh api <path> (--paginate, --slurp, --jq/-q, -H); gh issue|pr view|list, gh pr diff; curl -fsSL <https://raw.githubusercontent.com/forinda/...>; grep, ls, cat, head, tail, wc; find without actions." >&2
+	echo "read-only agent: $1. Allowed, joined by |: git diff/log/show/status/blame/ls-files/rev-parse/merge-base; gh api <repos|orgs|users|search path> (--paginate, --slurp, --jq/-q, -H Accept:...); gh issue|pr view|list, gh pr diff; curl -fsSL <https://raw.githubusercontent.com/forinda/...>; grep, ls, cat, head, tail, wc; find without actions." >&2
 	exit 2
 }
 command -v jq >/dev/null 2>&1 || refuse "jq is needed to read the command"
@@ -62,23 +62,45 @@ WORDS
 			want= paths=0
 			for a; do
 				if [ -n "$want" ]; then
-					case $a in -*) exit 1 ;; esac # a value, never another flag
+					case $want:$a in
+					jq:-*) exit 1 ;;              # a value, never another flag
+					header:[Aa]ccept:*) ;;        # only an Accept header
+					header:*) exit 1 ;;
+					esac
 					want=
 					continue
 				fi
 				case $a in
 				--paginate | --slurp | --silent | -i | --include) ;;
-				--jq | -q | -H | --header) want=1 ;;
-				--jq=* | --header=*) ;;
+				--jq | -q) want=jq ;;
+				-H | --header) want=header ;;
+				--jq=*) ;;
 				-*) exit 1 ;;
-				graphql | */graphql) exit 1 ;;
-				*) paths=$((paths + 1)) ;;
+				*) # a REST path on github.com's API, nothing else: no URL, host or GraphQL
+					case $a in *://* | //* | *graphql*) exit 1 ;; esac
+					printf '%s' "$a" | grep -Eq '^/?(repos|orgs|users|search|rate_limit)(/|$)[A-Za-z0-9._/?=&,:+-]*$' || exit 1
+					paths=$((paths + 1)) ;;
 				esac
 			done
 			[ -z "$want" ] && [ "$paths" = 1 ] || exit 1 ;;
 		issue | pr)
 			case $2 in view | list) ;; diff) [ "$1" = pr ] || exit 1 ;; *) exit 1 ;; esac
-			for a; do case $a in -w | --web | --w*) exit 1 ;; esac; done ;;
+			shift 2
+			want=
+			for a; do # only these flags; values for those that take one
+				if [ -n "$want" ]; then
+					case $a in -*) exit 1 ;; esac
+					want=
+					continue
+				fi
+				case $a in
+				-c | --comments | --patch | --name-only | --color=never) ;;
+				--json | -q | --jq | -R | --repo | -s | --state | -L | --limit | -l | --label | -B | --base | -A | --author | --search | -S) want=1 ;;
+				--json=* | --jq=* | --repo=* | --state=* | --limit=*) ;;
+				-*) exit 1 ;;
+				esac
+			done
+			[ -z "$want" ] || exit 1 ;;
 		*) exit 1 ;;
 		esac ;;
 	curl)
