@@ -484,8 +484,10 @@ pub const Clipboard = struct {
 
     /// Goes on with reads and writes that `fds` (from `pollFds`, polled)
     /// say are ready, and gives up on reads and writes past their
-    /// deadlines. A read finished queues a `paste` event; true then.
-    pub fn pump(cb: *Clipboard, fds: []const linux.pollfd, now: i64, events: *Queue) bool {
+    /// deadlines. A paste read finished queues a `paste` event in
+    /// `pastes`, a drop's a `drop` event in `drops` (the window it was
+    /// dropped on); true then.
+    pub fn pump(cb: *Clipboard, fds: []const linux.pollfd, now: i64, pastes: *Queue, drops: *Queue) bool {
         for (&cb.writes, fds[2..]) |*w, f| {
             if (w.fd >= 0 and f.fd == w.fd and f.revents != 0) cb.writeSome(w, now);
             if (w.fd >= 0 and now >= w.deadline) {
@@ -498,10 +500,10 @@ pub const Clipboard = struct {
             log.warn("{t}: the source sent nothing for {d} ms; pasting what came", .{ cb.kind, paste_timeout_ms });
             finishRead(&cb.read);
         }
-        const dropped = cb.pumpDrop(fds[1], now, events);
+        const dropped = cb.pumpDrop(fds[1], now, drops);
         if (!cb.read.done or cb.read.announced) return dropped;
         cb.read.announced = true;
-        events.push(.paste);
+        pastes.push(.paste);
         return true;
     }
 

@@ -1572,9 +1572,9 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     const repeated = w.keys.tick(&w.focusWindow().events, now());
     // A drop's data goes to the window it was dropped on; pastes to the
     // focused one.
-    const clip_to = if (w.clipboard.drag.offer != 0) w.drag_on orelse w.focusWindow() else w.focusWindow();
-    const pasted = w.clipboard.pump(fds[clip..prim], now(), &clip_to.events);
-    const primary_pasted = w.primary.pump(fds[prim..app], now(), &w.focusWindow().events);
+    const paste_to = &w.focusWindow().events;
+    const pasted = w.clipboard.pump(fds[clip..prim], now(), paste_to, &(w.drag_on orelse w.focusWindow()).events);
+    const primary_pasted = w.primary.pump(fds[prim..app], now(), paste_to, paste_to);
     var woken = false;
     for (fds[1..clip]) |p| woken = woken or p.revents != 0;
     for (fds[app..]) |p| woken = woken or p.revents != 0;
@@ -4645,6 +4645,24 @@ test "#548: only the window a drag is over says whether it takes it" {
     try o.acceptDrag(null); // the window under it may still refuse
     try settle(&w);
     try testing.expect(f.find(accepted + 1, offer, 0) != null);
+    w.close();
+    o.close();
+    f.join();
+}
+
+test "#548: a paste goes to the window that pasted while a drag is over another" {
+    var f: Fake = undefined;
+    var w: Window = undefined;
+    const o = try twoDragWindows(&f, &w);
+    try enterOffer(&f, 0xff00_0012, "text/plain", 70, o.surface);
+    f.paste_text = "pasted";
+    const sel: u32 = 0xff00_0013;
+    try f.server.request(f.data_device_id, 0, .{sel}); // data_offer
+    try f.server.request(sel, 0, .{"text/plain"});
+    try f.server.request(f.data_device_id, 5, .{sel}); // selection
+    try settle(&w);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    try waitFor(&w, .paste);
     w.close();
     o.close();
     f.join();
