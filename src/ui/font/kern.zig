@@ -97,33 +97,7 @@ fn gposLookups(table: []const u8, tags: []const [4]u8, out: *[max_lookups]u16) ?
         if (std.mem.eql(u8, features[rec..][0..4], "kern")) found = true;
     }
     if (!found) return null;
-    const lang = otl.langSys(table, tags) orelse return 0;
-    const required = be(u16, lang, 2) orelse return 0;
-    const listed = be(u16, lang, 4) orelse return 0;
-    var count: usize = 0;
-    for (0..@as(usize, listed) + 1) |k| {
-        // The required feature (if any), then the listed ones.
-        const index = if (k == 0) required else be(u16, lang, 6 + 2 * (k - 1)) orelse break;
-        if (index >= feature_count) continue; // 0xffff: no required feature
-        const rec = 2 + 6 * @as(usize, index);
-        if (rec + 6 > features.len or !std.mem.eql(u8, features[rec..][0..4], "kern")) continue;
-        const feature = sub(features, 0, be(u16, features, rec + 4).?) orelse continue;
-        const n = be(u16, feature, 2) orelse continue;
-        for (0..n) |j| {
-            const lookup = be(u16, feature, 4 + 2 * j) orelse break;
-            if (count == max_lookups) break;
-            out[count] = lookup;
-            count += 1;
-        }
-    }
-    std.mem.sort(u16, out[0..count], {}, std.sort.asc(u16));
-    var w: usize = 0;
-    for (out[0..count], 0..) |v, i| {
-        if (i > 0 and out[i - 1] == v) continue; // named twice: once
-        out[w] = v;
-        w += 1;
-    }
-    return w;
+    return otl.featureLookups(table, tags, &.{"kern".*}, false, out).len;
 }
 
 /// The pair's kerning through `lookups`: every lookup that has it adds.
@@ -166,6 +140,26 @@ fn lookupPair(lookup: []const u8, left: u16, right: u16) i32 {
 /// A PairPos subtable's x advance change for the pair; null when the
 /// subtable doesn't have it.
 fn pairPos(table: []const u8, left: u16, right: u16) ?i32 {
+    const v = pairValues(table, left, right) orelse return null;
+    return xAdvance(v.data, v.first, v.format1);
+}
+
+/// Where a pair's two value records are in a PairPos subtable.
+pub const PairValues = struct {
+    /// The bytes both records are in.
+    data: []const u8,
+    /// Offsets of the first and second glyph's records in `data`.
+    first: usize,
+    second: usize,
+    /// Their value formats (which fields each has).
+    format1: u16,
+    format2: u16,
+};
+
+/// The value records a PairPos subtable (formats 1 and 2) has for
+/// `left` then `right`; null when it doesn't have the pair or can't be
+/// read. The records may still run past the end: read them checked.
+pub fn pairValues(table: []const u8, left: u16, right: u16) ?PairValues {
     const format = be(u16, table, 0) orelse return null;
     const coverage = sub(table, 0, be(u16, table, 2) orelse return null) orelse return null;
     const index = coverageIndex(coverage, left) orelse return null;
@@ -187,7 +181,7 @@ fn pairPos(table: []const u8, left: u16, right: u16) ?i32 {
                 const mid = (lo + hi) / 2;
                 const at = 2 + mid * record;
                 const second = be(u16, set, at) orelse return null;
-                if (second == right) return xAdvance(set, at + 2, vf1);
+                if (second == right) return .{ .data = set, .first = at + 2, .second = at + 2 + size1, .format1 = vf1, .format2 = vf2 };
                 if (second < right) lo = mid + 1 else hi = mid;
             }
             return null;
@@ -198,15 +192,15 @@ fn pairPos(table: []const u8, left: u16, right: u16) ?i32 {
             const count1 = be(u16, table, 12) orelse return null;
             const count2 = be(u16, table, 14) orelse return null;
             if (class1 >= count1 or class2 >= count2) return null;
-            const record = size1 + size2;
-            return xAdvance(table, 16 + (@as(usize, class1) * count2 + class2) * record, vf1);
+            const at = 16 + (@as(usize, class1) * count2 + class2) * (size1 + size2);
+            return .{ .data = table, .first = at, .second = at + size1, .format1 = vf1, .format2 = vf2 };
         },
         else => return null,
     }
 }
 
 /// A value record's size in bytes: two per field its format has.
-fn valueSize(format: u16) usize {
+pub fn valueSize(format: u16) usize {
     return 2 * @as(usize, @popCount(format & 0xff));
 }
 

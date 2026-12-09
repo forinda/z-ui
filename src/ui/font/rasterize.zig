@@ -36,10 +36,17 @@ pub const GlyphBitmap = struct {
     /// Pixels from the baseline up to the mask's top edge.
     top: i32,
     /// width × height coverage values, row-major, top row first. Owned.
+    /// Empty for a color glyph.
     coverage: []u8,
+    /// A color glyph's pixels instead (emoji: `font/color.zig`), width ×
+    /// height premultiplied ARGB, as a Bitmap's; drawn as they are, not
+    /// in the text's color. Owned.
+    color: ?[]u32 = null,
 
+    /// Frees the coverage and pixels.
     pub fn deinit(g: *GlyphBitmap, gpa: std.mem.Allocator) void {
         gpa.free(g.coverage);
+        if (g.color) |px| gpa.free(px);
     }
 };
 
@@ -47,7 +54,7 @@ pub const Error = Font.Error || error{ OutOfMemory, GlyphTooLarge };
 
 /// Largest canvas we rasterize, in pixels: far above any sane glyph, far
 /// below what a hostile font or size could ask for.
-const max_pixels = 4096 * 4096;
+pub const max_pixels = 4096 * 4096;
 
 /// Rasterizes glyph `id` at `size_px` (pixels per em) shifted right by
 /// `subpixel_x` (0..1), with its x-height snapped to the pixel grid when

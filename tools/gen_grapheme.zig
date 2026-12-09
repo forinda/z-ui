@@ -9,7 +9,8 @@
 //!   zig run tools/gen_grapheme.zig -- <ucd dir> 17.0.0 > src/ui/text/grapheme_tables.zig
 //!
 //! Each code point gets one byte: Grapheme_Cluster_Break in bits 0-3,
-//! Extended_Pictographic in bit 4, Indic_Conjunct_Break in bits 5-6.
+//! Extended_Pictographic in bit 4, Indic_Conjunct_Break in bits 5-6,
+//! Emoji_Presentation in bit 7 (for picking a color font, not breaks).
 //! Runs of equal bytes become ranges.
 
 const std = @import("std");
@@ -43,7 +44,9 @@ pub fn main(init: std.process.Init) !void {
     }.f);
     try load(gpa, io, dir, "emoji-data.txt", props, struct {
         fn f(fields: []const []const u8) ?u8 {
-            return if (std.mem.eql(u8, fields[1], "Extended_Pictographic")) 1 << 4 else null;
+            if (std.mem.eql(u8, fields[1], "Extended_Pictographic")) return 1 << 4;
+            if (std.mem.eql(u8, fields[1], "Emoji_Presentation")) return 1 << 7;
+            return null;
         }
     }.f);
     try load(gpa, io, dir, "DerivedCoreProperties.txt", props, struct {

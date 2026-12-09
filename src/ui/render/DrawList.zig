@@ -119,3 +119,75 @@ pub fn add(l: *DrawList, gpa: std.mem.Allocator, c: Command) error{OutOfMemory}!
 pub fn clear(l: *DrawList) void {
     l.commands.clearRetainingCapacity();
 }
+
+/// `c` moved by `dx`, `dy` pixels: drawn the same, elsewhere (a popup's
+/// commands, built in its window's pixels, onto its own surface). Whole
+/// pixels keep text and edges exactly as they were.
+pub fn translated(c: Command, dx: f32, dy: f32) Command {
+    const S = struct {
+        fn rect(r: Rect, x: f32, y: f32) Rect {
+            return .{ .x = r.x + x, .y = r.y + y, .w = r.w, .h = r.h };
+        }
+        fn point(p: Point, x: f32, y: f32) Point {
+            return .{ .x = p.x + x, .y = p.y + y };
+        }
+        fn shape(p: path.Path, x: f32, y: f32) path.Path {
+            var q = p;
+            q.transform.e += x;
+            q.transform.f += y;
+            return q;
+        }
+    };
+    var out = c;
+    switch (out) {
+        .rect => |*v| v.rect = S.rect(v.rect, dx, dy),
+        .border => |*v| v.rect = S.rect(v.rect, dx, dy),
+        .shadow => |*v| v.rect = S.rect(v.rect, dx, dy),
+        .image => |*v| v.rect = S.rect(v.rect, dx, dy),
+        .line => |*v| {
+            v.from = S.point(v.from, dx, dy);
+            v.to = S.point(v.to, dx, dy);
+        },
+        .path => |*v| v.* = S.shape(v.*, dx, dy),
+        .glyph => |*v| {
+            v.x += dx;
+            v.y += dy;
+        },
+        .push_clip => |*v| v.* = S.rect(v.*, dx, dy),
+        .push_group => |*v| {
+            v.rect = S.rect(v.rect, dx, dy);
+            if (v.clip) |cp| v.clip = S.shape(cp, dx, dy);
+        },
+        .pop_clip, .pop_group => {},
+    }
+    return out;
+}
+
+const testing = std.testing;
+
+test "translated moves every kind of command, and their paths and clips, and nothing else" {
+    const seg = [_]path.Segment{.{ .move = .{ .x = 1, .y = 1 } }};
+    const p: path.Path = .{ .segments = &seg, .paint = .{ .solid = .hex(0xff0000) }, .transform = .{ .a = 2, .e = 3, .f = 4 } };
+    const r: Rect = .{ .x = 10, .y = 20, .w = 5, .h = 6 };
+    const moved: Rect = .{ .x = 7, .y = 25, .w = 5, .h = 6 };
+    const pixels = [_]u32{0};
+    const cases = [_][2]Command{
+        .{ .{ .rect = .{ .rect = r, .color = .hex(0x112233) } }, .{ .rect = .{ .rect = moved, .color = .hex(0x112233) } } },
+        .{ .{ .border = .{ .rect = r, .color = .hex(0x112233), .width = 2 } }, .{ .border = .{ .rect = moved, .color = .hex(0x112233), .width = 2 } } },
+        .{ .{ .shadow = .{ .rect = r, .color = .hex(0x112233), .blur = 4 } }, .{ .shadow = .{ .rect = moved, .color = .hex(0x112233), .blur = 4 } } },
+        .{ .{ .line = .{ .from = .{ .x = 1, .y = 2 }, .to = .{ .x = 3, .y = 4 }, .width = 1, .color = .hex(0) } }, .{ .line = .{ .from = .{ .x = -2, .y = 7 }, .to = .{ .x = 0, .y = 9 }, .width = 1, .color = .hex(0) } } },
+        .{ .{ .image = .{ .rect = r, .width = 1, .height = 1, .pixels = &pixels } }, .{ .image = .{ .rect = moved, .width = 1, .height = 1, .pixels = &pixels } } },
+        .{ .{ .glyph = .{ .font = 1, .glyph = 2, .size = 12, .x = 10, .y = 20, .color = .hex(0) } }, .{ .glyph = .{ .font = 1, .glyph = 2, .size = 12, .x = 7, .y = 25, .color = .hex(0) } } },
+        .{ .{ .push_clip = r }, .{ .push_clip = moved } },
+        .{ .pop_clip, .pop_clip },
+        .{ .pop_group, .pop_group },
+    };
+    for (cases) |c| try testing.expectEqualDeep(c[1], translated(c[0], -3, 5));
+    const tp = translated(.{ .path = p }, -3, 5).path;
+    try testing.expectEqual(path.Transform{ .a = 2, .e = 0, .f = 9 }, tp.transform);
+    try testing.expectEqual(&seg, @as(*const [1]path.Segment, @ptrCast(tp.segments.ptr)));
+    const g = translated(.{ .push_group = .{ .rect = r, .clip = p, .opacity = 9 } }, -3, 5).push_group;
+    try testing.expectEqual(moved, g.rect);
+    try testing.expectEqual(9, g.opacity);
+    try testing.expectEqual(path.Transform{ .a = 2, .e = 0, .f = 9 }, g.clip.?.transform);
+}
