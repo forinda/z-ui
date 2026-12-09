@@ -126,9 +126,9 @@ pub const fonts = struct {
 /// runs, hit testing, wrapping, and Unicode (`utf8`, `grapheme`, `bidi`,
 /// `linebreak`, `category`), fuzzy matching.
 pub const text = @import("text/text.zig");
-/// Dates and times with no time zone, after Temporal: `PlainDate`,
-/// `PlainTime`, `PlainDateTime`, `Duration`, ISO weeks, ISO 8601 text
-/// (`iso`).
+/// Dates and times, after Temporal: `PlainDate`, `PlainTime`,
+/// `PlainDateTime`, `Duration`, ISO weeks, ISO 8601 text (`iso`), and
+/// time zones (`Instant`, `Zone` from TZif files, `ZonedDateTime`).
 pub const time = @import("time/time.zig");
 /// Vector icons generated into Zig: `Icon`, `Shape`, the bundled
 /// Lucide set (`icons.lucide.folder`), drawn by `widgets.icon`.
@@ -280,6 +280,7 @@ test {
     _ = @import("platform/wayland/trace.zig");
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
+    _ = @import("platform/wall_timer.zig");
     _ = @import("platform/cursor.zig");
     _ = @import("platform/frame.zig");
     _ = @import("core/WindowState.zig");
@@ -345,6 +346,7 @@ test {
         _ = @import("platform/dbus/address.zig");
         _ = @import("platform/dbus/Connection.zig");
         _ = @import("platform/dbus/auth.zig");
+        _ = @import("platform/dbus/Timedate.zig");
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
         _ = @import("platform/portal/TrayItem.zig");
@@ -394,6 +396,7 @@ test {
     _ = @import("widgets/segmented.zig");
     _ = @import("widgets/color_picker.zig");
     _ = @import("widgets/date_picker.zig");
+    _ = @import("widgets/time_label.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
     _ = @import("widgets/preferences.zig");
