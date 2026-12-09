@@ -6,7 +6,7 @@
 //! rested on it a moment, or once the keyboard (Tab) has focused it;
 //! gone when the pointer leaves or presses, the focus moves on, or Escape
 //! is pressed (WCAG 2.2 SC 1.4.13, Content on Hover or Focus: dismissed
-//! without moving the pointer or the focus). The widget's semantic node is described by the text, so a
+//! without moving the pointer or the focus, and persistent). The widget's semantic node is described by the text, so a
 //! screen reader reads it with the widget, and, while it shows, by the
 //! tooltip's node (`described_by`). The wait asks the frame loop
 //! for a frame when it's over (`Frame.redraw_in`), so an idle window
@@ -70,10 +70,13 @@ const State = struct {
 /// to the pointer's position.
 ///
 /// Escape hides it, shown by the pointer or the focus, until the pointer
-/// leaves the widget or the focus moves. While it shows it takes the key
-/// (`Frame.escape_taken`), unless it is in the base layer with a popup
-/// over it, which then gets the key first; hidden or still waiting, the
-/// key goes on to the focused widget.
+/// leaves the widget or the focus moves (Tab back to it shows it again).
+/// While it shows it takes the key (`Frame.escape_taken`) only when the
+/// key went to its widget; else, hidden or still waiting, the key goes on
+/// to the focused widget (a popup, a dialog, a field).
+// ponytail: not yet "hoverable" (1.4.13): the pointer moving onto the
+// tooltip leaves the widget and hides it; counting last frame's box as
+// over the widget would keep it.
 // ponytail: with no `opts.widget` the widget is found by its rect: a
 // disabled widget (no region) gets the pointer's position and no
 // description, and a picture exactly the size of an interactive region
@@ -87,19 +90,30 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const region = widget != .none and hasRegion(in, widget);
     const over = if (region) in.hovered == widget else if (f.pointer) |p| pointerOn(f, in, rect, p) else false;
     const keyed = region and in.focused == widget and in.focus_by_key and !covered(in, widget);
-    // Dismissed until what showed it ends; then it starts over.
-    if (st.dismissed) |d| if ((d.over and !over) or (d.keyed and !keyed)) {
-        st.* = .{};
-    };
+    // Dismissed until each cause it was shown by has ended; the focus
+    // coming by key starts it over (WAI-ARIA: shown on focus).
+    if (st.dismissed) |*d| {
+        if (keyed and !d.keyed) {
+            st.* = .{};
+        } else {
+            d.over = d.over and over;
+            d.keyed = d.keyed and keyed;
+            if (!d.over and !d.keyed) st.* = .{};
+        }
+    }
     if (st.dismissed == null and (over or keyed)) for (f.events, 0..) |e, i| {
-        if (e != .key or !e.key.pressed or e.key.key != .escape) continue;
-        // The focus's Escape goes to its widget; the pointer's is any.
-        const mine = keyed and !(i < f.targets.len and f.targets[i] != widget);
-        if (!mine and !over) continue;
-        // Escape hides a tooltip that's showing and goes no further (a
-        // dialog stays open), unless a popup over the base may want it;
-        // one still waiting is quietly cancelled.
-        if (st.shown and !f.escape_taken and (mine or !underLayer(f, in))) f.escape_taken = true;
+        if (e != .key or !e.key.pressed or e.key.key != .escape or e.key.repeat) continue;
+        const m = e.key.mods;
+        if (m.ctrl or m.alt or m.super) continue;
+        // The key went to the widget (focused), or to none in the test
+        // runner's frames with no targets.
+        const to_widget = !(i < f.targets.len and f.targets[i] != widget);
+        if (!(keyed and to_widget) and !over) continue;
+        // Escape hides it. Showing, it takes the key only when the key
+        // went to its widget (a dialog it's in stays open); else the key
+        // goes on to the focused widget, as GTK and Qt pass a key on.
+        // One still waiting is quietly cancelled.
+        if (st.shown and !f.escape_taken and to_widget and widget != .none) f.escape_taken = true;
         st.dismissed = .{ .over = over, .keyed = keyed };
         st.shown = false;
         break;
@@ -197,15 +211,6 @@ fn covered(in: *const Input, widget: Id) bool {
 fn hasRegion(in: *const Input, widget: Id) bool {
     for (in.next.items) |r| if (r.id == widget) return true;
     return false;
-}
-
-/// Whether the tooltip is in the base layer with a layer (a popup, a
-/// toast) over it last frame, which may take Escape after it this frame.
-// ponytail: layers aren't told apart, so in one the tooltip takes the
-// Escape though another (a popup over a dialog) may want it; regions
-// marked with their layer would tell.
-fn underLayer(f: *const Ui.Frame, in: *const Input) bool {
-    return f.open_layers.items.len == 0 and in.regions.items.len > in.regions_base;
 }
 
 /// The widget built with `rect` most recently this frame, or none.
@@ -593,7 +598,7 @@ test "review of #589: after a scale change the popup over a picture still hides 
     try testing.expectEqual(null, shown(&f));
 }
 
-test "#598: Escape hides a tooltip shown by hover, and takes the key; it stays hidden while the pointer stays, and shows again once the pointer has left and come back" {
+test "#598: Escape hides a tooltip shown by hover, and goes on (nothing has the focus); it stays hidden while the pointer stays, and shows again once the pointer has left and come back" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
@@ -606,13 +611,9 @@ test "#598: Escape hides a tooltip shown by hover, and takes the key; it stays h
     t_ui.key(&t.ui, .escape);
     f = try Keyed.build(&t, 700);
     try testing.expectEqual(null, shown(&f));
-    try testing.expect(f.escape_taken);
+    try testing.expect(!f.escape_taken);
     f = try Keyed.build(&t, 3000);
     try testing.expectEqual(null, shown(&f));
-    // Hidden, it takes the next Escape no more.
-    t_ui.key(&t.ui, .escape);
-    f = try Keyed.build(&t, 3100);
-    try testing.expect(!f.escape_taken);
     // Away and back: the wait starts over, and it shows.
     t.ui.addEvent(.{ .pointer_motion = .{ .x = 300, .y = 200 } });
     _ = try Keyed.build(&t, 3200);
@@ -700,7 +701,8 @@ test "#598: with no tooltip shown, Escape goes on to the popup; with one shown b
         _ = try WithPopup.build(&t, 0);
         t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
         _ = try WithPopup.build(&t, 100);
-        _ = try WithPopup.build(&t, 100 + wait); // still waiting, or shown
+        const before = try WithPopup.build(&t, 100 + wait); // still waiting, or shown
+        try testing.expectEqual(wait > 1000, shown(&before) != null);
         t_ui.key(&t.ui, .escape);
         const f = try WithPopup.build(&t, 200 + wait);
         try testing.expect(!WithPopup.open);
@@ -745,5 +747,96 @@ test "#598: a tooltip given its widget's id describes it, and with no region sho
     const f = try Labelled.build(&t, 700);
     try testing.expectEqualStrings("", described(&f));
     for (f.semantics.nodes.items) |n| if (n.role == .label) try testing.expectEqualStrings("At 14:05", n.description);
+    try testing.expect(shown(&f) != null);
+}
+
+/// A button at `target` with its tooltip, then a focusable widget that
+/// takes Escape sent to it (`escape_taken`, as a find bar does), built
+/// after it, or before it when `first`; `got` counts what it took.
+const Later = struct {
+    var first = false;
+    var got: usize = 0;
+    const field_rect: Rect = .{ .x = 200, .y = 200, .w = 80, .h = 30 };
+    fn field(f: *Ui.Frame) !void {
+        const id = f.id(@src(), 0);
+        _ = try f.interact(id, field_rect, .{ .click = true, .focus = true });
+        for (f.events, 0..) |e, i| if (e == .key and e.key.pressed and e.key.key == .escape and i < f.targets.len and f.targets[i] == id and !f.escape_taken) {
+            f.escape_taken = true;
+            got += 1;
+        };
+    }
+    fn build(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+        const button = @import("button.zig").button;
+        t.ui.clock_ms = now;
+        var f = try t.frame(400, 300, 1);
+        if (first) try field(&f);
+        _ = try button(&f, @src(), target, "Save", .{});
+        try tooltip(&f, @src(), target, "Save the file", .{});
+        if (!first) try field(&f);
+        try f.end();
+        return f;
+    }
+};
+
+test "review of #598: a tooltip shown by hover hides on Escape and leaves the key to the focused widget, built before it or after" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    defer Later.first = false;
+    for ([_]bool{ false, true }) |first| {
+        Later.first = first;
+        Later.got = 0;
+        _ = try Later.build(&t, 0);
+        t_ui.click(&t.ui, 210, 210); // focuses the field
+        _ = try Later.build(&t, 100);
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+        _ = try Later.build(&t, 200);
+        var f = try Later.build(&t, 800);
+        try testing.expect(shown(&f) != null);
+        t_ui.key(&t.ui, .escape);
+        f = try Later.build(&t, 900);
+        try testing.expectEqual(null, shown(&f));
+        try testing.expectEqual(1, Later.got);
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 390, .y = 290 } });
+        _ = try Later.build(&t, 1000);
+    }
+}
+
+test "review of #598: a focus tooltip hidden by Escape stays hidden when the pointer moves off, the focus staying" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = false;
+    _ = try Keyed.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    t_ui.key(&t.ui, .tab);
+    _ = try Keyed.build(&t, 100);
+    var f = try Keyed.build(&t, 700);
+    try testing.expect(shown(&f) != null);
+    t_ui.key(&t.ui, .escape);
+    f = try Keyed.build(&t, 800);
+    try testing.expectEqual(null, shown(&f));
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 390, .y = 290 } });
+    _ = try Keyed.build(&t, 900);
+    f = try Keyed.build(&t, 3000);
+    try testing.expectEqual(null, shown(&f));
+}
+
+test "review of #598: a hover tooltip hidden by Escape shows again when Tab brings the focus to its widget, the pointer staying" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = false;
+    _ = try Keyed.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try Keyed.build(&t, 100);
+    var f = try Keyed.build(&t, 700);
+    try testing.expect(shown(&f) != null);
+    t_ui.key(&t.ui, .escape);
+    f = try Keyed.build(&t, 800);
+    try testing.expectEqual(null, shown(&f));
+    t_ui.key(&t.ui, .tab); // focuses Save
+    _ = try Keyed.build(&t, 900);
+    f = try Keyed.build(&t, 1500);
     try testing.expect(shown(&f) != null);
 }
