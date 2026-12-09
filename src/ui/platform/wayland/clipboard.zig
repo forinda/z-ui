@@ -33,7 +33,9 @@
 //! targets say whether they would take it (`acceptDrag`: `accept` with
 //! the MIME type, copy as the only action); on `drop` its data is read
 //! through a pipe like a paste, then a `drop` event says it is in
-//! (`dropData`) and the offer is finished.
+//! (`dropData`) and the offer is finished, if all of it came (cut
+//! short, it is destroyed unfinished: the source hears it cancelled,
+//! not done, and keeps what a move would delete).
 //!
 //! Drags out to other clients (`startDrag`): a `wl_data_source` of their
 //! own offering the payload's formats and actions (`set_actions`: copy,
@@ -275,6 +277,9 @@ const Read = struct {
     /// When the source is given up on, unless it writes more (ms).
     deadline: i64 = 0,
     done: bool = false,
+    /// Whether it ended at the source's end of file: not cut short by a
+    /// timeout, `max_paste`, a failed read or no memory.
+    complete: bool = false,
     /// Whether the `paste` event for it was queued.
     announced: bool = false,
 };
@@ -519,8 +524,10 @@ pub const Clipboard = struct {
         if (!rd.done or rd.announced) return false;
         rd.announced = true;
         // Kept apart from the read, with the kind it was asked for.
+        var complete = rd.complete;
         const data: []u8 = rd.bytes.toOwnedSlice(cb.gpa) catch blk: {
             log.warn("drag and drop: out of memory keeping a drop; dropping nothing", .{});
+            complete = false;
             break :blk &[0]u8{};
         };
         if (cb.drops_len == cb.drops.len) cb.takeDrop(); // ponytail: the oldest goes
@@ -528,7 +535,10 @@ pub const Clipboard = struct {
         cb.drops_len += 1;
         events.push(.{ .drop = cb.drag.at });
         if (cb.drag.offer != 0) {
-            if (cb.device_version >= 3) cb.conn.request(cb.drag.offer, op.offer_finish, .{}) catch {};
+            // Finished only when all of it came: our own drag may be a
+            // move, and a source told it finished deletes its original.
+            // Destroyed unfinished, the source hears it cancelled.
+            if (complete and cb.device_version >= 3) cb.conn.request(cb.drag.offer, op.offer_finish, .{}) catch {};
             cb.forget(cb.conn, cb.drag.offer);
         }
         cb.drag = .{};
@@ -542,7 +552,10 @@ pub const Clipboard = struct {
             const n = linux.read(rd.fd, &buf, @min(buf.len, max_paste - rd.bytes.items.len));
             switch (linux.errno(n)) {
                 .SUCCESS => {
-                    if (n == 0) break;
+                    if (n == 0) {
+                        rd.complete = true;
+                        break;
+                    }
                     rd.bytes.appendSlice(cb.gpa, buf[0..n]) catch {
                         log.warn("clipboard: out of memory pasting; pasting what came", .{});
                         break;

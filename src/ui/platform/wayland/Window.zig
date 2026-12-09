@@ -4711,6 +4711,32 @@ test "#548: a drop still read goes to the window it landed on, not one a later d
     f.join();
 }
 
+test "#548: our drag cut short on another window isn't finished, so the source doesn't take it as moved" {
+    var f: Fake = undefined;
+    var w: Window = undefined;
+    const o = try twoDragWindows(&f, &w);
+    try testing.expect(try o.startDrag(&.{.{ .mime = "text/plain", .data = "words" }}, .{ .move = true }, null));
+    f.hold_receive = true;
+    const offer: u32 = 0xff00_0016;
+    try enterOffer(&f, offer, "text/plain;charset=utf-8", 70, w.surface);
+    try settle(&w);
+    try w.acceptDrag("text/plain");
+    try f.server.request(f.data_device_id, 4, .{}); // drop: read starts
+    for (0..100) |_| if (f.held_fd < 0) try settle(&w);
+    try testing.expect(f.held_fd >= 0);
+    _ = data_device.Clipboard.writeNoSignal(f.held_fd, "wo"); // and then nothing
+    defer _ = linux.close(f.held_fd);
+    try settle(&w);
+    w.clipboard.drop.deadline = 0; // given up on
+    try waitFor(&w, .drop);
+    try settle(&w);
+    try testing.expectEqual(null, f.find(0, offer, 3)); // no finish
+    try testing.expect(f.find(0, offer, 2) != null); // destroyed
+    w.close();
+    o.close();
+    f.join();
+}
+
 fn waitFor(w: *Window, comptime tag: std.meta.Tag(Event)) !void {
     for (0..500) |_| {
         while (w.nextEvent()) |e| if (e == tag) return;
