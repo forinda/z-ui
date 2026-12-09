@@ -195,9 +195,10 @@ pub const timeField = date_picker_mod.timeField;
 pub const dateFieldContent = date_picker_mod.dateFieldContent;
 pub const timeFieldContent = date_picker_mod.timeFieldContent;
 pub const DateOptions = date_picker_mod.Options;
+/// A date field's hint, for its `beginField`: "For example, 27 March 2027, tomorrow or next Friday".
+pub const date_field_hint = date_picker_mod.date_field_hint;
 pub const DateResult = date_picker_mod.Result;
 pub const TimeOptions = date_picker_mod.TimeOptions;
-pub const parseDate = date_picker_mod.parseDate;
 pub const timeLabel = time_label_mod.timeLabel;
 pub const timeLabelContent = time_label_mod.content;
 pub const TimeLabelOptions = time_label_mod.Options;

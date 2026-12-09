@@ -313,7 +313,7 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // calendar in a popup dialog) and a time field, each as wide as its
     // text.
     const L = zui.layout;
-    const due_c = try w.fieldContent(f, "Due", try w.dateFieldContent(f, .{}), .{});
+    const due_c = try w.fieldContent(f, "Due", try w.dateFieldContent(f, .{}), .{ .hint = w.date_field_hint });
     const at_c = try w.fieldContent(f, "Time", try w.timeFieldContent(f, .{}), .{});
     var dl: L.Layout = .init(f.arena);
     const row = try dl.node(.none, .{ .width = .grow, .gap = @round(f.theme.spacing.md * f.scale) });
@@ -323,8 +323,10 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // Today fixed, so the screenshots and benchmarks stay the same; an
     // app passes its own (zui keeps no clock).
     const today: zui.time.PlainDate = .{ .year = 2026, .month = 12, .day = 9 };
-    const df = try w.beginField(f, @src(), dl.rect(due), "Due", .{});
-    _ = try w.dateField(f, @src(), df.control, &app.due, .{ .label = "Due", .today = today, .min = today, .max = .{ .year = 2027, .month = 12, .day = 31 } });
+    // Typed dates ("tomorrow", "next fri") are read back on the field's
+    // message line, in words.
+    var df = try w.beginField(f, @src(), dl.rect(due), "Due", .{ .hint = w.date_field_hint });
+    _ = try w.dateField(f, @src(), df.control, &app.due, .{ .label = "Due", .today = today, .min = today, .max = .{ .year = 2027, .month = 12, .day = 31 }, .field = &df });
     try w.endField(f, df);
     const tf = try w.beginField(f, @src(), dl.rect(at), "Time", .{});
     _ = try w.timeField(f, @src(), tf.control, &app.at, .{ .label = "Time" });
