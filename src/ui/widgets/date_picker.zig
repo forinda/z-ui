@@ -944,7 +944,11 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     var other: ?PlainDate = null;
     if (!st.editing) {
         st.said = value.*;
-        if (st.other != null and eql(value.*, st.taken)) other = st.other;
+        // Kept from the text taken: offered while this frame's limits
+        // take it, as they may have moved.
+        if (st.other) |o| if (eql(value.*, st.taken) and refusalOf(o, opts) == .none) {
+            other = o;
+        };
     } else if (!invalid and st.len > 0) {
         if (readText(st, opts, today)) |rd| {
             if (refusalOf(rd.date, opts) == .none) {
@@ -1009,9 +1013,13 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         st.last = o;
         st.said = o;
         setText(st, o);
-        tn.value = try f.arena.dupe(u8, st.buf[0..st.len]);
-        tn.description = try words(f.arena, o);
-        fld.opts.hint = tn.description;
+        // By index: the offer's node may have moved the list.
+        const said = try words(f.arena, o);
+        const text_node = &f.semantics.nodes.items[tnode];
+        text_node.value = try f.arena.dupe(u8, st.buf[0..st.len]);
+        text_node.description = said;
+        f.semantics.nodes.items[bnode].description = said;
+        fld.opts.hint = said;
         f.focus(tid);
     }
     return .{ .changed = !eql(before, value.*), .id = id };
@@ -2000,6 +2008,44 @@ test "#588: a numeric date that reads two ways offers the other, taken by a clic
     got = try inField(&t, &v, us);
     try testing.expectEqual(@as(?PlainDate, ymd(2027, 1, 2)), v);
     try testing.expect(!offered(&got[0]));
+}
+
+test "review of #589: the other reading taken: the calendar button and the text say it in that frame" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9) };
+    var v: ?PlainDate = null;
+    _ = try inField(&t, &v, opts);
+    try typeInto(&t, &v, opts, "1/2/2027");
+    t_ui.key(&t.ui, .enter);
+    var got = try inField(&t, &v, opts);
+    const link = nodeOf(&got[0], .button, "Did you mean 2 Jan 2027?").?.bounds;
+    t_ui.click(&t.ui, link.x + link.w / 2, link.y + link.h / 2);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 1, 2)), v);
+    try testing.expectEqualStrings("Saturday 2 January 2027", nodeOf(&got[0], .button, button_label).?.description);
+    try testing.expectEqualStrings("Saturday 2 January 2027", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("2027-01-02", nodeOf(&got[0], .text_input, "Due").?.value);
+}
+
+test "review of #589: the other reading kept is offered only while the limits take it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9) };
+    var v: ?PlainDate = null;
+    _ = try inField(&t, &v, opts);
+    try typeInto(&t, &v, opts, "1/2/2027");
+    t_ui.key(&t.ui, .enter);
+    var got = try inField(&t, &v, opts);
+    try testing.expect(offered(&got[0]));
+    var later = opts;
+    later.min = ymd(2027, 1, 15);
+    got = try inField(&t, &v, later);
+    try testing.expect(!offered(&got[0]));
+    got = try inField(&t, &v, opts);
+    try testing.expect(offered(&got[0]));
 }
 
 fn offered(f: *const Ui.Frame) bool {
