@@ -19,13 +19,9 @@
 //!
 //! The text changes only where `time.relative` says it does, so a
 //! screen reader hears a name change (an AT-SPI event) only then, and
-//! a frame is asked for (`redraw_in`) only at the earliest change of
-//! all the labels a frame builds: a list of 10,000 asks one.
-//!
-//! ponytail: the frame clock (`redraw_in`) stops in a suspend and
-//! ignores the wall clock being set, so a label waits at most a minute
-//! (as the calendar does for midnight); #594's `Frame.redrawAt(Instant)`
-//! on a CLOCK_REALTIME timer ends that.
+//! a frame is asked for (`Frame.redrawAt`, on the wall clock: through a
+//! suspend, and again when the clock is set) only at the earliest
+//! change of all the labels a frame builds: a list of 10,000 asks one.
 //!
 //! Spec: https://atlassian.design/foundations/content/date-time,
 //! https://primer.style/product/components/relative-time/guidelines
@@ -65,10 +61,6 @@ pub const Options = struct {
     @"align": label.Align = .start,
 };
 
-/// The longest a label waits for a frame: the frame clock doesn't
-/// follow the wall clock through a suspend or a clock set.
-const max_wait_ms = 60 * 1000;
-
 /// Draws when `at` was, relative to the frame's wall clock, into
 /// `rect`: a `label` node named by the text and described by the
 /// absolute date and time, shown as a tooltip too; asks a frame for
@@ -87,13 +79,9 @@ pub fn timeLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     // Its own key: labels built by one call in a loop each have one.
     try tooltip.tooltip(f, @src(), rect, absolute, .{ .key = @backingInt(id) });
     // Out of view nothing is asked: scrolled back, it is built again.
-    if (r.next != null and shown) {
-        const next = r.next.?;
-        // The earliest change of all a frame's labels; at most a minute.
-        const left = @divFloor(next.ns - f.now().ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
-        const ms: u32 = @intCast(std.math.clamp(left, 1, max_wait_ms));
-        f.redraw_in = @min(f.redraw_in orelse ms, ms);
-    }
+    // The earliest change of all a frame's labels wins; one not after
+    // now would ask frames over and over.
+    if (r.next) |next| if (shown and next.ns > f.now().ns) f.redrawAt(next);
 }
 
 /// A time label's size for layout: `labelContent` of its text now.
@@ -155,16 +143,19 @@ test "#586: the relative text is the label's name, the absolute date and time it
     const n = node(&f).?;
     try testing.expectEqualStrings("5 minutes ago", n.label);
     try testing.expectEqualStrings("Wednesday 9 December 2026 at 11:55", n.description);
-    // It turns to 6 at 5.5 minutes: 30 s on.
-    try testing.expectEqual(@as(?u32, 30 * 1000), f.redraw_in);
+    // It turns to 6 at 5.5 minutes: 30 s on, on the wall clock.
+    try testing.expectEqual(@as(?time.Instant, .{ .ns = noon.ns + 30 * std.time.ns_per_s }), f.redraw_at);
+    try testing.expectEqual(null, f.redraw_in);
 
     f = try t.frame(400, 300, 1);
     try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 20 * h_ns }, .{ .kind = .calendar, .clock = .h12 });
     try f.end();
     try testing.expectEqualStrings("Yesterday at 4:00 PM", node(&f).?.label);
     try testing.expectEqualStrings("Tuesday 8 December 2026 at 4:00 PM", node(&f).?.description);
-    // Midnight is 12 hours on: a minute at most.
-    try testing.expectEqual(@as(?u32, 60 * 1000), f.redraw_in);
+    // Midnight is 12 hours on: a frame then, whatever the machine does
+    // in between.
+    try testing.expectEqual(@as(?time.Instant, .{ .ns = noon.ns + 12 * h_ns }), f.redraw_at);
+    try testing.expectEqual(null, f.redraw_in);
 }
 
 test "#586: a label whose text never changes asks no frame" {
@@ -176,7 +167,7 @@ test "#586: a label whose text never changes asks no frame" {
     try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 800 * 24 * h_ns }, .{ .kind = .calendar });
     try f.end();
     try testing.expectEqualStrings("30 Sep 2024", node(&f).?.label);
-    try testing.expectEqual(null, f.redraw_in);
+    try testing.expectEqual(null, f.redraw_at);
 }
 
 test "#586: a list of 1,000 labels asks one frame, at the earliest change of them all" {
@@ -193,7 +184,7 @@ test "#586: a list of 1,000 labels asks one frame, at the earliest change of the
         try timeLabel(&f, @src(), .{ .x = 0, .y = @floatFromInt(i * 20), .w = 200, .h = 20 }, .{ .ns = noon.ns - ago_ns }, .{ .key = i });
     }
     try f.end();
-    try testing.expectEqual(@as(?u32, 18 * 1000), f.redraw_in);
+    try testing.expectEqual(@as(?time.Instant, .{ .ns = noon.ns + 18 * std.time.ns_per_s }), f.redraw_at);
     var labels: usize = 0;
     for (f.semantics.nodes.items) |n| labels += @intFromBool(n.role == .label);
     try testing.expectEqual(1000, labels);
@@ -300,5 +291,5 @@ test "#586: a label scrolled or clipped out of view asks no frame" {
     try f.add(.pop_clip);
     try timeLabel(&f, @src(), .{ .x = 10, .y = 400, .w = 100, .h = 20 }, .{ .ns = noon.ns - 5 * min_ns }, .{});
     try f.end();
-    try testing.expectEqual(null, f.redraw_in);
+    try testing.expectEqual(null, f.redraw_at);
 }
