@@ -158,6 +158,8 @@ store: Store,
 input: routing.Input,
 /// What changed since the frames in the window's two buffers.
 damage: Damage.Tracker = .{},
+/// The same for each popup on a surface of its own, by key.
+popup_damage: PopupDamage = .empty,
 /// The glyph settings (`glyphs.contrast`, `glyphs.hint_max_px`) the
 /// buffers were drawn with: when they change, the same glyph commands
 /// draw differently, so `run` repaints everything.
@@ -443,6 +445,7 @@ const PerWindow = struct {
     text_area: ?Event.Area = null,
     close_asked: bool = false,
     value_request: ?ValueRequest = null,
+    popup_damage: PopupDamage = .empty,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
@@ -455,8 +458,17 @@ const PerWindow = struct {
         p.drags.deinit();
         p.damage.deinit(gpa);
         p.title.deinit(gpa);
+        deinitPopupDamage(&p.popup_damage, gpa);
     }
 };
+
+/// Damage per popup on a surface of its own (`showPopups`), by key.
+const PopupDamage = std.AutoArrayHashMapUnmanaged(u64, Damage.Tracker);
+
+fn deinitPopupDamage(d: *PopupDamage, gpa: std.mem.Allocator) void {
+    for (d.values()) |*t| t.deinit(gpa);
+    d.deinit(gpa);
+}
 
 /// Puts `p`'s state in `ui` and `ui`'s in `p`: a window's frames are
 /// built with its own state in `ui`'s fields.
@@ -478,6 +490,9 @@ const Loop = struct {
     window_frame: WindowFrame = .{},
     /// When a frame asked to be built next (`Frame.redraw_in`).
     deadline: ?i64 = null,
+    /// The window's `popup_changes` last heard: a popup placed or closed
+    /// by the system needs a frame.
+    popup_changes: u32 = 0,
     /// The last frame took input (or an answer): the app's state may
     /// have changed, so its other windows are built again too.
     acted: bool = false,
@@ -530,6 +545,24 @@ pub const Frame = struct {
     popups: std.ArrayList(*anyopaque) = .empty,
     /// Dialogs being built (widgets/dialog.zig), innermost last.
     dialogs: std.ArrayList(*anyopaque) = .empty,
+    /// Whether popups go on surfaces of their own (`pushPopup`), placed
+    /// by the system and free to pass the window's edge: set by `run`
+    /// from the window (Wayland's, when the compositor can). False on
+    /// the headless window and in frames built by hand: popups are
+    /// layers in the window.
+    popup_native: bool = false,
+    /// Where the window put the popups (`popupPlace`), as of this frame.
+    // ponytail: until the system has placed a popup (a round trip), it
+    // is built where it would go in the window, its input regions there
+    // too though nothing shows yet; leave them out if a click ever lands
+    // in that moment.
+    popup_places: []const platform_frame.Place = &.{},
+    /// The popups this frame asked the window for (`pushPopup`), in the
+    /// order built: one opening from another after it.
+    popup_asks: std.ArrayList(platform_frame.Popup) = .empty,
+    /// What `end` kept out of `list`: each popup's layer, drawn on its
+    /// own surface.
+    native_layers: std.ArrayList(NativeLayer) = .empty,
     /// An Escape pressed this frame closed something already (a popup,
     /// a dialog): the topmost takes it, the rest leave it.
     escape_taken: bool = false,
@@ -1103,6 +1136,43 @@ pub const Frame = struct {
         }
     }
 
+    /// Starts a popup's layer at `z`, as `pushLayer` (end it with
+    /// `popLayer`). Where the window shows popups on surfaces of their
+    /// own (`popup_native`), this one goes on one: `ask` (its anchor,
+    /// size and side, in the frame's pixels) is asked of the window, as
+    /// opening from the popup being built if there is one (`parent`),
+    /// and `end` keeps the layer's commands apart (`native_layers`) and
+    /// its input regions in the window's: input on the popup comes in
+    /// the window's pixels. Where the window put it is `popupPlace`, from
+    /// the next frame on. True when it went on a surface of its own.
+    pub fn pushPopup(f: *Frame, z: Layer, ask: platform_frame.Popup) error{OutOfMemory}!bool {
+        try f.pushLayer(z);
+        if (!f.popup_native or ask.key == 0) return false;
+        var a = ask;
+        a.parent = 0;
+        const open = f.open_layers.items;
+        var i = open.len - 1; // the one just pushed is its own
+        while (i > 0) {
+            i -= 1;
+            const key = f.layers.items[open[i].index].popup;
+            if (key != 0) {
+                a.parent = key;
+                break;
+            }
+        }
+        try f.popup_asks.append(f.arena, a);
+        f.layers.items[open[open.len - 1].index].popup = a.key;
+        return true;
+    }
+
+    /// Where the window put popup `key` (`pushPopup`) as of this frame:
+    /// its box in the frame's pixels (null until placed), or `done` once
+    /// the system closed it (a press outside the app); null for none.
+    pub fn popupPlace(f: *const Frame, key: u64) ?platform_frame.Place {
+        for (f.popup_places) |p| if (p.key == key) return p;
+        return null;
+    }
+
     /// Finishes building: puts the layers over the base, in `list` and in
     /// input routing. `Ui.run` calls it after `build`; call it before
     /// rendering a frame built by hand that has layers.
@@ -1120,7 +1190,11 @@ pub const Frame = struct {
             };
         };
         for (std.enums.values(Layer)) |z| for (f.layers.items) |layer| if (layer.z == z) {
-            try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
+            // A popup on a surface of its own is drawn there; its input
+            // is the window's all the same.
+            if (layer.popup != 0) {
+                try f.native_layers.append(f.arena, .{ .key = layer.popup, .list = layer.list });
+            } else try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
             if (f.input) |in| try in.next.appendSlice(in.gpa, layer.regions);
         };
         f.layers.clearRetainingCapacity();
@@ -1430,6 +1504,11 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.clipboard = .of(window);
     f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
+    // Popups on surfaces of their own, where the window has them.
+    if (@hasDecl(@TypeOf(window.*), "syncPopups")) if (window.canPopup()) {
+        f.popup_native = true;
+        f.popup_places = try window.popupPlaces(f.arena);
+    };
     const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
     f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
@@ -1653,6 +1732,7 @@ pub fn deinit(ui: *Ui) void {
     ui.input.deinit();
     ui.drags.deinit();
     ui.damage.deinit(ui.gpa);
+    deinitPopupDamage(&ui.popup_damage, ui.gpa);
     ui.title.deinit(ui.gpa);
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
     ui.render_threads.deinit(ui.gpa);
@@ -1902,6 +1982,57 @@ fn setUp(ui: *const Ui, w: anytype, limits: platform_frame.Limits) !void {
     if (@hasDecl(W, "setLimits") and !std.meta.eql(limits, platform_frame.Limits{})) try w.setLimits(limits);
 }
 
+/// Gives the window the popups `f` asked for on surfaces of their own
+/// (`Frame.pushPopup`) and draws each placed one's layer on its surface:
+/// moved from the window's pixels to the surface's, only what changed
+/// (a tracker per popup), cleared to transparent first (its margin is
+/// see-through but for a shadow). Popups opening from one just shown
+/// are made after it shows.
+fn showPopups(ui: *Ui, window: anytype, f: *const Frame) !void {
+    const W = @TypeOf(window.*);
+    try window.syncPopups(f.popup_asks.items);
+    // Trackers of popups gone.
+    var i: usize = 0;
+    while (i < ui.popup_damage.count()) {
+        const key = ui.popup_damage.keys()[i];
+        const kept = for (f.native_layers.items) |l| {
+            if (l.key == key) break true;
+        } else false;
+        if (kept) {
+            i += 1;
+            continue;
+        }
+        ui.popup_damage.values()[i].deinit(ui.gpa);
+        ui.popup_damage.swapRemoveAt(i);
+    }
+    for (f.native_layers.items) |l| {
+        const pf = (try window.popupFrame(l.key)) orelse continue;
+        const px = pf.frame;
+        const cmds = try f.arena.alloc(DrawList.Command, l.list.commands.items.len);
+        const dx: f32 = @floatFromInt(-pf.x);
+        const dy: f32 = @floatFromInt(-pf.y);
+        for (cmds, l.list.commands.items) |*c, src| c.* = DrawList.translated(src, dx, dy);
+        const gop = try ui.popup_damage.getOrPut(ui.gpa, l.key);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const area = try gop.value_ptr.next(ui.gpa, cmds, px.buffer, px.width, px.height, .{
+            .force = pf.fresh,
+            .fonts = ui.glyphs.fonts.items,
+        }) orelse continue;
+        var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
+        var shown: [Damage.Region.max_areas]W.Area = undefined;
+        for (area.slice(), 0..) |a, k| {
+            var v = b.view(a.x0, a.y0, a.x1, a.y1);
+            v.clear(.hexa(0));
+            if (ui.rasterizer == null) ui.rasterizer = try Rasterizer.init(ui.gpa, 1, 1);
+            try software.renderThreaded(ui.gpa, cmds, &b, a, &ui.rasterizer.?, &ui.glyphs, &ui.images, &ui.render_threads);
+            shown[k] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
+        }
+        try window.presentPopup(l.key, px, shown[0..area.len]);
+    }
+    // Submenus whose menu just showed.
+    try window.syncPopups(f.popup_asks.items);
+}
+
 /// Every window needs a new frame (a wake, a theme change).
 fn markAll(ui: *Ui, main: *Loop) void {
     main.dirty = true;
@@ -1940,6 +2071,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         loop.focused = !loop.focused;
         loop.dirty = true;
         if (loop.focused) loop.resend_text_area = true;
+    }
+    // So does a popup the system placed or closed.
+    if (@hasField(W, "popup_changes") and window.popup_changes != loop.popup_changes) {
+        loop.popup_changes = window.popup_changes;
+        loop.dirty = true;
     }
     // So does maximizing, tiling or who decorates the window.
     if (!std.meta.eql(windowFrameOf(window), loop.window_frame)) {
@@ -2028,6 +2164,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             for (region.slice(), 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
             try window.present(px, shown[0..region.len]);
         } else if (f.redraw) try window.requestFrame();
+        if (@hasDecl(W, "syncPopups")) try ui.showPopups(window, &f);
         // Screen readers hear what this frame changed.
         // ponytail: the main window's tree only; another window's
         // goes to screen readers once the bridge exports a frame per
@@ -2102,9 +2239,15 @@ pub const Layer = enum(u8) {
     tooltip = 3,
 };
 
+/// A popup's layer drawn on a surface of its own (`Frame.pushPopup`):
+/// its commands, in the window's pixels.
+pub const NativeLayer = struct { key: u64, list: DrawList };
+
 /// A layer's commands and input regions, kept until `Frame.end`.
 const Layered = struct {
     z: Layer,
+    /// The popup it goes on (`Frame.pushPopup`); 0 for the window.
+    popup: u64 = 0,
     list: DrawList = .{},
     regions: []const routing.Region = &.{},
 };
@@ -2223,6 +2366,12 @@ const Shot = struct {
 
     fn draw(s: Shot, b: *Bitmap) anyerror!void {
         try s.ui.render(s.f, b);
+        // Popups on surfaces of their own, over the window where they
+        // are (a screenshot holds the window alone: cut at its edge).
+        const area: Damage.Area = .{ .x0 = 0, .y0 = 0, .x1 = b.width, .y1 = b.height };
+        for (s.f.native_layers.items) |l| {
+            try software.renderThreaded(s.ui.gpa, l.list.commands.items, b, area, &s.ui.rasterizer.?, &s.ui.glyphs, &s.ui.images, &s.ui.render_threads);
+        }
     }
 };
 
@@ -2776,6 +2925,57 @@ test "layers draw over the base, whenever they're built: by z, then in the order
     }
     // Layers start unclipped: the base's clip ends before them.
     try testing.expectEqualStrings("1()2345", order[0..n]);
+}
+
+test "#392: a popup's layer on a surface of its own: out of the window's list, its input still the window's; a popup in it opens from it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    for (0..2) |frame| {
+        if (frame == 1) {
+            ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 15, .y = 15 } });
+            ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 15, .y = 15 } });
+        }
+        var f = try ui.begin(100, 100, 1);
+        f.popup_native = true;
+        f.popup_places = &.{.{ .key = 7, .box = rect }};
+        try colorRect(&f, 1);
+        const ask: platform_frame.Popup = .{ .key = 7, .anchor = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .width = 20, .height = 20, .grab = true };
+        try testing.expect(try f.pushPopup(.popup, ask));
+        try colorRect(&f, 2);
+        const top = try f.interact(widgetId(&f, 1), rect, .{ .click = true });
+        var sub = ask;
+        sub.key = 8;
+        try testing.expect(try f.pushPopup(.popup, sub));
+        try colorRect(&f, 3);
+        try f.popLayer();
+        try f.popLayer();
+        try f.pushLayer(.tooltip); // a layer of the window's own
+        try colorRect(&f, 4);
+        try f.popLayer();
+        const base = try f.interact(widgetId(&f, 2), rect, .{ .click = true });
+        try f.end();
+        try testing.expectEqual(2, f.list.commands.items.len); // the base and the tooltip
+        try testing.expectEqual(2, f.native_layers.items.len);
+        try testing.expectEqual(7, f.native_layers.items[0].key);
+        try testing.expectEqual(2, f.native_layers.items[0].list.commands.items[0].rect.color.r);
+        try testing.expectEqual(8, f.native_layers.items[1].key);
+        try testing.expectEqual(2, f.popup_asks.items.len);
+        try testing.expectEqual(0, f.popup_asks.items[0].parent);
+        try testing.expectEqual(7, f.popup_asks.items[1].parent); // opened from the menu
+        try testing.expectEqual(rect, f.popupPlace(7).?.box.?);
+        try testing.expectEqual(null, f.popupPlace(8));
+        if (frame == 1) try testing.expect(top.clicked and !base.clicked);
+    }
+    // Without them (the headless window, frames built by hand), a popup is
+    // a layer like any.
+    var f = try ui.begin(100, 100, 1);
+    try testing.expect(!try f.pushPopup(.popup, .{ .key = 7, .anchor = rect, .width = 1, .height = 1 }));
+    try colorRect(&f, 2);
+    try f.popLayer();
+    try f.end();
+    try testing.expectEqual(1, f.list.commands.items.len);
+    try testing.expectEqual(0, f.popup_asks.items.len);
 }
 
 test "a layer's regions take input before the base's beneath them" {
