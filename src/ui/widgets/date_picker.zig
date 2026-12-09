@@ -352,11 +352,15 @@ fn head(st: *const State, k: usize, opts: Options) struct { target: PlainDate, y
 fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options, in_popup: bool, grab: bool) !Body {
     var opts = app_opts;
     if (opts.today == null) {
-        // The wall clock's: a frame at the next midnight moves the ring.
+        // The wall clock's: a frame at the next midnight moves the ring,
+        // none at the end of the range (no next midnight).
         opts.today = f.today();
-        const left = @divFloor(f.nextLocalMidnight().ns - f.now().ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
-        const ms: u32 = @intCast(std.math.clamp(left, 1, std.math.maxInt(u32)));
-        f.redraw_in = @min(f.redraw_in orelse ms, ms);
+        const next = f.nextLocalMidnight();
+        if (next.ns > f.now().ns and next.ns < time.Instant.max.ns) {
+            const left = @divFloor(next.ns - f.now().ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+            const ms: u32 = @intCast(std.math.clamp(left, 1, std.math.maxInt(u32)));
+            f.redraw_in = @min(f.redraw_in orelse ms, ms);
+        }
     }
     const st = try f.state(State, pid);
     const gid = gridId(pid);
@@ -2378,6 +2382,17 @@ test "#572: today by default is the frame's; across midnight in Paris the ring m
     // The app's own today: its own, no frame asked.
     got = try cal(&t, &v, .{ .today = ymd(2026, 12, 15) });
     try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Tuesday 15 December 2026").?.description);
+    try testing.expectEqual(null, got[0].redraw_in);
+    try got[0].end();
+}
+
+test "#572: at the end of the range there is no next midnight: no frame asked" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = time.Instant.max;
+    var v: ?PlainDate = null;
+    var got = try cal(&t, &v, .{});
     try testing.expectEqual(null, got[0].redraw_in);
     try got[0].end();
 }
