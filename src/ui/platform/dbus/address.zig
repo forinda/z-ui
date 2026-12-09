@@ -121,6 +121,18 @@ pub fn connectSession(env_address: ?[]const u8, runtime_dir: ?[]const u8, timeou
     return connect(try session(&buf, null, runtime_dir), timeout_ms);
 }
 
+/// The system bus's address when `DBUS_SYSTEM_BUS_ADDRESS` is unset or
+/// empty (the spec's well-known one; `/var/run` is `/run` on systemd).
+pub const system_default = "unix:path=/var/run/dbus/system_bus_socket";
+
+/// Where the system bus is: `env_address` (the value of
+/// `DBUS_SYSTEM_BUS_ADDRESS`) when set and not empty, else
+/// `system_default`.
+pub fn system(env_address: ?[]const u8) []const u8 {
+    const a = env_address orelse return system_default;
+    return if (a.len > 0) a else system_default;
+}
+
 /// Checks every entry's syntax (`Malformed`), unescaping nothing.
 fn checkSyntax(address: []const u8) Error!void {
     var entries = std.mem.splitScalar(u8, address, ';');
@@ -474,4 +486,10 @@ test "review of #475: connecting tries each entry until one answers" {
     const peer2: linux.fd_t = @intCast(linux.accept4(listener, null, null, linux.SOCK.CLOEXEC));
     _ = linux.close(peer2);
     try testing.expectError(error.NoSessionBus, connectSession(null, null, 1000));
+}
+
+test "the system bus: DBUS_SYSTEM_BUS_ADDRESS, else the well-known socket" {
+    try std.testing.expectEqualStrings(system_default, system(null));
+    try std.testing.expectEqualStrings(system_default, system(""));
+    try std.testing.expectEqualStrings("unix:path=/x", system("unix:path=/x"));
 }

@@ -22,6 +22,7 @@ const Id = @import("../core/id.zig").Id;
 const DrawList = @import("../render/DrawList.zig");
 const Rect = DrawList.Rect;
 const path = @import("../render/path.zig");
+const common = @import("common.zig");
 
 /// How a progress bar, ring or spinner is built.
 pub const ProgressOptions = struct {
@@ -45,7 +46,7 @@ pub fn progress(f: *Ui.Frame, rect: Rect, fraction: ?f32, opts: ProgressOptions)
     const radius: DrawList.Radii = .all(@min(rect.h / 2, f.theme.radii.md * f.scale));
     const t = fraction orelse {
         try f.describe(.{ .role = .progressbar, .label = opts.label, .bounds = rect });
-        const shown = onScreen(f, rect);
+        const shown = common.onScreen(f, rect);
         f.setBusy(opts.busy);
         var at_t: f32 = 0.5;
         if (!f.reduceMotion()) {
@@ -92,7 +93,7 @@ pub fn progressRing(f: *Ui.Frame, rect: Rect, fraction: f32, opts: ProgressOptio
 /// value, as GTK's, and `opts.busy` is marked busy too.
 pub fn spinner(f: *Ui.Frame, rect: Rect, opts: ProgressOptions) error{OutOfMemory}!void {
     try f.describe(.{ .role = .progressbar, .label = opts.label, .bounds = rect, .busy = true });
-    const shown = onScreen(f, rect);
+    const shown = common.onScreen(f, rect);
     f.setBusy(opts.busy);
     const r = @min(@floor(@min(rect.w, rect.h) / 2), 32 * f.scale);
     if (!(r > 0)) return;
@@ -176,28 +177,6 @@ const hourglass = [_]path.Segment{
 fn describeValue(f: *Ui.Frame, rect: Rect, v: f32, opts: ProgressOptions) error{OutOfMemory}!void {
     const percent: u8 = @intFromFloat(@round(v * 100));
     try f.describe(.{ .role = .progressbar, .label = opts.label, .value = try std.fmt.allocPrint(f.arena, "{d}%", .{percent}), .bounds = rect, .range = .{ .min = 0, .max = 100, .value = 100 * v } });
-}
-
-/// Whether `rect`, just described, shows: in the window, not clipped
-/// away (in the part of the clip inside the window). Off it, nothing
-/// moving asks for frames.
-fn onScreen(f: *const Ui.Frame, rect: Rect) bool {
-    const n = f.semantics.nodes.items[f.semantics.nodes.items.len - 1];
-    if (n.state.clipped or !(rect.w > 0 and rect.h > 0)) return false;
-    var x0: f32 = 0;
-    var y0: f32 = 0;
-    var x1 = f.width;
-    var y1 = f.height;
-    // The clip drawing is cut to now, as `Frame.clip` finds it.
-    const from = if (f.open_layers.items.len > 0) f.open_layers.items[f.open_layers.items.len - 1].clips_from else 0;
-    if (f.clips.items.len > from) {
-        const c = f.clips.items[f.clips.items.len - 1];
-        x0 = @max(x0, c.x);
-        y0 = @max(y0, c.y);
-        x1 = @min(x1, c.x + c.w);
-        y1 = @min(y1, c.y + c.h);
-    }
-    return @max(x0, rect.x) < @min(x1, rect.x + rect.w) and @max(y0, rect.y) < @min(y1, rect.y + rect.h);
 }
 
 fn center(rect: Rect) DrawList.Point {
