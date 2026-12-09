@@ -45,6 +45,8 @@ pub const App = struct {
     ink: zui.Color = .hex(0x3584e4),
     due: ?zui.time.PlainDate = .{ .year = 2026, .month = 12, .day = 18 },
     at: zui.time.PlainTime = .{ .hour = 9, .minute = 30 },
+    /// When the window first drew: the Settings tab's "Opened" time label.
+    opened: ?zui.time.Instant = null,
     /// The Preview tab's Working button: a spinner and an indeterminate
     /// bar while it's on.
     working: bool = false,
@@ -331,6 +333,19 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     const tf = try w.beginField(f, @src(), dl.rect(at), "Time", .{});
     _ = try w.timeField(f, @src(), tf.control, &app.at, .{ .label = "Time" });
     try w.endField(f, tf);
+    // When the window opened, as a time label: "now", then "1 minute
+    // ago" and on, its text changing only when it must; focused (Tab)
+    // or hovered it shows the date and time in full.
+    const opened = app.opened orelse f.now();
+    app.opened = opened;
+    var ol: L.Layout = .init(f.arena);
+    const orow = try ol.node(.none, .{ .gap = @round(f.theme.spacing.sm * f.scale) });
+    const oname = try ol.node(orow, .{ .content = try w.labelContent(f, "Opened", .{}) });
+    const owhen = try ol.node(orow, .{ .content = try w.timeLabelContent(f, opened, .{}) });
+    const top = @max(dl.rect(due).y + dl.rect(due).h, dl.rect(at).y + dl.rect(at).h) + gap;
+    ol.solve(.{ .x = body.x, .y = top, .w = body.w, .h = @max(0, body.y + body.h - top) });
+    try w.label(f, ol.rect(oname), "Opened", .{});
+    try w.timeLabel(f, @src(), ol.rect(owhen), opened, .{ .focusable = true });
     return if (app.advanced) "Advanced shown" else "Advanced hidden";
 }
 
