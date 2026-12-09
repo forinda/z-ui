@@ -39,6 +39,7 @@ const layout = @import("../core/layout.zig");
 const time = @import("../time/time.zig");
 const label = @import("label.zig");
 const tooltip = @import("tooltip.zig");
+const common = @import("common.zig");
 
 /// Which text: `ago` ("5 minutes ago", `time.relative.ago`) or
 /// `calendar` ("Yesterday at 14:05", `time.relative.calendar`).
@@ -47,10 +48,16 @@ pub const Kind = enum { ago, calendar };
 /// How a time label reads and is drawn.
 pub const Options = struct {
     kind: Kind = .ago,
+    /// A Tab stop: focused by the keyboard it shows the absolute time
+    /// as a tooltip, and a screen reader reads it with the label.
+    focusable: bool = false,
     /// Tells apart labels built by the same call (in a loop).
     key: u64 = 0,
-    /// Width, grain, clock and names (`time.relative.Options`).
-    relative: time.relative.Options = .{},
+    /// `calendar`: `day` names the day alone ("Yesterday").
+    grain: time.Grain = .minute,
+    /// The app's clock; null: `names`'.
+    clock: ?time.Clock = null,
+    names: *const time.Names = &time.english,
     /// Text size in logical pixels; null for the theme's body size.
     size: ?f32 = null,
     /// Null for the theme's text color.
@@ -69,13 +76,19 @@ const max_wait_ms = 60 * 1000;
 pub fn timeLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, at: time.Instant, opts: Options) (error{OutOfMemory} || Store.Error || time.FormatError)!void {
     const id = f.id(src, opts.key);
     const r = try relativeText(f, at, opts);
+    // A focus-only region: hover stays with the row beneath unless the
+    // label is a Tab stop.
+    if (opts.focusable) _ = try f.interact(id, rect, .{ .focus = true });
     try f.describe(.{ .id = id, .role = .label, .label = r.text, .bounds = rect });
+    const shown = common.onScreen(f, rect);
     const absolute = try absoluteText(f, at, opts);
     try f.describeBy(id, absolute);
     try label.draw(f, rect, r.text, .{ .size = opts.size, .color = opts.color, .@"align" = opts.@"align" });
     // Its own key: labels built by one call in a loop each have one.
     try tooltip.tooltip(f, @src(), rect, absolute, .{ .key = @backingInt(id) });
-    if (r.next) |next| {
+    // Out of view nothing is asked: scrolled back, it is built again.
+    if (r.next != null and shown) {
+        const next = r.next.?;
         // The earliest change of all a frame's labels; at most a minute.
         const left = @divFloor(next.ns - f.now().ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
         const ms: u32 = @intCast(std.math.clamp(left, 1, max_wait_ms));
@@ -97,7 +110,8 @@ fn relativeText(f: *Ui.Frame, at: time.Instant, opts: Options) (error{OutOfMemor
         .ago => &time.relative.ago,
         .calendar => &time.relative.calendar,
     };
-    const r = write(&out.writer, at, f.now(), f.zone(), opts.relative) catch |e| return switch (e) {
+    // Long words only: "5 min." and "3 hr." are read badly by speech.
+    const r = write(&out.writer, at, f.now(), f.zone(), .{ .grain = opts.grain, .clock = opts.clock, .names = opts.names }) catch |e| return switch (e) {
         error.WriteFailed => error.OutOfMemory,
         else => |x| x,
     };
@@ -108,7 +122,7 @@ fn relativeText(f: *Ui.Frame, at: time.Instant, opts: Options) (error{OutOfMemor
 fn absoluteText(f: *Ui.Frame, at: time.Instant, opts: Options) (error{OutOfMemory} || time.FormatError)![]const u8 {
     var out: std.Io.Writer.Allocating = .init(f.arena);
     const here: time.ZonedDateTime = .{ .instant = at, .zone = f.zone() };
-    time.format(&out.writer, here, .{ .date = .full, .time = .short, .clock = opts.relative.clock, .names = opts.relative.names }) catch |e| return switch (e) {
+    time.format(&out.writer, here, .{ .date = .full, .time = .short, .clock = opts.clock, .names = opts.names }) catch |e| return switch (e) {
         error.WriteFailed => error.OutOfMemory,
         else => |x| x,
     };
@@ -145,7 +159,7 @@ test "#586: the relative text is the label's name, the absolute date and time it
     try testing.expectEqual(@as(?u32, 30 * 1000), f.redraw_in);
 
     f = try t.frame(400, 300, 1);
-    try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 20 * h_ns }, .{ .kind = .calendar, .relative = .{ .clock = .h12 } });
+    try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 20 * h_ns }, .{ .kind = .calendar, .clock = .h12 });
     try f.end();
     try testing.expectEqualStrings("Yesterday at 4:00 PM", node(&f).?.label);
     try testing.expectEqualStrings("Tuesday 8 December 2026 at 4:00 PM", node(&f).?.description);
@@ -170,7 +184,8 @@ test "#586: a list of 1,000 labels asks one frame, at the earliest change of the
     try t.init();
     defer t.deinit();
     t.ui.wall = noon;
-    var f = try t.frame(400, 300, 1);
+    // All of them in view.
+    var f = try t.frame(400, 20_000, 1);
     for (0..1000) |i| {
         // 3 minutes ago and every minute back, each turning 30 s on;
         // the 20th 12 s further back, turning 18 s on.
@@ -243,4 +258,47 @@ test "#586: content fits the text now, for layout" {
     const long = try content(&f, .{ .ns = noon.ns - 20 * h_ns }, .{ .kind = .calendar });
     try testing.expect(short.max_width > 0 and long.max_width > short.max_width);
     try f.end();
+}
+
+test "#586: a focusable label is a Tab stop: focused by the keyboard it shows the absolute time, which Escape hides" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    const B = struct {
+        fn build(tu: *t_ui.TestUi, ms: i64) !Ui.Frame {
+            tu.ui.clock_ms = ms;
+            var f = try tu.frame(400, 300, 1);
+            try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 5 * min_ns }, .{ .focusable = true });
+            try f.end();
+            return f;
+        }
+        fn tip(f: *const Ui.Frame) ?[]const u8 {
+            for (f.semantics.nodes.items) |n| if (n.role == .tooltip) return n.label;
+            return null;
+        }
+    };
+    _ = try B.build(&t, 0);
+    t_ui.key(&t.ui, .tab);
+    var f = try B.build(&t, 100);
+    try testing.expect(node(&f).?.state.focused);
+    f = try B.build(&t, 1000);
+    try testing.expectEqualStrings("Wednesday 9 December 2026 at 11:55", B.tip(&f).?);
+    t_ui.key(&t.ui, .escape);
+    f = try B.build(&t, 1100);
+    try testing.expectEqual(null, B.tip(&f));
+}
+
+test "#586: a label scrolled or clipped out of view asks no frame" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    var f = try t.frame(400, 300, 1);
+    try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 400, .h = 5 } });
+    try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 5 * min_ns }, .{});
+    try f.add(.pop_clip);
+    try timeLabel(&f, @src(), .{ .x = 10, .y = 400, .w = 100, .h = 20 }, .{ .ns = noon.ns - 5 * min_ns }, .{});
+    try f.end();
+    try testing.expectEqual(null, f.redraw_in);
 }
