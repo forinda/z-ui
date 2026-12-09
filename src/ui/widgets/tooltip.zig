@@ -104,7 +104,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     if (st.dismissed == null and (over or keyed)) for (f.events, 0..) |e, i| {
         if (e != .key or !e.key.pressed or e.key.key != .escape or e.key.repeat) continue;
         const m = e.key.mods;
-        if (m.ctrl or m.alt or m.super) continue;
+        if (m.ctrl or m.alt or m.super or m.shift) continue;
         // The key went to the widget (focused), or to none in the test
         // runner's frames with no targets.
         const to_widget = !(i < f.targets.len and f.targets[i] != widget);
@@ -174,19 +174,29 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
 /// shows: inside it and the clip, under no region that blocks what's
 /// beneath (a popup, a dialog's backdrop) laid over it last frame:
 /// every layer's over the base, and the base's after the count built
-/// before it this frame.
-// ponytail: "over it" is known by order only in the base layer, where a
-// rect's place among last frame's regions is the count built before it;
-// in a layer (a picture in a dialog) a popup over it isn't seen. A
-// widget id argument would end that too.
+/// before it this frame; in a layer, those after the region built last
+/// in it (a popup over a label in a dialog).
+// ponytail: in the base layer a rect's place among last frame's regions
+// is the count built before it; in a layer, just past the region built
+// last in it. A layer with none built before the rect (or that region
+// new this frame) can't place it: a popup over it isn't seen there.
 fn pointerOn(f: *const Ui.Frame, in: *const Input, rect: Rect, p: anytype) bool {
     const part = common.visible(f, rect) orelse return false;
     if (!(p.x >= part.x and p.x < part.x + part.w and p.y >= part.y and p.y < part.y + part.h)) return false;
-    if (f.open_layers.items.len > 0) return true;
     // Last frame's regions are in last frame's scale.
     const q = in.inRegions(p, f.scale).?;
     const regions = in.regions.items;
-    for (regions[@min(in.next.items.len, in.regions_base, regions.len)..]) |r| {
+    const from = if (f.open_layers.items.len == 0) @min(in.next.items.len, in.regions_base, regions.len) else from: {
+        // In a layer (a label in a dialog): just past the region built
+        // last in it, where it lay last frame.
+        const open = f.open_layers.items[f.open_layers.items.len - 1];
+        if (in.next.items.len == open.regions_from) return true;
+        const last = in.next.items[in.next.items.len - 1].id;
+        break :from for (regions, 0..) |r, i| {
+            if (r.id == last) break i + 1;
+        } else return true;
+    };
+    for (regions[from..]) |r| {
         if (r.sense.block and q.x >= r.rect.x and q.x < r.rect.x + r.rect.w and q.y >= r.rect.y and q.y < r.rect.y + r.rect.h) return false;
     }
     return true;
@@ -747,6 +757,62 @@ test "#598: a tooltip given its widget's id describes it, and with no region sho
     const f = try Labelled.build(&t, 700);
     try testing.expectEqualStrings("", described(&f));
     for (f.semantics.nodes.items) |n| if (n.role == .label) try testing.expectEqualStrings("At 14:05", n.description);
+    try testing.expect(shown(&f) != null);
+}
+
+/// A dialog holding a row (a click region) at `target` and a label on
+/// it whose tooltip names the label (no region), then, while `cover`, a
+/// popup over both.
+const LabelInDialog = struct {
+    var cover = false;
+    fn build(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+        const dialog = @import("dialog.zig");
+        t.ui.clock_ms = now;
+        var f = try t.frame(400, 300, 1);
+        var open = true;
+        if (try dialog.beginDialog(&f, @src(), &open, 300, 200, .{ .title = "Dialog" })) |_| {
+            _ = try f.interact(f.id(@src(), 0), target, .{ .click = true });
+            const id = f.id(@src(), 0);
+            try f.describe(.{ .id = id, .role = .label, .label = "5 min ago", .bounds = target });
+            try tooltip(&f, @src(), target, "At 14:05", .{ .widget = id, .delay_ms = 0 });
+            var up = cover;
+            if (try popup.beginPopup(&f, @src(), &up, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+            try dialog.endDialog(&f);
+        }
+        try f.end();
+        return f;
+    }
+};
+
+test "review of #598: a label's tooltip in a dialog doesn't show through a popup over it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    defer LabelInDialog.cover = false;
+    for ([_]bool{ false, true }) |cover| {
+        LabelInDialog.cover = cover;
+        _ = try LabelInDialog.build(&t, 0);
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } }); // under the popup
+        _ = try LabelInDialog.build(&t, 100);
+        const f = try LabelInDialog.build(&t, 5000);
+        if (cover) try testing.expectEqual(null, shown(&f)) else try testing.expect(shown(&f) != null);
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 390, .y = 290 } });
+        _ = try LabelInDialog.build(&t, 5100);
+    }
+}
+
+test "review of #598: Shift+Escape leaves a hover tooltip shown" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = false;
+    _ = try Keyed.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try Keyed.build(&t, 100);
+    var f = try Keyed.build(&t, 700);
+    try testing.expect(shown(&f) != null);
+    t_ui.keyWith(&t.ui, .escape, .{ .shift = true });
+    f = try Keyed.build(&t, 800);
     try testing.expect(shown(&f) != null);
 }
 
