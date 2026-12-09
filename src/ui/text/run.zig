@@ -411,20 +411,23 @@ pub const Colored = struct { start: u32, end: u32, color: Color, style: measure.
 /// not overlapping) holding its byte, `color` outside them.
 pub fn drawColored(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color, ranges: []const Colored, left: f32, right: f32) error{OutOfMemory}!void {
     // A zero-advance glyph (a combining mark) sits at an edge of its base
-    // and inks over it: it is drawn exactly when its base is.
-    var base_drawn = false;
+    // and inks over it: it is drawn exactly when its base is. One with no
+    // base before it (a line starting with a mark) stands alone: drawn
+    // when its own place is in the span.
+    var base_drawn: ?bool = null;
     for (run.glyphs) |g| {
         const at = x + g.x;
         if (g.advance == 0) {
-            if (!base_drawn) continue;
+            if (!(base_drawn orelse (at >= left and at < right))) continue;
         } else {
             if (at >= right) {
                 base_drawn = false; // nor its marks
                 if (run.rtl) continue; // x doesn't rise with the byte
                 break; // glyphs go left to right
             }
-            base_drawn = at + g.advance > left;
-            if (!base_drawn) continue;
+            const drawn = at + g.advance > left;
+            base_drawn = drawn;
+            if (!drawn) continue;
         }
         try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at + g.dx, .y = y + g.dy, .color = colorAt(ranges, g.byte, color), .synthetic = g.synthetic } });
     }
@@ -1200,6 +1203,22 @@ test "a mark whose font gives it an advance takes none" {
     try testing.expect(measure.advance(&sans, run.glyphs[1].glyph, 20) > 0);
     try testing.expectEqual(0, run.glyphs[1].advance);
     try testing.expectEqual(run.glyphs[0].advance, run.width);
+}
+
+test "a mark with no base before it (a line starting with one) is drawn at its own place" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    const run = try shape(testing.allocator, &faces, "\u{323}x", 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(0, run.glyphs[0].advance);
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try drawSpan(&list, testing.allocator, &run, 0, 20, Color.hex(0), -std.math.inf(f32), std.math.inf(f32));
+    try testing.expectEqual(2, list.commands.items.len);
+    // Outside the span it isn't.
+    list.commands.clearRetainingCapacity();
+    try drawSpan(&list, testing.allocator, &run, 0, 20, Color.hex(0), 1, 1000);
+    try testing.expectEqual(1, list.commands.items.len);
 }
 
 test "golden: accents as combining marks land where the precomposed letters have them" {
