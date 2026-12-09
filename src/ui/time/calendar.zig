@@ -420,6 +420,8 @@ pub const Duration = struct {
     /// Mixed signs write each field with its own sign (`P1DT-1H`),
     /// seconds and nanoseconds as their sum (`PT-1.5S`): text
     /// `parseDuration` refuses unless every sign written agrees.
+    /// Seconds and nanoseconds summing past an `i64` of seconds are
+    /// written but read back `error.OutOfRange`.
     pub fn format(d: Duration, w: *std.Io.Writer) std.Io.Writer.Error!void {
         const sign_ = d.sign() catch null;
         if ((sign_ orelse 0) < 0) try w.writeByte('-');

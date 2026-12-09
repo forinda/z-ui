@@ -721,6 +721,12 @@ test "#580: Duration.format writes ISO 8601, PT0S when zero" {
     try expectFormat("-P2147483648Y", Duration{ .years = std.math.minInt(i32) });
     try expectFormat("PT9223372036854775807.999999999S", Duration{ .seconds = std.math.maxInt(i64), .nanoseconds = 999_999_999 });
     try expectFormat("-PT9223372036854775808.999999999S", Duration{ .seconds = std.math.minInt(i64), .nanoseconds = -999_999_999 });
+    // Seconds past an i64 once nanoseconds are added: written, not read back.
+    var past: [64]u8 = undefined;
+    var pw: std.Io.Writer = .fixed(&past);
+    try pw.print("{f}", .{Duration{ .seconds = std.math.maxInt(i64), .nanoseconds = 1_000_000_000 }});
+    try testing.expectEqualStrings("PT9223372036854775808S", pw.buffered());
+    try testing.expectError(error.OutOfRange, parseDuration(pw.buffered()));
     // Mixed signs: something, no panic.
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
