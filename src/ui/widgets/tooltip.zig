@@ -66,7 +66,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const in = f.input.?;
     const widget = widgetAt(in, rect);
     if (widget != .none) try f.describeBy(widget, text);
-    const over = if (widget != .none) in.hovered == widget else if (f.pointer) |p| p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h else false;
+    const over = if (widget != .none) in.hovered == widget else if (f.pointer) |p| pointerOn(f, in, rect, p) else false;
     const keyed = widget != .none and in.focused == widget and in.focus_by_key and !covered(in, widget);
     // Dismissed until the keyboard focus leaves; then it starts over.
     if (!keyed and st.dismissed) st.* = .{};
@@ -129,6 +129,28 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     f.relate(widget, .described_by, tip_id);
     try f.popLayer();
     st.shown = true;
+}
+
+/// Whether the pointer is on the part of `rect` (no widget's) that
+/// shows: inside it and the clip, under no region that blocks what's
+/// beneath (a popup, a dialog's backdrop) laid over it last frame:
+/// every layer's over the base, and the base's after the count built
+/// before it this frame.
+// ponytail: "over it" is known by order only in the base layer, where a
+// rect's place among last frame's regions is the count built before it;
+// in a layer (a picture in a dialog) a popup over it isn't seen. A
+// widget id argument would end that too.
+fn pointerOn(f: *const Ui.Frame, in: *const Input, rect: Rect, p: anytype) bool {
+    const part = common.visible(f, rect) orelse return false;
+    if (!(p.x >= part.x and p.x < part.x + part.w and p.y >= part.y and p.y < part.y + part.h)) return false;
+    if (f.open_layers.items.len > 0) return true;
+    // Last frame's regions are in last frame's scale.
+    const q = in.inRegions(p, f.scale).?;
+    const regions = in.regions.items;
+    for (regions[@min(in.next.items.len, in.regions_base, regions.len)..]) |r| {
+        if (r.sense.block and q.x >= r.rect.x and q.x < r.rect.x + r.rect.w and q.y >= r.rect.y and q.y < r.rect.y + r.rect.h) return false;
+    }
+    return true;
 }
 
 /// Whether a region that blocks what's beneath (a popup, a dialog's
@@ -456,4 +478,77 @@ test "#465: a tooltip shown describes its widget by relation too; hidden, only b
     };
     try testing.expect(tip_id != .none);
     for (f.semantics.nodes.items) |n| if (n.role == .button and std.mem.eql(u8, n.label, "Save")) try testing.expectEqual(tip_id, n.described_by);
+}
+
+/// A tooltip on a picture (no widget at its rect), a popup over it
+/// when `cover`, the picture clipped away when `clipped`.
+const Picture = struct {
+    var cover = false;
+    var clipped = false;
+    fn build(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+        t.ui.clock_ms = now;
+        var f = try t.frame(400, 300, 1);
+        if (clipped) try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 40, .h = 40 } });
+        try tooltip(&f, @src(), target, "A picture", .{});
+        if (clipped) try f.add(.pop_clip);
+        if (cover) {
+            var open = true;
+            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+        }
+        try f.end();
+        return f;
+    }
+};
+
+test "#586: a picture's tooltip doesn't show through a popup over it, nor where it is clipped away" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    defer Picture.cover = false;
+    defer Picture.clipped = false;
+    for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ false, false } }) |c| {
+        Picture.cover = c[0];
+        Picture.clipped = c[1];
+        _ = try Picture.build(&t, 0);
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } }); // under the popup
+        _ = try Picture.build(&t, 100);
+        const f = try Picture.build(&t, 5000);
+        if (c[0] or c[1]) try testing.expectEqual(null, shown(&f)) else try testing.expect(shown(&f) != null);
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 390, .y = 290 } });
+        _ = try Picture.build(&t, 5100);
+    }
+}
+
+/// A picture's tooltip (no delay) under a popup built in the frame
+/// before only: `extra` base widgets before it, at `scale`.
+fn pictureAfterPopup(t: *t_ui.TestUi, scale: f32, extra: usize, at: Rect, pointer: @import("../platform/event.zig").Event.Point) !Ui.Frame {
+    var f = try t.frame(400, 300, 1);
+    var open = true;
+    if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+    try f.end();
+    t.ui.addEvent(.{ .pointer_motion = pointer });
+    f = try t.frame(400, 300, scale);
+    for (0..extra) |i| _ = try f.interact(.of(.none, @src(), i), .{ .x = 300, .y = 250, .w = 5, .h = 5 }, .{ .click = true });
+    try tooltip(&f, @src(), at, "A picture", .{ .delay_ms = 0 });
+    try f.end();
+    return f;
+}
+
+test "review of #589: a popup over a picture last frame hides its tooltip whatever was built before it this frame" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for (0..3) |extra| {
+        const f = try pictureAfterPopup(&t, 1, extra, target, .{ .x = 60, .y = 60 });
+        try testing.expectEqual(null, shown(&f));
+    }
+}
+
+test "review of #589: after a scale change the popup over a picture still hides its tooltip" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const at2: Rect = .{ .x = target.x * 2, .y = target.y * 2, .w = target.w * 2, .h = target.h * 2 };
+    const f = try pictureAfterPopup(&t, 2, 0, at2, .{ .x = 120, .y = 120 });
+    try testing.expectEqual(null, shown(&f));
 }

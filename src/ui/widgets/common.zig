@@ -212,3 +212,48 @@ pub fn matched(f: *Ui.Frame, query: []const u8, text: []const u8) error{OutOfMem
     for (at, lit) |b, *h| h.* = .{ .start = @intCast(b), .end = @intCast(b + zui_utf8.decode(text[b..]).len), .color = f.theme.colors.accent };
     return lit;
 }
+
+/// The part of `rect` that shows: in the window (in a popup on a surface
+/// of its own, its box where the system put it, which may pass the
+/// window's edge) and in the clip drawing is cut to now (in a layer,
+/// its own clips); null when none does.
+pub fn visible(f: *const Ui.Frame, rect: Rect) ?Rect {
+    var x0: f32 = 0;
+    var y0: f32 = 0;
+    var x1 = f.width;
+    var y1 = f.height;
+    const open = f.open_layers.items;
+    const from = if (open.len > 0) open[open.len - 1].clips_from else 0;
+    if (open.len > 0) {
+        const key = f.layers.items[open[open.len - 1].index].popup;
+        if (key != 0) if (f.popupPlace(key)) |pl| {
+            const b = pl.box orelse return null; // closed, or not placed yet
+            x0 = b.x;
+            y0 = b.y;
+            x1 = b.x + b.w;
+            y1 = b.y + b.h;
+        };
+    }
+    if (f.clips.items.len > from) {
+        const c = f.clips.items[f.clips.items.len - 1];
+        x0 = @max(x0, c.x);
+        y0 = @max(y0, c.y);
+        x1 = @min(x1, c.x + c.w);
+        y1 = @min(y1, c.y + c.h);
+    }
+    x0 = @max(x0, rect.x);
+    y0 = @max(y0, rect.y);
+    x1 = @min(x1, rect.x + rect.w);
+    y1 = @min(y1, rect.y + rect.h);
+    if (!(x0 < x1 and y0 < y1)) return null;
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// Whether `rect`, its node just described, shows: in the window, not
+/// clipped away. Off it, nothing that moves or changes with time asks
+/// for frames: scrolled back, it is built again anyway.
+pub fn onScreen(f: *const Ui.Frame, rect: Rect) bool {
+    const nodes = f.semantics.nodes.items;
+    if (nodes.len > 0 and nodes[nodes.len - 1].state.clipped) return false;
+    return visible(f, rect) != null;
+}

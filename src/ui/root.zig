@@ -6,7 +6,7 @@
 //! editor in forinda/swala) depend on it; it depends on nothing.
 //!
 //! Logging: zui logs through `std.log` with one scope per layer
-//! (`wayland`, `dbus`, `atspi`, `portal`, `font`, `text`, `render`, `core`) and never picks levels
+//! (`wayland`, `dbus`, `atspi`, `portal`, `font`, `text`, `time`, `render`, `core`) and never picks levels
 //! or output. Debug logs are chatty (`wayland` traces every message,
 //! `font` every glyph rasterized, `core` every frame), and std's default
 //! level in Debug builds is `debug`, so an app should set levels, e.g.:
@@ -126,6 +126,10 @@ pub const fonts = struct {
 /// runs, hit testing, wrapping, and Unicode (`utf8`, `grapheme`, `bidi`,
 /// `linebreak`, `category`), fuzzy matching.
 pub const text = @import("text/text.zig");
+/// Dates and times, after Temporal: `PlainDate`, `PlainTime`,
+/// `PlainDateTime`, `Duration`, ISO weeks, ISO 8601 text (`iso`), and
+/// time zones (`Instant`, `Zone` from TZif files, `ZonedDateTime`).
+pub const time = @import("time/time.zig");
 /// Vector icons generated into Zig: `Icon`, `Shape`, the bundled
 /// Lucide set (`icons.lucide.folder`), drawn by `widgets.icon`.
 pub const icons = @import("icons/icons.zig");
@@ -276,6 +280,7 @@ test {
     _ = @import("platform/wayland/trace.zig");
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
+    _ = @import("platform/wall_timer.zig");
     _ = @import("platform/cursor.zig");
     _ = @import("platform/frame.zig");
     _ = @import("core/WindowState.zig");
@@ -288,6 +293,7 @@ test {
     _ = @import("widgets/table.zig");
     _ = @import("icons/icons.zig");
     _ = @import("icons/iconify.zig");
+    _ = @import("time/time.zig");
     _ = @import("media/inflate.zig");
     _ = @import("media/png.zig");
     _ = @import("media/jpeg.zig");
@@ -340,6 +346,7 @@ test {
         _ = @import("platform/dbus/address.zig");
         _ = @import("platform/dbus/Connection.zig");
         _ = @import("platform/dbus/auth.zig");
+        _ = @import("platform/dbus/Timedate.zig");
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
         _ = @import("platform/portal/TrayItem.zig");
@@ -389,6 +396,7 @@ test {
     _ = @import("widgets/segmented.zig");
     _ = @import("widgets/color_picker.zig");
     _ = @import("widgets/date_picker.zig");
+    _ = @import("widgets/time_label.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
     _ = @import("widgets/preferences.zig");

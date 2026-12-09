@@ -48,6 +48,7 @@ const badge_mod = @import("badge.zig");
 const segmented_mod = @import("segmented.zig");
 const color_picker_mod = @import("color_picker.zig");
 const date_picker_mod = @import("date_picker.zig");
+const time_label_mod = @import("time_label.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
 const field_mod = @import("field.zig");
@@ -193,14 +194,19 @@ pub const dateField = date_picker_mod.dateField;
 pub const timeField = date_picker_mod.timeField;
 pub const dateFieldContent = date_picker_mod.dateFieldContent;
 pub const timeFieldContent = date_picker_mod.timeFieldContent;
-pub const Date = date_picker_mod.Date;
-pub const Time = date_picker_mod.Time;
-pub const Weekday = date_picker_mod.Weekday;
 pub const DateOptions = date_picker_mod.Options;
+/// A date field's hint, for its `beginField`: "For example, 27 March 2027, tomorrow or next Friday".
+pub const date_field_hint = date_picker_mod.date_field_hint;
 pub const DateResult = date_picker_mod.Result;
 pub const TimeOptions = date_picker_mod.TimeOptions;
-pub const parseDate = date_picker_mod.parseDate;
-pub const formatDate = date_picker_mod.formatDate;
+/// When something happened, relative to now ("5 minutes ago", "Yesterday at 14:05"), kept current.
+pub const timeLabel = time_label_mod.timeLabel;
+/// A time label's size, for layout.
+pub const timeLabelContent = time_label_mod.content;
+/// How a time label reads and is drawn.
+pub const TimeLabelOptions = time_label_mod.Options;
+/// Which text a time label shows: `ago` or `calendar`.
+pub const TimeLabelKind = time_label_mod.Kind;
 
 pub const toolbar = toolbar_mod.toolbar;
 pub const ToolbarItem = toolbar_mod.Item;

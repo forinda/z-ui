@@ -62,6 +62,22 @@
 //! - `integer` and `number` parse the text without its outer spaces
 //!   with `std.fmt.parseInt` (an `i64`) and `parseFloat` (finite);
 //!   `range` as `number`, then compares.
+//! - `date`, `time` and `date_time` read the trimmed text as strict ISO
+//!   8601 (`zui.time.iso`, as Temporal reads it): a date alone
+//!   (`2026-12-09`, `20261209`), a time alone (`09:30`, `T0930`), a date
+//!   and a time (`2026-12-09T09:30`, or a space for the `T`); then
+//!   compare it with the bounds, inclusive (a bound that isn't a date or
+//!   time clamped, as its message shows it). As Temporal's plain values,
+//!   an offset (`09:30-05:00`) and a zone annotation are read and
+//!   dropped: a date and time is compared as the wall clock, `Z`
+//!   refused; a time without its `T` that also reads as a month and day
+//!   (`0930`) is refused. How it failed is the issue's
+//!   `failure`, in GOV.UK's order: not the form asked for ("Enter a date
+//!   as YYYY-MM-DD."), numbers that don't exist ("Enter a real date.":
+//!   30 February, 25:00, the shape right), outside the bounds ("On or
+//!   after 9 December 2026.", in words). They're for config-backed and
+//!   technical fields; dates people type are `zui.time.natural`'s and the
+//!   date field's.
 //! - Text that isn't UTF-8 fails before any rule (`bad_text_message`).
 //!
 //! Every check is linear in the text's length, with no backtracking, and
@@ -70,13 +86,22 @@
 //! Spec: https://html.spec.whatwg.org/multipage/input.html#valid-e-mail-address,
 //! https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constraints,
 //! https://url.spec.whatwg.org/#absolute-url-with-fragment-string,
-//! https://www.unicode.org/reports/tr29/ (grapheme clusters)
+//! https://www.unicode.org/reports/tr29/ (grapheme clusters),
+//! https://tc39.es/proposal-temporal/#sec-temporal-iso8601grammar (dates
+//! and times), https://design-system.service.gov.uk/components/date-input/
+//! (their messages' order)
 // ponytail: numbers in the C locale only ("1.5", not "1,5"); parse by the
 // user's locale with #442.
 // ponytail: an email's domain is ASCII; IDN domains (bücher.de) need
 // IDNA to punycode, as browsers do before checking.
 // ponytail: a url's host is checked only for being there; check its
 // characters (WHATWG's forbidden host code points) if links get stored.
+// ponytail: bounds are written in English with a 24-hour clock; the
+// desktop's clock (#577) and other languages (E31) come with zui.time's.
+// ponytail: "impossible" is the text read again with every digit a 1, so
+// a year past Temporal's range (+275761), `-000000` and an offset of 25
+// hours are "not a real date" too, and basic times (`2400`) "not a time";
+// telling them apart needs the parser to say which field failed.
 // ponytail: an override message is used as written; placeholders for the
 // rule's numbers come with translations (#441).
 
@@ -84,6 +109,10 @@ const std = @import("std");
 const Ui = @import("Ui.zig");
 const grapheme = @import("../text/grapheme.zig");
 const open_uri = @import("../platform/portal/open_uri.zig");
+const time_mod = @import("../time/time.zig");
+const PlainDate = time_mod.PlainDate;
+const PlainTime = time_mod.PlainTime;
+const PlainDateTime = time_mod.PlainDateTime;
 
 /// The longest default message in bytes; a range's numbers too long to
 /// fit give "Out of range." instead.
@@ -94,6 +123,22 @@ pub const bad_text_message = "This contains bytes that aren't text.";
 
 /// Bounds for a number (`Kind.range`), inclusive; null for none.
 pub const Range = struct { min: ?f64 = null, max: ?f64 = null };
+
+/// Bounds for a date (`Kind.date`), inclusive; null for none.
+pub const DateBounds = struct { min: ?PlainDate = null, max: ?PlainDate = null };
+
+/// Bounds for a time of day (`Kind.time`), inclusive; null for none.
+pub const TimeBounds = struct { min: ?PlainTime = null, max: ?PlainTime = null };
+
+/// Bounds for a date and time (`Kind.date_time`), inclusive; null for
+/// none.
+pub const DateTimeBounds = struct { min: ?PlainDateTime = null, max: ?PlainDateTime = null };
+
+/// Why a date, time or date-and-time rule failed, in GOV.UK's order:
+/// the text isn't one in ISO 8601 (`format`), it names a day or time
+/// that doesn't exist (`impossible`: 30 February, 25:00), or it's
+/// outside the rule's bounds (`bounds`).
+pub const Failure = enum { format, impossible, bounds };
 
 /// An app's own check: true when `value` passes. `ctx` is passed back as
 /// given (the app's state: names already taken); never called with an
@@ -128,6 +173,13 @@ pub const Kind = union(enum) {
     matches: []const u8,
     /// The app's own check.
     custom: Custom,
+    /// A date in ISO 8601 (`2026-12-09`), within the bounds.
+    date: DateBounds,
+    /// A time of day in ISO 8601 (`09:30`), within the bounds.
+    time: TimeBounds,
+    /// A date and time in ISO 8601 (`2026-12-09T09:30`, or a space for
+    /// the `T`), within the bounds.
+    date_time: DateTimeBounds,
 };
 
 /// One rule: what it checks and, if not the default, what it says.
@@ -179,6 +231,23 @@ pub const Rule = struct {
         return .{ .kind = .{ .custom = c }, .message = words };
     }
 
+    /// A date from `min` to `max`, inclusive; null for no bound. "In
+    /// the past" is `.date(null, f.today())`, built each frame.
+    pub fn date(min: ?PlainDate, max: ?PlainDate) Rule {
+        return .{ .kind = .{ .date = .{ .min = min, .max = max } } };
+    }
+
+    /// A time of day from `min` to `max`, inclusive; null for no bound.
+    pub fn time(min: ?PlainTime, max: ?PlainTime) Rule {
+        return .{ .kind = .{ .time = .{ .min = min, .max = max } } };
+    }
+
+    /// A date and time from `min` to `max`, inclusive; null for no
+    /// bound.
+    pub fn dateTime(min: ?PlainDateTime, max: ?PlainDateTime) Rule {
+        return .{ .kind = .{ .date_time = .{ .min = min, .max = max } } };
+    }
+
     /// This rule saying `words` (borrowed) instead of its default.
     pub fn say(rule: Rule, words: []const u8) Rule {
         var r = rule;
@@ -191,7 +260,7 @@ pub const Rule = struct {
 /// `Kind`'s tag), or `bad_text` for text that isn't UTF-8. Stays the
 /// same when a rule's message is overridden, so code can tell issues
 /// apart without reading their text.
-pub const Code = enum { bad_text, required, min_len, max_len, range, one_of, email, url, integer, number, matches, custom };
+pub const Code = enum { bad_text, required, min_len, max_len, range, one_of, email, url, integer, number, matches, custom, date, time, date_time };
 
 comptime {
     // Every rule has the code of its name.
@@ -218,6 +287,9 @@ pub const Issue = struct {
     /// The failing rule (a copy: its slices borrowed); null for
     /// `bad_text`.
     rule: ?Rule = null,
+    /// How a `date`, `time` or `date_time` rule failed; null for the
+    /// other codes.
+    failure: ?Failure = null,
 
     pub fn format(issue: Issue, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (issue.path.len > 0) {
@@ -247,7 +319,7 @@ pub fn formatPath(path: []const PathSegment, w: *std.Io.Writer) std.Io.Writer.Er
 pub fn check(value: []const u8, rules: []const Rule) ?Issue {
     if (rules.len == 0) return null;
     if (!std.unicode.utf8ValidateSlice(value)) return .{ .code = .bad_text };
-    for (rules) |r| if (!passes(r.kind, value)) return issueOf(r);
+    for (rules) |r| if (!passes(r.kind, value)) return issueOf(r, value);
     return null;
 }
 
@@ -259,7 +331,7 @@ pub fn checkAll(gpa: std.mem.Allocator, list: *std.ArrayList(Issue), path: []con
     if (rules.len == 0) return;
     if (!std.unicode.utf8ValidateSlice(value)) return list.append(gpa, .{ .path = path, .code = .bad_text });
     for (rules) |r| if (!passes(r.kind, value)) {
-        var issue = issueOf(r);
+        var issue = issueOf(r, value);
         issue.path = path;
         try list.append(gpa, issue);
     };
@@ -289,16 +361,22 @@ fn messageAlloc(arena: std.mem.Allocator, issue: ?Issue) error{OutOfMemory}!?[]c
     return try arena.dupe(u8, textOf(issue orelse return null, &scratch));
 }
 
-fn issueOf(r: Rule) Issue {
+/// The issue of rule `r`, which `value` fails.
+fn issueOf(r: Rule, value: []const u8) Issue {
     // Every Kind is a Code (checked above).
-    return .{ .code = std.meta.stringToEnum(Code, @tagName(r.kind)).?, .rule = r };
+    var issue: Issue = .{ .code = std.meta.stringToEnum(Code, @tagName(r.kind)).?, .rule = r };
+    switch (r.kind) {
+        .date, .time, .date_time => issue.failure = temporalFailure(r.kind, std.mem.trim(u8, value, " \t\r\n\x0c")),
+        else => {},
+    }
+    return issue;
 }
 
 /// The issue's text: the rule's own, a fixed string or the default
 /// written into `scratch`.
 fn textOf(issue: Issue, scratch: *[max_message]u8) []const u8 {
     const r = issue.rule orelse return bad_text_message;
-    return r.message orelse defaultMessage(r.kind, scratch);
+    return r.message orelse defaultMessage(r.kind, issue.failure, scratch);
 }
 
 fn passes(kind: Kind, value: []const u8) bool {
@@ -321,6 +399,7 @@ fn passes(kind: Kind, value: []const u8) bool {
         .integer => if (std.fmt.parseInt(i64, trimmed, 10)) |_| true else |_| false,
         .number => toNumber(trimmed) != null,
         .custom => |c| c.check(c.ctx, value),
+        .date, .time, .date_time => temporalFailure(kind, trimmed) == null,
     };
 }
 
@@ -337,7 +416,7 @@ fn toNumber(s: []const u8) ?f64 {
     return if (std.math.isFinite(v)) v else null;
 }
 
-fn defaultMessage(kind: Kind, scratch: *[max_message]u8) []const u8 {
+fn defaultMessage(kind: Kind, failure: ?Failure, scratch: *[max_message]u8) []const u8 {
     return switch (kind) {
         .required => "This is required.",
         .min_len => |n| std.fmt.bufPrint(scratch, "At least {d} character{s}.", .{ n, plural(n) }) catch unreachable, // fits: a usize is at most 20 digits
@@ -357,7 +436,136 @@ fn defaultMessage(kind: Kind, scratch: *[max_message]u8) []const u8 {
         .number => "Enter a number.",
         .matches => "Doesn't match.",
         .custom => "This isn't valid.",
+        .date, .time, .date_time => temporalMessage(kind, failure orelse .format, scratch),
     };
+}
+
+/// How `text` fails a date, time or date-and-time rule, or null when it
+/// passes. Text that doesn't read, but would with every digit a 1, has
+/// the shape and impossible numbers (`2026-13-45`, `25:00`).
+fn temporalFailure(kind: Kind, text: []const u8) ?Failure {
+    const inside = readTemporal(kind, text) catch {
+        var ones: [time_mod.iso.max_text]u8 = undefined;
+        if (text.len > ones.len) return .format;
+        // Annotations as written: `[u-ca=iso8601]` stays honoured.
+        const values = std.mem.indexOfScalar(u8, text, '[') orelse text.len;
+        for (text, ones[0..text.len], 0..) |c, *o, i| o.* = if (i < values and std.ascii.isDigit(c)) '1' else c;
+        _ = readTemporal(kind, ones[0..text.len]) catch return .format;
+        return .impossible;
+    };
+    return if (inside) null else .bounds;
+}
+
+/// Reads `text` as `kind` asks, strict ISO 8601 by `zui.time.iso`:
+/// whether its value is within the bounds. A date rule takes a date
+/// alone, a time rule a time alone, a date-and-time rule both.
+fn readTemporal(kind: Kind, text: []const u8) time_mod.iso.ParseError!bool {
+    const iso = time_mod.iso;
+    switch (kind) {
+        .date => |b| {
+            const p = try iso.parse(text);
+            if (p.time != null) return error.Invalid;
+            return within(p.date, b.min, b.max);
+        },
+        .time => |b| {
+            if (iso.parse(text)) |_| return error.Invalid else |_| {} // a date with it
+            return within(try iso.parseTime(text), b.min, b.max);
+        },
+        .date_time => |b| {
+            const p = try iso.parse(text);
+            if (p.utc) return error.Invalid;
+            return within(PlainDateTime{ .date = p.date, .time = p.time orelse return error.Invalid }, b.min, b.max);
+        },
+        else => unreachable, // only the temporal rules come here
+    }
+}
+
+/// `v` within `min` and `max`, each clamped first, as its message shows
+/// it (`zui.time.format` clamps): a bound of 30 February is 28 February.
+fn within(v: anytype, min: ?@TypeOf(v), max: ?@TypeOf(v)) bool {
+    if (min) |m| if (v.compare(clamped(m)) == .lt) return false;
+    if (max) |m| if (v.compare(clamped(m)) == .gt) return false;
+    return true;
+}
+
+fn clamped(v: anytype) @TypeOf(v) {
+    return switch (@TypeOf(v)) {
+        PlainDate => v.clamped(),
+        PlainTime => .{ .hour = @min(v.hour, 23), .minute = @min(v.minute, 59), .second = @min(v.second, 59), .nanosecond = @min(v.nanosecond, 999_999_999) },
+        PlainDateTime => .{ .date = v.date.clamped(), .time = clamped(v.time) },
+        else => @compileError("not a bound: " ++ @typeName(@TypeOf(v))),
+    };
+}
+
+/// A date, time or date-and-time rule's default text: the form asked
+/// for, "real" for numbers that don't exist, the bounds in words (COGA:
+/// "9 December 2026", not digits).
+fn temporalMessage(kind: Kind, failure: Failure, scratch: *[max_message]u8) []const u8 {
+    switch (failure) {
+        .format => return switch (kind) {
+            .date => "Enter a date as YYYY-MM-DD.",
+            .time => "Enter a time as HH:MM.",
+            else => "Enter a date and time as YYYY-MM-DD HH:MM.",
+        },
+        .impossible => return switch (kind) {
+            .date => "Enter a real date.",
+            .time => "Enter a real time.",
+            else => "Enter a real date and time.",
+        },
+        .bounds => {
+            var w: std.Io.Writer = .fixed(scratch);
+            (switch (kind) {
+                .date => |b| writeBounds(&w, b, "On or"),
+                .time => |b| writeBounds(&w, b, "At or"),
+                .date_time => |b| writeBounds(&w, b, "On or"),
+                else => unreachable, // only the temporal rules come here
+            }) catch return "Out of range.";
+            return w.buffered();
+        },
+    }
+}
+
+fn writeBounds(w: *std.Io.Writer, b: anytype, comptime lead: []const u8) time_mod.FormatError!void {
+    if (b.min != null and b.max != null) {
+        try w.writeAll("Between ");
+        try writeValue(w, b.min.?);
+        try w.writeAll(" and ");
+        try writeValue(w, b.max.?);
+    } else if (b.min) |m| {
+        try w.writeAll(lead ++ " after ");
+        try writeValue(w, m);
+    } else if (b.max) |m| {
+        try w.writeAll(lead ++ " before ");
+        try writeValue(w, m);
+    } else return error.WriteFailed; // no bounds: nothing is outside them
+    try w.writeByte('.');
+}
+
+/// A bound as people read it: a long date, a time to the minute unless
+/// it has seconds, and its fraction of a second when it has one (the
+/// time is last in English's date and time).
+fn writeValue(w: *std.Io.Writer, v: anytype) time_mod.FormatError!void {
+    const T = @TypeOf(v);
+    const t: ?PlainTime = switch (T) {
+        PlainDate => null,
+        PlainTime => v,
+        PlainDateTime => v.time,
+        else => @compileError("not a bound: " ++ @typeName(T)),
+    };
+    try switch (T) {
+        PlainDate => time_mod.format(w, v, .{ .date = .long }),
+        PlainTime => time_mod.format(w, v, .{ .time = timeStyle(v) }),
+        else => time_mod.format(w, v, .{ .date = .long, .time = timeStyle(v.time) }),
+    };
+    const ns = @min((t orelse return).nanosecond, 999_999_999);
+    if (ns == 0) return;
+    var digits: [9]u8 = undefined;
+    _ = std.fmt.bufPrint(&digits, "{d:0>9}", .{ns}) catch unreachable; // 9 digits
+    try w.print(".{s}", .{std.mem.trimEnd(u8, &digits, "0")});
+}
+
+fn timeStyle(t: PlainTime) time_mod.Style {
+    return if (t.second == 0 and t.nanosecond == 0) .short else .medium;
 }
 
 fn plural(n: usize) []const u8 {
@@ -774,4 +982,208 @@ test "#528: a path reads as zod formats it: names joined by dots, indexes in bra
     try testing.expectEqualStrings("This is required.", try std.fmt.bufPrint(&buf, "{f}", .{issue}));
     issue.path = &.{ .{ .field = "items" }, .{ .index = 2 } };
     try testing.expectEqualStrings("items[2]: This is required.", try std.fmt.bufPrint(&buf, "{f}", .{issue}));
+}
+
+test "#583: date takes strict ISO 8601 dates alone; an empty value passes; bad text fails first" {
+    const r: Rule = .date(null, null);
+    try testing.expect(!fails("", r));
+    try testing.expect(!fails("  ", r));
+    try testing.expect(!fails("2026-12-09", r));
+    try testing.expect(!fails(" 2026-12-09 ", r));
+    try testing.expect(!fails("20261209", r));
+    try testing.expect(!fails("+002026-12-09", r));
+    try testing.expect(!fails("2024-02-29", r));
+    // People's dates are #588's (natural.parse), not a strict rule's.
+    for ([_][]const u8{ "9 Dec 2026", "09/12/2026", "2026-12-9", "2026/12/09", "tomorrow", "2026-12", "2026-12-09T09:30", "2026-1209" }) |v|
+        testing.expect(fails(v, r)) catch |e| {
+            std.debug.print("passed: {s}\n", .{v});
+            return e;
+        };
+    try testing.expectEqual(Code.date, codeOf("x", &.{r}).?);
+    try testing.expectEqualStrings("Enter a date as YYYY-MM-DD.", try said("9 Dec 2026", &.{r}));
+    try testing.expectEqualStrings(bad_text_message, try said("2026-12-0\xff", &.{r}));
+}
+
+test "#583: a date that doesn't exist is told apart from text that isn't one (GOV.UK's order)" {
+    const r: Rule = .date(.{ .year = 2026, .month = 1, .day = 1 }, null);
+    for ([_][]const u8{ "2026-02-30", "2025-02-29", "2026-13-01", "2026-00-10", "2026-12-32", "20261340" }) |v| {
+        const issue = check(v, &.{r}) orelse return error.Passed;
+        try testing.expectEqual(Failure.impossible, issue.failure.?);
+    }
+    try testing.expectEqualStrings("Enter a real date.", try said("2026-02-30", &.{r}));
+    try testing.expectEqual(Failure.format, check("2026-02-3x", &.{r}).?.failure.?);
+    // Only the temporal rules say why.
+    try testing.expect(check("x", &.{.email}).?.failure == null);
+}
+
+test "#583: date passes and fails at its bounds, which the message gives in words" {
+    const dec1: PlainDate = .{ .year = 2026, .month = 12, .day = 1 };
+    const dec31: PlainDate = .{ .year = 2026, .month = 12, .day = 31 };
+    const both: Rule = .date(dec1, dec31);
+    try testing.expect(fails("2026-11-30", both));
+    try testing.expect(!fails("2026-12-01", both));
+    try testing.expect(!fails("2026-12-31", both));
+    try testing.expect(fails("2027-01-01", both));
+    try testing.expectEqual(Failure.bounds, check("2027-01-01", &.{both}).?.failure.?);
+    try testing.expectEqualStrings("Between 1 December 2026 and 31 December 2026.", try said("2027-01-01", &.{both}));
+    try testing.expectEqualStrings("On or after 1 December 2026.", try said("2026-11-30", &.{.date(dec1, null)}));
+    try testing.expect(!fails("9999-12-31", .date(dec1, null)));
+    try testing.expectEqualStrings("On or before 31 December 2026.", try said("2027-01-01", &.{.date(null, dec31)}));
+    try testing.expect(!fails("-000001-01-01", .date(null, dec31)));
+    // "In the past": today as the last day, built each frame.
+    try testing.expect(fails("2026-12-10", .date(null, .{ .year = 2026, .month = 12, .day = 9 })));
+    // Bounds at Temporal's ends.
+    try testing.expect(!fails("-271821-04-19", .date(PlainDate.min, PlainDate.max)));
+    try testing.expect(!fails("+275760-09-13", .date(PlainDate.min, PlainDate.max)));
+    try testing.expect(fails("+275760-09-14", .date(PlainDate.min, PlainDate.max)));
+}
+
+test "#583: time takes strict ISO 8601 times of day, at its bounds" {
+    const nine: PlainTime = .{ .hour = 9 };
+    const five: PlainTime = .{ .hour = 17 };
+    const r: Rule = .time(nine, five);
+    try testing.expect(!fails("", r));
+    try testing.expect(!fails("09:00", r));
+    try testing.expect(!fails("T0930", r)); // "0930" alone also reads as 30 September: refused, as Temporal does
+    try testing.expect(!fails("12:00:30.5", r));
+    try testing.expect(!fails("17:00", r));
+    try testing.expect(fails("17:00:00.000000001", r));
+    try testing.expect(fails("08:59:59", r));
+    try testing.expectEqualStrings("Between 09:00 and 17:00.", try said("18:00", &.{r}));
+    try testing.expectEqualStrings("At or after 09:00.", try said("08:00", &.{.time(nine, null)}));
+    try testing.expectEqualStrings("At or before 17:00.", try said("18:00", &.{.time(null, five)}));
+    // Seconds in a bound are shown, so the message tells the truth.
+    try testing.expectEqualStrings("At or after 09:00:30.", try said("09:00", &.{.time(.{ .hour = 9, .second = 30 }, null)}));
+    for ([_][]const u8{ "9:30", "9.30", "09:30 AM", "noon", "2026-12-09T09:30", "1214" }) |v|
+        testing.expect(fails(v, r)) catch |e| {
+            std.debug.print("passed: {s}\n", .{v});
+            return e;
+        };
+    try testing.expectEqual(Code.time, codeOf("x", &.{r}).?);
+    try testing.expectEqualStrings("Enter a time as HH:MM.", try said("9:30", &.{r}));
+    try testing.expectEqualStrings("Enter a real time.", try said("25:00", &.{r}));
+    try testing.expectEqualStrings("Enter a real time.", try said("09:61", &.{r}));
+}
+
+test "#583: date_time takes a strict ISO 8601 date and time, at its bounds" {
+    const from: PlainDateTime = .{ .date = .{ .year = 2026, .month = 12, .day = 9 }, .time = .{ .hour = 9, .minute = 30 } };
+    const to: PlainDateTime = .{ .date = .{ .year = 2026, .month = 12, .day = 10 }, .time = .{ .hour = 17 } };
+    const r: Rule = .dateTime(from, to);
+    try testing.expect(!fails("", r));
+    try testing.expect(!fails("2026-12-09T09:30", r));
+    try testing.expect(!fails("2026-12-09 09:30", r));
+    try testing.expect(!fails("2026-12-10T17:00:00", r));
+    try testing.expect(fails("2026-12-09T09:29:59", r));
+    try testing.expect(fails("2026-12-10T17:00:01", r));
+    try testing.expectEqualStrings("Between 9 December 2026 at 09:30 and 10 December 2026 at 17:00.", try said("2027-01-01T00:00", &.{r}));
+    try testing.expectEqualStrings("On or after 9 December 2026 at 09:30.", try said("2026-01-01T00:00", &.{.dateTime(from, null)}));
+    try testing.expectEqualStrings("On or before 10 December 2026 at 17:00.", try said("2027-01-01T00:00", &.{.dateTime(null, to)}));
+    // A date alone isn't a date and time; nor is a time alone.
+    for ([_][]const u8{ "2026-12-09", "09:30", "2026-12-09T9:30", "9 Dec 2026 09:30" }) |v|
+        testing.expect(fails(v, r)) catch |e| {
+            std.debug.print("passed: {s}\n", .{v});
+            return e;
+        };
+    try testing.expectEqual(Code.date_time, codeOf("x", &.{r}).?);
+    try testing.expectEqualStrings("Enter a date and time as YYYY-MM-DD HH:MM.", try said("2026-12-09", &.{r}));
+    try testing.expectEqualStrings("Enter a real date and time.", try said("2026-02-30 09:30", &.{r}));
+    try testing.expectEqualStrings("Enter a real date and time.", try said("2026-12-09 24:00", &.{r}));
+}
+
+test "#583: an override speaks for every way a temporal rule fails; messages fit max_message" {
+    const r = Rule.date(.{ .year = 2026, .month = 1, .day = 1 }, null).say("Pick a day this year.");
+    try testing.expectEqualStrings("Pick a day this year.", try said("x", &.{r}));
+    try testing.expectEqualStrings("Pick a day this year.", try said("2026-02-30", &.{r}));
+    try testing.expectEqualStrings("Pick a day this year.", try said("2025-12-31", &.{r}));
+    // The longest bounds there are: every default fits.
+    const far: PlainDateTime = .{ .date = .{ .year = -271821, .month = 9, .day = 30 }, .time = .{ .hour = 23, .minute = 59, .second = 59 } };
+    const rules = [_]Rule{ .date(far.date, far.date), .time(far.time, far.time), .dateTime(far, far) };
+    for (rules, [_][]const u8{ "+275760-09-13", "00:00", "+275760-09-13T00:00" }) |rule, v| {
+        const issue = check(v, &.{rule}) orelse return error.Passed;
+        try testing.expectEqual(Failure.bounds, issue.failure.?);
+        var buf: [max_message]u8 = undefined;
+        const text = message(issue, &buf);
+        try testing.expect(text.len < max_message);
+        try testing.expect(text[text.len - 1] == '.');
+    }
+}
+
+test "#583: hostile text and bounds that aren't dates never panic" {
+    var prng: std.Random.DefaultPrng = .init(583);
+    const rnd = prng.random();
+    const junk: PlainDate = .{ .year = std.math.minInt(i32), .month = 15, .day = 0 };
+    const junk_time: PlainTime = .{ .hour = 31, .minute = 63, .second = 63, .nanosecond = std.math.maxInt(u30) };
+    const every = [_]Rule{
+        .date(null, null),                                                                     .date(PlainDate.min, PlainDate.max), .date(junk, junk),
+        .time(null, null),                                                                     .time(junk_time, junk_time),         .dateTime(null, null),
+        .dateTime(.{ .date = junk, .time = junk_time }, .{ .date = junk, .time = junk_time }),
+    };
+    // Every prefix and one-byte mutation of good text.
+    const good = "+002026-12-09T09:30:15.123456789+01:00[Europe/Paris]";
+    var bytes: [good.len]u8 = undefined;
+    for (0..good.len + 1) |n| for (every) |r| {
+        _ = msg(good[0..n], &.{r});
+    };
+    for (0..good.len) |i| for ([_]u8{ 0, '0', '9', ':', '-', 'T', ' ', '+', 0xff }) |b| {
+        @memcpy(&bytes, good);
+        bytes[i] = b;
+        for (every) |r| _ = msg(&bytes, &.{r});
+    };
+    const alphabet = "0123456789-:+TZ .,[]=!x\xff";
+    var buf: [48]u8 = undefined;
+    for (0..20_000) |_| {
+        const len = rnd.uintLessThan(usize, buf.len + 1);
+        for (buf[0..len]) |*b| b.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+        for (every) |r| _ = msg(buf[0..len], &.{r});
+    }
+    // Past the parser's limit: refused, not read.
+    const big = try testing.allocator.alloc(u8, 1 << 16);
+    defer testing.allocator.free(big);
+    @memset(big, '1');
+    for (every) |r| try testing.expect(fails(big, r));
+}
+
+test "#583: a bound that isn't a date or time is checked as the message shows it, clamped" {
+    // 30 February is shown as 28 February: 28 February passes.
+    const feb30: Rule = .date(.{ .year = 2026, .month = 2, .day = 30 }, null);
+    try testing.expect(!fails("2026-02-28", feb30));
+    try testing.expectEqualStrings("On or after 28 February 2026.", try said("2026-02-27", &.{feb30}));
+    // Minute 63 is shown as 59: 10:00 passes.
+    const late: Rule = .time(.{ .hour = 9, .minute = 63 }, null);
+    try testing.expect(!fails("10:00", late));
+    try testing.expectEqualStrings("At or after 09:59.", try said("09:58", &.{late}));
+    const dt: Rule = .dateTime(.{ .date = .{ .year = 2026, .month = 4, .day = 31 }, .time = .{ .hour = 30 } }, null);
+    try testing.expect(!fails("2026-04-30T23:00", dt)); // 31 April at hour 30: 30 April at 23:00
+    try testing.expect(fails("2026-04-30T22:59:59", dt));
+}
+
+test "#583: offsets, annotations, Z, a lower-case t and a leap second, as Temporal's plain values read them" {
+    const r: Rule = .dateTime(null, .{ .date = .{ .year = 2026, .month = 12, .day = 9 }, .time = .{ .hour = 17 } });
+    // The offset is dropped: the wall-clock time is compared.
+    try testing.expect(!fails("2026-12-09T17:00-12:00", r));
+    try testing.expect(fails("2026-12-09T17:01+14:00", r));
+    try testing.expect(!fails("2026-12-09t09:30", r));
+    try testing.expect(!fails("2026-12-09T09:30[Europe/Paris][u-ca=iso8601]", r));
+    // A UTC instant has no local date and time.
+    try testing.expectEqual(Failure.format, check("2026-12-09T09:30Z", &.{r}).?.failure.?);
+    // Annotations zui can't honour.
+    try testing.expectEqual(Failure.format, check("2026-12-09T09:30[u-ca=gregory]", &.{r}).?.failure.?);
+    try testing.expectEqual(Failure.format, check("2026-12-09[!foo=bar]", &.{.date(null, null)}).?.failure.?);
+    try testing.expect(!fails("09:30-05:00", .time(null, null)));
+    // A leap second is read as 59.
+    try testing.expectEqual(Failure.bounds, check("23:59:60", &.{.time(null, .{ .hour = 17 })}).?.failure.?);
+    try testing.expect(!fails("23:59:60", .time(null, .{ .hour = 23, .minute = 59, .second = 59 })));
+}
+
+test "review of #589: a bound's fraction of a second is shown, so the message tells the truth" {
+    const half: PlainTime = .{ .hour = 9, .nanosecond = 500_000_000 };
+    try testing.expectEqualStrings("At or after 09:00:00.5.", try said("09:00:00", &.{.time(half, null)}));
+    try testing.expectEqualStrings("At or after 09:00:00.000000001.", try said("09:00", &.{.time(.{ .hour = 9, .nanosecond = 1 }, null)}));
+    const from: PlainDateTime = .{ .date = .{ .year = 2026, .month = 12, .day = 9 }, .time = half };
+    try testing.expectEqualStrings("On or after 9 December 2026 at 09:00:00.5.", try said("2026-12-09T09:00", &.{.dateTime(from, null)}));
+}
+
+test "review of #589: impossible numbers with a supported annotation are impossible, its digits kept" {
+    try testing.expectEqual(Failure.impossible, check("2026-13-45[u-ca=iso8601]", &.{.date(null, null)}).?.failure.?);
+    try testing.expectEqual(Failure.format, check("2026-13-45[u-ca=gregory]", &.{.date(null, null)}).?.failure.?);
 }

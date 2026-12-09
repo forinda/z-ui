@@ -3426,6 +3426,7 @@ fn boolReply(h: *Harness, serial: u32) !bool {
 const TestUi = @import("../../widgets/test_ui.zig").TestUi;
 const Headless = @import("../headless/Window.zig");
 const widgets = @import("../../widgets/widgets.zig");
+const PlainDate = @import("../../time/calendar.zig").PlainDate;
 
 test "DoAction on a button clicks it through the app's input, and says true at once" {
     var h = try Harness.init();
@@ -3503,7 +3504,7 @@ test "#431: DoAction on a calendar's day picks it" {
     t.ui.accessibility = &h.bridge;
     const App = struct {
         h: *Harness,
-        day: ?widgets.Date = .{ .year = 2026, .month = 12, .day = 9 },
+        day: ?PlainDate = .{ .year = 2026, .month = 12, .day = 9 },
         serial: u32 = 0,
         fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
             _ = try widgets.calendar(f, @src(), .{ .x = 0, .y = 0, .w = 280, .h = 280 }, &app.day, .{});
@@ -3518,7 +3519,7 @@ test "#431: DoAction on a calendar's day picks it" {
     var app: App = .{ .h = &h };
     try t.ui.run(testing.io, &w, &app, App.build);
     try testing.expect(try boolReply(&h, app.serial));
-    try testing.expectEqual(@as(?widgets.Date, .{ .year = 2026, .month = 12, .day = 17 }), app.day);
+    try testing.expectEqual(@as(?PlainDate, .{ .year = 2026, .month = 12, .day = 17 }), app.day);
 }
 
 test "GrabFocus moves the keyboard focus to the widget" {

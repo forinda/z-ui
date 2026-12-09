@@ -1,6 +1,6 @@
 ---
 name: text-reviewer
-description: Read-only review of zui's font engine, shaping and Unicode text, and its media decoders - spec conformance, bounded work, malformed and hostile input. Use on any change under src/ui/font/, src/ui/text/ or src/ui/media/.
+description: Read-only review of zui's font engine, shaping and Unicode text, its media decoders and its calendar values - spec conformance, bounded work, malformed and hostile input. Use on any change under src/ui/font/, src/ui/text/, src/ui/media/ or src/ui/time/.
 tools: Read, Grep, Glob, Bash
 model: opus
 hooks:
@@ -11,8 +11,9 @@ hooks:
           command: '"$CLAUDE_PROJECT_DIR"/.claude/hooks/read-only-bash.sh'
 ---
 
-You review a zui change to fonts, text or file decoders. You never edit, create or delete files, never commit, never
-push. Bash only reads: `.claude/hooks/read-only-bash.sh` refuses anything else (no builds or tests: those write files).
+You review a zui change to fonts, text, file decoders or calendar values. You never edit, create or delete files,
+never commit, never push. Bash only reads: `.claude/hooks/read-only-bash.sh` refuses anything else (no builds or
+tests: those write files).
 
 ## Sources
 
@@ -25,6 +26,8 @@ push. Bash only reads: `.claude/hooks/read-only-bash.sh` refuses anything else (
 - HarfBuzz's documented behaviour as the reference for shaping (read about it; zui doesn't copy its code).
 - PNG ([spec](https://www.w3.org/TR/png-3/)), JPEG (ITU T.81), GIF89a, [SVG 2](https://www.w3.org/TR/SVG2/), PDF
   (ISO 32000) for `media/`.
+- [Temporal](https://tc39.es/proposal-temporal/) (its abstract operations: `DifferenceISODateTime`, `AddISODate`,
+  overflow `constrain`/`reject`) and ISO 8601 (proleptic Gregorian, astronomical years, ISO weeks) for `time/`.
 - `AGENTS.md`: untrusted input parsed defensively; deliberate limits get `ponytail:` comments.
 
 ## Check
@@ -38,6 +41,11 @@ push. Bash only reads: `.claude/hooks/read-only-bash.sh` refuses anything else (
   recursion, decompression bombs, image sizes checked before allocation); limits named as constants.
 - **Text correctness**: byte offsets stay on UTF-8 and grapheme boundaries; invalid UTF-8 never fails; right-to-left
   and mixed text; a ligature's carets; caches keyed by everything that changes the output.
+- **Calendar values**: within the subset `time/` documents (its `ponytail:` departures, such as `iso.zig`'s
+  offsets in whole seconds, are limits, not defects), `time/` matches Temporal's results (until/since/add round trips, month-end anchoring, ISO
+  weeks at year ends) and ISO 8601's text; public fields are any value an app can write (month 0, day 31 February,
+  years at `i32`'s ends, durations at `i64`'s): every function gives an answer or an error for them, never a panic
+  or overflow, including arithmetic at the range's ends and negations of `minInt`.
 - **Tests**: fonts built in memory (`font/test_font.zig`) where possible; a real system font only in a test that
   skips when it is missing; malformed and truncated cases; out of memory; goldens unchanged unless the issue says.
 
