@@ -76,8 +76,9 @@ pub fn timeLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const absolute = try absoluteText(f, at, opts);
     try f.describeBy(id, absolute);
     try label.draw(f, rect, r.text, .{ .size = opts.size, .color = opts.color, .@"align" = opts.@"align" });
-    // Its own key: labels built by one call in a loop each have one.
-    try tooltip.tooltip(f, @src(), rect, absolute, .{ .key = @backingInt(id) });
+    // Its own key: labels built by one call in a loop each have one. Its
+    // widget the label: not a row beneath of the same rect.
+    try tooltip.tooltip(f, @src(), rect, absolute, .{ .key = @backingInt(id), .widget = id });
     // Out of view nothing is asked: scrolled back, it is built again.
     // The earliest change of all a frame's labels wins; one not after
     // now would ask frames over and over.
@@ -311,4 +312,18 @@ test "review of #589: a label on a popup of its own surface, past the window's e
     try f.end();
     // "5 minutes ago" turns to 6 half a minute on.
     try testing.expectEqual(@as(?time.Instant, .{ .ns = noon.ns + 30 * std.time.ns_per_s }), f.redraw_at);
+}
+
+test "#598: a label's tooltip binds to the label, not to a row beneath of the same rect" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    var f = try t.frame(400, 300, 1);
+    const row = f.id(@src(), 0);
+    _ = try f.interact(row, box, .{ .click = true });
+    try f.describe(.{ .id = row, .role = .row, .label = "Row", .bounds = box });
+    try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 5 * min_ns }, .{});
+    try f.end();
+    for (f.semantics.nodes.items) |n| if (n.role == .row) try testing.expectEqualStrings("", n.description);
 }
