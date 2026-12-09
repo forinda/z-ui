@@ -931,9 +931,9 @@ pub const TimeOptions = struct {
     /// What the time is for, for the semantic tree; "Time" when empty.
     label: []const u8 = "",
     /// Hours 1 to 12 and an AM/PM part after the minutes; the value
-    /// stays 24 hours (12 AM is 0). The app picks (the desktop's clock
-    /// format is #577).
-    hour12: bool = false,
+    /// stays 24 hours (12 AM is 0). Null: the clock `time.resolveClock`
+    /// picks (the desktop's, #577, then English's 24 hours).
+    hour12: ?bool = null,
     /// Shown, but takes no focus or keys.
     disabled: bool = false,
 };
@@ -952,7 +952,7 @@ pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layo
     defer f.popTheme();
     const gap = @round(f.theme.spacing.xs * f.scale);
     var w = 2 * partWidth(f, "88") + @round(6 * f.scale) + 2 * gap;
-    if (opts.hour12) w += gap + partWidth(f, "PM");
+    if (hour12Of(opts)) w += gap + partWidth(f, "PM");
     return common.fixedContent(f, w, common.controlHeight(f));
 }
 
@@ -961,6 +961,7 @@ pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layo
 /// between, two digits each, a group for screen readers reading the
 /// time ("09:30", "9:30 AM"). True when it changed `value`.
 pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *PlainTime, opts: TimeOptions) !bool {
+    const hour12 = hour12Of(opts);
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const id = f.id(src, opts.key);
@@ -970,16 +971,16 @@ pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const hn = try l.node(row, .{ .width = .grow, .height = .grow });
     const cn = try l.node(row, .{ .width = .fixed(@round(6 * f.scale)), .height = .grow });
     const mn = try l.node(row, .{ .width = .grow, .height = .grow });
-    const pn = if (opts.hour12) try l.node(row, .{ .width = .fixed(partWidth(f, "PM")), .height = .grow }) else null;
+    const pn = if (hour12) try l.node(row, .{ .width = .fixed(partWidth(f, "PM")), .height = .grow }) else null;
     l.solve(rect);
     const group = f.semantics.nodes.items.len;
     try f.beginNode(.{ .role = .group, .label = if (opts.label.len > 0) opts.label else "Time", .bounds = rect, .disabled = opts.disabled });
     try f.pushId(id);
     var pm = value.hour >= 12;
     const h12: u5 = if (value.hour % 12 == 0) 12 else value.hour % 12;
-    var h: f64 = @floatFromInt(if (opts.hour12) h12 else value.hour);
+    var h: f64 = @floatFromInt(if (hour12) h12 else value.hour);
     var m: f64 = @floatFromInt(value.minute);
-    const lo: f64, const hi: f64 = if (opts.hour12) .{ 1, 12 } else .{ 0, 23 };
+    const lo: f64, const hi: f64 = if (hour12) .{ 1, 12 } else .{ 0, 23 };
     const a = try number.numberField(f, @src(), l.rect(hn), &h, .{ .label = "Hours", .min = lo, .max = hi, .min_digits = 2, .disabled = opts.disabled });
     try label.draw(f, l.rect(cn), ":", .{ .@"align" = .center });
     const b = try number.numberField(f, @src(), l.rect(mn), &m, .{ .label = "Minutes", .min = 0, .max = 59, .min_digits = 2, .disabled = opts.disabled });
@@ -989,7 +990,7 @@ pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     f.endNode();
     const hh: u5 = @intFromFloat(std.math.clamp(@round(h), lo, hi));
     const out: PlainTime = .{
-        .hour = if (opts.hour12) hh % 12 + @as(u5, if (pm) 12 else 0) else hh,
+        .hour = if (hour12) hh % 12 + @as(u5, if (pm) 12 else 0) else hh,
         .minute = @intFromFloat(std.math.clamp(@round(m), 0, 59)),
         // Not shown, but the app's: kept.
         .second = value.second,
@@ -998,12 +999,17 @@ pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const changed = (a or b or flipped) and !std.meta.eql(out, value.*);
     value.* = out;
     // The time as read: "09:30", or "9:30 AM".
-    const oh12: u5 = if (out.hour % 12 == 0) 12 else out.hour % 12;
-    f.semantics.nodes.items[group].description = if (opts.hour12)
-        try std.fmt.allocPrint(f.arena, "{d}:{d:0>2} {s}", .{ oh12, out.minute, if (out.hour >= 12) "PM" else "AM" })
-    else
-        try std.fmt.allocPrint(f.arena, "{d:0>2}:{d:0>2}", .{ out.hour, out.minute });
+    var buf: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    time.format(&w, out, .{ .fields = .{ .hour = true, .minute = true }, .clock = if (hour12) .h12 else .h23 }) catch unreachable; // English's hm and Hm fit
+    f.semantics.nodes.items[group].description = try f.arena.dupe(u8, w.buffered());
     return changed;
+}
+
+/// Whether a time field shows the 12-hour clock: the app's choice,
+/// else `time.resolveClock`'s.
+fn hour12Of(opts: TimeOptions) bool {
+    return opts.hour12 orelse (time.resolveClock(null, &time.english) == .h12);
 }
 
 /// The AM/PM part over `rect`: a spin button of two values. Up, Down,

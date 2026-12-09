@@ -7,8 +7,9 @@
 //! between them, and exact time in time zones (`Instant`, `Zone`,
 //! `ZonedDateTime`, zones from the tz database's TZif files), after
 //! TC39's Temporal; ISO 8601's proleptic Gregorian
-//! calendar, counted by Howard Hinnant's day algorithms. Names are
-//! English and text is ISO's (locales are E31, #439).
+//! calendar, counted by Howard Hinnant's day algorithms. Text for
+//! people comes from `format` ("9 Dec 2026", `format.zig`), for files
+//! from `iso`; names are English (locales are E31, #439).
 //!
 //! Which calendar. The Gregorian calendar began on 15 October 1582,
 //! when Pope Gregory XIII's bull *Inter gravissimas* replaced the Julian
@@ -94,6 +95,37 @@ pub const local = @import("local.zig");
 /// can't be read. Caller frees with `Local.deinit`.
 pub const loadLocal = local.loadLocal;
 
+const fmt = @import("format.zig");
+/// A value as people read it ("9 Dec 2026"), by a style or a set of
+/// fields; the order and punctuation are `Names`'.
+pub const format = fmt.format;
+/// `format`'s text as typed `Part`s.
+pub const formatParts = fmt.formatParts;
+/// A value by a CLDR pattern (`"d MMM y"`), untrusted: the escape hatch.
+pub const formatPattern = fmt.formatPattern;
+/// The clock a time is shown with: the app's, then the language's.
+pub const resolveClock = fmt.resolveClock;
+/// How much of a date or time a style shows: full, long, medium, short.
+pub const Style = fmt.Style;
+/// How a field is written: numeric, two digits, short or long words.
+pub const Width = fmt.Width;
+/// The 12-hour or the 24-hour clock.
+pub const Clock = fmt.Clock;
+/// A zone as an offset (`UTC+3`) or its abbreviation where it's a name.
+pub const ZoneStyle = fmt.ZoneStyle;
+/// The fields to show of a value of a type.
+pub const Fields = fmt.Fields;
+/// How a value of a type is formatted.
+pub const FormatOptions = fmt.Options;
+/// A typed piece of formatted text.
+pub const Part = fmt.Part;
+/// A language's names and patterns; `english` is zui's.
+pub const Names = fmt.Names;
+/// English, day first: "9 Dec 2026".
+pub const english = fmt.english;
+/// What `format` fails with.
+pub const FormatError = fmt.Error;
+
 test {
     _ = calendar;
     _ = month;
@@ -102,4 +134,5 @@ test {
     _ = tzif;
     _ = posix_tz;
     _ = local;
+    _ = fmt;
 }
