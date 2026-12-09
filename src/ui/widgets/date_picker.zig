@@ -109,7 +109,8 @@ pub const Options = struct {
     /// no value starts on it. Null: the frame's (`Frame.today`: the
     /// system's clock in the zone `Ui.loadLocalZone` read, else UTC),
     /// and a shown calendar asks a frame at the next local midnight
-    /// (`Frame.nextLocalMidnight`), so the ring moves overnight.
+    /// (`Frame.nextLocalMidnight`), or a minute on if sooner (a suspend,
+    /// the clock set), so the ring moves overnight.
     today: ?PlainDate = null,
     /// The day weeks start on (ISO 8601: Monday).
     first_weekday: Weekday = .monday,
@@ -346,6 +347,10 @@ fn head(st: *const State, k: usize, opts: Options) struct { target: PlainDate, y
     return .{ .target = clampTo(target, opts), .year = st.year, .off = same or outside };
 }
 
+/// The longest a shown calendar waits for a frame that may find the day
+/// changed (a suspend, the clock set): a minute.
+const max_midnight_wait_ms = 60 * 1000;
+
 /// The calendar `pid` over `rect`. `in_popup`: the dialog around it has
 /// the name. `grab`: the popup just opened: start on the value and take
 /// the focus.
@@ -357,8 +362,15 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         opts.today = f.today();
         const next = f.nextLocalMidnight();
         if (next.ns > f.now().ns and next.ns < time.Instant.max.ns) {
+            // At most a minute: `redraw_in` runs on the frame clock, which
+            // stops in a suspend and ignores the wall clock being set; a
+            // frame that changes nothing damages nothing.
+            // ponytail: a frame a minute while a calendar shows; #594: a
+            // CLOCK_REALTIME timerfd with TFD_TIMER_CANCEL_ON_SET in
+            // watch_fds and `Frame.redrawAt(Instant)` wake at midnight
+            // and on a clock change only.
             const left = @divFloor(next.ns - f.now().ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
-            const ms: u32 = @intCast(std.math.clamp(left, 1, std.math.maxInt(u32)));
+            const ms: u32 = @intCast(std.math.clamp(left, 1, max_midnight_wait_ms));
             f.redraw_in = @min(f.redraw_in orelse ms, ms);
         }
     }
@@ -1597,8 +1609,8 @@ test "#431: under reduced motion an open popup asks for no frames but the one at
     try openField(&t, &v, .{});
     const got = try field(&t, &v, .{});
     try testing.expect(nodeNamed(&got[0], button_name).?.state.expanded);
-    // The test Ui's wall clock is 1970-01-01 00:00 UTC.
-    try testing.expectEqual(@as(?u32, 24 * 3600 * 1000), got[0].redraw_in);
+    // Midnight is a day away: a frame a minute on.
+    try testing.expectEqual(@as(?u32, 60 * 1000), got[0].redraw_in);
     try testing.expect(!got[0].redraw);
 }
 
@@ -2367,14 +2379,21 @@ test "#572: today by default is the frame's; across midnight in Paris the ring m
     var v: ?PlainDate = null;
     var got = try cal(&t, &v, .{});
     try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Wednesday 9 December 2026").?.description);
-    try testing.expectEqual(@as(?u32, 30 * 60 * 1000), got[0].redraw_in);
+    // Midnight in 30 minutes: a frame a minute on, in case the clock jumps.
+    try testing.expectEqual(@as(?u32, 60 * 1000), got[0].redraw_in);
     try got[0].end();
     // Past midnight: the 10th.
     try wallInParis(&t, ymd(2026, 12, 9), 23, 0);
     got = try cal(&t, &v, .{});
     try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Thursday 10 December 2026").?.description);
     try testing.expect(!std.mem.eql(u8, "Today", nodeNamed(&got[0], "Wednesday 9 December 2026").?.description));
-    try testing.expectEqual(@as(?u32, 24 * 3600 * 1000), got[0].redraw_in);
+    try testing.expectEqual(@as(?u32, 60 * 1000), got[0].redraw_in);
+    try got[0].end();
+    // Thirty seconds before midnight: a frame at midnight.
+    try wallInParis(&t, ymd(2026, 12, 10), 22, 59);
+    t.ui.wall.ns += 30 * std.time.ns_per_s;
+    got = try cal(&t, &v, .{});
+    try testing.expectEqual(@as(?u32, 30 * 1000), got[0].redraw_in);
     try got[0].end();
     // A closed date field shows no calendar: no frame at midnight.
     const closed = try field(&t, &v, .{});
@@ -2384,6 +2403,37 @@ test "#572: today by default is the frame's; across midnight in Paris the ring m
     try testing.expectEqualStrings("Today", nodeNamed(&got[0], "Tuesday 15 December 2026").?.description);
     try testing.expectEqual(null, got[0].redraw_in);
     try got[0].end();
+}
+
+test "#572: a wall clock stepped past midnight (a suspend) moves today within a minute of the frame clock" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    try wallInParis(&t, ymd(2026, 12, 9), 21, 0);
+    var w: Headless = try .open(testing.allocator, 300, 340, 1);
+    defer w.close();
+    // 22:00 in Paris on the 9th, two hours before midnight.
+    w.wall_ns = t.ui.wall.ns;
+    const App = struct {
+        w: *Headless,
+        v: ?PlainDate = null,
+        // Today in a frame a minute on (not the last, at the close).
+        today: ?PlainDate = null,
+        frames: usize = 0,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            app.frames += 1;
+            _ = try calendar(f, @src(), box, &app.v, .{});
+            if (f.time_ms >= 59_000 and f.time_ms <= 61_000) app.today = f.today();
+            // The machine sleeps three hours: the wall clock jumps, the
+            // frame clock doesn't.
+            if (app.frames == 1) app.w.wall_ns += 3 * 3600 * std.time.ns_per_s;
+        }
+    };
+    var app: App = .{ .w = &w };
+    w.advance(90 * 1000);
+    try t.ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(ymd(2026, 12, 10), app.today);
 }
 
 test "#572: at the end of the range there is no next midnight: no frame asked" {
