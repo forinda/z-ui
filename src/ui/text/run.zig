@@ -39,11 +39,18 @@
 //! levels mirror; then glyphs, each with the marks after it, are placed
 //! in visual order. `glyphs` stays in byte order, so x no longer rises
 //! with it once `rtl` is set.
-// ponytail: no complex scripts' shapers (Arabic joining, #403; Indic
-// reordering, #404): a script's shaper goes where each stretch meets
-// `gsub.apply` and `gpos.apply`, with the stretch's script in hand. Marks
-// in right-to-left text sit after their base as in left-to-right text
-// (gpos.zig places them for that). No Unicode normalization: e + U+0301
+//!
+//! Joining scripts (Arabic, Syriac, ...: joining.zig): each character's
+//! joining form is found over its whole script run, in logical order,
+//! before any face or level splits it; each glyph carries its form into
+//! GSUB, which applies `isol`, `fina`, `medi`, `init` and the rest to
+//! the glyphs of that form, in HarfBuzz's Arabic shaper's stages. Right
+//! to left a base and its marks show in reverse (`placeVisually`), so a
+//! mark, or any glyph with no advance after its base, is drawn from the
+//! base's pen, as HarfBuzz lays them out.
+// ponytail: no Indic shaper (reordering, #404): it goes where each
+// stretch meets `gsub.apply` and `gpos.apply`, with the stretch's script
+// in hand, as joining does. No Unicode normalization: e + U+0301
 // is é only where the font's GSUB composes it (HarfBuzz composes when
 // the font has the precomposed glyph).
 
@@ -58,6 +65,7 @@ const bidi = @import("bidi.zig");
 const script = @import("script.zig");
 const kern = @import("../font/kern.zig");
 const gpos = @import("../font/gpos.zig");
+const joining = @import("joining.zig");
 const Face = measure.Face;
 const compact = @import("../hash_map.zig").compact;
 
@@ -125,6 +133,11 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
     defer stretch.deinit(gpa);
     var places: std.ArrayList(gpos.Position) = .empty;
     defer places.deinit(gpa);
+    // A joining script's run: each character's joining form, by byte
+    // from the run's start (`joins`).
+    var forms: std.ArrayList(gsub.Form) = .empty;
+    defer forms.deinit(gpa);
+    var joins = false;
 
     // Bidi levels per byte, when the text has anything right to left.
     const levels = try bidiLevels(gpa, text, base);
@@ -143,27 +156,62 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
     while (at < text.len) {
         // A stretch of code points of one script whose glyphs come from
         // one face, at one level.
-        if (at >= script_run.end) script_run = scripts.next().?;
+        if (at >= script_run.end) {
+            script_run = scripts.next().?;
+            // Forms in logical order, over the whole run: a font
+            // fallback or a change of level inside it doesn't change
+            // which letters join.
+            joins = joining.joins(script_run.script);
+            if (joins) {
+                try forms.resize(gpa, script_run.end - script_run.start);
+                joining.forms(text[script_run.start..script_run.end], forms.items);
+            }
+        }
+        const formAt = struct {
+            fn f(on: bool, fs: []const gsub.Form, byte: usize) gsub.Form {
+                return if (on) fs[byte] else .none;
+            }
+        }.f;
         const level = levelAt(levels, at);
         const d = utf8.decode(text[at..]);
         const f, const g, const made = measure.pickStyled(faces, cpAt(d.cp, level), styleAt(spans, @intCast(at)));
+        var hides = ignorable(d.cp);
         stretch.clearRetainingCapacity();
-        try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at) });
+        try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
         at += d.len;
         while (at < script_run.end and levelAt(levels, at) == level) {
             const e = utf8.decode(text[at..]);
+            if (ignorable(e.cp)) {
+                // Drawn as nothing: it stays in the stretch, whatever
+                // face maps it, so it doesn't split a word's lookups.
+                hides = true;
+                try stretch.append(gpa, .{ .glyph = f.font.glyphIndex(e.cp), .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
+                at += e.len;
+                continue;
+            }
             const f2, const g2, const made2 = measure.pickStyled(faces, cpAt(e.cp, level), styleAt(spans, @intCast(at)));
             if (f2.id != f.id or made2 != made) break;
-            try stretch.append(gpa, .{ .glyph = g2, .byte = @intCast(at) });
+            try stretch.append(gpa, .{ .glyph = g2, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
             at += e.len;
         }
         const tags = script.otTags(script_run.script);
-        try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags });
+        try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags, .joining = joins });
         try places.resize(gpa, stretch.items.len);
         gpos.apply(f.font, stretch.items, places.items, .{ .script = tags, .rtl = level & 1 == 1 });
         const kerning: ?kern.Kerning = if (f.font.fixed_pitch) null else .init(f.font, tags);
         const units = size / @as(f32, @floatFromInt(f.font.units_per_em));
-        for (stretch.items, places.items) |item, place| {
+        const space = if (hides) f.font.glyphIndex(' ') else 0;
+        for (stretch.items, places.items) |item, place_in| {
+            var place = place_in;
+            var glyph = item.glyph;
+            if (hides and ignorable(utf8.decode(text[item.byte..]).cp)) {
+                // A default ignorable (ZWNJ, ZWJ, a bidi mark) is the
+                // font's space with no advance, or left out when it has
+                // none, as HarfBuzz hides them.
+                if (space == 0) continue;
+                glyph = space;
+                place = .{};
+            }
             var adv = @as(f32, @floatFromInt(place.advance)) * units;
             if (glyphs.items.len > 0) {
                 const last = &glyphs.items[glyphs.items.len - 1];
@@ -173,7 +221,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
                 // one's advance takes it: right to left, the new glyph
                 // shows left of the last.
                 if (kerning) |*k| if (last.level == level and prev.id == f.id and last.byte >= script_run.start) {
-                    const left, const right = if (level & 1 == 0) .{ last.glyph, item.glyph } else .{ item.glyph, last.glyph };
+                    const left, const right = if (level & 1 == 0) .{ last.glyph, glyph } else .{ glyph, last.glyph };
                     const px = @as(f32, @floatFromInt(k.pair(left, right))) * units;
                     if (level & 1 == 0) {
                         last.advance += px;
@@ -184,7 +232,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
             prev = f;
             try glyphs.append(gpa, .{
                 .font = f.id,
-                .glyph = item.glyph,
+                .glyph = glyph,
                 .x = pen,
                 .advance = adv,
                 .byte = item.byte,
@@ -198,6 +246,18 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
     }
     const rtl = levels != null and try placeVisually(gpa, glyphs.items);
     return .{ .glyphs = try glyphs.toOwnedSlice(gpa), .width = pen, .size = size, .len = @intCast(text.len), .rtl = rtl };
+}
+
+/// Whether `cp` is a default ignorable code point (DerivedCoreProperties.txt,
+/// Unicode 17), less the Hangul fillers and the shorthand format
+/// controls, which fonts draw as HarfBuzz leaves them: ZWNJ, ZWJ, bidi
+/// controls, variation selectors, tags, the soft hyphen; never shown.
+fn ignorable(cp: u21) bool {
+    if (cp < 0xAD) return false;
+    return switch (cp) {
+        0xAD, 0x34F, 0x61C, 0x17B4...0x17B5, 0x180B...0x180F, 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0xFE00...0xFE0F, 0xFEFF, 0xFFF0...0xFFF8, 0x1D173...0x1D17A, 0xE0000...0xE0FFF => true,
+        else => false,
+    };
 }
 
 /// The code point to draw: its mirror at a right-to-left level ("(" for
@@ -247,7 +307,11 @@ fn bidiLevels(gpa: std.mem.Allocator, text: []const u8, base: ?bidi.Direction) e
 
 /// Places glyphs in visual order (UAX #9 rule L2): each glyph with the
 /// marks after it (zero advance) is one unit, reordered by its level;
-/// x follows that order. Returns whether any unit is right to left.
+/// x follows that order. A right-to-left unit's glyphs show in reverse
+/// too, as HarfBuzz lays them out: its marks, and anything else with no
+/// advance (a lam-alef's alef in some fonts), are drawn from its base's
+/// pen, its left edge on screen. Returns whether any unit is right to
+/// left.
 fn placeVisually(gpa: std.mem.Allocator, glyphs: []Glyph) error{OutOfMemory}!bool {
     var units: std.ArrayList(u32) = .empty; // the first glyph of each unit
     defer units.deinit(gpa);
@@ -266,7 +330,9 @@ fn placeVisually(gpa: std.mem.Allocator, glyphs: []Glyph) error{OutOfMemory}!boo
     var pen: f32 = 0;
     for (bidi.reorder(unit_levels.items, order)) |u| {
         const end = if (u + 1 < units.items.len) units.items[u + 1] else glyphs.len;
-        for (glyphs[units.items[u]..end]) |*g| {
+        const unit = glyphs[units.items[u]..end];
+        for (0..unit.len) |k| {
+            const g = &unit[if (unit_levels.items[u] & 1 == 1) unit.len - 1 - k else k];
             g.x = pen;
             pen += g.advance;
         }
@@ -297,8 +363,8 @@ pub const Colored = struct { start: u32, end: u32, color: Color, style: measure.
 /// `drawSpan`, each glyph in the color of the range in `ranges` (sorted,
 /// not overlapping) holding its byte, `color` outside them.
 pub fn drawColored(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color, ranges: []const Colored, left: f32, right: f32) error{OutOfMemory}!void {
-    // A zero-advance glyph (a combining mark) sits at its base's end and
-    // inks over the base: it is drawn exactly when its base is.
+    // A zero-advance glyph (a combining mark) sits at an edge of its base
+    // and inks over it: it is drawn exactly when its base is.
     var base_drawn = false;
     for (run.glyphs) |g| {
         const at = x + g.x;
@@ -746,15 +812,17 @@ test "right-to-left text: Hebrew inside Latin is placed right to left, by level"
     try testing.expect(!ltr.rtl);
 }
 
-test "right-to-left: brackets mirror, marks stay after their base" {
+test "right-to-left: brackets mirror, marks are drawn from their base's pen" {
     const sans = try Font.parse(@import("../font/bundled.zig").sans);
     // A right-to-left paragraph: "(" shows as ")".
     const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "\u{5D0}(", 20, null);
     defer testing.allocator.free(run.glyphs);
     try testing.expectEqual(sans.glyphIndex(')'), run.glyphs[1].glyph);
     try testing.expect(run.glyphs[1].x < run.glyphs[0].x);
-    // א with a point (zero advance): the point stays after its base, at
-    // its end, as in left-to-right text; ב goes left of them.
+    // א with a point (zero advance): right to left a base and its marks
+    // show in reverse, the marks first, so the point's pen is the base's
+    // (its left edge on screen), as HarfBuzz places them; ב goes left
+    // of them.
     var glyphs = [_]Glyph{
         .{ .font = 0, .glyph = 1, .x = 0, .advance = 6, .byte = 0 },
         .{ .font = 0, .glyph = 2, .x = 0, .advance = 5, .byte = 1, .level = 1 },
@@ -762,7 +830,7 @@ test "right-to-left: brackets mirror, marks stay after their base" {
         .{ .font = 0, .glyph = 4, .x = 0, .advance = 5, .byte = 5, .level = 1 },
     };
     try testing.expect(try placeVisually(testing.allocator, &glyphs));
-    for (glyphs, [_]f32{ 0, 11, 16, 6 }) |g, x| try testing.expectEqual(x, g.x);
+    for (glyphs, [_]f32{ 0, 11, 11, 6 }) |g, x| try testing.expectEqual(x, g.x);
 }
 
 test "drawSpan draws right-to-left glyphs in the span wherever they are" {
@@ -1159,4 +1227,228 @@ test "golden: accents as combining marks land where the precomposed letters have
     }
     try testing.expect(differ * 20 < inked);
     try golden.expectMatches(.{ .pixels = &px, .width = w, .height = row * rows.len, .stride = w }, "text_marks");
+}
+
+/// Test helper: a cmap format 12 subtable mapping each (code point,
+/// glyph) pair, sorted by code point.
+fn cmap12(gpa: std.mem.Allocator, pairs: []const [2]u32) ![]const u8 {
+    const out = try gpa.alloc(u8, 16 + 12 * pairs.len);
+    std.mem.writeInt(u16, out[0..2], 12, .big);
+    std.mem.writeInt(u16, out[2..4], 0, .big);
+    std.mem.writeInt(u32, out[4..8], @intCast(out.len), .big);
+    std.mem.writeInt(u32, out[8..12], 0, .big);
+    std.mem.writeInt(u32, out[12..16], @intCast(pairs.len), .big);
+    for (pairs, 0..) |p, i| {
+        const at = out[16 + 12 * i ..];
+        std.mem.writeInt(u32, at[0..4], p[0], .big);
+        std.mem.writeInt(u32, at[4..8], p[0], .big);
+        std.mem.writeInt(u32, at[8..12], p[1], .big);
+    }
+    return out;
+}
+
+/// Test helper: the test font with Arabic letters in its cmap (A, B, C
+/// as before; beh 1,
+/// alef 2, lam 3, fatha 4, ZWNJ 5, ZWJ 6) and an `arab` GSUB: each
+/// form's feature adds to beh, alef and lam (isol 10, fina 20, medi 30,
+/// init 40), and `rlig` makes lam (init) + alef (fina) glyph 7.
+fn arabicFont(gpa: std.mem.Allocator) !Font {
+    const test_otl = @import("../font/test_otl.zig");
+    const b = test_otl.bytes;
+    const single = struct {
+        fn f(a: std.mem.Allocator, delta: u16) ![]const u8 {
+            var t = b(a);
+            try t.u16s(&.{ 1, 6, delta });
+            try t.buf.appendSlice(a, try test_otl.coverage(a, &.{ 1, 2, 3 }));
+            return t.buf.items;
+        }
+    }.f;
+    // LigatureSubst: its coverage ({43}) at 8, its one set at 14: 7
+    // from 43 + 22.
+    var st = b(gpa);
+    try st.u16s(&.{ 1, 8, 1, 14, 1, 1, 43, 1, 4, 7, 2, 22 });
+    const gsub_table = try test_otl.layoutTable(gpa, "arab", &.{
+        .{ .tag = "isol", .lookups = &.{0} },
+        .{ .tag = "fina", .lookups = &.{1} },
+        .{ .tag = "medi", .lookups = &.{2} },
+        .{ .tag = "init", .lookups = &.{3} },
+        .{ .tag = "rlig", .lookups = &.{4} },
+    }, &.{
+        .{ .kind = 1, .subtables = &.{try single(gpa, 10)} },
+        .{ .kind = 1, .subtables = &.{try single(gpa, 20)} },
+        .{ .kind = 1, .subtables = &.{try single(gpa, 30)} },
+        .{ .kind = 1, .subtables = &.{try single(gpa, 40)} },
+        .{ .kind = 4, .subtables = &.{st.buf.items} },
+    });
+    var f = try test_otl.fontWith(gpa, .{ .gsub = gsub_table });
+    f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x41, 1 }, .{ 0x42, 2 }, .{ 0x43, 3 }, .{ 0x627, 2 }, .{ 0x628, 1 }, .{ 0x644, 3 }, .{ 0x64E, 4 }, .{ 0x200C, 5 }, .{ 0x200D, 6 } }) };
+    return f;
+}
+
+test "Arabic: each letter takes its joining form, found in logical order" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const f = try arabicFont(arena.allocator());
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    for ([_]struct { []const u8, []const u16 }{
+        // beh beh alef, space, beh: initial, medial, final; isolated.
+        .{ "\u{628}\u{628}\u{627} \u{628}", &.{ 41, 31, 22, 0, 11 } },
+        // A vowel sign between doesn't break the join; ZWNJ does, ZWJ
+        // makes one (neither drawn: this font has no space for them).
+        .{ "\u{628}\u{64E}\u{628}", &.{ 41, 4, 21 } },
+        .{ "\u{628}\u{200C}\u{628}", &.{ 11, 11 } },
+        .{ "\u{628}\u{200D}", &.{41} },
+        // Inside Latin, the Arabic word still joins.
+        .{ "AB \u{628}\u{628} C", &.{ 1, 2, 0, 41, 21, 0, 3 } },
+    }) |c| {
+        const run = try shape(testing.allocator, &faces, c[0], 10, null);
+        defer testing.allocator.free(run.glyphs);
+        var got: [16]u16 = undefined;
+        for (run.glyphs, got[0..run.glyphs.len]) |g, *v| v.* = g.glyph;
+        testing.expectEqualSlices(u16, c[1], got[0..run.glyphs.len]) catch |e| {
+            std.debug.print("got {any}\n", .{got[0..run.glyphs.len]});
+            return e;
+        };
+        try testing.expect(run.rtl);
+    }
+}
+
+test "Arabic: lam-alef is one glyph; carets go between its letters, right to left" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const f = try arabicFont(arena.allocator());
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    const hit = @import("hit.zig");
+    const text = "\u{644}\u{627}";
+    const run = try shape(testing.allocator, &faces, text, 10, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(1, run.glyphs.len);
+    try testing.expectEqual(7, run.glyphs[0].glyph);
+    try testing.expectEqual(6, run.width);
+    // Right to left: before the lam at the right edge, between the two
+    // in the middle, after the alef at the left edge.
+    try testing.expectEqual(6, hit.caretX(&run, text, 0));
+    try testing.expectEqual(3, hit.caretX(&run, text, 2));
+    try testing.expectEqual(0, hit.caretX(&run, text, 4));
+    try testing.expectEqual(0, hit.hit(&run, text, 5.5).at);
+    try testing.expectEqual(2, hit.hit(&run, text, 3.5).at);
+    try testing.expectEqual(2, hit.hit(&run, text, 2.5).at);
+    try testing.expectEqual(4, hit.hit(&run, text, 0.5).at);
+    const spans = try hit.selection(testing.allocator, &run, text, 0, 2);
+    defer testing.allocator.free(spans);
+    try testing.expectEqualSlices(hit.Span, &.{.{ .x0 = 3, .x1 = 6 }}, spans);
+}
+
+test "Arabic in a font without it, or without its features, still draws" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const text = "\u{633}\u{644}\u{627}\u{645} \u{0644}\u{0627}";
+    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, text, 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(7, run.glyphs.len);
+    try testing.expect(run.rtl);
+}
+
+test "Arabic shaping survives running out of memory anywhere" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const f = try arabicFont(arena.allocator());
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn go(gpa: std.mem.Allocator, font: *const Font) !void {
+            const run = try shape(gpa, &.{.{ .font = font, .id = 0 }}, "A \u{644}\u{627}\u{628}\u{628} B", 10, null);
+            gpa.free(run.glyphs);
+        }
+    }.go, .{&f});
+}
+
+/// Test helper: a Noto Arabic family's regular face from the system
+/// ("NotoSansArabic", "NotoNaskhArabic"), or null when it isn't
+/// installed (no Arabic font is bundled). Free with `testing.allocator`.
+fn systemArabic(comptime family: []const u8) ?[]u8 {
+    for ([_][]const u8{
+        "/usr/share/fonts/truetype/noto/" ++ family ++ "-Regular.ttf",
+        "/usr/share/fonts/noto/" ++ family ++ "-Regular.ttf",
+        "/usr/share/fonts/google-noto/" ++ family ++ "-Regular.ttf",
+    }) |path| {
+        return std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(8 << 20)) catch continue;
+    }
+    return null;
+}
+
+test "Noto Sans Arabic: joined forms are the glyphs its presentation forms map to" {
+    const data = systemArabic("NotoSansArabic") orelse return error.SkipZigTest;
+    defer testing.allocator.free(data);
+    const f = try Font.parse(data);
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    // Each case: the text, and the presentation form (Arabic
+    // Presentation Forms-B, the forms as characters) of each glyph the
+    // shaper gives, by the font's own cmap. Isolated letters keep the
+    // letter's own glyph (the font's presentation forms map to copies).
+    for ([_]struct { []const u8, []const u21 }{
+        // seen: isolated; then initial, medial, final in a row.
+        .{ "\u{633}", &.{0x633} },
+        .{ "\u{633}\u{633}\u{633}", &.{ 0xFEB3, 0xFEB4, 0xFEB2 } },
+        // meem alef: initial, final; alef meem: both isolated.
+        .{ "\u{645}\u{627}", &.{ 0xFEE3, 0xFE8E } },
+        .{ "\u{627}\u{645}", &.{ 0x627, 0x645 } },
+        // ZWNJ breaks a join; it is drawn as the font's space.
+        .{ "\u{645}\u{200C}\u{645}", &.{ 0x645, ' ', 0x645 } },
+        // lam alef: the required ligature, isolated and after a joining
+        // letter.
+        .{ "\u{644}\u{627}", &.{0xFEFB} },
+        .{ "\u{633}\u{644}\u{627}", &.{ 0xFEB3, 0xFEFC } },
+    }) |c| {
+        const run = try shape(testing.allocator, &faces, c[0], 20, null);
+        defer testing.allocator.free(run.glyphs);
+        var want: [8]u16 = undefined;
+        for (c[1], want[0..c[1].len]) |cp, *g| g.* = f.glyphIndex(cp);
+        var got: [8]u16 = undefined;
+        for (run.glyphs, got[0..run.glyphs.len]) |g, *v| v.* = g.glyph;
+        testing.expectEqualSlices(u16, want[0..c[1].len], got[0..run.glyphs.len]) catch |e| {
+            std.debug.print("case {any}: got {any}\n", .{ c[0], got[0..run.glyphs.len] });
+            return e;
+        };
+    }
+}
+
+test "Noto Naskh Arabic: lam-alef's alef, a glyph of no advance, is drawn over the lam" {
+    const data = systemArabic("NotoNaskhArabic") orelse return error.SkipZigTest;
+    defer testing.allocator.free(data);
+    const f = try Font.parse(data);
+    // The font's rlig gives lam and alef their lam-alef shapes (two
+    // glyphs, the alef with no advance) rather than one ligature. Right
+    // to left the alef is drawn first, from the lam's pen: its left
+    // edge on screen, where the lam's shape leaves room for it.
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "\u{644}\u{627}", 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    try testing.expectEqual(0, run.glyphs[1].advance);
+    try testing.expectEqual(run.glyphs[0].x, run.glyphs[1].x);
+}
+
+test "ZWNJ, ZWJ and other default ignorables draw nothing and take no room" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // The Arabic test font maps ZWNJ and ZWJ to glyphs 600 wide and has
+    // no space: they're left out. The joins they make or break stay.
+    const f = try arabicFont(arena.allocator());
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "\u{628}\u{200C}\u{628}\u{200D}", 10, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    try testing.expectEqual(11, run.glyphs[0].glyph);
+    try testing.expectEqual(41, run.glyphs[1].glyph);
+    // Inter has a space: they become it, with no advance, and stay in
+    // the face's stretch (Inter maps neither).
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{ .{ .font = &sans, .id = 0 }, .{ .font = &f, .id = 1 } };
+    const text = "a\u{200C}b\u{200B}\u{2060}c\u{FEFF}\u{200E}";
+    const latin = try shape(testing.allocator, &faces, text, 20, null);
+    defer testing.allocator.free(latin.glyphs);
+    const plain = try shape(testing.allocator, &faces, "abc", 20, null);
+    defer testing.allocator.free(plain.glyphs);
+    try testing.expectEqual(plain.width, latin.width);
+    for (latin.glyphs) |g| {
+        try testing.expectEqual(0, g.font);
+        if (g.glyph == sans.glyphIndex(' ')) try testing.expectEqual(0, g.advance);
+    }
+    try testing.expectEqual(8, latin.glyphs.len);
 }
