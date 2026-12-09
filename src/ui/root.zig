@@ -388,6 +388,7 @@ test {
     _ = @import("widgets/step_indicator.zig");
     _ = @import("widgets/segmented.zig");
     _ = @import("widgets/color_picker.zig");
+    _ = @import("widgets/date_picker.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
     _ = @import("widgets/preferences.zig");
