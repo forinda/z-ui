@@ -24,9 +24,20 @@
 //! to the one with the keyboard focus (`wl_keyboard.enter`), a drag from
 //! another app to the one it entered (`wl_data_device.enter`).
 //!
+//!
+//! Popups (`syncPopups`): menus, dropdowns and tooltips on surfaces of
+//! their own with the xdg_popup role, each a `Window` in the first
+//! one's `others` (so events route to it as to another toplevel) with a
+//! `role` naming its toplevel. An xdg_positioner says where it goes (an
+//! anchor rect, gravity, flip/slide/resize); the compositor's answer
+//! (xdg_popup.configure) is its place (`popupPlaces`). Its pointer and
+//! keyboard events go to its toplevel's queue, moved to its place
+//! there, so the app's frames see one window; crossing between a
+//! toplevel and its popups is a motion, not a leave and an enter.
+//!
 //! Protocols: wayland.xml (wl_display, wl_registry, wl_compositor,
 //! wl_surface, wl_shm, wl_shm_pool, wl_buffer), xdg-shell.xml
-//! (xdg_wm_base, xdg_surface, xdg_toplevel), fractional-scale-v1.xml,
+//! (xdg_wm_base, xdg_surface, xdg_toplevel, xdg_positioner, xdg_popup), fractional-scale-v1.xml,
 //! viewporter.xml; input: wl_seat, wl_pointer, wl_keyboard (keymap and
 //! key handling in `keyboard.zig`), cursor-shape-v1.
 
@@ -124,8 +135,24 @@ const op = struct {
     const wm_base_get_xdg_surface = 2;
     const wm_base_pong = 3;
     const wm_base_ping = 0; // event
+    const wm_base_create_positioner = 1;
+    const positioner_destroy = 0;
+    const positioner_set_size = 1;
+    const positioner_set_anchor_rect = 2;
+    const positioner_set_anchor = 3;
+    const positioner_set_gravity = 4;
+    const positioner_set_constraint_adjustment = 5;
+    const positioner_set_offset = 6;
+    const positioner_set_reactive = 7; // since v3
+    const popup_destroy = 0;
+    const popup_grab = 1;
+    const popup_reposition = 2; // since v3
+    const popup_configure = 0; // events from here on
+    const popup_done = 1;
     const xdg_surface_destroy = 0;
     const xdg_surface_get_toplevel = 1;
+    const xdg_surface_get_popup = 2;
+    const xdg_surface_set_window_geometry = 3;
     const xdg_surface_ack_configure = 4;
     const xdg_surface_configure = 0; // event
     const toplevel_destroy = 0;
@@ -326,6 +353,30 @@ sync_callback: u32 = 0,
 /// the window is hidden).
 frame_callback: u32 = 0,
 
+/// Bumped when one of this window's popups is placed or done
+/// (`syncPopups`): the app's next frame should hear it.
+popup_changes: u32 = 0,
+/// Set when this `Window` is a popup (`syncPopups`): an xdg_popup of
+/// a toplevel, drawn by that one's frames.
+role: ?PopupRole = null,
+xdg_popup: u32 = 0,
+/// Bound xdg_wm_base version: popups need 3 (reposition).
+wm_base_bound: u32 = 0,
+/// Of the first window: where the surface the pointer is over sits in
+/// the window it belongs to (a popup's place; 0 for a toplevel), in
+/// logical pixels.
+pointer_dx: f32 = 0,
+pointer_dy: f32 = 0,
+/// Of the first window: the window the pointer and the keyboard focus
+/// just left, told only if they don't come right back to another of its
+/// surfaces (a popup of it, or it from one): crossing between a window
+/// and its popups is no leave.
+pointer_leaving: ?*Window = null,
+keyboard_leaving: ?*Window = null,
+/// The surfaces they left.
+pointer_left: u32 = 0,
+keyboard_left: u32 = 0,
+
 /// `SystemResources`: the system refused a resource other than memory
 /// for the buffer pool (a file descriptor limit, say).
 pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Truncated, OutOfMemory, SystemResources };
@@ -333,6 +384,38 @@ pub const Error = Connection.Error || error{ MissingGlobal, ProtocolError, Trunc
 /// A shape's theme image: not looked for yet, looked for and missing,
 /// or loaded.
 const CursorSlot = union(enum) { untried, missing, image: xcursor.Loaded };
+
+/// What a popup `Window` is: whose, opened from what, as asked, and where
+/// the compositor put it.
+const PopupRole = struct {
+    /// The toplevel whose frames draw it and hear its input.
+    owner: *Window,
+    /// The popup it opens from (a submenu's menu); null: `owner`.
+    over: ?*Window,
+    /// As the app last asked (`syncPopups`).
+    ask: WindowFrame.Popup,
+    /// What was last sent to the compositor, in logical pixels.
+    sent: Positioned,
+    /// Its box from the last configure, relative to `over`'s (or the
+    /// window's), logical; and the one waiting for xdg_surface.configure.
+    box: [4]i32 = @splat(0),
+    pending: [4]i32 = @splat(0),
+    /// The compositor closed it (xdg_popup.popup_done).
+    done: bool = false,
+    /// A buffer was committed: popups may open from it.
+    mapped: bool = false,
+    /// The last xdg_popup.reposition's token.
+    token: u32 = 0,
+};
+
+/// A popup's placement as the compositor gets it (logical pixels).
+const Positioned = struct {
+    anchor: [4]i32,
+    size: [2]i32,
+    side: WindowFrame.Side,
+    gap: i32,
+    margin: i32,
+};
 
 /// Shared memory holding both buffers at the current window size.
 pub const Pool = struct {
@@ -448,6 +531,7 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
     w.compositor = try w.bind(comp, "wl_compositor", compositor_version);
     w.compositor_bound = @min(comp.version, compositor_version);
     w.wm_base = try w.bind(wm, "xdg_wm_base", wm_base_version);
+    w.wm_base_bound = @min(wm.version, wm_base_version);
     w.shm = try w.bind(shm, "wl_shm", shm_version);
     // Fractional scaling needs both; without them we fall back to integer.
     if (globals.fractional_manager != null and globals.viewporter != null) {
@@ -541,8 +625,10 @@ fn destroyToplevel(w: *Window) void {
     if (w.fractional != 0) c.request(w.fractional, op.fractional_destroy, .{}) catch {};
     if (w.decoration != 0) c.request(w.decoration, op.decoration_destroy, .{}) catch {};
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
+    if (w.xdg_popup != 0) c.request(w.xdg_popup, op.popup_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
     if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
+    w.xdg_popup = 0;
     w.viewport = 0;
     w.fractional = 0;
     w.decoration = 0;
@@ -613,7 +699,7 @@ fn windowOf(w: *Window, obj: u32) ?*Window {
 }
 
 fn owns(w: *const Window, obj: u32) bool {
-    for ([_]u32{ w.surface, w.xdg_surface, w.toplevel, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id }) |id| {
+    for ([_]u32{ w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id }) |id| {
         if (id == obj) return true;
     }
     return false;
@@ -634,14 +720,19 @@ fn missing(diag: ?*Diagnostics, interface: []const u8) error{MissingGlobal} {
 pub fn close(w: *Window) void {
     if (w.parent) |first| {
         if (!w.orphaned) {
+            // Its popups first: the compositor wants the topmost
+            // destroyed before the one it opens from.
+            w.closePopups();
             w.destroyToplevel();
             for (first.others.items, 0..) |o, i| if (o == w) {
-                _ = first.others.swapRemove(i);
+                _ = first.others.orderedRemove(i); // kept in order: popups after what they open from
                 break;
             };
             if (first.pointer_on == w) first.pointer_on = null;
             if (first.keyboard_on == w) first.keyboard_on = null;
             if (first.drag_on == w) first.drag_on = null;
+            if (first.pointer_leaving == w) first.pointer_leaving = null;
+            if (first.keyboard_leaving == w) first.keyboard_leaving = null;
         }
         const gpa = w.keys.gpa;
         w.keys.deinit();
@@ -649,7 +740,9 @@ pub fn close(w: *Window) void {
         gpa.destroy(w);
         return;
     }
+    w.closePopups();
     for (w.others.items) |o| {
+        o.closePopups();
         o.destroyToplevel();
         o.orphaned = true;
     }
@@ -1162,6 +1255,7 @@ fn seatKeyboard(w: *Window, has: bool) Error!void {
         if (w.seat_bound >= 3) try w.link().request(w.keyboard, op.keyboard_release, .{});
         w.dropped_keyboard = w.keyboard;
         w.keyboard = 0;
+        w.flushKeyboardLeave();
         if (w.keyboard_focus) w.keys.leave(&w.focusWindow().events);
         w.keyboard_focus = false;
         w.keyboard_on = null;
@@ -1182,15 +1276,27 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
         op.keyboard_enter => {
             _ = try r.uint(); // serial
             // Which of the app's windows: keys go there until a leave.
-            w.keyboard_on = w.windowOf(try r.uint()) orelse w;
+            // A popup's (a menu's grab takes the focus) are its window's.
+            const surface = try r.uint();
+            w.keyboard_on = (w.windowOf(surface) orelse w).inputWindow();
+            w.keyboard_focus = true;
+            if (w.keyboard_leaving == w.keyboard_on and w.keyboard_left != surface) {
+                w.keyboard_leaving = null; // back to the window it left: nothing to tell
+                return;
+            }
+            w.flushKeyboardLeave();
             // The keys already held come along; they get no events (they
             // were pressed elsewhere).
-            w.keyboard_focus = true;
             w.keys.enter(&w.focusWindow().events);
         },
         op.keyboard_leave => {
+            // Told at the end of this batch of events, unless an enter
+            // to the same window (its popup) comes first.
+            w.flushKeyboardLeave();
+            w.keyboard_leaving = w.focusWindow();
+            _ = try r.uint(); // serial
+            w.keyboard_left = try r.uint();
             w.keyboard_focus = false;
-            w.keys.leave(&w.focusWindow().events);
             w.keyboard_on = null;
         },
         op.keyboard_key => {
@@ -1256,9 +1362,18 @@ fn now() i64 {
 /// The pointer is the first window's; its events go to the window it
 /// entered (`pointer_on`), in that window's pixels.
 fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
+    var crossed = false; // back on the window it just left: no leave, no enter
     if (opcode == op.pointer_enter) {
         w.enter_serial = try r.uint();
-        w.pointer_on = w.windowOf(try r.uint()) orelse w;
+        const surface = try r.uint();
+        const over = w.windowOf(surface) orelse w;
+        // A popup's input is its window's, at the popup's place there.
+        w.pointer_on = over.inputWindow();
+        const at = over.surfaceOrigin();
+        w.pointer_dx = at[0];
+        w.pointer_dy = at[1];
+        crossed = w.pointer_leaving == w.pointer_on and w.pointer_left != surface;
+        if (crossed) w.pointer_leaving = null else w.flushLeave();
     }
     const to = w.pointer_on orelse w;
     const scale = to.pixelScale();
@@ -1267,8 +1382,8 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             if (opcode == op.pointer_motion) _ = try r.uint(); // time
             w.pointer_x = @floatCast((try r.fixed()).toFloat());
             w.pointer_y = @floatCast((try r.fixed()).toFloat());
-            const at: Event.Point = .{ .x = w.pointer_x * scale, .y = w.pointer_y * scale };
-            to.events.push(if (opcode == op.pointer_enter) .{ .pointer_enter = at } else .{ .pointer_motion = at });
+            const at: Event.Point = .{ .x = (w.pointer_x + w.pointer_dx) * scale, .y = (w.pointer_y + w.pointer_dy) * scale };
+            to.events.push(if (opcode == op.pointer_enter and !crossed) .{ .pointer_enter = at } else .{ .pointer_motion = at });
             if (opcode == op.pointer_enter) {
                 w.pointer_inside = true;
                 w.cursor_sent = 0;
@@ -1276,9 +1391,14 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             }
         },
         op.pointer_leave => {
+            _ = try r.uint(); // serial
             w.flushScroll();
             w.pointer_inside = false;
-            to.events.push(.pointer_leave);
+            // Told at the frame, unless an enter to the same window
+            // (its popup) comes first.
+            w.flushLeave();
+            w.pointer_leaving = to;
+            w.pointer_left = try r.uint();
             w.pointer_on = null;
         },
         op.pointer_button => {
@@ -1288,7 +1408,7 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const pressed = (try r.uint()) == 1;
             if (pressed) w.input_serial = serial;
             if (pressed) w.press_serial = serial;
-            to.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale, .time = time, .mods = w.keys.currentMods() } });
+            to.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = (w.pointer_x + w.pointer_dx) * scale, .y = (w.pointer_y + w.pointer_dy) * scale, .time = time, .mods = w.keys.currentMods() } });
         },
         op.pointer_axis => {
             _ = try r.uint(); // time
@@ -1320,9 +1440,47 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
                 else => {},
             }
         },
-        op.pointer_frame => w.flushScroll(),
+        op.pointer_frame => {
+            w.flushScroll();
+            w.flushLeave();
+        },
         else => {}, // axis_stop, axis_relative_direction: not needed yet
     }
+}
+
+/// Tells the window the pointer or keyboard left that it is gone, if
+/// it hasn't come back.
+fn flushLeave(w: *Window) void {
+    if (w.pointer_leaving) |l| l.events.push(.pointer_leave);
+    w.pointer_leaving = null;
+}
+
+fn flushKeyboardLeave(w: *Window) void {
+    if (w.keyboard_leaving) |l| w.keys.leave(&l.events);
+    w.keyboard_leaving = null;
+}
+
+/// The window whose frames hear this one's input: a popup's owner, else
+/// itself.
+fn inputWindow(w: *Window) *Window {
+    return if (w.role) |r| r.owner else w;
+}
+
+/// Where this surface's top left corner is in the window it belongs
+/// to, in logical pixels: a popup's place less its margin; 0 for a
+/// toplevel.
+fn surfaceOrigin(w: *const Window) [2]f32 {
+    const r = w.role orelse return .{ 0, 0 };
+    const at = boxOrigin(w);
+    return .{ @floatFromInt(at[0] - r.sent.margin), @floatFromInt(at[1] - r.sent.margin) };
+}
+
+/// Where a popup's box is in its window, logical: the boxes it opens
+/// from added up; 0 for a toplevel.
+fn boxOrigin(w: *const Window) [2]i32 {
+    const r = w.role orelse return .{ 0, 0 };
+    const at = if (r.over) |o| boxOrigin(o) else [2]i32{ 0, 0 };
+    return .{ at[0] + r.box[0], at[1] + r.box[1] };
 }
 
 /// Queues the gathered scroll, if any axis moved, and starts over.
@@ -1430,7 +1588,8 @@ pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
 pub fn present(w: *Window, f: Frame, damage: ?[]const Area) Error!void {
     const b = &w.buffers[f.buffer];
     const c = w.link();
-    try w.askFrame();
+    // A popup is shown with its window's frames, paced by that one's.
+    if (w.role == null) try w.askFrame();
     // Scale state is double-buffered: it applies with this commit.
     if (w.viewport != 0) {
         if (w.committed_width != w.width or w.committed_height != w.height) {
@@ -1576,6 +1735,9 @@ fn roundtrip(w: *Window, globals: *Globals) Error!void {
 fn dispatchWith(w: *Window, globals: *Globals) Error!void {
     try w.link().receive();
     while (try w.link().nextMessage()) |m| try w.handle(m, globals);
+    // A leave not followed by an enter to the same window is one.
+    w.flushLeave();
+    w.flushKeyboardLeave();
 }
 
 fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
@@ -1639,6 +1801,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
             w.pointer = 0;
             // The compositor needn't send leave first; the app still
             // needs to hear the pointer is gone.
+            w.flushLeave();
             if (w.pointer_inside) (w.pointer_on orelse w).events.push(.pointer_leave);
             w.pointer_inside = false;
             w.pointer_on = null;
@@ -1712,6 +1875,29 @@ fn handleSurface(w: *Window, obj: u32, opcode: u16, r: *wire.Reader) Error!void 
         w.pending_decorations = if (try r.uint() == op.decoration_server_side) .server else .client;
     } else if (obj == w.toplevel and opcode == op.toplevel_close) {
         w.events.push(.close);
+    } else if (obj == w.xdg_popup and opcode == op.popup_configure) {
+        // Applied when the matching xdg_surface.configure arrives.
+        w.role.?.pending = .{ try r.int(), try r.int(), try r.int(), try r.int() };
+    } else if (obj == w.xdg_popup and opcode == op.popup_done) {
+        const role = &w.role.?;
+        role.done = true;
+        role.owner.popup_changes +%= 1;
+    } else if (obj == w.xdg_surface and w.role != null and opcode == op.xdg_surface_configure) {
+        const role = &w.role.?;
+        // A compositor's nonsense size is kept sane: at least a pixel,
+        // the buffer within `max_pixels`.
+        const m = role.sent.margin;
+        role.box = role.pending;
+        role.box[2] = std.math.clamp(role.box[2], 1, max_pixels - 2 * m);
+        role.box[3] = std.math.clamp(role.box[3], 1, max_pixels - 2 * m);
+        w.width = role.box[2] + 2 * m;
+        w.height = role.box[3] + 2 * m;
+        // The box is where it was placed; the margin (a shadow) outside.
+        try w.link().request(w.xdg_surface, op.xdg_surface_set_window_geometry, .{ m, m, role.box[2], role.box[3] });
+        try w.link().request(w.xdg_surface, op.xdg_surface_ack_configure, .{try r.uint()});
+        w.configure_uncommitted = true;
+        w.configured = true;
+        role.owner.popup_changes +%= 1;
     } else if (obj == w.xdg_surface and opcode == op.xdg_surface_configure) {
         w.activated = w.pending_activated;
         w.state = w.pending_state;
@@ -1759,9 +1945,268 @@ fn clipboardTarget(w: *Window, obj: u32, opcode: u16, r: wire.Reader) *Window {
         var peek = r;
         _ = peek.uint() catch return w.focusWindow(); // serial
         const surface = peek.uint() catch return w.focusWindow();
-        w.drag_on = w.windowOf(surface) orelse w;
+        // ponytail: a drag over a popup goes to its window at the
+        // popup's surface coordinates, not its place in the window.
+        w.drag_on = (w.windowOf(surface) orelse w).inputWindow();
     }
     return w.drag_on orelse w.focusWindow();
+}
+
+/// Whether this window shows popups on surfaces of their own
+/// (`syncPopups`): the compositor has xdg_wm_base v3 (reposition) and
+/// a seat. Otherwise popups stay in the window.
+pub fn canPopup(w: *const Window) bool {
+    const first = w.root();
+    return first.wm_base_bound >= 3 and first.seat != 0;
+}
+
+/// Most popups a window has open at once; more asked for are left out
+/// (logged).
+pub const max_popups = 16;
+
+// ponytail: a popup draws at its toplevel's scale, not one of its own
+// (wp_fractional_scale_v1 per popup); a popup on another output at
+// another scale is drawn at the window's and scaled by the compositor.
+// ponytail: input methods (zwp_text_input_v3) follow the keyboard
+// focus's surface: while a menu's grab holds it, the window's text
+// field gets no preedit; a combobox typed into with an IME would want
+// its popup to take no grab.
+
+/// Makes this window's popups on surfaces of their own what `asks`
+/// says (`canPopup` first): each new one an xdg_popup placed by an
+/// xdg_positioner (`WindowFrame.Popup`: next to its anchor on its side,
+/// flipped, slid or shrunk by the compositor to stay on screen),
+/// grabbing the pointer and keyboard with the latest press's serial
+/// when it asks to and there was one; one whose anchor, size or side
+/// changed repositioned; the rest destroyed, the topmost first. A
+/// popup opening from another (`parent`) is made once that one shows
+/// (`presentPopup`): call this again after presenting. A grabbing popup
+/// the compositor closed (`Place.done`) stays closed until it is no
+/// longer asked for; a tooltip's is made again. Where each went comes
+/// back in `popupPlaces`, after a configure (`popup_changes` counts
+/// them). Input on a popup comes as the window's, at its place there.
+pub fn syncPopups(w: *Window, asks: []const WindowFrame.Popup) Error!void {
+    const first = w.root();
+    // Those not asked for, or asked differently: the newest first, so a
+    // submenu goes before its menu (`close` takes a popup's own first).
+    var i = first.others.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (i >= first.others.items.len) continue;
+        const p = first.others.items[i];
+        const role = p.role orelse continue;
+        if (role.owner != w) continue;
+        const keep = for (asks) |a| {
+            if (a.key != role.ask.key) continue;
+            break a.parent == role.ask.parent and a.grab == role.ask.grab and !(role.done and !a.grab);
+        } else false;
+        if (!keep) p.close();
+    }
+    var count: usize = 0;
+    for (first.others.items) |p| if (p.role) |role| if (role.owner == w) {
+        count += 1;
+    };
+    for (asks) |a| {
+        if (a.key == 0) continue;
+        if (w.popupOf(a.key)) |p| {
+            try p.reposition(a);
+            continue;
+        }
+        const over: ?*Window = if (a.parent == 0) null else w.popupOf(a.parent) orelse continue;
+        // The one it opens from must show first; the caller syncs again.
+        if (over) |o| if (!o.role.?.mapped) continue;
+        if (count == max_popups) {
+            log.warn("more than {d} popups open: one left out", .{max_popups});
+            continue;
+        }
+        try w.openPopup(over, a);
+        count += 1;
+    }
+}
+
+/// This window's popup `key`; null for none.
+fn popupOf(w: *Window, key: u64) ?*Window {
+    for (w.root().others.items) |p| if (p.role) |role| if (role.owner == w and role.ask.key == key) return p;
+    return null;
+}
+
+/// Closes this window's popups (a toplevel's) or those opening from it
+/// (a popup's), the newest first.
+fn closePopups(w: *Window) void {
+    const first = w.root();
+    var i = first.others.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (i >= first.others.items.len) continue;
+        const p = first.others.items[i];
+        const role = p.role orelse continue;
+        if (role.over == w or (role.over == null and role.owner == w)) p.close();
+    }
+}
+
+/// `a` as the compositor gets it: logical pixels, the anchor relative
+/// to the box of the popup it opens from (`over`), sizes at least 1.
+fn positioned(w: *const Window, over: ?*const Window, a: WindowFrame.Popup) Positioned {
+    const s = w.pixelScale();
+    const at = if (over) |o| boxOrigin(o) else [2]i32{ 0, 0 };
+    const x = toLogical(a.anchor.x, s);
+    const y = toLogical(a.anchor.y, s);
+    return .{
+        .anchor = .{ x - at[0], y - at[1], @max(1, toLogical(a.anchor.x + a.anchor.w, s) - x), @max(1, toLogical(a.anchor.y + a.anchor.h, s) - y) },
+        .size = .{ std.math.clamp(toLogical(a.width, s), 1, max_pixels), std.math.clamp(toLogical(a.height, s), 1, max_pixels) },
+        .side = a.side,
+        .gap = std.math.clamp(toLogical(a.gap, s), -max_pixels, max_pixels),
+        .margin = std.math.clamp(toLogical(a.margin, s), 0, max_margin),
+    };
+}
+
+/// Widest margin around a popup's box (logical pixels): a shadow's.
+const max_margin = 256;
+
+/// Pixels to logical pixels, rounded; NaN is 0 and the rest kept within
+/// `max_pixels` either way.
+fn toLogical(px: f32, scale: f32) i32 {
+    const v = px / scale;
+    if (!(v == v)) return 0;
+    return @intFromFloat(std.math.clamp(@round(v), -max_pixels, max_pixels));
+}
+
+/// Sends an xdg_positioner for `p` and returns its id (destroy it once
+/// used).
+fn positioner(w: *Window, p: Positioned) Error!u32 {
+    const c = w.link();
+    const id = try c.newObject(.xdg_positioner);
+    try c.request(w.root().wm_base, op.wm_base_create_positioner, .{id});
+    // Aligned with the anchor's start, on its side; flipped to the other
+    // side, then slid along it or shrunk, where it doesn't fit: what
+    // `widgets.popup.place` does in a window.
+    const anchor: u32, const gravity: u32, const constraint: u32, const dx: i32, const dy: i32 = switch (p.side) {
+        .below => .{ 6, 8, 1 | 8 | 16 | 32, 0, p.gap }, // bottom_left, bottom_right; slide_x, flip_y, resize
+        .above => .{ 5, 7, 1 | 8 | 16 | 32, 0, -p.gap }, // top_left, top_right
+        .right => .{ 7, 8, 2 | 4 | 16 | 32, p.gap, 0 }, // top_right, bottom_right; slide_y, flip_x, resize
+        .left => .{ 5, 6, 2 | 4 | 16 | 32, -p.gap, 0 }, // top_left, bottom_left
+    };
+    try c.request(id, op.positioner_set_size, .{ p.size[0], p.size[1] });
+    try c.request(id, op.positioner_set_anchor_rect, .{ p.anchor[0], p.anchor[1], p.anchor[2], p.anchor[3] });
+    try c.request(id, op.positioner_set_anchor, .{anchor});
+    try c.request(id, op.positioner_set_gravity, .{gravity});
+    try c.request(id, op.positioner_set_constraint_adjustment, .{constraint});
+    try c.request(id, op.positioner_set_offset, .{ dx, dy });
+    // Placed again when its window moves or resizes.
+    try c.request(id, op.positioner_set_reactive, .{});
+    return id;
+}
+
+/// Opens a popup of this toplevel from `over` (or the window itself):
+/// a surface with the xdg_popup role, committed with no buffer, so the
+/// compositor answers with where it goes.
+fn openPopup(w: *Window, over: ?*Window, a: WindowFrame.Popup) Error!void {
+    const first = w.root();
+    const gpa = first.keys.gpa;
+    try first.others.ensureUnusedCapacity(gpa, 1);
+    const p = try gpa.create(Window);
+    const sent = w.positioned(over, a);
+    p.* = .{
+        .conn = undefined, // the first window's (`link`)
+        .registry = first.registry,
+        .parent = first,
+        .keys = .init(gpa),
+        .clipboard = .init(gpa, .clipboard),
+        .primary = .init(gpa, .primary),
+        .compositor = first.compositor,
+        .compositor_bound = first.compositor_bound,
+        .wm_base = first.wm_base,
+        .shm = first.shm,
+        .viewporter = first.viewporter,
+        .seat = first.seat,
+        .seat_bound = first.seat_bound,
+        .scale120 = w.scale120,
+        .role = .{ .owner = w, .over = over, .ask = a, .sent = sent },
+    };
+    first.others.appendAssumeCapacity(p);
+    errdefer p.close();
+    const c = first.link();
+    p.surface = try c.newObject(.wl_surface);
+    try c.request(p.compositor, op.compositor_create_surface, .{p.surface});
+    // Drawn at its window's scale: with a viewport at a fractional one.
+    if (p.viewporter != 0) {
+        p.viewport = try c.newObject(.wp_viewport);
+        try c.request(p.viewporter, op.viewporter_get_viewport, .{ p.viewport, p.surface });
+    }
+    p.xdg_surface = try c.newObject(.xdg_surface);
+    try c.request(p.wm_base, op.wm_base_get_xdg_surface, .{ p.xdg_surface, p.surface });
+    const pos = try p.positioner(sent);
+    p.xdg_popup = try c.newObject(.xdg_popup);
+    try c.request(p.xdg_surface, op.xdg_surface_get_popup, .{ p.xdg_popup, if (over) |o| o.xdg_surface else w.xdg_surface, pos });
+    try c.request(pos, op.positioner_destroy, .{});
+    // A grab needs the serial of the press that opened it; without one
+    // (opened from code) the compositor would refuse and close it.
+    if (a.grab and first.input_serial != 0) try c.request(p.xdg_popup, op.popup_grab, .{ p.seat, first.input_serial });
+    try c.request(p.surface, op.surface_commit, .{});
+}
+
+/// Places the popup again when its anchor, size, side, gap or margin
+/// changed (xdg_popup.reposition: the compositor answers with a
+/// configure).
+fn reposition(p: *Window, a: WindowFrame.Popup) Error!void {
+    const role = &p.role.?;
+    role.ask = a;
+    const sent = role.owner.positioned(role.over, a);
+    if (std.meta.eql(sent, role.sent)) return;
+    const c = p.link();
+    const pos = try p.positioner(sent);
+    role.token +%= 1;
+    try c.request(p.xdg_popup, op.popup_reposition, .{ pos, role.token });
+    try c.request(pos, op.positioner_destroy, .{});
+    role.sent = sent;
+}
+
+/// Where each of this window's popups is (`syncPopups`), in the
+/// window's pixels; allocated with `gpa`.
+pub fn popupPlaces(w: *Window, gpa: std.mem.Allocator) error{OutOfMemory}![]WindowFrame.Place {
+    var out: std.ArrayList(WindowFrame.Place) = .empty;
+    errdefer out.deinit(gpa);
+    const s = w.pixelScale();
+    for (w.root().others.items) |p| if (p.role) |role| if (role.owner == w) {
+        const at = boxOrigin(p);
+        try out.append(gpa, .{ .key = role.ask.key, .done = role.done, .box = if (!p.configured) null else .{
+            .x = @as(f32, @floatFromInt(at[0])) * s,
+            .y = @as(f32, @floatFromInt(at[1])) * s,
+            .w = @as(f32, @floatFromInt(role.box[2])) * s,
+            .h = @as(f32, @floatFromInt(role.box[3])) * s,
+        } });
+    };
+    return out.toOwnedSlice(gpa);
+}
+
+/// A popup's buffer (`popupFrame`): `frame` to draw into, its top left
+/// corner at `x`, `y` in the window's pixels (the box's place less the
+/// margin), and whether it must be drawn whole and shown (`fresh`: new
+/// buffers, a configure not committed yet).
+pub const PopupFrame = struct { frame: Frame, x: i32, y: i32, fresh: bool };
+
+/// A buffer to draw popup `key` into, at its window's scale; null until
+/// the compositor placed it, and once it closed it.
+pub fn popupFrame(w: *Window, key: u64) Error!?PopupFrame {
+    const p = w.popupOf(key) orelse return null;
+    if (!p.configured or p.role.?.done) return null;
+    p.scale120 = w.scale120;
+    const at = p.surfaceOrigin();
+    const s = w.pixelScale();
+    return .{
+        .frame = try p.frame(),
+        .x = @intFromFloat(@round(at[0] * s)),
+        .y = @intFromFloat(@round(at[1] * s)),
+        .fresh = p.needsCommit() or p.pool.id == 0,
+    };
+}
+
+/// Shows popup `key`'s frame (`popupFrame`), `damage` as `present`'s.
+/// Popups opening from it can be made after this (`syncPopups`).
+pub fn presentPopup(w: *Window, key: u64, f: Frame, damage: ?[]const Area) Error!void {
+    const p = w.popupOf(key) orelse return;
+    try p.present(f, damage);
+    p.role.?.mapped = true;
 }
 
 const testing = std.testing;
@@ -1850,11 +2295,79 @@ const Fake = struct {
     configure_sent: bool = false,
     /// Toplevels after the first (`openWindow`): configured on their
     /// first commit with `others_size`.
-    others: [4]Other = undefined,
+    others: [8]Other = undefined,
     others_len: usize = 0,
     others_size: [2]i32 = .{ 0, 0 },
+    /// The xdg_wm_base version advertised (popups' reposition is v3).
+    wm_base_version: u32 = 7,
+    /// The latest xdg_positioner and what it was set to.
+    positioner: Positioner = .{},
+    /// Added to where a popup goes, as a compositor's constraint
+    /// adjustment (a slide) would.
+    popup_shift: [2]i32 = .{ 0, 0 },
+    /// Serial of the xdg_surface.configure sent for a popup.
+    popup_serial: u32 = 70,
+    /// Answer wl_surface.frame at once, and release a surface's buffer
+    /// when the next is attached, as a compositor showing every frame.
+    answer_frames: bool = false,
+    /// Per surface, the buffer attached last (for `answer_frames`).
+    attached: [16][2]u32 = @splat(.{ 0, 0 }),
 
-    const Other = struct { surface: u32, xdg_surface: u32, toplevel: u32 = 0, configured: bool = false };
+    const Other = struct {
+        surface: u32,
+        xdg_surface: u32,
+        toplevel: u32 = 0,
+        configured: bool = false,
+        /// Its xdg_popup, and the xdg_surface it opens from.
+        popup: u32 = 0,
+        over: u32 = 0,
+        /// Where the compositor put it: x, y, width, height.
+        place: [4]i32 = @splat(0),
+    };
+
+    const Positioner = struct {
+        id: u32 = 0,
+        size: [2]i32 = @splat(0),
+        rect: [4]i32 = @splat(0),
+        anchor: u32 = 0,
+        gravity: u32 = 0,
+        constraint: u32 = 0,
+        offset: [2]i32 = @splat(0),
+        reactive: bool = false,
+
+        /// Where a popup goes: at the anchor's point, towards the
+        /// gravity, moved by the offset (no constraints).
+        fn place(p: Positioner, shift: [2]i32) [4]i32 {
+            const r = p.rect;
+            const ax = switch (p.anchor) {
+                4, 7, 8 => r[0] + r[2],
+                3, 5, 6 => r[0],
+                else => r[0] + @divTrunc(r[2], 2),
+            };
+            const ay = switch (p.anchor) {
+                2, 6, 8 => r[1] + r[3],
+                1, 5, 7 => r[1],
+                else => r[1] + @divTrunc(r[3], 2),
+            };
+            const x = switch (p.gravity) {
+                3, 5, 6 => ax - p.size[0],
+                4, 7, 8 => ax,
+                else => ax - @divTrunc(p.size[0], 2),
+            };
+            const y = switch (p.gravity) {
+                1, 5, 7 => ay - p.size[1],
+                2, 6, 8 => ay,
+                else => ay - @divTrunc(p.size[1], 2),
+            };
+            return .{ x + p.offset[0] + shift[0], y + p.offset[1] + shift[1], p.size[0], p.size[1] };
+        }
+    };
+
+    /// Sends xdg_popup.configure (where it went) and xdg_surface.configure.
+    fn configurePopup(f: *Fake, o: *Other) !void {
+        try f.server.request(o.popup, 0, .{ o.place[0], o.place[1], o.place[2], o.place[3] });
+        try f.server.request(o.xdg_surface, 0, .{f.popup_serial});
+    }
 
     fn init(f: *Fake) !void {
         var sp: [2]linux.fd_t = undefined;
@@ -1906,7 +2419,7 @@ const Fake = struct {
                 if (f.decoration) try f.server.request(registry, 0, .{ @as(u32, 11), "zxdg_decoration_manager_v1", 1 });
                 if (f.activation) try f.server.request(registry, 0, .{ @as(u32, 12), "xdg_activation_v1", 1 });
                 if (f.primary) try f.server.request(registry, 0, .{ @as(u32, 13), "zwp_primary_selection_device_manager_v1", 1 });
-                if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", 7 });
+                if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", f.wm_base_version });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
                 if (f.fractional_scale != 0) {
                     try f.server.request(registry, 0, .{ @as(u32, 5), "wp_fractional_scale_manager_v1", 1 });
@@ -1955,8 +2468,47 @@ const Fake = struct {
             } else if (opcode == 6 and f.other(obj, .surface) != null and !f.other(obj, .surface).?.configured) { // another's first commit
                 const o = f.other(obj, .surface).?;
                 o.configured = true;
+                if (o.popup != 0) {
+                    try f.configurePopup(o);
+                    continue;
+                }
                 try f.server.request(o.toplevel, 0, .{ f.others_size[0], f.others_size[1], Connection.Array{ .bytes = &.{} } });
                 try f.server.request(o.xdg_surface, 0, .{@as(u32, 60)});
+            } else if (f.answer_frames and opcode == 3 and f.isSurface(obj)) { // wl_surface.frame(callback)
+                try f.server.request(try r.uint(), 0, .{@as(u32, 0)}); // done
+            } else if (f.answer_frames and opcode == 1 and f.isSurface(obj)) { // wl_surface.attach(buffer, x, y)
+                const buffer = try r.uint();
+                const slot = for (&f.attached) |*a| {
+                    if (a[0] == obj or a[0] == 0) break a;
+                } else return error.TestTooManySurfaces;
+                if (slot[0] == obj and slot[1] != 0 and slot[1] != buffer) try f.server.request(slot[1], 0, .{}); // release
+                slot.* = .{ obj, buffer };
+            } else if (opcode == 1 and obj == f.wm_base) { // create_positioner(id)
+                f.positioner = .{ .id = try r.uint() };
+            } else if (obj == f.positioner.id and obj != 0) {
+                const p = &f.positioner;
+                switch (opcode) {
+                    1 => p.size = .{ try r.int(), try r.int() },
+                    2 => p.rect = .{ try r.int(), try r.int(), try r.int(), try r.int() },
+                    3 => p.anchor = try r.uint(),
+                    4 => p.gravity = try r.uint(),
+                    5 => p.constraint = try r.uint(),
+                    6 => p.offset = .{ try r.int(), try r.int() },
+                    7 => p.reactive = true,
+                    else => {},
+                }
+            } else if (opcode == 2 and f.other(obj, .xdg_surface) != null) { // get_popup(id, parent, positioner)
+                const o = f.other(obj, .xdg_surface).?;
+                o.popup = try r.uint();
+                o.over = try r.uint();
+                o.place = f.positioner.place(f.popup_shift);
+            } else if (opcode == 2 and f.otherPopup(obj) != null) { // reposition(positioner, token)
+                const o = f.otherPopup(obj).?;
+                _ = try r.uint();
+                const token = try r.uint();
+                o.place = f.positioner.place(f.popup_shift);
+                try f.server.request(o.popup, 2, .{token}); // repositioned
+                try f.configurePopup(o);
             } else if (opcode == 0 and obj == f.shm) { // wl_shm.create_pool(id, fd, size)
                 _ = try r.uint();
                 f.pool_size = @intCast(try r.int());
@@ -2009,6 +2561,18 @@ const Fake = struct {
     /// The toplevel after the first whose `field` is `id`.
     fn other(f: *Fake, id: u32, comptime field: enum { surface, xdg_surface }) ?*Other {
         for (f.others[0..f.others_len]) |*o| if (@field(o, @tagName(field)) == id) return o;
+        return null;
+    }
+
+    /// Whether `id` is one of the client's wl_surfaces.
+    fn isSurface(f: *Fake, id: u32) bool {
+        return id != 0 and (id == f.surface or f.other(id, .surface) != null);
+    }
+
+    /// The popup whose xdg_popup is `id`.
+    fn otherPopup(f: *Fake, id: u32) ?*Other {
+        if (id == 0) return null;
+        for (f.others[0..f.others_len]) |*o| if (o.popup == id) return o;
         return null;
     }
 
@@ -4416,4 +4980,351 @@ test "Ui.run with confirm_close: xdg_toplevel.close is asked; refused, it comes 
     try testing.expectEqual(2, app.asked);
     w.close();
     f.join();
+}
+
+/// A window with a pointer and a keyboard, its first events taken.
+fn popupWindow(f: *Fake) !Window {
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    var tries: usize = 0;
+    while ((w.pointer == 0 or w.keyboard == 0) and tries < 50) : (tries += 1) _ = try w.wait(20);
+    while (w.nextEvent()) |_| {}
+    return w;
+}
+
+/// Waits until the popup `key` is placed (or done).
+fn waitPlaced(w: *Window, key: u64) !Place {
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        const places = try w.popupPlaces(testing.allocator);
+        defer testing.allocator.free(places);
+        for (places) |p| if (p.key == key and (p.box != null or p.done)) return p;
+        _ = try w.wait(20);
+    }
+    return error.TestNotPlaced;
+}
+
+/// Waits until the fake compositor has handled every request sent.
+fn settle(w: *Window) !void {
+    var g: Globals = .{};
+    try w.roundtrip(&g);
+}
+
+/// Shows popup `key`'s frame as the app would: drawn, presented.
+fn showPopup(w: *Window, key: u64) !void {
+    const pf = (try w.popupFrame(key)).?;
+    @memset(pf.frame.pixels, 0xff336699);
+    try w.presentPopup(key, pf.frame, null);
+}
+
+const Place = WindowFrame.Place;
+const menu_ask: WindowFrame.Popup = .{ .key = 1, .anchor = .{ .x = 10, .y = 5, .w = 20, .h = 8 }, .width = 40, .height = 30, .gap = 2, .grab = true, .margin = 4 };
+
+test "#392: a popup: an xdg_positioner with its size, anchor, gravity, offset and constraints, opened from the window, grabbed with the press's serial; placed where the compositor says" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .popup_shift = .{ 5, 0 } };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    try testing.expect(w.canPopup());
+    // A press: the serial a grab needs.
+    try f.server.request(w.pointer, 0, .{ @as(u32, 1), w.surface, fx(10), fx(10) }); // enter
+    try f.server.request(w.pointer, 3, .{ @as(u32, 77), @as(u32, 6), @as(u32, 0x110), @as(u32, 1) }); // left down
+    try waitFor(&w, .pointer_button);
+    const from = f.log_len;
+    try w.syncPopups(&.{menu_ask});
+    const place = try waitPlaced(&w, 1);
+    try testing.expectEqual(Place{ .key = 1, .box = .{ .x = 15, .y = 15, .w = 40, .h = 30 } }, place);
+    const p = f.positioner;
+    try testing.expectEqual([2]i32{ 40, 30 }, p.size);
+    try testing.expectEqual([4]i32{ 10, 5, 20, 8 }, p.rect);
+    try testing.expectEqual(6, p.anchor); // bottom_left
+    try testing.expectEqual(8, p.gravity); // bottom_right: down and right of it
+    try testing.expectEqual(1 | 8 | 16 | 32, p.constraint); // slide_x, flip_y, resize_x, resize_y
+    try testing.expectEqual([2]i32{ 0, 2 }, p.offset);
+    try testing.expect(p.reactive);
+    const o = f.others[0];
+    try testing.expectEqual(f.xdg_surface, o.over); // opened from the window
+    var r = try f.logged(f.find(from, o.popup, op.popup_grab).?, o.popup, op.popup_grab);
+    try testing.expectEqual(f.seat, try r.uint());
+    try testing.expectEqual(77, try r.uint());
+    _ = f.find(from, p.id, op.positioner_destroy).?;
+    try testing.expectEqual(1, w.popup_changes); // its configure: the app builds again
+
+    // Its frame: the box and the margin around it, at the surface's place.
+    const pf = (try w.popupFrame(1)).?;
+    try testing.expectEqual(48, pf.frame.width);
+    try testing.expectEqual(38, pf.frame.height);
+    try testing.expectEqual(11, pf.x);
+    try testing.expectEqual(11, pf.y);
+    try showPopup(&w, 1);
+    try settle(&w);
+    const geometry = f.find(from, o.xdg_surface, op.xdg_surface_set_window_geometry).?;
+    r = try f.logged(geometry, o.xdg_surface, op.xdg_surface_set_window_geometry);
+    try testing.expectEqual([4]i32{ 4, 4, 40, 30 }, [4]i32{ try r.int(), try r.int(), try r.int(), try r.int() });
+    try testing.expect(f.find(geometry, o.surface, op.surface_attach).? < f.find(geometry, o.surface, op.surface_commit).?);
+    try testing.expectEqual(null, f.find(from, o.surface, op.surface_frame)); // paced by the window's frames
+    w.close();
+    f.join();
+    // Its objects went before the window's.
+    try testing.expect(f.find(from, o.popup, op.popup_destroy).? < f.find(from, f.toplevel, op.toplevel_destroy).?);
+}
+
+test "#392: popup_done: the place says done; a grabbing popup still asked isn't made again, a tooltip is; one not asked is destroyed" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    const tip: WindowFrame.Popup = .{ .key = 2, .anchor = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .width = 30, .height = 10 };
+    try w.syncPopups(&.{ menu_ask, tip });
+    _ = try waitPlaced(&w, 1);
+    _ = try waitPlaced(&w, 2);
+    try testing.expectEqual(null, f.find(0, f.others[1].popup, op.popup_grab)); // a tooltip takes no grab
+    const changes = w.popup_changes;
+    try f.server.request(f.others[0].popup, 1, .{}); // popup_done
+    try f.server.request(f.others[1].popup, 1, .{});
+    var tries: usize = 0;
+    while (!(try waitPlaced(&w, 1)).done and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect((try waitPlaced(&w, 1)).done);
+    tries = 0;
+    while (!(try waitPlaced(&w, 2)).done and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(w.popup_changes != changes);
+    const from = f.log_len;
+    try w.syncPopups(&.{ menu_ask, tip });
+    try settle(&w);
+    try testing.expectEqual(null, f.find(from, f.others[0].popup, op.popup_destroy)); // the menu's widget closes it
+    _ = f.find(from, f.others[1].popup, op.popup_destroy).?; // the tooltip's shows again
+    try testing.expectEqual(3, f.others_len);
+    try w.syncPopups(&.{});
+    try settle(&w);
+    _ = f.find(from, f.others[0].popup, op.popup_destroy).?;
+    _ = f.find(from, f.others[2].popup, op.popup_destroy).?;
+    const places = try w.popupPlaces(testing.allocator);
+    defer testing.allocator.free(places);
+    try testing.expectEqual(0, places.len);
+    try testing.expectEqual(0, w.others.items.len);
+    w.close();
+    f.join();
+}
+
+test "#392: a submenu: a popup opened from a popup once that one shows, its anchor relative to it; closed first" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    // The submenu's anchor: a row of the menu, in the window's pixels.
+    const sub: WindowFrame.Popup = .{ .key = 9, .parent = 1, .side = .right, .anchor = .{ .x = 14, .y = 20, .w = 32, .h = 6 }, .width = 25, .height = 20, .gap = 1, .grab = true, .margin = 4 };
+    try w.syncPopups(&.{ menu_ask, sub });
+    const menu = try waitPlaced(&w, 1);
+    try testing.expectEqual(WindowFrame.Rect{ .x = 10, .y = 15, .w = 40, .h = 30 }, menu.box.?);
+    try testing.expectEqual(1, f.others_len); // the menu alone: it isn't shown yet
+    try w.syncPopups(&.{ menu_ask, sub });
+    try settle(&w);
+    try testing.expectEqual(1, f.others_len); // configured, not shown: still alone
+    try showPopup(&w, 1);
+    try w.syncPopups(&.{ menu_ask, sub });
+    const placed = try waitPlaced(&w, 9);
+    try testing.expectEqual(2, f.others_len);
+    const s = f.others[1];
+    try testing.expectEqual(f.others[0].xdg_surface, s.over);
+    const p = f.positioner;
+    try testing.expectEqual([4]i32{ 4, 5, 32, 6 }, p.rect); // in the menu's box
+    try testing.expectEqual(7, p.anchor); // top_right
+    try testing.expectEqual(8, p.gravity); // bottom_right
+    try testing.expectEqual(2 | 4 | 16 | 32, p.constraint); // slide_y, flip_x, resize_x, resize_y
+    try testing.expectEqual([2]i32{ 1, 0 }, p.offset);
+    // Its box in the window: the menu's place plus its own.
+    try testing.expectEqual(WindowFrame.Rect{ .x = 10 + 37, .y = 15 + 5, .w = 25, .h = 20 }, placed.box.?);
+    // The menu closes: the submenu goes first.
+    const from = f.log_len;
+    try w.syncPopups(&.{});
+    try settle(&w);
+    try testing.expect(f.find(from, s.popup, op.popup_destroy).? < f.find(from, f.others[0].popup, op.popup_destroy).?);
+    try testing.expectEqual(0, w.others.items.len);
+    w.close();
+    f.join();
+}
+
+test "#392: input on a popup goes to its window, at the popup's place there; crossing between them is a motion, not a leave" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    try sendKeymap(&f, w.keyboard, 1, test_keymap, test_keymap.len);
+    try f.server.request(w.keyboard, 5, .{ @as(i32, 0), @as(i32, 600) }); // no repeat
+    try sendKeyboardEnter(&f, w.keyboard, w.surface);
+    try f.server.request(w.pointer, 0, .{ @as(u32, 1), w.surface, fx(12), fx(10) }); // enter
+    try f.server.request(w.pointer, 5, .{});
+    try expectEvents(&w, &.{ .keyboard_enter, .{ .pointer_enter = .{ .x = 12, .y = 10 } } });
+    try w.syncPopups(&.{menu_ask});
+    _ = try waitPlaced(&w, 1);
+    try showPopup(&w, 1);
+    const popup_surface = f.others[0].surface;
+    // The pointer goes from the window onto the popup (its surface at 6, 11).
+    try f.server.request(w.pointer, 1, .{ @as(u32, 2), w.surface }); // leave
+    try f.server.request(w.pointer, 0, .{ @as(u32, 3), popup_surface, fx(3), fx(4) }); // enter
+    try f.server.request(w.pointer, 5, .{});
+    try f.server.request(w.pointer, 3, .{ @as(u32, 4), @as(u32, 9), @as(u32, 0x110), @as(u32, 1) }); // left down
+    // The grab takes the keyboard focus to the popup.
+    try f.server.request(w.keyboard, 2, .{ @as(u32, 5), w.surface }); // leave
+    try sendKeyboardEnter(&f, w.keyboard, popup_surface);
+    try f.server.request(w.keyboard, 3, .{ @as(u32, 6), @as(u32, 100), @as(u32, 30), @as(u32, 1) }); // a down
+    try expectEvents(&w, &.{
+        .{ .pointer_motion = .{ .x = 9, .y = 15 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 9, .y = 15, .time = 9 } },
+        .{ .key = .{ .key = .a, .code = 30, .pressed = true } },
+        .{ .text = .init("a") },
+    });
+    // Out of the app: a leave, as ever.
+    try f.server.request(w.pointer, 1, .{ @as(u32, 7), popup_surface });
+    try f.server.request(w.pointer, 5, .{});
+    try expectEvents(&w, &.{.pointer_leave});
+    w.close();
+    f.join();
+}
+
+test "#392: a popup whose anchor or size changed is repositioned, not made again; the compositor's answer moves it" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    try w.syncPopups(&.{menu_ask});
+    _ = try waitPlaced(&w, 1);
+    try showPopup(&w, 1);
+    try settle(&w);
+    const from = f.log_len;
+    try w.syncPopups(&.{menu_ask}); // the same: nothing sent
+    try settle(&w);
+    try testing.expectEqual(from + 1, f.log_len); // the sync alone
+    var taller = menu_ask;
+    taller.height = 50;
+    try w.syncPopups(&.{taller});
+    try settle(&w);
+    const at = f.find(from, f.others[0].popup, op.popup_reposition).?;
+    var r = try f.logged(at, f.others[0].popup, op.popup_reposition);
+    try testing.expectEqual(f.positioner.id, try r.uint());
+    try testing.expectEqual(1, try r.uint()); // its token
+    try testing.expectEqual(1, f.others_len);
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        const p = try waitPlaced(&w, 1);
+        if (p.box.?.h == 50) break;
+        _ = try w.wait(20);
+    }
+    const pf = (try w.popupFrame(1)).?;
+    try testing.expectEqual(58, pf.frame.height);
+    w.close();
+    f.join();
+}
+
+test "#392: at a fractional scale the positioner gets logical pixels; the place comes back in the window's pixels" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .fractional_scale = 180 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    var ask = menu_ask;
+    ask.anchor = .{ .x = 15, .y = 30, .w = 30, .h = 12 };
+    ask.width = 60;
+    ask.height = 45;
+    ask.gap = 3;
+    ask.margin = 6;
+    try w.syncPopups(&.{ask});
+    const place = try waitPlaced(&w, 1);
+    try testing.expectEqual([4]i32{ 10, 20, 20, 8 }, f.positioner.rect);
+    try testing.expectEqual([2]i32{ 40, 30 }, f.positioner.size);
+    try testing.expectEqual([2]i32{ 0, 2 }, f.positioner.offset);
+    try testing.expectEqual(WindowFrame.Rect{ .x = 15, .y = 45, .w = 60, .h = 45 }, place.box.?);
+    const pf = (try w.popupFrame(1)).?;
+    try testing.expectEqual(72, pf.frame.width); // (40 + 2 × 4) × 1.5
+    try testing.expectEqual(9, pf.x); // (10 - 4) × 1.5
+    try testing.expectEqual(39, pf.y); // (30 - 4) × 1.5
+    w.close();
+    f.join();
+}
+
+test "#392: without xdg_wm_base v3 (reposition) or a seat there are no popups of the compositor's" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .wm_base_version = 2 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    try testing.expect(!w.canPopup());
+    w.close();
+    f.join();
+    var g: Fake = .{ .server = undefined, .client = undefined };
+    defer g.closePool();
+    try g.init();
+    var v = try Window.open(testing.allocator, g.client, "main", null);
+    try testing.expect(!v.canPopup());
+    v.close();
+    g.join();
+}
+
+test "#392: no memory for a popup leaves none half made; the next sync makes it" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(failing.allocator(), f.client, "main", null);
+    // Each allocation in turn fails, until none does.
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        failing.fail_index = failing.alloc_index + n;
+        w.syncPopups(&.{menu_ask}) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(0, w.others.items.len);
+            continue;
+        };
+        break;
+    }
+    try testing.expect(n > 0);
+    failing.fail_index = std.math.maxInt(usize);
+    _ = try waitPlaced(&w, 1);
+    w.close();
+    f.join();
+}
+
+test "#392: Ui.run: a menu on a popup surface of its own, drawn there with its shadow; closed when the compositor closes it" {
+    const Ui = @import("../../core/Ui.zig");
+    const widgets = @import("../../widgets/widgets.zig");
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .answer_frames = true };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.reduced_motion = true; // no fade: drawn whole at once
+    const App = struct {
+        fake: *Fake,
+        window: *Window,
+        open: bool = true,
+        shown: bool = false,
+        closed: bool = false,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            try fr.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            try testing.expect(fr.popup_native);
+            if (try widgets.beginPopup(fr, @src(), &app.open, .{ .x = 10, .y = 5, .w = 20, .h = 8 }, 40, 30, .{})) |_| try widgets.endPopup(fr);
+            // Placed: this frame shows it; then the user clicks another app.
+            for (fr.popup_places) |p| if (p.box != null and !app.shown) {
+                app.shown = true;
+                try app.fake.server.request(app.fake.others[0].popup, 1, .{}); // popup_done
+            };
+            // It closed: the window goes too.
+            if (app.shown and !app.open and !app.closed) {
+                app.closed = true;
+                try app.fake.server.request(app.window.toplevel, 1, .{});
+            }
+        }
+    };
+    var app: App = .{ .fake = &f, .window = &w };
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.closed);
+    try testing.expectEqual(0, w.others.items.len);
+    w.close();
+    f.join();
+    const o = f.others[0];
+    const attach = f.find(0, o.surface, op.surface_attach).?;
+    try testing.expect(attach < f.find(0, o.popup, op.popup_destroy).?);
+    // Its pixels: the menu's surface in the middle, the margin around it
+    // clear but for the shadow fading out.
+    const rc = linux.mmap(null, f.pool_size, .{ .READ = true }, .{ .TYPE = .SHARED }, f.pool_fd, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(rc));
+    const mem: [*]const u8 = @ptrFromInt(rc);
+    defer _ = linux.munmap(mem, f.pool_size);
+    const px: [*]align(1) const u32 = @ptrCast(mem);
+    const margin = 19; // 1.5 × the 12 px blur, and a pixel
+    const width = 40 + 2 * margin;
+    try testing.expectEqual(@as(usize, width * (30 + 2 * margin) * 4 * 2), f.pool_size);
+    try testing.expectEqual(0xff, px[(margin + 15) * width + margin + 20] >> 24);
+    try testing.expect(px[0] >> 24 < 0x10);
 }

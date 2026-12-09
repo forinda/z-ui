@@ -54,6 +54,13 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     actions: std.ArrayList(NotificationAction) = .empty,
     activations: std.ArrayList(Activation) = .empty,
     chosen: std.ArrayList(Chosen) = .empty,
+    tray: struct {
+        events: std.ArrayList(TrayEvent) = .empty,
+        pub fn clearEvents(_: *@This()) void {}
+        pub fn shown(_: *const @This()) bool {
+            return false;
+        }
+    } = .{},
     pub fn deinit(_: *@This()) void {}
     pub fn notify(_: *@This(), _: Notification) notification.Error!void {
         return error.NoPortal;
@@ -98,6 +105,11 @@ const application = @import("../platform/portal/application.zig");
 pub const Activation = application.Activation;
 /// What `singleInstance` found.
 pub const Instance = application.Instance;
+const tray_ = @import("tray.zig");
+/// The tray icon a frame shows (`Frame.tray`).
+pub const Tray = tray_.Tray;
+/// What the user did with the tray icon (`Frame.tray_events`).
+pub const TrayEvent = tray_.Event;
 const Waker = @import("wake.zig");
 /// The app's timers, watched fds and posts (`Ui.sources`).
 pub const Sources = @import("Sources.zig");
@@ -137,6 +149,8 @@ images: ImageCache,
 runs: text_run.Cache,
 /// Vector icons' outlines kept across frames (`Frame.iconPath`).
 icon_paths: icons.Cache,
+/// The tray icon's pixmaps (`Frame.tray`), drawn when it changes.
+tray_icon: tray_.IconCache = .{},
 /// Scratch canvas for shapes, created on first render.
 rasterizer: ?Rasterizer = null,
 /// How renders split across threads (`software.Threads`): one band of
@@ -158,6 +172,8 @@ store: Store,
 input: routing.Input,
 /// What changed since the frames in the window's two buffers.
 damage: Damage.Tracker = .{},
+/// The same for each popup on a surface of its own, by key.
+popup_damage: PopupDamage = .empty,
 /// The glyph settings (`glyphs.contrast`, `glyphs.hint_max_px`) the
 /// buffers were drawn with: when they change, the same glyph commands
 /// draw differently, so `run` repaints everything.
@@ -443,6 +459,7 @@ const PerWindow = struct {
     text_area: ?Event.Area = null,
     close_asked: bool = false,
     value_request: ?ValueRequest = null,
+    popup_damage: PopupDamage = .empty,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
@@ -455,8 +472,17 @@ const PerWindow = struct {
         p.drags.deinit();
         p.damage.deinit(gpa);
         p.title.deinit(gpa);
+        deinitPopupDamage(&p.popup_damage, gpa);
     }
 };
+
+/// Damage per popup on a surface of its own (`showPopups`), by key.
+const PopupDamage = std.AutoArrayHashMapUnmanaged(u64, Damage.Tracker);
+
+fn deinitPopupDamage(d: *PopupDamage, gpa: std.mem.Allocator) void {
+    for (d.values()) |*t| t.deinit(gpa);
+    d.deinit(gpa);
+}
 
 /// Puts `p`'s state in `ui` and `ui`'s in `p`: a window's frames are
 /// built with its own state in `ui`'s fields.
@@ -478,6 +504,9 @@ const Loop = struct {
     window_frame: WindowFrame = .{},
     /// When a frame asked to be built next (`Frame.redraw_in`).
     deadline: ?i64 = null,
+    /// The window's `popup_changes` last heard: a popup placed or closed
+    /// by the system needs a frame.
+    popup_changes: u32 = 0,
     /// The last frame took input (or an answer): the app's state may
     /// have changed, so its other windows are built again too.
     acted: bool = false,
@@ -530,6 +559,24 @@ pub const Frame = struct {
     popups: std.ArrayList(*anyopaque) = .empty,
     /// Dialogs being built (widgets/dialog.zig), innermost last.
     dialogs: std.ArrayList(*anyopaque) = .empty,
+    /// Whether popups go on surfaces of their own (`pushPopup`), placed
+    /// by the system and free to pass the window's edge: set by `run`
+    /// from the window (Wayland's, when the compositor can). False on
+    /// the headless window and in frames built by hand: popups are
+    /// layers in the window.
+    popup_native: bool = false,
+    /// Where the window put the popups (`popupPlace`), as of this frame.
+    // ponytail: until the system has placed a popup (a round trip), it
+    // is built where it would go in the window, its input regions there
+    // too though nothing shows yet; leave them out if a click ever lands
+    // in that moment.
+    popup_places: []const platform_frame.Place = &.{},
+    /// The popups this frame asked the window for (`pushPopup`), in the
+    /// order built: one opening from another after it.
+    popup_asks: std.ArrayList(platform_frame.Popup) = .empty,
+    /// What `end` kept out of `list`: each popup's layer, drawn on its
+    /// own surface.
+    native_layers: std.ArrayList(NativeLayer) = .empty,
     /// An Escape pressed this frame closed something already (a popup,
     /// a dialog): the topmost takes it, the rest leave it.
     escape_taken: bool = false,
@@ -629,6 +676,12 @@ pub const Frame = struct {
     activations: []const Activation = &.{},
     /// The desktop portals, when `Ui.connectDesktop` reached them.
     desktop: ?*Desktop = null,
+    /// What the user did with the tray icon (`tray`) since the last
+    /// frame, oldest first: clicks, middle clicks, scrolls, menu entries
+    /// chosen (whose actions `action.dispatch` also gives).
+    tray_events: []const TrayEvent = &.{},
+    /// The tray icon this frame asked for (`tray`), borrowed.
+    tray_item: ?Tray = null,
     /// The app's timers that fired since the last frame, each heard
     /// once (`Ui.sources`).
     timers: []const Sources.Timer = &.{},
@@ -975,6 +1028,24 @@ pub const Frame = struct {
         f.keep_awake = f.keep_awake.with(what);
     }
 
+    /// Shows `t` in the desktop's tray (a StatusNotifierItem) while the
+    /// main window's frames ask for it, as `keepAwake` holds: what
+    /// changed since the last frame is sent after this one; the first
+    /// frame without it takes the icon away. A later call in the same
+    /// frame replaces an earlier one. Returns whether a tray shows it:
+    /// false without `Ui.connectDesktop`, off Linux, before the tray
+    /// answered, and on desktops without a StatusNotifierWatcher (stock
+    /// GNOME; its AppIndicator extension brings one), logged at info.
+    /// Clicks come in `tray_events`, menu choices as actions too.
+    // ponytail: a frame is built only for the window: a tray app whose
+    // window is closed (#563) or minimized keeps its last tray until a
+    // frame is built again; its events wait for that frame.
+    pub fn tray(f: *Frame, t: Tray) bool {
+        f.tray_item = t;
+        const d = f.desktop orelse return false;
+        return d.tray.shown();
+    }
+
     /// The ID of the widget created at `src` (pass `@src()`) with `key`
     /// (0, or what tells apart widgets created by the same call: a loop
     /// index, a record's id), inside the innermost pushed ID.
@@ -1103,6 +1174,43 @@ pub const Frame = struct {
         }
     }
 
+    /// Starts a popup's layer at `z`, as `pushLayer` (end it with
+    /// `popLayer`). Where the window shows popups on surfaces of their
+    /// own (`popup_native`), this one goes on one: `ask` (its anchor,
+    /// size and side, in the frame's pixels) is asked of the window, as
+    /// opening from the popup being built if there is one (`parent`),
+    /// and `end` keeps the layer's commands apart (`native_layers`) and
+    /// its input regions in the window's: input on the popup comes in
+    /// the window's pixels. Where the window put it is `popupPlace`, from
+    /// the next frame on. True when it went on a surface of its own.
+    pub fn pushPopup(f: *Frame, z: Layer, ask: platform_frame.Popup) error{OutOfMemory}!bool {
+        try f.pushLayer(z);
+        if (!f.popup_native or ask.key == 0) return false;
+        var a = ask;
+        a.parent = 0;
+        const open = f.open_layers.items;
+        var i = open.len - 1; // the one just pushed is its own
+        while (i > 0) {
+            i -= 1;
+            const key = f.layers.items[open[i].index].popup;
+            if (key != 0) {
+                a.parent = key;
+                break;
+            }
+        }
+        try f.popup_asks.append(f.arena, a);
+        f.layers.items[open[open.len - 1].index].popup = a.key;
+        return true;
+    }
+
+    /// Where the window put popup `key` (`pushPopup`) as of this frame:
+    /// its box in the frame's pixels (null until placed), or `done` once
+    /// the system closed it (a press outside the app); null for none.
+    pub fn popupPlace(f: *const Frame, key: u64) ?platform_frame.Place {
+        for (f.popup_places) |p| if (p.key == key) return p;
+        return null;
+    }
+
     /// Finishes building: puts the layers over the base, in `list` and in
     /// input routing. `Ui.run` calls it after `build`; call it before
     /// rendering a frame built by hand that has layers.
@@ -1120,7 +1228,11 @@ pub const Frame = struct {
             };
         };
         for (std.enums.values(Layer)) |z| for (f.layers.items) |layer| if (layer.z == z) {
-            try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
+            // A popup on a surface of its own is drawn there; its input
+            // is the window's all the same.
+            if (layer.popup != 0) {
+                try f.native_layers.append(f.arena, .{ .key = layer.popup, .list = layer.list });
+            } else try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
             if (f.input) |in| try in.next.appendSlice(in.gpa, layer.regions);
         };
         f.layers.clearRetainingCapacity();
@@ -1430,6 +1542,11 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.clipboard = .of(window);
     f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
+    // Popups on surfaces of their own, where the window has them.
+    if (@hasDecl(@TypeOf(window.*), "syncPopups")) if (window.canPopup()) {
+        f.popup_native = true;
+        f.popup_places = try window.popupPlaces(f.arena);
+    };
     const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
     f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
@@ -1447,6 +1564,8 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     if (!ui.hold_events) ui.value_request = null;
     // Held while frames ask (`keepAwake`), let go when one doesn't.
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| try d.inhibit(f.keep_awake, f.awake_reason);
+    // The tray shows what the main window's frames ask (`Frame.tray`).
+    if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == .main) try ui.syncTray(d, &f);
     // The window's frame goes over the app's, taking presses first.
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
     try window_widgets.resizeBorders(&f);
@@ -1522,6 +1641,29 @@ fn actsOn(events: []const Event) bool {
         else => {},
     };
     return false;
+}
+
+/// Sends the desktop what frame `f` asked of the tray (`Frame.tray`):
+/// its menu flattened, its icon drawn (when it changed), or none.
+fn syncTray(ui: *Ui, d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
+    const t = f.tray_item orelse return d.setTray(null);
+    var icons_now: []const @import("../platform/portal/tray.zig").Pixmap = &.{};
+    if (t.icon) |ic| {
+        if (ui.rasterizer == null) ui.rasterizer = try Rasterizer.init(ui.gpa, 1, 1);
+        const maps = try ui.tray_icon.get(ui.gpa, ic, t.icon_color orelse f.theme.colors.text, &ui.rasterizer.?, &ui.glyphs);
+        icons_now = try f.arena.dupe(@TypeOf(maps[0]), &maps);
+    }
+    try d.setTray(.{
+        .id = t.id,
+        .title = t.title,
+        .status = t.status,
+        .category = t.category,
+        .icon_name = t.icon_name,
+        .icons = icons_now,
+        .tooltip = t.tooltip,
+        .tooltip_body = t.tooltip_body,
+        .menu = try tray_.entries(f.arena, t.menu),
+    });
 }
 
 /// Connects to the desktop's portals over the session bus named in
@@ -1649,10 +1791,12 @@ pub fn deinit(ui: *Ui) void {
     ui.images.deinit();
     ui.runs.deinit();
     ui.icon_paths.deinit();
+    ui.tray_icon.deinit(ui.gpa);
     ui.store.deinit();
     ui.input.deinit();
     ui.drags.deinit();
     ui.damage.deinit(ui.gpa);
+    deinitPopupDamage(&ui.popup_damage, ui.gpa);
     ui.title.deinit(ui.gpa);
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
     ui.render_threads.deinit(ui.gpa);
@@ -1743,7 +1887,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 main.touch();
                 ui.markOthers(null);
             }
-            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) main.touch();
+            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0) main.touch();
         };
         // Screen readers ask about the frame shown, whose tree this is.
         a11y_busy = false; // the app may have taken the bridge away
@@ -1902,6 +2046,57 @@ fn setUp(ui: *const Ui, w: anytype, limits: platform_frame.Limits) !void {
     if (@hasDecl(W, "setLimits") and !std.meta.eql(limits, platform_frame.Limits{})) try w.setLimits(limits);
 }
 
+/// Gives the window the popups `f` asked for on surfaces of their own
+/// (`Frame.pushPopup`) and draws each placed one's layer on its surface:
+/// moved from the window's pixels to the surface's, only what changed
+/// (a tracker per popup), cleared to transparent first (its margin is
+/// see-through but for a shadow). Popups opening from one just shown
+/// are made after it shows.
+fn showPopups(ui: *Ui, window: anytype, f: *const Frame) !void {
+    const W = @TypeOf(window.*);
+    try window.syncPopups(f.popup_asks.items);
+    // Trackers of popups gone.
+    var i: usize = 0;
+    while (i < ui.popup_damage.count()) {
+        const key = ui.popup_damage.keys()[i];
+        const kept = for (f.native_layers.items) |l| {
+            if (l.key == key) break true;
+        } else false;
+        if (kept) {
+            i += 1;
+            continue;
+        }
+        ui.popup_damage.values()[i].deinit(ui.gpa);
+        ui.popup_damage.swapRemoveAt(i);
+    }
+    for (f.native_layers.items) |l| {
+        const pf = (try window.popupFrame(l.key)) orelse continue;
+        const px = pf.frame;
+        const cmds = try f.arena.alloc(DrawList.Command, l.list.commands.items.len);
+        const dx: f32 = @floatFromInt(-pf.x);
+        const dy: f32 = @floatFromInt(-pf.y);
+        for (cmds, l.list.commands.items) |*c, src| c.* = DrawList.translated(src, dx, dy);
+        const gop = try ui.popup_damage.getOrPut(ui.gpa, l.key);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const area = try gop.value_ptr.next(ui.gpa, cmds, px.buffer, px.width, px.height, .{
+            .force = pf.fresh,
+            .fonts = ui.glyphs.fonts.items,
+        }) orelse continue;
+        var b: Bitmap = .{ .pixels = px.pixels, .width = px.width, .height = px.height, .stride = px.stride };
+        var shown: [Damage.Region.max_areas]W.Area = undefined;
+        for (area.slice(), 0..) |a, k| {
+            var v = b.view(a.x0, a.y0, a.x1, a.y1);
+            v.clear(.hexa(0));
+            if (ui.rasterizer == null) ui.rasterizer = try Rasterizer.init(ui.gpa, 1, 1);
+            try software.renderThreaded(ui.gpa, cmds, &b, a, &ui.rasterizer.?, &ui.glyphs, &ui.images, &ui.render_threads);
+            shown[k] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
+        }
+        try window.presentPopup(l.key, px, shown[0..area.len]);
+    }
+    // Submenus whose menu just showed.
+    try window.syncPopups(f.popup_asks.items);
+}
+
 /// Every window needs a new frame (a wake, a theme change).
 fn markAll(ui: *Ui, main: *Loop) void {
     main.dirty = true;
@@ -1941,6 +2136,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         loop.dirty = true;
         if (loop.focused) loop.resend_text_area = true;
     }
+    // So does a popup the system placed or closed.
+    if (@hasField(W, "popup_changes") and window.popup_changes != loop.popup_changes) {
+        loop.popup_changes = window.popup_changes;
+        loop.dirty = true;
+    }
     // So does maximizing, tiling or who decorates the window.
     if (!std.meta.eql(windowFrameOf(window), loop.window_frame)) {
         loop.window_frame = windowFrameOf(window);
@@ -1970,7 +2170,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         const t0: std.Io.Timestamp = .now(io, .awake);
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
-        if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or
+        if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or
             f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
         {
             // Input (or a portal's answer) may change what was drawn
@@ -2028,6 +2228,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             for (region.slice(), 0..) |a, i| shown[i] = .{ .x = a.x0, .y = a.y0, .width = a.x1 - a.x0, .height = a.y1 - a.y0 };
             try window.present(px, shown[0..region.len]);
         } else if (f.redraw) try window.requestFrame();
+        if (@hasDecl(W, "syncPopups")) try ui.showPopups(window, &f);
         // Screen readers hear what this frame changed.
         // ponytail: the main window's tree only; another window's
         // goes to screen readers once the bridge exports a frame per
@@ -2102,9 +2303,15 @@ pub const Layer = enum(u8) {
     tooltip = 3,
 };
 
+/// A popup's layer drawn on a surface of its own (`Frame.pushPopup`):
+/// its commands, in the window's pixels.
+pub const NativeLayer = struct { key: u64, list: DrawList };
+
 /// A layer's commands and input regions, kept until `Frame.end`.
 const Layered = struct {
     z: Layer,
+    /// The popup it goes on (`Frame.pushPopup`); 0 for the window.
+    popup: u64 = 0,
     list: DrawList = .{},
     regions: []const routing.Region = &.{},
 };
@@ -2223,6 +2430,12 @@ const Shot = struct {
 
     fn draw(s: Shot, b: *Bitmap) anyerror!void {
         try s.ui.render(s.f, b);
+        // Popups on surfaces of their own, over the window where they
+        // are (a screenshot holds the window alone: cut at its edge).
+        const area: Damage.Area = .{ .x0 = 0, .y0 = 0, .x1 = b.width, .y1 = b.height };
+        for (s.f.native_layers.items) |l| {
+            try software.renderThreaded(s.ui.gpa, l.list.commands.items, b, area, &s.ui.rasterizer.?, &s.ui.glyphs, &s.ui.images, &s.ui.render_threads);
+        }
     }
 };
 
@@ -2335,6 +2548,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var chosen: []const Chosen = &.{};
     var actions: []const NotificationAction = &.{};
     var activations: []const Activation = &.{};
+    var tray_events: []const TrayEvent = &.{};
     // They go to the main window's frames (`run` builds it first).
     const is_main = ui.building == .main;
     if (ui.desktop) |*d| if (!ui.hold_events and is_main) {
@@ -2350,6 +2564,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         for (acts, d.activations.items) |*to, from| to.* = try from.dupe(arena);
         activations = acts;
         d.clearActivations();
+        tray_events = try arena.dupe(TrayEvent, d.tray.events.items);
+        d.tray.clearEvents();
     };
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
@@ -2427,6 +2643,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .chosen = chosen,
         .notification_actions = actions,
         .activations = activations,
+        .tray_events = tray_events,
         .desktop = if (ui.desktop) |*d| d else null,
         .timers = heard.timers,
         .fds = heard.fds,
@@ -2776,6 +2993,57 @@ test "layers draw over the base, whenever they're built: by z, then in the order
     }
     // Layers start unclipped: the base's clip ends before them.
     try testing.expectEqualStrings("1()2345", order[0..n]);
+}
+
+test "#392: a popup's layer on a surface of its own: out of the window's list, its input still the window's; a popup in it opens from it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const rect: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    for (0..2) |frame| {
+        if (frame == 1) {
+            ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 15, .y = 15 } });
+            ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 15, .y = 15 } });
+        }
+        var f = try ui.begin(100, 100, 1);
+        f.popup_native = true;
+        f.popup_places = &.{.{ .key = 7, .box = rect }};
+        try colorRect(&f, 1);
+        const ask: platform_frame.Popup = .{ .key = 7, .anchor = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .width = 20, .height = 20, .grab = true };
+        try testing.expect(try f.pushPopup(.popup, ask));
+        try colorRect(&f, 2);
+        const top = try f.interact(widgetId(&f, 1), rect, .{ .click = true });
+        var sub = ask;
+        sub.key = 8;
+        try testing.expect(try f.pushPopup(.popup, sub));
+        try colorRect(&f, 3);
+        try f.popLayer();
+        try f.popLayer();
+        try f.pushLayer(.tooltip); // a layer of the window's own
+        try colorRect(&f, 4);
+        try f.popLayer();
+        const base = try f.interact(widgetId(&f, 2), rect, .{ .click = true });
+        try f.end();
+        try testing.expectEqual(2, f.list.commands.items.len); // the base and the tooltip
+        try testing.expectEqual(2, f.native_layers.items.len);
+        try testing.expectEqual(7, f.native_layers.items[0].key);
+        try testing.expectEqual(2, f.native_layers.items[0].list.commands.items[0].rect.color.r);
+        try testing.expectEqual(8, f.native_layers.items[1].key);
+        try testing.expectEqual(2, f.popup_asks.items.len);
+        try testing.expectEqual(0, f.popup_asks.items[0].parent);
+        try testing.expectEqual(7, f.popup_asks.items[1].parent); // opened from the menu
+        try testing.expectEqual(rect, f.popupPlace(7).?.box.?);
+        try testing.expectEqual(null, f.popupPlace(8));
+        if (frame == 1) try testing.expect(top.clicked and !base.clicked);
+    }
+    // Without them (the headless window, frames built by hand), a popup is
+    // a layer like any.
+    var f = try ui.begin(100, 100, 1);
+    try testing.expect(!try f.pushPopup(.popup, .{ .key = 7, .anchor = rect, .width = 1, .height = 1 }));
+    try colorRect(&f, 2);
+    try f.popLayer();
+    try f.end();
+    try testing.expectEqual(1, f.list.commands.items.len);
+    try testing.expectEqual(0, f.popup_asks.items.len);
 }
 
 test "a layer's regions take input before the base's beneath them" {
@@ -3715,6 +3983,102 @@ test "kept awake while frames ask: Inhibit after the first, its Request closed a
     try testing.expectEqualStrings(handle, close.message.header.fields.path.?);
 }
 
+test "the tray: registered after the first frame asking, a click and a menu choice heard in a frame, gone with the first not asking" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    const action = @import("action.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    const App = struct {
+        bus: *Connection,
+        win: *Headless,
+        frames: usize = 0,
+        shown: bool = false,
+        heard: usize = 0,
+        fired: usize = 0,
+        const acts = [_]@import("action.zig").Action{
+            .{ .name = "app.show", .label = "Show" },
+            .{ .name = "app.quit", .label = "Quit", .shortcut = .ctrl(.q) },
+        };
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            const icon: @import("../icons/icons.zig").Icon = .{ .width = 24, .height = 24, .shapes = &.{.{ .d = "M6 6L18 6L18 18Z" }} };
+            if (app.fired < 2) app.shown = f.tray(.{ .id = "zui-test", .title = "Test", .icon = icon, .menu = &.{ .{ .action = &acts[0] }, .{ .separator = true }, .{ .action = &acts[1] } } });
+            app.heard += f.tray_events.len;
+            for (f.tray_events) |e| if (e == .chosen) try testing.expectEqual(2, e.chosen.item);
+            for (try action.dispatch(f, &acts)) |i| {
+                try testing.expectEqual(1, i);
+                app.fired += 1;
+            }
+            if (app.frames == 2) {
+                // Registered after the first frame, with the icon drawn.
+                var add = try test_bus.waitMessage(app.bus);
+                add.deinit(testing.allocator);
+                var name = try test_bus.waitMessage(app.bus);
+                name.deinit(testing.allocator);
+                var reg = try test_bus.waitMessage(app.bus);
+                defer reg.deinit(testing.allocator);
+                try testing.expectEqualStrings("RegisterStatusNotifierItem", reg.message.header.fields.member.?);
+                try testing.expectEqual(2, f.desktop.?.tray.item.?.icons.len);
+                try app.bus.reply(reg.message, .{});
+                // A host: a click on the icon, then Quit (id 3) chosen.
+                var body: std.ArrayList(u8) = .empty;
+                defer body.deinit(testing.allocator);
+                var w: wire.Writer = .init(testing.allocator, &body);
+                try w.int32(5);
+                try w.int32(6);
+                _ = try app.bus.call(.{ .path = "/StatusNotifierItem", .interface = "org.kde.StatusNotifierItem", .member = "Activate" }, .{ .signature = "ii", .bytes = body.items });
+                body.clearRetainingCapacity();
+                w = .init(testing.allocator, &body);
+                try w.int32(3);
+                try w.string("clicked");
+                try w.variant("s");
+                try w.string("");
+                try w.uint32(0);
+                _ = try app.bus.call(.{ .path = "/MenuBar", .interface = "com.canonical.dbusmenu", .member = "Event" }, .{ .signature = "isvu", .bytes = body.items });
+                // A shortcut in the same frame as the tray's: both heard.
+                app.win.pressKey(.{ .code = 24, .key = .q, .mods = .{ .ctrl = true }, .pressed = true }, "");
+            }
+            if (app.fired < 2) f.redraw_in = 50;
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .bus = &bus, .win = &win };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.shown);
+    try testing.expectEqual(2, app.heard); // the click and the choice, once each
+    try testing.expectEqual(2, app.fired); // the shortcut and the choice
+    // The first frame without a tray let it go.
+    var replies: usize = 0;
+    while (true) {
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        if (m.message.header.kind == .method_return) {
+            replies += 1;
+            continue;
+        }
+        try testing.expectEqualStrings("ReleaseName", m.message.header.fields.member.?);
+        break;
+    }
+    try testing.expectEqual(2, replies);
+}
+
 test "a notification's action wakes the loop and the next frame hears it, once" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
@@ -3794,6 +4158,15 @@ test "keeping awake without a desktop does nothing" {
     var f = try ui.begin(8, 4, 1);
     try f.keepAwake(.{ .idle = true }, "x");
     try testing.expect(f.keep_awake.idle);
+}
+
+test "a tray without a desktop (or off Linux) isn't shown, and nothing breaks" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expect(!f.tray(.{ .id = "zui-test", .title = "x" }));
+    try testing.expectEqualStrings("zui-test", f.tray_item.?.id);
+    try testing.expectEqual(0, f.tray_events.len);
 }
 
 test "without a desktop, opening says there's no portal" {
