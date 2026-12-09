@@ -8,6 +8,30 @@
 //! calendar, counted by Howard Hinnant's day algorithms. Names are
 //! English and text is ISO's (locales are E31, #439).
 //!
+//! Which calendar. The Gregorian calendar began on 15 October 1582,
+//! when Pope Gregory XIII's bull *Inter gravissimas* replaced the Julian
+//! calendar: Thursday 4 October 1582 (Julian) was followed by Friday
+//! 15 October, ten days skipped, and century years became leap years
+//! only when divisible by 400. Countries took it up one by one (Catholic
+//! Europe 1582, Britain and its colonies 1752, Japan 1873, Russia 1918,
+//! Greece 1923, Turkey 1926), so the same written date meant different
+//! days in different places until then. Years counted from the birth of
+//! Christ (Dionysius Exiguus, 525) have no year 0: 1 BC is followed by
+//! AD 1.
+//!
+//! zui uses the proleptic Gregorian calendar, Gregory's rules carried
+//! back before 1582, as ISO 8601 does and as Temporal, JavaScript's
+//! `Date`, Java's `java.time`, Python's `datetime` and SQL do; years are
+//! numbered astronomically, year 0 being 1 BC and -1 being 2 BC, so 0
+//! and -4 are leap years. A date before 1582 (or before a country's
+//! switch) is therefore computed, not the day its documents give: those
+//! are usually Julian. Shakespeare and Cervantes both died on
+//! "23 April 1616", ten days apart: England was Julian, Spain Gregorian.
+//! ISO 8601 asks that years before 1583 be exchanged only by mutual
+//! agreement.
+//! ponytail: no Julian or other historical calendars; an app of
+//! historical dates needs one, with E31's calendars (#439).
+//!
 //! Spec: https://tc39.es/proposal-temporal/,
 //! https://www.iso.org/iso-8601-date-and-time-format.html,
 //! https://howardhinnant.github.io/date_algorithms.html
