@@ -8,8 +8,9 @@
 //! `ZonedDateTime`, zones from the tz database's TZif files), after
 //! TC39's Temporal; ISO 8601's proleptic Gregorian
 //! calendar, counted by Howard Hinnant's day algorithms. Text for
-//! people comes from `format` ("9 Dec 2026", `format.zig`), for files
-//! from `iso`; names are English (locales are E31, #439).
+//! people comes from `format` ("9 Dec 2026", `format.zig`) and
+//! `relative` ("5 minutes ago", "Yesterday at 14:05"), for files from
+//! `iso`; names are English (locales are E31, #439).
 //!
 //! Which calendar. The Gregorian calendar began on 15 October 1582,
 //! when Pope Gregory XIII's bull *Inter gravissimas* replaced the Julian
@@ -125,6 +126,10 @@ pub const Names = fmt.Names;
 pub const english = fmt.english;
 /// What `format` fails with.
 pub const FormatError = fmt.Error;
+/// Relative time: `phrase` ("in 2 hours"), `ago` ("5 minutes ago") and
+/// `calendar` ("Yesterday at 14:05"), each saying when its text next
+/// changes.
+pub const relative = @import("relative.zig");
 
 test {
     _ = calendar;
@@ -135,4 +140,5 @@ test {
     _ = posix_tz;
     _ = local;
     _ = fmt;
+    _ = relative;
 }

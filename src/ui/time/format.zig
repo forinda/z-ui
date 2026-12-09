@@ -46,6 +46,7 @@
 const std = @import("std");
 const calendar = @import("calendar.zig");
 const zone_mod = @import("zone.zig");
+const relative = @import("relative.zig");
 const PlainDate = calendar.PlainDate;
 const PlainTime = calendar.PlainTime;
 const PlainDateTime = calendar.PlainDateTime;
@@ -128,6 +129,8 @@ pub const Names = struct {
     date_time_patterns: [4][]const u8,
     /// The field sets `Fields` can ask for.
     skeletons: []const Skeleton,
+    /// Relative time's words ("yesterday", "5 minutes ago").
+    relative: relative.Words,
 };
 
 /// English, day first (en-GB's order, no commas), plain ASCII spaces.
@@ -174,6 +177,7 @@ pub const english: Names = .{
         .{ .fields = "Hms", .pattern = "HH:mm:ss" },
         .{ .fields = "ms", .pattern = "mm:ss" },
     },
+    .relative = relative.english,
 };
 
 const Kind = struct { date: bool = false, time: bool = false, zone: bool = false };
