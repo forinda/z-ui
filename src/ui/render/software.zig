@@ -603,7 +603,11 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
                 // Unscaled at whole pixels: a copy.
                 const left = toPixel(c.rect.x);
                 const top = toPixel(c.rect.y);
-                for (0..c.height) |iy| for (0..c.width) |ix| {
+                // Only its pixels in the rows and columns drawn (a band's).
+                const cols = indexesIn(drawn.x0 - left, drawn.x1 - left, c.width);
+                const rows_in = indexesIn(drawn.y0 - top, drawn.y1 - top, c.height);
+                for (rows_in[0]..rows_in[1]) |iy| for (cols[0]..cols[1]) |ix| {
+                    if (builtin.is_test) test_native_pixels += 1;
                     const x = left + @as(i32, @intCast(ix)) - drawn.x0;
                     const y = top + @as(i32, @intCast(iy)) - drawn.y0;
                     view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
@@ -1125,6 +1129,16 @@ fn composite(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, dst: Sur
         view.blend(@intCast(x), @intCast(y), .{ .r = un(src >> 16, a), .g = un(src >> 8, a), .b = un(src, a), .a = a }, @intCast(m));
     };
 }
+
+/// `from..to` cut to `0..len`, as indexes.
+fn indexesIn(from: i32, to: i32, len: usize) [2]usize {
+    const n: i64 = @intCast(len);
+    const a: usize = @intCast(std.math.clamp(@as(i64, from), 0, n));
+    return .{ a, @max(a, @as(usize, @intCast(std.math.clamp(@as(i64, to), 0, n)))) };
+}
+
+/// Test-only: source pixels an unscaled image's loop went over.
+var test_native_pixels: u64 = 0;
 
 fn toPixel(v: f32) i32 {
     return @intFromFloat(std.math.clamp(@round(v), -1e9, 1e9));
@@ -1773,6 +1787,24 @@ test "image draws premultiplied pixels and skips transparent ones" {
             "........\n",
         &rows(px),
     );
+}
+
+test "an unscaled image goes over only its pixels in the rows and columns drawn" {
+    var src: [64 * 64]u32 = @splat(0xff336699);
+    var px: [64 * 64]u32 = @splat(0);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const cmds = [_]DrawList.Command{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .width = 64, .height = 64, .pixels = &src } }};
+    test_native_pixels = 0;
+    try renderArea(testing.allocator, &cmds, &b, .{ .x0 = 8, .y0 = 16, .x1 = 24, .y1 = 24 }, &r, &glyphs);
+    try testing.expectEqual(16 * 8, test_native_pixels);
+    try testing.expectEqual(0xff336699, px[16 * 64 + 8]);
+    try testing.expectEqual(0xff336699, px[23 * 64 + 23]);
+    try testing.expectEqual(0, px[15 * 64 + 8]);
+    try testing.expectEqual(0, px[16 * 64 + 24]);
 }
 
 test "a glyph with a NaN position or an enormous size draws nothing; the rest of the frame draws" {
