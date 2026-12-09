@@ -25,7 +25,9 @@
 //! unchanged: one that changes every frame (a video) is never kept.
 //!
 //! Memory is bounded: `budget` bytes of pixels, the least recently drawn
-//! dropped to make room; an image bigger than all of it isn't kept.
+//! dropped to make room (found in one pass, sorted by age); an image
+//! bigger than all of it isn't kept. At most `max_entries` records,
+//! sweep or not: past it the least recently drawn half goes.
 //! `sweep` (once a frame, `Ui.run`) drops entries for images the frame
 //! doesn't draw. Lookups and building happen before a render's threads
 //! start (`software.renderThreaded`); the threads only read.
@@ -210,6 +212,9 @@ pub const Found = union(enum) {
 /// Entries looked up since `stamp` last changed (a render's
 /// images) are kept when making room.
 pub fn lookup(c: *ImageCache, key: Key, hash: u64, ox: i32, oy: i32, x0: i32, y0: i32, cols: usize, rows: usize) error{OutOfMemory}!Found {
+    // Records are bounded whether or not `sweep` runs (a caller drawing
+    // without `Ui.run`): the oldest half make way.
+    if (c.map.count() >= max_entries and !c.map.contains(key) and !try c.dropOldest()) return .none;
     const gop = try c.map.getOrPut(c.gpa, key);
     const e = gop.value_ptr;
     if (!gop.found_existing) {
@@ -241,24 +246,60 @@ pub fn lookup(c: *ImageCache, key: Key, hash: u64, ox: i32, oy: i32, x0: i32, y0
 
 /// Frees the least recently drawn entries' pixels until `need` more
 /// bytes fit, sparing those the current lookup uses. False when they
-/// can't.
-// ponytail: a scan of every entry per one dropped; entries are images
-// on screen, a few dozen. An LRU list if that ever shows.
+/// can't (or there's no memory to sort them).
 fn makeRoom(c: *ImageCache, need: usize) bool {
     if (need > c.budget) return false;
-    while (c.bytes + need > c.budget) {
-        var oldest: ?*Entry = null;
-        var it = c.map.valueIterator();
-        while (it.next()) |e| {
-            if (e.pixels == null or e.stamp == c.stamp) continue;
-            if (oldest == null or e.stamp < oldest.?.stamp) oldest = e;
-        }
-        const o = oldest orelse return false;
-        c.forget(o);
-        o.pixels = null;
+    if (c.bytes + need <= c.budget) return true;
+    const aged = c.byAge(true) catch return false;
+    defer c.gpa.free(aged);
+    for (aged) |a| {
+        if (c.bytes + need <= c.budget) break;
+        const e = c.map.getPtr(a.key).?;
+        c.forget(e);
+        e.pixels = null;
     }
+    return c.bytes + need <= c.budget;
+}
+
+/// An entry's key and when it was last used.
+const Aged = struct { stamp: u64, key: Key };
+
+/// The entries the current lookup doesn't use (only those holding
+/// pixels, when `held`), least recently used first: one pass over the
+/// map and a sort, however many then go. Caller frees.
+fn byAge(c: *ImageCache, held: bool) error{OutOfMemory}![]Aged {
+    var list: std.ArrayList(Aged) = try .initCapacity(c.gpa, c.map.count());
+    var it = c.map.iterator();
+    while (it.next()) |kv| {
+        if (@import("builtin").is_test) test_room_visits += 1;
+        const e = kv.value_ptr;
+        if ((held and e.pixels == null) or e.stamp == c.stamp) continue;
+        list.appendAssumeCapacity(.{ .stamp = e.stamp, .key = kv.key_ptr.* });
+    }
+    std.mem.sortUnstable(Aged, list.items, {}, struct {
+        fn lt(_: void, a: Aged, b: Aged) bool {
+            return a.stamp < b.stamp;
+        }
+    }.lt);
+    return list.toOwnedSlice(c.gpa);
+}
+
+/// Drops the least recently used half of the entries the current
+/// lookup doesn't use; false when there are none to drop.
+fn dropOldest(c: *ImageCache) error{OutOfMemory}!bool {
+    const aged = try c.byAge(false);
+    defer c.gpa.free(aged);
+    if (aged.len == 0) return false;
+    for (aged[0 .. (aged.len + 1) / 2]) |a| c.drop(a.key);
     return true;
 }
+
+/// Most entries (averaged or seen once) kept, whether or not `sweep`
+/// runs: the oldest half goes to make room for more.
+pub const max_entries = 4096;
+
+/// Test-only: entries `makeRoom` looked at.
+var test_room_visits: u64 = 0;
 
 const testing = std.testing;
 
@@ -348,4 +389,40 @@ test "sweep removes more entries than one round holds" {
     c.sweep(&.{});
     try testing.expectEqual(0, c.count());
     try testing.expectEqual(0, c.bytes);
+}
+
+test "records are bounded without a sweep; the latest still warm up on their second draw" {
+    var c = init(testing.allocator, 1 << 20);
+    defer c.deinit();
+    for (0..3 * max_entries) |i| {
+        c.stamp += 1;
+        const k: Key = .{ .pixels = i + 1, .width = 8, .height = 8, .w = 1, .h = 1, .fx = 0, .fy = 0 };
+        try testing.expect((try c.lookup(k, 1, 0, 0, 0, 0, 1, 1)) == .none);
+        try testing.expect(c.count() <= max_entries);
+    }
+    const last: Key = .{ .pixels = 3 * max_entries, .width = 8, .height = 8, .w = 1, .h = 1, .fx = 0, .fy = 0 };
+    c.stamp += 1;
+    try testing.expect((try c.lookup(last, 1, 0, 0, 0, 0, 1, 1)) == .build);
+}
+
+test "making room for a big image looks at each entry about once, not once per entry dropped" {
+    const n = 1000;
+    var c = init(testing.allocator, 4 * n);
+    defer c.deinit();
+    for (0..n) |i| {
+        const k: Key = .{ .pixels = i + 1, .width = 8, .height = 8, .w = 1, .h = 1, .fx = 0, .fy = 0 };
+        c.stamp += 1;
+        _ = try c.lookup(k, 1, 0, 0, 0, 0, 1, 1);
+        c.stamp += 1;
+        try testing.expect((try c.lookup(k, 1, 0, 0, 0, 0, 1, 1)) == .build);
+    }
+    try testing.expectEqual(4 * n, c.bytes);
+    const big: Key = .{ .pixels = n + 1, .width = 8, .height = 8, .w = 1, .h = 1, .fx = 0, .fy = 0 };
+    c.stamp += 1;
+    _ = try c.lookup(big, 1, 0, 0, 0, 0, n, 1);
+    test_room_visits = 0;
+    c.stamp += 1;
+    try testing.expect((try c.lookup(big, 1, 0, 0, 0, 0, n, 1)) == .build);
+    try testing.expect(test_room_visits <= 2 * (n + 1));
+    try testing.expectEqual(4 * n, c.bytes);
 }
