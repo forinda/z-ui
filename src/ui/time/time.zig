@@ -4,7 +4,9 @@
 
 //! Dates and times, as `zui.time`: plain calendar values with no time
 //! zone (`PlainDate`, `PlainTime`, `PlainDateTime`) and the `Duration`s
-//! between them, after TC39's Temporal; ISO 8601's proleptic Gregorian
+//! between them, and exact time in time zones (`Instant`, `Zone`,
+//! `ZonedDateTime`, zones from the tz database's TZif files), after
+//! TC39's Temporal; ISO 8601's proleptic Gregorian
 //! calendar, counted by Howard Hinnant's day algorithms. Names are
 //! English and text is ISO's (locales are E31, #439).
 //!
@@ -38,6 +40,7 @@
 
 const calendar = @import("calendar.zig");
 const month = @import("month.zig");
+const zone = @import("zone.zig");
 
 /// ISO 8601 text: `parse`, `parseDate`, `parseTime`, `parseDateTime`,
 /// `parseDuration`, `parseOffset`, `formatOffset`. For files and APIs,
@@ -72,9 +75,24 @@ pub const days = month.days;
 pub const nthWeekday = month.nthWeekday;
 /// The day of an ISO 8601 week date.
 pub const fromWeek = month.fromWeek;
+/// A point on the UTC time line, to the nanosecond.
+pub const Instant = zone.Instant;
+/// A time zone: from a TZif file, a POSIX TZ string or a fixed offset.
+pub const Zone = zone.Zone;
+/// An instant seen in a zone: exact time and its wall clock reading.
+pub const ZonedDateTime = zone.ZonedDateTime;
+/// Which instant a skipped or repeated wall time stands for.
+pub const Disambiguation = zone.Disambiguation;
+/// TZif files (the tz database's compiled zones), read defensively.
+pub const tzif = @import("tzif.zig");
+/// POSIX TZ strings (`EST5EDT,M3.2.0,M11.1.0`).
+pub const posix_tz = @import("posix_tz.zig");
 
 test {
     _ = calendar;
     _ = month;
     _ = iso;
+    _ = zone;
+    _ = tzif;
+    _ = posix_tz;
 }
