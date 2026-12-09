@@ -11,14 +11,15 @@
 //! - `$TZ` a name (`Europe/Paris`, `:Europe/Paris`): the file of that
 //!   name under `$TZDIR`, else `/usr/share/zoneinfo`; an absolute path
 //!   (`/srv/zones/Paris`) is read as given;
-//! - anything else (and no leading `:`): a POSIX TZ string
-//!   (`EST5EDT,M3.2.0,M11.1.0`).
+//! - anything else, with a leading `:` or not: a POSIX TZ string
+//!   (`EST5EDT,M3.2.0,M11.1.0`), as glibc reads it when no file has
+//!   that name.
 //!
 //! What can't be read or isn't a zone gives UTC, logged at info. The
 //! environment is untrusted: a name with `..`, a NUL or over 255 bytes
 //! is refused before any file is opened. Files are read whole and
-//! capped (`tzif.max_bytes`), opened without blocking (`files.read`: a
-//! FIFO reads as empty).
+//! capped (`tzif.max_bytes`); only regular files, checked before they
+//! are opened (a device or FIFO never is) and again once open.
 //!
 //! Spec: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap08.html
 //! (`TZ`), https://www.gnu.org/software/libc/manual/html_node/TZ-Variable.html,
@@ -65,8 +66,8 @@ pub const Local = struct {
 /// systems other than Linux.
 /// ponytail: Linux only; Windows and macOS give UTC until #584 and #585.
 /// ponytail: read once, when called; following a change while running
-/// (timedate1's `PropertiesChanged`) is Nautilus's upgrade path: a
-/// re-check every five minutes or at midnight, whichever is sooner.
+/// is #594 (timedate1's `PropertiesChanged` on the system bus, or
+/// watching /etc/localtime).
 pub fn loadLocal(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, opts: Options) error{OutOfMemory}!Local {
     if (builtin.os.tag != .linux) {
         log.info("the system's time zone is read on Linux only: UTC", .{});
@@ -77,17 +78,17 @@ pub fn loadLocal(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, op
         log.info("{s} isn't a time zone that can be read: UTC", .{opts.localtime});
         return .{ .zone = .utc };
     };
-    // POSIX: empty is UTC; a leading colon is the implementation's (a
-    // file, for glibc and musl).
-    const colon = tz.len > 0 and tz[0] == ':';
-    const name = if (colon) tz[1..] else tz;
+    // POSIX: empty is UTC; a leading colon is the implementation's:
+    // glibc drops it and reads a file, then a POSIX string.
+    const name = if (tz.len > 0 and tz[0] == ':') tz[1..] else tz;
     if (name.len == 0) return .{ .zone = .utc };
     if (try fromName(gpa, env, opts, name)) |z| return .{ .zone = z };
-    if (!colon) if (Zone.parsePosix(name)) |_| {
+    // glibc: a POSIX string, colon or not, once no file has the name.
+    if (Zone.parsePosix(name)) |_| {
         const text = try gpa.dupe(u8, name);
         // Parsed once already: the same text parses again.
         return .{ .zone = Zone.parsePosix(text) catch unreachable, .text = text };
-    } else |_| {};
+    } else |_| {}
     log.info("TZ names no time zone that can be read ({d} bytes): UTC", .{tz.len});
     return .{ .zone = .utc };
 }
@@ -122,6 +123,8 @@ fn fromName(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, opts: O
 /// The TZif file at `path`, named `name`; null when it can't be read
 /// or isn't TZif.
 fn fromFile(gpa: std.mem.Allocator, name: []const u8, path: [:0]const u8) error{OutOfMemory}!?Zone {
+    // A device or FIFO isn't opened at all ($TZ=/dev/watchdog).
+    if (!files.isRegular(path)) return null;
     // One byte past the cap: a file that long is refused by the parser.
     const bytes = try files.read(gpa, path, tzif.max_bytes + 1) orelse return null;
     defer gpa.free(bytes);
@@ -270,7 +273,7 @@ test "TZ an absolute path: read as given, named after zoneinfo/" {
     try testing.expectEqual(-4 * 3600, julyOffset(&l));
 }
 
-test "TZ a POSIX string: its rules, named by it; with a colon it is a name only" {
+test "TZ a POSIX string: its rules, named by it; with a colon too, no file of that name being found (glibc)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var t = try Tree.init();
     defer t.deinit();
@@ -280,7 +283,8 @@ test "TZ a POSIX string: its rules, named by it; with a colon it is a name only"
     try testing.expectEqual(-4 * 3600, julyOffset(&l));
     var colon = try load(&t, ":EST5EDT,M3.2.0,M11.1.0");
     defer colon.deinit(testing.allocator);
-    try expectUtc(&colon);
+    try testing.expectEqualStrings("EST5EDT,M3.2.0,M11.1.0", colon.zone.id());
+    try testing.expectEqual(-4 * 3600, julyOffset(&colon));
 }
 
 test "TZ names with .., a NUL or over 255 bytes are refused: UTC, nothing outside the tree read" {
@@ -318,6 +322,32 @@ test "a FIFO, a directory, a dangling link or a file that isn't TZif: UTC, never
         defer l.deinit(testing.allocator);
         try expectUtc(&l);
     }
+}
+
+test "TZ a path to a FIFO, a directory or a device: UTC, and nothing but a regular file is opened" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var t = try Tree.init();
+    defer t.deinit();
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, t.path("zoneinfo/Fifo"), linux.S.IFIFO | 0o600, 0)));
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd = cwd_buf[0..try std.process.currentPath(testing.io, &cwd_buf)];
+    var fifo_buf: [4608]u8 = undefined;
+    const fifo = try std.fmt.bufPrintSentinel(&fifo_buf, "{s}/{s}", .{ cwd, t.path("zoneinfo/Fifo") }, 0);
+    var dir_buf: [4608]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ cwd, t.path("zoneinfo/Europe") });
+    // Opening a device or a FIFO may do something (a terminal, a
+    // watchdog, a writer let go): it is never opened.
+    const watch: linux.fd_t = @intCast(linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC));
+    defer _ = linux.close(watch);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.inotify_add_watch(watch, fifo, linux.IN.OPEN)));
+    for ([_][]const u8{ fifo, dir, "/dev/null", ":/dev/null" }) |tz| {
+        var l = try load(&t, tz);
+        defer l.deinit(testing.allocator);
+        try expectUtc(&l);
+    }
+    var ev: [256]u8 align(4) = undefined;
+    try testing.expectEqual(.AGAIN, linux.errno(linux.read(watch, &ev, ev.len)));
 }
 
 fn loadEach(gpa: std.mem.Allocator, opts: Options) !void {
