@@ -29,7 +29,8 @@
 //! HarfBuzz's Arabic shaper does: `ccmp` and `locl`; then each of
 //! `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2`, `init` alone, at the
 //! glyphs whose `Item.form` (text/joining.zig) it names (a ligature's
-//! every component of that form); then `rlig`
+//! every component of that form, a context's nested lookups too); then
+//! `rlig`
 //! (lam-alef); then `rclt` and `calt`; then `mset`, `liga`, `clig`.
 //! Within a stage lookups go in lookup order; a stage sees what the one
 //! before made.
@@ -247,6 +248,9 @@ const Ctx = struct {
         const lookup = otl.Lookup.at(c.list, index) orelse return null;
         const props = lookup.props;
         if (i >= c.glyphs().len or c.gdef.skips(props, c.glyphs()[i].glyph)) return null;
+        // A joining form's stage acts on glyphs of that form only: a
+        // context's nested lookups too, wherever its records point.
+        if (c.form != .none and c.glyphs()[i].form != c.form) return null;
         for (0..lookup.count) |s| {
             if (!c.spend(1)) return null;
             const kind, const st = lookup.subtable(s, 7) orelse continue;
@@ -571,6 +575,23 @@ test "joining: a form's ligature takes only components of that form" {
     const opts: Options = .{ .script = &.{"arab".*} };
     try testing.expectEqualSlices(u16, &.{ 1, 2 }, try runForms(gpa, &f, &.{ 1, 2 }, &.{ .init, .fina }, opts));
     try testing.expectEqualSlices(u16, &.{9}, try runForms(gpa, &f, &.{ 1, 2 }, &.{ .init, .init }, opts));
+}
+
+test "joining: a context's nested lookups apply only at glyphs of the stage's form" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // init: in 1 2 3, lookup 1 at 2 (2 → 20), lookup 2 at 2 (2 3 → 23).
+    const f = try fontWith(gpa, try gsubTable(gpa, "arab", &.{
+        .{ .tag = "init", .lookups = &.{0} },
+    }, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2}, &.{3} }, &.{ .{ .at = 1, .lookup = 1 }, .{ .at = 1, .lookup = 2 } })} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{2}, &.{20})} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{2}, &.{&.{.{ .glyph = 23, .components = &.{3} }}})} },
+    }), null);
+    const opts: Options = .{ .script = &.{"arab".*} };
+    try testing.expectEqualSlices(u16, &.{ 1, 2, 3 }, try runForms(gpa, &f, &.{ 1, 2, 3 }, &.{ .init, .fina, .init }, opts));
+    try testing.expectEqualSlices(u16, &.{ 1, 20, 3 }, try runForms(gpa, &f, &.{ 1, 2, 3 }, &.{ .init, .init, .init }, opts));
 }
 
 test "joining: running out of memory anywhere leaves no leak" {
