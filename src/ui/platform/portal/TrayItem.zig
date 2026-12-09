@@ -129,7 +129,10 @@ pub fn set(t: *TrayItem, conn: *Connection, item: ?tray.Item) Connection.Error!v
             try t.requestName(conn);
             t.named = true;
         }
-        return t.register(conn);
+        try t.register(conn);
+        // A new id: what else changed is signalled too, as a watcher
+        // that has the item may take this as a repeat (KDE's does).
+        if (!had) return;
     }
     if (parts.title != was.title) try conn.signal(tray.item_path, tray.item_interface, "NewTitle", .{});
     if (parts.icon != was.icon) try conn.signal(tray.item_path, tray.item_interface, "NewIcon", .{});
@@ -553,6 +556,30 @@ test "changes between frames send their signals: title, icon, tooltip, status, a
     try p.t.set(&p.conn, it);
     var reg = try p.takeRegister(null);
     reg.deinit(testing.allocator);
+}
+
+test "review of #548: a new id with a new menu and title: registered again, and the menu and title still signalled" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    try p.showItem(test_item);
+    const rev = p.t.revision;
+    var it = test_item;
+    var menu2 = test_menu;
+    menu2[1].enabled = false;
+    it.menu = &menu2;
+    it.title = "Other";
+    it.id = "zui-test-2";
+    try p.t.set(&p.conn, it);
+    var reg = try p.takeRegister(null);
+    reg.deinit(testing.allocator);
+    // A watcher that has the item already may take the registration as
+    // a repeat: the host still hears what else changed.
+    var title = try takeSignal(&p, tray.item_path, tray.item_interface, "NewTitle");
+    title.deinit(testing.allocator);
+    var layout = try takeSignal(&p, tray.menu_path, tray.menu_interface, "LayoutUpdated");
+    layout.deinit(testing.allocator);
+    try testing.expectEqual(rev + 1, p.t.revision);
+    try p.expectQuiet();
 }
 
 test "no tray: the name released, calls on its paths unknown; a tray again registers again" {
