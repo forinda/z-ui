@@ -247,21 +247,32 @@ const Ctx = struct {
         return c.items;
     }
 
-    /// The next glyph after `i` that `props` doesn't skip.
+    /// The next glyph after `i` that `props` doesn't skip; each glyph
+    /// looked at is work, null once there is no more.
     pub fn next(c: *Ctx, props: otl.Props, i: usize) ?usize {
         var j = i + 1;
-        while (j < c.items.len) : (j += 1) if (!c.gdef.skips(props, c.items[j].glyph)) return j;
+        while (j < c.items.len) : (j += 1) {
+            if (!c.visit()) return null;
+            if (!c.gdef.skips(props, c.items[j].glyph)) return j;
+        }
         return null;
     }
 
-    /// The previous glyph before `i` that `props` doesn't skip.
+    /// The previous glyph before `i` that `props` doesn't skip, as `next`.
     pub fn prev(c: *Ctx, props: otl.Props, i: usize) ?usize {
         var j = i;
         while (j > 0) {
             j -= 1;
+            if (!c.visit()) return null;
             if (!c.gdef.skips(props, c.items[j].glyph)) return j;
         }
         return null;
+    }
+
+    /// A glyph looked at in a search: one unit of work (counted in tests).
+    fn visit(c: *Ctx) bool {
+        if (@import("builtin").is_test) test_visited += 1;
+        return c.spend(1);
     }
 
     /// The lowest and highest glyph lookup `index` can start at (its
@@ -503,6 +514,9 @@ fn anchorAt(base: []const u8, data: []const u8, at: usize) ?[2]i32 {
     if (format < 1 or format > 3) return null;
     return .{ be(i16, a, 2) orelse return null, be(i16, a, 4) orelse return null };
 }
+
+/// Test-only: glyphs `next` and `prev` looked at.
+var test_visited: u64 = 0;
 
 const testing = std.testing;
 const test_otl = @import("test_otl.zig");
@@ -1073,4 +1087,23 @@ test "work is bounded even when offsets are shared to make a table huge" {
     for (items, 0..) |*it, i| it.* = .{ .glyph = 1, .byte = @intCast(i) };
     const out = try gpa.alloc(Position, items.len);
     try testing.expect(applyWork(&f, items, out, .{}) <= 1_000_000);
+}
+
+test "glyphs passed over looking for a neighbour are work: rules looking past the same marks stop" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 64 pair subtables on glyph 1, ignoring marks, each looking past
+    // the same 4000 marks for its second glyph.
+    const pp = try pairPos(gpa, 1, &.{.{ 2, .{ 0, 0, -10 }, .{ 0, 0, 0 } }});
+    var subs: [8][]const u8 = undefined;
+    for (&subs) |*x| x.* = pp;
+    const lks: [8]test_otl.Lookup = @splat(.{ .kind = 2, .flag = 0x8, .subtables = &subs });
+    const f = try test_otl.fontWith(gpa, .{ .gdef = try gdef(gpa), .gpos = try gposTable(gpa, &.{.{ .tag = "dist", .lookups = &.{ 0, 1, 2, 3, 4, 5, 6, 7 } }}, &lks) });
+    const items = try gpa.alloc(Item, 4001);
+    for (items, 0..) |*it, i| it.* = .{ .glyph = if (i == 0) 1 else 6, .byte = @intCast(i) };
+    const out = try gpa.alloc(Position, items.len);
+    test_visited = 0;
+    const work = applyWork(&f, items, out, .{});
+    try testing.expect(test_visited <= work);
 }
