@@ -188,7 +188,10 @@ pub const App = struct {
         const inbox = try cl.node(controls, control);
         const volume = try cl.node(controls, control);
         const meter = try cl.node(controls, .{ .width = .grow, .height = .fixed(@round(6 * s)) });
-        const ink = try cl.node(controls, control);
+        // A labelled row: "Ink" beside its color button.
+        const ink_row = try cl.node(controls, .{ .width = .grow, .height = .fixed(h), .gap = gap });
+        const ink_label = try cl.node(ink_row, .{ .content = try w.labelContent(f, "Ink", .{}), .height = .fixed(h) });
+        const ink = try cl.node(ink_row, .{ .width = .grow, .height = .fixed(h) });
         cl.solve(side);
 
         // A toolbar of actions: what doesn't fit goes into its "…" menu
@@ -237,7 +240,9 @@ pub const App = struct {
         _ = try w.slider(f, @src(), cl.rect(volume), "Volume", &app.volume, 0, 100, .{ .step = 1 });
         try w.progress(f, cl.rect(meter), app.volume / 100, .{ .label = "Volume" });
         // A color button: its picker opens in a popup.
-        _ = try w.colorButton(f, @src(), cl.rect(ink), &app.ink, .{ .label = "Ink", .alpha = true, .swatches = &.{ .hex(0xe01b24), .hex(0x33d17a), .hex(0x3584e4), .hex(0xf6d32d) } });
+        try w.label(f, cl.rect(ink_label), "Ink", .{});
+        _ = try w.colorButton(f, @src(), cl.rect(ink), &app.ink, .{ .label = "Ink", .alpha = true, .swatches = &.{ .{ .color = .hex(0xe01b24), .name = "Red" }, .{ .color = .hex(0x33d17a), .name = "Green" }, .{ .color = .hex(0x3584e4), .name = "Blue" }, .{ .color = .hex(0xf6d32d), .name = "Yellow" } } });
+        try w.tooltip(f, @src(), cl.rect(ink), "The ink's color: Escape in the picker puts it back", .{});
         w.endPanel(f);
 
         // The main area: tabs over a panel, a margin around both.

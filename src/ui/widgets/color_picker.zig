@@ -11,14 +11,23 @@
 //!
 //! The area picks saturation (left to right) and value (top to bottom)
 //! for the hue the strip below it picks, as GTK's and Qt's pickers do.
-//! Each is a slider for keys and screen readers (the area one slider,
-//! saturation its value): the arrows move it a step (the area: Left and
-//! Right saturation, Up and Down brightness), Page Up/Down ten, Home and
-//! End to the ends (the area's saturation); hue wraps around. The field
-//! takes `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()` and `rgba()`
-//! (`parse`) on Enter or when left; text that is no color is marked
-//! invalid and changes nothing. Swatches are a radio group, one Tab
-//! stop, the arrows choose.
+//! For keys and screen readers the area is two sliders, Saturation and
+//! Brightness, with one Tab stop (React Aria's ColorArea): Left and
+//! Right move saturation and put the focus on it, Up, Down and Page
+//! Up/Down brightness, Home and End saturation's ends. The hue strip is
+//! a slider from 0 to 359 whose arrows wrap; the opacity strip one in
+//! percent. The field takes `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`,
+//! `rgb()` and `rgba()` (`parse`) on Enter or when left; text that is no
+//! color is marked invalid (a 2 px edge and the alert icon) and changes
+//! nothing, until the area, a strip or a swatch sets the color.
+//! Swatches are a radio group, one Tab stop, the arrows choose; each
+//! named by its `Swatch.name`, else its hex.
+//!
+//! A color button's popup is a dialog: Tab and Shift+Tab stay inside it
+//! and wrap. Escape closes it and puts back the color it opened with; a
+//! press outside closes it keeping the changes. The focus goes back to
+//! the button unless the press put it on another control. The button's
+//! color is its description for screen readers.
 //!
 //! The picker keeps hue, saturation and value in widget state, and
 //! takes them anew from the color only when the app changed it: a gray
@@ -54,6 +63,11 @@ const path = @import("../render/path.zig");
 const common = @import("common.zig");
 const text_input = @import("text_input.zig");
 const popup = @import("popup.zig");
+const icon = @import("icon.zig");
+const lucide = @import("../icons/lucide.zig");
+
+/// The invalid field's alert icon, logical pixels (a field's error's).
+const alert_size = 14;
 
 /// How a color picker or color button is built.
 pub const Options = struct {
@@ -69,9 +83,16 @@ pub const Options = struct {
     alpha: bool = false,
     /// Colors offered as one click each, in a row under the field (as
     /// many as fit).
-    swatches: []const Color = &.{},
+    swatches: []const Swatch = &.{},
     /// Shown, but takes no pointer, keys or focus.
     disabled: bool = false,
+};
+
+/// A color offered as a swatch, and its name for screen readers ("Red");
+/// unnamed, its hex.
+pub const Swatch = struct {
+    color: Color,
+    name: []const u8 = "",
 };
 
 /// What happened to a picker this frame.
@@ -92,10 +113,17 @@ const State = struct {
     buf: [max_len]u8 = undefined,
     len: usize = 0,
     editing: bool = false,
+    /// The area's slider the keys last moved: brightness, else
+    /// saturation. Its region is the area's Tab stop.
+    brightness: bool = false,
 };
 
 /// A color button's state.
-const ButtonState = struct { open: bool = false };
+const ButtonState = struct {
+    open: bool = false,
+    /// The color when it opened: Escape puts it back.
+    start: Color = .transparent,
+};
 
 /// Where a picker's parts go in its rect (pixels).
 const Parts = struct {
@@ -111,35 +139,39 @@ const Parts = struct {
     swatches: usize,
 };
 
-fn parts(f: *const Ui.Frame, rect: Rect, opts: Options) Parts {
-    const gap = @round(f.theme.spacing.sm * f.scale);
+fn parts(f: *Ui.Frame, rect: Rect, opts: Options) error{OutOfMemory}!Parts {
+    const m = metrics(f);
+    // A column: the area takes what the rows leave.
+    var l: layout.Layout = .init(f.arena);
+    const col = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .gap = m.gap });
+    const area = try l.node(col, .{ .width = .grow, .height = .grow });
+    const strip: layout.Style = .{ .width = .grow, .height = .fixed(m.strip) };
+    const hue = try l.node(col, strip);
+    const alpha = if (opts.alpha) try l.node(col, strip) else null;
+    const row = try l.node(col, .{ .width = .grow, .height = .fixed(m.ch), .gap = m.gap });
+    const preview = try l.node(row, .{ .width = .fixed(m.ch), .height = .fixed(m.ch) });
+    const field = try l.node(row, .{ .width = .grow, .height = .fixed(m.ch) });
+    const swatches = if (opts.swatches.len > 0) try l.node(col, strip) else null;
+    l.solve(rect);
+    const step = m.strip + @round(f.theme.spacing.xs * f.scale);
+    const sw = if (swatches) |n| l.rect(n) else Rect{ .x = rect.x, .y = rect.y + rect.h, .w = 0, .h = 0 };
+    const fit = if (swatches == null) 0 else @min(opts.swatches.len, @as(usize, @intFromFloat(@max(0, @floor((sw.w + step - m.strip) / step)))));
+    return .{
+        .area = l.rect(area),
+        .hue = l.rect(hue),
+        .alpha = if (alpha) |n| l.rect(n) else null,
+        .preview = l.rect(preview),
+        .field = l.rect(field),
+        .swatch = .{ .x = sw.x, .y = sw.y, .w = m.strip, .h = m.strip },
+        .step = step,
+        .swatches = fit,
+    };
+}
+
+/// The gap between rows, a row's height and a strip's (pixels).
+fn metrics(f: *const Ui.Frame) struct { gap: f32, ch: f32, strip: f32 } {
     const ch = common.controlHeight(f);
-    const strip = @round(ch * 0.75);
-    var y = rect.y + rect.h;
-    var sw: Rect = .{ .x = rect.x, .y = y, .w = strip, .h = strip };
-    const step = strip + @round(f.theme.spacing.xs * f.scale);
-    var fit: usize = 0;
-    if (opts.swatches.len > 0) {
-        y -= strip;
-        sw.y = y;
-        y -= gap;
-        fit = @min(opts.swatches.len, @as(usize, @intFromFloat(@max(0, @floor((rect.w + step - strip) / step)))));
-    }
-    y -= ch;
-    const preview: Rect = .{ .x = rect.x, .y = y, .w = ch, .h = ch };
-    const field: Rect = .{ .x = rect.x + ch + gap, .y = y, .w = @max(0, rect.w - ch - gap), .h = ch };
-    y -= gap;
-    var alpha: ?Rect = null;
-    if (opts.alpha) {
-        y -= strip;
-        alpha = .{ .x = rect.x, .y = y, .w = rect.w, .h = strip };
-        y -= gap;
-    }
-    y -= strip;
-    const hue: Rect = .{ .x = rect.x, .y = y, .w = rect.w, .h = strip };
-    y -= gap;
-    const area: Rect = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @max(0, y - rect.y) };
-    return .{ .area = area, .hue = hue, .alpha = alpha, .preview = preview, .field = field, .swatch = sw, .step = step, .swatches = fit };
+    return .{ .gap = @round(f.theme.spacing.sm * f.scale), .ch = ch, .strip = @round(ch * 0.75) };
 }
 
 /// The size a picker wants, for layout: 240 logical pixels wide, an
@@ -150,10 +182,11 @@ pub fn content(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.Content {
 
 /// A picker's height (pixels) with an area 150 logical pixels high.
 fn height(f: *const Ui.Frame, opts: Options) f32 {
-    // Laid out with no height, its rows go above y 0: the hue strip's
-    // top is how much room they take, less the gap above it.
-    const probe = parts(f, .{ .x = 0, .y = 0, .w = 240 * f.scale, .h = 0 }, opts);
-    return @round(150 * f.scale) + @round(f.theme.spacing.sm * f.scale) - probe.hue.y;
+    const m = metrics(f);
+    var h = @round(150 * f.scale) + (m.gap + m.strip) + (m.gap + m.ch);
+    if (opts.alpha) h += m.gap + m.strip;
+    if (opts.swatches.len > 0) h += m.gap + m.strip;
+    return h;
 }
 
 /// An inline color picker over `rect` (pixels) editing `value`.
@@ -161,7 +194,7 @@ pub fn colorPicker(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const id = f.id(src, opts.key);
-    return .{ .changed = try body(f, id, rect, value, opts), .id = id };
+    return .{ .changed = try body(f, id, rect, value, opts, false), .id = id };
 }
 
 /// A button over `rect` (pixels) showing `value`; a click, Space or
@@ -176,11 +209,14 @@ pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const pid: Id = .of(id, @src(), 0);
     if (opts.disabled) st.open = false else if (common.activated(f, id, i)) {
         st.open = !st.open;
-        if (st.open) f.focus(areaId(pid));
+        if (st.open) {
+            st.start = value.*;
+            f.focus(satId(pid)); // the picker's state starts anew: saturation first
+        }
     }
-    var hex: [9]u8 = undefined;
+    const name = nameOf(opts);
     const node = f.semantics.nodes.items.len;
-    try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = opts.label, .value = try f.arena.dupe(u8, format(&hex, value.*)), .bounds = rect, .disabled = opts.disabled, .has_popup = true });
+    try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = name, .bounds = rect, .disabled = opts.disabled, .has_popup = true });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     try f.add(.{ .rect = .{ .rect = rect, .color = if (opts.disabled) c.control else try common.hoverFill(f, id, i), .radius = .all(radius) } });
@@ -194,19 +230,72 @@ pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     try f.pushId(id);
     const w = 240 * f.scale;
     const inner_h = height(f, opts);
+
     const pad2 = 2 * @round(f.theme.spacing.sm * f.scale);
-    if (try popup.beginPopup(f, @src(), &st.open, rect, w + pad2, inner_h + pad2, .{ .role = .dialog, .label = opts.label })) |inner| {
-        changed = try body(f, pid, inner, value, opts);
+    if (try popup.beginPopup(f, @src(), &st.open, rect, w + pad2, inner_h + pad2, .{ .role = .dialog, .label = name })) |inner| {
+        // A dialog: Tab and Shift+Tab stay inside and wrap.
+        _ = try f.interact(.of(pid, @src(), 0), common.grow(inner, pad2 / 2), .{ .block = true, .trap = true });
+        changed = try body(f, pid, inner, value, opts, true);
         try popup.endPopup(f);
     }
     f.popId();
-    if (was_open and !st.open and !opts.disabled) f.focus(id);
-    f.semantics.nodes.items[node].state.expanded = st.open;
+    if (was_open and !st.open) {
+        // Escape cancels: the color it opened with. A press outside
+        // keeps the changes.
+        if (escaped(f) and !std.meta.eql(value.*, st.start)) {
+            value.* = st.start;
+            changed = true;
+        }
+        // The focus back, unless a press outside put it on another
+        // control.
+        const now = f.input.?.focused;
+        if (!opts.disabled and (now == .none or holds(f, pid, now, opts))) f.focus(id);
+    }
+    const n = &f.semantics.nodes.items[node];
+    n.state.expanded = st.open;
+    // Its color, for screen readers: the button's description.
+    var hex: [9]u8 = undefined;
+    n.description = try f.arena.dupe(u8, format(&hex, value.*));
     return .{ .changed = changed, .id = id };
 }
 
-fn areaId(pid: Id) Id {
+/// The area's two sliders: saturation and brightness.
+fn satId(pid: Id) Id {
     return .of(pid, @src(), 0);
+}
+
+fn briId(pid: Id) Id {
+    return .of(pid, @src(), 0);
+}
+
+/// The field's id: built under `pid`'s scope from `fieldSrc`.
+fn fieldId(pid: Id) Id {
+    return .of(pid, fieldSrc(), 0);
+}
+
+/// The field's source location: one, so its id is known before it's
+/// built.
+fn fieldSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+/// What the picker is for: its label, else "Color".
+fn nameOf(opts: Options) []const u8 {
+    return if (opts.label.len > 0) opts.label else "Color";
+}
+
+/// Whether Escape was pressed this frame.
+fn escaped(f: *const Ui.Frame) bool {
+    for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) return true;
+    return false;
+}
+
+/// Whether `id` is one of picker `pid`'s parts.
+fn holds(f: *const Ui.Frame, pid: Id, id: Id, opts: Options) bool {
+    _ = f;
+    if (id == satId(pid) or id == briId(pid) or id == hueId(pid) or id == alphaId(pid) or id == fieldId(pid)) return true;
+    for (0..opts.swatches.len) |k| if (id == swatchId(swatchesId(pid), k)) return true;
+    return false;
 }
 
 fn hueId(pid: Id) Id {
@@ -250,20 +339,32 @@ fn Edit(comptime T: type) type {
 }
 
 /// The picker `pid` over `rect`: true when it changed `value`.
-fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options) !bool {
+/// `in_popup`: the dialog around it has the name.
+fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popup: bool) !bool {
     const st = try f.state(State, pid);
     sync(st, value.*);
-    const p = parts(f, rect, opts);
+    const p = try parts(f, rect, opts);
+    // Disabled: drawn dimmed, as a group at half opacity.
+    const dim = opts.disabled and try common.beginFade(f, rect, 0.5);
     const before = value.*;
     var hsv = st.hsv;
     var a: u8 = if (opts.alpha) value.a else 255;
 
-    try f.beginNode(.{ .id = pid, .role = .group, .label = opts.label, .bounds = rect, .disabled = opts.disabled });
+    try f.beginNode(.{ .id = pid, .role = .group, .label = if (in_popup) "" else nameOf(opts), .bounds = rect, .disabled = opts.disabled });
     // Each part has its say, in the order they're built: area, hue,
-    // opacity; the field and the swatches set the whole color.
-    const aid = areaId(pid);
-    const ai = try route(f, aid, p.area, opts.disabled);
-    const sv = if (opts.disabled) null else areaEdit(f, aid, ai, p.area, hsv);
+    // opacity; the field and the swatches set the whole color. The
+    // area is two sliders with one region: the one the keys last moved
+    // (React Aria's ColorArea); it takes the focus they move to.
+    const sid = satId(pid);
+    const bid = briId(pid);
+    const aid = if (st.brightness) bid else sid;
+    const ai: Interaction = if (opts.disabled) .{} else f.interaction(aid);
+    const sv = if (opts.disabled) null else areaEdit(f, aid, ai, p.area, hsv, sid, bid);
+    if (sv) |e| if (e.brightness) |want| if (want != st.brightness) {
+        st.brightness = want;
+        if (ai.focused) f.focus(if (want) bid else sid);
+    };
+    _ = try route(f, if (st.brightness) bid else sid, p.area, opts.disabled);
     const hid = hueId(pid);
     const hi = try route(f, hid, p.hue, opts.disabled);
     const hue = if (opts.disabled) null else stripEdit(f, hid, hi, p.hue, hsv.h, 0, 359, true);
@@ -273,7 +374,8 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options) !bool {
     const alpha = if (opts.disabled or p.alpha == null) null else stripEdit(f, lid, li, p.alpha.?, pct, 0, 100, false);
     // Described in the order they're shown, values filled in once the
     // field and swatches have had their say.
-    const area_node = try sliderNode(f, opts, aid, "Saturation and brightness", p.area);
+    const sat_node = try sliderNode(f, opts, sid, "Saturation", p.area);
+    const bri_node = try sliderNode(f, opts, bid, "Brightness", p.area);
     const hue_node = try sliderNode(f, opts, hid, "Hue", p.hue);
     const alpha_node = if (p.alpha) |ar| try sliderNode(f, opts, lid, "Opacity", ar) else 0;
     if (sv) |e| {
@@ -287,12 +389,11 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options) !bool {
     var hex: [9]u8 = undefined;
     if (!st.editing) setText(st, format(&hex, Color.fromHsv(hsv, a)));
     try f.pushId(pid);
-    const field_src = @src();
-    const tid = f.id(field_src, 0);
+    const tid = fieldId(pid);
     const fi = f.interaction(tid);
     var text: std.ArrayList(u8) = .initBuffer(&st.buf);
     text.items.len = st.len;
-    const r = try text_input.textInput(f, field_src, p.field, std.mem.Allocator.failing, &text, .{ .label = "Hex", .max_len = max_len, .disabled = opts.disabled });
+    const r = try text_input.textInput(f, comptime fieldSrc(), p.field, std.mem.Allocator.failing, &text, .{ .label = "Hex", .max_len = max_len, .disabled = opts.disabled, .trailing = alert_size + 4 });
     st.len = text.items.len;
     f.popId();
     if (r.changed) st.editing = true;
@@ -304,19 +405,16 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options) !bool {
             st.editing = false;
         }
     }
-    const invalid = st.editing and parse(st.buf[0..st.len]) == null;
-    if (invalid) try f.add(.{ .border = .{ .rect = p.field, .color = f.theme.colors.invalid, .width = @max(1, @round(f.scale)), .radius = .all(f.theme.radii.md * f.scale) } });
-    for (f.semantics.nodes.items) |*n| if (n.id == tid) {
-        n.state.invalid = invalid;
-    };
 
     // Swatches: a radio group, the one matching the color checked.
     const gid = swatchesId(pid);
     var picked: ?Edit(Color) = null;
     if (p.swatches > 0) {
         try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = "Swatches" });
-        for (opts.swatches[0..p.swatches], 0..) |c, k| {
+        for (opts.swatches[0..p.swatches], 0..) |sw, k| {
+            const c = sw.color;
             const id = swatchId(gid, k);
+
             const i = try route(f, id, swatchRect(p, k), opts.disabled);
             if (opts.disabled) continue;
             if (common.toggled(f, id, i)) picked = .{ .v = c, .at = lastEventFor(f, id, i) };
@@ -345,6 +443,13 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options) !bool {
             a = @intFromFloat(@round(e.v * 2.55));
         };
     }
+    // A color set by the area, a strip or a swatch replaces what's
+    // typed: stale text, invalid or not, goes.
+    if (sv != null or hue != null or alpha != null or picked != null) st.editing = false;
+    const invalid = st.editing and parse(st.buf[0..st.len]) == null;
+    for (f.semantics.nodes.items) |*n| if (n.id == tid) {
+        n.state.invalid = invalid;
+    };
     const out = Color.fromHsv(hsv, a);
     st.hsv = hsv;
     if (!std.meta.eql(out, value.*)) value.* = out;
@@ -357,10 +462,13 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options) !bool {
     const tx = p.area.x + hsv.s * p.area.w;
     const ty = p.area.y + (1 - hsv.v) * p.area.h;
     const kr = @round(7 * f.scale);
-    try thumb(f, .{ .x = tx - kr, .y = ty - kr, .w = 2 * kr, .h = 2 * kr }, Color.fromHsv(hsv, 255), kr, ai.focused);
-    try setNode(f, area_node, try std.fmt.allocPrint(f.arena, "saturation {d:.0}%, brightness {d:.0}%", .{ hsv.s * 100, hsv.v * 100 }), .{ .min = 0, .max = 100, .value = @round(hsv.s * 100), .step = 1 });
+    const ai_now = if (opts.disabled) Interaction{} else f.interaction(if (st.brightness) bid else sid);
+    try thumb(f, .{ .x = tx - kr, .y = ty - kr, .w = 2 * kr, .h = 2 * kr }, Color.fromHsv(hsv, 255), kr, ai_now);
+    const both = try std.fmt.allocPrint(f.arena, "saturation {d:.0}%, brightness {d:.0}%", .{ hsv.s * 100, hsv.v * 100 });
+    try setNode(f, sat_node, both, .{ .min = 0, .max = 100, .value = @round(hsv.s * 100), .step = 1 });
+    try setNode(f, bri_node, both, .{ .min = 0, .max = 100, .value = @round(hsv.v * 100), .step = 1 });
     try drawHue(f, p.hue);
-    try stripThumb(f, p.hue, hsv.h / 359, Color.fromHsv(.{ .h = hsv.h, .s = 1, .v = 1 }, 255), hi.focused);
+    try stripThumb(f, p.hue, hsv.h / 359, Color.fromHsv(.{ .h = hsv.h, .s = 1, .v = 1 }, 255), hi);
     try setNode(f, hue_node, try std.fmt.allocPrint(f.arena, "{d:.0} degrees", .{hsv.h}), .{ .min = 0, .max = 359, .value = @round(hsv.h), .step = 1 });
     if (p.alpha) |ar| {
         const pc = @round(@as(f32, @floatFromInt(a)) / 2.55);
@@ -369,28 +477,43 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options) !bool {
         const stops = try f.arena.dupe(path.Stop, &.{ .{ .offset = 0, .color = opaque_c.fade(0) }, .{ .offset = 1, .color = opaque_c } });
         try fillRect(f, ar, .{ .linear = .{ .from = .{ .x = ar.x, .y = 0 }, .to = .{ .x = ar.x + ar.w, .y = 0 }, .gradient = .{ .stops = stops } } });
         try f.add(.{ .border = .{ .rect = ar, .color = c.border, .width = @max(1, @round(f.scale)) } });
-        try stripThumb(f, ar, pc / 100, out, li.focused);
+        try stripThumb(f, ar, pc / 100, out, li);
         try setNode(f, alpha_node, try std.fmt.allocPrint(f.arena, "{d:.0}%", .{pc}), .{ .min = 0, .max = 100, .value = pc, .step = 1 });
     }
     try swatchFace(f, p.preview, out, f.theme.radii.md * f.scale);
+    if (invalid) {
+        // Not by colour alone: a 2 px edge and the alert icon, as a
+        // field's error shows.
+        const w2 = @round(2 * f.scale);
+        try f.add(.{ .border = .{ .rect = p.field, .color = c.invalid, .width = w2, .radius = .all(f.theme.radii.md * f.scale) } });
+        const sz = alert_size * f.scale;
+        const ic: Rect = .{ .x = p.field.x + p.field.w - sz - @round(f.theme.spacing.sm * f.scale), .y = @round(p.field.y + (p.field.h - sz) / 2), .w = sz, .h = sz };
+        try icon.icon(f, ic, lucide.circle_alert, .{ .size = alert_size, .weight = 1.5, .color = c.invalid });
+    }
     if (p.swatches > 0) {
-        for (opts.swatches[0..p.swatches], 0..) |sc, k| {
+        for (opts.swatches[0..p.swatches], 0..) |sw, k| {
+            const sc = sw.color;
             const id = swatchId(gid, k);
             const chosen = std.meta.eql(sc, out);
             if (chosen and !opts.disabled) f.focusGroupCurrent(id);
             var buf: [9]u8 = undefined;
             const r2 = swatchRect(p, k);
-            try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .radio, .label = try f.arena.dupe(u8, format(&buf, sc)), .bounds = r2, .disabled = opts.disabled, .checked = chosen });
+            const sname = if (sw.name.len > 0) sw.name else try f.arena.dupe(u8, format(&buf, sc));
+            try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .radio, .label = sname, .bounds = r2, .disabled = opts.disabled, .checked = chosen });
             try swatchFace(f, r2, sc, f.theme.radii.sm * f.scale);
             if (chosen) {
-                const w = @max(1, @round(2 * f.scale));
-                try f.add(.{ .border = .{ .rect = common.grow(r2, -w), .color = c.surface, .width = w, .radius = .all(@max(0, f.theme.radii.sm * f.scale - w)) } });
+                // The thumbs' two tones: seen on any swatch.
+                const w = @max(1, @round(f.scale));
+                const rr = f.theme.radii.sm * f.scale;
+                try f.add(.{ .border = .{ .rect = r2, .color = c.text, .width = 2 * w, .radius = .all(rr) } });
+                try f.add(.{ .border = .{ .rect = common.grow(r2, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, rr - 2 * w)) } });
             }
             if (!opts.disabled and f.interaction(id).focused) try common.focusRing(f, r2, f.theme.radii.sm * f.scale);
         }
         f.endFocusGroup();
     }
     f.endNode();
+    try common.endFade(f, dim);
     return !std.meta.eql(before, value.*);
 }
 
@@ -456,7 +579,12 @@ fn enterAt(f: *const Ui.Frame, tid: Id, i: Interaction) usize {
 
 /// The area's saturation and value after the pointer, keys and a screen
 /// reader; null when none touched it.
-fn areaEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, hsv: Hsv) ?Edit([2]f32) {
+/// What the area's keys, pointer and a screen reader did: saturation
+/// and value, when, and which slider the last key moved (`brightness`:
+/// null for none).
+const AreaEdit = struct { v: [2]f32, at: usize, brightness: ?bool = null };
+
+fn areaEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, hsv: Hsv, sat: Id, bri: Id) ?AreaEdit {
     var s = hsv.s;
     var v = hsv.v;
     var at: ?usize = null;
@@ -469,6 +597,7 @@ fn areaEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, hsv: Hsv) ?Edit
         v = if (r.h > 0) 1 - std.math.clamp((q[1] - r.y) / r.h, 0, 1) else 0;
         at = lastPointer(f);
     }
+    var part: ?bool = null;
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
@@ -483,13 +612,21 @@ fn areaEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, hsv: Hsv) ?Edit
             .end => s = 1,
             else => continue,
         }
+        part = switch (e.key.key) {
+            .up, .down, .page_up, .page_down => true,
+            else => false,
+        };
         at = n;
     };
-    if (f.requestedValue(id)) |want| {
+    if (f.requestedValue(sat)) |want| {
         s = @floatCast(std.math.clamp(want / 100, 0, 1));
         at = f.events.len;
     }
-    return if (at) |n| .{ .v = .{ s, v }, .at = n } else null;
+    if (f.requestedValue(bri)) |want| {
+        v = @floatCast(std.math.clamp(want / 100, 0, 1));
+        at = f.events.len;
+    }
+    return if (at) |n| .{ .v = .{ s, v }, .at = n, .brightness = part } else null;
 }
 
 /// A hundredth, clamped to 0..1 and put on a whole percent.
@@ -592,21 +729,24 @@ fn drawHue(f: *Ui.Frame, r: Rect) error{OutOfMemory}!void {
 /// A thumb: `fill` inside a ring in the text color with one in the
 /// surface color inside it, so it shows on any color; the focus ring
 /// around when focused.
-fn thumb(f: *Ui.Frame, r: Rect, fill: Color, radius: f32, focused: bool) error{OutOfMemory}!void {
+fn thumb(f: *Ui.Frame, r: Rect, fill: Color, radius: f32, i: Interaction) error{OutOfMemory}!void {
     const c = f.theme.colors;
     const w = @max(1, @round(f.scale));
+    const focused = i.focused;
     try f.add(.{ .rect = .{ .rect = r, .color = fill, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .rect = r, .color = c.text, .width = 2 * w, .radius = .all(radius) } });
+    // Under the pointer or held, the outer ring in the accent (a
+    // slider's thumb changes the same way).
+    try f.add(.{ .border = .{ .rect = r, .color = if (i.hovered or i.active) c.accent else c.text, .width = 2 * w, .radius = .all(radius) } });
     try f.add(.{ .border = .{ .rect = common.grow(r, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
     if (focused) try common.focusRing(f, r, radius);
 }
 
 /// A strip's thumb at `t` (0..1) along it: a bar as tall as the strip.
-fn stripThumb(f: *Ui.Frame, r: Rect, t: f32, fill: Color, focused: bool) error{OutOfMemory}!void {
+fn stripThumb(f: *Ui.Frame, r: Rect, t: f32, fill: Color, i: Interaction) error{OutOfMemory}!void {
     const w = @round(8 * f.scale);
     const x = @round(r.x + std.math.clamp(t, 0, 1) * r.w - w / 2);
     const grow = @round(2 * f.scale);
-    try thumb(f, .{ .x = x, .y = r.y - grow, .w = w, .h = r.h + 2 * grow }, fill, @round(2 * f.scale), focused);
+    try thumb(f, .{ .x = x, .y = r.y - grow, .w = w, .h = r.h + 2 * grow }, fill, @round(2 * f.scale), i);
 }
 
 /// The checkerboard behind what's see-through: light and mid gray in
@@ -745,7 +885,7 @@ const t_ui = @import("test_ui.zig");
 const golden = @import("../render/golden.zig");
 const Key = @import("../platform/key.zig").Key;
 
-const swatch_set = [_]Color{ .hex(0xe01b24), .hex(0x33d17a), .hex(0x3584e4), .hex(0xf6d32d), .hex(0x000000), .hex(0xffffff) };
+const swatch_set = [_]Swatch{ .{ .color = .hex(0xe01b24) }, .{ .color = .hex(0x33d17a) }, .{ .color = .hex(0x3584e4) }, .{ .color = .hex(0xf6d32d) }, .{ .color = .hex(0x000000) }, .{ .color = .hex(0xffffff) } };
 const box: Rect = .{ .x = 10, .y = 10, .w = 240, .h = 300 };
 
 fn picker(t: *t_ui.TestUi, v: *Color, opts: Options) !struct { Ui.Frame, Result } {
@@ -768,7 +908,7 @@ test "#430: a click in the area sets saturation and value there; a drag follows;
     defer t.deinit();
     var v: Color = .hex(0xff0000);
     var got = try picker(&t, &v, .{});
-    const p = parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{});
     t_ui.click(&t.ui, p.area.x + p.area.w / 2, p.area.y + p.area.h / 4);
     got = try picker(&t, &v, .{});
     try testing.expect(got[1].changed);
@@ -792,7 +932,7 @@ test "#430: the hue survives grays: saturation 0, value 0, and a gray set by the
     defer t.deinit();
     var v: Color = .hex(0x3584e4);
     var got = try picker(&t, &v, .{});
-    const p = parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{});
     t_ui.key(&t.ui, .tab); // the area
     _ = try picker(&t, &v, .{});
     t_ui.key(&t.ui, .home); // saturation 0: a gray
@@ -818,10 +958,10 @@ test "#430: keyboard only: Tab goes area, hue, opacity, field, swatches; keys mo
     _ = try picker(&t, &v, opts);
     t_ui.key(&t.ui, .tab);
     var got = try picker(&t, &v, opts);
-    try testing.expect(nodeNamed(&got[0], "Saturation and brightness").?.state.focused);
+    try testing.expect(nodeNamed(&got[0], "Saturation").?.state.focused);
     for ([_]Key{ .left, .left, .down, .page_down }) |k| t_ui.key(&t.ui, k);
     got = try picker(&t, &v, opts);
-    const a = nodeNamed(&got[0], "Saturation and brightness").?;
+    const a = nodeNamed(&got[0], "Saturation").?;
     try testing.expectEqualStrings("saturation 98%, brightness 89%", a.value);
     try testing.expectEqual(0x80, v.a);
     // The hue: Left from 0 wraps to 359, Home and End, Page.
@@ -850,7 +990,7 @@ test "#430: keyboard only: Tab goes area, hue, opacity, field, swatches; keys mo
     _ = try picker(&t, &v, opts);
     t_ui.key(&t.ui, .right);
     got = try picker(&t, &v, opts);
-    try testing.expectEqual(swatch_set[1], v);
+    try testing.expectEqual(swatch_set[1].color, v);
     try testing.expect(nodeNamed(&got[0], "#33d17a").?.state.checked);
     try testing.expect(nodeNamed(&got[0], "#33d17a").?.state.focused);
 }
@@ -861,7 +1001,7 @@ test "#430: the field takes a color on Enter or when left; text that is no color
     defer t.deinit();
     var v: Color = .hex(0x000000);
     var got = try picker(&t, &v, .{});
-    const p = parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{});
     try testing.expectEqualStrings("#000000", nodeNamed(&got[0], "Hex").?.value);
     t_ui.click(&t.ui, p.field.x + 4, p.field.y + 4);
     _ = try picker(&t, &v, .{});
@@ -903,7 +1043,7 @@ test "#430: Enter in the field then a click in the area, one frame: the click, a
     defer t.deinit();
     var v: Color = .hex(0x000000);
     var got = try picker(&t, &v, .{});
-    const p = parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{});
     t_ui.click(&t.ui, p.field.x + 4, p.field.y + 4);
     _ = try picker(&t, &v, .{});
     t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
@@ -918,7 +1058,7 @@ test "#430: Enter in the field then a click in the area, one frame: the click, a
     var w: Color = .hex(0x000000);
     const opts: Options = .{ .swatches = &swatch_set, .key = 1 };
     got = try picker(&t, &w, opts);
-    const q = parts(&got[0], box, opts);
+    const q = try parts(&got[0], box, opts);
     t_ui.click(&t.ui, q.field.x + 4, q.field.y + 4);
     _ = try picker(&t, &w, opts);
     t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
@@ -927,7 +1067,7 @@ test "#430: Enter in the field then a click in the area, one frame: the click, a
     t_ui.key(&t.ui, .enter);
     t_ui.click(&t.ui, q.swatch.x + 2, q.swatch.y + 2);
     got = try picker(&t, &w, opts);
-    try testing.expectEqual(swatch_set[0], w);
+    try testing.expectEqual(swatch_set[0].color, w);
 }
 
 test "#430: what it says to screen readers, and a screen reader's values set it" {
@@ -940,7 +1080,7 @@ test "#430: what it says to screen readers, and a screen reader's values set it"
     var f = &got[0];
     try testing.expectEqual(.group, f.semantics.nodes.items[0].role);
     try testing.expectEqualStrings("Ink", f.semantics.nodes.items[0].label);
-    const area = nodeNamed(f, "Saturation and brightness").?;
+    const area = nodeNamed(f, "Saturation").?;
     try testing.expectEqual(.slider, area.role);
     try testing.expectEqualStrings("saturation 75%, brightness 80%", area.value);
     try testing.expectEqual(75, area.range.?.value);
@@ -951,7 +1091,7 @@ test "#430: what it says to screen readers, and a screen reader's values set it"
     try testing.expectEqual(.radio_group, nodeNamed(f, "Swatches").?.role);
     try testing.expectEqual(.radio, nodeNamed(f, "#e01b24").?.role);
     // Values asked for, one per frame.
-    const asks = [_]struct { []const u8, f64 }{ .{ "Hue", 0 }, .{ "Saturation and brightness", 100 }, .{ "Opacity", 100 } };
+    const asks = [_]struct { []const u8, f64 }{ .{ "Hue", 0 }, .{ "Saturation", 100 }, .{ "Opacity", 100 } };
     for (asks) |ask| {
         t.ui.value_request = .{ .id = nodeNamed(f, ask[0]).?.id, .value = ask[1] };
         got = try picker(&t, &v, opts);
@@ -967,7 +1107,7 @@ test "#430: a disabled picker takes nothing" {
     defer t.deinit();
     var v: Color = .hex(0x3584e4);
     var got = try picker(&t, &v, .{ .disabled = true });
-    const p = parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{});
     t_ui.click(&t.ui, p.area.x + 3, p.area.y + 3);
     t_ui.key(&t.ui, .tab);
     t_ui.key(&t.ui, .home);
@@ -980,8 +1120,249 @@ test "#430: a disabled picker takes nothing" {
 fn button(t: *t_ui.TestUi, v: *Color) !struct { Ui.Frame, Result } {
     var f = try t.frame(400, 420, 1);
     const r = try colorButton(&f, @src(), .{ .x = 10, .y = 10, .w = 60, .h = 30 }, v, .{ .label = "Accent", .alpha = true });
+    // Another control beside it, outside the popup.
+    var other: f32 = 5;
+    _ = try @import("slider.zig").slider(&f, @src(), .{ .x = 300, .y = 10, .w = 90, .h = 20 }, "Other", &other, 0, 10, .{});
     try f.end(); // the popup's layer and its input regions go on
     return .{ f, r };
+}
+
+/// Opens the button's popup with Space (focusing the button first).
+fn openButton(t: *t_ui.TestUi, v: *Color) !void {
+    _ = try button(t, v);
+    t_ui.key(&t.ui, .tab);
+    _ = try button(t, v);
+    t_ui.key(&t.ui, .space);
+    _ = try button(t, v);
+    _ = try button(t, v);
+}
+
+fn focusedLabel(f: *const Ui.Frame) []const u8 {
+    for (f.semantics.nodes.items) |n| if (n.state.focused) return n.label;
+    return "";
+}
+
+test "#430 review: the chosen swatch is marked by a ring in the text color, seen on white in light and black in dark" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Theme = @import("../core/theme.zig").Theme;
+    for ([_]Theme{ Theme.light, Theme.dark }, [_]Color{ .hex(0xffffff), .hex(0x000000) }) |theme, c| {
+        t.ui.theme = theme;
+        var v = c;
+        var got = try picker(&t, &v, .{ .swatches = &swatch_set });
+        const k: usize = if (c.r == 0) 4 else 5;
+        const p = try parts(&got[0], box, .{ .swatches = &swatch_set });
+        const r = swatchRect(p, k);
+        var ring = false;
+        for (got[0].list.commands.items) |cmd| if (cmd == .border and std.meta.eql(cmd.border.color, got[0].theme.colors.text) and
+            cmd.border.rect.x >= r.x and cmd.border.rect.x + cmd.border.rect.w <= r.x + r.w)
+        {
+            ring = true;
+        };
+        try testing.expect(ring);
+    }
+}
+
+test "golden: a chosen white swatch in light, a chosen black one in dark" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Theme = @import("../core/theme.zig").Theme;
+    const names = .{ "color_picker_swatch_white_light", "color_picker_swatch_black_dark" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k == 0) Theme.light else Theme.dark;
+        var v: Color = if (k == 0) .hex(0xffffff) else .hex(0x000000);
+        var f = try t.frame(260, 320, 1);
+        _ = try colorPicker(&f, @src(), box, &v, .{ .swatches = &swatch_set });
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
+}
+
+test "#430 review: a press outside on another control keeps the focus there" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x3584e4);
+    try openButton(&t, &v);
+    t_ui.click(&t.ui, 340, 20); // the other slider
+    _ = try button(&t, &v);
+    const got = try button(&t, &v);
+    try testing.expectEqualStrings("Other", focusedLabel(&got[0]));
+}
+
+test "#430 review: Tab and Shift+Tab stay inside the popup and wrap" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x3584e4);
+    try openButton(&t, &v);
+    // Saturation, hue, opacity, field: four stops, then back round.
+    for (0..4) |_| {
+        t_ui.key(&t.ui, .tab);
+        _ = try button(&t, &v);
+    }
+    var got = try button(&t, &v);
+    try testing.expectEqualStrings("Saturation", focusedLabel(&got[0]));
+    t_ui.keyWith(&t.ui, .tab, .{ .shift = true });
+    got = try button(&t, &v);
+    try testing.expectEqualStrings("Hex", focusedLabel(&got[0]));
+}
+
+test "#430 review: Escape puts back the color the popup opened with; a press outside keeps the changes" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x3584e4);
+    try openButton(&t, &v);
+    t_ui.key(&t.ui, .home);
+    _ = try button(&t, &v);
+    try testing.expect(!std.meta.eql(Color.hex(0x3584e4), v));
+    t_ui.key(&t.ui, .escape);
+    var got = try button(&t, &v);
+    try testing.expect(got[1].changed);
+    try testing.expectEqual(Color.hex(0x3584e4), v);
+    try openButton(&t, &v);
+    t_ui.key(&t.ui, .home);
+    _ = try button(&t, &v);
+    const changed = v;
+    t_ui.click(&t.ui, 395, 400);
+    got = try button(&t, &v);
+    try testing.expect(!got[0].semantics.nodes.items[0].state.expanded);
+    try testing.expectEqual(changed, v);
+}
+
+test "#430 review: the button's color is its description" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x3584e4);
+    const got = try button(&t, &v);
+    try testing.expectEqualStrings("#3584e4", got[0].semantics.nodes.items[0].description);
+}
+
+test "#430 review: the area is two sliders, one Tab stop: arrows put the focus on the one they move" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x3584e4);
+    _ = try picker(&t, &v, .{});
+    t_ui.key(&t.ui, .tab);
+    var got = try picker(&t, &v, .{});
+    try testing.expectEqualStrings("Saturation", focusedLabel(&got[0]));
+    t_ui.key(&t.ui, .up);
+    got = try picker(&t, &v, .{});
+    got = try picker(&t, &v, .{});
+    try testing.expectEqualStrings("Brightness", focusedLabel(&got[0]));
+    const b = nodeNamed(&got[0], "Brightness").?;
+    try testing.expectEqual(.slider, b.role);
+    try testing.expectEqual(90, b.range.?.value);
+    try testing.expectEqualStrings("saturation 77%, brightness 90%", b.value);
+    try testing.expectEqualStrings(b.value, nodeNamed(&got[0], "Saturation").?.value);
+    t_ui.key(&t.ui, .left);
+    got = try picker(&t, &v, .{});
+    got = try picker(&t, &v, .{});
+    try testing.expectEqualStrings("Saturation", focusedLabel(&got[0]));
+    // One stop: Tab goes on to the hue.
+    t_ui.key(&t.ui, .tab);
+    got = try picker(&t, &v, .{});
+    try testing.expectEqualStrings("Hue", focusedLabel(&got[0]));
+    // Each takes a screen reader's value.
+    t.ui.value_request = .{ .id = nodeNamed(&got[0], "Brightness").?.id, .value = 50 };
+    got = try picker(&t, &v, .{});
+    try testing.expectEqual(50, nodeNamed(&got[0], "Brightness").?.range.?.value);
+    try testing.expectEqual(76, nodeNamed(&got[0], "Saturation").?.range.?.value);
+}
+
+test "#430 review: a color set by the area, a strip or a swatch replaces stale text in the field" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x000000);
+    var got = try picker(&t, &v, .{});
+    const p = try parts(&got[0], box, .{});
+    t_ui.click(&t.ui, p.field.x + 4, p.field.y + 4);
+    _ = try picker(&t, &v, .{});
+    t_ui.typeText(&t.ui, "zz");
+    t_ui.key(&t.ui, .enter);
+    got = try picker(&t, &v, .{});
+    try testing.expect(nodeNamed(&got[0], "Hex").?.state.invalid);
+    t_ui.click(&t.ui, p.hue.x + 2, p.hue.y + 4);
+    _ = try picker(&t, &v, .{});
+    got = try picker(&t, &v, .{});
+    try testing.expect(!nodeNamed(&got[0], "Hex").?.state.invalid);
+    try testing.expectEqualStrings("#000000", nodeNamed(&got[0], "Hex").?.value);
+}
+
+test "#430 review: an invalid field shows the alert icon, not just a red edge" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x000000);
+    var got = try picker(&t, &v, .{});
+    const p = try parts(&got[0], box, .{});
+    t_ui.click(&t.ui, p.field.x + 4, p.field.y + 4);
+    _ = try picker(&t, &v, .{});
+    t_ui.typeText(&t.ui, "zz");
+    t_ui.key(&t.ui, .enter);
+    got = try picker(&t, &v, .{});
+    var icon_red = false;
+    for (got[0].list.commands.items) |cmd| if (cmd == .path and cmd.path.paint == .solid and std.meta.eql(cmd.path.paint.solid, got[0].theme.colors.invalid)) {
+        icon_red = true;
+    };
+    try testing.expect(icon_red);
+}
+
+test "#430 review: the label is \"Color\" when none is given; inside the popup the dialog alone has it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x000000);
+    const got = try picker(&t, &v, .{});
+    try testing.expectEqualStrings("Color", got[0].semantics.nodes.items[0].label);
+    try openButton(&t, &v);
+    const b = try button(&t, &v);
+    for (b[0].semantics.nodes.items) |n| if (n.role == .group) try testing.expectEqualStrings("", n.label);
+    for (b[0].semantics.nodes.items) |n| if (n.role == .dialog) try testing.expectEqualStrings("Accent", n.label);
+}
+
+test "#430 review: swatches are named by their names, else their hex" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x000000);
+    const named = [_]Swatch{ .{ .color = .hex(0xe01b24), .name = "Red" }, .{ .color = .hex(0x33d17a) } };
+    const got = try picker(&t, &v, .{ .swatches = &named });
+    try testing.expectEqual(.radio, nodeNamed(&got[0], "Red").?.role);
+    try testing.expectEqual(.radio, nodeNamed(&got[0], "#33d17a").?.role);
+}
+
+test "#430 review: a disabled picker is dimmed" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x3584e4);
+    const got = try picker(&t, &v, .{ .disabled = true });
+    try testing.expect(t_ui.first(&got[0], .push_group).?.opacity < 255);
+}
+
+test "#430 review: a strip's thumb changes under the pointer" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x3584e4);
+    var got = try picker(&t, &v, .{});
+    const p = try parts(&got[0], box, .{});
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = p.hue.x + 20, .y = p.hue.y + 4 } });
+    _ = try picker(&t, &v, .{});
+    got = try picker(&t, &v, .{});
+    var accent = false;
+    for (got[0].list.commands.items) |cmd| if (cmd == .border and std.meta.eql(cmd.border.color, got[0].theme.colors.accent)) {
+        accent = true;
+    };
+    try testing.expect(accent);
 }
 
 test "#430: a color button opens its picker on Space, the area focused; Escape closes it, the focus back on the button" {
@@ -992,7 +1373,7 @@ test "#430: a color button opens its picker on Space, the area focused; Escape c
     var got = try button(&t, &v);
     var b = got[0].semantics.nodes.items[0];
     try testing.expectEqual(.button, b.role);
-    try testing.expectEqualStrings("#3584e4", b.value);
+    try testing.expectEqualStrings("#3584e4", b.description);
     try testing.expect(b.state.has_popup and !b.state.expanded);
     t_ui.key(&t.ui, .tab);
     _ = try button(&t, &v);
@@ -1000,11 +1381,11 @@ test "#430: a color button opens its picker on Space, the area focused; Escape c
     got = try button(&t, &v);
     try testing.expect(got[0].semantics.nodes.items[0].state.expanded);
     got = try button(&t, &v);
-    try testing.expect(nodeNamed(&got[0], "Saturation and brightness").?.state.focused);
+    try testing.expect(nodeNamed(&got[0], "Saturation").?.state.focused);
     t_ui.key(&t.ui, .left);
     got = try button(&t, &v);
     try testing.expect(got[1].changed);
-    try testing.expectEqualStrings("saturation 76%, brightness 89%", nodeNamed(&got[0], "Saturation and brightness").?.value);
+    try testing.expectEqualStrings("saturation 76%, brightness 89%", nodeNamed(&got[0], "Saturation").?.value);
     // Escape in the field: the popup closes, said at once; focus back.
     t_ui.key(&t.ui, .tab);
     t_ui.key(&t.ui, .tab);
@@ -1076,7 +1457,7 @@ test "#430: the area's colors land within 3 levels of the color it stands for" {
     var v: Color = .hex(0x3584e4);
     var f = try t.frame(300, 340, 1);
     _ = try colorPicker(&f, @src(), box, &v, .{});
-    const p = parts(&f, box, .{});
+    const p = try parts(&f, box, .{});
     const b = try t.render(&f);
     defer testing.allocator.free(b.pixels);
     const h = v.toHsv().h;

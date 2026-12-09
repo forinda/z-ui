@@ -183,6 +183,7 @@ pub const colorButton = color_picker_mod.colorButton;
 pub const colorPickerContent = color_picker_mod.content;
 pub const ColorPickerOptions = color_picker_mod.Options;
 pub const ColorPickerResult = color_picker_mod.Result;
+pub const ColorSwatch = color_picker_mod.Swatch;
 pub const parseColor = color_picker_mod.parse;
 pub const formatColor = color_picker_mod.format;
 
