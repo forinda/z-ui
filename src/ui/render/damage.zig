@@ -751,6 +751,26 @@ test "a glyph's bounds reach as far as the glyph cache's quantized size inks" {
     }
 }
 
+test "a color glyph's bounds hold every pixel it draws: its layers, or its image" {
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(data));
+    for ([_]u16{ 5, 3 }) |g| for ([_]f32{ 7, 8, 13.3, 20, 41 }) |size| for ([_]f32{ 10, 10.4, 10.8 }) |x| {
+        const p = (try cache.getPainted(id, g, size, x, .{}, white)).?;
+        const area = bounds(.{ .glyph = .{ .font = id, .glyph = g, .size = size, .x = x, .y = 60, .color = white } }, cache.fonts.items).?;
+        const top: i32 = 60 - p.mask.top;
+        for (0..p.mask.height) |row| for (0..p.mask.width) |col| {
+            if (p.mask.color.?[row * p.mask.width + col] == 0) continue;
+            const px = p.x + @as(i32, @intCast(col));
+            const py = top + @as(i32, @intCast(row));
+            try testing.expect(px >= area.x0 and px < area.x1 and py >= area.y0 and py < area.y1);
+        };
+    };
+}
+
 /// Test-only: column `x` of row 0 as the software renderer draws `cmds`
 /// on a transparent 10 × 10 bitmap.
 fn renderedAt(cmds: []const Command, x: usize) !u32 {

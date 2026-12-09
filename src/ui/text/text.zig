@@ -31,6 +31,12 @@ pub const styled = measure.styled;
 /// `pick` in a style: the face for it in the first family with the code
 /// point, the glyph, and the style left to make up.
 pub const pickStyled = measure.pickStyled;
+/// How a code point asks to be shown: as a color emoji or as text (UTS #51).
+pub const Presentation = measure.Presentation;
+/// A code point's presentation from itself and the variation selector after it.
+pub const presentation = measure.presentation;
+/// The face, glyph and made-up style for a code point shown as `Presentation` asks.
+pub const pickPresented = measure.pickPresented;
 /// Ascent, descent and line height of a font at a size.
 pub const LineMetrics = measure.LineMetrics;
 /// `font`'s line metrics at `size` pixels.

@@ -55,12 +55,55 @@ pub const Color = struct {
         return .{ .r = ch.light(a.r, b.r, t), .g = ch.light(a.g, b.g, t), .b = ch.light(a.b, b.b, t), .a = ch.straight(a.a, b.a, t) };
     }
 
+    /// `c` in hue, saturation and value (`Hsv`), of its sRGB values as
+    /// color pickers give them; alpha left out. A gray has hue 0, black
+    /// saturation 0 too.
+    pub fn toHsv(c: Color) Hsv {
+        const r: f32 = @floatFromInt(c.r);
+        const g: f32 = @floatFromInt(c.g);
+        const b: f32 = @floatFromInt(c.b);
+        const hi = @max(r, g, b);
+        const d = hi - @min(r, g, b);
+        if (hi == 0) return .{};
+        if (d == 0) return .{ .v = hi / 255 };
+        const h6 = if (hi == r) @mod((g - b) / d, 6) else if (hi == g) (b - r) / d + 2 else (r - g) / d + 4;
+        return .{ .h = h6 * 60, .s = d / hi, .v = hi / 255 };
+    }
+
+    /// The color `hsv` names, with alpha `a`; hue wraps (360 is 0, -1
+    /// is 359), saturation and value are clamped to 0..1, NaN is 0.
+    pub fn fromHsv(hsv: Hsv, a: u8) Color {
+        const unit = struct {
+            fn f(x: f32) f32 {
+                return if (x > 0) @min(x, 1) else 0; // NaN is 0
+            }
+        }.f;
+        const h = if (std.math.isFinite(hsv.h)) @mod(hsv.h, 360) / 60 else 0;
+        const s = unit(hsv.s);
+        const v = unit(hsv.v) * 255;
+        // Each channel: v less the part of v*s its distance from the
+        // hue's sector leaves (the "alternative" formula).
+        const ch = struct {
+            fn f(n: f32, hh: f32, ss: f32, vv: f32) u8 {
+                const k = @mod(n + hh, 6);
+                return @intFromFloat(@round(vv - vv * ss * @max(0, @min(k, 4 - k, 1))));
+            }
+        }.f;
+        return .{ .r = ch(5, h, s, v), .g = ch(3, h, s, v), .b = ch(1, h, s, v), .a = a };
+    }
+
     /// `c` with its alpha times `t` (0..1, clamped): fading in or out.
     pub fn fade(c: Color, t: f32) Color {
         const k = if (t > 0) @min(t, 1) else 0; // NaN is 0
         return .{ .r = c.r, .g = c.g, .b = c.b, .a = @intFromFloat(@round(@as(f32, @floatFromInt(c.a)) * k)) };
     }
 };
+
+/// A color as hue (degrees, 0 up to 360), saturation and value (0..1):
+/// the HSV model color pickers use, over sRGB's encoded values.
+///
+/// Spec: https://en.wikipedia.org/wiki/HSL_and_HSV#Formal_derivation
+pub const Hsv = struct { h: f32 = 0, s: f32 = 0, v: f32 = 0 };
 
 /// Linear light is stored as 0..linear_max (16 bits). Eight bits are not
 /// enough: dark sRGB values are closer together than 1/255 in linear.
@@ -138,4 +181,46 @@ test "transfer function anchors" {
     try std.testing.expectEqual(0, decode(0));
     try std.testing.expectEqual(linear_max, decode(255));
     try std.testing.expectEqual(14146, decode(128)); // sRGB 128 is 21.6% linear light
+}
+
+test "#430: HSV: primaries, grays and black, and back to the same color" {
+    const cases = [_]struct { Color, Hsv }{
+        .{ .hex(0xff0000), .{ .h = 0, .s = 1, .v = 1 } },
+        .{ .hex(0x00ff00), .{ .h = 120, .s = 1, .v = 1 } },
+        .{ .hex(0x0000ff), .{ .h = 240, .s = 1, .v = 1 } },
+        .{ .hex(0xffff00), .{ .h = 60, .s = 1, .v = 1 } },
+        .{ .hex(0xff00ff), .{ .h = 300, .s = 1, .v = 1 } },
+        .{ .hex(0x808080), .{ .h = 0, .s = 0, .v = 128.0 / 255.0 } },
+        .{ .hex(0x000000), .{ .h = 0, .s = 0, .v = 0 } },
+        .{ .hex(0x804020), .{ .h = 20, .s = 0.75, .v = 128.0 / 255.0 } },
+    };
+    for (cases) |c| {
+        const got = c[0].toHsv();
+        try std.testing.expectApproxEqAbs(c[1].h, got.h, 0.01);
+        try std.testing.expectApproxEqAbs(c[1].s, got.s, 0.001);
+        try std.testing.expectApproxEqAbs(c[1].v, got.v, 0.001);
+        try std.testing.expectEqual(c[0], Color.fromHsv(got, 255));
+    }
+    // Every 8-bit color comes back as itself (a coarse sweep).
+    var r: u16 = 0;
+    while (r < 256) : (r += 17) {
+        var g: u16 = 0;
+        while (g < 256) : (g += 15) {
+            var b: u16 = 0;
+            while (b < 256) : (b += 51) {
+                const c: Color = .{ .r = @intCast(r), .g = @intCast(g), .b = @intCast(b), .a = 7 };
+                try std.testing.expectEqual(c, Color.fromHsv(c.toHsv(), 7));
+            }
+        }
+    }
+}
+
+test "#430: fromHsv wraps the hue and clamps the rest; NaN is 0" {
+    try std.testing.expectEqual(Color.hex(0xff0000), Color.fromHsv(.{ .h = 360, .s = 1, .v = 1 }, 255));
+    try std.testing.expectEqual(Color.hex(0xff0000), Color.fromHsv(.{ .h = 720, .s = 1, .v = 1 }, 255));
+    try std.testing.expectEqual(Color.fromHsv(.{ .h = 359, .s = 1, .v = 1 }, 255), Color.fromHsv(.{ .h = -1, .s = 1, .v = 1 }, 255));
+    try std.testing.expectEqual(Color.hex(0xffffff), Color.fromHsv(.{ .h = 10, .s = -3, .v = 9 }, 255));
+    const nan = std.math.nan(f32);
+    try std.testing.expectEqual(Color{ .r = 0, .g = 0, .b = 0, .a = 9 }, Color.fromHsv(.{ .h = nan, .s = nan, .v = nan }, 9));
+    try std.testing.expectEqual(Color.hex(0xff0000), Color.fromHsv(.{ .h = std.math.inf(f32), .s = 1, .v = 1 }, 255));
 }

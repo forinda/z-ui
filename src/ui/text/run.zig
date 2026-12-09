@@ -66,6 +66,7 @@ const script = @import("script.zig");
 const kern = @import("../font/kern.zig");
 const gpos = @import("../font/gpos.zig");
 const joining = @import("joining.zig");
+const grapheme = @import("grapheme.zig");
 const Face = measure.Face;
 const compact = @import("../hash_map.zig").compact;
 
@@ -174,7 +175,8 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         }.f;
         const level = levelAt(levels, at);
         const d = utf8.decode(text[at..]);
-        const f, const g, const made = measure.pickStyled(faces, cpAt(d.cp, level), styleAt(spans, @intCast(at)));
+        const f, const g, const made = pickAt(faces, text, at, d, level, styleAt(spans, @intCast(at)));
+        const stretch_start = at;
         var hides = ignorable(d.cp);
         stretch.clearRetainingCapacity();
         try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
@@ -184,13 +186,31 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
             if (ignorable(e.cp)) {
                 // Drawn as nothing: it stays in the stretch, whatever
                 // face maps it, so it doesn't split a word's lookups.
+                // A variation selector the face doesn't map is left
+                // out, as HarfBuzz skips it: a font's emoji ligatures
+                // ("1" + U+20E3) don't list the VS16 between.
+                // ponytail: cmap format 14 (a glyph per base and
+                // selector) isn't read; the base's own glyph is drawn.
+                const own = f.font.glyphIndex(e.cp);
+                at += e.len;
+                if (own == 0 and variationSelector(e.cp)) continue;
                 hides = true;
-                try stretch.append(gpa, .{ .glyph = f.font.glyphIndex(e.cp), .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
+                try stretch.append(gpa, .{ .glyph = own, .byte = @intCast(at - e.len), .form = formAt(joins, forms.items, at - e.len - script_run.start) });
+                continue;
+            }
+            const f2, const g2, const made2 = pickAt(faces, text, at, e, level, styleAt(spans, @intCast(at)));
+            if (f2.id != f.id or made2 != made) {
+                // Inside a grapheme cluster (a skin tone, a keycap, the
+                // emoji after a ZWJ, a mark) it stays in the cluster's
+                // face if that face has it, so the font's ligatures see
+                // the whole sequence, as HarfBuzz's users pick fonts
+                // per cluster.
+                const own = f.font.glyphIndex(cpAt(e.cp, level));
+                if (own == 0 or !insideCluster(text, stretch_start, at)) break;
+                try stretch.append(gpa, .{ .glyph = own, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
                 at += e.len;
                 continue;
             }
-            const f2, const g2, const made2 = measure.pickStyled(faces, cpAt(e.cp, level), styleAt(spans, @intCast(at)));
-            if (f2.id != f.id or made2 != made) break;
             try stretch.append(gpa, .{ .glyph = g2, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
             at += e.len;
         }
@@ -248,6 +268,27 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
     return .{ .glyphs = try glyphs.toOwnedSlice(gpa), .width = pen, .size = size, .len = @intCast(text.len), .rtl = rtl };
 }
 
+/// The face for the code point `d` at byte `at` of `text`
+/// (`measure.pickPresented`): asked for as an emoji or as text by what
+/// it is and the variation selector after it, if any.
+fn pickAt(faces: []const Face, text: []const u8, at: usize, d: utf8.Decoded, level: u8, style: measure.Style) struct { Face, u16, measure.Style } {
+    const cp = cpAt(d.cp, level);
+    const rest = text[at + d.len ..];
+    const next: ?u21 = if (std.mem.startsWith(u8, rest, "\u{FE0E}")) 0xFE0E else if (std.mem.startsWith(u8, rest, "\u{FE0F}")) 0xFE0F else null;
+    // Emoji_Presentation code points are all in 231A..2B55 and from
+    // 1F004 on: most text needs no table lookup.
+    if (next == null and (cp < 0x231A or (cp > 0x2B55 and cp < 0x1F004))) return measure.pickStyled(faces, cp, style);
+    return measure.pickPresented(faces, cp, style, measure.presentation(cp, next));
+}
+
+/// Whether byte `at` of `text` is inside a grapheme cluster (not at its
+/// start), counting clusters from byte `from`, a cluster's start.
+fn insideCluster(text: []const u8, from: usize, at: usize) bool {
+    var it: grapheme.Iterator = .{ .bytes = text, .i = from };
+    while (it.i < at) _ = it.next();
+    return it.i != at;
+}
+
 /// Whether `cp` is a default ignorable code point (DerivedCoreProperties.txt,
 /// Unicode 17), less the Hangul fillers and the shorthand format
 /// controls, which fonts draw as HarfBuzz leaves them: ZWNJ, ZWJ, bidi
@@ -258,6 +299,12 @@ fn ignorable(cp: u21) bool {
         0xAD, 0x34F, 0x61C, 0x17B4...0x17B5, 0x180B...0x180F, 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0xFE00...0xFE0F, 0xFEFF, 0xFFF0...0xFFF8, 0x1D173...0x1D17A, 0xE0000...0xE0FFF => true,
         else => false,
     };
+}
+
+/// U+FE00..FE0F and U+E0100..E01EF: they pick a glyph for the code
+/// point before them (text or emoji presentation, CJK variants).
+fn variationSelector(cp: u21) bool {
+    return (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xE0100 and cp <= 0xE01EF);
 }
 
 /// The code point to draw: its mirror at a right-to-left level ("(" for
@@ -1503,4 +1550,139 @@ test "ZWNJ, ZWJ and other default ignorables draw nothing and take no room" {
         if (g.glyph == sans.glyphIndex(' ')) try testing.expectEqual(0, g.advance);
     }
     try testing.expectEqual(8, latin.glyphs.len);
+}
+
+test "an emoji shows from a face with it in color; VS15 keeps it in text, VS16 asks for color" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const text_font = try Font.parse(try t.build(true)); // U+1F600 in no color
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const color_font = try Font.parse(data); // U+1F600 in color
+    const faces = [_]Face{ .{ .font = &text_font, .id = 0 }, .{ .font = &color_font, .id = 1 } };
+    for ([_]struct { []const u8, u16 }{
+        .{ "\u{1F600}", 1 },
+        .{ "\u{1F600}\u{FE0F}", 1 },
+        .{ "\u{1F600}\u{FE0E}", 0 },
+    }) |case| {
+        const run = try shape(testing.allocator, &faces, case[0], 10, null);
+        defer testing.allocator.free(run.glyphs);
+        // The selector is drawn as nothing (neither font has a space).
+        try testing.expectEqual(1, run.glyphs.len);
+        try testing.expectEqual(case[1], run.glyphs[0].font);
+        try testing.expectEqual(3, run.glyphs[0].glyph);
+    }
+}
+
+/// Test helper: the color test font (test_font.colorFont) with emoji in
+/// its cmap: man 1, woman 2, ZWJ 6, a skin tone 7, '1' 4, the keycap
+/// mark (U+20E3) 6; its `ccmp` joins man ZWJ woman into glyph 5 (the
+/// family, in color), man + skin tone and 1 + keycap into glyph 3, as
+/// Noto Color Emoji's does (its sequences have no VS16: it maps none).
+fn emojiFont(gpa: std.mem.Allocator, data: []const u8) !Font {
+    const test_otl = @import("../font/test_otl.zig");
+    // LigatureSubst: coverage {man, '1'} at 10; man's set at 18 with two
+    // ligatures (set-relative 6 and 14), '1''s at 38 with one (4).
+    var st = test_otl.bytes(gpa);
+    try st.u16s(&.{ 1, 10, 2, 18, 38, 1, 2, 1, 4, 2, 6, 14, 5, 3, 6, 2, 3, 2, 7, 1, 4, 3, 2, 6 });
+    var f = try Font.parse(data);
+    f.tables.gsub = try test_otl.layoutTable(gpa, "DFLT", &.{.{ .tag = "ccmp", .lookups = &.{0} }}, &.{.{ .kind = 4, .subtables = &.{st.buf.items} }});
+    f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ '1', 4 }, .{ 0x200D, 6 }, .{ 0x20E3, 6 }, .{ 0x1F3FD, 7 }, .{ 0x1F468, 1 }, .{ 0x1F469, 2 } }) };
+    return f;
+}
+
+test "an emoji ZWJ sequence, a skin tone or a keycap is one glyph, from the font's ligatures, and one caret stop" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const emoji = try emojiFont(gpa, data);
+    // The text face has a skin tone swatch of its own (glyph 1), as
+    // some text fonts do: inside an emoji's cluster it gives way.
+    var t: TestFont = .{};
+    defer t.deinit();
+    var text_font = try Font.parse(try t.build(false));
+    text_font.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ '1', 1 }, .{ 'A', 1 }, .{ 0x1F3FD, 1 } }) };
+    const faces = [_]Face{ .{ .font = &text_font, .id = 0 }, .{ .font = &emoji, .id = 1 } };
+    for ([_]struct { []const u8, u16 }{
+        .{ "A\u{1F468}\u{200D}\u{1F469}A", 5 },
+        .{ "A\u{1F468}\u{1F3FD}A", 3 },
+        // The text face has '1', but VS16 asks for color; the selector,
+        // which the color font doesn't map, isn't in the way.
+        .{ "A1\u{FE0F}\u{20E3}A", 3 },
+    }) |case| {
+        const text = case[0];
+        const run = try shape(testing.allocator, &faces, text, 10, null);
+        defer testing.allocator.free(run.glyphs);
+        try testing.expectEqual(3, run.glyphs.len);
+        try testing.expectEqual(1, run.glyphs[1].font);
+        try testing.expectEqual(case[1], run.glyphs[1].glyph);
+        try testing.expectEqual(1, run.glyphs[1].byte);
+        // The emoji is one grapheme cluster: no caret inside it.
+        const hit = @import("hit.zig");
+        const last = text.len - 1;
+        for (2..last) |at| try testing.expectEqual(hit.caretX(&run, text, 1), hit.caretX(&run, text, at));
+        try testing.expect(hit.caretX(&run, text, last) > hit.caretX(&run, text, 1));
+    }
+    // A skin tone alone is an emoji (Emoji_Presentation): the color
+    // font's; with VS15, the text face's.
+    for ([_]struct { []const u8, u16 }{ .{ "\u{1F3FD}", 1 }, .{ "\u{1F3FD}\u{FE0E}", 0 } }) |case| {
+        const alone = try shape(testing.allocator, &faces, case[0], 10, null);
+        defer testing.allocator.free(alone.glyphs);
+        try testing.expectEqual(case[1], alone.glyphs[0].font);
+    }
+}
+
+test "Noto Color Emoji, where installed: sequences are one glyph each, drawn in color" {
+    const gpa = testing.allocator;
+    const path = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf";
+    const data = std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(64 << 20)) catch return error.SkipZigTest;
+    defer gpa.free(data);
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    var cache = GlyphCache.init(gpa, 8 << 20);
+    defer cache.deinit();
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const noto = try Font.parse(data);
+    try testing.expect(!noto.hasOutlines() and noto.hasColor());
+    const faces = [_]Face{ .{ .font = &sans, .id = try cache.addFont(sans) }, .{ .font = &noto, .id = try cache.addFont(noto) } };
+    // A family (ZWJ; Noto draws it in grays), a skin tone, a flag, a
+    // keycap ('1' is Inter's, but VS16 asks for color), a heart with VS16.
+    for ([_][]const u8{ "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{1F44D}\u{1F3FD}", "\u{1F1F0}\u{1F1EA}", "1\u{FE0F}\u{20E3}", "\u{2764}\u{FE0F}" }, 0..) |seq, k| {
+        const run = try shape(gpa, &faces, seq, 32, null);
+        defer gpa.free(run.glyphs);
+        try testing.expectEqual(1, run.glyphs.len);
+        const g = run.glyphs[0];
+        try testing.expectEqual(faces[1].id, g.font);
+        try testing.expect(noto.isColorGlyph(g.glyph));
+        const p = (try cache.getPainted(g.font, g.glyph, 32, 0, .{}, .{ .r = 0, .g = 0, .b = 0 })).?;
+        // Some pixel is neither gray nor clear: color.
+        const colored = for (p.mask.color.?) |px| {
+            const r: u8 = @truncate(px >> 16);
+            const gr: u8 = @truncate(px >> 8);
+            const b: u8 = @truncate(px);
+            if (px >> 24 > 128 and (r != gr or gr != b)) break true;
+        } else false;
+        try testing.expect(colored or k == 0);
+        // About an em across.
+        try testing.expect(p.mask.width >= 28 and p.mask.width <= 44);
+    }
+}
+
+test "shaping emoji sequences fails cleanly on every allocation" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const emoji = try emojiFont(arena.allocator(), data);
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{ .{ .font = &sans, .id = 0 }, .{ .font = &emoji, .id = 1 } };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: std.mem.Allocator, fs: []const Face) !void {
+            for ([_][]const u8{ "a\u{1F468}\u{200D}\u{1F469} 1\u{FE0F}\u{20E3}\u{1F468}\u{1F3FD}", "\u{1F468}\u{1F3FD} \u{5D0}" }) |text| {
+                const run = try shape(gpa, fs, text, 12, null);
+                gpa.free(run.glyphs);
+            }
+        }
+    }.f, .{@as([]const Face, &faces)});
 }
