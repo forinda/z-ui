@@ -12,7 +12,8 @@
 //! `relative` ("5 minutes ago", "Yesterday at 14:05"), ranges and
 //! durations from `formatRange` and `formatDuration` ("3 – 5 Jan 2026",
 //! "1 hour, 30 minutes", `range.zig`), for files from
-//! `iso`; names are English (locales are E31, #439).
+//! `iso`; text people type ("tomorrow", "next fri 3pm", "12 dec") is
+//! read by `natural`; names are English (locales are E31, #439).
 //!
 //! Which calendar. The Gregorian calendar began on 15 October 1582,
 //! when Pope Gregory XIII's bull *Inter gravissimas* replaced the Julian
@@ -51,6 +52,10 @@ const zone = @import("zone.zig");
 /// `parseDuration`, `parseOffset`, `formatOffset`. For files and APIs,
 /// not people.
 pub const iso = @import("iso.zig");
+/// Dates typed in words (`natural.parse`): "tomorrow", "next fri 3pm",
+/// "12 dec", "13/02/2027", against a reference day; for people, not
+/// files.
+pub const natural = @import("natural.zig");
 
 /// A day of the week, Monday first.
 pub const Weekday = calendar.Weekday;
@@ -148,6 +153,7 @@ test {
     _ = calendar;
     _ = month;
     _ = iso;
+    _ = natural;
     _ = zone;
     _ = tzif;
     _ = posix_tz;
