@@ -95,6 +95,8 @@ pub const damage = @import("render/damage.zig");
 pub const path = @import("render/path.zig");
 /// A color: straight sRGB with alpha (`Color.hex`, `Color.hexa`).
 pub const Color = @import("render/color.zig").Color;
+/// A color as hue, saturation and value (`Color.toHsv`, `Color.fromHsv`).
+pub const Hsv = @import("render/color.zig").Hsv;
 /// CPU pixel buffer, premultiplied ARGB8888 (`pack` turns a `Color` into
 /// a pixel); what a headless window's frames are drawn into.
 pub const Bitmap = @import("render/Bitmap.zig");
@@ -385,6 +387,7 @@ test {
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/step_indicator.zig");
     _ = @import("widgets/segmented.zig");
+    _ = @import("widgets/color_picker.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
     _ = @import("widgets/preferences.zig");

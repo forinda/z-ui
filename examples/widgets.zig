@@ -4,7 +4,7 @@
 
 //! A tour of zui's widgets in one window: a sidebar of controls in a
 //! tone of its own (a style) (a toolbar of actions, buttons (one
-//! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a
+//! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a color button, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
 //! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans, a gutter (line numbers, a breakpoint, change bars, fold chevrons) and a find bar (Ctrl+F, Ctrl+H), a
@@ -41,6 +41,8 @@ pub const App = struct {
     /// The toggle button with a badge: the inbox shown or not.
     inbox: bool = false,
     volume: f32 = 30,
+    /// The color button: a color picked in a popup, with its opacity.
+    ink: zui.Color = .hex(0x3584e4),
     /// The Preview tab's Working button: a spinner and an indeterminate
     /// bar while it's on.
     working: bool = false,
@@ -186,6 +188,7 @@ pub const App = struct {
         const inbox = try cl.node(controls, control);
         const volume = try cl.node(controls, control);
         const meter = try cl.node(controls, .{ .width = .grow, .height = .fixed(@round(6 * s)) });
+        const ink = try cl.node(controls, control);
         cl.solve(side);
 
         // A toolbar of actions: what doesn't fit goes into its "…" menu
@@ -233,6 +236,8 @@ pub const App = struct {
         if (app.clicks > 0) _ = try w.badge(f, .{ .x = r.x, .y = r.y, .w = r.w - pad, .h = r.h }, .{ .count = app.clicks }, .{ .label = "presses", .on_accent = app.inbox });
         _ = try w.slider(f, @src(), cl.rect(volume), "Volume", &app.volume, 0, 100, .{ .step = 1 });
         try w.progress(f, cl.rect(meter), app.volume / 100, .{ .label = "Volume" });
+        // A color button: its picker opens in a popup.
+        _ = try w.colorButton(f, @src(), cl.rect(ink), &app.ink, .{ .label = "Ink", .alpha = true, .swatches = &.{ .hex(0xe01b24), .hex(0x33d17a), .hex(0x3584e4), .hex(0xf6d32d) } });
         w.endPanel(f);
 
         // The main area: tabs over a panel, a margin around both.
