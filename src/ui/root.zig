@@ -55,6 +55,9 @@ pub const action = @import("core/action.zig");
 pub const Action = action.Action;
 /// A key with its modifiers: an action's shortcut ("Ctrl+S").
 pub const Shortcut = action.Shortcut;
+/// The tray icon a frame shows (`Frame.tray`): title, icon, tooltip,
+/// status, a menu of `widgets.menu.Item`s.
+pub const Tray = Ui.Tray;
 /// Widgets: label, rich label (spans, links, selectable), icon, image, separator, spacer, button, checkbox,
 /// switch, radio, slider, progress, text input, text area, popup, menus (context,
 /// dropdown, menu bar), dialog, tooltip, split, panel, tabs, status bar,
@@ -214,6 +217,9 @@ pub const portal = struct {
     /// One instance per app (`Ui.singleInstance`): what another launch
     /// asks (`Activation`, `Frame.activations`), the object path.
     pub const application = @import("platform/portal/application.zig");
+    /// The tray icon (`Frame.tray`): a StatusNotifierItem and its
+    /// dbusmenu, what the host may ask, what the user did (`Event`).
+    pub const tray = @import("platform/portal/tray.zig");
 };
 
 /// Where an app keeps its files: config, data, cache and state
@@ -320,6 +326,8 @@ test {
     _ = @import("platform/portal/notification.zig");
     _ = @import("platform/portal/application.zig");
     _ = @import("platform/portal/file_chooser.zig");
+    _ = @import("platform/portal/tray.zig");
+    _ = @import("core/tray.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
@@ -332,6 +340,7 @@ test {
         _ = @import("platform/dbus/auth.zig");
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
+        _ = @import("platform/portal/TrayItem.zig");
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");

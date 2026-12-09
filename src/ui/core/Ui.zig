@@ -54,6 +54,13 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     actions: std.ArrayList(NotificationAction) = .empty,
     activations: std.ArrayList(Activation) = .empty,
     chosen: std.ArrayList(Chosen) = .empty,
+    tray: struct {
+        events: std.ArrayList(TrayEvent) = .empty,
+        pub fn clearEvents(_: *@This()) void {}
+        pub fn shown(_: *const @This()) bool {
+            return false;
+        }
+    } = .{},
     pub fn deinit(_: *@This()) void {}
     pub fn notify(_: *@This(), _: Notification) notification.Error!void {
         return error.NoPortal;
@@ -98,6 +105,11 @@ const application = @import("../platform/portal/application.zig");
 pub const Activation = application.Activation;
 /// What `singleInstance` found.
 pub const Instance = application.Instance;
+const tray_ = @import("tray.zig");
+/// The tray icon a frame shows (`Frame.tray`).
+pub const Tray = tray_.Tray;
+/// What the user did with the tray icon (`Frame.tray_events`).
+pub const TrayEvent = tray_.Event;
 const Waker = @import("wake.zig");
 /// The app's timers, watched fds and posts (`Ui.sources`).
 pub const Sources = @import("Sources.zig");
@@ -137,6 +149,8 @@ images: ImageCache,
 runs: text_run.Cache,
 /// Vector icons' outlines kept across frames (`Frame.iconPath`).
 icon_paths: icons.Cache,
+/// The tray icon's pixmaps (`Frame.tray`), drawn when it changes.
+tray_icon: tray_.IconCache = .{},
 /// Scratch canvas for shapes, created on first render.
 rasterizer: ?Rasterizer = null,
 /// How renders split across threads (`software.Threads`): one band of
@@ -662,6 +676,12 @@ pub const Frame = struct {
     activations: []const Activation = &.{},
     /// The desktop portals, when `Ui.connectDesktop` reached them.
     desktop: ?*Desktop = null,
+    /// What the user did with the tray icon (`tray`) since the last
+    /// frame, oldest first: clicks, middle clicks, scrolls, menu entries
+    /// chosen (whose actions `action.dispatch` also gives).
+    tray_events: []const TrayEvent = &.{},
+    /// The tray icon this frame asked for (`tray`), borrowed.
+    tray_item: ?Tray = null,
     /// The app's timers that fired since the last frame, each heard
     /// once (`Ui.sources`).
     timers: []const Sources.Timer = &.{},
@@ -1006,6 +1026,24 @@ pub const Frame = struct {
     pub fn keepAwake(f: *Frame, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
         if (f.awake_reason.len == 0) f.awake_reason = try f.arena.dupe(u8, reason);
         f.keep_awake = f.keep_awake.with(what);
+    }
+
+    /// Shows `t` in the desktop's tray (a StatusNotifierItem) while the
+    /// main window's frames ask for it, as `keepAwake` holds: what
+    /// changed since the last frame is sent after this one; the first
+    /// frame without it takes the icon away. A later call in the same
+    /// frame replaces an earlier one. Returns whether a tray shows it:
+    /// false without `Ui.connectDesktop`, off Linux, before the tray
+    /// answered, and on desktops without a StatusNotifierWatcher (stock
+    /// GNOME; its AppIndicator extension brings one), logged at info.
+    /// Clicks come in `tray_events`, menu choices as actions too.
+    // ponytail: a frame is built only for the window: a tray app whose
+    // window is closed (#563) or minimized keeps its last tray until a
+    // frame is built again; its events wait for that frame.
+    pub fn tray(f: *Frame, t: Tray) bool {
+        f.tray_item = t;
+        const d = f.desktop orelse return false;
+        return d.tray.shown();
     }
 
     /// The ID of the widget created at `src` (pass `@src()`) with `key`
@@ -1526,6 +1564,8 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     if (!ui.hold_events) ui.value_request = null;
     // Held while frames ask (`keepAwake`), let go when one doesn't.
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| try d.inhibit(f.keep_awake, f.awake_reason);
+    // The tray shows what the main window's frames ask (`Frame.tray`).
+    if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == .main) try ui.syncTray(d, &f);
     // The window's frame goes over the app's, taking presses first.
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
     try window_widgets.resizeBorders(&f);
@@ -1601,6 +1641,29 @@ fn actsOn(events: []const Event) bool {
         else => {},
     };
     return false;
+}
+
+/// Sends the desktop what frame `f` asked of the tray (`Frame.tray`):
+/// its menu flattened, its icon drawn (when it changed), or none.
+fn syncTray(ui: *Ui, d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
+    const t = f.tray_item orelse return d.setTray(null);
+    var icons_now: []const @import("../platform/portal/tray.zig").Pixmap = &.{};
+    if (t.icon) |ic| {
+        if (ui.rasterizer == null) ui.rasterizer = try Rasterizer.init(ui.gpa, 1, 1);
+        const maps = try ui.tray_icon.get(ui.gpa, ic, t.icon_color orelse f.theme.colors.text, &ui.rasterizer.?, &ui.glyphs);
+        icons_now = try f.arena.dupe(@TypeOf(maps[0]), &maps);
+    }
+    try d.setTray(.{
+        .id = t.id,
+        .title = t.title,
+        .status = t.status,
+        .category = t.category,
+        .icon_name = t.icon_name,
+        .icons = icons_now,
+        .tooltip = t.tooltip,
+        .tooltip_body = t.tooltip_body,
+        .menu = try tray_.entries(f.arena, t.menu),
+    });
 }
 
 /// Connects to the desktop's portals over the session bus named in
@@ -1728,6 +1791,7 @@ pub fn deinit(ui: *Ui) void {
     ui.images.deinit();
     ui.runs.deinit();
     ui.icon_paths.deinit();
+    ui.tray_icon.deinit(ui.gpa);
     ui.store.deinit();
     ui.input.deinit();
     ui.drags.deinit();
@@ -1823,7 +1887,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 main.touch();
                 ui.markOthers(null);
             }
-            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0) main.touch();
+            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0) main.touch();
         };
         // Screen readers ask about the frame shown, whose tree this is.
         a11y_busy = false; // the app may have taken the bridge away
@@ -2106,7 +2170,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         const t0: std.Io.Timestamp = .now(io, .awake);
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
-        if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or
+        if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or
             f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
         {
             // Input (or a portal's answer) may change what was drawn
@@ -2484,6 +2548,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var chosen: []const Chosen = &.{};
     var actions: []const NotificationAction = &.{};
     var activations: []const Activation = &.{};
+    var tray_events: []const TrayEvent = &.{};
     // They go to the main window's frames (`run` builds it first).
     const is_main = ui.building == .main;
     if (ui.desktop) |*d| if (!ui.hold_events and is_main) {
@@ -2499,6 +2564,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         for (acts, d.activations.items) |*to, from| to.* = try from.dupe(arena);
         activations = acts;
         d.clearActivations();
+        tray_events = try arena.dupe(TrayEvent, d.tray.events.items);
+        d.tray.clearEvents();
     };
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
@@ -2576,6 +2643,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .chosen = chosen,
         .notification_actions = actions,
         .activations = activations,
+        .tray_events = tray_events,
         .desktop = if (ui.desktop) |*d| d else null,
         .timers = heard.timers,
         .fds = heard.fds,
@@ -3915,6 +3983,102 @@ test "kept awake while frames ask: Inhibit after the first, its Request closed a
     try testing.expectEqualStrings(handle, close.message.header.fields.path.?);
 }
 
+test "the tray: registered after the first frame asking, a click and a menu choice heard in a frame, gone with the first not asking" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    const action = @import("action.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    const App = struct {
+        bus: *Connection,
+        win: *Headless,
+        frames: usize = 0,
+        shown: bool = false,
+        heard: usize = 0,
+        fired: usize = 0,
+        const acts = [_]@import("action.zig").Action{
+            .{ .name = "app.show", .label = "Show" },
+            .{ .name = "app.quit", .label = "Quit", .shortcut = .ctrl(.q) },
+        };
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            const icon: @import("../icons/icons.zig").Icon = .{ .width = 24, .height = 24, .shapes = &.{.{ .d = "M6 6L18 6L18 18Z" }} };
+            if (app.fired < 2) app.shown = f.tray(.{ .id = "zui-test", .title = "Test", .icon = icon, .menu = &.{ .{ .action = &acts[0] }, .{ .separator = true }, .{ .action = &acts[1] } } });
+            app.heard += f.tray_events.len;
+            for (f.tray_events) |e| if (e == .chosen) try testing.expectEqual(2, e.chosen.item);
+            for (try action.dispatch(f, &acts)) |i| {
+                try testing.expectEqual(1, i);
+                app.fired += 1;
+            }
+            if (app.frames == 2) {
+                // Registered after the first frame, with the icon drawn.
+                var add = try test_bus.waitMessage(app.bus);
+                add.deinit(testing.allocator);
+                var name = try test_bus.waitMessage(app.bus);
+                name.deinit(testing.allocator);
+                var reg = try test_bus.waitMessage(app.bus);
+                defer reg.deinit(testing.allocator);
+                try testing.expectEqualStrings("RegisterStatusNotifierItem", reg.message.header.fields.member.?);
+                try testing.expectEqual(2, f.desktop.?.tray.item.?.icons.len);
+                try app.bus.reply(reg.message, .{});
+                // A host: a click on the icon, then Quit (id 3) chosen.
+                var body: std.ArrayList(u8) = .empty;
+                defer body.deinit(testing.allocator);
+                var w: wire.Writer = .init(testing.allocator, &body);
+                try w.int32(5);
+                try w.int32(6);
+                _ = try app.bus.call(.{ .path = "/StatusNotifierItem", .interface = "org.kde.StatusNotifierItem", .member = "Activate" }, .{ .signature = "ii", .bytes = body.items });
+                body.clearRetainingCapacity();
+                w = .init(testing.allocator, &body);
+                try w.int32(3);
+                try w.string("clicked");
+                try w.variant("s");
+                try w.string("");
+                try w.uint32(0);
+                _ = try app.bus.call(.{ .path = "/MenuBar", .interface = "com.canonical.dbusmenu", .member = "Event" }, .{ .signature = "isvu", .bytes = body.items });
+                // A shortcut in the same frame as the tray's: both heard.
+                app.win.pressKey(.{ .code = 24, .key = .q, .mods = .{ .ctrl = true }, .pressed = true }, "");
+            }
+            if (app.fired < 2) f.redraw_in = 50;
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .bus = &bus, .win = &win };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.shown);
+    try testing.expectEqual(2, app.heard); // the click and the choice, once each
+    try testing.expectEqual(2, app.fired); // the shortcut and the choice
+    // The first frame without a tray let it go.
+    var replies: usize = 0;
+    while (true) {
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        if (m.message.header.kind == .method_return) {
+            replies += 1;
+            continue;
+        }
+        try testing.expectEqualStrings("ReleaseName", m.message.header.fields.member.?);
+        break;
+    }
+    try testing.expectEqual(2, replies);
+}
+
 test "a notification's action wakes the loop and the next frame hears it, once" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
@@ -3994,6 +4158,15 @@ test "keeping awake without a desktop does nothing" {
     var f = try ui.begin(8, 4, 1);
     try f.keepAwake(.{ .idle = true }, "x");
     try testing.expect(f.keep_awake.idle);
+}
+
+test "a tray without a desktop (or off Linux) isn't shown, and nothing breaks" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expect(!f.tray(.{ .id = "zui-test", .title = "x" }));
+    try testing.expectEqualStrings("zui-test", f.tray_item.?.id);
+    try testing.expectEqual(0, f.tray_events.len);
 }
 
 test "without a desktop, opening says there's no portal" {
