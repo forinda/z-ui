@@ -1022,3 +1022,17 @@ test "work is bounded even when offsets are shared to make a table huge" {
     try testing.expect(try applyWork(gpa, &f, &items, .{}) <= 1_000_000);
 }
 
+test "every sequence lookup record is work, applied or not" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 3000 records at an input position past the match: each one read.
+    var recs: [3000]test_otl.Rec = undefined;
+    for (&recs) |*r| r.* = .{ .at = 9, .lookup = 0 };
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{&.{5}}, &recs)} },
+    }), null);
+    var items: std.ArrayList(Item) = .empty;
+    try items.append(gpa, .{ .glyph = 5, .byte = 0 });
+    try testing.expect(try applyWork(gpa, &f, &items, .{}) >= 3000);
+}
