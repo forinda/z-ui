@@ -181,7 +181,21 @@ widgets. Each lives under `src/ui/<layer>/`.
 Epics (label `epic`) hold stories (label `story`) as sub-issues; every story belongs to one milestone (zui v0.1.0: usable on Linux, then zui v1.0: ships on Linux, Windows and
 macOS; M1–M5 are the history). Editor issues go to forinda/swala. One branch and one PR per story: `<issue>-short-name`, PR body says `Closes #<issue>`.
 
+## Agents
+
+Claude Code setup in `.claude/`:
+
+- **Agents** (`agents/`): `planner` (read-only; returns a story's plan, decisions for the maintainer first) and
+  read-only reviewers: `ui-reviewer`, `a11y-reviewer`, `protocol-reviewer` (Wayland, D-Bus, portals, AT-SPI),
+  `text-reviewer` (fonts, text, media).
+- **Skill** `skills/story/SKILL.md`: a story from issue to PR, and which reviewers run for which paths.
+- **Hooks** (`settings.json`, scripts in `hooks/`): `zig fmt --check` on each edited `.zig` file; a refusal of
+  `git commit` and `gh` text naming projects outside this work; for the planner and reviewers (in their frontmatter),
+  `read-only-bash.sh`: Bash commands that only read. `.claude/settings.local.json` is yours, gitignored.
+
+The UI reviewers read the [Desktop UI review checklist](https://forinda.github.io/z-ui-website/design/ui-checklist).
+
 ## Commits and PRs
 
-Conventional commits with a scope (`feat(wayland):`, `fix(font):`, `docs:`, `test:`…). AI attribution lines
-(`Co-Authored-By`, "Generated with") are fine.
+Conventional commits with a scope (`feat(wayland):`, `fix(font):`, `docs:`, `test:`…). No AI attribution lines
+(`Co-Authored-By`, "Generated with") in commits or PRs.
