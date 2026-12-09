@@ -38,6 +38,7 @@ const xcursor = @import("xcursor.zig");
 const WindowFrame = @import("../frame.zig");
 const app_id = @import("../app_id.zig");
 const Keyboard = @import("keyboard.zig").Keyboard;
+const Bitmap = @import("../../render/Bitmap.zig");
 const linux = std.os.linux;
 
 const Window = @This();
@@ -244,6 +245,8 @@ text_input: TextInput = .{},
 /// Serial of the latest key or button press: setting the selection needs
 /// one, to show the user asked for it.
 input_serial: u32 = 0,
+/// Serial of the latest button press: a drag out starts from it.
+press_serial: u32 = 0,
 /// Bound wl_seat version (wl_pointer has the same).
 seat_bound: u32 = 0,
 pointer: u32 = 0,
@@ -626,6 +629,66 @@ pub fn dropData(w: *const Window) ?event.Dropped {
 /// Forgets the oldest drop: the app has it.
 pub fn takeDrop(w: *Window) void {
     w.clipboard.takeDrop();
+}
+
+/// Hands a drag to other apps (`wl_data_device.start_drag`, from the
+/// latest button press: the compositor takes the pointer from then on):
+/// `items` its formats, `actions` what they may do with it, `icon` a
+/// picture under the pointer. How it ends comes as a `drag_end` event;
+/// brought back over the window it comes as a drag here (`drag_enter`,
+/// `drag_motion`, `drop` with no data: the app has it). False, with
+/// nothing sent, without a data device of version 3 (no drag results
+/// before it) or before any press. A drag out still going is cancelled.
+pub fn startDrag(w: *Window, items: []const formats.Item, actions: Event.DragActions, icon: ?Bitmap) (Error || formats.Error)!bool {
+    const cb = &w.clipboard;
+    const owned = try formats.Items.init(w.keys.gpa, items);
+    if (cb.manager == 0 or cb.device_version < 3 or w.press_serial == 0) {
+        owned.deinit(w.keys.gpa);
+        log.info("drag and drop: no data device of version 3, or no press yet: the drag stays in the window", .{});
+        return false;
+    }
+    const pic = if (icon) |b| w.dragIcon(b) catch |err| {
+        owned.deinit(w.keys.gpa);
+        return err;
+    } else null;
+    // It owns `owned` and the icon from here, failing or not.
+    try cb.startDrag(&w.conn, owned, actions, w.surface, if (pic) |i| i.surface else 0, if (pic) |i| i.buffer else 0, w.press_serial);
+    return true;
+}
+
+/// A surface showing `b`, for a drag's icon (buffer scale 1, its corner
+/// at the pointer); null when its pixels can't be put in a memfd.
+fn dragIcon(w: *Window, b: Bitmap) Error!?struct { surface: u32, buffer: u32 } {
+    if (b.width <= 0 or b.height <= 0) return null;
+    const width: usize = @intCast(b.width);
+    const height: usize = @intCast(b.height);
+    const tight = try w.keys.gpa.alloc(u32, width * height);
+    defer w.keys.gpa.free(tight);
+    for (0..height) |y| @memcpy(tight[y * width ..][0..width], b.pixels[y * b.stride ..][0..width]);
+    const fd = cursorMemfd(std.mem.sliceAsBytes(tight)) orelse {
+        log.info("drag and drop: no memory for the drag's icon: the cursor alone shows it", .{});
+        return null;
+    };
+    defer _ = linux.close(fd);
+    const c = &w.conn;
+    const surface = try c.newObject(.wl_surface);
+    try c.request(w.compositor, op.compositor_create_surface, .{surface});
+    const pool_id = try c.newObject(.wl_shm_pool);
+    const buffer = try c.newObject(.wl_buffer);
+    const wi: i32 = b.width;
+    const hi: i32 = b.height;
+    try c.request(w.shm, op.shm_create_pool, .{ pool_id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(tight.len * 4)) });
+    try c.request(pool_id, op.shm_pool_create_buffer, .{ buffer, @as(i32, 0), wi, hi, wi * 4, @as(u32, 0) });
+    try c.request(pool_id, op.shm_pool_destroy, .{});
+    try c.request(surface, op.surface_attach, .{ buffer, @as(i32, 0), @as(i32, 0) });
+    try c.request(surface, op.surface_damage, .{ @as(i32, 0), @as(i32, 0), wi, hi });
+    try c.request(surface, op.surface_commit, .{});
+    return .{ .surface = surface, .buffer = buffer };
+}
+
+/// Cancels the drag out, if one is going (Escape): no `drag_end` comes.
+pub fn cancelDrag(w: *Window) void {
+    w.clipboard.endOut(&w.conn);
 }
 
 /// Makes `text` the primary selection (selected text, pasted elsewhere
@@ -1045,6 +1108,7 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const code = try r.uint();
             const pressed = (try r.uint()) == 1;
             if (pressed) w.input_serial = serial;
+            if (pressed) w.press_serial = serial;
             w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale, .time = time, .mods = w.keys.currentMods() } });
         },
         op.pointer_axis => {
@@ -3571,6 +3635,136 @@ test "a drop read in full and a new drag entering before the app takes it: the d
 }
 
 /// Waits (up to 5 s) until an event `tag` arrives.
+/// A window with a pointer, a keyboard and a data device, a button
+/// pressed on it (serial 66).
+fn dragWindow(f: *Fake) !Window {
+    f.* = .{ .server = undefined, .client = undefined, .seat_caps = 3, .data_device = true };
+    var w = try openWithPointer(f);
+    errdefer w.close();
+    try f.server.request(w.pointer, 0, .{ @as(u32, 65), w.surface, fx(1), fx(1) }); // enter
+    try f.server.request(w.pointer, 3, .{ @as(u32, 66), @as(u32, 0), @as(u32, 0x110), @as(u32, 1) }); // button: left down
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    while (w.nextEvent()) |_| {}
+    return w;
+}
+
+test "a drag out: a source with its formats and actions, start_drag from the press with an icon; the other app's read written; ended as a move" {
+    var f: Fake = undefined;
+    var w = try dragWindow(&f);
+    var px = [_]u32{ 0xff00_00ff, 0, 0, 0xff00_00ff };
+    const icon: Bitmap = .{ .pixels = &px, .width = 2, .height = 2, .stride = 2 };
+    try testing.expect(try w.startDrag(&.{.{ .mime = "text/uri-list", .data = "file:///a\r\n" }}, .{ .copy = true, .move = true }, icon));
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    const source = f.source;
+    try testing.expect(source != 0);
+    var r = try f.logged(f.find(0, source, 0).?, source, 0); // offer(mime)
+    try testing.expectEqualStrings("text/uri-list", (try r.string()).?);
+    r = try f.logged(f.find(0, source, 2).?, source, 2); // set_actions(copy | move)
+    try testing.expectEqual(3, try r.uint());
+    r = try f.logged(f.find(0, f.data_device_id, 0).?, f.data_device_id, 0); // start_drag(source, origin, icon, serial)
+    try testing.expectEqual(source, try r.uint());
+    try testing.expectEqual(w.surface, try r.uint());
+    const icon_surface = try r.uint();
+    try testing.expect(icon_surface != 0 and icon_surface != w.surface);
+    try testing.expectEqual(66, try r.uint());
+    try testing.expect(f.find(0, icon_surface, 6) != null); // committed with its buffer
+
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    defer _ = linux.close(p[0]);
+    try f.server.request(source, 1, .{ "text/uri-list", Connection.Fd{ .fd = p[1] } }); // send
+    _ = linux.close(p[1]);
+    try f.server.request(source, 5, .{@as(u32, 2)}); // action: move
+    try f.server.request(source, 3, .{}); // dnd_drop_performed
+    try f.server.request(source, 4, .{}); // dnd_finished
+    try w.roundtrip(&globals);
+    var buf: [64]u8 = undefined;
+    const n = linux.read(p[0], &buf, buf.len);
+    try testing.expectEqualStrings("file:///a\r\n", buf[0..n]);
+    try testing.expectEqual(.move, nextOf(&w, .drag_end).?);
+    try w.roundtrip(&globals);
+    try testing.expect(f.find(0, source, 1) != null); // destroyed
+    try testing.expect(f.find(0, icon_surface, 0) != null); // and its icon
+    w.close();
+    f.join();
+}
+
+test "a drag out refused is cancelled; one the app cancels ends with no event; none before a press" {
+    var f: Fake = undefined;
+    var w = try dragWindow(&f);
+    var globals: Globals = .{};
+    try testing.expect(try w.startDrag(&.{.{ .mime = "text/plain", .data = "hi" }}, .{}, null));
+    try w.roundtrip(&globals);
+    const first = f.source;
+    var r = try f.logged(f.find(0, f.data_device_id, 0).?, f.data_device_id, 0);
+    _ = try r.uint();
+    _ = try r.uint();
+    try testing.expectEqual(0, try r.uint()); // no icon
+    try f.server.request(first, 2, .{}); // cancelled
+    try w.roundtrip(&globals);
+    try testing.expectEqual(.cancelled, nextOf(&w, .drag_end).?);
+    try w.roundtrip(&globals);
+    try testing.expect(f.find(0, first, 1) != null);
+
+    try testing.expect(try w.startDrag(&.{.{ .mime = "text/plain", .data = "hi" }}, .{}, null));
+    try w.roundtrip(&globals);
+    const second = f.source;
+    try testing.expect(second != first);
+    w.cancelDrag();
+    try w.roundtrip(&globals);
+    try testing.expect(f.find(0, second, 1) != null);
+    try f.server.request(second, 2, .{}); // late: the compositor sent it before it saw the destroy
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, nextOf(&w, .drag_end));
+    try testing.expectError(error.InvalidFormat, w.startDrag(&.{.{ .mime = "bad\n", .data = "" }}, .{}, null));
+    w.close();
+    f.join();
+
+    var g: Fake = undefined;
+    var v = try clipboardWindow(&g); // a key pressed, never a button
+    try testing.expect(!try v.startDrag(&.{.{ .mime = "text/plain", .data = "hi" }}, .{}, null));
+    try v.roundtrip(&globals);
+    try testing.expectEqual(null, g.find(0, g.data_device_id, 0));
+    v.close();
+    g.join();
+}
+
+test "a drag out back over the window: the app's drag, accepted as its own type, dropped with nothing read and finished" {
+    var f: Fake = undefined;
+    var w = try dragWindow(&f);
+    var globals: Globals = .{};
+    try testing.expect(try w.startDrag(&.{.{ .mime = "text/plain", .data = "words" }}, .{ .move = true }, null));
+    try w.roundtrip(&globals);
+    try f.server.request(w.pointer, 1, .{ @as(u32, 67), w.surface }); // leave: the compositor took the pointer
+    const offer: u32 = 0xff00_0010; // our own source's, as the compositor makes one
+    try f.server.request(f.data_device_id, 0, .{offer});
+    try f.server.request(offer, 0, .{"text/plain;charset=utf-8"});
+    try f.server.request(f.data_device_id, 1, .{ @as(u32, 70), w.surface, fx(5), fx(6), offer }); // enter
+    try w.roundtrip(&globals);
+    try testing.expect(nextOf(&w, .drag_enter) != null);
+    try w.roundtrip(&globals);
+    var r = try f.logged(f.find(0, offer, 4).?, offer, 4); // set_actions: copy and move, copy preferred
+    try testing.expectEqual(3, try r.uint());
+    try testing.expectEqual(1, try r.uint());
+    try w.acceptDrag("zui/whatever"); // the app's own kind: accepted as what we offer
+    try w.roundtrip(&globals);
+    r = try f.logged(f.find(0, offer, 0).?, offer, 0); // accept(serial, mime)
+    try testing.expectEqual(70, try r.uint());
+    try testing.expectEqualStrings("text/plain;charset=utf-8", (try r.string()).?);
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try w.roundtrip(&globals);
+    try testing.expectEqual(Event.Point{ .x = 5, .y = 6 }, nextOf(&w, .drop).?);
+    try testing.expectEqual(null, w.dropData()); // the app has its data
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, f.find(0, offer, 1)); // nothing received
+    const finish = f.find(0, offer, 3).?; // finished, then destroyed
+    try testing.expect(f.find(finish, offer, 2) != null);
+    w.close();
+    f.join();
+}
+
 fn waitFor(w: *Window, comptime tag: std.meta.Tag(Event)) !void {
     for (0..500) |_| {
         while (w.nextEvent()) |e| if (e == tag) return;

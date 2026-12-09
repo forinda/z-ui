@@ -134,7 +134,9 @@ pub fn appendUri(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cwd: []const u
     try encodePath(gpa, out, arg);
 }
 
-fn encodePath(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u8) error{OutOfMemory}!void {
+/// Appends `path` percent-encoded for a `file://` URI: every byte but
+/// letters, digits and `-._~/` as `%XX`.
+pub fn encodePath(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u8) error{OutOfMemory}!void {
     for (path) |c| {
         if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "-._~/", c) != null) {
             try out.append(gpa, c);

@@ -128,7 +128,17 @@ accepted_len: ?usize = null,
 drops: [event.max_drops]Dropped = undefined,
 drops_len: usize = 0,
 
+/// The app's drag out to other apps (`startDrag`), until a test ends it
+/// as the other app would (`finishDrag`) or the app cancels it
+/// (`cancelDrag`); and how many drags out the app cancelled.
+outgoing: ?Outgoing = null,
+drags_cancelled: u32 = 0,
+
 const Dropped = struct { kind: []const u8, data: []u8 };
+
+/// A drag out, as the other app sees it: its formats (`items.find`), what
+/// it may do, and its icon's size.
+pub const Outgoing = struct { items: formats.Items, actions: Event.DragActions, icon: ?struct { width: i32, height: i32 } };
 
 /// Most areas `damaged` keeps; past that, the window counts as all
 /// damaged (as a compositor might).
@@ -170,6 +180,7 @@ pub fn close(w: *Window) void {
     if (w.clip) |c| c.deinit(w.gpa);
     if (w.prim) |c| w.gpa.free(c);
     for (w.drops[0..w.drops_len]) |d| w.gpa.free(d.data);
+    if (w.outgoing) |o| o.items.deinit(w.gpa);
     w.* = undefined;
 }
 
@@ -483,6 +494,33 @@ pub fn dropFrom(w: *Window, data: []const u8, x: f32, y: f32) Error!void {
     w.drops[w.drops_len] = .{ .kind = event.dropKind(w.acceptedDrag() orelse ""), .data = copy };
     w.drops_len += 1;
     w.inject(.{ .drop = .{ .x = x, .y = y } });
+}
+
+/// Hands a drag to other apps, as Wayland's `start_drag`: kept
+/// (`outgoing`) until a test ends it (`finishDrag`); true. A drag out
+/// still going is cancelled first.
+pub fn startDrag(w: *Window, items: []const formats.Item, actions: Event.DragActions, icon: ?Bitmap) (Error || formats.Error)!bool {
+    const owned = try formats.Items.init(w.gpa, items);
+    w.cancelDrag();
+    w.outgoing = .{ .items = owned, .actions = actions, .icon = if (icon) |b| .{ .width = b.width, .height = b.height } else null };
+    return true;
+}
+
+/// Cancels the drag out (Escape), with no `drag_end`: the app ended it.
+pub fn cancelDrag(w: *Window) void {
+    const o = w.outgoing orelse return;
+    o.items.deinit(w.gpa);
+    w.outgoing = null;
+    w.drags_cancelled += 1;
+}
+
+/// Ends the drag out as the app it was dropped on (or the compositor)
+/// would: copied, moved, or refused (`cancelled`); a `drag_end` event.
+pub fn finishDrag(w: *Window, outcome: Event.DragEnd) void {
+    const o = w.outgoing orelse return;
+    o.items.deinit(w.gpa);
+    w.outgoing = null;
+    w.inject(.{ .drag_end = outcome });
 }
 
 /// The oldest drop the app hasn't taken (`takeDrop`).

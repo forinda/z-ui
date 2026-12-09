@@ -866,8 +866,8 @@ pub const Frame = struct {
         // when the button comes up (the targets saw the drop).
         if (f.drags) |d| if (d.active != null) {
             if (f.cursor == .default) f.cursor = if (d.over) .grabbing else .no_drop;
-            if (d.active.?.outside) d.accepted = if (d.over) d.chosen else null;
-            for (f.events) |e| if (releases(e, d.active.?.outside) != null) {
+            if (d.active.?.byDrop()) d.accepted = if (d.over) d.chosen else null;
+            for (f.events) |e| if (releases(e, d.active.?.byDrop()) != null) {
                 d.stop();
                 break;
             };
@@ -1041,6 +1041,16 @@ pub const Frame = struct {
         return true;
     }
 
+    /// How a drag out to other apps that `widget` started ended, in the
+    /// frame that hears it (once): copied, moved (delete the original), or
+    /// cancelled. Null in every other frame, and for drags dropped in the
+    /// app (its target has them).
+    pub fn dragEnded(f: *const Frame, widget: Id) ?drag.Outcome {
+        const d = f.drags orelse return null;
+        const e = d.ended orelse return null;
+        return if (e.source == widget) e.outcome else null;
+    }
+
     /// What a drag in progress carries, if any.
     pub fn dragged(f: *const Frame) ?drag.Payload {
         const d = f.drags orelse return null;
@@ -1060,7 +1070,7 @@ pub const Frame = struct {
                 return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
             }
         }.at;
-        for (f.events) |e| if (releases(e, d.active.?.outside)) |b| {
+        for (f.events) |e| if (releases(e, d.active.?.byDrop())) |b| {
             if (!inside(rect, b.x, b.y)) return null;
             d.over = true;
             d.chosen = kind;
@@ -1198,11 +1208,33 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     if (@hasDecl(@TypeOf(window.*), "acceptDrag")) window.acceptDrag(ui.drags.accepted) catch |err| {
         log.warn("drag and drop: telling the other app failed: {t}", .{err});
     };
+    if (@hasDecl(@TypeOf(window.*), "startDrag")) ui.dragOut(window, f.pointer, width, height);
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
+}
+
+/// Hands the app's drag to the platform once the pointer leaves the
+/// window (`pointer`: the frame's, in pixels, `width` × `height`), if its
+/// kind goes out (`drag.exportable`); tried once a drag. Tells the
+/// platform when Escape cancelled one that went out.
+fn dragOut(ui: *Ui, window: anytype, pointer: ?Event.Point, width: f32, height: f32) void {
+    if (ui.drags.cancel_out) {
+        ui.drags.cancel_out = false;
+        window.cancelDrag();
+    }
+    const a = if (ui.drags.active) |*a| a else return;
+    if (a.outside or a.tried) return;
+    const p = pointer orelse return;
+    if (p.x >= 0 and p.y >= 0 and p.x < width and p.y < height) return;
+    a.tried = true;
+    if (!drag.exportable(a.kind)) return;
+    a.exported = window.startDrag(&.{.{ .mime = a.kind, .data = a.data }}, a.actions, a.icon) catch |err| blk: {
+        log.warn("drag and drop: handing a drag to other apps failed: {t}", .{err});
+        break :blk false;
+    };
 }
 
 /// How many of `q`'s events one frame takes: all of them, unless a drop
@@ -1239,7 +1271,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// scrolls, pastes), which can change the app's state mid-build.
 fn actsOn(events: []const Event) bool {
     for (events) |e| switch (e) {
-        .pointer_button, .scroll, .key, .text, .preedit, .paste, .drop => return true,
+        .pointer_button, .scroll, .key, .text, .preedit, .paste, .drop, .drag_end => return true,
         else => {},
     };
     return false;
@@ -1914,17 +1946,26 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // Drags from other apps start and end as the platform says.
     ui.drags.over = false;
     ui.drags.chosen = null;
+    ui.drags.ended = null;
     var released = false;
     for (events) |e| switch (e) {
-        .drag_enter => |d| try ui.drags.startOutside(d.text, d.uris),
+        // The app's own drag back from outside stays the app's.
+        .drag_enter => |d| if (ui.drags.active == null or !ui.drags.active.?.exported) try ui.drags.startOutside(d.text, d.uris),
         .drag_leave => if (ui.drags.active) |a| if (a.outside) ui.drags.stop(),
+        // Its source hears how a drag out ended; one dropped in the app
+        // already ended.
+        .drag_end => |outcome| if (ui.drags.active) |a| if (a.exported) {
+            ui.drags.ended = .{ .source = a.source, .outcome = outcome };
+            ui.drags.stop();
+        },
         .pointer_button => |b| if (b.button == .left and !b.pressed) {
             released = true;
         },
         // The press ended elsewhere (a grab broke): no release follows.
         // One that came before it ends the drag (on a target) instead.
+        // A drag out takes the pointer away: not that.
         .pointer_leave => if (ui.drags.active) |a| {
-            if (!a.outside and !released) ui.drags.stop();
+            if (!a.byDrop() and !released) ui.drags.stop();
         } else {
             ui.drags.armed = null;
         },
@@ -1934,8 +1975,9 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // let go (the targets see the drop).
     var escape_taken = false;
     if (ui.drags.active) |a| for (events) |e| {
-        if (releases(e, a.outside) != null) break;
+        if (releases(e, a.byDrop()) != null) break;
         if (e == .key and e.key.pressed and e.key.key == .escape) {
+            if (a.exported) ui.drags.cancel_out = true;
             ui.drags.stop();
             escape_taken = true;
             break;
@@ -2426,6 +2468,153 @@ test "a drag from another app: the window is told what would be taken; the drop'
     while (w.nextEvent()) |e| ui.addEvent(e); // its resize, then the drop
     _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
     try testing.expectEqualStrings("file:///a\r\n", app.got[0..app.got_len]);
+}
+
+/// An app with a drag source on the left half of an 8×4 window and a
+/// target of its kind on the right; what each saw last frame.
+const DragOutApp = struct {
+    kind: []const u8 = "text/uri-list",
+    data: []const u8 = "file:///a\r\n",
+    dragging: bool = false,
+    ended: ?drag.Outcome = null,
+    dropped: bool = false,
+
+    const Headless = @import("../platform/headless/Window.zig");
+
+    fn build(app: *DragOutApp, f: *Frame) !void {
+        const id = f.id(@src(), 0);
+        const i = try f.interact(id, .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .click = true });
+        app.dragging = try f.dragSource(id, i, .{ .kind = app.kind, .data = app.data, .actions = .{ .copy = true, .move = true } });
+        app.ended = f.dragEnded(id);
+        if (f.dropTarget(.{ .x = 4, .y = 0, .w = 4, .h = 4 }, &.{app.kind})) |d| if (d.dropped) {
+            app.dropped = true;
+        };
+    }
+
+    /// Builds a frame with the window's events and those given.
+    fn frame(app: *DragOutApp, ui: *Ui, w: *Headless, events: []const Event) !void {
+        while (w.nextEvent()) |e| ui.addEvent(e);
+        for (events) |e| ui.addEvent(e);
+        _ = try ui.buildFrame(w, true, 8, 4, 1, app, build);
+    }
+
+    /// Presses the source and drags it out past the left edge.
+    fn dragOut(app: *DragOutApp, ui: *Ui, w: *Headless) !void {
+        try app.frame(ui, w, &.{});
+        try app.frame(ui, w, &.{.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } }});
+        try app.frame(ui, w, &.{.{ .pointer_motion = .{ .x = -3, .y = 1 } }});
+    }
+};
+
+test "a drag of files leaving the window goes to other apps; its source hears they moved it, in a later frame, once" {
+    var w: DragOutApp.Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: DragOutApp = .{};
+    try app.dragOut(&ui, &w);
+    try testing.expect(app.dragging);
+    const out = w.outgoing orelse return error.TestExpectedOutgoing;
+    try testing.expectEqualStrings("file:///a\r\n", out.items.find("text/uri-list").?);
+    try testing.expect(out.actions.copy and out.actions.move and !out.actions.ask);
+    try app.frame(&ui, &w, &.{.pointer_leave}); // the compositor takes the pointer
+    try testing.expect(app.dragging);
+    try testing.expectEqual(null, app.ended);
+    w.finishDrag(.move);
+    try app.frame(&ui, &w, &.{});
+    try testing.expectEqual(.move, app.ended.?);
+    try testing.expect(!app.dragging);
+    try app.frame(&ui, &w, &.{});
+    try testing.expectEqual(null, app.ended);
+}
+
+test "a drag out refused is cancelled; an app's own kind, or one let go as it leaves, never goes out" {
+    var w: DragOutApp.Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: DragOutApp = .{};
+    try app.dragOut(&ui, &w);
+    try app.frame(&ui, &w, &.{.pointer_leave}); // the compositor takes the pointer
+    w.finishDrag(.cancelled);
+    try app.frame(&ui, &w, &.{.{ .pointer_enter = .{ .x = 1, .y = 1 } }});
+    try testing.expectEqual(.cancelled, app.ended.?);
+
+    app.kind = "zui/thing";
+    try app.dragOut(&ui, &w);
+    try testing.expect(app.dragging);
+    try testing.expectEqual(null, w.outgoing);
+    try app.frame(&ui, &w, &.{.{ .pointer_motion = .{ .x = -5, .y = 2 } }});
+    try testing.expectEqual(null, w.outgoing);
+    try app.frame(&ui, &w, &.{.{ .pointer_button = .{ .button = .left, .pressed = false, .x = -5, .y = 2 } }});
+    try app.frame(&ui, &w, &.{});
+    try testing.expect(!app.dragging);
+
+    app.kind = "text/plain";
+    try app.frame(&ui, &w, &.{.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } }});
+    try app.frame(&ui, &w, &.{
+        .{ .pointer_motion = .{ .x = -3, .y = 1 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = false, .x = -3, .y = 1 } },
+    });
+    try testing.expectEqual(null, w.outgoing);
+    try app.frame(&ui, &w, &.{});
+    try testing.expect(!app.dragging);
+}
+
+test "a drag out brought back over the window is the app's own: its target takes it, and a later end isn't the source's" {
+    var w: DragOutApp.Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: DragOutApp = .{ .kind = "text/plain", .data = "words" };
+    try app.dragOut(&ui, &w);
+    try app.frame(&ui, &w, &.{.pointer_leave});
+    try app.frame(&ui, &w, &.{.{ .drag_enter = .{ .x = 5, .y = 1, .text = true } }});
+    try testing.expect(app.dragging);
+    try testing.expectEqualStrings("text/plain", w.acceptedDrag().?);
+    try testing.expectEqualStrings("words", ui.drags.payload().?.data);
+    try app.frame(&ui, &w, &.{.{ .drop = .{ .x = 5, .y = 1 } }});
+    try testing.expect(app.dropped);
+    w.finishDrag(.copy); // the platform's own end of the drop
+    try app.frame(&ui, &w, &.{});
+    try testing.expect(!app.dragging);
+    try testing.expectEqual(null, app.ended);
+}
+
+test "Escape cancels a drag out, and the platform is told; no end is heard" {
+    var w: DragOutApp.Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: DragOutApp = .{};
+    try app.dragOut(&ui, &w);
+    try testing.expect(w.outgoing != null);
+    try app.frame(&ui, &w, &.{.{ .key = .{ .key = .escape, .code = 1, .pressed = true } }});
+    try testing.expect(!app.dragging);
+    try testing.expectEqual(null, w.outgoing);
+    try testing.expectEqual(1, w.drags_cancelled);
+    try testing.expectEqual(null, app.ended);
+}
+
+test "a drag out the platform can't take (out of memory) stays in the app, tried once, and still drops there" {
+    var w: DragOutApp.Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    const gpa = w.gpa;
+    w.gpa = failing.allocator();
+    var app: DragOutApp = .{};
+    try app.dragOut(&ui, &w);
+    w.gpa = gpa;
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(null, w.outgoing);
+    try testing.expect(app.dragging);
+    try app.frame(&ui, &w, &.{.{ .pointer_motion = .{ .x = -6, .y = 1 } }});
+    try testing.expectEqual(null, w.outgoing); // not tried again
+    try app.frame(&ui, &w, &.{.{ .pointer_motion = .{ .x = 5, .y = 1 } }});
+    try app.frame(&ui, &w, &.{.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 5, .y = 1 } }});
+    try testing.expect(app.dropped);
 }
 
 test "a frame that changed nothing isn't counted as shown" {
