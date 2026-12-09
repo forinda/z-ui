@@ -315,10 +315,11 @@ fn fresh(io: std.Io, stamps: *const Stamps) bool {
 /// FAT's 2 s granularity, the coarsest of the filesystems fonts live on.
 const racy_ns = 2 * std.time.ns_per_s;
 
-/// The cache file, version 4 (3 added racy stamps, 2 the color flag; an
-/// older file is a rescan), little-endian:
+/// The cache file, version 5 (5: color only with COLR v0 base glyphs,
+/// 3 added racy stamps, 2 the color flag; an older file is a rescan),
+/// little-endian:
 ///
-///     "zuifont4"  magic and version
+///     "zuifont5"  magic and version
 ///     u32         CRC-32 of everything after it
 ///     u32 roots, u32 dirs; dirs × (str path, i64 mtime): roots first
 ///                 (an mtime `Stamp.racy` is never fresh)
@@ -327,7 +328,7 @@ const racy_ns = 2 * std.time.ns_per_s;
 ///                         u8 flags: 1 fixed pitch, 2 outlines, 4 color)
 ///
 /// where `str` is a u16 length and that many bytes.
-const cache_magic = "zuifont4";
+const cache_magic = "zuifont5";
 
 /// Biggest cache file read: far past a system with every font there is
 /// (~100 bytes a face).
@@ -583,7 +584,7 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
     var cff = false; // CFF or CFF2; load checks it parses
     var cbdt = false;
     var cblc = false;
-    var colr = false;
+    var colr: ?[2]u32 = null;
     for (0..n) |i| {
         const rec = dir[16 * i ..][0..16];
         const where: [2]u32 = .{ std.mem.readInt(u32, rec[8..12], .big), std.mem.readInt(u32, rec[12..16], .big) };
@@ -594,7 +595,7 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
         if (std.mem.eql(u8, rec[0..4], "CFF ") or std.mem.eql(u8, rec[0..4], "CFF2")) cff = true;
         if (std.mem.eql(u8, rec[0..4], "CBDT")) cbdt = true;
         if (std.mem.eql(u8, rec[0..4], "CBLC")) cblc = true;
-        if (std.mem.eql(u8, rec[0..4], "COLR")) colr = true;
+        if (std.mem.eql(u8, rec[0..4], "COLR")) colr = where;
     }
     const name_rec = name orelse return null;
     const name_data = try gpa.alloc(u8, @min(name_rec[1], max_name_table));
@@ -608,8 +609,16 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
             fixed_pitch = std.mem.readInt(u32, pb[12..16], .big) != 0;
     }
     const outlines = (glyf and loca) or cff;
-    // COLR layers are outlines: without them it draws nothing.
-    return .{ .name = name_data[0..got], .fixed_pitch = fixed_pitch, .outlines = outlines, .color = (cbdt and cblc) or (colr and outlines) };
+    // COLR layers are outlines: without them it draws nothing. Only v0's
+    // base glyphs are drawn in color: a COLRv1-only table (none) is no
+    // color font, so it can't hide an emoji font that is.
+    var v0_bases = false;
+    if (colr) |c| {
+        var cb: [4]u8 = undefined;
+        if (c[1] >= 4 and (file.readPositionalAll(io, &cb, c[0]) catch 0) == 4)
+            v0_bases = std.mem.readInt(u16, cb[2..4], .big) != 0;
+    }
+    return .{ .name = name_data[0..got], .fixed_pitch = fixed_pitch, .outlines = outlines, .color = (cbdt and cblc) or (v0_bases and outlines) };
 }
 
 /// Appends the sources named by `setting` to `out`, in order, then
@@ -1093,6 +1102,28 @@ test "a font of color images only is drawable: found by name or as `emoji`, cach
     const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
     try expectCachedScan(dirs, cache_dir, false);
     try expectCachedScan(dirs, cache_dir, true);
+}
+
+test "a COLR table without v0 base glyphs (COLRv1 only) is no color font; one with them is" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Version 1 header, no v0 records: what zui can't draw in color.
+    var v1_only: [34]u8 = @splat(0);
+    v1_only[1] = 1;
+    // A v0 table relabelled version 1: its base glyphs still drawn.
+    const v0 = try test_font.colrTable(testing.allocator, &.{.{ .glyph = 3, .layers = &.{.{ .glyph = 4, .palette = 0 }} }});
+    defer testing.allocator.free(v0);
+    v0[1] = 1;
+    for ([_]struct { []const u8, []const u8, []const u8 }{ .{ "V1.ttf", "V1 Emoji", &v1_only }, .{ "V0.ttf", "V0 Emoji", v0 } }) |f| {
+        var t: test_font.TestFont = .{ .family = f[1], .extra = &.{.{ .tag = "COLR", .data = f[2] }} };
+        defer t.deinit();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = f[0], .data = try t.build(false) });
+    }
+    var buf: [256]u8 = undefined;
+    var cat = try scan(testing.allocator, testing.io, &.{try tmpPath(&tmp, "", &buf)});
+    defer cat.deinit();
+    try testing.expectEqual(2, cat.entries.items.len);
+    for (cat.entries.items) |e| try testing.expectEqual(std.mem.eql(u8, e.family, "V0 Emoji"), e.color);
 }
 
 test "`emoji` is the catalog's color font named for emoji, else its first color font, else nothing" {

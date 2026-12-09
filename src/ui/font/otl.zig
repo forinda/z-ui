@@ -382,6 +382,8 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
     var n = n_input;
     var end = at[n - 1] + 1;
     for (0..count) |r| {
+        // Each record is work, applied or not.
+        if (!c.spend(1)) break;
         const seq_index = be(u16, data, recs + 4 * r) orelse break;
         const lookup = be(u16, data, recs + 4 * r + 2) orelse break;
         if (seq_index >= n) continue;
@@ -402,6 +404,11 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
             n += added;
             end += shift;
         } else {
+            // ponytail: taken to be the input positions after this one,
+            // as HarfBuzz's apply_lookup does (its TODO, discussion
+            // 3538): a nested ligature with other lookup flags that eats a
+            // glyph the match skipped drops a later input position
+            // instead. Exact needs the lookup to say which it removed.
             const removed = before - after;
             const gone = @min(removed, n - seq_index - 1);
             for (seq_index + 1..n - gone) |k| at[k] = at[k + gone] - removed;

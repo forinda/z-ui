@@ -151,7 +151,10 @@ pub fn translated(c: Command, dx: f32, dy: f32) Command {
         .path => |*v| v.* = S.shape(v.*, dx, dy),
         .glyph => |*v| {
             v.x += dx;
-            v.y += dy;
+            // The renderer puts the baseline on @round(y), half away from
+            // zero: moved by whole pixels, it is snapped where it was
+            // first, so 19.5 moved up 20 is row 0, not -1.
+            v.y = if (@round(dy) == dy) @round(v.y) + dy else v.y + dy;
         },
         .push_clip => |*v| v.* = S.rect(v.*, dx, dy),
         .push_group => |*v| {
@@ -190,4 +193,16 @@ test "translated moves every kind of command, and their paths and clips, and not
     try testing.expectEqual(moved, g.rect);
     try testing.expectEqual(9, g.opacity);
     try testing.expectEqual(path.Transform{ .a = 2, .e = 0, .f = 9 }, g.clip.?.transform);
+}
+
+test "a glyph moved by whole pixels lands on the row it would have: half-pixel baselines" {
+    // The renderer puts a glyph's baseline on @round(y): half away from
+    // zero, so 19.5 - 20 (row -1) isn't 19.5's row 20 moved up 20.
+    for ([_]f32{ 19.5, 20.5, 19.4, 20.6, -0.5 }) |y| {
+        const g = translated(.{ .glyph = .{ .font = 0, .glyph = 1, .size = 12, .x = 3.25, .y = y, .color = .hex(0) } }, -20, -20).glyph;
+        try testing.expectEqual(@round(y) - 20, @round(g.y));
+        try testing.expectEqual(-16.75, g.x);
+    }
+    // Moved by a fraction: no snapping.
+    try testing.expectEqual(0, translated(.{ .glyph = .{ .font = 0, .glyph = 1, .size = 12, .x = 0, .y = 19.5, .color = .hex(0) } }, 0, -19.5).glyph.y);
 }

@@ -290,6 +290,7 @@ fn Screen(comptime App: type) type {
         frame: zui.Ui.Frame = undefined,
 
         /// In place: the Ui points at `faces`, which point at `sans`.
+        /// `width` × `height` logical, the bitmap that times `scale`.
         fn init(s: *S, gpa: std.mem.Allocator, io: std.Io, width: i32, height: i32, scale: f32, app: App) !void {
             s.* = .{ .ui = .init(gpa), .sans = try .parse(zui.fonts.sans), .faces = undefined, .app = app, .bitmap = undefined, .scale = scale };
             errdefer s.ui.deinit();
@@ -297,8 +298,9 @@ fn Screen(comptime App: type) type {
             s.ui.faces = &s.faces;
             // Renders split across threads, as `Ui.run` does with its Io.
             s.ui.render_threads.io = io;
-            const n: usize = @intCast(width * height);
-            s.bitmap = .{ .pixels = try gpa.alloc(u32, n), .width = width, .height = height, .stride = @intCast(width) };
+            const k: i32 = @intFromFloat(scale);
+            const n: usize = @intCast(width * k * height * k);
+            s.bitmap = .{ .pixels = try gpa.alloc(u32, n), .width = width * k, .height = height * k, .stride = @intCast(width * k) };
         }
 
         fn deinit(s: *S) void {
@@ -344,6 +346,8 @@ fn Drawing(comptime Doc: type) type {
     return struct {
         what: *const Doc,
         pub fn build(app: *@This(), f: *zui.Ui.Frame) !void {
+            // A background first: each render starts over, not on the last.
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .{ .r = 255, .g = 255, .b = 255 } } });
             try app.what.draw(.{ .x = 0, .y = 0, .w = f.width, .h = f.height }, f);
         }
     };
@@ -595,4 +599,28 @@ test "the PDF and SVG made for the benchmarks read back" {
     var svg_doc = try zui.media.svg.parse(testing.allocator, svg_text, .{});
     defer svg_doc.deinit();
     try testing.expect(svg_doc.items.len >= 8);
+}
+
+test "a HiDPI screen renders twice the pixels each way" {
+    var s: Screen(struct {}) = undefined;
+    try s.init(testing.allocator, testing.io, 32, 20, 2, .{});
+    defer s.deinit();
+    try testing.expectEqual(64, s.bitmap.width);
+    try testing.expectEqual(40, s.bitmap.height);
+}
+
+test "an SVG rendered again draws the same pixels" {
+    const svg_text = try makeSvg(testing.allocator, 8);
+    defer testing.allocator.free(svg_text);
+    var doc = try zui.media.svg.parse(testing.allocator, svg_text, .{});
+    defer doc.deinit();
+    var s: Screen(Drawing(zui.media.svg.Document)) = undefined;
+    try s.init(testing.allocator, testing.io, 64, 64, 1, .{ .what = &doc });
+    defer s.deinit();
+    try s.build();
+    try s.ui.render(&s.frame, &s.bitmap);
+    const first = try testing.allocator.dupe(u32, s.bitmap.pixels);
+    defer testing.allocator.free(first);
+    try s.ui.render(&s.frame, &s.bitmap);
+    try testing.expectEqualSlices(u32, first, s.bitmap.pixels);
 }

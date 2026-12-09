@@ -28,7 +28,8 @@
 //! (Arabic, Syriac, ...: `Options.joining`) apply theirs in stages, as
 //! HarfBuzz's Arabic shaper does: `ccmp` and `locl`; then each of
 //! `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2`, `init` alone, at the
-//! glyphs whose `Item.form` (text/joining.zig) it names; then `rlig`
+//! glyphs whose `Item.form` (text/joining.zig) it names (a ligature's
+//! every component of that form); then `rlig`
 //! (lam-alef); then `rclt` and `calt`; then `mset`, `liga`, `clig`.
 //! Within a stage lookups go in lookup order; a stage sees what the one
 //! before made.
@@ -127,6 +128,7 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
     var start: usize = 0;
     for (stages, ends[0..stages.len]) |stage, end| {
         defer start = end;
+        c.form = stage.form;
         for (wanted[start..end]) |index| {
             if (c.lookupKind(index) == 8) {
                 // Reverse chaining: right to left, one glyph each.
@@ -194,6 +196,9 @@ const Ctx = struct {
     max_len: usize,
     /// Work left: subtables, rules and glyphs tried.
     budget: u64,
+    /// The stage's joining form: a ligature's every component has it
+    /// (`.none`: any).
+    form: Form = .none,
 
     /// Takes `n` units of work; false when there is no more.
     pub fn spend(c: *Ctx, n: u64) bool {
@@ -312,7 +317,7 @@ const Ctx = struct {
                     ok = false;
                     break;
                 };
-                if (c.glyphs()[at[p]].glyph != want) {
+                if (c.glyphs()[at[p]].glyph != want or (c.form != .none and c.glyphs()[at[p]].form != c.form)) {
                     ok = false;
                     break;
                 }
@@ -552,6 +557,20 @@ test "joining: a decomposed glyph keeps its form; a ligature the first component
     try testing.expectEqualSlices(u16, &.{ 101, 102, 5 }, try runForms(gpa, &f, &.{ 1, 5 }, &.{ .init, .fina }, opts));
     try testing.expectEqualSlices(u16, &.{103}, try runForms(gpa, &f, &.{ 4, 5 }, &.{ .init, .fina }, opts));
     try testing.expectEqualSlices(u16, &.{3}, try runForms(gpa, &f, &.{ 4, 5 }, &.{ .fina, .init }, opts));
+}
+
+test "joining: a form's ligature takes only components of that form" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubTable(gpa, "arab", &.{
+        .{ .tag = "init", .lookups = &.{0} },
+    }, &.{
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 9, .components = &.{2} }}})} },
+    }), null);
+    const opts: Options = .{ .script = &.{"arab".*} };
+    try testing.expectEqualSlices(u16, &.{ 1, 2 }, try runForms(gpa, &f, &.{ 1, 2 }, &.{ .init, .fina }, opts));
+    try testing.expectEqualSlices(u16, &.{9}, try runForms(gpa, &f, &.{ 1, 2 }, &.{ .init, .init }, opts));
 }
 
 test "joining: running out of memory anywhere leaves no leak" {
@@ -1001,4 +1020,19 @@ test "work is bounded even when offsets are shared to make a table huge" {
     var items: std.ArrayList(Item) = .empty;
     for (0..200) |i| try items.append(gpa, .{ .glyph = 5, .byte = @intCast(i) });
     try testing.expect(try applyWork(gpa, &f, &items, .{}) <= 1_000_000);
+}
+
+test "every sequence lookup record is work, applied or not" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 3000 records at an input position past the match: each one read.
+    var recs: [3000]test_otl.Rec = undefined;
+    for (&recs) |*r| r.* = .{ .at = 9, .lookup = 0 };
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{&.{5}}, &recs)} },
+    }), null);
+    var items: std.ArrayList(Item) = .empty;
+    try items.append(gpa, .{ .glyph = 5, .byte = 0 });
+    try testing.expect(try applyWork(gpa, &f, &items, .{}) >= 3000);
 }

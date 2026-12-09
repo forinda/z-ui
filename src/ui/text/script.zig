@@ -172,7 +172,17 @@ fn bracket(cp: u21) ?struct { pair: u21, open: bool } {
         else => null,
     };
     const b = bidi.bracket(cp) orelse return null;
-    return .{ .pair = b.pair, .open = b.open };
+    return .{ .pair = canonical(b.pair), .open = b.open };
+}
+
+/// Brackets that are canonically equivalent pair with each other, as in
+/// bidi.zig (BD16): U+2329, U+232A as U+3008, U+3009.
+fn canonical(cp: u21) u21 {
+    return switch (cp) {
+        0x2329 => 0x3008,
+        0x232A => 0x3009,
+        else => cp,
+    };
 }
 
 /// Brackets open at once that a closing bracket can match.
@@ -218,7 +228,7 @@ pub const Iterator = struct {
                     } else if (s != .zyyy) allowed = bit(s);
                     if (s == .zyyy) if (bracket(d.cp)) |b| {
                         if (b.open) opens = b.pair else {
-                            match = it.opener(d.cp);
+                            match = it.opener(canonical(d.cp));
                             if (match) |m| if (it.stack[m].run != it.serial and it.stack[m].script != .zyyy) {
                                 allowed = bit(it.stack[m].script);
                             };
@@ -362,6 +372,13 @@ test "runs: paired brackets take their opening bracket's script" {
     try expectRuns("a [б (c)] ]", &.{ .{ 3, .latn }, .{ 7, .cyrl }, .{ 8, .latn }, .{ 9, .cyrl }, .{ 12, .latn } });
     // Brackets opened in a run still all Common take the script it ends with.
     try expectRuns("(мир) x", &.{ .{ 9, .cyrl }, .{ 10, .latn } });
+}
+
+test "runs: canonically equivalent angle brackets pair (U+2329/U+3009, U+3008/U+232A)" {
+    // 〈 U+2329 is Common, 〉 U+3009 (Han and kana's extensions) closes it.
+    try expectRuns("a\u{2329}\u{3072}\u{3009}", &.{ .{ 4, .latn }, .{ 7, .hira }, .{ 10, .latn } });
+    // 〈 U+3008 opens no Latin run; 〉 U+232A closes it in Hiragana.
+    try expectRuns("a\u{3008}\u{3072}\u{232A}", &.{ .{ 1, .latn }, .{ 10, .hira } });
 }
 
 test "runs: deep nesting and bad bytes never fail" {
