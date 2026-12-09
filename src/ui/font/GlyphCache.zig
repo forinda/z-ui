@@ -221,6 +221,10 @@ pub fn getPainted(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x:
 /// header before any are decoded: strikes are at most 255 px a side.
 pub const max_bitmap_pixels = 512 * 512;
 
+/// Most pixels a COLR glyph's layer masks may hold together: work and
+/// memory bounded however many layers cover the same box.
+pub const max_layer_pixels = 4 * raster.max_pixels;
+
 /// A color glyph drawn into an image: its COLR layers composited bottom
 /// first (each a mask from its outline, filled with its palette color or
 /// `fg`), or its CBDT image decoded and scaled into its box.
@@ -240,11 +244,16 @@ fn colorGlyph(c: *GlyphCache, f: *const Font, glyph: u16, size_px: f32, subpixel
         var x1: i32 = std.math.minInt(i32);
         var y1: i32 = std.math.minInt(i32);
         var y0: i32 = std.math.maxInt(i32);
+        // The layers' masks, kept until composited: at most
+        // `max_layer_pixels` together (and one layer past it).
+        var held: usize = 0;
         for (0..layers.len()) |i| {
             const layer = layers.at(i);
             try masks.ensureUnusedCapacity(gpa, 1);
             const m = try raster.glyph(gpa, &c.rasterizer.?, f, layer.glyph, size_px, subpixel_x, hinted) orelse continue;
             masks.appendAssumeCapacity(m);
+            held += m.width * m.height;
+            if (held > max_layer_pixels) return error.GlyphTooLarge;
             try colors.append(gpa, color.paletteColor(f.tables.cpal, layer.palette) orelse fg);
             x0 = @min(x0, m.left);
             x1 = @max(x1, m.left + @as(i32, @intCast(m.width)));
@@ -600,6 +609,29 @@ test "a bitmap glyph's PNG bigger than the cap isn't decoded: it draws nothing" 
     const id = try c.addFont(try Font.parse(try t.build(true)));
     try testing.expectEqual(null, try c.getPainted(id, 3, 8, 0, .{}, black));
     try testing.expect((try c.getPainted(id, 1, 8, 0, .{}, black)) != null);
+}
+
+test "a COLR glyph of many big layers is too much work: it draws nothing; the frame goes on" {
+    const gpa = testing.allocator;
+    const test_font = @import("test_font.zig");
+    // 256 layers of the square (0.1 em): at 5200 px each is 520 × 520
+    // px, their union far under a glyph's most, their sum far over.
+    var layers: [256]test_font.ColrLayer = @splat(.{ .glyph = 1, .palette = 0xffff });
+    const colr = try test_font.colrTable(gpa, &.{.{ .glyph = 5, .layers = &layers }});
+    defer gpa.free(colr);
+    var t: TestFont = .{ .extra = &.{.{ .tag = "COLR", .data = colr }} };
+    defer t.deinit();
+    var c = GlyphCache.init(gpa, 1 << 20);
+    defer c.deinit();
+    const id = try c.addFont(try Font.parse(try t.build(false)));
+    try testing.expectEqual(null, try c.getPainted(id, 5, 5200, 0, .{}, black));
+    // A few such layers are fine.
+    const few = try test_font.colrTable(gpa, &.{.{ .glyph = 5, .layers = layers[0..4] }});
+    defer gpa.free(few);
+    var t2: TestFont = .{ .extra = &.{.{ .tag = "COLR", .data = few }} };
+    defer t2.deinit();
+    const id2 = try c.addFont(try Font.parse(try t2.build(false)));
+    try testing.expect((try c.getPainted(id2, 5, 5200, 0, .{}, black)) != null);
 }
 
 test "color glyphs fail cleanly on every allocation" {
