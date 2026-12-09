@@ -1407,9 +1407,14 @@ test "Arabic shaping survives running out of memory anywhere" {
     }.go, .{&f});
 }
 
+/// Test-only: Noto Sans Arabic Regular (SIL OFL 1.1, the license beside
+/// it), committed so the Arabic tests always run. Never in an app: only
+/// tests refer to it, and build.zig doesn't ship `testdata`.
+const noto_sans_arabic = @embedFile("testdata/fonts/NotoSansArabic-Regular.ttf");
+
 /// Test helper: a Noto Arabic family's regular face from the system
-/// ("NotoSansArabic", "NotoNaskhArabic"), or null when it isn't
-/// installed (no Arabic font is bundled). Free with `testing.allocator`.
+/// ("NotoNaskhArabic"), or null when it isn't installed. Free with
+/// `testing.allocator`.
 fn systemArabic(comptime family: []const u8) ?[]u8 {
     for ([_][]const u8{
         "/usr/share/fonts/truetype/noto/" ++ family ++ "-Regular.ttf",
@@ -1422,9 +1427,7 @@ fn systemArabic(comptime family: []const u8) ?[]u8 {
 }
 
 test "Noto Sans Arabic: joined forms are the glyphs its presentation forms map to" {
-    const data = systemArabic("NotoSansArabic") orelse return error.SkipZigTest;
-    defer testing.allocator.free(data);
-    const f = try Font.parse(data);
+    const f = try Font.parse(noto_sans_arabic);
     const faces = [_]Face{.{ .font = &f, .id = 0 }};
     // Each case: the text, and the presentation form (Arabic
     // Presentation Forms-B, the forms as characters) of each glyph the
@@ -1454,6 +1457,55 @@ test "Noto Sans Arabic: joined forms are the glyphs its presentation forms map t
             std.debug.print("case {any}: got {any}\n", .{ c[0], got[0..run.glyphs.len] });
             return e;
         };
+    }
+}
+
+test "golden: Noto Sans Arabic joined, with marks, lam-alef and Latin, dark on light and light on dark" {
+    const Bitmap = @import("../render/Bitmap.zig");
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const software = @import("../render/software.zig");
+    const golden = @import("../render/golden.zig");
+
+    const w = 300;
+    const row = 48;
+    const arabic = try Font.parse(noto_sans_arabic);
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const faces = [_]Face{
+        .{ .font = &sans, .id = try cache.addFont(sans) },
+        .{ .font = &arabic, .id = try cache.addFont(arabic) },
+    };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    // A greeting; Persian "I want" with a ZWNJ keeping the mi- prefix
+    // apart; lam-alef alone; a vowelled bismillah (fatha, kasra, sukun,
+    // shadda on shadda's base, a dagger alef); Arabic in a Latin line,
+    // drawn left to right with the Arabic word right to left inside it.
+    const lines = [_][]const u8{
+        "\u{627}\u{644}\u{633}\u{644}\u{627}\u{645} \u{639}\u{644}\u{64A}\u{643}\u{645}",
+        "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}",
+        "\u{644}\u{627}",
+        "\u{628}\u{650}\u{633}\u{652}\u{645}\u{650} \u{627}\u{644}\u{644}\u{651}\u{64E}\u{647}\u{650} \u{627}\u{644}\u{631}\u{651}\u{64E}\u{62D}\u{652}\u{645}\u{64E}\u{670}\u{646}\u{650}",
+        "Hello 123 \u{639}\u{631}\u{628}\u{64A} world",
+    };
+    var px: [w * row * lines.len]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = row * lines.len, .stride = w };
+    inline for (.{ .{ 0x4c4f69, 0xe6e9ef }, .{ 0xcdd6f4, 0x181825 } }, .{ "text_arabic_light", "text_arabic_dark" }) |fg_bg, name| {
+        const bg = Color.hex(fg_bg[1]);
+        @memset(&px, @as(u32, 0xff) << 24 | @as(u32, bg.r) << 16 | @as(u32, bg.g) << 8 | bg.b);
+        var list: DrawList = .{};
+        defer list.deinit(testing.allocator);
+        for (lines, 0..) |line, k| {
+            const run = try shape(testing.allocator, &faces, line, 24, null);
+            defer testing.allocator.free(run.glyphs);
+            // Right to left lines from the right edge, as a paragraph.
+            const x: f32 = if (run.rtl) w - 8 - run.width else 8;
+            try draw(&list, testing.allocator, &run, x, @floatFromInt(k * row + 32), Color.hex(fg_bg[0]));
+        }
+        try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+        try golden.expectMatches(b, name);
     }
 }
 
