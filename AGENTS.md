@@ -58,7 +58,7 @@ Run `zig fmt --check src tools examples test build.zig` and `zig build test` bef
 | `src/ui/font/test_otl.zig` | test-only: GSUB/GPOS/GDEF tables in memory (`layoutTable`, `layoutScripts`, coverage, class definitions, contexts, extensions, `gdefFull` with mark attachment classes and mark sets), `fontWith` (a test font with them) |
 | `src/ui/font/cff.zig` | CFF and CFF2 outlines (`.otf`): INDEX/DICT parsing, CID fonts (FDSelect), a Type 2 charstring interpreter (subrs, hints skipped, flex, CFF2 `blend` at the default instance), `Quadratics` splits cubics into quadratics for the rasterizer; charsets and encodings (`glyphNamed`, `glyphName`, `glyphForCid`, `glyphForCode`), standard strings in `cff_strings.zig` |
 | `src/ui/font/rasterize.zig`, `GlyphCache.zig` | glyph outline → coverage mask; light vertical autohinting (`hint`: the outline scaled vertically so the x-height lands on a whole pixel, as FreeType's light hinter's first step; nothing moves sideways; `scaleY`, shared with damage bounds), `measureXHeight` (the top of 'x', for fonts without `sxHeight`, measured by `addFont`); synthetic bold (ink widened by an em/24, `boldStrength`) and italic (a 12° shear, `italic_slant`; `glyphStyled`), as FreeType's; cache keyed by (font, glyph, size in 1/64 px, quarter-pixel x, hinted, synthetic style: `getStyled`; and for COLR glyphs the text color: `getPainted`), drawn at the key's size; color glyphs as images (`GlyphBitmap.color`, premultiplied, never made bold or slanted): COLR layers rasterized and composited bottom first in their palette colors, a CBDT PNG decoded (`media.png`, at most `max_bitmap_pixels` from its header) and scaled into its box by the software renderer's image scaling, hinted up to `hint_max_px` (20 px; 0 is off), cleared when over budget (`clears` counts them); `contrast`: the `TextContrast` tables glyphs are drawn through |
-| `src/ui/font/discovery.zig` | system font scan (XDG dirs, partial reads; unreadable subdirectories skipped), catalog, `scanCached` (the catalog kept as `fonts.cache` in the app's cache dir (`paths.Dirs.cache`): every scanned directory's and font file's mtime (and size) in it, a font name that isn't a regular file (a dangling link) as missing, checked with a stat each; missing, damaged (CRC-32, every length checked), stale or for other dirs: a scan, written back atomically, unless a directory or font couldn't be read (that catalog isn't kept); `Catalog.cached`), font setting → fallback list (`resolve`; `emoji` names the catalog's color font, one whose family says emoji first: `Entry.color`, CBDT or COLR, kept in the cache (version 2)), `load` (color-only fonts too) (files mapped, not read: tables paged in when first used; only regular files); files opened without blocking (Linux) and their type checked on the handle, so a FIFO never waits |
+| `src/ui/font/discovery.zig` | system font scan (XDG dirs, partial reads; unreadable subdirectories skipped), catalog, `scanCached` (the catalog kept as `fonts.cache` in the app's cache dir (`paths.Dirs.cache`): every scanned directory's and font file's mtime (and size) in it, a font name that isn't a regular file (a dangling link) as missing, checked with a stat each; a path whose mtime is within 2 s of the scan (`racy_ns`: FAT's granularity, NTFS's clock tick) is written as too new to trust, so the next run scans again (Git's "racily clean"); missing, damaged (CRC-32, every length checked), stale or for other dirs: a scan, written back atomically, unless a directory or font couldn't be read (that catalog isn't kept); `Catalog.cached`), font setting → fallback list (`resolve`; `emoji` names the catalog's color font, one whose family says emoji first: `Entry.color`, CBDT or COLR, kept in the cache (version 4)), `load` (color-only fonts too) (files mapped, not read: tables paged in when first used; only regular files); files opened without blocking (Linux) and their type checked on the handle, so a FIFO never waits |
 | `src/ui/font/bundled.zig`, `bundled/` | embedded JetBrains Mono (Regular, Bold, Italic: `mono`, `mono_bold`, `mono_italic`) + Inter Regular (OFL 1.1, a license per family beside them); only what an app references ends up in it |
 | `src/ui/font/test_font.zig` | test-only: builds TrueType fonts and `.ttc` collections in memory, an OS/2 table when asked (`os2Table`), any extra tables (`extra`), none of outlines (`no_outlines`); color tables (`colrTable`, `cpalTable`, `bitmapTables`: CBLC index formats 1–5, CBDT image formats 17–19) and a whole color font (`colorFont`: a COLR glyph and a CBDT one) |
 | `src/ui/text/text.zig` | `zui.text`: measure.zig's `Face`, `width`, `lineMetrics`, `draw` at the top, the text files below as `run`, `hit`, `wrap`, `utf8`, `grapheme`, `bidi`, `linebreak`, `category`, `script`, `joining`, `fuzzy` |
@@ -196,7 +196,21 @@ widgets. Each lives under `src/ui/<layer>/`.
 Epics (label `epic`) hold stories (label `story`) as sub-issues; every story belongs to one milestone (zui v0.1.0: usable on Linux, then zui v1.0: ships on Linux, Windows and
 macOS; M1–M5 are the history). Editor issues go to forinda/swala. One branch and one PR per story: `<issue>-short-name`, PR body says `Closes #<issue>`.
 
+## Agents
+
+Claude Code setup in `.claude/`:
+
+- **Agents** (`agents/`): `planner` (read-only; returns a story's plan, decisions for the maintainer first) and
+  read-only reviewers: `ui-reviewer`, `a11y-reviewer`, `protocol-reviewer` (Wayland, D-Bus, portals, AT-SPI),
+  `text-reviewer` (fonts, text, media).
+- **Skill** `skills/story/SKILL.md`: a story from issue to PR, and which reviewers run for which paths.
+- **Hooks** (`settings.json`, scripts in `hooks/`): `zig fmt --check` on each edited `.zig` file; a refusal of
+  `git commit` and `gh` text naming projects outside this work; for the planner and reviewers (in their frontmatter),
+  `read-only-bash.sh`: Bash commands that only read. `.claude/settings.local.json` is yours, gitignored.
+
+The UI reviewers read the [Desktop UI review checklist](https://forinda.github.io/z-ui-website/design/ui-checklist).
+
 ## Commits and PRs
 
-Conventional commits with a scope (`feat(wayland):`, `fix(font):`, `docs:`, `test:`…). AI attribution lines
-(`Co-Authored-By`, "Generated with") are fine.
+Conventional commits with a scope (`feat(wayland):`, `fix(font):`, `docs:`, `test:`…). No AI attribution lines
+(`Co-Authored-By`, "Generated with") in commits or PRs.

@@ -127,11 +127,19 @@ pub const cache_name = "fonts.cache";
 /// read or written is only logged (`debug`). `cache_dir` null: `scan`.
 /// The catalog says which it was (`cached`).
 ///
+/// A stamp is only as fine as its filesystem's timestamps (FAT's 2 s,
+/// ext3's 1 s, NTFS's clock tick): a font changed just after it was
+/// stamped can keep its mtime. So a path whose mtime is within
+/// `racy_ns` of the scan (or after it) isn't trusted: it is written as
+/// `Stamp.racy`, and the next run scans again, as Git treats a "racily
+/// clean" index entry. Fonts that old are the usual case, so a cache
+/// written after a change is trusted on the run after next.
+///
 /// The cache is untrusted: it is checked whole (CRC-32, every length and
 /// index) before any of it is used.
-// ponytail: stale if a font changes within the filesystem's mtime
-// granularity of the scan (nanoseconds on ext4, btrfs, xfs), as
-// fontconfig's cache; add a content hash per file if that ever shows.
+// ponytail: an mtime set back by hand (touch -d) on a same-size change,
+// or a network mount whose clock is off ours by over `racy_ns`, is
+// missed; add a content hash per file if that ever shows.
 pub fn scanCached(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8, cache_dir: ?[]const u8) error{OutOfMemory}!Catalog {
     const dir = cache_dir orelse return scan(gpa, io, dirs);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -142,7 +150,9 @@ pub fn scanCached(gpa: std.mem.Allocator, io: std.Io, dirs: []const []const u8, 
         log.debug("{s}: {d} faces, checked in {d} us", .{ path, cat.entries.items.len, @divTrunc(us, std.time.ns_per_us) });
         return cat;
     }
-    var stamps: Stamps = .{};
+    // Before any stat: a change after a path's stat is after this.
+    const now: i64 = @truncate(std.Io.Clock.real.now(io).nanoseconds);
+    var stamps: Stamps = .{ .racy_from = now -| racy_ns };
     defer stamps.deinit(gpa);
     var cat = try scanStamped(gpa, io, dirs, &stamps);
     errdefer cat.deinit();
@@ -167,6 +177,14 @@ const Stamps = struct {
     /// Something couldn't be read (a directory not opened, a font not
     /// opened): the catalog may lack what a later scan finds.
     partial: bool = false,
+    /// Mtimes from this on (nanoseconds) are too close to the scan to
+    /// trust: written as `Stamp.racy`.
+    racy_from: i64 = std.math.maxInt(i64),
+
+    /// The mtime to write for `s`: `Stamp.racy` if it can't be trusted.
+    fn written(stamps: *const Stamps, s: Stamp) i64 {
+        return if (s.mtime != Stamp.missing and s.mtime >= stamps.racy_from) Stamp.racy else s.mtime;
+    }
 
     fn deinit(s: *Stamps, gpa: std.mem.Allocator) void {
         s.dirs.deinit(gpa);
@@ -182,6 +200,8 @@ const Stamp = struct {
     size: u64 = 0,
 
     const missing = std.math.minInt(i64);
+    /// Stamped too close to the scan to trust: never as stamped.
+    const racy = std.math.minInt(i64) + 1;
 
     fn of(st: std.Io.File.Stat) Stamp {
         return .{ .path = "", .mtime = @truncate(st.mtime.nanoseconds), .size = st.size };
@@ -291,17 +311,23 @@ fn fresh(io: std.Io, stamps: *const Stamps) bool {
     return true;
 }
 
-/// The cache file, version 2, little-endian:
+/// How close to a scan (or after it) an mtime is too close to trust:
+/// FAT's 2 s granularity, the coarsest of the filesystems fonts live on.
+const racy_ns = 2 * std.time.ns_per_s;
+
+/// The cache file, version 4 (3 added racy stamps, 2 the color flag; an
+/// older file is a rescan), little-endian:
 ///
-///     "zuifont2"  magic and version
+///     "zuifont4"  magic and version
 ///     u32         CRC-32 of everything after it
 ///     u32 roots, u32 dirs; dirs × (str path, i64 mtime): roots first
+///                 (an mtime `Stamp.racy` is never fresh)
 ///     u32 files; files × (str path, i64 mtime, u64 size)
 ///     u32 faces; faces × (u32 file, str family, str style, u32 face,
 ///                         u8 flags: 1 fixed pitch, 2 outlines, 4 color)
 ///
 /// where `str` is a u16 length and that many bytes.
-const cache_magic = "zuifont2";
+const cache_magic = "zuifont4";
 
 /// Biggest cache file read: far past a system with every font there is
 /// (~100 bytes a face).
@@ -450,12 +476,12 @@ fn encodeCache(w: *std.Io.Writer, roots: usize, cat: *const Catalog, stamps: *co
     try w.writeInt(u32, @intCast(stamps.dirs.items.len), .little);
     for (stamps.dirs.items) |s| {
         try writeStr(w, s.path);
-        try w.writeInt(i64, s.mtime, .little);
+        try w.writeInt(i64, stamps.written(s), .little);
     }
     try w.writeInt(u32, @intCast(stamps.files.items.len), .little);
     for (stamps.files.items) |s| {
         try writeStr(w, s.path);
-        try w.writeInt(i64, s.mtime, .little);
+        try w.writeInt(i64, stamps.written(s), .little);
         try w.writeInt(u64, s.size, .little);
     }
     try w.writeInt(u32, @intCast(cat.entries.items.len), .little);
@@ -838,7 +864,8 @@ test "Linux font directories follow XDG with defaults" {
 }
 
 /// A temp dir with fonts: a/Test.ttf (Test Sans), a/b/Pair.TTC (Mono
-/// Pair ×2 faces, monospaced), a/notes.txt and a/broken.ttf.
+/// Pair ×2 faces, monospaced), a/notes.txt and a/broken.ttf, all
+/// `longAgo(0)`: old enough for a cache to trust.
 fn fixture(tmp: *testing.TmpDir) !void {
     var t1: test_font.TestFont = .{};
     defer t1.deinit();
@@ -854,10 +881,56 @@ fn fixture(tmp: *testing.TmpDir) !void {
     try tmp.dir.writeFile(io, .{ .sub_path = "a/b/Pair.TTC", .data = ttc });
     try tmp.dir.writeFile(io, .{ .sub_path = "a/notes.txt", .data = "not a font" });
     try tmp.dir.writeFile(io, .{ .sub_path = "a/broken.ttf", .data = "\x00\x01\x00\x00garbage" });
+    try age(tmp, "a", longAgo(0));
 }
 
 fn tmpPath(tmp: *testing.TmpDir, sub: []const u8, buf: []u8) ![]const u8 {
     return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, sub });
+}
+
+/// A time long past, in whole seconds (every filesystem keeps it as is),
+/// plus `s` seconds: fonts that old are trusted by a cache written now.
+fn longAgo(s: i64) std.Io.Timestamp {
+    return .fromNanoseconds(@as(i96, 1_600_000_000 + s) * std.time.ns_per_s);
+}
+
+/// Sets the modification time of `sub`, a file or a directory, in `dir`.
+fn setMtime(dir: std.Io.Dir, sub: []const u8, t: std.Io.Timestamp) !void {
+    const io = testing.io;
+    if (builtin.os.tag != .windows) return dir.setTimestamps(io, sub, .{ .modify_timestamp = .{ .new = t } });
+    // std can't on Windows (Zig 0.17: `Dir.setTimestamps` is a TODO, and
+    // a directory it opens lacks FILE_WRITE_ATTRIBUTES): opened here.
+    const w = std.os.windows;
+    var path = try std.Io.Threaded.sliceToPrefixedFileW(dir.handle, sub, .{});
+    var handle: w.HANDLE = undefined;
+    var iosb: w.IO_STATUS_BLOCK = undefined;
+    const status = w.ntdll.NtOpenFile(
+        &handle,
+        .{ .SPECIFIC = .{ .FILE = .{ .WRITE_ATTRIBUTES = true } }, .STANDARD = .{ .SYNCHRONIZE = true } },
+        &.{ .RootDirectory = dir.handle, .ObjectName = @constCast(&w.UNICODE_STRING.init(path.span())) },
+        &iosb,
+        .{ .READ = true, .WRITE = true, .DELETE = true },
+        .{ .IO = .SYNCHRONOUS_NONALERT, .OPEN_FOR_BACKUP_INTENT = true },
+    );
+    if (status != .SUCCESS) return error.Unexpected;
+    defer w.CloseHandle(handle);
+    const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = false } };
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = t } });
+}
+
+/// Sets the modification time of `root` in `tmp` and of every file and
+/// directory under it (links and FIFOs left alone) to `t`.
+fn age(tmp: *testing.TmpDir, root: []const u8, t: std.Io.Timestamp) !void {
+    const io = testing.io;
+    var dir = try tmp.dir.openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(testing.allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| switch (entry.kind) {
+        .file, .directory => try setMtime(dir, entry.path, t),
+        else => {},
+    };
+    try setMtime(tmp.dir, root, t);
 }
 
 test "scan lists every face, recursively, and skips junk" {
@@ -1128,21 +1201,62 @@ test "a font added, removed or changed, or a missing directory made, is a rescan
     var t: test_font.TestFont = .{ .family = "Added Sans" };
     defer t.deinit();
     const added = try t.build(false);
+    // Each change is given an old time of its own, a second on, so it is
+    // seen by its stamps (not as too new to trust), and then trusted.
     // Added in a subdirectory: only its own mtime changes.
     try tmp.dir.writeFile(io, .{ .sub_path = "a/b/Added.ttf", .data = added });
+    try setMtime(tmp.dir, "a/b/Added.ttf", longAgo(1));
+    try setMtime(tmp.dir, "a/b", longAgo(1));
     try expectCachedScan(dirs, cache_dir, false);
     try expectCachedScan(dirs, cache_dir, true);
     // Removed.
     try tmp.dir.deleteFile(io, "a/Test.ttf");
+    try setMtime(tmp.dir, "a", longAgo(2));
     try expectCachedScan(dirs, cache_dir, false);
     try expectCachedScan(dirs, cache_dir, true);
     // Changed in place: the directory's mtime stays, the file's doesn't.
     try tmp.dir.writeFile(io, .{ .sub_path = "a/b/Pair.TTC", .data = added });
+    try setMtime(tmp.dir, "a/b/Pair.TTC", longAgo(3));
     try expectCachedScan(dirs, cache_dir, false);
     try expectCachedScan(dirs, cache_dir, true);
     // A directory that was missing now made, with a font in it.
     try tmp.dir.createDirPath(io, "later");
     try tmp.dir.writeFile(io, .{ .sub_path = "later/Late.ttf", .data = added });
+    try age(&tmp, "later", longAgo(4));
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+}
+
+test "a font changed within a timestamp's granularity of the scan is a rescan, an old one trusted" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try fixture(&tmp);
+    const io = testing.io;
+    var buf: [256]u8 = undefined;
+    var cbuf: [256]u8 = undefined;
+    const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
+    const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
+    // Fonts long older than the cache: trusted.
+    try expectCachedScan(dirs, cache_dir, false);
+    try expectCachedScan(dirs, cache_dir, true);
+    // A font stamped as the scan runs, then changed within its
+    // timestamp's granularity (FAT's 2 s, NTFS's clock tick): the same
+    // mtime and size, other contents. Its stamp can't tell.
+    var t1: test_font.TestFont = .{};
+    defer t1.deinit();
+    var t2: test_font.TestFont = .{ .family = "Best Sans" };
+    defer t2.deinit();
+    const before = try t1.build(false);
+    const after = try t2.build(false);
+    try testing.expectEqual(before.len, after.len);
+    const now = std.Io.Clock.real.now(io);
+    try setMtime(tmp.dir, "a/Test.ttf", now);
+    try expectCachedScan(dirs, cache_dir, false);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/Test.ttf", .data = after });
+    try setMtime(tmp.dir, "a/Test.ttf", now);
+    try expectCachedScan(dirs, cache_dir, false);
+    // Old again: trusted again.
+    try age(&tmp, "a", longAgo(1));
     try expectCachedScan(dirs, cache_dir, false);
     try expectCachedScan(dirs, cache_dir, true);
 }
@@ -1313,12 +1427,14 @@ test "a font link whose target appears later is a rescan" {
     const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
     // The link's target is outside the scanned directories.
     tmp.dir.symLink(io, "../elsewhere/Later.ttf", "a/Later.ttf", .{}) catch return error.SkipZigTest;
+    try setMtime(tmp.dir, "a", longAgo(1));
     try expectCachedScan(dirs, cache_dir, false);
     try expectCachedScan(dirs, cache_dir, true);
     var t: test_font.TestFont = .{ .family = "Later Sans" };
     defer t.deinit();
     try tmp.dir.createDirPath(io, "elsewhere");
     try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/Later.ttf", .data = try t.build(false) });
+    try age(&tmp, "elsewhere", longAgo(2));
     try expectCachedScan(dirs, cache_dir, false);
     try expectCachedScan(dirs, cache_dir, true);
 }
@@ -1334,6 +1450,7 @@ test "scan skips a FIFO named like a font without waiting, and caches" {
     const fifo = try std.fmt.bufPrintSentinel(&fbuf, ".zig-cache/tmp/{s}/a/Pipe.ttf", .{tmp.sub_path}, 0);
     const linux = std.os.linux;
     try testing.expectEqual(.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o600, 0)));
+    try setMtime(tmp.dir, "a", longAgo(1));
     const dirs: []const []const u8 = &.{try tmpPath(&tmp, "a", &buf)};
     const cache_dir = try tmpPath(&tmp, "cache", &cbuf);
     try expectCachedScan(dirs, cache_dir, false);
