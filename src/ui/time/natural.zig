@@ -611,10 +611,19 @@ const Parser = struct {
         if (a.text.len > 2) return error.Unreadable;
         const y: ?i32 = if (c) |x| try p.yearOf(x) else null;
         if (p.ctx.numeric == .ymd) return .{ .date = (try p.pick(a.value, b.value, null)) orelse return error.Unreadable, .written = all };
-        const dmy = if (p.ctx.numeric != .mdy) try p.pick(b.value, a.value, y) else null;
-        const mdy = if (p.ctx.numeric != .dmy) try p.pick(a.value, b.value, y) else null;
+        // Each reading on its own: one past the range doesn't hide the
+        // other.
+        var past_range = false;
+        const dmy = if (p.ctx.numeric != .mdy) p.pick(b.value, a.value, y) catch |e| blk: {
+            past_range = true;
+            break :blk if (e == error.OutOfRange) null else return e;
+        } else null;
+        const mdy = if (p.ctx.numeric != .dmy) p.pick(a.value, b.value, y) catch |e| blk: {
+            past_range = true;
+            break :blk if (e == error.OutOfRange) null else return e;
+        } else null;
         if (dmy) |x| return .{ .date = x, .written = all, .other = if (mdy != null and a.value != b.value) mdy else null };
-        return .{ .date = mdy orelse return error.Unreadable, .written = all };
+        return .{ .date = mdy orelse return if (past_range) error.OutOfRange else error.Unreadable, .written = all };
     }
 
     /// A numeric date's year: two digits windowed, or four or more.
@@ -648,9 +657,15 @@ const Parser = struct {
 
     /// The day `pk` names nearest the reference the way `prefer` says:
     /// on or after it, on or before it, or the nearer. Years are looked
-    /// for 8 either way (29 February), months 13.
+    /// for 8 either way (29 February), months 13; a fifth weekday a
+    /// whole 400-year cycle (the 5th Tuesday of February can be 28 years
+    /// apart, and more across a century).
     fn resolve(p: *const Parser, pk: Pick) Error!PlainDate {
-        const span: i32 = if (pk == .dom) 13 else 8;
+        const span: i32 = switch (pk) {
+            .dom => 13,
+            .nth => |x| if (x.n == 5 or x.n == -5) 400 else 8,
+            .md => 8,
+        };
         var next: ?PlainDate = null;
         var prev: ?PlainDate = null;
         // The range ran out before (or after) the reference.
@@ -1138,4 +1153,17 @@ test "review of #588: stray words: \"on\" only before a date, a comma only betwe
     c.now = .{ .hour = 31, .minute = 63 };
     const r = try parse("now", c);
     try testing.expect(r.time == null or r.time.?.hour <= 23);
+}
+
+test "review of #589: a fifth weekday of February is looked for over a whole 400-year cycle" {
+    // The next 5th Tuesday of February after 2028-03-01 is 29 February 2056.
+    try expectDate(dt(2056, 2, 29), "5th tuesday feb", .{ .today = dt(2028, 3, 1), .prefer = .future });
+    try expectDate(dt(2028, 2, 29), "5th tuesday feb", .{ .today = dt(2028, 3, 1), .prefer = .past });
+}
+
+test "review of #589: each numeric reading is tried before a range error" {
+    // 9 October 275760 is past the range, 10 September isn't.
+    try expectDate(dt(275760, 9, 10), "9/10/275760", ref);
+    try expectDate(dt(275760, 9, 10), "10/9/275760", ref);
+    try testing.expectError(error.OutOfRange, parse("10/10/275760", ref));
 }
