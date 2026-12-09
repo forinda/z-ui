@@ -280,6 +280,7 @@ test {
     _ = @import("platform/wayland/trace.zig");
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
+    _ = @import("platform/wall_timer.zig");
     _ = @import("platform/cursor.zig");
     _ = @import("platform/frame.zig");
     _ = @import("core/WindowState.zig");
@@ -345,6 +346,7 @@ test {
         _ = @import("platform/dbus/address.zig");
         _ = @import("platform/dbus/Connection.zig");
         _ = @import("platform/dbus/auth.zig");
+        _ = @import("platform/dbus/Timedate.zig");
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
         _ = @import("platform/portal/TrayItem.zig");
