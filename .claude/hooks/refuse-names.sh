@@ -7,9 +7,11 @@ set -f # words of the command are not globs
 input=$(cat)
 gate='(^|[^[:alnum:]_.-])(git[[:space:]].*commit|gh)([[:space:]]|$)'
 if ! command -v jq >/dev/null 2>&1; then
-	# Without a JSON parser the command can't be told from the call's other fields: only what could be a
-	# commit or gh command is held, with the reason.
-	printf '%s' "$input" | grep -Eq "$gate" || exit 0
+	# Without a JSON parser: the command string alone, by its key, so the call's other fields (a description)
+	# don't count. A commit or gh command is then held, with the reason.
+	# Inside JSON strings quotes are escaped, so `"command":` matches only the real key.
+	cmd=$(printf '%s' "$input" | sed -nE 's/.*"command"[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)".*/\1/p' | head -n 1)
+	printf '%s' "$cmd" | grep -Eq "$gate" || exit 0
 	echo 'refuse-names: jq is needed to check git commit and gh commands; install jq.' >&2
 	exit 2
 fi
