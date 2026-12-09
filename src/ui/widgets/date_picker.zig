@@ -371,7 +371,8 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, opts: Options, in
     const had_focus = !opts.disabled and in.focused == current(st, gid);
     if (!st.seen or grab or !eql(st.last, value.*)) {
         if (value.*) |v| {
-            st.focus = v;
+            // A value that is no day: its nearest, as `words` tells it.
+            st.focus = v.clamped();
         } else if (opts.today) |t| {
             st.focus = t;
         } else st.focus = .{ .year = st.focus.year, .month = 1, .day = 1 };
@@ -1847,6 +1848,19 @@ test "#579: dates outside years 1 to 9999 or not days at all, as value, min, max
             if (slot == 0 and d.year == 10000) try testing.expectEqualStrings("Friday 31 December 9999", focusedLabel(&got[0]));
         }
     }
+}
+
+test "review of #589: a value that is no day (31 February) is told and focused as the same day, its month's last" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due" };
+    var v: ?PlainDate = ymd(2026, 2, 31);
+    const got = try field(&t, &v, opts);
+    try testing.expectEqualStrings("Saturday 28 February 2026", nodeNamed(&got[0], button_name).?.description);
+    try openField(&t, &v, opts);
+    const open = try field(&t, &v, opts);
+    try testing.expectEqualStrings("Saturday 28 February 2026", focusedLabel(&open[0]));
 }
 
 test "#431 fix 11: hours show two digits (09:30)" {
