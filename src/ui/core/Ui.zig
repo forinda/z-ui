@@ -155,7 +155,8 @@ tray_icon: tray_.IconCache = .{},
 rasterizer: ?Rasterizer = null,
 /// How renders split across threads (`software.Threads`): one band of
 /// rows per core by default, drawn at once with threads from `run`'s
-/// Io, the same pixels sooner. Tests draw on one thread unless they set
+/// Io (each run its own; an `io` the app sets is kept), the same pixels
+/// sooner. Tests draw on one thread unless they set
 /// `count`; so does a single-threaded build.
 render_threads: software.Threads = .{ .count = if (builtin.is_test) 1 else null },
 /// Events for the next frame (`addEvent`): bounded, motion merged.
@@ -1874,8 +1875,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     var a11y_busy = false;
     // Timers the app started before now count from here.
     ui.sources.start(clockMs(io, window));
-    // Renders split across `io`'s threads, unless the app set its own.
-    if (ui.render_threads.io == null) ui.render_threads.io = io;
+    // Renders split across `io`'s threads, unless the app set its own;
+    // this run's alone: a later run may come with another (this one gone).
+    const run_io = ui.render_threads.io == null;
+    if (run_io) ui.render_threads.io = io;
+    defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
+        ui.render_threads.io = null;
+    };
     // Other windows left open by an earlier run were of this type.
     for (ui.windows.open.items) |x| std.debug.assert(x.kind == kindOf(W));
     ui.windows.close_main = false;
@@ -3117,6 +3123,41 @@ test "a frame that took input is built again before it is shown: what the input 
     try testing.expectEqual(0xffffffff, w.bitmap().pixels[0]);
 }
 
+test "review of #548: each run renders through its own Io, unless the app set one" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        ui: *Ui,
+        seen: ?*anyopaque = null,
+        fn build(app: *@This(), _: *Frame) !void {
+            app.seen = app.ui.render_threads.io.?.userdata;
+        }
+    };
+    var app: App = .{ .ui = &ui };
+    {
+        // An earlier run's Io, gone before the next run.
+        var first: std.Io.Threaded = .init_single_threaded;
+        defer first.deinit();
+        w.advance(100);
+        try ui.run(first.io(), &w, &app, App.build);
+        try testing.expectEqual(first.io().userdata, app.seen);
+    }
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(std.testing.io.userdata, app.seen);
+    // One the app set stays.
+    var own: std.Io.Threaded = .init_single_threaded;
+    defer own.deinit();
+    ui.render_threads.io = own.io();
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(own.io().userdata, app.seen);
+    try testing.expectEqual(own.io().userdata, ui.render_threads.io.?.userdata);
+}
+
 test "run drives a headless window: injected clicks change what's drawn, then it closes" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -3152,8 +3193,6 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     try testing.expectEqual(2, app.clicks);
     try testing.expectEqual(3, app.frames); // the events' frame, again without them (what they changed), then the closing one
     try testing.expectEqual(1, w.presented); // the closing frame isn't shown
-    // Threads for renders come from `run`'s Io, if asked for.
-    try testing.expect(ui.render_threads.io != null);
     // Its timing is kept: one frame shown, its parts measured.
     try testing.expectEqual(1, ui.frames_shown);
     const t = ui.last_frame;
