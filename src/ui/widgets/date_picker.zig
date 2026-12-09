@@ -25,14 +25,24 @@
 //! same month; Escape goes back unchanged): a far year is
 //! a few presses away.
 //!
-//! A date field holds the date as ISO 8601 text (`YYYY-MM-DD`), taken
-//! on Enter or when the field is left (`parseDate`): a date in range,
-//! or empty for none; other text stays, marked invalid (a 2 px edge and
-//! the alert icon), and changes nothing. Alt+Down or the button at its end opens the
-//! calendar in a popup dialog on the field's date: Tab stays inside it,
-//! a pick closes it, Escape or a press outside closes it with nothing
-//! changed, and the focus goes back to the button unless the press put
-//! it on another control.
+//! A date field reads what is typed in words or numbers
+//! (`zui.time.natural`: "tomorrow", "next fri", "12 dec", "13/02/2027",
+//! `2026-12-09`) against today, and tells what it reads as it is typed,
+//! in words ("Friday 18 December 2026"): in its node's description and,
+//! built in a `beginField` given as `Options.field`, on the field's
+//! message line (Drupal's Freeform Date, GOV.UK: a wrong reading is a
+//! visible typo, not a stored error). The value is taken on Enter or
+//! when the field is left: a date in range, or empty for none; text it
+//! can't read, or a date out of range, stays, marked invalid (a 2 px
+//! edge and the alert icon, the field's error saying why: "On or after
+//! 3 December 2026"), and changes nothing. A numeric date that reads
+//! two ways (1/2/2027) is read day first, and the other reading is
+//! offered as a link ("Did you mean 2 Jan 2027?") until the value
+//! changes. The text taken shows as `YYYY-MM-DD`. Alt+Down or the
+//! button at its end opens the calendar in a popup dialog on the
+//! field's date: Tab stays inside it, a pick closes it, Escape or a
+//! press outside closes it with nothing changed, and the focus goes
+//! back to the button unless the press put it on another control.
 //!
 //! Values are `zui.time`'s `PlainDate` and `PlainTime` (no time zones);
 //! the picker keeps to years 1 to 9999, so a year fits its four digits.
@@ -45,7 +55,9 @@
 // ponytail: English month and day names, Monday first and ISO text only
 // (locales are E31, #439); arrows not swapped for right to left (#440);
 // no seconds shown; 12 or 24 hours the app's choice (the desktop's clock
-// format is #577); a lenient date parser of its own until #588; no range selection, week numbers or per-day callback;
+// format is #577); no range selection, week numbers or per-day callback;
+// the other reading's link shares the field's one message line: a
+// narrow field cuts it (a second line would move what is below);
 // hours and minutes clamp, not wrap.
 
 const std = @import("std");
@@ -57,6 +69,8 @@ const common = @import("common.zig");
 const label = @import("label.zig");
 const button = @import("button.zig");
 const tooltip = @import("tooltip.zig");
+const field_mod = @import("field.zig");
+const rich_label = @import("rich_label.zig");
 const text_input = @import("text_input.zig");
 const number = @import("number.zig");
 const popup = @import("popup.zig");
@@ -67,6 +81,7 @@ const measure = @import("../text/measure.zig");
 const civil = @import("../time/calendar.zig");
 const civil_month = @import("../time/month.zig");
 const time = @import("../time/time.zig");
+const natural = @import("../time/natural.zig");
 const PlainDate = civil.PlainDate;
 const PlainTime = civil.PlainTime;
 const Weekday = civil.Weekday;
@@ -116,7 +131,24 @@ pub const Options = struct {
     first_weekday: Weekday = .monday,
     /// Shown, but takes no pointer, keys or focus.
     disabled: bool = false,
+    /// How a date field reads what is typed without a year, a week or
+    /// a day (`zui.time.natural`): the next one (a due date), the last
+    /// one (a birth date: two-digit years in the last 100), or the
+    /// nearer.
+    prefer: natural.Prefer = .future,
+    /// The order a date field reads numeric dates in; null: day first,
+    /// and a date that reads both ways (1/2/2027) offers the other.
+    numeric: ?natural.NumericOrder = null,
+    /// The `beginField` a date field is built in: its message line
+    /// shows what the text reads as, in words, or why it was refused
+    /// (as the field's error), and a link to a numeric date's other
+    /// reading ("Did you mean 2 Jan 2027?"). Give the field
+    /// `date_field_hint` as its hint, so the line has its room.
+    field: ?*field_mod.Field = null,
 };
+
+/// A date field's hint (GOV.UK's): what it reads, by example.
+pub const date_field_hint = "For example, 27 March 2027, tomorrow or next Friday";
 
 /// What happened to a calendar or date field this frame.
 pub const Result = struct {
@@ -156,6 +188,10 @@ const FieldState = struct {
     last: ?PlainDate = null,
     seen: bool = false,
     open: bool = false,
+    /// The other reading of the text last taken (`taken`), offered
+    /// while the value is still that.
+    other: ?PlainDate = null,
+    taken: ?PlainDate = null,
     /// A pick closed the popup after its trap was in this frame's
     /// regions: the next frame's routing drops the focus the trap held,
     /// so the button takes it again then.
@@ -247,10 +283,11 @@ fn eql(a: ?PlainDate, b: ?PlainDate) bool {
     return std.meta.eql(a, b);
 }
 
-/// Why `d` is out of `opts`' range, or `.none` when it isn't.
+/// Why `d` is out of `opts`' range (within the picker's years), or
+/// `.none` when it isn't.
 fn refusalOf(d: PlainDate, opts: Options) Refusal {
-    if (opts.min) |m| if (d.epochDays() < m.epochDays()) return .before;
-    if (opts.max) |m| if (d.epochDays() > m.epochDays()) return .after;
+    if (d.epochDays() < lowest(opts).epochDays()) return .before;
+    if (d.epochDays() > highest(opts).epochDays()) return .after;
     return .none;
 }
 
@@ -772,7 +809,8 @@ fn setText(st: *FieldState, v: ?PlainDate) void {
     } else st.len = 0;
 }
 
-/// A text field over `rect` (pixels) holding `value` as `YYYY-MM-DD`,
+/// A text field over `rect` (pixels) holding `value`, reading dates
+/// typed in words or numbers, shown back as `YYYY-MM-DD`,
 /// with a calendar button at its end opening a calendar in a popup
 /// dialog. Typed text is taken on Enter or when the field is left: a
 /// date in range, or nothing for no date; other text stays, marked
@@ -786,6 +824,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const id = f.id(src, opts.key);
     const st = try f.state(FieldState, id);
     const name = nameOf(opts);
+    const today = opts.today orelse f.today();
     const before = value.*;
     if (!st.seen or !eql(st.last, value.*)) {
         st.editing = false;
@@ -811,7 +850,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     var alt_down = false;
     const r = try text_input.textInput(f, comptime fieldSrc(), rect, std.mem.Allocator.failing, &text, .{
         .label = name,
-        .placeholder = "YYYY-MM-DD",
+        .placeholder = if (opts.field == null) "27 Mar 2027, tomorrow" else "",
         .max_len = max_len,
         .disabled = opts.disabled,
         .trailing = (bs + inset) / f.scale + alert_size + 4,
@@ -825,17 +864,19 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     }
     // Enter, or leaving the field: a date in range, or none.
     if (st.editing and (r.submitted or !fi.focused or !f.interaction(tid).focused)) {
-        const t = std.mem.trim(u8, st.buf[0..st.len], " \t");
         st.checked = true;
-        if (t.len == 0) {
+        if (std.mem.trim(u8, st.buf[0..st.len], " \t").len == 0) {
             value.* = null;
             st.editing = false;
-        } else if (parseDate(t)) |d| {
-            if (inRange(d, opts)) {
-                value.* = d;
+        } else if (readText(st, opts, today)) |rd| {
+            st.refused = refusalOf(rd.date, opts);
+            if (st.refused == .none) {
+                value.* = rd.date;
                 st.editing = false;
-            } else st.refused = refusalOf(d, opts);
-        } else st.refused = .format;
+                st.other = if (rd.other) |o| (if (refusalOf(o, opts) == .none) o else null) else null;
+                st.taken = rd.date;
+            }
+        } else |_| st.refused = .format;
     }
 
     // The calendar button.
@@ -894,17 +935,35 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     st.last = value.*;
     // Checked text: told by this frame's limits, which may have moved.
     if (st.editing and st.checked and st.refused != .format) {
-        st.refused = if (parseDate(std.mem.trim(u8, st.buf[0..st.len], " \t"))) |d| refusalOf(d, opts) else .format;
+        st.refused = if (readText(st, opts, today)) |rd| refusalOf(rd.date, opts) else |_| .format;
     }
     const invalid = st.editing and st.refused != .none;
-    // The format, or why the text was refused.
+    // What the text reads as, in words, or why it was refused: the
+    // node's description and the field's message line.
+    var shown: ?PlainDate = null;
+    var other: ?PlainDate = null;
+    var why: Refusal = if (invalid) st.refused else .none;
+    if (!st.editing) {
+        shown = value.*;
+        if (st.other != null and eql(value.*, st.taken)) other = st.other;
+    } else if (!invalid and st.len > 0) if (readText(st, opts, today)) |rd| {
+        why = refusalOf(rd.date, opts);
+        if (why == .none) {
+            shown = rd.date;
+            if (rd.other) |o| if (refusalOf(o, opts) == .none) {
+                other = o;
+            };
+        }
+    } else |_| {};
+    const message: []const u8 = switch (why) {
+        .before => try std.fmt.allocPrint(f.arena, "On or after {f}", .{longWords(lowest(opts))}),
+        .after => try std.fmt.allocPrint(f.arena, "On or before {f}", .{longWords(highest(opts))}),
+        .format => "Not a date. " ++ date_field_hint,
+        .none => if (shown) |d| try words(f.arena, d) else date_field_hint,
+    };
     const tn = &f.semantics.nodes.items[tnode];
     tn.state.invalid = invalid;
-    tn.description = if (!invalid) "YYYY-MM-DD" else switch (st.refused) {
-        .before => try std.fmt.allocPrint(f.arena, "Before {f}", .{opts.min.?}),
-        .after => try std.fmt.allocPrint(f.arena, "After {f}", .{opts.max.?}),
-        else => "Not a date in YYYY-MM-DD",
-    };
+    tn.description = message;
     if (invalid) {
         // Not by colour alone: a 2 px edge and the alert icon.
         const c = f.theme.colors;
@@ -917,7 +976,71 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     bn.state.has_popup = true;
     bn.state.expanded = st.open;
     bn.description = if (value.*) |d| try words(f.arena, d) else "No date";
+    if (opts.field) |fld| {
+        fld.opts.hint = message;
+        if (invalid and fld.shown_error == null) fld.shown_error = message;
+        if (other != null and fld.shown_error == null) {
+            // The other reading, as a link after the date shown short.
+            const o = other.?;
+            fld.opts.hint = try std.fmt.allocPrint(f.arena, "{f}", .{shortWords(shown.?)});
+            const link = try std.fmt.allocPrint(f.arena, "Did you mean {f}?", .{shortWords(o)});
+            const m = fld.message_rect;
+            const small = f.theme.text.small * f.scale;
+            const tw = if (f.faces.len > 0) measure.width(f.faces, fld.opts.hint, small) else 0;
+            const x = @min(m.x + m.w, m.x + tw + @round(f.theme.spacing.sm * f.scale));
+            try f.pushId(id);
+            const lr = try rich_label.richLabel(f, @src(), .{ .x = x, .y = m.y, .w = m.x + m.w - x, .h = m.h }, link, &.{.{ .start = 0, .end = @intCast(link.len), .link = "other" }}, .{ .size = f.theme.text.small, .inert = opts.disabled });
+            f.popId();
+            if (lr.activated.len > 0) {
+                value.* = o;
+                st.editing = false;
+                st.refused = .none;
+                st.other = null;
+                st.last = o;
+                setText(st, o);
+                tn.value = try f.arena.dupe(u8, st.buf[0..st.len]);
+                tn.description = try words(f.arena, o);
+                fld.opts.hint = tn.description;
+            }
+        }
+    }
     return .{ .changed = !eql(before, value.*), .id = id };
+}
+
+/// What `st`'s text reads as.
+fn readText(st: *const FieldState, opts: Options, today: PlainDate) natural.Error!natural.Reading {
+    return natural.parse(st.buf[0..st.len], .{ .today = today, .first_weekday = opts.first_weekday, .prefer = opts.prefer, .numeric = opts.numeric });
+}
+
+/// The first and last days a date field takes: its limits, within the
+/// picker's years.
+fn lowest(opts: Options) PlainDate {
+    const m = opts.min orelse return first_day;
+    return if (m.epochDays() < first_day.epochDays()) first_day else m;
+}
+
+fn highest(opts: Options) PlainDate {
+    const m = opts.max orelse return last_day;
+    return if (m.epochDays() > last_day.epochDays()) last_day else m;
+}
+
+/// A date as "3 December 2026" (`long`) or "3 Dec 2026", for `{f}`.
+const Spelled = struct {
+    d: PlainDate,
+    long: bool,
+    pub fn format(s: Spelled, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const d = s.d.clamped();
+        const m = month_names[d.month - 1];
+        try w.print("{d} {s} {d}", .{ d.day, if (s.long) m else m[0..3], d.year });
+    }
+};
+
+fn longWords(d: PlainDate) Spelled {
+    return .{ .d = d, .long = true };
+}
+
+fn shortWords(d: PlainDate) Spelled {
+    return .{ .d = d, .long = false };
 }
 
 fn altDown(ctx: *anyopaque, _: usize, k: @import("../platform/event.zig").Event.Key) text_input.KeyHook.Error!void {
@@ -928,14 +1051,22 @@ fn altDown(ctx: *anyopaque, _: usize, k: @import("../platform/event.zig").Event.
 const button_label = "Choose Date";
 
 /// The size a date field wants, for layout: a date's text, the alert
-/// icon's room and the calendar button, a control high.
+/// icon's room and the calendar button, a control high; at most as
+/// wide as its hint on a field's message line (`date_field_hint`), at
+/// least as wide as a long date in words there.
 pub fn dateFieldContent(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.Content {
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const s = f.scale;
     const ch = common.controlHeight(f);
     const tw = if (f.faces.len > 0) measure.width(f.faces, "8888-88-88", f.theme.text.body * s) else 0;
-    return common.fixedContent(f, @ceil(tw + 2 * f.theme.spacing.md * s + (alert_size + 4) * s + ch), ch);
+    const boxed = @ceil(tw + 2 * f.theme.spacing.md * s + (alert_size + 4) * s + ch);
+    const small = f.theme.text.small * s;
+    const said = if (f.faces.len > 0) measure.width(f.faces, "Wednesday 30 September 2026", small) else 0;
+    const hint = if (f.faces.len > 0) measure.width(f.faces, date_field_hint, small) else 0;
+    var c = try common.fixedContent(f, @ceil(@max(boxed, said)), ch);
+    c.max_width = @ceil(@max(boxed, said, hint));
+    return c;
 }
 
 /// How a time field is built.
@@ -1060,48 +1191,6 @@ fn amPm(f: *Ui.Frame, rect: Rect, pm: *bool, disabled: bool) !bool {
     return pm.* != was;
 }
 
-/// `text` as a date: `YYYY-MM-DD` (ISO 8601's calendar date) or
-/// `YYYYMMDD` (its basic format), spaces around it trimmed, month and
-/// day of 1 or 2 digits with dashes (`2026-1-5`); null
-/// for anything else, a day the month lacks (`2027-02-29`) or year 0.
-pub fn parseDate(text: []const u8) ?PlainDate {
-    // Longest: 4 + 1 + 2 + 1 + 2.
-    const t = std.mem.trim(u8, text, " \t");
-    if (t.len > 10) return null;
-    if (t.len == 8 and std.mem.indexOfScalar(u8, t, '-') == null) {
-        // ISO 8601's basic format: YYYYMMDD.
-        const y = digits(t[0..4], 4, 4) orelse return null;
-        const m = digits(t[4..6], 2, 2) orelse return null;
-        const d = digits(t[6..8], 2, 2) orelse return null;
-        if (m > 12 or d > 31) return null;
-        return dateOf(y, m, d);
-    }
-    var it = std.mem.splitScalar(u8, t, '-');
-    const y = digits(it.next() orelse return null, 4, 4) orelse return null;
-    const m = digits(it.next() orelse return null, 1, 2) orelse return null;
-    const d = digits(it.next() orelse return null, 1, 2) orelse return null;
-    if (it.next() != null or m > 12 or d > 31) return null;
-    return dateOf(y, m, d);
-}
-
-/// The day `y`-`m`-`d` within the picker's years 1 to 9999, or null.
-fn dateOf(y: u16, m: u16, d: u16) ?PlainDate {
-    if (y < 1) return null;
-    return PlainDate.from(y, m, d, .reject) catch null;
-}
-
-/// `s` as a number of `lo` to `hi` ASCII digits; null otherwise
-/// (`parseUnsigned` would take `+` and `_`).
-fn digits(s: []const u8, lo: usize, hi: usize) ?u16 {
-    if (s.len < lo or s.len > hi) return null;
-    var n: u16 = 0;
-    for (s) |c| {
-        if (c < '0' or c > '9') return null;
-        n = n * 10 + (c - '0');
-    }
-    return n;
-}
-
 const testing = std.testing;
 
 test "#579: the picker keeps to years 1 to 9999: days and months clamp there" {
@@ -1115,39 +1204,13 @@ test "#579: the picker keeps to years 1 to 9999: days and months clamp there" {
     try testing.expectEqual(PlainDate{ .year = 1, .month = 1, .day = 31 }, addMonths(d, std.math.minInt(i32)));
 }
 
-test "#431: parseDate takes YYYY-MM-DD, short months and days, spaces around" {
-    const want = PlainDate{ .year = 2026, .month = 12, .day = 9 };
-    try testing.expectEqual(@as(?PlainDate, want), parseDate("2026-12-09"));
-    try testing.expectEqual(@as(?PlainDate, want), parseDate("  2026-12-9 \t"));
-    try testing.expectEqual(@as(?PlainDate, .{ .year = 2026, .month = 1, .day = 5 }), parseDate("2026-1-5"));
-    try testing.expectEqual(@as(?PlainDate, .{ .year = 1, .month = 1, .day = 1 }), parseDate("0001-01-01"));
-    try testing.expectEqual(@as(?PlainDate, .{ .year = 2028, .month = 2, .day = 29 }), parseDate("2028-02-29"));
-}
-
-test "#431: parseDate refuses days the month lacks, year 0, signs, other separators and huge or broken text" {
-    for ([_][]const u8{
-        "",            "2027-02-29",  "2026-13-01",  "2026-00-10",    "0000-01-01",    "+026-01-01",
-        "2026_1-01",   "2026-+1-01",  "202612091",   "2026-12-09x",   "2026-12-09-",   "2026-12-",
-        "26-12-09",    "2026-123-01", "2026-12-001", "\xff026-12-09", "2026-12-0\xc3", "10000-01-01",
-        "2026 -12-09",
-    }) |s| {
-        if (parseDate(s)) |d| {
-            std.debug.print("took {s}: {any}\n", .{ s, d });
-            return error.TestUnexpectedResult;
-        }
-    }
-    const huge = try testing.allocator.alloc(u8, 1 << 20);
-    defer testing.allocator.free(huge);
-    @memset(huge, '1');
-    try testing.expectEqual(null, parseDate(huge));
-}
-
-test "#579: a date written with {f} parses back, years 1 to 9999" {
+test "#579: a date written with {f} (the field's text) reads back, years 1 to 9999" {
     var n = first_day.epochDays();
     while (n <= last_day.epochDays()) : (n += 1009) {
         const d = fromDays(n);
-        var buf: [16]u8 = undefined;
-        try testing.expectEqual(@as(?PlainDate, d), parseDate(try std.fmt.bufPrint(&buf, "{f}", .{d})));
+        var st: FieldState = .{};
+        setText(&st, d);
+        try testing.expectEqual(d, (try readText(&st, .{}, d)).date);
     }
 }
 
@@ -1736,11 +1799,11 @@ test "#431 fix 5: the date field's node tells the format, and why text was refus
     const opts: Options = .{ .label = "Due", .min = ymd(2026, 12, 3), .max = ymd(2027, 1, 31) };
     var v: ?PlainDate = ymd(2026, 12, 9);
     var got = try field(&t, &v, opts);
-    try testing.expectEqualStrings("YYYY-MM-DD", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
     const cases = [_][2][]const u8{
-        .{ "zz", "Not a date in YYYY-MM-DD" },
-        .{ "2026-12-01", "Before 2026-12-03" },
-        .{ "2027-02-01", "After 2027-01-31" },
+        .{ "zz", "Not a date. " ++ date_field_hint },
+        .{ "2026-12-01", "On or after 3 December 2026" },
+        .{ "2027-02-01", "On or before 31 January 2027" },
     };
     for (cases) |c| {
         try typeInField(&t, &v, opts, c[0]);
@@ -1748,6 +1811,138 @@ test "#431 fix 5: the date field's node tells the format, and why text was refus
         got = try field(&t, &v, opts);
         try testing.expectEqualStrings(c[1], nodeOf(&got[0], .text_input, "Due").?.description);
     }
+}
+
+/// A date field in a `beginField` "Due" with the date hint; the frame
+/// ended.
+fn inField(t: *t_ui.TestUi, v: *?PlainDate, opts: Options) !struct { Ui.Frame, Result } {
+    var f = try t.frame(400, 420, 1);
+    var fld = try field_mod.beginField(&f, @src(), .{ .x = 10, .y = 10, .w = 380, .h = 80 }, "Due", .{ .hint = date_field_hint });
+    var o = opts;
+    o.field = &fld;
+    const r = try dateField(&f, @src(), fld.control, v, o);
+    try field_mod.endField(&f, fld);
+    try f.end();
+    return .{ f, r };
+}
+
+/// Clicks `inField`'s text, selects it all and types `text`.
+fn typeInto(t: *t_ui.TestUi, v: *?PlainDate, opts: Options, text: []const u8) !void {
+    const got = try inField(t, v, opts);
+    try clickNode(t, &got[0], "Due");
+    _ = try inField(t, v, opts);
+    t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
+    t_ui.typeText(&t.ui, text);
+}
+
+test "#588: the field reads words as they are typed, tells the reading in its description, and takes it on Enter" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9) };
+    var v: ?PlainDate = null;
+    var got = try field(&t, &v, opts);
+    try testing.expectEqualStrings(date_field_hint, nodeOf(&got[0], .text_input, "Due").?.description);
+    try typeInField(&t, &v, opts, "next fri");
+    got = try field(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, null), v);
+    try testing.expectEqualStrings("Friday 18 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expect(!nodeOf(&got[0], .text_input, "Due").?.state.invalid);
+    // Not yet a date: the hint, not an error.
+    try typeInField(&t, &v, opts, "next f");
+    got = try field(&t, &v, opts);
+    try testing.expectEqualStrings(date_field_hint, nodeOf(&got[0], .text_input, "Due").?.description);
+    try typeInField(&t, &v, opts, "12 Dec 2027");
+    t_ui.key(&t.ui, .enter);
+    got = try field(&t, &v, opts);
+    try testing.expect(got[1].changed);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 12, 12)), v);
+    try testing.expectEqualStrings("Sunday 12 December 2027", nodeOf(&got[0], .text_input, "Due").?.description);
+    // A birth date: the past, two-digit years in the last 100.
+    var past = opts;
+    past.prefer = .past;
+    try typeInField(&t, &v, past, "13/02/74");
+    t_ui.key(&t.ui, .enter);
+    _ = try field(&t, &v, past);
+    try testing.expectEqual(@as(?PlainDate, ymd(1974, 2, 13)), v);
+    // Past the picker's years: refused.
+    try typeInField(&t, &v, opts, "1 jan 10000");
+    t_ui.key(&t.ui, .enter);
+    got = try field(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(1974, 2, 13)), v);
+    try testing.expectEqualStrings("On or before 31 December 9999", nodeOf(&got[0], .text_input, "Due").?.description);
+}
+
+test "#588: in a form field the reading is the message line, the control's described_by; a refusal is its error" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9) };
+    var v: ?PlainDate = ymd(2026, 12, 9);
+    var got = try inField(&t, &v, opts);
+    const msg = nodeOf(&got[0], .label, "Wednesday 9 December 2026") orelse return error.TestUnexpectedResult;
+    const ctl = nodeOf(&got[0], .text_input, "Due").?;
+    try testing.expectEqual(msg.id, ctl.described_by);
+    try testing.expectEqualStrings("Wednesday 9 December 2026", ctl.description);
+    try typeInto(&t, &v, opts, "tomorrow");
+    got = try inField(&t, &v, opts);
+    try testing.expect(nodeOf(&got[0], .label, "Thursday 10 December 2026") != null);
+    try typeInto(&t, &v, opts, "zz");
+    t_ui.key(&t.ui, .enter);
+    got = try inField(&t, &v, opts);
+    try testing.expect(nodeOf(&got[0], .alert, "Not a date. " ++ date_field_hint) != null);
+    try testing.expect(nodeOf(&got[0], .text_input, "Due").?.state.invalid);
+    v = null;
+    got = try inField(&t, &v, opts);
+    try testing.expect(nodeOf(&got[0], .label, date_field_hint) != null);
+}
+
+test "#588: a numeric date that reads two ways offers the other, taken by a click and by keys" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .today = ymd(2026, 12, 9) };
+    var v: ?PlainDate = null;
+    _ = try inField(&t, &v, opts);
+    try typeInto(&t, &v, opts, "1/2/2027");
+    var got = try inField(&t, &v, opts);
+    try testing.expectEqualStrings("Monday 1 February 2027", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expect(nodeOf(&got[0], .link, "Did you mean 2 Jan 2027?") != null);
+    t_ui.key(&t.ui, .enter);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 2, 1)), v);
+    const link = nodeOf(&got[0], .link, "Did you mean 2 Jan 2027?").?.bounds;
+    t_ui.click(&t.ui, link.x + link.w / 2, link.y + link.h / 2);
+    got = try inField(&t, &v, opts);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 1, 2)), v);
+    try testing.expect(nodeOf(&got[0], .link, "Did you mean 2 Jan 2027?") == null);
+    try testing.expectEqualStrings("Saturday 2 January 2027", nodeOf(&got[0], .text_input, "Due").?.description);
+
+    // By keys: Tab takes the text, Tab again past the calendar button
+    // to the link, Enter.
+    try typeInto(&t, &v, opts, "3/4/2027");
+    t_ui.key(&t.ui, .tab);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 4, 3)), v);
+    t_ui.key(&t.ui, .tab);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqualStrings("Did you mean 4 Mar 2027?", focusedLabel(&got[0]));
+    t_ui.key(&t.ui, .enter);
+    got = try inField(&t, &v, opts);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 3, 4)), v);
+
+    // One reading, or the app's order: nothing offered.
+    try typeInto(&t, &v, opts, "13/02/2027");
+    got = try inField(&t, &v, opts);
+    for (got[0].semantics.nodes.items) |n| try testing.expect(n.role != .link);
+    var us = opts;
+    us.numeric = .mdy;
+    try typeInto(&t, &v, us, "1/2/2027");
+    t_ui.key(&t.ui, .enter);
+    got = try inField(&t, &v, us);
+    try testing.expectEqual(@as(?PlainDate, ymd(2027, 1, 2)), v);
+    for (got[0].semantics.nodes.items) |n| try testing.expect(n.role != .link);
 }
 
 test "review of #548: limits changed after a refusal: the reason follows them, a limit gone no longer refuses" {
@@ -1760,30 +1955,31 @@ test "review of #548: limits changed after a refusal: the reason follows them, a
     try typeInField(&t, &v, opts, "2026-12-01");
     t_ui.key(&t.ui, .enter);
     var got = try field(&t, &v, opts);
-    try testing.expectEqualStrings("Before 2026-12-03", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("On or after 3 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
     var o2 = opts;
     o2.min = ymd(2026, 12, 2);
     got = try field(&t, &v, o2);
-    try testing.expectEqualStrings("Before 2026-12-02", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("On or after 2 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
     o2.min = null; // past dates allowed now
     got = try field(&t, &v, o2);
     const n = nodeOf(&got[0], .text_input, "Due").?;
-    try testing.expectEqualStrings("YYYY-MM-DD", n.description);
+    // Taken once it is sent again; until then, what it reads as.
+    try testing.expectEqualStrings("Tuesday 1 December 2026", n.description);
     try testing.expect(!n.state.invalid);
     // The limit back: the submitted text is refused again, at once.
     got = try field(&t, &v, opts);
-    try testing.expectEqualStrings("Before 2026-12-03", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("On or after 3 December 2026", nodeOf(&got[0], .text_input, "Due").?.description);
     try testing.expect(nodeOf(&got[0], .text_input, "Due").?.state.invalid);
     try testing.expectEqual(ymd(2026, 12, 9), v);
 
     try typeInField(&t, &v, opts, "2027-02-01");
     t_ui.key(&t.ui, .enter);
     got = try field(&t, &v, opts);
-    try testing.expectEqualStrings("After 2027-01-31", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("On or before 31 January 2027", nodeOf(&got[0], .text_input, "Due").?.description);
     o2 = opts;
     o2.max = null;
     got = try field(&t, &v, o2);
-    try testing.expectEqualStrings("YYYY-MM-DD", nodeOf(&got[0], .text_input, "Due").?.description);
+    try testing.expectEqualStrings("Monday 1 February 2027", nodeOf(&got[0], .text_input, "Due").?.description);
 }
 
 test "#431 fix 6: today chosen: its ring on the accent fill is on_accent, no unaudited pair" {
@@ -1943,12 +2139,6 @@ test "#431 fix 11: hours show two digits (09:30)" {
     const got = try timeFrame(&t, &v);
     try testing.expectEqualStrings("09", nodeNamed(&got[0], "Hours").?.value);
     try testing.expectEqualStrings("05", nodeNamed(&got[0], "Minutes").?.value);
-}
-
-test "#431 fix 12: parseDate takes ISO basic YYYYMMDD" {
-    try testing.expectEqual(@as(?PlainDate, ymd(2026, 12, 9)), parseDate("20261209"));
-    try testing.expectEqual(@as(?PlainDate, null), parseDate("2026129"));
-    try testing.expectEqual(@as(?PlainDate, null), parseDate("20270229"));
 }
 
 /// Opens the inline calendar's year view by Tab to its title and Enter.
