@@ -213,14 +213,27 @@ pub fn matched(f: *Ui.Frame, query: []const u8, text: []const u8) error{OutOfMem
     return lit;
 }
 
-/// The part of `rect` that shows: in the window and in the clip drawing
-/// is cut to now (in a layer, its own clips); null when none does.
+/// The part of `rect` that shows: in the window (in a popup on a surface
+/// of its own, its box where the system put it, which may pass the
+/// window's edge) and in the clip drawing is cut to now (in a layer,
+/// its own clips); null when none does.
 pub fn visible(f: *const Ui.Frame, rect: Rect) ?Rect {
     var x0: f32 = 0;
     var y0: f32 = 0;
     var x1 = f.width;
     var y1 = f.height;
-    const from = if (f.open_layers.items.len > 0) f.open_layers.items[f.open_layers.items.len - 1].clips_from else 0;
+    const open = f.open_layers.items;
+    const from = if (open.len > 0) open[open.len - 1].clips_from else 0;
+    if (open.len > 0) {
+        const key = f.layers.items[open[open.len - 1].index].popup;
+        if (key != 0) if (f.popupPlace(key)) |pl| {
+            const b = pl.box orelse return null; // closed, or not placed yet
+            x0 = b.x;
+            y0 = b.y;
+            x1 = b.x + b.w;
+            y1 = b.y + b.h;
+        };
+    }
     if (f.clips.items.len > from) {
         const c = f.clips.items[f.clips.items.len - 1];
         x0 = @max(x0, c.x);

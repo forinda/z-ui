@@ -293,3 +293,22 @@ test "#586: a label scrolled or clipped out of view asks no frame" {
     try f.end();
     try testing.expectEqual(null, f.redraw_at);
 }
+
+test "review of #589: a label on a popup of its own surface, past the window's edge, still asks its frame" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    var f = try t.frame(400, 300, 1);
+    f.popup_native = true;
+    const key = 7;
+    f.popup_places = &.{.{ .key = key, .box = .{ .x = 40, .y = 250, .w = 200, .h = 150 } }};
+    _ = try f.pushPopup(.popup, .{ .key = key, .anchor = .{ .x = 40, .y = 240, .w = 10, .h = 10 }, .width = 200, .height = 150, .side = .below, .gap = 0 });
+    try timeLabel(&f, @src(), .{ .x = 60, .y = 330, .w = 100, .h = 20 }, .{ .ns = noon.ns - 5 * min_ns }, .{});
+    // Past the popup's box: out of view there.
+    try timeLabel(&f, @src(), .{ .x = 300, .y = 280, .w = 50, .h = 20 }, .{ .ns = noon.ns - 50 * std.time.ns_per_s }, .{});
+    try f.popLayer();
+    try f.end();
+    // "5 minutes ago" turns to 6 half a minute on.
+    try testing.expectEqual(@as(?time.Instant, .{ .ns = noon.ns + 30 * std.time.ns_per_s }), f.redraw_at);
+}
