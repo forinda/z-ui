@@ -194,7 +194,7 @@ fn If(comptime c: bool, comptime T: type, comptime Else: type) type {
 
 /// The fields to show of a value of type `V`, by width; their order and
 /// punctuation are the language's. Only the sets in `Names.skeletons`
-/// (and a zone after a time) are taken; others are
+/// (and a zone, written last) are taken; others are
 /// `error.UnsupportedFields`. A field `V` lacks doesn't compile.
 pub fn Fields(comptime V: type) type {
     const k = kindOf(V);
@@ -267,7 +267,7 @@ pub fn formatParts(parts: []Part, buf: []u8, value: anytype, opts: Options(@Type
 
 /// `value` by a CLDR pattern (untrusted): letters are fields (`y`, `M`,
 /// `L`, `d`, `E`, `a`, `h`, `H`, `K`, `k`, `m`, `s`, `S`, `z`, `O`, `X`,
-/// `x`; `u` as `y`), text in single quotes is as written (`''` a quote),
+/// `x`; `u` the signed year at any count, `y` the year as a number too (no eras: -44 is 45 BC)), text in single quotes is as written (`''` a quote),
 /// other characters are themselves. `error.InvalidPattern` for a
 /// pattern over `max_pattern` bytes, an unclosed quote, a letter zui
 /// doesn't know (eras, quarters, weeks…), too many of one, or a field
@@ -323,14 +323,19 @@ const Value = struct {
 fn valueOf(v: anytype) Value {
     return switch (@TypeOf(v)) {
         PlainDate => .{ .date = v.clamped() },
-        PlainTime => .{ .time = v },
-        PlainDateTime => .{ .date = v.date.clamped(), .time = v.time },
+        PlainTime => .{ .time = clampedTime(v) },
+        PlainDateTime => .{ .date = v.date.clamped(), .time = clampedTime(v.time) },
         ZonedDateTime => blk: {
             const l = v.local();
             break :blk .{ .date = l.date, .time = l.time, .zone = .{ .offset_s = v.offset(), .abbreviation = v.abbreviation() } };
         },
         else => @compileError("zui.time.format takes a PlainDate, PlainTime, PlainDateTime or ZonedDateTime, not " ++ @typeName(@TypeOf(v))),
     };
+}
+
+/// Each field within its range: 23:59:59.999999999 at most.
+fn clampedTime(t: PlainTime) PlainTime {
+    return .{ .hour = @min(t.hour, 23), .minute = @min(t.minute, 59), .second = @min(t.second, 59), .nanosecond = @min(t.nanosecond, 999_999_999) };
 }
 
 /// Field widths a skeleton's pattern is written at, overriding the
@@ -490,7 +495,9 @@ fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Na
                     if (adjust.year != 0) count = adjust.year;
                     if (count > 9) return error.InvalidPattern;
                     const a = @abs(d.year);
-                    if (count == 2) return number(sink, .year, a % 100, 2, false);
+                    // ponytail: `y` is the astronomical year (-44 for 45 BC), not
+                    // TR35's year of the era; eras come with E31 (#439).
+                    if (count == 2 and letter == 'y') return number(sink, .year, a % 100, 2, false);
                     return number(sink, .year, a, count, d.year < 0);
                 },
                 'M', 'L' => {
@@ -556,9 +563,12 @@ fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Na
             switch (letter) {
                 'z' => switch (count) {
                     1...3 => {
+                        // tz writes "+03" where a zone has no name; a name is 3 to
+                        // 6 ASCII letters, as tz's own rule (untrusted: a TZif file's).
                         const a = z.abbreviation;
-                        // tz writes "+03" where a zone has no name.
-                        if (a.len > 0 and !std.ascii.isDigit(a[0]) and a[0] != '+' and a[0] != '-') return sink.put(.zone, a);
+                        if (a.len >= 3 and a.len <= 6 and for (a) |ch| {
+                            if (!std.ascii.isAlphabetic(ch)) break false;
+                        } else true) return sink.put(.zone, a);
                         return utcOffset(sink, names, off, false);
                     },
                     4 => return utcOffset(sink, names, off, true),
@@ -595,7 +605,8 @@ fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Na
 /// "UTC", "UTC+3", "UTC+5:30"; `long`: "UTC+03:00".
 fn utcOffset(sink: *Sink, names: *const Names, off: i32, long: bool) Sink.Err!void {
     var buf: [64]u8 = undefined;
-    const u = names.utc[0..@min(names.utc.len, 48)];
+    if (names.utc.len > 48) return error.InvalidPattern;
+    const u = names.utc;
     @memcpy(buf[0..u.len], u);
     var len = u.len;
     if (off != 0) {
@@ -949,4 +960,18 @@ test "#582: every prefix and mutation of a pattern is text or InvalidPattern, an
         try format(&w, wild, .{ .date = s, .time = s, .clock = .h12 });
         try format(&w, wild, .{ .date = s, .time = s, .omit_current_year = wild.date });
     }
+}
+
+test "#582 review: u is the signed year at any count; an abbreviation is a name only as 3 to 6 ASCII letters; times past their range clamp" {
+    try expectPattern("2026 2026 02026", "u uu uuuuu", PlainDateTime{ .date = .{ .year = 2026, .month = 1, .day = 1 } });
+    try expectPattern("-0044", "uuuu", PlainDate{ .year = -44, .month = 1, .day = 1 });
+    const local: PlainDateTime = .{ .date = dec9, .time = morning };
+    for ([_][]const u8{ "<-00>0", "<A\x1bB>-1", "<ABCDEFG>-1", "<Ab>-1" }) |tz| {
+        const zone = Zone.parsePosix(tz) catch continue;
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try formatPattern(&w, "z", try ZonedDateTime.fromLocal(local, &zone, .compatible), &english);
+        try testing.expect(std.mem.startsWith(u8, w.buffered(), "UTC"));
+    }
+    try expectPattern("23:59:59", "HH:mm:ss", PlainTime{ .hour = 31, .minute = 63, .second = 63 });
 }
