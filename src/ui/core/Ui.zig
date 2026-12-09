@@ -1293,6 +1293,7 @@ pub const Frame = struct {
                 break;
             };
         };
+        if (f.input) |in| in.next_base = in.next.items.len;
         for (std.enums.values(Layer)) |z| for (f.layers.items) |layer| if (layer.z == z) {
             // A popup on a surface of its own is drawn there; its input
             // is the window's all the same.

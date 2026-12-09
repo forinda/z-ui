@@ -93,9 +93,15 @@ pub const Input = struct {
     regions: std.ArrayList(Region) = .empty,
     /// The scale `regions` are in.
     regions_scale: f32 = 1,
+    /// How many of `regions` are the base layer's (the rest are layers
+    /// over it: popups, dialogs); unknown (max) when the frame wasn't
+    /// ended.
+    regions_base: usize = std.math.maxInt(usize),
     /// Regions the frame being built registers.
     next: std.ArrayList(Region) = .empty,
     next_scale: f32 = 1,
+    /// `regions_base` of the frame being built, set by `Frame.end`.
+    next_base: usize = std.math.maxInt(usize),
     hovered: Id = .none,
     pressed: Id = .none,
     active: Id = .none,
@@ -131,6 +137,8 @@ pub const Input = struct {
         in.next.clearRetainingCapacity();
         in.regions_scale = in.next_scale;
         in.next_scale = scale;
+        in.regions_base = in.next_base;
+        in.next_base = std.math.maxInt(usize);
         in.pressed = .none;
         in.clicked = .none;
         // A widget that wasn't built can't be held or take keys.
@@ -258,7 +266,7 @@ pub const Input = struct {
     }
 
     /// `p` (in `scale`) in the scale of `regions`.
-    fn inRegions(in: *const Input, p: ?Event.Point, scale: f32) ?Event.Point {
+    pub fn inRegions(in: *const Input, p: ?Event.Point, scale: f32) ?Event.Point {
         var q = p orelse return null;
         if (scale != 0 and scale != in.regions_scale) {
             q.x *= in.regions_scale / scale;
