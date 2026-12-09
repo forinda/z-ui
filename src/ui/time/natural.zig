@@ -13,8 +13,8 @@
 //! or `'27`, so a field shows back what it read, in words, before it is
 //! taken (Drupal's Freeform Date, GOV.UK). The rules here:
 //! - "next Friday" is next week's Friday, as Todoist and chrono read
-//!   it: said Monday to Thursday, the Friday of next week; said Friday
-//!   to Sunday, the coming one. "this Friday" is this week's, "last
+//!   it: with weeks from Monday, said Monday to Thursday, the Friday of
+//!   next week; said Friday to Sunday, the coming one. "this Friday" is this week's, "last
 //!   Friday" last week's; weeks start on `Context.first_weekday`.
 //! - What wasn't written is filled in by `Context.prefer`: a bare
 //!   weekday, "12 dec", "the 27th", "3rd friday jan" are the next one
@@ -45,7 +45,9 @@
 //!
 //! ponytail: English only (E31, #439); no ranges, recurrence, durations
 //! as values, zones, seconds, or dates found inside sentences; hours and
-//! minutes aren't offsets ("in 2 hours"); a month alone isn't a date.
+//! minutes aren't offsets ("in 2 hours"); a month alone isn't a date;
+//! a weekday before a date only checks it ("friday the 13th" is the
+//! next 13th, refused unless a Friday), never searches for one.
 //!
 //! Spec: https://www.todoist.com/help/articles/introduction-to-dates-and-time-q7VobO,
 //! https://github.com/wanasit/chrono,
@@ -112,8 +114,10 @@ pub const Error = error{ Empty, Unreadable, TooLong, OutOfRange };
 
 /// Reads `text` (untrusted, any bytes) as a date, and a time with
 /// `ctx.allow_time`. Spaces and tabs around and between words; letters
-/// in any case; anything but ASCII letters, digits, spaces and
-/// `/ . - : + ,` is `error.Unreadable`.
+/// in any case; but for ISO 8601 text (read first, as `iso.parse`
+/// reads it), anything but ASCII letters, digits, spaces and
+/// `/ . - : + ,` is `error.Unreadable`. Seconds are dropped: a time is
+/// to the minute.
 pub fn parse(text: []const u8, ctx: Context) Error!Reading {
     if (text.len > max_text) return error.TooLong;
     const t = std.mem.trim(u8, text, " \t");
@@ -123,11 +127,15 @@ pub fn parse(text: []const u8, ctx: Context) Error!Reading {
         if (p.time != null and !ctx.allow_time) return error.Unreadable;
         return .{
             .date = p.date,
-            .time = p.time,
+            .time = if (p.time) |x| .{ .hour = x.hour, .minute = x.minute } else null,
             .grain = if (p.time != null) .minute else .day,
             .written = .{ .year = true, .month = true, .day = true, .time = p.time != null },
         };
-    } else |_| {}
+    } else |e| {
+        // An expanded year (`+275761-01-01`) past the range; a day the
+        // month lacks is read on, and refused, below.
+        if (e == error.OutOfRange and (t[0] == '+' or t[0] == '-')) return error.OutOfRange;
+    }
     var lower: [max_text]u8 = undefined;
     var toks: [max_text]Token = undefined;
     const n = try tokenize(t, &lower, &toks);
@@ -277,12 +285,20 @@ const Parser = struct {
         var hit: ?Hit = null;
         var at: ?PlainTime = null;
         while (p.i < p.toks.len) {
-            if (p.punct(0, ',') or p.is(0, "on")) {
+            // A comma only between two parts.
+            if (p.punct(0, ',')) {
+                if ((hit == null and at == null) or p.i + 1 == p.toks.len) return error.Unreadable;
                 p.i += 1;
-            } else if (try p.readTime()) |t| {
+            }
+            // "on" only before a date.
+            const on = p.is(0, "on");
+            if (on) p.i += 1;
+            if (!on) if (try p.readTime()) |t| {
                 if (at != null) return error.Unreadable;
                 at = t;
-            } else if (try p.readDate()) |h| {
+                continue;
+            };
+            if (try p.readDate()) |h| {
                 if (hit != null) return error.Unreadable;
                 hit = h;
             } else return error.Unreadable;
@@ -293,9 +309,10 @@ const Parser = struct {
         var r: Reading = undefined;
         if (hit) |h| {
             r = .{ .date = h.date, .written = h.written, .other = h.other };
-            if (h.now and p.ctx.allow_time) if (p.ctx.now) |now| {
-                if (typed) return error.Unreadable;
-                at = now;
+            if (h.now and typed) return error.Unreadable;
+            // "now"'s time, to the minute; a now that is no time isn't.
+            if (h.now and p.ctx.allow_time) if (p.ctx.now) |now| if (now.hour <= 23 and now.minute <= 59) {
+                at = .{ .hour = now.hour, .minute = now.minute };
             };
         } else {
             // A time alone: today's, or tomorrow's once it has passed.
@@ -363,6 +380,7 @@ const Parser = struct {
         if (the == 1) {
             // The 27th.
             const n = p.num(1) orelse return error.Unreadable;
+            if (!ordinal(p.word(2) orelse return error.Unreadable)) return error.Unreadable;
             p.i += 1;
             return p.numDate(n);
         }
@@ -385,10 +403,19 @@ const Parser = struct {
         if (weekdayOf(w)) |wd| {
             // A weekday before a date names its day, and must be its.
             p.i += 1;
-            if (p.num(0) != null or (p.word(0) != null and monthOf(p.word(0).?) != null)) {
+            const the_nth = p.is(0, "the") and p.num(1) != null;
+            if (the_nth or p.num(0) != null or (p.word(0) != null and monthOf(p.word(0).?) != null)) {
                 // Null: a time ("fri 7pm"), left for `readTime`.
-                if (try p.readDate()) |h| {
-                    if (!h.written.day or h.date.weekday() != wd) return error.Unreadable;
+                if (try p.readDate()) |found| {
+                    var h = found;
+                    if (!h.written.day) return error.Unreadable;
+                    // The weekday picks a numeric date's reading.
+                    if (h.date.weekday() != wd) {
+                        const o = h.other orelse return error.Unreadable;
+                        if (o.weekday() != wd) return error.Unreadable;
+                        h.date = o;
+                    }
+                    h.other = null;
                     return h;
                 }
             }
@@ -406,11 +433,17 @@ const Parser = struct {
     /// The last day of this week, month or year (`what`'s first letter).
     fn endOf(p: *Parser, what: u8, used: usize) Error!Hit {
         p.i += used;
+        const y = p.today.year;
         return .{ .date = switch (what) {
-            'w' => p.today.endOfWeek(p.ctx.first_weekday),
-            'm' => p.today.endOfMonth(),
-            else => PlainDate.from(p.today.year, 12, 31, .reject) catch return error.OutOfRange,
+            'w' => try addDays(p.today, 6 - p.intoWeek()),
+            'm' => PlainDate.from(y, p.today.month, calendar.monthLength(y, p.today.month), .reject) catch return error.OutOfRange,
+            else => PlainDate.from(y, 12, 31, .reject) catch return error.OutOfRange,
         } };
+    }
+
+    /// Days since this week's first (`first_weekday`), 0 to 6.
+    fn intoWeek(p: *const Parser) i64 {
+        return @mod(@as(i64, @backingInt(p.today.weekday())) - @backingInt(p.ctx.first_weekday), 7);
     }
 
     /// this/next/last and a weekday; next/last week, month or year
@@ -420,14 +453,19 @@ const Parser = struct {
         const what = p.word(1) orelse return error.Unreadable;
         p.i += 2;
         const first = p.ctx.first_weekday;
-        const week = p.today.startOfWeek(first);
+        // From today, not a week start clamped at the range's start.
+        const back = p.intoWeek();
         if (weekdayOf(what)) |wd| {
             const into = @mod(@as(i64, @backingInt(wd)) - @backingInt(first), 7);
-            return .{ .date = try addDays(week, 7 * shift + into) };
+            return .{ .date = try addDays(p.today, -back + 7 * shift + into) };
         }
         if (shift == 0) return error.Unreadable;
-        if (eql(what, "week")) return .{ .date = try addDays(week, 7 * shift) };
-        if (eql(what, "month")) return .{ .date = p.today.startOfMonth().add(.{ .months = @intCast(shift) }, .constrain) catch return error.OutOfRange };
+        if (eql(what, "week")) return .{ .date = try addDays(p.today, -back + 7 * shift) };
+        if (eql(what, "month")) {
+            const months = @as(i64, p.today.year) * 12 + p.today.month - 1 + shift;
+            const y = std.math.cast(i32, @divFloor(months, 12)) orelse return error.OutOfRange;
+            return .{ .date = PlainDate.from(y, @intCast(@mod(months, 12) + 1), 1, .reject) catch return error.OutOfRange };
+        }
         if (eql(what, "year")) return .{ .date = PlainDate.from(p.today.year + @as(i32, @intCast(shift)), 1, 1, .reject) catch return error.OutOfRange };
         return error.Unreadable;
     }
@@ -615,11 +653,20 @@ const Parser = struct {
         const span: i32 = if (pk == .dom) 13 else 8;
         var next: ?PlainDate = null;
         var prev: ?PlainDate = null;
+        // The range ran out before (or after) the reference.
+        var below = false;
+        var above = false;
         var k = -span;
-        while (k <= span) : (k += 1) if (p.candidate(pk, k)) |c| {
-            if (next == null and c.compare(p.today) != .lt) next = c;
-            if (c.compare(p.today) != .gt) prev = c;
-        };
+        while (k <= span) : (k += 1) {
+            if (p.candidate(pk, k)) |c| {
+                if (next == null and c.compare(p.today) != .lt) next = c;
+                if (c.compare(p.today) != .gt) prev = c;
+            } else {
+                const y: i64 = if (pk == .dom) @divFloor(@as(i64, p.today.year) * 12 + p.today.month - 1 + k, 12) else @as(i64, p.today.year) + k;
+                if (y <= PlainDate.min.year) below = true;
+                if (y >= PlainDate.max.year) above = true;
+            }
+        }
         const chosen = switch (p.ctx.prefer) {
             .future => next,
             .past => prev,
@@ -628,7 +675,13 @@ const Parser = struct {
             else
                 next orelse prev,
         };
-        return chosen orelse error.Unreadable;
+        if (chosen) |c| return c;
+        const short = switch (p.ctx.prefer) {
+            .future => above,
+            .past => below,
+            .nearest => above or below,
+        };
+        return if (short) error.OutOfRange else error.Unreadable;
     }
 };
 
@@ -874,15 +927,15 @@ test "#588: negative corpus" {
     var ctx = ref;
     ctx.allow_time = true;
     const bad = [_][]const u8{
-        "foo",              "next",            "the",             "in 3",           "3",          "27",
-        "32 dec",           "30 feb 2027",     "29 feb 2027",     "13/13",          "0/1",        "1/0/2027",
-        "next next fri",    "tomorrow today",  "fri fri",         "12 dec dec",     "25:00",      "13pm",
-        "0am",              "3pm 4pm",         "9:60",            "2026-13-01",     "in -3 days", "on",
-        ",",                "at",              "the 32nd",        "5th friday feb", "1/2/3",      "1/2/123",
-        "12 dec 2027 2028", "fri 13 dec 2026", "3 days later 2",  "end of",         "mid",        "dec",
+        "foo",              "next",            "the",             "in 3",                "3",          "27",
+        "32 dec",           "30 feb 2027",     "29 feb 2027",     "13/13",               "0/1",        "1/0/2027",
+        "next next fri",    "tomorrow today",  "fri fri",         "12 dec dec",          "25:00",      "13pm",
+        "0am",              "3pm 4pm",         "9:60",            "2026-13-01",          "in -3 days", "on",
+        ",",                "at",              "the 32nd",        "5th friday feb 2027", "1/2/3",      "1/2/123",
+        "12 dec 2027 2028", "fri 13 dec 2026", "3 days later 2",  "end of",              "mid",        "dec",
         "1/2-2027",         "tomorrow 3",      "2026-12-09Z",     "now 3pm",
         "día",
-        "12\x00dec",        "1234567890 days", "in 3 fortnights", "this week",      "last",       "the 0th",
+        "12\x00dec",        "1234567890 days", "in 3 fortnights", "this week",           "last",       "the 0th",
         "12:5",
     };
     for (bad) |s| {
@@ -989,4 +1042,100 @@ test "#588: hostile text: every prefix and byte mutations of the corpus never pa
         while (n + unit.len <= max_text) : (n += unit.len) @memcpy(buf[n..][0..unit.len], unit);
         _ = parse(buf[0..n], ctx) catch {};
     }
+}
+
+test "review of #588: near the range's ends, weeks and months are counted from today, not a clamped start" {
+    const lo = PlainDate.min; // a Monday
+    var c: Context = .{ .today = lo, .first_weekday = .tuesday };
+    // This week, from Tuesday: lo is its last day but one.
+    try testing.expectError(error.OutOfRange, parse("this tuesday", c));
+    try testing.expectEqual(Weekday.tuesday, (try parse("next tuesday", c)).date.weekday());
+    try testing.expectEqual(@as(u5, 1), (try parse("next month", c)).date.day);
+    c = .{ .today = PlainDate.max };
+    try testing.expectError(error.OutOfRange, parse("end of month", c));
+    try testing.expectError(error.OutOfRange, parse("end of week", c));
+    try testing.expectError(error.OutOfRange, parse("1 jan", c));
+    try testing.expectError(error.OutOfRange, parse("+275761-01-01", ref));
+    // In range at the top: read.
+    try expectDate(dt(275760, 1, 1), "1 jan 275760", ref);
+    try expectDate(dt(275760, 9, 13), "13/09/275760", ref);
+    try expectDate(dt(275760, 9, 15 - 2), "13 sep 275760", ref);
+    try testing.expectError(error.OutOfRange, parse("14 sep 275760", ref));
+}
+
+test "review of #588: every context at the range's ends: this, next and last give their weekday, next month a first" {
+    const days = [_]PlainDate{ PlainDate.min, PlainDate.max, (PlainDate.fromEpochDays(PlainDate.min.epochDays() + 3) catch unreachable), (PlainDate.fromEpochDays(PlainDate.max.epochDays() - 3) catch unreachable), ref.today };
+    var buf: [32]u8 = undefined;
+    for (days) |today| for (std.enums.values(Prefer)) |prefer| for (std.enums.values(Weekday)) |first| for ([_]?NumericOrder{ null, .dmy, .mdy, .ymd }) |numeric| {
+        const c: Context = .{ .today = today, .now = .{ .hour = 12 }, .first_weekday = first, .prefer = prefer, .numeric = numeric, .allow_time = true };
+        for (std.enums.values(Weekday)) |wd| for ([_][]const u8{ "this", "next", "last", "" }) |m| {
+            const text = try std.fmt.bufPrint(&buf, "{s} {s}", .{ m, @tagName(wd) });
+            if (parse(text, c)) |r| try testing.expectEqual(wd, r.date.weekday()) else |e| try testing.expectEqual(error.OutOfRange, e);
+        };
+        for ([_][]const u8{ "next month", "last month", "next year" }) |text| {
+            if (parse(text, c)) |r| try testing.expectEqual(@as(u5, 1), r.date.day) else |e| try testing.expectEqual(error.OutOfRange, e);
+        }
+        if (parse("end of month", c)) |r| try testing.expectEqual(r.date.daysInMonth(), r.date.day) else |e| try testing.expectEqual(error.OutOfRange, e);
+        if (parse("end of week", c)) |r| try testing.expectEqual(@as(Weekday, @fromBackingInt(@intCast((@as(u8, @backingInt(first)) + 6) % 7))), r.date.weekday()) else |e| try testing.expectEqual(error.OutOfRange, e);
+        _ = parse("1/2", c) catch {};
+        _ = parse("3rd friday jan", c) catch {};
+        _ = parse("the 31st", c) catch {};
+    };
+}
+
+test "review of #588: weeks from Sunday and Saturday: this, next and last are those weeks'" {
+    for ([_]Weekday{ .sunday, .saturday }) |first| for (0..7) |k| {
+        var c = ref;
+        c.first_weekday = first;
+        c.today = dt(2026, 12, 7 + @as(u5, @intCast(k)));
+        const week = c.today.startOfWeek(first);
+        for (std.enums.values(Weekday)) |wd| {
+            var buf: [32]u8 = undefined;
+            const this = (try parse(try std.fmt.bufPrint(&buf, "this {t}", .{wd}), c)).date;
+            try testing.expectEqual(week, this.startOfWeek(first));
+            const next = (try parse(try std.fmt.bufPrint(&buf, "next {t}", .{wd}), c)).date;
+            try testing.expectEqual(7, week.daysBetween(next.startOfWeek(first)));
+            const last = (try parse(try std.fmt.bufPrint(&buf, "last {t}", .{wd}), c)).date;
+            try testing.expectEqual(-7, week.daysBetween(last.startOfWeek(first)));
+            try testing.expectEqual(wd, last.weekday());
+        }
+    };
+}
+
+test "review of #588: a weekday before a numeric date picks the reading it names" {
+    const r = try parse("sat 1/2/2027", ref);
+    try testing.expectEqual(dt(2027, 1, 2), r.date);
+    try testing.expectEqual(@as(?PlainDate, null), r.other);
+    const m = try parse("mon 1/2/2027", ref);
+    try testing.expectEqual(dt(2027, 2, 1), m.date);
+    try testing.expectEqual(@as(?PlainDate, null), m.other);
+    try expectDate(dt(2027, 8, 13), "friday the 13th", .{ .today = dt(2027, 8, 1) });
+    try testing.expectError(error.Unreadable, parse("thursday the 13th", .{ .today = dt(2027, 8, 1), .prefer = .future }));
+}
+
+test "review of #588: ISO with an offset or a zone is refused; seconds are dropped to the minute" {
+    var c = ref;
+    c.allow_time = true;
+    for ([_][]const u8{ "2026-12-09T10:00Z", "2026-12-09T10:00+01:00", "2026-12-09[Europe/Paris]" }) |s| try testing.expectError(error.Unreadable, parse(s, c));
+    const r = try parse("2026-12-12T09:30:15.5", c);
+    try testing.expectEqual(@as(?PlainTime, .{ .hour = 9, .minute = 30 }), r.time);
+}
+
+test "review of #588: stray words: \"on\" only before a date, a comma only between parts, \"the\" only before an ordinal; now never with a time" {
+    var c = ref;
+    c.allow_time = true;
+    for ([_][]const u8{ "tomorrow ,", "on on friday", ", 12 dec", "tomorrow on", "the 5 days", "the 13/02", "the 3 weeks ago", "on 3pm" }) |s| {
+        if (parse(s, c)) |_| {
+            std.debug.print("read \"{s}\"\n", .{s});
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+    try expectDate(dt(2026, 12, 11), "on friday", c);
+    try expectDate(dt(2026, 12, 12), "12 dec, 3pm", c);
+    c.now = null;
+    try testing.expectError(error.Unreadable, parse("now 3pm", c));
+    // A hostile now isn't passed on.
+    c.now = .{ .hour = 31, .minute = 63 };
+    const r = try parse("now", c);
+    try testing.expect(r.time == null or r.time.?.hour <= 23);
 }
