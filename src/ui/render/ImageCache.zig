@@ -269,6 +269,7 @@ const Aged = struct { stamp: u64, key: Key };
 /// map and a sort, however many then go. Caller frees.
 fn byAge(c: *ImageCache, held: bool) error{OutOfMemory}![]Aged {
     var list: std.ArrayList(Aged) = try .initCapacity(c.gpa, c.map.count());
+    errdefer list.deinit(c.gpa);
     var it = c.map.iterator();
     while (it.next()) |kv| {
         if (@import("builtin").is_test) test_room_visits += 1;
@@ -347,6 +348,21 @@ test "the budget holds: the least recently drawn make room, the ones in use and 
     c.stamp += 1;
     try testing.expect((try c.lookup(keys[0], 1, 0, 0, 0, 0, 5, 4)) == .none);
     try testing.expect(c.bytes <= c.budget);
+}
+
+test "the list of entries by age is freed when it can't be handed over" {
+    var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var c = init(fa.allocator(), 1024);
+    defer c.deinit();
+    for (0..2) |i| {
+        c.stamp += 1;
+        _ = try c.lookup(.{ .pixels = i + 1, .width = 8, .height = 8, .w = 1, .h = 1, .fx = 0, .fy = 0 }, 1, 0, 0, 0, 0, 2, 2);
+    }
+    // One of two entries is old: the list shrinks to it, and neither the
+    // shrink nor a new buffer can be had.
+    fa.resize_fail_index = fa.resize_index;
+    fa.fail_index = fa.alloc_index + 1;
+    try testing.expectError(error.OutOfMemory, c.byAge(false));
 }
 
 test "sweep drops entries for images a frame doesn't draw" {

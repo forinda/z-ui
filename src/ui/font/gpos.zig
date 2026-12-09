@@ -134,13 +134,16 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
         var wanted: [max_lookups]u16 = undefined;
         var listed_buf: [max_lookups]u16 = undefined;
         var kern_buf: [max_lookups]u16 = undefined;
-        // The required feature's lookups `kern.Kerning` applies (a
-        // required `kern` also listed) aren't applied here as well.
+        // `kern`'s lookups are kern.zig's (a required `kern` too): one
+        // another feature here also names stays here only where
+        // `kern.Kerning` doesn't apply it, a lookup of another type than
+        // pair adjustment or a fixed-pitch font (run.zig doesn't kern
+        // those), so each applies once.
         const listed = otl.featureLookups(table, options.script, &features, false, &listed_buf);
         const kerned = otl.featureLookups(table, options.script, &.{"kern".*}, false, &kern_buf);
         const all = otl.featureLookups(table, options.script, &features, true, &wanted);
         var n: usize = 0;
-        for (all) |l| if (!sortedHas(kerned, l) or sortedHas(listed, l)) {
+        for (all) |l| if (!sortedHas(kerned, l) or (sortedHas(listed, l) and (f.fixed_pitch or !pairLookup(list, l)))) {
             all[n] = l;
             n += 1;
         };
@@ -235,6 +238,14 @@ fn resolve(out: []Position, rtl: bool) void {
 }
 
 /// Whether `list` (sorted, as `otl.featureLookups` gives) holds `v`.
+/// Whether lookup `index` is pair adjustment, through an extension:
+/// what `kern.Kerning` applies.
+fn pairLookup(list: []const u8, index: u16) bool {
+    const lookup = otl.Lookup.at(list, index) orelse return false;
+    const kind, _ = lookup.subtable(0, 9) orelse return false;
+    return kind == 2;
+}
+
 fn sortedHas(list: []const u16, v: u16) bool {
     return std.sort.binarySearch(u16, list, v, struct {
         fn order(a: u16, b: u16) std.math.Order {
@@ -785,6 +796,23 @@ test "a required kern feature is kern.zig's too: applied once, not here as well"
     const f = try test_otl.fontWith(gpa, .{ .gpos = table });
     try testing.expectEqual(-40, kern.Kerning.init(&f, &.{"DFLT".*}).pair(1, 2));
     try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 600, 0, 0 } }, try positions(gpa, &f, &.{ 1, 2 }, .{}));
+}
+
+test "a lookup kern and dist both name is applied once: by kern.zig where it kerns, else here" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var f = try test_otl.fontWith(gpa, .{ .gpos = try gposTable(gpa, &.{ .{ .tag = "dist", .lookups = &.{ 0, 1 } }, .{ .tag = "kern", .lookups = &.{ 0, 1 } } }, &.{
+        .{ .kind = 2, .subtables = &.{try pairPos(gpa, 1, &.{.{ 2, .{ 0, 0, -40 }, .{ 0, 0, 0 } }})} },
+        .{ .kind = 1, .subtables = &.{try singlePos(gpa, &.{2}, &.{.{ 0, 5, 0 }})} },
+    }) });
+    // The pair lookup is kern.zig's; the single adjustment it doesn't
+    // apply stays here.
+    try testing.expectEqual(-40, kern.Kerning.init(&f, &.{"DFLT".*}).pair(1, 2));
+    try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 600, 0, 5 } }, try positions(gpa, &f, &.{ 1, 2 }, .{}));
+    // A fixed-pitch font isn't kerned: dist's pair applied here.
+    f.fixed_pitch = true;
+    try expectPlaced(&.{ .{ 560, 0, 0 }, .{ 600, 0, 5 } }, try positions(gpa, &f, &.{ 1, 2 }, .{}));
 }
 
 test "kern is kern.zig's: its lookups aren't applied here" {

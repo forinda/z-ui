@@ -614,7 +614,7 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
                 const cols = indexesIn(drawn.x0 - left, drawn.x1 - left, c.width);
                 const rows_in = indexesIn(drawn.y0 - top, drawn.y1 - top, c.height);
                 for (rows_in[0]..rows_in[1]) |iy| for (cols[0]..cols[1]) |ix| {
-                    if (builtin.is_test) test_native_pixels += 1;
+                    if (builtin.is_test) _ = test_native_pixels.fetchAdd(1, .monotonic);
                     const x = left + @as(i32, @intCast(ix)) - drawn.x0;
                     const y = top + @as(i32, @intCast(iy)) - drawn.y0;
                     view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
@@ -1145,7 +1145,7 @@ fn indexesIn(from: i32, to: i32, len: usize) [2]usize {
 }
 
 /// Test-only: source pixels an unscaled image's loop went over.
-var test_native_pixels: u64 = 0;
+var test_native_pixels: std.atomic.Value(u64) = .init(0);
 
 fn toPixel(v: f32) i32 {
     return @intFromFloat(std.math.clamp(@round(v), -1e9, 1e9));
@@ -1805,9 +1805,9 @@ test "an unscaled image goes over only its pixels in the rows and columns drawn"
     var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
     defer glyphs.deinit();
     const cmds = [_]DrawList.Command{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .width = 64, .height = 64, .pixels = &src } }};
-    test_native_pixels = 0;
+    test_native_pixels.store(0, .monotonic);
     try renderArea(testing.allocator, &cmds, &b, .{ .x0 = 8, .y0 = 16, .x1 = 24, .y1 = 24 }, &r, &glyphs);
-    try testing.expectEqual(16 * 8, test_native_pixels);
+    try testing.expectEqual(16 * 8, test_native_pixels.load(.monotonic));
     try testing.expectEqual(0xff336699, px[16 * 64 + 8]);
     try testing.expectEqual(0xff336699, px[23 * 64 + 23]);
     try testing.expectEqual(0, px[15 * 64 + 8]);
