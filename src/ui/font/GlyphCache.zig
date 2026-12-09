@@ -577,17 +577,25 @@ test "a CBDT glyph is its PNG scaled into its box; the text's color doesn't chan
 test "a bitmap glyph's PNG bigger than the cap isn't decoded: it draws nothing" {
     const gpa = testing.allocator;
     const test_font = @import("test_font.zig");
-    // A PNG header that says 600 × 500 (its pixels never come).
-    var png: std.ArrayList(u8) = .empty;
-    defer png.deinit(gpa);
-    try png.appendSlice(gpa, "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x02\x58\x00\x00\x01\xf4\x08\x06\x00\x00\x00");
-    try png.appendSlice(gpa, &std.mem.toBytes(std.mem.nativeToBig(u32, std.hash.Crc32.hash(png.items[12..29]))));
-    const b = try test_font.bitmapTables(gpa, 4, 3, &.{.{ .width = 255, .height = 255, .bearing_y = 4, .advance = 4, .png = png.items }}, .offsets32, false);
+    // A whole PNG one row past the cap (it decodes with a higher one).
+    const w = 512;
+    const h = 513;
+    comptime std.debug.assert(w * (h - 1) == 512 * 512);
+    const px = try gpa.alloc(u32, w * h);
+    defer gpa.free(px);
+    @memset(px, 0xff00ff00);
+    const png = try @import("../render/png.zig").encode(gpa, .{ .pixels = px, .width = w, .height = h, .stride = w });
+    defer gpa.free(png);
+    const decoded = try media_png.decode(gpa, png, .{ .max_pixels = w * h });
+    decoded.deinit(gpa);
+    // Its box drawn at 8 px from a 4 ppem strike: 510 × 510 px, well
+    // under what a glyph may be.
+    const b = try test_font.bitmapTables(gpa, 4, 3, &.{.{ .width = 255, .height = 255, .bearing_y = 4, .advance = 4, .png = png }}, .offsets32, false);
     defer gpa.free(b.cblc);
     defer gpa.free(b.cbdt);
     var t: TestFont = .{ .extra = &.{ .{ .tag = "CBLC", .data = b.cblc }, .{ .tag = "CBDT", .data = b.cbdt } } };
     defer t.deinit();
-    var c = GlyphCache.init(gpa, 1 << 20);
+    var c = GlyphCache.init(gpa, 16 << 20);
     defer c.deinit();
     const id = try c.addFont(try Font.parse(try t.build(true)));
     try testing.expectEqual(null, try c.getPainted(id, 3, 8, 0, .{}, black));
