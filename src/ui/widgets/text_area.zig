@@ -1226,6 +1226,8 @@ const Editor = struct {
                 return;
             ed.place(.{ .at = w[0] }, false);
             ed.place(.{ .at = w[1] }, true);
+            // Over another caret: merged before the next event edits.
+            ed.merge();
             return;
         }
         if (st.more_n + 1 >= max_carets) return;
@@ -3335,6 +3337,71 @@ test "review of #548: a middle-click paste still being read goes in where it was
     a.t.ui.addEvent(.paste);
     try a.frame();
     try testing.expect(std.mem.count(u8, a.text.items, "P") <= 1);
+}
+
+test "review of #548: Ctrl+Delete at a caret before another's selection stops at that selection" {
+    var a: Area = undefined;
+    try a.init("abcdef gh");
+    defer a.deinit();
+    a.place(0);
+    a.st().more[0] = .{ .caret = 4, .anchor = 2 };
+    a.st().more_n = 1;
+    try a.keyWith(.delete, .{ .ctrl = true });
+    try testing.expectEqualStrings("ef gh", a.text.items);
+}
+
+test "review of #548: a middle-click paste still being read goes in where it was clicked only, not at a caret added since" {
+    var a: Area = undefined;
+    try a.init("one\ntwo");
+    defer a.deinit();
+    try a.prim.text.appendSlice(testing.allocator, "P");
+    a.prim.pending = true;
+    const p = try rowPoint(&a, 0, 1);
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = p.x, .y = p.y } });
+    try a.frame();
+    try altClick(&a, 1);
+    try a.frame();
+    a.prim.pending = false;
+    a.t.ui.addEvent(.paste);
+    try a.frame();
+    try testing.expect(std.mem.count(u8, a.text.items, "P") <= 1);
+}
+
+test "review of #548: Ctrl+Alt+Down while a middle-click paste is read cancels it, as a press elsewhere does" {
+    var a: Area = undefined;
+    try a.init("one\ntwo");
+    defer a.deinit();
+    try a.prim.text.appendSlice(testing.allocator, "P");
+    a.prim.pending = true;
+    const p = try rowPoint(&a, 0, 1);
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = p.x, .y = p.y } });
+    try a.frame();
+    try a.keyWith(.down, .{ .ctrl = true, .alt = true });
+    try expectCarets(&a, &.{ 0, 4 });
+    a.prim.pending = false;
+    a.t.ui.addEvent(.paste);
+    try a.frame();
+    try testing.expectEqualStrings("one\ntwo", a.text.items);
+}
+
+test "review of #548: Ctrl+D's word over another caret then typing in the same frame: merged first" {
+    var a: Area = undefined;
+    try a.init("foo bar");
+    defer a.deinit();
+    a.place(1);
+    a.st().more[0] = .{ .caret = 2, .anchor = 2 };
+    a.st().more_n = 1;
+    t_ui.keyWith(&a.t.ui, .d, .{ .ctrl = true });
+    t_ui.typeText(&a.t.ui, "x");
+    try a.frame();
+    try testing.expectEqualStrings("x bar", a.text.items);
+    // A word over no other caret stays as it is.
+    a.place(5);
+    a.st().more[0] = .{ .caret = 0, .anchor = 0 };
+    a.st().more_n = 1;
+    try a.keyWith(.d, .{ .ctrl = true });
+    const got = try caretsOf(&a);
+    try testing.expectEqualSlices(Selection, &.{ .{ .anchor = 0, .caret = 0 }, .{ .anchor = 2, .caret = 5 } }, got.all);
 }
 
 test "review of #548: a drag over another caret's selection then typing in the same frame: merged first" {
