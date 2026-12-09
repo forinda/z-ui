@@ -12,13 +12,20 @@
 //! frame after frame. A run not asked for during a frame is dropped when
 //! the next frame begins, like widget state (core/store.zig).
 //!
-//! Shaping: each code point's glyph from the first face that has it, then
-//! each face's stretch of glyphs through its substitutions (GSUB:
-//! ligatures, contextual alternates; see font/gsub.zig), then advances
-//! from hmtx, kerned with the next glyph: a glyph's `advance` includes
-//! its kerning, so the next glyph starts where its box ends. A ligature
-//! keeps the byte of its first character; hit.zig splits its width
-//! between the characters it covers.
+//! Shaping: the text cut into runs of one script (script.zig, UAX #24),
+//! each code point's glyph from the first face that has it, then each
+//! stretch of one script and face through the substitutions of that
+//! script's features (GSUB: ligatures, contextual alternates; see
+//! font/gsub.zig), then placed by the font's positioning (GPOS, see
+//! font/gpos.zig: advances from hmtx, marks on their bases and on each
+//! other, cursive joins; marks take no advance), then kerned with the
+//! next glyph of the same face and script (the script's `kern`
+//! features): a glyph's `advance` includes its kerning, so the next
+//! glyph starts where its box ends. A glyph is drawn at its pen `x`
+//! moved by `dx`, `dy` (a mark over its base); carets and widths use
+//! the pen alone, so a mark, inside its base's grapheme cluster, takes
+//! no caret place. A ligature keeps the byte of its first character;
+//! hit.zig splits its width between the characters it covers.
 //!
 //! Bold and italic (`shapeStyled`): a byte's style picks the face in
 //! each family's `Face.styles`; where a family has no face for it the
@@ -32,9 +39,20 @@
 //! levels mirror; then glyphs, each with the marks after it, are placed
 //! in visual order. `glyphs` stays in byte order, so x no longer rises
 //! with it once `rtl` is set.
-// ponytail: no complex scripts (reordering, positioning marks: GPOS mark
-// attachment); shaping proper fills the same `Run` later (E3). Marks in
-// right-to-left text sit after their base as in left-to-right text.
+//!
+//! Joining scripts (Arabic, Syriac, ...: joining.zig): each character's
+//! joining form is found over its whole script run, in logical order,
+//! before any face or level splits it; each glyph carries its form into
+//! GSUB, which applies `isol`, `fina`, `medi`, `init` and the rest to
+//! the glyphs of that form, in HarfBuzz's Arabic shaper's stages. Right
+//! to left a base and its marks show in reverse (`placeVisually`), so a
+//! mark, or any glyph with no advance after its base, is drawn from the
+//! base's pen, as HarfBuzz lays them out.
+// ponytail: no Indic shaper (reordering, #404): it goes where each
+// stretch meets `gsub.apply` and `gpos.apply`, with the stretch's script
+// in hand, as joining does. No Unicode normalization: e + U+0301
+// is é only where the font's GSUB composes it (HarfBuzz composes when
+// the font has the precomposed glyph).
 
 const std = @import("std");
 const wrap = @import("wrap.zig");
@@ -44,6 +62,11 @@ const measure = @import("measure.zig");
 const utf8 = @import("utf8.zig");
 const gsub = @import("../font/gsub.zig");
 const bidi = @import("bidi.zig");
+const script = @import("script.zig");
+const kern = @import("../font/kern.zig");
+const gpos = @import("../font/gpos.zig");
+const joining = @import("joining.zig");
+const grapheme = @import("grapheme.zig");
 const Face = measure.Face;
 const compact = @import("../hash_map.zig").compact;
 
@@ -59,6 +82,11 @@ pub const Glyph = struct {
     byte: u32,
     /// Its bidi embedding level: odd is right to left (bidi.zig).
     level: u8 = 0,
+    /// Where it is drawn from its pen position, in pixels, y down: a
+    /// mark moved onto its base, a glyph raised to join its neighbour
+    /// (font/gpos.zig).
+    dx: f32 = 0,
+    dy: f32 = 0,
     /// Bold or italic its face lacks, for the glyph cache to make up
     /// (`measure.styled`).
     synthetic: measure.Style = .{},
@@ -104,6 +132,21 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
     errdefer glyphs.deinit(gpa);
     var stretch: std.ArrayList(gsub.Item) = .empty;
     defer stretch.deinit(gpa);
+    var places: std.ArrayList(gpos.Position) = .empty;
+    defer places.deinit(gpa);
+    // The last glyphs of a stretch a style change ended (`max_lead`),
+    // their font and level: a stretch that starts inside their cluster
+    // in the same font (a mark in another style) is positioned after
+    // them, so it finds its base.
+    var lead: std.ArrayList(gsub.Item) = .empty;
+    defer lead.deinit(gpa);
+    var lead_font: ?*const Font = null;
+    var lead_level: u8 = 0;
+    // A joining script's run: each character's joining form, by byte
+    // from the run's start (`joins`).
+    var forms: std.ArrayList(gsub.Form) = .empty;
+    defer forms.deinit(gpa);
+    var joins = false;
 
     // Bidi levels per byte, when the text has anything right to left.
     const levels = try bidiLevels(gpa, text, base);
@@ -116,47 +159,200 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
 
     var pen: f32 = 0;
     var prev: Face = undefined; // the last glyph's face
+    var scripts: script.Iterator = .init(text);
+    var script_run: script.Run = .{ .start = 0, .end = 0, .script = .zyyy };
+    var clusters: grapheme.Iterator = .{ .bytes = text };
+    var last_hidden = false; // the last glyph a hidden placeholder
     var at: usize = 0;
     while (at < text.len) {
-        // A stretch of code points whose glyphs come from one face, at
-        // one level.
+        // A stretch of code points of one script whose glyphs come from
+        // one face, at one level.
+        if (at >= script_run.end) {
+            script_run = scripts.next().?;
+            // Forms in logical order, over the whole run: a font
+            // fallback or a change of level inside it doesn't change
+            // which letters join.
+            joins = joining.joins(script_run.script);
+            if (joins) {
+                try forms.resize(gpa, script_run.end - script_run.start);
+                joining.forms(text[script_run.start..script_run.end], forms.items);
+            }
+        }
+        const formAt = struct {
+            fn f(on: bool, fs: []const gsub.Form, byte: usize) gsub.Form {
+                return if (on) fs[byte] else .none;
+            }
+        }.f;
         const level = levelAt(levels, at);
         const d = utf8.decode(text[at..]);
-        const f, const g, const made = measure.pickStyled(faces, cpAt(d.cp, level), styleAt(spans, @intCast(at)));
+        const style = styleAt(spans, @intCast(at));
+        const f, const g, const made = pickAt(faces, text, at, d, level, style);
+        var hides = ignorable(d.cp);
+        // Asked before the stretch's own cluster checks walk on.
+        if (lead.items.len > 0 and (lead_font != f.font or lead_level != level or !insideCluster(&clusters, at))) lead.clearRetainingCapacity();
+        var style_break = false;
         stretch.clearRetainingCapacity();
-        try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at) });
+        try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
         at += d.len;
-        while (at < text.len and levelAt(levels, at) == level) {
+        while (at < script_run.end and levelAt(levels, at) == level) {
             const e = utf8.decode(text[at..]);
-            const f2, const g2, const made2 = measure.pickStyled(faces, cpAt(e.cp, level), styleAt(spans, @intCast(at)));
-            if (f2.id != f.id or made2 != made) break;
-            try stretch.append(gpa, .{ .glyph = g2, .byte = @intCast(at) });
+            if (ignorable(e.cp)) {
+                // Drawn as nothing: it stays in the stretch, whatever
+                // face maps it, so it doesn't split a word's lookups.
+                // A variation selector the face doesn't map is left
+                // out, as HarfBuzz skips it: a font's emoji ligatures
+                // ("1" + U+20E3) don't list the VS16 between.
+                // ponytail: cmap format 14 (a glyph per base and
+                // selector) isn't read; the base's own glyph is drawn.
+                const own = f.font.glyphIndex(e.cp);
+                at += e.len;
+                if (own == 0 and variationSelector(e.cp)) continue;
+                hides = true;
+                try stretch.append(gpa, .{ .glyph = own, .byte = @intCast(at - e.len), .form = formAt(joins, forms.items, at - e.len - script_run.start) });
+                continue;
+            }
+            const style2 = styleAt(spans, @intCast(at));
+            const f2, const g2, const made2 = pickAt(faces, text, at, e, level, style2);
+            if (f2.id != f.id or made2 != made) {
+                // A style change ends the stretch, inside a cluster too.
+                if (!std.meta.eql(style2, style)) {
+                    style_break = true;
+                    break;
+                }
+                // Inside a grapheme cluster (a skin tone, a keycap, the
+                // emoji after a ZWJ, a mark) it stays in the cluster's
+                // face if that face has it, so the font's ligatures see
+                // the whole sequence, as HarfBuzz's users pick fonts
+                // per cluster.
+                const own = f.font.glyphIndex(cpAt(e.cp, level));
+                if (own == 0 or !insideCluster(&clusters, at)) break;
+                try stretch.append(gpa, .{ .glyph = own, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
+                at += e.len;
+                continue;
+            }
+            try stretch.append(gpa, .{ .glyph = g2, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
             at += e.len;
         }
-        try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures });
-        for (stretch.items) |item| {
-            var adv = measure.advance(f.font, item.glyph, size);
+        const tags = script.otTags(script_run.script);
+        try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags, .joining = joins });
+        // GPOS over the lead and the stretch; the lead's own positions
+        // were taken with its stretch and are dropped.
+        const skip = lead.items.len;
+        if (skip > 0) try lead.appendSlice(gpa, stretch.items);
+        const positioned = if (skip > 0) lead.items else stretch.items;
+        try places.resize(gpa, positioned.len);
+        gpos.apply(f.font, positioned, places.items, .{ .script = tags, .rtl = level & 1 == 1 });
+        if (style_break) {
+            const tail = positioned[positioned.len - @min(positioned.len, max_lead) ..];
+            if (skip > 0) {
+                std.mem.copyForwards(gsub.Item, lead.items, tail);
+                lead.shrinkRetainingCapacity(tail.len);
+            } else try lead.appendSlice(gpa, tail);
+            lead_font = f.font;
+            lead_level = level;
+        } else lead.clearRetainingCapacity();
+        const kerning: ?kern.Kerning = if (f.font.fixed_pitch) null else .init(f.font, tags);
+        const units = size / @as(f32, @floatFromInt(f.font.units_per_em));
+        const space = if (hides) f.font.glyphIndex(' ') else 0;
+        for (stretch.items, places.items[skip..]) |item, place_in| {
+            var place = place_in;
+            var glyph = item.glyph;
+            const hidden = hides and ignorable(utf8.decode(text[item.byte..]).cp);
+            if (hidden) {
+                // A default ignorable (ZWNJ, ZWJ, a bidi mark) is the
+                // font's space with no advance, or left out when it has
+                // none, as HarfBuzz hides them.
+                if (space == 0) continue;
+                glyph = space;
+                place = .{};
+            }
+            var adv = @as(f32, @floatFromInt(place.advance)) * units;
             if (glyphs.items.len > 0) {
                 const last = &glyphs.items[glyphs.items.len - 1];
-                // Kerning within one direction only: across a change the
-                // two aren't neighbours on screen. Pairs are kerned as
-                // they show, and the left one's advance takes it: right
-                // to left, the new glyph shows left of the last.
-                if (last.level == level) {
+                // Kerning within one face, script and direction only:
+                // across a change of direction the two aren't neighbours
+                // on screen. Pairs are kerned as they show, and the left
+                // one's advance takes it: right to left, the new glyph
+                // shows left of the last. A hidden placeholder isn't
+                // kerned with either neighbour.
+                if (kerning) |*k| if (!hidden and !last_hidden and last.level == level and prev.id == f.id and last.byte >= script_run.start) {
+                    const left, const right = if (level & 1 == 0) .{ last.glyph, glyph } else .{ glyph, last.glyph };
+                    const px = @as(f32, @floatFromInt(k.pair(left, right))) * units;
                     if (level & 1 == 0) {
-                        const k = measure.kern(prev, last.glyph, f, item.glyph, size);
-                        last.advance += k;
-                        pen += k;
-                    } else adv += measure.kern(f, item.glyph, prev, last.glyph, size);
-                }
+                        last.advance += px;
+                        pen += px;
+                    } else adv += px;
+                };
             }
             prev = f;
-            try glyphs.append(gpa, .{ .font = f.id, .glyph = item.glyph, .x = pen, .advance = adv, .byte = item.byte, .level = level, .synthetic = made });
+            last_hidden = hidden;
+            try glyphs.append(gpa, .{
+                .font = f.id,
+                .glyph = glyph,
+                .x = pen,
+                .advance = adv,
+                .byte = item.byte,
+                .level = level,
+                .dx = @as(f32, @floatFromInt(place.x_offset)) * units,
+                .dy = -@as(f32, @floatFromInt(place.y_offset)) * units,
+                .synthetic = made,
+            });
             pen += adv;
         }
     }
     const rtl = levels != null and try placeVisually(gpa, glyphs.items);
     return .{ .glyphs = try glyphs.toOwnedSlice(gpa), .width = pen, .size = size, .len = @intCast(text.len), .rtl = rtl };
+}
+
+/// The face for the code point `d` at byte `at` of `text`
+/// (`measure.pickPresented`): asked for as an emoji or as text by what
+/// it is and the variation selector after it, if any.
+fn pickAt(faces: []const Face, text: []const u8, at: usize, d: utf8.Decoded, level: u8, style: measure.Style) struct { Face, u16, measure.Style } {
+    const cp = cpAt(d.cp, level);
+    const rest = text[at + d.len ..];
+    const next: ?u21 = if (std.mem.startsWith(u8, rest, "\u{FE0E}")) 0xFE0E else if (std.mem.startsWith(u8, rest, "\u{FE0F}")) 0xFE0F else null;
+    // Emoji_Presentation code points are all in 231A..2B55 and from
+    // 1F004 on: most text needs no table lookup.
+    if (next == null and (cp < 0x231A or (cp > 0x2B55 and cp < 0x1F004))) return measure.pickStyled(faces, cp, style);
+    return measure.pickPresented(faces, cp, style, measure.presentation(cp, next));
+}
+
+/// Whether byte `at` of the text `it` walks is inside a grapheme cluster
+/// (not at its start). `it` goes on from where the last call left it,
+/// clusters counted from the text's start: `at` never goes back, so a
+/// line is walked once, whatever faces it changes between.
+fn insideCluster(it: *grapheme.Iterator, at: usize) bool {
+    while (it.i < at) {
+        if (@import("builtin").is_test) test_cluster_steps += 1;
+        _ = it.next();
+    }
+    return it.i != at;
+}
+
+/// Glyphs kept from one stretch as the next's positioning context: a
+/// base and its marks (UAX #15's stream-safe text has at most 30 marks
+/// in a row).
+const max_lead = 32;
+
+/// Test-only: clusters stepped over by `insideCluster`.
+var test_cluster_steps: u64 = 0;
+
+/// Whether `cp` is a default ignorable code point (DerivedCoreProperties.txt,
+/// Unicode 17), less the Hangul fillers and the shorthand format
+/// controls, which fonts draw as HarfBuzz leaves them: ZWNJ, ZWJ, bidi
+/// controls, variation selectors, tags, the soft hyphen; never shown.
+fn ignorable(cp: u21) bool {
+    if (cp < 0xAD) return false;
+    return switch (cp) {
+        0xAD, 0x34F, 0x61C, 0x17B4...0x17B5, 0x180B...0x180F, 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0xFE00...0xFE0F, 0xFEFF, 0xFFF0...0xFFF8, 0x1D173...0x1D17A, 0xE0000...0xE0FFF => true,
+        else => false,
+    };
+}
+
+/// U+FE00..FE0F and U+E0100..E01EF: they pick a glyph for the code
+/// point before them (text or emoji presentation, CJK variants).
+fn variationSelector(cp: u21) bool {
+    return (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xE0100 and cp <= 0xE01EF);
 }
 
 /// The code point to draw: its mirror at a right-to-left level ("(" for
@@ -206,7 +402,11 @@ fn bidiLevels(gpa: std.mem.Allocator, text: []const u8, base: ?bidi.Direction) e
 
 /// Places glyphs in visual order (UAX #9 rule L2): each glyph with the
 /// marks after it (zero advance) is one unit, reordered by its level;
-/// x follows that order. Returns whether any unit is right to left.
+/// x follows that order. A right-to-left unit's glyphs show in reverse
+/// too, as HarfBuzz lays them out: its marks, and anything else with no
+/// advance (a lam-alef's alef in some fonts), are drawn from its base's
+/// pen, its left edge on screen. Returns whether any unit is right to
+/// left.
 fn placeVisually(gpa: std.mem.Allocator, glyphs: []Glyph) error{OutOfMemory}!bool {
     var units: std.ArrayList(u32) = .empty; // the first glyph of each unit
     defer units.deinit(gpa);
@@ -225,7 +425,9 @@ fn placeVisually(gpa: std.mem.Allocator, glyphs: []Glyph) error{OutOfMemory}!boo
     var pen: f32 = 0;
     for (bidi.reorder(unit_levels.items, order)) |u| {
         const end = if (u + 1 < units.items.len) units.items[u + 1] else glyphs.len;
-        for (glyphs[units.items[u]..end]) |*g| {
+        const unit = glyphs[units.items[u]..end];
+        for (0..unit.len) |k| {
+            const g = &unit[if (unit_levels.items[u] & 1 == 1) unit.len - 1 - k else k];
             g.x = pen;
             pen += g.advance;
         }
@@ -237,7 +439,7 @@ fn placeVisually(gpa: std.mem.Allocator, glyphs: []Glyph) error{OutOfMemory}!boo
 pub fn draw(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color) error{OutOfMemory}!void {
     try list.commands.ensureUnusedCapacity(gpa, run.glyphs.len);
     for (run.glyphs) |g| {
-        list.commands.appendAssumeCapacity(.{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = x + g.x, .y = y, .color = color, .synthetic = g.synthetic } });
+        list.commands.appendAssumeCapacity(.{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = x + g.x + g.dx, .y = y + g.dy, .color = color, .synthetic = g.synthetic } });
     }
 }
 
@@ -256,23 +458,26 @@ pub const Colored = struct { start: u32, end: u32, color: Color, style: measure.
 /// `drawSpan`, each glyph in the color of the range in `ranges` (sorted,
 /// not overlapping) holding its byte, `color` outside them.
 pub fn drawColored(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color, ranges: []const Colored, left: f32, right: f32) error{OutOfMemory}!void {
-    // A zero-advance glyph (a combining mark) sits at its base's end and
-    // inks over the base: it is drawn exactly when its base is.
-    var base_drawn = false;
+    // A zero-advance glyph (a combining mark) sits at an edge of its base
+    // and inks over it: it is drawn exactly when its base is. One with no
+    // base before it (a line starting with a mark) stands alone: drawn
+    // when its own place is in the span.
+    var base_drawn: ?bool = null;
     for (run.glyphs) |g| {
         const at = x + g.x;
         if (g.advance == 0) {
-            if (!base_drawn) continue;
+            if (!(base_drawn orelse (at >= left and at < right))) continue;
         } else {
             if (at >= right) {
                 base_drawn = false; // nor its marks
                 if (run.rtl) continue; // x doesn't rise with the byte
                 break; // glyphs go left to right
             }
-            base_drawn = at + g.advance > left;
-            if (!base_drawn) continue;
+            const drawn = at + g.advance > left;
+            base_drawn = drawn;
+            if (!drawn) continue;
         }
-        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at, .y = y, .color = colorAt(ranges, g.byte, color), .synthetic = g.synthetic } });
+        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at + g.dx, .y = y + g.dy, .color = colorAt(ranges, g.byte, color), .synthetic = g.synthetic } });
     }
 }
 
@@ -597,6 +802,29 @@ test "a kerned pair: the first glyph's advance takes the kerning, so carets and 
     try testing.expectEqual(measure.width(&faces, "AV", 20), run.width);
 }
 
+test "a hidden placeholder (a word joiner drawn as a space) isn't kerned on either side" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var t: TestFont = .{};
+    defer t.deinit();
+    var f = try Font.parse(try t.build(false));
+    // 'A' 1, space 4; a kern table pairing A with space both ways, -100.
+    f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ ' ', 4 }, .{ 'A', 1 } }) };
+    var kt: [32]u8 = undefined;
+    for ([_]u16{ 0, 1, 0, 26, 1, 2, 12, 1, 0, 1, 4, @bitCast(@as(i16, -100)), 4, 1, @bitCast(@as(i16, -100)) }, 0..) |v, k| std.mem.writeInt(u16, kt[2 * k ..][0..2], v, .big);
+    f.tables.kern = kt[0..30];
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    const spaced = try shape(gpa, &faces, "A A", 10, null);
+    try testing.expect(spaced.glyphs[0].advance < measure.advance(&f, 1, 10)); // real spaces kern
+    const run = try shape(gpa, &faces, "A\u{2060}A", 10, null);
+    try testing.expectEqual(3, run.glyphs.len);
+    try testing.expectEqual(4, run.glyphs[1].glyph);
+    try testing.expectEqual(measure.advance(&f, 1, 10), run.glyphs[0].advance);
+    try testing.expectEqual(0, run.glyphs[1].advance);
+    try testing.expectEqual(run.glyphs[0].advance, run.glyphs[2].x);
+}
+
 test "code ligatures: JetBrains Mono's arrow keeps a glyph per character; off when the face says so" {
     const mono = try Font.parse(@import("../font/bundled.zig").mono);
     const run = try shape(testing.allocator, &.{.{ .font = &mono, .id = 0 }}, "a->b", 20, null);
@@ -657,6 +885,35 @@ test "substitution happens within each face's stretch of text" {
     try testing.expectEqual(881, run.glyphs[2].glyph);
 }
 
+test "each script's run is shaped with its own script's features" {
+    // A GSUB table whose latn script's liga turns A (1) into B (2), and
+    // whose grek script's turns α (7) into β (5).
+    const words = [_]u16{
+        1, 0, 10, 48, 74, // version, script, feature and lookup lists
+        2, 0x6772, 0x656b, 14, 0x6c61, 0x746e, 26, // ScriptList: grek, latn
+        4, 0, 0, 0xffff, 1, 1, // grek: default LangSys, feature 1
+        4, 0, 0, 0xffff, 1, 0, // latn: feature 0
+        2, 0x6c69, 0x6761, 14, 0x6c69, 0x6761, 20, // FeatureList: liga, liga
+        0, 1, 0, // lookup 0
+        0, 1, 1, // lookup 1
+        2, 6, 26, // LookupList
+        1, 0, 1, 8, 1, 6, 1, 1, 1, 1, // single, +1, coverage: glyph 1
+        1, 0, 1, 8, 1, 6, 0xfffe, 1, 1, 7, // single, -2, coverage: glyph 7
+    };
+    var table: [words.len * 2]u8 = undefined;
+    for (words, 0..) |w, i| std.mem.writeInt(u16, table[2 * i ..][0..2], w, .big);
+    var t: TestFont = .{};
+    defer t.deinit();
+    var f = try Font.parse(try t.build(false));
+    f.tables.gsub = &table;
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "A\u{3B1}A (\u{3B1})", 10, null);
+    defer testing.allocator.free(run.glyphs);
+    var got: [7]u16 = undefined;
+    for (run.glyphs, &got) |g, *v| v.* = g.glyph;
+    // Spaces and brackets go with the Latin around them; none is mapped.
+    try testing.expectEqualSlices(u16, &.{ 2, 5, 2, 0, 0, 5, 0 }, got[0..run.glyphs.len]);
+}
+
 test "right-to-left text: Hebrew inside Latin is placed right to left, by level" {
     var t: TestFont = .{};
     defer t.deinit();
@@ -676,15 +933,17 @@ test "right-to-left text: Hebrew inside Latin is placed right to left, by level"
     try testing.expect(!ltr.rtl);
 }
 
-test "right-to-left: brackets mirror, marks stay after their base" {
+test "right-to-left: brackets mirror, marks are drawn from their base's pen" {
     const sans = try Font.parse(@import("../font/bundled.zig").sans);
     // A right-to-left paragraph: "(" shows as ")".
     const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, "\u{5D0}(", 20, null);
     defer testing.allocator.free(run.glyphs);
     try testing.expectEqual(sans.glyphIndex(')'), run.glyphs[1].glyph);
     try testing.expect(run.glyphs[1].x < run.glyphs[0].x);
-    // א with a point (zero advance): the point stays after its base, at
-    // its end, as in left-to-right text; ב goes left of them.
+    // א with a point (zero advance): right to left a base and its marks
+    // show in reverse, the marks first, so the point's pen is the base's
+    // (its left edge on screen), as HarfBuzz places them; ב goes left
+    // of them.
     var glyphs = [_]Glyph{
         .{ .font = 0, .glyph = 1, .x = 0, .advance = 6, .byte = 0 },
         .{ .font = 0, .glyph = 2, .x = 0, .advance = 5, .byte = 1, .level = 1 },
@@ -692,7 +951,7 @@ test "right-to-left: brackets mirror, marks stay after their base" {
         .{ .font = 0, .glyph = 4, .x = 0, .advance = 5, .byte = 5, .level = 1 },
     };
     try testing.expect(try placeVisually(testing.allocator, &glyphs));
-    for (glyphs, [_]f32{ 0, 11, 16, 6 }) |g, x| try testing.expectEqual(x, g.x);
+    for (glyphs, [_]f32{ 0, 11, 11, 6 }) |g, x| try testing.expectEqual(x, g.x);
 }
 
 test "drawSpan draws right-to-left glyphs in the span wherever they are" {
@@ -906,4 +1165,687 @@ test "golden: bold and italic, the bundled mono's own faces and made-up ones" {
     defer r.deinit(testing.allocator);
     try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
     try golden.expectMatches(b, "text_bold_italic");
+}
+
+test "Greek and Cyrillic kern through their own scripts in Inter" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    // Inter's GPOS lists grek and cyrl scripts, each with its kern feature.
+    for ([_][]const u8{ "\u{3A4}\u{3BF}", "\u{423}\u{43E}" }) |pair| {
+        const run = try shape(testing.allocator, &faces, pair, 20, null);
+        defer testing.allocator.free(run.glyphs);
+        try testing.expect(run.glyphs[0].advance < measure.advance(&sans, run.glyphs[0].glyph, 20));
+    }
+    // Across a change of script, no kerning: "T" then "\u{3BF}" are two runs.
+    const run = try shape(testing.allocator, &faces, "T\u{3BF}", 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(measure.advance(&sans, run.glyphs[0].glyph, 20), run.glyphs[0].advance);
+}
+
+test "golden: Latin, Greek and Cyrillic in one line, each run in its own script" {
+    const bundled = @import("../font/bundled.zig");
+    const Bitmap = @import("../render/Bitmap.zig");
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const software = @import("../render/software.zig");
+    const golden = @import("../render/golden.zig");
+
+    const w = 460;
+    const h = 72;
+    var px: [w * h]u32 = @splat(0xffffffff);
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    const mono = try Font.parse(bundled.mono);
+    const sans = try Font.parse(bundled.sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const mono_faces = [_]Face{.{ .font = &mono, .id = try cache.addFont(mono) }};
+    const sans_faces = [_]Face{.{ .font = &sans, .id = try cache.addFont(sans) }};
+    const text = "AVATAR \u{3A4}\u{3BF} \u{393}\u{3B5}\u{3B9}\u{3AC} (\u{423}\u{43E} \u{41F}\u{440}\u{438}\u{432}\u{435}\u{442}) ffi -> !=";
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    for ([_][]const Face{ &sans_faces, &mono_faces }, [_]f32{ 26, 58 }) |faces, y| {
+        const run = try shape(testing.allocator, faces, text, 18, null);
+        defer testing.allocator.free(run.glyphs);
+        try draw(&list, testing.allocator, &run, 6, y, Color.hex(0x1e1e2e));
+    }
+
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+    try golden.expectMatches(b, "text_scripts");
+}
+
+test "shaping mixed scripts survives running out of memory anywhere" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: std.mem.Allocator, fs: []const Face) !void {
+            const run = try shape(gpa, fs, "Hi \u{3A4}\u{3BF} (\u{41C}\u{438}\u{440}) \u{5D0}\u{5D1} e\u{301}", 16, null);
+            gpa.free(run.glyphs);
+        }
+    }.f, .{@as([]const Face, &faces)});
+}
+
+test "a combining mark sits on its base (GPOS mark), takes no advance and no caret place" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    // Inter has no x with an acute: the mark stays a glyph of its own.
+    const text = "x\u{301}y";
+    const run = try shape(testing.allocator, &faces, text, 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(3, run.glyphs.len);
+    const x = run.glyphs[0];
+    const acute = run.glyphs[1];
+    try testing.expectEqual(0, acute.advance);
+    try testing.expectEqual(x.x + x.advance, acute.x);
+    try testing.expectEqual(x.x + x.advance, run.glyphs[2].x);
+    // Placed by Inter's anchors: back over the x (its height already
+    // the x's).
+    try testing.expect(acute.dx < -x.advance / 4);
+    try testing.expectEqual(0, acute.dy);
+    // Drawn where it was placed.
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try draw(&list, testing.allocator, &run, 100, 50, Color.hex(0));
+    try testing.expectEqual(100 + acute.x + acute.dx, list.commands.items[1].glyph.x);
+    try testing.expectEqual(50 + acute.dy, list.commands.items[1].glyph.y);
+    list.commands.clearRetainingCapacity();
+    try drawSpan(&list, testing.allocator, &run, 100, 50, Color.hex(0), 0, 1000);
+    try testing.expectEqual(50 + acute.dy, list.commands.items[1].glyph.y);
+    // Carets: before the x, after the accent, after the y; never between
+    // the x and its accent.
+    const hit = @import("hit.zig");
+    try testing.expectEqual(0, hit.caretX(&run, text, 1));
+    try testing.expectEqual(x.advance, hit.caretX(&run, text, 3));
+    try testing.expectEqual(3, hit.hit(&run, text, x.advance * 0.9).at);
+    // A tilde on a circumflex (mark-to-mark) goes up over it.
+    const stacked = try shape(testing.allocator, &faces, "x\u{302}\u{303}", 20, null);
+    defer testing.allocator.free(stacked.glyphs);
+    try testing.expect(stacked.glyphs[2].dy < -2);
+    try testing.expectEqual(x.advance, stacked.width);
+}
+
+test "a mark whose font gives it an advance takes none" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    // Inter's dot below has an advance in hmtx; GDEF calls it a mark.
+    const run = try shape(testing.allocator, &faces, "x\u{323}", 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expect(measure.advance(&sans, run.glyphs[1].glyph, 20) > 0);
+    try testing.expectEqual(0, run.glyphs[1].advance);
+    try testing.expectEqual(run.glyphs[0].advance, run.width);
+}
+
+test "a mark with no base before it (a line starting with one) is drawn at its own place" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    const run = try shape(testing.allocator, &faces, "\u{323}x", 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(0, run.glyphs[0].advance);
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try drawSpan(&list, testing.allocator, &run, 0, 20, Color.hex(0), -std.math.inf(f32), std.math.inf(f32));
+    try testing.expectEqual(2, list.commands.items.len);
+    // Outside the span it isn't.
+    list.commands.clearRetainingCapacity();
+    try drawSpan(&list, testing.allocator, &run, 0, 20, Color.hex(0), 1, 1000);
+    try testing.expectEqual(1, list.commands.items.len);
+}
+
+test "golden: accents as combining marks land where the precomposed letters have them" {
+    const bundled = @import("../font/bundled.zig");
+    const Bitmap = @import("../render/Bitmap.zig");
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const software = @import("../render/software.zig");
+    const golden = @import("../render/golden.zig");
+    const damage = @import("../render/damage.zig");
+
+    const w = 240;
+    const row = 34;
+    const sans = try Font.parse(bundled.sans);
+    const mono = try Font.parse(bundled.mono);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const sans_faces = [_]Face{.{ .font = &sans, .id = try cache.addFont(sans) }};
+    const mono_faces = [_]Face{.{ .font = &mono, .id = try cache.addFont(mono) }};
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    // Each pair: precomposed (NFC), then decomposed (NFD): é (Inter
+    // composes it in GSUB), ỗ (ô, then a tilde on it: mark-to-base), ṍ
+    // and ǖ (a mark on a mark). Then letters no font precomposes: an
+    // acute on x, a tilde on q, a tilde on a circumflex, an acute over a
+    // dot below.
+    const nfc = "caf\u{e9} \u{1ed7} \u{1e4d} \u{1d6}";
+    const nfd = "cafe\u{301} o\u{302}\u{303} o\u{303}\u{301} u\u{308}\u{304}";
+    const rows = [_]struct { []const u8, []const Face }{
+        .{ nfc, &sans_faces },
+        .{ nfd, &sans_faces },
+        .{ nfc, &mono_faces },
+        .{ nfd, &mono_faces },
+        .{ "x\u{301} q\u{303} x\u{302}\u{303} e\u{323}\u{301}", &sans_faces },
+    };
+    var px: [w * row * rows.len]u32 = @splat(0xffffffff);
+    var ink: [rows.len]?damage.Area = @splat(null);
+    for (rows, 0..) |rw, k| {
+        const strip = px[w * row * k ..][0 .. w * row];
+        var b: Bitmap = .{ .pixels = strip, .width = w, .height = row, .stride = w };
+        var list: DrawList = .{};
+        defer list.deinit(testing.allocator);
+        const run = try shape(testing.allocator, rw[1], rw[0], 20, null);
+        defer testing.allocator.free(run.glyphs);
+        try draw(&list, testing.allocator, &run, 6, 26, Color.hex(0x1e1e2e));
+        try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+        // Every inked pixel is inside some command's damage bounds.
+        for (0..row) |y| for (0..w) |x| {
+            if (strip[y * w + x] == 0xffffffff) continue;
+            ink[k] = damage.Area.join(ink[k], .{ .x0 = @intCast(x), .y0 = @intCast(y), .x1 = @intCast(x + 1), .y1 = @intCast(y + 1) });
+            var covered = false;
+            for (list.commands.items) |c| {
+                const a = damage.bounds(c, cache.fonts.items) orelse continue;
+                if (a.x0 <= x and x < a.x1 and a.y0 <= y and y < a.y1) covered = true;
+            }
+            try testing.expect(covered);
+        };
+    }
+    // The decomposed accents reach as high and as far right as the
+    // precomposed ones, to a pixel (the two are hinted apart); in Inter,
+    // which has every one of them, hardly a pixel differs much.
+    for ([_]usize{ 0, 2 }) |k| {
+        const a = ink[k].?;
+        const d = ink[k + 1].?;
+        try testing.expect(@abs(a.y0 - d.y0) <= 1 and @abs(a.x1 - d.x1) <= 1);
+    }
+    var differ: usize = 0;
+    var inked: usize = 0;
+    for (px[0 .. w * row], px[w * row ..][0 .. w * row]) |p, q| {
+        if (p != 0xffffffff) inked += 1;
+        if (@abs(@as(i32, @intCast(p & 0xff)) - @as(i32, @intCast(q & 0xff))) > 96) differ += 1;
+    }
+    try testing.expect(differ * 20 < inked);
+    try golden.expectMatches(.{ .pixels = &px, .width = w, .height = row * rows.len, .stride = w }, "text_marks");
+}
+
+/// Test helper: a cmap format 12 subtable mapping each (code point,
+/// glyph) pair, sorted by code point.
+fn cmap12(gpa: std.mem.Allocator, pairs: []const [2]u32) ![]const u8 {
+    const out = try gpa.alloc(u8, 16 + 12 * pairs.len);
+    std.mem.writeInt(u16, out[0..2], 12, .big);
+    std.mem.writeInt(u16, out[2..4], 0, .big);
+    std.mem.writeInt(u32, out[4..8], @intCast(out.len), .big);
+    std.mem.writeInt(u32, out[8..12], 0, .big);
+    std.mem.writeInt(u32, out[12..16], @intCast(pairs.len), .big);
+    for (pairs, 0..) |p, i| {
+        const at = out[16 + 12 * i ..];
+        std.mem.writeInt(u32, at[0..4], p[0], .big);
+        std.mem.writeInt(u32, at[4..8], p[0], .big);
+        std.mem.writeInt(u32, at[8..12], p[1], .big);
+    }
+    return out;
+}
+
+/// Test helper: the test font with Arabic letters in its cmap (A, B, C
+/// as before; beh 1,
+/// alef 2, lam 3, fatha 4, ZWNJ 5, ZWJ 6) and an `arab` GSUB: each
+/// form's feature adds to beh, alef and lam (isol 10, fina 20, medi 30,
+/// init 40), and `rlig` makes lam (init) + alef (fina) glyph 7.
+fn arabicFont(gpa: std.mem.Allocator) !Font {
+    const test_otl = @import("../font/test_otl.zig");
+    const b = test_otl.bytes;
+    const single = struct {
+        fn f(a: std.mem.Allocator, delta: u16) ![]const u8 {
+            var t = b(a);
+            try t.u16s(&.{ 1, 6, delta });
+            try t.buf.appendSlice(a, try test_otl.coverage(a, &.{ 1, 2, 3 }));
+            return t.buf.items;
+        }
+    }.f;
+    // LigatureSubst: its coverage ({43}) at 8, its one set at 14: 7
+    // from 43 + 22.
+    var st = b(gpa);
+    try st.u16s(&.{ 1, 8, 1, 14, 1, 1, 43, 1, 4, 7, 2, 22 });
+    const gsub_table = try test_otl.layoutTable(gpa, "arab", &.{
+        .{ .tag = "isol", .lookups = &.{0} },
+        .{ .tag = "fina", .lookups = &.{1} },
+        .{ .tag = "medi", .lookups = &.{2} },
+        .{ .tag = "init", .lookups = &.{3} },
+        .{ .tag = "rlig", .lookups = &.{4} },
+    }, &.{
+        .{ .kind = 1, .subtables = &.{try single(gpa, 10)} },
+        .{ .kind = 1, .subtables = &.{try single(gpa, 20)} },
+        .{ .kind = 1, .subtables = &.{try single(gpa, 30)} },
+        .{ .kind = 1, .subtables = &.{try single(gpa, 40)} },
+        .{ .kind = 4, .subtables = &.{st.buf.items} },
+    });
+    var f = try test_otl.fontWith(gpa, .{ .gsub = gsub_table });
+    f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x41, 1 }, .{ 0x42, 2 }, .{ 0x43, 3 }, .{ 0x627, 2 }, .{ 0x628, 1 }, .{ 0x644, 3 }, .{ 0x64E, 4 }, .{ 0x200C, 5 }, .{ 0x200D, 6 } }) };
+    return f;
+}
+
+test "Arabic: each letter takes its joining form, found in logical order" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const f = try arabicFont(arena.allocator());
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    for ([_]struct { []const u8, []const u16 }{
+        // beh beh alef, space, beh: initial, medial, final; isolated.
+        .{ "\u{628}\u{628}\u{627} \u{628}", &.{ 41, 31, 22, 0, 11 } },
+        // A vowel sign between doesn't break the join; ZWNJ does, ZWJ
+        // makes one (neither drawn: this font has no space for them).
+        .{ "\u{628}\u{64E}\u{628}", &.{ 41, 4, 21 } },
+        .{ "\u{628}\u{200C}\u{628}", &.{ 11, 11 } },
+        .{ "\u{628}\u{200D}", &.{41} },
+        // Inside Latin, the Arabic word still joins.
+        .{ "AB \u{628}\u{628} C", &.{ 1, 2, 0, 41, 21, 0, 3 } },
+    }) |c| {
+        const run = try shape(testing.allocator, &faces, c[0], 10, null);
+        defer testing.allocator.free(run.glyphs);
+        var got: [16]u16 = undefined;
+        for (run.glyphs, got[0..run.glyphs.len]) |g, *v| v.* = g.glyph;
+        testing.expectEqualSlices(u16, c[1], got[0..run.glyphs.len]) catch |e| {
+            std.debug.print("got {any}\n", .{got[0..run.glyphs.len]});
+            return e;
+        };
+        try testing.expect(run.rtl);
+    }
+}
+
+test "Arabic: lam-alef is one glyph; carets go between its letters, right to left" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const f = try arabicFont(arena.allocator());
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    const hit = @import("hit.zig");
+    const text = "\u{644}\u{627}";
+    const run = try shape(testing.allocator, &faces, text, 10, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(1, run.glyphs.len);
+    try testing.expectEqual(7, run.glyphs[0].glyph);
+    try testing.expectEqual(6, run.width);
+    // Right to left: before the lam at the right edge, between the two
+    // in the middle, after the alef at the left edge.
+    try testing.expectEqual(6, hit.caretX(&run, text, 0));
+    try testing.expectEqual(3, hit.caretX(&run, text, 2));
+    try testing.expectEqual(0, hit.caretX(&run, text, 4));
+    try testing.expectEqual(0, hit.hit(&run, text, 5.5).at);
+    try testing.expectEqual(2, hit.hit(&run, text, 3.5).at);
+    try testing.expectEqual(2, hit.hit(&run, text, 2.5).at);
+    try testing.expectEqual(4, hit.hit(&run, text, 0.5).at);
+    const spans = try hit.selection(testing.allocator, &run, text, 0, 2);
+    defer testing.allocator.free(spans);
+    try testing.expectEqualSlices(hit.Span, &.{.{ .x0 = 3, .x1 = 6 }}, spans);
+}
+
+test "Arabic in a font without it, or without its features, still draws" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const text = "\u{633}\u{644}\u{627}\u{645} \u{0644}\u{0627}";
+    const run = try shape(testing.allocator, &.{.{ .font = &sans, .id = 0 }}, text, 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(7, run.glyphs.len);
+    try testing.expect(run.rtl);
+}
+
+test "Arabic shaping survives running out of memory anywhere" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const f = try arabicFont(arena.allocator());
+    // Never resized in place: whether `testing.allocator` can shrink a
+    // block where it is depends on what it handed out before, and a
+    // shrink that can't falls back to an allocation, changing the count
+    // `checkAllAllocationFailures` relies on from run to run.
+    var no_resize: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    try testing.checkAllAllocationFailures(no_resize.allocator(), struct {
+        fn go(gpa: std.mem.Allocator, font: *const Font) !void {
+            const run = try shape(gpa, &.{.{ .font = font, .id = 0 }}, "A \u{644}\u{627}\u{628}\u{628} B", 10, null);
+            gpa.free(run.glyphs);
+        }
+    }.go, .{&f});
+}
+
+/// Test-only: Noto Sans Arabic Regular (SIL OFL 1.1, the license beside
+/// it), committed so the Arabic tests always run. Never in an app: only
+/// tests refer to it, and build.zig doesn't ship `testdata`.
+const noto_sans_arabic = @embedFile("testdata/fonts/NotoSansArabic-Regular.ttf");
+
+/// Test helper: a Noto Arabic family's regular face from the system
+/// ("NotoNaskhArabic"), or null when it isn't installed. Free with
+/// `testing.allocator`.
+fn systemArabic(comptime family: []const u8) ?[]u8 {
+    for ([_][]const u8{
+        "/usr/share/fonts/truetype/noto/" ++ family ++ "-Regular.ttf",
+        "/usr/share/fonts/noto/" ++ family ++ "-Regular.ttf",
+        "/usr/share/fonts/google-noto/" ++ family ++ "-Regular.ttf",
+    }) |path| {
+        return std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(8 << 20)) catch continue;
+    }
+    return null;
+}
+
+test "Noto Sans Arabic: joined forms are the glyphs its presentation forms map to" {
+    const f = try Font.parse(noto_sans_arabic);
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    // Each case: the text, and the presentation form (Arabic
+    // Presentation Forms-B, the forms as characters) of each glyph the
+    // shaper gives, by the font's own cmap. Isolated letters keep the
+    // letter's own glyph (the font's presentation forms map to copies).
+    for ([_]struct { []const u8, []const u21 }{
+        // seen: isolated; then initial, medial, final in a row.
+        .{ "\u{633}", &.{0x633} },
+        .{ "\u{633}\u{633}\u{633}", &.{ 0xFEB3, 0xFEB4, 0xFEB2 } },
+        // meem alef: initial, final; alef meem: both isolated.
+        .{ "\u{645}\u{627}", &.{ 0xFEE3, 0xFE8E } },
+        .{ "\u{627}\u{645}", &.{ 0x627, 0x645 } },
+        // ZWNJ breaks a join; it is drawn as the font's space.
+        .{ "\u{645}\u{200C}\u{645}", &.{ 0x645, ' ', 0x645 } },
+        // lam alef: the required ligature, isolated and after a joining
+        // letter.
+        .{ "\u{644}\u{627}", &.{0xFEFB} },
+        .{ "\u{633}\u{644}\u{627}", &.{ 0xFEB3, 0xFEFC } },
+    }) |c| {
+        const run = try shape(testing.allocator, &faces, c[0], 20, null);
+        defer testing.allocator.free(run.glyphs);
+        var want: [8]u16 = undefined;
+        for (c[1], want[0..c[1].len]) |cp, *g| g.* = f.glyphIndex(cp);
+        var got: [8]u16 = undefined;
+        for (run.glyphs, got[0..run.glyphs.len]) |g, *v| v.* = g.glyph;
+        testing.expectEqualSlices(u16, want[0..c[1].len], got[0..run.glyphs.len]) catch |e| {
+            std.debug.print("case {any}: got {any}\n", .{ c[0], got[0..run.glyphs.len] });
+            return e;
+        };
+    }
+}
+
+test "golden: Noto Sans Arabic joined, with marks, lam-alef and Latin, dark on light and light on dark" {
+    const Bitmap = @import("../render/Bitmap.zig");
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const software = @import("../render/software.zig");
+    const golden = @import("../render/golden.zig");
+
+    const w = 300;
+    const row = 48;
+    const arabic = try Font.parse(noto_sans_arabic);
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const faces = [_]Face{
+        .{ .font = &sans, .id = try cache.addFont(sans) },
+        .{ .font = &arabic, .id = try cache.addFont(arabic) },
+    };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    // A greeting; Persian "I want" with a ZWNJ keeping the mi- prefix
+    // apart; lam-alef alone; a vowelled bismillah (fatha, kasra, sukun,
+    // shadda on shadda's base, a dagger alef); Arabic in a Latin line,
+    // drawn left to right with the Arabic word right to left inside it.
+    const lines = [_][]const u8{
+        "\u{627}\u{644}\u{633}\u{644}\u{627}\u{645} \u{639}\u{644}\u{64A}\u{643}\u{645}",
+        "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}",
+        "\u{644}\u{627}",
+        "\u{628}\u{650}\u{633}\u{652}\u{645}\u{650} \u{627}\u{644}\u{644}\u{651}\u{64E}\u{647}\u{650} \u{627}\u{644}\u{631}\u{651}\u{64E}\u{62D}\u{652}\u{645}\u{64E}\u{670}\u{646}\u{650}",
+        "Hello 123 \u{639}\u{631}\u{628}\u{64A} world",
+    };
+    var px: [w * row * lines.len]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = row * lines.len, .stride = w };
+    inline for (.{ .{ 0x4c4f69, 0xe6e9ef }, .{ 0xcdd6f4, 0x181825 } }, .{ "text_arabic_light", "text_arabic_dark" }) |fg_bg, name| {
+        const bg = Color.hex(fg_bg[1]);
+        @memset(&px, @as(u32, 0xff) << 24 | @as(u32, bg.r) << 16 | @as(u32, bg.g) << 8 | bg.b);
+        var list: DrawList = .{};
+        defer list.deinit(testing.allocator);
+        for (lines, 0..) |line, k| {
+            const run = try shape(testing.allocator, &faces, line, 24, null);
+            defer testing.allocator.free(run.glyphs);
+            // Right to left lines from the right edge, as a paragraph.
+            const x: f32 = if (run.rtl) w - 8 - run.width else 8;
+            try draw(&list, testing.allocator, &run, x, @floatFromInt(k * row + 32), Color.hex(fg_bg[0]));
+        }
+        try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+        try golden.expectMatches(b, name);
+    }
+}
+
+test "Noto Naskh Arabic: lam-alef's alef, a glyph of no advance, is drawn over the lam" {
+    const data = systemArabic("NotoNaskhArabic") orelse return error.SkipZigTest;
+    defer testing.allocator.free(data);
+    const f = try Font.parse(data);
+    // The font's rlig gives lam and alef their lam-alef shapes (two
+    // glyphs, the alef with no advance) rather than one ligature. Right
+    // to left the alef is drawn first, from the lam's pen: its left
+    // edge on screen, where the lam's shape leaves room for it.
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "\u{644}\u{627}", 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    try testing.expectEqual(0, run.glyphs[1].advance);
+    try testing.expectEqual(run.glyphs[0].x, run.glyphs[1].x);
+}
+
+test "ZWNJ, ZWJ and other default ignorables draw nothing and take no room" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // The Arabic test font maps ZWNJ and ZWJ to glyphs 600 wide and has
+    // no space: they're left out. The joins they make or break stay.
+    const f = try arabicFont(arena.allocator());
+    const run = try shape(testing.allocator, &.{.{ .font = &f, .id = 0 }}, "\u{628}\u{200C}\u{628}\u{200D}", 10, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    try testing.expectEqual(11, run.glyphs[0].glyph);
+    try testing.expectEqual(41, run.glyphs[1].glyph);
+    // Inter has a space: they become it, with no advance, and stay in
+    // the face's stretch (Inter maps neither).
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{ .{ .font = &sans, .id = 0 }, .{ .font = &f, .id = 1 } };
+    const text = "a\u{200C}b\u{200B}\u{2060}c\u{FEFF}\u{200E}";
+    const latin = try shape(testing.allocator, &faces, text, 20, null);
+    defer testing.allocator.free(latin.glyphs);
+    const plain = try shape(testing.allocator, &faces, "abc", 20, null);
+    defer testing.allocator.free(plain.glyphs);
+    try testing.expectEqual(plain.width, latin.width);
+    for (latin.glyphs) |g| {
+        try testing.expectEqual(0, g.font);
+        if (g.glyph == sans.glyphIndex(' ')) try testing.expectEqual(0, g.advance);
+    }
+    try testing.expectEqual(8, latin.glyphs.len);
+}
+
+test "an emoji shows from a face with it in color; VS15 keeps it in text, VS16 asks for color" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const text_font = try Font.parse(try t.build(true)); // U+1F600 in no color
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const color_font = try Font.parse(data); // U+1F600 in color
+    const faces = [_]Face{ .{ .font = &text_font, .id = 0 }, .{ .font = &color_font, .id = 1 } };
+    for ([_]struct { []const u8, u16 }{
+        .{ "\u{1F600}", 1 },
+        .{ "\u{1F600}\u{FE0F}", 1 },
+        .{ "\u{1F600}\u{FE0E}", 0 },
+    }) |case| {
+        const run = try shape(testing.allocator, &faces, case[0], 10, null);
+        defer testing.allocator.free(run.glyphs);
+        // The selector is drawn as nothing (neither font has a space).
+        try testing.expectEqual(1, run.glyphs.len);
+        try testing.expectEqual(case[1], run.glyphs[0].font);
+        try testing.expectEqual(3, run.glyphs[0].glyph);
+    }
+}
+
+/// Test helper: the color test font (test_font.colorFont) with emoji in
+/// its cmap: man 1, woman 2, ZWJ 6, a skin tone 7, '1' 4, the keycap
+/// mark (U+20E3) 6; its `ccmp` joins man ZWJ woman into glyph 5 (the
+/// family, in color), man + skin tone and 1 + keycap into glyph 3, as
+/// Noto Color Emoji's does (its sequences have no VS16: it maps none).
+fn emojiFont(gpa: std.mem.Allocator, data: []const u8) !Font {
+    const test_otl = @import("../font/test_otl.zig");
+    // LigatureSubst: coverage {man, '1'} at 10; man's set at 18 with two
+    // ligatures (set-relative 6 and 14), '1''s at 38 with one (4).
+    var st = test_otl.bytes(gpa);
+    try st.u16s(&.{ 1, 10, 2, 18, 38, 1, 2, 1, 4, 2, 6, 14, 5, 3, 6, 2, 3, 2, 7, 1, 4, 3, 2, 6 });
+    var f = try Font.parse(data);
+    f.tables.gsub = try test_otl.layoutTable(gpa, "DFLT", &.{.{ .tag = "ccmp", .lookups = &.{0} }}, &.{.{ .kind = 4, .subtables = &.{st.buf.items} }});
+    f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ '1', 4 }, .{ 0x200D, 6 }, .{ 0x20E3, 6 }, .{ 0x1F3FD, 7 }, .{ 0x1F468, 1 }, .{ 0x1F469, 2 } }) };
+    return f;
+}
+
+test "an emoji ZWJ sequence, a skin tone or a keycap is one glyph, from the font's ligatures, and one caret stop" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const emoji = try emojiFont(gpa, data);
+    // The text face has a skin tone swatch of its own (glyph 1), as
+    // some text fonts do: inside an emoji's cluster it gives way.
+    var t: TestFont = .{};
+    defer t.deinit();
+    var text_font = try Font.parse(try t.build(false));
+    text_font.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ '1', 1 }, .{ 'A', 1 }, .{ 0x1F3FD, 1 } }) };
+    const faces = [_]Face{ .{ .font = &text_font, .id = 0 }, .{ .font = &emoji, .id = 1 } };
+    for ([_]struct { []const u8, u16 }{
+        .{ "A\u{1F468}\u{200D}\u{1F469}A", 5 },
+        .{ "A\u{1F468}\u{1F3FD}A", 3 },
+        // The text face has '1', but VS16 asks for color; the selector,
+        // which the color font doesn't map, isn't in the way.
+        .{ "A1\u{FE0F}\u{20E3}A", 3 },
+    }) |case| {
+        const text = case[0];
+        const run = try shape(testing.allocator, &faces, text, 10, null);
+        defer testing.allocator.free(run.glyphs);
+        try testing.expectEqual(3, run.glyphs.len);
+        try testing.expectEqual(1, run.glyphs[1].font);
+        try testing.expectEqual(case[1], run.glyphs[1].glyph);
+        try testing.expectEqual(1, run.glyphs[1].byte);
+        // The emoji is one grapheme cluster: no caret inside it.
+        const hit = @import("hit.zig");
+        const last = text.len - 1;
+        for (2..last) |at| try testing.expectEqual(hit.caretX(&run, text, 1), hit.caretX(&run, text, at));
+        try testing.expect(hit.caretX(&run, text, last) > hit.caretX(&run, text, 1));
+    }
+    // A skin tone alone is an emoji (Emoji_Presentation): the color
+    // font's; with VS15, the text face's.
+    for ([_]struct { []const u8, u16 }{ .{ "\u{1F3FD}", 1 }, .{ "\u{1F3FD}\u{FE0E}", 0 } }) |case| {
+        const alone = try shape(testing.allocator, &faces, case[0], 10, null);
+        defer testing.allocator.free(alone.glyphs);
+        try testing.expectEqual(case[1], alone.glyphs[0].font);
+    }
+}
+
+test "a face change doesn't restart grapheme clusters: U S C is a flag and a letter" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var t: TestFont = .{};
+    defer t.deinit();
+    const data = try t.build(false);
+    // Face 0 has U and C, face 1 S and C.
+    var a = try Font.parse(data);
+    a.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x1F1E8, 2 }, .{ 0x1F1FA, 1 } }) };
+    var b = try Font.parse(data);
+    b.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x1F1E8, 2 }, .{ 0x1F1F8, 1 } }) };
+    const faces = [_]Face{ .{ .font = &a, .id = 0 }, .{ .font = &b, .id = 1 } };
+    const run = try shape(testing.allocator, &faces, "\u{1F1FA}\u{1F1F8}\u{1F1E8}", 10, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(3, run.glyphs.len);
+    // C starts a cluster of its own: the first face that has it.
+    try testing.expectEqual(0, run.glyphs[2].font);
+}
+
+test "a long line of marks a fallback face maps is shaped without going back over it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var t: TestFont = .{};
+    defer t.deinit();
+    const data = try t.build(false);
+    // The primary maps only the acute; the fallback both.
+    var a = try Font.parse(data);
+    a.cmap = .{ .format12 = try cmap12(gpa, &.{.{ 0x301, 1 }}) };
+    var b = try Font.parse(data);
+    b.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 'x', 2 }, .{ 0x301, 1 } }) };
+    const faces = [_]Face{ .{ .font = &a, .id = 0 }, .{ .font = &b, .id = 1 } };
+    const n = 2000;
+    const text = try gpa.alloc(u8, 3 * n);
+    for (0..n) |i| @memcpy(text[3 * i ..][0..3], "x\u{301}");
+    test_cluster_steps = 0;
+    const run = try shape(gpa, &faces, text, 10, null);
+    try testing.expectEqual(2 * n, run.glyphs.len);
+    for (run.glyphs) |g| try testing.expectEqual(1, g.font);
+    try testing.expect(test_cluster_steps <= 2 * n);
+}
+
+test "a style change inside a cluster is kept: a mark made bold on its own" {
+    const mono = try Font.parse(@import("../font/bundled.zig").mono);
+    const faces = [_]Face{.{ .font = &mono, .id = 0 }};
+    const run = try shapeStyled(testing.allocator, &faces, "x\u{323}", 20, null, &.{.{ .start = 1, .end = 3, .color = Color.hex(0), .style = .{ .bold = true } }});
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    try testing.expect(!run.glyphs[0].synthetic.bold);
+    try testing.expect(run.glyphs[1].synthetic.bold);
+}
+
+test "a mark made bold on its own still sits on its base" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    const plain = try shape(testing.allocator, &faces, "x\u{301}", 20, null);
+    defer testing.allocator.free(plain.glyphs);
+    const run = try shapeStyled(testing.allocator, &faces, "x\u{301}", 20, null, &.{.{ .start = 1, .end = 3, .color = Color.hex(0), .style = .{ .bold = true } }});
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    try testing.expect(run.glyphs[1].synthetic.bold);
+    try testing.expect(plain.glyphs[1].dx < 0);
+    try testing.expectEqual(plain.glyphs[1].x, run.glyphs[1].x);
+    try testing.expectEqual(plain.glyphs[1].dx, run.glyphs[1].dx);
+    try testing.expectEqual(plain.glyphs[1].dy, run.glyphs[1].dy);
+}
+
+test "Noto Color Emoji, where installed: sequences are one glyph each, drawn in color" {
+    const gpa = testing.allocator;
+    const path = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf";
+    const data = std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(64 << 20)) catch return error.SkipZigTest;
+    defer gpa.free(data);
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    var cache = GlyphCache.init(gpa, 8 << 20);
+    defer cache.deinit();
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const noto = try Font.parse(data);
+    try testing.expect(!noto.hasOutlines() and noto.hasColor());
+    const faces = [_]Face{ .{ .font = &sans, .id = try cache.addFont(sans) }, .{ .font = &noto, .id = try cache.addFont(noto) } };
+    // A family (ZWJ; Noto draws it in grays), a skin tone, a flag, a
+    // keycap ('1' is Inter's, but VS16 asks for color), a heart with VS16.
+    for ([_][]const u8{ "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{1F44D}\u{1F3FD}", "\u{1F1F0}\u{1F1EA}", "1\u{FE0F}\u{20E3}", "\u{2764}\u{FE0F}" }, 0..) |seq, k| {
+        const run = try shape(gpa, &faces, seq, 32, null);
+        defer gpa.free(run.glyphs);
+        try testing.expectEqual(1, run.glyphs.len);
+        const g = run.glyphs[0];
+        try testing.expectEqual(faces[1].id, g.font);
+        try testing.expect(noto.isColorGlyph(g.glyph));
+        const p = (try cache.getPainted(g.font, g.glyph, 32, 0, .{}, .{ .r = 0, .g = 0, .b = 0 })).?;
+        // Some pixel is neither gray nor clear: color.
+        const colored = for (p.mask.color.?) |px| {
+            const r: u8 = @truncate(px >> 16);
+            const gr: u8 = @truncate(px >> 8);
+            const b: u8 = @truncate(px);
+            if (px >> 24 > 128 and (r != gr or gr != b)) break true;
+        } else false;
+        try testing.expect(colored or k == 0);
+        // About an em across.
+        try testing.expect(p.mask.width >= 28 and p.mask.width <= 44);
+    }
+}
+
+test "shaping emoji sequences fails cleanly on every allocation" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const emoji = try emojiFont(arena.allocator(), data);
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{ .{ .font = &sans, .id = 0 }, .{ .font = &emoji, .id = 1 } };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: std.mem.Allocator, fs: []const Face) !void {
+            for ([_][]const u8{ "a\u{1F468}\u{200D}\u{1F469} 1\u{FE0F}\u{20E3}\u{1F468}\u{1F3FD}", "\u{1F468}\u{1F3FD} \u{5D0}" }) |text| {
+                const run = try shape(gpa, fs, text, 12, null);
+                gpa.free(run.glyphs);
+            }
+        }
+    }.f, .{@as([]const Face, &faces)});
 }

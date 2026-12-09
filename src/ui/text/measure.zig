@@ -21,6 +21,7 @@ const kerning = @import("../font/kern.zig");
 const DrawList = @import("../render/DrawList.zig");
 const Color = @import("../render/color.zig").Color;
 const utf8 = @import("utf8.zig");
+const grapheme = @import("grapheme.zig");
 
 /// Vertical metrics of one line, in pixels.
 pub const LineMetrics = struct {
@@ -58,7 +59,8 @@ pub fn underline(font: *const Font, size: f32) Underline {
 
 /// Line metrics for `text` set with `faces`: the tallest ascent and
 /// deepest descent of the primary face and every fallback face the text
-/// draws a code point from, and the larger line gap. So glyphs from a
+/// draws a code point from (as shaping picks it: a color emoji's face
+/// before a text face that has it plain), and the larger line gap. So glyphs from a
 /// taller fallback (CJK, emoji, symbols) fit in the line box.
 ///
 /// A view with one line height for every line (a code editor) uses the
@@ -67,9 +69,18 @@ pub fn underline(font: *const Font, size: f32) Underline {
 pub fn lineMetricsFor(faces: []const Face, text: []const u8, size: f32) LineMetrics {
     var m = lineMetrics(faces[0].font, size);
     var gap = m.height - m.ascent - m.descent;
-    var it: utf8.Iterator = .{ .bytes = text };
-    while (it.next()) |cp| {
-        const f, _ = pick(faces, cp);
+    var at: usize = 0;
+    while (at < text.len) {
+        const d = utf8.decode(text[at..]);
+        at += d.len;
+        // The face shaping takes it from (`run.shape`): an emoji or text
+        // as it and a variation selector after it ask.
+        const rest = text[at..];
+        const next: ?u21 = if (std.mem.startsWith(u8, rest, "\u{FE0E}")) 0xFE0E else if (std.mem.startsWith(u8, rest, "\u{FE0F}")) 0xFE0F else null;
+        // Emoji_Presentation code points are all in 231A..2B55 and from
+        // 1F004 on: most text needs no table lookup.
+        const plain = next == null and (d.cp < 0x231A or (d.cp > 0x2B55 and d.cp < 0x1F004));
+        const f, _, _ = if (plain) pickStyled(faces, d.cp, .{}) else pickPresented(faces, d.cp, .{}, presentation(d.cp, next));
         if (f.font == faces[0].font) continue;
         const o = lineMetrics(f.font, size);
         m.ascent = @max(m.ascent, o.ascent);
@@ -143,10 +154,60 @@ pub fn pickStyled(faces: []const Face, cp: u21, style: Style) struct { Face, u16
     return .{ faces[0], 0, style };
 }
 
+/// How a code point asks to be shown (UTS #51): as a color emoji, as
+/// text, or either (whatever face has it first).
+pub const Presentation = enum { any, text, emoji };
+
+/// How `cp` asks to be shown, with `next` the code point after it:
+/// U+FE0E (VS15) asks for text, U+FE0F (VS16) for emoji; else emoji if
+/// it is Emoji_Presentation ("😀"), any otherwise ("❤", "A").
+/// Spec: https://www.unicode.org/reports/tr51/#Presentation_Style
+pub fn presentation(cp: u21, next: ?u21) Presentation {
+    if (next) |n| switch (n) {
+        0xFE0E => return .text,
+        0xFE0F => return .emoji,
+        else => {},
+    };
+    return if (grapheme.emojiPresentation(cp)) .emoji else .any;
+}
+
+/// `pickStyled`, a face picked for `want`: an emoji from the first face
+/// with a color glyph for it (`Font.isColorGlyph`; not made bold or
+/// slanted), else from the first color font that has it at all (a
+/// keycap's digit, which its ligatures color); text from the first face
+/// with a glyph for it in no color; either way, `pickStyled` when no
+/// face has it so.
+pub fn pickPresented(faces: []const Face, cp: u21, style: Style, want: Presentation) struct { Face, u16, Style } {
+    switch (want) {
+        .any => {},
+        .emoji => {
+            for (faces) |face| {
+                const g = face.font.glyphIndex(cp);
+                if (g != 0 and face.font.isColorGlyph(g)) return .{ face, g, .{} };
+            }
+            // A color font's plain glyph: the start of a sequence its
+            // ligatures draw in color (a keycap's digit).
+            for (faces) |face| {
+                const g = face.font.glyphIndex(cp);
+                if (g != 0 and face.font.hasColor()) return .{ face, g, .{} };
+            }
+        },
+        .text => for (faces) |face| {
+            const f, const made = styled(face, style);
+            const g = f.font.glyphIndex(cp);
+            if (g != 0 and !f.font.isColorGlyph(g)) return .{ f, g, made };
+            const own = face.font.glyphIndex(cp);
+            if (own != 0 and !face.font.isColorGlyph(own)) return .{ face, own, style };
+        },
+    }
+    return pickStyled(faces, cp, style);
+}
+
 /// Width in pixels of `text` (UTF-8, any bytes) set in one line, each
 /// code point from the first face in `faces` that has it, pairs kerned.
 // ponytail: one glyph per code point: no ligatures or other substitutions
-// (run.shape applies them), no complex scripts.
+// (run.shape applies them), no complex scripts, no emoji presentation
+// (VS16 doesn't pick a color face here; run.shape's `pickPresented` does).
 pub fn width(faces: []const Face, text: []const u8, size: f32) f32 {
     var pen: f32 = 0;
     var prev: ?struct { Face, u16 } = null;
@@ -198,6 +259,10 @@ pub fn advance(font: *const Font, glyph: u16, size: f32) f32 {
 /// `b` set next to it, in pixels at `size`. Glyphs from different faces
 /// (a fallback beside the primary) aren't kerned, nor are fixed-pitch
 /// fonts': code stays on its column grid.
+// ponytail: Latin's kern features for any pair (no script itemization:
+// widths of single-script labels); run.zig kerns each script with its own
+// and not across a change of script. Shape a run where mixed scripts
+// matter.
 pub fn kern(a: Face, left: u16, b: Face, right: u16, size: f32) f32 {
     if (a.id != b.id or a.font.fixed_pitch) return 0;
     return @as(f32, @floatFromInt(kerning.pair(a.font, left, right))) * scale(a.font, size);
@@ -315,6 +380,65 @@ test "each code point takes the first font in the list that has it" {
         try testing.expectEqual(font, c.glyph.font);
         try testing.expectEqual(glyph, c.glyph.glyph);
     }
+}
+
+test "emoji presentation: from VS15 and VS16, else Emoji_Presentation" {
+    try testing.expectEqual(.emoji, presentation(0x1F600, null));
+    try testing.expectEqual(.text, presentation(0x1F600, 0xFE0E));
+    try testing.expectEqual(.any, presentation(0x2764, null));
+    try testing.expectEqual(.emoji, presentation(0x2764, 0xFE0F));
+    try testing.expectEqual(.emoji, presentation('1', 0xFE0F)); // a keycap's start
+    try testing.expectEqual(.any, presentation('A', 'B'));
+}
+
+test "an emoji takes a face with it in color; text a face with it in none" {
+    var t1: TestFont = .{};
+    defer t1.deinit();
+    var t2: TestFont = .{};
+    defer t2.deinit();
+    const text_font = try Font.parse(try t1.build(true)); // U+1F600..1F601, no color
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const color_font = try Font.parse(data); // U+1F600 in color, U+1F601 not
+    const faces = [_]Face{ .{ .font = &text_font, .id = 0 }, .{ .font = &color_font, .id = 1 } };
+    const bold: Style = .{ .bold = true };
+    for ([_]struct { u21, Presentation, u16, Style }{
+        .{ 0x1F600, .emoji, 1, .{} }, // color, never made bold
+        .{ 0x1F600, .any, 0, bold },
+        // No face has it in color: the color font's plain glyph, which
+        // its ligatures may color as part of a sequence.
+        .{ 0x1F601, .emoji, 1, .{} },
+    }) |case| {
+        const f, const g, const made = pickPresented(&faces, case[0], bold, case[1]);
+        try testing.expectEqual(case[2], f.id);
+        try testing.expectEqual(3 + @as(u16, @intCast(case[0] - 0x1F600)), g);
+        try testing.expectEqual(case[3], made);
+    }
+    // No color font at all: the text face, as asked.
+    try testing.expectEqual(bold, pickPresented(faces[0..1], 0x1F600, bold, .emoji)[2]);
+    // Text wanted, the color face first: the face without color.
+    const backwards = [_]Face{ faces[1], faces[0] };
+    try testing.expectEqual(0, pickPresented(&backwards, 0x1F600, .{}, .text)[0].id);
+    try testing.expectEqual(1, pickPresented(&backwards, 0x1F600, .{}, .any)[0].id);
+}
+
+test "a line is as tall as the face shaping draws an emoji from, a taller color one" {
+    var t1: TestFont = .{};
+    defer t1.deinit();
+    const text_font = try Font.parse(try t1.build(true)); // U+1F600, no color
+    const data = try @import("../font/test_font.zig").colorFont(testing.allocator);
+    defer testing.allocator.free(data);
+    var color_font = try Font.parse(data); // U+1F600 in color
+    color_font.ascender = 1500;
+    const faces = [_]Face{ .{ .font = &text_font, .id = 0 }, .{ .font = &color_font, .id = 1 } };
+    const run = try @import("run.zig").shape(testing.allocator, &faces, "\u{1F600}", 10, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(1, run.glyphs[0].font);
+    try testing.expectEqual(lineMetrics(&color_font, 10).ascent, lineMetricsFor(&faces, "\u{1F600}", 10).ascent);
+    // Asked for as text: the text face's line.
+    try testing.expectEqual(lineMetrics(&text_font, 10), lineMetricsFor(&faces, "\u{1F600}\u{FE0E}", 10));
+    // Empty: the primary's.
+    try testing.expectEqual(lineMetrics(&text_font, 10), lineMetricsFor(&faces, "", 10));
 }
 
 test "golden: bundled fonts drawn through the software renderer" {

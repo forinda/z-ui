@@ -25,14 +25,29 @@
 //! kind `text/uri-list` (files: `uris` reads them) or `text/plain`; their
 //! data comes with the drop. The platform tells the other app whether
 //! the target under the pointer takes it (`Drags.accepted`).
-// ponytail: no drag image (the cursor shows the drag); overlapping
-// targets all see it (the app nests them apart); drags from the app to
-// others aren't offered.
+//!
+//! Drags out to other apps: a drag whose kind other apps know
+//! (`exportable`: files as a `text/uri-list`, `fileUris` makes one; text;
+//! a PNG or JPEG image; HTML) that leaves the window is handed to the
+//! platform (`Window.startDrag`, Wayland's `wl_data_device.start_drag`),
+//! with what the other app may do (`Payload.actions`: copy, move, ask)
+//! and a picture under the pointer (`Payload.icon`). The source hears
+//! how it ended in a later frame (`Frame.dragEnded`: copied, moved, or
+//! cancelled). Brought back over the window, it is still the app's own
+//! drag: its targets see it and a drop on one is an in-app drop. Escape
+//! cancels it.
+// ponytail: overlapping targets all see it (the app nests them apart);
+// a drag out offers one format (its kind), and its icon is drawn at
+// buffer scale 1 with its corner at the pointer; more formats, a
+// hotspot and HiDPI icons when an app needs them.
 
 const std = @import("std");
 const Id = @import("id.zig").Id;
 const Event = @import("../platform/event.zig").Event;
 const open_uri = @import("../platform/portal/open_uri.zig");
+const formats = @import("../platform/formats.zig");
+const application = @import("../platform/portal/application.zig");
+const Bitmap = @import("../render/Bitmap.zig");
 
 /// What a drag carries.
 pub const Payload = struct {
@@ -40,7 +55,52 @@ pub const Payload = struct {
     /// a name of the app's own.
     kind: []const u8,
     data: []const u8,
+    /// What another app may do with it, if it leaves the window (only
+    /// `exportable` kinds do): a `move` tells the source to delete its
+    /// own (`Frame.dragEnded`).
+    actions: Actions = .{},
+    /// A picture shown under the pointer while it is over other apps
+    /// (copied when the drag starts); null for the cursor alone.
+    icon: ?Bitmap = null,
 };
+
+/// What another app may do with a drag out (`Payload.actions`).
+pub const Actions = Event.DragActions;
+
+/// How a drag out to other apps ended: copied, moved (the source deletes
+/// its own), or cancelled (refused, dropped nowhere, Escape).
+pub const Outcome = Event.DragEnd;
+
+/// A drag out that ended, for the widget it started from
+/// (`Frame.dragEnded`).
+pub const Ended = struct { source: Id, outcome: Outcome };
+
+/// Whether a drag of `kind` may go out to other apps: kinds every
+/// desktop app knows (a `text/uri-list` of files, plain text, HTML, PNG
+/// and JPEG images). An app's own kinds (`zui/tab`) stay in the app.
+pub fn exportable(kind: []const u8) bool {
+    if (formats.isText(kind)) return true;
+    for ([_][]const u8{ "text/uri-list", formats.html, formats.png, formats.jpeg }) |k| {
+        if (std.ascii.eqlIgnoreCase(kind, k)) return true;
+    }
+    return false;
+}
+
+/// A `text/uri-list` (RFC 2483) of `paths` (absolute), each a `file://`
+/// URI with every byte but letters, digits and `-._~/` percent-encoded,
+/// ended by CRLF: a drag of files, for file managers. Caller frees.
+pub fn fileUris(gpa: std.mem.Allocator, paths: []const []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (paths) |p| {
+        // ponytail: a relative path is taken from the root; resolve it
+        // against the cwd here if an app needs that.
+        try out.appendSlice(gpa, if (p.len > 0 and p[0] == '/') "file://" else "file:///");
+        try application.encodePath(gpa, &out, p);
+        try out.appendSlice(gpa, "\r\n");
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 /// A drag over a target that takes it (`Frame.dropTarget`).
 pub const Drop = struct {
@@ -64,16 +124,44 @@ pub const Drags = struct {
     /// A target took the drag in the frame being built, as `chosen`.
     over: bool = false,
     chosen: ?[]const u8 = null,
-    /// A drag from another app: the kind a target under it would take
-    /// (the platform tells the other app), or null.
+    /// A drag from another app, or the app's own back over the window
+    /// from outside: the kind a target under it would take (the platform
+    /// tells the compositor), or null.
     accepted: ?[]const u8 = null,
+    /// A drag out ended in the frame being built (a `drag_end` event).
+    ended: ?Ended = null,
+    /// Escape cancelled a drag out: the platform is to be told
+    /// (`Window.cancelDrag`).
+    cancel_out: bool = false,
 
     /// `source` is `.none` for a drag from another app, whose data comes
     /// when it is dropped (`dropData`), and which offers text, a URI
     /// list or both (`kind` empty: a target picks, `kindFor`).
     /// `received`: the kind another app's data was read as, once it's
     /// in; only targets taking that kind get it.
-    pub const Active = struct { source: Id, kind: []u8, data: []u8, outside: bool = false, text: bool = false, uris: bool = false, received: ?[]const u8 = null };
+    /// `exported`: the app's own drag, handed to the platform when it
+    /// left the window (other apps see it; its drop comes as a `drop`
+    /// event if it lands back here); `tried`: handing it over was tried
+    /// (once a drag). `icon`: owned pixels, `stride` = `width`.
+    pub const Active = struct {
+        source: Id,
+        kind: []u8,
+        data: []u8,
+        outside: bool = false,
+        text: bool = false,
+        uris: bool = false,
+        received: ?[]const u8 = null,
+        actions: Event.DragActions = .{},
+        icon: ?Bitmap = null,
+        exported: bool = false,
+        tried: bool = false,
+
+        /// Whether it is let go by a `drop` event (another app's, or the
+        /// app's own out and back), not a button release.
+        pub fn byDrop(a: Active) bool {
+            return a.outside or a.exported;
+        }
+    };
 
     /// The kinds a drag from another app comes as.
     pub const uri_kind = "text/uri-list";
@@ -94,8 +182,18 @@ pub const Drags = struct {
         const kind = try d.gpa.dupe(u8, p.kind);
         errdefer d.gpa.free(kind);
         const data = try d.gpa.dupe(u8, p.data);
+        errdefer d.gpa.free(data);
+        const icon: ?Bitmap = if (p.icon) |b| try copyIcon(d.gpa, b) else null;
         d.stop();
-        d.active = .{ .source = source, .kind = kind, .data = data };
+        d.active = .{ .source = source, .kind = kind, .data = data, .actions = p.actions, .icon = icon };
+    }
+
+    fn copyIcon(gpa: std.mem.Allocator, b: Bitmap) error{OutOfMemory}!?Bitmap {
+        if (b.width <= 0 or b.height <= 0) return null;
+        const w: usize = @intCast(b.width);
+        const pixels = try gpa.alloc(u32, w * @as(usize, @intCast(b.height)));
+        for (0..@intCast(b.height)) |y| @memcpy(pixels[y * w ..][0..w], b.pixels[y * b.stride ..][0..w]);
+        return .{ .pixels = pixels, .width = b.width, .height = b.height, .stride = w };
     }
 
     /// Starts a drag from another app offering `kind` (its data comes
@@ -144,6 +242,7 @@ pub const Drags = struct {
         if (d.active) |a| {
             d.gpa.free(a.kind);
             d.gpa.free(a.data);
+            if (a.icon) |b| d.gpa.free(b.pixels);
         }
         d.active = null;
         d.armed = null;
@@ -154,7 +253,7 @@ pub const Drags = struct {
     pub fn payload(d: *const Drags) ?Payload {
         const a = d.active orelse return null;
         const kind: []const u8 = if (!a.outside) a.kind else a.received orelse if (a.uris) uri_kind else text_kind;
-        return .{ .kind = kind, .data = a.data };
+        return .{ .kind = kind, .data = a.data, .actions = a.actions, .icon = a.icon };
     }
 };
 
@@ -475,4 +574,56 @@ test "a release over the target then Escape, in one batch: it drops; Escape firs
         _ = try frame(&ui, &text, &got);
         try testing.expectEqualStrings(if (release_first) "hello" else "", got.items);
     }
+}
+
+test "files go out as a uri list: file URIs, percent-encoded, CRLF; read back to the same paths" {
+    const list = try fileUris(testing.allocator, &.{ "/home/me/a b.txt", "/tmp/50%#?é", "rel" });
+    defer testing.allocator.free(list);
+    try testing.expectEqualStrings("file:///home/me/a%20b.txt\r\nfile:///tmp/50%25%23%3F%C3%A9\r\nfile:///rel\r\n", list);
+    var buf: [64]u8 = undefined;
+    var it = uris(list);
+    try testing.expectEqualStrings("/home/me/a b.txt", (try it.next(&buf)).?.path.?);
+    try testing.expectEqualStrings("/tmp/50%#?é", (try it.next(&buf)).?.path.?);
+    const Try = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            gpa.free(try fileUris(gpa, &.{ "/a", "/b c" }));
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Try.run, .{});
+}
+
+test "only kinds other apps know go out: files, text, HTML, images; an app's own stay in" {
+    for ([_][]const u8{ "text/uri-list", "text/plain", "UTF8_STRING", "text/plain;charset=utf-8", "text/html", "image/png", "IMAGE/JPEG" }) |k| try testing.expect(exportable(k));
+    for ([_][]const u8{ "zui/tab", "zui/list-row", "", "image/x-app" }) |k| try testing.expect(!exportable(k));
+}
+
+test "a drag's icon is copied when it starts (stride dropped); out of memory leaks nothing" {
+    var px = [_]u32{ 1, 2, 9, 3, 4, 9 }; // 2×2 in a stride of 3
+    const icon: Bitmap = .{ .pixels = &px, .width = 2, .height = 2, .stride = 3 };
+    var d: Drags = .init(testing.allocator);
+    defer d.deinit();
+    try d.start(.none, .{ .kind = "image/png", .data = "png", .icon = icon, .actions = .{ .move = true } });
+    px[0] = 7;
+    const got = d.active.?.icon.?;
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, got.pixels);
+    try testing.expectEqual(2, got.stride);
+    try testing.expect(d.active.?.actions.move);
+    const Try = struct {
+        fn run(gpa: std.mem.Allocator, b: Bitmap) !void {
+            var dd: Drags = .init(gpa);
+            defer dd.deinit();
+            try dd.start(.none, .{ .kind = "a", .data = "b", .icon = b });
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Try.run, .{icon});
+}
+
+test "review of #548: the drag in progress's payload keeps its actions and icon" {
+    var px = [_]u32{ 1, 2, 3, 4 };
+    var d: Drags = .init(testing.allocator);
+    defer d.deinit();
+    try d.start(.none, .{ .kind = "image/png", .data = "png", .icon = .{ .pixels = &px, .width = 2, .height = 2, .stride = 2 }, .actions = .{ .copy = false, .move = true } });
+    const p = d.payload().?;
+    try testing.expectEqual(Actions{ .copy = false, .move = true }, p.actions);
+    try testing.expectEqualSlices(u32, &px, p.icon.?.pixels);
 }

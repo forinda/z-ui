@@ -8,6 +8,10 @@
 //! take directly: one u32 per pixel, 0xAARRGGBB, rows `stride` pixels
 //! apart, color premultiplied by alpha (stored value = sRGB value × alpha).
 //! A window frame's pixels wrap into a Bitmap without copying.
+//!
+//! Blending runs of pixels (`blendRow`: glyph masks, rasterized shapes,
+//! translucent fills) goes 8 pixels at a time in `@Vector`s, with the
+//! same integer arithmetic as one at a time, so the same pixels.
 
 const std = @import("std");
 const color = @import("color.zig");
@@ -138,7 +142,7 @@ pub fn fillRect(b: *Bitmap, x0: i32, y0: i32, x1: i32, y1: i32, c: Color) void {
         for (cy0..cy1) |y| @memset(b.pixels[y * b.stride + cx0 .. y * b.stride + cx1], v);
         return;
     }
-    for (cy0..cy1) |y| for (cx0..cx1) |x| b.blend(@intCast(x), @intCast(y), c, 255);
+    for (cy0..cy1) |y| blendRow(b.pixels[y * b.stride + cx0 .. y * b.stride + cx1], null, c, null);
 }
 
 /// Draws a width × height coverage mask (a glyph) in color `c` with its
@@ -149,7 +153,15 @@ pub fn blendMask(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: 
 
 /// `blendMask` with each coverage first looked up in `ramp` (a
 /// `TextContrast` table; `null` uses it as it is): how glyphs are drawn.
-pub fn blendMaskRamp(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color, ramp: ?*const [256]u8) void {
+pub fn blendMaskRamp(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, mask: []const u8, c: Color, ramp_in: ?*const [256]u8) void {
+    // Zero coverage paints nothing, whatever the ramp says (the built-in
+    // ones say 0: no copy).
+    var zeroed: [256]u8 = undefined;
+    const ramp = if (ramp_in) |t| if (t[0] == 0) t else blk: {
+        zeroed = t.*;
+        zeroed[0] = 0;
+        break :blk &zeroed;
+    } else null;
     // The mask's rows and columns inside the bitmap, found once.
     const w: i64 = @intCast(width);
     const h: i64 = @intCast(height);
@@ -160,10 +172,70 @@ pub fn blendMaskRamp(b: *Bitmap, x: i32, y: i32, width: usize, height: usize, ma
     if (mx1 == mx0) return;
     for (my0..my1) |my| {
         const row = b.pixels[@as(usize, @intCast(y + @as(i32, @intCast(my)))) * b.stride + @as(usize, @intCast(x + @as(i32, @intCast(mx0)))) ..][0 .. mx1 - mx0];
-        for (mask[my * width + mx0 .. my * width + mx1], row) |cov, *p| {
-            if (cov != 0) p.* = over(p.*, c, mul(c.a, if (ramp) |t| t[cov] else cov));
-        }
+        blendRow(row, mask[my * width + mx0 .. my * width + mx1], c, ramp);
     }
+}
+
+/// Draws `c` over each pixel of `row` with that pixel's coverage in
+/// `cov` (looked up in `ramp` first when given; null `cov`: all
+/// covered): what `blend` does to each, several pixels at a time.
+/// `cov` is as long as `row`.
+pub fn blendRow(row: []u32, cov: ?[]const u8, c: Color, ramp: ?*const [256]u8) void {
+    var i: usize = 0;
+    while (i + lanes <= row.len) : (i += lanes) {
+        var a: Lanes = @splat(255);
+        if (cov) |cv| inline for (0..lanes) |k| {
+            a[k] = if (ramp) |t| t[cv[i + k]] else cv[i + k];
+        };
+        // a × c.a / 255, rounded, as `mul`.
+        const t = a * @as(Lanes, @splat(c.a)) + @as(Lanes, @splat(128));
+        overLanes(row[i..][0..lanes], c, (t + (t >> @splat(8))) >> @splat(8));
+    }
+    for (row[i..], i..) |*p, k| {
+        const cv: u8 = if (cov) |cv| if (ramp) |t| t[cv[k]] else cv[k] else 255;
+        p.* = over(p.*, c, mul(c.a, cv));
+    }
+}
+
+/// Pixels `blendRow` works on at once.
+const lanes = 8;
+const Lanes = @Vector(lanes, u32);
+
+/// `over` for `lanes` pixels, each with its own alpha. The common cases
+/// (nothing drawn, all drawn, an opaque pixel under it) in vectors;
+/// lanes over translucent pixels one at a time, as `over` does them.
+fn overLanes(px: *[lanes]u32, c: Color, alpha: Lanes) void {
+    const zero: Lanes = @splat(0);
+    const full: Lanes = @splat(255);
+    const none = alpha == zero;
+    if (@reduce(.And, none)) return;
+    const solid = pack(.{ .r = c.r, .g = c.g, .b = c.b });
+    const all = alpha == full;
+    if (@reduce(.And, all)) {
+        px.* = @splat(solid);
+        return;
+    }
+    const d: Lanes = px.*;
+    const opaque_under = d >> @splat(24) == full;
+    // Lanes the vector mix below is right for: an opaque pixel under it,
+    // or an alpha it doesn't use.
+    const mixed = @intFromBool(opaque_under) | @intFromBool(none) | @intFromBool(all);
+    if (@reduce(.And, mixed == @as(@Vector(lanes, u1), @splat(1)))) {
+        const inv = full - alpha;
+        var out: Lanes = @splat(0xff000000);
+        inline for (.{ 16, 8, 0 }, .{ c.r, c.g, c.b }) |shift, sc| {
+            const ch = d >> @splat(shift) & full;
+            var dl: Lanes = undefined;
+            inline for (0..lanes) |k| dl[k] = color.decode(@intCast(ch[k]));
+            const l = (@as(Lanes, @splat(color.decode(sc))) * alpha + dl * inv + @as(Lanes, @splat(127))) / full;
+            var e: Lanes = undefined;
+            inline for (0..lanes) |k| e[k] = color.encode(@intCast(l[k]));
+            out |= e << @splat(shift);
+        }
+        px.* = @select(u32, none, d, @select(u32, all, @as(Lanes, @splat(solid)), out));
+        return;
+    }
+    inline for (0..lanes) |k| px[k] = over(px[k], c, @intCast(alpha[k]));
 }
 
 /// Source-over: `c` with effective alpha `alpha` on top of premultiplied `dst`.
@@ -240,6 +312,18 @@ test "zero coverage and transparent colors leave the pixel alone" {
     try std.testing.expectEqual(0xff102030, b.get(0, 0));
 }
 
+test "zero coverage is no paint, whatever a ramp makes of it" {
+    var px: [9]u32 = @splat(0xff000000);
+    var b: Bitmap = .{ .pixels = &px, .width = 9, .height = 1, .stride = 9 };
+    const full: [256]u8 = @splat(255);
+    // Nine pixels: eight at once, then one alone.
+    b.blendMaskRamp(0, 0, 9, 1, &@as([9]u8, @splat(0)), .{ .r = 255, .g = 0, .b = 0, .a = 255 }, &full);
+    for (px) |p| try std.testing.expectEqual(0xff000000, p);
+    // A covered pixel still goes through the ramp.
+    b.blendMaskRamp(0, 0, 1, 1, &.{1}, .{ .r = 255, .g = 0, .b = 0, .a = 255 }, &full);
+    try std.testing.expectEqual(0xffff0000, px[0]);
+}
+
 test "blending onto transparent keeps the source's alpha" {
     var px = [_]u32{0};
     var b: Bitmap = .{ .pixels = &px, .width = 1, .height = 1, .stride = 1 };
@@ -269,6 +353,56 @@ test "blendMask draws a coverage mask in a color" {
     try std.testing.expectEqualSlices(u32, &.{ 0xff000000, 0xffffffff, 0xffbcbcbc }, &px);
     b.blendMask(2, 0, 2, 1, &.{ 0, 255 }, Color.hex(0xff0000)); // clipped on the right
     try std.testing.expectEqual(0xffbcbcbc, px[2]);
+}
+
+test "blendRow draws as blend does pixel by pixel, over any pixel, at any coverage" {
+    var prng: std.Random.DefaultPrng = .init(462);
+    const rand = prng.random();
+    var cov: [1027]u8 = undefined;
+    var ramp: [256]u8 = undefined;
+    for (&ramp, 0..) |*e, i| e.* = @intCast(255 - (255 - i) * (255 - i) / 255);
+    var row: [cov.len]u32 = undefined;
+    var want: [cov.len]u32 = undefined;
+    for (0..200) |round| {
+        // Runs of the same coverage and pixel too, as shapes have.
+        for (&cov, &row, 0..) |*cv, *p, i| {
+            cv.* = if (i % 64 < 20) 255 else if (i % 64 < 30) 0 else rand.int(u8);
+            const a = if (round % 3 == 0) 255 else rand.int(u8);
+            const px = rand.int(u32);
+            p.* = if (i % 64 > 50) 0xff336699 else @as(u32, a) << 24 | channelsUnder(px, a);
+        }
+        const c: Color = .{ .r = rand.int(u8), .g = rand.int(u8), .b = rand.int(u8), .a = if (round % 2 == 0) 255 else rand.int(u8) };
+        const use_ramp = round % 4 == 1;
+        const all = round % 5 == 4;
+        var b: Bitmap = .{ .pixels = &want, .width = cov.len, .height = 1, .stride = cov.len };
+        want = row;
+        for (0..cov.len) |x| b.blend(@intCast(x), 0, c, if (all) 255 else if (use_ramp) ramp[cov[x]] else cov[x]);
+        blendRow(&row, if (all) null else &cov, c, if (use_ramp) &ramp else null);
+        try std.testing.expectEqualSlices(u32, &want, &row);
+    }
+}
+
+test "blendRow over opaque pixels: every coverage over every channel value, as blend" {
+    var cov: [256]u8 = undefined;
+    for (&cov, 0..) |*cv, i| cv.* = @intCast(i);
+    for ([_]Color{ .hex(0xffffff), .hex(0x000000), .hexa(0x3584e480), .hexa(0xe01b24c0) }) |c| {
+        for (0..256) |v| {
+            const px: u32 = 0xff000000 | @as(u32, @intCast(v)) * 0x010101 ^ 0x00ff00;
+            var row: [256]u32 = @splat(px);
+            var want: [256]u32 = @splat(px);
+            var b: Bitmap = .{ .pixels = &want, .width = 256, .height = 1, .stride = 256 };
+            for (0..256) |x| b.blend(@intCast(x), 0, c, cov[x]);
+            blendRow(&row, &cov, c, null);
+            try std.testing.expectEqualSlices(u32, &want, &row);
+        }
+    }
+}
+
+/// Test helper: random channels premultiplied by `a` (never above it).
+fn channelsUnder(px: u32, a: u8) u32 {
+    var out: u32 = 0;
+    inline for (.{ 16, 8, 0 }) |shift| out |= @as(u32, mul(@truncate(px >> shift), a)) << shift;
+    return out;
 }
 
 test "fillRect clips and matches blend" {

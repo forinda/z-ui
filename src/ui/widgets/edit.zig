@@ -51,7 +51,9 @@ pub fn clean(arena: std.mem.Allocator, s: []const u8, breaks: Breaks) error{OutO
 /// calls `clear` when it changes the text itself.
 ///
 /// Typing character after character is one edit, up to a space; `seal`
-/// (the caret moved) ends one.
+/// (the caret moved) ends one. The edits of one change at several carets
+/// are one step (`recordStep`), undone and redone whole, every caret
+/// with it (`undoInto`, `redoInto`).
 // ponytail: unbounded: every edit is kept until `clear`, fine for
 // messages and notes; a byte budget dropping the oldest edits when an
 // app keeps one open for days.
@@ -66,7 +68,17 @@ pub const TextHistory = struct {
     sealed: bool = false,
 
     /// The caret and the selection's other end, byte offsets.
-    pub const Caret = struct { caret: usize, anchor: usize };
+    pub const Caret = struct {
+        caret: usize,
+        anchor: usize,
+        /// The main caret of several (a text area's, the one input
+        /// methods and screen readers follow); one alone is.
+        main: bool = true,
+    };
+
+    /// One edit of a step at several carets (`recordStep`): `removed` at
+    /// `at` replaced by `put`, the caret before it `before`.
+    pub const Change = struct { at: usize, removed: []const u8, put: []const u8, before: Caret };
 
     const Edit = struct {
         at: usize,
@@ -75,6 +87,8 @@ pub const TextHistory = struct {
         removed: usize,
         put: usize,
         before: Caret,
+        /// Undone and redone with the edit before it: one step.
+        joined: bool = false,
     };
 
     /// An empty history growing with `gpa`.
@@ -126,39 +140,148 @@ pub const TextHistory = struct {
         h.done = h.edits.items.len;
     }
 
-    /// Takes the last edit back in `text`; the caret as it was before it,
+    /// Notes the edits of one step at several carets, about to be made
+    /// in the order given, each ending at or before where the one before
+    /// it starts (from the text's end, so an edit never moves the next
+    /// one's offsets). Undone and redone as one; never joined with typing
+    /// before or after it. One change is `record`'s. All or nothing:
+    /// out of memory notes none.
+    pub fn recordStep(h: *TextHistory, changes: []const Change) error{OutOfMemory}!void {
+        if (changes.len == 0) return;
+        if (changes.len == 1) {
+            h.seal();
+            try h.record(changes[0].at, changes[0].removed, changes[0].put, changes[0].before);
+            h.sealed = true;
+            return;
+        }
+        // Room first, past what's kept: nothing changes until it all fits.
+        const keep = if (h.done < h.edits.items.len) h.edits.items[h.done].from else h.bytes.items.len;
+        var total: usize = 0;
+        for (changes) |c| total += c.removed.len + c.put.len;
+        try h.edits.ensureTotalCapacity(h.gpa, h.done + changes.len);
+        try h.bytes.ensureTotalCapacity(h.gpa, keep + total);
+        h.bytes.shrinkRetainingCapacity(keep);
+        h.edits.shrinkRetainingCapacity(h.done);
+        for (changes, 0..) |c, k| {
+            const from = h.bytes.items.len;
+            h.bytes.appendSliceAssumeCapacity(c.removed);
+            h.bytes.appendSliceAssumeCapacity(c.put);
+            h.edits.appendAssumeCapacity(.{ .at = c.at, .from = from, .removed = c.removed.len, .put = c.put.len, .before = c.before, .joined = k > 0 });
+        }
+        h.done = h.edits.items.len;
+        h.sealed = true;
+    }
+
+    /// Takes the last step back in `text` (`undo`), putting the carets
+    /// before it in `out`, the main one first, as many as fit; null with
+    /// nothing to undo. All or nothing: out of memory changes nothing.
+    pub fn undoInto(h: *TextHistory, gpa: std.mem.Allocator, text: *std.ArrayList(u8), out: []Caret) error{OutOfMemory}!?[]Caret {
+        if (h.done == 0) return null;
+        var first = h.done - 1;
+        while (first > 0 and h.edits.items[first].joined) first -= 1;
+        const step = h.edits.items[first..h.done];
+        // Checked in the text as it is: an edit is moved by those made
+        // after it (before it in the text).
+        var shift: isize = 0;
+        var grow: usize = 0;
+        var k = step.len;
+        while (k > 0) {
+            k -= 1;
+            const e = step[k];
+            const at = @as(isize, @intCast(e.at)) + shift;
+            if (at < 0 or !holds(text.items, @intCast(at), h.putOf(e))) {
+                h.clear();
+                return null;
+            }
+            shift += @as(isize, @intCast(e.put)) - @as(isize, @intCast(e.removed));
+            grow += e.removed;
+        }
+        try text.ensureUnusedCapacity(gpa, grow);
+        // The last made first: each then sits at its own offset.
+        k = step.len;
+        while (k > 0) {
+            k -= 1;
+            const e = step[k];
+            text.replaceRangeAssumeCapacity(e.at, e.put, h.removedOf(e));
+        }
+        h.done = first;
+        h.sealed = true;
+        var n: usize = 0;
+        for (step) |e| n = putCaret(out, n, e.before);
+        return out[0..n];
+    }
+
+    /// Makes the next undone step again in `text` (`redo`), putting the
+    /// carets after it in `out`, the main one first, as many as fit;
+    /// null with nothing to redo. All or nothing.
+    pub fn redoInto(h: *TextHistory, gpa: std.mem.Allocator, text: *std.ArrayList(u8), out: []Caret) error{OutOfMemory}!?[]Caret {
+        if (h.done == h.edits.items.len) return null;
+        var end = h.done + 1;
+        while (end < h.edits.items.len and h.edits.items[end].joined) end += 1;
+        const step = h.edits.items[h.done..end];
+        // Made in order, each at or before the last: none moves the next.
+        var grow: usize = 0;
+        for (step) |e| {
+            if (!holds(text.items, e.at, h.removedOf(e))) {
+                h.clear();
+                return null;
+            }
+            grow += e.put;
+        }
+        try text.ensureUnusedCapacity(gpa, grow);
+        for (step) |e| text.replaceRangeAssumeCapacity(e.at, e.removed, h.putOf(e));
+        h.done = end;
+        h.sealed = true;
+        // Each caret after its edit, moved by the edits made after it.
+        var n: usize = 0;
+        for (step, 0..) |e, k| {
+            var at: isize = @intCast(e.at + e.put);
+            for (step[k + 1 ..]) |later| at += @as(isize, @intCast(later.put)) - @as(isize, @intCast(later.removed));
+            const p: usize = @intCast(@max(0, at));
+            n = putCaret(out, n, .{ .caret = p, .anchor = p, .main = e.before.main });
+        }
+        return out[0..n];
+    }
+
+    /// `c` into `out` holding `n`: the main caret first, the rest after
+    /// while they fit. The new count.
+    fn putCaret(out: []Caret, n: usize, c: Caret) usize {
+        if (out.len == 0) return 0;
+        if (c.main) {
+            if (n == out.len) {
+                out[n - 1] = out[0];
+            } else if (n > 0) out[n] = out[0];
+            out[0] = c;
+            return @min(n + 1, out.len);
+        }
+        if (n == out.len) return n;
+        out[n] = c;
+        return n + 1;
+    }
+
+    fn putOf(h: *const TextHistory, e: Edit) []const u8 {
+        return h.bytes.items[e.from + e.removed ..][0..e.put];
+    }
+
+    fn removedOf(h: *const TextHistory, e: Edit) []const u8 {
+        return h.bytes.items[e.from..][0..e.removed];
+    }
+
+    /// Takes the last edit back in `text` (a step at several carets
+    /// whole: `undoInto`); the caret as it was before it (the main one),
     /// or null with nothing to undo. A text that no longer holds what the
     /// edit put (changed without `clear`) clears the history instead.
     pub fn undo(h: *TextHistory, gpa: std.mem.Allocator, text: *std.ArrayList(u8)) error{OutOfMemory}!?Caret {
-        if (h.done == 0) return null;
-        const e = h.edits.items[h.done - 1];
-        const removed = h.bytes.items[e.from..][0..e.removed];
-        const put = h.bytes.items[e.from + e.removed ..][0..e.put];
-        if (!holds(text.items, e.at, put)) {
-            h.clear();
-            return null;
-        }
-        try text.replaceRange(gpa, e.at, e.put, removed);
-        h.done -= 1;
-        h.sealed = true;
-        return e.before;
+        var one: [1]Caret = undefined;
+        return if (try h.undoInto(gpa, text, &one)) |c| c[0] else null;
     }
 
-    /// Makes the next undone edit again in `text`; the caret after it,
-    /// or null with nothing to redo.
+    /// Makes the next undone edit again in `text` (a step whole:
+    /// `redoInto`); the caret after it (the main one), or null with
+    /// nothing to redo.
     pub fn redo(h: *TextHistory, gpa: std.mem.Allocator, text: *std.ArrayList(u8)) error{OutOfMemory}!?Caret {
-        if (h.done == h.edits.items.len) return null;
-        const e = h.edits.items[h.done];
-        const removed = h.bytes.items[e.from..][0..e.removed];
-        const put = h.bytes.items[e.from + e.removed ..][0..e.put];
-        if (!holds(text.items, e.at, removed)) {
-            h.clear();
-            return null;
-        }
-        try text.replaceRange(gpa, e.at, e.removed, put);
-        h.done += 1;
-        h.sealed = true;
-        return .{ .caret = e.at + e.put, .anchor = e.at + e.put };
+        var one: [1]Caret = undefined;
+        return if (try h.redoInto(gpa, text, &one)) |c| c[0] else null;
     }
 
     fn holds(text: []const u8, at: usize, s: []const u8) bool {
@@ -300,6 +423,112 @@ test "a text changed behind the history's back is never read past its end" {
     text.clearRetainingCapacity(); // the app sent the message
     try testing.expectEqual(null, try h.undo(gpa, &text));
     try testing.expectEqualStrings("", text.items);
+}
+
+/// `changes` (as `recordStep` takes them) made in `text`.
+fn applyStep(text: *std.ArrayList(u8), changes: []const TextHistory.Change) !void {
+    for (changes) |c| try text.replaceRange(testing.allocator, c.at, c.removed.len, c.put);
+}
+
+test "a step at several carets undoes and redoes as one, every caret with it, the main one first" {
+    const gpa = testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var h: TextHistory = .init(gpa);
+    defer h.deinit();
+    try text.appendSlice(gpa, "ab ab ab");
+    // Typed before it: a step never joins it.
+    try h.record(8, "", "c", .{ .caret = 8, .anchor = 8 });
+    try text.append(gpa, 'c');
+    // "!" at 2, 5 and 9 (main 5), from the end; "c" after 9 selected.
+    const step = [_]TextHistory.Change{
+        .{ .at = 8, .removed = "c", .put = "!", .before = .{ .caret = 9, .anchor = 8, .main = false } },
+        .{ .at = 5, .removed = "", .put = "!", .before = .{ .caret = 5, .anchor = 5 } },
+        .{ .at = 2, .removed = "", .put = "!", .before = .{ .caret = 2, .anchor = 2, .main = false } },
+    };
+    try h.recordStep(&step);
+    try applyStep(&text, &step);
+    try testing.expectEqualStrings("ab! ab! ab!", text.items);
+    var buf: [4]TextHistory.Caret = undefined;
+    const back = (try h.undoInto(gpa, &text, &buf)).?;
+    try testing.expectEqualStrings("ab ab abc", text.items);
+    try testing.expectEqualSlices(TextHistory.Caret, &.{
+        .{ .caret = 5, .anchor = 5 },
+        .{ .caret = 9, .anchor = 8, .main = false },
+        .{ .caret = 2, .anchor = 2, .main = false },
+    }, back);
+    const again = (try h.redoInto(gpa, &text, &buf)).?;
+    try testing.expectEqualStrings("ab! ab! ab!", text.items);
+    try testing.expectEqualSlices(TextHistory.Caret, &.{
+        .{ .caret = 7, .anchor = 7 },
+        .{ .caret = 11, .anchor = 11, .main = false },
+        .{ .caret = 3, .anchor = 3, .main = false },
+    }, again);
+    // Two undos: the step, then the "c" typed before it, alone.
+    _ = try h.undo(gpa, &text);
+    try testing.expectEqual(TextHistory.Caret{ .caret = 8, .anchor = 8 }, (try h.undo(gpa, &text)).?);
+    try testing.expectEqualStrings("ab ab ab", text.items);
+    // A caller with room for one gets the main caret.
+    _ = try h.redo(gpa, &text);
+    try testing.expectEqual(TextHistory.Caret{ .caret = 7, .anchor = 7 }, (try h.redo(gpa, &text)).?);
+    // Typing after a step doesn't join it.
+    try h.record(7, "", "x", .{ .caret = 7, .anchor = 7 });
+    try text.insert(gpa, 7, 'x');
+    _ = try h.undo(gpa, &text);
+    try testing.expectEqualStrings("ab! ab! ab!", text.items);
+}
+
+test "a step whose text changed behind the history's back changes nothing and clears it" {
+    const gpa = testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var h: TextHistory = .init(gpa);
+    defer h.deinit();
+    try text.appendSlice(gpa, "a b");
+    const step = [_]TextHistory.Change{
+        .{ .at = 3, .removed = "", .put = "!", .before = .{ .caret = 3, .anchor = 3 } },
+        .{ .at = 1, .removed = "", .put = "!", .before = .{ .caret = 1, .anchor = 1, .main = false } },
+    };
+    try h.recordStep(&step);
+    try applyStep(&text, &step);
+    text.items[4] = '?'; // the first change's "!", the one checked last
+    var buf: [2]TextHistory.Caret = undefined;
+    try testing.expectEqual(null, try h.undoInto(gpa, &text, &buf));
+    try testing.expectEqualStrings("a! b?", text.items);
+    try testing.expectEqual(0, h.edits.items.len);
+}
+
+test "a step recorded, undone or redone out of memory changes nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(gpa);
+            var h: TextHistory = .init(gpa);
+            defer h.deinit();
+            try text.appendSlice(gpa, "one two");
+            const step = [_]TextHistory.Change{
+                .{ .at = 4, .removed = "two", .put = "2", .before = .{ .caret = 7, .anchor = 4 } },
+                .{ .at = 0, .removed = "one", .put = "1", .before = .{ .caret = 3, .anchor = 0, .main = false } },
+            };
+            h.recordStep(&step) catch |e| {
+                try testing.expectEqual(0, h.edits.items.len);
+                try testing.expectEqual(0, h.bytes.items.len);
+                return e;
+            };
+            try applyStep(&text, &step);
+            var buf: [2]TextHistory.Caret = undefined;
+            _ = h.undoInto(gpa, &text, &buf) catch |e| {
+                try testing.expectEqualStrings("1 2", text.items);
+                return e;
+            };
+            try testing.expectEqualStrings("one two", text.items);
+            _ = h.redoInto(gpa, &text, &buf) catch |e| {
+                try testing.expectEqualStrings("one two", text.items);
+                return e;
+            };
+            try testing.expectEqualStrings("1 2", text.items);
+        }
+    }.run, .{});
 }
 
 test "clean keeps or flattens line breaks" {

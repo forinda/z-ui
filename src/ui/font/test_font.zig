@@ -25,12 +25,21 @@ pub const TestFont = struct {
     /// PostScript outlines: an OpenType font with `cff_table` instead of
     /// glyf/loca.
     cff: bool = false,
+    /// No outlines at all (no glyf, loca or CFF), as a font of color
+    /// images only.
+    no_outlines: bool = false,
     /// The cmap encoding record's (platform, encoding); null: Windows
     /// Unicode (BMP, or full with format 12).
     cmap_id: ?[2]u16 = null,
     /// An OS/2 table with these bytes, as given (`os2Table` builds one);
     /// null: none.
     os2: ?[]const u8 = null,
+    /// More tables, as given (color ones: `colrTable`, `cpalTable`,
+    /// `bitmapTables`).
+    extra: []const Table = &.{},
+
+    /// A table given whole: its tag and bytes.
+    pub const Table = struct { tag: *const [4]u8, data: []const u8 };
 
     fn u16be(t: *TestFont, v: u16) !void {
         try t.buf.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
@@ -83,12 +92,23 @@ pub const TestFont = struct {
     pub fn build(t: *TestFont, format12: bool) ![]u8 {
         const base: []const *const [4]u8 = if (t.cff)
             &.{ "CFF ", "cmap", "head", "hhea", "hmtx", "maxp", "name", "post" }
+        else if (t.no_outlines)
+            &.{ "cmap", "head", "hhea", "hmtx", "maxp", "name", "post" }
         else
             &.{ "cmap", "head", "hhea", "hmtx", "maxp", "name", "post", "glyf", "loca" };
-        var tag_buf: [10]*const [4]u8 = undefined;
+        const tag_buf = try testing.allocator.alloc(*const [4]u8, base.len + 1 + t.extra.len);
+        defer testing.allocator.free(tag_buf);
         @memcpy(tag_buf[0..base.len], base);
-        if (t.os2 != null) tag_buf[base.len] = "OS/2";
-        const tags = tag_buf[0 .. base.len + @intFromBool(t.os2 != null)];
+        var n_tags = base.len;
+        if (t.os2 != null) {
+            tag_buf[n_tags] = "OS/2";
+            n_tags += 1;
+        }
+        for (t.extra) |e| {
+            tag_buf[n_tags] = e.tag;
+            n_tags += 1;
+        }
+        const tags = tag_buf[0..n_tags];
         var glyf: TestFont = .{};
         defer glyf.deinit();
         var loca: [9]u32 = undefined;
@@ -161,6 +181,8 @@ pub const TestFont = struct {
                 try t.buf.appendSlice(testing.allocator, t.os2.?);
             } else if (std.mem.eql(u8, tag, "loca")) {
                 for (loca) |o| try t.u32be(o);
+            } else for (t.extra) |e| {
+                if (e.tag == tag) try t.buf.appendSlice(testing.allocator, e.data);
             }
             const len = t.buf.items.len - off;
             const rec = t.buf.items[dir + 16 * i ..][0..16];
@@ -322,4 +344,179 @@ pub fn collection(faces: []const []const u8) ![]u8 {
         }
     }
     return out.toOwnedSlice(testing.allocator);
+}
+
+/// A layer of a COLR base glyph: the glyph drawn and its CPAL palette
+/// entry (0xFFFF: the text's color).
+pub const ColrLayer = struct { glyph: u16, palette: u16 };
+/// A COLR base glyph and its layers, bottom first.
+pub const ColrBase = struct { glyph: u16, layers: []const ColrLayer };
+
+/// A COLR table, version 0: `bases` (sorted by glyph) and their layers.
+/// Caller frees.
+pub fn colrTable(gpa: std.mem.Allocator, bases: []const ColrBase) ![]u8 {
+    var b: Writer = .{ .gpa = gpa };
+    errdefer b.buf.deinit(gpa);
+    var layer_count: usize = 0;
+    for (bases) |base| layer_count += base.layers.len;
+    const bases_at = 14;
+    const layers_at = bases_at + 6 * bases.len;
+    try b.u16s(&.{ 0, @intCast(bases.len) });
+    try b.u32s(&.{ bases_at, @intCast(layers_at) });
+    try b.u16s(&.{@intCast(layer_count)});
+    var first: u16 = 0;
+    for (bases) |base| {
+        try b.u16s(&.{ base.glyph, first, @intCast(base.layers.len) });
+        first += @intCast(base.layers.len);
+    }
+    for (bases) |base| for (base.layers) |l| try b.u16s(&.{ l.glyph, l.palette });
+    return b.buf.toOwnedSlice(gpa);
+}
+
+/// A CPAL table, version 0: palettes of `entries` colors each, from
+/// `colors` (r, g, b, a; `colors.len` a whole number of palettes).
+/// Caller frees.
+pub fn cpalTable(gpa: std.mem.Allocator, entries: u16, colors: []const [4]u8) ![]u8 {
+    var b: Writer = .{ .gpa = gpa };
+    errdefer b.buf.deinit(gpa);
+    const palettes = colors.len / entries;
+    try b.u16s(&.{ 0, entries, @intCast(palettes), @intCast(colors.len) });
+    try b.u32s(&.{@intCast(12 + 2 * palettes)});
+    for (0..palettes) |p| try b.u16s(&.{@intCast(p * entries)});
+    for (colors) |c| try b.buf.appendSlice(gpa, &.{ c[2], c[1], c[0], c[3] }); // BGRA
+    return b.buf.toOwnedSlice(gpa);
+}
+
+/// A color bitmap glyph: its metrics in the strike's pixels and its PNG.
+pub const BitmapGlyph = struct {
+    width: u8,
+    height: u8,
+    bearing_x: i8 = 0,
+    bearing_y: i8,
+    advance: u8,
+    png: []const u8,
+};
+
+/// How `bitmapTables` indexes its glyphs (CBLC index format 1 to 5).
+/// Formats 2 and 5 keep one size of image and metrics in the index:
+/// every glyph must have the first one's.
+pub const Indexing = enum(u16) { offsets32 = 1, fixed = 2, offsets16 = 3, sparse = 4, fixed_sparse = 5 };
+
+/// CBLC and CBDT tables: one strike at `ppem` holding `glyphs` from
+/// glyph `first` on, indexed as `indexing` says; images in format 17
+/// (small metrics), 18 (big metrics, `big`), or 19 (metrics in the
+/// index) for formats 2 and 5. Caller frees both.
+pub fn bitmapTables(gpa: std.mem.Allocator, ppem: u8, first: u16, glyphs: []const BitmapGlyph, indexing: Indexing, big: bool) !struct { cblc: []u8, cbdt: []u8 } {
+    var data: Writer = .{ .gpa = gpa };
+    errdefer data.buf.deinit(gpa);
+    try data.u16s(&.{ 3, 0 });
+    const fixed = indexing == .fixed or indexing == .fixed_sparse;
+    const image_format: u16 = if (fixed) 19 else if (big) 18 else 17;
+    var offsets: std.ArrayList(u32) = .empty;
+    defer offsets.deinit(gpa);
+    const start: u32 = @intCast(data.buf.items.len);
+    for (glyphs) |g| {
+        try offsets.append(gpa, @intCast(data.buf.items.len - start));
+        switch (image_format) {
+            17 => try data.buf.appendSlice(gpa, &.{ g.height, g.width, @bitCast(g.bearing_x), @bitCast(g.bearing_y), g.advance }),
+            18 => try data.buf.appendSlice(gpa, &.{ g.height, g.width, @bitCast(g.bearing_x), @bitCast(g.bearing_y), g.advance, 0, 0, g.advance }),
+            else => {},
+        }
+        try data.u32s(&.{@intCast(g.png.len)});
+        try data.buf.appendSlice(gpa, g.png);
+    }
+    try offsets.append(gpa, @intCast(data.buf.items.len - start));
+    const image_size: u32 = if (glyphs.len > 0) offsets.items[1] else 0;
+
+    var loc: Writer = .{ .gpa = gpa };
+    errdefer loc.buf.deinit(gpa);
+    const last: u16 = @intCast(first + glyphs.len - 1);
+    try loc.u16s(&.{ 3, 0 });
+    try loc.u32s(&.{1}); // numSizes
+    // BitmapSize: the subtable array right after it (8 + 48).
+    try loc.u32s(&.{ 56, 0, 1, 0 });
+    try loc.zeros(24); // hori and vert line metrics
+    try loc.u16s(&.{ first, last });
+    try loc.buf.appendSlice(gpa, &.{ ppem, ppem, 32, 1 });
+    // IndexSubTableArray: one record, its subtable right after (8).
+    try loc.u16s(&.{ first, last });
+    try loc.u32s(&.{8});
+    try loc.u16s(&.{ @backingInt(indexing), image_format });
+    try loc.u32s(&.{start});
+    const g0: BitmapGlyph = if (glyphs.len > 0) glyphs[0] else undefined;
+    const big_metrics = [8]u8{ g0.height, g0.width, @bitCast(g0.bearing_x), @bitCast(g0.bearing_y), g0.advance, 0, 0, g0.advance };
+    switch (indexing) {
+        .offsets32 => try loc.u32s(offsets.items),
+        .offsets16 => for (offsets.items) |o| try loc.u16s(&.{@intCast(o)}),
+        .fixed => {
+            try loc.u32s(&.{image_size});
+            try loc.buf.appendSlice(gpa, &big_metrics);
+        },
+        .sparse => {
+            try loc.u32s(&.{@intCast(glyphs.len)});
+            for (offsets.items, 0..) |o, i| try loc.u16s(&.{ if (i < glyphs.len) first + @as(u16, @intCast(i)) else 0, @intCast(o) });
+        },
+        .fixed_sparse => {
+            try loc.u32s(&.{image_size});
+            try loc.buf.appendSlice(gpa, &big_metrics);
+            try loc.u32s(&.{@intCast(glyphs.len)});
+            for (0..glyphs.len) |i| try loc.u16s(&.{first + @as(u16, @intCast(i))});
+        },
+    }
+    // indexTablesSize: the array and its subtable.
+    std.mem.writeInt(u32, loc.buf.items[12..16], @intCast(loc.buf.items.len - 56), .big);
+    return .{ .cblc = try loc.buf.toOwnedSlice(gpa), .cbdt = try data.buf.toOwnedSlice(gpa) };
+}
+
+/// Big-endian bytes for the table builders.
+const Writer = struct {
+    buf: std.ArrayList(u8) = .empty,
+    gpa: std.mem.Allocator,
+
+    fn u16s(w: *Writer, vs: []const u16) !void {
+        for (vs) |v| try w.buf.appendSlice(w.gpa, &std.mem.toBytes(std.mem.nativeToBig(u16, v)));
+    }
+    fn u32s(w: *Writer, vs: []const u32) !void {
+        for (vs) |v| try w.buf.appendSlice(w.gpa, &std.mem.toBytes(std.mem.nativeToBig(u32, v)));
+    }
+    fn zeros(w: *Writer, n: usize) !void {
+        try w.buf.appendNTimes(w.gpa, 0, n);
+    }
+};
+
+/// Test helper: a font with color glyphs, its file's bytes (caller
+/// frees). Glyph 5 is COLR layers: the triangle (glyph 2) in the text's
+/// color, the square (1) over it in red. Glyph 3 (U+1F600) is a CBDT
+/// image: 4 × 4 px of half-transparent green at 4 ppem, standing on the
+/// baseline. Glyph 1 is the square, in no color.
+pub fn colorFont(gpa: std.mem.Allocator) ![]u8 {
+    const colr = try colrTable(gpa, &.{.{ .glyph = 5, .layers = &.{ .{ .glyph = 2, .palette = 0xffff }, .{ .glyph = 1, .palette = 0 } } }});
+    defer gpa.free(colr);
+    const cpal = try cpalTable(gpa, 1, &.{.{ 255, 0, 0, 255 }});
+    defer gpa.free(cpal);
+    var px: [16]u32 = @splat(@import("../render/Bitmap.zig").pack(.{ .r = 0, .g = 255, .b = 0, .a = 128 }));
+    const png = try @import("../render/png.zig").encode(gpa, .{ .pixels = &px, .width = 4, .height = 4, .stride = 4 });
+    defer gpa.free(png);
+    const b = try bitmapTables(gpa, 4, 3, &.{.{ .width = 4, .height = 4, .bearing_y = 4, .advance = 4, .png = png }}, .offsets32, false);
+    defer gpa.free(b.cblc);
+    defer gpa.free(b.cbdt);
+    var t: TestFont = .{ .extra = &.{
+        .{ .tag = "COLR", .data = colr },
+        .{ .tag = "CPAL", .data = cpal },
+        .{ .tag = "CBLC", .data = b.cblc },
+        .{ .tag = "CBDT", .data = b.cbdt },
+    } };
+    defer t.deinit();
+    return gpa.dupe(u8, try t.build(true));
+}
+
+test "a test font holds as many extra tables as it is given" {
+    const tags = [_]*const [4]u8{ "Xaa0", "Xaa1", "Xaa2", "Xaa3", "Xaa4", "Xaa5", "Xaa6", "Xaa7" };
+    var extra: [tags.len]TestFont.Table = undefined;
+    for (&extra, tags) |*e, tag| e.* = .{ .tag = tag, .data = "data" };
+    var t: TestFont = .{ .os2 = &os2Table(500), .extra = &extra };
+    defer t.deinit();
+    const font = try t.build(false);
+    try testing.expectEqual(9 + 1 + tags.len, std.mem.readInt(u16, font[4..6], .big));
+    try testing.expectEqualStrings("Xaa7", font[12 + 16 * 17 ..][0..4]);
 }

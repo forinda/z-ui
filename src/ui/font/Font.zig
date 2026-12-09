@@ -20,6 +20,7 @@
 const std = @import("std");
 const Cff = @import("cff.zig").Cff;
 const Quadratics = @import("cff.zig").Quadratics;
+const color = @import("color.zig");
 
 const Font = @This();
 
@@ -74,6 +75,12 @@ pub const Tables = struct {
     name: ?[]const u8 = null,
     /// The whole cmap, for subtables other than the Unicode one.
     cmap: ?[]const u8 = null,
+    /// Color glyphs (`color.zig`): layers of outlines and their palette,
+    /// and PNG images with their index.
+    colr: ?[]const u8 = null,
+    cpal: ?[]const u8 = null,
+    cbdt: ?[]const u8 = null,
+    cblc: ?[]const u8 = null,
 };
 
 /// The chosen Unicode cmap subtable, already validated to fit its table.
@@ -193,6 +200,10 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
             .gsub = findTable(data, dir, "GSUB"),
             .gdef = findTable(data, dir, "GDEF"),
             .name = findTable(data, dir, "name"),
+            .colr = findTable(data, dir, "COLR"),
+            .cpal = findTable(data, dir, "CPAL"),
+            .cbdt = findTable(data, dir, "CBDT"),
+            .cblc = findTable(data, dir, "CBLC"),
         },
     };
 }
@@ -200,6 +211,32 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
 /// Whether we can draw this font's glyphs: TrueType (glyf) or CFF outlines.
 pub fn hasOutlines(f: *const Font) bool {
     return f.hasGlyf() or f.cff != null;
+}
+
+/// Whether the font has color glyphs we can draw: COLR layers (of its
+/// outlines: none without them) or CBDT images. A font of only images
+/// (Noto Color Emoji) has no outlines but is drawable.
+pub fn hasColor(f: *const Font) bool {
+    return (f.tables.colr != null and f.hasOutlines()) or (f.tables.cbdt != null and f.tables.cblc != null);
+}
+
+/// Whether `glyph` draws in color (`colorLayers` or `colorBitmap` has
+/// it): emoji presentation picks a face by this.
+pub fn isColorGlyph(f: *const Font, glyph: u16) bool {
+    return f.colorLayers(glyph) != null or f.colorBitmap(glyph, 0) != null;
+}
+
+/// `glyph`'s COLR layers, or null when it has none (`color.layers`) or
+/// the font has no outlines to draw them with.
+pub fn colorLayers(f: *const Font, glyph: u16) ?color.Layers {
+    if (!f.hasOutlines()) return null;
+    return color.layers(f.tables.colr orelse return null, glyph);
+}
+
+/// `glyph`'s CBDT image in the strike nearest `ppem` pixels, or null
+/// (`color.bitmap`).
+pub fn colorBitmap(f: *const Font, glyph: u16, ppem: f32) ?color.Bitmap {
+    return color.bitmap(f.tables.cblc orelse return null, f.tables.cbdt orelse return null, glyph, ppem);
 }
 
 /// TrueType outlines: glyf and loca both. They win over CFF when a font
@@ -286,7 +323,41 @@ pub fn hMetric(f: *const Font, glyph: u16) HMetric {
 /// glyphs store none: the font's box stands in for every glyph.
 /// ponytail: computing a CFF glyph's box means running its charstring;
 /// the font's box only makes damage areas larger than they need be.
+/// A color glyph's box is its layers' together, or its largest image's
+/// (`color.Metrics`, scaled to font units, rounded outward).
 pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
+    if (f.colorLayers(glyph)) |l| {
+        var box: ?Box = null;
+        for (0..l.len()) |i| {
+            const b = f.outlineBox(l.at(i).glyph) orelse continue;
+            box = if (box) |a| .{ .x_min = @min(a.x_min, b.x_min), .y_min = @min(a.y_min, b.y_min), .x_max = @max(a.x_max, b.x_max), .y_max = @max(a.y_max, b.y_max) } else b;
+        }
+        return box;
+    }
+    if (f.colorBitmap(glyph, std.math.inf(f32))) |b| {
+        const upem: f32 = @floatFromInt(f.units_per_em);
+        const k = upem / @as(f32, @floatFromInt(@max(1, b.ppem)));
+        const kx = upem / @as(f32, @floatFromInt(@max(1, b.ppem_x)));
+        const m = b.metrics;
+        const x0: f32 = @floatFromInt(m.bearing_x);
+        const y1: f32 = @floatFromInt(m.bearing_y);
+        const units = struct {
+            fn round(v: f32) i16 {
+                return @intFromFloat(std.math.clamp(v, -32768, 32767));
+            }
+        }.round;
+        return .{
+            .x_min = units(@floor(x0 * kx)),
+            .y_min = units(@floor((y1 - @as(f32, @floatFromInt(m.height))) * k)),
+            .x_max = units(@ceil((x0 + @as(f32, @floatFromInt(m.width))) * kx)),
+            .y_max = units(@ceil(y1 * k)),
+        };
+    }
+    return f.outlineBox(glyph);
+}
+
+/// The glyph's outline's box (`glyphBox` without color).
+fn outlineBox(f: *const Font, glyph: u16) ?Box {
     if (!f.hasGlyf() and f.cff != null) return if (glyph < f.num_glyphs) f.bbox else null;
     const d = f.glyphData(glyph) orelse return null;
     return .{
@@ -940,6 +1011,66 @@ test "outlines of every truncated CFF font are safe" {
             _ = f.glyphBox(@intCast(g));
         }
     }
+}
+
+test "a font of color images only is drawable; its glyphs are color ones" {
+    const gpa = testing.allocator;
+    const png = [_]u8{ 0x89, 'P', 'N', 'G' };
+    const t = try test_font.bitmapTables(gpa, 20, 3, &.{.{ .width = 20, .height = 18, .bearing_x = 2, .bearing_y = 16, .advance = 22, .png = &png }}, .offsets32, false);
+    defer gpa.free(t.cblc);
+    defer gpa.free(t.cbdt);
+    var tf: TestFont = .{ .extra = &.{ .{ .tag = "CBLC", .data = t.cblc }, .{ .tag = "CBDT", .data = t.cbdt } } };
+    defer tf.deinit();
+    var f = try Font.parse(try tf.build(true));
+    f.tables.glyf = null; // no outlines, as Noto Color Emoji
+    try testing.expect(!f.hasOutlines());
+    try testing.expect(f.hasColor());
+    try testing.expect(f.isColorGlyph(3));
+    try testing.expect(!f.isColorGlyph(4));
+    try testing.expectEqual(20, f.colorBitmap(3, 10).?.ppem);
+    // Its box is the image's, in font units (1000 per em at 20 ppem: 50
+    // a pixel): 2..22 px across, 16 px up to 2 px down.
+    try testing.expectEqual(Box{ .x_min = 100, .y_min = -100, .x_max = 1100, .y_max = 800 }, f.glyphBox(3).?);
+}
+
+test "COLR layers in a face with no outlines are no color glyphs; its CBDT images still are" {
+    const gpa = testing.allocator;
+    const colr = try test_font.colrTable(gpa, &.{.{ .glyph = 5, .layers = &.{.{ .glyph = 1, .palette = color.foreground }} }});
+    defer gpa.free(colr);
+    var tf: TestFont = .{ .no_outlines = true, .extra = &.{.{ .tag = "COLR", .data = colr }} };
+    defer tf.deinit();
+    const f = try Font.parse(try tf.build(false));
+    try testing.expect(!f.hasColor());
+    try testing.expect(!f.isColorGlyph(5));
+    try testing.expectEqual(null, f.colorLayers(5));
+    const png = [_]u8{ 0x89, 'P', 'N', 'G' };
+    const t = try test_font.bitmapTables(gpa, 20, 3, &.{.{ .width = 20, .height = 18, .bearing_y = 16, .advance = 22, .png = &png }}, .offsets32, false);
+    defer gpa.free(t.cblc);
+    defer gpa.free(t.cbdt);
+    var both: TestFont = .{ .no_outlines = true, .extra = &.{ .{ .tag = "COLR", .data = colr }, .{ .tag = "CBLC", .data = t.cblc }, .{ .tag = "CBDT", .data = t.cbdt } } };
+    defer both.deinit();
+    const g = try Font.parse(try both.build(true));
+    try testing.expect(g.hasColor());
+    try testing.expect(g.isColorGlyph(3));
+    try testing.expect(!g.isColorGlyph(5));
+}
+
+test "a COLR glyph is a color one; its box holds every layer" {
+    const gpa = testing.allocator;
+    const colr = try test_font.colrTable(gpa, &.{.{ .glyph = 5, .layers = &.{ .{ .glyph = 1, .palette = 0 }, .{ .glyph = 2, .palette = color.foreground } } }});
+    defer gpa.free(colr);
+    const cpal = try test_font.cpalTable(gpa, 1, &.{.{ 255, 0, 0, 255 }});
+    defer gpa.free(cpal);
+    var tf: TestFont = .{ .extra = &.{ .{ .tag = "COLR", .data = colr }, .{ .tag = "CPAL", .data = cpal } } };
+    defer tf.deinit();
+    const f = try Font.parse(try tf.build(false));
+    try testing.expect(f.hasColor());
+    try testing.expect(f.isColorGlyph(5));
+    try testing.expect(!f.isColorGlyph(1));
+    try testing.expectEqual(2, f.colorLayers(5).?.len());
+    // Glyph 5 is empty; its layers: the square 0..100 and the triangle
+    // 0..300 × 0..400.
+    try testing.expectEqual(Box{ .x_min = 0, .y_min = 0, .x_max = 300, .y_max = 400 }, f.glyphBox(5).?);
 }
 
 /// Test helper: the bytes of table `tag` in a single (non-collection) font.

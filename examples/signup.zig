@@ -54,16 +54,20 @@ const steps = [_]F.Step{
     F.step("billing", "Billing", &.{"card"}, paid),
 };
 
-const App = struct {
+/// The app's state; `build` draws a frame from it. Public so zui's
+/// benchmarks (tools/bench) build its frames.
+pub const App = struct {
     form: F,
     /// How many accounts were created.
     sent: u32 = 0,
 
-    fn init(gpa: std.mem.Allocator) !App {
+    /// An empty form allocating with `gpa`; free with `deinit`.
+    pub fn init(gpa: std.mem.Allocator) !App {
         return .{ .form = try .init(gpa, .{}, .{ .rules = &rules, .steps = &steps }) };
     }
 
-    fn deinit(app: *App) void {
+    /// Frees what the app holds.
+    pub fn deinit(app: *App) void {
         app.form.deinit();
     }
 

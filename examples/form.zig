@@ -70,18 +70,22 @@ fn confirmMatches(v: *const Signup, issues: *F.Issues) void {
         issues.fail("confirm", .{}, "Doesn't match the password.");
 }
 
-const App = struct {
+/// The app's state; `build` draws a frame from it. Public so zui's
+/// benchmarks (tools/bench) build its frames.
+pub const App = struct {
     form: F,
     /// The next link's id.
     next_id: u64 = 1,
     /// How many times the form was sent (with no errors).
     sent: u32 = 0,
 
-    fn init(gpa: std.mem.Allocator) !App {
+    /// An empty form allocating with `gpa`; free with `deinit`.
+    pub fn init(gpa: std.mem.Allocator) !App {
         return .{ .form = try .init(gpa, .{}, .{ .rules = &rules, .checks = &.{confirmMatches} }) };
     }
 
-    fn deinit(app: *App) void {
+    /// Frees what the app holds.
+    pub fn deinit(app: *App) void {
         app.form.deinit();
     }
 

@@ -4,7 +4,7 @@
 
 //! A tour of zui's widgets in one window: a sidebar of controls in a
 //! tone of its own (a style) (a toolbar of actions, buttons (one
-//! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a
+//! destructive, red by a style), a checkbox, a switch, radios, a segmented control, a color button, a
 //! toggle group, a toggle button with a badge, a slider) beside a panel
 //! showing what they set, with a menu bar, a dialog, a context menu, a
 //! tooltip, tabs, document tabs that close and move, a popup menu, a progress bar and ring, a spinner, a tree, a text area, code with colored spans, a gutter (line numbers, a breakpoint, change bars, fold chevrons) and a find bar (Ctrl+F, Ctrl+H), a
@@ -26,7 +26,9 @@ pub const std_options: std.Options = .{ .log_level = .info };
 
 const Size = enum { small, medium, large };
 
-const App = struct {
+/// The app's state; `build` draws a frame from it. Public so zui's
+/// benchmarks (tools/bench) build its frames.
+pub const App = struct {
     sidebar: f32 = 0.4,
     tab: usize = 0,
     wrap: bool = true,
@@ -39,6 +41,10 @@ const App = struct {
     /// The toggle button with a badge: the inbox shown or not.
     inbox: bool = false,
     volume: f32 = 30,
+    /// The color button: a color picked in a popup, with its opacity.
+    ink: zui.Color = .hex(0x3584e4),
+    due: ?zui.widgets.Date = .{ .year = 2026, .month = 12, .day = 18 },
+    at: zui.widgets.Time = .{ .hour = 9, .minute = 30 },
     /// The Preview tab's Working button: a spinner and an indeterminate
     /// bar while it's on.
     working: bool = false,
@@ -86,6 +92,7 @@ const App = struct {
     doc_count: usize = 6,
     doc: usize = 0,
 
+    /// Frees what the app holds.
     pub fn deinit(app: *App) void {
         app.notes.deinit(app.gpa);
         app.code.deinit(app.gpa);
@@ -183,6 +190,10 @@ const App = struct {
         const inbox = try cl.node(controls, control);
         const volume = try cl.node(controls, control);
         const meter = try cl.node(controls, .{ .width = .grow, .height = .fixed(@round(6 * s)) });
+        // A labelled row: "Ink" beside its color button.
+        const ink_row = try cl.node(controls, .{ .width = .grow, .height = .fixed(h), .gap = gap });
+        const ink_label = try cl.node(ink_row, .{ .content = try w.labelContent(f, "Ink", .{}), .height = .fixed(h) });
+        const ink = try cl.node(ink_row, .{ .width = .grow, .height = .fixed(h) });
         cl.solve(side);
 
         // A toolbar of actions: what doesn't fit goes into its "…" menu
@@ -230,6 +241,10 @@ const App = struct {
         if (app.clicks > 0) _ = try w.badge(f, .{ .x = r.x, .y = r.y, .w = r.w - pad, .h = r.h }, .{ .count = app.clicks }, .{ .label = "presses", .on_accent = app.inbox });
         _ = try w.slider(f, @src(), cl.rect(volume), "Volume", &app.volume, 0, 100, .{ .step = 1 });
         try w.progress(f, cl.rect(meter), app.volume / 100, .{ .label = "Volume" });
+        // A color button: its picker opens in a popup.
+        try w.label(f, cl.rect(ink_label), "Ink", .{});
+        _ = try w.colorButton(f, @src(), cl.rect(ink), &app.ink, .{ .label = "Ink", .alpha = true, .swatches = &.{ .{ .color = .hex(0xe01b24), .name = "Red" }, .{ .color = .hex(0x33d17a), .name = "Green" }, .{ .color = .hex(0x3584e4), .name = "Blue" }, .{ .color = .hex(0xf6d32d), .name = "Yellow" } } });
+        try w.tooltip(f, @src(), cl.rect(ink), "The ink's color: Escape in the picker puts it back", .{});
         w.endPanel(f);
 
         // The main area: tabs over a panel, a margin around both.
@@ -293,7 +308,27 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     y += try g.end() + gap;
     var about = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "", "", .{});
     if (try about.actionRow(@src(), "About this example", .{ .icon = zui.icons.lucide.info, .end_icon = zui.icons.lucide.chevron_right })) app.about_open = true;
-    _ = try about.end();
+    y += try about.end() + gap;
+    // Two fields in a row, labels above them: a date field (its
+    // calendar in a popup dialog) and a time field, each as wide as its
+    // text.
+    const L = zui.layout;
+    const due_c = try w.fieldContent(f, "Due", try w.dateFieldContent(f, .{}), .{});
+    const at_c = try w.fieldContent(f, "Time", try w.timeFieldContent(f, .{}), .{});
+    var dl: L.Layout = .init(f.arena);
+    const row = try dl.node(.none, .{ .width = .grow, .gap = @round(f.theme.spacing.md * f.scale) });
+    const due = try dl.node(row, .{ .content = due_c });
+    const at = try dl.node(row, .{ .content = at_c });
+    dl.solve(.{ .x = body.x, .y = y, .w = body.w, .h = @max(0, body.y + body.h - y) });
+    // Today fixed, so the screenshots and benchmarks stay the same; an
+    // app passes its own (zui keeps no clock).
+    const today: w.Date = .{ .year = 2026, .month = 12, .day = 9 };
+    const df = try w.beginField(f, @src(), dl.rect(due), "Due", .{});
+    _ = try w.dateField(f, @src(), df.control, &app.due, .{ .label = "Due", .today = today, .min = today, .max = .{ .year = 2027, .month = 12, .day = 31 } });
+    try w.endField(f, df);
+    const tf = try w.beginField(f, @src(), dl.rect(at), "Time", .{});
+    _ = try w.timeField(f, @src(), tf.control, &app.at, .{ .label = "Time" });
+    try w.endField(f, tf);
     return if (app.advanced) "Advanced shown" else "Advanced hidden";
 }
 
@@ -1228,6 +1263,25 @@ test "widgets: the Settings tab is preference rows: a switch row, a combo row, a
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expect(app.about_open);
     try testing.expect(find(&ui, .dialog, "About widgets") != null);
+    // #431: a date field and a time field in a row under the groups.
+    const due = find(&ui, .text_input, "Due").?;
+    try testing.expectEqualStrings("2026-12-18", due.value);
+    const at = find(&ui, .group, "Time").?;
+    try testing.expectEqual(due.bounds.y, at.bounds.y);
+    try testing.expect(due.bounds.y > find(&ui, .button, "About this example").?.bounds.y);
+    // Fields with visible labels; a press on one focuses its control.
+    const due_label = find(&ui, .label, "Due").?;
+    try testing.expect(due_label.bounds.y < due.bounds.y);
+    try testing.expect(find(&ui, .label, "Time") != null);
+    app.about_open = false;
+    var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w5.close();
+    try ui.run(testing.io, &w5, &app, App.build); // the dialog's regions gone
+    var w6: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w6.close();
+    click(&w6, due_label.bounds);
+    try ui.run(testing.io, &w6, &app, App.build);
+    try testing.expect(find(&ui, .text_input, "Due").?.state.focused);
 }
 
 test "widgets: changing a setting shows an info bar asking to restart; Restart takes it away" {

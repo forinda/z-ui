@@ -9,7 +9,10 @@
 //! screen reader reads it with the widget, and, while it shows, by the
 //! tooltip's node (`described_by`). The wait asks the frame loop
 //! for a frame when it's over (`Frame.redraw_in`), so an idle window
-//! stays idle. WAI-ARIA tooltip pattern:
+//! stays idle. Where the window has popups of its own
+//! (`Frame.popup_native`) it goes on one, with no grab, placed by the
+//! system below the widget and free to pass the window's edge.
+//! WAI-ARIA tooltip pattern:
 //! https://www.w3.org/WAI/ARIA/apg/patterns/tooltip/
 
 const std = @import("std");
@@ -106,8 +109,15 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const w = @ceil(measure.width(f.faces, text, size)) + 2 * pad_x;
     const h = line + 2 * pad_y;
     const screen: Rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height };
-    const box = popup.place(rect, w, h, screen, .below, @round(f.theme.spacing.sm * s));
-    try f.pushLayer(.tooltip);
+    const gap = @round(f.theme.spacing.sm * s);
+    // On a surface of its own (no grab: it takes no input) the system
+    // places it, past the window's edge if need be.
+    const key = @backingInt(tip_id);
+    var box = popup.place(rect, w, h, screen, .below, gap);
+    if (f.popupPlace(key)) |p| if (p.box) |b| {
+        box = b;
+    };
+    _ = try f.pushPopup(.tooltip, .{ .key = key, .anchor = rect, .width = w, .height = h, .side = .below, .gap = gap });
     // It fades in each time it shows (`common.appear`).
     const fading = try common.beginFade(f, box, try common.appear(f, .of(tip_id, @src(), 0)));
     // Text on the text color: the contrast of text, in either theme.
@@ -184,6 +194,40 @@ test "a tooltip shows once the pointer has rested on its widget, below it; the w
     try testing.expect(r.w > 40 and r.h > 10);
     for (f.semantics.nodes.items) |n| if (n.role == .tooltip) try testing.expectEqualStrings("Save the file", n.label);
     try testing.expectEqual(null, f.redraw_in);
+}
+
+test "#392: with popups of the window's own, a tooltip shown asks for one below its widget, taking no grab, and is drawn where the system put it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    var places: []const @import("../platform/frame.zig").Place = &.{};
+    for ([_]i64{ 1000, 1500, 1600 }) |now| {
+        t.ui.clock_ms = now;
+        var f = try t.frame(400, 300, 1);
+        f.popup_native = true;
+        f.popup_places = places;
+        try tooltip(&f, @src(), target, "Save the file", .{});
+        try f.end();
+        if (now == 1000) {
+            try testing.expectEqual(0, f.popup_asks.items.len); // still waiting
+            continue;
+        }
+        try testing.expectEqual(1, f.popup_asks.items.len);
+        const ask = f.popup_asks.items[0];
+        try testing.expect(!ask.grab);
+        try testing.expectEqual(target, ask.anchor);
+        try testing.expectEqual(.below, ask.side);
+        try testing.expectEqual(0, f.list.commands.items.len); // on its own surface
+        const box = t_ui.firstIn(f.native_layers.items[0].list.commands.items, .rect).?.rect;
+        if (now == 1500) {
+            try testing.expect(box.y >= target.y + target.h);
+            places = &.{.{ .key = ask.key, .box = .{ .x = 300, .y = 290, .w = ask.width, .h = ask.height } }};
+        } else {
+            try testing.expectEqual(places[0].box.?, box);
+            try testing.expectEqual(places[0].box.?, shown(&f).?);
+        }
+    }
 }
 
 test "#413: a tooltip fades in when it shows, and starts over each time it shows" {
