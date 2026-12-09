@@ -56,8 +56,9 @@ const ns_per_day: i64 = 24 * ns_per_hour;
 
 const min_year = -271821;
 const max_year = 275760;
-/// `PlainDate.min` and `PlainDate.max` in days since 1970-01-01.
+/// `PlainDate.min` in days since 1970-01-01.
 pub const min_days = -100_000_001;
+/// `PlainDate.max` in days since 1970-01-01.
 pub const max_days = 100_000_000;
 
 /// A day of the proleptic Gregorian calendar, with no time zone.

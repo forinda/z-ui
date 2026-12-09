@@ -1120,8 +1120,9 @@ pub const TimeOptions = struct {
     /// What the time is for, for the semantic tree; "Time" when empty.
     label: []const u8 = "",
     /// Hours 1 to 12 and an AM/PM part after the minutes; the value
-    /// stays 24 hours (12 AM is 0). Null: the clock `time.resolveClock`
-    /// picks (the desktop's, #577, then English's 24 hours).
+    /// stays 24 hours (12 AM is 0). Null: English's 24 hours
+    /// (`time.resolveClock`); the desktop's (#577) isn't read yet, so an
+    /// app wanting it reads it and passes it here.
     hour12: ?bool = null,
     /// Shown, but takes no focus or keys.
     disabled: bool = false,

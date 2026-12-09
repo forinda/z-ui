@@ -41,7 +41,8 @@ tests: those write files).
   recursion, decompression bombs, image sizes checked before allocation); limits named as constants.
 - **Text correctness**: byte offsets stay on UTF-8 and grapheme boundaries; invalid UTF-8 never fails; right-to-left
   and mixed text; a ligature's carets; caches keyed by everything that changes the output.
-- **Calendar values**: `time/` matches Temporal's results (until/since/add round trips, month-end anchoring, ISO
+- **Calendar values**: within the subset `time/` documents (its `ponytail:` departures, such as `iso.zig`'s
+  offsets in whole seconds, are limits, not defects), `time/` matches Temporal's results (until/since/add round trips, month-end anchoring, ISO
   weeks at year ends) and ISO 8601's text; public fields are any value an app can write (month 0, day 31 February,
   years at `i32`'s ends, durations at `i64`'s): every function gives an answer or an error for them, never a panic
   or overflow, including arithmetic at the range's ends and negations of `minInt`.

@@ -199,9 +199,13 @@ pub const DateOptions = date_picker_mod.Options;
 pub const date_field_hint = date_picker_mod.date_field_hint;
 pub const DateResult = date_picker_mod.Result;
 pub const TimeOptions = date_picker_mod.TimeOptions;
+/// When something happened, relative to now ("5 minutes ago", "Yesterday at 14:05"), kept current.
 pub const timeLabel = time_label_mod.timeLabel;
+/// A time label's size, for layout.
 pub const timeLabelContent = time_label_mod.content;
+/// How a time label reads and is drawn.
 pub const TimeLabelOptions = time_label_mod.Options;
+/// Which text a time label shows: `ago` or `calendar`.
 pub const TimeLabelKind = time_label_mod.Kind;
 
 pub const toolbar = toolbar_mod.toolbar;

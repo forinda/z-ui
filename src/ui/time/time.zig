@@ -78,7 +78,7 @@ pub const Month = month.Month;
 /// Dates `start` to `end`, a step apart: made by `days`.
 pub const Days = month.Days;
 /// Dates from `start` to `end`, both included, each `start` and a whole
-/// number of steps.
+/// number of steps; both ends clamped to real dates first.
 pub const days = month.days;
 /// The nth weekday of a month (n 1 to 5), or counted from its end (-1
 /// the last); null when it has none.

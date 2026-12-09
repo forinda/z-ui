@@ -11,8 +11,8 @@
 //! `relativedelta(weekday=FR(3))`) and the day of an ISO 8601 week date
 //! (`fromWeek`, Python's `date.fromisocalendar`).
 //!
-//! Names are English (#582 and E31's locales, #439). Nothing here
-//! allocates; no function panics on any field values.
+//! ponytail: names are English only; #582 and E31's locales (#439) lift
+//! it. Nothing here allocates; no function panics on any field values.
 //!
 //! Spec: https://docs.python.org/3/library/calendar.html,
 //! https://dateutil.readthedocs.io/en/stable/relativedelta.html,
@@ -154,7 +154,9 @@ pub const Days = struct {
 /// way: forward for a positive step, back for a negative one, none when
 /// `end` is on the other side. Each date is `start` and a whole number
 /// of steps (`.constrain`), so P1M from 31 January gives 31 January,
-/// 28 February, 31 March. `error.InvalidStep` for a step that is zero or
+/// 28 February, 31 March. Both ends are clamped first (`clamped`): 30
+/// February 2026 as `start` starts on 28 February, and dates are checked
+/// against the clamped `end`. `error.InvalidStep` for a step that is zero or
 /// has hours or smaller, `error.MixedSigns` for one of both signs.
 pub fn days(start: PlainDate, end: PlainDate, step: Duration) error{ InvalidStep, MixedSigns }!Days {
     const sign = try step.sign();

@@ -94,6 +94,7 @@ pub const Part = struct {
     /// A slice of `formatParts`'s buffer.
     text: []const u8,
 
+    /// What a part shows: a field of the value, or `literal` text.
     pub const Field = enum { weekday, day, month, year, hour, minute, second, fraction, day_period, zone, literal };
 };
 
@@ -184,8 +185,11 @@ pub const english: Names = .{
     .range = range.english,
 };
 
+/// Which parts a value type has: a date, a time, a zone.
 pub const Kind = struct { date: bool = false, time: bool = false, zone: bool = false };
 
+/// The `Kind` of a value type; a compile error for any type `format`
+/// doesn't take.
 pub fn kindOf(comptime V: type) Kind {
     return switch (V) {
         PlainDate => .{ .date = true },
@@ -230,7 +234,9 @@ pub fn Options(comptime V: type) type {
         time: If(k.time, ?Style, HasNoTime) = if (k.time) null else .{},
         /// Which fields to show; wins over the styles.
         fields: ?Fields(V) = null,
-        /// The app's clock; null: the desktop's (#577), then `names`'.
+        /// The app's clock. Null: the language's (`names.clock`); the
+        /// desktop's (#577) isn't read yet, so an app wanting it reads it
+        /// and passes it here.
         clock: If(k.time, ?Clock, HasNoTime) = if (k.time) null else .{},
         /// Today, to leave the year out of a date in this year
         /// (Android's rule): "9 Dec".
@@ -290,7 +296,9 @@ pub fn formatPattern(w: *std.Io.Writer, pattern: []const u8, value: anytype, nam
     };
 }
 
-/// Where text goes: a writer, or parts in a buffer.
+/// Where text goes: a writer (`w`), or parts in a buffer (`parts` and
+/// `buf`, the counters at 0, as a struct literal makes it). Shared with
+/// `range.zig`.
 pub const Sink = struct {
     w: ?*std.Io.Writer = null,
     parts: []Part = &.{},
@@ -300,8 +308,13 @@ pub const Sink = struct {
     /// Where the last part's text starts in `buf`.
     last: usize = 0,
 
+    /// What `put` and the formatters writing into a sink fail with.
     pub const Err = std.Io.Writer.Error || error{ NoSpaceLeft, InvalidPattern };
 
+    /// `text` as a part showing `field` (literals next to each other
+    /// joined), or written to the writer; empty text puts nothing. On an
+    /// error nothing of `text` is kept as a part, but the parts put
+    /// before stay (a writer may hold some of it).
     pub fn put(s: *Sink, field: Part.Field, text: []const u8) Err!void {
         if (text.len == 0) return;
         if (s.w) |w| return w.writeAll(text);
@@ -328,6 +341,8 @@ pub const Value = struct {
     zone: ?struct { offset_s: i32, abbreviation: []const u8 } = null,
 };
 
+/// The `Value` of a date, time, date-time or zoned value, fields past
+/// their range clamped.
 pub fn valueOf(v: anytype) Value {
     return switch (@TypeOf(v)) {
         PlainDate => .{ .date = v.clamped() },
@@ -484,10 +499,13 @@ pub const Tokens = struct {
     };
     const Item = union(enum) { token: Token, sub: u1 };
 
+    /// A walk over `p` from its first token.
     pub fn init(p: Plan) Tokens {
         return .{ .levels = .{ .{ .p = p.top }, undefined }, .subs = p.subs, .tail = p.tail };
     }
 
+    /// The next token, null past the end. After an error the walk is
+    /// done with: what it gives next is unspecified.
     pub fn next(t: *Tokens) error{InvalidPattern}!?Token {
         while (true) {
             const l = &t.levels[t.depth - 1];
