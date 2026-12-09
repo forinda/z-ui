@@ -38,6 +38,9 @@ budget: usize,
 oversize: ?raster.GlyphBitmap = null,
 hits: u64 = 0,
 misses: u64 = 0,
+/// Times the cache was cleared (`clear`, or over budget): masks looked
+/// up before one are gone.
+clears: u64 = 0,
 /// The coverage tables the renderer draws these glyphs through, so dark
 /// text on light weighs as much as light on dark. Set to
 /// `TextContrast.init(...)` to tune, `.off` for plain linear light;
@@ -190,6 +193,7 @@ pub fn clear(c: *GlyphCache) void {
     while (it.next()) |v| if (v.*) |*g| g.deinit(c.gpa);
     c.map.clearRetainingCapacity();
     c.bytes = 0;
+    c.clears += 1;
 }
 
 const testing = std.testing;

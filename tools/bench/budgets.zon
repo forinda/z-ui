@@ -7,7 +7,9 @@
 //   change (an O(n^2), a cache that stopped hitting) fails it. Smaller
 //   changes show with `--compare`.
 // - kb: peak KiB in use, exact on any machine: the measured peak plus a
-//   quarter, rounded up to 64 KiB.
+//   quarter, rounded up to 64 KiB. Renders draw on threads, one per core
+//   (up to 8), as `Ui.run` does: their peaks vary a little with the
+//   cores and with timing, well within the quarter.
 //
 // A change that moves a number past its budget on purpose changes the
 // budget here, in the same pull request, with the new numbers in it.

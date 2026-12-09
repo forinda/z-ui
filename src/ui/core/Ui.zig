@@ -125,6 +125,11 @@ runs: text_run.Cache,
 icon_paths: icons.Cache,
 /// Scratch canvas for shapes, created on first render.
 rasterizer: ?Rasterizer = null,
+/// How renders split across threads (`software.Threads`): one band of
+/// rows per core by default, drawn at once with threads from `run`'s
+/// Io, the same pixels sooner. Tests draw on one thread unless they set
+/// `count`; so does a single-threaded build.
+render_threads: software.Threads = .{ .count = if (builtin.is_test) 1 else null },
 /// Events for the next frame (`addEvent`): bounded, motion merged.
 pending: event.Queue = .{},
 /// A frame built again without its input (`run`) takes no events.
@@ -1282,6 +1287,7 @@ pub fn deinit(ui: *Ui) void {
     ui.damage.deinit(ui.gpa);
     ui.title.deinit(ui.gpa);
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
+    ui.render_threads.deinit(ui.gpa);
 }
 
 /// Hands `e` to the next frame (`Frame.events`).
@@ -1297,7 +1303,7 @@ pub fn render(ui: *Ui, f: *const Frame, target: *Bitmap) software.Error!void {
 /// Draws the part of a built frame in `area` into `target`.
 pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) software.Error!void {
     if (ui.rasterizer == null) ui.rasterizer = try Rasterizer.init(ui.gpa, 1, 1);
-    try software.renderArea(ui.gpa, f.list.commands.items, target, area, &ui.rasterizer.?, &ui.glyphs);
+    try software.renderThreaded(ui.gpa, f.list.commands.items, target, area, &ui.rasterizer.?, &ui.glyphs, &ui.render_threads);
 }
 
 /// Runs the frame loop on `window` until the user closes it (or, with
@@ -1325,6 +1331,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     var a11y_busy = false;
     // Timers the app started before now count from here.
     ui.sources.start(clockMs(io, window));
+    // Renders split across `io`'s threads, unless the app set its own.
+    if (ui.render_threads.io == null) ui.render_threads.io = io;
     while (true) {
         ui.clock_ms = clockMs(io, window);
         if (deadline) |d| if (ui.clock_ms >= d) {
@@ -2022,6 +2030,31 @@ fn widgetId(f: *const Frame, key: u64) Id {
     return f.id(@src(), key);
 }
 
+test "renders split across threads only when asked, in tests; on threads, the same pixels" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try testing.expectEqual(1, ui.render_threads.count); // tests draw on one thread
+    var f = try ui.begin(320, 200, 1);
+    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 320, .h = 200 }, .color = Color.hex(0x1e1e2e) } });
+    for (0..40) |i| {
+        const k: f32 = @floatFromInt(i);
+        try f.add(.{ .rect = .{ .rect = .{ .x = k * 7.3, .y = k * 4.1, .w = 60.5, .h = 33.25 }, .color = Color.hexa(0x3584e4a0), .radius = .all(9) } });
+    }
+    const one = try testing.allocator.alloc(u32, 320 * 200);
+    defer testing.allocator.free(one);
+    const many = try testing.allocator.alloc(u32, 320 * 200);
+    defer testing.allocator.free(many);
+    var a: Bitmap = .{ .pixels = one, .width = 320, .height = 200, .stride = 320 };
+    var b: Bitmap = .{ .pixels = many, .width = 320, .height = 200, .stride = 320 };
+    try ui.render(&f, &a);
+    try testing.expectEqual(1, ui.render_threads.bands);
+    ui.render_threads.count = 4;
+    ui.render_threads.io = testing.io;
+    try ui.render(&f, &b);
+    try testing.expectEqual(7, ui.render_threads.bands); // as many as 64K pixels take
+    try testing.expectEqualSlices(u32, one, many);
+}
+
 test "widget ids are stable across frames and differ by scope" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -2219,6 +2252,8 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     try testing.expectEqual(2, app.clicks);
     try testing.expectEqual(3, app.frames); // the events' frame, again without them (what they changed), then the closing one
     try testing.expectEqual(1, w.presented); // the closing frame isn't shown
+    // Threads for renders come from `run`'s Io, if asked for.
+    try testing.expect(ui.render_threads.io != null);
     // Its timing is kept: one frame shown, its parts measured.
     try testing.expectEqual(1, ui.frames_shown);
     const t = ui.last_frame;

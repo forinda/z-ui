@@ -13,8 +13,20 @@
 //! in by how much of each the clip covers, in linear light: a coverage
 //! mask, applied once at the edges. Whole-pixel clips, and clips whose
 //! fractional edges are outside the area drawn, are plain sub-views.
+//!
+//! A render can be split across threads (`renderThreaded`): the area
+//! into bands of rows, each drawn by one thread as the whole would draw
+//! it there. Commands keep the whole clip for their geometry: a shape
+//! is rasterized on the canvas it would have whole (its coverage sum
+//! runs down from the top of it, in the same order), a clip's soft
+//! edges are where they'd be; only pixel writes stay in the band. So
+//! the pixels are the same, bit for bit, whatever the bands; no two
+//! threads touch the same pixel. Glyph masks are looked up before the
+//! threads start, which then only read them. Blending goes several
+//! pixels at a time (`Bitmap.blendRow`, `@Vector`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Bitmap = @import("Bitmap.zig");
 const Rasterizer = @import("Rasterizer.zig");
 const damage = @import("damage.zig");
@@ -22,6 +34,7 @@ const DrawList = @import("DrawList.zig");
 const Color = @import("color.zig").Color;
 const srgb = @import("color.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
+const TextContrast = @import("TextContrast.zig");
 
 const raster = @import("../font/rasterize.zig");
 
@@ -43,6 +56,284 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
 /// Like `render`, but changes only the pixels in `area` (the damage
 /// from `damage.diff`): everything draws clipped to it.
 pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
+    try drawRows(gpa, cmds, target, area, .{ .y0 = area.y0, .y1 = area.y1 }, r, .{ .cache = glyphs });
+}
+
+/// Most threads one render is split across.
+pub const max_threads = 8;
+
+/// How renders are split across threads: the area into bands of rows,
+/// one per thread, each drawn as the whole would draw it there
+/// (`renderThreaded`). Keeps each extra thread's scratch from frame to
+/// frame; free with `deinit`.
+pub const Threads = struct {
+    /// Threads to draw with, the caller's included: null, one per core
+    /// (at most `max_threads`); 1, the caller's alone.
+    count: ?usize = null,
+    /// Where the other threads come from (`std.Io.Group.concurrent`);
+    /// null draws on the caller's alone.
+    io: ?std.Io = null,
+    /// The bands the last render was split into (1: not split).
+    bands: usize = 0,
+    /// Each extra thread's rasterizer.
+    rasterizers: std.ArrayList(Rasterizer) = .empty,
+    /// The cores this process may run on, asked once.
+    cores: ?usize = null,
+
+    /// Frees the extra threads' scratch.
+    pub fn deinit(t: *Threads, gpa: std.mem.Allocator) void {
+        for (t.rasterizers.items) |*r| r.deinit(gpa);
+        t.rasterizers.deinit(gpa);
+    }
+
+    /// Threads to draw with, the caller's included.
+    fn wanted(t: *Threads) usize {
+        if (builtin.single_threaded) return 1;
+        const n = t.count orelse t.cores orelse cores: {
+            t.cores = std.Thread.getCpuCount() catch 1;
+            break :cores t.cores.?;
+        };
+        return std.math.clamp(n, 1, max_threads);
+    }
+};
+
+/// Like `renderArea`, the area split into bands of rows drawn at once on
+/// `threads`, the caller's drawing the first: the same pixels, sooner.
+/// Small areas, and frames whose glyphs don't all fit the glyph cache,
+/// are drawn on the caller's thread alone.
+pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache, threads: *Threads) Error!void {
+    threads.bands = 1;
+    const io = threads.io orelse return renderArea(gpa, cmds, target, area, r, glyphs);
+    const clip = clipOf(area, target);
+    const height: usize = @intCast(clip.y1 - clip.y0);
+    const wanted = threads.wanted();
+    // Two bands a thread: one held up (another process has its core)
+    // leaves its second band to the others.
+    const bands = @min(2 * wanted, height / min_band_rows, height * @as(usize, @intCast(clip.x1 - clip.x0)) / min_band_pixels);
+    if (wanted <= 1 or bands <= 1) return renderArea(gpa, cmds, target, area, r, glyphs);
+    const workers = @min(wanted, bands);
+
+    // Threads drawing at once only read the glyph cache: every glyph
+    // they may draw is looked up first.
+    const placed = try gpa.alloc(?Mask, cmds.len);
+    defer gpa.free(placed);
+    if (!try prefetch(cmds, clip, glyphs, placed)) return renderArea(gpa, cmds, target, area, r, glyphs);
+    while (threads.rasterizers.items.len < workers - 1) {
+        var extra = try Rasterizer.init(gpa, 1, 1);
+        errdefer extra.deinit(gpa);
+        try threads.rasterizers.append(gpa, extra);
+    }
+
+    // Each band's allocations (canvases, layers, outlines) one at a
+    // time: `gpa` needn't be thread-safe.
+    var locked: Locked = .{ .child = gpa };
+    var split: Split = .{
+        .gpa = locked.allocator(),
+        .cmds = cmds,
+        .target = target,
+        .area = area,
+        .top = clip.y0,
+        .height = height,
+        .bands = bands,
+        .glyphs = .{ .found = .{ .cache = glyphs, .placed = placed } },
+    };
+    var each: [max_threads]Worker = undefined;
+    for (each[0..workers], 0..) |*w, i| w.* = .{ .split = &split, .r = if (i == 0) r else &threads.rasterizers.items[i - 1] };
+    var group: std.Io.Group = .init;
+    // No thread to be had (a single-threaded Io): the caller's draws all.
+    for (each[1..workers]) |*w| group.concurrent(io, Worker.draw, .{w}) catch break;
+    each[0].draw();
+    // Cancelled: the bands still finish, as a render on one thread would;
+    // the cancel is left for the caller's next wait.
+    group.await(io) catch |err| switch (err) {
+        error.Canceled => io.recancel(),
+    };
+    threads.bands = bands;
+    for (split.results[0..bands]) |result| try result;
+}
+
+/// Fewest rows, and pixels, in a band: on fewer, starting a thread
+/// costs about what it saves.
+const min_band_rows = 16;
+const min_band_pixels = 8 * 1024;
+
+/// A render split into bands of rows, taken by threads one at a time.
+const Split = struct {
+    gpa: std.mem.Allocator,
+    cmds: []const DrawList.Command,
+    target: *Bitmap,
+    area: damage.Area,
+    top: i32,
+    height: usize,
+    bands: usize,
+    glyphs: Glyphs,
+    /// The next band no thread has taken.
+    next: std.atomic.Value(usize) = .init(0),
+    /// Each band's, written by the thread that drew it.
+    results: [2 * max_threads]Error!void = undefined,
+
+    fn rows(s: *const Split, i: usize) Rows {
+        return .{ .y0 = s.top + @as(i32, @intCast(s.height * i / s.bands)), .y1 = s.top + @as(i32, @intCast(s.height * (i + 1) / s.bands)) };
+    }
+};
+
+/// One thread drawing bands of a `Split` with its own rasterizer, until
+/// none are left.
+const Worker = struct {
+    split: *Split,
+    r: *Rasterizer,
+
+    fn draw(w: *Worker) void {
+        const s = w.split;
+        while (true) {
+            const i = s.next.fetchAdd(1, .monotonic);
+            if (i >= s.bands) return;
+            s.results[i] = drawRows(s.gpa, s.cmds, s.target, s.area, s.rows(i), w.r, s.glyphs);
+        }
+    }
+};
+
+/// Looks up every glyph command that may draw in `clip` (its masks
+/// rasterized on a miss) into `placed`, by command index. False when the
+/// cache dropped masks meanwhile (cleared over its budget, or a mask
+/// bigger than all of it, kept only until the next miss): those looked
+/// up before are gone.
+fn prefetch(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache, placed: []?Mask) Error!bool {
+    const clears = glyphs.clears;
+    for (cmds, placed) |cmd, *p| {
+        p.* = null;
+        if (cmd != .glyph) continue;
+        const c = cmd.glyph;
+        if (!glyphNear(c, clip)) continue;
+        const q = try glyphs.getStyled(c.font, c.glyph, c.size, c.x, c.synthetic) orelse continue;
+        if (glyphs.oversize) |*o| if (q.mask == o) return false;
+        p.* = .of(q);
+    }
+    return glyphs.clears == clears;
+}
+
+/// Whether a glyph command may draw in `clip`. Far off it (a line
+/// scrolled away) it isn't looked up. The reach is the font's em, not
+/// its stored glyph boxes, which can be wrong; ink past 4 em of the
+/// origin isn't drawn when its origin is off the clip. A clip inside
+/// `clip` passes only glyphs `clip` passes.
+fn glyphNear(c: @FieldType(DrawList.Command, "glyph"), clip: Clip) bool {
+    const s4 = 4 * @max(0, c.size);
+    const cx0: f32 = @floatFromInt(clip.x0);
+    const cy0: f32 = @floatFromInt(clip.y0);
+    const cx1: f32 = @floatFromInt(clip.x1);
+    const cy1: f32 = @floatFromInt(clip.y1);
+    return c.x + s4 + c.size > cx0 and c.x - s4 < cx1 and c.y + s4 > cy0 and c.y - s4 < cy1;
+}
+
+/// `area` within the target, as the clip a render starts with.
+fn clipOf(area: damage.Area, target: *const Bitmap) Clip {
+    var clip: Clip = .{
+        .x0 = std.math.clamp(area.x0, 0, target.width),
+        .y0 = std.math.clamp(area.y0, 0, target.height),
+        .x1 = std.math.clamp(area.x1, 0, target.width),
+        .y1 = std.math.clamp(area.y1, 0, target.height),
+    };
+    clip.x1 = @max(clip.x0, clip.x1);
+    clip.y1 = @max(clip.y0, clip.y1);
+    return clip;
+}
+
+/// An allocator several threads share: one call at a time, by a spin
+/// lock (allocations are few and short next to drawing).
+// ponytail: a path's flattening still allocates (`path.outline`'s
+// scratch), so pages of thousands of small paths wait on this lock a
+// little; a per-thread allocator if documents show it.
+const Locked = struct {
+    child: std.mem.Allocator,
+    lock: std.atomic.Mutex = .unlocked,
+
+    fn allocator(l: *Locked) std.mem.Allocator {
+        return .{ .ptr = l, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn acquire(ctx: *anyopaque) *Locked {
+        const l: *Locked = @ptrCast(@alignCast(ctx));
+        while (!l.lock.tryLock()) std.atomic.spinLoopHint();
+        return l;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const l = acquire(ctx);
+        defer l.lock.unlock();
+        return l.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const l = acquire(ctx);
+        defer l.lock.unlock();
+        return l.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const l = acquire(ctx);
+        defer l.lock.unlock();
+        return l.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const l = acquire(ctx);
+        defer l.lock.unlock();
+        l.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Rows [y0, y1) of the target: the band one thread draws.
+const Rows = struct {
+    y0: i32,
+    y1: i32,
+
+    /// The part of `c` in these rows.
+    fn of(band: Rows, c: Clip) Clip {
+        const y0 = @max(c.y0, band.y0);
+        return .{ .x0 = c.x0, .y0 = y0, .x1 = c.x1, .y1 = @max(y0, @min(c.y1, band.y1)) };
+    }
+
+    fn has(band: Rows, y: i32) bool {
+        return y >= band.y0 and y < band.y1;
+    }
+};
+
+/// A glyph's mask and the pixel column its left edge goes at: a cache
+/// entry's, copied (`GlyphCache.Placed` points into the cache's table,
+/// which moves as it grows; the coverage stays until a clear).
+const Mask = struct {
+    mask: raster.GlyphBitmap,
+    x: i32,
+
+    fn of(p: GlyphCache.Placed) Mask {
+        return .{ .mask = p.mask.*, .x = p.x };
+    }
+};
+
+/// Where glyph commands find their masks: the cache (looked up, and
+/// rasterized on a miss), or, drawing beside other threads, each glyph
+/// command's mask looked up before (`prefetch`), by its index.
+const Glyphs = union(enum) {
+    cache: *GlyphCache,
+    found: Found,
+
+    const Found = struct { cache: *const GlyphCache, placed: []const ?Mask };
+
+    fn contrast(g: Glyphs) *const TextContrast {
+        return switch (g) {
+            .cache => |c| &c.contrast,
+            .found => |f| &f.cache.contrast,
+        };
+    }
+};
+
+/// Draws the part of `area` in the rows `band`: every pixel there as
+/// drawing all of `area` would. Commands work in the whole clip, as if
+/// drawn whole (a shape is rasterized on the same canvas, a clip's
+/// edges are where they'd be), and only change pixels in `band`, so
+/// bands drawn at once on several threads never touch the same pixel.
+fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, band: Rows, r: *Rasterizer, glyphs: Glyphs) Error!void {
     // Each entry: the clip and exact edges to go back to, whether a
     // group pushed it (pop_group's), and a soft clip's saved edge pixels.
     var stack: [max_clips]Pushed = undefined;
@@ -52,22 +343,19 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
     defer saved.deinit(gpa);
     var groups: [max_groups]Group = undefined;
     var ng: usize = 0;
+    var scratch: Scratch = .{};
+    defer scratch.deinit(gpa);
     defer for (groups[0..ng]) |g| gpa.free(g.pixels);
-    var clip: Clip = .{
-        .x0 = std.math.clamp(area.x0, 0, target.width),
-        .y0 = std.math.clamp(area.y0, 0, target.height),
-        .x1 = std.math.clamp(area.x1, 0, target.width),
-        .y1 = std.math.clamp(area.y1, 0, target.height),
-    };
-    clip.x1 = @max(clip.x0, clip.x1);
-    clip.y1 = @max(clip.y0, clip.y1);
+    var clip = clipOf(area, target);
     // The clip's exact edges; those crossing pixels are covered in part
     // by the soft clips open.
     var edges: damage.Edges = .of(clip);
     // Where commands draw: the target, or a group's layer.
     var surface: Surface = .{ .bmp = target.*, .ox = 0, .oy = 0 };
-    var view = surface.view(clip);
-    for (cmds) |cmd| switch (cmd) {
+    // The clip's part in the band: what commands draw into (`view`).
+    var drawn = band.of(clip);
+    var view = surface.view(drawn);
+    for (cmds, 0..) |cmd, ci| switch (cmd) {
         .push_clip => |rc| {
             if (depth == max_clips) return error.UnbalancedClip;
             const cut = edges.cut(rc);
@@ -81,14 +369,18 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
                 const before = try saved.addManyAsSlice(gpa, ringLen(span));
                 var it: Ring = .{ .span = span };
                 var i: usize = 0;
-                var sv = surface.view(span);
-                while (it.next()) |p| : (i += 1) before[i] = sv.get(p.x - span.x0, p.y - span.y0);
+                // Only the band's pixels: the others are other threads'
+                // (and a group's layer holds only the band's).
+                const bs = band.of(span);
+                var sv = surface.view(bs);
+                while (it.next()) |p| : (i += 1) before[i] = if (band.has(p.y)) sv.get(p.x - bs.x0, p.y - bs.y0) else 0;
                 stack[depth].soft = .{ .span = span, .cov = cov, .start = start };
             }
             depth += 1;
             clip = span;
             edges = cut;
-            view = surface.view(clip);
+            drawn = band.of(clip);
+            view = surface.view(drawn);
         },
         .pop_clip => {
             if (depth == 0 or stack[depth - 1].group) return error.UnbalancedClip;
@@ -96,15 +388,17 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             const e = stack[depth];
             if (e.soft) |sf| {
                 const before = saved.items[sf.start..];
-                var sv = surface.view(sf.span);
+                const bs = band.of(sf.span);
+                var sv = surface.view(bs);
                 var it: Ring = .{ .span = sf.span };
                 var i: usize = 0;
-                while (it.next()) |p| : (i += 1) sv.mixBack(p.x - sf.span.x0, p.y - sf.span.y0, before[i], sf.cov.at(sf.span, p));
+                while (it.next()) |p| : (i += 1) if (band.has(p.y)) sv.mixBack(p.x - bs.x0, p.y - bs.y0, before[i], sf.cov.at(sf.span, p));
                 saved.shrinkRetainingCapacity(sf.start);
             }
             clip = e.clip;
             edges = e.edges;
-            view = surface.view(clip);
+            drawn = band.of(clip);
+            view = surface.view(drawn);
         },
         .push_group => |g| {
             if (depth == max_clips or ng == max_groups) return error.UnbalancedClip;
@@ -123,14 +417,16 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             clip.x1 = @max(clip.x0, clip.x1);
             clip.y1 = @max(clip.y0, clip.y1);
             edges = edges.cut(.{ .x = @floatFromInt(clip.x0), .y = @floatFromInt(clip.y0), .w = @floatFromInt(clip.x1 - clip.x0), .h = @floatFromInt(clip.y1 - clip.y0) });
-            const w: usize = @intCast(clip.x1 - clip.x0);
-            const h: usize = @intCast(clip.y1 - clip.y0);
+            // The layer holds only the band's rows of it.
+            drawn = band.of(clip);
+            const w: usize = @intCast(drawn.x1 - drawn.x0);
+            const h: usize = @intCast(drawn.y1 - drawn.y0);
             const px = try gpa.alloc(u32, w * h);
             @memset(px, 0);
-            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .opacity = g.opacity, .clip = g.clip };
+            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip };
             ng += 1;
-            surface = .{ .bmp = .{ .pixels = px, .width = @intCast(w), .height = @intCast(h), .stride = w }, .ox = clip.x0, .oy = clip.y0 };
-            view = surface.view(clip);
+            surface = .{ .bmp = .{ .pixels = px, .width = @intCast(w), .height = @intCast(h), .stride = w }, .ox = drawn.x0, .oy = drawn.y0 };
+            view = surface.view(drawn);
         },
         .pop_group => {
             if (depth == 0 or !stack[depth - 1].group) return error.UnbalancedClip;
@@ -141,27 +437,35 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             depth -= 1;
             clip = stack[depth].clip;
             edges = stack[depth].edges;
-            view = surface.view(clip);
-            try composite(gpa, r, surface, g);
+            drawn = band.of(clip);
+            view = surface.view(drawn);
+            try composite(gpa, r, &scratch, surface, g);
         },
         .rect => |c| {
             if (c.radius.isZero() and isWhole(c.rect)) {
-                fillAligned(&view, clip, c.rect, c.color);
-            } else if (try cornersOnly(gpa, r, &view, clip, c.rect, c.radius, null, c.color)) {
+                fillAligned(&view, drawn, c.rect, c.color);
+            } else if (try cornersOnly(gpa, r, &view, clip, drawn, c.rect, c.radius, null, c.color)) {
                 // Filled inside, rasterized at the corners.
+            } else if (fitRadii(c.rect, c.radius).isZero()) {
+                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = c.rect };
+                shape.fillSquare(c.rect, null, c.color);
             } else {
-                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .bounds = c.rect };
+                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = c.rect };
                 try shape.begin();
                 roundedRect(&shape, c.rect, c.radius, false);
                 shape.fill(c.color);
             }
         },
         .border => |c| {
-            if (try cornersOnly(gpa, r, &view, clip, c.rect, c.radius, c.width, c.color)) continue;
-            var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .bounds = c.rect };
+            if (try cornersOnly(gpa, r, &view, clip, drawn, c.rect, c.radius, c.width, c.color)) continue;
+            var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = c.rect };
+            const in: DrawList.Rect = .{ .x = c.rect.x + c.width, .y = c.rect.y + c.width, .w = c.rect.w - 2 * c.width, .h = c.rect.h - 2 * c.width };
+            if (fitRadii(c.rect, c.radius).isZero()) {
+                shape.fillSquare(c.rect, if (in.w > 0 and in.h > 0) in else null, c.color);
+                continue;
+            }
             try shape.begin();
             roundedRect(&shape, c.rect, c.radius, false);
-            const in: DrawList.Rect = .{ .x = c.rect.x + c.width, .y = c.rect.y + c.width, .w = c.rect.w - 2 * c.width, .h = c.rect.h - 2 * c.width };
             // The inner outline runs the other way, cutting a hole.
             if (in.w > 0 and in.h > 0) roundedRect(&shape, in, innerRadii(c.rect, c.radius, c.width), true);
             shape.fill(c.color);
@@ -178,13 +482,17 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
                 .bottom_left = if (c.radius.bottom_left > 0) @max(0, c.radius.bottom_left + s) else 0,
             };
             if (!(c.blur > 0)) {
-                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .bounds = box };
+                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = box };
+                if (fitRadii(box, grown).isZero()) {
+                    shape.fillSquare(box, null, c.color);
+                    continue;
+                }
                 try shape.begin();
                 roundedRect(&shape, box, grown, false);
                 shape.fill(c.color);
                 continue;
             }
-            drawShadow(&view, clip, box, fitRadii(box, grown), c.blur / 2, c.color);
+            drawShadow(&view, drawn, box, fitRadii(box, grown), c.blur / 2, c.color);
         },
         .line => |c| {
             const dx = c.to.x - c.from.x;
@@ -195,7 +503,7 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
             const nx = -dy / len * c.width / 2;
             const ny = dx / len * c.width / 2;
             const half = c.width / 2;
-            var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .bounds = .{
+            var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = .{
                 .x = @min(c.from.x, c.to.x) - half,
                 .y = @min(c.from.y, c.to.y) - half,
                 .w = @abs(dx) + c.width,
@@ -219,29 +527,23 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
                 const left = toPixel(c.rect.x);
                 const top = toPixel(c.rect.y);
                 for (0..c.height) |iy| for (0..c.width) |ix| {
-                    const x = left + @as(i32, @intCast(ix)) - clip.x0;
-                    const y = top + @as(i32, @intCast(iy)) - clip.y0;
+                    const x = left + @as(i32, @intCast(ix)) - drawn.x0;
+                    const y = top + @as(i32, @intCast(iy)) - drawn.y0;
                     view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
                 };
-            } else drawScaled(&view, clip, c.rect, c.width, c.height, c.pixels, c.filter);
+            } else drawScaled(&view, drawn, c.rect, c.width, c.height, c.pixels, c.filter);
         },
-        .path => |c| try drawPath(gpa, r, &view, clip, c),
+        .path => |c| try drawPath(gpa, r, &scratch, &view, clip, drawn, c),
         .glyph => |c| {
-            // Off the clip (a line scrolled out, outside the damage):
-            // not even looked up.
-            // Far off the clip (a line scrolled away): not looked up. The
-            // reach is the font's em, not its stored glyph boxes, which
-            // can be wrong; ink past 4 em of the origin isn't drawn when
-            // its origin is off the clip.
-            const s4 = 4 * @max(0, c.size);
-            const cx0: f32 = @floatFromInt(clip.x0);
-            const cy0: f32 = @floatFromInt(clip.y0);
-            const cx1: f32 = @floatFromInt(clip.x1);
-            const cy1: f32 = @floatFromInt(clip.y1);
-            if (!(c.x + s4 + c.size > cx0 and c.x - s4 < cx1 and c.y + s4 > cy0 and c.y - s4 < cy1)) continue;
-            const p = try glyphs.getStyled(c.font, c.glyph, c.size, c.x, c.synthetic) orelse continue;
+            if (!glyphNear(c, clip)) continue;
+            const p: Mask = switch (glyphs) {
+                .cache => |cache| Mask.of(try cache.getStyled(c.font, c.glyph, c.size, c.x, c.synthetic) orelse continue),
+                // Looked up before for every glyph near `area`, which
+                // holds every clip.
+                .found => |f| f.placed[ci] orelse continue,
+            };
             const top = toPixel(c.y) - p.mask.top;
-            view.blendMaskRamp(p.x - clip.x0, top - clip.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color, glyphs.contrast.table(c.color));
+            view.blendMaskRamp(p.x - drawn.x0, top - drawn.y0, p.mask.width, p.mask.height, p.mask.coverage, c.color, glyphs.contrast().table(c.color));
         },
     };
     if (depth != 0) return error.UnbalancedClip;
@@ -250,14 +552,14 @@ pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target
 /// Draws a vector path: its outline rasterized within the clip, each
 /// covered pixel painted with its color or gradient. A path too complex
 /// to draw (`path.Error.TooComplex`) is left out, with a warning.
-fn drawPath(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, c: path.Path) Error!void {
+fn drawPath(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, view: *Bitmap, clip: Clip, drawn: Clip, c: path.Path) Error!void {
     // Gradients are read in the path's space: without an inverse there
     // is none to read them in (a flattened path draws nothing anyway).
     const inverse: path.Transform = if (c.paint == .solid) .identity else c.transform.inverse() orelse return;
-    const cov = try pathCoverage(gpa, r, view, clip, c) orelse return;
-    defer gpa.free(cov.a);
-    const dx = cov.ox - clip.x0;
-    const dy = cov.oy - clip.y0;
+    const cov = try pathCoverage(gpa, r, scratch, clip, drawn, c) orelse return;
+    const dx = cov.ox - drawn.x0;
+    const dy = cov.oy - drawn.y0;
+    if (c.paint == .solid) return view.blendMaskRamp(dx, dy, cov.w, cov.h, cov.a, c.paint.solid, null);
     for (0..cov.h) |cy| for (0..cov.w) |cx| {
         const a = cov.a[cy * cov.w + cx];
         if (a == 0) continue;
@@ -271,11 +573,24 @@ fn drawPath(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, c
     };
 }
 
-/// A path's coverage within `clip`: `w` × `h` values from (`ox`, `oy`)
-/// in target pixels. Null when it covers nothing there.
+/// What paths are rasterized with, reused from one to the next in a
+/// band: their outline and their coverage.
+const Scratch = struct {
+    outline: path.Outline = .{},
+    coverage: std.ArrayList(u8) = .empty,
+
+    fn deinit(s: *Scratch, gpa: std.mem.Allocator) void {
+        s.outline.deinit(gpa);
+        s.coverage.deinit(gpa);
+    }
+};
+
+/// A path's coverage within `drawn`, rasterized within `clip` (around
+/// it): `w` × `h` values from (`ox`, `oy`) in target pixels, in
+/// `scratch` until the next path. Null when it covers nothing there.
 const Coverage = struct { ox: i32, oy: i32, w: usize, h: usize, a: []u8 };
 
-fn pathCoverage(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, c: path.Path) Error!?Coverage {
+fn pathCoverage(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, clip: Clip, drawn: Clip, c: path.Path) Error!?Coverage {
     const box = path.bounds(c) orelse return null;
     // Off the clip (outside the damage): no outline built at all.
     const cx0: f32 = @floatFromInt(clip.x0);
@@ -283,9 +598,11 @@ fn pathCoverage(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Cli
     const cx1: f32 = @floatFromInt(clip.x1);
     const cy1: f32 = @floatFromInt(clip.y1);
     if (!(box.x < cx1 and box.x + box.w > cx0 and box.y < cy1 and box.y + box.h > cy0)) return null;
-    var o: path.Outline = .{};
-    defer o.deinit(gpa);
-    path.outline(gpa, c, &o) catch |err| switch (err) {
+    // Off the band's rows (drawn on another thread): nor here, as
+    // `Shape.begin` would find, before the outline is built.
+    if (!(@floor(box.y) < @as(f32, @floatFromInt(drawn.y1)) and @ceil(box.y + box.h) > @as(f32, @floatFromInt(drawn.y0)))) return null;
+    const o = &scratch.outline;
+    path.outline(gpa, c, o) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooComplex => {
             log.warn("a path too complex to draw ({d} points or more) was left out", .{path.max_points});
@@ -293,7 +610,7 @@ fn pathCoverage(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Cli
         },
     };
     if (o.ends.items.len == 0) return null;
-    var shape: Shape = .{ .gpa = gpa, .r = r, .view = view, .clip = clip, .bounds = box };
+    var shape: Shape = .{ .gpa = gpa, .r = r, .view = undefined, .clip = clip, .drawn = drawn, .bounds = box };
     try shape.begin();
     if (shape.empty) return null;
     var from: usize = 0;
@@ -304,11 +621,14 @@ fn pathCoverage(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Cli
         for (poly[1..]) |q| shape.lineTo(q);
         shape.close();
     }
+    // Only the canvas rows in `at`: the sum still runs from the top.
+    const first: usize = @intCast(@max(0, drawn.y0 - shape.oy));
+    const last: usize = @intCast(std.math.clamp(drawn.y1 - shape.oy, @as(i32, @intCast(first)), @as(i32, @intCast(r.height))));
     const w = r.width;
-    const h = r.height;
-    const cov = try gpa.alloc(u8, w * h);
-    r.coverageRule(cov, c.stroke == null and c.rule == .even_odd);
-    return .{ .ox = shape.ox, .oy = shape.oy, .w = w, .h = h, .a = cov };
+    try scratch.coverage.resize(gpa, w * (last - first));
+    const cov = scratch.coverage.items;
+    r.coverageRule(cov, c.stroke == null and c.rule == .even_odd, first, last);
+    return .{ .ox = shape.ox, .oy = shape.oy + @as(i32, @intCast(first)), .w = w, .h = last - first, .a = cov };
 }
 
 /// Draws an image scaled into `rect`: each target pixel whose center is
@@ -679,30 +999,31 @@ fn ringLen(span: Clip) usize {
 /// drawn into before it.
 const Group = struct {
     prev: Surface,
+    /// The layer: `layer`'s pixels, the band's part of `area`.
     pixels: []u32,
     area: Clip,
+    layer: Clip,
     opacity: u8,
     clip: ?path.Path,
 };
 
 /// Puts a group's layer on `dst`: each pixel at the group's opacity,
 /// times the clip path's coverage there.
-fn composite(gpa: std.mem.Allocator, r: *Rasterizer, dst: Surface, g: Group) Error!void {
-    const w: usize = @intCast(g.area.x1 - g.area.x0);
-    const h: usize = @intCast(g.area.y1 - g.area.y0);
+fn composite(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, dst: Surface, g: Group) Error!void {
+    const w: usize = @intCast(g.layer.x1 - g.layer.x0);
+    const h: usize = @intCast(g.layer.y1 - g.layer.y0);
     if (w == 0 or h == 0 or g.opacity == 0) return;
-    var view = dst.view(g.area);
+    var view = dst.view(g.layer);
     var cov: ?Coverage = null;
-    defer if (cov) |c| gpa.free(c.a);
-    if (g.clip) |cp| cov = try pathCoverage(gpa, r, &view, g.area, cp) orelse return;
+    if (g.clip) |cp| cov = try pathCoverage(gpa, r, scratch, g.area, g.layer, cp) orelse return;
     for (0..h) |y| for (0..w) |x| {
         const src = g.pixels[y * w + x];
         const a: u8 = @intCast(src >> 24);
         if (a == 0) continue;
         var m: u32 = g.opacity;
         if (cov) |c| {
-            const px = g.area.x0 + @as(i32, @intCast(x)) - c.ox;
-            const py = g.area.y0 + @as(i32, @intCast(y)) - c.oy;
+            const px = g.layer.x0 + @as(i32, @intCast(x)) - c.ox;
+            const py = g.layer.y0 + @as(i32, @intCast(y)) - c.oy;
             if (px < 0 or py < 0 or px >= c.w or py >= c.h) continue;
             m = (m * c.a[@as(usize, @intCast(py)) * c.w + @as(usize, @intCast(px))] + 127) / 255;
         }
@@ -739,7 +1060,7 @@ fn fillAligned(view: *Bitmap, clip: Clip, rc: DrawList.Rect, color: Color) void 
 /// filled directly. A window-sized rect costs its corners, not its area.
 /// False, drawing nothing, when it doesn't qualify (small, fractional
 /// edges, corner squares that meet): then it's rasterized whole.
-fn cornersOnly(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, rc: DrawList.Rect, radius: DrawList.Radii, width: ?f32, color: Color) error{OutOfMemory}!bool {
+fn cornersOnly(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip, drawn: Clip, rc: DrawList.Rect, radius: DrawList.Radii, width: ?f32, color: Color) error{OutOfMemory}!bool {
     if (!isWhole(rc) or rc.w * rc.h < 64 * 64) return false;
     const bw = width orelse 0;
     if (width != null and (!(bw >= 1) or @round(bw) != bw or !(rc.w > 2 * bw and rc.h > 2 * bw))) return false;
@@ -777,8 +1098,7 @@ fn cornersOnly(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip
         const sub: Clip = .{ .x0 = @max(clip.x0, q.x0), .y0 = @max(clip.y0, q.y0), .x1 = @min(clip.x1, q.x1), .y1 = @min(clip.y1, q.y1) };
         if (sub.x1 <= sub.x0 or sub.y1 <= sub.y0) continue;
         // The whole outline, on a canvas the size of the square.
-        var sub_view = view.view(sub.x0 - clip.x0, sub.y0 - clip.y0, sub.x1 - clip.x0, sub.y1 - clip.y0);
-        var shape: Shape = .{ .gpa = gpa, .r = r, .view = &sub_view, .clip = sub, .bounds = rc };
+        var shape: Shape = .{ .gpa = gpa, .r = r, .view = view, .clip = sub, .drawn = drawn, .bounds = rc };
         try shape.begin();
         roundedRect(&shape, rc, radius, false);
         if (width) |bwid| {
@@ -803,10 +1123,10 @@ fn cornersOnly(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip
     if (width != null) {
         // The four straight sides between the corner squares.
         const b: i32 = @intFromFloat(bw);
-        fill(view, clip, x0 + tl, y0, x1 - tr, y0 + b, color);
-        fill(view, clip, x0 + bl, y1 - b, x1 - br, y1, color);
-        fill(view, clip, x0, y0 + tl, x0 + b, y1 - bl, color);
-        fill(view, clip, x1 - b, y0 + tr, x1, y1 - br, color);
+        fill(view, drawn, x0 + tl, y0, x1 - tr, y0 + b, color);
+        fill(view, drawn, x0 + bl, y1 - b, x1 - br, y1, color);
+        fill(view, drawn, x0, y0 + tl, x0 + b, y1 - bl, color);
+        fill(view, drawn, x1 - b, y0 + tr, x1, y1 - br, color);
         return true;
     }
     // Everything but the corner squares, in bands between their edges.
@@ -816,36 +1136,83 @@ fn cornersOnly(gpa: std.mem.Allocator, r: *Rasterizer, view: *Bitmap, clip: Clip
         if (yb <= ya) continue;
         const left = if (yb <= y0 + tl) tl else if (ya >= y1 - bl) bl else 0;
         const right = if (yb <= y0 + tr) tr else if (ya >= y1 - br) br else 0;
-        fill(view, clip, x0 + left, ya, x1 - right, yb, color);
+        fill(view, drawn, x0 + left, ya, x1 - right, yb, color);
     }
     return true;
 }
 
 /// One filled outline: rasterized on a canvas covering its bounds
-/// within the clip, then blended into the clipped view.
+/// within the clip, then blended into the view: `drawn`, the clip's part in
+/// the band drawn. The canvas is the same whatever the band, so is
+/// every pixel's coverage.
 const Shape = struct {
     gpa: std.mem.Allocator,
     r: *Rasterizer,
     view: *Bitmap,
     clip: Clip,
+    drawn: Clip,
     bounds: DrawList.Rect,
     // Canvas origin in target pixels, and its size.
     ox: i32 = 0,
     oy: i32 = 0,
+    w: usize = 0,
+    h: usize = 0,
     empty: bool = false,
     start: Rasterizer.Point = undefined,
     cur: Rasterizer.Point = undefined,
 
     fn begin(s: *Shape) error{OutOfMemory}!void {
+        s.place();
+        if (!s.empty) try s.r.reset(s.gpa, s.w, s.h);
+    }
+
+    /// Where its canvas goes: `ox`, `oy`, `w`, `h`, or `empty`.
+    fn place(s: *Shape) void {
         const x0 = @max(s.clip.x0, @as(i32, @intFromFloat(@floor(std.math.clamp(s.bounds.x, -1e9, 1e9)))));
         const y0 = @max(s.clip.y0, @as(i32, @intFromFloat(@floor(std.math.clamp(s.bounds.y, -1e9, 1e9)))));
         const x1 = @min(s.clip.x1, @as(i32, @intFromFloat(@ceil(std.math.clamp(s.bounds.x + s.bounds.w, -1e9, 1e9)))));
-        const y1 = @min(s.clip.y1, @as(i32, @intFromFloat(@ceil(std.math.clamp(s.bounds.y + s.bounds.h, -1e9, 1e9)))));
-        s.empty = x1 <= x0 or y1 <= y0;
+        // Rows below the band are left off the canvas: they add nothing
+        // to the rows above it (the coverage sum runs down).
+        // ponytail: rows above the band stay on it, so the sum reaching
+        // the band is the one drawing whole adds up: a shape taller than
+        // a band is rasterized from its top in each band it reaches (a
+        // page-high path costs up to (bands + 1) / 2 canvases of work
+        // and memory). A scanline pass over its edges, row by row in
+        // the same order, would carry the sum down without the canvas.
+        const y1 = @min(s.clip.y1, s.drawn.y1, @as(i32, @intFromFloat(@ceil(std.math.clamp(s.bounds.y + s.bounds.h, -1e9, 1e9)))));
+        // Nothing in the band: nothing to draw.
+        s.empty = x1 <= x0 or y1 <= y0 or y1 <= s.drawn.y0 or y0 >= s.drawn.y1;
         if (s.empty) return;
         s.ox = x0;
         s.oy = y0;
-        try s.r.reset(s.gpa, @intCast(x1 - x0), @intCast(y1 - y0));
+        s.w = @intCast(x1 - x0);
+        s.h = @intCast(y1 - y0);
+    }
+
+    /// Fills `outer` with square corners, less `hole`, as `roundedRect`
+    /// with no radii and `fill` would, without a canvas: their edges are
+    /// vertical and horizontal (`Rasterizer.fillEdges`). Instead of
+    /// `begin`.
+    fn fillSquare(s: *Shape, outer: DrawList.Rect, hole: ?DrawList.Rect, color: Color) void {
+        s.place();
+        if (s.empty) return;
+        var edges: [8][2]Rasterizer.Point = undefined;
+        s.squareEdges(outer, false, edges[0..4]);
+        if (hole) |in| s.squareEdges(in, true, edges[4..8]);
+        Rasterizer.fillEdges(edges[0..if (hole == null) 4 else 8], s.w, s.h, s.view, s.ox - s.drawn.x0, s.oy - s.drawn.y0, color);
+    }
+
+    /// The edges `roundedRect` gives `rc` with no radii, in its order:
+    /// clockwise from the top right corner, or the other way from the
+    /// top left (`reverse`). Its corners sit where its arcs of radius 0
+    /// start: x + 0 × cos, the corner itself.
+    fn squareEdges(s: *const Shape, rc: DrawList.Rect, reverse: bool, out: *[4][2]Rasterizer.Point) void {
+        const tl = s.map(.{ .x = rc.x, .y = rc.y });
+        const tr = s.map(.{ .x = rc.x + rc.w, .y = rc.y });
+        const br = s.map(.{ .x = rc.x + rc.w, .y = rc.y + rc.h });
+        const bl = s.map(.{ .x = rc.x, .y = rc.y + rc.h });
+        const ring = if (reverse) [4]Rasterizer.Point{ tl, bl, br, tr } else [4]Rasterizer.Point{ tr, br, bl, tl };
+        for (out, 0..) |*e, i| e.* = .{ ring[i], ring[(i + 1) % 4] };
     }
     fn map(s: *const Shape, p: DrawList.Point) Rasterizer.Point {
         return .{ .x = p.x - @as(f32, @floatFromInt(s.ox)), .y = p.y - @as(f32, @floatFromInt(s.oy)) };
@@ -869,7 +1236,7 @@ const Shape = struct {
         s.cur = s.start;
     }
     fn fill(s: *Shape, color: Color) void {
-        if (!s.empty) s.r.fill(s.view, s.ox - s.clip.x0, s.oy - s.clip.y0, color);
+        if (!s.empty) s.r.fill(s.view, s.ox - s.drawn.x0, s.oy - s.drawn.y0, color);
     }
 };
 
@@ -1080,13 +1447,13 @@ fn sameAsWhole(cmd: DrawList.Command, w: usize, h: usize, clip: ?DrawList.Rect) 
     view = bb.view(cl.x0, cl.y0, cl.x1, cl.y1);
     switch (cmd) {
         .rect => |c| {
-            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .bounds = c.rect };
+            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .drawn = cl, .bounds = c.rect };
             try shape.begin();
             roundedRect(&shape, c.rect, c.radius, false);
             shape.fill(c.color);
         },
         .border => |c| {
-            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .bounds = c.rect };
+            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .drawn = cl, .bounds = c.rect };
             try shape.begin();
             roundedRect(&shape, c.rect, c.radius, false);
             const in: DrawList.Rect = .{ .x = c.rect.x + c.width, .y = c.rect.y + c.width, .w = c.rect.w - 2 * c.width, .h = c.rect.h - 2 * c.width };
@@ -1887,4 +2254,259 @@ test "groups and clips must nest" {
     try testing.expectError(error.UnbalancedClip, draw(&.{g}));
     try testing.expectError(error.UnbalancedClip, draw(&.{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 1, .h = 1 } }, .pop_group }));
     try testing.expectError(error.UnbalancedClip, draw(&.{ g, .pop_clip }));
+}
+
+/// Test helper: a random scene of every command, clips, soft clips and
+/// groups nested, drawn into a `w` × `h` canvas. Its slices are in `arena`.
+fn randomScene(arena: std.mem.Allocator, rnd: std.Random, w: f32, h: f32) ![]DrawList.Command {
+    var cmds: std.ArrayList(DrawList.Command) = .empty;
+    var open: std.ArrayList(bool) = .empty; // true: a group
+    const n = rnd.uintLessThan(usize, 40);
+    const coord = struct {
+        fn f(r: std.Random, most: f32) f32 {
+            const v = r.float(f32) * (most + 16) - 8;
+            return if (r.boolean()) @round(v) else v;
+        }
+    }.f;
+    const tint = struct {
+        fn f(r: std.Random) Color {
+            return .{ .r = r.int(u8), .g = r.int(u8), .b = r.int(u8), .a = if (r.boolean()) 255 else r.int(u8) };
+        }
+    }.f;
+    for (0..n) |_| {
+        const rc: DrawList.Rect = .{ .x = coord(rnd, w), .y = coord(rnd, h), .w = coord(rnd, w) + 8, .h = coord(rnd, h) + 8 };
+        const radius: DrawList.Radii = if (rnd.boolean()) .{} else .{ .top_left = rnd.float(f32) * 20, .top_right = rnd.float(f32) * 20, .bottom_right = rnd.float(f32) * 6, .bottom_left = rnd.float(f32) * 40 };
+        switch (rnd.uintLessThan(u8, 12)) {
+            0 => {
+                try cmds.append(arena, .{ .push_clip = rc });
+                try open.append(arena, false);
+            },
+            1 => {
+                var clip: ?path.Path = null;
+                if (rnd.boolean()) {
+                    var b: path.Builder = .init(arena);
+                    try b.ellipse(.{ .x = coord(rnd, w), .y = coord(rnd, h) }, rnd.float(f32) * w, rnd.float(f32) * h);
+                    clip = .{ .segments = b.segments.items, .paint = .{ .solid = white } };
+                }
+                try cmds.append(arena, .{ .push_group = .{ .rect = rc, .opacity = rnd.int(u8), .clip = clip } });
+                try open.append(arena, true);
+            },
+            2 => if (open.pop()) |group| try cmds.append(arena, if (group) .pop_group else .pop_clip),
+            3 => try cmds.append(arena, .{ .border = .{ .rect = rc, .color = tint(rnd), .width = if (rnd.boolean()) 1 else rnd.float(f32) * 5, .radius = radius } }),
+            4 => try cmds.append(arena, .{ .shadow = .{ .rect = rc, .color = tint(rnd), .blur = if (rnd.boolean()) 0 else rnd.float(f32) * 12, .spread = rnd.float(f32) * 4 - 2, .radius = radius } }),
+            5 => try cmds.append(arena, .{ .line = .{ .from = .{ .x = coord(rnd, w), .y = coord(rnd, h) }, .to = .{ .x = coord(rnd, w), .y = coord(rnd, h) }, .width = rnd.float(f32) * 4, .color = tint(rnd) } }),
+            6 => {
+                const iw = 1 + rnd.uintLessThan(usize, 12);
+                const ih = 1 + rnd.uintLessThan(usize, 12);
+                const px = try arena.alloc(u32, iw * ih);
+                for (px) |*p| {
+                    const a = rnd.int(u8);
+                    p.* = @as(u32, a) << 24 | @as(u32, a / 2) << 16 | @as(u32, a / 3) << 8 | a;
+                }
+                const big: DrawList.Rect = if (rnd.boolean()) .{ .x = @round(rc.x), .y = @round(rc.y), .w = @floatFromInt(iw), .h = @floatFromInt(ih) } else rc;
+                try cmds.append(arena, .{ .image = .{ .rect = big, .width = iw, .height = ih, .pixels = px, .filter = rnd.enumValue(DrawList.Filter) } });
+            },
+            7 => {
+                var b: path.Builder = .init(arena);
+                try b.ellipse(.{ .x = coord(rnd, w), .y = coord(rnd, h) }, rnd.float(f32) * w, rnd.float(f32) * h);
+                try b.rect(rc);
+                const stops = try arena.dupe(path.Stop, &.{ .{ .offset = 0, .color = tint(rnd) }, .{ .offset = 1, .color = tint(rnd) } });
+                const paint: path.Paint = if (rnd.boolean()) .{ .solid = tint(rnd) } else .{ .linear = .{ .from = .{ .x = 0, .y = 0 }, .to = .{ .x = w, .y = h }, .gradient = .{ .stops = stops } } };
+                const stroke: ?path.Stroke = if (rnd.boolean()) null else .{ .width = rnd.float(f32) * 6 };
+                try cmds.append(arena, .{ .path = .{ .segments = b.segments.items, .paint = paint, .stroke = stroke, .rule = rnd.enumValue(path.FillRule) } });
+            },
+            8 => try cmds.append(arena, .{ .glyph = .{ .font = 0, .glyph = 1 + rnd.uintLessThan(u16, 6), .size = 4 + rnd.float(f32) * 40, .x = coord(rnd, w), .y = coord(rnd, h), .color = tint(rnd) } }),
+            else => try cmds.append(arena, .{ .rect = .{ .rect = rc, .color = tint(rnd), .radius = radius } }),
+        }
+    }
+    while (open.pop()) |group| try cmds.append(arena, if (group) .pop_group else .pop_clip);
+    return cmds.items;
+}
+
+test "drawn in bands of rows, a frame is the same as drawn whole, pixel for pixel" {
+    var prng: std.Random.DefaultPrng = .init(462);
+    const rnd = prng.random();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var t: TestFont = .{};
+    defer t.deinit();
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    _ = try cache.addFont(try Font.parse(try t.build(false)));
+    const w = 83;
+    const h = 71;
+    var whole: [w * h]u32 = undefined;
+    var banded: [w * h]u32 = undefined;
+    for (0..400) |_| {
+        _ = arena.reset(.retain_capacity);
+        const cmds = try randomScene(arena.allocator(), rnd, w, h);
+        const bg: u32 = if (rnd.boolean()) 0xff1e1e2e else 0;
+        const area: damage.Area = if (rnd.boolean()) .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h } else .{ .x0 = 3, .y0 = 5, .x1 = 70, .y1 = 66 };
+        @memset(&whole, bg);
+        @memset(&banded, bg);
+        var a: Bitmap = .{ .pixels = &whole, .width = w, .height = h, .stride = w };
+        var b: Bitmap = .{ .pixels = &banded, .width = w, .height = h, .stride = w };
+        try renderArea(testing.allocator, cmds, &a, area, &r, &cache);
+        const band: i32 = 1 + rnd.intRangeAtMost(i32, 0, 20);
+        var y: i32 = 0;
+        while (y < h) : (y += band) try drawRows(testing.allocator, cmds, &b, area, .{ .y0 = y, .y1 = y + band }, &r, .{ .cache = &cache });
+        try testing.expectEqualSlices(u32, &whole, &banded);
+    }
+}
+
+/// Test helper: draws `cmds` into two bitmaps, on one thread and on
+/// `threads`, and checks they're the same.
+fn expectThreadedSame(cmds: []const DrawList.Command, w: i32, h: i32, area: damage.Area, cache: *GlyphCache, threads: *Threads) !void {
+    const n: usize = @intCast(w * h);
+    const one = try testing.allocator.alloc(u32, n);
+    defer testing.allocator.free(one);
+    const many = try testing.allocator.alloc(u32, n);
+    defer testing.allocator.free(many);
+    @memset(one, 0xff1e1e2e);
+    @memset(many, 0xff1e1e2e);
+    var a: Bitmap = .{ .pixels = one, .width = w, .height = h, .stride = @intCast(w) };
+    var b: Bitmap = .{ .pixels = many, .width = w, .height = h, .stride = @intCast(w) };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    try renderArea(testing.allocator, cmds, &a, area, &r, cache);
+    try renderThreaded(testing.allocator, cmds, &b, area, &r, cache, threads);
+    try testing.expectEqualSlices(u32, one, many);
+}
+
+test "on four threads, a frame is drawn as on one, pixel for pixel" {
+    var prng: std.Random.DefaultPrng = .init(0x462);
+    const rnd = prng.random();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t: TestFont = .{};
+    defer t.deinit();
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    _ = try cache.addFont(try Font.parse(try t.build(false)));
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(testing.allocator);
+    for (0..60) |_| {
+        _ = arena.reset(.retain_capacity);
+        const cmds = try randomScene(arena.allocator(), rnd, 256, 192);
+        try expectThreadedSame(cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
+        try testing.expectEqual(6, threads.bands); // as many as 48K pixels take
+    }
+}
+
+test "a small area, or one thread asked for, is drawn on the caller's alone" {
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const cmds = [_]DrawList.Command{.{ .rect = .{ .rect = .{ .x = 3.5, .y = 2, .w = 200, .h = 100 }, .color = Color.hexa(0x3584e480), .radius = .all(6) } }};
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(testing.allocator);
+    try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 10, .y0 = 10, .x1 = 30, .y1 = 30 }, &cache, &threads);
+    try testing.expectEqual(1, threads.bands);
+    threads.count = 1;
+    try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
+    try testing.expectEqual(1, threads.bands);
+    // One per core by default: one core, one thread.
+    threads.count = null;
+    threads.cores = 1;
+    try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
+    try testing.expectEqual(1, threads.bands);
+}
+
+test "without threads to be had (a single-threaded Io), the bands are drawn in turn, the same" {
+    var single: std.Io.Threaded = .init_single_threaded;
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const cmds = [_]DrawList.Command{
+        .{ .rect = .{ .rect = .{ .x = 3.5, .y = 2, .w = 200, .h = 150 }, .color = Color.hexa(0x3584e480), .radius = .all(30) } },
+        .{ .shadow = .{ .rect = .{ .x = 40, .y = 40, .w = 100, .h = 100 }, .color = Color.hexa(0x00000080), .blur = 12 } },
+    };
+    var threads: Threads = .{ .count = 4, .io = single.io() };
+    defer threads.deinit(testing.allocator);
+    try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
+    try testing.expectEqual(6, threads.bands);
+}
+
+test "a glyph cache that fills up mid-frame: drawn on the caller's thread alone, the same" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    // Room for a glyph or two: the frame's glyphs clear it as they come.
+    var cache = GlyphCache.init(testing.allocator, 600);
+    defer cache.deinit();
+    _ = try cache.addFont(try Font.parse(try t.build(false)));
+    var cmds: [24]DrawList.Command = undefined;
+    for (&cmds, 0..) |*c, i| c.* = .{ .glyph = .{ .font = 0, .glyph = @intCast(1 + i % 6), .size = 20 + @as(f32, @floatFromInt(i)), .x = @floatFromInt(i * 10), .y = @floatFromInt(30 + i * 6), .color = white } };
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(testing.allocator);
+    try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
+    try testing.expect(cache.clears > 0 and cache.oversize == null);
+    try testing.expectEqual(1, threads.bands);
+    // A mask bigger than the whole budget is kept only until the next.
+    cache.clear();
+    cache.budget = 8;
+    try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
+    try testing.expectEqual(1, threads.bands);
+}
+
+test "out of memory drawing on threads is an error, nothing leaked" {
+    const Run = struct {
+        fn f(gpa: std.mem.Allocator) !void {
+            const px = try gpa.alloc(u32, 128 * 128);
+            defer gpa.free(px);
+            @memset(px, black);
+            var b: Bitmap = .{ .pixels = px, .width = 128, .height = 128, .stride = 128 };
+            var r = try Rasterizer.init(gpa, 1, 1);
+            defer r.deinit(gpa);
+            var t: TestFont = .{};
+            defer t.deinit();
+            var cache = GlyphCache.init(gpa, 1 << 20);
+            defer cache.deinit();
+            _ = try cache.addFont(try Font.parse(try t.build(false)));
+            var threads: Threads = .{ .count = 4, .io = testing.io };
+            defer threads.deinit(gpa);
+            var circle: path.Builder = .init(gpa);
+            defer circle.deinit();
+            try circle.ellipse(.{ .x = 64, .y = 64 }, 50, 60);
+            try renderThreaded(gpa, &.{
+                .{ .push_clip = .{ .x = 0.5, .y = 0.5, .w = 120, .h = 120 } },
+                .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 128, .h = 128 }, .opacity = 200, .clip = .{ .segments = circle.segments.items, .paint = .{ .solid = white } } } },
+                .{ .rect = .{ .rect = .{ .x = 2.5, .y = 2.5, .w = 100, .h = 120 }, .color = white, .radius = .all(9) } },
+                .{ .glyph = .{ .font = 0, .glyph = 2, .size = 40, .x = 10, .y = 70, .color = white } },
+                .pop_group,
+                .pop_clip,
+            }, &b, .{ .x0 = 0, .y0 = 0, .x1 = 128, .y1 = 128 }, &r, &cache, &threads);
+        }
+    };
+    // Threads change where blocks land, so whether one grows in place:
+    // never growing keeps the count of allocations the same every run.
+    try testing.checkAllAllocationFailures(@import("../widgets/test_ui.zig").no_growth, Run.f, .{});
+}
+
+test "square-cornered rects and borders at fractional edges: filled without a canvas, as rasterized" {
+    var prng: std.Random.DefaultPrng = .init(0x5a);
+    const rnd = prng.random();
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var want: [W * W]u32 = undefined;
+    var got: [W * W]u32 = undefined;
+    for (0..2000) |_| {
+        const rc: DrawList.Rect = .{ .x = rnd.float(f32) * 12 - 3, .y = rnd.float(f32) * 12 - 3, .w = rnd.float(f32) * 10, .h = rnd.float(f32) * 10 };
+        const hole: ?DrawList.Rect = if (rnd.boolean()) null else .{ .x = rc.x + 1.25, .y = rc.y + 1.25, .w = rc.w - 2.5, .h = rc.h - 2.5 };
+        const cl: Clip = .{ .x0 = rnd.intRangeAtMost(i32, 0, 3), .y0 = rnd.intRangeAtMost(i32, 0, 3), .x1 = rnd.intRangeAtMost(i32, 4, W), .y1 = rnd.intRangeAtMost(i32, 4, W) };
+        const c: Color = .{ .r = rnd.int(u8), .g = 200, .b = 9, .a = rnd.int(u8) };
+        @memset(&want, black);
+        @memset(&got, black);
+        var a: Bitmap = .{ .pixels = &want, .width = W, .height = W, .stride = W };
+        var b: Bitmap = .{ .pixels = &got, .width = W, .height = W, .stride = W };
+        var va = a.view(cl.x0, cl.y0, cl.x1, cl.y1);
+        var vb = b.view(cl.x0, cl.y0, cl.x1, cl.y1);
+        var dense: Shape = .{ .gpa = testing.allocator, .r = &r, .view = &va, .clip = cl, .drawn = cl, .bounds = rc };
+        try dense.begin();
+        roundedRect(&dense, rc, .{}, false);
+        if (hole) |in| if (in.w > 0 and in.h > 0) roundedRect(&dense, in, .{}, true);
+        dense.fill(c);
+        var square: Shape = .{ .gpa = testing.allocator, .r = &r, .view = &vb, .clip = cl, .drawn = cl, .bounds = rc };
+        square.fillSquare(rc, if (hole) |in| if (in.w > 0 and in.h > 0) in else null else null, c);
+        try testing.expectEqualSlices(u32, &want, &got);
+    }
 }

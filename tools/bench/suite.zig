@@ -162,7 +162,7 @@ pub const Bench = struct {
         const gpa = counting.allocator();
         const scale: f32 = if (hidpi) 2 else 1;
         var s: Screen(App) = undefined;
-        try s.init(gpa, if (b.tiny) 320 else 1280, if (b.tiny) 200 else 800, scale, try initApp(App, gpa));
+        try s.init(gpa, b.io, if (b.tiny) 320 else 1280, if (b.tiny) 200 else 800, scale, try initApp(App, gpa));
         defer s.deinit();
         // The first frame lays out and shapes everything; the ones timed
         // are frames after it, as a window builds them.
@@ -247,7 +247,7 @@ pub const Bench = struct {
             var doc = try zui.media.svg.parse(gpa, svg_text, .{});
             defer doc.deinit();
             var s: Screen(Drawing(zui.media.svg.Document)) = undefined;
-            try s.init(gpa, side, side, 1, .{ .what = &doc });
+            try s.init(gpa, b.io, side, side, 1, .{ .what = &doc });
             defer s.deinit();
             try s.build();
             try b.measure(.render, "render_svg", &counting, &RenderOp(Drawing(zui.media.svg.Document)){ .s = &s });
@@ -258,7 +258,7 @@ pub const Bench = struct {
             var page = try doc.page(gpa, 0);
             defer page.deinit();
             var s: Screen(Drawing(zui.media.pdf.Page)) = undefined;
-            try s.init(gpa, side, side, 1, .{ .what = &page });
+            try s.init(gpa, b.io, side, side, 1, .{ .what = &page });
             defer s.deinit();
             try s.build();
             try b.measure(.render, "render_pdf", &counting, &RenderOp(Drawing(zui.media.pdf.Page)){ .s = &s });
@@ -267,7 +267,7 @@ pub const Bench = struct {
             const img = try zui.media.png.decode(gpa, photo_png, .{});
             defer img.deinit(gpa);
             var s: Screen(Picture) = undefined;
-            try s.init(gpa, 400, 300, 1, .{ .img = img });
+            try s.init(gpa, b.io, 400, 300, 1, .{ .img = img });
             defer s.deinit();
             try s.build();
             try b.measure(.render, "render_image_down", &counting, &RenderOp(Picture){ .s = &s });
@@ -289,11 +289,13 @@ fn Screen(comptime App: type) type {
         frame: zui.Ui.Frame = undefined,
 
         /// In place: the Ui points at `faces`, which point at `sans`.
-        fn init(s: *S, gpa: std.mem.Allocator, width: i32, height: i32, scale: f32, app: App) !void {
+        fn init(s: *S, gpa: std.mem.Allocator, io: std.Io, width: i32, height: i32, scale: f32, app: App) !void {
             s.* = .{ .ui = .init(gpa), .sans = try .parse(zui.fonts.sans), .faces = undefined, .app = app, .bitmap = undefined, .scale = scale };
             errdefer s.ui.deinit();
             s.faces = .{.{ .font = &s.sans, .id = try s.ui.glyphs.addFont(s.sans) }};
             s.ui.faces = &s.faces;
+            // Renders split across threads, as `Ui.run` does with its Io.
+            s.ui.render_threads.io = io;
             const n: usize = @intCast(width * height);
             s.bitmap = .{ .pixels = try gpa.alloc(u32, n), .width = width, .height = height, .stride = @intCast(width) };
         }
