@@ -154,6 +154,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
     var scripts: script.Iterator = .init(text);
     var script_run: script.Run = .{ .start = 0, .end = 0, .script = .zyyy };
     var clusters: grapheme.Iterator = .{ .bytes = text };
+    var last_hidden = false; // the last glyph a hidden placeholder
     var at: usize = 0;
     while (at < text.len) {
         // A stretch of code points of one script whose glyphs come from
@@ -228,7 +229,8 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         for (stretch.items, places.items) |item, place_in| {
             var place = place_in;
             var glyph = item.glyph;
-            if (hides and ignorable(utf8.decode(text[item.byte..]).cp)) {
+            const hidden = hides and ignorable(utf8.decode(text[item.byte..]).cp);
+            if (hidden) {
                 // A default ignorable (ZWNJ, ZWJ, a bidi mark) is the
                 // font's space with no advance, or left out when it has
                 // none, as HarfBuzz hides them.
@@ -243,8 +245,9 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
                 // across a change of direction the two aren't neighbours
                 // on screen. Pairs are kerned as they show, and the left
                 // one's advance takes it: right to left, the new glyph
-                // shows left of the last.
-                if (kerning) |*k| if (last.level == level and prev.id == f.id and last.byte >= script_run.start) {
+                // shows left of the last. A hidden placeholder isn't
+                // kerned with either neighbour.
+                if (kerning) |*k| if (!hidden and !last_hidden and last.level == level and prev.id == f.id and last.byte >= script_run.start) {
                     const left, const right = if (level & 1 == 0) .{ last.glyph, glyph } else .{ glyph, last.glyph };
                     const px = @as(f32, @floatFromInt(k.pair(left, right))) * units;
                     if (level & 1 == 0) {
@@ -254,6 +257,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
                 };
             }
             prev = f;
+            last_hidden = hidden;
             try glyphs.append(gpa, .{
                 .font = f.id,
                 .glyph = glyph,
@@ -763,6 +767,29 @@ test "a kerned pair: the first glyph's advance takes the kerning, so carets and 
     try testing.expectEqual(measure.advance(&sans, run.glyphs[0].glyph, 20) + k, run.glyphs[0].advance);
     try testing.expectEqual(run.glyphs[0].advance, run.glyphs[1].x);
     try testing.expectEqual(measure.width(&faces, "AV", 20), run.width);
+}
+
+test "a hidden placeholder (a word joiner drawn as a space) isn't kerned on either side" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var t: TestFont = .{};
+    defer t.deinit();
+    var f = try Font.parse(try t.build(false));
+    // 'A' 1, space 4; a kern table pairing A with space both ways, -100.
+    f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ ' ', 4 }, .{ 'A', 1 } }) };
+    var kt: [32]u8 = undefined;
+    for ([_]u16{ 0, 1, 0, 26, 1, 2, 12, 1, 0, 1, 4, @bitCast(@as(i16, -100)), 4, 1, @bitCast(@as(i16, -100)) }, 0..) |v, k| std.mem.writeInt(u16, kt[2 * k ..][0..2], v, .big);
+    f.tables.kern = kt[0..30];
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    const spaced = try shape(gpa, &faces, "A A", 10, null);
+    try testing.expect(spaced.glyphs[0].advance < measure.advance(&f, 1, 10)); // real spaces kern
+    const run = try shape(gpa, &faces, "A\u{2060}A", 10, null);
+    try testing.expectEqual(3, run.glyphs.len);
+    try testing.expectEqual(4, run.glyphs[1].glyph);
+    try testing.expectEqual(measure.advance(&f, 1, 10), run.glyphs[0].advance);
+    try testing.expectEqual(0, run.glyphs[1].advance);
+    try testing.expectEqual(run.glyphs[0].advance, run.glyphs[2].x);
 }
 
 test "code ligatures: JetBrains Mono's arrow keeps a glyph per character; off when the face says so" {
