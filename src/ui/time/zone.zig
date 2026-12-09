@@ -332,7 +332,8 @@ pub const ZonedDateTime = struct {
     /// `largest` a day or larger, on `z`'s zone's wall clock: whole
     /// years, months, weeks and days as `PlainDate.until` counts them
     /// (a day across a DST change is 23 or 25 hours), to the last date
-    /// whose wall time of `z` (`.compatible`) doesn't pass `other`, then
+    /// whose wall time of `z` (`.compatible`; on `z`'s own date `z`
+    /// itself) doesn't pass `other`, then
     /// the exact time left in hours and smaller. With `largest` an hour
     /// or smaller, exact time. `z.add(z.until(other, u), .constrain)` is
     /// `other`. Where the wall clock would leave the range, exact time
@@ -363,8 +364,10 @@ pub const ZonedDateTime = struct {
                 const days = @as(i64, end.date.epochDays()) - correction * sign;
                 if (days < calendar.min_days or days > calendar.max_days) break;
                 const date = calendar.daysToCivil(@intCast(days));
-                const at = z.zone.instantOf(.{ .date = date, .time = from.time }, .compatible) catch break;
-                const left = @as(i128, ns2) - at.ns;
+                // `from`'s own date is `z` itself, not its wall time
+                // resolved again (the other of a repeated time).
+                const at_ns: i128 = if (date.compare(from.date) == .eq) ns1 else (z.zone.instantOf(.{ .date = date, .time = from.time }, .compatible) catch break).ns;
+                const left = @as(i128, ns2) - at_ns;
                 if (std.math.sign(left) == -sign) continue;
                 out = from.date.until(date, largest);
                 rest = left;
@@ -820,4 +823,14 @@ test "review of #589: an offset written with seconds must be the zone's to the s
     _ = try ZonedDateTime.parse("1800-01-01T12:00+00:09:21[Europe/Paris]", &paris);
     try testing.expectError(error.ZoneMismatch, ZonedDateTime.parse("1800-01-01T12:00+00:09:00[Europe/Paris]", &paris));
     try testing.expectError(error.ZoneMismatch, ZonedDateTime.parse("1800-01-01T12:00+000900[Europe/Paris]", &paris));
+}
+
+test "review of #589: until from the second of a repeated time, within its day, counts from it" {
+    var paris = try testZone("Europe/Paris");
+    defer paris.deinit(testing.allocator);
+    const from = try ZonedDateTime.parse("2026-10-25T02:30+01:00[Europe/Paris]", &paris);
+    const to = try ZonedDateTime.parse("2026-10-26T02:00+01:00[Europe/Paris]", &paris);
+    const d = from.until(to, .day);
+    try testing.expectEqual(Duration{ .hours = 23, .minutes = 30 }, d);
+    try testing.expectEqual(to.instant, (try from.add(d, .constrain)).instant);
 }
