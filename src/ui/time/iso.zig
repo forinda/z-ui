@@ -852,3 +852,31 @@ test "#580: every parser refuses text over max_text, even text whose start it wo
     try testing.expectError(error.Invalid, parseDuration(&long));
     try testing.expectError(error.Invalid, parseOffset(&long));
 }
+
+test "#580: a duration with mixed signs is written as text parseDuration refuses, or as its value" {
+    try expectFormat("P1DT-1H", Duration{ .days = 1, .hours = -1 });
+    try expectFormat("PT-1.5S", Duration{ .seconds = -2, .nanoseconds = 500_000_000 });
+    const mixed = [_]Duration{
+        .{ .days = 1, .hours = -1 },
+        .{ .seconds = -2, .nanoseconds = 500_000_000 },
+        .{ .seconds = 2, .nanoseconds = -500_000_000 },
+        .{ .years = -1, .months = 1 },
+        .{ .days = 1, .seconds = 1, .nanoseconds = -1_000_000_000 },
+        .{ .years = 1, .days = -1, .seconds = std.math.minInt(i64), .nanoseconds = std.math.maxInt(i64) },
+        .{ .years = std.math.minInt(i32), .weeks = std.math.maxInt(i32), .minutes = std.math.minInt(i64) },
+    };
+    for (mixed) |d| {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("{f}", .{d});
+        const back = parseDuration(w.buffered()) catch continue;
+        // Read back: the same amount, field by field once seconds and
+        // nanoseconds are taken together.
+        inline for (.{ "years", "months", "weeks", "days", "hours", "minutes" }) |name|
+            try testing.expectEqual(@field(d, name), @field(back, name));
+        try testing.expectEqual(
+            @as(i128, d.seconds) * std.time.ns_per_s + d.nanoseconds,
+            @as(i128, back.seconds) * std.time.ns_per_s + back.nanoseconds,
+        );
+    }
+}

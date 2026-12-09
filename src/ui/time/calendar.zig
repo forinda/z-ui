@@ -417,25 +417,30 @@ pub const Duration = struct {
     /// that are zero left out, nanoseconds written as seconds' fraction
     /// (its trailing zeros cut), so `.{ .nanoseconds = 3_500_000_000 }`
     /// is `PT3.5S`. For `{f}`; read back by `iso.parseDuration`.
-    /// Mixed signs write each field's size with no sign.
+    /// Mixed signs write each field with its own sign (`P1DT-1H`),
+    /// seconds and nanoseconds as their sum (`PT-1.5S`): text
+    /// `parseDuration` refuses unless every sign written agrees.
     pub fn format(d: Duration, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if ((d.sign() catch 0) < 0) try w.writeByte('-');
+        const sign_ = d.sign() catch null;
+        if ((sign_ orelse 0) < 0) try w.writeByte('-');
         try w.writeByte('P');
         const date = [_]struct { i32, u8 }{ .{ d.years, 'Y' }, .{ d.months, 'M' }, .{ d.weeks, 'W' }, .{ d.days, 'D' } };
         var dated = false;
         for (date) |f| if (f[0] != 0) {
-            try w.print("{d}{c}", .{ @abs(f[0]), f[1] });
+            try writeField(w, sign_, f[0], f[1]);
             dated = true;
         };
         // Seconds and nanoseconds together: nanoseconds needn't be
         // under a second.
-        const ns = @abs(@as(i128, d.seconds) * ns_per_second + d.nanoseconds);
+        const total = @as(i128, d.seconds) * ns_per_second + d.nanoseconds;
+        const ns = @abs(total);
         const second: u128 = ns_per_second;
         if (d.hours == 0 and d.minutes == 0 and ns == 0 and dated) return;
         try w.writeByte('T');
-        if (d.hours != 0) try w.print("{d}H", .{@abs(d.hours)});
-        if (d.minutes != 0) try w.print("{d}M", .{@abs(d.minutes)});
+        if (d.hours != 0) try writeField(w, sign_, d.hours, 'H');
+        if (d.minutes != 0) try writeField(w, sign_, d.minutes, 'M');
         if (ns == 0 and (d.hours != 0 or d.minutes != 0)) return;
+        if (sign_ == null and total < 0) try w.writeByte('-');
         try w.print("{d}", .{ns / second});
         if (ns % second != 0) {
             var buf: [9]u8 = undefined;
@@ -443,6 +448,12 @@ pub const Duration = struct {
             try w.print(".{s}", .{std.mem.trimEnd(u8, digits, "0")});
         }
         try w.writeByte('S');
+    }
+
+    /// One field: its size after a sign written in front (`sign_` known),
+    /// else with its own sign.
+    fn writeField(w: *std.Io.Writer, sign_: ?i2, value: anytype, unit: u8) std.Io.Writer.Error!void {
+        if (sign_ == null) try w.print("{d}{c}", .{ value, unit }) else try w.print("{d}{c}", .{ @abs(value), unit });
     }
 
     /// Every field negated (a field at its type's minimum becomes its
