@@ -31,6 +31,7 @@ const Command = DrawList.Command;
 const FontStyle = DrawList.FontStyle;
 const Font = @import("../font/Font.zig");
 const raster = @import("../font/rasterize.zig");
+const bitmapRect = @import("../font/GlyphCache.zig").bitmapRect;
 
 /// Pixels [x0, x1) × [y0, y1).
 pub const Area = struct {
@@ -371,9 +372,15 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
 fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, synthetic: FontStyle, fonts: []const Font) Area {
     if (font < fonts.len) {
         const f = &fonts[font];
-        const box = f.glyphBox(glyph) orelse return .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 }; // no ink
         // At the size the glyph cache draws: whole 1/64 px.
         const drawn = @round(size * 64) / 64;
+        // A bitmap glyph: the image of the strike drawn at that size, as
+        // the glyph cache places it, in pixels, plus one each way.
+        if (f.colorLayers(glyph) == null) if (f.colorBitmap(glyph, drawn)) |b| {
+            const r = bitmapRect(b, drawn, x);
+            return .around(.{ .x = r.x - 1, .y = y + r.y - 1, .w = r.w + 2, .h = r.h + 2 });
+        };
+        const box = f.glyphBox(glyph) orelse return .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 }; // no ink
         const k = drawn / @as(f32, @floatFromInt(f.units_per_em));
         const k_hinted = raster.scaleY(f, drawn, true);
         const y_max: f32 = @floatFromInt(box.y_max);
@@ -769,6 +776,49 @@ test "a color glyph's bounds hold every pixel it draws: its layers, or its image
             try testing.expect(px >= area.x0 and px < area.x1 and py >= area.y0 and py < area.y1);
         };
     };
+}
+
+test "a bitmap glyph's bounds are those of the strike that draws it, in pixels" {
+    const gpa = testing.allocator;
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const test_font = @import("../font/test_font.zig");
+    var px: [34 * 16]u32 = @splat(0xff00ff00);
+    const png = try @import("png.zig").encode(gpa, .{ .pixels = &px, .width = 34, .height = 16, .stride = 34 });
+    defer gpa.free(png);
+    // Glyph 3: 34 px wide at 16 ppem; at 32 ppem 16 px wide (half the
+    // width in ems). Glyph 2 of the second table is the first's glyph 3
+    // over again, so the 16 ppem index finds it in the second's CBDT.
+    const g16: test_font.BitmapGlyph = .{ .width = 34, .height = 16, .bearing_y = 14, .advance = 34, .png = png };
+    const g32: test_font.BitmapGlyph = .{ .width = 16, .height = 16, .bearing_y = 14, .advance = 16, .png = png };
+    const a = try test_font.bitmapTables(gpa, 16, 3, &.{g16}, .offsets32, false);
+    defer gpa.free(a.cblc);
+    defer gpa.free(a.cbdt);
+    const b = try test_font.bitmapTables(gpa, 32, 2, &.{ g16, g32 }, .offsets32, false);
+    defer gpa.free(b.cblc);
+    defer gpa.free(b.cbdt);
+    const cblc = try @import("../font/color.zig").twoStrikes(a.cblc, b.cblc);
+    defer gpa.free(cblc);
+    var t: test_font.TestFont = .{ .extra = &.{ .{ .tag = "CBLC", .data = cblc }, .{ .tag = "CBDT", .data = b.cbdt } } };
+    defer t.deinit();
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(try t.build(true)));
+    // Units per em so fine that the image's edge in font units is past
+    // what an i16 holds.
+    for ([_]u16{ 1000, 16384 }) |upem| {
+        cache.fonts.items[id].units_per_em = upem;
+        for ([_]f32{ 16, 15.6 }) |size| for ([_]f32{ 10, 10.4, 10.8 }) |x| {
+            const p = (try cache.getPainted(id, 3, size, x, .{}, white)).?;
+            const area = bounds(.{ .glyph = .{ .font = id, .glyph = 3, .size = size, .x = x, .y = 60, .color = white } }, cache.fonts.items).?;
+            const top: i32 = 60 - p.mask.top;
+            for (0..p.mask.height) |row| for (0..p.mask.width) |col| {
+                if (p.mask.color.?[row * p.mask.width + col] == 0) continue;
+                const cx = p.x + @as(i32, @intCast(col));
+                const cy = top + @as(i32, @intCast(row));
+                try testing.expect(cx >= area.x0 and cx < area.x1 and cy >= area.y0 and cy < area.y1);
+            };
+        };
+    }
 }
 
 /// Test-only: column `x` of row 0 as the software renderer draws `cmds`
