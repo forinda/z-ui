@@ -535,7 +535,8 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, opts: Options, in
                 .page_up => addMonths(d, if (mods.shift) -12 else -1),
                 .page_down => addMonths(d, if (mods.shift) 12 else 1),
                 .enter, .space => {
-                    if (!e.key.repeat) {
+                    // As a click: only a day in range (none when min > max).
+                    if (!e.key.repeat and inRange(d, opts)) {
                         value.* = d;
                         out.picked = true;
                     }
@@ -1847,6 +1848,24 @@ test "#579: dates outside years 1 to 9999 or not days at all, as value, min, max
             if (slot == 0 and d.year == 0) try testing.expectEqualStrings("Monday 1 January 1", focusedLabel(&got[0]));
             if (slot == 0 and d.year == 10000) try testing.expectEqualStrings("Friday 31 December 9999", focusedLabel(&got[0]));
         }
+    }
+}
+
+test "review of #589: min after max: Enter and Space on the popup's day pick nothing, the popup stays" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const opts: Options = .{ .label = "Due", .min = ymd(2026, 12, 20), .max = ymd(2026, 12, 10) };
+    var v: ?PlainDate = null;
+    try openField(&t, &v, opts);
+    // The keyboard's day (max, the nearest it can be to min) has the
+    // keys, though no day is live to show it.
+    for ([_]Key{ .enter, .space }) |k| {
+        t_ui.key(&t.ui, k);
+        const got = try field(&t, &v, opts);
+        try testing.expect(!got[1].changed);
+        try testing.expect(nodeNamed(&got[0], button_name).?.state.expanded);
+        try testing.expectEqual(@as(?PlainDate, null), v);
     }
 }
 
