@@ -251,14 +251,18 @@ pub const Zone = struct {
 
     /// The instants (seconds) whose wall clock reads `s` seconds since
     /// 1970-01-01 as if UTC: none in a gap, two in an overlap; and the
-    /// offsets a day either side, as Temporal finds them.
-    /// ponytail: two transitions within two days of a wall time see
-    /// only the first and last offsets; no zone has had that since
-    /// 1970 that zui knows of. Walk `nextTransition` if one does.
+    /// offsets either side, as Temporal finds them a day either side,
+    /// here 26 hours: past any offset a zone can have (POSIX's 24:59:59
+    /// and an hour of daylight time, RFC 9636's under 26 hours), so a
+    /// zone a day or more ahead or behind still sees both.
+    /// ponytail: two transitions within that of a wall time see only
+    /// the first and last offsets; no zone has had that since 1970 that
+    /// zui knows of. Walk `nextTransition` if one does.
     fn possible(z: *const Zone, s: i64) Possible {
+        const probe = s_per_day + 2 * 3600;
         var p: Possible = .{
-            .before = z.localAt(s - s_per_day).offset_s,
-            .after = z.localAt(s + s_per_day).offset_s,
+            .before = z.localAt(s - probe).offset_s,
+            .after = z.localAt(s + probe).offset_s,
         };
         for ([_]i32{ p.before, p.after }) |offset| {
             const t = s - offset;
@@ -833,4 +837,11 @@ test "review of #589: until from the second of a repeated time, within its day, 
     const d = from.until(to, .day);
     try testing.expectEqual(Duration{ .hours = 23, .minutes = 30 }, d);
     try testing.expectEqual(to.instant, (try from.add(d, .constrain)).instant);
+}
+
+test "review of #589: a gap is found in a zone 24 hours or more ahead of UTC" {
+    const far = try Zone.parsePosix("STD-24DST,M3.2.0,M11.1.0");
+    const z = try ZonedDateTime.fromLocal(.{ .date = .{ .year = 2026, .month = 3, .day = 8 }, .time = .{ .hour = 2, .minute = 30 } }, &far, .compatible);
+    try testing.expectEqual(PlainTime{ .hour = 3, .minute = 30 }, z.local().time);
+    try testing.expectError(error.Skipped, far.instantOf(.{ .date = .{ .year = 2026, .month = 3, .day = 8 }, .time = .{ .hour = 2, .minute = 30 } }, .reject));
 }
