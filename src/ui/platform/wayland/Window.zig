@@ -342,6 +342,9 @@ orphaned: bool = false,
 pointer_on: ?*Window = null,
 keyboard_on: ?*Window = null,
 drag_on: ?*Window = null,
+/// Of the first window: the window our drag out started from, for its
+/// end; null once that window closes.
+drag_from: ?*Window = null,
 /// The app id set (`setAppId`), sent for windows opened later too.
 app_id_buf: [app_id.max_len]u8 = undefined,
 app_id_len: usize = 0,
@@ -731,6 +734,7 @@ pub fn close(w: *Window) void {
             if (first.pointer_on == w) first.pointer_on = null;
             if (first.keyboard_on == w) first.keyboard_on = null;
             if (first.drag_on == w) first.drag_on = null;
+            if (first.drag_from == w) first.drag_from = null;
             if (first.pointer_leaving == w) first.pointer_leaving = null;
             if (first.keyboard_leaving == w) first.keyboard_leaving = null;
         }
@@ -912,6 +916,7 @@ pub fn startDrag(w: *Window, items: []const formats.Item, actions: Event.DragAct
     } else null;
     // It owns `owned` and the icon from here, failing or not.
     try cb.startDrag(w.link(), owned, actions, w.surface, if (pic) |i| i.surface else 0, if (pic) |i| i.buffer else 0, first.press_serial);
+    first.drag_from = w;
     return true;
 }
 
@@ -1944,10 +1949,10 @@ fn pixelScale(w: *const Window) f32 {
 
 /// Where a clipboard object's event goes: a drag from another app goes
 /// to the window it entered (`wl_data_device.enter` names its surface);
-/// the rest (a drag out ending) to the focused one.
-// ponytail: a drag out's end goes to the window with the keyboard focus,
-// normally the one it started from; keep the origin if they ever differ.
+/// our drag out's end to the window it started from; the rest to the
+/// focused one.
 fn clipboardTarget(w: *Window, obj: u32, opcode: u16, r: wire.Reader) *Window {
+    if (obj != 0 and obj == w.clipboard.out.source) return w.drag_from orelse w.focusWindow();
     if (obj == 0 or obj != w.clipboard.device) return w.focusWindow();
     if (opcode == data_device.device_enter_opcode) {
         var peek = r;
@@ -4663,6 +4668,21 @@ test "#548: a paste goes to the window that pasted while a drag is over another"
     try settle(&w);
     try testing.expectEqual(null, try w.readClipboard(testing.allocator));
     try waitFor(&w, .paste);
+    w.close();
+    o.close();
+    f.join();
+}
+
+test "#548: a drag out ends in the window it started from, wherever the keyboard is" {
+    var f: Fake = undefined;
+    var w: Window = undefined;
+    const o = try twoDragWindows(&f, &w);
+    try testing.expect(try o.startDrag(&.{.{ .mime = "text/plain", .data = "words" }}, .{ .copy = true }, null));
+    try settle(&w);
+    try f.server.request(f.source, 2, .{}); // cancelled
+    try settle(&w);
+    try testing.expectEqual(.cancelled, nextOf(o, .drag_end).?);
+    try testing.expectEqual(null, nextOf(&w, .drag_end));
     w.close();
     o.close();
     f.join();
