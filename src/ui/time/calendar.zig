@@ -345,8 +345,8 @@ pub const PlainDateTime = struct {
     /// `largest`: the dates' difference as `PlainDate.until` (a day
     /// borrowed when the times go the other way), then hours, minutes,
     /// seconds and nanoseconds; with `largest` an hour or smaller the
-    /// days are counted in it too. Nanoseconds that don't fit an `i64`
-    /// (`largest` `.nanosecond` over 292 years) go to seconds.
+    /// days are counted in it too. Nanoseconds past `maxInt(i64)` either
+    /// way (`largest` `.nanosecond` over 292 years) go to seconds.
     /// `dt.add(dt.until(other, u), .constrain)` is `other`.
     pub fn until(dt: PlainDateTime, other: PlainDateTime, largest: Unit) Duration {
         // Temporal's DifferenceISODateTime.
@@ -523,8 +523,9 @@ fn spread(out: *Duration, ns: i128, largest: Unit) void {
         out.minutes = @intCast(@divTrunc(rest, ns_per_minute));
         rest = @rem(rest, ns_per_minute);
     }
-    // Nanoseconds alone hold 292 years; past that, whole seconds.
-    if (largest != .nanosecond or rest > std.math.maxInt(i64) or rest < std.math.minInt(i64)) {
+    // Nanoseconds alone hold 292 years; past that, whole seconds. By
+    // magnitude: -2^63 too, so every result negates (`since`).
+    if (largest != .nanosecond or @abs(rest) > std.math.maxInt(i64)) {
         out.seconds = @intCast(@divTrunc(rest, ns_per_second));
         rest = @rem(rest, ns_per_second);
     }
@@ -941,6 +942,21 @@ test "#579: PlainDateTime adds with the time's carry, until borrows a day, and a
     var w: std.Io.Writer = .fixed(&buf);
     try w.print("{f}", .{d});
     try testing.expectEqualStrings("2026-03-04T01:02:03.000000004", w.buffered());
+}
+
+test "review of #589: 2^63 ns either way goes to seconds, so since is until negated and gives back the later time" {
+    const earlier = PlainDateTime{ .date = daysToCivil(0) };
+    const later = PlainDateTime{ .date = daysToCivil(106751), .time = .{ .hour = 23, .minute = 47, .second = 16, .nanosecond = 854_775_808 } };
+    try testing.expectEqual(Duration{ .seconds = -9_223_372_036, .nanoseconds = -854_775_808 }, later.until(earlier, .nanosecond));
+    try testing.expectEqual(later, try earlier.add(later.since(earlier, .nanosecond), .constrain));
+    try testing.expectEqual(earlier, try later.add(later.until(earlier, .nanosecond), .constrain));
+    const times = [_]PlainTime{ .{}, .{ .hour = 13, .nanosecond = 5 }, later.time };
+    const dates = [_]PlainDate{ daysToCivil(0), daysToCivil(106751), ymd(2024, 2, 29), PlainDate.min, PlainDate.max };
+    for (dates) |d1| for (times) |t1| for (dates) |d2| for (times) |t2| {
+        const x = PlainDateTime{ .date = d1, .time = t1 };
+        const y = PlainDateTime{ .date = d2, .time = t2 };
+        for (std.enums.values(Unit)) |u| try testing.expectEqual(x.until(y, u).negated(), x.since(y, u));
+    };
 }
 
 test "#579: any field values, valid or not, never panic: dates with month 0 or 15, day 0 or 31 February, years at i32's ends" {
