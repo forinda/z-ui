@@ -1,7 +1,8 @@
 #!/bin/sh
 # PreToolUse hook (Bash): refuses a `git commit` or `gh` command whose text, or a message or body file it passes
-# (git -F/--file, gh --body-file, gh api field=@file), mentions a project outside this work. Exit 2 blocks the
-# command and tells Claude why. Other files a command names (pathspecs) are not read.
+# (git -F/--file/-t/--template, gh --body-file/--input/--notes-file, gh api field=@file), mentions a project
+# outside this work. Exit 2 blocks the command and tells Claude why. Other files a command names (pathspecs) are
+# not read.
 set -f # words of the command are not globs
 input=$(cat)
 gate='(^|[^[:alnum:]_.-])(git[[:space:]].*commit|gh)([[:space:]]|$)'
@@ -25,8 +26,9 @@ for word in $cmd; do
 		next=
 	fi
 	case $word in
-	-F | --file | --body-file) next=1 ;;
-	--file=* | --body-file=*) file=${word#*=} ;;
+	-F | -t | --file | --body-file | --template | --input | --notes-file) next=1 ;;
+	--file=* | --body-file=* | --template=* | --input=* | --notes-file=*) file=${word#*=} ;;
+	-F?* | -t?*) file=${word#-?} ;;
 	esac
 	case $file in *=@*) file=${file#*=@} ;; @*) file=${file#@} ;; esac
 	case $word in *=@*) file=${word#*=@} ;; esac
