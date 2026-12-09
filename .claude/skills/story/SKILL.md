@@ -91,10 +91,9 @@ Behaviour or what's built changed: a pull request in forinda/z-ui-website (read 
 
   ```text
   Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-  Claude-Session: https://claude.ai/code/session_<id>
   ```
 
-  with the current session's URL (when the session gives its own attribution lines, those win).
+  or the attribution lines the session gives, which win.
 - The PR body says `Closes #<N>`, names the docs PR ("Docs: forinda/z-ui-website#M"), and the docs PR names this one
   ("Documents forinda/z-ui#P"). Edit a body with
   `gh api -X PATCH repos/OWNER/REPO/pulls/P -F body=@file` (`gh pr edit` fails here). PR bodies end with
