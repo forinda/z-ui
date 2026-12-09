@@ -102,8 +102,6 @@
 // a year past Temporal's range (+275761), `-000000` and an offset of 25
 // hours are "not a real date" too, and basic times (`2400`) "not a time";
 // telling them apart needs the parser to say which field failed.
-// ponytail: a bound's fraction of a second isn't shown (`09:00:00` for
-// 09:00:00.5); bounds are whole seconds in practice.
 // ponytail: an override message is used as written; placeholders for the
 // rule's numbers come with translations (#441).
 
@@ -449,7 +447,9 @@ fn temporalFailure(kind: Kind, text: []const u8) ?Failure {
     const inside = readTemporal(kind, text) catch {
         var ones: [time_mod.iso.max_text]u8 = undefined;
         if (text.len > ones.len) return .format;
-        for (text, ones[0..text.len]) |c, *o| o.* = if (std.ascii.isDigit(c)) '1' else c;
+        // Annotations as written: `[u-ca=iso8601]` stays honoured.
+        const values = std.mem.indexOfScalar(u8, text, '[') orelse text.len;
+        for (text, ones[0..text.len], 0..) |c, *o, i| o.* = if (i < values and std.ascii.isDigit(c)) '1' else c;
         _ = readTemporal(kind, ones[0..text.len]) catch return .format;
         return .impossible;
     };
@@ -542,15 +542,26 @@ fn writeBounds(w: *std.Io.Writer, b: anytype, comptime lead: []const u8) time_mo
 }
 
 /// A bound as people read it: a long date, a time to the minute unless
-/// it has seconds.
+/// it has seconds, and its fraction of a second when it has one (the
+/// time is last in English's date and time).
 fn writeValue(w: *std.Io.Writer, v: anytype) time_mod.FormatError!void {
     const T = @TypeOf(v);
-    return switch (T) {
-        PlainDate => time_mod.format(w, v, .{ .date = .long }),
-        PlainTime => time_mod.format(w, v, .{ .time = timeStyle(v) }),
-        PlainDateTime => time_mod.format(w, v, .{ .date = .long, .time = timeStyle(v.time) }),
+    const t: ?PlainTime = switch (T) {
+        PlainDate => null,
+        PlainTime => v,
+        PlainDateTime => v.time,
         else => @compileError("not a bound: " ++ @typeName(T)),
     };
+    try switch (T) {
+        PlainDate => time_mod.format(w, v, .{ .date = .long }),
+        PlainTime => time_mod.format(w, v, .{ .time = timeStyle(v) }),
+        else => time_mod.format(w, v, .{ .date = .long, .time = timeStyle(v.time) }),
+    };
+    const ns = @min((t orelse return).nanosecond, 999_999_999);
+    if (ns == 0) return;
+    var digits: [9]u8 = undefined;
+    _ = std.fmt.bufPrint(&digits, "{d:0>9}", .{ns}) catch unreachable; // 9 digits
+    try w.print(".{s}", .{std.mem.trimEnd(u8, &digits, "0")});
 }
 
 fn timeStyle(t: PlainTime) time_mod.Style {
@@ -1041,8 +1052,7 @@ test "#583: time takes strict ISO 8601 times of day, at its bounds" {
     try testing.expectEqualStrings("Between 09:00 and 17:00.", try said("18:00", &.{r}));
     try testing.expectEqualStrings("At or after 09:00.", try said("08:00", &.{.time(nine, null)}));
     try testing.expectEqualStrings("At or before 17:00.", try said("18:00", &.{.time(null, five)}));
-    // Seconds in a bound are shown, so the message tells the truth (a
-    // fraction isn't: see the ponytail note).
+    // Seconds in a bound are shown, so the message tells the truth.
     try testing.expectEqualStrings("At or after 09:00:30.", try said("09:00", &.{.time(.{ .hour = 9, .second = 30 }, null)}));
     for ([_][]const u8{ "9:30", "9.30", "09:30 AM", "noon", "2026-12-09T09:30", "1214" }) |v|
         testing.expect(fails(v, r)) catch |e| {
@@ -1163,4 +1173,17 @@ test "#583: offsets, annotations, Z, a lower-case t and a leap second, as Tempor
     // A leap second is read as 59.
     try testing.expectEqual(Failure.bounds, check("23:59:60", &.{.time(null, .{ .hour = 17 })}).?.failure.?);
     try testing.expect(!fails("23:59:60", .time(null, .{ .hour = 23, .minute = 59, .second = 59 })));
+}
+
+test "review of #589: a bound's fraction of a second is shown, so the message tells the truth" {
+    const half: PlainTime = .{ .hour = 9, .nanosecond = 500_000_000 };
+    try testing.expectEqualStrings("At or after 09:00:00.5.", try said("09:00:00", &.{.time(half, null)}));
+    try testing.expectEqualStrings("At or after 09:00:00.000000001.", try said("09:00", &.{.time(.{ .hour = 9, .nanosecond = 1 }, null)}));
+    const from: PlainDateTime = .{ .date = .{ .year = 2026, .month = 12, .day = 9 }, .time = half };
+    try testing.expectEqualStrings("On or after 9 December 2026 at 09:00:00.5.", try said("2026-12-09T09:00", &.{.dateTime(from, null)}));
+}
+
+test "review of #589: impossible numbers with a supported annotation are impossible, its digits kept" {
+    try testing.expectEqual(Failure.impossible, check("2026-13-45[u-ca=iso8601]", &.{.date(null, null)}).?.failure.?);
+    try testing.expectEqual(Failure.format, check("2026-13-45[u-ca=gregory]", &.{.date(null, null)}).?.failure.?);
 }
