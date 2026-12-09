@@ -16,12 +16,16 @@
 //! each code point's glyph from the first face that has it, then each
 //! stretch of one script and face through the substitutions of that
 //! script's features (GSUB: ligatures, contextual alternates; see
-//! font/gsub.zig), then advances
-//! from hmtx, kerned with the next glyph of the same face and script
-//! (the script's `kern` features): a glyph's `advance` includes its
-//! kerning, so the next glyph starts where its box ends. A ligature
-//! keeps the byte of its first character; hit.zig splits its width
-//! between the characters it covers.
+//! font/gsub.zig), then placed by the font's positioning (GPOS, see
+//! font/gpos.zig: advances from hmtx, marks on their bases and on each
+//! other, cursive joins; marks take no advance), then kerned with the
+//! next glyph of the same face and script (the script's `kern`
+//! features): a glyph's `advance` includes its kerning, so the next
+//! glyph starts where its box ends. A glyph is drawn at its pen `x`
+//! moved by `dx`, `dy` (a mark over its base); carets and widths use
+//! the pen alone, so a mark, inside its base's grapheme cluster, takes
+//! no caret place. A ligature keeps the byte of its first character;
+//! hit.zig splits its width between the characters it covers.
 //!
 //! Bold and italic (`shapeStyled`): a byte's style picks the face in
 //! each family's `Face.styles`; where a family has no face for it the
@@ -35,10 +39,13 @@
 //! levels mirror; then glyphs, each with the marks after it, are placed
 //! in visual order. `glyphs` stays in byte order, so x no longer rises
 //! with it once `rtl` is set.
-// ponytail: no complex scripts (reordering, positioning marks: GPOS mark
-// attachment, #402; Arabic joining, #403): a script's shaper goes where
-// each stretch meets `gsub.apply`, with the stretch's script in hand. Marks in
-// right-to-left text sit after their base as in left-to-right text.
+// ponytail: no complex scripts' shapers (Arabic joining, #403; Indic
+// reordering, #404): a script's shaper goes where each stretch meets
+// `gsub.apply` and `gpos.apply`, with the stretch's script in hand. Marks
+// in right-to-left text sit after their base as in left-to-right text
+// (gpos.zig places them for that). No Unicode normalization: e + U+0301
+// is é only where the font's GSUB composes it (HarfBuzz composes when
+// the font has the precomposed glyph).
 
 const std = @import("std");
 const wrap = @import("wrap.zig");
@@ -50,6 +57,7 @@ const gsub = @import("../font/gsub.zig");
 const bidi = @import("bidi.zig");
 const script = @import("script.zig");
 const kern = @import("../font/kern.zig");
+const gpos = @import("../font/gpos.zig");
 const Face = measure.Face;
 const compact = @import("../hash_map.zig").compact;
 
@@ -65,6 +73,11 @@ pub const Glyph = struct {
     byte: u32,
     /// Its bidi embedding level: odd is right to left (bidi.zig).
     level: u8 = 0,
+    /// Where it is drawn from its pen position, in pixels, y down: a
+    /// mark moved onto its base, a glyph raised to join its neighbour
+    /// (font/gpos.zig).
+    dx: f32 = 0,
+    dy: f32 = 0,
     /// Bold or italic its face lacks, for the glyph cache to make up
     /// (`measure.styled`).
     synthetic: measure.Style = .{},
@@ -110,6 +123,8 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
     errdefer glyphs.deinit(gpa);
     var stretch: std.ArrayList(gsub.Item) = .empty;
     defer stretch.deinit(gpa);
+    var places: std.ArrayList(gpos.Position) = .empty;
+    defer places.deinit(gpa);
 
     // Bidi levels per byte, when the text has anything right to left.
     const levels = try bidiLevels(gpa, text, base);
@@ -144,10 +159,12 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         }
         const tags = script.otTags(script_run.script);
         try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags });
+        try places.resize(gpa, stretch.items.len);
+        gpos.apply(f.font, stretch.items, places.items, .{ .script = tags, .rtl = level & 1 == 1 });
         const kerning: ?kern.Kerning = if (f.font.fixed_pitch) null else .init(f.font, tags);
         const units = size / @as(f32, @floatFromInt(f.font.units_per_em));
-        for (stretch.items) |item| {
-            var adv = measure.advance(f.font, item.glyph, size);
+        for (stretch.items, places.items) |item, place| {
+            var adv = @as(f32, @floatFromInt(place.advance)) * units;
             if (glyphs.items.len > 0) {
                 const last = &glyphs.items[glyphs.items.len - 1];
                 // Kerning within one face, script and direction only:
@@ -165,7 +182,17 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
                 };
             }
             prev = f;
-            try glyphs.append(gpa, .{ .font = f.id, .glyph = item.glyph, .x = pen, .advance = adv, .byte = item.byte, .level = level, .synthetic = made });
+            try glyphs.append(gpa, .{
+                .font = f.id,
+                .glyph = item.glyph,
+                .x = pen,
+                .advance = adv,
+                .byte = item.byte,
+                .level = level,
+                .dx = @as(f32, @floatFromInt(place.x_offset)) * units,
+                .dy = -@as(f32, @floatFromInt(place.y_offset)) * units,
+                .synthetic = made,
+            });
             pen += adv;
         }
     }
@@ -251,7 +278,7 @@ fn placeVisually(gpa: std.mem.Allocator, glyphs: []Glyph) error{OutOfMemory}!boo
 pub fn draw(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color) error{OutOfMemory}!void {
     try list.commands.ensureUnusedCapacity(gpa, run.glyphs.len);
     for (run.glyphs) |g| {
-        list.commands.appendAssumeCapacity(.{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = x + g.x, .y = y, .color = color, .synthetic = g.synthetic } });
+        list.commands.appendAssumeCapacity(.{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = x + g.x + g.dx, .y = y + g.dy, .color = color, .synthetic = g.synthetic } });
     }
 }
 
@@ -286,7 +313,7 @@ pub fn drawColored(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: 
             base_drawn = at + g.advance > left;
             if (!base_drawn) continue;
         }
-        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at, .y = y, .color = colorAt(ranges, g.byte, color), .synthetic = g.synthetic } });
+        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at + g.dx, .y = y + g.dy, .color = colorAt(ranges, g.byte, color), .synthetic = g.synthetic } });
     }
 }
 
@@ -1004,8 +1031,132 @@ test "shaping mixed scripts survives running out of memory anywhere" {
     const faces = [_]Face{.{ .font = &sans, .id = 0 }};
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn f(gpa: std.mem.Allocator, fs: []const Face) !void {
-            const run = try shape(gpa, fs, "Hi \u{3A4}\u{3BF} (\u{41C}\u{438}\u{440}) \u{5D0}\u{5D1}", 16, null);
+            const run = try shape(gpa, fs, "Hi \u{3A4}\u{3BF} (\u{41C}\u{438}\u{440}) \u{5D0}\u{5D1} e\u{301}", 16, null);
             gpa.free(run.glyphs);
         }
     }.f, .{@as([]const Face, &faces)});
+}
+
+test "a combining mark sits on its base (GPOS mark), takes no advance and no caret place" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    // Inter has no x with an acute: the mark stays a glyph of its own.
+    const text = "x\u{301}y";
+    const run = try shape(testing.allocator, &faces, text, 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(3, run.glyphs.len);
+    const x = run.glyphs[0];
+    const acute = run.glyphs[1];
+    try testing.expectEqual(0, acute.advance);
+    try testing.expectEqual(x.x + x.advance, acute.x);
+    try testing.expectEqual(x.x + x.advance, run.glyphs[2].x);
+    // Placed by Inter's anchors: back over the x (its height already
+    // the x's).
+    try testing.expect(acute.dx < -x.advance / 4);
+    try testing.expectEqual(0, acute.dy);
+    // Drawn where it was placed.
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try draw(&list, testing.allocator, &run, 100, 50, Color.hex(0));
+    try testing.expectEqual(100 + acute.x + acute.dx, list.commands.items[1].glyph.x);
+    try testing.expectEqual(50 + acute.dy, list.commands.items[1].glyph.y);
+    list.commands.clearRetainingCapacity();
+    try drawSpan(&list, testing.allocator, &run, 100, 50, Color.hex(0), 0, 1000);
+    try testing.expectEqual(50 + acute.dy, list.commands.items[1].glyph.y);
+    // Carets: before the x, after the accent, after the y; never between
+    // the x and its accent.
+    const hit = @import("hit.zig");
+    try testing.expectEqual(0, hit.caretX(&run, text, 1));
+    try testing.expectEqual(x.advance, hit.caretX(&run, text, 3));
+    try testing.expectEqual(3, hit.hit(&run, text, x.advance * 0.9).at);
+    // A tilde on a circumflex (mark-to-mark) goes up over it.
+    const stacked = try shape(testing.allocator, &faces, "x\u{302}\u{303}", 20, null);
+    defer testing.allocator.free(stacked.glyphs);
+    try testing.expect(stacked.glyphs[2].dy < -2);
+    try testing.expectEqual(x.advance, stacked.width);
+}
+
+test "a mark whose font gives it an advance takes none" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    // Inter's dot below has an advance in hmtx; GDEF calls it a mark.
+    const run = try shape(testing.allocator, &faces, "x\u{323}", 20, null);
+    defer testing.allocator.free(run.glyphs);
+    try testing.expect(measure.advance(&sans, run.glyphs[1].glyph, 20) > 0);
+    try testing.expectEqual(0, run.glyphs[1].advance);
+    try testing.expectEqual(run.glyphs[0].advance, run.width);
+}
+
+test "golden: accents as combining marks land where the precomposed letters have them" {
+    const bundled = @import("../font/bundled.zig");
+    const Bitmap = @import("../render/Bitmap.zig");
+    const Rasterizer = @import("../render/Rasterizer.zig");
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const software = @import("../render/software.zig");
+    const golden = @import("../render/golden.zig");
+    const damage = @import("../render/damage.zig");
+
+    const w = 240;
+    const row = 34;
+    const sans = try Font.parse(bundled.sans);
+    const mono = try Font.parse(bundled.mono);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    const sans_faces = [_]Face{.{ .font = &sans, .id = try cache.addFont(sans) }};
+    const mono_faces = [_]Face{.{ .font = &mono, .id = try cache.addFont(mono) }};
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    // Each pair: precomposed (NFC), then decomposed (NFD): é (Inter
+    // composes it in GSUB), ỗ (ô, then a tilde on it: mark-to-base), ṍ
+    // and ǖ (a mark on a mark). Then letters no font precomposes: an
+    // acute on x, a tilde on q, a tilde on a circumflex, an acute over a
+    // dot below.
+    const nfc = "caf\u{e9} \u{1ed7} \u{1e4d} \u{1d6}";
+    const nfd = "cafe\u{301} o\u{302}\u{303} o\u{303}\u{301} u\u{308}\u{304}";
+    const rows = [_]struct { []const u8, []const Face }{
+        .{ nfc, &sans_faces },
+        .{ nfd, &sans_faces },
+        .{ nfc, &mono_faces },
+        .{ nfd, &mono_faces },
+        .{ "x\u{301} q\u{303} x\u{302}\u{303} e\u{323}\u{301}", &sans_faces },
+    };
+    var px: [w * row * rows.len]u32 = @splat(0xffffffff);
+    var ink: [rows.len]?damage.Area = @splat(null);
+    for (rows, 0..) |rw, k| {
+        const strip = px[w * row * k ..][0 .. w * row];
+        var b: Bitmap = .{ .pixels = strip, .width = w, .height = row, .stride = w };
+        var list: DrawList = .{};
+        defer list.deinit(testing.allocator);
+        const run = try shape(testing.allocator, rw[1], rw[0], 20, null);
+        defer testing.allocator.free(run.glyphs);
+        try draw(&list, testing.allocator, &run, 6, 26, Color.hex(0x1e1e2e));
+        try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+        // Every inked pixel is inside some command's damage bounds.
+        for (0..row) |y| for (0..w) |x| {
+            if (strip[y * w + x] == 0xffffffff) continue;
+            ink[k] = damage.Area.join(ink[k], .{ .x0 = @intCast(x), .y0 = @intCast(y), .x1 = @intCast(x + 1), .y1 = @intCast(y + 1) });
+            var covered = false;
+            for (list.commands.items) |c| {
+                const a = damage.bounds(c, cache.fonts.items) orelse continue;
+                if (a.x0 <= x and x < a.x1 and a.y0 <= y and y < a.y1) covered = true;
+            }
+            try testing.expect(covered);
+        };
+    }
+    // The decomposed accents reach as high and as far right as the
+    // precomposed ones, to a pixel (the two are hinted apart); in Inter,
+    // which has every one of them, hardly a pixel differs much.
+    for ([_]usize{ 0, 2 }) |k| {
+        const a = ink[k].?;
+        const d = ink[k + 1].?;
+        try testing.expect(@abs(a.y0 - d.y0) <= 1 and @abs(a.x1 - d.x1) <= 1);
+    }
+    var differ: usize = 0;
+    var inked: usize = 0;
+    for (px[0 .. w * row], px[w * row ..][0 .. w * row]) |p, q| {
+        if (p != 0xffffffff) inked += 1;
+        if (@abs(@as(i32, @intCast(p & 0xff)) - @as(i32, @intCast(q & 0xff))) > 96) differ += 1;
+    }
+    try testing.expect(differ * 20 < inked);
+    try golden.expectMatches(.{ .pixels = &px, .width = w, .height = row * rows.len, .stride = w }, "text_marks");
 }
