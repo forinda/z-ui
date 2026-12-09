@@ -1751,6 +1751,9 @@ fn syncTray(ui: *Ui, d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
 /// after a change. Where it can't be read (logged at info; Windows and
 /// macOS until #584 and #585), frames are in UTC. Reads one small
 /// file, at once.
+// ponytail: a zone changed while the app runs isn't followed until
+// this is called again; #594: timedate1's `PropertiesChanged` on the
+// system bus, or watching /etc/localtime.
 pub fn loadLocalZone(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfMemory}!void {
     const found = try time.loadLocal(ui.gpa, env, .{});
     if (ui.local_zone) |*l| l.deinit(ui.gpa);

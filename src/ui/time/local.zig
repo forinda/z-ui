@@ -66,8 +66,8 @@ pub const Local = struct {
 /// systems other than Linux.
 /// ponytail: Linux only; Windows and macOS give UTC until #584 and #585.
 /// ponytail: read once, when called; following a change while running
-/// (timedate1's `PropertiesChanged`) is Nautilus's upgrade path: a
-/// re-check every five minutes or at midnight, whichever is sooner.
+/// is #594 (timedate1's `PropertiesChanged` on the system bus, or
+/// watching /etc/localtime).
 pub fn loadLocal(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, opts: Options) error{OutOfMemory}!Local {
     if (builtin.os.tag != .linux) {
         log.info("the system's time zone is read on Linux only: UTC", .{});
