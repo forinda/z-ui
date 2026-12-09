@@ -42,6 +42,8 @@ pub const Options = struct {
     step: f64 = 1,
     /// Digits shown after the point (at most 17).
     decimals: u8 = 0,
+    /// Digits shown before the point at least, zeros in front (2: "09").
+    min_digits: u8 = 0,
     /// Shown, but takes no focus, keys or wheel.
     disabled: bool = false,
 };
@@ -75,7 +77,7 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         value.* = clamp(want, opts);
         st.editing = false;
     };
-    if (!st.editing) setText(st, value.*, opts.decimals);
+    if (!st.editing) setText(st, value.*, opts);
 
     const node = f.semantics.nodes.items.len;
     try f.beginNode(.{ .id = if (opts.disabled) .none else id, .role = .spinbutton, .label = opts.label, .bounds = rect, .disabled = opts.disabled });
@@ -96,13 +98,16 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     }
     // Off the keyboard: a number shows formatted; other text stays.
     if (st.editing and !i.focused and parse(st.buf[0..st.len]) != null) st.editing = false;
-    if (!st.editing) setText(st, value.*, opts.decimals);
+    if (!st.editing) setText(st, value.*, opts);
 
     // The text lives in the state's buffer; max_len keeps it from growing
     // past it, so it never allocates.
     var text: std.ArrayList(u8) = .initBuffer(&st.buf);
     text.items.len = st.len;
-    const r = try text_input.textInput(f, field_src, rect, std.mem.Allocator.failing, &text, .{ .label = opts.label, .max_len = max_len, .disabled = opts.disabled, .scroll = !opts.disabled and i.focused, .trailing = alert_size + 4 });
+    // Room for the alert icon only while it shows (as of last frame's
+    // text: the field takes its edits in the call).
+    const was_invalid = st.editing and parse(st.buf[0..st.len]) == null;
+    const r = try text_input.textInput(f, field_src, rect, std.mem.Allocator.failing, &text, .{ .label = opts.label, .max_len = max_len, .disabled = opts.disabled, .scroll = !opts.disabled and i.focused, .trailing = if (was_invalid) alert_size + 4 else 0 });
     st.len = text.items.len;
     f.popId();
 
@@ -114,7 +119,7 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (r.submitted and parse(st.buf[0..st.len]) != null) st.editing = false;
     if (!opts.disabled and first_edit < f.events.len and try stepAll(f, st, tid, i, value, opts, first_edit, f.events.len)) {
         st.editing = false;
-        setText(st, value.*, opts.decimals);
+        setText(st, value.*, opts);
         try text_input.caretToEnd(f, tid);
     }
     const invalid = st.editing and parse(st.buf[0..st.len]) == null;
@@ -223,11 +228,19 @@ const max_decimals = 17;
 
 /// Puts `v`, `decimals` (at most 17) after the point, in the state's
 /// text; exponent form when that doesn't fit. -0 shows as 0.
-fn setText(st: *State, v: f64, decimals: u8) void {
+fn setText(st: *State, v: f64, opts: Options) void {
     const x = if (v == 0) 0 else v;
-    const out = std.fmt.bufPrint(&st.buf, "{[v]d:.[p]}", .{ .v = x, .p = @min(decimals, max_decimals) }) catch
+    const out = std.fmt.bufPrint(&st.buf, "{[v]d:.[p]}", .{ .v = x, .p = @min(opts.decimals, max_decimals) }) catch
         std.fmt.bufPrint(&st.buf, "{e}", .{x}) catch st.buf[0..0];
     st.len = out.len;
+    // Zeros in front, after a sign, to `min_digits` before the point.
+    const sign = @intFromBool(out.len > 0 and out[0] == '-');
+    const int_len = (std.mem.indexOfScalar(u8, out, '.') orelse out.len) - sign;
+    if (std.mem.indexOfScalar(u8, out, 'e') != null or int_len >= opts.min_digits) return;
+    const pad = @min(opts.min_digits - int_len, st.buf.len - st.len);
+    std.mem.copyBackwards(u8, st.buf[sign + pad .. st.len + pad], st.buf[sign..st.len]);
+    @memset(st.buf[sign .. sign + pad], '0');
+    st.len += pad;
 }
 
 const testing = std.testing;
@@ -499,4 +512,28 @@ test "#431: invalid text shows a 2 px edge and the alert icon, not just a red li
     };
     try testing.expect(edge);
     try testing.expect(icon_red);
+}
+
+test "#431: room for the alert icon is kept only while the text is invalid" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    const clip = t_ui.first(&x.f, .push_clip).?;
+    try testing.expect(clip.x + clip.w > field.x + field.w - alert_size);
+    try x.focus();
+    t_ui.typeText(&x.t.ui, "x");
+    try x.frame();
+    try x.frame();
+    const narrow = t_ui.first(&x.f, .push_clip).?;
+    try testing.expect(narrow.x + narrow.w <= field.x + field.w - alert_size);
+}
+
+test "#431: min_digits pads with zeros" {
+    var x: Fixture = .{ .value = 9 };
+    try x.init();
+    defer x.deinit();
+    x.opts.min_digits = 2;
+    try x.frame();
+    try testing.expectEqualStrings("09", x.text());
 }
