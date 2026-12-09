@@ -18,6 +18,13 @@
 //! honour `error.Unsupported`. Nothing allocates; a zone annotation is
 //! returned as a slice of the text, not resolved.
 //!
+//! ponytail: two departures from Temporal's subset. An offset's
+//! fraction of a second (`+01:00:00.5`) is `error.Invalid`: `offset_s`
+//! is whole seconds; an `offset_ns: i64` would lift it. Durations are
+//! read up to their fields' types, not IsValidDuration's limits (years,
+//! months, weeks under 2^32, the time in all under 2^53 seconds): a
+//! check of the total after `parseDuration` would make them Temporal's.
+//!
 //! Spec: https://www.rfc-editor.org/rfc/rfc3339,
 //! https://www.rfc-editor.org/rfc/rfc9557 (annotations),
 //! https://tc39.es/proposal-temporal/#sec-temporal-iso8601grammar,
