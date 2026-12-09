@@ -15,6 +15,15 @@
 //! the buffer is logical × scale (e.g. 1.5) and the viewport maps it back
 //! to the logical size; otherwise an integer wl_surface buffer scale.
 //!
+//! Several windows: `openWindow` makes another toplevel on the same
+//! connection, a `Window` of its own (surface, role, buffers, configure,
+//! frame callback, events) whose connection, globals and seat are the
+//! first window's. The first window reads the socket for all of them and
+//! routes each event by object: a surface's to its window, the pointer's
+//! to the window it entered (`wl_pointer.enter` names the surface), keys
+//! to the one with the keyboard focus (`wl_keyboard.enter`), a drag from
+//! another app to the one it entered (`wl_data_device.enter`).
+//!
 //! Protocols: wayland.xml (wl_display, wl_registry, wl_compositor,
 //! wl_surface, wl_shm, wl_shm_pool, wl_buffer), xdg-shell.xml
 //! (xdg_wm_base, xdg_surface, xdg_toplevel), fractional-scale-v1.xml,
@@ -293,6 +302,23 @@ events: event.Queue = .{},
 /// Size of the last resize event queued.
 reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 0 },
 
+/// The window this one was opened from (`openWindow`): the connection,
+/// the seat and its input are that one's; null for the first.
+parent: ?*Window = null,
+/// The windows opened from this one and not closed yet.
+others: std.ArrayList(*Window) = .empty,
+/// Its first window closed before it: `close` frees it alone.
+orphaned: bool = false,
+/// Of the first window: the window the pointer is over, the one with
+/// the keyboard focus, and the one a drag from another app last entered
+/// (this one or another); null for none.
+pointer_on: ?*Window = null,
+keyboard_on: ?*Window = null,
+drag_on: ?*Window = null,
+/// The app id set (`setAppId`), sent for windows opened later too.
+app_id_buf: [app_id.max_len]u8 = undefined,
+app_id_len: usize = 0,
+
 /// Id of the wl_callback of an in-flight roundtrip, 0 if none.
 sync_callback: u32 = 0,
 /// Id of the pending frame callback, 0 if none. The compositor fires it
@@ -405,9 +431,9 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
 /// or `xdg_wm_base`, named in `diag.missing_global` if `diag` is given.
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?*Diagnostics) Error!Window {
     var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa), .clipboard = .init(gpa, .clipboard), .primary = .init(gpa, .primary) };
-    errdefer w.conn.close();
+    errdefer w.link().close();
     errdefer w.keys.deinit();
-    const c = &w.conn;
+    const c = w.link();
 
     // Globals: the registry announces them, the roundtrip waits until it
     // has announced all of them (global events are handled in `handle`).
@@ -461,6 +487,17 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
     }
 
+    try w.createToplevel(title, globals.decoration_manager);
+    while (!w.configured) try w.dispatchWith(&globals);
+    return w;
+}
+
+/// Gives the window its surface with the xdg_toplevel role, titled
+/// `title`, and commits it: the compositor answers with a configure.
+/// `decoration_global`: the decoration manager to bind first (the first
+/// window); the others use the bound one.
+fn createToplevel(w: *Window, title: []const u8, decoration_global: ?Global) Error!void {
+    const c = w.link();
     // A wl_surface becomes a window by getting the xdg_toplevel role.
     w.surface = try c.newObject(.wl_surface);
     try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
@@ -475,19 +512,111 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
     w.toplevel = try c.newObject(.xdg_toplevel);
     try c.request(w.xdg_surface, op.xdg_surface_get_toplevel, .{w.toplevel});
     try c.request(w.toplevel, op.toplevel_set_title, .{title});
+    const first = w.root();
+    if (first.app_id_len > 0) try c.request(w.toplevel, op.toplevel_set_app_id, .{first.app_id_buf[0..first.app_id_len]});
     // Server-side decorations when the compositor offers them, asked
     // before the first commit; it says what it picked in a configure.
-    if (globals.decoration_manager) |g| {
-        w.decoration_manager = try w.bind(g, "zxdg_decoration_manager_v1", 1);
+    if (decoration_global) |g| w.decoration_manager = try w.bind(g, "zxdg_decoration_manager_v1", 1);
+    if (w.decoration_manager != 0) {
         w.decoration = try c.newObject(.zxdg_toplevel_decoration_v1);
         try c.request(w.decoration_manager, op.decoration_manager_get_toplevel_decoration, .{ w.decoration, w.toplevel });
         try c.request(w.decoration, op.decoration_set_mode, .{@as(u32, op.decoration_server_side)});
     }
+    // Size limits are double-buffered: they apply with this commit.
+    if (!std.meta.eql(w.limits, WindowFrame.Limits{})) {
+        try c.request(w.toplevel, op.toplevel_set_min_size, .{ w.limits.min_width, w.limits.min_height });
+        try c.request(w.toplevel, op.toplevel_set_max_size, .{ w.limits.max_width, w.limits.max_height });
+    }
     // Committing without a buffer asks the compositor for a configure.
     try c.request(w.surface, op.surface_commit, .{});
+}
 
-    while (!w.configured) try w.dispatchWith(&globals);
-    return w;
+/// Destroys the window's surface and what is on it: its buffers, its
+/// role. The connection and the seat stay.
+fn destroyToplevel(w: *Window) void {
+    const c = w.link();
+    w.destroyPool();
+    // Best effort: the compositor may already be gone.
+    if (w.viewport != 0) c.request(w.viewport, op.viewport_destroy, .{}) catch {};
+    if (w.fractional != 0) c.request(w.fractional, op.fractional_destroy, .{}) catch {};
+    if (w.decoration != 0) c.request(w.decoration, op.decoration_destroy, .{}) catch {};
+    if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
+    if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
+    if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
+    w.viewport = 0;
+    w.fractional = 0;
+    w.decoration = 0;
+    w.toplevel = 0;
+    w.xdg_surface = 0;
+    w.surface = 0;
+}
+
+/// Opens another window of the app on this one's connection: another
+/// wl_surface with the xdg_toplevel role, titled `title`, `width` ×
+/// `height` logical pixels where the compositor leaves the size to the
+/// app (`setSize`), with the first window's app id. Returns once it is
+/// configured, as `open`. Its input comes through the first window's
+/// seat, routed to the window the pointer is over or that has the
+/// keyboard focus; the first window's `wait` (any window's) waits for
+/// all of them; each has its own frames, frame callbacks, configures and
+/// close. Close it with `close`, which frees it, before or after the
+/// first window's.
+pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Error!*Window {
+    const w = self.root();
+    const gpa = w.keys.gpa;
+    try w.others.ensureUnusedCapacity(gpa, 1);
+    const o = try gpa.create(Window);
+    o.* = .{
+        .conn = undefined, // the first window's (`link`)
+        .registry = w.registry,
+        .parent = w,
+        .keys = .init(gpa),
+        .clipboard = .init(gpa, .clipboard),
+        .primary = .init(gpa, .primary),
+        .compositor = w.compositor,
+        .compositor_bound = w.compositor_bound,
+        .wm_base = w.wm_base,
+        .shm = w.shm,
+        .fractional_manager = w.fractional_manager,
+        .viewporter = w.viewporter,
+        .decoration_manager = w.decoration_manager,
+        .activation = w.activation,
+        .seat = w.seat,
+        .seat_bound = w.seat_bound,
+        .restore_width = std.math.clamp(width, 1, max_pixels),
+        .restore_height = std.math.clamp(height, 1, max_pixels),
+    };
+    w.others.appendAssumeCapacity(o);
+    errdefer o.close();
+    try o.createToplevel(title, null);
+    while (!o.configured) try w.dispatch();
+    return o;
+}
+
+/// The first window: the one with the connection and the seat.
+fn root(w: *const Window) *Window {
+    return w.parent orelse @constCast(w);
+}
+
+/// The connection, the first window's.
+fn link(w: *const Window) *Connection {
+    return &w.root().conn;
+}
+
+/// The window whose surface, role or buffer `obj` is, this one or
+/// another opened from it; null for none.
+fn windowOf(w: *Window, obj: u32) ?*Window {
+    if (obj == 0) return null;
+    if (w.owns(obj)) return w;
+    for (w.others.items) |o| if (o.owns(obj)) return o;
+    return null;
+}
+
+fn owns(w: *const Window, obj: u32) bool {
+    for ([_]u32{ w.surface, w.xdg_surface, w.toplevel, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id }) |id| {
+        if (id == obj) return true;
+    }
+    return false;
 }
 
 /// `MissingGlobal` for `interface`, named in `diag` and the log.
@@ -498,9 +627,34 @@ fn missing(diag: ?*Diagnostics, interface: []const u8) error{MissingGlobal} {
     return error.MissingGlobal;
 }
 
-/// Destroys the window's objects and closes the connection.
+/// Destroys the window's objects and closes the connection. A window
+/// opened from another (`openWindow`) destroys its own and is freed; the
+/// first one's closing destroys the others' too, and each still open is
+/// freed by its own `close`, later.
 pub fn close(w: *Window) void {
-    const c = &w.conn;
+    if (w.parent) |first| {
+        if (!w.orphaned) {
+            w.destroyToplevel();
+            for (first.others.items, 0..) |o, i| if (o == w) {
+                _ = first.others.swapRemove(i);
+                break;
+            };
+            if (first.pointer_on == w) first.pointer_on = null;
+            if (first.keyboard_on == w) first.keyboard_on = null;
+            if (first.drag_on == w) first.drag_on = null;
+        }
+        const gpa = w.keys.gpa;
+        w.keys.deinit();
+        w.* = undefined;
+        gpa.destroy(w);
+        return;
+    }
+    for (w.others.items) |o| {
+        o.destroyToplevel();
+        o.orphaned = true;
+    }
+    w.others.deinit(w.keys.gpa);
+    const c = w.link();
     w.destroyPool();
     // Best effort: the compositor may already be gone.
     w.clipboard.deinit(c);
@@ -569,25 +723,28 @@ fn pixelSize(w: *const Window, logical: i32) i32 {
 // ponytail: an animated cursor (wait, progress) shows its first frame.
 pub fn setCursor(w: *Window, c: Cursor) Error!void {
     w.cursor = c;
-    try w.applyCursor();
+    // The pointer is one: shown for the window it is over.
+    const first = w.root();
+    if ((first.pointer_on orelse first) == w) try first.applyCursor();
 }
 
 /// Puts `text` on the clipboard (the seat's selection), as of the latest
 /// key or button press.
 pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
-    return copyText(&w.clipboard, w, text);
+    const first = w.root(); // the seat's, every window's
+    return copyText(&first.clipboard, first, text);
 }
 
 /// The clipboard's text, in a new allocation; null when it holds none,
 /// and while another client's text is read in the background (the first
 /// call starts it; a `paste` event says it is in, then this returns it).
 pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
-    return if (try w.clipboard.paste(&w.conn, gpa, &.{formats.text}, now())) |d| d.data else null;
+    return if (try w.root().clipboard.paste(w.link(), gpa, &.{formats.text}, now())) |d| d.data else null;
 }
 
 /// `text` as `cb`'s only format: plain text, never invalid.
 fn copyText(cb: *Clipboard, w: *Window, text: []const u8) Error!bool {
-    return cb.copy(&w.conn, &.{.{ .mime = formats.text, .data = text }}, w.input_serial) catch |err| switch (err) {
+    return cb.copy(w.link(), &.{.{ .mime = formats.text, .data = text }}, w.input_serial) catch |err| switch (err) {
         error.InvalidFormat => unreachable, // formats.text is valid
         else => |e| e,
     };
@@ -599,7 +756,7 @@ fn copyText(cb: *Clipboard, w: *Window, text: []const u8) Error!bool {
 /// takes the format it likes best. `InvalidFormat`: a type
 /// `formats.valid` refuses, none, or more than `formats.max_items`.
 pub fn setClipboardData(w: *Window, items: []const formats.Item) (Error || formats.Error)!bool {
-    return w.clipboard.copy(&w.conn, items, w.input_serial);
+    return w.root().clipboard.copy(w.link(), items, w.root().input_serial);
 }
 
 /// The clipboard's data in the first of `wanted` (best first; plain
@@ -610,25 +767,25 @@ pub fn setClipboardData(w: *Window, items: []const formats.Item) (Error || forma
 /// one is read gives null until that read is in (its `paste` event):
 /// ask again then.
 pub fn readClipboardData(w: *Window, gpa: std.mem.Allocator, wanted: []const []const u8) Error!?formats.Data {
-    return w.clipboard.paste(&w.conn, gpa, wanted, now());
+    return w.root().clipboard.paste(w.link(), gpa, wanted, now());
 }
 
 /// Tells the app dragging over the window whether its drop would be
 /// taken, and as what kind (`text/uri-list` or `text/plain`); null for
 /// not here. Sent only when it changes.
 pub fn acceptDrag(w: *Window, kind: ?[]const u8) Error!void {
-    return w.clipboard.acceptDrag(&w.conn, kind);
+    return w.root().clipboard.acceptDrag(w.link(), kind);
 }
 
 /// The oldest drop on the window by another app the app hasn't taken
 /// (`takeDrop`), once its `drop` event came.
 pub fn dropData(w: *const Window) ?event.Dropped {
-    return w.clipboard.dropData();
+    return w.root().clipboard.dropData();
 }
 
 /// Forgets the oldest drop: the app has it.
 pub fn takeDrop(w: *Window) void {
-    w.clipboard.takeDrop();
+    w.root().clipboard.takeDrop();
 }
 
 /// Hands a drag to other apps (`wl_data_device.start_drag`, from the
@@ -640,9 +797,10 @@ pub fn takeDrop(w: *Window) void {
 /// nothing sent, without a data device of version 3 (no drag results
 /// before it) or before any press. A drag out still going is cancelled.
 pub fn startDrag(w: *Window, items: []const formats.Item, actions: Event.DragActions, icon: ?Bitmap) (Error || formats.Error)!bool {
-    const cb = &w.clipboard;
+    const first = w.root(); // the seat's; the drag starts from this window
+    const cb = &first.clipboard;
     const owned = try formats.Items.init(w.keys.gpa, items);
-    if (cb.manager == 0 or cb.device_version < 3 or w.press_serial == 0) {
+    if (cb.manager == 0 or cb.device_version < 3 or first.press_serial == 0) {
         owned.deinit(w.keys.gpa);
         log.info("drag and drop: no data device of version 3, or no press yet: the drag stays in the window", .{});
         return false;
@@ -652,7 +810,7 @@ pub fn startDrag(w: *Window, items: []const formats.Item, actions: Event.DragAct
         return err;
     } else null;
     // It owns `owned` and the icon from here, failing or not.
-    try cb.startDrag(&w.conn, owned, actions, w.surface, if (pic) |i| i.surface else 0, if (pic) |i| i.buffer else 0, w.press_serial);
+    try cb.startDrag(w.link(), owned, actions, w.surface, if (pic) |i| i.surface else 0, if (pic) |i| i.buffer else 0, first.press_serial);
     return true;
 }
 
@@ -670,7 +828,7 @@ fn dragIcon(w: *Window, b: Bitmap) Error!?struct { surface: u32, buffer: u32 } {
         return null;
     };
     defer _ = linux.close(fd);
-    const c = &w.conn;
+    const c = w.link();
     const surface = try c.newObject(.wl_surface);
     try c.request(w.compositor, op.compositor_create_surface, .{surface});
     const pool_id = try c.newObject(.wl_shm_pool);
@@ -688,7 +846,7 @@ fn dragIcon(w: *Window, b: Bitmap) Error!?struct { surface: u32, buffer: u32 } {
 
 /// Cancels the drag out, if one is going (Escape): no `drag_end` comes.
 pub fn cancelDrag(w: *Window) void {
-    w.clipboard.endOut(&w.conn);
+    w.root().clipboard.endOut(w.link());
 }
 
 /// Makes `text` the primary selection (selected text, pasted elsewhere
@@ -696,27 +854,31 @@ pub fn cancelDrag(w: *Window) void {
 /// other clients see it. Without primary-selection-unstable-v1 it stays
 /// in this window: false.
 pub fn setPrimary(w: *Window, text: []const u8) Error!bool {
-    return copyText(&w.primary, w, text);
+    const first = w.root();
+    return copyText(&first.primary, first, text);
 }
 
 /// The primary selection's text, in a new allocation; null when there is
 /// none, and while another client's is read in the background (a `paste`
 /// event says it is in, as for the clipboard).
 pub fn readPrimary(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
-    return if (try w.primary.paste(&w.conn, gpa, &.{formats.text}, now())) |d| d.data else null;
+    return if (try w.root().primary.paste(w.link(), gpa, &.{formats.text}, now())) |d| d.data else null;
 }
 
 /// Says which environment variables pick the Compose file
 /// (`XCOMPOSEFILE`, `HOME`, `LC_ALL`, `LC_CTYPE`, `LANG`); the strings
 /// must outlive the window. Without it, the en_US one is read.
 pub fn setComposeEnv(w: *Window, env: @import("compose.zig").Env) void {
-    w.keys.compose_env = env;
+    w.root().keys.compose_env = env;
 }
 
 /// Says where the app's caret is (pixels), for input methods, or null
-/// when nothing takes text.
+/// when nothing takes text. Of the app's windows, only the one with the
+/// keyboard focus is heard (input methods follow it).
 pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
-    try w.text_input.set(&w.conn, area, @as(f32, @floatFromInt(w.scale120)) / 120.0);
+    const first = w.root();
+    if ((first.keyboard_on orelse first) != w) return;
+    try first.text_input.set(w.link(), area, @as(f32, @floatFromInt(w.scale120)) / 120.0);
 }
 
 /// Says who should draw the title bar and borders: `.server` asks the
@@ -726,7 +888,7 @@ pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
 pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
     if (w.decoration == 0) return;
     const mode: u32 = if (d == .server) op.decoration_server_side else op.decoration_client_side;
-    try w.conn.request(w.decoration, op.decoration_set_mode, .{mode});
+    try w.link().request(w.decoration, op.decoration_set_mode, .{mode});
 }
 
 /// Asks the compositor for what the window's title bar or borders were
@@ -736,7 +898,7 @@ pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
 /// compositor's close button does. Without a seat, the requests that
 /// need one are dropped.
 pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
-    const c = &w.conn;
+    const c = w.link();
     switch (r) {
         .minimize => try c.request(w.toplevel, op.toplevel_set_minimized, .{}),
         .maximize => try c.request(w.toplevel, op.toplevel_set_maximized, .{}),
@@ -746,15 +908,15 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
         .fullscreen => try c.request(w.toplevel, op.toplevel_set_fullscreen, .{@as(u32, 0)}),
         .unfullscreen => try c.request(w.toplevel, op.toplevel_unset_fullscreen, .{}),
         .close => w.events.push(.close),
-        .move => if (w.seat != 0) try c.request(w.toplevel, op.toplevel_move, .{ w.seat, w.input_serial }),
+        .move => if (w.seat != 0) try c.request(w.toplevel, op.toplevel_move, .{ w.seat, w.root().input_serial }),
         .resize => |edges| if (w.seat != 0) {
-            try c.request(w.toplevel, op.toplevel_resize, .{ w.seat, w.input_serial, @as(u32, @as(u4, @bitCast(edges))) });
+            try c.request(w.toplevel, op.toplevel_resize, .{ w.seat, w.root().input_serial, @as(u32, @as(u4, @bitCast(edges))) });
         },
         .window_menu => |p| if (w.seat != 0) {
             const scale = @as(f32, @floatFromInt(w.scale120)) / 120;
             const x: i32 = @intFromFloat(@round(p.x / scale));
             const y: i32 = @intFromFloat(@round(p.y / scale));
-            try c.request(w.toplevel, op.toplevel_show_window_menu, .{ w.seat, w.input_serial, x, y });
+            try c.request(w.toplevel, op.toplevel_show_window_menu, .{ w.seat, w.root().input_serial, x, y });
         },
     }
 }
@@ -765,8 +927,8 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
 /// (`setSize`, a configure of 0) is kept within them too.
 pub fn setLimits(w: *Window, limits: WindowFrame.Limits) Error!void {
     w.limits = limits.sane();
-    try w.conn.request(w.toplevel, op.toplevel_set_min_size, .{ w.limits.min_width, w.limits.min_height });
-    try w.conn.request(w.toplevel, op.toplevel_set_max_size, .{ w.limits.max_width, w.limits.max_height });
+    try w.link().request(w.toplevel, op.toplevel_set_min_size, .{ w.limits.min_width, w.limits.min_height });
+    try w.link().request(w.toplevel, op.toplevel_set_max_size, .{ w.limits.max_width, w.limits.max_height });
     w.pickSize();
 }
 
@@ -798,7 +960,7 @@ fn pickSize(w: *Window) void {
 pub fn setTitle(w: *Window, title: []const u8) Error!void {
     var n = @min(title.len, max_title);
     while (n > 0 and n < title.len and title[n] & 0xc0 == 0x80) n -= 1;
-    try w.conn.request(w.toplevel, op.toplevel_set_title, .{title[0..n]});
+    try w.link().request(w.toplevel, op.toplevel_set_title, .{title[0..n]});
 }
 
 /// Asks the compositor to bring the window to the front and focus it
@@ -808,7 +970,7 @@ pub fn setTitle(w: *Window, title: []const u8) Error!void {
 /// xdg-activation nothing is sent.
 pub fn activate(w: *Window, token: []const u8) Error!void {
     if (w.activation == 0) return;
-    try w.conn.request(w.activation, op.activation_activate, .{ token, w.surface });
+    try w.link().request(w.activation, op.activation_activate, .{ token, w.surface });
 }
 
 /// Longest title sent.
@@ -823,13 +985,18 @@ pub const max_title = 1024;
 /// change later too (it needs no commit).
 pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void {
     if (!app_id.valid(id)) return error.InvalidAppId;
-    try w.conn.request(w.toplevel, op.toplevel_set_app_id, .{id});
+    // Kept for the windows opened later (`openWindow`).
+    const first = w.root();
+    @memcpy(first.app_id_buf[0..id.len], id);
+    first.app_id_len = id.len;
+    try w.link().request(w.toplevel, op.toplevel_set_app_id, .{id});
 }
 
 /// Says where the cursor theme is, for compositors without
 /// cursor-shape-v1 (`openFromEnv` passes the environment's); the
 /// strings are copied. Images already loaded are dropped.
-pub fn setCursorEnv(w: *Window, env: xcursor.Env) error{OutOfMemory}!void {
+pub fn setCursorEnv(self: *Window, env: xcursor.Env) error{OutOfMemory}!void {
+    const w = self.root(); // one pointer, one cursor
     const gpa = w.keys.gpa;
     const fields = .{ "theme", "size", "path", "home", "xdg_data_home", "xdg_data_dirs" };
     var len: usize = 0;
@@ -865,9 +1032,10 @@ fn applyCursor(w: *Window) Error!void {
     if (!w.pointer_inside) return;
     if (w.cursor_device == 0) return w.applyThemedCursor();
     const v2_shapes = @backingInt(Cursor.dnd_ask);
-    const shape: Cursor = if (@backingInt(w.cursor) >= v2_shapes and w.cursor_shape_bound < 2) .default else w.cursor;
+    const wanted = (w.pointer_on orelse w).cursor; // the window under the pointer's
+    const shape: Cursor = if (@backingInt(wanted) >= v2_shapes and w.cursor_shape_bound < 2) .default else wanted;
     if (@backingInt(shape) == w.cursor_sent) return;
-    try w.conn.request(w.cursor_device, op.cursor_shape_device_set_shape, .{ w.enter_serial, @backingInt(shape) });
+    try w.link().request(w.cursor_device, op.cursor_shape_device_set_shape, .{ w.enter_serial, @backingInt(shape) });
     w.cursor_sent = @backingInt(shape);
 }
 
@@ -876,13 +1044,14 @@ fn applyCursor(w: *Window) Error!void {
 /// (rounded up), drawn at that buffer scale when it divides evenly.
 fn applyThemedCursor(w: *Window) Error!void {
     if (w.pointer == 0) return;
-    const scale = @max(1, (w.scale120 + 119) / 120);
+    const under = w.pointer_on orelse w; // the window under the pointer
+    const scale = @max(1, (under.scale120 + 119) / 120);
     if (scale != w.cursor_scale) {
         w.dropCursorImages();
         w.cursor_scale = scale;
         w.cursor_sent = 0;
     }
-    const shape = w.cursor;
+    const shape = under.cursor;
     if (@backingInt(shape) == w.cursor_sent) return;
     const slot = w.cursor_images.getPtr(shape);
     if (slot.* == .untried) {
@@ -897,7 +1066,7 @@ fn applyThemedCursor(w: *Window) Error!void {
         .image => |*l| l,
         else => return,
     };
-    const c = &w.conn;
+    const c = w.link();
     if (w.cursor_surface == 0) {
         w.cursor_surface = try c.newObject(.wl_surface);
         try c.request(w.compositor, op.compositor_create_surface, .{w.cursor_surface});
@@ -987,14 +1156,15 @@ pub fn nextEvent(w: *Window) ?Event {
 /// Gets the seat's keyboard when it has one, drops it when it goes.
 fn seatKeyboard(w: *Window, has: bool) Error!void {
     if (has and w.keyboard == 0) {
-        w.keyboard = try w.conn.newObject(.wl_keyboard);
-        try w.conn.request(w.seat, op.seat_get_keyboard, .{w.keyboard});
+        w.keyboard = try w.link().newObject(.wl_keyboard);
+        try w.link().request(w.seat, op.seat_get_keyboard, .{w.keyboard});
     } else if (!has and w.keyboard != 0) {
-        if (w.seat_bound >= 3) try w.conn.request(w.keyboard, op.keyboard_release, .{});
+        if (w.seat_bound >= 3) try w.link().request(w.keyboard, op.keyboard_release, .{});
         w.dropped_keyboard = w.keyboard;
         w.keyboard = 0;
-        if (w.keyboard_focus) w.keys.leave(&w.events);
+        if (w.keyboard_focus) w.keys.leave(&w.focusWindow().events);
         w.keyboard_focus = false;
+        w.keyboard_on = null;
     }
 }
 
@@ -1004,20 +1174,24 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const format = try r.uint();
             const size = try r.uint();
             // The fd comes with the message whatever its format: take it.
-            const fd = w.conn.takeFd() orelse return error.ProtocolError;
+            const fd = w.link().takeFd() orelse return error.ProtocolError;
             defer _ = linux.close(fd);
             if (format != 1) return; // 1: xkb_v1; 0: no keymap
             w.readKeymap(fd, size);
         },
         op.keyboard_enter => {
+            _ = try r.uint(); // serial
+            // Which of the app's windows: keys go there until a leave.
+            w.keyboard_on = w.windowOf(try r.uint()) orelse w;
             // The keys already held come along; they get no events (they
             // were pressed elsewhere).
             w.keyboard_focus = true;
-            w.keys.enter(&w.events);
+            w.keys.enter(&w.focusWindow().events);
         },
         op.keyboard_leave => {
             w.keyboard_focus = false;
-            w.keys.leave(&w.events);
+            w.keys.leave(&w.focusWindow().events);
+            w.keyboard_on = null;
         },
         op.keyboard_key => {
             const serial = try r.uint();
@@ -1026,7 +1200,7 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const state = try r.uint();
             if (state == 1) w.input_serial = serial;
             // 1 pressed; 0 released (2, repeated, only from v10).
-            w.keys.key(&w.events, code, state == 1, now());
+            w.keys.key(&w.focusWindow().events, code, state == 1, now());
         },
         op.keyboard_modifiers => {
             _ = try r.uint(); // serial
@@ -1079,19 +1253,22 @@ fn now() i64 {
 
 /// Turns a wl_pointer event into `Event`s. Coordinates arrive in
 /// surface-local logical units and leave in pixels.
+/// The pointer is the first window's; its events go to the window it
+/// entered (`pointer_on`), in that window's pixels.
 fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
-    const scale = @as(f32, @floatFromInt(w.scale120)) / 120.0;
+    if (opcode == op.pointer_enter) {
+        w.enter_serial = try r.uint();
+        w.pointer_on = w.windowOf(try r.uint()) orelse w;
+    }
+    const to = w.pointer_on orelse w;
+    const scale = to.pixelScale();
     switch (opcode) {
         op.pointer_enter, op.pointer_motion => {
-            const serial_or_time = try r.uint();
-            if (opcode == op.pointer_enter) {
-                w.enter_serial = serial_or_time;
-                _ = try r.uint(); // surface: we have one
-            }
+            if (opcode == op.pointer_motion) _ = try r.uint(); // time
             w.pointer_x = @floatCast((try r.fixed()).toFloat());
             w.pointer_y = @floatCast((try r.fixed()).toFloat());
             const at: Event.Point = .{ .x = w.pointer_x * scale, .y = w.pointer_y * scale };
-            w.events.push(if (opcode == op.pointer_enter) .{ .pointer_enter = at } else .{ .pointer_motion = at });
+            to.events.push(if (opcode == op.pointer_enter) .{ .pointer_enter = at } else .{ .pointer_motion = at });
             if (opcode == op.pointer_enter) {
                 w.pointer_inside = true;
                 w.cursor_sent = 0;
@@ -1099,8 +1276,10 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             }
         },
         op.pointer_leave => {
+            w.flushScroll();
             w.pointer_inside = false;
-            w.events.push(.pointer_leave);
+            to.events.push(.pointer_leave);
+            w.pointer_on = null;
         },
         op.pointer_button => {
             const serial = try r.uint();
@@ -1109,7 +1288,7 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const pressed = (try r.uint()) == 1;
             if (pressed) w.input_serial = serial;
             if (pressed) w.press_serial = serial;
-            w.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale, .time = time, .mods = w.keys.currentMods() } });
+            to.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = w.pointer_x * scale, .y = w.pointer_y * scale, .time = time, .mods = w.keys.currentMods() } });
         },
         op.pointer_axis => {
             _ = try r.uint(); // time
@@ -1148,7 +1327,7 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
 
 /// Queues the gathered scroll, if any axis moved, and starts over.
 fn flushScroll(w: *Window) void {
-    if (w.scroll_pending) w.events.push(.{ .scroll = w.scroll });
+    if (w.scroll_pending) (w.pointer_on orelse w).events.push(.{ .scroll = w.scroll });
     w.scroll = .{ .x = 0, .y = 0 };
     w.scroll_pending = false;
 }
@@ -1191,14 +1370,15 @@ pub fn canDraw(w: *const Window) bool {
 /// app uses no CPU; pass the time until the next timer (caret blink,
 /// animation) as the timeout.
 /// Also wakes for `watch_fds`, `wake_fd` and `app_fds`.
-pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
+pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
+    const w = self.root(); // one connection waited on for every window
     const clip = 2 + max_watched; // where the clipboard's fds start
     const prim = clip + data_device.poll_len; // the primary selection's
     const app = prim + data_device.poll_len; // where the app's start
     var all: [app + max_app_fds]linux.pollfd = undefined;
     const fds = all[0 .. app + @min(w.app_fds_len, max_app_fds)];
     @memcpy(fds[app..], w.app_fds[0 .. fds.len - app]);
-    fds[0] = .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 };
+    fds[0] = .{ .fd = w.link().fd, .events = linux.POLL.IN, .revents = 0 };
     fds[1] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
     for (fds[2..clip], w.watch_fds) |*p, fd| p.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }; // -1: ignored by poll
     fds[clip..prim].* = w.clipboard.pollFds(); // pastes and drops being read, pastes written
@@ -1223,9 +1403,12 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     // that came due while the app was busy.
     const readable = fds[0].revents != 0;
     if (readable) try w.dispatch();
-    const repeated = w.keys.tick(&w.events, now());
-    const pasted = w.clipboard.pump(fds[clip..prim], now(), &w.events);
-    const primary_pasted = w.primary.pump(fds[prim..app], now(), &w.events);
+    const repeated = w.keys.tick(&w.focusWindow().events, now());
+    // A drop's data goes to the window it was dropped on; pastes to the
+    // focused one.
+    const clip_to = if (w.clipboard.drag.offer != 0) w.drag_on orelse w.focusWindow() else w.focusWindow();
+    const pasted = w.clipboard.pump(fds[clip..prim], now(), &clip_to.events);
+    const primary_pasted = w.primary.pump(fds[prim..app], now(), &w.focusWindow().events);
     var woken = false;
     for (fds[1..clip]) |p| woken = woken or p.revents != 0;
     for (fds[app..]) |p| woken = woken or p.revents != 0;
@@ -1246,7 +1429,7 @@ pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
 /// releases it; `canDraw` is false until the frame callback fires.
 pub fn present(w: *Window, f: Frame, damage: ?[]const Area) Error!void {
     const b = &w.buffers[f.buffer];
-    const c = &w.conn;
+    const c = w.link();
     try w.askFrame();
     // Scale state is double-buffered: it applies with this commit.
     if (w.viewport != 0) {
@@ -1288,14 +1471,14 @@ pub fn needsCommit(w: *const Window) bool {
 pub fn requestFrame(w: *Window) Error!void {
     if (w.frame_callback != 0) return;
     try w.askFrame();
-    try w.conn.request(w.surface, op.surface_commit, .{});
+    try w.link().request(w.surface, op.surface_commit, .{});
 }
 
 /// Asks for a frame callback with the next commit, unless one is pending.
 fn askFrame(w: *Window) Error!void {
     if (w.frame_callback != 0) return;
-    w.frame_callback = try w.conn.newObject(.wl_callback);
-    try w.conn.request(w.surface, op.surface_frame, .{w.frame_callback});
+    w.frame_callback = try w.link().newObject(.wl_callback);
+    try w.link().request(w.surface, op.surface_frame, .{w.frame_callback});
 }
 
 /// (Re)creates the shared memory pool and both buffers at the window size.
@@ -1306,7 +1489,7 @@ fn createPool(w: *Window, width: i32, height: i32) Error!void {
     const size = buffer_size * w.buffers.len;
 
     // The id first: nothing to undo if ids have run out.
-    const pool_id = try w.conn.newObject(.wl_shm_pool);
+    const pool_id = try w.link().newObject(.wl_shm_pool);
     // An anonymous in-memory file both sides can map.
     const fd: linux.fd_t = @intCast(try sys(linux.memfd_create("z-ui-shm", linux.MFD.CLOEXEC)));
     defer _ = linux.close(fd); // the compositor gets its own copy over the socket
@@ -1318,10 +1501,10 @@ fn createPool(w: *Window, width: i32, height: i32) Error!void {
         .width = width,
         .height = height,
     };
-    try w.conn.request(w.shm, op.shm_create_pool, .{ w.pool.id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(size)) });
+    try w.link().request(w.shm, op.shm_create_pool, .{ w.pool.id, Connection.Fd{ .fd = fd }, @as(i32, @intCast(size)) });
     for (&w.buffers, 0..) |*b, i| {
-        b.* = .{ .id = try w.conn.newObject(.wl_buffer), .offset = buffer_size * i };
-        try w.conn.request(w.pool.id, op.shm_pool_create_buffer, .{
+        b.* = .{ .id = try w.link().newObject(.wl_buffer), .offset = buffer_size * i };
+        try w.link().request(w.pool.id, op.shm_pool_create_buffer, .{
             b.id, @as(i32, @intCast(b.offset)), width, height,
             @as(i32, @intCast(stride)), @as(u32, 0), // format 0 = argb8888, always supported
         });
@@ -1333,10 +1516,10 @@ fn destroyPool(w: *Window) void {
     // Destroying buffers the compositor still holds is allowed: it keeps
     // its own mapping of the memory until it is done.
     for (&w.buffers) |*b| {
-        w.conn.request(b.id, op.buffer_destroy, .{}) catch {};
+        w.link().request(b.id, op.buffer_destroy, .{}) catch {};
         b.* = .{};
     }
-    w.conn.request(w.pool.id, op.shm_pool_destroy, .{}) catch {};
+    w.link().request(w.pool.id, op.shm_pool_destroy, .{}) catch {};
     _ = linux.munmap(w.pool.mem.ptr, w.pool.mem.len);
     w.pool = .{};
 }
@@ -1355,7 +1538,7 @@ fn sys(rc: usize) error{ OutOfMemory, SystemResources }!usize {
 /// complete message received.
 pub fn dispatch(w: *Window) Error!void {
     var globals: Globals = .{};
-    try w.dispatchWith(&globals);
+    try w.root().dispatchWith(&globals);
 }
 
 /// Registry names of the globals we need, filled in by global events.
@@ -1377,28 +1560,29 @@ const Globals = struct {
 const Global = struct { name: u32, version: u32 };
 
 fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u32 {
-    const id = if (std.meta.stringToEnum(trace.Interface, interface)) |i| try w.conn.newObject(i) else try w.conn.newId();
-    try w.conn.request(w.registry, op.registry_bind, .{ g.name, interface, @min(g.version, max_version), id });
+    const id = if (std.meta.stringToEnum(trace.Interface, interface)) |i| try w.link().newObject(i) else try w.link().newId();
+    try w.link().request(w.registry, op.registry_bind, .{ g.name, interface, @min(g.version, max_version), id });
     return id;
 }
 
 /// Sends wl_display.sync and handles events until its callback fires:
 /// everything the compositor sent before that is then processed.
 fn roundtrip(w: *Window, globals: *Globals) Error!void {
-    w.sync_callback = try w.conn.newObject(.wl_callback);
-    try w.conn.request(display_id, op.display_sync, .{w.sync_callback});
+    w.sync_callback = try w.link().newObject(.wl_callback);
+    try w.link().request(display_id, op.display_sync, .{w.sync_callback});
     while (w.sync_callback != 0) try w.dispatchWith(globals);
 }
 
 fn dispatchWith(w: *Window, globals: *Globals) Error!void {
-    try w.conn.receive();
-    while (try w.conn.nextMessage()) |m| try w.handle(m, globals);
+    try w.link().receive();
+    while (try w.link().nextMessage()) |m| try w.handle(m, globals);
 }
 
 fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
     var r = wire.Reader.init(m.bytes);
     const obj = m.header.object;
     const opcode = m.header.opcode;
+    const clip_to = w.clipboardTarget(obj, opcode, r);
 
     if (obj == display_id and opcode == op.display_error) {
         const object = try r.uint();
@@ -1426,22 +1610,71 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "xdg_activation_v1")) globals.activation = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
-    } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
+    } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
+        // Unanswered pings make the compositor mark us "not responding".
+        try w.link().request(w.wm_base, op.wm_base_pong, .{try r.uint()});
+    } else if (w.windowOf(obj)) |t| {
+        try t.handleSurface(obj, opcode, &r);
+    } else if (try w.clipboard.handle(w.link(), obj, opcode, &r, &clip_to.events, clip_to.pixelScale(), now())) {
+        // a clipboard object's event: handled
+    } else if (try w.primary.handle(w.link(), obj, opcode, &r, &w.focusWindow().events, 1, now())) {
+        // the primary selection's: handled
+    } else if (try w.text_input.handle(w.link(), w.keys.gpa, obj, opcode, &r, &w.focusWindow().events)) {
+        // the input method's: handled
+    } else if (obj == w.seat and opcode == op.seat_capabilities) {
+        const caps = try r.uint();
+        try w.seatKeyboard(caps & 2 != 0);
+        const has_pointer = caps & 1 != 0;
+        if (has_pointer and w.pointer == 0) {
+            w.pointer = try w.link().newObject(.wl_pointer);
+            try w.link().request(w.seat, op.seat_get_pointer, .{w.pointer});
+            if (w.cursor_shape_manager != 0) {
+                w.cursor_device = try w.link().newObject(.wp_cursor_shape_device_v1);
+                try w.link().request(w.cursor_shape_manager, op.cursor_shape_manager_get_pointer, .{ w.cursor_device, w.pointer });
+            }
+        } else if (!has_pointer and w.pointer != 0) {
+            if (w.cursor_device != 0) try w.link().request(w.cursor_device, op.cursor_shape_device_destroy, .{});
+            w.cursor_device = 0;
+            if (w.seat_bound >= 3) try w.link().request(w.pointer, op.pointer_release, .{});
+            w.pointer = 0;
+            // The compositor needn't send leave first; the app still
+            // needs to hear the pointer is gone.
+            if (w.pointer_inside) (w.pointer_on orelse w).events.push(.pointer_leave);
+            w.pointer_inside = false;
+            w.pointer_on = null;
+            w.scroll = .{ .x = 0, .y = 0 };
+            w.scroll_pending = false;
+        }
+    } else if (obj == w.pointer and obj != 0) {
+        try w.handlePointer(opcode, &r);
+    } else if (obj == w.keyboard and obj != 0) {
+        try w.handleKeyboard(opcode, &r);
+    } else if (obj == w.dropped_keyboard and obj != 0 and opcode == op.keyboard_keymap) {
+        // Sent before the compositor saw the release: its fd must still
+        // be taken, or the next keymap would get it.
+        if (w.link().takeFd()) |fd| _ = linux.close(fd);
+    }
+    // Everything else (wl_display.delete_id, surface enter/leave, ...) is
+    // not needed yet and ignored.
+}
+
+/// Handles an event for this window's surface, role, frame callback or
+/// buffer (`windowOf`): every window's come through the first's
+/// connection.
+fn handleSurface(w: *Window, obj: u32, opcode: u16, r: *wire.Reader) Error!void {
+    if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
         w.scale120 = clampScale(try r.uint());
         w.noteSize();
-        try w.applyCursor(); // a themed cursor at the new size
+        try w.root().applyCursor(); // a themed cursor at the new size
     } else if (obj == w.surface and opcode == op.surface_preferred_buffer_scale) {
         // Integer fallback; fractional scale wins when available. The
         // event is v6; from an older wl_compositor, and with no
         // set_buffer_scale (v3) to answer it, it is ignored.
         if (w.fractional == 0 and w.compositor_bound >= 6) w.scale120 = clampScale(@as(u64, @intCast(@max(1, try r.int()))) * 120);
         w.noteSize();
-        try w.applyCursor();
+        try w.root().applyCursor();
     } else if (obj == w.frame_callback and opcode == op.callback_done) {
         w.frame_callback = 0;
-    } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
-        // Unanswered pings make the compositor mark us "not responding".
-        try w.conn.request(w.wm_base, op.wm_base_pong, .{try r.uint()});
     } else if (obj == w.toplevel and opcode == op.toplevel_configure) {
         // Applied when the matching xdg_surface.configure arrives.
         w.pending_width = try r.int();
@@ -1493,54 +1726,42 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         }
         // 0 means "you choose": the restore size, the default at first.
         w.pickSize();
-        try w.conn.request(w.xdg_surface, op.xdg_surface_ack_configure, .{try r.uint()});
+        try w.link().request(w.xdg_surface, op.xdg_surface_ack_configure, .{try r.uint()});
         w.configure_uncommitted = true;
         w.configured = true;
         w.noteSize();
-    } else if (try w.clipboard.handle(&w.conn, obj, opcode, &r, &w.events, @as(f32, @floatFromInt(w.scale120)) / 120, now())) {
-        // a clipboard object's event: handled
-    } else if (try w.primary.handle(&w.conn, obj, opcode, &r, &w.events, 1, now())) {
-        // the primary selection's: handled
-    } else if (try w.text_input.handle(&w.conn, w.keys.gpa, obj, opcode, &r, &w.events)) {
-        // the input method's: handled
-    } else if (obj == w.seat and opcode == op.seat_capabilities) {
-        const caps = try r.uint();
-        try w.seatKeyboard(caps & 2 != 0);
-        const has_pointer = caps & 1 != 0;
-        if (has_pointer and w.pointer == 0) {
-            w.pointer = try w.conn.newObject(.wl_pointer);
-            try w.conn.request(w.seat, op.seat_get_pointer, .{w.pointer});
-            if (w.cursor_shape_manager != 0) {
-                w.cursor_device = try w.conn.newObject(.wp_cursor_shape_device_v1);
-                try w.conn.request(w.cursor_shape_manager, op.cursor_shape_manager_get_pointer, .{ w.cursor_device, w.pointer });
-            }
-        } else if (!has_pointer and w.pointer != 0) {
-            if (w.cursor_device != 0) try w.conn.request(w.cursor_device, op.cursor_shape_device_destroy, .{});
-            w.cursor_device = 0;
-            if (w.seat_bound >= 3) try w.conn.request(w.pointer, op.pointer_release, .{});
-            w.pointer = 0;
-            // The compositor needn't send leave first; the app still
-            // needs to hear the pointer is gone.
-            if (w.pointer_inside) w.events.push(.pointer_leave);
-            w.pointer_inside = false;
-            w.scroll = .{ .x = 0, .y = 0 };
-            w.scroll_pending = false;
-        }
-    } else if (obj == w.pointer and obj != 0) {
-        try w.handlePointer(opcode, &r);
-    } else if (obj == w.keyboard and obj != 0) {
-        try w.handleKeyboard(opcode, &r);
-    } else if (obj == w.dropped_keyboard and obj != 0 and opcode == op.keyboard_keymap) {
-        // Sent before the compositor saw the release: its fd must still
-        // be taken, or the next keymap would get it.
-        if (w.conn.takeFd()) |fd| _ = linux.close(fd);
     } else if (opcode == op.buffer_release) {
         for (&w.buffers) |*b| {
             if (b.id == obj and obj != 0) b.busy = false;
         }
     }
-    // Everything else (wl_display.delete_id, surface enter/leave, ...) is
-    // not needed yet and ignored.
+}
+
+/// The window with the keyboard focus, or the first: where keys, text,
+/// input methods' and pastes' events go.
+fn focusWindow(w: *Window) *Window {
+    return w.keyboard_on orelse w;
+}
+
+/// Pixels per logical unit.
+fn pixelScale(w: *const Window) f32 {
+    return @as(f32, @floatFromInt(w.scale120)) / 120;
+}
+
+/// Where a clipboard object's event goes: a drag from another app goes
+/// to the window it entered (`wl_data_device.enter` names its surface);
+/// the rest (a drag out ending) to the focused one.
+// ponytail: a drag out's end goes to the window with the keyboard focus,
+// normally the one it started from; keep the origin if they ever differ.
+fn clipboardTarget(w: *Window, obj: u32, opcode: u16, r: wire.Reader) *Window {
+    if (obj == 0 or obj != w.clipboard.device) return w.focusWindow();
+    if (opcode == data_device.device_enter_opcode) {
+        var peek = r;
+        _ = peek.uint() catch return w.focusWindow(); // serial
+        const surface = peek.uint() catch return w.focusWindow();
+        w.drag_on = w.windowOf(surface) orelse w;
+    }
+    return w.drag_on orelse w.focusWindow();
 }
 
 const testing = std.testing;
@@ -1627,6 +1848,13 @@ const Fake = struct {
     pool_fd: linux.fd_t = -1,
     pool_size: usize = 0,
     configure_sent: bool = false,
+    /// Toplevels after the first (`openWindow`): configured on their
+    /// first commit with `others_size`.
+    others: [4]Other = undefined,
+    others_len: usize = 0,
+    others_size: [2]i32 = .{ 0, 0 },
+
+    const Other = struct { surface: u32, xdg_surface: u32, toplevel: u32 = 0, configured: bool = false };
 
     fn init(f: *Fake) !void {
         var sp: [2]linux.fd_t = undefined;
@@ -1712,10 +1940,23 @@ const Fake = struct {
                 try f.server.request(try r.uint(), 0, .{f.fractional_scale}); // preferred_scale
             } else if (obj == f.viewporter and opcode == 1) { // get_viewport(id, surface)
                 f.viewport = try r.uint();
-            } else if (opcode == 2 and obj == f.wm_base) { // get_xdg_surface
-                f.xdg_surface = try r.uint();
+            } else if (opcode == 2 and obj == f.wm_base) { // get_xdg_surface(id, surface)
+                const id = try r.uint();
+                if (f.xdg_surface == 0) {
+                    f.xdg_surface = id;
+                } else {
+                    f.others[f.others_len] = .{ .xdg_surface = id, .surface = try r.uint() };
+                    f.others_len += 1;
+                }
             } else if (opcode == 1 and obj == f.xdg_surface) { // get_toplevel
                 f.toplevel = try r.uint();
+            } else if (opcode == 1 and f.other(obj, .xdg_surface) != null) { // another's get_toplevel
+                f.other(obj, .xdg_surface).?.toplevel = try r.uint();
+            } else if (opcode == 6 and f.other(obj, .surface) != null and !f.other(obj, .surface).?.configured) { // another's first commit
+                const o = f.other(obj, .surface).?;
+                o.configured = true;
+                try f.server.request(o.toplevel, 0, .{ f.others_size[0], f.others_size[1], Connection.Array{ .bytes = &.{} } });
+                try f.server.request(o.xdg_surface, 0, .{@as(u32, 60)});
             } else if (opcode == 0 and obj == f.shm) { // wl_shm.create_pool(id, fd, size)
                 _ = try r.uint();
                 f.pool_size = @intCast(try r.int());
@@ -1763,6 +2004,12 @@ const Fake = struct {
         if (f.decoration_id != 0 and f.decoration_mode != 0) try f.server.request(f.decoration_id, 0, .{f.decoration_mode});
         try f.server.request(f.toplevel, 0, .{ width, height, Connection.Array{ .bytes = std.mem.sliceAsBytes(states) } });
         try f.server.request(f.xdg_surface, 0, .{serial});
+    }
+
+    /// The toplevel after the first whose `field` is `id`.
+    fn other(f: *Fake, id: u32, comptime field: enum { surface, xdg_surface }) ?*Other {
+        for (f.others[0..f.others_len]) |*o| if (@field(o, @tagName(field)) == id) return o;
+        return null;
     }
 
     /// Reader over the i-th recorded request, checking its target.
@@ -4018,6 +4265,128 @@ test "a paster that stops reading is given up on, its slot freed" {
     }
     w.close();
     f.join();
+}
+
+test "#230: a second toplevel on one connection: its own configure and close; input goes to the window it entered" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    var tries: usize = 0;
+    while ((w.pointer == 0 or w.keyboard == 0) and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(w.nextEvent().? == .resize);
+    const o = try w.openWindow("second", 30, 20);
+    try testing.expect(o.surface != w.surface and o.toplevel != w.toplevel);
+    try testing.expectEqual(30, o.width); // the compositor left the size to it
+    try testing.expectEqual(20, o.height);
+    try testing.expect(o.nextEvent().? == .resize);
+    try testing.expectEqual(null, w.nextEvent());
+
+    // The pointer over the second window: its events go there.
+    const p = w.pointer;
+    try f.server.request(p, 0, .{ @as(u32, 1), o.surface, fx(3), fx(4) }); // enter
+    try f.server.request(p, 3, .{ @as(u32, 2), @as(u32, 6), @as(u32, 0x110), @as(u32, 1) }); // left down
+    try f.server.request(p, 5, .{});
+    try expectEvents(o, &.{
+        .{ .pointer_enter = .{ .x = 3, .y = 4 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 3, .y = 4, .time = 6 } },
+    });
+    try testing.expectEqual(null, w.nextEvent());
+    // It moves to the first: the leave goes to the second, the rest there.
+    try f.server.request(p, 1, .{ @as(u32, 3), o.surface }); // leave
+    try f.server.request(p, 0, .{ @as(u32, 4), w.surface, fx(1), fx(1) }); // enter
+    try f.server.request(p, 5, .{});
+    try expectEvents(&w, &.{.{ .pointer_enter = .{ .x = 1, .y = 1 } }});
+    try expectEvents(o, &.{.pointer_leave});
+
+    // The keyboard focus in the second window: keys go there.
+    const k = w.keyboard;
+    try sendKeymap(&f, k, 1, test_keymap, test_keymap.len);
+    try f.server.request(k, 5, .{ @as(i32, 0), @as(i32, 600) }); // repeat_info: no repeat
+    try sendKeyboardEnter(&f, k, o.surface);
+    try f.server.request(k, 3, .{ @as(u32, 5), @as(u32, 100), @as(u32, 30), @as(u32, 1) }); // key a down
+    try expectEvents(o, &.{ .keyboard_enter, .{ .key = .{ .key = .a, .code = 30, .pressed = true } }, .{ .text = .init("a") } });
+    try testing.expectEqual(null, w.nextEvent());
+
+    // Closing the second toplevel: a close for it alone.
+    try f.server.request(o.toplevel, 1, .{});
+    try expectEvents(o, &.{.close});
+    try testing.expectEqual(null, w.nextEvent());
+
+    // Each has its own frame callback.
+    try o.present(try o.frame(), null);
+    try testing.expect(!o.canDraw());
+    try testing.expect(w.canDraw());
+    try f.server.request(o.frame_callback, 0, .{@as(u32, 0)}); // done
+    tries = 0;
+    while (!o.canDraw() and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(o.canDraw());
+
+    const toplevel = o.toplevel;
+    o.close();
+    try testing.expectEqual(0, w.others.items.len);
+    w.close();
+    f.join();
+    // Its own objects went; the first window's toplevel stayed until its close.
+    const gone = f.find(0, toplevel, op.toplevel_destroy).?;
+    try testing.expect(f.find(0, f.toplevel, op.toplevel_destroy).? > gone);
+}
+
+test "#230: the first window's close destroys the others' toplevels; each frees itself after" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    const o = try w.openWindow("second", 30, 20);
+    const toplevel = o.toplevel;
+    try w.setAppId("org.example.App");
+    w.close();
+    f.join();
+    o.close(); // after its first: frees itself, sends nothing
+    try testing.expect(f.find(0, toplevel, op.toplevel_destroy) != null);
+}
+
+test "#230: Ui.run opens a second toplevel, draws it on its own surface, and closes it alone at its close" {
+    const Ui = @import("../../core/Ui.zig");
+    var f: Fake = .{ .server = undefined, .client = undefined, .others_size = .{ 0, 0 } };
+    try f.init();
+    defer f.closePool();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fake: *Fake,
+        ui: *Ui,
+        main_toplevel: u32,
+        surface: u32 = 0,
+        toplevel: u32 = 0,
+        heard: bool = false,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            try fr.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            if (fr.window_id == .main) return;
+            const o = app.ui.platformWindow(Window, fr.window_id).?;
+            try testing.expectEqual(30, fr.width); // its own size
+            if (app.toplevel == 0) try app.fake.server.request(o.toplevel, 1, .{}); // the user closes it
+            app.surface = o.surface;
+            app.toplevel = o.toplevel;
+            for (fr.events) |e| if (e == .close) {
+                app.heard = true;
+                try app.fake.server.request(app.main_toplevel, 1, .{}); // then the main one
+            };
+        }
+    };
+    var app: App = .{ .fake = &f, .ui = &ui, .main_toplevel = w.toplevel };
+    _ = try ui.openWindow(.{ .title = "second", .width = 30, .height = 20 });
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.heard);
+    try testing.expectEqual(0, w.others.items.len);
+    w.close();
+    f.join();
+    const title = f.find(0, app.toplevel, op.toplevel_set_title).?;
+    var r = try f.logged(title, app.toplevel, op.toplevel_set_title);
+    try testing.expectEqualStrings("second", (try r.string()).?);
+    _ = f.find(title, app.surface, op.surface_attach).?; // its frame, on its surface
+    try testing.expect(f.find(title, app.toplevel, op.toplevel_destroy).? < f.find(title, app.main_toplevel, op.toplevel_destroy).?);
 }
 
 test "Ui.run with confirm_close: xdg_toplevel.close is asked; refused, it comes again, then answered" {
