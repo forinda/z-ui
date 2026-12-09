@@ -17,6 +17,17 @@ case $cmd in
 *"$nl"* | *"$cr"*) refuse "one line only" ;;
 *'>'* | *'<'* | *';'* | *'&'* | *'$'* | *'`'* | *'('* | *')'* | *'{'* | *'}'* | *'\'*) refuse "no shell syntax but |" ;;
 esac
+# Glob characters and ~ outside quotes: the shell would expand them to file names after this check (a file named
+# --output=x matching --ou*), so they are refused; quoted, they reach the reader as written.
+printf '%s' "$cmd" | awk '{
+	q = ""
+	for (i = 1; i <= length($0); i++) {
+		c = substr($0, i, 1)
+		if (q != "") { if (c == q) q = ""; continue }
+		if (c == "\"" || c == "'"'"'") { q = c; continue }
+		if (c == "*" || c == "?" || c == "[" || c == "~") exit 1
+	}
+}' || refuse "quote glob characters and ~ (\"*.zig\")"
 # denied NAME OPTION...: NAME (before any =) is OPTION or an abbreviation of it of 4 or more characters.
 denied() {
 	name=${1%%=*}
