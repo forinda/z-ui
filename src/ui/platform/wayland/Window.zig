@@ -735,6 +735,9 @@ pub fn close(w: *Window) void {
             if (first.keyboard_on == w) first.keyboard_on = null;
             if (first.drag_on == w) first.drag_on = null;
             if (first.drag_from == w) first.drag_from = null;
+            // Its drops untaken go with it: a window opened later at
+            // the same address mustn't get them.
+            while (first.clipboard.dropData(&w.events) != null) first.clipboard.takeDrop(&w.events);
             if (first.pointer_leaving == w) first.pointer_leaving = null;
             if (first.keyboard_leaving == w) first.keyboard_leaving = null;
         }
@@ -885,12 +888,12 @@ pub fn acceptDrag(w: *Window, kind: ?[]const u8) Error!void {
 /// The oldest drop on the window by another app the app hasn't taken
 /// (`takeDrop`), once its `drop` event came.
 pub fn dropData(w: *const Window) ?event.Dropped {
-    return w.root().clipboard.dropData();
+    return w.root().clipboard.dropData(&w.events);
 }
 
 /// Forgets the oldest drop: the app has it.
 pub fn takeDrop(w: *Window) void {
-    w.root().clipboard.takeDrop();
+    w.root().clipboard.takeDrop(&w.events);
 }
 
 /// Hands a drag to other apps (`wl_data_device.start_drag`, from the
@@ -4732,6 +4735,32 @@ test "#548: our drag cut short on another window isn't finished, so the source d
     try settle(&w);
     try testing.expectEqual(null, f.find(0, offer, 3)); // no finish
     try testing.expect(f.find(0, offer, 2) != null); // destroyed
+    w.close();
+    o.close();
+    f.join();
+}
+
+test "#548: each window gets its own drop's data, whichever builds first" {
+    var f: Fake = undefined;
+    var w: Window = undefined;
+    const o = try twoDragWindows(&f, &w);
+    f.paste_text = "first";
+    try enterOffer(&f, 0xff00_0017, "text/plain", 70, o.surface);
+    try settle(&w);
+    try o.acceptDrag("text/plain");
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try waitFor(o, .drop);
+    f.paste_text = "second";
+    try enterOffer(&f, 0xff00_0018, "text/plain", 71, w.surface);
+    try settle(&w);
+    try w.acceptDrag("text/plain");
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try waitFor(&w, .drop);
+    try testing.expectEqualStrings("second", w.dropData().?.data);
+    w.takeDrop();
+    try testing.expectEqualStrings("first", o.dropData().?.data);
+    o.takeDrop();
+    try testing.expectEqual(null, o.dropData());
     w.close();
     o.close();
     f.join();

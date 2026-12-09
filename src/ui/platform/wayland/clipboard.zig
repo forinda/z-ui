@@ -33,9 +33,10 @@
 //! targets say whether they would take it (`acceptDrag`: `accept` with
 //! the MIME type, copy as the only action); on `drop` its data is read
 //! through a pipe like a paste, then a `drop` event says it is in
-//! (`dropData`) and the offer is finished, if all of it came (cut
-//! short, it is destroyed unfinished: the source hears it cancelled,
-//! not done, and keeps what a move would delete).
+//! (`dropData`, kept for the window it landed on) and the offer is
+//! finished, if all of it came (cut short, it is destroyed unfinished:
+//! the source hears it cancelled, not done, and keeps what a move
+//! would delete).
 //!
 //! Drags out to other clients (`startDrag`): a `wl_data_source` of their
 //! own offering the payload's formats and actions (`set_actions`: copy,
@@ -530,8 +531,8 @@ pub const Clipboard = struct {
             complete = false;
             break :blk &[0]u8{};
         };
-        if (cb.drops_len == cb.drops.len) cb.takeDrop(); // ponytail: the oldest goes
-        cb.drops[cb.drops_len] = .{ .kind = event.dropKind(cb.drag.accepted orelse ""), .data = data };
+        if (cb.drops_len == cb.drops.len) cb.removeDrop(0); // ponytail: the oldest goes
+        cb.drops[cb.drops_len] = .{ .kind = event.dropKind(cb.drag.accepted orelse ""), .data = data, .to = events };
         cb.drops_len += 1;
         events.push(.{ .drop = cb.drag.at });
         if (cb.drag.offer != 0) {
@@ -837,22 +838,33 @@ pub const Clipboard = struct {
         return types.next();
     }
 
-    /// The oldest drop the app hasn't taken.
-    pub fn dropData(cb: *const Clipboard) ?event.Dropped {
-        if (cb.drops_len == 0) return null;
-        return .{ .kind = cb.drops[0].kind, .data = cb.drops[0].data };
+    /// The oldest drop on the window whose events are `to` (the queue
+    /// `pump` was given for drops) the app hasn't taken.
+    pub fn dropData(cb: *const Clipboard, to: *const Queue) ?event.Dropped {
+        const i = cb.dropFor(to) orelse return null;
+        return .{ .kind = cb.drops[i].kind, .data = cb.drops[i].data };
     }
 
-    /// Forgets the oldest drop: the app has it.
-    pub fn takeDrop(cb: *Clipboard) void {
-        if (cb.drops_len == 0) return;
-        cb.gpa.free(cb.drops[0].data);
-        std.mem.copyForwards(Done, cb.drops[0 .. cb.drops_len - 1], cb.drops[1..cb.drops_len]);
+    /// Forgets the oldest drop on the window whose events are `to`: the
+    /// app has it.
+    pub fn takeDrop(cb: *Clipboard, to: *const Queue) void {
+        cb.removeDrop(cb.dropFor(to) orelse return);
+    }
+
+    fn dropFor(cb: *const Clipboard, to: *const Queue) ?usize {
+        for (cb.drops[0..cb.drops_len], 0..) |d, i| if (d.to == to) return i;
+        return null;
+    }
+
+    fn removeDrop(cb: *Clipboard, i: usize) void {
+        cb.gpa.free(cb.drops[i].data);
+        std.mem.copyForwards(Done, cb.drops[i .. cb.drops_len - 1], cb.drops[i + 1 .. cb.drops_len]);
         cb.drops_len -= 1;
     }
 
-    /// A drop read in full: its kind (`event.dropKind`) and data.
-    const Done = struct { kind: []const u8, data: []u8 };
+    /// A drop read in full: its kind (`event.dropKind`), data and the
+    /// events of the window it landed on.
+    const Done = struct { kind: []const u8, data: []u8, to: *const Queue };
 
     /// Ends the drag in progress, unless dropped: its offer destroyed,
     /// a `drag_leave` event.
