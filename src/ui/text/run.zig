@@ -134,6 +134,14 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
     defer stretch.deinit(gpa);
     var places: std.ArrayList(gpos.Position) = .empty;
     defer places.deinit(gpa);
+    // The last glyphs of a stretch a style change ended (`max_lead`),
+    // their font and level: a stretch that starts inside their cluster
+    // in the same font (a mark in another style) is positioned after
+    // them, so it finds its base.
+    var lead: std.ArrayList(gsub.Item) = .empty;
+    defer lead.deinit(gpa);
+    var lead_font: ?*const Font = null;
+    var lead_level: u8 = 0;
     // A joining script's run: each character's joining form, by byte
     // from the run's start (`joins`).
     var forms: std.ArrayList(gsub.Form) = .empty;
@@ -180,6 +188,9 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         const style = styleAt(spans, @intCast(at));
         const f, const g, const made = pickAt(faces, text, at, d, level, style);
         var hides = ignorable(d.cp);
+        // Asked before the stretch's own cluster checks walk on.
+        if (lead.items.len > 0 and (lead_font != f.font or lead_level != level or !insideCluster(&clusters, at))) lead.clearRetainingCapacity();
+        var style_break = false;
         stretch.clearRetainingCapacity();
         try stretch.append(gpa, .{ .glyph = g, .byte = @intCast(at), .form = formAt(joins, forms.items, at - script_run.start) });
         at += d.len;
@@ -204,7 +215,10 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
             const f2, const g2, const made2 = pickAt(faces, text, at, e, level, style2);
             if (f2.id != f.id or made2 != made) {
                 // A style change ends the stretch, inside a cluster too.
-                if (!std.meta.eql(style2, style)) break;
+                if (!std.meta.eql(style2, style)) {
+                    style_break = true;
+                    break;
+                }
                 // Inside a grapheme cluster (a skin tone, a keycap, the
                 // emoji after a ZWJ, a mark) it stays in the cluster's
                 // face if that face has it, so the font's ligatures see
@@ -221,12 +235,26 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         }
         const tags = script.otTags(script_run.script);
         try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags, .joining = joins });
-        try places.resize(gpa, stretch.items.len);
-        gpos.apply(f.font, stretch.items, places.items, .{ .script = tags, .rtl = level & 1 == 1 });
+        // GPOS over the lead and the stretch; the lead's own positions
+        // were taken with its stretch and are dropped.
+        const skip = lead.items.len;
+        if (skip > 0) try lead.appendSlice(gpa, stretch.items);
+        const positioned = if (skip > 0) lead.items else stretch.items;
+        try places.resize(gpa, positioned.len);
+        gpos.apply(f.font, positioned, places.items, .{ .script = tags, .rtl = level & 1 == 1 });
+        if (style_break) {
+            const tail = positioned[positioned.len - @min(positioned.len, max_lead) ..];
+            if (skip > 0) {
+                std.mem.copyForwards(gsub.Item, lead.items, tail);
+                lead.shrinkRetainingCapacity(tail.len);
+            } else try lead.appendSlice(gpa, tail);
+            lead_font = f.font;
+            lead_level = level;
+        } else lead.clearRetainingCapacity();
         const kerning: ?kern.Kerning = if (f.font.fixed_pitch) null else .init(f.font, tags);
         const units = size / @as(f32, @floatFromInt(f.font.units_per_em));
         const space = if (hides) f.font.glyphIndex(' ') else 0;
-        for (stretch.items, places.items) |item, place_in| {
+        for (stretch.items, places.items[skip..]) |item, place_in| {
             var place = place_in;
             var glyph = item.glyph;
             const hidden = hides and ignorable(utf8.decode(text[item.byte..]).cp);
@@ -300,6 +328,11 @@ fn insideCluster(it: *grapheme.Iterator, at: usize) bool {
     }
     return it.i != at;
 }
+
+/// Glyphs kept from one stretch as the next's positioning context: a
+/// base and its marks (UAX #15's stream-safe text has at most 30 marks
+/// in a row).
+const max_lead = 32;
 
 /// Test-only: clusters stepped over by `insideCluster`.
 var test_cluster_steps: u64 = 0;
@@ -1456,7 +1489,12 @@ test "Arabic shaping survives running out of memory anywhere" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const f = try arabicFont(arena.allocator());
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
+    // Never resized in place: whether `testing.allocator` can shrink a
+    // block where it is depends on what it handed out before, and a
+    // shrink that can't falls back to an allocation, changing the count
+    // `checkAllAllocationFailures` relies on from run to run.
+    var no_resize: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    try testing.checkAllAllocationFailures(no_resize.allocator(), struct {
         fn go(gpa: std.mem.Allocator, font: *const Font) !void {
             const run = try shape(gpa, &.{.{ .font = font, .id = 0 }}, "A \u{644}\u{627}\u{628}\u{628} B", 10, null);
             gpa.free(run.glyphs);
@@ -1742,6 +1780,21 @@ test "a style change inside a cluster is kept: a mark made bold on its own" {
     try testing.expectEqual(2, run.glyphs.len);
     try testing.expect(!run.glyphs[0].synthetic.bold);
     try testing.expect(run.glyphs[1].synthetic.bold);
+}
+
+test "a mark made bold on its own still sits on its base" {
+    const sans = try Font.parse(@import("../font/bundled.zig").sans);
+    const faces = [_]Face{.{ .font = &sans, .id = 0 }};
+    const plain = try shape(testing.allocator, &faces, "x\u{301}", 20, null);
+    defer testing.allocator.free(plain.glyphs);
+    const run = try shapeStyled(testing.allocator, &faces, "x\u{301}", 20, null, &.{.{ .start = 1, .end = 3, .color = Color.hex(0), .style = .{ .bold = true } }});
+    defer testing.allocator.free(run.glyphs);
+    try testing.expectEqual(2, run.glyphs.len);
+    try testing.expect(run.glyphs[1].synthetic.bold);
+    try testing.expect(plain.glyphs[1].dx < 0);
+    try testing.expectEqual(plain.glyphs[1].x, run.glyphs[1].x);
+    try testing.expectEqual(plain.glyphs[1].dx, run.glyphs[1].dx);
+    try testing.expectEqual(plain.glyphs[1].dy, run.glyphs[1].dy);
 }
 
 test "Noto Color Emoji, where installed: sequences are one glyph each, drawn in color" {
