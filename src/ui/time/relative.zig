@@ -182,6 +182,10 @@ pub fn phrase(w: *std.Io.Writer, value: i32, unit: Unit, width: Width, names: *c
 /// are rounded ("1 minute" from 60 to 89 seconds); a day is counted by
 /// the calendar once 23 and a half hours have passed.
 pub fn ago(w: *std.Io.Writer, at: Instant, now: Instant, zone: *const Zone, opts: Options) Error!Relative {
+    return ahead(now, try agoText(w, at, now, zone, opts));
+}
+
+fn agoText(w: *std.Io.Writer, at: Instant, now: Instant, zone: *const Zone, opts: Options) Error!Relative {
     const a = clamped(at);
     const s = clamped(now) - a;
     const abs: i96 = @intCast(@abs(s));
@@ -212,7 +216,10 @@ pub fn ago(w: *std.Io.Writer, at: Instant, now: Instant, zone: *const Zone, opts
         // Hours once 23.5 of them away, or today.
         return .{ .next = earlier(instant(a - day_from + 1), v.midnight()) };
     }
-    return dateLabel(w, v, opts);
+    var r = try dateLabel(w, v, opts);
+    // Two dates on but 23.5 hours away (a 23-hour day between): hours.
+    if (!past) r.next = earlier(r.next, instant(a - day_from + 1));
+    return r;
 }
 
 /// `at` seen at `now` in `zone`, for a list of files: the time today
@@ -220,6 +227,10 @@ pub fn ago(w: *std.Io.Writer, at: Instant, now: Instant, zone: *const Zone, opts
 /// within 6 days ("Tuesday"), "3 Dec" this year, "3 Dec 2024" in
 /// another. Changes at most once a day.
 pub fn calendar(w: *std.Io.Writer, at: Instant, now: Instant, zone: *const Zone, opts: Options) Error!Relative {
+    return ahead(now, try calendarText(w, at, now, zone, opts));
+}
+
+fn calendarText(w: *std.Io.Writer, at: Instant, now: Instant, zone: *const Zone, opts: Options) Error!Relative {
     const v = view(at, now, zone);
     const words = &opts.names.relative;
     switch (v.days) {
@@ -273,7 +284,12 @@ fn view(at: Instant, now: Instant, zone: *const Zone) View {
     const then: ZonedDateTime = .{ .instant = .{ .ns = clamped(now) }, .zone = zone };
     const local = here.local();
     const today = then.local().date;
-    return .{ .zone = zone, .at = local, .today = today, .days = @as(i64, today.epochDays()) - local.date.epochDays() };
+    var days = @as(i64, today.epochDays()) - local.date.epochDays();
+    // A zone whose date went back (Sitka's 1867 change, a hostile one)
+    // can put a past instant on a later date: the same day, never
+    // "tomorrow" for what has passed.
+    if ((here.instant.ns <= then.instant.ns) != (days >= 0)) days = 0;
+    return .{ .zone = zone, .at = local, .today = today, .days = days };
 }
 
 /// "3 Dec" in today's year, "3 Dec 2024" in another; it changes when
@@ -313,6 +329,7 @@ fn glue(w: *std.Io.Writer, pattern: []const u8, word: []const u8, t: PlainTime, 
             i += 2;
         } else try w.writeByte(c);
     }
+    if (quoted) return error.InvalidPattern;
 }
 
 fn bucket(abs: i96) Bucket {
@@ -333,10 +350,22 @@ const Bucket = struct { unit: Unit, n: i96, lo: i96, hi: i96 };
 /// The first instant of `date` in `zone` (Temporal's start of day:
 /// midnight, or the end of a gap it falls in); null past the range.
 fn dayStart(zone: *const Zone, date: PlainDate) ?Instant {
-    // Noon is never skipped: its day's start from there.
-    const noon = zone.instantOf(.{ .date = date, .time = .{ .hour = 12 } }, .compatible) catch return null;
-    const day: ZonedDateTime = .{ .instant = noon, .zone = zone };
+    // Midnight, or past a gap it is in (the transition found from
+    // there), or the next day's when the whole day is skipped (Apia,
+    // 30 December 2011); the earlier of two in an overlap.
+    const midnight = zone.instantOf(.{ .date = date, .time = .{} }, .compatible) catch return null;
+    const day: ZonedDateTime = .{ .instant = midnight, .zone = zone };
     return (day.startOfDay() catch return null).instant;
+}
+
+/// `r` with a `next` after `now`. A zone whose dates repeat (a whole
+/// day put back) has its next midnight behind it.
+// ponytail: there, a minute on, which may change nothing; only hostile
+// or 19th-century zones get it.
+fn ahead(now: Instant, r: Relative) Relative {
+    const n = clamped(now);
+    const next = r.next orelse return r;
+    return if (next.ns > n) r else .{ .next = instant(n + min_ns) };
 }
 
 fn clamped(i: Instant) i96 {
@@ -547,4 +576,48 @@ test "#586: next is exact: the text holds until the nanosecond before it and cha
             }
         }
     }
+}
+
+test "review of #586: before a 23-hour day, a date two days ahead turns to hours when 23.5 hours away, not at midnight" {
+    var paris = try testZone("Europe/Paris");
+    defer paris.deinit(testing.allocator);
+    // 23:30 CET on 28 March; 00:10 CEST on 30 March, 23 h 40 min on.
+    const now = utc(2026, 3, 28, 22, 30);
+    const at = utc(2026, 3, 29, 22, 10);
+    try expectRel(ago, "30 Mar", .{ .ns = at.ns - 23 * h_ns - 30 * min_ns + 1 }, at, now, &paris, .{});
+}
+
+test "review of #586: a past time where the zone's date went back reads in hours, never \"tomorrow\"" {
+    // Clocks put back a whole day at 06:00 on 25 October (hostile, as
+    // Sitka's 1867 change): the local date runs backwards.
+    const z = try Zone.parsePosix("AAA+12BBB-12,M3.5.0/0,M10.5.0/6");
+    var buf: [128]u8 = undefined;
+    var k: i96 = 0;
+    while (k < 48 * 4) : (k += 1) {
+        const at: Instant = .{ .ns = utc(2026, 10, 23, 12, 0).ns + k * 15 * min_ns };
+        for ([_]i96{ 1, 6, 12, 20, 24, 26, 30 }) |hours| {
+            inline for (.{ ago, calendar }) |f| {
+                var w: std.Io.Writer = .fixed(&buf);
+                const now: Instant = .{ .ns = at.ns + hours * h_ns };
+                const r = try f(&w, at, now, &z, .{});
+                try testing.expect(std.mem.indexOf(u8, w.buffered(), "omorrow") == null);
+                try testing.expect(std.mem.indexOf(u8, w.buffered(), "in ") == null);
+                if (r.next) |n| try testing.expect(n.ns > now.ns);
+            }
+        }
+    }
+}
+
+test "review of #586: the last day there is starts at Instant.max: today's time turns to yesterday there" {
+    const z = Zone.utc;
+    const at = utc(275760, 9, 12, 10, 0);
+    try expectRel(calendar, "10:00", Instant.max, at, .{ .ns = Instant.max.ns - 1 }, &z, .{});
+}
+
+test "review of #586: an unterminated quote in the app's own date-time glue is InvalidPattern" {
+    var names = fmt.english;
+    names.date_time_patterns[1] = "{1} 'at {0}";
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try testing.expectError(error.InvalidPattern, calendar(&w, utc(2026, 12, 8, 9, 0), utc(2026, 12, 9, 9, 0), &Zone.utc, .{ .names = &names }));
 }
