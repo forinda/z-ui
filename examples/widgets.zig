@@ -107,6 +107,8 @@ pub const App = struct {
         const w = zui.widgets;
         const L = zui.layout;
         f.title = "widgets";
+        // When the window first drew, for the Settings tab's "Opened".
+        if (app.opened == null) app.opened = f.now();
         // The theme is the frame's, for every widget built in it. The
         // switch below changes it after it was used: zui builds a frame
         // that took input again before showing it, so it shows at once.
@@ -337,15 +339,20 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // ago" and on, its text changing only when it must; focused (Tab)
     // or hovered it shows the date and time in full.
     const opened = app.opened orelse f.now();
-    app.opened = opened;
     var ol: L.Layout = .init(f.arena);
     const orow = try ol.node(.none, .{ .gap = @round(f.theme.spacing.sm * f.scale) });
     const oname = try ol.node(orow, .{ .content = try w.labelContent(f, "Opened", .{}) });
     const owhen = try ol.node(orow, .{ .content = try w.timeLabelContent(f, opened, .{}) });
     const top = @max(dl.rect(due).y + dl.rect(due).h, dl.rect(at).y + dl.rect(at).h) + gap;
     ol.solve(.{ .x = body.x, .y = top, .w = body.w, .h = @max(0, body.y + body.h - top) });
-    try w.label(f, ol.rect(oname), "Opened", .{});
-    try w.timeLabel(f, @src(), ol.rect(owhen), opened, .{ .focusable = true });
+    // "Opened" labels the time (a screen reader reads it with it), so
+    // its node has an id for the time's `labelled_by`.
+    const name_id = f.id(@src(), 0);
+    try f.describe(.{ .id = name_id, .role = .label, .label = "Opened", .bounds = ol.rect(oname) });
+    try w.labelDraw(f, ol.rect(oname), "Opened", .{});
+    const when_src = @src();
+    try w.timeLabel(f, when_src, ol.rect(owhen), opened, .{ .focusable = true });
+    f.relate(f.id(when_src, 0), .labelled_by, name_id);
     return if (app.advanced) "Advanced shown" else "Advanced hidden";
 }
 
@@ -1619,4 +1626,31 @@ test "widgets: the Preview's document tabs close by their x and a middle click, 
     try testing.expectEqual(4, app.doc_count);
     try testing.expectEqualStrings("build.zig", app.docs[app.doc]); // still chosen, now first
     try testing.expectEqual(0, app.doc);
+}
+
+test "widgets: \"Opened\" is when the window first drew, even with Settings shown later, and labels its time" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{};
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    w.wall_ns = 1_000 * std.time.ns_per_s;
+    try ui.run(testing.io, &w, &app, App.build);
+    const first = app.opened orelse return error.TestUnexpectedResult;
+    // Settings shown ten minutes on: the time is still the first frame's.
+    app.tab = 5;
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    w2.wall_ns = first.ns + 600 * std.time.ns_per_s;
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(first.ns, app.opened.?.ns);
+    const opened = find(&ui, .label, "Opened").?;
+    const when = find(&ui, .label, "10 minutes ago").?;
+    try testing.expect(opened.id != .none);
+    try testing.expectEqual(opened.id, when.labelled_by);
 }
