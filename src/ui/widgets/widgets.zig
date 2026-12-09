@@ -69,6 +69,9 @@ pub const fixedContent = @import("common.zig").fixedContent;
 
 pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
+/// `label` without its node: for a caller that describes the text itself
+/// (with an id, so other nodes can name it in their relations).
+pub const labelDraw = label_mod.draw;
 pub const LabelOptions = label_mod.Options;
 pub const Align = label_mod.Align;
 
