@@ -1948,13 +1948,13 @@ fn pixelScale(w: *const Window) f32 {
 }
 
 /// Where a clipboard object's event goes: a drag from another app goes
-/// to the window it entered (`wl_data_device.enter` names its surface);
-/// our drag out's end to the window it started from; the rest to the
-/// focused one.
+/// to the window it entered (`wl_data_device.enter` names its surface),
+/// kept while its drop is read (a later enter waits); our drag out's
+/// end to the window it started from; the rest to the focused one.
 fn clipboardTarget(w: *Window, obj: u32, opcode: u16, r: wire.Reader) *Window {
     if (obj != 0 and obj == w.clipboard.out.source) return w.drag_from orelse w.focusWindow();
     if (obj == 0 or obj != w.clipboard.device) return w.focusWindow();
-    if (opcode == data_device.device_enter_opcode) {
+    if (opcode == data_device.device_enter_opcode and !w.clipboard.drag.dropped) {
         var peek = r;
         _ = peek.uint() catch return w.focusWindow(); // serial
         const surface = peek.uint() catch return w.focusWindow();
@@ -4683,6 +4683,29 @@ test "#548: a drag out ends in the window it started from, wherever the keyboard
     try settle(&w);
     try testing.expectEqual(.cancelled, nextOf(o, .drag_end).?);
     try testing.expectEqual(null, nextOf(&w, .drag_end));
+    w.close();
+    o.close();
+    f.join();
+}
+
+test "#548: a drop still read goes to the window it landed on, not one a later drag enters" {
+    var f: Fake = undefined;
+    var w: Window = undefined;
+    const o = try twoDragWindows(&f, &w);
+    f.hold_receive = true;
+    try enterOffer(&f, 0xff00_0014, "text/plain", 70, o.surface);
+    try settle(&w);
+    try o.acceptDrag("text/plain");
+    try f.server.request(f.data_device_id, 4, .{}); // drop: read starts
+    try settle(&w);
+    try enterOffer(&f, 0xff00_0015, "text/plain", 71, w.surface); // waits
+    try settle(&w);
+    try testing.expect(f.held_fd >= 0);
+    _ = data_device.Clipboard.writeNoSignal(f.held_fd, "first");
+    _ = linux.close(f.held_fd);
+    try waitFor(o, .drop);
+    try testing.expectEqualStrings("first", o.dropData().?.data);
+    try testing.expectEqual(null, nextOf(&w, .drop));
     w.close();
     o.close();
     f.join();
