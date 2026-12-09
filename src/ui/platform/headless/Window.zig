@@ -26,6 +26,7 @@ const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
 const WindowFrame = @import("../frame.zig");
 const app_id = @import("../app_id.zig");
+const formats = @import("../formats.zig");
 const Bitmap = @import("../../render/Bitmap.zig");
 
 const Window = @This();
@@ -82,8 +83,9 @@ app_id_len: ?usize = null,
 /// said so.
 text_area: ?Event.Area = null,
 text_areas_set: u32 = 0,
-/// The clipboard's text, set by `setClipboard`; null when empty.
-clip: ?[]u8 = null,
+/// The clipboard's formats, set by `setClipboard` or
+/// `setClipboardData`; null when empty.
+clip: ?formats.Items = null,
 /// The primary selection's text, set by `setPrimary`; null when empty.
 prim: ?[]u8 = null,
 /// Whether pastes wait (`holdPaste`), as another app's text being read
@@ -165,7 +167,7 @@ pub fn open(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!W
 /// Frees the window's memory.
 pub fn close(w: *Window) void {
     w.gpa.free(w.pixels);
-    if (w.clip) |c| w.gpa.free(c);
+    if (w.clip) |c| c.deinit(w.gpa);
     if (w.prim) |c| w.gpa.free(c);
     for (w.drops[0..w.drops_len]) |d| w.gpa.free(d.data);
     w.* = undefined;
@@ -397,17 +399,35 @@ pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
 
 /// Puts `text` on the clipboard (kept in memory).
 pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
-    const owned = try w.gpa.dupe(u8, text);
-    if (w.clip) |c| w.gpa.free(c);
+    return w.setClipboardData(&.{.{ .mime = formats.text, .data = text }}) catch |err| switch (err) {
+        error.InvalidFormat => unreachable, // formats.text is valid
+        else => |e| e,
+    };
+}
+
+/// The clipboard's text, in a new allocation; null when empty or it has
+/// none. While pastes are held, null.
+pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return if (try w.readClipboardData(gpa, &.{formats.text})) |d| d.data else null;
+}
+
+/// Puts the same thing on the clipboard in several formats (kept in
+/// memory), as the Wayland window's `setClipboardData`; invalid items
+/// leave it as it was.
+pub fn setClipboardData(w: *Window, items: []const formats.Item) (Error || formats.Error)!bool {
+    const owned = try formats.Items.init(w.gpa, items);
+    if (w.clip) |c| c.deinit(w.gpa);
     w.clip = owned;
     return true; // the only clipboard there is
 }
 
-/// The clipboard's text, in a new allocation; null when empty.
-/// While pastes are held, null.
-pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+/// The clipboard's data in the first of `wanted` (best first) it has, in
+/// a new allocation; null when it has none of them. While pastes are
+/// held, null.
+pub fn readClipboardData(w: *Window, gpa: std.mem.Allocator, wanted: []const []const u8) Error!?formats.Data {
     if (w.paste_held) return null;
-    return if (w.clip) |c| try gpa.dupe(u8, c) else null;
+    const got = (w.clip orelse return null).pick(wanted) orelse return null;
+    return .{ .mime = got.mime, .data = try gpa.dupe(u8, got.data) };
 }
 
 /// Makes `text` the primary selection (kept in memory).
@@ -481,7 +501,13 @@ pub fn takeDrop(w: *Window) void {
 
 /// The clipboard's text, as a test sees it.
 pub fn clipboard(w: *const Window) ?[]const u8 {
-    return w.clip;
+    return w.clipboardAs(formats.text);
+}
+
+/// The clipboard's data in `mime` (plain text by any of its names), as
+/// a test sees it; null when it has none.
+pub fn clipboardAs(w: *const Window, mime: []const u8) ?[]const u8 {
+    return (w.clip orelse return null).find(mime);
 }
 
 /// The primary selection's text, as a test sees it.
@@ -792,4 +818,30 @@ test "requests are recorded; maximize and close act at once" {
     try w.request(.close);
     try testing.expectEqualSlices(WindowFrame.Request, &.{ .move, .maximize, .unmaximize, .close }, w.requests());
     try testing.expectEqual(.close, std.meta.activeTag(w.nextEvent().?));
+}
+
+test "the clipboard keeps every format of a copy and gives the best a paste asks for" {
+    var w: Window = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    try testing.expect(try w.setClipboardData(&.{
+        .{ .mime = formats.html, .data = "<i>x</i>" },
+        .{ .mime = "text/plain", .data = "x" },
+    }));
+    try testing.expectEqualStrings("<i>x</i>", w.clipboardAs("text/html").?);
+    try testing.expectEqualStrings("x", w.clipboard().?);
+    const got = (try w.readClipboardData(testing.allocator, &.{ formats.png, formats.html })).?;
+    defer testing.allocator.free(got.data);
+    try testing.expectEqualStrings(formats.html, got.mime);
+    try testing.expectEqualStrings("<i>x</i>", got.data);
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, &.{formats.png}));
+    // Held, as another app's data being read: nothing until released.
+    w.holdPaste();
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, &.{formats.html}));
+    w.releasePaste();
+    const text = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("x", text);
+    // A bad copy leaves the clipboard as it was.
+    try testing.expectError(error.InvalidFormat, w.setClipboardData(&.{}));
+    try testing.expectEqualStrings("x", w.clipboard().?);
 }

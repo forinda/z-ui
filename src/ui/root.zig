@@ -220,6 +220,9 @@ pub const portal = struct {
 /// directories per app id (XDG on Linux), made on demand (`paths.dirs`,
 /// `paths.create`).
 pub const paths = @import("platform/paths.zig");
+/// Clipboard formats: MIME type names (`text`, `html`, `png`, `jpeg`),
+/// `Item` for `Frame.copyData`, `Data` from `Frame.pasteData`, `valid`.
+pub const clipboard = @import("platform/formats.zig");
 
 /// A small typed settings store in a text file the user can edit:
 /// read with budgets, saved atomically (`Settings.load`, `save`).
@@ -269,6 +272,7 @@ test {
     _ = @import("platform/frame.zig");
     _ = @import("core/WindowState.zig");
     _ = @import("platform/app_id.zig");
+    _ = @import("platform/formats.zig");
     _ = @import("core/wake.zig");
     _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");

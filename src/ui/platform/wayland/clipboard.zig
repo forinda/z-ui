@@ -2,13 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Copy and paste of text through the Wayland data device
+//! Copy and paste through the Wayland data device
 //! (https://wayland.freedesktop.org/docs/html/apa.html, wl_data_device_manager,
 //! wl_data_device, wl_data_source, wl_data_offer).
 //!
-//! Copying makes a `wl_data_source` that offers text in three MIME types
-//! and sets it as the seat's selection. When someone pastes, the
-//! compositor sends `send(mime, fd)`: we write the text into the fd (a
+//! Copying makes a `wl_data_source` that offers each of the copy's
+//! formats (`formats.Items`: plain text under its three names, HTML, a
+//! PNG...) and sets it as the seat's selection. When someone pastes, the
+//! compositor sends `send(mime, fd)`: we write that format into the fd (a
 //! pipe to the paster), never blocking: what the pipe won't take yet is
 //! written when it can (`pump`, from the window's wait), so a paster that
 //! is slow to read stalls nothing. Another client copying cancels our
@@ -17,13 +18,14 @@
 //! saw the destroy still carry fds, which must be taken and closed.
 //!
 //! Pasting: the compositor announces every offer (`data_offer`, then one
-//! `offer(mime)` per type), then says which is the selection
-//! (`selection`). To read it we pass the write end of a pipe in
-//! `receive(mime, fd)` and read the other end as the source writes it,
-//! in the background; when it closes its end, a `paste` event says the
-//! text is there, and pasting again takes it. The text is kept until the
-//! selection changes. When the selection is our own source, the text
-//! comes straight from memory.
+//! `offer(mime)` per type, kept with it), then says which is the
+//! selection (`selection`). A paste names the types it takes, best
+//! first; the first the offer has is read: we pass the write end of a
+//! pipe in `receive(mime, fd)` and read the other end as the source
+//! writes it, in the background; when it closes its end, a `paste` event
+//! says the data is there, and pasting again takes it. It is kept until
+//! the selection changes or another type is asked for. When the
+//! selection is our own source, the data comes straight from memory.
 //!
 //! Drops from other clients come through the same device: `enter` names
 //! the drag's offer (text, a `text/uri-list`, or both), `motion` moves
@@ -42,13 +44,18 @@
 //! drags.
 //!
 //! Everything from the compositor is untrusted: unknown ids, missing fds
-//! and odd MIME types are ignored, and pasted or dropped data is cut at
+//! and odd MIME types are ignored (`formats.valid`; an offer keeps
+//! `max_offer_types` bytes of them), and pasted or dropped data is cut at
 //! `max_paste`.
 // ponytail: drags from this app to others aren't offered (no
 // `start_drag`), and only copy is asked for (no move). Each paste in
 // progress holds its own copy of the
-// text (at most `max_writes` at once; more are refused, and a paster that
-// takes nothing for `write_timeout_ms` is given up on).
+// data (at most `max_writes` at once; more are refused, and a paster that
+// takes nothing for `write_timeout_ms` is given up on); share the copy
+// (counted) if big images make that show. One paste is read at a time:
+// asking for another type waits for the read in progress, then replaces
+// it once read; two askers take turns (a read each); a cache per type
+// if that shows.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -56,6 +63,7 @@ const Connection = @import("Connection.zig");
 const trace = @import("trace.zig");
 const wire = @import("wire.zig");
 const event = @import("../event.zig");
+const formats = @import("../formats.zig");
 const Queue = event.Queue;
 const Event = @import("../event.zig").Event;
 
@@ -133,8 +141,7 @@ const op = struct {
     const primary_device_destroy = 1;
 };
 
-/// MIME types for text, most wanted first.
-const text_types = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "text/plain" };
+const text_types = formats.text_types;
 
 /// Longest text a paste reads.
 pub const max_paste = 64 << 20;
@@ -148,9 +155,48 @@ pub const poll_len = 2 + max_writes;
 
 pub const Error = Connection.Error || wire.Reader.Error || error{ OutOfMemory, SystemResources };
 
-/// An offer announced by the compositor, the best text type it has, and
-/// whether it has a list of URIs (files).
-const Offer = struct { id: u32, text: ?u8 = null, uris: bool = false };
+/// How many bytes of MIME types an offer keeps (a browser offers a
+/// dozen); types past them are dropped, but text and URI lists are
+/// always known.
+pub const max_offer_types = 1024;
+
+/// An offer announced by the compositor: the best text type it has,
+/// whether it has a list of URIs (files), and its types.
+const Offer = struct {
+    id: u32,
+    text: ?u8 = null,
+    uris: bool = false,
+    /// Its types, each ended by a newline (`formats.valid` has none).
+    types: [max_offer_types]u8 = undefined,
+    types_len: u16 = 0,
+
+    /// Keeps `mime` as one of its types, if it is one we take and
+    /// there's room.
+    fn add(o: *Offer, mime: []const u8) void {
+        for (text_types, 0..) |t, i| if (std.ascii.eqlIgnoreCase(mime, t)) {
+            if (o.text == null or i < o.text.?) o.text = @intCast(i);
+        };
+        if (std.ascii.eqlIgnoreCase(mime, uri_list)) o.uris = true;
+        if (!formats.valid(mime) or o.types_len + mime.len + 1 > o.types.len) return;
+        @memcpy(o.types[o.types_len..][0..mime.len], mime);
+        o.types[o.types_len + mime.len] = '\n';
+        o.types_len += @intCast(mime.len + 1);
+    }
+
+    /// The type to ask it for, for the first of `wanted` it has (as the
+    /// offer names it), and which of `wanted` that was.
+    fn pick(o: *const Offer, wanted: []const []const u8) ?struct { mime: []const u8, wanted: usize } {
+        for (wanted, 0..) |w, i| {
+            if (formats.isText(w)) {
+                if (o.text) |t| return .{ .mime = text_types[t], .wanted = i };
+                continue;
+            }
+            var it = std.mem.splitScalar(u8, o.types[0..o.types_len], '\n');
+            while (it.next()) |m| if (m.len > 0 and std.ascii.eqlIgnoreCase(m, w)) return .{ .mime = m, .wanted = i };
+        }
+        return null;
+    }
+};
 
 /// The MIME type of a list of URIs (RFC 2483).
 const uri_list = "text/uri-list";
@@ -185,6 +231,9 @@ const Read = struct {
     fd: linux.fd_t = -1,
     /// The offer read; 0 for none.
     offer: u32 = 0,
+    /// The type read, as the offer names it.
+    mime: [formats.max_mime_len]u8 = undefined,
+    mime_len: usize = 0,
     bytes: std.ArrayList(u8) = .empty,
     /// When the source is given up on, unless it writes more (ms).
     deadline: i64 = 0,
@@ -203,9 +252,9 @@ pub const Clipboard = struct {
     manager: u32 = 0,
     device: u32 = 0,
     device_version: u32 = 0,
-    /// Our selection, while it is one: the source and its text.
+    /// Our selection, while it is one: the source and its formats.
     source: u32 = 0,
-    text: ?[]u8 = null,
+    items: ?formats.Items = null,
     /// Offers alive (announced, not destroyed).
     offers: [max_offers]Offer = undefined,
     offers_len: usize = 0,
@@ -274,16 +323,17 @@ pub const Clipboard = struct {
         cb.* = undefined;
     }
 
-    /// Makes `text` the selection, as of the input event with `serial`;
-    /// true when it was offered to other clients. Without a data device,
-    /// or before any input (serial 0, which compositors reject), it is
-    /// kept for pastes within this window: false.
+    /// Makes `items` (one thing in several formats) the selection, as of
+    /// the input event with `serial`; true when it was offered to other
+    /// clients. Without a data device, or before any input (serial 0,
+    /// which compositors reject), it is kept for pastes within this
+    /// window: false. Invalid items leave the selection as it was.
     // ponytail: a selection the compositor rejects for a stale serial
-    // sends nothing back; we then keep pasting our own text.
-    pub fn copy(cb: *Clipboard, c: *Connection, text: []const u8, serial: u32) Error!bool {
-        const owned = try cb.gpa.dupe(u8, text);
+    // sends nothing back; we then keep pasting our own copy.
+    pub fn copy(cb: *Clipboard, c: *Connection, items: []const formats.Item, serial: u32) (Error || formats.Error)!bool {
+        const owned = try formats.Items.init(cb.gpa, items);
         cb.dropSource(c);
-        cb.text = owned;
+        cb.items = owned;
         if (cb.manager == 0) return false;
         if (serial == 0) {
             log.info("{t}: copied before any input; other apps don't see it", .{cb.kind});
@@ -291,30 +341,50 @@ pub const Clipboard = struct {
         }
         cb.source = try c.newObject(cb.protocol().source);
         try c.request(cb.manager, op.manager_create_source, .{cb.source});
-        for (text_types) |t| try c.request(cb.source, op.source_offer, .{t});
+        try offerAll(c, cb.source, &cb.items.?);
         try c.request(cb.device, cb.protocol().device_set_selection, .{ cb.source, serial });
         return true;
     }
 
-    /// The selection's text, in a new allocation; null when there is none
-    /// or it has no text, and while another client's text is being read
-    /// (started by the first call; a `paste` event says when it is in).
-    /// `now` is the time in ms.
-    pub fn paste(cb: *Clipboard, c: *Connection, gpa: std.mem.Allocator, now: i64) Error!?[]u8 {
-        if (cb.text) |t| return try gpa.dupe(u8, t);
+    /// Offers every type of `items` on `source` (a selection's or, later,
+    /// a drag's: both are wl_data_sources).
+    pub fn offerAll(c: *Connection, source: u32, items: *const formats.Items) Error!void {
+        var types = items.types();
+        while (types.next()) |t| try c.request(source, op.source_offer, .{t});
+    }
+
+    /// The selection's data in the first of `wanted` (best first) it has,
+    /// in a new allocation; null when there is none or it has none of
+    /// them, and while another client's data is being read (started by
+    /// the first call; a `paste` event says when it is in). `now` is the
+    /// time in ms.
+    pub fn paste(cb: *Clipboard, c: *Connection, gpa: std.mem.Allocator, wanted: []const []const u8, now: i64) Error!?formats.Data {
+        if (cb.items) |it| {
+            const got = it.pick(wanted) orelse return null;
+            return .{ .mime = got.mime, .data = try gpa.dupe(u8, got.data) };
+        }
         const offer = cb.find(cb.selection) orelse return null;
-        const t = offer.text orelse return null;
-        if (cb.read.offer == offer.id) return if (cb.read.done) try gpa.dupe(u8, cb.read.bytes.items) else null;
-        cb.endRead(&cb.read);
+        const chosen = offer.pick(wanted) orelse return null;
+        const rd = &cb.read;
+        if (rd.offer == offer.id) {
+            if (std.mem.eql(u8, rd.mime[0..rd.mime_len], chosen.mime))
+                return if (rd.done) .{ .mime = wanted[chosen.wanted], .data = try gpa.dupe(u8, rd.bytes.items) } else null;
+            // Another type is being read for someone else: wait for its
+            // `paste` event and ask again (giving up on it here would
+            // have two askers undo each other's reads for ever).
+            if (!rd.done) return null;
+        }
+        cb.endRead(rd);
         var p: [2]linux.fd_t = undefined;
         if (linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return error.SystemResources;
-        c.request(offer.id, cb.protocol().offer_receive, .{ text_types[t], Connection.Fd{ .fd = p[1] } }) catch |err| {
+        c.request(offer.id, cb.protocol().offer_receive, .{ chosen.mime, Connection.Fd{ .fd = p[1] } }) catch |err| {
             _ = linux.close(p[0]);
             _ = linux.close(p[1]);
             return err;
         };
         _ = linux.close(p[1]); // the source has its own copy: EOF when it closes it
-        cb.read = .{ .fd = p[0], .offer = offer.id, .deadline = now + paste_timeout_ms };
+        rd.* = .{ .fd = p[0], .offer = offer.id, .deadline = now + paste_timeout_ms, .mime_len = chosen.mime.len };
+        @memcpy(rd.mime[0..chosen.mime.len], chosen.mime);
         return null;
     }
 
@@ -428,9 +498,10 @@ pub const Clipboard = struct {
         rd.* = .{};
     }
 
-    /// Starts writing our text to `fd` (a paster's), taking it.
-    fn startWrite(cb: *Clipboard, fd: linux.fd_t) void {
-        const text = cb.text orelse {
+    /// Starts writing `data` (a copy is kept) to `fd` (a paster's),
+    /// taking it; null data closes it at once (we have no such type).
+    pub fn startWrite(cb: *Clipboard, fd: linux.fd_t, data: ?[]const u8) void {
+        const text = data orelse {
             _ = linux.close(fd);
             return;
         };
@@ -603,21 +674,17 @@ pub const Clipboard = struct {
         }
         if (obj == cb.source) {
             if (opcode == proto.source_send) {
-                _ = try r.string(); // mime: all ours are the same text
+                const mime = (try r.string()) orelse "";
                 // ponytail: fds aren't tied to their message; a send
                 // without one (malformed) takes the next event's.
                 const fd = c.takeFd() orelse return true;
-                cb.startWrite(fd);
+                cb.startWrite(fd, if (cb.items) |it| it.find(mime) else null);
             } else if (opcode == proto.source_cancelled) cb.dropSource(c);
             return true;
         }
         if (cb.find(obj)) |o| {
             if (opcode == op.offer_offer) {
-                const mime = (try r.string()) orelse return true;
-                for (text_types, 0..) |t, i| if (std.mem.eql(u8, mime, t)) {
-                    if (o.text == null or i < o.text.?) o.text = @intCast(i);
-                };
-                if (std.mem.eql(u8, mime, uri_list)) o.uris = true;
+                o.add((try r.string()) orelse return true);
             }
             return true;
         }
@@ -711,8 +778,8 @@ pub const Clipboard = struct {
             cb.dead_next = (cb.dead_next + 1) % cb.dead.len;
         }
         cb.source = 0;
-        if (cb.text) |t| cb.gpa.free(t);
-        cb.text = null;
+        if (cb.items) |it| it.deinit(cb.gpa);
+        cb.items = null;
     }
 };
 

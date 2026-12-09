@@ -28,6 +28,7 @@ const trace = @import("trace.zig");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
 const data_device = @import("clipboard.zig");
+const formats = @import("../formats.zig");
 const Clipboard = data_device.Clipboard;
 const TextInput = @import("text_input.zig").TextInput;
 const event = @import("../event.zig");
@@ -571,14 +572,42 @@ pub fn setCursor(w: *Window, c: Cursor) Error!void {
 /// Puts `text` on the clipboard (the seat's selection), as of the latest
 /// key or button press.
 pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
-    return w.clipboard.copy(&w.conn, text, w.input_serial);
+    return copyText(&w.clipboard, w, text);
 }
 
 /// The clipboard's text, in a new allocation; null when it holds none,
 /// and while another client's text is read in the background (the first
 /// call starts it; a `paste` event says it is in, then this returns it).
 pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
-    return w.clipboard.paste(&w.conn, gpa, now());
+    return if (try w.clipboard.paste(&w.conn, gpa, &.{formats.text}, now())) |d| d.data else null;
+}
+
+/// `text` as `cb`'s only format: plain text, never invalid.
+fn copyText(cb: *Clipboard, w: *Window, text: []const u8) Error!bool {
+    return cb.copy(&w.conn, &.{.{ .mime = formats.text, .data = text }}, w.input_serial) catch |err| switch (err) {
+        error.InvalidFormat => unreachable, // formats.text is valid
+        else => |e| e,
+    };
+}
+
+/// Puts the same thing on the clipboard in several formats (`items`:
+/// HTML and plain text, a PNG and its name), as of the latest key or
+/// button press; true when other clients see it. Each client pasting
+/// takes the format it likes best. `InvalidFormat`: a type
+/// `formats.valid` refuses, none, or more than `formats.max_items`.
+pub fn setClipboardData(w: *Window, items: []const formats.Item) (Error || formats.Error)!bool {
+    return w.clipboard.copy(&w.conn, items, w.input_serial);
+}
+
+/// The clipboard's data in the first of `wanted` (best first; plain
+/// text's three names stand for each other) it has, in a new allocation;
+/// null when it has none of them, and while another client's data is
+/// read in the background (the first call starts it; a `paste` event
+/// says it is in, then this returns it). Asking for another type while
+/// one is read gives null until that read is in (its `paste` event):
+/// ask again then.
+pub fn readClipboardData(w: *Window, gpa: std.mem.Allocator, wanted: []const []const u8) Error!?formats.Data {
+    return w.clipboard.paste(&w.conn, gpa, wanted, now());
 }
 
 /// Tells the app dragging over the window whether its drop would be
@@ -604,14 +633,14 @@ pub fn takeDrop(w: *Window) void {
 /// other clients see it. Without primary-selection-unstable-v1 it stays
 /// in this window: false.
 pub fn setPrimary(w: *Window, text: []const u8) Error!bool {
-    return w.primary.copy(&w.conn, text, w.input_serial);
+    return copyText(&w.primary, w, text);
 }
 
 /// The primary selection's text, in a new allocation; null when there is
 /// none, and while another client's is read in the background (a `paste`
 /// event says it is in, as for the clipboard).
 pub fn readPrimary(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
-    return w.primary.paste(&w.conn, gpa, now());
+    return if (try w.primary.paste(&w.conn, gpa, &.{formats.text}, now())) |d| d.data else null;
 }
 
 /// Says which environment variables pick the Compose file
@@ -3073,6 +3102,201 @@ test "copying before any input keeps the text in the window: no selection withou
     const got = (try w.readClipboard(testing.allocator)).?;
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("from elsewhere", got);
+    w.close();
+    f.join();
+}
+
+/// Sends `send(mime, fd)` to our source and gives back what we wrote
+/// into the pipe (caller frees).
+fn sendFor(f: *Fake, w: *Window, mime: []const u8) ![]u8 {
+    var p: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.pipe2(&p, .{ .CLOEXEC = true }));
+    defer _ = linux.close(p[0]);
+    try f.server.request(f.source, 1, .{ mime, Connection.Fd{ .fd = p[1] } });
+    _ = linux.close(p[1]);
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const n = linux.read(p[0], &buf, buf.len);
+        if (n == 0) break;
+        try out.appendSlice(testing.allocator, buf[0..n]);
+    }
+    return out.toOwnedSlice(testing.allocator);
+}
+
+/// The MIME types our source offered, one per line (caller frees).
+fn offered(f: *Fake) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    var i: usize = 0;
+    while (f.find(i, f.source, 0)) |at| : (i = at + 1) { // offer(mime)
+        var r = try f.logged(at, f.source, 0);
+        try out.appendSlice(testing.allocator, (try r.string()).?);
+        try out.append(testing.allocator, '\n');
+    }
+    return out.toOwnedSlice(testing.allocator);
+}
+
+test "a copy in several formats offers every type, and a send writes the one asked for" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    try testing.expect(try w.setClipboardData(&.{
+        .{ .mime = formats.html, .data = "<b>bold</b>" },
+        .{ .mime = formats.text, .data = "bold" },
+        .{ .mime = formats.png, .data = "\x89PNG fake" },
+    }));
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    const types = try offered(&f);
+    defer testing.allocator.free(types);
+    try testing.expectEqualStrings("text/html\ntext/plain;charset=utf-8\nUTF8_STRING\ntext/plain\nimage/png\n", types);
+    for ([_][2][]const u8{
+        .{ "text/html", "<b>bold</b>" },
+        .{ "UTF8_STRING", "bold" },
+        .{ "text/plain", "bold" },
+        .{ "image/png", "\x89PNG fake" },
+        .{ "application/x-not-offered", "" }, // closed at once: nothing
+    }) |case| {
+        const got = try sendFor(&f, &w, case[0]);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(case[1], got);
+    }
+    // Our own copy pastes from memory, by type.
+    const own = (try w.readClipboardData(testing.allocator, &.{ formats.jpeg, formats.png, formats.text })).?;
+    defer testing.allocator.free(own.data);
+    try testing.expectEqualStrings(formats.png, own.mime);
+    try testing.expectEqualStrings("\x89PNG fake", own.data);
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, &.{formats.jpeg}));
+    // A bad type is refused, and the clipboard is left as it was.
+    try testing.expectError(error.InvalidFormat, w.setClipboardData(&.{.{ .mime = "bad\ttype", .data = "x" }}));
+    const still = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(still);
+    try testing.expectEqualStrings("bold", still);
+    w.close();
+    f.join();
+}
+
+/// Announces offer `id` with `types` and makes it the selection.
+fn offerSelection(f: *Fake, w: *Window, id: u32, types: []const []const u8) !void {
+    try f.server.request(f.data_device_id, 0, .{id}); // data_offer
+    for (types) |t| try f.server.request(id, 0, .{t}); // offer
+    try f.server.request(f.data_device_id, 5, .{id}); // selection
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+}
+
+/// The MIME type of the latest `receive` sent to offer `id`.
+fn receivedAs(f: *Fake, id: u32) ![]const u8 {
+    var last: ?usize = null;
+    var i: usize = 0;
+    while (f.find(i, id, 1)) |at| : (i = at + 1) last = at;
+    var r = try f.logged(last orelse return error.TestUnexpectedResult, id, 1);
+    return (try r.string()).?;
+}
+
+test "a paste takes the best type another client offers: an image, else HTML, else text" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    const offer: u32 = 0xff00_0001;
+    f.paste_text = "<p>from a browser</p>";
+    try offerSelection(&f, &w, offer, &.{ "text/_moz_htmlcontext", "TEXT/HTML", "UTF8_STRING", "text/plain" });
+    const wanted: []const []const u8 = &.{ formats.png, formats.html, formats.text };
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, wanted));
+    try waitFor(&w, .paste);
+    const got = (try w.readClipboardData(testing.allocator, wanted)).?;
+    defer testing.allocator.free(got.data);
+    try testing.expectEqualStrings(formats.html, got.mime);
+    try testing.expectEqualStrings("<p>from a browser</p>", got.data);
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try testing.expectEqualStrings("TEXT/HTML", try receivedAs(&f, offer)); // asked as the offer names it
+
+    // Text alone: the best of its names the offer has.
+    f.paste_text = "plain";
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, &.{formats.text}));
+    try waitFor(&w, .paste);
+    const text = (try w.readClipboardData(testing.allocator, &.{"text/plain"})).?;
+    defer testing.allocator.free(text.data);
+    try testing.expectEqualStrings("plain", text.data);
+    try w.roundtrip(&globals);
+    try testing.expectEqualStrings("UTF8_STRING", try receivedAs(&f, offer));
+
+    // An image editor's copy: the PNG.
+    const image: u32 = 0xff00_0002;
+    f.paste_text = "\x89PNG...";
+    try offerSelection(&f, &w, image, &.{ "image/png", "image/bmp" });
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, wanted));
+    try waitFor(&w, .paste);
+    const png = (try w.readClipboardData(testing.allocator, wanted)).?;
+    defer testing.allocator.free(png.data);
+    try testing.expectEqualStrings(formats.png, png.mime);
+    try testing.expectEqualStrings("\x89PNG...", png.data);
+    // Nothing it has: no paste, nothing asked of it.
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, &.{ formats.jpeg, formats.html }));
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    w.close();
+    f.join();
+}
+
+test "two types asked for at once are read in turn: each asker gets its own, neither starves" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    const offer: u32 = 0xff00_0001;
+    f.paste_text = "same bytes"; // the fake writes these for any type
+    try offerSelection(&f, &w, offer, &.{ "text/html", "text/plain;charset=utf-8" });
+    // Two widgets, each asking every frame until it has its paste, in
+    // both orders.
+    for ([_]bool{ false, true }) |html_first| {
+        var got_html: ?[]u8 = null;
+        var got_text: ?[]u8 = null;
+        defer if (got_html) |d| testing.allocator.free(d);
+        defer if (got_text) |d| testing.allocator.free(d);
+        var frames: usize = 0;
+        while (got_html == null or got_text == null) : (frames += 1) {
+            try testing.expect(frames < 6);
+            for (0..2) |n| {
+                if ((n == 0) == html_first) {
+                    if (got_html == null) if (try w.readClipboardData(testing.allocator, &.{formats.html})) |d| {
+                        got_html = d.data;
+                    };
+                } else if (got_text == null) if (try w.readClipboardData(testing.allocator, &.{formats.text})) |d| {
+                    got_text = d.data;
+                };
+            }
+            if (got_html == null or got_text == null) try waitFor(&w, .paste);
+        }
+        try testing.expectEqualStrings("same bytes", got_html.?);
+        try testing.expectEqualStrings("same bytes", got_text.?);
+    }
+    w.close();
+    f.join();
+}
+
+test "an offer's bad and surplus types are dropped, and text still pastes past them" {
+    var f: Fake = undefined;
+    var w = try clipboardWindow(&f);
+    const offer: u32 = 0xff00_0001;
+    f.paste_text = "still text";
+    var types: [80][]const u8 = undefined;
+    var names: [80][32]u8 = undefined;
+    for (&types, &names, 0..) |*t, *n, i| t.* = try std.fmt.bufPrint(n, "application/x-filler-{d:0>4}", .{i});
+    types[3] = "bad\x01type";
+    try f.server.request(f.data_device_id, 0, .{offer});
+    for (types) |t| try f.server.request(offer, 0, .{t});
+    try f.server.request(offer, 0, .{"application/x-late"}); // past what's kept
+    try f.server.request(offer, 0, .{"text/plain"}); // text is always kept
+    try f.server.request(f.data_device_id, 5, .{offer});
+    var globals: Globals = .{};
+    try w.roundtrip(&globals);
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, &.{ "bad\x01type", "application/x-late", formats.text }));
+    try waitFor(&w, .paste);
+    const got = (try w.readClipboardData(testing.allocator, &.{ "application/x-late", formats.text })).?;
+    defer testing.allocator.free(got.data);
+    try testing.expectEqualStrings(formats.text, got.mime);
+    try testing.expectEqualStrings("still text", got.data);
     w.close();
     f.join();
 }

@@ -42,7 +42,7 @@ pub const Event = union(enum) {
     resize: Size,
     /// The user asked to close the window.
     close,
-    /// The clipboard (or primary selection) text a paste asked for has
+    /// The clipboard (or primary selection) data a paste asked for has
     /// been read (from another app, in the background): paste again to
     /// take it.
     paste,

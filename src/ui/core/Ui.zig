@@ -113,6 +113,10 @@ const drag = @import("drag.zig");
 const log = std.log.scoped(.core);
 const Semantics = @import("semantics.zig");
 const Cursor = @import("../platform/cursor.zig").Cursor;
+const formats = @import("../platform/formats.zig");
+const png_file = @import("../render/png.zig");
+const media_png = @import("../media/png.zig");
+const media_jpeg = @import("../media/jpeg.zig");
 
 const Ui = @This();
 
@@ -577,6 +581,62 @@ pub const Frame = struct {
     pub fn pastePrimary(f: *Frame) error{OutOfMemory}!?[]const u8 {
         const c = f.primary orelse return null;
         return c.read(c.window, f.arena);
+    }
+
+    /// Puts the same thing on the clipboard in several formats, so each
+    /// app pasting takes the richest it understands: HTML with its plain
+    /// text (`zui.clipboard.html`, `.text`), a PNG with its file name.
+    /// Where it went, as `copy`; `failed` (logged) for an invalid item
+    /// (`zui.clipboard.valid`, at most `max_items`) or a backend without
+    /// formats.
+    pub fn copyData(f: *Frame, items: []const formats.Item) error{OutOfMemory}!Clipboard.Copied {
+        const c = f.clipboard orelse return .failed;
+        const set = c.set_data orelse return .failed;
+        return set(c.window, items);
+    }
+
+    /// The clipboard's data (in the frame's arena) in the first of
+    /// `wanted` (MIME types, best first; plain text's names stand for
+    /// each other) it has; null when it has none of them, and while
+    /// another app's data is read in the background: a `paste` event
+    /// says it is in (paste again then, asking the same). Ask for every
+    /// type you'd take in one call: one read goes at a time, so asking
+    /// for another type waits for the read in progress (null until a
+    /// `paste` event, then ask again).
+    pub fn pasteData(f: *Frame, wanted: []const []const u8) error{OutOfMemory}!?formats.Data {
+        const c = f.clipboard orelse return null;
+        const read = c.read_data orelse return null;
+        return read(c.window, f.arena, wanted);
+    }
+
+    /// Copies `image` as a PNG (`image/png`; written uncompressed by
+    /// `render/png.zig`), as `copyData`. An empty image or one over
+    /// 64 Mi pixels is `failed`.
+    pub fn copyImage(f: *Frame, image: Bitmap) error{OutOfMemory}!Clipboard.Copied {
+        const file = png_file.encode(f.arena, image) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            log.warn("copying an image failed: {t}", .{err});
+            return .failed;
+        };
+        return f.copyData(&.{.{ .mime = formats.png, .data = file }});
+    }
+
+    /// The clipboard's image (a PNG, else a JPEG), decoded into the
+    /// frame's arena, as `pasteData`: null when there is none and while
+    /// it is read. One that doesn't decode, or is over
+    /// `Clipboard.max_image_pixels`, is null too (logged at info); the
+    /// size is checked before pixels are allocated.
+    pub fn pasteImage(f: *Frame) error{OutOfMemory}!?media_png.Image {
+        const got = try f.pasteData(&.{ formats.png, formats.jpeg }) orelse return null;
+        const decoded = if (std.mem.eql(u8, got.mime, formats.png))
+            media_png.decode(f.arena, got.data, .{ .max_pixels = Clipboard.max_image_pixels })
+        else
+            media_jpeg.decode(f.arena, got.data, .{ .max_pixels = Clipboard.max_image_pixels });
+        return decoded catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            log.info("the clipboard's {s} doesn't paste: {t}", .{ got.mime, err });
+            return null;
+        };
     }
 
     /// Opens `uri` in the app the user picked for it (a browser, a mail
@@ -1632,9 +1692,17 @@ pub const Clipboard = struct {
     window: *anyopaque,
     set: *const fn (*anyopaque, []const u8) error{OutOfMemory}!Copied,
     read: *const fn (*anyopaque, std.mem.Allocator) error{OutOfMemory}!?[]u8,
+    /// Several formats at once (`setClipboardData`, `readClipboardData`);
+    /// null for a backend with text only.
+    set_data: ?*const fn (*anyopaque, []const formats.Item) error{OutOfMemory}!Copied = null,
+    read_data: ?*const fn (*anyopaque, std.mem.Allocator, []const []const u8) error{OutOfMemory}!?formats.Data = null,
 
     /// Where copied text went.
     pub const Copied = enum { published, local, failed };
+
+    /// The largest image `Frame.pasteImage` decodes, in pixels (16 Mi:
+    /// 4096 × 4096, 64 MiB decoded).
+    pub const max_image_pixels = 1 << 24;
 
     /// The clipboard of `window`, or null when its backend has none.
     fn of(window: anytype) ?Clipboard {
@@ -1669,7 +1737,33 @@ pub const Clipboard = struct {
                 };
             }
         };
-        return .{ .window = window, .set = S.set, .read = S.read };
+        const D = struct {
+            fn set(ptr: *anyopaque, items: []const formats.Item) error{OutOfMemory}!Copied {
+                const w: *W = @ptrCast(@alignCast(ptr));
+                const published = @field(W, set_fn ++ "Data")(w, items) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    std.log.scoped(.core).warn("copy failed: {t}", .{err});
+                    return .failed;
+                };
+                return if (published) .published else .local;
+            }
+            fn read(ptr: *anyopaque, gpa: std.mem.Allocator, wanted: []const []const u8) error{OutOfMemory}!?formats.Data {
+                const w: *W = @ptrCast(@alignCast(ptr));
+                return @field(W, read_fn ++ "Data")(w, gpa, wanted) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    std.log.scoped(.core).warn("paste failed: {t}", .{err});
+                    return null;
+                };
+            }
+        };
+        const data = @hasDecl(W, set_fn ++ "Data");
+        return .{
+            .window = window,
+            .set = S.set,
+            .read = S.read,
+            .set_data = if (data) D.set else null,
+            .read_data = if (data) D.read else null,
+        };
     }
 };
 
@@ -3470,6 +3564,144 @@ test "a frame copies to the window's clipboard and pastes from it" {
     try testing.expectEqualStrings("copied", app.pasted[0..app.pasted_len.?]);
 }
 
+test "a frame copies HTML with its plain text, and a paste takes the best format it asks for" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        frames: usize = 0,
+        got: [3]?[]const u8 = @splat(null),
+        fn build(app: *@This(), f: *Frame) !void {
+            defer app.frames += 1;
+            if (app.frames == 0) {
+                try testing.expectEqual(Clipboard.Copied.published, try f.copyData(&.{
+                    .{ .mime = formats.html, .data = "<b>rich</b>" },
+                    .{ .mime = formats.text, .data = "rich" },
+                }));
+                try testing.expectEqual(Clipboard.Copied.failed, try f.copyData(&.{.{ .mime = "", .data = "x" }}));
+                return;
+            }
+            const best = try f.pasteData(&.{ formats.png, formats.html, formats.text });
+            const plain = try f.pasteData(&.{formats.text});
+            const none = try f.pasteData(&.{formats.png});
+            try testing.expectEqual(null, none);
+            if (best) |b| {
+                try testing.expectEqualStrings(formats.html, b.mime);
+                try keep(&app.got[0], b.data);
+            }
+            if (plain) |p| try keep(&app.got[1], p.data);
+        }
+        fn keep(slot: *?[]const u8, data: []const u8) !void {
+            if (slot.*) |old| testing.allocator.free(old);
+            slot.* = try testing.allocator.dupe(u8, data);
+        }
+    };
+    var app: App = .{};
+    defer for (app.got) |g| if (g) |x| testing.allocator.free(x);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("<b>rich</b>", w.clipboardAs(formats.html).?);
+    try testing.expectEqualStrings("rich", w.clipboard().?); // a bad copy changed nothing
+    for (&app.got) |*g| if (g.*) |x| {
+        testing.allocator.free(x);
+        g.* = null;
+    };
+    // Held, as another app's data is read: nothing, then the paste event.
+    w.holdPaste();
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(null, app.got[0]);
+    w.releasePaste();
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("<b>rich</b>", app.got[0].?);
+    try testing.expectEqualStrings("rich", app.got[1].?);
+}
+
+/// A 3 × 2 image: opaque colors and one transparent pixel.
+fn clipboardImage() [6]u32 {
+    return .{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xff123456, 0x00000000, 0xffffffff };
+}
+
+test "an image copies as a PNG and pastes back pixel for pixel" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        frames: usize = 0,
+        pasted: ?[6]u32 = null,
+        size: [2]u32 = .{ 0, 0 },
+        fn build(app: *@This(), f: *Frame) !void {
+            defer app.frames += 1;
+            if (app.frames == 0) {
+                var px = clipboardImage();
+                const b: Bitmap = .{ .pixels = &px, .width = 3, .height = 2, .stride = 3 };
+                try testing.expectEqual(Clipboard.Copied.published, try f.copyImage(b));
+                const empty: Bitmap = .{ .pixels = &.{}, .width = 0, .height = 0, .stride = 0 };
+                try testing.expectEqual(Clipboard.Copied.failed, try f.copyImage(empty));
+                return;
+            }
+            const img = (try f.pasteImage()) orelse return;
+            app.size = .{ img.width, img.height };
+            if (img.pixels.len == 6) app.pasted = img.pixels[0..6].*;
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &w, &app, App.build);
+    const file = w.clipboardAs(formats.png).?;
+    try testing.expectEqualStrings(media_png.signature, file[0..8]);
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual([2]u32{ 3, 2 }, app.size);
+    try testing.expectEqual(clipboardImage(), app.pasted.?);
+}
+
+test "a pasted image is decoded within its budget: a JPEG too, nothing for garbage or one too big" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        size: ?[2]u32 = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.size = if (try f.pasteImage()) |img| .{ img.width, img.height } else null;
+        }
+    };
+    var app: App = .{};
+    // Not a PNG at all.
+    _ = try w.setClipboardData(&.{.{ .mime = formats.png, .data = "\x89PNG but not" }});
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(null, app.size);
+    // A real PNG whose header says 8192 × 8192: refused before its
+    // pixels are allocated (the arena would need 256 MiB).
+    var px: [1]u32 = .{0xff000000};
+    const one = try png_file.encode(testing.allocator, .{ .pixels = &px, .width = 1, .height = 1, .stride = 1 });
+    defer testing.allocator.free(one);
+    std.mem.writeInt(u32, one[16..20], 8192, .big);
+    std.mem.writeInt(u32, one[20..24], 8192, .big);
+    std.mem.writeInt(u32, one[29..33], std.hash.Crc32.hash(one[12..29]), .big);
+    _ = try w.setClipboardData(&.{.{ .mime = formats.png, .data = one }});
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(null, app.size);
+    // A JPEG, when there's no PNG.
+    const jpg = try std.Io.Dir.cwd().readFileAlloc(testing.io, "src/ui/media/testdata/jpeg/g444.jpg", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(jpg);
+    _ = try w.setClipboardData(&.{ .{ .mime = formats.jpeg, .data = jpg }, .{ .mime = formats.text, .data = "a photo" } });
+    w.advance(16);
+    w.inject(.{ .pointer_enter = .{ .x = 1, .y = 1 } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    const want = try media_jpeg.decode(testing.allocator, jpg, .{});
+    defer want.deinit(testing.allocator);
+    try testing.expectEqual([2]u32{ want.width, want.height }, app.size.?);
+}
+
 test "a frame sets the primary selection and pastes from it, the clipboard left alone" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 4, 4, 1);
@@ -3546,6 +3778,9 @@ test "copy says whether the text was published, kept in the window, or refused" 
     var local: LocalOnly = .{};
     const lc = Clipboard.of(&local).?;
     try testing.expectEqual(Clipboard.Copied.local, try lc.set(lc.window, "text"));
+    // Text only: formats are refused, nothing pastes as one.
+    try testing.expectEqual(null, lc.set_data);
+    try testing.expectEqual(null, lc.read_data);
 }
 
 test "a backend without a primary selection has none; one that fails is logged, not returned" {
