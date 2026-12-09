@@ -221,6 +221,25 @@ pub fn getPainted(c: *GlyphCache, font: FontId, glyph: u16, size_px: f32, pen_x:
 /// header before any are decoded: strikes are at most 255 px a side.
 pub const max_bitmap_pixels = 512 * 512;
 
+/// A CBDT image's box at `size_px` from a pen at `x`, y down from the
+/// baseline: its strike's metrics scaled each way by that way's ppem.
+/// Damage bounds take it from here too (`damage.zig`).
+pub fn bitmapRect(b: color.Bitmap, size_px: f32, x: f32) DrawList.Rect {
+    const ky = size_px / @as(f32, @floatFromInt(@max(1, b.ppem)));
+    const kx = size_px / @as(f32, @floatFromInt(@max(1, b.ppem_x)));
+    const m = b.metrics;
+    return .{
+        .x = x + @as(f32, @floatFromInt(m.bearing_x)) * kx,
+        .y = -@as(f32, @floatFromInt(m.bearing_y)) * ky,
+        .w = @as(f32, @floatFromInt(m.width)) * kx,
+        .h = @as(f32, @floatFromInt(m.height)) * ky,
+    };
+}
+
+/// Most pixels a COLR glyph's layer masks may hold together: work and
+/// memory bounded however many layers cover the same box.
+pub const max_layer_pixels = 4 * raster.max_pixels;
+
 /// A color glyph drawn into an image: its COLR layers composited bottom
 /// first (each a mask from its outline, filled with its palette color or
 /// `fg`), or its CBDT image decoded and scaled into its box.
@@ -240,11 +259,16 @@ fn colorGlyph(c: *GlyphCache, f: *const Font, glyph: u16, size_px: f32, subpixel
         var x1: i32 = std.math.minInt(i32);
         var y1: i32 = std.math.minInt(i32);
         var y0: i32 = std.math.maxInt(i32);
+        // The layers' masks, kept until composited: at most
+        // `max_layer_pixels` together (and one layer past it).
+        var held: usize = 0;
         for (0..layers.len()) |i| {
             const layer = layers.at(i);
             try masks.ensureUnusedCapacity(gpa, 1);
             const m = try raster.glyph(gpa, &c.rasterizer.?, f, layer.glyph, size_px, subpixel_x, hinted) orelse continue;
             masks.appendAssumeCapacity(m);
+            held += m.width * m.height;
+            if (held > max_layer_pixels) return error.GlyphTooLarge;
             try colors.append(gpa, color.paletteColor(f.tables.cpal, layer.palette) orelse fg);
             x0 = @min(x0, m.left);
             x1 = @max(x1, m.left + @as(i32, @intCast(m.width)));
@@ -269,14 +293,7 @@ fn colorGlyph(c: *GlyphCache, f: *const Font, glyph: u16, size_px: f32, subpixel
     };
     defer png.deinit(gpa);
     // The image's box at this size, from the pen, y down from the baseline.
-    const k = size_px / @as(f32, @floatFromInt(@max(1, b.ppem)));
-    const m = b.metrics;
-    const rect: DrawList.Rect = .{
-        .x = subpixel_x + @as(f32, @floatFromInt(m.bearing_x)) * k,
-        .y = -@as(f32, @floatFromInt(m.bearing_y)) * k,
-        .w = @as(f32, @floatFromInt(m.width)) * k,
-        .h = @as(f32, @floatFromInt(m.height)) * k,
-    };
+    const rect = bitmapRect(b, size_px, subpixel_x);
     const left = @floor(rect.x);
     const top = @floor(rect.y);
     const w_f = @ceil(rect.x + rect.w) - left;
@@ -574,24 +591,75 @@ test "a CBDT glyph is its PNG scaled into its box; the text's color doesn't chan
     try testing.expectEqual(1, c.hits);
 }
 
-test "a bitmap glyph's PNG bigger than the cap isn't decoded: it draws nothing" {
+test "a CBDT strike wider or narrower than it is tall scales each way by its own size" {
     const gpa = testing.allocator;
     const test_font = @import("test_font.zig");
-    // A PNG header that says 600 × 500 (its pixels never come).
-    var png: std.ArrayList(u8) = .empty;
-    defer png.deinit(gpa);
-    try png.appendSlice(gpa, "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x02\x58\x00\x00\x01\xf4\x08\x06\x00\x00\x00");
-    try png.appendSlice(gpa, &std.mem.toBytes(std.mem.nativeToBig(u32, std.hash.Crc32.hash(png.items[12..29]))));
-    const b = try test_font.bitmapTables(gpa, 4, 3, &.{.{ .width = 255, .height = 255, .bearing_y = 4, .advance = 4, .png = png.items }}, .offsets32, false);
+    var px: [20 * 20]u32 = @splat(0xff00ff00);
+    const png = try @import("../render/png.zig").encode(gpa, .{ .pixels = &px, .width = 20, .height = 20, .stride = 20 });
+    defer gpa.free(png);
+    const b = try test_font.bitmapTables(gpa, 20, 3, &.{.{ .width = 20, .height = 20, .bearing_y = 20, .advance = 20, .png = png }}, .offsets32, false);
     defer gpa.free(b.cblc);
     defer gpa.free(b.cbdt);
+    b.cblc[8 + 44] = 10; // ppemX: 10 px an em across, 20 down
     var t: TestFont = .{ .extra = &.{ .{ .tag = "CBLC", .data = b.cblc }, .{ .tag = "CBDT", .data = b.cbdt } } };
     defer t.deinit();
     var c = GlyphCache.init(gpa, 1 << 20);
     defer c.deinit();
     const id = try c.addFont(try Font.parse(try t.build(true)));
+    const p = (try c.getPainted(id, 3, 20, 0, .{}, black)).?;
+    try testing.expectEqual(40, p.mask.width);
+    try testing.expectEqual(20, p.mask.height);
+}
+
+test "a bitmap glyph's PNG bigger than the cap isn't decoded: it draws nothing" {
+    const gpa = testing.allocator;
+    const test_font = @import("test_font.zig");
+    // A whole PNG one row past the cap (it decodes with a higher one).
+    const w = 512;
+    const h = 513;
+    comptime std.debug.assert(w * (h - 1) == 512 * 512);
+    const px = try gpa.alloc(u32, w * h);
+    defer gpa.free(px);
+    @memset(px, 0xff00ff00);
+    const png = try @import("../render/png.zig").encode(gpa, .{ .pixels = px, .width = w, .height = h, .stride = w });
+    defer gpa.free(png);
+    const decoded = try media_png.decode(gpa, png, .{ .max_pixels = w * h });
+    decoded.deinit(gpa);
+    // Its box drawn at 8 px from a 4 ppem strike: 510 × 510 px, well
+    // under what a glyph may be.
+    const b = try test_font.bitmapTables(gpa, 4, 3, &.{.{ .width = 255, .height = 255, .bearing_y = 4, .advance = 4, .png = png }}, .offsets32, false);
+    defer gpa.free(b.cblc);
+    defer gpa.free(b.cbdt);
+    var t: TestFont = .{ .extra = &.{ .{ .tag = "CBLC", .data = b.cblc }, .{ .tag = "CBDT", .data = b.cbdt } } };
+    defer t.deinit();
+    var c = GlyphCache.init(gpa, 16 << 20);
+    defer c.deinit();
+    const id = try c.addFont(try Font.parse(try t.build(true)));
     try testing.expectEqual(null, try c.getPainted(id, 3, 8, 0, .{}, black));
     try testing.expect((try c.getPainted(id, 1, 8, 0, .{}, black)) != null);
+}
+
+test "a COLR glyph of many big layers is too much work: it draws nothing; the frame goes on" {
+    const gpa = testing.allocator;
+    const test_font = @import("test_font.zig");
+    // 256 layers of the square (0.1 em): at 5200 px each is 520 × 520
+    // px, their union far under a glyph's most, their sum far over.
+    var layers: [256]test_font.ColrLayer = @splat(.{ .glyph = 1, .palette = 0xffff });
+    const colr = try test_font.colrTable(gpa, &.{.{ .glyph = 5, .layers = &layers }});
+    defer gpa.free(colr);
+    var t: TestFont = .{ .extra = &.{.{ .tag = "COLR", .data = colr }} };
+    defer t.deinit();
+    var c = GlyphCache.init(gpa, 1 << 20);
+    defer c.deinit();
+    const id = try c.addFont(try Font.parse(try t.build(false)));
+    try testing.expectEqual(null, try c.getPainted(id, 5, 5200, 0, .{}, black));
+    // A few such layers are fine.
+    const few = try test_font.colrTable(gpa, &.{.{ .glyph = 5, .layers = layers[0..4] }});
+    defer gpa.free(few);
+    var t2: TestFont = .{ .extra = &.{.{ .tag = "COLR", .data = few }} };
+    defer t2.deinit();
+    const id2 = try c.addFont(try Font.parse(try t2.build(false)));
+    try testing.expect((try c.getPainted(id2, 5, 5200, 0, .{}, black)) != null);
 }
 
 test "color glyphs fail cleanly on every allocation" {

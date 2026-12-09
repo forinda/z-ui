@@ -132,7 +132,19 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
     var work: u64 = 0;
     if (f.tables.gpos) |table| if (sub(table, 0, be(u16, table, 8) orelse table.len)) |list| {
         var wanted: [max_lookups]u16 = undefined;
-        const lookups = otl.featureLookups(table, options.script, &features, true, &wanted);
+        var listed_buf: [max_lookups]u16 = undefined;
+        var kern_buf: [max_lookups]u16 = undefined;
+        // The required feature's lookups `kern.Kerning` applies (a
+        // required `kern` also listed) aren't applied here as well.
+        const listed = otl.featureLookups(table, options.script, &features, false, &listed_buf);
+        const kerned = otl.featureLookups(table, options.script, &.{"kern".*}, false, &kern_buf);
+        const all = otl.featureLookups(table, options.script, &features, true, &wanted);
+        var n: usize = 0;
+        for (all) |l| if (!sortedHas(kerned, l) or sortedHas(listed, l)) {
+            all[n] = l;
+            n += 1;
+        };
+        const lookups = all[0..n];
         // Real fonts try a handful of subtables and rules per glyph and
         // lookup; a font built to make far more work stops there.
         const budget: u64 = 4096 + 64 * @as(u64, lookups.len) * items.len;
@@ -222,6 +234,15 @@ fn resolve(out: []Position, rtl: bool) void {
     }
 }
 
+/// Whether `list` (sorted, as `otl.featureLookups` gives) holds `v`.
+fn sortedHas(list: []const u16, v: u16) bool {
+    return std.sort.binarySearch(u16, list, v, struct {
+        fn order(a: u16, b: u16) std.math.Order {
+            return std.math.order(a, b);
+        }
+    }.order) != null;
+}
+
 /// State while applying lookups to one buffer.
 const Ctx = struct {
     list: []const u8,
@@ -247,21 +268,32 @@ const Ctx = struct {
         return c.items;
     }
 
-    /// The next glyph after `i` that `props` doesn't skip.
+    /// The next glyph after `i` that `props` doesn't skip; each glyph
+    /// looked at is work, null once there is no more.
     pub fn next(c: *Ctx, props: otl.Props, i: usize) ?usize {
         var j = i + 1;
-        while (j < c.items.len) : (j += 1) if (!c.gdef.skips(props, c.items[j].glyph)) return j;
+        while (j < c.items.len) : (j += 1) {
+            if (!c.visit()) return null;
+            if (!c.gdef.skips(props, c.items[j].glyph)) return j;
+        }
         return null;
     }
 
-    /// The previous glyph before `i` that `props` doesn't skip.
+    /// The previous glyph before `i` that `props` doesn't skip, as `next`.
     pub fn prev(c: *Ctx, props: otl.Props, i: usize) ?usize {
         var j = i;
         while (j > 0) {
             j -= 1;
+            if (!c.visit()) return null;
             if (!c.gdef.skips(props, c.items[j].glyph)) return j;
         }
         return null;
+    }
+
+    /// A glyph looked at in a search: one unit of work (counted in tests).
+    fn visit(c: *Ctx) bool {
+        if (@import("builtin").is_test) test_visited += 1;
+        return c.spend(1);
     }
 
     /// The lowest and highest glyph lookup `index` can start at (its
@@ -374,8 +406,15 @@ const Ctx = struct {
         // exit and the later one is drawn its entry back; right to left
         // (pen still left to right on screen, glyphs reversed) the other
         // way round.
+        // Glyphs the lookup passed over between the two keep their
+        // advances (marks lose theirs after GPOS): the one first on
+        // screen gives up as much, so the anchors still meet.
+        var between: i32 = 0;
+        for (p + 1..i) |j| if (!c.gdef.isMark(c.items[j].glyph)) {
+            between += out[j].advance;
+        };
         if (!c.rtl) {
-            out[p].advance = exit[0] + out[p].x_offset;
+            out[p].advance = exit[0] + out[p].x_offset - between;
             const d = entry[0] + out[i].x_offset;
             out[i].advance -= d;
             out[i].x_offset -= d;
@@ -383,7 +422,7 @@ const Ctx = struct {
             const d = exit[0] + out[p].x_offset;
             out[p].advance -= d;
             out[p].x_offset -= d;
-            out[i].advance = entry[0] + out[i].x_offset;
+            out[i].advance = entry[0] + out[i].x_offset - between;
         }
         // Across: one glyph hangs from the other. The RightToLeft flag
         // (0x1) makes the later glyph the root, as Arabic needs (its
@@ -503,6 +542,9 @@ fn anchorAt(base: []const u8, data: []const u8, at: usize) ?[2]i32 {
     if (format < 1 or format > 3) return null;
     return .{ be(i16, a, 2) orelse return null, be(i16, a, 4) orelse return null };
 }
+
+/// Test-only: glyphs `next` and `prev` looked at.
+var test_visited: u64 = 0;
 
 const testing = std.testing;
 const test_otl = @import("test_otl.zig");
@@ -733,6 +775,18 @@ test "pair adjustment: both glyphs' records; the second's moves on past it" {
     try expectPlaced(&.{ .{ 580, 0, 5 }, .{ 600, 7, 0 }, .{ 590, 0, 0 }, .{ 600, 0, 0 } }, try positions(gpa, &f, &.{ 1, 2, 1, 1 }, .{}));
 }
 
+test "a required kern feature is kern.zig's too: applied once, not here as well" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const table = try test_otl.layoutScripts(gpa, &.{.{ .tag = "DFLT", .features = &.{0}, .required = 0 }}, &.{.{ .tag = "kern", .lookups = &.{0} }}, &.{
+        .{ .kind = 2, .subtables = &.{try pairPos(gpa, 1, &.{.{ 2, .{ 0, 0, -40 }, .{ 0, 0, 0 } }})} },
+    });
+    const f = try test_otl.fontWith(gpa, .{ .gpos = table });
+    try testing.expectEqual(-40, kern.Kerning.init(&f, &.{"DFLT".*}).pair(1, 2));
+    try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 600, 0, 0 } }, try positions(gpa, &f, &.{ 1, 2 }, .{}));
+}
+
 test "kern is kern.zig's: its lookups aren't applied here" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -894,6 +948,31 @@ test "cursive attachment, right to left with the RightToLeft flag: the first gly
     // RightToLeft flag hangs the earlier glyph from the later: y =
     // entry - exit, so the last glyph stays on the baseline.
     try expectPlaced(&.{ .{ 590, -10, -400 }, .{ 570, -10, -200 }, .{ 580, 0, 0 } }, try positions(gpa, &f, &.{ 3, 3, 3 }, .{ .rtl = true }));
+}
+
+test "cursive attachment over a skipped glyph with an advance: the anchors still meet, both ways" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const joins: []const Join = &.{.{ .glyph = 3, .entry = .{ 50, 100 }, .exit = .{ 550, 300 } }};
+    for ([_]bool{ false, true }) |rtl| {
+        // IgnoreLigatures: the ligature (glyph 2, 600 wide) between the
+        // two 3s is passed over.
+        const f = try test_otl.fontWith(gpa, .{ .gpos = try gposTable(gpa, &.{.{ .tag = "curs", .lookups = &.{0} }}, &.{
+            .{ .kind = 3, .flag = 0x4, .subtables = &.{try cursive(gpa, joins)} },
+        }), .gdef = try gdef(gpa) });
+        const ps = try positions(gpa, &f, &.{ 3, 2, 3 }, .{ .rtl = rtl });
+        // Pens on screen: left to right in logical order, or reversed.
+        var pen: [3]i32 = undefined;
+        var x: i32 = 0;
+        for (0..3) |k| {
+            const at = if (rtl) 2 - k else k;
+            pen[at] = x;
+            x += ps[at].advance;
+        }
+        // The earlier glyph's exit meets the later's entry.
+        try testing.expectEqual(pen[0] + ps[0].x_offset + 550, pen[2] + ps[2].x_offset + 50);
+    }
 }
 
 test "contextual positioning: context and chained context, formats 1-3, through extensions" {
@@ -1073,4 +1152,23 @@ test "work is bounded even when offsets are shared to make a table huge" {
     for (items, 0..) |*it, i| it.* = .{ .glyph = 1, .byte = @intCast(i) };
     const out = try gpa.alloc(Position, items.len);
     try testing.expect(applyWork(&f, items, out, .{}) <= 1_000_000);
+}
+
+test "glyphs passed over looking for a neighbour are work: rules looking past the same marks stop" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 64 pair subtables on glyph 1, ignoring marks, each looking past
+    // the same 4000 marks for its second glyph.
+    const pp = try pairPos(gpa, 1, &.{.{ 2, .{ 0, 0, -10 }, .{ 0, 0, 0 } }});
+    var subs: [8][]const u8 = undefined;
+    for (&subs) |*x| x.* = pp;
+    const lks: [8]test_otl.Lookup = @splat(.{ .kind = 2, .flag = 0x8, .subtables = &subs });
+    const f = try test_otl.fontWith(gpa, .{ .gdef = try gdef(gpa), .gpos = try gposTable(gpa, &.{.{ .tag = "dist", .lookups = &.{ 0, 1, 2, 3, 4, 5, 6, 7 } }}, &lks) });
+    const items = try gpa.alloc(Item, 4001);
+    for (items, 0..) |*it, i| it.* = .{ .glyph = if (i == 0) 1 else 6, .byte = @intCast(i) };
+    const out = try gpa.alloc(Position, items.len);
+    test_visited = 0;
+    const work = applyWork(&f, items, out, .{});
+    try testing.expect(test_visited <= work);
 }

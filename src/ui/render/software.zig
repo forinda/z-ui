@@ -108,9 +108,9 @@ pub const Threads = struct {
 pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache, images: *ImageCache, threads: *Threads) Error!void {
     threads.bands = 1;
     const clip = clipOf(area, target);
-    // Most frames draw no image: nothing to look up.
+    // Most frames shrink no image: nothing to look up, nothing allocated.
     const has_images = for (cmds) |cmd| {
-        if (cmd == .image) break true;
+        if (cmd == .image and shrinks(cmd.image)) break true;
     } else false;
     const shrunk = try gpa.alloc(?ImageCache.Shrunk, if (has_images) cmds.len else 0);
     defer gpa.free(shrunk);
@@ -234,6 +234,14 @@ fn prefetch(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache, pla
 // megapixel), as damage does; an image id or generation on the command
 // if that shows. And the first average of each is on the caller's
 // thread alone; split across the threads if images change size often.
+/// Whether an image is averaged, shrunk past 2× (`prepareImages`).
+fn shrinks(c: @FieldType(DrawList.Command, "image")) bool {
+    if (c.width == 0 or c.height == 0 or c.filter != .linear or !(c.rect.w > 0 and c.rect.h > 0)) return false;
+    const sx = @as(f32, @floatFromInt(c.width)) / c.rect.w;
+    const sy = @as(f32, @floatFromInt(c.height)) / c.rect.h;
+    return std.math.isFinite(sx) and std.math.isFinite(sy) and (sx > 2 or sy > 2);
+}
+
 fn prepareImages(cmds: []const DrawList.Command, clip: Clip, images: *ImageCache, shrunk: []?ImageCache.Shrunk) error{OutOfMemory}!void {
     images.stamp += 1;
     if (shrunk.len == 0) return;
@@ -241,10 +249,9 @@ fn prepareImages(cmds: []const DrawList.Command, clip: Clip, images: *ImageCache
         s.* = null;
         if (cmd != .image) continue;
         const c = cmd.image;
-        if (c.width == 0 or c.height == 0 or c.filter != .linear or !(c.rect.w > 0 and c.rect.h > 0)) continue;
+        if (!shrinks(c)) continue;
         const sx = @as(f32, @floatFromInt(c.width)) / c.rect.w;
         const sy = @as(f32, @floatFromInt(c.height)) / c.rect.h;
-        if (!std.math.isFinite(sx) or !std.math.isFinite(sy) or !(sx > 2 or sy > 2)) continue;
         const key = ImageCache.keyOf(c) orelse continue;
         // The pixels it draws, as `drawScaled` finds them: none in the clip, nothing to do.
         if (toPixel(@ceil(c.rect.x + c.rect.w - 0.5)) <= clip.x0 or toPixel(@ceil(c.rect.x - 0.5)) >= clip.x1 or
@@ -603,7 +610,11 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
                 // Unscaled at whole pixels: a copy.
                 const left = toPixel(c.rect.x);
                 const top = toPixel(c.rect.y);
-                for (0..c.height) |iy| for (0..c.width) |ix| {
+                // Only its pixels in the rows and columns drawn (a band's).
+                const cols = indexesIn(drawn.x0 - left, drawn.x1 - left, c.width);
+                const rows_in = indexesIn(drawn.y0 - top, drawn.y1 - top, c.height);
+                for (rows_in[0]..rows_in[1]) |iy| for (cols[0]..cols[1]) |ix| {
+                    if (builtin.is_test) test_native_pixels += 1;
                     const x = left + @as(i32, @intCast(ix)) - drawn.x0;
                     const y = top + @as(i32, @intCast(iy)) - drawn.y0;
                     view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
@@ -1125,6 +1136,16 @@ fn composite(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, dst: Sur
         view.blend(@intCast(x), @intCast(y), .{ .r = un(src >> 16, a), .g = un(src >> 8, a), .b = un(src, a), .a = a }, @intCast(m));
     };
 }
+
+/// `from..to` cut to `0..len`, as indexes.
+fn indexesIn(from: i32, to: i32, len: usize) [2]usize {
+    const n: i64 = @intCast(len);
+    const a: usize = @intCast(std.math.clamp(@as(i64, from), 0, n));
+    return .{ a, @max(a, @as(usize, @intCast(std.math.clamp(@as(i64, to), 0, n)))) };
+}
+
+/// Test-only: source pixels an unscaled image's loop went over.
+var test_native_pixels: u64 = 0;
 
 fn toPixel(v: f32) i32 {
     return @intFromFloat(std.math.clamp(@round(v), -1e9, 1e9));
@@ -1773,6 +1794,42 @@ test "image draws premultiplied pixels and skips transparent ones" {
             "........\n",
         &rows(px),
     );
+}
+
+test "an unscaled image goes over only its pixels in the rows and columns drawn" {
+    var src: [64 * 64]u32 = @splat(0xff336699);
+    var px: [64 * 64]u32 = @splat(0);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const cmds = [_]DrawList.Command{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .width = 64, .height = 64, .pixels = &src } }};
+    test_native_pixels = 0;
+    try renderArea(testing.allocator, &cmds, &b, .{ .x0 = 8, .y0 = 16, .x1 = 24, .y1 = 24 }, &r, &glyphs);
+    try testing.expectEqual(16 * 8, test_native_pixels);
+    try testing.expectEqual(0xff336699, px[16 * 64 + 8]);
+    try testing.expectEqual(0xff336699, px[23 * 64 + 23]);
+    try testing.expectEqual(0, px[15 * 64 + 8]);
+    try testing.expectEqual(0, px[16 * 64 + 24]);
+}
+
+test "a frame of images none shrunk allocates nothing for the image cache" {
+    var src = [_]u32{0xff336699};
+    var px: [4 * 4]u32 = @splat(0);
+    var b: Bitmap = .{ .pixels = &px, .width = 4, .height = 4, .stride = 4 };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var images: ImageCache = .init(testing.allocator, 1 << 20);
+    defer images.deinit();
+    var threads: Threads = .{};
+    defer threads.deinit(testing.allocator);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    const cmds = [_]DrawList.Command{.{ .image = .{ .rect = .{ .x = 1, .y = 1, .w = 1, .h = 1 }, .width = 1, .height = 1, .pixels = &src } }};
+    try renderThreaded(failing.allocator(), &cmds, &b, .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 }, &r, &glyphs, &images, &threads);
+    try testing.expectEqual(0xff336699, px[5]);
 }
 
 test "a glyph with a NaN position or an enormous size draws nothing; the rest of the frame draws" {

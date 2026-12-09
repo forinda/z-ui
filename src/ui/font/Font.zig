@@ -214,10 +214,10 @@ pub fn hasOutlines(f: *const Font) bool {
 }
 
 /// Whether the font has color glyphs we can draw: COLR layers (of its
-/// outlines) or CBDT images. A font of only images (Noto Color Emoji)
-/// has no outlines but is drawable.
+/// outlines: none without them) or CBDT images. A font of only images
+/// (Noto Color Emoji) has no outlines but is drawable.
 pub fn hasColor(f: *const Font) bool {
-    return f.tables.colr != null or (f.tables.cbdt != null and f.tables.cblc != null);
+    return (f.tables.colr != null and f.hasOutlines()) or (f.tables.cbdt != null and f.tables.cblc != null);
 }
 
 /// Whether `glyph` draws in color (`colorLayers` or `colorBitmap` has
@@ -226,8 +226,10 @@ pub fn isColorGlyph(f: *const Font, glyph: u16) bool {
     return f.colorLayers(glyph) != null or f.colorBitmap(glyph, 0) != null;
 }
 
-/// `glyph`'s COLR layers, or null when it has none (`color.layers`).
+/// `glyph`'s COLR layers, or null when it has none (`color.layers`) or
+/// the font has no outlines to draw them with.
 pub fn colorLayers(f: *const Font, glyph: u16) ?color.Layers {
+    if (!f.hasOutlines()) return null;
     return color.layers(f.tables.colr orelse return null, glyph);
 }
 
@@ -333,7 +335,9 @@ pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
         return box;
     }
     if (f.colorBitmap(glyph, std.math.inf(f32))) |b| {
-        const k = @as(f32, @floatFromInt(f.units_per_em)) / @as(f32, @floatFromInt(@max(1, b.ppem)));
+        const upem: f32 = @floatFromInt(f.units_per_em);
+        const k = upem / @as(f32, @floatFromInt(@max(1, b.ppem)));
+        const kx = upem / @as(f32, @floatFromInt(@max(1, b.ppem_x)));
         const m = b.metrics;
         const x0: f32 = @floatFromInt(m.bearing_x);
         const y1: f32 = @floatFromInt(m.bearing_y);
@@ -343,9 +347,9 @@ pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
             }
         }.round;
         return .{
-            .x_min = units(@floor(x0 * k)),
+            .x_min = units(@floor(x0 * kx)),
             .y_min = units(@floor((y1 - @as(f32, @floatFromInt(m.height))) * k)),
-            .x_max = units(@ceil((x0 + @as(f32, @floatFromInt(m.width))) * k)),
+            .x_max = units(@ceil((x0 + @as(f32, @floatFromInt(m.width))) * kx)),
             .y_max = units(@ceil(y1 * k)),
         };
     }
@@ -1027,6 +1031,28 @@ test "a font of color images only is drawable; its glyphs are color ones" {
     // Its box is the image's, in font units (1000 per em at 20 ppem: 50
     // a pixel): 2..22 px across, 16 px up to 2 px down.
     try testing.expectEqual(Box{ .x_min = 100, .y_min = -100, .x_max = 1100, .y_max = 800 }, f.glyphBox(3).?);
+}
+
+test "COLR layers in a face with no outlines are no color glyphs; its CBDT images still are" {
+    const gpa = testing.allocator;
+    const colr = try test_font.colrTable(gpa, &.{.{ .glyph = 5, .layers = &.{.{ .glyph = 1, .palette = color.foreground }} }});
+    defer gpa.free(colr);
+    var tf: TestFont = .{ .no_outlines = true, .extra = &.{.{ .tag = "COLR", .data = colr }} };
+    defer tf.deinit();
+    const f = try Font.parse(try tf.build(false));
+    try testing.expect(!f.hasColor());
+    try testing.expect(!f.isColorGlyph(5));
+    try testing.expectEqual(null, f.colorLayers(5));
+    const png = [_]u8{ 0x89, 'P', 'N', 'G' };
+    const t = try test_font.bitmapTables(gpa, 20, 3, &.{.{ .width = 20, .height = 18, .bearing_y = 16, .advance = 22, .png = &png }}, .offsets32, false);
+    defer gpa.free(t.cblc);
+    defer gpa.free(t.cbdt);
+    var both: TestFont = .{ .no_outlines = true, .extra = &.{ .{ .tag = "COLR", .data = colr }, .{ .tag = "CBLC", .data = t.cblc }, .{ .tag = "CBDT", .data = t.cbdt } } };
+    defer both.deinit();
+    const g = try Font.parse(try both.build(true));
+    try testing.expect(g.hasColor());
+    try testing.expect(g.isColorGlyph(3));
+    try testing.expect(!g.isColorGlyph(5));
 }
 
 test "a COLR glyph is a color one; its box holds every layer" {
