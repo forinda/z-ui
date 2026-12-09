@@ -21,8 +21,10 @@
 //! isut counts 0 or the type count; the footer a TZ string; nothing
 //! after it. Anything else is `error.Malformed`. Then `at` and `next`
 //! read times and types straight from the bytes, by binary search.
-//! Leap-second records are skipped (zui's times ignore leap seconds, as
-//! POSIX and Temporal do).
+//! zui's times ignore leap seconds, as POSIX and Temporal do: in a file
+//! with leap-second records (`right/` zones) transition times count
+//! them, so each is read less the correction of the last leap second at
+//! or before it (RFC 9636 section 3.2), and is POSIX time again.
 //!
 //! Spec: https://www.rfc-editor.org/rfc/rfc9636 (TZif version 4),
 //! https://www.rfc-editor.org/rfc/rfc8536
@@ -50,6 +52,9 @@ pub const Tzif = struct {
     chars: usize,
     /// The rule after the last transition; null when none is given.
     footer: ?posix_tz.Rule,
+    /// Where the leap-second records start, and how many.
+    leaps: usize = 0,
+    leap_count: u32 = 0,
 
     /// Checks `bytes` as a TZif file. `error.Malformed` for anything
     /// that isn't one, or one over `max_bytes`. Borrows `bytes`.
@@ -118,7 +123,8 @@ pub const Tzif = struct {
         }.of;
         const len = z.bytes.len;
         return end(z.times, z.time_count, z.time_size) <= len and end(z.indexes, z.time_count, 1) <= len and
-            end(z.types, z.type_count, 6) <= len and end(z.chars, z.char_count, 1) <= len;
+            end(z.types, z.type_count, 6) <= len and end(z.chars, z.char_count, 1) <= len and
+            end(z.leaps, z.leap_count, @as(u64, z.time_size) + 4) <= len;
     }
 
     /// How many transitions are at or before `t`, by binary search.
@@ -132,13 +138,34 @@ pub const Tzif = struct {
         return lo;
     }
 
-    /// Transition `i`'s time; `i` under `time_count`.
+    /// Transition `i`'s time in POSIX seconds; `i` under `time_count`.
     fn time(z: *const Tzif, i: u32) i64 {
-        const at_byte = z.times + @as(usize, i) * z.time_size;
+        const t = z.rawTime(z.times + @as(usize, i) * z.time_size);
+        return t -| z.correction(t);
+    }
+
+    /// The time at `at_byte`, as written.
+    fn rawTime(z: *const Tzif, at_byte: usize) i64 {
         return if (z.time_size == 4)
             std.mem.readInt(i32, z.bytes[at_byte..][0..4], .big)
         else
             std.mem.readInt(i64, z.bytes[at_byte..][0..8], .big);
+    }
+
+    /// The leap seconds counted in `t` as written: the correction of the
+    /// last leap-second record at or before it, by binary search; 0 with
+    /// none.
+    fn correction(z: *const Tzif, t: i64) i64 {
+        const size = @as(usize, z.time_size) + 4;
+        var lo: u32 = 0;
+        var hi: u32 = z.leap_count;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (z.rawTime(z.leaps + mid * size) <= t) lo = mid + 1 else hi = mid;
+        }
+        if (lo == 0) return 0;
+        const at_byte = z.leaps + (lo - 1) * size + z.time_size;
+        return std.mem.readInt(i32, z.bytes[at_byte..][0..4], .big);
     }
 
     /// The type transition `i` switches to; checked under `type_count`.
@@ -227,9 +254,11 @@ fn checkData(bytes: []const u8, h: Header, time_size: u8) error{Malformed}!struc
         .types = h.end + @as(usize, h.time) * (time_size + 1),
         .chars = h.end + @as(usize, h.time) * (time_size + 1) + @as(usize, h.type) * 6,
         .footer = null,
+        .leaps = h.end + @as(usize, h.time) * (time_size + 1) + @as(usize, h.type) * 6 + h.char,
+        .leap_count = h.leap,
     };
     for (0..h.time) |i| {
-        if (i > 0 and z.time(@intCast(i)) <= z.time(@intCast(i - 1))) return error.Malformed;
+        if (i > 0 and z.rawTime(z.times + i * time_size) <= z.rawTime(z.times + (i - 1) * time_size)) return error.Malformed;
         if (z.index(@intCast(i)) >= h.type) return error.Malformed;
     }
     const chars = bytes[z.chars..][0..h.char];
@@ -239,7 +268,7 @@ fn checkData(bytes: []const u8, h: Header, time_size: u8) error{Malformed}!struc
         if (record[4] > 1 or record[5] >= h.char) return error.Malformed;
         if (std.mem.indexOfScalar(u8, chars[record[5]..], 0) == null) return error.Malformed;
     }
-    // Leap-second records skipped; the isstd and isut flags 0 or 1.
+    // The isstd and isut flags 0 or 1.
     const flags = z.chars + h.char + @as(usize, h.leap) * (time_size + 4);
     for (bytes[flags..][0 .. h.isstd + h.isut]) |b| if (b > 1) return error.Malformed;
     return .{ .tzif = z, .end = h.end + size };
@@ -338,7 +367,8 @@ const Spec = struct {
     indexes: []const u8 = &.{},
     types: []const struct { i32, u8, u8 } = &.{.{ 3600, 0, 0 }},
     chars: []const u8 = "ABC\x00",
-    leaps: u32 = 0,
+    /// Leap-second records: occurrence, correction.
+    leaps: []const struct { i64, i32 } = &.{},
     isstd: u32 = 0,
     isut: u32 = 0,
     footer: []const u8 = "",
@@ -365,7 +395,7 @@ fn build(gpa: std.mem.Allocator, spec: Spec) ![]u8 {
         }
         try w.writeInt(u32, spec.isut, .big);
         try w.writeInt(u32, spec.isstd, .big);
-        try w.writeInt(u32, spec.leaps, .big);
+        try w.writeInt(u32, @intCast(spec.leaps.len), .big);
         try w.writeInt(u32, spec.time_count orelse @intCast(spec.times.len), .big);
         try w.writeInt(u32, spec.type_count orelse @intCast(spec.types.len), .big);
         try w.writeInt(u32, @intCast(spec.chars.len), .big);
@@ -377,9 +407,9 @@ fn build(gpa: std.mem.Allocator, spec: Spec) ![]u8 {
             try w.writeByte(t[2]);
         }
         try w.writeAll(spec.chars);
-        for (0..spec.leaps) |_| {
-            try w.splatByteAll(0, size);
-            try w.writeInt(i32, 0, .big);
+        for (spec.leaps) |l| {
+            if (size == 8) try w.writeInt(i64, l[0], .big) else try w.writeInt(i32, @intCast(l[0]), .big);
+            try w.writeInt(i32, l[1], .big);
         }
         try w.splatByteAll(0, spec.isstd + spec.isut);
     }
@@ -396,7 +426,7 @@ test "#581: built files of each version read" {
             .indexes = &.{ 1, 0 },
             .types = &.{ .{ 3600, 0, 0 }, .{ 7200, 1, 4 } },
             .chars = "ABC\x00DEF\x00",
-            .leaps = 2,
+            .leaps = &.{ .{ 0, 0 }, .{ 0, 0 } },
             .isstd = 2,
             .isut = 2,
             .footer = if (version == 0) "" else "ABC-1",
@@ -476,5 +506,27 @@ test "#581: every prefix of the real files is Malformed, and mutations parse or 
                 _ = z.next(t);
             }
         };
+    }
+}
+
+test "review of #589: a file with leap seconds (right/) has its transitions in POSIX seconds" {
+    const gpa = testing.allocator;
+    for ([_]u8{ 0, '2' }) |version| {
+        // A leap second at 50: transitions after it are a second later
+        // in the file than in POSIX time.
+        const bytes = try build(gpa, .{
+            .version = version,
+            .times = &.{ -100, 100 },
+            .indexes = &.{ 1, 0 },
+            .types = &.{ .{ 3600, 0, 0 }, .{ 7200, 1, 4 } },
+            .chars = "ABC\x00DEF\x00",
+            .leaps = &.{.{ 50, 1 }},
+        });
+        defer gpa.free(bytes);
+        const z = try Tzif.parse(bytes);
+        try testing.expectEqual(-100, z.next(-200).?);
+        try testing.expectEqual(99, z.next(-100).?);
+        try testing.expectEqual(7200, z.at(98).offset_s);
+        try testing.expectEqual(3600, z.at(99).offset_s);
     }
 }
