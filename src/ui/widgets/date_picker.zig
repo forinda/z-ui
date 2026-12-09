@@ -107,7 +107,7 @@ pub const Options = struct {
     max: ?PlainDate = null,
     /// Today: its day gets a ring and "Today", and a fresh calendar with
     /// no value starts on it. Null: the frame's (`Frame.today`: the
-    /// system's clock in the zone `Ui.loadLocalZone` read, else UTC),
+    /// system's clock in the local zone, `Ui.local_zone`, else UTC),
     /// and a shown calendar asks a frame at the next local midnight
     /// (`Frame.nextLocalMidnight`), or a minute on if sooner (a suspend,
     /// the clock set), so the ring moves overnight.

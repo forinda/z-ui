@@ -107,6 +107,10 @@ clock: i64 = 0,
 /// 1970-01-01 UTC; it moves with `clock`. 0 by default: the first of
 /// January 1970, a day no test's calendar shows unless it asks.
 wall_ns: i96 = 0,
+/// The environment `Ui.run` reads the local zone from (`TZ`, `TZDIR`)
+/// when the app hasn't (`Ui.loadLocalZone`); null by default: frames in
+/// UTC, whatever the machine running the tests. Borrowed.
+zone_env: ?*const std.process.Environ.Map = null,
 until: i64 = 0,
 /// The time given ran out and `wait` closed the window: that close is
 /// the end of the run, not one an app asked to confirm can refuse
@@ -368,6 +372,11 @@ pub fn setAppId(w: *Window, id: []const u8) error{InvalidAppId}!void {
 pub fn activate(w: *Window, token: []const u8) Error!void {
     w.token_len = @min(token.len, w.token_buf.len);
     @memcpy(w.token_buf[0..w.token_len], token[0..w.token_len]);
+}
+
+/// The environment the local zone is read from (`Ui.run`): `zone_env`.
+pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
+    return w.zone_env;
 }
 
 /// The token last given to `activate`, if any.

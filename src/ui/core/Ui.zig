@@ -272,8 +272,10 @@ clock_ms: i64 = 0,
 /// window's (`wall_ns` moved by its clock), else the system's real-time
 /// clock; `run` sets it.
 wall: time.Instant = .{ .ns = 0 },
-/// The system's time zone (`Frame.zone`), once `loadLocalZone` read it;
-/// null is UTC. Owned; freed by `deinit`.
+/// The system's time zone (`Frame.zone`): read by `run` from its
+/// window's environment (`openFromEnv`'s `TZ`, `TZDIR`) unless the app
+/// read it first (`loadLocalZone`); null is UTC. Owned; freed by
+/// `deinit`.
 local_zone: ?time.local.Local = null,
 /// Who draws the window's title bar when the system doesn't (GNOME):
 /// zui or the app (`TitleBar`).
@@ -1477,7 +1479,8 @@ pub const Frame = struct {
         return f.wall;
     }
 
-    /// The local time zone (`Ui.loadLocalZone`); UTC when not loaded.
+    /// The local time zone (`Ui.local_zone`: read by `run` or
+    /// `Ui.loadLocalZone`); UTC when not loaded.
     /// Borrows the `Ui`.
     pub fn zone(f: *const Frame) *const time.Zone {
         return f.local_zone;
@@ -1742,9 +1745,12 @@ fn syncTray(ui: *Ui, d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
 
 /// Reads the system's time zone (`time.loadLocal`: `TZ` and `TZDIR` in
 /// `env`, else `/etc/localtime`) for `Frame.zone`, `Frame.today` and
-/// the date picker's "Today"; called again, reads it again. Before it,
-/// or where it can't be read (logged at info; Windows and macOS until
-/// #584 and #585), frames are in UTC. Reads one small file, at once.
+/// the date picker's "Today"; called again, reads it again. `run` reads
+/// it once from its window's environment (`Window.openFromEnv`) when
+/// the app hasn't: call this to read another environment, or again
+/// after a change. Where it can't be read (logged at info; Windows and
+/// macOS until #584 and #585), frames are in UTC. Reads one small
+/// file, at once.
 pub fn loadLocalZone(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfMemory}!void {
     const found = try time.loadLocal(ui.gpa, env, .{});
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
@@ -1940,6 +1946,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
         ui.render_threads.io = null;
     };
+    // The system's zone, once, from the window's environment, unless
+    // the app read it (`loadLocalZone`).
+    if (ui.local_zone == null and @hasDecl(W, "zoneEnv")) if (window.zoneEnv()) |env| try ui.loadLocalZone(env);
     // Other windows left open by an earlier run were of this type.
     for (ui.windows.open.items) |x| std.debug.assert(x.kind == kindOf(W));
     ui.windows.close_main = false;
@@ -6066,6 +6075,38 @@ test "#572: Frame.nextLocalMidnight: the next day's first instant, after the gap
     f = try ui.begin(4, 4, 1);
     try testing.expectEqual(time.Instant.max, f.nextLocalMidnight());
     try f.end();
+}
+
+test "#572: run reads the local zone from the window's environment when the app hasn't" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    // The tz tests' fixtures as the zoneinfo tree.
+    try env.put("TZDIR", "src/ui/time/testdata/zoneinfo");
+    try env.put("TZ", "Europe_Paris");
+    w.zone_env = &env;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        zone_id: []const u8 = "",
+        fn build(app: *@This(), f: *Frame) !void {
+            app.zone_id = f.zone().id();
+        }
+    };
+    var app: App = .{};
+    w.advance(10);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("Europe_Paris", app.zone_id);
+    // Read once: the app's own (`loadLocalZone`) is kept.
+    try env.put("TZ", "EST5EDT,M3.2.0,M11.1.0");
+    try ui.loadLocalZone(&env);
+    try env.put("TZ", "UTC0");
+    w.advance(10);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqualStrings("EST5EDT,M3.2.0,M11.1.0", app.zone_id);
 }
 
 test "#572: loadLocalZone reads TZ for the frames' zone, again when called again" {

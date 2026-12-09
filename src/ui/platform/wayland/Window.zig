@@ -308,6 +308,9 @@ cursor_sent: u32 = 0,
 /// its strings in `cursor_env_mem`, ours).
 cursor_env: xcursor.Env = .{},
 cursor_env_mem: []u8 = &.{},
+/// `TZ` and `TZDIR` as `openFromEnv` found them (copies, ours), for the
+/// local zone `Ui.run` reads (`zoneEnv`); null when opened by `open`.
+zone_env: ?std.process.Environ.Map = null,
 /// The cursor surface the theme's images go on, and the buffer on it.
 cursor_surface: u32 = 0,
 cursor_buffer: u32 = 0,
@@ -507,7 +510,16 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
         .xdg_data_home = env.get("XDG_DATA_HOME"),
         .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
     });
+    w.zone_env = .init(gpa);
+    for ([_][]const u8{ "TZ", "TZDIR" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
     return w;
+}
+
+/// The environment the local zone is read from (`Ui.run`, when the app
+/// hasn't read it with `Ui.loadLocalZone`): `openFromEnv`'s `TZ` and
+/// `TZDIR`; null when opened by `open`.
+pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
+    return if (w.zone_env) |*m| m else null;
 }
 
 /// Creates a top-level window on `conn`, which it takes ownership of
@@ -770,6 +782,7 @@ pub fn close(w: *Window) void {
     if (w.cursor_surface != 0) c.request(w.cursor_surface, op.surface_destroy, .{}) catch {};
     w.dropCursorImages();
     w.keys.gpa.free(w.cursor_env_mem);
+    if (w.zone_env) |*m| m.deinit();
     if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
     if (w.keyboard != 0 and w.seat_bound >= 3) c.request(w.keyboard, op.keyboard_release, .{}) catch {};
