@@ -33,8 +33,9 @@
 //! written to `path.part`, synced, checked against a SHA-256 when given
 //! and renamed to `path`; progress read by the frame (`progress`); a
 //! resumable one keeps its `.part` and asks for the rest next time
-//! (`Range` with `If-Range`: only a 206 for exactly that range is
-//! appended, anything else starts over).
+//! (`Range` with `If-Range`, a strong validator only, sent only to the
+//! URL the part came from after redirects: only a 206 for exactly that
+//! range, to the file's end, is appended, anything else starts over).
 //!
 //! Headers and URLs are never logged: they carry tokens.
 //!
@@ -53,6 +54,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const http = std.http;
 const Waker = @import("../core/wake.zig");
+const PlainDate = @import("../time/calendar.zig").PlainDate;
 const log = std.log.scoped(.net);
 
 const Net = @This();
@@ -86,6 +88,8 @@ group: Io.Group = .init,
 next_id: u32 = 1,
 /// When `progressed` last said so, on the frame clock.
 reported_ms: i64 = std.math.minInt(i32),
+/// Tests' look at a download about to be synced and put in place.
+test_before_commit: if (builtin.is_test) ?*const fn (*Net, u32) void else void = if (builtin.is_test) null else {},
 
 /// At most this many requests at once (in flight or unheard).
 pub const max_requests = 64;
@@ -227,7 +231,8 @@ pub const FetchError = error{
     /// A download's path: empty, a NUL in it, ending in `/`, or longer
     /// than `max_path`.
     InvalidPath,
-    /// A download to the same path is in flight.
+    /// A download in flight writes this path: its own (`./f` and `f`
+    /// are one) or its `.part`.
     PathInUse,
 };
 
@@ -240,7 +245,9 @@ pub const Download = struct {
     /// not put in place and its `.part` deleted.
     sha256: ?[32]u8 = null,
     /// Keep `path.part` when it fails or is cancelled (cancel pauses it),
-    /// and ask for the rest next time.
+    /// and ask for the rest next time: only with a strong validator (an
+    /// ETag, or a Last-Modified a minute older than the response's
+    /// `Date`) and of the same URL after redirects, else from the start.
     resumable: bool = false,
     /// No total by default: a big file takes its time; quiet still ends it.
     timeouts: Timeouts = .{ .total_ms = null },
@@ -299,7 +306,7 @@ pub const Progress = struct {
 };
 
 /// How often a frame is asked while downloads move (`poll`): only when
-/// bytes came, to every window; nothing animates, so reduced motion
+/// bytes or the total came, to every window; nothing animates, so reduced motion
 /// changes nothing.
 pub const progress_ms = 100;
 /// The longest download path.
@@ -307,33 +314,46 @@ pub const max_path = 4096 - ".part".len - 1;
 /// The longest ETag or Last-Modified kept to resume with.
 pub const max_validator = 512;
 /// The extended attribute a resumable `.part` keeps its validator in:
-/// the first 16 bytes of the URL's SHA-256 in hex, a space, the
-/// validator.
+/// the URL asked's tag (`urlTag`), a space, the tag of the URL it came
+/// from after redirects, a space, the validator.
 const xattr_name = "user.zui.resume";
+const xattr_head = 2 * 33;
 
 /// A download's side of a job.
 const Save = struct {
     path: []const u8,
     part: []const u8,
+    /// `path` with `.` and `..` folded away (`./f` is `f`): what
+    /// `PathInUse` compares. Its own allocation.
+    key: []u8 = &.{},
     resumable: bool,
     expected: ?[32]u8,
     /// Written by the work, read by the frame (`progress`).
     received: std.atomic.Value(u64) = .init(0),
     total: std.atomic.Value(u64) = .init(unknown),
-    /// The file is in place: a cancel no longer undoes it.
-    renamed: std.atomic.Value(bool) = .init(false),
+    /// The commit point, shared with `cancel`: the work moves it from
+    /// `open` to `placing` just before it syncs and renames the part;
+    /// a cancel that got there first (`cancelled`) leaves the
+    /// destination as it was, one after it changes nothing.
+    commit: std.atomic.Value(Commit) = .init(.open),
+    /// The work's: the part is at `path` now.
+    renamed: bool = false,
     /// The work's: the open `.part`, where it resumes from and with
     /// what, a 416 heard, the result.
     file: ?Io.File = null,
     from: u64 = 0,
     validator: [max_validator]u8 = undefined,
     validator_len: usize = 0,
+    /// The tag of the URL the part came from: only a hop to it is asked
+    /// the range.
+    target: [32]u8 = undefined,
     restart: bool = false,
     size: u64 = 0,
     sha256: [32]u8 = @splat(0),
     resumed: u64 = 0,
 
     const unknown = std.math.maxInt(u64);
+    const Commit = enum(u8) { open, placing, cancelled };
 };
 
 /// A header's name and value as byte ranges of a job's `resp_text`.
@@ -372,8 +392,9 @@ const Job = struct {
     /// `connected` as `poll` last saw it: a change restarts the budget.
     seen_connected: bool = false,
     since_ms: i64,
-    /// A download's `received` as `progressed` last saw it.
+    /// A download's `received` and `total` as `progressed` last saw them.
     reported: u64 = 0,
+    reported_total: u64 = Save.unknown,
     /// What came, written by the work before it sets `stop`.
     outcome: Error!void = {},
     status: u16 = 0,
@@ -395,6 +416,7 @@ const Job = struct {
         }
         gpa.free(job.owned);
         gpa.free(job.headers);
+        if (job.save) |sv| gpa.free(sv.key);
         job.resp_headers.deinit(gpa);
         job.resp_text.deinit(gpa);
         job.resp_body.deinit(gpa);
@@ -509,6 +531,8 @@ fn start(net: *Net, request: Request, save: ?Save, own: bool, now_ms: i64) Fetch
         sv.part = owned[at - part.len .. at + ".part".len];
         _ = copyInto(owned, &at, ".part");
     }
+    if (own_save) |*sv| sv.key = try std.fs.path.resolve(gpa, &.{sv.path});
+    errdefer if (own_save) |sv| gpa.free(sv.key);
     const job = try gpa.create(Job);
     errdefer gpa.destroy(job);
     job.* = .{
@@ -530,7 +554,7 @@ fn start(net: *Net, request: Request, save: ?Save, own: bool, now_ms: i64) Fetch
     defer net.mutex.unlock(io);
     if (net.jobs.items.len + net.done.items.len >= max_requests) return error.TooManyRequests;
     if (own_save) |sv| for (net.jobs.items) |j| if (j.save) |other| {
-        if (std.mem.eql(u8, other.path, sv.path)) return error.PathInUse;
+        if (clashes(sv.key, other.key) or clashes(other.key, sv.key)) return error.PathInUse;
     };
     // Room for its answer now: a task never allocates to hand it over.
     try net.jobs.ensureUnusedCapacity(gpa, 1);
@@ -545,21 +569,36 @@ fn start(net: *Net, request: Request, save: ?Save, own: bool, now_ms: i64) Fetch
 
 /// Ends request or download `id`: it is answered `error.Cancelled`,
 /// whatever came (an answer not taken yet included), except a download
-/// whose file is already in place. An id already taken, or never given,
+/// already being put in place (synced, then renamed): that one goes on
+/// and is answered as it ends. An id already taken, or never given,
 /// does nothing.
 pub fn cancel(net: *Net, id: u32) void {
     const io = net.io orelse return;
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     for (net.jobs.items) |j| if (j.id == id) {
+        if (!cancels(j)) return;
         j.cancelled.store(true, .release);
         j.stop.set(io);
         return;
     };
     for (net.done.items) |j| if (j.id == id) {
-        j.cancelled.store(true, .release);
+        if (cancels(j)) j.cancelled.store(true, .release);
         return;
     };
+}
+
+/// Whether a download to `a` would write a file another to `b` uses:
+/// the same path, or `a` is `b`'s part.
+fn clashes(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b) or (a.len == b.len + ".part".len and std.mem.startsWith(u8, a, b) and std.mem.endsWith(u8, a, ".part"));
+}
+
+/// Whether a cancel still counts: a download past its commit point is
+/// put in place whatever comes.
+fn cancels(j: *Job) bool {
+    const sv = if (j.save) |*sv| sv else return true;
+    return sv.commit.cmpxchgStrong(.open, .cancelled, .acq_rel, .acquire) != .placing;
 }
 
 /// Checks the requests in flight against their timeouts at `now_ms`
@@ -607,7 +646,7 @@ fn deadlineOf(j: *const Job) ?i64 {
     return due;
 }
 
-/// Whether a download moved since this last said so, at most every
+/// Whether a download moved (or its total came) since this last said so, at most every
 /// `progress_ms` on the frame clock: a frame to show it.
 pub fn progressed(net: *Net, now_ms: i64) bool {
     const io = net.io orelse return false;
@@ -617,8 +656,10 @@ pub fn progressed(net: *Net, now_ms: i64) bool {
     var moved = false;
     for (net.jobs.items) |j| if (j.save) |*sv| {
         const r = sv.received.load(.acquire);
-        if (r != j.reported) moved = true;
+        const t = sv.total.load(.acquire);
+        if (r != j.reported or t != j.reported_total) moved = true;
         j.reported = r;
+        j.reported_total = t;
     };
     if (moved) net.reported_ms = now_ms;
     return moved;
@@ -707,7 +748,7 @@ pub fn takeDownloads(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]c
     const out = try arena.alloc(Downloaded, n);
     var i: usize = 0;
     for (net.done.items) |j| if (j.save) |*sv| {
-        out[i] = .{ .id = j.id, .result = if (j.cancelled.load(.acquire) and !sv.renamed.load(.acquire)) error.Cancelled else if (j.outcome) |_| .{
+        out[i] = .{ .id = j.id, .result = if (j.cancelled.load(.acquire)) error.Cancelled else if (j.outcome) |_| .{
             .status = j.status,
             .size = sv.size,
             .sha256 = sv.sha256,
@@ -810,8 +851,7 @@ fn watch(job: *Job) void {
     if (job.timed_out.load(.acquire)) job.outcome catch {
         job.outcome = error.Timeout; // cut short: its own error is how the cut looked
     };
-    const placed = if (job.save) |*sv| sv.renamed.load(.acquire) else false;
-    if (job.cancelled.load(.acquire) and !placed) job.outcome = error.Cancelled;
+    if (job.cancelled.load(.acquire)) job.outcome = error.Cancelled; // never once placing (`cancels`)
     net.finish(job);
 }
 
@@ -847,7 +887,8 @@ fn saveFile(job: *Job, sv: *Save) Error!void {
     const io = job.net.io.?;
     const cwd = Io.Dir.cwd();
     // ponytail: `.part` is opened following a symlink, and `PathInUse`
-    // compares paths as written (`./f` and `f` differ): fine in the
+    // compares paths folded as written (`./f` is `f`, but a relative
+    // path and its absolute one, or a link to it, differ): fine in the
     // user's own folders. No-follow opens and real paths if downloads
     // go to folders others write to.
     sv.file = cwd.createFile(io, sv.part, .{ .read = true, .truncate = false }) catch |err| {
@@ -861,7 +902,7 @@ fn saveFile(job: *Job, sv: *Save) Error!void {
         sv.file.?.close(io);
         sv.file = null;
         const keep = sv.resumable and if (job.outcome) |_| true else |err| err != error.Checksum;
-        if (!keep and !sv.renamed.load(.acquire)) cwd.deleteFile(io, sv.part) catch {};
+        if (!keep and !sv.renamed) cwd.deleteFile(io, sv.part) catch {};
     }
     if (sv.resumable) readResume(job, sv);
     var range_buf: [32]u8 = undefined;
@@ -897,17 +938,19 @@ fn readResume(job: *Job, sv: *Save) void {
     const io = job.net.io.?;
     const size = sv.file.?.length(io) catch return;
     if (size == 0) return;
-    var buf: [33 + max_validator]u8 = undefined;
+    var buf: [xattr_head + max_validator]u8 = undefined;
     const rc = std.os.linux.fgetxattr(sv.file.?.handle, xattr_name, &buf, buf.len);
     if (std.os.linux.errno(rc) != .SUCCESS) return;
     const got = buf[0..rc];
-    if (got.len < 34 or got[32] != ' ') return;
+    if (got.len <= xattr_head or got[32] != ' ' or got[65] != ' ') return;
     var hash: [32]u8 = undefined;
     if (!std.mem.eql(u8, got[0..32], &urlTag(job.url, &hash))) return;
-    const v = got[33..];
+    for (got[33..65]) |c| if (std.fmt.charToDigit(c, 16) catch null == null) return;
+    const v = got[xattr_head..];
     if (!validValidator(v)) return;
     @memcpy(sv.validator[0..v.len], v);
     sv.validator_len = v.len;
+    sv.target = got[33..65].*;
     sv.from = size;
 }
 
@@ -928,34 +971,67 @@ fn validValidator(v: []const u8) bool {
 }
 
 /// Writes (or removes) the `.part`'s validator for the response being
-/// saved: its strong ETag, else its Last-Modified.
-// ponytail: Last-Modified taken as sent, without RFC 9110 §13.1.5's rule
-// that it be 60 s older than `Date`; the checksum, when given, guards a
-// file changed within that minute. Parse `Date` if that bites.
+/// saved, with the URL it came from (`job.final_url`): its strong ETag,
+/// else its Last-Modified when that is strong too (RFC 9110 §8.8.2.2:
+/// `Date` a minute or more after it). Nothing else goes in `If-Range`
+/// (§13.1.5): without either, the next download starts over.
 fn writeResume(job: *Job, sv: *Save, head: http.Client.Response.Head) void {
     if (builtin.os.tag != .linux) return;
     const fd = sv.file.?.handle;
     var etag: ?[]const u8 = null;
     var modified: ?[]const u8 = null;
+    var date: ?[]const u8 = null;
     var it = head.iterateHeaders();
     while (it.next()) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "etag")) etag = h.value;
         if (std.ascii.eqlIgnoreCase(h.name, "last-modified")) modified = h.value;
+        if (std.ascii.eqlIgnoreCase(h.name, "date")) date = h.value;
     }
-    const v = if (etag != null and validValidator(etag.?)) etag.? else if (etag == null and modified != null and validValidator(modified.?)) modified.? else {
+    const strong_date = if (modified) |m| if (date) |d| strongDate(m, d) else false else false;
+    const v = if (etag != null and validValidator(etag.?)) etag.? else if (etag == null and strong_date and validValidator(modified.?)) modified.? else {
         _ = std.os.linux.fremovexattr(fd, xattr_name);
         return;
     };
-    var buf: [33 + max_validator]u8 = undefined;
+    var buf: [xattr_head + max_validator]u8 = undefined;
     var hash: [32]u8 = undefined;
     buf[0..32].* = urlTag(job.url, &hash);
     buf[32] = ' ';
-    @memcpy(buf[33..][0..v.len], v);
-    const rc = std.os.linux.fsetxattr(fd, xattr_name, &buf, 33 + v.len, 0);
+    buf[33..65].* = urlTag(job.final_url.items, &hash);
+    buf[65] = ' ';
+    @memcpy(buf[xattr_head..][0..v.len], v);
+    const rc = std.os.linux.fsetxattr(fd, xattr_name, &buf, xattr_head + v.len, 0);
     if (std.os.linux.errno(rc) != .SUCCESS) {
         _ = std.os.linux.fremovexattr(fd, xattr_name); // not the last file's validator
         log.info("download {d}: can't keep what resumes it: {t}", .{ job.id, std.os.linux.errno(rc) });
     }
+}
+
+/// Whether `Last-Modified: modified` is a strong validator, as RFC 9110
+/// §8.8.2.2 lets a client take it: `Date: date` at least 60 s later.
+/// Both IMF-fixdate; the obsolete forms (and anything else) aren't.
+fn strongDate(modified: []const u8, date: []const u8) bool {
+    const m = httpDate(modified) orelse return false;
+    const d = httpDate(date) orelse return false;
+    return d - m >= 60;
+}
+
+/// An IMF-fixdate (RFC 9110 §5.6.7), `Sun, 06 Nov 1994 08:49:37 GMT`,
+/// as seconds since 1970; null when it isn't one.
+fn httpDate(text: []const u8) ?i64 {
+    if (text.len != 29 or !std.mem.eql(u8, text[3..5], ", ") or text[7] != ' ' or text[11] != ' ' or text[16] != ' ' or
+        text[19] != ':' or text[22] != ':' or !std.mem.eql(u8, text[25..], " GMT")) return null;
+    const months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const month = for (0..12) |i| {
+        if (std.mem.eql(u8, text[8..11], months[3 * i ..][0..3])) break i + 1;
+    } else return null;
+    const day = decimal(text[5..7]) orelse return null;
+    const year = decimal(text[12..16]) orelse return null;
+    const h = decimal(text[17..19]) orelse return null;
+    const min = decimal(text[20..22]) orelse return null;
+    const sec = decimal(text[23..25]) orelse return null;
+    if (h > 23 or min > 59 or sec > 60) return null;
+    const date = PlainDate.from(@intCast(year), @intCast(month), @intCast(day), .reject) catch return null;
+    return @as(i64, date.epochDays()) * 86400 + @as(i64, @intCast(h * 3600 + min * 60 + sec));
 }
 
 /// A 206's `Content-Range: bytes first-last/complete` (RFC 9110
@@ -1005,7 +1081,9 @@ fn writeFile(job: *Job, sv: *Save, req: *http.Client.Request, head: http.Client.
         const value = headerValue(head, "content-range") orelse return error.BadResponse;
         const r = contentRange(value) orelse return error.BadResponse;
         if (r.first != sv.from) return error.BadResponse;
-        if (r.complete) |c| if (c != r.last + 1) return error.BadResponse;
+        // It must say it reaches the file's end: `*` (length unknown)
+        // doesn't, and a part that ends early would be taken whole.
+        if (r.complete != r.last + 1) return error.BadResponse;
         expect_len = r.last - r.first + 1;
         if (head.content_length) |n| if (n != expect_len.?) return error.BadResponse;
         base = sv.from;
@@ -1038,16 +1116,17 @@ fn writeFile(job: *Job, sv: *Save, req: *http.Client.Request, head: http.Client.
     var hashed: Io.Writer.Hashed(std.crypto.hash.sha2.Sha256) = .initHasher(&fw.interface, hasher, &hash_buf);
     const room = job.limits.body_bytes -| base;
     const n = readBody(job, req, head, &hashed.writer, base, @min(room, expect_len orelse room), false) catch |err| {
-        // What came is kept: a resumable part picks up after it. A range
-        // that went wrong: the part as it was, and the next time from
-        // the start (the same Range would fail the same way).
+        // What came is kept, a range's too: cut short or cancelled, a
+        // resumable part picks up after it, with the same validator. A
+        // range longer than it said: the part as it was, and the next
+        // time from the start (the same Range would fail the same way).
         hashed.writer.flush() catch {};
         fw.interface.flush() catch {};
-        if (expect_len) |l| {
+        if (expect_len) |l| if (err == error.TooLarge and l < room) {
             forgetResume(sv);
             file.setLength(io, base) catch {};
-            if (err == error.TooLarge and l < room) return error.BadResponse;
-        }
+            return error.BadResponse;
+        };
         return if (err == error.WriteFailed) fileError(job, &fw) else @errorCast(err);
     };
     hashed.writer.flush() catch return fileError(job, &fw);
@@ -1062,6 +1141,9 @@ fn writeFile(job: *Job, sv: *Save, req: *http.Client.Request, head: http.Client.
     // ponytail: the folder isn't synced after the rename (as Settings):
     // a crash just after may bring back the old file. Sync it if apps
     // count on the rename surviving.
+    if (builtin.is_test) if (job.net.test_before_commit) |look| look(job.net, job.id);
+    // The commit point: a cancel before it leaves the destination alone.
+    if (sv.commit.cmpxchgStrong(.open, .placing, .acq_rel, .acquire) != null) return error.Cancelled;
     const was = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(was);
     file.sync(io) catch return error.File;
@@ -1072,7 +1154,7 @@ fn writeFile(job: *Job, sv: *Save, req: *http.Client.Request, head: http.Client.
         log.info("download {d}: can't put the file in place: {t}", .{ job.id, err });
         return error.File;
     };
-    sv.renamed.store(true, .release);
+    sv.renamed = true;
 }
 
 /// The part no longer resumes: the next download asks for all of it.
@@ -1132,7 +1214,12 @@ fn exchange(job: *Job, added: []const Header) Error!void {
                 own.content_type = .{ .override = h.value };
             } else try extra.append(gpa, h);
         }
-        try extra.appendSlice(gpa, added);
+        // A resume's range goes only to the URL its part came from:
+        // another target, though its validator matched, is another file.
+        if (job.save) |*sv| {
+            var hash: [32]u8 = undefined;
+            if (std.mem.eql(u8, &sv.target, &urlTag(url.items, &hash))) try extra.appendSlice(gpa, added);
+        } else try extra.appendSlice(gpa, added);
         // A download is saved as sent: what a server compresses anyway
         // stays compressed, as curl saves it.
         if (job.save != null) own.accept_encoding = .{ .override = "identity" };
@@ -1326,6 +1413,7 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
     var decompress: http.Decompress = undefined;
     const reader = decompress.init(&transfer.interface, window, encoding);
     var written: u64 = 0;
+    var ended = false;
     const failed = struct {
         fn of(t: *const Transfer, d: *const http.Decompress, r: *http.Client.Request) Error {
             if (t.err) |e| return e;
@@ -1333,16 +1421,22 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
             return readError(r);
         }
     }.of;
-    while (true) {
-        const room: u64 = limit - written;
-        written += reader.stream(sink, .limited64(room +| 1)) catch |err| switch (err) {
-            error.EndOfStream => break,
+    while (written < limit) {
+        written += reader.stream(sink, .limited64(limit - written)) catch |err| switch (err) {
+            error.EndOfStream => {
+                ended = true;
+                break;
+            },
             error.WriteFailed => return error.WriteFailed,
             error.ReadFailed => return failed(&transfer, &decompress, req),
         };
         job.step();
         if (job.save) |*sv| sv.received.store(base + written, .release);
-        if (written > limit) return error.TooLarge;
+    }
+    if (!ended) {
+        // At the limit: a byte more is too large, and never reaches `sink`.
+        var more: [1]u8 = undefined;
+        if ((reader.readSliceShort(&more) catch return failed(&transfer, &decompress, req)) > 0) return error.TooLarge;
     }
     if (encoding == .identity) return written;
     // The compressed stream ended: so must its transfer (a chunked
@@ -2367,6 +2461,21 @@ fn sha(bytes: []const u8) [32]u8 {
     return out;
 }
 
+test "download: an HTTP date read or refused, every prefix and byte flip without a panic" {
+    const good = "Wed, 09 Dec 2026 10:00:00 GMT";
+    try testing.expectEqual(1796810400, httpDate(good).?);
+    try testing.expectEqual(784111777, httpDate("Sun, 06 Nov 1994 08:49:37 GMT").?);
+    for ([_][]const u8{ "Wed, 31 Feb 2026 10:00:00 GMT", "Wed, 09 Dec 2026 24:00:00 GMT", "Wed, 09 Dez 2026 10:00:00 GMT", "Wednesday, 09-Dec-26 10:00:00 GMT", "Wed Dec  9 10:00:00 2026" }) |bad|
+        try testing.expectEqual(null, httpDate(bad));
+    for (0..good.len) |n| _ = httpDate(good[0..n]);
+    var b: [good.len]u8 = good.*;
+    for (0..b.len) |i| for (0..256) |x| {
+        b[i] = @intCast(x);
+        _ = httpDate(&b);
+        b[i] = good[i];
+    };
+}
+
 test "download: Content-Range read or refused, every prefix and byte flip without a panic" {
     const r = contentRange("bytes 4-9/10").?;
     try testing.expectEqual(4, r.first);
@@ -2441,7 +2550,13 @@ test "download: chunked, its total unknown" {
 
 test "download: a dropped connection resumed with Range and If-Range, the prefix hashed" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
-    for ([_][]const u8{ "ETag: \"v1\"", "Last-Modified: Wed, 09 Dec 2026 10:00:00 GMT" }) |validator| {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "ETag: \"v1\"", "\"v1\"" },
+        // A strong date: sent a minute or more before the response.
+        .{ "Last-Modified: Wed, 09 Dec 2026 10:00:00 GMT\r\nDate: Wed, 09 Dec 2026 10:05:00 GMT", "Wed, 09 Dec 2026 10:00:00 GMT" },
+    };
+    for (cases) |case| {
+        const validator, const sent = case;
         var d: DownloadCase = undefined;
         try d.init();
         defer d.deinit();
@@ -2455,7 +2570,7 @@ test "download: a dropped connection resumed with Range and If-Range, the prefix
         _ = try d.start(.{ .resumable = true, .sha256 = sha("0123456789") });
         const head = try d.t.answer("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\n\r\n456789");
         try testing.expectEqualStrings("bytes=4-", TestServer.headerOf(head, "range").?);
-        try testing.expectEqualStrings(validator[std.mem.indexOf(u8, validator, ": ").? + 2 ..], TestServer.headerOf(head, "if-range").?);
+        try testing.expectEqualStrings(sent, TestServer.headerOf(head, "if-range").?);
         const saved = try (try d.one()).result;
         try testing.expectEqual(4, saved.resumed);
         try testing.expectEqual(10, saved.size);
@@ -2716,16 +2831,41 @@ test "download: out of memory starting one leaks nothing" {
     _ = try d.start(.{});
     _ = try d.t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     _ = try (try d.one()).result;
+    // Failures only in what this thread allocates (the start), the
+    // allocator installed until the work is done: the work never meets
+    // it failing, nor outlives it.
+    const Starting = struct {
+        thread: std.Thread.Id,
+        failing: std.testing.FailingAllocator,
+
+        fn allocator(st: *@This()) std.mem.Allocator {
+            return .{ .ptr = st, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.Thread.getCurrentId() == st.thread) return st.failing.allocator().rawAlloc(len, a, ra);
+            return testing.allocator.rawAlloc(len, a, ra);
+        }
+        fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+            return testing.allocator.rawResize(m, a, n, ra);
+        }
+        fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+            return testing.allocator.rawRemap(m, a, n, ra);
+        }
+        fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+            testing.allocator.rawFree(m, a, ra);
+        }
+    };
+    var starting: Starting = .{ .thread = std.Thread.getCurrentId(), .failing = undefined };
+    d.t.net.gpa = starting.allocator();
+    defer d.t.net.gpa = testing.allocator;
     var i: usize = 0;
     while (true) : (i += 1) {
-        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
-        d.t.net.gpa = failing.allocator();
-        const r = d.start(.{});
-        d.t.net.gpa = testing.allocator;
-        if (r) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
+        starting.failing = .init(testing.allocator, .{ .fail_index = i });
+        if (d.start(.{})) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
     }
     _ = try d.t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-    _ = try d.one(); // its work may have met the failing allocator
+    _ = try (try d.one()).result;
 }
 
 test "download: a stalled one asks the loop back in progress_ms, never at once" {
@@ -2777,6 +2917,174 @@ test "download: a 206 whose unit is in capitals is read; a 204 writes nothing an
     try testing.expectEqualStrings("0123456789", try d.read(d.path));
 }
 
+test "download: a resumed 206 of unknown length isn't taken for the file's end" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var d: DownloadCase = undefined;
+    try d.init();
+    defer d.deinit();
+    try cutShort(&d, "ETag: \"v1\"\r\n");
+    _ = try d.start(.{ .resumable = true });
+    _ = try d.t.answer("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/*\r\nContent-Length: 3\r\n\r\n456");
+    try testing.expectError(error.BadResponse, (try d.one()).result);
+    try testing.expect(!d.exists(d.path));
+    try testing.expectEqualStrings("0123", try d.read(d.part));
+}
+
+test "download: Last-Modified resumes only when Date says it is a minute old" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const modified = "Last-Modified: Wed, 09 Dec 2026 10:00:00 GMT\r\n";
+    const cases = [_]struct { []const u8, bool }{
+        .{ modified, false },
+        .{ modified ++ "Date: Wed, 09 Dec 2026 10:00:00 GMT\r\n", false },
+        .{ modified ++ "Date: Wed, 09 Dec 2026 10:00:59 GMT\r\n", false },
+        .{ modified ++ "Date: Wed, 09 Dec 2026 10:01:00 GMT\r\n", true },
+        .{ modified ++ "Date: Wed, 09 Dec 2026 10:01:00 UTC\r\n", false },
+        .{ "Last-Modified: 9 Dec 2026\r\nDate: Thu, 10 Dec 2026 10:00:00 GMT\r\n", false },
+        .{ "ETag: \"v1\"\r\nDate: Wed, 09 Dec 2026 10:00:00 GMT\r\n", true },
+    };
+    for (cases) |case| {
+        var d: DownloadCase = undefined;
+        try d.init();
+        defer d.deinit();
+        try cutShort(&d, case[0]);
+        _ = try d.start(.{ .resumable = true });
+        const head = try d.t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        try testing.expectEqual(case[1], TestServer.headerOf(head, "if-range") != null);
+        try testing.expectEqual(case[1], TestServer.headerOf(head, "range") != null);
+        _ = try (try d.one()).result;
+    }
+}
+
+test "download: a resume asks its range only of the target it was saved from" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var d: DownloadCase = undefined;
+    try d.init();
+    defer d.deinit();
+    const moved = "HTTP/1.1 302 Found\r\nLocation: /old\r\nContent-Length: 0\r\n\r\n";
+    _ = try d.start(.{ .resumable = true });
+    _ = try d.t.answer(moved);
+    _ = try d.t.answer("HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n0123");
+    try testing.expectError(error.Network, (try d.one()).result);
+    // The same target: the range goes to it, not to the hop before.
+    _ = try d.start(.{ .resumable = true });
+    try testing.expectEqual(null, TestServer.headerOf(try d.t.answer(moved), "range"));
+    const there = try d.t.answer("HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 10\r\n\r\n0123");
+    try testing.expectEqualStrings("bytes=4-", TestServer.headerOf(there, "range").?);
+    try testing.expectError(error.Network, (try d.one()).result);
+    // Another target, same ETag: the whole file.
+    _ = try d.start(.{ .resumable = true });
+    _ = try d.t.answer("HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n");
+    const new = try d.t.answer("HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expectEqual(null, TestServer.headerOf(new, "range"));
+    try testing.expectEqual(null, TestServer.headerOf(new, "if-range"));
+    _ = try (try d.one()).result;
+    try testing.expectEqualStrings("ok", try d.read(d.path));
+}
+
+test "download: a resumed transfer cut short or cancelled keeps what it had and resumes again" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const rest = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-9/10\r\nContent-Length: 4\r\n\r\n6789";
+    {
+        var d: DownloadCase = undefined;
+        try d.init();
+        defer d.deinit();
+        try cutShort(&d, "ETag: \"v1\"\r\n");
+        _ = try d.start(.{ .resumable = true });
+        _ = try d.t.answer("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\n\r\n45");
+        try testing.expectError(error.Network, (try d.one()).result);
+        _ = try d.start(.{ .resumable = true, .sha256 = sha("0123456789") });
+        try testing.expectEqualStrings("bytes=6-", TestServer.headerOf(try d.t.answer(rest), "range").?);
+        try testing.expectEqual(6, (try (try d.one()).result).resumed);
+        try testing.expectEqualStrings("0123456789", try d.read(d.path));
+    }
+    var d: DownloadCase = undefined;
+    try d.init();
+    defer d.deinit();
+    try cutShort(&d, "ETag: \"v1\"\r\n");
+    const id = try d.start(.{ .resumable = true });
+    const c = try d.t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\n\r\n45");
+    for (0..5000) |_| {
+        const p = try d.t.net.progress(d.t.arena.allocator());
+        if (p.len == 1 and p[0].received == 6) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    d.t.net.cancel(id);
+    try testing.expectError(error.Cancelled, (try d.one()).result);
+    _ = try d.start(.{ .resumable = true, .sha256 = sha("0123456789") });
+    try testing.expectEqualStrings("bytes=6-", TestServer.headerOf(try d.t.answer(rest), "range").?);
+    _ = try (try d.one()).result;
+    try testing.expectEqualStrings("0123456789", try d.read(d.path));
+}
+
+test "download: a cancel before the rename leaves the destination as it was" {
+    var d: DownloadCase = undefined;
+    try d.init();
+    defer d.deinit();
+    try d.tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = "old" });
+    d.t.net.test_before_commit = struct {
+        fn cancel(net: *Net, id: u32) void {
+            net.cancel(id); // as if pressed while the part syncs
+        }
+    }.cancel;
+    _ = try d.start(.{});
+    _ = try d.t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expectError(error.Cancelled, (try d.one()).result);
+    try testing.expectEqualStrings("old", try d.read(d.path));
+    try testing.expect(!d.exists(d.part));
+}
+
+test "download: a path and its .part are both reserved, ./f the same as f" {
+    var d: DownloadCase = undefined;
+    try d.init();
+    defer d.deinit();
+    var buf: [300]u8 = undefined;
+    _ = try d.start(.{});
+    try testing.expectError(error.PathInUse, d.t.net.download(d.url("/file"), d.part, .{}, 0));
+    try testing.expectError(error.PathInUse, d.t.net.download(d.url("/file"), try std.fmt.bufPrint(&buf, "./{s}", .{d.path}), .{}, 0));
+    _ = try d.t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    _ = try (try d.one()).result;
+    // One saving to f.part: f's part is its path.
+    _ = try d.t.net.download(d.url("/file"), d.part, .{}, 0);
+    try testing.expectError(error.PathInUse, d.start(.{}));
+    _ = try d.t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    _ = try (try d.one()).result;
+}
+
+test "download: learning its total asks a frame before a byte came" {
+    var d: DownloadCase = undefined;
+    try d.init();
+    defer d.deinit();
+    _ = try d.start(.{});
+    const c = try d.t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n");
+    for (0..5000) |_| {
+        const p = try d.t.net.progress(d.t.arena.allocator());
+        if (p.len == 1 and p[0].total != null) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(d.t.net.progressed(1000));
+    try testing.expect(!d.t.net.progressed(2000)); // nothing new since
+}
+
+test "download: a byte past the limit never reaches the part" {
+    var d: DownloadCase = undefined;
+    try d.init();
+    defer d.deinit();
+    _ = try d.start(.{ .resumable = true, .limits = .{ .body_bytes = 4 } });
+    _ = try d.t.answer("HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n01234\r\n0\r\n\r\n");
+    try testing.expectError(error.TooLarge, (try d.one()).result);
+    try testing.expectEqualStrings("0123", try d.read(d.part));
+    // Exactly at the limit is fine.
+    _ = try d.start(.{ .limits = .{ .body_bytes = 4 } });
+    _ = try d.t.answer("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n0123\r\n0\r\n\r\n");
+    try testing.expectEqual(4, (try (try d.one()).result).size);
+}
+
 test "own requests are answered only to takeOwn; an app's answered with them still comes in take" {
     var t: TestCase = try .init();
     defer t.deinit();
@@ -2785,17 +3093,18 @@ test "own requests are answered only to takeOwn; an app's answered with them sti
     _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret");
     const app = try t.net.fetch(.{ .url = t.url(&buf, "/app") }, 0);
     _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-    const a = t.arena.allocator();
-    var got: ?Fetched = null;
+    // Both answered and waiting: take gives the app's alone.
     for (0..5000) |_| {
-        got = try t.net.takeOwn(own, a);
-        if (got != null) break;
+        if (!t.net.busy()) break;
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     }
+    const a = t.arena.allocator();
+    const apps = try t.net.take(a);
+    try testing.expectEqual(1, apps.len);
+    try testing.expectEqual(app, apps[0].id);
+    try testing.expect(!t.net.answered());
+    const got = try t.net.takeOwn(own, a);
     try testing.expectEqualStrings("secret", (try got.?.result).body);
     try testing.expectEqual(null, try t.net.takeOwn(own, a)); // once
-    const apps = try t.one();
-    try testing.expectEqual(app, apps.id);
-    try testing.expect(!t.net.answered());
     try testing.expect(!t.net.busy());
 }
