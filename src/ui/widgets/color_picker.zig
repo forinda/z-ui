@@ -23,6 +23,13 @@
 //! Swatches are a radio group, one Tab stop, the arrows choose; each
 //! named by its `Swatch.name`, else its hex.
 //!
+//! Where the desktop's Screenshot portal can pick colors
+//! (`Frame.canPickColor`), an eyedropper button after the field asks it
+//! (`Frame.pickColor`): the desktop's own picker takes the pointer, and
+//! the color picked comes in a later frame and is set (opacity kept);
+//! cancelled or failed, nothing changes. A color button's pick lands
+//! though its popup closed meanwhile.
+//!
 //! A color button's popup is a dialog: Tab and Shift+Tab stay inside it
 //! and wrap. Escape closes it and puts back the color it opened with; a
 //! press outside closes it keeping the changes. The focus goes back to
@@ -47,8 +54,8 @@
 // ponytail: the area is 64 × 64 exact samples scaled up, blended in
 // linear light between them: within 3 levels of the exact color; more
 // samples (or a cached full-size image) if that ever shows.
-// ponytail: no eyedropper (the Screenshot portal's PickColor: #569), no
-// OKLCH or HSL fields; swatches are the app's, not edited or kept here.
+// ponytail: no OKLCH or HSL fields; swatches are the app's, not edited
+// or kept here.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -65,6 +72,8 @@ const text_input = @import("text_input.zig");
 const popup = @import("popup.zig");
 const icon = @import("icon.zig");
 const lucide = @import("../icons/lucide.zig");
+const button_mod = @import("button.zig");
+const tooltip = @import("tooltip.zig");
 
 /// The invalid field's alert icon, logical pixels (a field's error's).
 const alert_size = 14;
@@ -116,6 +125,9 @@ const State = struct {
     /// The area's slider the keys last moved: brightness, else
     /// saturation. Its region is the area's Tab stop.
     brightness: bool = false,
+    /// The eyedropper's pick on its way (`Frame.pickColor`'s id); 0 for
+    /// none.
+    pick: u32 = 0,
 };
 
 /// A color button's state.
@@ -123,6 +135,9 @@ const ButtonState = struct {
     open: bool = false,
     /// The color when it opened: Escape puts it back.
     start: Color = .transparent,
+    /// Its picker's eyedropper pick on its way, kept here so it lands
+    /// with the popup closed; 0 for none.
+    pick: u32 = 0,
 };
 
 /// Where a picker's parts go in its rect (pixels).
@@ -132,6 +147,8 @@ const Parts = struct {
     alpha: ?Rect,
     preview: Rect,
     field: Rect,
+    /// The eyedropper, when the portal can pick.
+    eye: ?Rect,
     /// The first swatch; the rest follow to its right, `step` apart.
     swatch: Rect,
     step: f32,
@@ -139,7 +156,7 @@ const Parts = struct {
     swatches: usize,
 };
 
-fn parts(f: *Ui.Frame, rect: Rect, opts: Options) error{OutOfMemory}!Parts {
+fn parts(f: *Ui.Frame, rect: Rect, opts: Options, eyedropper: bool) error{OutOfMemory}!Parts {
     const m = metrics(f);
     // A column: the area takes what the rows leave.
     var l: layout.Layout = .init(f.arena);
@@ -151,6 +168,7 @@ fn parts(f: *Ui.Frame, rect: Rect, opts: Options) error{OutOfMemory}!Parts {
     const row = try l.node(col, .{ .width = .grow, .height = .fixed(m.ch), .gap = m.gap });
     const preview = try l.node(row, .{ .width = .fixed(m.ch), .height = .fixed(m.ch) });
     const field = try l.node(row, .{ .width = .grow, .height = .fixed(m.ch) });
+    const eye = if (eyedropper) try l.node(row, .{ .width = .fixed(m.ch), .height = .fixed(m.ch) }) else null;
     const swatches = if (opts.swatches.len > 0) try l.node(col, strip) else null;
     l.solve(rect);
     const step = m.strip + @round(f.theme.spacing.xs * f.scale);
@@ -162,6 +180,7 @@ fn parts(f: *Ui.Frame, rect: Rect, opts: Options) error{OutOfMemory}!Parts {
         .alpha = if (alpha) |n| l.rect(n) else null,
         .preview = l.rect(preview),
         .field = l.rect(field),
+        .eye = if (eye) |n| l.rect(n) else null,
         .swatch = .{ .x = sw.x, .y = sw.y, .w = m.strip, .h = m.strip },
         .step = step,
         .swatches = fit,
@@ -194,7 +213,8 @@ pub fn colorPicker(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const id = f.id(src, opts.key);
-    return .{ .changed = try body(f, id, rect, value, opts, false), .id = id };
+    const st = try f.state(State, id);
+    return .{ .changed = try body(f, id, rect, value, opts, false, &st.pick), .id = id };
 }
 
 /// A button over `rect` (pixels) showing `value`; a click, Space or
@@ -226,6 +246,22 @@ pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (i.focused) try common.focusRing(f, rect, radius);
 
     var changed = false;
+    // The popup closed with a pick on its way (the desktop's picker took
+    // the pointer): the answer lands on the value and opens it again, as
+    // it was (Escape still puts back the color it first opened with), the
+    // focus on the eyedropper. Disabled, it's dropped.
+    if (opts.disabled) st.pick = 0;
+    if (!st.open and st.pick != 0) {
+        const got = takePick(f, &st.pick, value.*, opts);
+        if (got) |picked| if (!std.meta.eql(picked, value.*)) {
+            value.* = picked;
+            changed = true;
+        };
+        if (st.pick == 0) {
+            st.open = true;
+            f.focus(eyeId(pid));
+        }
+    }
     const was_open = st.open;
     try f.pushId(id);
     const w = 240 * f.scale;
@@ -235,7 +271,7 @@ pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (try popup.beginPopup(f, @src(), &st.open, rect, w + pad2, inner_h + pad2, .{ .role = .dialog, .label = name })) |inner| {
         // A dialog: Tab and Shift+Tab stay inside and wrap.
         _ = try f.interact(.of(pid, @src(), 0), common.grow(inner, pad2 / 2), .{ .block = true, .trap = true });
-        changed = try body(f, pid, inner, value, opts, true);
+        if (try body(f, pid, inner, value, opts, true, &st.pick)) changed = true;
         try popup.endPopup(f);
     }
     f.popId();
@@ -279,6 +315,34 @@ fn fieldSrc() std.builtin.SourceLocation {
     return @src();
 }
 
+/// The eyedropper's name, and its tooltip.
+const eye_label = "Pick Color From Screen";
+
+/// The eyedropper's id: built under `pid`'s scope from `eyeSrc`.
+fn eyeId(pid: Id) Id {
+    return .of(pid, eyeSrc(), 0);
+}
+
+fn eyeSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+/// The color the portal picked for `pending`, answered this frame
+/// (`Frame.picked_colors`): opaque, or with `value`'s opacity when the
+/// picker has an opacity strip. Cancelled or failed: none. Either way the
+/// pick is over (`pending` 0).
+fn takePick(f: *const Ui.Frame, pending: *u32, value: Color, opts: Options) ?Color {
+    if (pending.* == 0) return null;
+    for (f.picked_colors) |p| if (p.id == pending.*) {
+        pending.* = 0;
+        if (p.result != .picked) return null;
+        var c = p.color;
+        c.a = if (opts.alpha) value.a else 255;
+        return c;
+    };
+    return null;
+}
+
 /// What the picker is for: its label, else "Color".
 fn nameOf(opts: Options) []const u8 {
     return if (opts.label.len > 0) opts.label else "Color";
@@ -293,7 +357,7 @@ fn escaped(f: *const Ui.Frame) bool {
 /// Whether `id` is one of picker `pid`'s parts.
 fn holds(f: *const Ui.Frame, pid: Id, id: Id, opts: Options) bool {
     _ = f;
-    if (id == satId(pid) or id == briId(pid) or id == hueId(pid) or id == alphaId(pid) or id == fieldId(pid)) return true;
+    if (id == satId(pid) or id == briId(pid) or id == hueId(pid) or id == alphaId(pid) or id == fieldId(pid) or id == eyeId(pid)) return true;
     for (0..opts.swatches.len) |k| if (id == swatchId(swatchesId(pid), k)) return true;
     return false;
 }
@@ -340,15 +404,29 @@ fn Edit(comptime T: type) type {
 
 /// The picker `pid` over `rect`: true when it changed `value`.
 /// `in_popup`: the dialog around it has the name.
-fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popup: bool) !bool {
+fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popup: bool, pending: *u32) !bool {
     const st = try f.state(State, pid);
     sync(st, value.*);
-    const p = try parts(f, rect, opts);
+    const p = try parts(f, rect, opts, try f.canPickColor());
+    // The eyedropper gone (the portal with it) while it had the focus:
+    // the field takes it, inside the picker still.
+    if (p.eye == null and f.input.?.focused == eyeId(pid)) f.focus(fieldId(pid));
     // Disabled: drawn dimmed, as a group at half opacity.
     const dim = opts.disabled and try common.beginFade(f, rect, 0.5);
     const before = value.*;
     var hsv = st.hsv;
     var a: u8 = if (opts.alpha) value.a else 255;
+    // The eyedropper's color, picked before this frame's events and
+    // edits: they come after it, from it. Disabled, a pick is dropped.
+    if (opts.disabled) pending.* = 0;
+    const eyed = takePick(f, pending, value.*, opts);
+    if (eyed) |c| {
+        const n = c.toHsv();
+        if (n.v > 0) hsv.s = n.s;
+        if (n.s > 0 and n.v > 0) hsv.h = n.h;
+        hsv.v = n.v;
+        a = c.a;
+    }
 
     try f.beginNode(.{ .id = pid, .role = .group, .label = if (in_popup) "" else nameOf(opts), .bounds = rect, .disabled = opts.disabled });
     // Each part has its say, in the order they're built: area, hue,
@@ -397,6 +475,21 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
     st.len = text.items.len;
     f.popId();
     if (r.changed) st.editing = true;
+    // The eyedropper, after the field: a button asking the desktop's
+    // picker (the Screenshot portal), its name the tooltip too; its
+    // description the color (set below, as drawn), busy while a pick is
+    // on its way.
+    if (p.eye) |er| {
+        try f.pushId(pid);
+        if (try button_mod.iconButton(f, comptime eyeSrc(), er, lucide.pipette, eye_label, .{ .disabled = opts.disabled })) {
+            pending.* = f.pickColor() catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NoPortal => 0,
+            };
+        }
+        try tooltip.tooltip(f, @src(), er, eye_label, .{ .widget = if (opts.disabled) .none else eyeId(pid) });
+        f.popId();
+    }
     // Enter, or leaving the field: its color, if it is one.
     var whole: ?Edit(Color) = null;
     if (st.editing and (r.submitted or !fi.focused or !f.interaction(tid).focused)) {
@@ -445,7 +538,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
     }
     // A color set by the area, a strip or a swatch replaces what's
     // typed: stale text, invalid or not, goes.
-    if (sv != null or hue != null or alpha != null or picked != null) st.editing = false;
+    if (sv != null or hue != null or alpha != null or picked != null or eyed != null) st.editing = false;
     const invalid = st.editing and parse(st.buf[0..st.len]) == null;
     for (f.semantics.nodes.items) |*n| if (n.id == tid) {
         n.state.invalid = invalid;
@@ -481,6 +574,12 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
         try setNode(f, alpha_node, try std.fmt.allocPrint(f.arena, "{d:.0}%", .{pc}), .{ .min = 0, .max = 100, .value = pc, .step = 1 });
     }
     try swatchFace(f, p.preview, out, f.theme.radii.md * f.scale);
+    if (p.eye != null) for (f.semantics.nodes.items) |*n| if (n.id == eyeId(pid)) {
+        // The color a pick set, heard on the focused eyedropper (its
+        // description changing), and the tooltip's text not repeated.
+        n.description = try f.arena.dupe(u8, format(&hex, out));
+        n.state.busy = pending.* != 0;
+    };
     if (invalid) {
         // Not by colour alone: a 2 px edge and the alert icon, as a
         // field's error shows.
@@ -882,6 +981,7 @@ test "#430: format writes lowercase hex, alpha only when not opaque, and parses 
 }
 
 const t_ui = @import("test_ui.zig");
+const screenshot = @import("../platform/portal/screenshot.zig");
 const golden = @import("../render/golden.zig");
 const Key = @import("../platform/key.zig").Key;
 
@@ -908,7 +1008,7 @@ test "#430: a click in the area sets saturation and value there; a drag follows;
     defer t.deinit();
     var v: Color = .hex(0xff0000);
     var got = try picker(&t, &v, .{});
-    const p = try parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{}, false);
     t_ui.click(&t.ui, p.area.x + p.area.w / 2, p.area.y + p.area.h / 4);
     got = try picker(&t, &v, .{});
     try testing.expect(got[1].changed);
@@ -932,7 +1032,7 @@ test "#430: the hue survives grays: saturation 0, value 0, and a gray set by the
     defer t.deinit();
     var v: Color = .hex(0x3584e4);
     var got = try picker(&t, &v, .{});
-    const p = try parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{}, false);
     t_ui.key(&t.ui, .tab); // the area
     _ = try picker(&t, &v, .{});
     t_ui.key(&t.ui, .home); // saturation 0: a gray
@@ -1001,7 +1101,7 @@ test "#430: the field takes a color on Enter or when left; text that is no color
     defer t.deinit();
     var v: Color = .hex(0x000000);
     var got = try picker(&t, &v, .{});
-    const p = try parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{}, false);
     try testing.expectEqualStrings("#000000", nodeNamed(&got[0], "Hex").?.value);
     t_ui.click(&t.ui, p.field.x + 4, p.field.y + 4);
     _ = try picker(&t, &v, .{});
@@ -1043,7 +1143,7 @@ test "#430: Enter in the field then a click in the area, one frame: the click, a
     defer t.deinit();
     var v: Color = .hex(0x000000);
     var got = try picker(&t, &v, .{});
-    const p = try parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{}, false);
     t_ui.click(&t.ui, p.field.x + 4, p.field.y + 4);
     _ = try picker(&t, &v, .{});
     t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
@@ -1058,7 +1158,7 @@ test "#430: Enter in the field then a click in the area, one frame: the click, a
     var w: Color = .hex(0x000000);
     const opts: Options = .{ .swatches = &swatch_set, .key = 1 };
     got = try picker(&t, &w, opts);
-    const q = try parts(&got[0], box, opts);
+    const q = try parts(&got[0], box, opts, false);
     t_ui.click(&t.ui, q.field.x + 4, q.field.y + 4);
     _ = try picker(&t, &w, opts);
     t_ui.keyWith(&t.ui, .a, .{ .ctrl = true });
@@ -1107,7 +1207,7 @@ test "#430: a disabled picker takes nothing" {
     defer t.deinit();
     var v: Color = .hex(0x3584e4);
     var got = try picker(&t, &v, .{ .disabled = true });
-    const p = try parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{}, false);
     t_ui.click(&t.ui, p.area.x + 3, p.area.y + 3);
     t_ui.key(&t.ui, .tab);
     t_ui.key(&t.ui, .home);
@@ -1152,7 +1252,7 @@ test "#430 review: the chosen swatch is marked by a ring in the text color, seen
         var v = c;
         var got = try picker(&t, &v, .{ .swatches = &swatch_set });
         const k: usize = if (c.r == 0) 4 else 5;
-        const p = try parts(&got[0], box, .{ .swatches = &swatch_set });
+        const p = try parts(&got[0], box, .{ .swatches = &swatch_set }, false);
         const r = swatchRect(p, k);
         var ring = false;
         for (got[0].list.commands.items) |cmd| if (cmd == .border and std.meta.eql(cmd.border.color, got[0].theme.colors.text) and
@@ -1282,7 +1382,7 @@ test "#430 review: a color set by the area, a strip or a swatch replaces stale t
     defer t.deinit();
     var v: Color = .hex(0x000000);
     var got = try picker(&t, &v, .{});
-    const p = try parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{}, false);
     t_ui.click(&t.ui, p.field.x + 4, p.field.y + 4);
     _ = try picker(&t, &v, .{});
     t_ui.typeText(&t.ui, "zz");
@@ -1302,7 +1402,7 @@ test "#430 review: an invalid field shows the alert icon, not just a red edge" {
     defer t.deinit();
     var v: Color = .hex(0x000000);
     var got = try picker(&t, &v, .{});
-    const p = try parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{}, false);
     t_ui.click(&t.ui, p.field.x + 4, p.field.y + 4);
     _ = try picker(&t, &v, .{});
     t_ui.typeText(&t.ui, "zz");
@@ -1354,7 +1454,7 @@ test "#430 review: a strip's thumb changes under the pointer" {
     defer t.deinit();
     var v: Color = .hex(0x3584e4);
     var got = try picker(&t, &v, .{});
-    const p = try parts(&got[0], box, .{});
+    const p = try parts(&got[0], box, .{}, false);
     t.ui.addEvent(.{ .pointer_motion = .{ .x = p.hue.x + 20, .y = p.hue.y + 4 } });
     _ = try picker(&t, &v, .{});
     got = try picker(&t, &v, .{});
@@ -1457,7 +1557,7 @@ test "#430: the area's colors land within 3 levels of the color it stands for" {
     var v: Color = .hex(0x3584e4);
     var f = try t.frame(300, 340, 1);
     _ = try colorPicker(&f, @src(), box, &v, .{});
-    const p = try parts(&f, box, .{});
+    const p = try parts(&f, box, .{}, false);
     const b = try t.render(&f);
     defer testing.allocator.free(b.pixels);
     const h = v.toHsv().h;
@@ -1493,4 +1593,203 @@ test "#430: out of memory anywhere in two frames of a picker and an open color b
             }
         }
     }.run, .{});
+}
+
+/// A desktop on a socket pair whose Screenshot portal can pick colors
+/// (`pick_color` said ready); the bus end is never read. Linux only.
+const PickDesktop = struct {
+    bus: std.os.linux.fd_t,
+
+    fn init(t: *t_ui.TestUi) !PickDesktop {
+        const linux = std.os.linux;
+        const Desktop = @import("../platform/portal/Desktop.zig");
+        var sp: [2]linux.fd_t = undefined;
+        try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+        t.ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+        t.ui.desktop.?.pick_color = .ready;
+        return .{ .bus = sp[1] };
+    }
+
+    fn deinit(d: *PickDesktop) void {
+        _ = std.os.linux.close(d.bus);
+    }
+
+    /// The portal answers pick `id` (for the next frame).
+    fn answer(t: *t_ui.TestUi, id: u32, result: screenshot.Result, color: Color) !void {
+        try t.ui.desktop.?.picked.append(testing.allocator, .{ .id = id, .result = result, .color = color });
+    }
+};
+
+const eye_name = "Pick Color From Screen";
+
+/// The center of node `name`'s bounds.
+fn centerOf(f: *const Ui.Frame, name: []const u8) [2]f32 {
+    const b = nodeNamed(f, name).?.bounds;
+    return .{ b.x + b.w / 2, b.y + b.h / 2 };
+}
+
+test "#569: the eyedropper shows only where the portal can pick, a button after the field, disabled with the picker" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0x336699);
+    var f, _ = try picker(&t, &v, .{});
+    try testing.expectEqual(null, nodeNamed(&f, eye_name)); // no desktop
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    t.ui.desktop.?.pick_color = .none;
+    f, _ = try picker(&t, &v, .{});
+    try testing.expectEqual(null, nodeNamed(&f, eye_name)); // no portal
+    t.ui.desktop.?.pick_color = .ready;
+    f, _ = try picker(&t, &v, .{});
+    const eye = nodeNamed(&f, eye_name).?;
+    try testing.expectEqual(.button, eye.role);
+    const field = nodeNamed(&f, "Hex").?;
+    try testing.expect(eye.bounds.x >= field.bounds.x + field.bounds.w);
+    f, _ = try picker(&t, &v, .{ .disabled = true });
+    try testing.expect(nodeNamed(&f, eye_name).?.state.disabled);
+}
+
+test "#569: a click on the eyedropper asks the portal; the color it picked is set, alpha kept; cancelled or failed changes nothing" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hexa(0x33669980);
+    var f, var r = try picker(&t, &v, .{ .alpha = true });
+    const at = centerOf(&f, eye_name);
+    for ([_]screenshot.Result{ .cancelled, .failed, .picked }, 1..) |result, id| {
+        t_ui.click(&t.ui, at[0], at[1]);
+        f, r = try picker(&t, &v, .{ .alpha = true });
+        try testing.expect(!r.changed);
+        // Another pick's answer (the app's own) is left alone.
+        try PickDesktop.answer(&t, 99, .picked, .hex(0x000000));
+        try PickDesktop.answer(&t, @intCast(id), result, .hex(0xff8000));
+        f, r = try picker(&t, &v, .{ .alpha = true });
+        if (result == .picked) {
+            try testing.expect(r.changed);
+            try testing.expectEqual(Color.hexa(0xff800080), v);
+        } else {
+            try testing.expect(!r.changed);
+            try testing.expectEqual(Color.hexa(0x33669980), v);
+        }
+    }
+}
+
+test "#569: a color button's pick lands though its popup closed meanwhile, and opens it again; Escape then puts back the color it first opened with" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hex(0x336699);
+    try openButton(&t, &v);
+    var f, var r = try button(&t, &v);
+    const at = centerOf(&f, eye_name);
+    t_ui.click(&t.ui, at[0], at[1]);
+    _ = try button(&t, &v);
+    // The desktop's picker took the pointer: the popup closed (a press
+    // outside).
+    t_ui.click(&t.ui, 200, 400);
+    f, r = try button(&t, &v);
+    try testing.expectEqual(null, nodeNamed(&f, eye_name));
+    try PickDesktop.answer(&t, 1, .picked, .hex(0xff8000));
+    f, r = try button(&t, &v);
+    try testing.expect(r.changed);
+    try testing.expectEqual(Color.hex(0xff8000), v);
+    f, r = try button(&t, &v);
+    try testing.expect(nodeNamed(&f, eye_name).?.state.focused);
+    t_ui.key(&t.ui, .escape);
+    f, r = try button(&t, &v);
+    try testing.expectEqual(Color.hex(0x336699), v);
+}
+
+test "review of #569: a pick landing on a disabled picker is dropped" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hex(0x336699);
+    var f, var r = try picker(&t, &v, .{});
+    const at = centerOf(&f, eye_name);
+    t_ui.click(&t.ui, at[0], at[1]);
+    _ = try picker(&t, &v, .{});
+    try PickDesktop.answer(&t, 1, .picked, .hex(0xff8000));
+    f, r = try picker(&t, &v, .{ .disabled = true });
+    try testing.expect(!r.changed);
+    f, r = try picker(&t, &v, .{});
+    try testing.expectEqual(Color.hex(0x336699), v);
+}
+
+test "review of #569: a pick comes before the frame's edits: a screen reader's hue in the same frame still sets the hue" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hex(0x336699);
+    var f, _ = try picker(&t, &v, .{});
+    const at = centerOf(&f, eye_name);
+    t_ui.click(&t.ui, at[0], at[1]);
+    f, _ = try picker(&t, &v, .{});
+    try PickDesktop.answer(&t, 1, .picked, .hex(0xff0000));
+    // A screen reader sets the hue in the frame that hears the pick (no
+    // events: its edit is at index 0).
+    t.ui.value_request = .{ .id = nodeNamed(&f, "Hue").?.id, .value = 180 };
+    f, _ = try picker(&t, &v, .{});
+    try testing.expectApproxEqAbs(180, v.toHsv().h, 2);
+}
+
+test "review of #569: the eyedropper says the color as its description, busy while a pick is on its way; Space asks too" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hex(0x336699);
+    var f, _ = try picker(&t, &v, .{});
+    try testing.expectEqualStrings("#336699", nodeNamed(&f, eye_name).?.description);
+    try testing.expect(!nodeNamed(&f, eye_name).?.state.busy);
+    // Tab: area, hue, field, eyedropper.
+    for (0..4) |_| {
+        t_ui.key(&t.ui, .tab);
+        f, _ = try picker(&t, &v, .{});
+    }
+    try testing.expect(nodeNamed(&f, eye_name).?.state.focused);
+    t_ui.key(&t.ui, .space);
+    f, _ = try picker(&t, &v, .{});
+    f, _ = try picker(&t, &v, .{});
+    try testing.expect(nodeNamed(&f, eye_name).?.state.busy);
+    try PickDesktop.answer(&t, 1, .picked, .hex(0xff8000));
+    f, _ = try picker(&t, &v, .{});
+    try testing.expectEqualStrings("#ff8000", nodeNamed(&f, eye_name).?.description);
+    try testing.expect(!nodeNamed(&f, eye_name).?.state.busy);
+    // The portal gone: the focus goes to the field, not nowhere.
+    t.ui.desktop.?.pick_color = .none;
+    f, _ = try picker(&t, &v, .{});
+    f, _ = try picker(&t, &v, .{});
+    try testing.expect(nodeNamed(&f, "Hex").?.state.focused);
+}
+
+test "review of #569: in a window but the main one, whose frames don't hear picks, there's no eyedropper" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hex(0x336699);
+    var f = try t.frame(300, 340, 1);
+    f.window_id = @fromBackingInt(@intCast(1));
+    _ = try colorPicker(&f, @src(), box, &v, .{});
+    try testing.expectEqual(null, nodeNamed(&f, eye_name));
+    try testing.expectError(error.NoPortal, f.pickColor());
 }
