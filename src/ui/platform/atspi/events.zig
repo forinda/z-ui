@@ -465,6 +465,9 @@ fn markMoves(old: *const Snapshot, new: *Snapshot) void {
 /// percent at a time, not for every frame's sliver.
 fn valueHash(n: semantics.Node) u64 {
     var h: std.hash.Wyhash = .init(0);
+    // The length first, so the text and the percent after it can't run
+    // into each other ("Step 2" vs "Step " at 50%).
+    h.update(std.mem.asBytes(&n.value.len));
     h.update(n.value);
     if (n.range) |r| {
         const span = r.max - r.min;
@@ -631,4 +634,12 @@ fn dashed(comptime name: []const u8) []const u8 {
         const out = buf;
         return &out;
     }
+}
+
+test "valueHash: a text ending in a digit doesn't hash as a shorter text with a range" {
+    const at: semantics.Node = .{ .id = @fromBackingInt(@intCast(1)), .role = .progressbar, .label = "", .value = "Step 2", .state = .{}, .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .parent = null, .depth = 0 };
+    var ranged = at;
+    ranged.value = "Step ";
+    ranged.range = .{ .min = 0, .max = 100, .value = 50 }; // 50 is '2'
+    try std.testing.expect(valueHash(at) != valueHash(ranged));
 }
