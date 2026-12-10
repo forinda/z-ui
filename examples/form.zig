@@ -16,6 +16,12 @@
 //! removed; each has an id of its own, so its touched state stays with
 //! it when a row above goes.
 //!
+//! Username is checked with a server (`F.asyncRule`, a stand-in
+//! answering after 600 ms): once it's left, or 300 ms after the last
+//! edit, a spinner in the field meanwhile; a taken name ("ada", "admin",
+//! "root") is the field's error. Send pressed while it's being checked
+//! sends nothing (the button busy): press it again once it's answered.
+//!
 //! Errors show once a field is left or the form sent (`Show.blur`:
 //! never while someone types a first time, as the GNOME HIG asks), and
 //! from then on follow what's typed. Send checks everything, lists the
@@ -43,6 +49,8 @@ const Link = struct {
 /// What the form edits.
 const Signup = struct {
     name: Text = .empty,
+    /// Checked with the server (an async rule): taken or not.
+    username: Text = .empty,
     /// One of `countries`, picked in a combobox (none: left empty).
     country: Text = .empty,
     email: Text = .empty,
@@ -58,6 +66,7 @@ const F = zui.Form(Signup);
 const countries = [_][]const u8{ "Argentina", "Australia", "Brazil", "Canada", "Egypt", "Ethiopia", "France", "Germany", "Ghana", "India", "Japan", "Kenya", "Mexico", "Nigeria", "Rwanda", "South Africa", "Tanzania", "Uganda", "United Kingdom", "United States" };
 
 const rules = [_]F.PathRules{
+    F.rule("username", &.{ .minLen(3), .maxLen(32) }),
     F.rule("email", &.{ .required, .maxLen(254), .email }),
     F.rule("password", &.{ .required, .minLen(8) }),
     F.rule("confirm", &.{.required}),
@@ -70,6 +79,13 @@ fn confirmMatches(v: *const Signup, issues: *F.Issues) void {
         issues.fail("confirm", .{}, "Doesn't match the password.");
 }
 
+/// Asks the server whether the username is free: once its rules pass,
+/// when the field is left or 300 ms after the last edit, and on Send.
+const async_rules = [_]F.AsyncRule{F.asyncRule("username", App.askServer, "Couldn't check the username. Try again.")};
+
+/// What the stand-in server says is taken.
+const taken = [_][]const u8{ "ada", "admin", "root" };
+
 /// The app's state; `build` draws a frame from it. Public so zui's
 /// benchmarks (tools/bench) build its frames.
 pub const App = struct {
@@ -78,10 +94,47 @@ pub const App = struct {
     next_id: u64 = 1,
     /// How many times the form was sent (with no errors).
     sent: u32 = 0,
+    /// The server's question: its id (0: none) and when it answers. A
+    /// stand-in for `f.fetch` of a real endpoint, so the example runs
+    /// offline; a real app passes the fetch's id to `form.answer`.
+    asked: u32 = 0,
+    asking: u32 = 0,
+    answer_at: i64 = 0,
+    question: [64]u8 = undefined,
+    question_len: usize = 0,
+    /// Frames drawn with the spinner (for the tests).
+    spinner_frames: u32 = 0,
 
     /// An empty form allocating with `gpa`; free with `deinit`.
     pub fn init(gpa: std.mem.Allocator) !App {
-        return .{ .form = try .init(gpa, .{}, .{ .rules = &rules, .checks = &.{confirmMatches} }) };
+        return .{ .form = try .init(gpa, .{}, .{ .rules = &rules, .checks = &.{confirmMatches}, .async_rules = &async_rules }) };
+    }
+
+    /// The username's check (`F.Start`): asked, answered 600 ms later.
+    fn askServer(ctx: ?*anyopaque, f: *zui.Ui.Frame, name: []const u8) anyerror!u32 {
+        const app: *App = @ptrCast(@alignCast(ctx.?));
+        app.asked += 1;
+        app.asking = app.asked;
+        app.answer_at = f.time_ms + 600;
+        f.redraw_in = @min(f.redraw_in orelse 600, 600);
+        app.question_len = @min(name.len, app.question.len);
+        @memcpy(app.question[0..app.question_len], name[0..app.question_len]);
+        return app.asking;
+    }
+
+    /// The server's answer, once it's due.
+    fn hearServer(app: *App, f: *zui.Ui.Frame) !void {
+        if (app.asking == 0) return;
+        if (f.time_ms < app.answer_at) {
+            f.redraw_in = @intCast(app.answer_at - f.time_ms);
+            return;
+        }
+        const name = app.question[0..app.question_len];
+        const is_taken = for (taken) |t| {
+            if (std.ascii.eqlIgnoreCase(t, name)) break true;
+        } else false;
+        _ = try app.form.answer(f, app.asking, if (is_taken) .{ .invalid = "That username is taken." } else .ok);
+        app.asking = 0;
     }
 
     /// Frees what the app holds.
@@ -104,6 +157,8 @@ pub const App = struct {
         const w = zui.widgets;
         const L = zui.layout;
         const form = &app.form;
+        form.ctx = app; // the app moves before its first frame: set here
+        try app.hearServer(f);
         const s = f.scale;
         const pad = @round(f.theme.spacing.lg * s);
         const gap = @round(f.theme.spacing.sm * s);
@@ -126,7 +181,7 @@ pub const App = struct {
         // Rows: the summary, a row a field, a row a link, the add
         // button, the checkbox, the buttons.
         var l: L.Layout = .init(f.arena);
-        const grid_rows = try f.arena.alloc(L.Track, 1 + rows.len + 1 + links + 3);
+        const grid_rows = try f.arena.alloc(L.Track, 1 + rows.len + 2 + links + 3);
         @memset(grid_rows, .fit);
         const grid = try l.node(.none, .{
             .width = .grow,
@@ -144,20 +199,24 @@ pub const App = struct {
             ln.* = try l.node(grid, .{ .content = try w.fieldLabelContent(f, r.label, .{ .label_rect = o.label_rect, .required = form.requires(r.path) }), .cell = .{ .row = @intCast(row) } });
             fd.* = try l.node(grid, .{ .content = try F.fieldContent(f, r.label, ctl, o), .cell = .{ .column = 1, .row = @intCast(row) } });
         }
+        // Username: checked with the server.
+        const user_row: u16 = 1 + rows.len;
+        const user_label = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Username", .{ .label_rect = beside.label_rect }), .cell = .{ .row = user_row } });
+        const user = try l.node(grid, .{ .content = try F.fieldContent(f, "Username", ctl, beside), .cell = .{ .column = 1, .row = user_row } });
         // Country: a combobox.
-        const country_row: u16 = 1 + rows.len;
+        const country_row: u16 = 2 + rows.len;
         const country_label = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Country", .{ .label_rect = beside.label_rect }), .cell = .{ .row = country_row } });
         const country = try l.node(grid, .{ .content = try F.fieldContent(f, "Country", ctl, beside), .cell = .{ .column = 1, .row = country_row } });
         // A link: its field and a Remove button, side by side.
         const link_rows = try f.arena.alloc([3]L.Node, links);
         for (link_rows, 0..) |*lr, k| {
-            const row: u16 = @intCast(1 + rows.len + 1 + k);
+            const row: u16 = @intCast(1 + rows.len + 2 + k);
             lr[0] = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Link", .{ .label_rect = beside.label_rect, .required = form.requires("links[].url") }), .cell = .{ .row = row } });
             const pair = try l.node(grid, .{ .width = .grow, .gap = gap, .cell = .{ .column = 1, .row = row } });
             lr[1] = try l.node(pair, .{ .width = .grow, .content = try F.fieldContent(f, "Link", ctl, beside) });
             lr[2] = try l.node(pair, .{ .content = try w.buttonContent(f, "Remove") });
         }
-        const after: u16 = @intCast(1 + rows.len + 1 + links);
+        const after: u16 = @intCast(1 + rows.len + 2 + links);
         const add = try l.node(grid, .{ .content = try w.buttonContent(f, "Add a link"), .cell = .{ .column = 1, .row = after, .justify = .start } });
         const check = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = after + 1 } });
         // Across both columns, the buttons at its end.
@@ -182,6 +241,23 @@ pub const App = struct {
             try form.endField(f, fld);
         }
         {
+            const fld = try form.field(f, "username", .{}, l.rect(user), "Username", .{ .label_rect = l.rect(user_label) });
+            const c = fld.control;
+            // While the server is asked: a spinner in room kept at the
+            // field's end.
+            _ = try w.textInput(f, @src(), c, form.gpa, fld.value, .{ .max_len = 32, .trailing = if (fld.pending) c.h else 0 });
+            try form.endField(f, fld);
+            if (fld.pending) {
+                const in = @round(c.h / 4);
+                const at: zui.DrawList.Rect = .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in };
+                try w.spinner(f, at, .{ .label = "Checking the username" });
+                // A status, so a screen reader says it as it appears
+                // (Send busy alone isn't spoken).
+                try f.describe(.{ .role = .status, .label = "Checking the username…", .bounds = at });
+                app.spinner_frames += 1;
+            }
+        }
+        {
             const fld = try form.field(f, "country", .{}, l.rect(country), "Country", .{ .label_rect = l.rect(country_label) });
             _ = try w.combobox(f, @src(), fld.control, form.gpa, fld.value, &countries, .{ .label = "Country", .placeholder = "Type to search" });
             try form.endField(f, fld);
@@ -199,7 +275,9 @@ pub const App = struct {
         if (try w.button(f, @src(), l.rect(add), "Add a link", .{})) try app.addLink();
         _ = try w.checkbox(f, @src(), l.rect(check), "Send me news", &form.values.subscribe, .{});
         if (try w.button(f, @src(), l.rect(cancel), "Clear", .{})) try form.reset(null);
-        if (try w.button(f, @src(), l.rect(send), "Send", .{ .kind = .primary })) {
+        // Busy while the username is being checked: pressed then, it
+        // sends nothing; press again once it's answered.
+        if (try w.button(f, @src(), l.rect(send), "Send", .{ .kind = .primary, .busy = form.checking() })) {
             // Checks everything (fields not built too) and focuses the
             // first to fix; true when the values can go.
             if (try form.submit(f)) {
@@ -400,6 +478,50 @@ test "form: Country is a combobox filtering as it's typed; Down and Enter pick, 
     w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
     w3.inject(.{ .text = .init("x") });
     w3.inject(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    w3.advance(1000);
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqualStrings("", app.form.values.country.items);
+}
+
+test "form: Username is checked with the server once left: a taken one says so, another passes; a spinner while it waits" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = try .init(gpa);
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 640, 560, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    // Typed, then left: the check starts at once; the window runs until
+    // the server answers, a spinner meanwhile.
+    var w2: zui.headless.Window = try .open(gpa, 640, 560, 1);
+    defer w2.close();
+    click(&w2, try find(&ui, .text_input, "Username"));
+    w2.inject(.{ .text = .init("ada") });
+    try ui.run(testing.io, &w2, &app, App.build);
+    w2.inject(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    w2.advance(1000);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expect(app.spinner_frames > 0);
+    try testing.expect(find(&ui, .status, "Checking the username…") == error.NotFound); // gone once answered
+    _ = try find(&ui, .alert, "That username is taken.");
+    try testing.expect(try invalid(&ui, .text_input, "Username"));
+    try testing.expect(!app.form.pending("username"));
+    // Another name: no error once answered.
+    var w3: zui.headless.Window = try .open(gpa, 640, 560, 1);
+    defer w3.close();
+    click(&w3, try find(&ui, .text_input, "Username"));
+    w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
+    w3.inject(.{ .text = .init("2") });
+    try ui.run(testing.io, &w3, &app, App.build);
+    w3.inject(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    w3.advance(1000); // past the server's 600 ms
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expect(find(&ui, .alert, "That username is taken.") == error.NotFound);
+    try testing.expect(!try invalid(&ui, .text_input, "Username"));
+    try testing.expect(!app.form.pending("username")); // answered, not still asking
+    try testing.expectEqual(2, app.asked);
 }

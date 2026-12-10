@@ -6,7 +6,7 @@
 //! editor in forinda/swala) depend on it; it depends on nothing.
 //!
 //! Logging: zui logs through `std.log` with one scope per layer
-//! (`wayland`, `dbus`, `atspi`, `portal`, `font`, `text`, `time`, `render`, `core`) and never picks levels
+//! (`wayland`, `dbus`, `atspi`, `portal`, `net`, `font`, `text`, `time`, `render`, `core`) and never picks levels
 //! or output. Debug logs are chatty (`wayland` traces every message,
 //! `font` every glyph rasterized, `core` every frame), and std's default
 //! level in Debug builds is `debug`, so an app should set levels, e.g.:
@@ -21,6 +21,13 @@
 
 /// The UI: a frame loop over a window (`run`), a frame per build (`Frame`), widget state, fonts, the semantic tree.
 pub const Ui = @import("core/Ui.zig");
+/// HTTP requests from frames (`Frame.fetch`, `Frame.fetched`): `Request`,
+/// `Response`, `Error`, `Timeouts`, `Limits`.
+pub const net = @import("net/Net.zig");
+/// Secrets in the desktop's keyring (the Secret Service API): `Key`,
+/// `Answer` (`Frame.secrets`), errors and limits; `Frame.storeSecret`,
+/// `lookUpSecret` and `deleteSecret` ask.
+pub const secrets = @import("platform/portal/secrets.zig");
 /// An input or window event (pointer, key, text, resize, close, paste), in pixels.
 pub const Event = @import("platform/event.zig").Event;
 /// Mouse cursor shapes (`Frame.cursor`).
@@ -291,6 +298,10 @@ test {
     _ = @import("platform/app_id.zig");
     _ = @import("platform/formats.zig");
     _ = @import("core/wake.zig");
+    _ = @import("net/Net.zig");
+    _ = @import("net/oauth.zig");
+    _ = @import("net/SignIn.zig");
+    _ = @import("net/test_server.zig");
     _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
@@ -340,6 +351,7 @@ test {
     _ = @import("platform/portal/file_chooser.zig");
     _ = @import("platform/portal/screenshot.zig");
     _ = @import("platform/portal/tray.zig");
+    _ = @import("platform/portal/secrets.zig");
     _ = @import("core/tray.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
@@ -355,6 +367,7 @@ test {
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
         _ = @import("platform/portal/TrayItem.zig");
+        _ = @import("platform/portal/SecretService.zig");
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
