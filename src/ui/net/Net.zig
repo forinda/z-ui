@@ -81,7 +81,9 @@ pub const Timeouts = struct {
     /// for each redirect.
     connect_ms: ?u32 = 5_000,
     /// Waiting for the next bytes once sent: the head, then each part of
-    /// the body.
+    /// the body. Progress is seen when `poll` runs, so a request may sit
+    /// quiet a little longer than this (up to two polls apart); a head
+    /// is one wait, however slowly it comes.
     idle_ms: ?u32 = 5_000,
     /// The whole request, from `fetch` to its body's last byte.
     total_ms: ?u32 = 300_000,
@@ -120,7 +122,8 @@ pub const Request = struct {
     /// Sent as given (at most `max_headers`), `Authorization` included;
     /// it, `Cookie` and `Proxy-Authorization` are dropped once a
     /// redirect goes to another origin. `User-Agent`, `Accept-Encoding`
-    /// and `Content-Type` replace zui's; `Host`, `Connection`,
+    /// and `Content-Type` replace std's (`zig/<version> (std.http)`,
+    /// `gzip, deflate`); `Host`, `Connection`,
     /// `Content-Length` and `Transfer-Encoding` are zui's to send
     /// (`InvalidHeader`).
     headers: []const Header = &.{},
@@ -399,6 +402,9 @@ pub fn busy(net: *Net) bool {
 /// The answers since the last call, oldest first, copied into `arena`
 /// (bodies, headers, URLs); each taken once. On out of memory none is
 /// taken: they wait for the next call.
+// ponytail: bodies copied into the arena under the lock, held twice
+// for a moment (64 × `body_bytes` at worst). Hand the buffers over,
+// freed the frame after, if big answers show in frame times.
 pub fn take(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]const Fetched {
     const io = net.io orelse return &.{};
     net.mutex.lockUncancelable(io);
@@ -466,6 +472,9 @@ fn isTokenChar(c: u8) bool {
 /// cancel, a deadline, `deinit`), ends it, and hands the answer over.
 /// Never on the frame thread: with libc linked, a name lookup can't be
 /// interrupted, and ending it waits for that.
+// ponytail: with libc linked (getaddrinfo), a cancelled or timed-out
+// request is answered only when its name lookup returns, and `deinit`
+// waits for it. Lift when std resolves with getaddrinfo_a/gai_cancel.
 fn watch(job: *Job) void {
     const net = job.net;
     const io = net.io.?;
@@ -480,6 +489,7 @@ fn watch(job: *Job) void {
     if (job.timed_out.load(.acquire)) job.outcome catch {
         job.outcome = error.Timeout; // cut short: its own error is how the cut looked
     };
+    if (job.cancelled.load(.acquire)) job.outcome = error.Cancelled;
     net.finish(job);
 }
 
@@ -514,6 +524,8 @@ fn exchange(job: *Job) Error!void {
     var body = job.body;
     // Credentials go only while every hop stayed on the first origin.
     var private = true;
+    // The body's headers go with the body (fetch's redirect step 11).
+    var body_headers = true;
     var hops: u8 = 0;
     var extra: std.ArrayList(Header) = .empty;
     defer extra.deinit(gpa);
@@ -523,6 +535,7 @@ fn exchange(job: *Job) Error!void {
         extra.clearRetainingCapacity();
         for (job.headers) |h| {
             if (!private and isPrivate(h.name)) continue;
+            if (!body_headers and isBodyHeader(h.name)) continue;
             if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
                 own.user_agent = .{ .override = h.value };
             } else if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) {
@@ -541,6 +554,11 @@ fn exchange(job: *Job) Error!void {
         if (lone) net.ca_mutex.lock(net.io.?) catch return error.Network;
         var req = client.request(method, uri, .{
             .redirect_behavior = .unhandled,
+            // ponytail: a connection per request, closed after it: no
+            // stale pooled connection to fail on, no framing left over
+            // for the next. Keep-alive with one retry on a reused
+            // connection (RFC 9112 §9.3.1) if apps fetch in bursts.
+            .keep_alive = false,
             .headers = own,
             .extra_headers = extra.items,
         }) catch |err| {
@@ -555,14 +573,28 @@ fn exchange(job: *Job) Error!void {
             c.closing = true;
         };
         req.reader.max_head_len = @min(job.limits.head_bytes, max_head_bytes);
-        if (body) |b| {
-            req.sendBodyComplete(b) catch return error.Network;
-        } else if (method.requestHasBody()) {
-            req.sendBodyComplete(&.{}) catch return error.Network;
+        if (method.requestHasBody()) {
+            // Sent in pieces, each progress: a slow upload isn't idle.
+            const b = body orelse &.{};
+            req.transfer_encoding = .{ .content_length = b.len };
+            var bw = req.sendBodyUnflushed(&.{}) catch return error.Network;
+            req.connection.?.flush() catch return error.Network;
+            job.connected.store(true, .release);
+            job.step();
+            var at: usize = 0;
+            while (at < b.len) {
+                const n = @min(b.len - at, 16 * 1024);
+                bw.writer.writeAll(b[at..][0..n]) catch return error.Network;
+                bw.flush() catch return error.Network;
+                at += n;
+                job.step();
+            }
+            bw.end() catch return error.Network;
+            req.connection.?.flush() catch return error.Network;
         } else {
             req.sendBodiless() catch return error.Network;
+            job.connected.store(true, .release);
         }
-        job.connected.store(true, .release);
         job.step();
         const head = try receiveHead(&req);
         job.step();
@@ -573,6 +605,9 @@ fn exchange(job: *Job) Error!void {
             hops += 1;
             var aux: [max_url]u8 = undefined;
             if (location.len > aux.len) return error.BadResponse;
+            // Written into the next request line as it is: no controls
+            // or spaces (std's parser leaves a bare LF in a value).
+            for (location) |c| if (c <= ' ' or c == 0x7f) return error.BadResponse;
             @memcpy(aux[0..location.len], location);
             var rest: []u8 = &aux;
             const next = uri.resolveInPlace(location.len, &rest) catch return error.BadResponse;
@@ -588,6 +623,7 @@ fn exchange(job: *Job) Error!void {
             if ((head.status == 303 and method != .HEAD) or ((head.status == 301 or head.status == 302) and method == .POST)) {
                 method = .GET;
                 body = null;
+                body_headers = false;
             }
             if (req.connection) |c| c.closing = true; // its body unread
             continue;
@@ -678,51 +714,172 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
     if (head.content_encoding == .identity) if (head.content_length) |n| if (n > limit) return error.TooLarge;
     const window: []u8 = if (head.content_encoding == .identity) &.{} else try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
-    var response: http.Client.Response = .{ .request = req, .head = head };
-    var transfer: [64]u8 = undefined;
+    // Done with std's framing: its chunk parser takes sizes that
+    // overflow it and letters past `f` as digits.
+    req.reader.state = .ready;
+    var transfer_buf: [64]u8 = undefined;
+    var transfer: Transfer = .init(req.reader.in, &transfer_buf, if (head.transfer_encoding == .chunked)
+        .chunk_size
+    else if (head.content_length) |n| .{ .length = n } else .until_close);
     var decompress: http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer, &decompress, window);
+    const reader = decompress.init(&transfer.interface, window, head.content_encoding);
     var out: Io.Writer.Allocating = .fromArrayList(gpa, &job.resp_body);
     defer job.resp_body = out.toArrayList();
+    const failed = struct {
+        fn of(t: *const Transfer, d: *const http.Decompress, r: *http.Client.Request) Error {
+            if (t.err) |e| return e;
+            if (d.* == .flate) if (d.flate.err != null) return error.BadResponse;
+            return readError(r);
+        }
+    }.of;
     while (true) {
         const room: u64 = limit - out.written().len;
-        _ = reader.stream(&out.writer, .limited64(room + 1)) catch |err| switch (err) {
+        _ = reader.stream(&out.writer, .limited64(room +| 1)) catch |err| switch (err) {
             error.EndOfStream => break,
             error.WriteFailed => return error.OutOfMemory,
-            error.ReadFailed => {
-                if (response.bodyErr()) |e| return switch (e) {
-                    error.HttpChunkInvalid => error.BadResponse,
-                    error.HttpChunkTruncated => error.Network,
-                    error.HttpHeadersOversize => error.TooLarge, // trailers
-                };
-                if (decompress == .flate) if (decompress.flate.err != null) return error.BadResponse;
-                return readError(req);
-            },
+            error.ReadFailed => return failed(&transfer, &decompress, req),
         };
         job.step();
         if (out.written().len > limit) return error.TooLarge;
     }
-    // The decompressed stream ends before its transfer does (a chunked
-    // body's last chunk): read on to the end, a little at most.
-    if (head.content_encoding != .identity) {
-        var left: usize = 4096;
-        while (left > 0) switch (req.reader.state) {
-            .body_remaining_content_length, .body_remaining_chunk_len => {
-                left -= req.reader.interface.discard(.limited(left)) catch |err| switch (err) {
-                    error.EndOfStream => break,
-                    error.ReadFailed => return if (response.bodyErr()) |_| error.BadResponse else readError(req),
-                };
-            },
-            else => break,
-        };
-    }
-    // A length or chunks not all there: the connection ended early. A
-    // body without either ends with the connection.
-    switch (req.reader.state) {
-        .ready, .body_none, .closing => {},
-        else => return error.Network,
+    if (head.content_encoding == .identity) return;
+    // The compressed stream ended: so must its transfer (a chunked
+    // body's last chunk read), with nothing after it, and its check
+    // must match (std reads it, doesn't compare it).
+    if (transfer.interface.bufferedLen() > 0) return error.BadResponse;
+    var extra: [1]u8 = undefined;
+    const n = transfer.interface.readSliceShort(&extra) catch return failed(&transfer, &decompress, req);
+    if (n > 0) return error.BadResponse;
+    const body = out.written();
+    switch (decompress.flate.container_metadata) {
+        .gzip => |g| if (g.crc != std.hash.Crc32.hash(body) or g.count != @as(u32, @truncate(body.len))) return error.BadResponse,
+        .zlib => |z| if (z.adler != std.hash.Adler32.hash(body)) return error.BadResponse,
+        .raw => {},
     }
 }
+
+/// A response body's framing (RFC 9112 §6.3, §7.1): a length, chunks,
+/// or until the connection closes; read as an `Io.Reader` of the body's
+/// bytes. Chunk sizes are 1 to 16 hex digits, every chunk ends in CRLF,
+/// extensions and trailers are bounded.
+const Transfer = struct {
+    in: *Io.Reader,
+    interface: Io.Reader,
+    mode: Mode,
+    /// Why a read failed, when the framing said so (else the
+    /// connection's: `readError`).
+    err: ?Error = null,
+    trailers: usize = 0,
+
+    const Mode = union(enum) { length: u64, chunk_size, chunk_data: u64, chunk_end, trailers, until_close, done };
+    /// The longest chunk-size line, extensions included, and all
+    /// trailers together.
+    const max_line = 1024;
+    const max_trailers = 16 * 1024;
+
+    fn init(in: *Io.Reader, buffer: []u8, mode: Mode) Transfer {
+        return .{ .in = in, .mode = mode, .interface = .{
+            .vtable = &.{ .stream = stream },
+            .buffer = buffer,
+            .seek = 0,
+            .end = 0,
+        } };
+    }
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const t: *Transfer = @alignCast(@fieldParentPtr("interface", r));
+        while (true) switch (t.mode) {
+            .done => return error.EndOfStream,
+            .until_close => return t.in.stream(w, limit) catch |err| switch (err) {
+                error.EndOfStream => {
+                    t.mode = .done;
+                    return error.EndOfStream;
+                },
+                else => |e| return e,
+            },
+            .length => |left| {
+                if (left == 0) {
+                    t.mode = .done;
+                    continue;
+                }
+                const n = t.in.stream(w, limit.min(.limited64(left))) catch |err| return t.cut(err);
+                t.mode = .{ .length = left - n };
+                return n;
+            },
+            .chunk_data => |left| {
+                const n = t.in.stream(w, limit.min(.limited64(left))) catch |err| return t.cut(err);
+                t.mode = if (n == left) .chunk_end else .{ .chunk_data = left - n };
+                return n;
+            },
+            .chunk_size => t.mode = try t.size(),
+            .chunk_end => {
+                try t.crlf();
+                t.mode = .chunk_size;
+            },
+            .trailers => {
+                // Lines up to an empty one: read, not kept.
+                var line: usize = 0;
+                while (true) {
+                    const c = t.in.takeByte() catch |err| return t.cut(err);
+                    t.trailers += 1;
+                    if (t.trailers > max_trailers) return t.bad(error.TooLarge);
+                    if (c == '\r') {
+                        if ((t.in.takeByte() catch |err| return t.cut(err)) != '\n') return t.bad(error.BadResponse);
+                        if (line == 0) break;
+                        line = 0;
+                    } else line += 1;
+                }
+                t.mode = .done;
+            },
+        };
+    }
+
+    /// A chunk-size line: the next mode.
+    fn size(t: *Transfer) Io.Reader.StreamError!Mode {
+        var n: u64 = 0;
+        var digits: usize = 0;
+        var c = t.in.takeByte() catch |err| return t.cut(err);
+        while (std.fmt.charToDigit(c, 16)) |d| {
+            digits += 1;
+            if (digits > 16) return t.bad(error.BadResponse);
+            n = n * 16 + d;
+            c = t.in.takeByte() catch |err| return t.cut(err);
+        } else |_| {}
+        if (digits == 0) return t.bad(error.BadResponse);
+        // Extensions, skipped: `;` then anything printable to the line's end.
+        var line = digits;
+        while (c != '\r') {
+            if (line == digits and c != ';' and c != ' ' and c != '\t') return t.bad(error.BadResponse);
+            if (c < 0x20 and c != '\t') return t.bad(error.BadResponse);
+            line += 1;
+            if (line > max_line) return t.bad(error.BadResponse);
+            c = t.in.takeByte() catch |err| return t.cut(err);
+        }
+        if ((t.in.takeByte() catch |err| return t.cut(err)) != '\n') return t.bad(error.BadResponse);
+        return if (n == 0) .trailers else .{ .chunk_data = n };
+    }
+
+    fn crlf(t: *Transfer) Io.Reader.StreamError!void {
+        const a = t.in.takeByte() catch |err| return t.cut(err);
+        const b = t.in.takeByte() catch |err| return t.cut(err);
+        if (a != '\r' or b != '\n') return t.bad(error.BadResponse);
+    }
+
+    /// The connection ended (or failed) inside the body.
+    fn cut(t: *Transfer, err: anyerror) Io.Reader.StreamError {
+        switch (err) {
+            error.EndOfStream => t.err = error.Network,
+            error.WriteFailed => return error.WriteFailed,
+            else => {}, // ReadFailed: the connection's, `readError`
+        }
+        return error.ReadFailed;
+    }
+
+    fn bad(t: *Transfer, err: Error) Io.Reader.StreamError {
+        t.err = err;
+        return error.ReadFailed;
+    }
+};
 
 /// What a failed read was: the TLS layer's or the connection's.
 fn readError(req: *http.Client.Request) Error {
@@ -751,6 +908,12 @@ fn caLoaded(client: *http.Client, io: Io) bool {
     client.ca_bundle_lock.lockSharedUncancelable(io);
     defer client.ca_bundle_lock.unlockShared(io);
     return client.now != null;
+}
+
+/// Headers about a request's body, left out once a redirect drops it.
+fn isBodyHeader(name: []const u8) bool {
+    for ([_][]const u8{ "content-type", "content-encoding", "content-language", "content-location" }) |p| if (std.ascii.eqlIgnoreCase(name, p)) return true;
+    return false;
 }
 
 fn isRedirect(status: u16) bool {
@@ -1046,7 +1209,11 @@ fn waitQuiet(net: *Net) !void {
     var last: u64 = std.math.maxInt(u64);
     var still: usize = 0;
     for (0..5000) |_| {
-        const p = net.jobs.items[0].progress.load(.acquire);
+        const p = p: {
+            net.mutex.lockUncancelable(testing.io);
+            defer net.mutex.unlock(testing.io);
+            break :p net.jobs.items[0].progress.load(.acquire);
+        };
         still = if (p == last) still + 1 else 0;
         last = p;
         if (still >= 20) return;
@@ -1304,4 +1471,121 @@ test "live: a GET over TLS with the system's certificates, and one the store ref
     }
     try testing.expectEqual(200, (try got[0].result).status);
     try testing.expectError(error.Tls, got[1].result);
+}
+
+test "review: chunk sizes a server makes up are refused, never a panic" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    for ([_][]const u8{
+        "ffffffffffffffff\r\nab",
+        "1fffffffffffffffe\r\nab\r\n0\r\n\r\n",
+        "zz\r\nab\r\n0\r\n\r\n",
+        "\r\nab\r\n0\r\n\r\n",
+        "2\nab\r\n0\r\n\r\n",
+    }) |chunks| {
+        var resp: [256]u8 = undefined;
+        _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+        _ = try t.answer(try std.fmt.bufPrint(&resp, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{s}", .{chunks}));
+        try testing.expect(std.meta.isError((try t.one()).result));
+    }
+}
+
+test "review: a Location with a line break or a space is a bad response, not a request line" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    for ([_][]const u8{ "/a\nX-Injected: 1", "/a b", "/a\x00b" }) |location| {
+        var resp: [256]u8 = undefined;
+        _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+        _ = try t.answer(try std.fmt.bufPrint(&resp, "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\n\r\n", .{location}));
+        try testing.expectError(error.BadResponse, (try t.one()).result);
+    }
+}
+
+test "review: a GET after a 303 leaves the body's headers behind" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/form"), .method = .POST, .body = "a=1", .headers = &.{
+        .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
+        .{ .name = "Content-Language", .value = "en" },
+    } }, 0);
+    _ = try t.answer("HTTP/1.1 303 See Other\r\nLocation: /done\r\nContent-Length: 0\r\n\r\n");
+    const get = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    try testing.expect(TestServer.headerOf(get, "content-type") == null);
+    try testing.expect(TestServer.headerOf(get, "content-language") == null);
+    _ = try t.one();
+}
+
+test "review: sending a body counts as progress under the idle timeout, not connecting" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const big = try testing.allocator.alloc(u8, 8 << 20);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/up"), .method = .PUT, .body = big, .timeouts = .{ .connect_ms = 100, .idle_ms = 10_000, .total_ms = null } }, 0);
+    const c = try t.server.accept(); // the head, not the body: the sender stalls
+    defer TestServer.done(c);
+    try waitQuiet(&t.net);
+    try testing.expectEqual(10_000, t.net.poll(0));
+}
+
+test "review: a gzip body whose check doesn't match, or with bytes after it, is a bad response" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    var gz: [128]u8 = undefined;
+    const good = gzipStored(&gz, "squeezed text");
+    var bad: [128]u8 = undefined;
+    @memcpy(bad[0..good.len], good);
+    bad[good.len - 5] ^= 1; // the CRC
+    var extra: [140]u8 = undefined;
+    @memcpy(extra[0..good.len], good);
+    @memcpy(extra[good.len..][0..4], "junk");
+    for ([_][]const u8{ bad[0..good.len], extra[0 .. good.len + 4] }) |body| {
+        var resp: [256]u8 = undefined;
+        _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+        _ = try t.answer(try std.fmt.bufPrint(&resp, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+        try testing.expectError(error.BadResponse, (try t.one()).result);
+    }
+}
+
+test "review: no body after HEAD, 204 or 304, and a 100 Continue is passed over" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .method = .HEAD }, 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
+    const head = try (try t.one()).result;
+    try testing.expectEqual(0, head.body.len);
+    try testing.expectEqualStrings("1000", head.header("content-length").?);
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    _ = try t.answer("HTTP/1.1 204 No Content\r\n\r\n");
+    try testing.expectEqual(204, (try (try t.one()).result).status);
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    _ = try t.answer("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expectEqualStrings("ok", (try (try t.one()).result).body);
+}
+
+test "review: no limit on the body is no limit, not an overflow" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .limits = .{ .body_bytes = std.math.maxInt(u64) } }, 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expectEqualStrings("ok", (try (try t.one()).result).body);
+}
+
+test "review: ending the requests while one waits on a silent server returns, leaking nothing" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try waitQuiet(&t.net);
+    // t.deinit ends it.
 }

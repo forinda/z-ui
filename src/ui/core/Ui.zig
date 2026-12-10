@@ -2086,6 +2086,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     if (run_io) ui.render_threads.io = io;
     // Requests run on it too; kept, as they may outlive this run.
     if (ui.net.io == null) ui.net.io = io;
+    ui.net.waker = &ui.waker; // before any frame starts a request
+
     defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
         ui.render_threads.io = null;
     };
@@ -2906,7 +2908,6 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         d.tray.clearEvents();
     };
     // Requests answered too.
-    ui.net.waker = &ui.waker;
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
@@ -4324,6 +4325,7 @@ test "a request from a frame: its answer wakes the loop and the next frame hears
     defer server.stop();
     const App = struct {
         server: *TestServer,
+        ui: *Ui,
         frames: usize = 0,
         id: u32 = 0,
         heard: std.ArrayList(u8) = .empty,
@@ -4341,12 +4343,19 @@ test "a request from a frame: its answer wakes the loop and the next frame hears
             defer TestServer.done(c);
             _ = try c.readRequest();
             try c.send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+            // Answered before this frame ends: the headless clock runs
+            // ahead of the worker's real time otherwise.
+            var tries: usize = 0;
+            while (!app.ui.net.answered()) : (tries += 1) {
+                if (tries > 5000) return error.TestTimedOut;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
         }
     };
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
     defer win.close();
     win.advance(1000);
-    var app: App = .{ .server = &server };
+    var app: App = .{ .server = &server, .ui = &ui };
     defer app.heard.deinit(testing.allocator);
     try ui.run(testing.io, &win, &app, App.build);
     try testing.expectEqual(app.id, app.heard_id);
