@@ -1297,8 +1297,6 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     // there): the bus drops our name and the portal our holds.
     d.conn.deinit();
     d.conn = .{ .gpa = d.gpa, .fd = -1, .unix_fds = false, .guid = @splat('0') };
-    // Opens on their way won't hear back.
-    while (d.opens.items.len > 0) try d.finish(d.opens.items.len - 1, .failed);
     // The portal drops a caller's inhibitions when it leaves the bus.
     for (d.inhibits.items) |i| d.gpa.free(i.handle);
     d.inhibits.clearRetainingCapacity();
@@ -1312,6 +1310,9 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     // No more picking: an eyedropper shown goes.
     if (d.pick_color == .ready) d.pick_color_news = true;
     d.pick_color = .none;
+    // Opens on their way won't hear back. Last: the only part that
+    // allocates, so out of memory leaves the rest done.
+    while (d.opens.items.len > 0) try d.finish(d.opens.items.len - 1, .failed);
     return false;
 }
 
@@ -1634,6 +1635,23 @@ test "the bus gone with opens on their way: they failed, and no more are sent" {
     _ = try p.desktop.poll(&s);
     try testing.expectEqualSlices(open_uri.Opened, &.{.{ .id = id, .result = .failed }}, p.desktop.opened.items);
     try testing.expectError(error.NoPortal, p.desktop.openUri("https://example.org"));
+}
+
+test "the bus gone with an open on its way and out of memory: the keyring's ops are still answered NoKeyring" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    _ = try p.desktop.openUri("https://example.org");
+    const key: secrets.Key = .{ .app_id = "com.example.App", .account = "alice" };
+    const id = try p.desktop.lookUpSecret(key);
+    p.bus.deinit();
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    p.desktop.gpa = failing.allocator();
+    var s: System = .{};
+    try testing.expectError(error.OutOfMemory, p.desktop.poll(&s));
+    p.desktop.gpa = testing.allocator;
+    try testing.expectEqual(1, p.desktop.keyring.answers.items.len);
+    try testing.expectEqual(id, p.desktop.keyring.answers.items[0].id);
+    try testing.expectError(error.NoKeyring, p.desktop.keyring.answers.items[0].result);
 }
 
 /// Reads an Inhibit call: no parent window, `flags`, the options with
