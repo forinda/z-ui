@@ -174,7 +174,9 @@ pub const Node = struct {
     role: Role,
     /// What it's called: a button's text, a window's title.
     label: []const u8,
-    /// What it holds now: a field's text, a scrollbar's position.
+    /// What it holds now: a field's text, a scrollbar's position. For a
+    /// value in a range, and a progress bar, the value in words as a
+    /// screen reader reads it (aria-valuetext): "42%", "3.2 MB of 10 MB".
     value: []const u8,
     /// More about it, read after its name: its tooltip's text
     /// (aria-describedby). Empty when there's none.
