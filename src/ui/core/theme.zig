@@ -388,11 +388,12 @@ pub const Theme = struct {
     }
 
     /// For a theme pack's tests: fails if any pair is under its minimum,
-    /// after printing every one (roles, ratio, criterion, both colors).
+    /// after logging every one as a `core` warning (roles, ratio,
+    /// criterion, both colors).
     pub fn expectReadable(t: *const Theme) error{TestUnexpectedResult}!void {
         var buf: [max_findings]Finding = undefined;
         const found = t.audit(&buf);
-        for (found) |x| std.debug.print("{f}\n", .{t.describe(x)});
+        for (found) |x| log.warn("{f}", .{t.describe(x)});
         if (found.len > 0) return error.TestUnexpectedResult;
     }
 
@@ -827,6 +828,7 @@ fn findingFor(found: []const Theme.Finding, fg: Theme.Ink, bg: Theme.Role) ?Them
 }
 
 test "audit catches text just under 4.5:1, naming its roles, ratio and criterion" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var t = onWhite();
     t.colors.text_muted = .hex(0x777777);
     var buf: [Theme.max_findings]Theme.Finding = undefined;
@@ -1116,6 +1118,7 @@ test "ColorOverrides names every color role, in Colors' order" {
 }
 
 test "Warned: a finding is warned of once; one the enclosing theme draws the same isn't; full, it goes quiet" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var w: Warned = .{};
     var t = onWhite();
     t.colors.border = .hex(0xa0a0a0); // 2.63:1 on background and surface

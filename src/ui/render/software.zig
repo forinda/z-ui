@@ -1833,6 +1833,7 @@ test "a frame of images none shrunk allocates nothing for the image cache" {
 }
 
 test "a glyph with a NaN position or an enormous size draws nothing; the rest of the frame draws" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const nan = std.math.nan(f32);
     const px = try draw(&.{
         .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = nan, .y = 5, .color = white } },
@@ -2320,6 +2321,7 @@ test "paths keep within the clip" {
 }
 
 test "random paths render without a panic (fuzz)" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var prng = std.Random.DefaultPrng.init(0x2370);
     const rnd = prng.random();
     var segs: [12]path.Segment = undefined;
@@ -2470,6 +2472,7 @@ fn randomScene(arena: std.mem.Allocator, rnd: std.Random, w: f32, h: f32) ![]Dra
 }
 
 test "drawn in bands of rows, a frame is the same as drawn whole, pixel for pixel" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var prng: std.Random.DefaultPrng = .init(462);
     const rnd = prng.random();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2641,6 +2644,7 @@ test "an image cache too small for an image: averaged as before, the budget held
 }
 
 test "on four threads, a frame is drawn as on one, pixel for pixel" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var prng: std.Random.DefaultPrng = .init(0x462);
     const rnd = prng.random();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2693,6 +2697,7 @@ test "without threads to be had (a single-threaded Io), the bands are drawn in t
 }
 
 test "a glyph cache that fills up mid-frame: drawn on the caller's thread alone, the same" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var t: TestFont = .{};
     defer t.deinit();
     // Room for a glyph or two: the frame's glyphs clear it as they come.

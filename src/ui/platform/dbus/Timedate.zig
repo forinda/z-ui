@@ -405,6 +405,7 @@ test "a bus that hangs up ends it quietly: fd -1, polls do nothing" {
 }
 
 test "bytes that aren't a message: hung up on, nothing changed" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var p: Pair = try .init();
     defer p.deinit();
     try test_bus.writeAll(p.bus.fd, "l\x04\x01\x01\xff\xff\xff\x7fgarbage garbage garbage!");

@@ -19,6 +19,7 @@
 //! CI; if a platform ever differs, goldens there need a tolerance.
 
 const std = @import("std");
+const log = std.log.scoped(.render);
 const Bitmap = @import("Bitmap.zig");
 const png = @import("png.zig");
 
@@ -47,7 +48,7 @@ pub fn expectMatchesIn(dir: std.Io.Dir, where: []const u8, b: Bitmap, comptime n
             const bytes = try png.encode(gpa, b);
             defer gpa.free(bytes);
             try dir.writeFile(io, .{ .sub_path = golden_path, .data = bytes });
-            std.debug.print("golden: wrote new {s}/{s}; look at it, then commit it\n", .{ where, golden_path });
+            log.warn("golden: wrote new {s}/{s}; look at it, then commit it", .{ where, golden_path });
             return error.GoldenWritten;
         },
         else => return err,
@@ -61,11 +62,11 @@ pub fn expectMatchesIn(dir: std.Io.Dir, where: []const u8, b: Bitmap, comptime n
         defer gpa.free(bytes);
         try dir.writeFile(io, .{ .sub_path = actual_path, .data = bytes });
         if (d.count == 0) {
-            std.debug.print("golden: {s} is {}×{}, rendering is {}×{}\n", .{ golden_path, golden.width, golden.height, b.width, b.height });
+            log.warn("golden: {s} is {}×{}, rendering is {}×{}", .{ golden_path, golden.width, golden.height, b.width, b.height });
         } else {
-            std.debug.print("golden: {s}: {} pixels differ, first at ({}, {}): want 0x{x:0>8}, got 0x{x:0>8}\n", .{ golden_path, d.count, d.x, d.y, d.want, d.got });
+            log.warn("golden: {s}: {} pixels differ, first at ({}, {}): want 0x{x:0>8}, got 0x{x:0>8}", .{ golden_path, d.count, d.x, d.y, d.want, d.got });
         }
-        std.debug.print("golden: rendering saved as {s}/{s}\n", .{ where, actual_path });
+        log.warn("golden: rendering saved as {s}/{s}", .{ where, actual_path });
         return error.GoldenMismatch;
     }
     dir.deleteFile(io, actual_path) catch |err| switch (err) {
@@ -101,6 +102,7 @@ fn exists(dir: std.Io.Dir, path: []const u8) bool {
 }
 
 test "a missing golden is written and the test fails once" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var px: [4]u32 = undefined;
@@ -110,6 +112,7 @@ test "a missing golden is written and the test fails once" {
 }
 
 test "a matching rendering passes and leaves no .actual file" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var px: [4]u32 = undefined;
@@ -121,6 +124,7 @@ test "a matching rendering passes and leaves no .actual file" {
 }
 
 test "a different pixel fails and writes the actual rendering" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var px: [4]u32 = undefined;
