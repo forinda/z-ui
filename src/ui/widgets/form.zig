@@ -171,8 +171,10 @@
 //! room) and its control's node is busy. `submit` starts what wasn't
 //! checked (or failed) and gives false while any waits, true once all
 //! are answered ok; `next` waits on the step's checks, moving on in
-//! `answer` once they all pass (`StepProgress.busy` meanwhile), dropped
-//! by `back`, `go` or an edit. `reset` forgets them all.
+//! `answer` once they all pass (`StepProgress.busy` meanwhile; in a
+//! frame with input, on the next frame, so the input reaches the step's
+//! fields first), dropped by a later frame's `back` or `go`, or an edit.
+//! `reset` forgets them all.
 //!
 //! Spec: https://zod.dev/api#refinements (`superRefine`),
 //! https://zod.dev/error-formatting (issues and paths),
@@ -354,6 +356,14 @@ pub fn Form(comptime T: type) type {
         waiting_step: ?usize = null,
         /// What had focus when that Next began waiting.
         waiting_focus: Id = .none,
+        /// The waiting step's checks passed in a frame with input
+        /// (`answer`): it moves on in the next frame, once that input
+        /// reached its fields, unless an edit dropped the wait.
+        // ponytail: it moves at that frame's first call taking the frame;
+        // a `currentStep()` before it sees the old step for that frame
+        // (another is asked for at once). Move it in `currentStep` too
+        // if that frame shows.
+        advance_due: bool = false,
 
         const Kept = struct { path: []const PathSegment, message: []const u8, hash: ?u64 };
         const Built = struct { arena: std.heap.ArenaAllocator, fields: std.ArrayList(BuiltField) = .empty };
@@ -512,6 +522,8 @@ pub fn Form(comptime T: type) type {
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 log.info("form: the check of {s} couldn't start: {t}", .{ r.pattern, e });
                 st.* = .{ .seen = st.seen, .changed_ms = st.changed_ms, .result = .failed, .result_hash = h };
+                // A frame to show it (the field may be drawn already).
+                f.redraw_in = @min(f.redraw_in orelse 1, 1);
                 return;
             };
             st.armed = false;
@@ -553,15 +565,18 @@ pub fn Form(comptime T: type) type {
         /// an id not running, one a later check replaced, or one about
         /// a value edited since (which is then checked in turn). A
         /// step's Next waiting on it moves on once all its checks are
-        /// answered ok, or stays with the errors shown and the first
-        /// focused.
+        /// answered ok (in a frame with input, the next frame, unless
+        /// that input edited the step: asks for it), or stays with the
+        /// errors shown and the first focused.
         pub fn answer(form: *Self, f: *Ui.Frame, id: u32, ans: AsyncAnswer) error{OutOfMemory}!bool {
             form.sync(f);
             const k = for (form.async_state, 0..) |st, k| {
                 if (st.flight == id) break k;
             } else return false;
             const st = &form.async_state[k];
-            form.observe(k, f.time_ms);
+            // Every value, not only this one's: an edit since the frame
+            // began drops a waiting Next.
+            for (0..form.async_rules.len) |j| form.observe(j, f.time_ms);
             st.flight = null;
             if (st.flight_hash != st.seen) {
                 st.armed = true;
@@ -584,10 +599,13 @@ pub fn Form(comptime T: type) type {
             if (ans == .ok) for (form.async_rules, 0..) |r, j| {
                 if (form.underStep(w, r.path) and form.asyncPending(j)) return true;
             };
-            form.waiting_step = null;
-            if (form.current != w) return true;
+            if (form.current != w) {
+                form.waiting_step = null;
+                return true;
+            }
             const errs = try form.errors(f);
             for (errs) |e| if (form.underStep(w, e.path)) {
+                form.waiting_step = null;
                 form.refused |= bit(w);
                 // Focus goes to the field only if it's where the Next
                 // left it: never pulled from where the person went.
@@ -596,6 +614,14 @@ pub fn Form(comptime T: type) type {
                 return true;
             };
             form.nav_serial = f.serial; // one move a frame: a Next later in it does nothing
+            if (f.events.len > 0) {
+                // The frame's input may be on its way to the step's
+                // fields, built after this: move on the next frame.
+                form.advance_due = true;
+                f.redraw_in = 0;
+                return true;
+            }
+            form.waiting_step = null;
             form.advance(w);
             return true;
         }
@@ -1063,6 +1089,7 @@ pub fn Form(comptime T: type) type {
             };
             if (waiting) {
                 form.waiting_step = k;
+                form.advance_due = false;
                 form.waiting_focus = if (f.input) |in| in.focused else Id.none;
                 return false;
             }
@@ -1083,8 +1110,8 @@ pub fn Form(comptime T: type) type {
         /// the first, or after another navigation this frame.
         pub fn back(form: *Self, f: *Ui.Frame) bool {
             form.sync(f);
-            form.waiting_step = null;
             if (form.step_list.len == 0 or form.nav_serial == f.serial) return false;
+            form.waiting_step = null;
             var n = form.currentStep();
             while (n > 0) {
                 n -= 1;
@@ -1100,8 +1127,8 @@ pub fn Form(comptime T: type) type {
         /// is none, it's hidden, or after another navigation this frame.
         pub fn go(form: *Self, f: *Ui.Frame, id: []const u8) bool {
             form.sync(f);
-            form.waiting_step = null;
             if (form.nav_serial == f.serial) return false;
+            form.waiting_step = null;
             for (form.step_list, 0..) |st, n| if (std.mem.eql(u8, st.id, id)) {
                 if (!form.stepShown(n)) return false;
                 form.current = n;
@@ -1182,7 +1209,7 @@ pub fn Form(comptime T: type) type {
 
         /// A new frame: this frame's list of fields starts empty, the
         /// last one's kept.
-        fn sync(form: *Self, f: *const Ui.Frame) void {
+        fn sync(form: *Self, f: *Ui.Frame) void {
             if (f.serial == form.serial) return;
             form.serial = f.serial;
             form.cur ^= 1;
@@ -1193,6 +1220,14 @@ pub fn Form(comptime T: type) type {
             // A focus waits for the frame after the one that asked.
             if (form.focus_step != null and f.serial > form.focus_serial +| 1) form.focus_step = null;
             for (0..form.async_rules.len) |k| form.observe(k, f.time_ms);
+            if (form.advance_due) {
+                form.advance_due = false;
+                if (form.waiting_step) |w| if (form.current == w) {
+                    form.waiting_step = null;
+                    form.advance(w);
+                    f.redraw_in = 0; // a frame built from the new step
+                };
+            }
             form.settle();
         }
 
@@ -2750,6 +2785,8 @@ const WizScene = struct {
     /// A button and a text area after the fields.
     extras: bool = false,
     area: Text = .empty,
+    /// An async check answered ok before the fields are built.
+    answer_id: ?u32 = null,
 
     fn init(s: *WizScene, opts: W.Options) !void {
         s.* = .{};
@@ -2768,6 +2805,8 @@ const WizScene = struct {
         s.f = try s.t.frame(400, 400, 1);
         const f = &s.f;
         const form = &s.form;
+        if (s.answer_id) |id| _ = try form.answer(f, id, .ok);
+        s.answer_id = null;
         switch (form.currentStep()) {
             0 => {
                 const a = try form.field(f, "email", .{}, .{ .x = 10, .y = 10, .w = 300, .h = 70 }, "Email", .{});
@@ -3624,6 +3663,92 @@ test "#532: a step's check that can't run says so at its field and stays; Next a
     try s.frame();
     try testing.expect(!try s.form.answer(&s.f, 2, .ok));
     try testing.expectEqual(0, s.form.currentStep());
+}
+
+test "#532: a Back in the frame of a Next that waits does nothing, as a second navigation; the answer still moves on" {
+    var s: WizScene = undefined;
+    try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .async_rules = &wiz_async });
+    defer s.deinit();
+    var checker: Checker = .{};
+    s.form.ctx = &checker;
+    try put(&s.form, &s.form.values.email, "a@example.org");
+    try s.frame();
+    try s.nav(&.{ .next, .back });
+    try testing.expect(!s.results[0] and !s.results[1]);
+    try testing.expectEqual(1, checker.calls);
+    s.answer_id = 1;
+    try s.frame();
+    try testing.expectEqual(1, s.form.currentStep());
+}
+
+test "#532: an answer in a frame with input moves on the frame after, once that input reached the step's fields; an edit drops the move" {
+    var s: WizScene = undefined;
+    try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .async_rules = &wiz_async });
+    defer s.deinit();
+    var checker: Checker = .{};
+    s.form.ctx = &checker;
+    try put(&s.form, &s.form.values.email, "a@example.org");
+    try s.frame();
+    s.click(findNode(&s.f, .text_input, "Email").?.bounds);
+    try s.frame();
+    try s.nav(&.{.next});
+    try testing.expectEqual(1, checker.calls);
+    // The answer and a keystroke in one frame, answered before the
+    // fields are built: the keystroke still reaches the email.
+    t_ui.typeText(&s.t.ui, "z");
+    s.answer_id = 1;
+    try s.frame();
+    try testing.expectEqualStrings("a@example.orgz", s.form.values.email.items);
+    try s.frame();
+    try testing.expectEqual(0, s.form.currentStep()); // edited: the move dropped
+    // Input that edits nothing: the move comes with the next frame.
+    try s.nav(&.{.next});
+    try testing.expectEqual(2, checker.calls);
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = 390, .y = 390 } });
+    s.answer_id = 2;
+    try s.frame();
+    try testing.expectEqual(0, s.form.currentStep());
+    try testing.expectEqual(0, s.f.redraw_in.?);
+    try s.frame();
+    try testing.expectEqual(1, s.form.currentStep());
+    try testing.expectEqual(0, s.f.redraw_in.?); // moved mid-frame: built again
+}
+
+const acct_steps = [_]A.Step{ A.step("who", "Who", &.{ "name", "email" }, null), A.step("done", "Done", &.{}, null) };
+const acct_async2 = [_]A.AsyncRule{ A.asyncRule("name", Checker.start, "Couldn't check the name."), A.asyncRule("email", Checker.start, "Couldn't check the email.") };
+
+test "#532: a step's wait sees every check: a value edited in the frame keeps it from moving on another's answer" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var form = try A.init(testing.allocator, .{}, .{ .rules = &acct_rules, .steps = &acct_steps, .async_rules = &acct_async2 });
+    defer form.deinit();
+    var checker: Checker = .{};
+    form.ctx = &checker;
+    try put(&form, &form.values.name, "ada");
+    try put(&form, &form.values.email, "a@example.org");
+    var f = try t.frame(400, 300, 1);
+    try testing.expect(!try form.next(&f));
+    try f.end();
+    try testing.expectEqual(2, checker.calls);
+    f = try t.frame(400, 300, 1);
+    _ = try form.errors(&f);
+    try put(&form, &form.values.email, "b@example.org");
+    try testing.expect(try form.answer(&f, 1, .ok));
+    try f.end();
+    try testing.expectEqual(0, form.currentStep());
+}
+
+test "#532: a delayed check that can't start asks a frame to show its error" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.t.ui.system.caret_blink = false;
+    s.checker.fail = error.NoIo;
+    try s.frameAt(0);
+    try typeIntoName(&s, "ada", 0);
+    try s.frameAt(300);
+    try testing.expect(s.f.redraw_in != null);
 }
 
 test "#532: out of memory around async checks comes back as an error, leaking nothing" {
