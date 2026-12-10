@@ -222,6 +222,10 @@ pub const portal = struct {
     /// Open, save and folder dialogs (`Frame.chooseFile`): what they
     /// show (`Options`, `Filter`), what they chose (`Chosen`, `Frame.chosen`).
     pub const file_chooser = @import("platform/portal/file_chooser.zig");
+    /// Picking a color from the screen (`Frame.pickColor`): whether the
+    /// portal can (`Frame.canPickColor`), what was picked (`Picked`,
+    /// `Frame.picked_colors`).
+    pub const screenshot = @import("platform/portal/screenshot.zig");
     /// What an app holds off while it works (`Frame.keepAwake`).
     pub const inhibit = @import("platform/portal/inhibit.zig");
     /// Notifications outside the window (`Frame.notify`): what one
@@ -345,6 +349,7 @@ test {
     _ = @import("platform/portal/notification.zig");
     _ = @import("platform/portal/application.zig");
     _ = @import("platform/portal/file_chooser.zig");
+    _ = @import("platform/portal/screenshot.zig");
     _ = @import("platform/portal/tray.zig");
     _ = @import("platform/portal/secrets.zig");
     _ = @import("core/tray.zig");

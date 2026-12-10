@@ -77,7 +77,9 @@ pub const Threads = struct {
     io: ?std.Io = null,
     /// The bands the last render was split into (1: not split).
     bands: usize = 0,
-    /// Each extra thread's rasterizer.
+    /// Each band's rasterizer past the first (the caller's draws it):
+    /// a band's, not a thread's, so a render allocates the same
+    /// whichever thread draws which band (#567).
     rasterizers: std.ArrayList(Rasterizer) = .empty,
     /// The cores this process may run on, asked once.
     cores: ?usize = null,
@@ -130,7 +132,7 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
     const placed = try gpa.alloc(?Mask, cmds.len);
     defer gpa.free(placed);
     if (!try prefetch(cmds, clip, glyphs, placed)) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
-    while (threads.rasterizers.items.len < workers - 1) {
+    while (threads.rasterizers.items.len < bands - 1) {
         var extra = try Rasterizer.init(gpa, 1, 1);
         errdefer extra.deinit(gpa);
         try threads.rasterizers.append(gpa, extra);
@@ -150,8 +152,9 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
         .glyphs = .{ .found = .{ .cache = glyphs, .placed = placed } },
         .shrunk = shrunk,
     };
+    for (split.scratch[0..bands], 0..) |*to, i| to.* = if (i == 0) r else &threads.rasterizers.items[i - 1];
     var each: [max_threads]Worker = undefined;
-    for (each[0..workers], 0..) |*w, i| w.* = .{ .split = &split, .r = if (i == 0) r else &threads.rasterizers.items[i - 1] };
+    for (each[0..workers]) |*w| w.* = .{ .split = &split };
     var group: std.Io.Group = .init;
     // No thread to be had (a single-threaded Io): the caller's draws all.
     for (each[1..workers]) |*w| group.concurrent(io, Worker.draw, .{w}) catch break;
@@ -185,24 +188,25 @@ const Split = struct {
     next: std.atomic.Value(usize) = .init(0),
     /// Each band's, written by the thread that drew it.
     results: [2 * max_threads]Error!void = undefined,
+    /// Each band's rasterizer, whichever thread draws it.
+    scratch: [2 * max_threads]*Rasterizer = undefined,
 
     fn rows(s: *const Split, i: usize) Rows {
         return .{ .y0 = s.top + @as(i32, @intCast(s.height * i / s.bands)), .y1 = s.top + @as(i32, @intCast(s.height * (i + 1) / s.bands)) };
     }
 };
 
-/// One thread drawing bands of a `Split` with its own rasterizer, until
-/// none are left.
+/// One thread drawing bands of a `Split`, each with the band's
+/// rasterizer, until none are left.
 const Worker = struct {
     split: *Split,
-    r: *Rasterizer,
 
     fn draw(w: *Worker) void {
         const s = w.split;
         while (true) {
             const i = s.next.fetchAdd(1, .monotonic);
             if (i >= s.bands) return;
-            s.results[i] = drawRows(s.gpa, s.cmds, s.target, s.area, s.rows(i), w.r, s.glyphs, s.shrunk);
+            s.results[i] = drawRows(s.gpa, s.cmds, s.target, s.area, s.rows(i), s.scratch[i], s.glyphs, s.shrunk);
         }
     }
 };
@@ -1833,6 +1837,7 @@ test "a frame of images none shrunk allocates nothing for the image cache" {
 }
 
 test "a glyph with a NaN position or an enormous size draws nothing; the rest of the frame draws" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const nan = std.math.nan(f32);
     const px = try draw(&.{
         .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = nan, .y = 5, .color = white } },
@@ -2320,6 +2325,7 @@ test "paths keep within the clip" {
 }
 
 test "random paths render without a panic (fuzz)" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var prng = std.Random.DefaultPrng.init(0x2370);
     const rnd = prng.random();
     var segs: [12]path.Segment = undefined;
@@ -2470,6 +2476,7 @@ fn randomScene(arena: std.mem.Allocator, rnd: std.Random, w: f32, h: f32) ![]Dra
 }
 
 test "drawn in bands of rows, a frame is the same as drawn whole, pixel for pixel" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var prng: std.Random.DefaultPrng = .init(462);
     const rnd = prng.random();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2641,6 +2648,7 @@ test "an image cache too small for an image: averaged as before, the budget held
 }
 
 test "on four threads, a frame is drawn as on one, pixel for pixel" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var prng: std.Random.DefaultPrng = .init(0x462);
     const rnd = prng.random();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2693,6 +2701,7 @@ test "without threads to be had (a single-threaded Io), the bands are drawn in t
 }
 
 test "a glyph cache that fills up mid-frame: drawn on the caller's thread alone, the same" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var t: TestFont = .{};
     defer t.deinit();
     // Room for a glyph or two: the frame's glyphs clear it as they come.
@@ -2711,6 +2720,55 @@ test "a glyph cache that fills up mid-frame: drawn on the caller's thread alone,
     cache.budget = 8;
     try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
     try testing.expectEqual(1, threads.bands);
+}
+
+/// #567: three renders split into two bands drawn by two workers, the
+/// one in `first[k]` starting render k (it takes both: no threads), so
+/// which worker draws which band is the test's to choose. The
+/// allocations they make.
+fn bandsAllocations(first: [3]usize) !usize {
+    var counting = std.testing.FailingAllocator.init(@import("../widgets/test_ui.zig").no_growth, .{});
+    const gpa = counting.allocator();
+    const px = try gpa.alloc(u32, 128 * 128);
+    defer gpa.free(px);
+    @memset(px, black);
+    var b: Bitmap = .{ .pixels = px, .width = 128, .height = 128, .stride = 128 };
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    var circle: path.Builder = .init(gpa);
+    defer circle.deinit();
+    try circle.ellipse(.{ .x = 64, .y = 30 }, 50, 20);
+    const cmds = [_]DrawList.Command{
+        .{ .path = .{ .segments = circle.segments.items, .paint = .{ .solid = white } } }, // band 0 only
+        .{ .rect = .{ .rect = .{ .x = 2.5, .y = 66.5, .w = 120, .h = 60 }, .color = white, .radius = .all(30) } }, // band 1 only
+    };
+    var rs: [2]Rasterizer = .{ try Rasterizer.init(gpa, 1, 1), try Rasterizer.init(gpa, 1, 1) };
+    defer for (&rs) |*r| r.deinit(gpa);
+    for (first) |w| {
+        var split: Split = .{
+            .gpa = gpa,
+            .cmds = &cmds,
+            .target = &b,
+            .area = .{ .x0 = 0, .y0 = 0, .x1 = 128, .y1 = 128 },
+            .top = 0,
+            .height = 128,
+            .bands = 2,
+            .glyphs = .{ .cache = &cache },
+            .shrunk = &.{},
+        };
+        split.scratch[0] = &rs[0];
+        split.scratch[1] = &rs[1];
+        var each: [2]Worker = .{ .{ .split = &split }, .{ .split = &split } };
+        each[w].draw();
+        each[1 - w].draw();
+        for (split.results[0..2]) |result| try result;
+    }
+    return counting.alloc_index;
+}
+
+test "#567: what a threaded render allocates doesn't depend on which thread draws which band" {
+    try testing.expectEqual(try bandsAllocations(.{ 0, 0, 0 }), try bandsAllocations(.{ 0, 1, 0 }));
+    try testing.expectEqual(try bandsAllocations(.{ 0, 0, 0 }), try bandsAllocations(.{ 1, 1, 1 }));
 }
 
 test "out of memory drawing on threads is an error, nothing leaked" {

@@ -10,7 +10,9 @@
 //! double-click time, read once and then followed as they change), the
 //! OpenURI portal (`openUri`, `openFile`, `openDirectory`), the
 //! FileChooser portal (`chooseFile`: open, save and folder dialogs,
-//! answered like an open, with the paths chosen), the
+//! answered like an open, with the paths chosen), the Screenshot portal
+//! (`pickColor`: the desktop's eyedropper, answered like an open, with
+//! the color; `canPickColor` asks its version once, lazily), the
 //! Inhibit portal (`inhibit`: the screen kept on, sleep held off) and
 //! notifications (`notify`, `withdraw`): through the Notification portal
 //! in a Flatpak, else the notification server itself
@@ -51,6 +53,7 @@
 //!
 //! Spec: https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html;
+//! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Inhibit.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html;
 //! https://specifications.freedesktop.org/notification-spec/latest/;
@@ -67,6 +70,7 @@ const wire = @import("../dbus/wire.zig");
 const settings = @import("settings.zig");
 const open_uri = @import("open_uri.zig");
 const file_chooser = @import("file_chooser.zig");
+const screenshot = @import("screenshot.zig");
 const Inhibit = @import("inhibit.zig").Inhibit;
 const notification = @import("notification.zig");
 const application = @import("application.zig");
@@ -104,6 +108,16 @@ opened: std.ArrayList(open_uri.Opened) = .empty,
 /// (`Frame.chosen` takes them); their paths in `chosen_arena`.
 chosen: std.ArrayList(file_chooser.Chosen) = .empty,
 chosen_arena: std.heap.ArenaAllocator.State = .init,
+/// Colors picked from the screen (`pickColor`) answered, oldest first,
+/// for the next frame (`Frame.picked_colors` takes them).
+picked: std.ArrayList(screenshot.Picked) = .empty,
+/// Whether the Screenshot portal can pick colors (`canPickColor`).
+pick_color: PickColor = .unknown,
+/// `Properties.Get` of the Screenshot portal's version, on its way; 0
+/// when none is.
+pick_color_serial: u32 = 0,
+/// `pick_color` changed since `Ui.run` last looked: a frame shows it.
+pick_color_news: bool = false,
 /// The id the next open or file dialog gets; never 0.
 next_id: u32 = 1,
 /// The AddMatch for `Request.Response` was sent (with the first open).
@@ -157,6 +171,10 @@ tray: TrayItem,
 /// Secret Service's ops and their answers.
 keyring: SecretService,
 
+/// What is known of the Screenshot portal's `PickColor`: not asked yet,
+/// asked, there (version 2 or later), or not.
+pub const PickColor = enum { unknown, asking, ready, none };
+
 /// What `claim` found.
 pub const Instance = application.Instance;
 
@@ -205,9 +223,13 @@ const Open = struct {
     handle: []u8 = &.{},
     /// Owned; empty until the call's reply.
     sender: []u8 = &.{},
-    /// A file dialog: the most paths its answer gives. Null for an open.
-    chooser: ?usize = null,
+    /// What it is: an open, a file dialog (the most paths its answer
+    /// gives) or a color pick.
+    kind: Kind = .open,
 };
+
+/// What a Request was made for.
+const Kind = union(enum) { open, chooser: usize, color };
 
 /// The portal's bus name.
 pub const bus_name = "org.freedesktop.portal.Desktop";
@@ -357,6 +379,7 @@ pub fn deinit(d: *Desktop) void {
     d.opened.deinit(d.gpa);
     d.chosen.deinit(d.gpa);
     d.chosen_arena.promote(d.gpa).deinit();
+    d.picked.deinit(d.gpa);
     for (d.notes.items) |n| d.freeNote(n);
     d.notes.deinit(d.gpa);
     d.actions.deinit(d.gpa);
@@ -405,7 +428,7 @@ pub fn openUri(d: *Desktop, uri: []const u8) OpenError!u32 {
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
     writeOpen(&w, uri) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory; // UTF-8 without NULs: check said so
-    return d.request(open_uri_iface, "OpenURI", .{ .signature = "ssa{sv}", .bytes = body.items }, null);
+    return d.request(open_uri_iface, "OpenURI", .{ .signature = "ssa{sv}", .bytes = body.items }, .open);
 }
 
 /// Asks the portal to open the file at `path` (relative to the working
@@ -434,7 +457,55 @@ pub fn chooseFile(d: *Desktop, mode: file_chooser.Mode, options: file_chooser.Op
     var w: wire.Writer = .init(d.gpa, &body);
     file_chooser.write(&w, parent_window, mode, options) catch |e| return if (e == error.Invalid) error.InvalidOptions else error.OutOfMemory;
     const max: usize = if (options.multiple and mode != .save) file_chooser.max_paths else 1;
-    return d.request(file_chooser_iface, file_chooser.member(mode), .{ .signature = "ssa{sv}", .bytes = body.items }, max);
+    return d.request(file_chooser_iface, file_chooser.member(mode), .{ .signature = "ssa{sv}", .bytes = body.items }, .{ .chooser = max });
+}
+
+/// Asks the Screenshot portal for a color from anywhere on screen
+/// (`PickColor`: the desktop's own eyedropper). Returns at once with
+/// the pick's id; the color (or cancelled, failed) comes later in
+/// `picked` (`Frame.picked_colors`). `NoPortal` once the bus is gone.
+pub fn pickColor(d: *Desktop) error{ OutOfMemory, NoPortal }!u32 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    w.string(parent_window) catch return error.OutOfMemory; // "": a D-Bus string
+    w.endArray(w.beginArray('{') catch return error.OutOfMemory) catch return error.OutOfMemory;
+    return d.request(screenshot.interface, "PickColor", .{ .signature = "sa{sv}", .bytes = body.items }, .color);
+}
+
+/// Whether the Screenshot portal can pick colors. The first call asks
+/// for its version (nothing waited for) and says false; a later one says
+/// what it answered (`pick_color_news` set when it comes). Out of memory
+/// it isn't asked, and is the next time.
+// ponytail: the version is the portal frontend's: a backend without
+// PickColor (some wlroots setups) still says 2, and every pick fails
+// (GTK reads it the same way).
+pub fn canPickColor(d: *Desktop) error{OutOfMemory}!bool {
+    if (d.gone) return false;
+    if (d.pick_color == .unknown) {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(d.gpa);
+        var w: wire.Writer = .init(d.gpa, &body);
+        w.string(screenshot.interface) catch return error.OutOfMemory; // D-Bus strings: only memory fails
+        w.string("version") catch return error.OutOfMemory;
+        d.pick_color_serial = d.conn.call(.{ .destination = bus_name, .path = object_path, .interface = "org.freedesktop.DBus.Properties", .member = "Get" }, .{ .signature = "ss", .bytes = body.items }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // This call alone: no picking, the rest goes on.
+            error.NoFdPassing, error.Invalid => {
+                log.info("the session bus can't take the Screenshot portal's version ({t})", .{e});
+                d.pick_color = .none;
+                return false;
+            },
+            else => return d.lose(e),
+        };
+        d.pick_color = .asking;
+    }
+    return d.pick_color == .ready;
+}
+
+/// Forgets the answered picks (`Frame.picked_colors` copied them).
+pub fn clearPicked(d: *Desktop) void {
+    d.picked.clearRetainingCapacity();
 }
 
 /// Forgets the answered dialogs (`Frame.chosen` copied them).
@@ -691,15 +762,16 @@ fn requestFd(d: *Desktop, member: []const u8, path: []const u8) OpenError!u32 {
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
     writeOpen(&w, null) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory;
-    return d.request(open_uri_iface, member, .{ .signature = "sha{sv}", .bytes = body.items, .fds = &.{file} }, null);
+    return d.request(open_uri_iface, member, .{ .signature = "sha{sv}", .bytes = body.items, .fds = &.{file} }, .open);
 }
 
-/// Sends an open to the OpenURI portal, or a file dialog (`chooser`: the
-/// most paths taken) to the FileChooser portal, after the AddMatch for
+/// Sends an open to the OpenURI portal, a file dialog (`chooser`: the
+/// most paths taken) to the FileChooser portal or a pick to the
+/// Screenshot portal, after the AddMatch for
 /// the `Response` its Request will send (the bus applies a connection's
 /// messages in order, so the rule is in place before the portal sees
 /// the call). Returns the open's id.
-fn request(d: *Desktop, interface: []const u8, member: []const u8, body: Connection.Body, chooser: ?usize) error{ OutOfMemory, NoPortal }!u32 {
+fn request(d: *Desktop, interface: []const u8, member: []const u8, body: Connection.Body, kind: Kind) error{ OutOfMemory, NoPortal }!u32 {
     if (d.gone) return error.NoPortal;
     if (!d.watching_requests) {
         d.sendAddMatch(request_match) catch |e| return d.sendFailed(e);
@@ -710,7 +782,7 @@ fn request(d: *Desktop, interface: []const u8, member: []const u8, body: Connect
     const id = d.next_id;
     d.next_id +%= 1;
     if (d.next_id == 0) d.next_id = 1;
-    d.opens.appendAssumeCapacity(.{ .id = id, .serial = serial, .chooser = chooser });
+    d.opens.appendAssumeCapacity(.{ .id = id, .serial = serial, .kind = kind });
     return id;
 }
 
@@ -872,7 +944,11 @@ fn takeResponse(d: *Desktop, m: wire.Message) Connection.Error!void {
     } else return;
     var r = m.reader();
     const response = r.uint32() catch 2;
-    if (d.opens.items[i].chooser) |max| if (response == 0) return d.takeChosen(i, &r, max);
+    if (response == 0) switch (d.opens.items[i].kind) {
+        .open => {},
+        .chooser => |max| return d.takeChosen(i, &r, max),
+        .color => return d.takePicked(i, &r),
+    };
     try d.finish(i, switch (response) {
         0 => .opened,
         1 => .cancelled,
@@ -901,17 +977,56 @@ fn takeChosen(d: *Desktop, i: usize, results: *wire.Reader, max: usize) error{Ou
 }
 
 /// Open `i` is answered: its result goes to `opened`, a file dialog's
-/// to `chosen` (never `.opened`: `takeChosen` takes those). Kept on
+/// to `chosen`, a pick's to `picked` (never `.opened`: `takeChosen` and
+/// `takePicked` take those). Kept on
 /// `OutOfMemory`.
 fn finish(d: *Desktop, i: usize, result: open_uri.Result) error{OutOfMemory}!void {
     const o = d.opens.items[i];
-    if (o.chooser != null) {
-        try d.chosen.append(d.gpa, .{ .id = o.id, .result = if (result == .cancelled) .cancelled else .failed });
-    } else {
-        try d.opened.append(d.gpa, .{ .id = o.id, .result = result });
+    switch (o.kind) {
+        .open => try d.opened.append(d.gpa, .{ .id = o.id, .result = result }),
+        .chooser => try d.chosen.append(d.gpa, .{ .id = o.id, .result = if (result == .cancelled) .cancelled else .failed }),
+        .color => try d.picked.append(d.gpa, .{ .id = o.id, .result = if (result == .cancelled) .cancelled else .failed }),
     }
     _ = d.opens.swapRemove(i);
     d.freeOpen(o);
+}
+
+/// Pick `i` answered with a color: its `color` in `results`, else (no
+/// color, another type, out of range) a failure.
+fn takePicked(d: *Desktop, i: usize, results: *wire.Reader) error{OutOfMemory}!void {
+    const color = screenshot.readColor(results) catch |e| {
+        log.info("the color picker's answer can't be read ({t})", .{e});
+        return d.finish(i, .failed);
+    };
+    try d.picked.ensureUnusedCapacity(d.gpa, 1);
+    const o = d.opens.swapRemove(i);
+    d.freeOpen(o);
+    d.picked.appendAssumeCapacity(.{ .id = o.id, .result = .picked, .color = color });
+}
+
+/// The Screenshot portal's version (`Properties.Get`'s reply), or an
+/// error: whether it can pick colors. True when `m` was that reply.
+fn takeVersionReply(d: *Desktop, m: wire.Message) bool {
+    const h = m.header;
+    if (d.pick_color_serial == 0 or h.fields.reply_serial != d.pick_color_serial) return false;
+    d.pick_color_serial = 0;
+    d.pick_color_news = true;
+    d.pick_color = .none;
+    if (h.kind == .@"error") {
+        log.info("no Screenshot portal ({s}): no color picking from the screen", .{h.fields.error_name orelse "?"});
+        return true;
+    }
+    var r = m.reader();
+    const version = screenshot.readVersion(&r) catch {
+        log.info("the Screenshot portal's version isn't a u: no color picking from the screen", .{});
+        return true;
+    };
+    if (version < screenshot.min_version) {
+        log.info("the Screenshot portal is version {d}: PickColor needs {d}", .{ version, screenshot.min_version });
+        return true;
+    }
+    d.pick_color = .ready;
+    return true;
 }
 
 fn freeOpen(d: *Desktop, o: Open) void {
@@ -950,6 +1065,7 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
     switch (h.kind) {
         .method_return, .@"error" => {
             if (d.settings_serial == 0 or f.reply_serial != d.settings_serial) {
+                if (d.takeVersionReply(m)) return;
                 if (try d.takeInhibitReply(m)) return;
                 if (try d.takeNotifyReply(m)) return;
                 return d.takeOpenReply(m);
@@ -1193,6 +1309,9 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     d.tray.lose();
     // The keyring's ops won't hear back.
     d.keyring.lose();
+    // No more picking: an eyedropper shown goes.
+    if (d.pick_color == .ready) d.pick_color_news = true;
+    d.pick_color = .none;
     return false;
 }
 
@@ -2512,4 +2631,203 @@ test "the keyring through the desktop: its replies routed to it; the bus gone, o
     try testing.expectEqual(waiting, p.desktop.keyring.answers.items[0].id);
     try testing.expectError(error.NoKeyring, p.desktop.keyring.answers.items[0].result);
     try testing.expectError(error.NoKeyring, p.desktop.deleteSecret(key));
+}
+
+/// The portal's `Response` on `handle`: `response`, and `color` under
+/// the type `sig` with `ds` (doubles).
+fn respondColor(p: *Pair, handle: []const u8, response: u32, sig: []const u8, ds: []const f64) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.uint32(response);
+    const dict = try w.beginArray('{');
+    try w.structure();
+    try w.string("color");
+    try w.variant(sig);
+    try w.structure();
+    for (ds) |x| try w.double(x);
+    try w.endArray(dict);
+    try p.bus.signal(handle, request_iface, "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+}
+
+/// Reads a PickColor call: no parent window, no options. Caller frees.
+fn takePick(p: *Pair) !Connection.Received {
+    var m = try takeCall(p, object_path, screenshot.interface, "PickColor");
+    errdefer m.deinit(testing.allocator);
+    try testing.expectEqualStrings(bus_name, m.message.header.fields.destination.?);
+    try testing.expectEqualStrings("sa{sv}", m.message.header.fields.signature);
+    var r = m.message.reader();
+    try testing.expectEqualStrings("", try r.string());
+    var options = try r.array();
+    try testing.expect(options.peek() == null);
+    return m;
+}
+
+/// Polls once and expects `want` among the answered picks, taking them.
+fn expectPicked(p: *Pair, want: []const screenshot.Picked) !void {
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqualSlices(screenshot.Picked, want, p.desktop.picked.items);
+    p.desktop.clearPicked();
+}
+
+test "#569: PickColor on the Screenshot portal; the Response's color is what was picked" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    const id = try p.desktop.pickColor();
+    try p.takeRequestMatch(); // before the call, so no Response is missed
+    var m = try takePick(&p);
+    defer m.deinit(testing.allocator);
+    try expectPicked(&p, &.{});
+    try p.answerOpen(m.message, handle_a);
+    try expectPicked(&p, &.{});
+    try respondColor(&p, handle_a, 0, "(ddd)", &.{ 1, 0.5, 0 });
+    try expectPicked(&p, &.{.{ .id = id, .result = .picked, .color = .{ .r = 255, .g = 128, .b = 0, .a = 255 } }});
+    try testing.expectEqual(0, p.desktop.opens.items.len);
+    try testing.expectEqual(0, p.desktop.opened.items.len); // not an open's answer
+    try testing.expectEqual(0, p.desktop.chosen.items.len);
+}
+
+test "#569: cancelled, a color of another type or out of range, an error reply: each pick hears its own" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var ids: [4]u32 = undefined;
+    var calls: [4]Connection.Received = undefined;
+    for (&ids, &calls, 0..) |*id, *call_, k| {
+        id.* = try p.desktop.pickColor();
+        if (k == 0) try p.takeRequestMatch(); // one AddMatch for all
+        call_.* = try takePick(&p);
+    }
+    defer for (&calls) |*c| c.deinit(testing.allocator);
+    const handles = [_][]const u8{ handle_a, handle_b, "/org/freedesktop/portal/desktop/request/1_42/c" };
+    for (handles, calls[0..3]) |h, c| try p.answerOpen(c.message, h);
+    try p.bus.replyError(calls[3].message, "org.freedesktop.DBus.Error.UnknownMethod", "no Screenshot");
+    try expectPicked(&p, &.{.{ .id = ids[3], .result = .failed }});
+    try respondColor(&p, "/org/freedesktop/portal/desktop/request/1_42/other", 0, "(ddd)", &.{ 0, 0, 0 }); // not ours
+    try respondColor(&p, handle_a, 1, "(ddd)", &.{ 0, 0, 0 }); // cancelled: the color doesn't count
+    try respondColor(&p, handle_b, 0, "(dd)", &.{ 0, 0 });
+    try respondColor(&p, handles[2], 0, "(ddd)", &.{ 0, 2, 0 });
+    try expectPicked(&p, &.{
+        .{ .id = ids[0], .result = .cancelled },
+        .{ .id = ids[1], .result = .failed },
+        .{ .id = ids[2], .result = .failed },
+    });
+    try testing.expectEqual(0, p.desktop.opens.items.len);
+}
+
+/// Reads the `Properties.Get` of the Screenshot portal's version.
+fn takeVersionGet(p: *Pair) !Connection.Received {
+    var m = try takeCall(p, object_path, "org.freedesktop.DBus.Properties", "Get");
+    errdefer m.deinit(testing.allocator);
+    try testing.expectEqualStrings(bus_name, m.message.header.fields.destination.?);
+    var r = m.message.reader();
+    try testing.expectEqualStrings(screenshot.interface, try r.string());
+    try testing.expectEqualStrings("version", try r.string());
+    return m;
+}
+
+/// Answers `m` with a variant of `sig` holding `version`.
+fn answerVersion(p: *Pair, m: wire.Message, sig: []const u8, version: u32) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.variant(sig);
+    if (std.mem.eql(u8, sig, "u")) try w.uint32(version) else try w.string("2");
+    try p.bus.reply(m, .{ .signature = "v", .bytes = body.items });
+}
+
+test "#569: canPickColor asks the Screenshot portal's version once; 2 or later can pick" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try testing.expect(!try p.desktop.canPickColor());
+    try testing.expect(!try p.desktop.canPickColor()); // asked once
+    var m = try takeVersionGet(&p);
+    defer m.deinit(testing.allocator);
+    try expectQuiet(&p);
+    try expectPicked(&p, &.{});
+    try testing.expect(!p.desktop.pick_color_news);
+    try answerVersion(&p, m.message, "u", 2);
+    try expectPicked(&p, &.{});
+    try testing.expect(p.desktop.pick_color_news);
+    try testing.expect(try p.desktop.canPickColor());
+    try expectQuiet(&p);
+}
+
+test "#569: version 1, another type or an error reply: no picking, and not asked again" {
+    const Answer = enum { old, string, err };
+    for ([_]Answer{ .old, .string, .err }) |a| {
+        var p: Pair = try .init();
+        defer p.deinit();
+        var read = try p.takeCalls();
+        defer read.deinit(testing.allocator);
+        _ = try p.desktop.canPickColor();
+        var m = try takeVersionGet(&p);
+        defer m.deinit(testing.allocator);
+        switch (a) {
+            .old => try answerVersion(&p, m.message, "u", 1),
+            .string => try answerVersion(&p, m.message, "s", 0),
+            .err => try p.bus.replyError(m.message, "org.freedesktop.DBus.Error.UnknownInterface", "no Screenshot"),
+        }
+        try expectPicked(&p, &.{});
+        try testing.expectEqual(.none, p.desktop.pick_color);
+        try testing.expect(!try p.desktop.canPickColor());
+        try expectQuiet(&p);
+        try testing.expect(!p.desktop.gone);
+    }
+}
+
+test "#569: the bus gone: a pick on its way failed, none can be made, and none is offered" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    const id = try p.desktop.pickColor();
+    p.bus.deinit();
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqualSlices(screenshot.Picked, &.{.{ .id = id, .result = .failed }}, p.desktop.picked.items);
+    try testing.expectError(error.NoPortal, p.desktop.pickColor());
+    try testing.expect(!try p.desktop.canPickColor());
+}
+
+test "review of #569: out of memory sending a pick leaves nothing waiting; asking the version out of memory asks again later" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var sent: usize = 0;
+    for (0..6) |k| {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = k });
+        p.desktop.gpa = failing.allocator();
+        defer p.desktop.gpa = testing.allocator;
+        if (p.desktop.pickColor()) |_| sent += 1 else |e| try testing.expectEqual(error.OutOfMemory, e);
+        try testing.expectEqual(sent, p.desktop.opens.items.len);
+    }
+    try testing.expect(sent > 0);
+    for (p.desktop.opens.items) |o| p.desktop.freeOpen(o); // never answered
+    p.desktop.opens.clearRetainingCapacity();
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    p.desktop.gpa = failing.allocator();
+    try testing.expectError(error.OutOfMemory, p.desktop.canPickColor());
+    p.desktop.gpa = testing.allocator;
+    try testing.expectEqual(.unknown, p.desktop.pick_color);
+    try testing.expect(!try p.desktop.canPickColor());
+    try testing.expectEqual(.asking, p.desktop.pick_color);
+}
+
+test "review of #569: the bus gone while the version is asked: no picking, and nothing to show" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    try testing.expect(!try p.desktop.canPickColor());
+    p.bus.deinit();
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expect(p.desktop.gone);
+    try testing.expectEqual(.none, p.desktop.pick_color);
+    try testing.expect(!p.desktop.pick_color_news);
+    try testing.expect(!try p.desktop.canPickColor());
 }

@@ -386,6 +386,7 @@ test "focus: enter and leave are events; leaving stops repeat" {
 }
 
 test "without a keymap keys come unnamed, with standard modifier bits" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var kb: Keyboard = .init(testing.allocator);
     defer kb.deinit();
     kb.setKeymap("not a keymap");
@@ -408,6 +409,7 @@ test "a repeat rate above 1000 can't make a busy loop" {
 }
 
 test "Super shortcuts type nothing; a bad keymap update keeps the old one" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var kb = keyboard();
     defer kb.deinit();
     var q: event.Queue = .{};

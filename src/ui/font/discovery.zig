@@ -1029,6 +1029,7 @@ test "wantsCatalog only when the setting names a family" {
 }
 
 test "load reads each source, skips unreadable ones, expands ~" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try fixture(&tmp);
@@ -1373,6 +1374,7 @@ test "out of memory anywhere in a cached scan is an error, never a leak" {
 }
 
 test "load skips an empty file, a directory and a FIFO without waiting" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try fixture(&tmp);

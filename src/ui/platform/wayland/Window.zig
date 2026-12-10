@@ -2728,6 +2728,7 @@ test "toplevel close is an event; the window stays open" {
 }
 
 test "missing xdg_wm_base is an error naming it" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var f: Fake = .{ .server = undefined, .client = undefined, .with_wm_base = false };
     try f.init();
     var diag: Diagnostics = .{};
@@ -2737,6 +2738,7 @@ test "missing xdg_wm_base is an error naming it" {
 }
 
 test "wl_display.error becomes ProtocolError" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var f: Fake = .{ .server = undefined, .client = undefined, .error_on_registry = true };
     try f.init();
     try testing.expectError(error.ProtocolError, Window.open(testing.allocator, f.client, "t", null));
@@ -3425,6 +3427,7 @@ fn cursorFile(w: u32, h: u32, xhot: u32, yhot: u32) ![]u8 {
 }
 
 test "no memory for a cursor's buffer keeps the cursor there, never fails the window; the next try sends it" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -3637,6 +3640,7 @@ test "a held key repeats while the window waits" {
 }
 
 test "keymaps in another format, too big, or unreadable are ignored" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
     defer f.closePool();
     var w = try openWithKeyboard(&f);
@@ -3670,6 +3674,7 @@ test "losing the keyboard leaves" {
 }
 
 test "a keymap file shorter than its claimed size is read only as far as it goes" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
     defer f.closePool();
     var w = try openWithKeyboard(&f);
@@ -4750,6 +4755,7 @@ test "#548: a drop still read goes to the window it landed on, not one a later d
 }
 
 test "#548: our drag cut short on another window isn't finished, so the source doesn't take it as moved" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var f: Fake = undefined;
     var w: Window = undefined;
     const o = try twoDragWindows(&f, &w);
