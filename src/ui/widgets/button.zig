@@ -253,6 +253,52 @@ test "buttons built by one call in a loop are told apart by their key" {
     try testing.expectEqual([2]bool{ false, true }, hits);
 }
 
+test "#534: two clicks on two buttons before a frame: each clicks its button, in order, a frame each" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var hits: [3][2]bool = undefined;
+    for (0..4) |frame| {
+        if (frame == 1) {
+            t_ui.click(&t.ui, 20, 20);
+            t_ui.click(&t.ui, 20, 60);
+        }
+        var f = try t.frame(200, 100, 1);
+        for (0..2) |k| {
+            const r: Rect = .{ .x = 10, .y = 10 + 40 * @as(f32, @floatFromInt(k)), .w = 80, .h = 30 };
+            const hit = try button(&f, @src(), r, "Row", .{ .key = k });
+            if (frame > 0) hits[frame - 1][k] = hit;
+        }
+    }
+    try testing.expectEqual([3][2]bool{ .{ true, false }, .{ false, true }, .{ false, false } }, hits);
+}
+
+test "#534: two clicks before a frame go where the widgets were shown, though the first moves them" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // Rows 0..3, each a Remove button keyed by the row; removing one
+    // moves the rest up. Rows 1 and 2 clicked where they showed.
+    var rows: std.ArrayList(usize) = .empty;
+    defer rows.deinit(testing.allocator);
+    try rows.appendSlice(testing.allocator, &.{ 0, 1, 2, 3 });
+    for (0..4) |frame| {
+        if (frame == 1) {
+            t_ui.click(&t.ui, 20, 60);
+            t_ui.click(&t.ui, 20, 100);
+        }
+        var f = try t.frame(200, 200, 1);
+        var k: usize = 0;
+        while (k < rows.items.len) {
+            const r: Rect = .{ .x = 10, .y = 10 + 40 * @as(f32, @floatFromInt(k)), .w = 80, .h = 30 };
+            if (try button(&f, @src(), r, "Remove", .{ .key = rows.items[k] })) {
+                _ = rows.orderedRemove(k);
+            } else k += 1;
+        }
+    }
+    try testing.expectEqualSlices(usize, &.{ 0, 3 }, rows.items);
+}
+
 test "an icon button draws its glyph and is described by its label" {
     var t: t_ui.TestUi = undefined;
     try t.init();

@@ -112,6 +112,12 @@ pub const Input = struct {
     /// The focus came with the keyboard (Tab, Shift+Tab), not a press
     /// or the app: a focused widget's tooltip shows (WAI-ARIA tooltip).
     focus_by_key: bool = false,
+    /// The events came before a frame was built were split over several
+    /// frames (`Ui.begin`: one click a frame, #534) and some are still
+    /// to come: those frames route against the regions the first of
+    /// them did, where the widgets were when the user clicked, not where
+    /// the frames between put them.
+    split: bool = false,
 
     /// Routing with no regions yet.
     pub fn init(gpa: std.mem.Allocator) Input {
@@ -131,13 +137,17 @@ pub const Input = struct {
     /// pointer; for a left or middle press, the widget pressed; for keys, text,
     /// preedits and pastes, the widget focused when it came (a Tab moves
     /// the rest); none for others.
-    pub fn beginFrame(in: *Input, targets: []Id, events: []const Event, pointer_before: ?Event.Point, scale_before: f32, scale: f32) void {
+    /// While `held`, last frame's regions are dropped and the ones
+    /// routed against before are kept (`split`).
+    pub fn beginFrame(in: *Input, targets: []Id, events: []const Event, pointer_before: ?Event.Point, scale_before: f32, scale: f32, held: bool) void {
         std.debug.assert(targets.len == events.len);
-        std.mem.swap(std.ArrayList(Region), &in.regions, &in.next);
+        if (!held) {
+            std.mem.swap(std.ArrayList(Region), &in.regions, &in.next);
+            in.regions_scale = in.next_scale;
+            in.regions_base = in.next_base;
+        }
         in.next.clearRetainingCapacity();
-        in.regions_scale = in.next_scale;
         in.next_scale = scale;
-        in.regions_base = in.next_base;
         in.next_base = std.math.maxInt(usize);
         in.pressed = .none;
         in.clicked = .none;
@@ -373,7 +383,7 @@ fn focusable(n: u64, x: f32) Region {
 /// `regions` for the next.
 fn step(in: *Input, arena: std.mem.Allocator, regions: []const Region, events: []const Event, pointer: ?Event.Point) ![]Id {
     const targets = try arena.alloc(Id, events.len);
-    in.beginFrame(targets, events, pointer, 1, 1);
+    in.beginFrame(targets, events, pointer, 1, 1, false);
     for (regions) |r| try in.add(r);
     return targets;
 }
@@ -525,14 +535,14 @@ test "a scale change mid-frame keeps routing where the pointer was" {
     defer arena.deinit();
     var in: Input = .init(testing.allocator);
     defer in.deinit();
-    in.beginFrame(&.{}, &.{}, null, 1, 1);
+    in.beginFrame(&.{}, &.{}, null, 1, 1, false);
     try in.add(inner); // registered at scale 1
     var targets: [3]Id = undefined;
     in.beginFrame(&targets, &.{
         wheel,
         .{ .resize = .{ .width = 200, .height = 200, .scale = 2 } },
         wheel, // the pointer is now (30, 30) at scale 2: still (15, 15) in inner's
-    }, .{ .x = 15, .y = 15 }, 1, 2);
+    }, .{ .x = 15, .y = 15 }, 1, 2, false);
     try testing.expectEqualSlices(Id, &.{ inner.id, .none, inner.id }, &targets);
 }
 
