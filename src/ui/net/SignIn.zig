@@ -790,7 +790,36 @@ fn connection(job: *Job, stream_: Io.net.Stream) void {
     var stream = stream_;
     defer _ = job.connections.fetchSub(1, .acq_rel);
     defer stream.close(io);
-    if (answerRequest(job, &stream) catch return) job.stop.set(io);
+    const won = answerRequest(job, &stream) catch return;
+    linger(io, &stream) catch return;
+    if (won) job.stop.set(io);
+}
+
+/// How long a connection waits for the browser to close it once
+/// answered (`linger`).
+const linger_ms = 1000;
+
+/// Lets the browser read the page before the connection goes: the end
+/// of what was sent marked (a FIN: with no Content-Length it is what
+/// ends the page), then what the browser still sends read and dropped
+/// until it closes, at most `linger_ms`. Closed at once, a socket with
+/// bytes unread (or, on Windows, one closed by handle) resets the
+/// connection, and a reset can throw the page away before the browser
+/// reads it (Apache's lingering close).
+fn linger(io: Io, stream: *Io.net.Stream) error{Canceled}!void {
+    stream.shutdown(io, .send) catch |e| switch (e) {
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+    const deadline: Io.Timeout = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(linger_ms), .clock = .awake } }).toDeadline(io);
+    var buf: [1024]u8 = undefined;
+    while (true) {
+        const msg = stream.socket.receiveTimeout(io, &buf, deadline) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => return, // gone quiet, or gone
+        };
+        if (msg.data.len == 0) return;
+    }
 }
 
 /// Reads one request and answers it; true when it was the redirect.
@@ -989,6 +1018,22 @@ test "loopback: a wrong state, a wrong path, a POST and a huge head are refused,
     var q: [128]u8 = undefined;
     _ = try browse(port, getRequest(&req, try std.fmt.bufPrint(&q, "/cb?state={s}&code=ok", .{queryParam(url, "state").?})), &resp);
     try testing.expectEqualStrings("ok", (try (try c.wait(1))[0].result).code.code);
+}
+
+test "loopback: the page is read to its end, with bytes the listener left unread too" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var c: Case = .init();
+    defer c.deinit();
+    const id = try c.si.start(&c.net, &.{}, loopback_opts, 0);
+    const port = try portOf(c.si.urlOf(id));
+    var resp: [2048]u8 = undefined;
+    // A body the listener never reads: closed with it unread, the
+    // connection is reset and the page can be lost on its way.
+    const head = "GET /other HTTP/1.1\r\nContent-Length: 16384\r\n\r\n";
+    var req: [head.len + 16384]u8 = @splat('a');
+    @memcpy(req[0..head.len], head);
+    const page = try browse(port, &req, &resp);
+    try testing.expectEqualStrings(oauth.page(.not_found), page);
 }
 
 test "loopback: access_denied is Denied, another error Refused" {
