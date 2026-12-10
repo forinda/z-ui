@@ -21,18 +21,27 @@
 //!   that kept `max_items` is made again once they're gone, until one
 //!   finds fewer (at most `max_delete_passes` more, then `Failed`).
 //!
+//! OpenSession goes to `org.freedesktop.secrets`; every later call of
+//! the op, its session's Close too, to the unique name that answered it,
+//! so a keyring taking the name over meanwhile never gets another's
+//! items or session.
+//!
 //! Unlock, CreateItem and Delete may answer with a prompt: the desktop's
-//! dialog (the keyring's password, a confirmation). The AddMatch for
-//! `Prompt.Completed` goes out before the first `Prompt.Prompt`, and a
-//! `Completed` counts only on that prompt's path from the service that
-//! opened the op's session (anyone may send us a signal). That service
-//! leaving the bus while its prompt shows (the bus's `NameOwnerChanged`,
-//! watched from then on) ends the op `NoKeyring`: its `Completed` won't
-//! come. Replies are matched by serial; the bus lets only the callee
-//! answer a call.
+//! dialog (the keyring's password, a confirmation). `Prompt.Prompt` goes
+//! out once the bus confirmed both AddMatches it needs (one refused ends
+//! the op `Failed`, and is asked again by the next prompt; one confirmed
+//! isn't asked again): for `Prompt.Completed`, and for the bus's
+//! `NameOwnerChanged` on the unique name that opened the session. A
+//! `Completed` counts only on that prompt's path from that unique name
+//! (anyone may send us a signal), whoever owns the well-known name by
+//! then. That unique name leaving the bus while its prompt shows ends the
+//! op `NoKeyring`: its `Completed` won't come. Replies are matched by
+//! serial; the bus lets only the callee answer a call.
 //!
 //! Each op's answer slot is reserved when it is queued, so ending one
-//! never allocates; out of memory while reading a reply ends that op
+//! never allocates; a session whose Close couldn't be queued (out of
+//! memory) is kept, its op answered, and closed before the next op
+//! begins; out of memory while reading a reply ends that op
 //! with `OutOfMemory`, never leaves it hanging. Nothing blocks: the
 //! replies come through `take`, from `Desktop.poll`.
 //!
@@ -81,10 +90,24 @@ answers: std.ArrayList(secrets.Answer) = .empty,
 /// The secrets the last frame was given: zeroed and freed by the next
 /// `takeAnswers`.
 handed: std.ArrayList([]u8) = .empty,
-/// The AddMatch for `Prompt.Completed` was sent.
-watching: bool = false,
+/// Ops answered whose session's Close couldn't be queued: closed before
+/// the next op begins. Room for every queued op is kept.
+unclosed: std.ArrayList(*Job) = .empty,
+/// The AddMatch for `Prompt.Completed`: its serial while unanswered.
+completed_serial: u32 = 0,
+/// The bus confirmed it.
+completed_added: bool = false,
+/// The AddMatch for a unique name leaving: its serial while
+/// unanswered, and the name asked for.
+owner_serial: u32 = 0,
+owner_asked_buf: [max_name]u8 = undefined,
+owner_asked_len: usize = 0,
+/// The unique name whose leaving the bus confirmed it tells us of.
+owner_buf: [max_name]u8 = undefined,
+owner_len: usize = 0,
 
-const Step = enum { open, alias, search, unlock, prompt, read, create, delete };
+/// `watch`: a prompt's AddMatches sent, their replies awaited.
+const Step = enum { open, alias, search, unlock, watch, prompt, read, create, delete };
 
 /// An op: what it was asked, where it stands.
 const Job = struct {
@@ -101,10 +124,14 @@ const Job = struct {
     serial: u32 = 0,
     /// The step a prompt is for.
     after: Step = .open,
+    /// OpenSession's session, in `session_buf`.
     session: []const u8 = "",
-    /// The service's unique name, from OpenSession's reply: the only
-    /// sender whose `Completed` counts.
+    session_buf: [max_path]u8 = undefined,
+    /// The service's unique name, from OpenSession's reply (in
+    /// `sender_buf`): where the op's later calls go, the only sender
+    /// whose `Completed` counts.
     sender: []const u8 = "",
+    sender_buf: [max_name]u8 = undefined,
     collection: []const u8 = "",
     prompt: []const u8 = "",
     /// The items found (look up: the one read; delete: those deleted).
@@ -112,20 +139,44 @@ const Job = struct {
     next_item: usize = 0,
     /// Searches again after a full one (delete).
     passes: u8 = 0,
+
+    /// `member` on the keyring that answered OpenSession (the
+    /// well-known name when it had no sender).
+    fn call(j: *const Job, path: []const u8, iface: []const u8, member: []const u8) Connection.Method {
+        return service(if (j.sender.len > 0) j.sender else secrets.service_name, path, iface, member);
+    }
 };
 
 /// Most searches again a delete makes: `max_items` × 9 items at most.
 const max_delete_passes = 8;
 
-/// The bus's word that a name's owner changed: the keyring leaving
-/// while its prompt shows ends the op.
-const owner_match = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" ++ secrets.service_name ++ "'";
-const completed_match = "type='signal',sender='" ++ secrets.service_name ++ "',interface='" ++ secrets.prompt_iface ++ "',member='Completed'";
+/// The longest session path kept: services name theirs in well under
+/// it; a longer one is closed at once and the op `Failed`.
+const max_path = 256;
+/// The bus's word that a name's owner changed: the keyring that opened
+/// the session (its unique name, `ownerRule`) leaving while its prompt
+/// shows ends the op.
+const owner_prefix = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='";
+/// A bus name is at most 255 bytes (the D-Bus spec).
+const max_name = 255;
+const owner_rule_max = owner_prefix.len + max_name + 1;
+
+/// The match rule for `name` (a unique name, at most `max_name` bytes)
+/// leaving the bus, in `buf`.
+fn ownerRule(buf: *[owner_rule_max]u8, name: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, owner_prefix ++ "{s}'", .{name}) catch unreachable;
+}
+/// From any sender: the bus matches a well-known sender by its owner
+/// now, and the unique name showing a prompt keeps it when another takes
+/// the name over; `take` checks the sender.
+const completed_match = "type='signal',interface='" ++ secrets.prompt_iface ++ "',member='Completed'";
 
 /// Wipes and frees everything.
 pub fn deinit(s: *SecretService) void {
     for (s.queue.items) |j| s.freeJob(j);
     s.queue.deinit(s.gpa);
+    for (s.unclosed.items) |j| s.freeJob(j);
+    s.unclosed.deinit(s.gpa);
     for (s.answers.items) |a| s.wipeAnswer(a);
     s.answers.deinit(s.gpa);
     s.wipeHanded();
@@ -141,6 +192,7 @@ pub fn start(s: *SecretService, conn: *Connection, id: u32, op: secrets.Op, key:
     try secrets.check(key, label, secret);
     if (s.queue.items.len >= secrets.max_queued) return error.Busy;
     try s.answers.ensureUnusedCapacity(s.gpa, s.queue.items.len + 1);
+    try s.unclosed.ensureUnusedCapacity(s.gpa, s.queue.items.len + 1);
     try s.queue.ensureUnusedCapacity(s.gpa, 1);
     const job = try s.gpa.create(Job);
     job.* = .{ .id = id, .op = op, .arena = .init(s.gpa), .key = undefined };
@@ -151,6 +203,10 @@ pub fn start(s: *SecretService, conn: *Connection, id: u32, op: secrets.Op, key:
     job.secret = try s.gpa.dupe(u8, secret);
     s.queue.appendAssumeCapacity(job);
     if (s.queue.items.len > 1) return;
+    s.closeLeft(conn) catch |e| {
+        _ = s.queue.pop();
+        return e;
+    };
     s.begin(conn) catch |e| {
         _ = s.queue.pop();
         return e;
@@ -165,17 +221,23 @@ fn begin(s: *SecretService, conn: *Connection) Connection.Error!void {
     var w: wire.Writer = .init(s.gpa, &body);
     try written(secrets.writeOpenSession(&w));
     j.step = .open;
-    j.serial = try conn.call(service(secrets.service_path, secrets.service_iface, "OpenSession"), .{ .signature = "sv", .bytes = body.items });
+    j.serial = try conn.call(service(secrets.service_name, secrets.service_path, secrets.service_iface, "OpenSession"), .{ .signature = "sv", .bytes = body.items });
 }
 
 /// Takes `m` when it is the running op's: its call's reply, or its
 /// prompt's `Completed`. False for anything else. A connection error
 /// (sending the next call) is the caller's: it loses the bus.
 pub fn take(s: *SecretService, conn: *Connection, m: wire.Message) Connection.Error!bool {
-    if (s.queue.items.len == 0) return false;
-    const j = s.queue.items[0];
     const h = m.header;
     const f = h.fields;
+    if (h.kind == .method_return or h.kind == .@"error") if (f.reply_serial) |rs| {
+        if (rs != 0 and (rs == s.completed_serial or rs == s.owner_serial)) {
+            try s.matched(conn, rs, if (h.kind == .@"error") f.error_name orelse "" else null);
+            return true;
+        }
+    };
+    if (s.queue.items.len == 0) return false;
+    const j = s.queue.items[0];
     switch (h.kind) {
         .method_return, .@"error" => {
             if (j.serial == 0 or f.reply_serial != j.serial) return false;
@@ -207,7 +269,7 @@ pub fn take(s: *SecretService, conn: *Connection, m: wire.Message) Connection.Er
             return true;
         },
         .signal => {
-            if (j.step == .prompt and std.mem.eql(u8, f.member orelse "", "NameOwnerChanged")) {
+            if ((j.step == .prompt or j.step == .watch) and j.sender.len > 0 and std.mem.eql(u8, f.member orelse "", "NameOwnerChanged")) {
                 if (!std.mem.eql(u8, f.interface orelse "", "org.freedesktop.DBus") or
                     !std.mem.eql(u8, f.sender orelse "org.freedesktop.DBus", "org.freedesktop.DBus") or
                     !std.mem.eql(u8, f.signature, "sss")) return false;
@@ -215,7 +277,9 @@ pub fn take(s: *SecretService, conn: *Connection, m: wire.Message) Connection.Er
                 const name = r.string() catch return false;
                 const old = r.string() catch return false;
                 const new = r.string() catch return false;
-                if (!std.mem.eql(u8, name, secrets.service_name) or !std.mem.eql(u8, old, j.sender) or new.len != 0) return false;
+                // Its unique name gone: it left the bus. The well-known
+                // name handed over isn't: it can still complete.
+                if (!std.mem.eql(u8, name, j.sender) or !std.mem.eql(u8, old, j.sender) or new.len != 0) return false;
                 // Its `Completed` will never come.
                 log.info("keyring: op {d}: the keyring left while its prompt showed", .{j.id});
                 j.serial = 0;
@@ -256,14 +320,23 @@ fn reply(s: *SecretService, conn: *Connection, m: wire.Message) ReplyError!void 
     switch (j.step) {
         .open => {
             if (!std.mem.eql(u8, sig, "vo")) return error.Malformed;
-            j.session = try al.dupe(u8, try secrets.readSession(&r));
-            j.sender = try al.dupe(u8, m.header.fields.sender orelse "");
+            const session = try secrets.readSession(&r);
+            const sender = m.header.fields.sender orelse "";
+            if (session.len > max_path or sender.len > max_name) {
+                // Can't be kept for later: closed now.
+                _ = conn.call(service(if (sender.len > 0) sender else secrets.service_name, session, secrets.session_iface, "Close"), .{}) catch |e| if (e != error.OutOfMemory) return e;
+                return error.Malformed;
+            }
+            j.session = j.session_buf[0..session.len];
+            @memcpy(j.session_buf[0..session.len], session);
+            j.sender = j.sender_buf[0..sender.len];
+            @memcpy(j.sender_buf[0..sender.len], sender);
             if (j.op == .store) {
                 var body: std.ArrayList(u8) = .empty;
                 defer body.deinit(s.gpa);
                 var w: wire.Writer = .init(s.gpa, &body);
                 try written(w.string("default"));
-                return s.send(conn, .alias, service(secrets.service_path, secrets.service_iface, "ReadAlias"), .{ .signature = "s", .bytes = body.items });
+                return s.send(conn, .alias, j.call(secrets.service_path, secrets.service_iface, "ReadAlias"), .{ .signature = "s", .bytes = body.items });
             }
             return s.sendSearch(conn);
         },
@@ -314,9 +387,13 @@ fn reply(s: *SecretService, conn: *Connection, m: wire.Message) ReplyError!void 
         },
         .create => {
             if (!std.mem.eql(u8, sig, "oo")) return error.Malformed;
-            try r.skip();
+            const item = try r.objectPath();
             const prompt = try r.objectPath();
-            if (std.mem.eql(u8, prompt, secrets.none_path)) return s.finish(conn, null);
+            if (std.mem.eql(u8, prompt, secrets.none_path)) {
+                // Neither an item made nor a prompt to make it.
+                if (std.mem.eql(u8, item, secrets.none_path)) return error.Malformed;
+                return s.finish(conn, null);
+            }
             return s.showPrompt(conn, al, prompt, .create);
         },
         .delete => {
@@ -325,7 +402,7 @@ fn reply(s: *SecretService, conn: *Connection, m: wire.Message) ReplyError!void 
             if (std.mem.eql(u8, prompt, secrets.none_path)) return s.deleted(conn);
             return s.showPrompt(conn, al, prompt, .delete);
         },
-        .prompt => unreachable, // taken before
+        .watch, .prompt => unreachable, // no call on its way, or taken before
     }
 }
 
@@ -336,16 +413,17 @@ fn sendSearch(s: *SecretService, conn: *Connection) Connection.Error!void {
     defer body.deinit(s.gpa);
     var w: wire.Writer = .init(s.gpa, &body);
     try written(secrets.writeAttributes(&w, j.key));
-    return s.send(conn, .search, service(secrets.service_path, secrets.service_iface, "SearchItems"), .{ .signature = "a{ss}", .bytes = body.items });
+    return s.send(conn, .search, j.call(secrets.service_path, secrets.service_iface, "SearchItems"), .{ .signature = "a{ss}", .bytes = body.items });
 }
 
 /// Unlock(`paths`).
 fn sendUnlock(s: *SecretService, conn: *Connection, paths: []const []const u8) Connection.Error!void {
+    const j = s.queue.items[0];
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(s.gpa);
     var w: wire.Writer = .init(s.gpa, &body);
     try written(secrets.writePaths(&w, paths));
-    return s.send(conn, .unlock, service(secrets.service_path, secrets.service_iface, "Unlock"), .{ .signature = "ao", .bytes = body.items });
+    return s.send(conn, .unlock, j.call(secrets.service_path, secrets.service_iface, "Unlock"), .{ .signature = "ao", .bytes = body.items });
 }
 
 /// What was locked is unlocked: the op's own call.
@@ -362,14 +440,14 @@ fn afterUnlock(s: *SecretService, conn: *Connection) Connection.Error!void {
             try body.ensureTotalCapacityPrecise(s.gpa, 256 + j.label.len + j.key.app_id.len + j.key.account.len + j.session.len + j.secret.len);
             var w: wire.Writer = .init(s.gpa, &body);
             try written(secrets.writeCreateItem(&w, j.key, j.label, j.session, j.secret));
-            return s.send(conn, .create, service(j.collection, secrets.collection_iface, "CreateItem"), .{ .signature = "a{sv}(oayays)b", .bytes = body.items });
+            return s.send(conn, .create, j.call(j.collection, secrets.collection_iface, "CreateItem"), .{ .signature = "a{sv}(oayays)b", .bytes = body.items });
         },
         .look_up => {
             var body: std.ArrayList(u8) = .empty;
             defer body.deinit(s.gpa);
             var w: wire.Writer = .init(s.gpa, &body);
             try written(w.objectPath(j.session));
-            return s.send(conn, .read, service(j.items[0], secrets.item_iface, "GetSecret"), .{ .signature = "o", .bytes = body.items });
+            return s.send(conn, .read, j.call(j.items[0], secrets.item_iface, "GetSecret"), .{ .signature = "o", .bytes = body.items });
         },
         .delete => return s.deleteNext(conn),
     }
@@ -390,7 +468,7 @@ fn deleteNext(s: *SecretService, conn: *Connection) Connection.Error!void {
         j.next_item = 0;
         return s.sendSearch(conn);
     }
-    return s.send(conn, .delete, service(j.items[j.next_item], secrets.item_iface, "Delete"), .{});
+    return s.send(conn, .delete, j.call(j.items[j.next_item], secrets.item_iface, "Delete"), .{});
 }
 
 fn deleted(s: *SecretService, conn: *Connection) Connection.Error!void {
@@ -398,28 +476,78 @@ fn deleted(s: *SecretService, conn: *Connection) Connection.Error!void {
     return s.deleteNext(conn);
 }
 
-/// Shows the prompt at `path` for `after` (AddMatch for `Completed`
-/// first, the first time).
+/// Shows the prompt at `path` for `after`: once the bus confirmed the
+/// AddMatches it needs (`matched`), those not yet asked asked first.
 fn showPrompt(s: *SecretService, conn: *Connection, al: std.mem.Allocator, path: []const u8, after: Step) Connection.Error!void {
     const j = s.queue.items[0];
     j.prompt = try al.dupe(u8, path);
     j.after = after;
-    if (!s.watching) {
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(s.gpa);
-        for ([_][]const u8{ completed_match, owner_match }) |rule| {
-            body.clearRetainingCapacity();
-            var w: wire.Writer = .init(s.gpa, &body);
-            try written(w.string(rule));
-            _ = try conn.call(.{ .destination = "org.freedesktop.DBus", .path = "/org/freedesktop/DBus", .interface = "org.freedesktop.DBus", .member = "AddMatch" }, .{ .signature = "s", .bytes = body.items });
-        }
-        s.watching = true;
+    j.step = .watch;
+    j.serial = 0;
+    if (!s.completed_added and s.completed_serial == 0) s.completed_serial = try s.addMatch(conn, completed_match);
+    if (j.sender.len > 0 and !std.mem.eql(u8, s.owner_buf[0..s.owner_len], j.sender) and
+        !(s.owner_serial != 0 and std.mem.eql(u8, s.owner_asked_buf[0..s.owner_asked_len], j.sender)))
+    {
+        var buf: [owner_rule_max]u8 = undefined;
+        s.owner_serial = try s.addMatch(conn, ownerRule(&buf, j.sender));
+        @memcpy(s.owner_asked_buf[0..j.sender.len], j.sender);
+        s.owner_asked_len = j.sender.len;
     }
+    if (s.watched(j)) return s.sendPrompt(conn);
+}
+
+/// Whether the bus confirmed the AddMatches `j`'s prompt needs.
+fn watched(s: *const SecretService, j: *const Job) bool {
+    return s.completed_added and (j.sender.len == 0 or std.mem.eql(u8, s.owner_buf[0..s.owner_len], j.sender));
+}
+
+/// Asks the bus for `rule`; its serial.
+fn addMatch(s: *SecretService, conn: *Connection, rule: []const u8) Connection.Error!u32 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(s.gpa);
+    var w: wire.Writer = .init(s.gpa, &body);
+    try written(w.string(rule));
+    return conn.call(.{ .destination = "org.freedesktop.DBus", .path = "/org/freedesktop/DBus", .interface = "org.freedesktop.DBus", .member = "AddMatch" }, .{ .signature = "s", .bytes = body.items });
+}
+
+/// The bus answered the AddMatch with serial `serial`: `refused` the
+/// error's name, else null. A refused one is asked again by the next
+/// prompt; the running op's prompt shows once both are confirmed, and a
+/// refusal ends it `Failed` (its `Completed`, or its keyring leaving,
+/// might never be heard).
+// ponytail: an owner rule for a unique name no longer watched isn't
+// removed (one per keyring restart, gone when we leave the bus);
+// RemoveMatch if that ever adds up.
+fn matched(s: *SecretService, conn: *Connection, serial: u32, refused: ?[]const u8) Connection.Error!void {
+    if (serial == s.completed_serial) {
+        s.completed_serial = 0;
+        s.completed_added = refused == null;
+    } else {
+        s.owner_serial = 0;
+        if (refused == null) {
+            @memcpy(s.owner_buf[0..s.owner_asked_len], s.owner_asked_buf[0..s.owner_asked_len]);
+            s.owner_len = s.owner_asked_len;
+        }
+    }
+    if (refused) |name| log.info("keyring: the bus refused a match rule ({s})", .{name});
+    if (s.queue.items.len == 0) return;
+    const j = s.queue.items[0];
+    if (j.step != .watch) return;
+    if (refused != null) return s.finish(conn, error.Failed);
+    if (s.watched(j)) s.sendPrompt(conn) catch |e| switch (e) {
+        error.OutOfMemory => try s.finish(conn, error.OutOfMemory),
+        else => |ce| return ce,
+    };
+}
+
+/// `Prompt.Prompt` for the running op's prompt.
+fn sendPrompt(s: *SecretService, conn: *Connection) Connection.Error!void {
+    const j = s.queue.items[0];
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(s.gpa);
     var w: wire.Writer = .init(s.gpa, &body);
     try written(w.string(""));
-    return s.send(conn, .prompt, service(j.prompt, secrets.prompt_iface, "Prompt"), .{ .signature = "s", .bytes = body.items });
+    return s.send(conn, .prompt, j.call(j.prompt, secrets.prompt_iface, "Prompt"), .{ .signature = "s", .bytes = body.items });
 }
 
 /// The prompt for `after` completed (not dismissed).
@@ -444,13 +572,13 @@ fn send(s: *SecretService, conn: *Connection, step: Step, method: Connection.Met
 /// memory is answered so in turn.
 fn finish(s: *SecretService, conn: *Connection, result: secrets.Error!?[]u8) Connection.Error!void {
     const j = s.queue.orderedRemove(0);
-    defer s.freeJob(j);
     const r: secrets.Error!?[]const u8 = if (result) |v| v else |e| e;
     s.answers.appendAssumeCapacity(.{ .id = j.id, .op = j.op, .result = r });
-    if (j.session.len > 0) {
-        // Its reply isn't waited for.
-        _ = conn.call(service(j.session, secrets.session_iface, "Close"), .{}) catch |e| if (e != error.OutOfMemory) return e;
-    }
+    // Nothing of it is needed but its session: what it stores goes now.
+    wipe(s.gpa, j.secret);
+    j.secret = &.{};
+    s.unclosed.appendAssumeCapacity(j);
+    try s.closeLeft(conn);
     while (s.queue.items.len > 0) {
         s.begin(conn) catch |e| {
             if (e != error.OutOfMemory) return e;
@@ -463,8 +591,25 @@ fn finish(s: *SecretService, conn: *Connection, result: secrets.Error!?[]u8) Con
     }
 }
 
-fn service(path: []const u8, iface: []const u8, member: []const u8) Connection.Method {
-    return .{ .destination = secrets.service_name, .path = path, .interface = iface, .member = member };
+/// Closes the sessions of the ops answered (their replies aren't waited
+/// for); those that can't be queued for lack of memory wait for the
+/// next try.
+fn closeLeft(s: *SecretService, conn: *Connection) Connection.Error!void {
+    while (s.unclosed.items.len > 0) {
+        const j = s.unclosed.items[0];
+        if (j.session.len > 0) {
+            _ = conn.call(j.call(j.session, secrets.session_iface, "Close"), .{}) catch |e| {
+                if (e != error.OutOfMemory) return e;
+                return;
+            };
+        }
+        _ = s.unclosed.orderedRemove(0);
+        s.freeJob(j);
+    }
+}
+
+fn service(destination: []const u8, path: []const u8, iface: []const u8, member: []const u8) Connection.Method {
+    return .{ .destination = destination, .path = path, .interface = iface, .member = member };
 }
 
 fn written(r: wire.Writer.Error!void) Connection.Error!void {
@@ -487,7 +632,13 @@ pub fn lose(s: *SecretService) void {
         s.freeJob(j);
     }
     s.queue.clearRetainingCapacity();
-    s.watching = false;
+    // Sessions and match rules went with the connection.
+    for (s.unclosed.items) |j| s.freeJob(j);
+    s.unclosed.clearRetainingCapacity();
+    s.completed_serial = 0;
+    s.completed_added = false;
+    s.owner_serial = 0;
+    s.owner_len = 0;
 }
 
 /// The answers since the last call, copied into `arena` for a frame;
@@ -586,7 +737,9 @@ const Pair = struct {
         try testing.expectEqualStrings(member, f.member.?);
         try testing.expectEqualStrings(path, f.path.?);
         try testing.expectEqualStrings(iface, f.interface.?);
-        if (!std.mem.eql(u8, member, "AddMatch")) try testing.expectEqualStrings(secrets.service_name, f.destination.?);
+        // OpenSession to the well-known name, the rest to the unique
+        // name that answered it.
+        if (std.mem.eql(u8, member, "OpenSession")) try testing.expectEqualStrings(secrets.service_name, f.destination.?) else if (!std.mem.eql(u8, member, "AddMatch")) try testing.expectEqualStrings(keyring_name, f.destination.?);
         return m;
     }
 
@@ -634,20 +787,30 @@ const Pair = struct {
         try p.answer(call, "oo", body.items);
     }
 
-    /// The bus answers the AddMatch for `Completed`.
-    fn takeMatch(p: *Pair) !void {
+    /// The bus's AddMatch for `rule`, unanswered. Caller frees.
+    fn takeAddMatch(p: *Pair, rule: []const u8) !Connection.Received {
         var add = try waitFor(&p.bus);
-        defer add.deinit(testing.allocator);
+        errdefer add.deinit(testing.allocator);
         try testing.expectEqualStrings("AddMatch", add.message.header.fields.member.?);
         var r = add.message.reader();
-        try testing.expectEqualStrings(completed_match, try r.string());
-        try p.bus.reply(add.message, .{});
-        var owner = try waitFor(&p.bus);
+        try testing.expectEqualStrings(rule, try r.string());
+        return add;
+    }
+
+    /// The bus answers the AddMatch for `Completed` and the one for the
+    /// keyring leaving; nothing (no Prompt) goes before both are.
+    fn takeMatch(p: *Pair) !void {
+        var add = try p.takeAddMatch(completed_match);
+        defer add.deinit(testing.allocator);
+        var buf: [owner_rule_max]u8 = undefined;
+        var owner = try p.takeAddMatch(ownerRule(&buf, keyring_name));
         defer owner.deinit(testing.allocator);
-        try testing.expectEqualStrings("AddMatch", owner.message.header.fields.member.?);
-        var ro = owner.message.reader();
-        try testing.expectEqualStrings(owner_match, try ro.string());
+        try p.expectQuiet();
+        try p.bus.reply(add.message, .{});
+        try p.pump();
+        try p.expectQuiet();
         try p.bus.reply(owner.message, .{});
+        try p.pump();
     }
 
     /// The bus's `NameOwnerChanged(name, old, new)`, sent as from `from`.
@@ -782,7 +945,10 @@ const Pair = struct {
         for (want, got) |w, g| {
             try testing.expectEqual(w.id, g.id);
             try testing.expectEqual(w.op, g.op);
-            const wv = w.result catch |e| return testing.expectError(e, g.result);
+            const wv = w.result catch |e| {
+                try testing.expectError(e, g.result);
+                continue;
+            };
             const gv = try g.result;
             if (wv) |bytes| try testing.expectEqualStrings(bytes, gv.?) else try testing.expectEqual(null, gv);
         }
@@ -962,7 +1128,7 @@ test "delete: the locked ones unlocked, each deleted, a prompt waited for" {
     try p.expectAnswers(&.{.{ .id = 3, .op = .delete, .result = null }});
 }
 
-test "the keyring leaving while its prompt shows: NoKeyring, the next op runs; another name's leaving, or a lookalike not from the bus, changes nothing" {
+test "the keyring leaving while its prompt shows: NoKeyring, the next op runs; its name handed over, another name's leaving, or a lookalike not from the bus, changes nothing" {
     var p: Pair = try .init(testing.allocator);
     defer p.deinit();
     try p.s.start(&p.conn, 1, .look_up, test_key, "", "");
@@ -976,10 +1142,14 @@ test "the keyring leaving while its prompt shows: NoKeyring, the next op runs; a
     try p.answer(m.message, "", "");
     try p.pump();
     try p.ownerChanged("org.example.Other", keyring_name, "", "org.freedesktop.DBus");
-    try p.ownerChanged(secrets.service_name, keyring_name, "", ":1.66");
-    try p.ownerChanged(secrets.service_name, ":1.8", "", "org.freedesktop.DBus");
+    try p.ownerChanged(keyring_name, keyring_name, "", ":1.66");
+    try p.ownerChanged(":1.8", ":1.8", "", "org.freedesktop.DBus");
+    // Another keyring takes the name: the one showing the prompt is
+    // still there, its `Completed` still counts.
+    try p.ownerChanged(secrets.service_name, keyring_name, ":1.9", "org.freedesktop.DBus");
     try p.expectAnswers(&.{});
-    try p.ownerChanged(secrets.service_name, keyring_name, "", "org.freedesktop.DBus");
+    // Then it leaves the bus.
+    try p.ownerChanged(keyring_name, keyring_name, "", "org.freedesktop.DBus");
     try p.close();
     try p.expectAnswers(&.{.{ .id = 1, .op = .look_up, .result = error.NoKeyring }});
     try p.openSession();
@@ -1124,6 +1294,114 @@ test "ops queue: a store then a look-up are answered in order; past max_queued B
     try p.getSecret(item_a, "new");
     try p.close();
     try p.expectAnswers(&.{ .{ .id = 1, .op = .store, .result = null }, .{ .id = 2, .op = .look_up, .result = "new" } });
+}
+
+test "after OpenSession every call, Close too, goes to the unique name that answered it, not to whoever owns the name now" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    try p.s.start(&p.conn, 1, .delete, test_key, "", "");
+    try p.openSession();
+    try p.search(&.{item_a}, &.{}); // takeCall checks each destination
+    var d = try p.takeCall(item_a, secrets.item_iface, "Delete");
+    defer d.deinit(testing.allocator);
+    try p.answerPath(d.message, "/");
+    try p.pump();
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 1, .op = .delete, .result = null }});
+}
+
+test "an AddMatch the bus refuses: the op Failed, its Prompt never sent; the next prompt asks again only for that rule" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    try p.s.start(&p.conn, 1, .look_up, test_key, "", "");
+    try p.s.start(&p.conn, 2, .look_up, test_key, "", "");
+    try p.openSession();
+    try p.search(&.{}, &.{item_a});
+    try p.unlock(&.{item_a}, prompt_path);
+    var buf: [owner_rule_max]u8 = undefined;
+    {
+        var add = try p.takeAddMatch(completed_match);
+        defer add.deinit(testing.allocator);
+        var owner = try p.takeAddMatch(ownerRule(&buf, keyring_name));
+        defer owner.deinit(testing.allocator);
+        try p.bus.reply(add.message, .{});
+        try p.bus.replyError(owner.message, "org.freedesktop.DBus.Error.LimitsExceeded", "too many");
+        try p.pump();
+    }
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 1, .op = .look_up, .result = error.Failed }});
+    try p.openSession();
+    try p.search(&.{}, &.{item_a});
+    try p.unlock(&.{item_a}, prompt_path);
+    {
+        var owner = try p.takeAddMatch(ownerRule(&buf, keyring_name));
+        defer owner.deinit(testing.allocator);
+        try p.expectQuiet();
+        try p.bus.reply(owner.message, .{});
+        try p.pump();
+    }
+    try p.prompt(false, false, keyring_name);
+    try p.getSecret(item_a, "x");
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 2, .op = .look_up, .result = "x" }});
+}
+
+test "CreateItem answering neither an item nor a prompt is Failed" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    try p.s.start(&p.conn, 1, .store, test_key, "l", "s");
+    var create = try storeUpToCreate(&p);
+    defer create.deinit(testing.allocator);
+    try p.answerPaths(create.message, "/", "/");
+    try p.pump();
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 1, .op = .store, .result = error.Failed }});
+}
+
+test "out of memory right after OpenSession: its session is closed all the same" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    p.s.gpa = failing.allocator();
+    try p.s.start(&p.conn, 1, .look_up, test_key, "", "");
+    failing.fail_index = failing.alloc_index;
+    try p.openSession();
+    p.s.gpa = testing.allocator;
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 1, .op = .look_up, .result = error.OutOfMemory }});
+}
+
+test "a Close that couldn't be queued is sent later; the op's answer isn't held back" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    try p.s.start(&p.conn, 1, .look_up, test_key, "", "");
+    try p.openSession();
+    var m = try p.takeCall(secrets.service_path, secrets.service_iface, "SearchItems");
+    defer m.deinit(testing.allocator);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try secrets.writePaths(&w, &.{});
+    try secrets.writePaths(&w, &.{});
+    try p.answer(m.message, "aoao", body.items);
+    var got = try waitFor(&p.conn);
+    defer got.deinit(testing.allocator);
+    // Close can't be queued: out of memory.
+    p.conn.out.clearAndFree(testing.allocator);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    p.conn.gpa = failing.allocator();
+    try testing.expect(try p.s.take(&p.conn, got.message));
+    p.conn.gpa = testing.allocator;
+    try p.expectAnswers(&.{.{ .id = 1, .op = .look_up, .result = null }});
+    try p.expectQuiet();
+    // The next op closes it first.
+    try p.s.start(&p.conn, 2, .look_up, test_key, "", "");
+    if (p.conn.wantsWrite()) try p.conn.flush();
+    try p.close();
+    try p.openSession();
+    try p.search(&.{}, &.{});
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 2, .op = .look_up, .result = null }});
 }
 
 test "the bus gone: every op is NoKeyring" {
@@ -1301,7 +1579,10 @@ test "out of memory while an op runs (store, look up, delete, each through a pro
                 try testing.expectEqual(1, got.len);
                 if (got[0].result) |v| {
                     if (op == .look_up) try testing.expectEqualStrings("s3cret", v.?) else try testing.expectEqual(null, v);
-                } else |e| try testing.expectEqual(error.OutOfMemory, e);
+                } else |e| {
+                    try testing.expectEqual(error.OutOfMemory, e);
+                    return e;
+                }
             }
         }.run, .{});
     }
@@ -1342,15 +1623,28 @@ test "live: store, look up and delete a test secret in the desktop's keyring (ZU
     defer conn.deinit();
     var s: SecretService = .{ .gpa = gpa };
     defer s.deinit();
-    const k: secrets.Key = .{ .app_id = "org.zui.LiveTest", .account = "zui-live-test" };
+    // A key of this run's own: nothing stored before is touched.
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    var account_buf: [64]u8 = undefined;
+    const account = try std.fmt.bufPrint(&account_buf, "zui-live-test-{d}-{d}", .{ ts.sec, ts.nsec });
+    const k: secrets.Key = .{ .app_id = "org.zui.LiveTest", .account = account };
     var buf: [64]u8 = undefined;
     try s.start(&conn, 1, .store, k, "zui live test (safe to delete)", "zui-live-value");
     std.debug.print("\nsecret live: store {any}\n", .{try runLive(&s, &conn, &buf)});
+    var cleaned = false;
+    // Deleted even when what follows fails, as far as it can be.
+    defer if (!cleaned) {
+        if (s.start(&conn, 9, .delete, k, "", "")) {
+            if (runLive(&s, &conn, &buf)) |_| {} else |_| {}
+        } else |_| {}
+    };
     try s.start(&conn, 2, .look_up, k, "", "");
     const found = try runLive(&s, &conn, &buf);
     std.debug.print("secret live: look up {s}\n", .{if (found) |v| if (v != null) "found" else "none" else |e| @errorName(e)});
     try testing.expectEqualStrings("zui-live-value", (try found).?);
     try s.start(&conn, 3, .delete, k, "", "");
+    cleaned = true;
     std.debug.print("secret live: delete {any}\n", .{try runLive(&s, &conn, &buf)});
     try s.start(&conn, 4, .look_up, k, "", "");
     try testing.expectEqual(null, try (try runLive(&s, &conn, &buf)));
