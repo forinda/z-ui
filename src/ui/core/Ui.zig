@@ -258,6 +258,17 @@ high_contrast_theme: ?[2]Theme = null,
 /// The session bus connection the desktop portals are reached over, when
 /// `connectDesktop` made one; `run` polls it. Linux only.
 desktop: ?Desktop = null,
+/// URL schemes this app handles: reverse DNS names it controls (RFC
+/// 8252 §7.1: `com.example.App`), as its `.desktop` file declares them
+/// (`MimeType=x-scheme-handler/com.example.app;`, `Exec=app %U`). Set
+/// before `singleInstance`, which then hands a later launch's URIs with
+/// these schemes to the running app as they came (`Frame.activations`'
+/// `files`); a first launch reads its own argv
+/// (`zui.portal.application.isAppUri`). Borrowed: they must outlive the
+/// Ui. One that isn't valid (`application.validScheme`) is ignored,
+/// logged at warn. Any app can claim a scheme (RFC 8252 §8.6): what
+/// comes with one is untrusted.
+url_schemes: []const []const u8 = &.{},
 /// What this window's last frame asked to hold off (`Frame.keepAwake`)
 /// and its reason (in this window's arena, kept until its next frame);
 /// per window (`PerWindow`): the desktop holds what any window asks.
@@ -751,7 +762,8 @@ pub const Frame = struct {
     notification_actions: []const NotificationAction = &.{},
     /// What other launches of the app asked since the last frame, oldest
     /// first, each heard once (`Ui.singleInstance`): come to the front,
-    /// open files, run an action.
+    /// open files or URIs of the app's schemes (`Ui.url_schemes`), run
+    /// an action.
     activations: []const Activation = &.{},
     /// The desktop portals, when `Ui.connectDesktop` reached them.
     desktop: ?*Desktop = null,
@@ -1956,6 +1968,7 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
 /// launches' calls (`org.freedesktop.Application`, at `/` and the id
 /// with dots as slashes) come in later frames' `activations`. Taken:
 /// `Open` with the files (`Activate` with none) on the running one,
+/// arguments with the app's `url_schemes` as the URIs they are,
 /// with the launcher's xdg-activation token (`XDG_ACTIVATION_TOKEN` in
 /// `env`), and `handed_off`. No bus, an id that isn't one, or a running
 /// instance that doesn't answer: `first` (logged at info): the app runs
@@ -1977,6 +1990,8 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
         log.info("no session bus: {s} runs as an instance of its own", .{app_id});
         return .first;
     };
+    for (ui.url_schemes) |s| if (!application.validScheme(s)) log.warn("{s} isn't a URL scheme an app may declare (reverse DNS, RFC 8252 §7.1): ignored", .{s});
+    d.url_schemes = ui.url_schemes;
     const linux = std.os.linux;
     var cwd_buf: [linux.PATH_MAX]u8 = undefined;
     const rc = linux.getcwd(&cwd_buf, cwd_buf.len);
@@ -5622,7 +5637,7 @@ test "another app's text, dropped while the target took text, isn't taken as fil
     try testing.expectEqual(null, app.dropped);
 }
 
-test "single instance: the first launch owns the name; a second's files reach the next frame, once, and its token the window" {
+test "single instance: the first launch owns the name; a second's files and URIs of the app's scheme reach the next frame, once, and its token the window" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
     const Connection = @import("../platform/dbus/Connection.zig");
@@ -5654,6 +5669,7 @@ test "single instance: the first launch owns the name; a second's files reach th
     const thread = try std.Thread.spawn(.{}, Owner.answer, .{&bus});
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
+    ui.url_schemes = &.{ "com.example.App", "not-reverse-dns" };
     try testing.expectEqual(.first, try ui.singleInstance(&env, "org.example.App", &.{}));
     thread.join();
 
@@ -5662,16 +5678,21 @@ test "single instance: the first launch owns the name; a second's files reach th
         frames: usize = 0,
         heard: [4]usize = @splat(0),
         file: [32]u8 = undefined,
+        uri: [32]u8 = undefined,
         fn build(app: *@This(), f: *Frame) !void {
             if (app.frames < app.heard.len) app.heard[app.frames] = f.activations.len;
-            if (f.activations.len > 0) @memcpy(app.file[0..f.activations[0].files[0].len], f.activations[0].files[0]);
+            if (f.activations.len > 0) {
+                try testing.expectEqual(2, f.activations[0].files.len);
+                @memcpy(app.file[0..f.activations[0].files[0].len], f.activations[0].files[0]);
+                @memcpy(app.uri[0..f.activations[0].files[1].len], f.activations[0].files[1]);
+            }
             app.frames += 1;
             if (app.frames != 1) return;
             // Another launch opens a file.
             var body: std.ArrayList(u8) = .empty;
             defer body.deinit(testing.allocator);
             var w: wire.Writer = .init(testing.allocator, &body);
-            try application.writeOpen(&w, &.{"file:///tmp/notes.txt"}, "tok");
+            try application.writeOpen(&w, &.{ "file:///tmp/notes.txt", "com.example.App:/cb?state=s", "not-reverse-dns:/x" }, "tok");
             _ = try app.bus.call(.{ .path = "/org/example/App", .interface = application.interface, .member = "Open" }, .{ .signature = "asa{sv}", .bytes = body.items });
         }
     };
@@ -5684,6 +5705,7 @@ test "single instance: the first launch owns the name; a second's files reach th
     try testing.expectEqual(1, app.heard[1]);
     for (app.heard[2..@min(app.frames, app.heard.len)]) |n| try testing.expectEqual(0, n); // once
     try testing.expectEqualStrings("/tmp/notes.txt", app.file[0..14]);
+    try testing.expectEqualStrings("com.example.App:/cb?state=s", app.uri[0..27]);
     try testing.expectEqualStrings("tok", win.activationToken().?);
     var reply = try test_bus.waitMessage(&bus);
     defer reply.deinit(testing.allocator);

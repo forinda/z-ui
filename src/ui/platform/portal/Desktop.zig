@@ -139,6 +139,10 @@ activations: std.ArrayList(application.Activation) = .empty,
 /// them); 0 again when they're cleared.
 activated: usize = 0,
 activation_arena: std.heap.ArenaAllocator.State = .init,
+/// The app's URL schemes (`Ui.url_schemes`), borrowed: URIs with them
+/// are taken in `Open` as they came, and a second launch hands them on
+/// as they are (`application.isAppUri`).
+url_schemes: []const []const u8 = &.{},
 /// The tray icon (`setTray`, `Frame.tray`): its item, whether a tray
 /// shows it, what the user did with it (`tray.events`).
 tray: TrayItem,
@@ -935,7 +939,8 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
 /// the one running. Asks the bus for `id` (an app id, which is a D-Bus
 /// name) without queueing: owned, the app exports
 /// `org.freedesktop.Application` at the path made from it and is the
-/// `first`; taken, `args` (files, relative to `cwd`, or URIs) go to
+/// `first`; taken, `args` (files, relative to `cwd`, or URIs; those
+/// with one of `url_schemes` as they are) go to
 /// the owner's `Open` (`Activate` when there are none), with the
 /// launcher's activation `token`, and the result is `handed_off`. Not
 /// an app id, a bus that doesn't answer within `claim_timeout_ms`, or an
@@ -1033,7 +1038,7 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
         text.clearRetainingCapacity();
         while (i < args.len and n < application.max_files) : (i += 1) {
             const from = text.items.len;
-            try application.appendUri(d.gpa, &text, cwd, args[i]);
+            try application.appendUriFor(d.gpa, &text, cwd, args[i], d.url_schemes);
             const uri = text.items[from..];
             if (uri.len > application.max_uri or !wire.validString(uri)) {
                 log.info("{s} isn't handed on: not a file or a URI the app takes", .{args[i]});
@@ -1073,7 +1078,7 @@ fn serve(d: *Desktop, m: wire.Message) Connection.Error!void {
     // Read in an arena of its own: a refused call leaves nothing behind.
     var tmp: std.heap.ArenaAllocator = .init(d.gpa);
     defer tmp.deinit();
-    const a = application.read(tmp.allocator(), m) catch |e| switch (e) {
+    const a = application.readFor(tmp.allocator(), m, d.url_schemes) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownMethod => return d.conn.replyDefault(m),
         error.Invalid => {
@@ -2069,6 +2074,62 @@ const Two = struct {
         t.bus2.deinit();
     }
 };
+
+test "a second launch hands a URI of the app's scheme to the first as it is" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var read = try t.first.takeCalls();
+    defer read.deinit(testing.allocator);
+    t.first.desktop.exportApp("org.example.App");
+    t.first.desktop.url_schemes = &.{"com.example.App"};
+    t.second.url_schemes = &.{"com.example.App"};
+    t.args = &.{ "com.example.App:/callback?state=s", "notes.txt" };
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join();
+        try answerRequestName(&t.bus2, "org.example.App", .exists);
+        var open_call = try test_bus.waitMessage(&t.bus2);
+        defer open_call.deinit(testing.allocator);
+        const f = open_call.message.header.fields;
+        var answer = try callApp(&t.first, f.path.?, f.interface.?, f.member.?, .{ .signature = f.signature, .bytes = open_call.message.body });
+        defer answer.deinit(testing.allocator);
+        try t.bus2.reply(open_call.message, .{});
+    }
+    try testing.expectEqual(.handed_off, try t.result.?);
+    const got = t.first.desktop.activations.items;
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(2, got[0].files.len);
+    try testing.expectEqualStrings("com.example.App:/callback?state=s", got[0].files[0]);
+    try testing.expectEqualStrings("/home/me/notes.txt", got[0].files[1]);
+}
+
+test "the first instance drops schemes it didn't declare and URIs that aren't clean" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.exportApp("org.example.App");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    // None declared: the app's own scheme is dropped too.
+    var r0 = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"com.example.App:/x"}, ""));
+    defer r0.deinit(testing.allocator);
+    p.desktop.url_schemes = &.{"com.example.App"};
+    var r1 = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{ "org.other.App:/x", "com.example.App:/\x01", "com.example.App:/ok" }, ""));
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r1.message.header.kind);
+    const got = p.desktop.activations.items;
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(0, got[0].files.len);
+    try testing.expectEqual(1, got[1].files.len);
+    try testing.expectEqualStrings("com.example.App:/ok", got[1].files[0]);
+    // Past max_uri: refused whole.
+    const long: [application.max_uri]u8 = @splat('a');
+    var r2 = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"com.example.App:/" ++ long}, ""));
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqual(.@"error", r2.message.header.kind);
+    try testing.expectEqual(2, p.desktop.activations.items.len);
+}
 
 /// Answers a RequestName on `bus` with `code`, after checking it asks
 /// for `name` without queueing.
