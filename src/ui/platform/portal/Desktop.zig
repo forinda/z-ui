@@ -426,19 +426,28 @@ pub fn pickColor(d: *Desktop) error{ OutOfMemory, NoPortal }!u32 {
 
 /// Whether the Screenshot portal can pick colors. The first call asks
 /// for its version (nothing waited for) and says false; a later one says
-/// what it answered (`pick_color_news` set when it comes).
-pub fn canPickColor(d: *Desktop) bool {
+/// what it answered (`pick_color_news` set when it comes). Out of memory
+/// it isn't asked, and is the next time.
+// ponytail: the version is the portal frontend's: a backend without
+// PickColor (some wlroots setups) still says 2, and every pick fails
+// (GTK reads it the same way).
+pub fn canPickColor(d: *Desktop) error{OutOfMemory}!bool {
     if (d.gone) return false;
     if (d.pick_color == .unknown) {
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(d.gpa);
         var w: wire.Writer = .init(d.gpa, &body);
-        // Not asked (no memory, the bus refused): asked again next time.
-        w.string(screenshot.interface) catch return false;
-        w.string("version") catch return false;
-        d.pick_color_serial = d.conn.call(.{ .destination = bus_name, .path = object_path, .interface = "org.freedesktop.DBus.Properties", .member = "Get" }, .{ .signature = "ss", .bytes = body.items }) catch |e| {
-            if (e != error.OutOfMemory) _ = d.lose(e) catch {};
-            return false;
+        w.string(screenshot.interface) catch return error.OutOfMemory; // D-Bus strings: only memory fails
+        w.string("version") catch return error.OutOfMemory;
+        d.pick_color_serial = d.conn.call(.{ .destination = bus_name, .path = object_path, .interface = "org.freedesktop.DBus.Properties", .member = "Get" }, .{ .signature = "ss", .bytes = body.items }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // This call alone: no picking, the rest goes on.
+            error.NoFdPassing, error.Invalid => {
+                log.info("the session bus can't take the Screenshot portal's version ({t})", .{e});
+                d.pick_color = .none;
+                return false;
+            },
+            else => return d.lose(e),
         };
         d.pick_color = .asking;
     }
@@ -2592,8 +2601,8 @@ test "#569: canPickColor asks the Screenshot portal's version once; 2 or later c
     defer p.deinit();
     var read = try p.takeCalls();
     defer read.deinit(testing.allocator);
-    try testing.expect(!p.desktop.canPickColor());
-    try testing.expect(!p.desktop.canPickColor()); // asked once
+    try testing.expect(!try p.desktop.canPickColor());
+    try testing.expect(!try p.desktop.canPickColor()); // asked once
     var m = try takeVersionGet(&p);
     defer m.deinit(testing.allocator);
     try expectQuiet(&p);
@@ -2602,7 +2611,7 @@ test "#569: canPickColor asks the Screenshot portal's version once; 2 or later c
     try answerVersion(&p, m.message, "u", 2);
     try expectPicked(&p, &.{});
     try testing.expect(p.desktop.pick_color_news);
-    try testing.expect(p.desktop.canPickColor());
+    try testing.expect(try p.desktop.canPickColor());
     try expectQuiet(&p);
 }
 
@@ -2613,7 +2622,7 @@ test "#569: version 1, another type or an error reply: no picking, and not asked
         defer p.deinit();
         var read = try p.takeCalls();
         defer read.deinit(testing.allocator);
-        _ = p.desktop.canPickColor();
+        _ = try p.desktop.canPickColor();
         var m = try takeVersionGet(&p);
         defer m.deinit(testing.allocator);
         switch (a) {
@@ -2623,7 +2632,7 @@ test "#569: version 1, another type or an error reply: no picking, and not asked
         }
         try expectPicked(&p, &.{});
         try testing.expectEqual(.none, p.desktop.pick_color);
-        try testing.expect(!p.desktop.canPickColor());
+        try testing.expect(!try p.desktop.canPickColor());
         try expectQuiet(&p);
         try testing.expect(!p.desktop.gone);
     }
@@ -2638,5 +2647,43 @@ test "#569: the bus gone: a pick on its way failed, none can be made, and none i
     _ = try p.desktop.poll(&s);
     try testing.expectEqualSlices(screenshot.Picked, &.{.{ .id = id, .result = .failed }}, p.desktop.picked.items);
     try testing.expectError(error.NoPortal, p.desktop.pickColor());
-    try testing.expect(!p.desktop.canPickColor());
+    try testing.expect(!try p.desktop.canPickColor());
+}
+
+test "review of #569: out of memory sending a pick leaves nothing waiting; asking the version out of memory asks again later" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var sent: usize = 0;
+    for (0..6) |k| {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = k });
+        p.desktop.gpa = failing.allocator();
+        defer p.desktop.gpa = testing.allocator;
+        if (p.desktop.pickColor()) |_| sent += 1 else |e| try testing.expectEqual(error.OutOfMemory, e);
+        try testing.expectEqual(sent, p.desktop.opens.items.len);
+    }
+    try testing.expect(sent > 0);
+    for (p.desktop.opens.items) |o| p.desktop.freeOpen(o); // never answered
+    p.desktop.opens.clearRetainingCapacity();
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    p.desktop.gpa = failing.allocator();
+    try testing.expectError(error.OutOfMemory, p.desktop.canPickColor());
+    p.desktop.gpa = testing.allocator;
+    try testing.expectEqual(.unknown, p.desktop.pick_color);
+    try testing.expect(!try p.desktop.canPickColor());
+    try testing.expectEqual(.asking, p.desktop.pick_color);
+}
+
+test "review of #569: the bus gone while the version is asked: no picking, and nothing to show" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    try testing.expect(!try p.desktop.canPickColor());
+    p.bus.deinit();
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expect(p.desktop.gone);
+    try testing.expectEqual(.none, p.desktop.pick_color);
+    try testing.expect(!p.desktop.pick_color_news);
+    try testing.expect(!try p.desktop.canPickColor());
 }

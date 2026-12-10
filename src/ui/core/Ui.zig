@@ -89,7 +89,7 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     pub fn pickColor(_: *@This()) error{ OutOfMemory, NoPortal }!u32 {
         return error.NoPortal;
     }
-    pub fn canPickColor(_: *@This()) bool {
+    pub fn canPickColor(_: *@This()) error{OutOfMemory}!bool {
         return false;
     }
     pub fn clearPicked(_: *@This()) void {}
@@ -1062,9 +1062,13 @@ pub const Frame = struct {
     /// Whether a color can be picked from the screen (`pickColor`): the
     /// desktop's Screenshot portal is there and new enough. The first
     /// call asks it (false until it answers; its answer brings a frame).
-    /// False without `Ui.connectDesktop` or off Linux.
-    pub fn canPickColor(f: *Frame) bool {
-        if (builtin.os.tag != .linux) return false;
+    /// False without `Ui.connectDesktop`, off Linux, and in windows but
+    /// the main one, whose frames alone hear the picks.
+    // ponytail: picks are heard by the main window's frames, as other
+    // portal answers are; routing them to the window that asked would
+    // let other windows pick too.
+    pub fn canPickColor(f: *Frame) error{OutOfMemory}!bool {
+        if (builtin.os.tag != .linux or f.window_id != .main) return false;
         const d = f.desktop orelse return false;
         return d.canPickColor();
     }
@@ -1073,9 +1077,10 @@ pub const Frame = struct {
     /// desktop's own eyedropper (the Screenshot portal's `PickColor`).
     /// Returns at once with the pick's id; a later frame's
     /// `picked_colors` has the color (opaque), or cancelled, failed.
-    /// `NoPortal` without `Ui.connectDesktop` or off Linux.
+    /// `NoPortal` without `Ui.connectDesktop`, off Linux or in a window
+    /// but the main one (`canPickColor`).
     pub fn pickColor(f: *Frame) error{ OutOfMemory, NoPortal }!u32 {
-        if (builtin.os.tag != .linux) return error.NoPortal;
+        if (builtin.os.tag != .linux or f.window_id != .main) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.pickColor();
     }
@@ -4695,7 +4700,7 @@ test "#569: picking a color from a frame: the next frame offers it and hears the
         can: [4]bool = undefined,
         heard: [4][]const PickedColor = undefined,
         fn build(app: *@This(), f: *Frame) !void {
-            app.can[app.frames] = f.canPickColor();
+            app.can[app.frames] = try f.canPickColor();
             app.heard[app.frames] = try f.arena.dupe(PickedColor, f.picked_colors);
             app.frames += 1;
             var body: std.ArrayList(u8) = .empty;
@@ -4747,7 +4752,7 @@ test "without a desktop, no color can be picked" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     var f = try ui.begin(8, 4, 1);
-    try testing.expect(!f.canPickColor());
+    try testing.expect(!try f.canPickColor());
     try testing.expectError(error.NoPortal, f.pickColor());
     try testing.expectEqual(0, f.picked_colors.len);
 }

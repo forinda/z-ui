@@ -246,6 +246,22 @@ pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (i.focused) try common.focusRing(f, rect, radius);
 
     var changed = false;
+    // The popup closed with a pick on its way (the desktop's picker took
+    // the pointer): the answer lands on the value and opens it again, as
+    // it was (Escape still puts back the color it first opened with), the
+    // focus on the eyedropper. Disabled, it's dropped.
+    if (opts.disabled) st.pick = 0;
+    if (!st.open and st.pick != 0) {
+        const got = takePick(f, &st.pick, value.*, opts);
+        if (got) |picked| if (!std.meta.eql(picked, value.*)) {
+            value.* = picked;
+            changed = true;
+        };
+        if (st.pick == 0) {
+            st.open = true;
+            f.focus(eyeId(pid));
+        }
+    }
     const was_open = st.open;
     try f.pushId(id);
     const w = 240 * f.scale;
@@ -255,16 +271,10 @@ pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (try popup.beginPopup(f, @src(), &st.open, rect, w + pad2, inner_h + pad2, .{ .role = .dialog, .label = name })) |inner| {
         // A dialog: Tab and Shift+Tab stay inside and wrap.
         _ = try f.interact(.of(pid, @src(), 0), common.grow(inner, pad2 / 2), .{ .block = true, .trap = true });
-        changed = try body(f, pid, inner, value, opts, true, &st.pick);
+        if (try body(f, pid, inner, value, opts, true, &st.pick)) changed = true;
         try popup.endPopup(f);
     }
     f.popId();
-    // The popup closed with a pick on its way (the desktop's picker took
-    // the pointer): it lands on the value.
-    if (!st.open) if (takePick(f, &st.pick, value.*, opts)) |got| if (!std.meta.eql(got, value.*)) {
-        value.* = got;
-        changed = true;
-    };
     if (was_open and !st.open) {
         // Escape cancels: the color it opened with. A press outside
         // keeps the changes.
@@ -397,12 +407,26 @@ fn Edit(comptime T: type) type {
 fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popup: bool, pending: *u32) !bool {
     const st = try f.state(State, pid);
     sync(st, value.*);
-    const p = try parts(f, rect, opts, f.canPickColor());
+    const p = try parts(f, rect, opts, try f.canPickColor());
+    // The eyedropper gone (the portal with it) while it had the focus:
+    // the field takes it, inside the picker still.
+    if (p.eye == null and f.input.?.focused == eyeId(pid)) f.focus(fieldId(pid));
     // Disabled: drawn dimmed, as a group at half opacity.
     const dim = opts.disabled and try common.beginFade(f, rect, 0.5);
     const before = value.*;
     var hsv = st.hsv;
     var a: u8 = if (opts.alpha) value.a else 255;
+    // The eyedropper's color, picked before this frame's events and
+    // edits: they come after it, from it. Disabled, a pick is dropped.
+    if (opts.disabled) pending.* = 0;
+    const eyed = takePick(f, pending, value.*, opts);
+    if (eyed) |c| {
+        const n = c.toHsv();
+        if (n.v > 0) hsv.s = n.s;
+        if (n.s > 0 and n.v > 0) hsv.h = n.h;
+        hsv.v = n.v;
+        a = c.a;
+    }
 
     try f.beginNode(.{ .id = pid, .role = .group, .label = if (in_popup) "" else nameOf(opts), .bounds = rect, .disabled = opts.disabled });
     // Each part has its say, in the order they're built: area, hue,
@@ -439,10 +463,6 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
     if (hue) |e| hsv.h = e.v;
     if (alpha) |e| a = @intFromFloat(@round(e.v * 2.55));
 
-    // The eyedropper's color, picked before this frame's events: they
-    // come after it.
-    const eyed = takePick(f, pending, value.*, opts);
-
     // The field, showing the color as it is so far.
     var hex: [9]u8 = undefined;
     if (!st.editing) setText(st, format(&hex, Color.fromHsv(hsv, a)));
@@ -456,7 +476,9 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
     f.popId();
     if (r.changed) st.editing = true;
     // The eyedropper, after the field: a button asking the desktop's
-    // picker (the Screenshot portal), its name the tooltip too.
+    // picker (the Screenshot portal), its name the tooltip too; its
+    // description the color (set below, as drawn), busy while a pick is
+    // on its way.
     if (p.eye) |er| {
         try f.pushId(pid);
         if (try button_mod.iconButton(f, comptime eyeSrc(), er, lucide.pipette, eye_label, .{ .disabled = opts.disabled })) {
@@ -469,7 +491,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
         f.popId();
     }
     // Enter, or leaving the field: its color, if it is one.
-    var whole: ?Edit(Color) = if (eyed) |c| .{ .v = c, .at = 0 } else null;
+    var whole: ?Edit(Color) = null;
     if (st.editing and (r.submitted or !fi.focused or !f.interaction(tid).focused)) {
         if (parse(st.buf[0..st.len])) |c| {
             whole = .{ .v = c, .at = if (r.submitted) enterAt(f, tid, fi) else 0 };
@@ -552,6 +574,12 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
         try setNode(f, alpha_node, try std.fmt.allocPrint(f.arena, "{d:.0}%", .{pc}), .{ .min = 0, .max = 100, .value = pc, .step = 1 });
     }
     try swatchFace(f, p.preview, out, f.theme.radii.md * f.scale);
+    if (p.eye != null) for (f.semantics.nodes.items) |*n| if (n.id == eyeId(pid)) {
+        // The color a pick set, heard on the focused eyedropper (its
+        // description changing), and the tooltip's text not repeated.
+        n.description = try f.arena.dupe(u8, format(&hex, out));
+        n.state.busy = pending.* != 0;
+    };
     if (invalid) {
         // Not by colour alone: a 2 px edge and the alert icon, as a
         // field's error shows.
@@ -1651,7 +1679,7 @@ test "#569: a click on the eyedropper asks the portal; the color it picked is se
     }
 }
 
-test "#569: a color button's pick lands though its popup closed meanwhile" {
+test "#569: a color button's pick lands though its popup closed meanwhile, and opens it again; Escape then puts back the color it first opened with" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var t: t_ui.TestUi = undefined;
     try t.init();
@@ -1673,4 +1701,95 @@ test "#569: a color button's pick lands though its popup closed meanwhile" {
     f, r = try button(&t, &v);
     try testing.expect(r.changed);
     try testing.expectEqual(Color.hex(0xff8000), v);
+    f, r = try button(&t, &v);
+    try testing.expect(nodeNamed(&f, eye_name).?.state.focused);
+    t_ui.key(&t.ui, .escape);
+    f, r = try button(&t, &v);
+    try testing.expectEqual(Color.hex(0x336699), v);
+}
+
+test "review of #569: a pick landing on a disabled picker is dropped" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hex(0x336699);
+    var f, var r = try picker(&t, &v, .{});
+    const at = centerOf(&f, eye_name);
+    t_ui.click(&t.ui, at[0], at[1]);
+    _ = try picker(&t, &v, .{});
+    try PickDesktop.answer(&t, 1, .picked, .hex(0xff8000));
+    f, r = try picker(&t, &v, .{ .disabled = true });
+    try testing.expect(!r.changed);
+    f, r = try picker(&t, &v, .{});
+    try testing.expectEqual(Color.hex(0x336699), v);
+}
+
+test "review of #569: a pick comes before the frame's edits: a screen reader's hue in the same frame still sets the hue" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hex(0x336699);
+    var f, _ = try picker(&t, &v, .{});
+    const at = centerOf(&f, eye_name);
+    t_ui.click(&t.ui, at[0], at[1]);
+    f, _ = try picker(&t, &v, .{});
+    try PickDesktop.answer(&t, 1, .picked, .hex(0xff0000));
+    // A screen reader sets the hue in the frame that hears the pick (no
+    // events: its edit is at index 0).
+    t.ui.value_request = .{ .id = nodeNamed(&f, "Hue").?.id, .value = 180 };
+    f, _ = try picker(&t, &v, .{});
+    try testing.expectApproxEqAbs(180, v.toHsv().h, 2);
+}
+
+test "review of #569: the eyedropper says the color as its description, busy while a pick is on its way; Space asks too" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hex(0x336699);
+    var f, _ = try picker(&t, &v, .{});
+    try testing.expectEqualStrings("#336699", nodeNamed(&f, eye_name).?.description);
+    try testing.expect(!nodeNamed(&f, eye_name).?.state.busy);
+    // Tab: area, hue, field, eyedropper.
+    for (0..4) |_| {
+        t_ui.key(&t.ui, .tab);
+        f, _ = try picker(&t, &v, .{});
+    }
+    try testing.expect(nodeNamed(&f, eye_name).?.state.focused);
+    t_ui.key(&t.ui, .space);
+    f, _ = try picker(&t, &v, .{});
+    f, _ = try picker(&t, &v, .{});
+    try testing.expect(nodeNamed(&f, eye_name).?.state.busy);
+    try PickDesktop.answer(&t, 1, .picked, .hex(0xff8000));
+    f, _ = try picker(&t, &v, .{});
+    try testing.expectEqualStrings("#ff8000", nodeNamed(&f, eye_name).?.description);
+    try testing.expect(!nodeNamed(&f, eye_name).?.state.busy);
+    // The portal gone: the focus goes to the field, not nowhere.
+    t.ui.desktop.?.pick_color = .none;
+    f, _ = try picker(&t, &v, .{});
+    f, _ = try picker(&t, &v, .{});
+    try testing.expect(nodeNamed(&f, "Hex").?.state.focused);
+}
+
+test "review of #569: in a window but the main one, whose frames don't hear picks, there's no eyedropper" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var d: PickDesktop = try .init(&t);
+    defer d.deinit();
+    var v: Color = .hex(0x336699);
+    var f = try t.frame(300, 340, 1);
+    f.window_id = @fromBackingInt(@intCast(1));
+    _ = try colorPicker(&f, @src(), box, &v, .{});
+    try testing.expectEqual(null, nodeNamed(&f, eye_name));
+    try testing.expectError(error.NoPortal, f.pickColor());
 }
