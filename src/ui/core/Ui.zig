@@ -2167,6 +2167,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Requests past a timeout end; answers are heard in the main
         // window's next frame.
         const net_due = ui.net.poll(ui.clock_ms);
+        // A stepped clock (headless) waits for what it ended: the answer
+        // comes on its own time, not after the clock ran out.
+        if (!@hasField(W, "wake_fd")) ui.net.settle();
         if (ui.net.answered()) main.touch();
         if (ui.net.progressed(ui.clock_ms)) {
             // Any window may show it.
@@ -4437,7 +4440,10 @@ test "a request to a server that never answers times out on the headless clock" 
     };
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
     defer win.close();
-    win.advance(5000);
+    // Little past the deadline: the clock steps there in a blink of real
+    // time, so the answer must be handed over on the clock's turn, not
+    // whenever the worker gets to it.
+    win.advance(1100);
     var app: App = .{ .server = &server };
     defer if (app.conn) |c| TestServer.done(c);
     try ui.run(testing.io, &win, &app, App.build);
