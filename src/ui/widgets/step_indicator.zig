@@ -112,11 +112,12 @@ pub fn stepIndicator(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
             .selected = p.current,
             .disabled = k > cur,
             .invalid = p.error_count > 0,
+            .busy = p.busy,
         });
         const node = &f.semantics.nodes.items[f.semantics.nodes.items.len - 1];
         node.description = if (p.error_count > 0)
             try std.fmt.allocPrint(f.arena, "{d} error{s}", .{ p.error_count, if (p.error_count == 1) "" else "s" })
-        else if (p.done) "Done" else "";
+        else if (p.busy) "Checking" else if (p.done) "Done" else "";
 
         const number = try std.fmt.allocPrint(f.arena, "{d}", .{k + 1});
         if (p.error_count > 0) {
@@ -248,6 +249,30 @@ test "#531: the indicator is a list of the visible steps: the current one select
     try testing.expectEqual(3, items(&s.f).len);
     try testing.expect(items(&s.f)[1].state.selected); // moved to Plan
 }
+
+test "#532: a step whose Next waits on an async check is busy" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.form.deinit();
+    s.form = try F.init(testing.allocator, .{}, .{ .rules = &sign_rules, .steps = &sign_steps, .async_rules = &sign_async });
+    try s.form.values.email.appendSlice(s.form.gpa, "ada");
+    var f = try s.t.frame(540, 60, 1);
+    try testing.expect(!try s.form.next(&f));
+    try f.end();
+    try s.frame();
+    try testing.expect(items(&s.f)[0].state.busy);
+    try testing.expectEqualStrings("Checking", items(&s.f)[0].description);
+    try testing.expect(!items(&s.f)[1].state.busy);
+    try testing.expect(try s.form.answer(&s.f, 7, .ok));
+    try s.frame();
+    try testing.expect(!items(&s.f)[0].state.busy);
+}
+
+fn startSeven(_: ?*anyopaque, _: *Ui.Frame, _: []const u8) anyerror!u32 {
+    return 7;
+}
+const sign_async = [_]F.AsyncRule{F.asyncRule("email", startSeven, "Couldn't check.")};
 
 test "#531: a step before the current one goes back when clicked or pressed; the current one and later ones take nothing" {
     var s: Scene = undefined;

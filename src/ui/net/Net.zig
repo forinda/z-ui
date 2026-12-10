@@ -285,9 +285,12 @@ pub const Progress = struct {
 
     /// `received` of `total`, for `widgets.progress`; 1 for an empty
     /// file. Null when the total isn't known: an indeterminate bar
-    /// (`progress(null)`), with `received` shown in a label of its own,
-    /// rounded so it changes rarely (never the bar's `label`: its name
-    /// would change every frame).
+    /// (`progress(null)`). Either way, show `received` in a label beside
+    /// the bar and give the bar the same words as its `value_text`
+    /// ("3.2 MB of 10 MB", "3.2 MB received"), rounded so they change
+    /// rarely: the label is for the eye, `value_text` puts them on the
+    /// bar for a screen reader. Never in the bar's `label`, which names
+    /// the download.
     pub fn fraction(p: Progress) ?f32 {
         const t = p.total orelse return null;
         if (t == 0) return 1;

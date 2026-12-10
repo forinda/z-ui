@@ -39,6 +39,10 @@
 //! haven't withdrawn. One withdrawn before the server numbered it is
 //! closed when the number comes.
 //!
+//! The keyring (`storeSecret`, `lookUpSecret`, `deleteSecret`):
+//! the Secret Service API's ops, one at a time, answered in
+//! `keyring.answers` (SecretService.zig).
+//!
 //! Single instance (`claim`, application.zig): the app id asked of the
 //! bus at startup (blocking, `claim_timeout_ms`); the first instance
 //! answers `org.freedesktop.Application` at the id's path, every call
@@ -51,6 +55,7 @@
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html;
 //! https://specifications.freedesktop.org/notification-spec/latest/;
 //! https://specifications.freedesktop.org/desktop-entry-spec/latest/dbus.html;
+//! https://specifications.freedesktop.org/secret-service-spec/latest/;
 //! https://dbus.freedesktop.org/doc/dbus-specification.html (match rules).
 //!
 //! Linux only (the D-Bus client is).
@@ -66,6 +71,8 @@ const Inhibit = @import("inhibit.zig").Inhibit;
 const notification = @import("notification.zig");
 const application = @import("application.zig");
 const TrayItem = @import("TrayItem.zig");
+const SecretService = @import("SecretService.zig");
+const secrets = @import("secrets.zig");
 const tray_wire = @import("tray.zig");
 const app_id = @import("../app_id.zig");
 const System = settings.System;
@@ -146,6 +153,9 @@ url_schemes: []const []const u8 = &.{},
 /// The tray icon (`setTray`, `Frame.tray`): its item, whether a tray
 /// shows it, what the user did with it (`tray.events`).
 tray: TrayItem,
+/// The keyring (`storeSecret`, `lookUpSecret`, `deleteSecret`): the
+/// Secret Service's ops and their answers.
+keyring: SecretService,
 
 /// What `claim` found.
 pub const Instance = application.Instance;
@@ -291,7 +301,7 @@ pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, system:
 /// `SettingChanged`, then `ReadAll`; `poll` takes their answers. Closes
 /// `conn` on failure.
 pub fn start(gpa: std.mem.Allocator, conn: Connection) Connection.Error!Desktop {
-    var d: Desktop = .{ .gpa = gpa, .conn = conn, .tray = .{ .gpa = gpa } };
+    var d: Desktop = .{ .gpa = gpa, .conn = conn, .tray = .{ .gpa = gpa }, .keyring = .{ .gpa = gpa } };
     errdefer d.deinit();
     try d.sendAddMatch(match_rule);
     var body: std.ArrayList(u8) = .empty;
@@ -302,6 +312,40 @@ pub fn start(gpa: std.mem.Allocator, conn: Connection) Connection.Error!Desktop 
     try w.endArray(names);
     d.settings_serial = try d.call(settings_iface, "ReadAll", .{ .signature = "as", .bytes = body.items });
     return d;
+}
+
+/// Stores `secret` for `key` in the keyring's default collection,
+/// replacing one there, `label` naming it in the keyring's UI
+/// (SecretService.zig). Returns the op's id at once; its answer comes
+/// later in `keyring.answers` (`Frame.secrets`).
+pub fn storeSecret(d: *Desktop, key: secrets.Key, secret: []const u8, label: []const u8) secrets.StartError!u32 {
+    return d.secretOp(.store, key, label, secret);
+}
+
+/// Looks up `key`'s secret, unlocked through the desktop's prompt when
+/// it must be; as `storeSecret`.
+pub fn lookUpSecret(d: *Desktop, key: secrets.Key) secrets.StartError!u32 {
+    return d.secretOp(.look_up, key, "", "");
+}
+
+/// Deletes every item filed under `key`; as `storeSecret`.
+pub fn deleteSecret(d: *Desktop, key: secrets.Key) secrets.StartError!u32 {
+    return d.secretOp(.delete, key, "", "");
+}
+
+fn secretOp(d: *Desktop, op: secrets.Op, key: secrets.Key, label: []const u8, secret: []const u8) secrets.StartError!u32 {
+    if (d.gone) return error.NoKeyring;
+    const id = d.next_id;
+    d.keyring.start(&d.conn, id, op, key, label, secret) catch |e| switch (e) {
+        error.OutOfMemory, error.InvalidKey, error.TooLarge, error.Busy => |se| return se,
+        else => |ce| {
+            _ = try d.lose(ce);
+            return error.NoKeyring;
+        },
+    };
+    d.next_id +%= 1;
+    if (d.next_id == 0) d.next_id = 1;
+    return id;
 }
 
 /// Hangs up and frees everything.
@@ -319,6 +363,7 @@ pub fn deinit(d: *Desktop) void {
     d.activations.deinit(d.gpa);
     d.activation_arena.promote(d.gpa).deinit();
     d.tray.deinit();
+    d.keyring.deinit();
     d.conn.deinit();
     d.* = undefined;
 }
@@ -899,6 +944,7 @@ pub fn poll(d: *Desktop, system: *System) error{OutOfMemory}!bool {
 /// One message: the settings, a change, or a call we don't serve.
 fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
     if (try d.tray.take(&d.conn, m)) return;
+    if (try d.keyring.take(&d.conn, m)) return;
     const h = m.header;
     const f = h.fields;
     switch (h.kind) {
@@ -1145,6 +1191,8 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     d.notes.clearRetainingCapacity();
     // The bus dropped the tray item's name, and the item with it.
     d.tray.lose();
+    // The keyring's ops won't hear back.
+    d.keyring.lose();
     return false;
 }
 
@@ -2068,7 +2116,7 @@ const Two = struct {
         var t: Two = .{ .first = try .init(), .second = undefined, .bus2 = undefined };
         var sp: [2]linux.fd_t = undefined;
         try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
-        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') }, .tray = .{ .gpa = testing.allocator } };
+        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') }, .tray = .{ .gpa = testing.allocator }, .keyring = .{ .gpa = testing.allocator } };
         t.bus2 = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
         return t;
     }
@@ -2438,4 +2486,30 @@ test "out of memory: a dialog not sent leaves nothing waiting; one whose paths c
     p.desktop.clearChosen();
     for (p.desktop.opens.items) |o| p.desktop.freeOpen(o); // the others never answered
     p.desktop.opens.clearRetainingCapacity();
+}
+
+test "the keyring through the desktop: its replies routed to it; the bus gone, ops answered NoKeyring and refused after" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    var read = try p.takeCalls();
+    read.deinit(testing.allocator);
+    const key: secrets.Key = .{ .app_id = "com.example.App", .account = "alice" };
+    try testing.expectError(error.InvalidKey, p.desktop.lookUpSecret(.{ .app_id = "nope", .account = "a" }));
+    const id = try p.desktop.lookUpSecret(key);
+    var m = try takeCall(&p, secrets.service_path, secrets.service_iface, "OpenSession");
+    defer m.deinit(testing.allocator);
+    try p.bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqual(1, p.desktop.keyring.answers.items.len);
+    try testing.expectError(error.NoKeyring, p.desktop.keyring.answers.items[0].result);
+    p.desktop.keyring.answers.clearRetainingCapacity();
+    const waiting = try p.desktop.storeSecret(key, "s3cret", "Example");
+    try testing.expect(waiting != id);
+    p.bus.deinit();
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqual(-1, p.desktop.fd());
+    try testing.expectEqual(waiting, p.desktop.keyring.answers.items[0].id);
+    try testing.expectError(error.NoKeyring, p.desktop.keyring.answers.items[0].result);
+    try testing.expectError(error.NoKeyring, p.desktop.deleteSecret(key));
 }

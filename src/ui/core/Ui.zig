@@ -67,6 +67,12 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
             return false;
         }
     } = .{},
+    keyring: struct {
+        answers: std.ArrayList(secrets.Answer) = .empty,
+        pub fn takeAnswers(_: *@This(), _: std.mem.Allocator) error{OutOfMemory}![]const secrets.Answer {
+            return &.{};
+        }
+    } = .{},
     pub fn deinit(_: *@This()) void {}
     pub fn notify(_: *@This(), _: Notification) notification.Error!void {
         return error.NoPortal;
@@ -84,7 +90,18 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
         return error.NoPortal;
     }
     pub fn clearChosen(_: *@This()) void {}
+    pub fn storeSecret(_: *@This(), _: secrets.Key, _: []const u8, _: []const u8) secrets.StartError!u32 {
+        return error.NoKeyring;
+    }
+    pub fn lookUpSecret(_: *@This(), _: secrets.Key) secrets.StartError!u32 {
+        return error.NoKeyring;
+    }
+    pub fn deleteSecret(_: *@This(), _: secrets.Key) secrets.StartError!u32 {
+        return error.NoKeyring;
+    }
 };
+/// Secrets in the desktop's keyring (`Frame.storeSecret`, `Frame.secrets`).
+const secrets = @import("../platform/portal/secrets.zig");
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
 pub const System = @import("../platform/portal/settings.zig").System;
@@ -803,6 +820,11 @@ pub const Frame = struct {
     /// frame, oldest first: clicks, middle clicks, scrolls, menu entries
     /// chosen (whose actions `action.dispatch` also gives).
     tray_events: []const TrayEvent = &.{},
+    /// The keyring's answers to `storeSecret`, `lookUpSecret` and
+    /// `deleteSecret` since the last frame, in the order asked; a
+    /// look-up's secret is zeroed and freed when the next frame begins
+    /// (copy what's kept).
+    secrets: []const secrets.Answer = &.{},
     /// The tray icon this frame asked for (`tray`), borrowed.
     tray_item: ?Tray = null,
     /// The app's timers that fired since the last frame, each heard
@@ -1151,6 +1173,40 @@ pub const Frame = struct {
     /// Ends sign-in `sign_in_id`: a later frame hears `error.Cancelled`.
     pub fn cancelSignIn(f: *Frame, sign_in_id: u32) void {
         if (f.sign_in) |si| if (f.net) |n| si.cancel(n, sign_in_id);
+    }
+
+    /// Stores `secret` for `key` (the app's id and an account) in the
+    /// desktop's keyring (the Secret Service API: GNOME Keyring,
+    /// KWallet, KeePassXC), in its default collection, replacing one
+    /// filed under the same key; `label` names it in the keyring's UI
+    /// ("Example: alice's token"). Returns the op's id at once; a later
+    /// frame's `secrets` answers. A locked keyring is unlocked through
+    /// the desktop's prompt (`Dismissed` when the user says no). Refused
+    /// at once: `InvalidKey`, `TooLarge`, `Busy` (`zui.secrets` says
+    /// why); `NoKeyring` without `Ui.connectDesktop` or off Linux, and
+    /// as an answer when no keyring service runs (then tell the user the
+    /// secret isn't kept: never write it to a file). Never log a secret.
+    pub fn storeSecret(f: *Frame, key: secrets.Key, secret: []const u8, label: []const u8) secrets.StartError!u32 {
+        if (builtin.os.tag != .linux) return error.NoKeyring;
+        const d = f.desktop orelse return error.NoKeyring;
+        return d.storeSecret(key, secret, label);
+    }
+
+    /// Looks up `key`'s secret in the desktop's keyring; a later frame's
+    /// `secrets` has it (null when none is stored), its bytes valid for
+    /// that frame only. As `storeSecret`.
+    pub fn lookUpSecret(f: *Frame, key: secrets.Key) secrets.StartError!u32 {
+        if (builtin.os.tag != .linux) return error.NoKeyring;
+        const d = f.desktop orelse return error.NoKeyring;
+        return d.lookUpSecret(key);
+    }
+
+    /// Deletes `key`'s secret from the desktop's keyring (signing out);
+    /// none stored is no error. As `storeSecret`.
+    pub fn deleteSecret(f: *Frame, key: secrets.Key) secrets.StartError!u32 {
+        if (builtin.os.tag != .linux) return error.NoKeyring;
+        const d = f.desktop orelse return error.NoKeyring;
+        return d.deleteSecret(key);
     }
 
     /// Download `download_id`'s progress as this frame began; null when it isn't
@@ -2285,7 +2341,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 main.touch();
                 ui.markOthers(null);
             }
-            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0) main.touch();
+            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.keyring.answers.items.len > 0) main.touch();
         };
         // The zone changed (the system's followed, or the app read it
         // again): every window is built in it, and hears so.
@@ -2635,7 +2691,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         defer ui.zone_news = false;
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
-        if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or
+        if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.secrets.len > 0 or
             f.fetched.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
         {
             // Input (or a portal's answer) may change what was drawn
@@ -3024,6 +3080,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var actions: []const NotificationAction = &.{};
     var activations: []const Activation = &.{};
     var tray_events: []const TrayEvent = &.{};
+    var secret_answers: []const secrets.Answer = &.{};
     // They go to the main window's frames (`run` builds it first).
     const is_main = ui.building == .main;
     if (ui.desktop) |*d| if (!ui.hold_events and is_main) {
@@ -3055,6 +3112,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         d.clearActivations();
         tray_events = try arena.dupe(TrayEvent, d.tray.events.items);
         d.tray.clearEvents();
+        // The secrets the last frame heard are zeroed here.
+        secret_answers = try d.keyring.takeAnswers(arena);
     };
     // Requests answered too.
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
@@ -3142,6 +3201,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .notification_actions = actions,
         .activations = activations,
         .tray_events = tray_events,
+        .secrets = secret_answers,
         .desktop = if (ui.desktop) |*d| d else null,
         .fetched = fetched,
         .downloaded = downloaded,
@@ -4472,6 +4532,61 @@ test "a link opened from a frame: the portal's answer wakes the loop and the nex
     try testing.expectEqual(2, app.frames); // the first, then the close
     try testing.expectEqual(0, app.heard[0].len);
     try testing.expectEqualSlices(Opened, &.{.{ .id = app.id, .result = .opened }}, app.heard[1]);
+}
+
+test "a secret looked up from a frame: the keyring's answer wakes the loop and the next frame hears it; no desktop is NoKeyring" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    const key: secrets.Key = .{ .app_id = "com.example.App", .account = "alice" };
+    {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var f = try ui.begin(8, 4, 1);
+        try testing.expectError(error.NoKeyring, f.lookUpSecret(key));
+        try testing.expectError(error.NoKeyring, f.storeSecret(key, "s", "l"));
+        try testing.expectError(error.NoKeyring, f.deleteSecret(key));
+    }
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| {
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    const App = struct {
+        bus: *Connection,
+        frames: usize = 0,
+        id: u32 = 0,
+        heard: [4][]const secrets.Answer = undefined,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.heard[app.frames] = try f.arena.dupe(secrets.Answer, f.secrets);
+            app.frames += 1;
+            if (app.frames != 1) return;
+            app.id = try f.lookUpSecret(key);
+            // No keyring on this bus.
+            var call = try test_bus.waitMessage(app.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("OpenSession", call.message.header.fields.member.?);
+            try app.bus.replyError(call.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames);
+    try testing.expectEqual(0, app.heard[0].len);
+    try testing.expectEqual(1, app.heard[1].len);
+    try testing.expectEqual(app.id, app.heard[1][0].id);
+    try testing.expectError(error.NoKeyring, app.heard[1][0].result);
 }
 
 test "a request from a frame: its answer wakes the loop and the next frame hears it, body in its arena" {
