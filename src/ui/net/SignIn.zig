@@ -823,9 +823,8 @@ const linger_ms = 1000;
 /// of what was sent marked (a FIN: with no Content-Length it is what
 /// ends the page), then what the browser still sends read and dropped
 /// until it closes, at most `linger_ms`. Closed at once, a socket with
-/// bytes unread (or, on Windows, one closed by handle) resets the
-/// connection, and a reset can throw the page away before the browser
-/// reads it (Apache's lingering close).
+/// bytes unread resets the connection, and a reset can throw the page
+/// away before the browser reads it (Apache's lingering close).
 fn linger(io: Io, stream: *Io.net.Stream) error{Canceled}!void {
     stream.shutdown(io, .send) catch |e| switch (e) {
         error.Canceled => return error.Canceled,
@@ -834,12 +833,24 @@ fn linger(io: Io, stream: *Io.net.Stream) error{Canceled}!void {
     const deadline: Io.Timeout = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(linger_ms), .clock = .awake } }).toDeadline(io);
     var buf: [1024]u8 = undefined;
     while (true) {
-        const msg = stream.socket.receiveTimeout(io, &buf, deadline) catch |e| switch (e) {
+        const got = readSome(io, stream, &buf, deadline) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
             else => return, // gone quiet, or gone
         };
-        if (msg.data.len == 0) return;
+        if (got == 0) return;
     }
+}
+
+/// Reads what has come on a stream, by `deadline`; 0 at its end. A
+/// stream read (`net_read`), not `Socket.receiveTimeout`: that is a
+/// datagram receive, which Windows refuses on a TCP stream.
+fn readSome(io: Io, stream: *Io.net.Stream, buf: []u8, deadline: Io.Timeout) !usize {
+    var data = [_][]u8{buf};
+    const r = try (try io.operateTimeout(.{ .net_read = .{
+        .socket_handle = stream.socket.handle,
+        .data = &data,
+    } }, deadline)).net_read;
+    return r.data_len;
 }
 
 /// Reads one request and answers it; true when it was the redirect.
@@ -854,12 +865,12 @@ fn answerRequest(job: *Job, stream: *Io.net.Stream) error{Canceled}!bool {
             send(io, stream, .too_large);
             return false;
         }
-        const msg = stream.socket.receiveTimeout(io, buf[n..], deadline) catch |e| switch (e) {
+        const got = readSome(io, stream, buf[n..], deadline) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
             else => return false, // gone quiet, or gone
         };
-        if (msg.data.len == 0) return false;
-        n += msg.data.len;
+        if (got == 0) return false;
+        n += got;
     };
     const line_end = std.mem.indexOf(u8, buf[0..end_], "\r\n") orelse end_;
     var parts = std.mem.splitScalar(u8, buf[0..line_end], ' ');
