@@ -57,6 +57,13 @@ const log = std.log.scoped(.net);
 
 const Net = @This();
 
+/// Sign-in for native apps (`Frame.signIn`): PKCE, loopback and scheme
+/// redirects, the device grant.
+pub const SignIn = @import("SignIn.zig");
+/// The OAuth pieces with no I/O (PKCE, URLs, callbacks, endpoints'
+/// JSON) that `SignIn` is made of.
+pub const oauth = @import("oauth.zig");
+
 /// Thread-safe: requests allocate from their tasks.
 gpa: std.mem.Allocator,
 /// Where requests run: `Ui.run` sets it to its `io` when null. Requests
@@ -278,9 +285,12 @@ pub const Progress = struct {
 
     /// `received` of `total`, for `widgets.progress`; 1 for an empty
     /// file. Null when the total isn't known: an indeterminate bar
-    /// (`progress(null)`), with `received` shown in a label of its own,
-    /// rounded so it changes rarely (never the bar's `label`: its name
-    /// would change every frame).
+    /// (`progress(null)`). Either way, show `received` in a label beside
+    /// the bar and give the bar the same words as its `value_text`
+    /// ("3.2 MB of 10 MB", "3.2 MB received"), rounded so they change
+    /// rarely: the label is for the eye, `value_text` puts them on the
+    /// bar for a screen reader. Never in the bar's `label`, which names
+    /// the download.
     pub fn fraction(p: Progress) ?f32 {
         const t = p.total orelse return null;
         if (t == 0) return 1;
@@ -371,9 +381,16 @@ const Job = struct {
     final_url: std.ArrayList(u8) = .empty,
     /// A download's (`download`); null for `fetch`.
     save: ?Save = null,
+    /// zui's own (`fetchOwn`): answered only through `takeOwn`.
+    own: bool = false,
 
     fn destroy(job: *Job) void {
         const gpa = job.net.gpa;
+        // zui's own (a sign-in's) carry device codes and tokens.
+        if (job.own) {
+            std.crypto.secureZero(u8, job.owned);
+            std.crypto.secureZero(u8, job.resp_body.items);
+        }
         gpa.free(job.owned);
         gpa.free(job.headers);
         job.resp_headers.deinit(gpa);
@@ -416,7 +433,32 @@ pub fn deinit(net: *Net) void {
 /// `take`. Copies what it needs of `request`.
 pub fn fetch(net: *Net, request: Request, now_ms: i64) FetchError!u32 {
     try check(request, false);
-    return net.start(request, null, now_ms);
+    return net.start(request, null, false, now_ms);
+}
+
+/// As `fetch`, for zui's own requests (a sign-in's, `SignIn.zig`):
+/// answered only through `takeOwn`, never in `take`, so the app's
+/// `Frame.fetched` never shows them (they carry codes and tokens).
+pub fn fetchOwn(net: *Net, request: Request, now_ms: i64) FetchError!u32 {
+    try check(request, false);
+    return net.start(request, null, true, now_ms);
+}
+
+/// Own request `id`'s answer (`fetchOwn`) when it came, into `arena`,
+/// and forgets it; null while in flight or for an id it doesn't know.
+/// On out of memory it stays.
+pub fn takeOwn(net: *Net, id: u32, arena: std.mem.Allocator) error{OutOfMemory}!?Fetched {
+    const io = net.io orelse return null;
+    net.mutex.lockUncancelable(io);
+    defer net.mutex.unlock(io);
+    for (net.done.items, 0..) |j, i| if (j.own and j.id == id) {
+        var out: Fetched = undefined;
+        try answerOf(arena, j, &out);
+        _ = net.done.orderedRemove(i);
+        j.destroy();
+        return out;
+    };
+    return null;
 }
 
 /// Starts downloading `url` to `path` (relative to the working
@@ -428,10 +470,10 @@ pub fn download(net: *Net, url: []const u8, path: []const u8, opts: Download, no
     if (path.len == 0 or path.len > max_path or path[path.len - 1] == '/' or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
     const request: Request = .{ .url = url, .headers = opts.headers, .timeouts = opts.timeouts, .limits = opts.limits };
     try check(request, true);
-    return net.start(request, .{ .path = path, .part = path, .resumable = opts.resumable, .expected = opts.sha256 }, now_ms);
+    return net.start(request, .{ .path = path, .part = path, .resumable = opts.resumable, .expected = opts.sha256 }, false, now_ms);
 }
 
-fn start(net: *Net, request: Request, save: ?Save, now_ms: i64) FetchError!u32 {
+fn start(net: *Net, request: Request, save: ?Save, own: bool, now_ms: i64) FetchError!u32 {
     const io = net.io orelse return error.NoIo;
     if (builtin.single_threaded) return error.NoIo;
     const gpa = net.gpa;
@@ -468,6 +510,7 @@ fn start(net: *Net, request: Request, save: ?Save, now_ms: i64) FetchError!u32 {
         .started_ms = now_ms,
         .since_ms = now_ms,
         .save = own_save,
+        .own = own,
     };
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
@@ -593,12 +636,14 @@ fn ending(net: *Net) bool {
     return false;
 }
 
-/// Whether answers wait to be taken.
+/// Whether answers wait to be taken (`take`, `takeDownloads`; not
+/// zui's own).
 pub fn answered(net: *Net) bool {
     const io = net.io orelse return false;
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
-    return net.done.items.len > 0;
+    for (net.done.items) |j| if (!j.own) return true;
+    return false;
 }
 
 /// Whether requests are in flight.
@@ -620,10 +665,10 @@ pub fn take(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]const Fetc
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     var n: usize = 0;
-    for (net.done.items) |j| n += @intFromBool(j.save == null);
+    for (net.done.items) |j| n += @intFromBool(j.save == null and !j.own);
     const out = try arena.alloc(Fetched, n);
     var i: usize = 0;
-    for (net.done.items) |j| if (j.save == null) {
+    for (net.done.items) |j| if (j.save == null and !j.own) {
         try answerOf(arena, j, &out[i]);
         i += 1;
     };
@@ -655,11 +700,12 @@ pub fn takeDownloads(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]c
     return out;
 }
 
-/// Frees the answers taken: downloads' or requests'. Under the lock.
+/// Frees the answers taken: downloads' or requests' (not zui's own,
+/// `takeOwn`'s). Under the lock.
 fn dropDone(net: *Net, downloads: bool) void {
     var keep: usize = 0;
     for (net.done.items) |j| {
-        if ((j.save != null) == downloads) {
+        if ((j.save != null) == downloads and !j.own) {
             j.destroy();
         } else {
             net.done.items[keep] = j;
@@ -2589,4 +2635,27 @@ test "download: a 206 whose unit is in capitals is read; a 204 writes nothing an
     const saved = try (try d.one()).result;
     try testing.expect(!saved.ok());
     try testing.expectEqualStrings("0123456789", try d.read(d.path));
+}
+
+test "own requests are answered only to takeOwn; an app's answered with them still comes in take" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const own = try t.net.fetchOwn(.{ .url = t.url(&buf, "/own"), .method = .POST, .body = "x=1" }, 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret");
+    const app = try t.net.fetch(.{ .url = t.url(&buf, "/app") }, 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    const a = t.arena.allocator();
+    var got: ?Fetched = null;
+    for (0..5000) |_| {
+        got = try t.net.takeOwn(own, a);
+        if (got != null) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqualStrings("secret", (try got.?.result).body);
+    try testing.expectEqual(null, try t.net.takeOwn(own, a)); // once
+    const apps = try t.one();
+    try testing.expectEqual(app, apps.id);
+    try testing.expect(!t.net.answered());
+    try testing.expect(!t.net.busy());
 }
