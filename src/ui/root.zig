@@ -6,7 +6,7 @@
 //! editor in forinda/swala) depend on it; it depends on nothing.
 //!
 //! Logging: zui logs through `std.log` with one scope per layer
-//! (`wayland`, `dbus`, `atspi`, `portal`, `font`, `text`, `time`, `render`, `core`) and never picks levels
+//! (`wayland`, `dbus`, `atspi`, `portal`, `net`, `font`, `text`, `time`, `render`, `core`) and never picks levels
 //! or output. Debug logs are chatty (`wayland` traces every message,
 //! `font` every glyph rasterized, `core` every frame), and std's default
 //! level in Debug builds is `debug`, so an app should set levels, e.g.:
@@ -21,6 +21,9 @@
 
 /// The UI: a frame loop over a window (`run`), a frame per build (`Frame`), widget state, fonts, the semantic tree.
 pub const Ui = @import("core/Ui.zig");
+/// HTTP requests from frames (`Frame.fetch`, `Frame.fetched`): `Request`,
+/// `Response`, `Error`, `Timeouts`, `Limits`.
+pub const net = @import("net/Net.zig");
 /// An input or window event (pointer, key, text, resize, close, paste), in pixels.
 pub const Event = @import("platform/event.zig").Event;
 /// Mouse cursor shapes (`Frame.cursor`).
@@ -287,6 +290,7 @@ test {
     _ = @import("platform/app_id.zig");
     _ = @import("platform/formats.zig");
     _ = @import("core/wake.zig");
+    _ = @import("net/Net.zig");
     _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");

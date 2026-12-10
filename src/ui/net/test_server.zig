@@ -1,0 +1,108 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Test-only: a fake HTTP server on 127.0.0.1, driven by the test's own
+//! thread. The test starts a request (which runs on a worker), accepts
+//! the connection here, reads what was asked and writes whatever bytes
+//! it likes back: a well-formed answer, a slow one, a malformed head, a
+//! body cut short. Nothing leaves the machine.
+//!
+//! Spec: https://www.rfc-editor.org/rfc/rfc9112 (HTTP/1.1 messages).
+
+const std = @import("std");
+const Io = std.Io;
+
+const Server = @This();
+
+io: Io,
+listener: Io.net.Server,
+
+/// Listens on a free port of 127.0.0.1.
+pub fn start(io: Io) !Server {
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    return .{ .io = io, .listener = try address.listen(io, .{ .reuse_address = true }) };
+}
+
+pub fn stop(s: *Server) void {
+    s.listener.deinit(s.io);
+}
+
+pub fn port(s: *const Server) u16 {
+    return s.listener.socket.address.getPort();
+}
+
+/// `http://127.0.0.1:<port><path>` in `buf`.
+pub fn url(s: *const Server, buf: []u8, path: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}{s}", .{ s.port(), path }) catch unreachable;
+}
+
+/// One connection accepted.
+pub const Conn = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    in_buf: [16 * 1024]u8 = undefined,
+    reader: Io.net.Stream.Reader = undefined,
+
+    /// Reads one request's head (and its body, by Content-Length) and
+    /// returns the head's text, valid until the next read.
+    pub fn readRequest(c: *Conn) ![]const u8 {
+        const r = &c.reader.interface;
+        var len: usize = 0;
+        while (true) {
+            try r.fill(len + 1);
+            len += 1;
+            const seen = r.buffered()[0..len];
+            if (std.mem.endsWith(u8, seen, "\r\n\r\n")) break;
+        }
+        const head = r.buffered()[0..len];
+        var body: usize = 0;
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], "content-length"))
+                body = try std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10);
+        }
+        try r.fill(len + body);
+        const got = r.buffered()[0..len];
+        r.toss(len + body);
+        return got;
+    }
+
+    /// Writes `bytes` as they are.
+    pub fn send(c: *Conn, bytes: []const u8) !void {
+        var buf: [256]u8 = undefined;
+        var w = c.stream.writer(c.io, &buf);
+        try w.interface.writeAll(bytes);
+        try w.interface.flush();
+    }
+
+    pub fn close(c: *Conn) void {
+        c.stream.close(c.io);
+    }
+};
+
+/// Waits for the next connection.
+pub fn accept(s: *Server) !*Conn {
+    const c = try std.testing.allocator.create(Conn);
+    c.* = .{ .io = s.io, .stream = try s.listener.accept(s.io) };
+    c.reader = c.stream.reader(s.io, &c.in_buf);
+    return c;
+}
+
+/// Closes and frees `c`.
+pub fn done(c: *Conn) void {
+    c.close();
+    std.testing.allocator.destroy(c);
+}
+
+/// The value of header `name` in a request head, or null.
+pub fn headerOf(head: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next(); // the request line
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) return std.mem.trim(u8, line[colon + 1 ..], " ");
+    }
+    return null;
+}

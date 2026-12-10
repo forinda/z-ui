@@ -117,6 +117,12 @@ pub const Tray = tray_.Tray;
 /// What the user did with the tray icon (`Frame.tray_events`).
 pub const TrayEvent = tray_.Event;
 const Waker = @import("wake.zig");
+const Net = @import("../net/Net.zig");
+/// A request answered (`Frame.fetched`): its id and the response, or
+/// why none came.
+pub const Fetched = Net.Fetched;
+/// What `Frame.fetch` asks.
+pub const FetchRequest = Net.Request;
 /// The app's timers, watched fds and posts (`Ui.sources`).
 pub const Sources = @import("Sources.zig");
 const stats_ = @import("stats.zig");
@@ -207,6 +213,10 @@ accessibility: ?*Bridge = null,
 value_request: ?ValueRequest = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
+/// HTTP requests from frames (`Frame.fetch`), run off the frame thread
+/// on `run`'s `Io` (set when null); answers in `Frame.fetched`. Their
+/// timeouts count on the frame clock. `deinit` ends those in flight.
+net: Net,
 /// The app's timers (`Sources.addTimer`) and watched fds
 /// (`Sources.watchFd`), and what other threads posted (`post`): `run`
 /// waits on them with the window and each frame hears what came
@@ -740,6 +750,12 @@ pub const Frame = struct {
     activations: []const Activation = &.{},
     /// The desktop portals, when `Ui.connectDesktop` reached them.
     desktop: ?*Desktop = null,
+    /// Requests (`fetch`) answered since the last frame, oldest first,
+    /// each id once: a response of any status, or why none came; in the
+    /// frame's arena.
+    fetched: []const Fetched = &.{},
+    /// Where `fetch` sends requests; null in frames built by hand.
+    net: ?*Net = null,
     /// What the user did with the tray icon (`tray`) since the last
     /// frame, oldest first: clicks, middle clicks, scrolls, menu entries
     /// chosen (whose actions `action.dispatch` also gives).
@@ -1014,6 +1030,27 @@ pub const Frame = struct {
         if (builtin.os.tag != .linux) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.openUri(uri);
+    }
+
+    /// Starts an HTTP request off the frame thread (`request` is copied)
+    /// and returns its id at once; a later frame's `fetched` has the
+    /// answer with that id: any status (404 is an answer, not an error;
+    /// `Response.ok` for 2xx), or why none came (`zui.net.Error`:
+    /// network, TLS, timeout, too large, cancelled, too many redirects,
+    /// bad response). Timeouts (on the frame clock) and size limits are
+    /// on by default (`Request.timeouts`, `Request.limits`). Refused at
+    /// once (nothing sent) as `zui.net.FetchError` says. `Ui.gpa` must be
+    /// thread-safe: requests allocate from other threads.
+    pub fn fetch(f: *Frame, request: FetchRequest) Net.FetchError!u32 {
+        const n = f.net orelse return error.NoIo;
+        return n.fetch(request, f.time_ms);
+    }
+
+    /// Ends request `id` (`fetch`), its body too: a later frame hears it
+    /// as `error.Cancelled`, even if its answer had already come. An id
+    /// already heard does nothing.
+    pub fn cancel(f: *Frame, request_id: u32) void {
+        if (f.net) |n| n.cancel(request_id);
     }
 
     /// Opens the file at `path` in the app the user picked for its type;
@@ -1640,7 +1677,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -1977,6 +2014,7 @@ pub fn post(ui: *Ui, p: Sources.Post) error{QueueFull}!void {
 pub fn deinit(ui: *Ui) void {
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
+    ui.net.deinit();
     ui.windows.deinit();
     if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
@@ -2046,6 +2084,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     // this run's alone: a later run may come with another (this one gone).
     const run_io = ui.render_threads.io == null;
     if (run_io) ui.render_threads.io = io;
+    // Requests run on it too; kept, as they may outlive this run.
+    if (ui.net.io == null) ui.net.io = io;
     defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
         ui.render_threads.io = null;
     };
@@ -2085,6 +2125,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Build off screen for them, as for the debug server, if an app
         // needs to hear them while hidden.
         if (ui.sources.tick(ui.clock_ms)) main.touch();
+        // Requests past a timeout end; answers are heard in the main
+        // window's next frame.
+        const net_due = ui.net.poll(ui.clock_ms);
+        if (ui.net.answered()) main.touch();
         // ponytail: the debug server sees the main window only (its
         // `screenshot`, `tree`, input); a `window` argument once tools
         // need the others.
@@ -2205,6 +2249,14 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                     timeout = @min(timeout orelse left, left);
                 };
             }
+            // The next request timeout; and a window that can't be woken
+            // from another thread (headless) looks again soon while
+            // requests run.
+            if (net_due) |due| {
+                const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
+                timeout = @min(timeout orelse left, left);
+            }
+            if (!@hasField(W, "wake_fd") and ui.net.busy()) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
@@ -2447,7 +2499,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
         if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or
-            f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
+            f.fetched.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
         {
             // Input (or a portal's answer) may change what was drawn
             // before the widget that took it (a theme switch, a
@@ -2853,6 +2905,9 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         tray_events = try arena.dupe(TrayEvent, d.tray.events.items);
         d.tray.clearEvents();
     };
+    // Requests answered too.
+    ui.net.waker = &ui.waker;
+    const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
     const targets = try arena.alloc(Id, n); // before anything changes
@@ -2934,6 +2989,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .activations = activations,
         .tray_events = tray_events,
         .desktop = if (ui.desktop) |*d| d else null,
+        .fetched = fetched,
+        .net = &ui.net,
         .timers = heard.timers,
         .fds = heard.fds,
         .posts = heard.posts,
@@ -4255,6 +4312,82 @@ test "a link opened from a frame: the portal's answer wakes the loop and the nex
     try testing.expectEqual(2, app.frames); // the first, then the close
     try testing.expectEqual(0, app.heard[0].len);
     try testing.expectEqualSlices(Opened, &.{.{ .id = app.id, .result = .opened }}, app.heard[1]);
+}
+
+test "a request from a frame: its answer wakes the loop and the next frame hears it, body in its arena" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var server: TestServer = try .start(testing.io);
+    defer server.stop();
+    const App = struct {
+        server: *TestServer,
+        frames: usize = 0,
+        id: u32 = 0,
+        heard: std.ArrayList(u8) = .empty,
+        heard_id: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.fetched) |got| {
+                app.heard_id = got.id;
+                try app.heard.appendSlice(testing.allocator, (try got.result).body);
+            }
+            if (app.frames != 1) return;
+            var buf: [64]u8 = undefined;
+            app.id = try f.fetch(.{ .url = app.server.url(&buf, "/") });
+            const c = try app.server.accept();
+            defer TestServer.done(c);
+            _ = try c.readRequest();
+            try c.send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .server = &server };
+    defer app.heard.deinit(testing.allocator);
+    try ui.run(testing.io, &win, &app, App.build);
+    try testing.expectEqual(app.id, app.heard_id);
+    try testing.expectEqualStrings("hello", app.heard.items);
+}
+
+test "a request to a server that never answers times out on the headless clock" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var server: TestServer = try .start(testing.io);
+    defer server.stop();
+    const App = struct {
+        server: *TestServer,
+        conn: ?*TestServer.Conn = null,
+        frames: usize = 0,
+        heard_at: ?i64 = null,
+        timed_out: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.fetched) |got| {
+                app.heard_at = f.time_ms;
+                app.timed_out = got.result == error.Timeout;
+            }
+            if (app.frames != 1) return;
+            var buf: [64]u8 = undefined;
+            _ = try f.fetch(.{ .url = app.server.url(&buf, "/"), .timeouts = .{ .idle_ms = 1000 } });
+            app.conn = try app.server.accept();
+            _ = try app.conn.?.readRequest();
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(5000);
+    var app: App = .{ .server = &server };
+    defer if (app.conn) |c| TestServer.done(c);
+    try ui.run(testing.io, &win, &app, App.build);
+    try testing.expect(app.timed_out);
+    try testing.expect(app.heard_at.? >= 1000);
 }
 
 test "kept awake while frames ask: Inhibit after the first, its Request closed after the first that doesn't" {
