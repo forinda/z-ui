@@ -383,6 +383,25 @@ fn deadlineOf(j: *const Job) ?i64 {
     return due;
 }
 
+/// Waits in real time until the requests already ending (a deadline
+/// `poll` passed, a cancel, an answer in) are handed over to `take`.
+/// For a stepped clock (a headless window), which would otherwise run
+/// past its end before the worker hands over what the clock decided.
+// ponytail: with libc linked, a name lookup can hold this up (see
+// `watch`); headless tests don't resolve names.
+pub fn settle(net: *Net) void {
+    const io = net.io orelse return;
+    while (net.ending()) io.sleep(.fromMilliseconds(1), .awake) catch return;
+}
+
+fn ending(net: *Net) bool {
+    const io = net.io.?;
+    net.mutex.lockUncancelable(io);
+    defer net.mutex.unlock(io);
+    for (net.jobs.items) |j| if (j.stop.isSet()) return true;
+    return false;
+}
+
 /// Whether answers wait to be taken.
 pub fn answered(net: *Net) bool {
     const io = net.io orelse return false;
