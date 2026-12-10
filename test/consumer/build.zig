@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! An app's build.zig, as the getting started guide gives it, plus a test
 //! step and zui's notices installed (the guide's "Shipping your app"): CI builds a fresh project with it against zui fetched as a

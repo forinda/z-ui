@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! CMaps: how a composite font's strings split into codes (codespace
 //! ranges), each code's CID (`cidchar`, `cidrange`), and in a ToUnicode

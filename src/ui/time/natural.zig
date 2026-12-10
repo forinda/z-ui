@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! Dates typed in words, for a date field: "tomorrow", "next fri 3pm",
 //! "12 dec", "in 2 weeks", "13/02/2027". `parse` reads a short English

@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! A command palette: a field over a list, in a popup at the top of the
 //! window. What's typed filters the items by fuzzy match (`fuzzy.zig`),

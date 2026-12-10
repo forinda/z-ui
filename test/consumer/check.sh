@@ -1,7 +1,5 @@
 #!/bin/sh
-# This Source Code Form is subject to the terms of the Mozilla Public
-# License, v. 2.0. If a copy of the MPL was not distributed with this
-# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# SPDX-License-Identifier: MIT
 #
 # Builds a fresh app against zui as a package, the way the getting
 # started guide says: `zig init`, `zig fetch --save` (here of the

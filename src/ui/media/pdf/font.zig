@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! PDF fonts: how a string's bytes become codes, each code's glyph,
 //! width and text. Simple fonts (one byte per code: an encoding of glyph

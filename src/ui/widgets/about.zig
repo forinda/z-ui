@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! The about dialog: what an app is, who made it and under what terms,
 //! after libadwaita's `AdwAboutDialog`.
@@ -12,7 +10,7 @@
 //!         .developer = "Ada Lovelace",
 //!         .website = "https://example.org",
 //!         .copyright = "© 2026 Ada Lovelace",
-//!         .license = "MPL-2.0",
+//!         .license = "MIT",
 //!         .license_text = mpl_text,
 //!         .developers = &.{ "Ada Lovelace", "Charles Babbage" },
 //!         .release_notes = "Faster start-up.",
@@ -81,7 +79,7 @@ pub const About = struct {
     website: []const u8 = "",
     /// "© 2026 Ada Lovelace", on the legal page.
     copyright: []const u8 = "",
-    /// The license's name ("MPL-2.0"), and its text, on the legal page.
+    /// The license's name ("MIT"), and its text, on the legal page.
     license: []const u8 = "",
     license_text: []const u8 = "",
     /// Names in the credits, by kind; an empty kind isn't shown.

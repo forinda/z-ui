@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! POSIX TZ strings, as a TZif file's footer gives them: the rule for
 //! every time after the file's last transition. `EST5EDT,M3.2.0,M11.1.0`

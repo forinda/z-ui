@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! A tour of zui's widgets in one window: a sidebar of controls in a
 //! tone of its own (a style) (a toolbar of actions, buttons (one
@@ -155,8 +153,8 @@ pub const App = struct {
             .developer = "The zui authors",
             .website = website,
             .copyright = "© 2026 the zui authors",
-            .license = "MPL-2.0",
-            .license_text = "This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.",
+            .license = "MIT",
+            .license_text = "Permission is hereby granted, free of charge, to any person obtaining a copy of this software, to deal in it without restriction, provided the copyright notice and this permission notice are kept. The software is provided \"as is\", without warranty of any kind. The full text is in LICENSE.",
             .developers = &.{"The zui authors"},
             .release_notes = "Every widget zui has, in one window: now with preference rows and this dialog.",
         }, .{});
