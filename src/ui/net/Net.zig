@@ -513,6 +513,19 @@ pub fn dropOwn(net: *Net, id: u32) bool {
     return true;
 }
 
+/// A download's path as `PathInUse` compares it: a relative path
+/// resolved against the working directory, so `f`, `./f` and `/work/f`
+/// (in /work) are one; without a working directory, folded as written.
+fn pathKey(gpa: std.mem.Allocator, io: Io, path: []const u8) error{OutOfMemory}![]u8 {
+    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolve(gpa, &.{path});
+    const cwd = std.process.currentPathAlloc(io, gpa) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return std.fs.path.resolve(gpa, &.{path}),
+    };
+    defer gpa.free(cwd);
+    return std.fs.path.resolve(gpa, &.{ cwd, path });
+}
+
 /// Starts downloading `url` to `path` (relative to the working
 /// directory, or absolute) at `now_ms`: the body is written to
 /// `path.part`, synced, checked and renamed to `path`, replacing what
@@ -547,7 +560,7 @@ fn start(net: *Net, request: Request, save: ?Save, own: bool, now_ms: i64) Fetch
         sv.part = owned[at - part.len .. at + ".part".len];
         _ = copyInto(owned, &at, ".part");
     }
-    if (own_save) |*sv| sv.key = try std.fs.path.resolve(gpa, &.{sv.path});
+    if (own_save) |*sv| sv.key = try pathKey(gpa, io, sv.path);
     errdefer if (own_save) |sv| gpa.free(sv.key);
     const job = try gpa.create(Job);
     errdefer gpa.destroy(job);
@@ -903,10 +916,10 @@ fn saveFile(job: *Job, sv: *Save) Error!void {
     const io = job.net.io.?;
     const cwd = Io.Dir.cwd();
     // ponytail: `.part` is opened following a symlink, and `PathInUse`
-    // compares paths folded as written (`./f` is `f`, but a relative
-    // path and its absolute one, or a link to it, differ): fine in the
-    // user's own folders. No-follow opens and real paths if downloads
-    // go to folders others write to.
+    // compares paths, not files (`f`, `./f` and its absolute path are
+    // one, but a link to it differs): fine in the user's own folders.
+    // No-follow opens and real paths if downloads go to folders others
+    // write to.
     sv.file = cwd.createFile(io, sv.part, .{ .read = true, .truncate = false }) catch |err| {
         log.info("download {d}: no file: {t}", .{ job.id, err });
         return error.File;
@@ -986,6 +999,16 @@ fn validValidator(v: []const u8) bool {
     return true;
 }
 
+/// A strong entity-tag as RFC 9110 §8.8.3 writes one: `"..."`, quoted,
+/// no `W/`, etagc inside (no `"`, controls or space; obs-text refused
+/// too, as `validValidator` takes ASCII only). Anything else, an
+/// unquoted date among them, is no ETag to resume with.
+fn strongEtag(v: []const u8) bool {
+    if (v.len < 2 or v[0] != '"' or v[v.len - 1] != '"' or !validValidator(v)) return false;
+    for (v[1 .. v.len - 1]) |c| if (c == '"' or c == ' ') return false;
+    return true;
+}
+
 /// Writes (or removes) the `.part`'s validator for the response being
 /// saved, with the URL it came from (`job.final_url`): its strong ETag,
 /// else its Last-Modified when that is strong too (RFC 9110 §8.8.2.2:
@@ -1004,7 +1027,7 @@ fn writeResume(job: *Job, sv: *Save, head: http.Client.Response.Head) void {
         if (std.ascii.eqlIgnoreCase(h.name, "date")) date = h.value;
     }
     const strong_date = if (modified) |m| if (date) |d| strongDate(m, d) else false else false;
-    const v = if (etag != null and validValidator(etag.?)) etag.? else if (etag == null and strong_date and validValidator(modified.?)) modified.? else {
+    const v = if (etag != null and strongEtag(etag.?)) etag.? else if (etag == null and strong_date and validValidator(modified.?)) modified.? else {
         _ = std.os.linux.fremovexattr(fd, xattr_name);
         return;
     };
@@ -2386,16 +2409,27 @@ test "review: connecting, then sending, restarts the quiet budget at the poll th
     try testing.expect(!job.stop.isSet());
 }
 
-test "review: an answer wakes the loop's waker" {
+test "review: an answer releases a wait blocked on the loop's waker" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     var t: TestCase = try .init();
     defer t.deinit();
-    var waker: Waker = .{};
+    var waker: Waker = .init(); // with its eventfd, as the loop waits on it
+    defer waker.deinit();
+    try testing.expect(waker.fd >= 0);
     t.net.waker = &waker;
     var buf: [64]u8 = undefined;
     _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
-    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-    _ = try t.one();
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try testing.expect(!waker.take()); // nothing yet: the wait below blocks
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    // A wait on the fd alone, as `Ui.run`'s: only the answer's wake can
+    // end it (5 s is the test failing).
+    var p = [_]std.os.linux.pollfd{.{ .fd = waker.fd, .events = std.os.linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(1, std.os.linux.poll(&p, 1, 5000));
     try testing.expect(waker.take());
+    _ = try (try t.one()).result;
 }
 
 test "review: release ends the requests and lets go of the Io and the client" {
@@ -3069,6 +3103,31 @@ test "download: a path and its .part are both reserved, ./f the same as f" {
     try testing.expectError(error.PathInUse, d.start(.{}));
     _ = try d.t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     _ = try (try d.one()).result;
+}
+
+test "review: a relative path and the absolute path of its .part clash" {
+    var d: DownloadCase = undefined;
+    try d.init();
+    defer d.deinit();
+    _ = try d.start(.{});
+    const cwd = try std.process.currentPathAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(cwd);
+    const abs = try std.fs.path.join(testing.allocator, &.{ cwd, d.part });
+    defer testing.allocator.free(abs);
+    try testing.expectError(error.PathInUse, d.t.net.download(d.url("/file"), abs, .{}, 0));
+    _ = try d.t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    _ = try (try d.one()).result;
+}
+
+test "review: only a quoted, strong ETag is kept to resume with" {
+    try testing.expect(strongEtag("\"v1\""));
+    try testing.expect(strongEtag("\"\""));
+    try testing.expect(!strongEtag("W/\"v1\""));
+    try testing.expect(!strongEtag("v1"));
+    try testing.expect(!strongEtag("Wed, 09 Dec 2026 10:00:00 GMT"));
+    try testing.expect(!strongEtag("\"a\"b\""));
+    try testing.expect(!strongEtag("\"a b\""));
+    try testing.expect(!strongEtag("\""));
 }
 
 test "download: learning its total asks a frame before a byte came" {

@@ -480,12 +480,14 @@ fn end(si: *SignIn, net: *Net, job: *Job, err: Error) void {
     si.orphan(net, job);
 }
 
-/// Lets go of `job`'s own request, if one is out: cancelled, and its
-/// answer dropped when it comes (`poll`).
+/// Lets go of `job`'s own request, if one is out: an answer already
+/// come dropped now, else cancelled and its answer dropped when it
+/// comes (`poll`).
 fn orphan(si: *SignIn, net: *Net, job: *Job) void {
     const f = job.fetch_id orelse return;
-    net.cancel(f);
     job.fetch_id = null;
+    if (net.dropOwn(f)) return;
+    net.cancel(f);
     for (&si.orphans) |*o| if (o.* == 0) {
         o.* = f;
         break;
@@ -1559,6 +1561,24 @@ test "review: an own answer that can't be copied for want of memory is dropped, 
     try testing.expectError(error.OutOfMemory, (try d.c.si.take(d.c.arena.allocator()))[0].result);
     _ = try d.c.si.poll(&d.c.net, 1);
     try testing.expectEqual(0, d.c.net.done.items.len);
+}
+
+test "review: an own answer that can't be copied is dropped at once, even with every orphan slot taken" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var d: Device = .{ .c = .init(), .server = try .start(testing.io) };
+    defer d.server.stop();
+    defer d.c.deinit();
+    try d.start();
+    var head: [1024]u8 = undefined;
+    _ = try d.answer("200 OK", device_answer, &head);
+    try quiet(&d.c.net);
+    d.c.si.orphans = @splat(std.math.maxInt(u32)); // all taken
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    d.c.si.gpa = failing.allocator();
+    _ = try d.c.si.poll(&d.c.net, 0);
+    d.c.si.gpa = testing.allocator;
+    try testing.expectEqual(0, d.c.net.done.items.len);
+    try testing.expectError(error.OutOfMemory, (try d.c.si.take(d.c.arena.allocator()))[0].result);
 }
 
 test "review: a device answer that came after the deadline doesn't count" {
