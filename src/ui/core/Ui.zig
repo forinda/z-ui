@@ -128,6 +128,13 @@ pub const FetchRequest = Net.Request;
 pub const Downloaded = Net.Downloaded;
 /// What `Frame.download` asks besides its URL and path.
 pub const DownloadOptions = Net.Download;
+const SignIn = @import("../net/SignIn.zig");
+/// What `Frame.signIn` asks.
+pub const SignInOptions = SignIn.Options;
+/// A sign-in that ended (`Frame.signed_in`).
+pub const SignedIn = SignIn.SignedIn;
+/// A sign-in in flight (`Frame.signing_in`).
+pub const SignInPending = SignIn.Pending;
 /// The app's timers, watched fds and posts (`Ui.sources`).
 pub const Sources = @import("Sources.zig");
 const stats_ = @import("stats.zig");
@@ -222,6 +229,10 @@ waker: Waker,
 /// on `run`'s `Io` (set when null); answers in `Frame.fetched`. Their
 /// timeouts count on the frame clock. `deinit` ends those in flight.
 net: Net,
+/// Sign-ins from frames (`Frame.signIn`): their listeners run on `run`'s
+/// `Io`, their device polls through `net`; results in
+/// `Frame.signed_in`.
+sign_in: SignIn,
 /// The app's timers (`Sources.addTimer`) and watched fds
 /// (`Sources.watchFd`), and what other threads posted (`post`): `run`
 /// waits on them with the window and each frame hears what came
@@ -779,6 +790,15 @@ pub const Frame = struct {
     downloading: []const Net.Progress = &.{},
     /// Where `fetch` sends requests; null in frames built by hand.
     net: ?*Net = null,
+    /// Sign-ins (`signIn`) that ended since the last frame, oldest first,
+    /// each id once; in the frame's arena.
+    signed_in: []const SignedIn = &.{},
+    /// Every sign-in in flight as this frame began (`signInOf`): a
+    /// device flow's user code to show once it came.
+    signing_in: []const SignInPending = &.{},
+    sign_in: ?*SignIn = null,
+    /// `Ui.url_schemes`, for `signIn`.
+    url_schemes: []const []const u8 = &.{},
     /// What the user did with the tray icon (`tray`) since the last
     /// frame, oldest first: clicks, middle clicks, scrolls, menu entries
     /// chosen (whose actions `action.dispatch` also gives).
@@ -1085,6 +1105,52 @@ pub const Frame = struct {
     pub fn download(f: *Frame, url: []const u8, path: []const u8, opts: DownloadOptions) Net.FetchError!u32 {
         const n = f.net orelse return error.NoIo;
         return n.download(url, path, opts, f.time_ms);
+    }
+
+    /// Starts a sign-in through the system browser (OAuth 2.0 for native
+    /// apps, RFC 8252) and returns its id at once: PKCE S256 and a random
+    /// `state` always. The browser opens the authorization URL through
+    /// the OpenURI portal (a code flow); the redirect comes back to a
+    /// loopback listener on `127.0.0.1` (`.flow = .{ .loopback = "/cb" }`,
+    /// the default), or as a URI of one of the app's `Ui.url_schemes`
+    /// (`.scheme`), which zui takes out of `activations`. The device
+    /// grant (`.device`, RFC 8628) needs no browser here: show
+    /// `signInOf(id).?.device`'s user code and URL (a selectable label
+    /// and a link button; a `status` node so screen readers hear it).
+    /// A later frame's `signed_in` has the result: a code flow's code,
+    /// verifier and redirect URI to exchange (`Grant.Code.exchangeBody`
+    /// sent with `fetch` to the token endpoint), the device flow's
+    /// token response body, or why none came (`zui.net.SignIn.Error`:
+    /// denied, refused, expired, timed out, the browser failing...).
+    /// Pending sign-ins time out (`timeout_ms`, 5 min). A callback for
+    /// no pending `state` is dropped. Codes, verifiers and tokens are
+    /// never logged; don't log them either.
+    pub fn signIn(f: *Frame, opts: SignInOptions) SignIn.StartError!u32 {
+        const si = f.sign_in orelse return error.NoIo;
+        const n = f.net orelse return error.NoIo;
+        if (opts.flow == .device) return si.start(n, f.url_schemes, opts, f.time_ms);
+        const d = f.desktop orelse return error.NoPortal;
+        const sid = try si.start(n, f.url_schemes, opts, f.time_ms);
+        const open_id = d.openUri(si.urlOf(sid)) catch |e| {
+            // Heard as the portal failing later would be.
+            log.info("sign-in {d}: the browser can't be opened ({t})", .{ sid, e });
+            si.browserFailed(n, sid);
+            return sid;
+        };
+        si.setOpen(sid, open_id);
+        return sid;
+    }
+
+    /// Sign-in `sign_in_id` as this frame began; null once it ended (or never
+    /// was).
+    pub fn signInOf(f: *const Frame, sign_in_id: u32) ?SignInPending {
+        for (f.signing_in) |p| if (p.id == sign_in_id) return p;
+        return null;
+    }
+
+    /// Ends sign-in `sign_in_id`: a later frame hears `error.Cancelled`.
+    pub fn cancelSignIn(f: *Frame, sign_in_id: u32) void {
+        if (f.sign_in) |si| if (f.net) |n| si.cancel(n, sign_in_id);
     }
 
     /// Download `download_id`'s progress as this frame began; null when it isn't
@@ -1726,7 +1792,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -2066,6 +2132,7 @@ pub fn post(ui: *Ui, p: Sources.Post) error{QueueFull}!void {
 pub fn deinit(ui: *Ui) void {
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
+    ui.sign_in.deinit();
     ui.net.deinit();
     ui.windows.deinit();
     if (ui.desktop) |*d| d.deinit();
@@ -2139,6 +2206,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     // Requests run on it too; kept, as they may outlive this run.
     if (ui.net.io == null) ui.net.io = io;
     ui.net.waker = &ui.waker; // before any frame starts a request
+    if (ui.sign_in.io == null) ui.sign_in.io = io;
+    ui.sign_in.waker = &ui.waker;
 
     defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
         ui.render_threads.io = null;
@@ -2182,7 +2251,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Requests past a timeout end; answers are heard in the main
         // window's next frame.
         const net_due = ui.net.poll(ui.clock_ms);
-        if (ui.net.answered()) main.touch();
+        // Sign-ins: deadlines, device polls (their answers just taken).
+        const sign_due = try ui.sign_in.poll(&ui.net, ui.clock_ms);
+        if (ui.net.answered() or ui.sign_in.answered() or ui.sign_in.changed()) main.touch();
         if (ui.net.progressed(ui.clock_ms)) {
             // Any window may show it.
             main.touch();
@@ -2315,7 +2386,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
                 timeout = @min(timeout orelse left, left);
             }
-            if (!@hasField(W, "wake_fd") and ui.net.busy()) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            if (sign_due) |due| {
+                const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
+                timeout = @min(timeout orelse left, left);
+            }
+            if (!@hasField(W, "wake_fd") and (ui.net.busy() or ui.sign_in.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
@@ -2558,7 +2633,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
         if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or
-            f.fetched.len > 0 or f.downloaded.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
+            f.fetched.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
         {
             // Input (or a portal's answer) may change what was drawn
             // before the widget that took it (a theme switch, a
@@ -2949,7 +3024,10 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // They go to the main window's frames (`run` builds it first).
     const is_main = ui.building == .main;
     if (ui.desktop) |*d| if (!ui.hold_events and is_main) {
-        opened = try arena.dupe(Opened, d.opened.items);
+        // A sign-in's browser open is zui's, not the app's.
+        var opens: std.ArrayList(Opened) = .empty;
+        for (d.opened.items) |o| if (!ui.sign_in.openAnswered(&ui.net, o.id, o.result == .opened)) try opens.append(arena, o);
+        opened = opens.items;
         d.opened.clearRetainingCapacity();
         const picks = try arena.alloc(Chosen, d.chosen.items.len);
         for (picks, d.chosen.items) |*to, from| to.* = try from.dupe(arena);
@@ -2957,9 +3035,20 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         d.clearChosen();
         actions = try arena.dupe(NotificationAction, d.actions.items);
         d.actions.clearRetainingCapacity();
-        const acts = try arena.alloc(Activation, d.activations.items.len);
-        for (acts, d.activations.items) |*to, from| to.* = try from.dupe(arena);
-        activations = acts;
+        // A sign-in's scheme redirect is zui's too (its token already
+        // went to the window, in `run`); an open left with nothing goes.
+        var acts: std.ArrayList(Activation) = .empty;
+        for (d.activations.items) |from| {
+            var a = try from.dupe(arena);
+            if (a.kind == .open) {
+                var files: std.ArrayList([]const u8) = .empty;
+                for (a.files) |x| if (!ui.sign_in.claim(x)) try files.append(arena, x);
+                if (files.items.len == 0 and a.files.len > 0) continue;
+                a.files = files.items;
+            }
+            try acts.append(arena, a);
+        }
+        activations = acts.items;
         d.clearActivations();
         tray_events = try arena.dupe(TrayEvent, d.tray.events.items);
         d.tray.clearEvents();
@@ -2968,6 +3057,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
     const downloaded: []const Downloaded = if (ui.hold_events or !is_main) &.{} else try ui.net.takeDownloads(arena);
     const downloading = try ui.net.progress(arena);
+    const signed_in: []const SignedIn = if (ui.hold_events or !is_main) &.{} else try ui.sign_in.take(arena);
+    const signing_in = try ui.sign_in.pending(arena);
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
     const targets = try arena.alloc(Id, n); // before anything changes
@@ -3053,6 +3144,10 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .downloaded = downloaded,
         .downloading = downloading,
         .net = &ui.net,
+        .signed_in = signed_in,
+        .signing_in = signing_in,
+        .sign_in = &ui.sign_in,
+        .url_schemes = ui.url_schemes,
         .timers = heard.timers,
         .fds = heard.fds,
         .posts = heard.posts,
@@ -6993,4 +7088,127 @@ test "a download from a frame: later frames see its progress, then hear it with 
     const got = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(64));
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("0123456789", got);
+}
+
+test "#519: a device sign-in from a frame: frames see its user code, then hear its token once (headless)" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var server: TestServer = try .start(testing.io);
+    defer server.stop();
+    const Serve = struct {
+        fn run(s: *TestServer) void {
+            const bodies = [_][]const u8{
+                "{\"device_code\":\"dc\",\"user_code\":\"WDJB-MJHT\",\"verification_uri\":\"https://example.org/device\",\"expires_in\":900,\"interval\":1}",
+                "{\"access_token\":\"t\"}",
+            };
+            for (bodies) |b| {
+                const c = s.accept() catch return;
+                defer TestServer.done(c);
+                _ = c.readRequest() catch return;
+                var buf: [512]u8 = undefined;
+                c.send(std.fmt.bufPrint(&buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ b.len, b }) catch return) catch return;
+            }
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Serve.run, .{&server});
+    defer {
+        // A server thread still waiting (the test failed) is let go by
+        // connections that send nothing.
+        for (0..2) |_| {
+            const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(server.port()) };
+            if (address.connect(testing.io, .{ .mode = .stream })) |c| c.close(testing.io) else |_| {}
+        }
+        thread.join();
+    }
+    const App = struct {
+        server: *TestServer,
+        frames: usize = 0,
+        id: u32 = 0,
+        code_seen: bool = false,
+        heard: usize = 0,
+        token: [32]u8 = undefined,
+        ui: *Ui,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            defer {
+                // The headless clock runs ahead of the server's real time:
+                // a request sent is answered before the frame ends (a timer
+                // builds a frame every 250 ms, a poll's turn among them).
+                var tries: usize = 0;
+                while (app.ui.net.busy() and tries < 5000) : (tries += 1) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+            if (app.frames == 1) {
+                var a: [64]u8 = undefined;
+                var t: [64]u8 = undefined;
+                app.id = try f.signIn(.{ .url = app.server.url(&a, "/device"), .client_id = "c", .flow = .{ .device = .{ .token_url = app.server.url(&t, "/token") } } });
+                return;
+            }
+            if (f.signInOf(app.id)) |p| if (p.device) |d| {
+                app.code_seen = std.mem.eql(u8, d.user_code, "WDJB-MJHT");
+            };
+            for (f.signed_in) |s| {
+                app.heard += 1;
+                const body = (try s.result).token;
+                @memcpy(app.token[0..body.len], body);
+            }
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(3000);
+    _ = try ui.sources.addTimer(250, true);
+    var app: App = .{ .server = &server, .ui = &ui };
+    try ui.run(testing.io, &win, &app, App.build);
+    try testing.expect(app.code_seen);
+    try testing.expectEqual(1, app.heard);
+    try testing.expectEqualStrings("{\"access_token\":\"t\"}", app.token[0..20]);
+}
+
+test "#519: a sign-in's scheme redirect and its browser open are taken out of the frame; the rest stay the app's" {
+    if (builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    ui.sign_in.io = testing.io;
+    ui.net.io = testing.io;
+    const schemes: []const []const u8 = &.{"com.example.App"};
+    const id = try ui.sign_in.start(&ui.net, schemes, .{ .url = "https://example.org/a", .client_id = "c", .flow = .{ .scheme = "com.example.App:/cb" } }, 0);
+    ui.sign_in.setOpen(id, 41);
+    var state_buf: [64]u8 = undefined;
+    const url = ui.sign_in.urlOf(id);
+    const at = std.mem.indexOf(u8, url, "&state=").? + "&state=".len;
+    const state = state_buf[0..43];
+    @memcpy(state, url[at..][0..43]);
+    var uri_buf: [128]u8 = undefined;
+    const redirect = try std.fmt.bufPrint(&uri_buf, "com.example.app:/cb?code=xyz&state={s}", .{state});
+    const d = &ui.desktop.?;
+    try d.opened.append(testing.allocator, .{ .id = 41, .result = .opened });
+    try d.opened.append(testing.allocator, .{ .id = 42, .result = .opened });
+    try d.activations.append(testing.allocator, .{ .kind = .open, .files = &.{ "/tmp/a", "com.example.app:/other" } });
+    try d.activations.append(testing.allocator, .{ .kind = .open, .files = &.{redirect} });
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectEqual(1, f.opened.len);
+    try testing.expectEqual(42, f.opened[0].id);
+    try testing.expectEqual(1, f.activations.len);
+    try testing.expectEqual(2, f.activations[0].files.len);
+    try testing.expectEqual(1, f.signed_in.len);
+    try testing.expectEqualStrings("xyz", (try f.signed_in[0].result).code.code);
+    try f.end();
+}
+
+test "#519: a code flow without a portal to open the browser is refused at once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.sign_in.io = testing.io;
+    ui.net.io = testing.io;
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.NoPortal, f.signIn(.{ .url = "https://example.org/a", .client_id = "c" }));
+    try testing.expectEqual(0, f.signing_in.len);
+    try testing.expect(!ui.sign_in.busy());
+    try f.end();
 }
