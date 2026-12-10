@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! Shaped runs: a string laid out once, at a size, in a list of faces:
 //! each glyph's face, id, position and the byte of the text it came from.

@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! Ranges and durations as people read them: "3 – 5 Jan 2026",
 //! "9:00 – 11:30 AM", "1 hour, 30 minutes", "1:30:00".

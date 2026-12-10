@@ -69,7 +69,7 @@ for a reader who knows Zig but not this layer.
 
 **Files.** In this order:
 
-1. The MPL header (see [License](#license)).
+1. The license header (see [License](#license)).
 2. A `//!` header: what the file does, the idea behind it in a few sentences, and a link to the spec it follows
    (Wayland protocol, OpenType table, Unicode annex, RFC).
 3. Imports, then for a struct file `const Name = @This();` and its fields.
@@ -117,17 +117,15 @@ an OS feature are gated in `src/ui/root.zig`; everything else runs on Linux, Win
 
 - [ ] Tests added or updated, and `zig build test` passes
 - [ ] `zig fmt --check src tools examples test build.zig` is clean
-- [ ] Public declarations have `///` doc comments; new files have a `//!` header and the MPL header
+- [ ] Public declarations have `///` doc comments; new files have a `//!` header and the license header
 - [ ] Docs updated on the website if behavior or a design decision changed: linked z-ui-website PR
 - [ ] The title reads as a changelog line; `!` and a change file in `.changes/` if it breaks apps
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [Mozilla Public License 2.0](LICENSE).
+By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
 New source files start with:
 
 ```zig
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 ```

@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! Text as AT-SPI counts it: offsets are characters (code points), zui's
 //! text is UTF-8 bytes. A screen reader asks for "characters 4 to 9" or

@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! Calendar values: a day (`PlainDate`), a time of day (`PlainTime`),
 //! the two together (`PlainDateTime`) and an amount of calendar time

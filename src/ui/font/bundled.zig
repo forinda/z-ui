@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! Fonts that ship inside zui, so an app shows text on any system without
 //! searching for installed fonts.
@@ -13,7 +11,7 @@
 //!   would add about 280 KB (Inter's 410 KB) to every app that uses it.
 //! - `sans`: Inter Regular 4.1, https://github.com/rsms/inter
 //!
-//! Both families are under the SIL Open Font License 1.1 (not MPL); the
+//! Both families are under the SIL Open Font License 1.1 (not MIT); the
 //! license texts (one per family, all its styles) sit beside the font
 //! files in `bundled/`. All are TrueType
 //! (`glyf`) builds, the outline format our font engine reads.

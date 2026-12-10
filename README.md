@@ -55,9 +55,8 @@ Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MPL-2.0](LICENSE). Use it in open or closed, commercial or personal
-projects. Changes to z-ui files must stay under MPL-2.0 and copyright
-notices must be kept.
+[MIT](LICENSE). Use it in open or closed, commercial or personal
+projects; keep the copyright notice. Releases up to v0.5.0 are under MPL-2.0.
 
 The bundled fonts in `src/ui/font/bundled/` (JetBrains Mono, Inter) are third-party works under the
-[SIL Open Font License 1.1](src/ui/font/bundled/JetBrainsMono-OFL.txt), not MPL-2.0; their license texts sit beside them.
+[SIL Open Font License 1.1](src/ui/font/bundled/JetBrainsMono-OFL.txt), not MIT; their license texts sit beside them.

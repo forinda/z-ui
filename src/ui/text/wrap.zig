@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! Wrapping: a shaped run cut into lines no wider than a width. Lines end
 //! at line break opportunities (linebreak.zig, UAX #14), taking as many

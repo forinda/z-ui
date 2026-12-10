@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! Layout: boxes in rows and columns, a subset of CSS flexbox
 //! (https://www.w3.org/TR/css-flexbox-1/). Build a tree of nodes in the

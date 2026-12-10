@@ -1,6 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+// SPDX-License-Identifier: MIT
 
 //! XKB keymaps, minimal: Wayland compositors send the keyboard layout as
 //! an XKB keymap in its text format (https://xkbcommon.org/doc/current/
