@@ -75,6 +75,10 @@ ended_next: usize = 0,
 /// How long one loopback connection may take to send its head (real
 /// time): a client that sends nothing can't hold the listener.
 request_ms: u32 = default_request_ms,
+/// Browser opens (`setOpen`) of sign-ins taken before the portal
+/// answered, newest last: that answer is still ours (`openAnswered`).
+ended_opens: [max_redirects_kept]?u32 = @splat(null),
+ended_opens_next: usize = 0,
 /// A device code came since `changed` last said so.
 device_changed: bool = false,
 /// Own requests of sign-ins that ended while they were in flight:
@@ -95,6 +99,9 @@ pub const max_path = 256;
 /// The most a device endpoint's answer may be.
 const max_answer = 64 * 1024;
 const orphan_slots = 16;
+/// Room a scheme redirect leaves for its callback's query: a callback
+/// past `application.max_uri` never reaches the app.
+pub const scheme_query_room = 1024;
 /// The most loopback connections read at once; more are closed.
 // ponytail: a local process holding `max_connections` silent ones for
 // `request_ms` each delays the browser's by that much; per-peer limits
@@ -109,7 +116,10 @@ pub const Flow = union(enum) {
     /// RFC 3986's unreserved characters and `/` after it.
     loopback: []const u8,
     /// A whole redirect URI (`com.example.app:/oauth2redirect`) whose
-    /// scheme is one of `Ui.url_schemes` (#518).
+    /// scheme is one of `Ui.url_schemes` (#518), at most
+    /// `application.max_uri` less `scheme_query_room` bytes: the room
+    /// left for the callback's query (code, state...) within what the
+    /// desktop hands over.
     scheme: []const u8,
     /// The device grant (RFC 8628): `Options.url` is the device
     /// authorization endpoint; `token_url` is polled.
@@ -232,8 +242,9 @@ const Job = struct {
     state: [oauth.key_len]u8,
     verifier: [oauth.key_len]u8,
     /// Strings it owns (`redirect_uri`, `url`, `client_id`, the device
-    /// code), freed and zeroed with it.
+    /// code), freed and zeroed with it (through `wipe`).
     arena: std.heap.ArenaAllocator,
+    wipe: Wipe = undefined,
     redirect_uri: []const u8 = "",
     /// Loopback: the path the redirect comes to. Scheme: the redirect
     /// up to its query, scheme lowercased.
@@ -333,6 +344,7 @@ pub fn start(si: *SignIn, net: *Net, schemes: []const []const u8, opts: Options,
                 if (application.validScheme(x) and std.ascii.eqlIgnoreCase(x, r[0..colon])) break true;
             } else false;
             if (!ours) return error.UndeclaredScheme;
+            if (r.len > application.max_uri - scheme_query_room) return error.InvalidOptions;
             if (!application.isAppUri(r, schemes) or std.mem.indexOfAny(u8, r, "?#") != null) return error.InvalidOptions;
         },
         .device => |d| try oauth.checkEndpoint(d.token_url),
@@ -344,7 +356,9 @@ pub fn start(si: *SignIn, net: *Net, schemes: []const []const u8, opts: Options,
     defer std.crypto.secureZero(u8, &key);
     io.randomSecure(&key) catch return error.NoEntropy;
     const job = try si.gpa.create(Job);
-    job.* = .{ .si = si, .id = si.next_id, .kind = opts.flow, .state = undefined, .verifier = oauth.verifier(key), .arena = .init(si.gpa), .deadline_ms = now_ms +| opts.timeout_ms };
+    job.* = .{ .si = si, .id = si.next_id, .kind = opts.flow, .state = undefined, .verifier = oauth.verifier(key), .arena = undefined, .deadline_ms = now_ms +| opts.timeout_ms };
+    job.wipe = .{ .child = si.gpa };
+    job.arena = .init(job.wipe.allocator());
     errdefer job.destroy();
     io.randomSecure(&key) catch return error.NoEntropy;
     job.state = oauth.verifier(key);
@@ -406,10 +420,14 @@ const form_headers = [_]Net.Header{
     .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
 };
 
-/// A loopback path: `/`, then RFC 3986's unreserved characters and `/`.
+/// A loopback path: `/`, then RFC 3986's unreserved characters and `/`,
+/// no `.` or `..` segment (a browser resolves them, RFC 3986 §5.2.4, and
+/// the path it sends would never match).
 fn validPath(path: []const u8) bool {
     if (path.len == 0 or path.len > max_path or path[0] != '/') return false;
     for (path) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-._~/", c) == null) return false;
+    var segments = std.mem.splitScalar(u8, path, '/');
+    while (segments.next()) |seg| if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
     return true;
 }
 
@@ -459,14 +477,19 @@ fn end(si: *SignIn, net: *Net, job: *Job, err: Error) void {
     }
     job.ended = true;
     job.outcome = err;
-    if (job.fetch_id) |f| {
-        net.cancel(f);
-        job.fetch_id = null;
-        for (&si.orphans) |*o| if (o.* == 0) {
-            o.* = f;
-            break;
-        } else log.info("sign-in {d}: its request's answer is kept until the app ends", .{job.id});
-    }
+    si.orphan(net, job);
+}
+
+/// Lets go of `job`'s own request, if one is out: cancelled, and its
+/// answer dropped when it comes (`poll`).
+fn orphan(si: *SignIn, net: *Net, job: *Job) void {
+    const f = job.fetch_id orelse return;
+    net.cancel(f);
+    job.fetch_id = null;
+    for (&si.orphans) |*o| if (o.* == 0) {
+        o.* = f;
+        break;
+    } else log.info("sign-in {d}: its request's answer is kept until the app ends", .{job.id});
 }
 
 /// Ends `job` with what came (frame thread; not loopback).
@@ -544,11 +567,16 @@ fn errorOf(code: []const u8) Error {
 
 /// Takes the portal's answer to a sign-in's browser open: true when it
 /// is one (the app never sees it); a failed or cancelled open ends that
-/// sign-in with `BrowserFailed`.
+/// sign-in with `BrowserFailed`. One of a sign-in already taken is
+/// still taken, and dropped.
 pub fn openAnswered(si: *SignIn, net: *Net, open_id: u32, opened: bool) bool {
     for (si.flows.items) |job| if (job.open_id == open_id) {
         job.open_id = null;
         if (!opened) si.end(net, job, error.BrowserFailed);
+        return true;
+    };
+    for (&si.ended_opens) |*o| if (o.* == open_id) {
+        o.* = null;
         return true;
     };
     return false;
@@ -558,19 +586,27 @@ pub fn openAnswered(si: *SignIn, net: *Net, open_id: u32, opened: bool) bool {
 /// answers taken from `net`, their next poll sent). Returns when to
 /// call again, if anything waits.
 pub fn poll(si: *SignIn, net: *Net, now_ms: i64) error{OutOfMemory}!?i64 {
-    var tmp: std.heap.ArenaAllocator = .init(si.gpa);
+    var wipe: Wipe = .{ .child = si.gpa };
+    var tmp: std.heap.ArenaAllocator = .init(wipe.allocator());
     defer tmp.deinit();
     for (&si.orphans) |*o| if (o.* != 0) {
-        if (try net.takeOwn(o.*, tmp.allocator())) |_| o.* = 0;
+        if (net.dropOwn(o.*)) o.* = 0;
     };
     for (si.flows.items) |job| {
         if (si.isEnded(job)) continue;
-        if (job.kind == .device) si.moveDevice(net, job, now_ms, tmp.allocator()) catch |e| si.finishWith(job, e, null);
-        if (si.isEnded(job)) continue;
+        // The deadline first: an answer that came after it (taken by a
+        // late frame) doesn't count.
         if (now_ms >= job.deadline_ms) {
             const expired = job.kind == .device and job.device != null and now_ms >= job.device_expires_ms;
             si.end(net, job, if (expired) error.Expired else error.Timeout);
+            continue;
         }
+        if (job.kind == .device) si.moveDevice(net, job, now_ms, tmp.allocator()) catch |e| {
+            // Out of memory taking or reading its answer: the answer
+            // left in `net` is dropped with the sign-in.
+            si.finishWith(job, e, null);
+            si.orphan(net, job);
+        };
     }
     return si.due();
 }
@@ -719,6 +755,10 @@ pub fn take(si: *SignIn, arena: std.mem.Allocator) error{OutOfMemory}![]const Si
             continue;
         }
         if (job.kind == .scheme) si.remember(job.path);
+        if (job.open_id) |o| {
+            si.ended_opens[si.ended_opens_next] = o;
+            si.ended_opens_next = (si.ended_opens_next + 1) % max_redirects_kept;
+        }
         job.destroy();
     }
     si.flows.shrinkRetainingCapacity(keep);
@@ -787,7 +827,7 @@ fn serve(job: *Job) void {
             error.Canceled => return,
             else => {
                 log.info("sign-in {d}: the listener failed ({t})", .{ job.id, e });
-                job.served = error.Network;
+                listenerFailed(job);
                 return;
             },
         };
@@ -801,6 +841,13 @@ fn serve(job: *Job) void {
             stream.close(io);
         };
     }
+}
+
+/// The listener ended on an error: `Network`, unless a callback won
+/// first. It takes `won` as a connection does, so `served` has one
+/// writer, read by `watch` once the tasks are joined.
+fn listenerFailed(job: *Job) void {
+    if (job.won.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) job.served = error.Network;
 }
 
 /// One connection: its request answered; the redirect stops the
@@ -927,6 +974,34 @@ fn send(io: Io, stream: *Io.net.Stream, p: oauth.Page) void {
     w.interface.writeAll(oauth.page(p)) catch return;
     w.interface.flush() catch {};
 }
+
+/// An allocator over `child` that zeroes what it lets go of: the arenas
+/// that hold device codes, token bodies and the requests carrying them.
+const Wipe = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(w: *Wipe) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *Wipe = @ptrCast(@alignCast(ctx));
+        return w.child.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const w: *Wipe = @ptrCast(@alignCast(ctx));
+        if (new_len < memory.len) std.crypto.secureZero(u8, memory[new_len..]);
+        return w.child.rawResize(memory, a, new_len, ra);
+    }
+    /// Never moves: a move goes through `alloc`, a copy and `free`.
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const w: *Wipe = @ptrCast(@alignCast(ctx));
+        std.crypto.secureZero(u8, memory);
+        w.child.rawFree(memory, a, ra);
+    }
+};
 
 const testing = std.testing;
 const TestServer = @import("test_server.zig");
@@ -1445,4 +1520,160 @@ test "review: take out of memory takes none" {
     var failing: std.testing.FailingAllocator = .init(c.arena.allocator(), .{ .fail_index = 2 });
     try testing.expectError(error.OutOfMemory, c.si.take(failing.allocator()));
     try testing.expectEqualStrings("x", (try (try c.si.take(c.arena.allocator()))[0].result).code.code);
+}
+
+/// Waits (real time) until `net` has no request in flight.
+fn quiet(net: *Net) !void {
+    for (0..5000) |_| {
+        if (!net.busy()) return;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+test "review: an own answer that can't be copied for want of memory is dropped, not kept" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var d: Device = .{ .c = .init(), .server = try .start(testing.io) };
+    defer d.server.stop();
+    defer d.c.deinit();
+    try d.start();
+    var head: [1024]u8 = undefined;
+    _ = try d.answer("200 OK", device_answer, &head);
+    try quiet(&d.c.net);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    d.c.si.gpa = failing.allocator();
+    _ = try d.c.si.poll(&d.c.net, 0);
+    d.c.si.gpa = testing.allocator;
+    try testing.expectError(error.OutOfMemory, (try d.c.si.take(d.c.arena.allocator()))[0].result);
+    _ = try d.c.si.poll(&d.c.net, 1);
+    try testing.expectEqual(0, d.c.net.done.items.len);
+}
+
+test "review: a device answer that came after the deadline doesn't count" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    {
+        var d: Device = .{ .c = .init(), .server = try .start(testing.io) };
+        defer d.server.stop();
+        defer d.c.deinit();
+        try d.start(); // timeout_ms: 300 s
+        var head: [1024]u8 = undefined;
+        _ = try d.answer("200 OK", device_answer, &head);
+        try quiet(&d.c.net);
+        _ = try d.c.si.poll(&d.c.net, 300_000); // the frame comes late
+        const got = try d.c.si.take(d.c.arena.allocator());
+        try testing.expectEqual(1, got.len);
+        try testing.expectError(error.Timeout, got[0].result);
+    }
+    {
+        var d: Device = .{ .c = .init(), .server = try .start(testing.io) };
+        defer d.server.stop();
+        defer d.c.deinit();
+        try d.start();
+        var head: [1024]u8 = undefined;
+        _ = try d.answer("200 OK", "{\"device_code\":\"dc\",\"user_code\":\"U\",\"verification_uri\":\"https://example.org/d\",\"expires_in\":30,\"interval\":5}", &head);
+        try d.settle(0);
+        _ = try d.c.si.poll(&d.c.net, 5000);
+        _ = try d.answer("200 OK", "{\"access_token\":\"t\"}", &head);
+        try quiet(&d.c.net);
+        _ = try d.c.si.poll(&d.c.net, 30_000); // the code expired before this frame
+        const got = try d.c.si.take(d.c.arena.allocator());
+        try testing.expectEqual(1, got.len);
+        try testing.expectError(error.Expired, got[0].result);
+    }
+}
+
+/// An allocator that notes whether a block it lets go of still holds
+/// `text` (the debug `Allocator.free` fills blocks before `free` sees
+/// them; an arena's go straight to `rawFree`).
+const Watch = struct {
+    child: std.mem.Allocator,
+    text: []const u8,
+    leaked: usize = 0,
+
+    fn allocator(w: *Watch) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        return w.child.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        return w.child.rawResize(memory, a, new_len, ra);
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        if (std.mem.indexOf(u8, memory, w.text) != null) w.leaked += 1;
+        w.child.rawFree(memory, a, ra);
+    }
+};
+
+test "review: the device code and the token are wiped before their memory goes" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const code = "dc-0123456789abcdef";
+    for ([_][]const u8{ code, "gho_0123456789abcdef" }) |secret| {
+        var d: Device = .{ .c = .init(), .server = try .start(testing.io) };
+        defer d.server.stop();
+        var w: Watch = .{ .child = testing.allocator, .text = secret };
+        d.c.si.gpa = w.allocator();
+        try d.start();
+        var head: [1024]u8 = undefined;
+        _ = try d.answer("200 OK", "{\"device_code\":\"" ++ code ++ "\",\"user_code\":\"U\",\"verification_uri\":\"https://example.org/d\",\"expires_in\":900,\"interval\":5}", &head);
+        try d.settle(0);
+        _ = try d.c.si.poll(&d.c.net, 5000);
+        _ = try d.answer("200 OK", "{\"access_token\":\"gho_0123456789abcdef\"}", &head);
+        try d.settle(5000);
+        _ = try d.c.si.take(d.c.arena.allocator());
+        d.c.deinit();
+        try testing.expectEqual(0, w.leaked);
+    }
+}
+
+test "review: a browser open's answer after the sign-in was cancelled and taken is still not the app's" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var c: Case = .init();
+    defer c.deinit();
+    const id = try c.si.start(&c.net, &.{"com.example.App"}, .{ .url = "https://example.org/a", .client_id = "c", .flow = .{ .scheme = "com.example.App:/cb" } }, 0);
+    c.si.setOpen(id, 7);
+    c.si.cancel(&c.net, id);
+    try testing.expectError(error.Cancelled, (try c.si.take(c.arena.allocator()))[0].result);
+    try testing.expect(c.si.openAnswered(&c.net, 7, true));
+    try testing.expect(!c.si.openAnswered(&c.net, 7, true)); // once
+}
+
+test "review: loopback paths a browser would rewrite are refused" {
+    for ([_][]const u8{ "/a/../cb", "/./cb", "/..", "/a/.", "/a/./b" }) |p| try testing.expect(!validPath(p));
+    for ([_][]const u8{ "/cb", "/a.b/..c/...", "/" }) |p| try testing.expect(validPath(p));
+}
+
+test "review: a scheme redirect leaves room for the callback's query" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var c: Case = .init();
+    defer c.deinit();
+    var buf: [application.max_uri]u8 = undefined;
+    const prefix = "com.example.App:/";
+    @memcpy(buf[0..prefix.len], prefix);
+    @memset(buf[prefix.len..], 'a');
+    const opts = struct {
+        fn of(r: []const u8) Options {
+            return .{ .url = "https://example.org/a", .client_id = "c", .flow = .{ .scheme = r } };
+        }
+    }.of;
+    try testing.expectError(error.InvalidOptions, c.si.start(&c.net, &.{"com.example.App"}, opts(buf[0 .. application.max_uri - 100]), 0));
+    _ = try c.si.start(&c.net, &.{"com.example.App"}, opts(buf[0 .. application.max_uri - scheme_query_room]), 0);
+}
+
+test "review: a listener failing after a callback won keeps the callback's result" {
+    var job: Job = .{ .si = undefined, .id = 1, .kind = .loopback, .state = undefined, .verifier = undefined, .arena = undefined, .deadline_ms = 0 };
+    job.won.store(true, .release);
+    job.served = {};
+    listenerFailed(&job);
+    try job.served.?;
+    var none: Job = .{ .si = undefined, .id = 2, .kind = .loopback, .state = undefined, .verifier = undefined, .arena = undefined, .deadline_ms = 0 };
+    listenerFailed(&none);
+    try testing.expectError(error.Network, none.served.?);
+    try testing.expect(none.won.load(.acquire)); // no connection wins after it
 }

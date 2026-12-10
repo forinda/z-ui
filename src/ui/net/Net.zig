@@ -497,6 +497,22 @@ pub fn takeOwn(net: *Net, id: u32, arena: std.mem.Allocator) error{OutOfMemory}!
     return null;
 }
 
+/// Drops own request `id`'s answer (`fetchOwn`) without copying it:
+/// nothing to fail. True once nothing of it is left (answered and
+/// dropped, or unknown); false while it is in flight.
+pub fn dropOwn(net: *Net, id: u32) bool {
+    const io = net.io orelse return true;
+    net.mutex.lockUncancelable(io);
+    defer net.mutex.unlock(io);
+    for (net.done.items, 0..) |j, i| if (j.own and j.id == id) {
+        _ = net.done.orderedRemove(i);
+        j.destroy();
+        return true;
+    };
+    for (net.jobs.items) |j| if (j.id == id) return false;
+    return true;
+}
+
 /// Starts downloading `url` to `path` (relative to the working
 /// directory, or absolute) at `now_ms`: the body is written to
 /// `path.part`, synced, checked and renamed to `path`, replacing what
