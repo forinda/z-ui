@@ -2259,11 +2259,20 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     // this run's alone: a later run may come with another (this one gone).
     const run_io = ui.render_threads.io == null;
     if (run_io) ui.render_threads.io = io;
-    // Requests run on it too; kept, as they may outlive this run.
-    if (ui.net.io == null) ui.net.io = io;
+    // Requests and sign-ins run on it too, unless the app set its own:
+    // this run's alone, so those still going when it returns end then
+    // (answered `Cancelled`), before `io` can go, and the next run's Io
+    // takes over.
+    const run_net = ui.net.io == null;
+    if (run_net) ui.net.io = io;
     ui.net.waker = &ui.waker; // before any frame starts a request
-    if (ui.sign_in.io == null) ui.sign_in.io = io;
+    const run_sign_in = ui.sign_in.io == null;
+    if (run_sign_in) ui.sign_in.io = io;
     ui.sign_in.waker = &ui.waker;
+    defer {
+        if (run_sign_in) ui.sign_in.release(&ui.net); // its requests through `net`: first
+        if (run_net) ui.net.release();
+    }
 
     defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
         ui.render_threads.io = null;
@@ -2306,12 +2315,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (ui.sources.tick(ui.clock_ms)) main.touch();
         // Requests past a timeout end; answers are heard in the main
         // window's next frame.
-        const net_due = ui.net.poll(ui.clock_ms);
+        _ = ui.net.poll(ui.clock_ms);
         // A stepped clock (headless) waits for what it ended: the answer
         // comes on its own time, not after the clock ran out.
         if (!@hasField(W, "wake_fd")) ui.net.settle();
         // Sign-ins: deadlines, device polls (their answers just taken).
-        const sign_due = try ui.sign_in.poll(&ui.net, ui.clock_ms);
+        _ = try ui.sign_in.poll(&ui.net, ui.clock_ms);
         if (ui.net.answered() or ui.sign_in.answered() or ui.sign_in.changed()) main.touch();
         if (ui.net.progressed(ui.clock_ms)) {
             // Any window may show it.
@@ -2438,18 +2447,21 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                     timeout = @min(timeout orelse left, left);
                 };
             }
-            // The next request timeout; and a window that can't be woken
-            // from another thread (headless) looks again soon while
-            // requests run.
-            if (net_due) |due| {
+            // The next request and sign-in deadline, asked after the
+            // frames (which may have started some) at the clock now.
+            if (ui.net.poll(now)) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
                 timeout = @min(timeout orelse left, left);
             }
-            if (sign_due) |due| {
+            if (ui.sign_in.due()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
                 timeout = @min(timeout orelse left, left);
             }
-            if (!@hasField(W, "wake_fd") and (ui.net.busy() or ui.sign_in.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            // A window that can't be woken from another thread (headless,
+            // or no eventfd could be made) looks again soon while requests
+            // run, or an answer came after this turn looked.
+            const wakeable = @hasField(W, "wake_fd") and ui.waker.fd >= 0;
+            if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
@@ -3689,6 +3701,48 @@ test "review of #548: each run renders through its own Io, unless the app set on
     try testing.expectEqual(own.io().userdata, ui.render_threads.io.?.userdata);
 }
 
+test "review of #615: requests and sign-ins run on the run's Io, let go when it returns, unless the app set one" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        ui: *Ui,
+        net: ?*anyopaque = null,
+        sign_in: ?*anyopaque = null,
+        fn build(app: *@This(), _: *Frame) !void {
+            app.net = app.ui.net.io.?.userdata;
+            app.sign_in = app.ui.sign_in.io.?.userdata;
+        }
+    };
+    var app: App = .{ .ui = &ui };
+    {
+        // An earlier run's Io, gone before the next run.
+        var first: std.Io.Threaded = .init_single_threaded;
+        defer first.deinit();
+        w.advance(100);
+        try ui.run(first.io(), &w, &app, App.build);
+        try testing.expectEqual(first.io().userdata, app.net);
+        try testing.expectEqual(first.io().userdata, app.sign_in);
+        try testing.expect(ui.net.io == null);
+        try testing.expect(ui.sign_in.io == null);
+    }
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(std.testing.io.userdata, app.net);
+    // One the app set stays.
+    ui.net.io = std.testing.io;
+    ui.sign_in.io = std.testing.io;
+    var other: std.Io.Threaded = .init_single_threaded;
+    defer other.deinit();
+    w.advance(100);
+    try ui.run(other.io(), &w, &app, App.build);
+    try testing.expectEqual(std.testing.io.userdata, app.net);
+    try testing.expectEqual(std.testing.io.userdata, ui.net.io.?.userdata);
+    try testing.expectEqual(std.testing.io.userdata, ui.sign_in.io.?.userdata);
+}
+
 test "run drives a headless window: injected clicks change what's drawn, then it closes" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -4589,7 +4643,7 @@ test "a secret looked up from a frame: the keyring's answer wakes the loop and t
     try testing.expectError(error.NoKeyring, app.heard[1][0].result);
 }
 
-test "a request from a frame: its answer wakes the loop and the next frame hears it, body in its arena" {
+test "a request from a frame: the next frame hears its answer, body in its arena (the wake: Net's \"an answer wakes the loop's waker\")" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const TestServer = @import("../net/test_server.zig");
     const Headless = @import("../platform/headless/Window.zig");

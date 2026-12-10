@@ -42,10 +42,13 @@ pub const Conn = struct {
     io: Io,
     stream: Io.net.Stream,
     in_buf: [16 * 1024]u8 = undefined,
+    /// The last request's head, kept apart from its body.
+    head_buf: [16 * 1024]u8 = undefined,
     reader: Io.net.Stream.Reader = undefined,
 
-    /// Reads one request's head (and its body, by Content-Length) and
-    /// returns the head's text, valid until the next read.
+    /// Reads one request's head (and its body, by Content-Length, of any
+    /// size: read in pieces and dropped) and returns the head's text,
+    /// valid until the next read.
     pub fn readRequest(c: *Conn) ![]const u8 {
         const r = &c.reader.interface;
         var len: usize = 0;
@@ -63,10 +66,10 @@ pub const Conn = struct {
             if (std.ascii.eqlIgnoreCase(line[0..colon], "content-length"))
                 body = try std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10);
         }
-        try r.fill(len + body);
-        const got = r.buffered()[0..len];
-        r.toss(len + body);
-        return got;
+        @memcpy(c.head_buf[0..len], r.buffered()[0..len]);
+        r.toss(len);
+        try r.discardAll(body);
+        return c.head_buf[0..len];
     }
 
     /// Writes `bytes` as they are.
@@ -85,6 +88,7 @@ pub const Conn = struct {
 /// Waits for the next connection.
 pub fn accept(s: *Server) !*Conn {
     const c = try std.testing.allocator.create(Conn);
+    errdefer std.testing.allocator.destroy(c);
     c.* = .{ .io = s.io, .stream = try s.listener.accept(s.io) };
     c.reader = c.stream.reader(s.io, &c.in_buf);
     return c;
@@ -105,4 +109,33 @@ pub fn headerOf(head: []const u8, name: []const u8) ?[]const u8 {
         if (std.ascii.eqlIgnoreCase(line[0..colon], name)) return std.mem.trim(u8, line[colon + 1 ..], " ");
     }
     return null;
+}
+
+test "a request whose body is bigger than the reader's buffer is read whole, its head kept" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const io = std.testing.io;
+    var s: Server = try .start(io);
+    defer s.stop();
+    const body_len = 40 * 1024;
+    const Client = struct {
+        fn send(port_: u16) !void {
+            const address: Io.net.IpAddress = .{ .ip4 = .loopback(port_) };
+            var stream = try address.connect(io, .{ .mode = .stream });
+            defer stream.close(io);
+            var buf: [256]u8 = undefined;
+            var w = stream.writer(io, &buf);
+            try w.interface.print("PUT /up HTTP/1.1\r\nContent-Length: {d}\r\n\r\n", .{body_len});
+            try w.interface.splatByteAll('x', body_len);
+            try w.interface.writeAll("GET /next HTTP/1.1\r\n\r\n");
+            try w.interface.flush();
+        }
+    };
+    var client = try io.concurrent(Client.send, .{s.port()});
+    defer _ = client.cancel(io) catch {};
+    const c = try s.accept();
+    defer done(c);
+    const head = try c.readRequest();
+    try std.testing.expect(std.mem.startsWith(u8, head, "PUT /up HTTP/1.1\r\n"));
+    try std.testing.expectEqualStrings("40960", headerOf(head, "content-length").?);
+    try std.testing.expect(std.mem.startsWith(u8, try c.readRequest(), "GET /next "));
 }

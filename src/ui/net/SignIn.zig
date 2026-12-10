@@ -304,6 +304,17 @@ pub fn deinit(si: *SignIn) void {
     si.* = undefined;
 }
 
+/// Ends every sign-in in flight (answered `Cancelled`), waits for its
+/// listener tasks and lets go of `io`: `Ui.run` does when it returns, if
+/// it gave `io`, before that `Io` can go. Sign-ins that ended wait for
+/// the next `io`.
+pub fn release(si: *SignIn, net: *Net) void {
+    const io = si.io orelse return;
+    for (si.flows.items) |job| if (!si.isEnded(job)) si.end(net, job, error.Cancelled);
+    si.group.await(io) catch {};
+    si.io = null;
+}
+
 /// Starts a sign-in at `now_ms` (the frame clock): a random state and
 /// verifier, then the loopback listener bound, or the device request
 /// sent through `net`. Returns its id; `urlOf` gives the URL to open in
@@ -552,7 +563,6 @@ pub fn poll(si: *SignIn, net: *Net, now_ms: i64) error{OutOfMemory}!?i64 {
     for (&si.orphans) |*o| if (o.* != 0) {
         if (try net.takeOwn(o.*, tmp.allocator())) |_| o.* = 0;
     };
-    var next: ?i64 = null;
     for (si.flows.items) |job| {
         if (si.isEnded(job)) continue;
         if (job.kind == .device) si.moveDevice(net, job, now_ms, tmp.allocator()) catch |e| si.finishWith(job, e, null);
@@ -560,11 +570,21 @@ pub fn poll(si: *SignIn, net: *Net, now_ms: i64) error{OutOfMemory}!?i64 {
         if (now_ms >= job.deadline_ms) {
             const expired = job.kind == .device and job.device != null and now_ms >= job.device_expires_ms;
             si.end(net, job, if (expired) error.Expired else error.Timeout);
-            continue;
         }
-        var due = job.deadline_ms;
-        if (job.kind == .device and job.device != null and job.fetch_id == null) due = @min(due, job.next_poll_ms);
-        next = @min(next orelse due, due);
+    }
+    return si.due();
+}
+
+/// When `poll` next has something to do, if anything waits; nothing
+/// else done. `Ui.run` asks again after its frames, which may have
+/// started sign-ins.
+pub fn due(si: *SignIn) ?i64 {
+    var next: ?i64 = null;
+    for (si.flows.items) |job| {
+        if (si.isEnded(job)) continue;
+        var at = job.deadline_ms;
+        if (job.kind == .device and job.device != null and job.fetch_id == null) at = @min(at, job.next_poll_ms);
+        next = @min(next orelse at, at);
     }
     return next;
 }

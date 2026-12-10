@@ -297,6 +297,7 @@ test {
     _ = @import("net/Net.zig");
     _ = @import("net/oauth.zig");
     _ = @import("net/SignIn.zig");
+    _ = @import("net/test_server.zig");
     _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");

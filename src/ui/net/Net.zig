@@ -369,6 +369,8 @@ const Job = struct {
     /// seen and since when.
     started_ms: i64,
     seen: u64 = 0,
+    /// `connected` as `poll` last saw it: a change restarts the budget.
+    seen_connected: bool = false,
     since_ms: i64,
     /// A download's `received` as `progressed` last saw it.
     reported: u64 = 0,
@@ -412,20 +414,32 @@ pub fn init(gpa: std.mem.Allocator) Net {
 /// Ends the requests in flight, waits for their tasks and frees
 /// everything, answers not heard included.
 pub fn deinit(net: *Net) void {
-    if (net.io) |io| {
-        {
-            net.mutex.lockUncancelable(io);
-            defer net.mutex.unlock(io);
-            for (net.jobs.items) |j| j.stop.set(io);
-        }
-        net.group.await(io) catch {};
-        if (net.client) |*c| c.deinit();
-    }
+    net.release();
     for (net.jobs.items) |j| j.destroy();
     for (net.done.items) |j| j.destroy();
     net.jobs.deinit(net.gpa);
     net.done.deinit(net.gpa);
     net.* = undefined;
+}
+
+/// Ends the requests in flight (answered `Cancelled`), waits for their
+/// tasks and lets go of `io` and the client made on it: `Ui.run` does
+/// when it returns, if it gave `io`, before that `Io` can go. Answers
+/// wait for the next `io`.
+pub fn release(net: *Net) void {
+    const io = net.io orelse return;
+    {
+        net.mutex.lockUncancelable(io);
+        defer net.mutex.unlock(io);
+        for (net.jobs.items) |j| {
+            j.cancelled.store(true, .release);
+            j.stop.set(io);
+        }
+    }
+    net.group.await(io) catch {};
+    if (net.client) |*c| c.deinit();
+    net.client = null;
+    net.io = null;
 }
 
 /// Starts `request` at `now_ms` (the frame clock, which `poll`'s
@@ -549,7 +563,8 @@ pub fn cancel(net: *Net, id: u32) void {
 }
 
 /// Checks the requests in flight against their timeouts at `now_ms`
-/// (the frame clock) and ends those past one (answered `Timeout`).
+/// (the frame clock) and ends those past one: answered `Timeout`, unless
+/// the work finished before it could be stopped (its answer kept).
 /// Returns when the next deadline is, if any: call again then. While
 /// downloads run, that is at most `progress_ms` away (`progressed`).
 pub fn poll(net: *Net, now_ms: i64) ?i64 {
@@ -564,9 +579,14 @@ pub fn poll(net: *Net, now_ms: i64) ?i64 {
             next = @min(next orelse std.math.maxInt(i64), if (at > now_ms) at else now_ms + progress_ms);
         }
         if (j.stop.isSet()) continue;
+        // Read together: the phase and progress seen, either changed
+        // restarting the budget here, so connecting's time never counts
+        // against the idle timeout.
         const p = j.progress.load(.acquire);
-        if (p != j.seen) {
+        const c = j.connected.load(.acquire);
+        if (p != j.seen or c != j.seen_connected) {
             j.seen = p;
+            j.seen_connected = c;
             j.since_ms = now_ms;
         }
         const due = deadlineOf(j) orelse continue;
@@ -582,7 +602,7 @@ pub fn poll(net: *Net, now_ms: i64) ?i64 {
 
 fn deadlineOf(j: *const Job) ?i64 {
     var due: ?i64 = if (j.timeouts.total_ms) |t| j.started_ms + t else null;
-    const quiet = if (j.connected.load(.acquire)) j.timeouts.idle_ms else j.timeouts.connect_ms;
+    const quiet = if (j.seen_connected) j.timeouts.idle_ms else j.timeouts.connect_ms;
     if (quiet) |t| due = @min(due orelse std.math.maxInt(i64), j.since_ms + t);
     return due;
 }
@@ -797,15 +817,20 @@ fn watch(job: *Job) void {
 
 fn finish(net: *Net, job: *Job) void {
     const io = net.io.?;
+    var id: u32 = undefined;
+    var outcome: Error!void = undefined;
     {
         net.mutex.lockUncancelable(io);
         defer net.mutex.unlock(io);
         const i = std.mem.indexOfScalar(*Job, net.jobs.items, job).?; // put there by fetch
         _ = net.jobs.orderedRemove(i);
+        // Logged from copies: once in `done`, `take` may free it.
+        id = job.id;
+        outcome = job.outcome;
         net.done.appendAssumeCapacity(job); // room made by fetch
     }
     // Its id and error only: URLs and headers carry tokens.
-    if (job.outcome) |_| {} else |err| log.info("request {d} failed: {t}", .{ job.id, err });
+    if (outcome) |_| {} else |err| log.info("request {d} failed: {t}", .{ id, err });
     if (net.waker) |w| w.wake();
 }
 
@@ -1090,6 +1115,9 @@ fn exchange(job: *Job, added: []const Header) Error!void {
     var extra: std.ArrayList(Header) = .empty;
     defer extra.deinit(gpa);
     while (true) {
+        // The scheme is case-insensitive (RFC 3986 §3.1); std's client
+        // knows it only lowercased.
+        if (std.mem.indexOfScalar(u8, url.items, ':')) |colon| _ = std.ascii.lowerString(url.items[0..colon], url.items[0..colon]);
         const uri = std.Uri.parse(url.items) catch return error.BadResponse;
         var own: http.Client.Request.Headers = .{ .authorization = .omit };
         extra.clearRetainingCapacity();
@@ -1401,6 +1429,8 @@ const Transfer = struct {
                     if (t.trailers > max_trailers) return t.bad(error.TooLarge);
                     if (c == '\r') {
                         if ((t.in.takeByte() catch |err| return t.cut(err)) != '\n') return t.bad(error.BadResponse);
+                        t.trailers += 1;
+                        if (t.trailers > max_trailers) return t.bad(error.TooLarge);
                         if (line == 0) break;
                         line = 0;
                     } else line += 1;
@@ -1486,10 +1516,10 @@ fn caLoaded(client: *http.Client, io: Io) bool {
     return client.now != null;
 }
 
-/// Headers about a request's body, left out once a redirect drops it.
+/// Headers about a request's body, left out once a redirect drops it:
+/// fetch's four and every other `Content-*` (Disposition, Range...).
 fn isBodyHeader(name: []const u8) bool {
-    for ([_][]const u8{ "content-type", "content-encoding", "content-language", "content-location" }) |p| if (std.ascii.eqlIgnoreCase(name, p)) return true;
-    return false;
+    return std.ascii.startsWithIgnoreCase(name, "content-");
 }
 
 fn isRedirect(status: u16) bool {
@@ -1773,8 +1803,11 @@ test "nothing listening is a network error" {
     defer t.deinit();
     var buf: [64]u8 = undefined;
     const url = t.url(&buf, "/");
+    // Another listener first (a port of its own), then the first closed:
+    // `t.deinit` stops only the one left.
+    const other: TestServer = try .start(testing.io);
     t.server.stop();
-    t.server = try .start(testing.io); // a port of its own; the first's is closed
+    t.server = other;
     _ = try t.net.fetch(.{ .url = url }, 0);
     try testing.expectError(error.Network, (try t.one()).result);
 }
@@ -1839,7 +1872,7 @@ test "deadlines: connecting, then quiet between bytes, and the whole; each off w
     var net: Net = .init(testing.allocator);
     var job: Job = .{ .net = &net, .id = 1, .owned = &.{}, .url = "", .method = .GET, .headers = &.{}, .body = null, .timeouts = .{ .connect_ms = 300, .idle_ms = 1000, .total_ms = 5000 }, .limits = .{}, .started_ms = 100, .since_ms = 100 };
     try testing.expectEqual(400, deadlineOf(&job));
-    job.connected.store(true, .release);
+    job.seen_connected = true; // as `poll` saw it
     try testing.expectEqual(1100, deadlineOf(&job));
     job.since_ms = 4500; // bytes came late on
     try testing.expectEqual(5100, deadlineOf(&job));
@@ -2037,16 +2070,20 @@ test "live: a GET over TLS with the system's certificates, and one the store ref
     net.io = testing.io;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    _ = try net.fetch(.{ .url = "https://example.com/" }, 0);
-    _ = try net.fetch(.{ .url = "https://expired.badssl.com/" }, 0);
+    const good = try net.fetch(.{ .url = "https://example.com/" }, 0);
+    const expired = try net.fetch(.{ .url = "https://expired.badssl.com/" }, 0);
     const got = try waitAnswersFor(&net, arena.allocator(), 2, 60_000);
     for (got) |g| {
         if (g.result) |r| {
             std.debug.print("\nnet live {d}: {d} {s}, {d} bytes\n", .{ g.id, r.status, r.url, r.body.len });
         } else |err| std.debug.print("\nnet live {d}: {t}\n", .{ g.id, err });
     }
-    try testing.expectEqual(200, (try got[0].result).status);
-    try testing.expectError(error.Tls, got[1].result);
+    // In the order they finished: matched by id.
+    for (got) |g| {
+        if (g.id == good) try testing.expectEqual(200, (try g.result).status);
+        if (g.id == expired) try testing.expectError(error.Tls, g.result);
+    }
+    try testing.expect(got[0].id != got[1].id);
 }
 
 test "review: chunk sizes a server makes up are refused, never a panic" {
@@ -2086,11 +2123,13 @@ test "review: a GET after a 303 leaves the body's headers behind" {
     _ = try t.net.fetch(.{ .url = t.url(&buf, "/form"), .method = .POST, .body = "a=1", .headers = &.{
         .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
         .{ .name = "Content-Language", .value = "en" },
+        .{ .name = "Content-Disposition", .value = "form-data" },
     } }, 0);
     _ = try t.answer("HTTP/1.1 303 See Other\r\nLocation: /done\r\nContent-Length: 0\r\n\r\n");
     const get = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     try testing.expect(TestServer.headerOf(get, "content-type") == null);
     try testing.expect(TestServer.headerOf(get, "content-language") == null);
+    try testing.expect(TestServer.headerOf(get, "content-disposition") == null);
     _ = try t.one();
 }
 
@@ -2160,10 +2199,111 @@ test "review: ending the requests while one waits on a silent server returns, le
     var buf: [64]u8 = undefined;
     _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
     const c = try t.server.accept();
+    errdefer TestServer.done(c);
+    _ = try c.readRequest();
+    try waitQuiet(&t.net);
+    // Ended with the server still silent and connected: only then closed.
+    t.net.deinit();
+    t.net = .init(testing.allocator);
+    TestServer.done(c);
+}
+
+test "review: an uppercase scheme is the same scheme (RFC 3986 §3.1)" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    var upper: [64]u8 = undefined;
+    const url = t.url(&buf, "/");
+    @memcpy(upper[0..url.len], url);
+    @memcpy(upper[0..4], "HTTP");
+    _ = try t.net.fetch(.{ .url = upper[0..url.len] }, 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    const r = try (try t.one()).result;
+    try testing.expectEqualStrings("ok", r.body);
+    try testing.expect(std.mem.startsWith(u8, r.url, "http://"));
+}
+
+test "review: trailers count every byte of their line ends, up to the limit and no further" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n";
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(testing.allocator);
+    // One trailer line and the empty line: 3 + k + 2 + 2 bytes.
+    for ([_]usize{ Transfer.max_trailers - 7, Transfer.max_trailers - 6 }, [_]bool{ true, false }) |k, fits| {
+        resp.clearRetainingCapacity();
+        try resp.appendSlice(testing.allocator, head);
+        try resp.appendSlice(testing.allocator, "X: ");
+        try resp.appendNTimes(testing.allocator, 'a', k);
+        try resp.appendSlice(testing.allocator, "\r\n\r\n");
+        _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+        _ = try t.answer(resp.items);
+        const got = (try t.one()).result;
+        if (fits) {
+            try testing.expectEqualStrings("a", (try got).body);
+        } else try testing.expectError(error.TooLarge, got);
+    }
+}
+
+test "review: connecting, then sending, restarts the quiet budget at the poll that sees it" {
+    var net: Net = .init(testing.allocator);
+    defer net.deinit();
+    net.io = testing.io;
+    var job: Job = .{
+        .net = &net,
+        .id = 1,
+        .owned = &.{},
+        .url = "",
+        .method = .GET,
+        .headers = &.{},
+        .body = null,
+        .timeouts = .{ .connect_ms = 5000, .idle_ms = 100, .total_ms = null },
+        .limits = .{},
+        .started_ms = 0,
+        .since_ms = 0,
+    };
+    try net.jobs.append(testing.allocator, &job);
+    defer net.jobs.clearRetainingCapacity();
+    // Progress seen while connecting; the worker then connected, with no
+    // step since (its next one not yet made).
+    job.progress.store(1, .release);
+    try testing.expectEqual(5000, net.poll(0));
+    job.connected.store(true, .release);
+    try testing.expectEqual(300, net.poll(200)); // idle from 200, not from 0
+    try testing.expect(!job.stop.isSet());
+}
+
+test "review: an answer wakes the loop's waker" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var waker: Waker = .{};
+    t.net.waker = &waker;
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    _ = try t.one();
+    try testing.expect(waker.take());
+}
+
+test "review: release ends the requests and lets go of the Io and the client" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const id = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    const c = try t.server.accept();
     defer TestServer.done(c);
     _ = try c.readRequest();
     try waitQuiet(&t.net);
-    // t.deinit ends it.
+    t.net.release();
+    try testing.expect(t.net.io == null);
+    try testing.expect(t.net.client == null);
+    try testing.expectError(error.NoIo, t.net.fetch(.{ .url = t.url(&buf, "/") }, 0));
+    // Answered cancelled, heard once an Io is back.
+    t.net.io = testing.io;
+    const got = try t.one();
+    try testing.expectEqual(id, got.id);
+    try testing.expectError(error.Cancelled, got.result);
 }
 
 // Downloads (#517).
