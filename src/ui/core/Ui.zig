@@ -123,6 +123,11 @@ const Net = @import("../net/Net.zig");
 pub const Fetched = Net.Fetched;
 /// What `Frame.fetch` asks.
 pub const FetchRequest = Net.Request;
+/// A download answered (`Frame.downloaded`): its id and where the file
+/// went, or why it didn't.
+pub const Downloaded = Net.Downloaded;
+/// What `Frame.download` asks besides its URL and path.
+pub const DownloadOptions = Net.Download;
 /// The app's timers, watched fds and posts (`Ui.sources`).
 pub const Sources = @import("Sources.zig");
 const stats_ = @import("stats.zig");
@@ -754,6 +759,12 @@ pub const Frame = struct {
     /// each id once: a response of any status, or why none came; in the
     /// frame's arena.
     fetched: []const Fetched = &.{},
+    /// Downloads (`download`) answered since the last frame, oldest
+    /// first, each id once; in the frame's arena.
+    downloaded: []const Downloaded = &.{},
+    /// Every download in flight as this frame began, whichever window
+    /// started it (`progressOf`).
+    downloading: []const Net.Progress = &.{},
     /// Where `fetch` sends requests; null in frames built by hand.
     net: ?*Net = null,
     /// What the user did with the tray icon (`tray`) since the last
@@ -1046,9 +1057,35 @@ pub const Frame = struct {
         return n.fetch(request, f.time_ms);
     }
 
+    /// Downloads `url` to `path` off the frame thread, as `fetch` sends
+    /// a request, and returns its id at once: the body goes to
+    /// `path.part`, synced, checked against `opts.sha256` when given and
+    /// renamed to `path`. A later frame's `downloaded` has the answer
+    /// (`Saved`: its status, size, SHA-256; `ok` when the file is in
+    /// place); frames meanwhile have its progress (`progressOf`), asked
+    /// every `zui.net.progress_ms` while it moves. `opts.resumable`
+    /// keeps the `.part` of one that fails or is cancelled and asks for
+    /// the rest next time. Show its progress with `widgets.progress(f,
+    /// rect, p.fraction(), .{ .label = <the file's name> })` and a
+    /// Cancel button (`cancel`); when `downloaded` has its answer, say
+    /// so in the window, for screen readers too: a `Toasts` message
+    /// when it worked, an `infoBar` `.err` when it failed.
+    pub fn download(f: *Frame, url: []const u8, path: []const u8, opts: DownloadOptions) Net.FetchError!u32 {
+        const n = f.net orelse return error.NoIo;
+        return n.download(url, path, opts, f.time_ms);
+    }
+
+    /// Download `download_id`'s progress as this frame began; null when it isn't
+    /// in flight (not started, or answered).
+    pub fn progressOf(f: *const Frame, download_id: u32) ?Net.Progress {
+        for (f.downloading) |p| if (p.id == download_id) return p;
+        return null;
+    }
+
     /// Ends request `id` (`fetch`), its body too: a later frame hears it
     /// as `error.Cancelled`, even if its answer had already come. An id
-    /// already heard does nothing.
+    /// already heard does nothing. Downloads too (`download`), except
+    /// one whose file is already in place.
     pub fn cancel(f: *Frame, request_id: u32) void {
         if (f.net) |n| n.cancel(request_id);
     }
@@ -2131,6 +2168,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // window's next frame.
         const net_due = ui.net.poll(ui.clock_ms);
         if (ui.net.answered()) main.touch();
+        if (ui.net.progressed(ui.clock_ms)) {
+            // Any window may show it.
+            main.touch();
+            ui.markOthers(null);
+        }
         // ponytail: the debug server sees the main window only (its
         // `screenshot`, `tree`, input); a `window` argument once tools
         // need the others.
@@ -2501,7 +2543,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
         if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or
-            f.fetched.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
+            f.fetched.len > 0 or f.downloaded.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
         {
             // Input (or a portal's answer) may change what was drawn
             // before the widget that took it (a theme switch, a
@@ -2909,6 +2951,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     };
     // Requests answered too.
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
+    const downloaded: []const Downloaded = if (ui.hold_events or !is_main) &.{} else try ui.net.takeDownloads(arena);
+    const downloading = try ui.net.progress(arena);
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
     const targets = try arena.alloc(Id, n); // before anything changes
@@ -2991,6 +3035,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .tray_events = tray_events,
         .desktop = if (ui.desktop) |*d| d else null,
         .fetched = fetched,
+        .downloaded = downloaded,
+        .downloading = downloading,
         .net = &ui.net,
         .timers = heard.timers,
         .fds = heard.fds,
@@ -6849,4 +6895,80 @@ test "#594 review: redrawAt past the range is the range's end; the soonest wins"
     f.redrawAt(.{ .ns = 7 });
     try testing.expectEqual(time.Instant{ .ns = 5 }, f.redraw_at.?);
     try f.end();
+}
+
+test "a download from a frame: later frames see its progress, then hear it with the file in place" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var server: TestServer = try .start(testing.io);
+    defer server.stop();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/f", .{tmp.sub_path});
+    const App = struct {
+        server: *TestServer,
+        ui: *Ui,
+        path: []const u8,
+        conn: ?*TestServer.Conn = null,
+        frames: usize = 0,
+        id: u32 = 0,
+        seen: ?Net.Progress = null,
+        heard: usize = 0,
+        size: u64 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.downloaded) |got| {
+                app.heard += 1;
+                app.size = (try got.result).size;
+            }
+            if (app.frames == 1) {
+                var buf: [64]u8 = undefined;
+                app.id = try f.download(app.server.url(&buf, "/f"), app.path, .{});
+                app.conn = try app.server.accept();
+                _ = try app.conn.?.readRequest();
+                try app.conn.?.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123");
+                try waitFor(app.ui, .moved);
+                return;
+            }
+            if (app.seen == null) if (f.progressOf(app.id)) |p| {
+                app.seen = p;
+                try app.conn.?.send("456789");
+                TestServer.done(app.conn.?);
+                app.conn = null;
+                try waitFor(app.ui, .answered);
+            };
+        }
+        fn waitFor(u: *Ui, what: enum { moved, answered }) !void {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            for (0..5000) |_| {
+                const ready = switch (what) {
+                    .moved => for (try u.net.progress(arena.allocator())) |p| {
+                        if (p.received == 4) break true;
+                    } else false,
+                    .answered => u.net.answered(),
+                };
+                if (ready) return;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.TestTimedOut;
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .server = &server, .ui = &ui, .path = path };
+    defer if (app.conn) |c| TestServer.done(c);
+    try ui.run(testing.io, &win, &app, App.build);
+    try testing.expectEqual(4, app.seen.?.received);
+    try testing.expectEqual(10, app.seen.?.total.?);
+    try testing.expectEqual(1, app.heard); // once, though its frame is built again
+    try testing.expectEqual(10, app.size);
+    const got = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(64));
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("0123456789", got);
 }
