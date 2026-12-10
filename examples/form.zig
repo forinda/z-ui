@@ -19,7 +19,8 @@
 //! Username is checked with a server (`F.asyncRule`, a stand-in
 //! answering after 600 ms): once it's left, or 300 ms after the last
 //! edit, a spinner in the field meanwhile; a taken name ("ada", "admin",
-//! "root") is the field's error, and Send waits for the answer.
+//! "root") is the field's error. Send pressed while it's being checked
+//! sends nothing (the button busy): press it again once it's answered.
 //!
 //! Errors show once a field is left or the form sent (`Show.blur`:
 //! never while someone types a first time, as the GNOME HIG asks), and
@@ -274,7 +275,8 @@ pub const App = struct {
         if (try w.button(f, @src(), l.rect(add), "Add a link", .{})) try app.addLink();
         _ = try w.checkbox(f, @src(), l.rect(check), "Send me news", &form.values.subscribe, .{});
         if (try w.button(f, @src(), l.rect(cancel), "Clear", .{})) try form.reset(null);
-        // Busy while the username is being checked: Send waits for it.
+        // Busy while the username is being checked: pressed then, it
+        // sends nothing; press again once it's answered.
         if (try w.button(f, @src(), l.rect(send), "Send", .{ .kind = .primary, .busy = form.checking() })) {
             // Checks everything (fields not built too) and focuses the
             // first to fix; true when the values can go.
@@ -516,8 +518,10 @@ test "form: Username is checked with the server once left: a taken one says so, 
     w3.inject(.{ .text = .init("2") });
     try ui.run(testing.io, &w3, &app, App.build);
     w3.inject(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    w3.advance(1000); // past the server's 600 ms
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expect(find(&ui, .alert, "That username is taken.") == error.NotFound);
     try testing.expect(!try invalid(&ui, .text_input, "Username"));
+    try testing.expect(!app.form.pending("username")); // answered, not still asking
     try testing.expectEqual(2, app.asked);
 }
