@@ -117,7 +117,7 @@ pub fn stepIndicator(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
         const node = &f.semantics.nodes.items[f.semantics.nodes.items.len - 1];
         node.description = if (p.error_count > 0)
             try std.fmt.allocPrint(f.arena, "{d} error{s}", .{ p.error_count, if (p.error_count == 1) "" else "s" })
-        else if (p.done) "Done" else "";
+        else if (p.busy) "Checking" else if (p.done) "Done" else "";
 
         const number = try std.fmt.allocPrint(f.arena, "{d}", .{k + 1});
         if (p.error_count > 0) {
@@ -262,6 +262,7 @@ test "#532: a step whose Next waits on an async check is busy" {
     try f.end();
     try s.frame();
     try testing.expect(items(&s.f)[0].state.busy);
+    try testing.expectEqualStrings("Checking", items(&s.f)[0].description);
     try testing.expect(!items(&s.f)[1].state.busy);
     try testing.expect(try s.form.answer(&s.f, 7, .ok));
     try s.frame();

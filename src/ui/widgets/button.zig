@@ -40,7 +40,11 @@ pub const Options = struct {
     /// Shown, but takes no clicks, keys or focus.
     disabled: bool = false,
     /// What it does is under way (a check, a send): told to screen
-    /// readers (aria-busy); it still takes presses.
+    /// readers (aria-busy); it still takes presses. Nothing is drawn
+    /// for it: show what's under way where it happens (a spinner in the
+    /// field), with a `status` node to have it said.
+    // ponytail: no spinner in the button itself (libadwaita's); one in
+    // its label's color when an app needs it.
     busy: bool = false,
 };
 

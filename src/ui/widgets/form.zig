@@ -161,13 +161,13 @@
 //! elsewhere (is the username taken?), one value each (`asyncRule`):
 //! the app's `Start` begins one (an `f.fetch`, say) and gives its id;
 //! `answer` brings back `.ok`, `.invalid` (the field's error, a rule's)
-//! or `.failed` (it couldn't run: an error about the whole form, never a
-//! pass). A check starts only once the path's own rules pass and its
+//! or `.failed` (it couldn't run: `failed_message` is the field's error,
+//! never a pass; asked again by `submit` and `next`). A check starts only once the path's own rules pass and its
 //! value isn't empty, and only for an edit: when the field is left, or
 //! `check_delay_ms` after the last edit while it has focus (the frame
 //! clock; a frame is asked for then). The latest check wins: an answer
 //! for an older one, or for a value edited since, is dropped. While one
-//! waits, the field's `Bound.pending` says so (a spinner in its trailing
+//! is on its way (not while the delay runs), the field's `Bound.pending` says so (a spinner in its trailing
 //! room) and its control's node is busy. `submit` starts what wasn't
 //! checked (or failed) and gives false while any waits, true once all
 //! are answered ok; `next` waits on the step's checks, moving on in
@@ -352,6 +352,8 @@ pub fn Form(comptime T: type) type {
         /// A step whose Next waits on its async checks: moved on from
         /// when they're all answered ok (`answer`).
         waiting_step: ?usize = null,
+        /// What had focus when that Next began waiting.
+        waiting_focus: Id = .none,
 
         const Kept = struct { path: []const PathSegment, message: []const u8, hash: ?u64 };
         const Built = struct { arena: std.heap.ArenaAllocator, fields: std.ArrayList(BuiltField) = .empty };
@@ -396,8 +398,8 @@ pub fn Form(comptime T: type) type {
             pattern: []const u8,
             path: []const PathSegment,
             start: Start,
-            /// What shows, about the whole form, when the check can't
-            /// run (`.failed`, or `start` failing).
+            /// The field's error when the check can't run (`.failed`,
+            /// or `start` failing).
             failed_message: []const u8,
             /// The value's text, as rules see it.
             text: *const fn (values: *const T, buf: *[64]u8) []const u8,
@@ -497,7 +499,7 @@ pub fn Form(comptime T: type) type {
             const st = form.async_state[k];
             const h = form.asyncHash(k);
             if (form.asyncAnswered(k, h) or form.asyncGated(k)) return false;
-            return st.armed or (st.flight != null and st.flight_hash == h);
+            return st.flight != null and st.flight_hash == h;
         }
 
         /// Starts rule `k`'s check of the value as it is.
@@ -535,13 +537,13 @@ pub fn Form(comptime T: type) type {
         }
 
         /// The async rules' errors: an invalid answer at its path, one
-        /// that couldn't run about the whole form.
+        /// that couldn't run at its path too.
         fn asyncErrors(form: *Self, arena: std.mem.Allocator, out: *std.ArrayList(Error)) error{OutOfMemory}!void {
             for (form.async_rules, form.async_state, 0..) |r, st, k| {
                 if (!form.asyncAnswered(k, form.asyncHash(k))) continue;
                 switch (st.result) {
                     .invalid => try out.append(arena, .{ .path = try dupePath(arena, r.path), .message = try arena.dupe(u8, st.message[0..st.message_len]), .source = .rule }),
-                    .failed => try out.append(arena, .{ .path = &.{}, .message = r.failed_message, .source = .rule }),
+                    .failed => try out.append(arena, .{ .path = try dupePath(arena, r.path), .message = r.failed_message, .source = .rule }),
                     else => {},
                 }
             }
@@ -585,11 +587,15 @@ pub fn Form(comptime T: type) type {
             form.waiting_step = null;
             if (form.current != w) return true;
             const errs = try form.errors(f);
-            for (errs) |e| if (form.underStep(w, e.path) or (e.path.len == 0 and ans == .failed)) {
+            for (errs) |e| if (form.underStep(w, e.path)) {
                 form.refused |= bit(w);
-                form.focusStep(f, w, errs);
+                // Focus goes to the field only if it's where the Next
+                // left it: never pulled from where the person went.
+                const now = if (f.input) |in| in.focused else Id.none;
+                if (now == form.waiting_focus) form.focusStep(f, w, errs);
                 return true;
             };
+            form.nav_serial = f.serial; // one move a frame: a Next later in it does nothing
             form.advance(w);
             return true;
         }
@@ -1057,6 +1063,7 @@ pub fn Form(comptime T: type) type {
             };
             if (waiting) {
                 form.waiting_step = k;
+                form.waiting_focus = if (f.input) |in| in.focused else Id.none;
                 return false;
             }
             form.advance(k);
@@ -1287,8 +1294,10 @@ pub fn Form(comptime T: type) type {
             for (form.rules) |r| if (std.mem.eql(u8, r.pattern, pattern)) {
                 if (validate.check(textOf(V, value.*, &buf), r.rules)) |issue| return try messageText(f.arena, issue);
             };
-            for (form.async_rules, form.async_state, 0..) |r, st, k| if (st.result == .invalid and eqlPath(r.path, p) and form.asyncAnswered(k, form.asyncHash(k))) {
-                return try f.arena.dupe(u8, st.message[0..st.message_len]);
+            for (form.async_rules, form.async_state, 0..) |r, st, k| if (eqlPath(r.path, p) and form.asyncAnswered(k, form.asyncHash(k))) switch (st.result) {
+                .invalid => return try f.arena.dupe(u8, st.message[0..st.message_len]),
+                .failed => return r.failed_message,
+                else => {},
             };
             for (try form.checkIssues(f)) |e| if (eqlPath(e.path, p)) return e.message;
             return null;
@@ -3323,7 +3332,8 @@ test "#532: a check starts 300 ms after the last edit, frames asked meanwhile; o
     t_ui.typeText(&s.t.ui, "a");
     try s.frameAt(100);
     try testing.expect(s.f.redraw_in != null and s.f.redraw_in.? <= 300);
-    try testing.expect(s.form.pending("name"));
+    // Waiting out the delay isn't checking: no spinner while typing.
+    try testing.expect(!s.form.pending("name") and !s.form.checking());
     try s.frameAt(399);
     try testing.expectEqual(0, s.checker.calls);
     try testing.expect(s.f.redraw_in != null and s.f.redraw_in.? <= 1);
@@ -3404,7 +3414,6 @@ test "#532: an answer for a value edited since is dropped, and the edit is check
     t_ui.typeText(&s.t.ui, "m");
     try s.frameAt(310);
     try testing.expect(!try s.form.answer(&s.f, 1, .{ .invalid = "Taken." }));
-    try testing.expect(s.form.pending("name"));
     try s.frameAt(610);
     try testing.expectEqualStrings("adam", s.checker.last());
 }
@@ -3453,7 +3462,7 @@ test "#532: submit refuses while a check is pending, starting one that wasn't; t
     try testing.expectEqual(1, s.checker.calls); // the answer reused
 }
 
-test "#532: a check that can't run is a form-level error, never a pass; submit asks again; a start that fails is one too" {
+test "#532: a check that can't run is its field's error, never a pass; submit asks again; a start that fails is one too" {
     var s: AcctScene = undefined;
     try s.init();
     defer s.deinit();
@@ -3465,7 +3474,7 @@ test "#532: a check that can't run is a form-level error, never a pass; submit a
     try testing.expect(try s.form.answer(&s.f, 1, .failed));
     try s.frameAt(20);
     const errs = try s.form.errors(&s.f);
-    try testing.expect(hasError(errs, "", "Couldn't check the name. Try again.", .rule));
+    try testing.expect(hasError(errs, "name", "Couldn't check the name. Try again.", .rule));
     try testing.expect(!try s.form.valid(&s.f));
     s.submits = 1;
     try s.frameAt(30);
@@ -3479,7 +3488,7 @@ test "#532: a check that can't run is a form-level error, never a pass; submit a
     try typeIntoName(&s, "x", 50);
     t_ui.key(&s.t.ui, .tab);
     try s.frameAt(60);
-    try testing.expect(hasError(try s.form.errors(&s.f), "", "Couldn't check the name. Try again.", .rule));
+    try testing.expect(hasError(try s.form.errors(&s.f), "name", "Couldn't check the name. Try again.", .rule));
     try testing.expect(!s.form.pending("name"));
     // Out of memory starting it is passed on; the next frame tries again.
     s.checker.fail = error.OutOfMemory;
@@ -3493,6 +3502,46 @@ test "#532: a check that can't run is a form-level error, never a pass; submit a
     s.checker.fail = null;
     try s.frameAt(401);
     try testing.expectEqualStrings("gracexy", s.checker.last());
+}
+
+test "#532: a check that can't run shows at its field once left, before any Send, linked from the summary" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frameAt(0);
+    try typeIntoName(&s, "grace", 0);
+    t_ui.key(&s.t.ui, .tab);
+    try s.frameAt(10);
+    try testing.expect(try s.form.answer(&s.f, 1, .failed));
+    try s.frameAt(20);
+    try s.frameAt(21);
+    try testing.expect(findNode(&s.f, .alert, "Couldn't check the name. Try again.") != null);
+}
+
+test "#532: on a step, a check that can't start stops Next, its field focused; an answer moves one step even with a Next in the same frame" {
+    var s: WizScene = undefined;
+    try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .async_rules = &wiz_async });
+    defer s.deinit();
+    var checker: Checker = .{ .fail = error.NoIo };
+    s.form.ctx = &checker;
+    try put(&s.form, &s.form.values.email, "a@example.org");
+    try s.frame();
+    try s.nav(&.{.next});
+    try testing.expect(!s.results[0]);
+    try testing.expectEqual(0, s.form.currentStep());
+    try s.frame();
+    try testing.expect(findNode(&s.f, .alert, "Couldn't check, try again.") != null);
+    try testing.expectEqual(1, (try s.form.steps(&s.f))[0].error_count);
+    // Reachable again: the next Next asks; its answer and a second
+    // Next in one frame move one step.
+    checker.fail = null;
+    try s.nav(&.{.next});
+    try testing.expectEqual(1, checker.calls);
+    s.f = try s.t.frame(400, 400, 1);
+    try testing.expect(try s.form.answer(&s.f, 1, .ok));
+    try testing.expect(!try s.form.next(&s.f));
+    try s.f.end();
+    try testing.expectEqual(1, s.form.currentStep());
 }
 
 test "#532: reset forgets checks: nothing pending, an answer after it dropped" {
@@ -3545,6 +3594,7 @@ test "#532: a step's Next waits on its checks: busy meanwhile; ok moves on, inva
     try s.frame();
     try s.frame();
     try testing.expect(findNode(&s.f, .alert, "Already signed up.") != null);
+    try testing.expect(findNode(&s.f, .text_input, "Email").?.state.focused);
     try testing.expect(!(try s.form.steps(&s.f))[0].busy);
     // Back while a Next waits: its answer moves nothing.
     try put(&s.form, &s.form.values.email, "c@example.org");
@@ -3556,7 +3606,7 @@ test "#532: a step's Next waits on its checks: busy meanwhile; ok moves on, inva
     try testing.expectEqual(0, s.form.currentStep());
 }
 
-test "#532: a step's check that can't run says so at form level and stays; Next asks again; an edit while waiting drops the move" {
+test "#532: a step's check that can't run says so at its field and stays; Next asks again; an edit while waiting drops the move" {
     var s: WizScene = undefined;
     try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .async_rules = &wiz_async });
     defer s.deinit();
@@ -3567,7 +3617,7 @@ test "#532: a step's check that can't run says so at form level and stays; Next 
     try s.nav(&.{.next});
     try testing.expect(try s.form.answer(&s.f, 1, .failed));
     try testing.expectEqual(0, s.form.currentStep());
-    try testing.expect(hasError(try s.form.errors(&s.f), "", "Couldn't check, try again.", .rule));
+    try testing.expect(hasError(try s.form.errors(&s.f), "email", "Couldn't check, try again.", .rule));
     try s.nav(&.{.next});
     try testing.expectEqual(2, checker.calls);
     try put(&s.form, &s.form.values.email, "z@example.org"); // edited while it waits

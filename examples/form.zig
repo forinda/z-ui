@@ -248,7 +248,11 @@ pub const App = struct {
             try form.endField(f, fld);
             if (fld.pending) {
                 const in = @round(c.h / 4);
-                try w.spinner(f, .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in }, .{ .label = "Checking the username" });
+                const at: zui.DrawList.Rect = .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in };
+                try w.spinner(f, at, .{ .label = "Checking the username" });
+                // A status, so a screen reader says it as it appears
+                // (Send busy alone isn't spoken).
+                try f.describe(.{ .role = .status, .label = "Checking the username…", .bounds = at });
                 app.spinner_frames += 1;
             }
         }
@@ -500,6 +504,7 @@ test "form: Username is checked with the server once left: a taken one says so, 
     w2.advance(1000);
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expect(app.spinner_frames > 0);
+    try testing.expect(find(&ui, .status, "Checking the username…") == error.NotFound); // gone once answered
     _ = try find(&ui, .alert, "That username is taken.");
     try testing.expect(try invalid(&ui, .text_input, "Username"));
     try testing.expect(!app.form.pending("username"));
