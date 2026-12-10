@@ -383,6 +383,11 @@ const Job = struct {
 
     fn destroy(job: *Job) void {
         const gpa = job.net.gpa;
+        // zui's own (a sign-in's) carry device codes and tokens.
+        if (job.own) {
+            std.crypto.secureZero(u8, job.owned);
+            std.crypto.secureZero(u8, job.resp_body.items);
+        }
         gpa.free(job.owned);
         gpa.free(job.headers);
         job.resp_headers.deinit(gpa);

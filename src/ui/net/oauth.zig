@@ -69,20 +69,22 @@ pub fn challenge(v: []const u8) [key_len]u8 {
 
 /// Whether `url` may be an endpoint: an absolute `https` URL, or `http`
 /// to this machine (`127.0.0.1`, `[::1]`, `localhost`: a local server,
-/// tests), with a host, no fragment, no control characters or spaces,
-/// at most `Net.max_url` bytes.
+/// tests), with a host, no userinfo, no fragment, no control
+/// characters, spaces or backslashes, at most `Net.max_url` bytes.
 pub fn checkEndpoint(url: []const u8) error{InvalidUrl}!void {
     if (url.len > Net.max_url) return error.InvalidUrl;
-    for (url) |c| if (c <= ' ' or c >= 0x7f) return error.InvalidUrl;
+    // A backslash: a browser reads it as `/` in a web URL, std.Uri
+    // doesn't, so the two would see different hosts.
+    for (url) |c| if (c <= ' ' or c >= 0x7f or c == '\\') return error.InvalidUrl;
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
-    if (uri.fragment != null) return error.InvalidUrl;
+    if (uri.fragment != null or uri.user != null or uri.password != null) return error.InvalidUrl;
     const host = switch (uri.host orelse return error.InvalidUrl) {
         .raw, .percent_encoded => |h| h,
     };
     if (host.len == 0) return error.InvalidUrl;
     if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InvalidUrl;
-    for ([_][]const u8{ "127.0.0.1", "[::1]", "::1", "localhost" }) |h| if (std.ascii.eqlIgnoreCase(host, h)) return;
+    for ([_][]const u8{ "127.0.0.1", "[::1]", "localhost" }) |h| if (std.ascii.eqlIgnoreCase(host, h)) return;
     return error.InvalidUrl;
 }
 
@@ -119,8 +121,8 @@ pub fn authorizeUrl(gpa: std.mem.Allocator, endpoint: []const u8, a: Authorize) 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, endpoint);
-    var sep: u8 = if (std.mem.indexOfScalar(u8, endpoint, '?') == null) '?' else '&';
-    if (endpoint[endpoint.len - 1] == '?' or endpoint[endpoint.len - 1] == '&') sep = 0;
+    const last = endpoint[endpoint.len - 1];
+    var sep: u8 = if (std.mem.indexOfScalar(u8, endpoint, '?') == null) '?' else if (last == '?' or last == '&') 0 else '&';
     const pairs = [_]Param{
         .{ .name = "response_type", .value = "code" },
         .{ .name = "client_id", .value = a.client_id },
@@ -130,7 +132,7 @@ pub fn authorizeUrl(gpa: std.mem.Allocator, endpoint: []const u8, a: Authorize) 
         .{ .name = "code_challenge", .value = a.challenge },
         .{ .name = "code_challenge_method", .value = "S256" },
     };
-    for (pairs ++ [_]Param{}) |p| {
+    for (pairs) |p| {
         if (p.value.len == 0 and std.mem.eql(u8, p.name, "scope")) continue;
         try appendPair(gpa, &out, &sep, p);
     }
@@ -206,7 +208,7 @@ pub const Callback = struct {
     /// Reads `query` (after the `?`, before any `#`) into `buf`: pairs
     /// split on `&`, `+` as a space, `%XX` decoded. `Malformed`: past
     /// `max_query`, a bad escape, `code`, `state` or `error` twice
-    /// (RFC 6749 §3.1), one past `max_value` or with a character
+    /// (RFC 6749 §3.1), empty, past `max_value` or with a character
     /// outside RFC 6749's VSCHAR (`%x20-7E`). Other names are ignored.
     pub fn parse(query: []const u8, buf: *[max_query]u8) error{Malformed}!Callback {
         if (query.len > max_query) return error.Malformed;
@@ -228,7 +230,8 @@ pub const Callback = struct {
             if (slot.* != null) return error.Malformed;
             const raw = if (eq < pair.len) pair[eq + 1 ..] else "";
             const value = try decode(raw, buf[used..]);
-            if (value.len > max_value) return error.Malformed;
+            // RFC 6749 Appendix A: 1*VSCHAR, never empty.
+            if (value.len == 0 or value.len > max_value) return error.Malformed;
             for (value) |c| if (c < 0x20 or c > 0x7e) return error.Malformed;
             used += value.len;
             slot.* = value;
@@ -488,4 +491,48 @@ fn urlAll(gpa: std.mem.Allocator) !void {
 
 test "out of memory building a URL or a body leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, urlAll, .{});
+}
+
+test "review: endpoints with a backslash or userinfo are refused; an endpoint ending in & keeps its ?" {
+    for ([_][]const u8{ "http://evil.example\\@127.0.0.1/", "http://u@127.0.0.1@evil.example/", "https://user:pw@example.org/a", "https://example.org\\a" }) |bad| {
+        try testing.expectError(error.InvalidUrl, checkEndpoint(bad));
+    }
+    const u = try authorizeUrl(testing.allocator, "https://x.org/a&", .{ .client_id = "c", .redirect_uri = "r", .state = "s", .challenge = "h" });
+    defer testing.allocator.free(u);
+    try testing.expect(std.mem.startsWith(u8, u, "https://x.org/a&?response_type=code&"));
+}
+
+test "review: an empty code or state is malformed (RFC 6749 A.11, A.5); a query of max_query is read, one more isn't" {
+    var buf: [max_query]u8 = undefined;
+    for ([_][]const u8{ "code=&state=s", "code&state=s", "code=c&state=" }) |bad| try testing.expectError(error.Malformed, Callback.parse(bad, &buf));
+    var q: [max_query + 1]u8 = @splat('a');
+    @memcpy(q[0..5], "code=");
+    @memcpy(q[max_query - 8 ..][0..8], "&state=s");
+    try testing.expectError(error.Malformed, Callback.parse(&q, &buf)); // the code past max_value
+    try testing.expectError(error.Malformed, Callback.parse(&q, &buf));
+    @memcpy(q[0..5], "xode=");
+    _ = try Callback.parse(q[0..max_query], &buf);
+    try testing.expectError(error.Malformed, Callback.parse(&q, &buf));
+}
+
+test "review: device and token bodies, every prefix and every byte flipped, read or are refused, never a panic" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const bodies = [_][]const u8{
+        "{\"device_code\":\"3584d83530557fdd1f46af8289938c8ef79f9dc5\",\"user_code\":\"WDJB-MJHT\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":900,\"interval\":5}",
+        "{\"access_token\":\"gho_16C7e42F292c6912E7710c838347Ae178B4a\",\"token_type\":\"bearer\",\"scope\":\"repo,gist\"}",
+    };
+    for (bodies) |b| {
+        for (0..b.len) |n| {
+            _ = parseDevice(arena.allocator(), b[0..n]) catch {};
+            _ = parseToken(arena.allocator(), b[0..n]) catch {};
+        }
+        const flipped = try arena.allocator().dupe(u8, b);
+        for (0..b.len) |i| for (0..8) |bit| {
+            flipped[i] ^= @as(u8, 1) << @intCast(bit);
+            _ = parseDevice(arena.allocator(), flipped) catch {};
+            _ = parseToken(arena.allocator(), flipped) catch {};
+            flipped[i] = b[i];
+        };
+    }
 }

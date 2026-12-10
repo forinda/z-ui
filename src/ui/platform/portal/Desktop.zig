@@ -971,7 +971,8 @@ pub fn claim(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const
         // those twice. A refused batch wasn't taken; one that timed out
         // may have been (the owner slow, not gone): no answer can tell.
         const how = if (refused(e, d.conn.errorName())) "wasn't" else "may not have been";
-        for (args[taken..]) |a| log.info("{s} {s} handed to {s}'s running instance ({t})", .{ a, how, id, e });
+        // Indexes only: an argument may be a sign-in's redirect, with its code.
+        for (taken..args.len) |i| log.info("argument {d} {s} handed to {s}'s running instance ({t})", .{ i, how, id, e });
         return .handed_off;
     };
     return .handed_off;

@@ -95,6 +95,11 @@ pub const max_path = 256;
 /// The most a device endpoint's answer may be.
 const max_answer = 64 * 1024;
 const orphan_slots = 16;
+/// The most loopback connections read at once; more are closed.
+// ponytail: a local process holding `max_connections` silent ones for
+// `request_ms` each delays the browser's by that much; per-peer limits
+// (the browser is one process) if it's seen.
+const max_connections = 8;
 
 pub const Param = oauth.Param;
 
@@ -123,8 +128,9 @@ pub const Options = struct {
     /// Extra parameters (`prompt`, `login_hint`, `audience`); zui's own
     /// names are refused.
     params: []const Param = &.{},
-    /// On the frame clock; then `error.Timeout` (the device grant ends
-    /// sooner when its code expires: `error.Expired`).
+    /// On the frame clock; then `error.Timeout`. The device grant's,
+    /// once its code came, is the code's life instead (`expires_in`),
+    /// then `error.Expired`.
     timeout_ms: u32 = 300_000,
 };
 
@@ -247,6 +253,10 @@ const Job = struct {
     cut: ?Error = null,
     /// The listener's answer, written by its task before it stops.
     served: ?Error!void = null,
+    /// A connection answered as the redirect: the others are refused.
+    won: std.atomic.Value(bool) = .init(false),
+    /// Connections being read.
+    connections: std.atomic.Value(u32) = .init(0),
     // Device.
     device: ?oauth.Device = null,
     device_expires_ms: i64 = 0,
@@ -428,6 +438,7 @@ fn end(si: *SignIn, net: *Net, job: *Job, err: Error) void {
     defer si.mutex.unlock(io);
     if (job.kind == .loopback) {
         if (job.cut == null or err == error.Cancelled) job.cut = err;
+        if (job.ended and err == error.Cancelled) job.outcome = err; // answered, not taken
         job.stop.set(io);
         return;
     }
@@ -466,20 +477,24 @@ fn finishWith(si: *SignIn, job: *Job, outcome: Error!void, token: ?[]u8) void {
 pub fn claim(si: *SignIn, uri: []const u8) bool {
     const base_end = std.mem.indexOfAny(u8, uri, "?#") orelse uri.len;
     const base = uri[0..base_end];
+    var ours = false;
     for (si.flows.items) |job| {
-        if (job.kind != .scheme or !sameRedirect(job.path, base)) continue;
-        if (job.ended) return true;
-        var query = if (base_end < uri.len and uri[base_end] == '?') uri[base_end + 1 ..] else "";
-        if (std.mem.indexOfScalar(u8, query, '#')) |h| query = query[0..h];
-        var buf: [oauth.max_query]u8 = undefined;
-        const cb = oauth.Callback.parse(query, &buf) catch {
-            log.info("sign-in {d}: a redirect that can't be read, dropped", .{job.id});
-            return true;
-        };
-        if (!stateIs(job, cb.state)) {
-            log.info("sign-in {d}: a redirect that isn't its answer, dropped", .{job.id});
-            return true;
-        }
+        if (job.kind == .scheme and sameRedirect(job.path, base)) ours = true;
+    }
+    if (!ours) {
+        for (si.ended_redirects) |r| if (r) |x| if (sameRedirect(x, base)) return true;
+        return false;
+    }
+    var query = if (base_end < uri.len and uri[base_end] == '?') uri[base_end + 1 ..] else "";
+    if (std.mem.indexOfScalar(u8, query, '#')) |h| query = query[0..h];
+    var buf: [oauth.max_query]u8 = undefined;
+    const cb = oauth.Callback.parse(query, &buf) catch {
+        log.info("a sign-in redirect that can't be read, dropped", .{});
+        return true;
+    };
+    // Several sign-ins may share a redirect: the one whose state it is.
+    for (si.flows.items) |job| {
+        if (job.kind != .scheme or !sameRedirect(job.path, base) or si.isEnded(job) or !stateIs(job, cb.state)) continue;
         if (cb.@"error") |e| {
             si.finishWith(job, errorOf(e), null);
         } else if (cb.code) |c| {
@@ -492,8 +507,8 @@ pub fn claim(si: *SignIn, uri: []const u8) bool {
         } else log.info("sign-in {d}: a redirect with neither a code nor an error, dropped", .{job.id});
         return true;
     }
-    for (si.ended_redirects) |r| if (r) |x| if (sameRedirect(x, base)) return true;
-    return false;
+    log.info("a sign-in redirect that isn't a pending sign-in's answer, dropped", .{});
+    return true;
 }
 
 /// Whether two scheme redirects are one: the scheme case aside, the
@@ -540,7 +555,7 @@ pub fn poll(si: *SignIn, net: *Net, now_ms: i64) error{OutOfMemory}!?i64 {
     var next: ?i64 = null;
     for (si.flows.items) |job| {
         if (si.isEnded(job)) continue;
-        if (job.kind == .device) try si.moveDevice(net, job, now_ms, tmp.allocator());
+        if (job.kind == .device) si.moveDevice(net, job, now_ms, tmp.allocator()) catch |e| si.finishWith(job, e, null);
         if (si.isEnded(job)) continue;
         if (now_ms >= job.deadline_ms) {
             const expired = job.kind == .device and job.device != null and now_ms >= job.device_expires_ms;
@@ -578,7 +593,8 @@ fn moveDevice(si: *SignIn, net: *Net, job: *Job, now_ms: i64, tmp: std.mem.Alloc
             job.interval_ms = @as(i64, d.interval) * 1000;
             job.next_poll_ms = now_ms + job.interval_ms;
             job.device_expires_ms = now_ms + @as(i64, d.expires_in) * 1000;
-            job.deadline_ms = @min(job.deadline_ms, job.device_expires_ms);
+            // From now on the code's own life, not `timeout_ms` (RFC 8628 §3.5).
+            job.deadline_ms = job.device_expires_ms;
             si.device_changed = true;
             return;
         }
@@ -588,6 +604,8 @@ fn moveDevice(si: *SignIn, net: *Net, job: *Job, now_ms: i64, tmp: std.mem.Alloc
         };
         switch (answer) {
             .token => {
+                // A token only in a 2xx (RFC 6749 §5.1); errors in any.
+                if (!r.ok()) return si.finishWith(job, error.BadResponse, null);
                 const body = try si.gpa.dupe(u8, r.body);
                 si.finishWith(job, {}, body);
             },
@@ -740,8 +758,12 @@ fn watch(job: *Job) void {
 fn serve(job: *Job) void {
     const io = job.si.io.?;
     defer job.stop.set(io);
+    // Each connection on a task of its own: one that sends nothing (a
+    // browser's preconnect, a local process) holds only itself.
+    var conns: Io.Group = .init;
+    defer conns.cancel(io);
     while (true) {
-        var stream = job.server.?.accept(io) catch |e| switch (e) {
+        const stream = job.server.?.accept(io) catch |e| switch (e) {
             error.Canceled => return,
             else => {
                 log.info("sign-in {d}: the listener failed ({t})", .{ job.id, e });
@@ -749,9 +771,26 @@ fn serve(job: *Job) void {
                 return;
             },
         };
-        defer stream.close(io);
-        if (answerRequest(job, &stream) catch return) return;
+        if (job.connections.fetchAdd(1, .acq_rel) >= max_connections) {
+            _ = job.connections.fetchSub(1, .acq_rel);
+            stream.close(io);
+            continue;
+        }
+        conns.concurrent(io, connection, .{ job, stream }) catch {
+            _ = job.connections.fetchSub(1, .acq_rel);
+            stream.close(io);
+        };
     }
+}
+
+/// One connection: its request answered; the redirect stops the
+/// listener.
+fn connection(job: *Job, stream_: Io.net.Stream) void {
+    const io = job.si.io.?;
+    var stream = stream_;
+    defer _ = job.connections.fetchSub(1, .acq_rel);
+    defer stream.close(io);
+    if (answerRequest(job, &stream) catch return) job.stop.set(io);
 }
 
 /// Reads one request and answers it; true when it was the redirect.
@@ -781,18 +820,27 @@ fn answerRequest(job: *Job, stream: *Io.net.Stream) error{Canceled}!bool {
         send(io, stream, .method);
         return false;
     }
-    const q = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
+    const target_end = std.mem.indexOfScalar(u8, target, '#') orelse target.len;
+    const q = std.mem.indexOfScalar(u8, target[0..target_end], '?') orelse target_end;
     if (!std.mem.eql(u8, target[0..q], job.path)) {
         send(io, stream, .not_found);
         return false;
     }
     var qbuf: [oauth.max_query]u8 = undefined;
-    const cb = oauth.Callback.parse(if (q < target.len) target[q + 1 ..] else "", &qbuf) catch {
+    const cb = oauth.Callback.parse(if (q < target_end) target[q + 1 .. target_end] else "", &qbuf) catch {
         send(io, stream, .bad_request);
         return false;
     };
     if (!stateIs(job, cb.state)) {
         log.info("sign-in {d}: a request that isn't its answer, refused", .{job.id});
+        send(io, stream, .bad_request);
+        return false;
+    }
+    if (cb.code == null and cb.@"error" == null) {
+        send(io, stream, .bad_request);
+        return false;
+    }
+    if (job.won.swap(true, .acq_rel)) { // another connection had it
         send(io, stream, .bad_request);
         return false;
     }
@@ -802,10 +850,7 @@ fn answerRequest(job: *Job, stream: *Io.net.Stream) error{Canceled}!bool {
         send(io, stream, if (err == error.Denied) .cancelled else .failed);
         return true;
     }
-    const c = cb.code orelse {
-        send(io, stream, .bad_request);
-        return false;
-    };
+    const c = cb.code.?;
     job.code = job.si.gpa.dupe(u8, c) catch {
         job.served = error.OutOfMemory;
         send(io, stream, .failed);
@@ -1197,4 +1242,131 @@ test "two sign-ins ending in one turn are both taken, each once" {
     try testing.expectEqual(ids[0], got[0].id);
     try testing.expectEqualStrings("1", (try got[1].result).code.code);
     try testing.expectEqual(0, (try c.si.take(c.arena.allocator())).len);
+}
+
+test "review: two scheme sign-ins on one redirect: the callback ends the one whose state it carries" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var c: Case = .init();
+    defer c.deinit();
+    const schemes: []const []const u8 = &.{"com.example.App"};
+    const opts: Options = .{ .url = "https://example.org/a", .client_id = "c", .flow = .{ .scheme = "com.example.App:/cb" } };
+    _ = try c.si.start(&c.net, schemes, opts, 0);
+    const b = try c.si.start(&c.net, schemes, opts, 0);
+    var buf: [256]u8 = undefined;
+    try testing.expect(c.si.claim(try std.fmt.bufPrint(&buf, "com.example.app:/cb?code=x&state={s}", .{queryParam(c.si.urlOf(b), "state").?})));
+    const got = try c.si.take(c.arena.allocator());
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(b, got[0].id);
+}
+
+test "review: a device sign-in lives as long as its code, not the 5 minute default" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var d: Device = .{ .c = .init(), .server = try .start(testing.io) };
+    defer d.server.stop();
+    defer d.c.deinit();
+    try d.start();
+    var head: [1024]u8 = undefined;
+    _ = try d.answer("200 OK", device_answer, &head); // expires_in 900
+    try d.settle(0);
+    for (0..70) |i| { // every 5 s up to 350 s: pending each time
+        const at: i64 = @intCast((i + 1) * 5000);
+        _ = try d.c.si.poll(&d.c.net, at);
+        try testing.expectEqual(0, d.c.si.endedCount()); // else no request comes
+        _ = try d.answer("400 Bad Request", "{\"error\":\"authorization_pending\"}", &head);
+        try d.settle(at);
+    }
+    try testing.expectEqual(0, d.c.si.endedCount());
+}
+
+test "review: the device endpoint's error, a token in a 500, a cancel while a poll is out" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    {
+        var d: Device = .{ .c = .init(), .server = try .start(testing.io) };
+        defer d.server.stop();
+        defer d.c.deinit();
+        try d.start();
+        var head: [1024]u8 = undefined;
+        _ = try d.answer("400 Bad Request", "{\"error\":\"invalid_client\"}", &head);
+        try d.settle(0);
+        try testing.expectError(error.Refused, (try d.c.si.take(d.c.arena.allocator()))[0].result);
+    }
+    {
+        var d: Device = .{ .c = .init(), .server = try .start(testing.io) };
+        defer d.server.stop();
+        defer d.c.deinit();
+        try d.start();
+        var head: [1024]u8 = undefined;
+        _ = try d.answer("200 OK", device_answer, &head);
+        try d.settle(0);
+        _ = try d.c.si.poll(&d.c.net, 5000);
+        _ = try d.answer("500 Oops", "{\"access_token\":\"t\"}", &head);
+        try d.settle(5000);
+        try testing.expectError(error.BadResponse, (try d.c.si.take(d.c.arena.allocator()))[0].result);
+    }
+    {
+        var d: Device = .{ .c = .init(), .server = try .start(testing.io) };
+        defer d.server.stop();
+        defer d.c.deinit();
+        try d.start();
+        var head: [1024]u8 = undefined;
+        _ = try d.answer("200 OK", device_answer, &head);
+        try d.settle(0);
+        _ = try d.c.si.poll(&d.c.net, 5000); // a poll out
+        d.c.si.cancel(&d.c.net, d.id);
+        try testing.expectError(error.Cancelled, (try d.c.si.take(d.c.arena.allocator()))[0].result);
+        // Its answer is drained, never the app's.
+        for (0..5000) |_| {
+            _ = try d.c.si.poll(&d.c.net, 5001);
+            if (!d.c.net.busy() and d.c.si.orphans[0] == 0) break;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try testing.expectEqual(0, d.c.si.orphans[0]);
+        try testing.expectEqual(0, (try d.c.net.take(d.c.arena.allocator())).len);
+    }
+}
+
+test "review: loopback: an idle connection opened first doesn't hold the browser's; an empty code is refused; a cancel wins over a code not taken" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var c: Case = .init();
+    defer c.deinit();
+    c.si.request_ms = 3000; // the idle one would hold the listener that long
+    const id = try c.si.start(&c.net, &.{}, loopback_opts, 0);
+    const url = try c.arena.allocator().dupe(u8, c.si.urlOf(id));
+    const port = try portOf(url);
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    var idle = try address.connect(testing.io, .{ .mode = .stream });
+    defer idle.close(testing.io);
+    try testing.io.sleep(.fromMilliseconds(20), .awake); // accepted first
+    var req: [512]u8 = undefined;
+    var resp: [2048]u8 = undefined;
+    var q: [128]u8 = undefined;
+    const state = queryParam(url, "state").?;
+    const before = Io.Clock.awake.now(testing.io);
+    try testing.expect(std.mem.startsWith(u8, try browse(port, getRequest(&req, try std.fmt.bufPrint(&q, "/cb?state={s}&code=", .{state})), &resp), "HTTP/1.1 400 "));
+    try testing.expect(Io.Clock.awake.now(testing.io).toMilliseconds() - before.toMilliseconds() < 1000);
+    _ = try browse(port, getRequest(&req, try std.fmt.bufPrint(&q, "/cb?state={s}&code=ok#frag", .{state})), &resp);
+    for (0..5000) |_| {
+        if (c.si.endedCount() == 1) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    c.si.cancel(&c.net, id);
+    try testing.expectError(error.Cancelled, (try c.wait(1))[0].result);
+}
+
+fn takeAll(gpa: std.mem.Allocator, si: *SignIn) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try si.take(arena.allocator());
+}
+
+test "review: take out of memory takes none" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var c: Case = .init();
+    defer c.deinit();
+    const id = try c.si.start(&c.net, &.{"com.example.App"}, .{ .url = "https://example.org/a", .client_id = "c", .flow = .{ .scheme = "com.example.App:/cb" } }, 0);
+    var buf: [256]u8 = undefined;
+    try testing.expect(c.si.claim(try std.fmt.bufPrint(&buf, "com.example.app:/cb?code=x&state={s}", .{queryParam(c.si.urlOf(id), "state").?})));
+    var failing: std.testing.FailingAllocator = .init(c.arena.allocator(), .{ .fail_index = 2 });
+    try testing.expectError(error.OutOfMemory, c.si.take(failing.allocator()));
+    try testing.expectEqualStrings("x", (try (try c.si.take(c.arena.allocator()))[0].result).code.code);
 }
