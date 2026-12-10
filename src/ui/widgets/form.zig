@@ -157,6 +157,23 @@
 //! the nearest visible one, the one before on a tie. The current step is
 //! a plain index, `current`: the app keeps it between runs if it wants.
 //!
+//! **Async checks.** `Options.async_rules` holds checks that ask
+//! elsewhere (is the username taken?), one value each (`asyncRule`):
+//! the app's `Start` begins one (an `f.fetch`, say) and gives its id;
+//! `answer` brings back `.ok`, `.invalid` (the field's error, a rule's)
+//! or `.failed` (it couldn't run: `failed_message` is the field's error,
+//! never a pass; asked again by `submit` and `next`). A check starts only once the path's own rules pass and its
+//! value isn't empty, and only for an edit: when the field is left, or
+//! `check_delay_ms` after the last edit while it has focus (the frame
+//! clock; a frame is asked for then). The latest check wins: an answer
+//! for an older one, or for a value edited since, is dropped. While one
+//! is on its way (not while the delay runs), the field's `Bound.pending` says so (a spinner in its trailing
+//! room) and its control's node is busy. `submit` starts what wasn't
+//! checked (or failed) and gives false while any waits, true once all
+//! are answered ok; `next` waits on the step's checks, moving on in
+//! `answer` once they all pass (`StepProgress.busy` meanwhile), dropped
+//! by `back`, `go` or an edit. `reset` forgets them all.
+//!
 //! Spec: https://zod.dev/api#refinements (`superRefine`),
 //! https://zod.dev/error-formatting (issues and paths),
 //! https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#constraints,
@@ -172,14 +189,15 @@
 // ponytail: rules check text; a number's rules see it formatted (`{d}`).
 // Typed rules (a range on an f64 without formatting) when a form needs
 // them.
-// ponytail: a step's checks are the form's, run at once; a check that
-// asks a server on Next (a name taken, a payment made) waits for async
-// checks (E36). Until then the app asks before `next` and answers with
-// `setErrors`, which stops Next at those paths.
+// ponytail: an async rule checks one value, not every row's
+// (`"lines[].sku"`): a state per row, keyed by the row's key, when a form
+// needs it.
+// ponytail: a submit refused while a check waits isn't remembered: the
+// person presses Send again once it's answered (the button busy
+// meanwhile, `checking`). Submit on the answer if that's asked for.
 // ponytail: at most `max_steps` steps (a bit each); a list per step
 // when a form needs more.
-// ponytail: no async checks (E36),
-// no widget chosen by a value's type, no data shaped at run time
+// ponytail: no widget chosen by a value's type, no data shaped at run time
 // (zod's `safeParse(unknown)`).
 
 const std = @import("std");
@@ -195,6 +213,7 @@ const field_mod = @import("field.zig");
 const label_mod = @import("label.zig");
 const icon = @import("icon.zig");
 const common = @import("common.zig");
+const log = std.log.scoped(.core);
 
 const PathSegment = validate.PathSegment;
 const Rule = validate.Rule;
@@ -321,9 +340,20 @@ pub fn Form(comptime T: type) type {
         /// navigation a frame.
         nav_serial: u64 = 0,
         /// A step to focus the first invalid field of as its fields are
-        /// built (`endField`), armed in frame `pending_serial`.
-        pending: ?usize = null,
-        pending_serial: u64 = 0,
+        /// built (`endField`), armed in frame `focus_serial`.
+        focus_step: ?usize = null,
+        focus_serial: u64 = 0,
+        /// Async checks (`Options.async_rules`); borrowed.
+        async_rules: []const AsyncRule = &.{},
+        /// Given to each async rule's `start`: the app's.
+        ctx: ?*anyopaque = null,
+        /// Where each async rule stands, by index; owned.
+        async_state: []AsyncState = &.{},
+        /// A step whose Next waits on its async checks: moved on from
+        /// when they're all answered ok (`answer`).
+        waiting_step: ?usize = null,
+        /// What had focus when that Next began waiting.
+        waiting_focus: Id = .none,
 
         const Kept = struct { path: []const PathSegment, message: []const u8, hash: ?u64 };
         const Built = struct { arena: std.heap.ArenaAllocator, fields: std.ArrayList(BuiltField) = .empty };
@@ -349,7 +379,240 @@ pub fn Form(comptime T: type) type {
             /// The steps of a multi-step form, in order (`step`); at
             /// most `max_steps`. Borrowed. Empty: one page.
             steps: []const Step = &.{},
+            /// Checks that ask elsewhere (`asyncRule`); borrowed.
+            async_rules: []const AsyncRule = &.{},
+            /// Given to each async rule's `start`.
+            ctx: ?*anyopaque = null,
         };
+
+        /// Starts an async check of `text` (a copy is the starter's to
+        /// make: it's the form's): gives the id `answer` will name it
+        /// by, unique while it runs. An error is a check that can't run
+        /// (`AsyncRule.failed_message`); `error.OutOfMemory` is passed
+        /// on and the check tried again the next frame.
+        pub const Start = *const fn (ctx: ?*anyopaque, f: *Ui.Frame, text: []const u8) anyerror!u32;
+
+        /// A check that asks elsewhere (a server: is the name taken?)
+        /// for the value at one path (`asyncRule`).
+        pub const AsyncRule = struct {
+            pattern: []const u8,
+            path: []const PathSegment,
+            start: Start,
+            /// The field's error when the check can't run (`.failed`,
+            /// or `start` failing).
+            failed_message: []const u8,
+            /// The value's text, as rules see it.
+            text: *const fn (values: *const T, buf: *[64]u8) []const u8,
+        };
+
+        /// An async check of the value at `path` (one value, no `[]`),
+        /// started by `start` once its rules pass: on leaving the
+        /// field, `check_delay_ms` after the last edit, and on
+        /// `submit` or `next`.
+        pub fn asyncRule(comptime path: []const u8, start: Start, failed_message: []const u8) AsyncRule {
+            const segs = comptime stepsOf(T, path);
+            const V = Target(T, segs);
+            comptime leafOnly(V, path);
+            const p = comptime blk: {
+                var out: [segs.len]PathSegment = undefined;
+                for (segs, &out) |sg, *o| switch (sg) {
+                    .field => |n| o.* = .{ .field = n },
+                    .each => @compileError("zui.Form.asyncRule: one value, not every row's: " ++ path),
+                };
+                const final = out;
+                break :blk final;
+            };
+            return .{ .pattern = path, .path = &p, .start = start, .failed_message = failed_message, .text = struct {
+                fn text(values: *const T, buf: *[64]u8) []const u8 {
+                    return textOf(V, ptrAt(T, segs, @constCast(values), &.{}).*, buf);
+                }
+            }.text };
+        }
+
+        /// What an async check found (`answer`).
+        pub const AsyncAnswer = union(enum) {
+            ok,
+            /// What's wrong (copied, cut at `validate.max_message`).
+            invalid: []const u8,
+            /// It couldn't be checked (no network, a server error).
+            failed,
+        };
+
+        const AsyncState = struct {
+            /// The value's text when last looked at, hashed.
+            seen: u64 = 0,
+            /// When it last changed (`Frame.time_ms`).
+            changed_ms: i64 = 0,
+            /// An edit asked for a check (the field focused and
+            /// edited): it starts once the edit is `check_delay_ms` old.
+            armed: bool = false,
+            /// The check running and the value it's about.
+            flight: ?u32 = null,
+            flight_hash: u64 = 0,
+            /// The last answer and the value it was about.
+            result: enum { none, ok, invalid, failed } = .none,
+            result_hash: u64 = 0,
+            message: [validate.max_message]u8 = undefined,
+            message_len: usize = 0,
+        };
+
+        fn asyncHash(form: *const Self, k: usize) u64 {
+            var buf: [64]u8 = undefined;
+            return std.hash.Wyhash.hash(0, form.async_rules[k].text(&form.values, &buf));
+        }
+
+        /// Notes an edit of rule `k`'s value since last looked at: its
+        /// time, and a Next waiting on its step goes.
+        fn observe(form: *Self, k: usize, now: i64) void {
+            const st = &form.async_state[k];
+            const h = form.asyncHash(k);
+            if (h == st.seen) return;
+            st.seen = h;
+            st.changed_ms = now;
+            if (form.waiting_step) |w| if (form.underStep(w, form.async_rules[k].path)) {
+                form.waiting_step = null;
+            };
+        }
+
+        /// Whether rule `k`'s own rules (the sync ones at its path)
+        /// refuse the value: no use asking elsewhere.
+        fn asyncGated(form: *const Self, k: usize) bool {
+            const r = form.async_rules[k];
+            var buf: [64]u8 = undefined;
+            const text = r.text(&form.values, &buf);
+            // Nothing to ask about an empty value (`required` says
+            // what's missing).
+            if (std.mem.trim(u8, text, " \t\r\n").len == 0) return true;
+            for (form.rules) |pr| if (std.mem.eql(u8, pr.pattern, r.pattern)) {
+                if (validate.check(text, pr.rules) != null) return true;
+            };
+            return false;
+        }
+
+        /// Rule `k` has an answer about the value as it is.
+        fn asyncAnswered(form: *const Self, k: usize, h: u64) bool {
+            const st = form.async_state[k];
+            return st.result != .none and st.result_hash == h;
+        }
+
+        fn asyncPending(form: *const Self, k: usize) bool {
+            const st = form.async_state[k];
+            const h = form.asyncHash(k);
+            if (form.asyncAnswered(k, h) or form.asyncGated(k)) return false;
+            return st.flight != null and st.flight_hash == h;
+        }
+
+        /// Starts rule `k`'s check of the value as it is.
+        fn asyncStart(form: *Self, f: *Ui.Frame, k: usize) error{OutOfMemory}!void {
+            const st = &form.async_state[k];
+            const r = form.async_rules[k];
+            var buf: [64]u8 = undefined;
+            const h = form.asyncHash(k);
+            const id = r.start(form.ctx, f, r.text(&form.values, &buf)) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                log.info("form: the check of {s} couldn't start: {t}", .{ r.pattern, e });
+                st.* = .{ .seen = st.seen, .changed_ms = st.changed_ms, .result = .failed, .result_hash = h };
+                return;
+            };
+            st.armed = false;
+            st.flight = id;
+            st.flight_hash = h;
+            st.result = .none;
+            // A frame to show it waiting (`Bound.pending`, busy).
+            f.redraw_in = @min(f.redraw_in orelse 1, 1);
+        }
+
+        /// Starts rule `k`'s check unless it's refused by its rules,
+        /// answered (but for a failure: asked again) or running. True
+        /// while it runs.
+        fn asyncEnsure(form: *Self, f: *Ui.Frame, k: usize) error{OutOfMemory}!bool {
+            form.observe(k, f.time_ms);
+            const st = &form.async_state[k];
+            const h = st.seen;
+            if (form.asyncGated(k)) return false;
+            if (form.asyncAnswered(k, h) and st.result != .failed) return false;
+            if (st.flight != null and st.flight_hash == h) return true;
+            try form.asyncStart(f, k);
+            return st.flight != null;
+        }
+
+        /// The async rules' errors: an invalid answer at its path, one
+        /// that couldn't run at its path too.
+        fn asyncErrors(form: *Self, arena: std.mem.Allocator, out: *std.ArrayList(Error)) error{OutOfMemory}!void {
+            for (form.async_rules, form.async_state, 0..) |r, st, k| {
+                if (!form.asyncAnswered(k, form.asyncHash(k))) continue;
+                switch (st.result) {
+                    .invalid => try out.append(arena, .{ .path = try dupePath(arena, r.path), .message = try arena.dupe(u8, st.message[0..st.message_len]), .source = .rule }),
+                    .failed => try out.append(arena, .{ .path = try dupePath(arena, r.path), .message = r.failed_message, .source = .rule }),
+                    else => {},
+                }
+            }
+        }
+
+        /// Async check `id`'s answer. True when it counted: false for
+        /// an id not running, one a later check replaced, or one about
+        /// a value edited since (which is then checked in turn). A
+        /// step's Next waiting on it moves on once all its checks are
+        /// answered ok, or stays with the errors shown and the first
+        /// focused.
+        pub fn answer(form: *Self, f: *Ui.Frame, id: u32, ans: AsyncAnswer) error{OutOfMemory}!bool {
+            form.sync(f);
+            const k = for (form.async_state, 0..) |st, k| {
+                if (st.flight == id) break k;
+            } else return false;
+            const st = &form.async_state[k];
+            form.observe(k, f.time_ms);
+            st.flight = null;
+            if (st.flight_hash != st.seen) {
+                st.armed = true;
+                return false;
+            }
+            st.result_hash = st.seen;
+            switch (ans) {
+                .ok => st.result = .ok,
+                .failed => st.result = .failed,
+                .invalid => |m| {
+                    st.result = .invalid;
+                    var n = @min(m.len, st.message.len);
+                    while (n < m.len and n > 0 and m[n] & 0xC0 == 0x80) n -= 1;
+                    @memcpy(st.message[0..n], m[0..n]);
+                    st.message_len = n;
+                },
+            }
+            const w = form.waiting_step orelse return true;
+            if (!form.underStep(w, form.async_rules[k].path)) return true;
+            if (ans == .ok) for (form.async_rules, 0..) |r, j| {
+                if (form.underStep(w, r.path) and form.asyncPending(j)) return true;
+            };
+            form.waiting_step = null;
+            if (form.current != w) return true;
+            const errs = try form.errors(f);
+            for (errs) |e| if (form.underStep(w, e.path)) {
+                form.refused |= bit(w);
+                // Focus goes to the field only if it's where the Next
+                // left it: never pulled from where the person went.
+                const now = if (f.input) |in| in.focused else Id.none;
+                if (now == form.waiting_focus) form.focusStep(f, w, errs);
+                return true;
+            };
+            form.nav_serial = f.serial; // one move a frame: a Next later in it does nothing
+            form.advance(w);
+            return true;
+        }
+
+        /// Whether the async check of `path` is waiting: to start (an
+        /// edit's delay) or for its answer.
+        pub fn pending(form: *const Self, comptime path: []const u8) bool {
+            _ = comptime stepsOf(T, path);
+            for (form.async_rules, 0..) |r, k| if (std.mem.eql(u8, r.pattern, path) and form.asyncPending(k)) return true;
+            return false;
+        }
+
+        /// Whether any async check is waiting.
+        pub fn checking(form: *const Self) bool {
+            for (0..form.async_rules.len) |k| if (form.asyncPending(k)) return true;
+            return false;
+        }
 
         /// Whether a step shows for these values (a billing step only
         /// for a paid plan).
@@ -434,6 +697,9 @@ pub fn Form(comptime T: type) type {
                 path: []const PathSegment,
                 /// `FieldOptions.key`: the row it is in.
                 key: ?u64 = null,
+                /// An async check of its value is waiting: show it
+                /// (a spinner in the control's trailing room).
+                pending: bool = false,
             };
         }
 
@@ -455,8 +721,12 @@ pub fn Form(comptime T: type) type {
         /// own). Free with `deinit`.
         pub fn init(gpa: std.mem.Allocator, values: T, opts: Options) error{OutOfMemory}!Self {
             std.debug.assert(opts.steps.len <= max_steps);
+            const state = try gpa.alloc(AsyncState, opts.async_rules.len);
+            errdefer gpa.free(state);
             var mine = try dupeValue(gpa, T, values);
             errdefer freeValue(gpa, T, &mine);
+            var buf: [64]u8 = undefined;
+            for (state, opts.async_rules) |*st, r| st.* = .{ .seen = std.hash.Wyhash.hash(0, r.text(&mine, &buf)) };
             return .{
                 .gpa = gpa,
                 .values = mine,
@@ -465,6 +735,9 @@ pub fn Form(comptime T: type) type {
                 .checks = opts.checks,
                 .show = opts.show,
                 .step_list = opts.steps,
+                .async_rules = opts.async_rules,
+                .ctx = opts.ctx,
+                .async_state = state,
                 .external_arena = .init(gpa),
                 .frames = .{ .{ .arena = .init(gpa) }, .{ .arena = .init(gpa) } },
             };
@@ -476,6 +749,7 @@ pub fn Form(comptime T: type) type {
             form.dropSent();
             form.external_arena.deinit();
             for (&form.frames) |*fr| fr.arena.deinit();
+            form.gpa.free(form.async_state);
         }
 
         fn dropSent(form: *Self) void {
@@ -510,7 +784,9 @@ pub fn Form(comptime T: type) type {
             form.current = 0;
             form.left = 0;
             form.refused = 0;
-            form.pending = null;
+            form.focus_step = null;
+            form.waiting_step = null;
+            for (form.async_state, 0..) |*st, k| st.* = .{ .seen = form.asyncHash(k) };
         }
 
         /// Replaces the external errors with copies of `list` (paths
@@ -557,6 +833,7 @@ pub fn Form(comptime T: type) type {
             var out: std.ArrayList(Error) = .empty;
             for (form.external.items) |e| try out.append(arena, .{ .path = try dupePath(arena, e.path), .message = try arena.dupe(u8, e.message), .source = .external });
             for (form.rules) |r| try r.visit(&form.values, arena, r.rules, &out);
+            try form.asyncErrors(arena, &out);
             form.check_cache = null;
             try out.appendSlice(arena, try form.checkIssues(f));
             // A field whose value changed or went since it was built, or
@@ -631,7 +908,11 @@ pub fn Form(comptime T: type) type {
             // The control's id under the field's, which `reset` makes
             // new: its own state (a number field's text) goes too.
             try f.pushId(fld.id);
-            return .{ .field = fld, .control = fld.control, .value = value, .path = p, .key = opts.key };
+            var waiting = false;
+            for (form.async_rules, 0..) |r, k| if (eqlPath(r.path, p) and form.asyncPending(k)) {
+                waiting = true;
+            };
+            return .{ .field = fld, .control = fld.control, .value = value, .path = p, .key = opts.key, .pending = waiting };
         }
 
         /// Ends what `field` started (`fld` is its `Bound`).
@@ -652,6 +933,7 @@ pub fn Form(comptime T: type) type {
                 break;
             };
             try field_mod.endField(f, fld.field);
+            try form.asyncField(f, fld.path, control, fld.field.state);
             // Nothing built: no field (its path still counts).
             const invalid = own_invalid orelse return;
             const fr = &form.frames[form.cur];
@@ -668,10 +950,36 @@ pub fn Form(comptime T: type) type {
             try fr.fields.append(a, .{ .path = try dupePath(a, fld.path), .control = control, .label = try a.dupe(u8, fld.field.label), .own_invalid = invalid, .value = hashAt(T, &form.values, fld.path), .key = fld.key, .row = row, .rows = rows });
             // The first invalid field of the step a Next or submit went
             // to, now built.
-            if (form.pending) |k| if (control != .none and form.underStep(k, fld.path) and (fld.field.shown_error != null or invalid)) {
+            if (form.focus_step) |k| if (control != .none and form.underStep(k, fld.path) and (fld.field.shown_error != null or invalid)) {
                 f.focus(control);
-                form.pending = null;
+                form.focus_step = null;
             };
+        }
+
+        /// A field at `path` was built with `control` in `state`: its
+        /// async checks start once it's left after an edit, or
+        /// `check_delay_ms` after the last edit while it's focused (a
+        /// frame asked for then); the control is busy while one waits.
+        fn asyncField(form: *Self, f: *Ui.Frame, path: []const PathSegment, control: Id, state: FieldState) error{OutOfMemory}!void {
+            for (form.async_rules, form.async_state, 0..) |r, *st, k| {
+                if (!eqlPath(r.path, path)) continue;
+                form.observe(k, f.time_ms);
+                const h = st.seen;
+                if (form.asyncGated(k) or form.asyncAnswered(k, h)) {
+                    st.armed = false;
+                } else if (!(st.flight != null and st.flight_hash == h) and state.dirty) {
+                    const focused = control != .none and if (f.input) |in| in.focused == control else false;
+                    const due = st.changed_ms +| check_delay_ms;
+                    if (!focused or f.time_ms >= due) {
+                        try form.asyncStart(f, k);
+                    } else {
+                        st.armed = true;
+                        const left: u32 = @intCast(@min(due - f.time_ms, check_delay_ms));
+                        f.redraw_in = @min(f.redraw_in orelse left, left);
+                    }
+                }
+                if (form.asyncPending(k)) f.setBusy(control);
+            }
         }
 
         /// Checks everything and shows every error. True when the values
@@ -684,7 +992,13 @@ pub fn Form(comptime T: type) type {
         pub fn submit(form: *Self, f: *Ui.Frame) error{OutOfMemory}!bool {
             if (form.submitting) return false;
             form.submitted = true;
+            form.sync(f);
+            var waiting = false;
+            for (form.async_rules, 0..) |r, k| if (!form.hiddenOnly(r.path) and try form.asyncEnsure(f, k)) {
+                waiting = true;
+            };
             const errs = try form.errors(f);
+            if (errs.len == 0 and waiting) return false;
             if (errs.len == 0) {
                 const sent = try dupeValue(form.gpa, T, form.values);
                 form.dropSent();
@@ -735,25 +1049,41 @@ pub fn Form(comptime T: type) type {
             form.sync(f);
             if (form.step_list.len == 0 or form.nav_serial == f.serial) return false;
             const k = form.currentStep();
+            var waiting = false;
+            for (form.async_rules, 0..) |r, j| if (form.underStep(k, r.path) and try form.asyncEnsure(f, j)) {
+                waiting = true;
+            };
             const errs = try form.errors(f);
             form.nav_serial = f.serial;
             for (errs) |e| if (form.underStep(k, e.path)) {
                 form.refused |= bit(k);
+                form.waiting_step = null;
                 form.focusStep(f, k, errs);
                 return false;
             };
+            if (waiting) {
+                form.waiting_step = k;
+                form.waiting_focus = if (f.input) |in| in.focused else Id.none;
+                return false;
+            }
+            form.advance(k);
+            return true;
+        }
+
+        /// Step `k` is left: done, the next visible one current.
+        fn advance(form: *Self, k: usize) void {
             form.left |= bit(k);
             for (k + 1..form.step_list.len) |n| if (form.stepShown(n)) {
                 form.current = n;
                 break;
             };
-            return true;
         }
 
         /// The visible step before the current one, unchecked; false on
         /// the first, or after another navigation this frame.
         pub fn back(form: *Self, f: *Ui.Frame) bool {
             form.sync(f);
+            form.waiting_step = null;
             if (form.step_list.len == 0 or form.nav_serial == f.serial) return false;
             var n = form.currentStep();
             while (n > 0) {
@@ -770,6 +1100,7 @@ pub fn Form(comptime T: type) type {
         /// is none, it's hidden, or after another navigation this frame.
         pub fn go(form: *Self, f: *Ui.Frame, id: []const u8) bool {
             form.sync(f);
+            form.waiting_step = null;
             if (form.nav_serial == f.serial) return false;
             for (form.step_list, 0..) |st, n| if (std.mem.eql(u8, st.id, id)) {
                 if (!form.stepShown(n)) return false;
@@ -827,6 +1158,9 @@ pub fn Form(comptime T: type) type {
                     .current = k == cur,
                     .done = form.left & bit(k) != 0 and count == 0,
                     .error_count = count,
+                    .busy = form.waiting_step == k or for (form.async_rules, 0..) |r, j| {
+                        if (form.underStep(k, r.path) and form.asyncPending(j)) break true;
+                    } else false,
                 });
             }
             return out.items;
@@ -857,7 +1191,8 @@ pub fn Form(comptime T: type) type {
             fr.fields = .empty;
             form.check_cache = null;
             // A focus waits for the frame after the one that asked.
-            if (form.pending != null and f.serial > form.pending_serial +| 1) form.pending = null;
+            if (form.focus_step != null and f.serial > form.focus_serial +| 1) form.focus_step = null;
+            for (0..form.async_rules.len) |k| form.observe(k, f.time_ms);
             form.settle();
         }
 
@@ -920,12 +1255,12 @@ pub fn Form(comptime T: type) type {
                 if (b.control == .none or !form.underStep(k, b.path)) continue;
                 for (errs) |e| if (eqlPath(e.path, b.path)) {
                     f.focus(b.control);
-                    form.pending = null;
+                    form.focus_step = null;
                     return;
                 };
             }
-            form.pending = k;
-            form.pending_serial = f.serial;
+            form.focus_step = k;
+            form.focus_serial = f.serial;
         }
 
         /// Drops external errors whose path's value changed.
@@ -959,6 +1294,11 @@ pub fn Form(comptime T: type) type {
             for (form.rules) |r| if (std.mem.eql(u8, r.pattern, pattern)) {
                 if (validate.check(textOf(V, value.*, &buf), r.rules)) |issue| return try messageText(f.arena, issue);
             };
+            for (form.async_rules, form.async_state, 0..) |r, st, k| if (eqlPath(r.path, p) and form.asyncAnswered(k, form.asyncHash(k))) switch (st.result) {
+                .invalid => return try f.arena.dupe(u8, st.message[0..st.message_len]),
+                .failed => return r.failed_message,
+                else => {},
+            };
             for (try form.checkIssues(f)) |e| if (eqlPath(e.path, p)) return e.message;
             return null;
         }
@@ -975,6 +1315,10 @@ pub fn Form(comptime T: type) type {
 /// Most steps a form takes.
 pub const max_steps = 64;
 
+/// How long after the last edit an async check starts while its field
+/// has focus (the frame clock's ms); leaving the field starts it at once.
+pub const check_delay_ms = 300;
+
 /// Where a visible step stands (`Form.steps`).
 pub const StepProgress = struct {
     /// Its index in the form's steps (`Options.steps`), hidden ones
@@ -986,6 +1330,8 @@ pub const StepProgress = struct {
     current: bool,
     /// Left with Next and free of errors now.
     done: bool,
+    /// Its Next waits on async checks, or one of its checks is.
+    busy: bool = false,
     /// The paths under it with an error that shows: once it was left or
     /// a Next refused on it, after a submit, and a server's always.
     error_count: usize,
@@ -2894,4 +3240,411 @@ test "#427: a combobox's text and a multi-select's list of texts are fields; rul
         try f.end();
     }
     try testing.expect(form.changed());
+}
+
+// #532: async checks.
+
+const Acct = struct { name: Text = .empty, email: Text = .empty };
+const A = Form(Acct);
+
+/// The app's side of an async check: counts starts, keeps the last
+/// text, gives ids 1, 2, 3...
+const Checker = struct {
+    calls: usize = 0,
+    buf: [64]u8 = undefined,
+    len: usize = 0,
+    fail: ?anyerror = null,
+
+    fn start(ctx: ?*anyopaque, _: *Ui.Frame, text: []const u8) anyerror!u32 {
+        const c: *Checker = @ptrCast(@alignCast(ctx.?));
+        if (c.fail) |e| return e;
+        c.calls += 1;
+        @memcpy(c.buf[0..text.len], text);
+        c.len = text.len;
+        return @intCast(c.calls);
+    }
+
+    fn last(c: *const Checker) []const u8 {
+        return c.buf[0..c.len];
+    }
+};
+
+const acct_rules = [_]A.PathRules{
+    A.rule("name", &.{ .required, .minLen(3) }),
+    A.rule("email", &.{.required}),
+};
+const acct_async = [_]A.AsyncRule{A.asyncRule("name", Checker.start, "Couldn't check the name. Try again.")};
+
+const AcctScene = struct {
+    t: t_ui.TestUi = undefined,
+    f: Ui.Frame = undefined,
+    form: A = undefined,
+    checker: Checker = .{},
+    submits: usize = 0,
+    submitted: bool = false,
+    name_pending: bool = false,
+
+    fn init(s: *AcctScene) !void {
+        s.* = .{};
+        try s.t.init();
+        s.form = try A.init(testing.allocator, .{}, .{ .rules = &acct_rules, .async_rules = &acct_async });
+        s.form.ctx = &s.checker;
+    }
+
+    fn deinit(s: *AcctScene) void {
+        s.form.deinit();
+        s.t.deinit();
+    }
+
+    /// A frame at `ms` on the clock.
+    fn frameAt(s: *AcctScene, ms: i64) !void {
+        s.t.ui.clock_ms = ms;
+        s.f = try s.t.frame(400, 300, 1);
+        const f = &s.f;
+        const form = &s.form;
+        const a = try form.field(f, "name", .{}, .{ .x = 10, .y = 10, .w = 300, .h = 70 }, "Name", .{});
+        s.name_pending = a.pending;
+        _ = try text_input.textInput(f, @src(), a.control, form.gpa, a.value, .{});
+        try form.endField(f, a);
+        const b = try form.field(f, "email", .{}, .{ .x = 10, .y = 90, .w = 300, .h = 70 }, "Email", .{});
+        _ = try text_input.textInput(f, @src(), b.control, form.gpa, b.value, .{});
+        try form.endField(f, b);
+        for (0..s.submits) |_| s.submitted = try form.submit(f);
+        s.submits = 0;
+        try f.end();
+    }
+};
+
+/// Clicks the Name field and types `text` in it, at `ms`.
+fn typeIntoName(s: *AcctScene, text: []const u8, ms: i64) !void {
+    const n = findNode(&s.f, .text_input, "Name").?.bounds;
+    t_ui.click(&s.t.ui, n.x + n.w / 2, n.y + n.h / 2);
+    t_ui.typeText(&s.t.ui, text);
+    try s.frameAt(ms);
+}
+
+test "#532: a check starts 300 ms after the last edit, frames asked meanwhile; one start, with the latest text; pending and busy until answered" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frameAt(0);
+    try typeIntoName(&s, "ad", 0);
+    t_ui.typeText(&s.t.ui, "a");
+    try s.frameAt(100);
+    try testing.expect(s.f.redraw_in != null and s.f.redraw_in.? <= 300);
+    // Waiting out the delay isn't checking: no spinner while typing.
+    try testing.expect(!s.form.pending("name") and !s.form.checking());
+    try s.frameAt(399);
+    try testing.expectEqual(0, s.checker.calls);
+    try testing.expect(s.f.redraw_in != null and s.f.redraw_in.? <= 1);
+    try s.frameAt(400);
+    try testing.expectEqual(1, s.checker.calls);
+    try testing.expectEqualStrings("ada", s.checker.last());
+    try s.frameAt(401);
+    try testing.expect(s.form.pending("name") and s.form.checking() and s.name_pending);
+    try testing.expect(findNode(&s.f, .text_input, "Name").?.state.busy);
+    try testing.expect(try s.form.answer(&s.f, 1, .ok));
+    try s.frameAt(402);
+    try testing.expect(!s.form.pending("name") and !s.form.checking());
+    try testing.expect(!findNode(&s.f, .text_input, "Name").?.state.busy);
+    try s.frameAt(2000);
+    try testing.expectEqual(1, s.checker.calls); // answered: not asked again
+}
+
+test "#532: leaving the field starts the check at once; two events in a frame, one start with the final text" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frameAt(0);
+    const n = findNode(&s.f, .text_input, "Name").?.bounds;
+    t_ui.click(&s.t.ui, n.x + n.w / 2, n.y + n.h / 2);
+    t_ui.typeText(&s.t.ui, "grace");
+    t_ui.key(&s.t.ui, .tab);
+    try s.frameAt(50);
+    try s.frameAt(51);
+    try testing.expectEqual(1, s.checker.calls);
+    try testing.expectEqualStrings("grace", s.checker.last());
+    try s.frameAt(400);
+    try testing.expectEqual(1, s.checker.calls);
+}
+
+test "#532: the sync rules gate the async one: empty or too short never asks" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frameAt(0);
+    try typeIntoName(&s, "ab", 0);
+    t_ui.key(&s.t.ui, .tab);
+    try s.frameAt(10);
+    try s.frameAt(1000);
+    try s.frameAt(1001);
+    try testing.expectEqual(0, s.checker.calls);
+    try testing.expect(!s.form.pending("name"));
+    try testing.expect(findNode(&s.f, .alert, "At least 3 characters.") != null);
+}
+
+test "#532: latest wins: an older answer is dropped, in either order; an unknown id too" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frameAt(0);
+    try typeIntoName(&s, "ada", 0);
+    try s.frameAt(300); // id 1: "ada"
+    t_ui.typeText(&s.t.ui, "m");
+    try s.frameAt(310);
+    try s.frameAt(610); // id 2: "adam"
+    try testing.expectEqual(2, s.checker.calls);
+    try testing.expect(!try s.form.answer(&s.f, 1, .{ .invalid = "Taken." })); // older: dropped
+    try testing.expect(s.form.pending("name"));
+    try testing.expect(try s.form.answer(&s.f, 2, .ok));
+    try testing.expect(!try s.form.answer(&s.f, 2, .{ .invalid = "Again." }));
+    try testing.expect(!try s.form.answer(&s.f, 99, .ok));
+    try s.frameAt(611);
+    try testing.expect(!s.form.pending("name"));
+    for (try s.form.errors(&s.f)) |e| try testing.expect(!std.mem.eql(u8, e.message, "Taken."));
+}
+
+test "#532: an answer for a value edited since is dropped, and the edit is checked in turn" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frameAt(0);
+    try typeIntoName(&s, "ada", 0);
+    try s.frameAt(300); // id 1
+    t_ui.typeText(&s.t.ui, "m");
+    try s.frameAt(310);
+    try testing.expect(!try s.form.answer(&s.f, 1, .{ .invalid = "Taken." }));
+    try s.frameAt(610);
+    try testing.expectEqualStrings("adam", s.checker.last());
+}
+
+test "#532: an invalid answer shows as the field's error (once left), the control invalid; an edit clears it" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frameAt(0);
+    try typeIntoName(&s, "ada", 0);
+    t_ui.key(&s.t.ui, .tab);
+    try s.frameAt(10);
+    try testing.expectEqual(1, s.checker.calls);
+    try testing.expect(try s.form.answer(&s.f, 1, .{ .invalid = "That name is taken." }));
+    try s.frameAt(20);
+    try s.frameAt(21);
+    try testing.expect(findNode(&s.f, .alert, "That name is taken.") != null);
+    try testing.expect(findNode(&s.f, .text_input, "Name").?.state.invalid);
+    try testing.expect(!try s.form.valid(&s.f));
+    try typeIntoName(&s, "x", 30);
+    try s.frameAt(31);
+    try testing.expect(findNode(&s.f, .alert, "That name is taken.") == null);
+}
+
+test "#532: submit refuses while a check is pending, starting one that wasn't; true once answered" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try put(&s.form, &s.form.values.name, "grace"); // set by code, never typed
+    try put(&s.form, &s.form.values.email, "g@example.org");
+    try s.frameAt(0);
+    try testing.expectEqual(0, s.checker.calls);
+    s.submits = 1;
+    try s.frameAt(10);
+    try testing.expect(!s.submitted);
+    try testing.expect(!s.form.submitting);
+    try testing.expectEqual(1, s.checker.calls);
+    s.submits = 1;
+    try s.frameAt(20);
+    try testing.expect(!s.submitted);
+    try testing.expectEqual(1, s.checker.calls); // still on its way: not asked twice
+    try testing.expect(try s.form.answer(&s.f, 1, .ok));
+    s.submits = 1;
+    try s.frameAt(30);
+    try testing.expect(s.submitted);
+    try testing.expectEqual(1, s.checker.calls); // the answer reused
+}
+
+test "#532: a check that can't run is its field's error, never a pass; submit asks again; a start that fails is one too" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try put(&s.form, &s.form.values.email, "g@example.org");
+    try s.frameAt(0);
+    try typeIntoName(&s, "grace", 0);
+    t_ui.key(&s.t.ui, .tab);
+    try s.frameAt(10);
+    try testing.expect(try s.form.answer(&s.f, 1, .failed));
+    try s.frameAt(20);
+    const errs = try s.form.errors(&s.f);
+    try testing.expect(hasError(errs, "name", "Couldn't check the name. Try again.", .rule));
+    try testing.expect(!try s.form.valid(&s.f));
+    s.submits = 1;
+    try s.frameAt(30);
+    try testing.expect(!s.submitted);
+    try testing.expectEqual(2, s.checker.calls); // asked again
+    try testing.expect(try s.form.answer(&s.f, 2, .ok));
+    try s.frameAt(40);
+    try testing.expect(try s.form.valid(&s.f));
+    // A start that fails at once (no network: NoIo).
+    s.checker.fail = error.NoIo;
+    try typeIntoName(&s, "x", 50);
+    t_ui.key(&s.t.ui, .tab);
+    try s.frameAt(60);
+    try testing.expect(hasError(try s.form.errors(&s.f), "name", "Couldn't check the name. Try again.", .rule));
+    try testing.expect(!s.form.pending("name"));
+    // Out of memory starting it is passed on; the next frame tries again.
+    s.checker.fail = error.OutOfMemory;
+    try typeIntoName(&s, "y", 70);
+    s.t.ui.clock_ms = 400;
+    s.f = try s.t.frame(400, 300, 1);
+    const a = try s.form.field(&s.f, "name", .{}, .{ .x = 10, .y = 10, .w = 300, .h = 70 }, "Name", .{});
+    _ = try text_input.textInput(&s.f, @src(), a.control, s.form.gpa, a.value, .{});
+    try testing.expectError(error.OutOfMemory, s.form.endField(&s.f, a));
+    try s.f.end();
+    s.checker.fail = null;
+    try s.frameAt(401);
+    try testing.expectEqualStrings("gracexy", s.checker.last());
+}
+
+test "#532: a check that can't run shows at its field once left, before any Send, linked from the summary" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frameAt(0);
+    try typeIntoName(&s, "grace", 0);
+    t_ui.key(&s.t.ui, .tab);
+    try s.frameAt(10);
+    try testing.expect(try s.form.answer(&s.f, 1, .failed));
+    try s.frameAt(20);
+    try s.frameAt(21);
+    try testing.expect(findNode(&s.f, .alert, "Couldn't check the name. Try again.") != null);
+}
+
+test "#532: on a step, a check that can't start stops Next, its field focused; an answer moves one step even with a Next in the same frame" {
+    var s: WizScene = undefined;
+    try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .async_rules = &wiz_async });
+    defer s.deinit();
+    var checker: Checker = .{ .fail = error.NoIo };
+    s.form.ctx = &checker;
+    try put(&s.form, &s.form.values.email, "a@example.org");
+    try s.frame();
+    try s.nav(&.{.next});
+    try testing.expect(!s.results[0]);
+    try testing.expectEqual(0, s.form.currentStep());
+    try s.frame();
+    try testing.expect(findNode(&s.f, .alert, "Couldn't check, try again.") != null);
+    try testing.expectEqual(1, (try s.form.steps(&s.f))[0].error_count);
+    // Reachable again: the next Next asks; its answer and a second
+    // Next in one frame move one step.
+    checker.fail = null;
+    try s.nav(&.{.next});
+    try testing.expectEqual(1, checker.calls);
+    s.f = try s.t.frame(400, 400, 1);
+    try testing.expect(try s.form.answer(&s.f, 1, .ok));
+    try testing.expect(!try s.form.next(&s.f));
+    try s.f.end();
+    try testing.expectEqual(1, s.form.currentStep());
+}
+
+test "#532: reset forgets checks: nothing pending, an answer after it dropped" {
+    var s: AcctScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frameAt(0);
+    try typeIntoName(&s, "ada", 0);
+    try s.frameAt(300);
+    try testing.expect(s.form.pending("name"));
+    try s.form.reset(null);
+    try testing.expect(!s.form.pending("name") and !s.form.checking());
+    try testing.expect(!try s.form.answer(&s.f, 1, .ok));
+}
+
+const wiz_async = [_]W.AsyncRule{W.asyncRule("email", Checker.start, "Couldn't check, try again.")};
+
+test "#532: a step's Next waits on its checks: busy meanwhile; ok moves on, invalid stays and shows; back drops the move" {
+    var s: WizScene = undefined;
+    try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .async_rules = &wiz_async });
+    defer s.deinit();
+    var checker: Checker = .{};
+    s.form.ctx = &checker;
+    try put(&s.form, &s.form.values.email, "a@example.org");
+    try s.frame();
+    try s.nav(&.{.next});
+    try testing.expect(!s.results[0]);
+    try testing.expectEqual(1, checker.calls);
+    try testing.expectEqual(0, s.form.currentStep());
+    try testing.expect(s.form.checking());
+    try testing.expect((try s.form.steps(&s.f))[0].busy);
+    try s.nav(&.{.next}); // a second Next: nothing new asked
+    try testing.expectEqual(1, checker.calls);
+    try testing.expect(try s.form.answer(&s.f, 1, .ok));
+    try testing.expectEqual(1, s.form.currentStep());
+    try testing.expect(!s.form.checking());
+    // Back to the first step: done, Next reuses the answer.
+    try s.nav(&.{.back});
+    try s.nav(&.{.next});
+    try testing.expect(s.results[0]);
+    try testing.expectEqual(1, checker.calls);
+    // An invalid answer: stays, shows, focuses the field.
+    try s.nav(&.{.back});
+    try put(&s.form, &s.form.values.email, "b@example.org");
+    try s.frame();
+    try s.nav(&.{.next});
+    try testing.expectEqual(2, checker.calls);
+    try testing.expect(try s.form.answer(&s.f, 2, .{ .invalid = "Already signed up." }));
+    try testing.expectEqual(0, s.form.currentStep());
+    try s.frame();
+    try s.frame();
+    try testing.expect(findNode(&s.f, .alert, "Already signed up.") != null);
+    try testing.expect(findNode(&s.f, .text_input, "Email").?.state.focused);
+    try testing.expect(!(try s.form.steps(&s.f))[0].busy);
+    // Back while a Next waits: its answer moves nothing.
+    try put(&s.form, &s.form.values.email, "c@example.org");
+    try s.frame();
+    try s.nav(&.{.next});
+    try testing.expectEqual(3, checker.calls);
+    try s.nav(&.{.back});
+    try testing.expect(try s.form.answer(&s.f, 3, .ok));
+    try testing.expectEqual(0, s.form.currentStep());
+}
+
+test "#532: a step's check that can't run says so at its field and stays; Next asks again; an edit while waiting drops the move" {
+    var s: WizScene = undefined;
+    try s.init(.{ .rules = &wiz_rules, .steps = &wiz_steps, .async_rules = &wiz_async });
+    defer s.deinit();
+    var checker: Checker = .{};
+    s.form.ctx = &checker;
+    try put(&s.form, &s.form.values.email, "a@example.org");
+    try s.frame();
+    try s.nav(&.{.next});
+    try testing.expect(try s.form.answer(&s.f, 1, .failed));
+    try testing.expectEqual(0, s.form.currentStep());
+    try testing.expect(hasError(try s.form.errors(&s.f), "email", "Couldn't check, try again.", .rule));
+    try s.nav(&.{.next});
+    try testing.expectEqual(2, checker.calls);
+    try put(&s.form, &s.form.values.email, "z@example.org"); // edited while it waits
+    try s.frame();
+    try testing.expect(!try s.form.answer(&s.f, 2, .ok));
+    try testing.expectEqual(0, s.form.currentStep());
+}
+
+test "#532: out of memory around async checks comes back as an error, leaking nothing" {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            var checker: Checker = .{};
+            var form = try A.init(gpa, .{}, .{ .rules = &acct_rules, .async_rules = &acct_async, .ctx = &checker });
+            defer form.deinit();
+            try form.values.name.appendSlice(gpa, "grace");
+            for (0..3) |k| {
+                ui.clock_ms = @intCast(k * 400);
+                var f = try ui.begin(300, 400, 1);
+                const a = try form.field(&f, "name", .{}, .{ .x = 0, .y = 0, .w = 200, .h = 70 }, "Name", .{});
+                _ = try text_input.textInput(&f, @src(), a.control, form.gpa, a.value, .{});
+                try form.endField(&f, a);
+                if (k == 1) _ = try form.answer(&f, @intCast(checker.calls), .{ .invalid = "Taken." });
+                _ = try form.submit(&f);
+                try f.end();
+            }
+        }
+    }.run, .{});
 }

@@ -183,6 +183,8 @@ pub const Received = struct {
     pub fn deinit(r: *Received, gpa: std.mem.Allocator) void {
         for (r.fds) |fd| if (fd >= 0) closeFd(fd);
         gpa.free(r.fds);
+        // It may have carried a secret (the keyring's answer).
+        std.crypto.secureZero(u8, r.bytes);
         gpa.free(r.bytes);
         r.* = undefined;
     }
@@ -273,6 +275,8 @@ pub fn deinit(c: *Connection) void {
     for (c.pending.items) |*r| r.deinit(c.gpa);
     c.pending.deinit(c.gpa);
     c.dropBuffers();
+    std.crypto.secureZero(u8, c.in.allocatedSlice());
+    std.crypto.secureZero(u8, c.out.allocatedSlice());
     c.in.deinit(c.gpa);
     c.out.deinit(c.gpa);
     c.fds_in.deinit(c.gpa);
@@ -367,6 +371,8 @@ pub fn flush(c: *Connection) Error!void {
     defer if (!c.hung_up) {
         const rest = c.out.items[sent..];
         std.mem.copyForwards(u8, c.out.items, rest);
+        // No copy of what went (a secret) stays behind.
+        @memset(c.out.items[rest.len..], 0);
         c.out.shrinkRetainingCapacity(rest.len);
         for (c.fds_out.items) |*f| f.at -= sent;
     };
@@ -406,6 +412,7 @@ pub fn receive(c: *Connection) Error!void {
     if (c.in_start > 0) {
         const rest = c.in.items[c.in_start..];
         std.mem.copyForwards(u8, c.in.items, rest);
+        @memset(c.in.items[rest.len..], 0);
         c.in.shrinkRetainingCapacity(rest.len);
         c.in_base += c.in_start;
         c.in_start = 0;
@@ -630,7 +637,10 @@ fn nextFromStream(c: *Connection) Error!?Received {
             return c.broken("a message header we can't read, or over 32 MiB")) orelse return c.noneYet();
         if (avail.len < len) return c.noneYet();
         const bytes = try c.gpa.dupe(u8, avail[0..len]);
-        errdefer c.gpa.free(bytes);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            c.gpa.free(bytes);
+        }
         const message = wire.decode(bytes) catch return c.broken("a malformed message");
 
         // The oldest fds queued, as many as it counts, came by its end.
@@ -643,6 +653,11 @@ fn nextFromStream(c: *Connection) Error!?Received {
         const rest = c.fds_in.items[count..];
         std.mem.copyForwards(InFd, c.fds_in.items, rest);
         c.fds_in.shrinkRetainingCapacity(rest.len);
+        // Taken: no copy of it (a secret) stays in the buffer.
+        // ponytail: copies left behind when `in` or `out` grows into
+        // new memory aren't zeroed, nor are pages kept from swap
+        // (mlock); an allocator zeroing on free if that matters.
+        @memset(avail[0..len], 0);
         c.in_start += len;
 
         var r: Received = .{ .message = message, .bytes = bytes, .fds = fds };
@@ -1775,4 +1790,31 @@ test "live: the session bus answers GetId and ListNames (ZUI_DBUS_LIVE=1)" {
     }
     std.debug.print("dbus live: {d} names\n", .{count});
     try testing.expect(count > 0);
+}
+
+test "what was sent and what was taken leaves no copy in the buffers (a secret's bytes)" {
+    var sp: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp)) != .SUCCESS) return error.TestSocket;
+    var a: Connection = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') };
+    defer a.deinit();
+    var b: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer b.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.string("hunter2-hunter2");
+    _ = try a.call(.{ .path = "/s", .member = "Store" }, .{ .signature = "s", .bytes = body.items });
+    _ = try a.call(.{ .path = "/s", .member = "Store" }, .{ .signature = "s", .bytes = body.items });
+    try a.flush();
+    // (A debug build's shrink fills the tail as undefined anyway; a
+    // release build relies on `flush` zeroing it.)
+    try testing.expect(std.mem.indexOf(u8, a.out.allocatedSlice(), "hunter2") == null);
+    var m = try waitMessage(&b);
+    m.deinit(testing.allocator);
+    // The first message's bytes are gone from `in`; the second's wait.
+    try testing.expect(std.mem.indexOf(u8, b.in.items[0..b.in_start], "hunter2") == null);
+    var n = try waitMessage(&b);
+    n.deinit(testing.allocator);
+    try b.receive(); // compacts what was taken
+    try testing.expect(std.mem.indexOf(u8, b.in.allocatedSlice(), "hunter2") == null);
 }

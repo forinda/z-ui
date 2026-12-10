@@ -7,11 +7,13 @@
 //!
 //!     try zui.widgets.progress(f, rect, done / total, .{ .label = "Indexing" });
 //!     try zui.widgets.progress(f, rect, null, .{ .label = "Searching", .busy = results_id });
+//!     try zui.widgets.progress(f, rect, null, .{ .label = "Downloading", .value_text = "3.2 MB received" });
 //!     try zui.widgets.progressRing(f, rect, 0.42, .{ .label = "Upload" });
 //!     try zui.widgets.spinner(f, rect, .{ .label = "Loading" });
 //!
 //! Spec: https://www.w3.org/TR/wai-aria-1.2/#progressbar,
-//! https://www.w3.org/TR/wai-aria-1.2/#aria-busy
+//! https://www.w3.org/TR/wai-aria-1.2/#aria-busy,
+//! https://www.w3.org/TR/wai-aria-1.2/#aria-valuetext
 // ponytail: motion runs off the frame clock, not from when a spinner
 // appeared: one may come in mid-turn, and all turn together (no state
 // kept). Horizontal bars only. A start time per id when it shows.
@@ -34,18 +36,30 @@ pub const ProgressOptions = struct {
     /// described before this widget is built: an open `beginNode`
     /// holding it, or one before it. `.none` for none.
     busy: Id = .none,
+    /// The value in words, for a screen reader ("3.2 MB of 10 MB",
+    /// "3.2 MB received"): aria-valuetext, AT-SPI's value text, read in
+    /// place of the percent when the bar is read; a bar of unknown length
+    /// (null), which has no range, has it as its value. Not drawn: an
+    /// amount shown on screen is a label the app lays out beside the bar
+    /// (the same text is fine). Never put it in `label`: the label names
+    /// what is in progress, this says how far it has got. Each change
+    /// sends a value event, so round it to change rarely (Orca speaks a
+    /// moving bar's percent, and the words when the bar is read). Kept,
+    /// as `label`, until the frame ends. Empty for none.
+    value_text: []const u8 = "",
 };
 
 /// A bar filled to `fraction` (0 to 1; outside it or NaN, clamped), or,
 /// with null, indeterminate: a block going back and forth, a frame asked
 /// for every screen frame while it's on screen (`Frame.redraw`); under
 /// reduced motion, still in the middle. Indeterminate, its node has no
-/// value and `opts.busy` is marked busy.
+/// range, its value is `opts.value_text` (none by default), and
+/// `opts.busy` is marked busy.
 pub fn progress(f: *Ui.Frame, rect: Rect, fraction: ?f32, opts: ProgressOptions) error{OutOfMemory}!void {
     const c = f.theme.colors;
     const radius: DrawList.Radii = .all(@min(rect.h / 2, f.theme.radii.md * f.scale));
     const t = fraction orelse {
-        try f.describe(.{ .role = .progressbar, .label = opts.label, .bounds = rect });
+        try f.describe(.{ .role = .progressbar, .label = opts.label, .value = opts.value_text, .bounds = rect });
         const shown = common.onScreen(f, rect);
         f.setBusy(opts.busy);
         var at_t: f32 = 0.5;
@@ -90,9 +104,10 @@ pub fn progressRing(f: *Ui.Frame, rect: Rect, fraction: f32, opts: ProgressOptio
 /// frame on a 33 ms grid (`Frame.redraw_in`), about 30 a second, the
 /// same for every spinner. Under reduced motion it's a still hourglass,
 /// as GTK 4's `GtkSpinner`. Its node is a busy `progressbar` with no
-/// value, as GTK's, and `opts.busy` is marked busy too.
+/// range, as GTK's, its value `opts.value_text`, and `opts.busy` is
+/// marked busy too.
 pub fn spinner(f: *Ui.Frame, rect: Rect, opts: ProgressOptions) error{OutOfMemory}!void {
-    try f.describe(.{ .role = .progressbar, .label = opts.label, .bounds = rect, .busy = true });
+    try f.describe(.{ .role = .progressbar, .label = opts.label, .value = opts.value_text, .bounds = rect, .busy = true });
     const shown = common.onScreen(f, rect);
     f.setBusy(opts.busy);
     const r = @min(@floor(@min(rect.w, rect.h) / 2), 32 * f.scale);
@@ -176,7 +191,8 @@ const hourglass = [_]path.Segment{
 
 fn describeValue(f: *Ui.Frame, rect: Rect, v: f32, opts: ProgressOptions) error{OutOfMemory}!void {
     const percent: u8 = @intFromFloat(@round(v * 100));
-    try f.describe(.{ .role = .progressbar, .label = opts.label, .value = try std.fmt.allocPrint(f.arena, "{d}%", .{percent}), .bounds = rect, .range = .{ .min = 0, .max = 100, .value = 100 * v } });
+    const value = if (opts.value_text.len > 0) opts.value_text else try std.fmt.allocPrint(f.arena, "{d}%", .{percent});
+    try f.describe(.{ .role = .progressbar, .label = opts.label, .value = value, .bounds = rect, .range = .{ .min = 0, .max = 100, .value = 100 * v } });
 }
 
 fn center(rect: Rect) DrawList.Point {
@@ -400,6 +416,32 @@ test "a progress ring: a progressbar with its range; a track and an arc from the
         try testing.expectEqual(c[2], paths(&f));
         try testing.expect(!f.redraw and f.redraw_in == null);
     }
+}
+
+test "value text: read in place of the percent, the range kept; an indeterminate bar's or a spinner's is its value" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const ring: Rect = .{ .x = 10, .y = 10, .w = 32, .h = 32 };
+    var f = try t.frame(200, 100, 1);
+    try progress(&f, at, 0.32, .{ .label = "Downloading", .value_text = "3.2 MB of 10 MB" });
+    try progressRing(&f, ring, 0.32, .{ .label = "Upload", .value_text = "3.2 MB of 10 MB" });
+    try progress(&f, at, null, .{ .label = "Downloading", .value_text = "3.2 MB received" });
+    try spinner(&f, ring, .{ .label = "Loading", .value_text = "12 files" });
+    const n = f.semantics.nodes.items;
+    for (n[0..2]) |bar| {
+        try testing.expectEqualStrings("3.2 MB of 10 MB", bar.value);
+        try testing.expectApproxEqAbs(@as(f64, 32), bar.range.?.value, 0.001);
+    }
+    try testing.expectEqualStrings("Downloading", n[0].label);
+    try testing.expectEqualStrings("3.2 MB received", n[2].value);
+    try testing.expectEqual(null, n[2].range);
+    try testing.expectEqualStrings("Downloading", n[2].label);
+    try testing.expectEqualStrings("12 files", n[3].value);
+    try testing.expectEqual(null, n[3].range);
+    // Empty is none: the percent.
+    try progress(&f, at, 0.5, .{ .value_text = "" });
+    try testing.expectEqualStrings("50%", f.semantics.nodes.items[4].value);
 }
 
 test "out of memory building a spinner, a ring or a bar comes back as an error, leaking nothing" {
