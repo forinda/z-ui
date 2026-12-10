@@ -24,6 +24,10 @@ pub const Ui = @import("core/Ui.zig");
 /// HTTP requests from frames (`Frame.fetch`, `Frame.fetched`): `Request`,
 /// `Response`, `Error`, `Timeouts`, `Limits`.
 pub const net = @import("net/Net.zig");
+/// Secrets in the desktop's keyring (the Secret Service API): `Key`,
+/// `Answer` (`Frame.secrets`), errors and limits; `Frame.storeSecret`,
+/// `lookUpSecret` and `deleteSecret` ask.
+pub const secrets = @import("platform/portal/secrets.zig");
 /// An input or window event (pointer, key, text, resize, close, paste), in pixels.
 pub const Event = @import("platform/event.zig").Event;
 /// Mouse cursor shapes (`Frame.cursor`).
@@ -291,6 +295,8 @@ test {
     _ = @import("platform/formats.zig");
     _ = @import("core/wake.zig");
     _ = @import("net/Net.zig");
+    _ = @import("net/oauth.zig");
+    _ = @import("net/SignIn.zig");
     _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
@@ -339,6 +345,7 @@ test {
     _ = @import("platform/portal/application.zig");
     _ = @import("platform/portal/file_chooser.zig");
     _ = @import("platform/portal/tray.zig");
+    _ = @import("platform/portal/secrets.zig");
     _ = @import("core/tray.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
@@ -354,6 +361,7 @@ test {
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
         _ = @import("platform/portal/TrayItem.zig");
+        _ = @import("platform/portal/SecretService.zig");
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");

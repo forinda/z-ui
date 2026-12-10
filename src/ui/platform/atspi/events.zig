@@ -26,7 +26,10 @@
 //!   ATK bridge does (GTK 4 sends only the states; Orca takes either);
 //! - `Object:PropertyChange` `accessible-name`, `accessible-description`
 //!   or `accessible-value` with the new text (a value in a range as a
-//!   double);
+//!   double), sent when the value's text changes or, in a range, it
+//!   moves a whole percent (`valueHash`: a bar whose aria-valuetext
+//!   stays the same is still heard moving; Orca compares value and text
+//!   itself before it speaks);
 //! - a field's text (`text.isField`) changing: `Object:TextChanged`
 //!   `delete` and `insert` (detail1 where, detail2 how many characters,
 //!   the text) for what lies between the parts the old and new text share
@@ -262,6 +265,7 @@ const Entry = struct {
     states: roles.States,
     name: u64,
     description: u64,
+    /// `valueHash`.
     value: u64,
     /// Its node in the frame it came from.
     node: u32,
@@ -411,7 +415,7 @@ const Snapshot = struct {
                 .states = roles.nodeStates(n),
                 .name = std.hash.Wyhash.hash(0, n.label),
                 .description = std.hash.Wyhash.hash(0, n.description),
-                .value = std.hash.Wyhash.hash(0, n.value),
+                .value = valueHash(n),
                 .node = @intCast(i),
                 .caret = if (n.caret) |cr| cr.at else none,
                 .anchor = if (n.caret) |cr| cr.anchor else none,
@@ -453,6 +457,23 @@ fn markMoves(old: *const Snapshot, new: *Snapshot) void {
             e.moved = true;
         } else last.* = o.index;
     }
+}
+
+/// What a node's value is, for telling a change: its text and, for a
+/// value in a range, where it is in the range to a whole percent. A bar
+/// whose text (aria-valuetext) stays while it moves is heard moving, a
+/// percent at a time, not for every frame's sliver.
+fn valueHash(n: semantics.Node) u64 {
+    var h: std.hash.Wyhash = .init(0);
+    h.update(n.value);
+    if (n.range) |r| {
+        const span = r.max - r.min;
+        const at = if (span > 0) @round(100 * std.math.clamp((r.value - r.min) / span, 0, 1)) else 0;
+        // NaN, from infinities or a NaN value: one place, never a panic.
+        const percent: u8 = if (at >= 0 and at <= 100) @intFromFloat(at) else 0;
+        h.update(&.{percent});
+    }
+    return h.final();
 }
 
 fn bump(n: *u32) u32 {

@@ -53,8 +53,7 @@ pub const allowed_schemes = [_][]const u8{ "http", "https", "mailto", "file" };
 // ponytail: a fixed list of schemes; an app that opens its own (a
 // `myapp:` deep link it trusts) needs a way to add to it.
 pub fn check(uri: []const u8) error{UnsafeUri}!Kind {
-    for (uri) |c| if (c <= ' ' or c == 0x7f) return error.UnsafeUri;
-    if (!std.unicode.utf8ValidateSlice(uri)) return error.UnsafeUri; // an IRI may have UTF-8; nothing else
+    if (!cleanText(uri)) return error.UnsafeUri;
 
     const colon = std.mem.indexOfScalar(u8, uri, ':') orelse return error.UnsafeUri;
     if (colon + 1 == uri.len) return error.UnsafeUri; // nothing after the scheme
@@ -63,6 +62,13 @@ pub fn check(uri: []const u8) error{UnsafeUri}!Kind {
         return if (std.ascii.eqlIgnoreCase(s, "file")) .file else .uri;
     };
     return error.UnsafeUri;
+}
+
+/// Whether `uri` has no control character or space and is UTF-8: what
+/// any URI zui passes on must be (an IRI may have UTF-8; nothing else).
+pub fn cleanText(uri: []const u8) bool {
+    for (uri) |c| if (c <= ' ' or c == 0x7f) return false;
+    return std.unicode.utf8ValidateSlice(uri);
 }
 
 /// A `file:` URI's path, percent-decoded into `buf`; null if it isn't

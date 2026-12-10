@@ -39,6 +39,10 @@
 //! haven't withdrawn. One withdrawn before the server numbered it is
 //! closed when the number comes.
 //!
+//! The keyring (`storeSecret`, `lookUpSecret`, `deleteSecret`):
+//! the Secret Service API's ops, one at a time, answered in
+//! `keyring.answers` (SecretService.zig).
+//!
 //! Single instance (`claim`, application.zig): the app id asked of the
 //! bus at startup (blocking, `claim_timeout_ms`); the first instance
 //! answers `org.freedesktop.Application` at the id's path, every call
@@ -51,6 +55,7 @@
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html;
 //! https://specifications.freedesktop.org/notification-spec/latest/;
 //! https://specifications.freedesktop.org/desktop-entry-spec/latest/dbus.html;
+//! https://specifications.freedesktop.org/secret-service-spec/latest/;
 //! https://dbus.freedesktop.org/doc/dbus-specification.html (match rules).
 //!
 //! Linux only (the D-Bus client is).
@@ -66,6 +71,8 @@ const Inhibit = @import("inhibit.zig").Inhibit;
 const notification = @import("notification.zig");
 const application = @import("application.zig");
 const TrayItem = @import("TrayItem.zig");
+const SecretService = @import("SecretService.zig");
+const secrets = @import("secrets.zig");
 const tray_wire = @import("tray.zig");
 const app_id = @import("../app_id.zig");
 const System = settings.System;
@@ -139,9 +146,16 @@ activations: std.ArrayList(application.Activation) = .empty,
 /// them); 0 again when they're cleared.
 activated: usize = 0,
 activation_arena: std.heap.ArenaAllocator.State = .init,
+/// The app's URL schemes (`Ui.url_schemes`), borrowed: URIs with them
+/// are taken in `Open` as they came, and a second launch hands them on
+/// as they are (`application.isAppUri`).
+url_schemes: []const []const u8 = &.{},
 /// The tray icon (`setTray`, `Frame.tray`): its item, whether a tray
 /// shows it, what the user did with it (`tray.events`).
 tray: TrayItem,
+/// The keyring (`storeSecret`, `lookUpSecret`, `deleteSecret`): the
+/// Secret Service's ops and their answers.
+keyring: SecretService,
 
 /// What `claim` found.
 pub const Instance = application.Instance;
@@ -287,7 +301,7 @@ pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, system:
 /// `SettingChanged`, then `ReadAll`; `poll` takes their answers. Closes
 /// `conn` on failure.
 pub fn start(gpa: std.mem.Allocator, conn: Connection) Connection.Error!Desktop {
-    var d: Desktop = .{ .gpa = gpa, .conn = conn, .tray = .{ .gpa = gpa } };
+    var d: Desktop = .{ .gpa = gpa, .conn = conn, .tray = .{ .gpa = gpa }, .keyring = .{ .gpa = gpa } };
     errdefer d.deinit();
     try d.sendAddMatch(match_rule);
     var body: std.ArrayList(u8) = .empty;
@@ -298,6 +312,40 @@ pub fn start(gpa: std.mem.Allocator, conn: Connection) Connection.Error!Desktop 
     try w.endArray(names);
     d.settings_serial = try d.call(settings_iface, "ReadAll", .{ .signature = "as", .bytes = body.items });
     return d;
+}
+
+/// Stores `secret` for `key` in the keyring's default collection,
+/// replacing one there, `label` naming it in the keyring's UI
+/// (SecretService.zig). Returns the op's id at once; its answer comes
+/// later in `keyring.answers` (`Frame.secrets`).
+pub fn storeSecret(d: *Desktop, key: secrets.Key, secret: []const u8, label: []const u8) secrets.StartError!u32 {
+    return d.secretOp(.store, key, label, secret);
+}
+
+/// Looks up `key`'s secret, unlocked through the desktop's prompt when
+/// it must be; as `storeSecret`.
+pub fn lookUpSecret(d: *Desktop, key: secrets.Key) secrets.StartError!u32 {
+    return d.secretOp(.look_up, key, "", "");
+}
+
+/// Deletes every item filed under `key`; as `storeSecret`.
+pub fn deleteSecret(d: *Desktop, key: secrets.Key) secrets.StartError!u32 {
+    return d.secretOp(.delete, key, "", "");
+}
+
+fn secretOp(d: *Desktop, op: secrets.Op, key: secrets.Key, label: []const u8, secret: []const u8) secrets.StartError!u32 {
+    if (d.gone) return error.NoKeyring;
+    const id = d.next_id;
+    d.keyring.start(&d.conn, id, op, key, label, secret) catch |e| switch (e) {
+        error.OutOfMemory, error.InvalidKey, error.TooLarge, error.Busy => |se| return se,
+        else => |ce| {
+            _ = try d.lose(ce);
+            return error.NoKeyring;
+        },
+    };
+    d.next_id +%= 1;
+    if (d.next_id == 0) d.next_id = 1;
+    return id;
 }
 
 /// Hangs up and frees everything.
@@ -315,6 +363,7 @@ pub fn deinit(d: *Desktop) void {
     d.activations.deinit(d.gpa);
     d.activation_arena.promote(d.gpa).deinit();
     d.tray.deinit();
+    d.keyring.deinit();
     d.conn.deinit();
     d.* = undefined;
 }
@@ -895,6 +944,7 @@ pub fn poll(d: *Desktop, system: *System) error{OutOfMemory}!bool {
 /// One message: the settings, a change, or a call we don't serve.
 fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
     if (try d.tray.take(&d.conn, m)) return;
+    if (try d.keyring.take(&d.conn, m)) return;
     const h = m.header;
     const f = h.fields;
     switch (h.kind) {
@@ -935,7 +985,8 @@ fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
 /// the one running. Asks the bus for `id` (an app id, which is a D-Bus
 /// name) without queueing: owned, the app exports
 /// `org.freedesktop.Application` at the path made from it and is the
-/// `first`; taken, `args` (files, relative to `cwd`, or URIs) go to
+/// `first`; taken, `args` (files, relative to `cwd`, or URIs; those
+/// with one of `url_schemes` as they are) go to
 /// the owner's `Open` (`Activate` when there are none), with the
 /// launcher's activation `token`, and the result is `handed_off`. Not
 /// an app id, a bus that doesn't answer within `claim_timeout_ms`, or an
@@ -966,7 +1017,8 @@ pub fn claim(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const
         // those twice. A refused batch wasn't taken; one that timed out
         // may have been (the owner slow, not gone): no answer can tell.
         const how = if (refused(e, d.conn.errorName())) "wasn't" else "may not have been";
-        for (args[taken..]) |a| log.info("{s} {s} handed to {s}'s running instance ({t})", .{ a, how, id, e });
+        // Indexes only: an argument may be a sign-in's redirect, with its code.
+        for (taken..args.len) |i| log.info("argument {d} {s} handed to {s}'s running instance ({t})", .{ i, how, id, e });
         return .handed_off;
     };
     return .handed_off;
@@ -1033,10 +1085,18 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
         text.clearRetainingCapacity();
         while (i < args.len and n < application.max_files) : (i += 1) {
             const from = text.items.len;
-            try application.appendUri(d.gpa, &text, cwd, args[i]);
+            application.appendUriFor(d.gpa, &text, cwd, args[i], d.url_schemes) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NotAppUri => {
+                    // Not printed: a callback's URI carries codes.
+                    log.info("argument {d} isn't handed on: a URI of the app's scheme with characters a URI can't have", .{i});
+                    continue;
+                },
+            };
             const uri = text.items[from..];
             if (uri.len > application.max_uri or !wire.validString(uri)) {
-                log.info("{s} isn't handed on: not a file or a URI the app takes", .{args[i]});
+                // Not printed: it may carry a code.
+                log.info("argument {d} isn't handed on: not a file or a URI the app takes", .{i});
                 text.shrinkRetainingCapacity(from);
                 continue;
             }
@@ -1073,7 +1133,7 @@ fn serve(d: *Desktop, m: wire.Message) Connection.Error!void {
     // Read in an arena of its own: a refused call leaves nothing behind.
     var tmp: std.heap.ArenaAllocator = .init(d.gpa);
     defer tmp.deinit();
-    const a = application.read(tmp.allocator(), m) catch |e| switch (e) {
+    const a = application.readFor(tmp.allocator(), m, d.url_schemes) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownMethod => return d.conn.replyDefault(m),
         error.Invalid => {
@@ -1131,6 +1191,8 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     d.notes.clearRetainingCapacity();
     // The bus dropped the tray item's name, and the item with it.
     d.tray.lose();
+    // The keyring's ops won't hear back.
+    d.keyring.lose();
     return false;
 }
 
@@ -2054,7 +2116,7 @@ const Two = struct {
         var t: Two = .{ .first = try .init(), .second = undefined, .bus2 = undefined };
         var sp: [2]linux.fd_t = undefined;
         try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
-        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') }, .tray = .{ .gpa = testing.allocator } };
+        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') }, .tray = .{ .gpa = testing.allocator }, .keyring = .{ .gpa = testing.allocator } };
         t.bus2 = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
         return t;
     }
@@ -2069,6 +2131,62 @@ const Two = struct {
         t.bus2.deinit();
     }
 };
+
+test "a second launch hands a URI of the app's scheme to the first as it is" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var read = try t.first.takeCalls();
+    defer read.deinit(testing.allocator);
+    t.first.desktop.exportApp("org.example.App");
+    t.first.desktop.url_schemes = &.{"com.example.App"};
+    t.second.url_schemes = &.{"com.example.App"};
+    t.args = &.{ "com.example.App:/callback?state=s", "notes.txt" };
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join();
+        try answerRequestName(&t.bus2, "org.example.App", .exists);
+        var open_call = try test_bus.waitMessage(&t.bus2);
+        defer open_call.deinit(testing.allocator);
+        const f = open_call.message.header.fields;
+        var answer = try callApp(&t.first, f.path.?, f.interface.?, f.member.?, .{ .signature = f.signature, .bytes = open_call.message.body });
+        defer answer.deinit(testing.allocator);
+        try t.bus2.reply(open_call.message, .{});
+    }
+    try testing.expectEqual(.handed_off, try t.result.?);
+    const got = t.first.desktop.activations.items;
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(2, got[0].files.len);
+    try testing.expectEqualStrings("com.example.app:/callback?state=s", got[0].files[0]);
+    try testing.expectEqualStrings("/home/me/notes.txt", got[0].files[1]);
+}
+
+test "the first instance drops schemes it didn't declare and URIs that aren't clean" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.exportApp("org.example.App");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    // None declared: the app's own scheme is dropped too.
+    var r0 = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"com.example.App:/x"}, ""));
+    defer r0.deinit(testing.allocator);
+    p.desktop.url_schemes = &.{"com.example.App"};
+    var r1 = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{ "org.other.App:/x", "com.example.App:/\x01", "com.example.App:/ok" }, ""));
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqual(.method_return, r1.message.header.kind);
+    const got = p.desktop.activations.items;
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(0, got[0].files.len);
+    try testing.expectEqual(1, got[1].files.len);
+    try testing.expectEqualStrings("com.example.app:/ok", got[1].files[0]);
+    // Past max_uri: refused whole.
+    const long: [application.max_uri]u8 = @splat('a');
+    var r2 = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"com.example.App:/" ++ long}, ""));
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqual(.@"error", r2.message.header.kind);
+    try testing.expectEqual(2, p.desktop.activations.items.len);
+}
 
 /// Answers a RequestName on `bus` with `code`, after checking it asks
 /// for `name` without queueing.
@@ -2368,4 +2486,30 @@ test "out of memory: a dialog not sent leaves nothing waiting; one whose paths c
     p.desktop.clearChosen();
     for (p.desktop.opens.items) |o| p.desktop.freeOpen(o); // the others never answered
     p.desktop.opens.clearRetainingCapacity();
+}
+
+test "the keyring through the desktop: its replies routed to it; the bus gone, ops answered NoKeyring and refused after" {
+    var p: Pair = try .init();
+    defer p.desktop.deinit();
+    var read = try p.takeCalls();
+    read.deinit(testing.allocator);
+    const key: secrets.Key = .{ .app_id = "com.example.App", .account = "alice" };
+    try testing.expectError(error.InvalidKey, p.desktop.lookUpSecret(.{ .app_id = "nope", .account = "a" }));
+    const id = try p.desktop.lookUpSecret(key);
+    var m = try takeCall(&p, secrets.service_path, secrets.service_iface, "OpenSession");
+    defer m.deinit(testing.allocator);
+    try p.bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqual(1, p.desktop.keyring.answers.items.len);
+    try testing.expectError(error.NoKeyring, p.desktop.keyring.answers.items[0].result);
+    p.desktop.keyring.answers.clearRetainingCapacity();
+    const waiting = try p.desktop.storeSecret(key, "s3cret", "Example");
+    try testing.expect(waiting != id);
+    p.bus.deinit();
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqual(-1, p.desktop.fd());
+    try testing.expectEqual(waiting, p.desktop.keyring.answers.items[0].id);
+    try testing.expectError(error.NoKeyring, p.desktop.keyring.answers.items[0].result);
+    try testing.expectError(error.NoKeyring, p.desktop.deleteSecret(key));
 }
