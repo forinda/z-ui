@@ -114,9 +114,11 @@ pub const Theme = struct {
         scrollbar: Color,
         scrollbar_hot: Color,
         /// What is wrong: the outline of a field holding text it can't
-        /// take, an error's message. At 4.5:1 on the background in the
-        /// presets; a theme of its own picks one to match.
-        invalid: Color = .hex(0xd20f39),
+        /// take, an error's message. At 4.5:1 on the background and
+        /// surface in the presets; the default is the light preset's (Latte
+        /// red darkened to 4.5:1 on its surface), and a dark theme of its
+        /// own picks one to match.
+        invalid: Color = .hex(0xb80d32),
         /// What needs care but isn't wrong: a warning's icon and edge
         /// (an info bar). At 3:1 on the background and surface in the
         /// presets. Null (a theme that names none) is the accent, already
@@ -1078,6 +1080,35 @@ test "#425: a theme literal that names no warning color stays readable: its warn
     // High contrast: still the accent, as raised.
     const hc = t.highContrast();
     try testing.expectEqual(hc.colors.accent, hc.colors.warningColor());
+    try hc.expectReadable();
+}
+
+test "#546: a light theme literal that names no invalid color stays readable: the default passes 4.5:1" {
+    const l = Theme.light.colors;
+    var t = Theme.light;
+    t.colors = .{
+        .background = l.background,
+        .surface = l.surface,
+        .text = l.text,
+        .text_muted = l.text_muted,
+        .accent = l.accent,
+        .caret = l.caret,
+        .selection = l.selection,
+        .selection_unfocused = l.selection_unfocused,
+        .border = l.border,
+        .control = l.control,
+        .control_hover = l.control_hover,
+        .on_accent = l.on_accent,
+        .scrollbar = l.scrollbar,
+        .scrollbar_hot = l.scrollbar_hot,
+    };
+    try t.expectReadable();
+    try testing.expect(Theme.contrast(t.colors.invalid, l.background) >= 4.5);
+    try testing.expect(Theme.contrast(t.colors.invalid, l.surface) >= 4.5);
+    // High contrast raises it to 7:1.
+    const hc = t.highContrast();
+    try testing.expect(Theme.contrast(hc.colors.invalid, hc.colors.background) >= 7);
+    try testing.expect(Theme.contrast(hc.colors.invalid, hc.colors.surface) >= 7);
     try hc.expectReadable();
 }
 
