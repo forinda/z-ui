@@ -10,6 +10,28 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+### Added
+
+- **widgets:** tooltips stay shown while the pointer is on them ([#613](https://github.com/forinda/z-ui/pull/613))
+- **net:** requests from frames: f.fetch on a worker, timeouts, limits, cancel ([#615](https://github.com/forinda/z-ui/pull/615))
+- **net:** downloads to a file: progress, .part and rename, resume, checksum ([#616](https://github.com/forinda/z-ui/pull/616))
+- **portal:** app URL schemes handed to the running instance ([#617](https://github.com/forinda/z-ui/pull/617))
+- **net:** sign-in for native apps: PKCE, loopback and scheme redirects, device code ([#618](https://github.com/forinda/z-ui/pull/618))
+- **portal:** secrets in the desktop's keyring over the Secret Service ([#619](https://github.com/forinda/z-ui/pull/619))
+- **widgets:** async form checks: debounced, latest wins, pending ([#620](https://github.com/forinda/z-ui/pull/620))
+- **widgets:** progress value text, a bar's value in words for screen readers ([#622](https://github.com/forinda/z-ui/pull/622))
+- **widgets:** the color picker picks a color from the screen through the Screenshot portal ([#614](https://github.com/forinda/z-ui/pull/614))
+- **examples:** a time label on the widgets example's Settings tab ([#605](https://github.com/forinda/z-ui/pull/605))
+- **widgets:** Escape hides a tooltip, and a tooltip can name its widget ([#603](https://github.com/forinda/z-ui/pull/603))
+
+### Fixed
+
+- **core:** every click before a frame is heard, each in a frame of its own ([#612](https://github.com/forinda/z-ui/pull/612))
+- **core:** the default invalid color passes 4.5:1 on light surfaces ([#608](https://github.com/forinda/z-ui/pull/608))
+- **render:** a threaded render allocates the same whichever thread draws which band ([#610](https://github.com/forinda/z-ui/pull/610))
+
 ## [0.4.0] - 2026-12-09
 
 ### Added
@@ -204,7 +226,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/forinda/z-ui/releases/tag/v0.5.0
 [0.4.0]: https://github.com/forinda/z-ui/releases/tag/v0.4.0
 [0.3.0]: https://github.com/forinda/z-ui/releases/tag/v0.3.0
 [0.2.0]: https://github.com/forinda/z-ui/releases/tag/v0.2.0
