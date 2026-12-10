@@ -114,9 +114,11 @@ pub const Theme = struct {
         scrollbar: Color,
         scrollbar_hot: Color,
         /// What is wrong: the outline of a field holding text it can't
-        /// take, an error's message. At 4.5:1 on the background in the
-        /// presets; a theme of its own picks one to match.
-        invalid: Color = .hex(0xd20f39),
+        /// take, an error's message. At 4.5:1 on the background and
+        /// surface in the presets; the default is the light preset's (Latte
+        /// red darkened to 5.5:1 on its surface), so a dark theme of its
+        /// own names one: on Mocha's background it is 2.5:1.
+        invalid: Color = .hex(0xb80d32),
         /// What needs care but isn't wrong: a warning's icon and edge
         /// (an info bar). At 3:1 on the background and surface in the
         /// presets. Null (a theme that names none) is the accent, already
@@ -256,7 +258,7 @@ pub const Theme = struct {
             .on_accent = .hex(0xffffff),
             .scrollbar = .hexa(0x7c7f93f6), // was 0x60 alpha: raised to 3:1
             .scrollbar_hot = .hexa(0x5c5f77ff), // was 0xa0: opaque, to stay darker than at rest
-            .invalid = .hex(0xb80d32), // Latte red 0xd20f39, darkened to 4.5:1 on surface
+            .invalid = .hex(0xb80d32), // Latte red 0xd20f39, darkened past 4.5:1 (5.5:1 on surface)
             .warning = .hex(0x8a5a0b), // Latte yellow 0xdf8e1d, darkened past 3:1 (4.6:1 on surface)
         },
         // Latte's hues, darkened where needed to 4.5:1 on the background.
@@ -388,11 +390,12 @@ pub const Theme = struct {
     }
 
     /// For a theme pack's tests: fails if any pair is under its minimum,
-    /// after printing every one (roles, ratio, criterion, both colors).
+    /// after logging every one as a `core` warning (roles, ratio,
+    /// criterion, both colors).
     pub fn expectReadable(t: *const Theme) error{TestUnexpectedResult}!void {
         var buf: [max_findings]Finding = undefined;
         const found = t.audit(&buf);
-        for (found) |x| std.debug.print("{f}\n", .{t.describe(x)});
+        for (found) |x| log.warn("{f}", .{t.describe(x)});
         if (found.len > 0) return error.TestUnexpectedResult;
     }
 
@@ -827,6 +830,7 @@ fn findingFor(found: []const Theme.Finding, fg: Theme.Ink, bg: Theme.Role) ?Them
 }
 
 test "audit catches text just under 4.5:1, naming its roles, ratio and criterion" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var t = onWhite();
     t.colors.text_muted = .hex(0x777777);
     var buf: [Theme.max_findings]Theme.Finding = undefined;
@@ -1081,6 +1085,35 @@ test "#425: a theme literal that names no warning color stays readable: its warn
     try hc.expectReadable();
 }
 
+test "#546: a light theme literal that names no invalid color stays readable: the default passes 4.5:1" {
+    const l = Theme.light.colors;
+    var t = Theme.light;
+    t.colors = .{
+        .background = l.background,
+        .surface = l.surface,
+        .text = l.text,
+        .text_muted = l.text_muted,
+        .accent = l.accent,
+        .caret = l.caret,
+        .selection = l.selection,
+        .selection_unfocused = l.selection_unfocused,
+        .border = l.border,
+        .control = l.control,
+        .control_hover = l.control_hover,
+        .on_accent = l.on_accent,
+        .scrollbar = l.scrollbar,
+        .scrollbar_hot = l.scrollbar_hot,
+    };
+    try t.expectReadable();
+    try testing.expect(Theme.contrast(t.colors.invalid, l.background) >= 4.5);
+    try testing.expect(Theme.contrast(t.colors.invalid, l.surface) >= 4.5);
+    // High contrast raises it to 7:1.
+    const hc = t.highContrast();
+    try testing.expect(Theme.contrast(hc.colors.invalid, hc.colors.background) >= 7);
+    try testing.expect(Theme.contrast(hc.colors.invalid, hc.colors.surface) >= 7);
+    try hc.expectReadable();
+}
+
 test "a style overrides only the colors it names" {
     const red: Color = .hex(0xc01c28);
     const t = Theme.dark.styled(.{ .colors = .{ .control = red, .on_accent = .hex(0xffffff) } });
@@ -1116,6 +1149,7 @@ test "ColorOverrides names every color role, in Colors' order" {
 }
 
 test "Warned: a finding is warned of once; one the enclosing theme draws the same isn't; full, it goes quiet" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var w: Warned = .{};
     var t = onWhite();
     t.colors.border = .hex(0xa0a0a0); // 2.63:1 on background and surface

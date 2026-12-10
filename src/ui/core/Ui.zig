@@ -60,6 +60,8 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     actions: std.ArrayList(NotificationAction) = .empty,
     activations: std.ArrayList(Activation) = .empty,
     chosen: std.ArrayList(Chosen) = .empty,
+    picked: std.ArrayList(PickedColor) = .empty,
+    pick_color_news: bool = false,
     tray: struct {
         events: std.ArrayList(TrayEvent) = .empty,
         pub fn clearEvents(_: *@This()) void {}
@@ -84,6 +86,13 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
         return error.NoPortal;
     }
     pub fn clearChosen(_: *@This()) void {}
+    pub fn pickColor(_: *@This()) error{ OutOfMemory, NoPortal }!u32 {
+        return error.NoPortal;
+    }
+    pub fn canPickColor(_: *@This()) error{OutOfMemory}!bool {
+        return false;
+    }
+    pub fn clearPicked(_: *@This()) void {}
 };
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
@@ -98,6 +107,8 @@ pub const FileChooser = file_chooser.Options;
 pub const FileChooserMode = file_chooser.Mode;
 /// What a file dialog chose (`Frame.chosen`).
 pub const Chosen = file_chooser.Chosen;
+/// A color picked from the screen (`Frame.picked_colors`).
+pub const PickedColor = @import("../platform/portal/screenshot.zig").Picked;
 /// What a frame keeps the session from doing (`Frame.keepAwake`).
 pub const Inhibit = @import("../platform/portal/inhibit.zig").Inhibit;
 const notification = @import("../platform/portal/notification.zig");
@@ -731,6 +742,9 @@ pub const Frame = struct {
     /// File dialogs (`chooseFile`) answered since the last frame, oldest
     /// first, with the paths chosen; in the frame's arena.
     chosen: []const Chosen = &.{},
+    /// Colors picked from the screen (`pickColor`) answered since the
+    /// last frame, oldest first.
+    picked_colors: []const PickedColor = &.{},
     /// Actions the user picked on the app's notifications (`notify`)
     /// since the last frame, oldest first: each heard once.
     notification_actions: []const NotificationAction = &.{},
@@ -1043,6 +1057,32 @@ pub const Frame = struct {
         if (builtin.os.tag != .linux) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.chooseFile(mode, options);
+    }
+
+    /// Whether a color can be picked from the screen (`pickColor`): the
+    /// desktop's Screenshot portal is there and new enough. The first
+    /// call asks it (false until it answers; its answer brings a frame).
+    /// False without `Ui.connectDesktop`, off Linux, and in windows but
+    /// the main one, whose frames alone hear the picks.
+    // ponytail: picks are heard by the main window's frames, as other
+    // portal answers are; routing them to the window that asked would
+    // let other windows pick too.
+    pub fn canPickColor(f: *Frame) error{OutOfMemory}!bool {
+        if (builtin.os.tag != .linux or f.window_id != .main) return false;
+        const d = f.desktop orelse return false;
+        return d.canPickColor();
+    }
+
+    /// Lets the user pick a color from anywhere on screen with the
+    /// desktop's own eyedropper (the Screenshot portal's `PickColor`).
+    /// Returns at once with the pick's id; a later frame's
+    /// `picked_colors` has the color (opaque), or cancelled, failed.
+    /// `NoPortal` without `Ui.connectDesktop`, off Linux or in a window
+    /// but the main one (`canPickColor`).
+    pub fn pickColor(f: *Frame) error{ OutOfMemory, NoPortal }!u32 {
+        if (builtin.os.tag != .linux or f.window_id != .main) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.pickColor();
     }
 
     /// Shows `n` outside the window: a title, a body, an icon, a
@@ -1776,7 +1816,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// Whether frame `f` took input or an answer that can change the app's
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
-    return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or
+    return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or
         f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0;
 }
 
@@ -2123,7 +2163,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 main.touch();
                 ui.markOthers(null);
             }
-            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0) main.touch();
+            // The eyedropper came or went: a frame shows it.
+            if (d.pick_color_news) {
+                d.pick_color_news = false;
+                main.touch();
+            }
+            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0) main.touch();
         };
         // The zone changed (the system's followed, or the app read it
         // again): every window is built in it, and hears so.
@@ -2864,6 +2909,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // Answered opens go with the events: to the frame that sees input.
     var opened: []const Opened = &.{};
     var chosen: []const Chosen = &.{};
+    var picked_colors: []const PickedColor = &.{};
     var actions: []const NotificationAction = &.{};
     var activations: []const Activation = &.{};
     var tray_events: []const TrayEvent = &.{};
@@ -2876,6 +2922,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         for (picks, d.chosen.items) |*to, from| to.* = try from.dupe(arena);
         chosen = picks;
         d.clearChosen();
+        picked_colors = try arena.dupe(PickedColor, d.picked.items);
+        d.clearPicked();
         actions = try arena.dupe(NotificationAction, d.actions.items);
         d.actions.clearRetainingCapacity();
         const acts = try arena.alloc(Activation, d.activations.items.len);
@@ -2964,6 +3012,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .events = events,
         .opened = opened,
         .chosen = chosen,
+        .picked_colors = picked_colors,
         .notification_actions = actions,
         .activations = activations,
         .tray_events = tray_events,
@@ -3666,6 +3715,7 @@ test "Escape cancels a drag out, and the platform is told; no end is heard" {
 }
 
 test "a drag out the platform can't take (out of memory) stays in the app, tried once, and still drops there" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var w: DragOutApp.Headless = try .open(testing.allocator, 8, 4, 1);
     defer w.close();
     var ui = Ui.init(testing.allocator);
@@ -4670,6 +4720,78 @@ test "a file chosen from a frame: the portal's answer wakes the loop and the nex
     try testing.expectEqualStrings("/home/me/notes today.txt", app.heard[1][0].paths[0]);
 }
 
+test "#569: picking a color from a frame: the next frame offers it and hears the color" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const wire = @import("../platform/dbus/wire.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    const App = struct {
+        t: *TestDesktop,
+        frames: usize = 0,
+        id: u32 = 0,
+        can: [4]bool = undefined,
+        heard: [4][]const PickedColor = undefined,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.can[app.frames] = try f.canPickColor();
+            app.heard[app.frames] = try f.arena.dupe(PickedColor, f.picked_colors);
+            app.frames += 1;
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            if (app.frames == 1) {
+                // The portal says its version: 2, it can pick.
+                var get = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+                defer get.deinit(testing.allocator);
+                try testing.expectEqualStrings("Get", get.message.header.fields.member.?);
+                try w.variant("u");
+                try w.uint32(2);
+                try app.t.bus.reply(get.message, .{ .signature = "v", .bytes = body.items });
+                body.clearRetainingCapacity();
+                w = .init(testing.allocator, &body);
+                app.id = try f.pickColor();
+                var add = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+                add.deinit(testing.allocator);
+                var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+                defer call.deinit(testing.allocator);
+                try testing.expectEqualStrings("PickColor", call.message.header.fields.member.?);
+                try w.objectPath("/org/freedesktop/portal/desktop/request/1_1/t");
+                try app.t.bus.reply(call.message, .{ .signature = "o", .bytes = body.items });
+                body.clearRetainingCapacity();
+                w = .init(testing.allocator, &body);
+                try w.uint32(0);
+                const dict = try w.beginArray('{');
+                try w.structure();
+                try w.string("color");
+                try w.variant("(ddd)");
+                try w.structure();
+                for ([_]f64{ 0, 0, 1 }) |x| try w.double(x);
+                try w.endArray(dict);
+                try app.t.bus.signal("/org/freedesktop/portal/desktop/request/1_1/t", "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+            }
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .t = &t };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqualSlices(bool, &.{ false, true }, app.can[0..2]);
+    try testing.expectEqual(0, app.heard[0].len);
+    try testing.expectEqualSlices(PickedColor, &.{.{ .id = app.id, .result = .picked, .color = .hex(0x0000ff) }}, app.heard[1]);
+}
+
+test "without a desktop, no color can be picked" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expect(!try f.canPickColor());
+    try testing.expectError(error.NoPortal, f.pickColor());
+    try testing.expectEqual(0, f.picked_colors.len);
+}
+
 /// Sends the Settings portal's `SettingChanged` for color-scheme.
 fn schemeSignal(bus: anytype, scheme: u32) !void {
     const wire = @import("../platform/dbus/wire.zig");
@@ -4775,6 +4897,7 @@ test "#416: a scoped theme takes the desktop's accent while following it; a styl
 }
 
 test "#416: a style under its contrast minimum is warned of once, not every frame; the enclosing theme's own failures aren't" {
+    testing.log_level = .err; // its warnings are expected (#606)
     if (builtin.mode != .debug) return error.SkipZigTest; // warned only in Debug builds (`enterTheme`)
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -4873,6 +4996,7 @@ test "high contrast, the app's choice: true or false beats the desktop's, null f
 }
 
 test "the contrast audit checks the theme frames draw with: a high-contrast form under 7:1 is warned of" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     ui.high_contrast = true;
@@ -4887,6 +5011,7 @@ test "the contrast audit checks the theme frames draw with: a high-contrast form
 }
 
 test "a theme that fails the contrast audit is warned about once, not every frame" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     try testing.expectEqual(0, ui.auditTheme()); // dark reads well
@@ -4979,6 +5104,7 @@ test "a frame copies to the window's clipboard and pastes from it" {
 }
 
 test "a frame copies HTML with its plain text, and a paste takes the best format it asks for" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 4, 4, 1);
     defer w.close();
@@ -5039,6 +5165,7 @@ fn clipboardImage() [6]u32 {
 }
 
 test "an image copies as a PNG and pastes back pixel for pixel" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 4, 4, 1);
     defer w.close();
@@ -5170,6 +5297,7 @@ test "a frame's text area goes to the window, only when it changes" {
 }
 
 test "copy says whether the text was published, kept in the window, or refused" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const Refusing = struct {
         pub fn setClipboard(_: *@This(), _: []const u8) error{BrokenPipe}!bool {
             return error.BrokenPipe;
@@ -5198,6 +5326,7 @@ test "copy says whether the text was published, kept in the window, or refused" 
 }
 
 test "a backend without a primary selection has none; one that fails is logged, not returned" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const ClipboardOnly = struct {
         pub fn setClipboard(_: *@This(), _: []const u8) error{}!bool {
             return true;

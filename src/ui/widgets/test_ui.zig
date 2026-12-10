@@ -14,13 +14,15 @@ const DrawList = @import("../render/DrawList.zig");
 
 const testing = std.testing;
 
-/// `testing.allocator` that never grows a block in place, for
-/// `checkAllAllocationFailures` over whole frames. Whether a big block
-/// grows in place depends on what lies after it in memory (macOS's
-/// 16 KiB pages differ from Linux's), and a growth that fails falls back
-/// to an allocation, so the count `checkAllAllocationFailures` relies on
-/// would change from run to run (`NondeterministicMemoryUsage`).
-/// Refusing every growth makes it the same on every system.
+/// `testing.allocator` that never resizes a block in place, for
+/// `checkAllAllocationFailures` over whole frames. Whether a block grows
+/// or shrinks in place depends on what lies around it in memory (macOS's
+/// 16 KiB pages differ from Linux's; ReleaseSafe's testing allocator
+/// shrinks a block in place or not by where it landed, #545), and a
+/// resize that fails falls back to an allocation, so the count
+/// `checkAllAllocationFailures` relies on would change from run to run
+/// (`NondeterministicMemoryUsage`). Refusing every change of size makes
+/// it the same on every system and in every mode.
 pub const no_growth: std.mem.Allocator = .{ .ptr = undefined, .vtable = &.{
     .alloc = struct {
         fn f(_: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
@@ -28,13 +30,13 @@ pub const no_growth: std.mem.Allocator = .{ .ptr = undefined, .vtable = &.{
         }
     }.f,
     .resize = struct {
-        fn f(_: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) bool {
-            return len <= m.len and testing.allocator.rawResize(m, a, len, ra);
+        fn f(_: *anyopaque, m: []u8, _: std.mem.Alignment, len: usize, _: usize) bool {
+            return len == m.len;
         }
     }.f,
     .remap = struct {
-        fn f(_: *anyopaque, m: []u8, a: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
-            return if (len <= m.len) testing.allocator.rawRemap(m, a, len, ra) else null;
+        fn f(_: *anyopaque, m: []u8, _: std.mem.Alignment, len: usize, _: usize) ?[*]u8 {
+            return if (len == m.len) m.ptr else null;
         }
     }.f,
     .free = struct {
@@ -44,10 +46,19 @@ pub const no_growth: std.mem.Allocator = .{ .ptr = undefined, .vtable = &.{
     }.f,
 } };
 
-test "no_growth refuses to grow a block in place and still shrinks, frees and leaks nothing" {
+test "no_growth refuses to grow or shrink a block in place, and still frees and leaks nothing" {
     const b = try no_growth.alloc(u8, 64 << 10);
     try testing.expect(!no_growth.resize(b, 128 << 10));
     try testing.expect(no_growth.remap(b, 128 << 10) == null);
+    // #545: shrinking in place too: whether a block shrinks in place
+    // depends on where it landed (ReleaseSafe's testing allocator).
+    try testing.expect(!no_growth.resize(b, 32 << 10));
+    try testing.expect(no_growth.remap(b, 32 << 10) == null);
+    const small = try no_growth.alloc(u8, 364);
+    defer no_growth.free(small);
+    try testing.expect(!no_growth.resize(small, 168));
+    try testing.expect(no_growth.remap(small, 168) == null);
+    try testing.expect(no_growth.resize(small, 364)); // the same size is no change
     var list: std.ArrayList(u8) = .empty;
     defer list.deinit(no_growth);
     try list.appendNTimes(no_growth, 1, 100_000);
