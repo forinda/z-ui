@@ -855,12 +855,14 @@ test "selectable: double click a word, triple all; Shift+click extends; Ctrl+A w
     r.click(x, r.lineY(0), 1000, .{});
     r.click(x, r.lineY(0), 1100, .{});
     try r.frame();
+    try r.frame(); // the second click's: a frame of its own (#534)
     try testing.expectEqualStrings("the", r.sel());
     r.click(x, r.lineY(0), 1200, .{});
     try r.frame();
     try testing.expectEqualStrings(sample, r.sel());
     r.click(r.xIn("See the user", 1), r.lineY(0), 5000, .{});
     r.click(r.xIn("manual here.", 6), r.lineY(1), 9000, .{ .shift = true });
+    try r.frame();
     try r.frame();
     try testing.expectEqualStrings("ee the user manual", r.sel());
     t_ui.keyWith(&r.t.ui, .a, .{ .ctrl = true });
@@ -900,7 +902,7 @@ test "a selection, made, becomes the primary selection; the selected text draws 
     try testing.expectEqual(1, under);
 }
 
-test "#499: a selection and a link click in one frame: the click wins, the selection goes" {
+test "#499: a selection and a link click before a frame: the click wins, the selection goes" {
     var r: Rich = undefined;
     try r.init(.{ .selectable = true });
     defer r.deinit();
@@ -908,6 +910,7 @@ test "#499: a selection and a link click in one frame: the click wins, the selec
     r.release(r.xIn("See the user", 7), r.lineY(0), 1100);
     r.click(r.rect.x + 2, r.lineY(1), 5000, .{}); // "manual"
     try r.frame();
+    try r.frame(); // the click's: a frame of its own (#534)
     try testing.expectEqualSlices(usize, &.{1}, r.activated());
     try testing.expectEqualStrings("", r.sel());
     // Ctrl+A then Enter on the focused link: both happen.

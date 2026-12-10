@@ -55,8 +55,8 @@
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/combobox/examples/combobox-autocomplete-list/,
 //! https://docs.gtk.org/gtk4/class.DropDown.html
 // ponytail: a press, a key and a removal by a chip's x in one frame are
-// put in order by event, a click's at its release; only one click a
-// frame is told (#534). Which options are picked is found by comparing
+// put in order by event, a click's at its release (one click a frame:
+// `Ui.begin` gives each its own, #534). Which options are picked is found by comparing
 // texts, picked × options each frame: fine for hundreds.
 
 const std = @import("std");
