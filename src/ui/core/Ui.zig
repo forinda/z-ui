@@ -1983,16 +1983,24 @@ fn dragOut(ui: *Ui, window: anytype, pointer: ?Event.Point, width: f32, height: 
 
 /// How many of `q`'s events one frame takes: all of them, unless a drop
 /// (or a left release) is followed by another drop, a new drag from
-/// another app or a drag out's end; then those up to it.
+/// another app or a drag out's end, or a left release by another left
+/// press; then those up to it. So a frame holds at most one click, and
+/// a widget clicked before another (or twice) hears each click in a
+/// frame of its own, in order (#534): widgets keep one click a frame.
 fn takes(q: *const event.Queue) usize {
     var ended = false;
+    var released = false;
     for (0..q.len) |k| switch (q.items[(q.head + k) % event.Queue.capacity]) {
         .drop => {
             if (ended) return k;
             ended = true;
         },
-        .pointer_button => |b| if (b.button == .left and !b.pressed) {
-            ended = true;
+        .pointer_button => |b| if (b.button == .left) {
+            if (b.pressed and released) return k;
+            if (!b.pressed) {
+                ended = true;
+                released = true;
+            }
         },
         .drag_enter => if (ended) return k,
         // A drag out brought back and dropped: its targets take the drop
@@ -2012,6 +2020,13 @@ fn releases(e: Event, outside: bool) ?Event.Point {
         .drop => |p| if (outside) p else null,
         else => null,
     };
+}
+
+/// Whether frame `f` took input or an answer that can change the app's
+/// state mid-build: `run` builds it again without them before showing it.
+fn tookInput(f: *const Frame) bool {
+    return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.secrets.len > 0 or
+        f.fetched.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0;
 }
 
 /// Whether `events` hold input widgets act on (presses, keys, text,
@@ -2749,9 +2764,19 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         defer ui.zone_news = false;
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
         var quit = f.close_window;
-        if (actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.secrets.len > 0 or
-            f.fetched.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0)
-        {
+        var acted = tookInput(&f);
+        // Events held back for frames of their own (one click a frame,
+        // #534): built now, routed where the widgets were shown, and
+        // only the last shown, with the first window request asked.
+        var held_request = f.window_request;
+        while (!quit and ui.input.split) {
+            f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
+            quit = f.close_window;
+            acted = acted or tookInput(&f);
+            if (held_request == null) held_request = f.window_request;
+        }
+        f.window_request = held_request;
+        if (acted) {
             // Input (or a portal's answer) may change what was drawn
             // before the widget that took it (a theme switch, a
             // dialog's own Close): build
@@ -2839,6 +2864,10 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // shows its own once it can draw (`dirty` stays).
         const size = window.reported_size;
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+        // One frame a turn here: events held back for frames of their
+        // own route anew next turn, not against the frame this split
+        // began with (#534).
+        ui.input.split = false;
         if (f.close_window) return true;
         // It took the frame's input: a close or maximize clicked in it
         // is asked for here, or never.
@@ -3128,9 +3157,12 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     _ = ui.arena.reset(.retain_capacity);
     const arena = ui.arena.allocator();
     // The frame gets the pending events, up to a drop or a release
-    // followed by a new drag (from another app) or a second drop: the
-    // rest wait for the next frame, so each drop has its own drag.
+    // followed by a new drag (from another app) or a second drop, or a
+    // release by a left press: the rest wait for the next frame, so
+    // each drop has its own drag and each click its own frame (#534).
     const n = if (ui.hold_events) 0 else takes(&ui.pending);
+    // Split: the frames that take the rest route as this one does.
+    const rest = n < ui.pending.len;
     const events = try arena.alloc(Event, n);
     // Answered opens go with the events: to the frame that sees input.
     var opened: []const Opened = &.{};
@@ -3195,7 +3227,9 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         e.* = ui.pending.pop().?;
         trackPointer(&ui.pointer, &ui.scale, e.*);
     }
-    ui.input.beginFrame(targets, events, before, scale_before, scale);
+    const held = ui.input.split;
+    if (!ui.hold_events) ui.input.split = rest;
+    ui.input.beginFrame(targets, events, before, scale_before, scale, held);
     // Drags from other apps start and end as the platform says.
     ui.drags.over = false;
     ui.drags.chosen = null;
@@ -6006,6 +6040,81 @@ test "a frame can ask for another later: built then, not before, with the time" 
     // The third is the last, for the close at the end of the time given.
     try testing.expectEqual(3, app.n);
     try testing.expectEqualSlices(i64, &.{ 0, 500, 2000 }, app.times[0..3]);
+}
+
+test "#534: a left press after a release waits for the next frame, so each frame has one click" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const click = [_]Event{
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = false, .x = 1, .y = 1 } },
+    };
+    const key: Event = .{ .key = .{ .key = .a, .code = 0, .pressed = true } };
+    for (click ++ [_]Event{key} ++ click ++ [_]Event{key}) |e| ui.addEvent(e);
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(3, f.events.len); // the first click and the key after it
+    try f.end();
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(3, f.events.len);
+    try f.end();
+    try testing.expectEqual(0, ui.pending.len);
+    // A right or middle press doesn't end it; nor does a left press with
+    // no release before it.
+    for ([_]Event{
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } },
+        .{ .pointer_button = .{ .button = .right, .pressed = true, .x = 1, .y = 1 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = false, .x = 1, .y = 1 } },
+        .{ .pointer_button = .{ .button = .middle, .pressed = true, .x = 1, .y = 1 } },
+    }) |e| ui.addEvent(e);
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(4, f.events.len);
+    try f.end();
+}
+
+test "#534: clicks before a frame: a window request from the first's frame isn't lost to the second's" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 100, 100, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            if ((try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 50, .h = 50 }, .{ .click = true })).clicked) f.window_request = .maximize;
+            _ = try f.interact(f.id(@src(), 1), .{ .x = 50, .y = 50, .w = 50, .h = 50 }, .{ .click = true });
+        }
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build);
+    for ([_]f32{ 10, 70 }) |at| {
+        w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = at, .y = at } });
+        w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = at, .y = at } });
+    }
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqualSlices(platform_frame.Request, &.{.maximize}, w.requests());
+}
+
+test "#534: a widget focused by code in the first frame of a split keeps the focus through the next" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const click = [_]Event{
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 5, .y = 5 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = false, .x = 5, .y = 5 } },
+    };
+    var open = false;
+    var field: Id = .none;
+    for (0..4) |frame| {
+        if (frame == 1) for (click ++ click) |e| ui.addEvent(e);
+        var f = try ui.begin(100, 100, 1);
+        // A press here opens a field, which takes the focus once built.
+        if ((try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .click = true })).clicked and !open) {
+            open = true;
+            field = f.id(@src(), 1);
+            _ = try f.interact(field, .{ .x = 0, .y = 50, .w = 50, .h = 20 }, .{ .focus = true });
+            f.focus(field);
+        } else if (open) _ = try f.interact(field, .{ .x = 0, .y = 50, .w = 50, .h = 20 }, .{ .focus = true });
+        try f.end();
+    }
+    try testing.expectEqual(field, ui.input.focused);
 }
 
 test "two drops from other apps before a frame: each reaches the target with its own data" {

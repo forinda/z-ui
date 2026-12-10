@@ -456,7 +456,8 @@ const Events = struct {
 
     fn run(fr: *Events, ins: []const Interaction) error{OutOfMemory}!void {
         const f = fr.f;
-        // One click a frame (#534): at the last left release.
+        // One click a frame (`Ui.begin` gives each its own, #534): at
+        // the last left release.
         var clicked: ?Part = null;
         for (std.enums.values(Part)) |p| if (ins[@backingInt(p)].clicked) {
             clicked = p;
@@ -533,7 +534,7 @@ const Events = struct {
 };
 
 /// The event a click this frame came with: the last left release (one
-/// click a frame is told, #534).
+/// click a frame: `Ui.begin` gives each its own, #534).
 fn releaseAt(f: *const Ui.Frame) usize {
     var at_event = f.events.len;
     for (f.events, 0..) |e, k| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) {
