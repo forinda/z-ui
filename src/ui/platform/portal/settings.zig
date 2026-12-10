@@ -124,7 +124,7 @@ pub fn apply(s: *System, namespace: []const u8, key: []const u8, value: *wire.Re
             } else |_| {}
         } else if (eql(u8, key, "accent-color")) {
             // Out of range is the desktop unsetting it; another type is no accent at all.
-            if (eql(u8, value.sig, "(ddd)")) s.accent = accentOf(value);
+            if (eql(u8, value.sig, "(ddd)")) s.accent = colorOf(value);
         } else if (eql(u8, key, "contrast")) {
             // Unknown numbers are no preference, as the spec says.
             if (value.uint32()) |v| s.contrast = if (v == 1) .high else .normal else |_| {}
@@ -147,9 +147,10 @@ pub fn apply(s: *System, namespace: []const u8, key: []const u8, value: *wire.Re
     return !std.meta.eql(before, s.*);
 }
 
-/// An accent color from a `(ddd)`, each channel in 0..1; null when one
-/// is outside (NaN too): "unset", as the spec says.
-fn accentOf(value: *wire.Reader) ?Color {
+/// A color from a `(ddd)`, each channel in 0..1 (an accent, a color
+/// picked from the screen); null when one is outside (NaN too): for an
+/// accent "unset", as the spec says.
+pub fn colorOf(value: *wire.Reader) ?Color {
     var rgb = value.structure() catch return null;
     var c: [3]u8 = undefined;
     for (&c) |*ch| {

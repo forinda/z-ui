@@ -1589,6 +1589,7 @@ fn serialsScript(f: *Fake, bus: *Connection) !void {
 }
 
 test "review of #477: a flush that fails partway sends each message once" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var f: Fake = .{ .script = serialsScript };
     try f.start();
     defer f.join();
@@ -1694,6 +1695,7 @@ fn missingFdsScript(_: *Fake, bus: *Connection) !void {
 }
 
 test "garbage, a message over the cap, or fds claimed but not sent: Disconnected" {
+    testing.log_level = .err; // its warnings are expected (#606)
     for ([_]*const fn (*Fake, *Connection) anyerror!void{ garbageScript, hugeScript, missingFdsScript }) |script| {
         var f: Fake = .{ .script = script };
         try f.start();

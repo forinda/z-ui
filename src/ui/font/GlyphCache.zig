@@ -440,6 +440,7 @@ test "going over budget clears the cache and keeps working" {
 }
 
 test "a glyph the font can't draw has no ink; others still draw" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var t: TestFont = .{ .cff = true };
     defer t.deinit();
     var c, const id = try testCache(&t, 1 << 20);
@@ -450,6 +451,7 @@ test "a glyph the font can't draw has no ink; others still draw" {
 }
 
 test "a position or size that isn't a finite number draws nothing" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var t: TestFont = .{};
     defer t.deinit();
     var c, const id = try testCache(&t, 1 << 20);
@@ -463,6 +465,7 @@ test "a position or size that isn't a finite number draws nothing" {
 }
 
 test "a glyph too large to rasterize draws nothing; the frame goes on" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var t: TestFont = .{};
     defer t.deinit();
     var c, const id = try testCache(&t, 1 << 20);
@@ -612,6 +615,7 @@ test "a CBDT strike wider or narrower than it is tall scales each way by its own
 }
 
 test "a bitmap glyph's PNG bigger than the cap isn't decoded: it draws nothing" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const gpa = testing.allocator;
     const test_font = @import("test_font.zig");
     // A whole PNG one row past the cap (it decodes with a higher one).
@@ -640,6 +644,7 @@ test "a bitmap glyph's PNG bigger than the cap isn't decoded: it draws nothing" 
 }
 
 test "a COLR glyph of many big layers is too much work: it draws nothing; the frame goes on" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const gpa = testing.allocator;
     const test_font = @import("test_font.zig");
     // 256 layers of the square (0.1 em): at 5200 px each is 520 × 520

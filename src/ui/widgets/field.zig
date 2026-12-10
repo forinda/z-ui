@@ -525,7 +525,7 @@ test "#428: a press on the label focuses the control, typing after it lands ther
     try testing.expect(s.node(.text_input, "Name").?.state.focused);
 }
 
-test "#428: two labels pressed in one frame: each one's typing goes to its control, the last keeps focus" {
+test "#428: two labels pressed before a frame: each one's typing goes to its control, the last keeps focus" {
     var s: Scene = undefined;
     try scene(&s);
     defer s.deinit();
@@ -536,6 +536,7 @@ test "#428: two labels pressed in one frame: each one's typing goes to its contr
     s.click(s.node(.label, "Name").?.bounds);
     t_ui.typeText(&s.t.ui, "n");
     try s.frame();
+    try s.frame(); // the second click's: a frame of its own (#534)
     try testing.expectEqualStrings("e", s.email.items);
     try testing.expectEqualStrings("n", s.name.items);
     try testing.expect(s.node(.text_input, "Name").?.state.focused);

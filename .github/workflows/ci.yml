@@ -30,6 +30,18 @@ jobs:
       - name: Test
         run: zig build test --summary all
 
+  release-safe:
+    # The tests in ReleaseSafe too: allocators and timing differ from
+    # Debug's (#545).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Test (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
   bench:
     # zui's benchmarks held to their budgets (tools/bench/budgets.zon:
     # generous times, exact memory; tools/bench/budget.zig says why).

@@ -226,6 +226,22 @@ test "a checkbox flips on a click and on Space, says so, and reports the change"
     try testing.expect(!on);
 }
 
+test "#534: a checkbox clicked twice before a frame flips twice: it ends as it was" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var on = false;
+    var f = try t.frame(200, 100, 1);
+    _ = try tick(&f, "Wrap lines", &on, .{});
+    t_ui.click(&t.ui, 100, 20);
+    t_ui.click(&t.ui, 100, 20);
+    for (0..3) |_| {
+        f = try t.frame(200, 100, 1);
+        _ = try tick(&f, "Wrap lines", &on, .{});
+    }
+    try testing.expect(!on);
+}
+
 test "a checked box is filled with the accent and ticked; an unchecked one is an outline" {
     var t: t_ui.TestUi = undefined;
     try t.init();
