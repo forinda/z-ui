@@ -38,11 +38,13 @@ pub const max_device_code = 1024;
 pub const max_user_code = 64;
 /// The bounds a device response's `interval` and `expires_in` are
 /// clamped to (seconds): a server can't make us poll in a tight loop or
-/// keep a sign-in pending for days.
+/// keep a sign-in pending for days. An interval is never shortened
+/// (RFC 8628 §3.5) but to the code's longest life: past it no poll goes.
 pub const min_interval_s = 1;
-pub const max_interval_s = 60;
 pub const default_interval_s = 5;
 pub const max_expires_s = 1800;
+/// The most extra parameters (`Param`s) a sign-in takes.
+pub const max_params = 32;
 
 /// An extra parameter for the authorization URL or the device request
 /// (`prompt`, `login_hint`, `audience`).
@@ -68,8 +70,8 @@ pub fn challenge(v: []const u8) [key_len]u8 {
 }
 
 /// Whether `url` may be an endpoint: an absolute `https` URL, or `http`
-/// to this machine (`127.0.0.1`, `[::1]`, `localhost`: a local server,
-/// tests), with a host, no userinfo, no fragment, no control
+/// to this machine (`127.0.0.1`, `[::1]`: a local server, tests; not the
+/// name `localhost`, which a resolver may send elsewhere), with a host, no userinfo, no fragment, no control
 /// characters, spaces or backslashes, at most `Net.max_url` bytes.
 pub fn checkEndpoint(url: []const u8) error{InvalidUrl}!void {
     if (url.len > Net.max_url) return error.InvalidUrl;
@@ -84,18 +86,35 @@ pub fn checkEndpoint(url: []const u8) error{InvalidUrl}!void {
     if (host.len == 0) return error.InvalidUrl;
     if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InvalidUrl;
-    for ([_][]const u8{ "127.0.0.1", "[::1]", "localhost" }) |h| if (std.ascii.eqlIgnoreCase(host, h)) return;
+    for ([_][]const u8{ "127.0.0.1", "[::1]" }) |h| if (std.ascii.eqlIgnoreCase(host, h)) return;
     return error.InvalidUrl;
 }
 
 /// Checks extra parameters: names of RFC 6749's NQCHAR... kept simple:
-/// 1 to 64 letters, digits, `_`, `-`, `.`, none of zui's own names, and
-/// values of at most `max_value` bytes.
+/// 1 to 64 letters, digits, `_`, `-`, `.`, none of zui's own names, none
+/// twice (RFC 6749 §3.1), values of at most `max_value` bytes, at most
+/// `max_params` of them.
 pub fn checkParams(params: []const Param) error{InvalidOptions}!void {
-    for (params) |p| {
+    if (params.len > max_params) return error.InvalidOptions;
+    for (params, 0..) |p, i| {
         if (p.name.len == 0 or p.name.len > 64 or p.value.len > max_value) return error.InvalidOptions;
         for (p.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') return error.InvalidOptions;
         for (own_names) |n| if (std.mem.eql(u8, p.name, n)) return error.InvalidOptions;
+        for (params[0..i]) |q| if (std.mem.eql(u8, p.name, q.name)) return error.InvalidOptions;
+    }
+}
+
+/// Refuses an endpoint whose query names (decoded) a field zui writes
+/// or one of `params`: the field would go twice (RFC 6749 §3.1).
+fn checkQuery(endpoint: []const u8, params: []const Param) error{InvalidUrl}!void {
+    const q = std.mem.indexOfScalar(u8, endpoint, '?') orelse return;
+    var pairs = std.mem.splitScalar(u8, endpoint[q + 1 ..], '&');
+    while (pairs.next()) |pair| {
+        const raw = pair[0 .. std.mem.indexOfScalar(u8, pair, '=') orelse pair.len];
+        var buf: [64]u8 = undefined; // no name of ours or a `Param`'s is longer
+        const name = decode(raw, &buf) catch continue;
+        for (own_names) |n| if (std.mem.eql(u8, name, n)) return error.InvalidUrl;
+        for (params) |p| if (std.mem.eql(u8, name, p.name)) return error.InvalidUrl;
     }
 }
 
@@ -113,16 +132,19 @@ pub const Authorize = struct {
 /// `endpoint` (checked by `checkEndpoint`) with `response_type=code`,
 /// the client id, redirect URI, scope (when there is one), state, the
 /// S256 challenge and the extra parameters, each percent-encoded; the
-/// endpoint's own query is kept. In `gpa`; `InvalidUrl` past
-/// `Net.max_url`.
+/// endpoint's own query is kept, unless it names one of those
+/// (`InvalidUrl`). In `gpa`; `InvalidUrl` past `Net.max_url`, found as
+/// it is built.
 pub fn authorizeUrl(gpa: std.mem.Allocator, endpoint: []const u8, a: Authorize) error{ OutOfMemory, InvalidUrl, InvalidOptions }![]u8 {
     try checkEndpoint(endpoint);
     try checkParams(a.params);
+    try checkQuery(endpoint, a.params);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, endpoint);
-    const last = endpoint[endpoint.len - 1];
-    var sep: u8 = if (std.mem.indexOfScalar(u8, endpoint, '?') == null) '?' else if (last == '?' or last == '&') 0 else '&';
+    // A query that is only its `?`, or ends in `&`, needs no separator.
+    const q = std.mem.indexOfScalar(u8, endpoint, '?');
+    var sep: u8 = if (q == null) '?' else if (q.? == endpoint.len - 1 or endpoint[endpoint.len - 1] == '&') 0 else '&';
     const pairs = [_]Param{
         .{ .name = "response_type", .value = "code" },
         .{ .name = "client_id", .value = a.client_id },
@@ -135,9 +157,12 @@ pub fn authorizeUrl(gpa: std.mem.Allocator, endpoint: []const u8, a: Authorize) 
     for (pairs) |p| {
         if (p.value.len == 0 and std.mem.eql(u8, p.name, "scope")) continue;
         try appendPair(gpa, &out, &sep, p);
+        if (out.items.len > Net.max_url) return error.InvalidUrl;
     }
-    for (a.params) |p| try appendPair(gpa, &out, &sep, p);
-    if (out.items.len > Net.max_url) return error.InvalidUrl;
+    for (a.params) |p| {
+        try appendPair(gpa, &out, &sep, p);
+        if (out.items.len > Net.max_url) return error.InvalidUrl;
+    }
     return out.toOwnedSlice(gpa);
 }
 
@@ -206,7 +231,8 @@ pub const Callback = struct {
     @"error": ?[]const u8 = null,
 
     /// Reads `query` (after the `?`, before any `#`) into `buf`: pairs
-    /// split on `&`, `+` as a space, `%XX` decoded. `Malformed`: past
+    /// split on `&`, `+` as a space, `%XX` decoded (names too, before
+    /// they are matched). `Malformed`: past
     /// `max_query`, a bad escape, `code`, `state` or `error` twice
     /// (RFC 6749 §3.1), empty, past `max_value` or with a character
     /// outside RFC 6749's VSCHAR (`%x20-7E`). Other names are ignored.
@@ -218,7 +244,8 @@ pub const Callback = struct {
         while (pairs.next()) |pair| {
             if (pair.len == 0) continue;
             const eq = std.mem.indexOfScalar(u8, pair, '=') orelse pair.len;
-            const name = pair[0..eq];
+            var name_buf: [5]u8 = undefined; // "state", the longest of ours
+            const name = decode(pair[0..eq], &name_buf) catch continue; // longer, or a bad escape: not ours
             const slot: *?[]const u8 = if (std.mem.eql(u8, name, "code"))
                 &cb.code
             else if (std.mem.eql(u8, name, "state"))
@@ -270,8 +297,9 @@ pub const Device = struct {
     verification_uri_complete: ?[]const u8 = null,
     /// Seconds, clamped to 1..`max_expires_s`.
     expires_in: u32,
-    /// Seconds, clamped to `min_interval_s`..`max_interval_s`;
-    /// `default_interval_s` when the server gave none.
+    /// Seconds, at least `min_interval_s`, at most `max_expires_s`
+    /// (never shortened otherwise); `default_interval_s` when the server
+    /// gave none.
     interval: u32,
 };
 
@@ -301,7 +329,7 @@ pub fn parseDevice(arena: std.mem.Allocator, body: []const u8) error{ OutOfMemor
         .verification_uri = raw.verification_uri,
         .verification_uri_complete = raw.verification_uri_complete,
         .expires_in = @intCast(std.math.clamp(raw.expires_in, 1, max_expires_s)),
-        .interval = @intCast(std.math.clamp(raw.interval orelse default_interval_s, min_interval_s, max_interval_s)),
+        .interval = @intCast(std.math.clamp(raw.interval orelse default_interval_s, min_interval_s, max_expires_s)),
     };
 }
 
@@ -382,7 +410,7 @@ test "endpoints and parameters refused: http to another host, a fragment, zui's 
     for ([_][]const u8{ "http://example.org/a", "ftp://example.org", "https://example.org/a#f", "https:///a", "https://exa mple.org", "javascript:alert(1)", "/relative" }) |bad| {
         try testing.expectError(error.InvalidUrl, checkEndpoint(bad));
     }
-    for ([_][]const u8{ "https://example.org/a", "http://127.0.0.1:8080/x", "http://localhost/x", "http://[::1]:1/x" }) |ok| try checkEndpoint(ok);
+    for ([_][]const u8{ "https://example.org/a", "http://127.0.0.1:8080/x", "http://[::1]:1/x" }) |ok| try checkEndpoint(ok);
     const a: Authorize = .{ .client_id = "c", .redirect_uri = "r", .state = "s", .challenge = "h", .params = &.{.{ .name = "state", .value = "mine" }} };
     try testing.expectError(error.InvalidOptions, authorizeUrl(testing.allocator, "https://example.org/a", a));
     const long: [Net.max_url]u8 = @splat('a');
@@ -535,4 +563,62 @@ test "review: device and token bodies, every prefix and every byte flipped, read
             flipped[i] = b[i];
         };
     }
+}
+
+test "review: a device response's interval is never shortened; past the code's life it never polls" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const d = try parseDevice(arena.allocator(), "{\"device_code\":\"d\",\"user_code\":\"u\",\"verification_uri\":\"https://x.org/d\",\"expires_in\":900,\"interval\":120}");
+    try testing.expectEqual(120, d.interval);
+    const none = try parseDevice(arena.allocator(), "{\"device_code\":\"d\",\"user_code\":\"u\",\"verification_uri\":\"https://x.org/d\",\"expires_in\":900}");
+    try testing.expectEqual(default_interval_s, none.interval);
+}
+
+test "review: the endpoint's query or the extras naming a field zui writes, or one twice, are refused" {
+    const base: Authorize = .{ .client_id = "new", .redirect_uri = "r", .state = "s", .challenge = "h" };
+    for ([_][]const u8{ "https://example.org/a?client_id=old", "https://example.org/a?tenant=x&%73tate=y", "https://example.org/a?x=1&scope" }) |e| {
+        try testing.expectError(error.InvalidUrl, authorizeUrl(testing.allocator, e, base));
+    }
+    var a = base;
+    a.params = &.{.{ .name = "audience", .value = "x" }};
+    try testing.expectError(error.InvalidUrl, authorizeUrl(testing.allocator, "https://example.org/a?audience=y", a));
+    a.params = &.{ .{ .name = "audience", .value = "x" }, .{ .name = "audience", .value = "y" } };
+    try testing.expectError(error.InvalidOptions, authorizeUrl(testing.allocator, "https://example.org/a", a));
+    const kept = try authorizeUrl(testing.allocator, "https://example.org/a?tenant=x", base);
+    testing.allocator.free(kept);
+}
+
+test "review: a nonempty query ending in ? gets an &" {
+    const url = try authorizeUrl(testing.allocator, "https://example.org/a?tenant=x?", .{ .client_id = "c", .redirect_uri = "r", .state = "s", .challenge = "h" });
+    defer testing.allocator.free(url);
+    try testing.expectEqualStrings("https://example.org/a?tenant=x?&response_type=code&client_id=c&redirect_uri=r&state=s&code_challenge=h&code_challenge_method=S256", url);
+    const bare = try authorizeUrl(testing.allocator, "https://example.org/a?", .{ .client_id = "c", .redirect_uri = "r", .state = "s", .challenge = "h" });
+    defer testing.allocator.free(bare);
+    try testing.expect(std.mem.startsWith(u8, bare, "https://example.org/a?response_type=code&"));
+}
+
+test "review: a callback's names are decoded before they are matched" {
+    var buf: [max_query]u8 = undefined;
+    const cb = try Callback.parse("code=ok&%73tate=s", &buf);
+    try testing.expectEqualStrings("s", cb.state.?);
+    try testing.expectError(error.Malformed, Callback.parse("state=s&%73tate=t", &buf));
+    _ = try Callback.parse("code=ok&x%zz=1", &buf); // a bad escape in a name that isn't ours: ignored
+}
+
+test "review: the URL's limit holds as it is built: many long extras end it early" {
+    var params: [max_params]Param = undefined;
+    const spaces: [max_value]u8 = @splat(' ');
+    var names: [max_params][8]u8 = undefined;
+    for (&params, &names, 0..) |*p, *n, i| p.* = .{ .name = std.fmt.bufPrint(n, "x{d}", .{i}) catch unreachable, .value = &spaces };
+    var counting: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    try testing.expectError(error.InvalidUrl, authorizeUrl(counting.allocator(), "https://example.org/a", .{ .client_id = "c", .redirect_uri = "r", .state = "s", .challenge = "h", .params = &params }));
+    try testing.expect(counting.allocated_bytes < 4 * Net.max_url);
+    var too_many: [max_params + 1]Param = @splat(.{ .name = "x", .value = "" });
+    for (&too_many, 0..) |*p, i| p.name = names[i % max_params][0..2];
+    try testing.expectError(error.InvalidOptions, checkParams(&too_many));
+}
+
+test "review: plain http only to a loopback address, never the name localhost" {
+    try testing.expectError(error.InvalidUrl, checkEndpoint("http://localhost/x"));
+    try checkEndpoint("https://localhost/x");
 }
