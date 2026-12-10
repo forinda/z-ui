@@ -50,10 +50,9 @@ const State = struct {
     /// When the pointer came to rest on the widget, or the keyboard
     /// focused it (`Frame.time_ms`).
     since: ?i64 = null,
-    /// Pressed since: hidden until the pointer leaves.
-    pressed: bool = false,
-    /// Escape pressed while it showed or waited: hidden until what showed
-    /// it ends (the pointer leaves, the focus moves).
+    /// Escape pressed while it showed or waited, or a press (the wheel on
+    /// the tooltip) while the pointer was over it: hidden until what
+    /// showed it ends (the pointer leaves, the focus moves).
     dismissed: ?Cause = null,
     /// Shown last frame (Escape then hides it, and goes no further).
     shown: bool = false,
@@ -62,6 +61,8 @@ const State = struct {
     /// pointer on it (or in the gap between it and the widget) is still
     /// over the widget (#607).
     box: ?Rect = null,
+    /// The scale `box` is in: at another, it's forgotten.
+    box_scale: f32 = 1,
 };
 
 /// Shows `text` below `rect` (a widget's) once the pointer has been over
@@ -110,9 +111,11 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const region = widget != .none and hasRegion(in, widget);
     const on_widget = if (region) in.hovered == widget else if (f.pointer) |p| pointerOn(f, in, rect, p) else false;
     // On the tooltip last frame showed (its box, or the gap to it).
-    // Not across a scale change (`rect` is this frame's), nor once a
-    // popup lies over the widget.
-    const tip_free = if (region) !covered(in, widget, tip_id) else pointerOn(f, in, rect, @as(@import("../platform/event.zig").Event.Point, .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 }));
+    // Not across a scale change (`rect` is this frame's; the box is
+    // forgotten, dismissed or not), nor once a popup lies over the
+    // widget: for a picture, over the centre of the part that shows.
+    if (st.box != null and st.box_scale != f.scale) st.box = null;
+    const tip_free = if (region) !covered(in, widget, tip_id) else if (common.visible(f, rect)) |part| pointerOn(f, in, rect, @as(@import("../platform/event.zig").Event.Point, .{ .x = part.x + part.w / 2, .y = part.y + part.h / 2 })) else false;
     const on_tip = if (st.box) |b| if (in.inRegions(f.pointer, f.scale)) |q| in.regions_scale == f.scale and tip_free and onTip(b, rect, q) else false else false;
     const over = on_widget or on_tip;
     const keyed = region and in.focused == widget and in.focus_by_key and !covered(in, widget, tip_id);
@@ -151,12 +154,16 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         st.* = .{};
         return;
     }
+    // A press (the wheel on the tooltip) hides it as Escape does, the
+    // focus that also showed it included; its box no longer blocks.
     if (over) for (f.events) |e| if ((e == .pointer_button and e.pointer_button.pressed) or (e == .scroll and on_tip and !on_widget)) {
-        st.pressed = true;
+        st.dismissed = .{ .over = over, .keyed = keyed };
+        st.shown = false;
+        return;
     };
     st.shown = false;
     st.box = null;
-    if ((over and st.pressed and !keyed) or in.active != .none) return;
+    if (in.active != .none) return;
     // A clock that went back (a test's, a system clock set) starts over.
     const since = if (st.since) |at| if (at <= f.time_ms) at else f.time_ms else f.time_ms;
     st.since = since;
@@ -201,6 +208,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     try f.popLayer();
     st.shown = true;
     st.box = if (over) box else null;
+    st.box_scale = s;
 }
 
 /// Whether the pointer is on the part of `rect` (no widget's) that
@@ -1186,4 +1194,101 @@ test "review of #607: the gap is bridged across both, so a pointer heading for t
     t.ui.addEvent(.{ .pointer_motion = .{ .x = box.x + box.w - 1, .y = (target.y + target.h + box.y) / 2 } });
     const f = try Keyed.build(&t, 700);
     try testing.expectEqual(@as(?Rect, box), shown(&f));
+}
+
+test "review of #607: a picture's tooltip stays hoverable when only part of the picture shows" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const S = struct {
+        fn build(tt: *t_ui.TestUi, now: i64) !Ui.Frame {
+            tt.ui.clock_ms = now;
+            var f = try tt.frame(400, 300, 1);
+            // Only the picture's left quarter shows; its centre is clipped away.
+            try f.add(.{ .push_clip = .{ .x = 50, .y = 50, .w = 20, .h = 30 } });
+            try tooltip(&f, @src(), target, "A picture", .{});
+            try f.add(.pop_clip);
+            try f.end();
+            return f;
+        }
+    };
+    _ = try S.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try S.build(&t, 100);
+    var f = try S.build(&t, 600);
+    const box = shown(&f).?;
+    t.ui.addEvent(centre(box));
+    f = try S.build(&t, 700);
+    try testing.expectEqual(@as(?Rect, box), shown(&f));
+}
+
+/// Save with its tooltip at `scale` (rects in pixels, as frames draw).
+fn scaledSave(t: *t_ui.TestUi, now: i64, scale: f32) !Ui.Frame {
+    const button = @import("button.zig").button;
+    t.ui.clock_ms = now;
+    var f = try t.frame(400 * scale, 300 * scale, scale);
+    const at: Rect = .{ .x = target.x * scale, .y = target.y * scale, .w = target.w * scale, .h = target.h * scale };
+    _ = try button(&f, @src(), at, "Save", .{});
+    try tooltip(&f, @src(), at, "Save the file", .{});
+    try f.end();
+    return f;
+}
+
+test "review of #607: after a scale change the old tooltip's place doesn't keep Escape's dismissal" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try scaledSave(&t, 0, 1);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try scaledSave(&t, 100, 1);
+    var f = try scaledSave(&t, 600, 1);
+    const box = shown(&f).?;
+    t_ui.key(&t.ui, .escape);
+    f = try scaledSave(&t, 700, 1);
+    try testing.expectEqual(null, shown(&f));
+    // The scale changes, the pointer on the widget all along (60, 60
+    // becoming 120, 120).
+    t.ui.addEvent(.{ .resize = .{ .width = 800, .height = 600, .scale = 2 } });
+    _ = try scaledSave(&t, 800, 2);
+    f = try scaledSave(&t, 900, 2);
+    try testing.expectEqual(null, shown(&f)); // dismissed still
+    // Where the tooltip was at scale 1: neither the widget nor its
+    // tooltip now. The dismissal ends there.
+    const old = centre(box).pointer_motion;
+    try testing.expect(old.x < target.x * 2 or old.y < target.y * 2);
+    t.ui.addEvent(centre(box));
+    _ = try scaledSave(&t, 1000, 2);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 120, .y = 120 } });
+    _ = try scaledSave(&t, 1100, 2);
+    f = try scaledSave(&t, 1700, 2);
+    try testing.expect(shown(&f) != null);
+}
+
+test "review of #607: a press or the wheel on a tooltip shown by hover and focus both hides it, and the wheel goes beneath after" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Keyed.cover = false;
+    for ([_]bool{ false, true }) |wheel| {
+        _ = try Keyed.build(&t, 0);
+        t_ui.key(&t.ui, .tab); // focuses Save
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+        _ = try Keyed.build(&t, 100);
+        var f = try Keyed.build(&t, 600);
+        const box = shown(&f).?;
+        t.ui.addEvent(centre(box));
+        _ = try Keyed.build(&t, 700);
+        if (wheel) t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 1 } }) else t_ui.click(&t.ui, box.x + box.w / 2, box.y + box.h / 2);
+        f = try Keyed.build(&t, 800);
+        try testing.expectEqual(null, shown(&f));
+        f = try Keyed.build(&t, 3000);
+        try testing.expectEqual(null, shown(&f));
+        // Its box no longer takes what's beneath it.
+        for (f.input.?.regions.items) |r| try testing.expect(!std.meta.eql(r.rect, box));
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 390, .y = 290 } });
+        t_ui.key(&t.ui, .tab);
+        t_ui.key(&t.ui, .tab);
+        _ = try Keyed.build(&t, 3100);
+        _ = try Keyed.build(&t, 3200);
+    }
 }
