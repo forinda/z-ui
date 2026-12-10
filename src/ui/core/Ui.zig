@@ -2464,12 +2464,15 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         var acted = tookInput(&f);
         // Events held back for frames of their own (one click a frame,
         // #534): built now, routed where the widgets were shown, and
-        // only the last shown.
+        // only the last shown, with the first window request asked.
+        var held_request = f.window_request;
         while (!quit and ui.input.split) {
             f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             quit = f.close_window;
             acted = acted or tookInput(&f);
+            if (held_request == null) held_request = f.window_request;
         }
+        f.window_request = held_request;
         if (acted) {
             // Input (or a portal's answer) may change what was drawn
             // before the widget that took it (a theme switch, a
@@ -2558,6 +2561,10 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // shows its own once it can draw (`dirty` stays).
         const size = window.reported_size;
         var f = try ui.buildFrame(window, loop.focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+        // One frame a turn here: events held back for frames of their
+        // own route anew next turn, not against the frame this split
+        // began with (#534).
+        ui.input.split = false;
         if (f.close_window) return true;
         // It took the frame's input: a close or maximize clicked in it
         // is asked for here, or never.
@@ -5431,6 +5438,52 @@ test "#534: a left press after a release waits for the next frame, so each frame
     f = try ui.begin(10, 10, 1);
     try testing.expectEqual(4, f.events.len);
     try f.end();
+}
+
+test "#534: clicks before a frame: a window request from the first's frame isn't lost to the second's" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 100, 100, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            if ((try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 50, .h = 50 }, .{ .click = true })).clicked) f.window_request = .maximize;
+            _ = try f.interact(f.id(@src(), 1), .{ .x = 50, .y = 50, .w = 50, .h = 50 }, .{ .click = true });
+        }
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build);
+    for ([_]f32{ 10, 70 }) |at| {
+        w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = at, .y = at } });
+        w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = at, .y = at } });
+    }
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqualSlices(platform_frame.Request, &.{.maximize}, w.requests());
+}
+
+test "#534: a widget focused by code in the first frame of a split keeps the focus through the next" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const click = [_]Event{
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 5, .y = 5 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = false, .x = 5, .y = 5 } },
+    };
+    var open = false;
+    var field: Id = .none;
+    for (0..4) |frame| {
+        if (frame == 1) for (click ++ click) |e| ui.addEvent(e);
+        var f = try ui.begin(100, 100, 1);
+        // A press here opens a field, which takes the focus once built.
+        if ((try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .{ .click = true })).clicked and !open) {
+            open = true;
+            field = f.id(@src(), 1);
+            _ = try f.interact(field, .{ .x = 0, .y = 50, .w = 50, .h = 20 }, .{ .focus = true });
+            f.focus(field);
+        } else if (open) _ = try f.interact(field, .{ .x = 0, .y = 50, .w = 50, .h = 20 }, .{ .focus = true });
+        try f.end();
+    }
+    try testing.expectEqual(field, ui.input.focused);
 }
 
 test "two drops from other apps before a frame: each reaches the target with its own data" {

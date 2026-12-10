@@ -151,10 +151,14 @@ pub const Input = struct {
         in.next_base = std.math.maxInt(usize);
         in.pressed = .none;
         in.clicked = .none;
-        // A widget that wasn't built can't be held or take keys.
-        if (!in.has(in.active)) in.active = .none;
-        if (!in.has(in.focused)) in.focused = .none;
-        if (in.focused != .none and !in.inTrap(in.focused)) in.focused = .none;
+        // A widget that wasn't built can't be held or take keys. Held:
+        // the frames before built what the app focused since, which
+        // the regions kept don't have.
+        if (!held) {
+            if (!in.has(in.active)) in.active = .none;
+            if (!in.has(in.focused)) in.focused = .none;
+            if (in.focused != .none and !in.inTrap(in.focused)) in.focused = .none;
+        }
 
         var pointer = pointer_before;
         var pointer_scale = scale_before;
