@@ -13,8 +13,10 @@
 //! answers who its parent and children are (`Accessible`), where it is
 //! (`Component`), and its properties (`Properties`); by its role, what it
 //! does (`Action`: a button's click), its text (`Text`: a field's or a
-//! label's) and its value in a range (`Value`: a slider's). Objects are
-//! named by a bus name and an object path, `(so)`.
+//! label's) and its value in a range (`Value`: a slider's; its `Text`
+//! the value in words, aria-valuetext, also the `valuetext` attribute
+//! as GTK 4 gives it, there for a progress bar of unknown length too).
+//! Objects are named by a bus name and an object path, `(so)`.
 //!
 //! What a screen reader asks the app to do (`DoAction`, `GrabFocus`, a
 //! value set) goes through the app's input as a user's would: the bridge
@@ -925,6 +927,14 @@ const Call = struct {
             try c.w.structure();
             try c.w.string("toolkit");
             try c.w.string("zui");
+            // A value in words (aria-valuetext), as GTK gives it: Orca
+            // reads this before Value's Text, so a bar with no range (of
+            // unknown length) is read too.
+            if (c.asNode()) |n| if (n.value.len > 0 and (n.range != null or n.role == .progressbar)) {
+                try c.w.structure();
+                try c.w.string("valuetext");
+                try c.text(n.value);
+            };
             try c.w.endArray(a);
             return "a{ss}";
         }
@@ -2974,6 +2984,20 @@ test "events: a label's text, a field's value and a description changing" {
         \\000000000000000f Object.PropertyChange accessible-value 0 d45
         \\
     );
+    // Value text (aria-valuetext) that stays while the value moves: an
+    // event for each whole percent of the range it moves, not for less.
+    bar[0].value = "3 MB of 10 MB";
+    try h.expectFrame(.{ .nodes = &bar },
+        \\000000000000000f Object.PropertyChange accessible-value 0 d45
+        \\
+    );
+    bar[0].range.?.value = 45.3;
+    try h.expectFrame(.{ .nodes = &bar }, "");
+    bar[0].range.?.value = 50;
+    try h.expectFrame(.{ .nodes = &bar },
+        \\000000000000000f Object.PropertyChange accessible-value 0 d50
+        \\
+    );
 }
 
 test "events: nodes appearing and disappearing, a subtree once at its top" {
@@ -3559,6 +3583,49 @@ fn expectDouble(h: *Harness, view: View, path: []const u8, name: []const u8, wan
     defer a.deinit();
     var v = try a.reader.variant();
     try testing.expectEqual(want, try v.double());
+}
+
+/// The `GetAttributes` dictionary of the node at `path`, as "k=v;" pairs.
+fn attributesOf(h: *Harness, view: View, path: []const u8, buf: []u8) ![]const u8 {
+    var a = try h.ok(view, path, accessible_iface, "GetAttributes", "", .{});
+    defer a.deinit();
+    var dict = try a.reader.array();
+    var out: std.Io.Writer = .fixed(buf);
+    while (dict.peek() != null) {
+        var e = try dict.structure();
+        try out.print("{s}={s};", .{ try e.string(), try e.string() });
+    }
+    return out.buffered();
+}
+
+test "value text: a progress bar's is Value's Text and the valuetext attribute, with a range or without" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 60, 1);
+    try widgets.progress(&f, .{ .x = 0, .y = 0, .w = 200, .h = 10 }, 0.32, .{ .label = "Downloading", .value_text = "3.2 MB of 10 MB" });
+    try widgets.progress(&f, .{ .x = 0, .y = 10, .w = 200, .h = 10 }, null, .{ .label = "Downloading", .value_text = "3.2 MB received" });
+    try widgets.progress(&f, .{ .x = 0, .y = 20, .w = 200, .h = 10 }, null, .{ .label = "Searching" });
+    try widgets.label(&f, .{ .x = 0, .y = 30, .w = 200, .h = 10 }, "3.2 MB", .{});
+    try f.end();
+    const view: View = .{ .nodes = f.semantics.nodes.items, .width = 200, .height = 60 };
+    var buf: [256]u8 = undefined;
+    // With a fraction: the range, and the text in words.
+    try expectDouble(&h, view, path_prefix ++ "x_0", "CurrentValue", 32);
+    var text = try h.ok(view, path_prefix ++ "x_0", properties_iface, "Get", "ss", .{ value_iface, "Text" });
+    defer text.deinit();
+    var tv = try text.reader.variant();
+    try testing.expectEqualStrings("3.2 MB of 10 MB", try tv.string());
+    try testing.expectEqualStrings("toolkit=zui;valuetext=3.2 MB of 10 MB;", try attributesOf(&h, view, path_prefix ++ "x_0", &buf));
+    // Indeterminate: no Value interface (no range), the text as the
+    // attribute Orca reads first (GTK's `valuetext`).
+    try testing.expectEqualStrings("toolkit=zui;valuetext=3.2 MB received;", try attributesOf(&h, view, path_prefix ++ "x_1", &buf));
+    try h.fails(view, path_prefix ++ "x_1", properties_iface, "Get", "ss", .{ value_iface, "Text" }, "org.freedesktop.DBus.Error.UnknownInterface");
+    // None, or a node whose value isn't one in a range: no attribute.
+    try testing.expectEqualStrings("toolkit=zui;", try attributesOf(&h, view, path_prefix ++ "x_2", &buf));
+    try testing.expectEqualStrings("toolkit=zui;", try attributesOf(&h, view, path_prefix ++ "x_3", &buf));
 }
 
 test "Value: a slider's range read, and its value set through the app" {
