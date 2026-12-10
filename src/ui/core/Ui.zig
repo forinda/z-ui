@@ -74,6 +74,7 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
         pub fn takeAnswers(_: *@This(), _: std.mem.Allocator) error{OutOfMemory}![]const secrets.Answer {
             return &.{};
         }
+        pub fn wipeHanded(_: *@This()) void {}
     } = .{},
     pub fn deinit(_: *@This()) void {}
     pub fn notify(_: *@This(), _: Notification) notification.Error!void {
@@ -3175,6 +3176,9 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         // The secrets the last frame heard are zeroed here.
         secret_answers = try d.keyring.takeAnswers(arena);
     };
+    // And by a held rebuild of the frame that heard them, which hears
+    // nothing: they live one frame, not until the next input.
+    if (ui.desktop) |*d| if (ui.hold_events and is_main) d.keyring.wipeHanded();
     // Requests answered too.
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
     const downloaded: []const Downloaded = if (ui.hold_events or !is_main) &.{} else try ui.net.takeDownloads(arena);
@@ -4691,6 +4695,27 @@ test "a secret looked up from a frame: the keyring's answer wakes the loop and t
     try testing.expectEqual(1, app.heard[1].len);
     try testing.expectEqual(app.id, app.heard[1][0].id);
     try testing.expectError(error.NoKeyring, app.heard[1][0].result);
+}
+
+test "a secret heard is zeroed when the next frame begins, a held rebuild of the same frame too" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    defer _ = linux.close(sp[1]);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    const keyring = &ui.desktop.?.keyring;
+    try keyring.answers.append(testing.allocator, .{ .id = 1, .op = .look_up, .result = try testing.allocator.dupe(u8, "s3cret") });
+    const f = try ui.begin(8, 4, 1);
+    try testing.expectEqualStrings("s3cret", (try f.secrets[0].result).?);
+    try testing.expectEqual(1, keyring.handed.items.len);
+    // The frame heard something: `run` builds it again, holding events.
+    ui.hold_events = true;
+    defer ui.hold_events = false;
+    _ = try ui.begin(8, 4, 1);
+    try testing.expectEqual(0, keyring.handed.items.len);
 }
 
 test "a request from a frame: the next frame hears its answer, body in its arena (the wake: Net's \"an answer wakes the loop's waker\")" {
