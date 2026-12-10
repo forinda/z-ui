@@ -877,6 +877,10 @@ fn linger(io: Io, stream: *Io.net.Stream) error{Canceled}!void {
         error.Canceled => return error.Canceled,
         else => return,
     };
+    // Without a read deadline (`readSome`), a browser keeping the
+    // connection open would hold the sign-in: on Windows the page is
+    // ended by the FIN alone.
+    if (builtin.os.tag == .windows) return;
     const deadline: Io.Timeout = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(linger_ms), .clock = .awake } }).toDeadline(io);
     var buf: [1024]u8 = undefined;
     while (true) {
@@ -893,6 +897,14 @@ fn linger(io: Io, stream: *Io.net.Stream) error{Canceled}!void {
 /// datagram receive, which Windows refuses on a TCP stream.
 fn readSome(io: Io, stream: *Io.net.Stream, buf: []u8, deadline: Io.Timeout) !usize {
     var data = [_][]u8{buf};
+    if (builtin.os.tag == .windows) {
+        // ponytail: Zig 0.17's Threaded Io has no socket read with a
+        // timeout on Windows (ConcurrencyUnavailable), so there a read
+        // waits without `deadline`: a quiet connection holds its slot
+        // until it closes or the sign-in ends (the listener's group
+        // cancels it). Use the deadline once std supports it.
+        return (try (try io.operate(.{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } })).net_read).data_len;
+    }
     const r = try (try io.operateTimeout(.{ .net_read = .{
         .socket_handle = stream.socket.handle,
         .data = &data,

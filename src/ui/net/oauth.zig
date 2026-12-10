@@ -610,9 +610,13 @@ test "review: the URL's limit holds as it is built: many long extras end it earl
     const spaces: [max_value]u8 = @splat(' ');
     var names: [max_params][8]u8 = undefined;
     for (&params, &names, 0..) |*p, *n, i| p.* = .{ .name = std.fmt.bufPrint(n, "x{d}", .{i}) catch unreachable, .value = &spaces };
-    var counting: std.testing.FailingAllocator = .init(testing.allocator, .{});
-    try testing.expectError(error.InvalidUrl, authorizeUrl(counting.allocator(), "https://example.org/a", .{ .client_id = "c", .redirect_uri = "r", .state = "s", .challenge = "h", .params = &params }));
-    try testing.expect(counting.allocated_bytes < 4 * Net.max_url);
+    // Built in a fixed budget: growing past the limit before refusing
+    // would be OutOfMemory here, not InvalidUrl. The same on every
+    // system, where a count of bytes allocated depends on how often the
+    // allocator could grow in place.
+    var budget: [4 * Net.max_url]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&budget);
+    try testing.expectError(error.InvalidUrl, authorizeUrl(fixed.allocator(), "https://example.org/a", .{ .client_id = "c", .redirect_uri = "r", .state = "s", .challenge = "h", .params = &params }));
     var too_many: [max_params + 1]Param = @splat(.{ .name = "x", .value = "" });
     for (&too_many, 0..) |*p, i| p.name = names[i % max_params][0..2];
     try testing.expectError(error.InvalidOptions, checkParams(&too_many));
