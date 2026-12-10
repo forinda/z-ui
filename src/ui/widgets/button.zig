@@ -39,6 +39,13 @@ pub const Options = struct {
     kind: Kind = .normal,
     /// Shown, but takes no clicks, keys or focus.
     disabled: bool = false,
+    /// What it does is under way (a check, a send): told to screen
+    /// readers (aria-busy); it still takes presses. Nothing is drawn
+    /// for it: show what's under way where it happens (a spinner in the
+    /// field), with a `status` node to have it said.
+    // ponytail: no spinner in the button itself (libadwaita's); one in
+    // its label's color when an app needs it.
+    busy: bool = false,
 };
 
 /// A button with `text` centered in `rect` (pixels). True when pressed.
@@ -66,7 +73,7 @@ pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
 /// it shows.
 fn base(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!struct { bool, @import("../render/color.zig").Color } {
     const i = if (opts.disabled) @import("../core/input.zig").Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
-    try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = text, .bounds = rect, .disabled = opts.disabled });
+    try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = text, .bounds = rect, .disabled = opts.disabled, .busy = opts.busy });
     const c = f.theme.colors;
     // Hover and press fade the background in and out.
     const bg = if (opts.disabled) c.control else switch (opts.kind) {
@@ -235,6 +242,21 @@ test "a disabled button takes no clicks or focus, looks muted and says it's disa
     try testing.expectEqual(f.theme.colors.text_muted, t_ui.first(&f, .glyph).?.color);
     const s = f.semantics.nodes.items[0].state;
     try testing.expect(s.disabled and !s.focused);
+}
+
+test "#532: a busy button (its action under way) says so, and still takes presses" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{ .busy = true });
+    try testing.expect(f.semantics.nodes.items[0].state.busy);
+    t_ui.click(&t.ui, 20, 20);
+    f = try t.frame(200, 100, 1);
+    try testing.expect(try ok(&f, .{ .busy = true }));
+    f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{});
+    try testing.expect(!f.semantics.nodes.items[0].state.busy);
 }
 
 test "buttons built by one call in a loop are told apart by their key" {
