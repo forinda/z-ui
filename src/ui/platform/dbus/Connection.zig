@@ -275,8 +275,8 @@ pub fn deinit(c: *Connection) void {
     for (c.pending.items) |*r| r.deinit(c.gpa);
     c.pending.deinit(c.gpa);
     c.dropBuffers();
-    @memset(c.in.allocatedSlice(), 0);
-    @memset(c.out.allocatedSlice(), 0);
+    std.crypto.secureZero(u8, c.in.allocatedSlice());
+    std.crypto.secureZero(u8, c.out.allocatedSlice());
     c.in.deinit(c.gpa);
     c.out.deinit(c.gpa);
     c.fds_in.deinit(c.gpa);
@@ -637,7 +637,10 @@ fn nextFromStream(c: *Connection) Error!?Received {
             return c.broken("a message header we can't read, or over 32 MiB")) orelse return c.noneYet();
         if (avail.len < len) return c.noneYet();
         const bytes = try c.gpa.dupe(u8, avail[0..len]);
-        errdefer c.gpa.free(bytes);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            c.gpa.free(bytes);
+        }
         const message = wire.decode(bytes) catch return c.broken("a malformed message");
 
         // The oldest fds queued, as many as it counts, came by its end.

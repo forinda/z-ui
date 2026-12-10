@@ -89,7 +89,7 @@ pub const max_account = 255;
 /// The largest secret: a token, a password, a key; not a file.
 pub const max_secret = 64 << 10;
 /// The most object paths read from a search or an unlock; a delete
-/// deletes these, and the rest the next time.
+/// deletes these, then searches again.
 pub const max_items = 32;
 /// The most ops waiting their turn (they run one at a time).
 pub const max_queued = 16;

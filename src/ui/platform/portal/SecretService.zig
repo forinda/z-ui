@@ -17,14 +17,19 @@
 //! - look up: OpenSession, SearchItems, Unlock(the first locked one)
 //!   when none is unlocked, GetSecret;
 //! - delete: OpenSession, SearchItems, Unlock(the locked ones), Delete
-//!   each.
+//!   each (one already gone, NoSuchObject, counts as deleted); a search
+//!   that kept `max_items` is made again once they're gone, until one
+//!   finds fewer (at most `max_delete_passes` more, then `Failed`).
 //!
 //! Unlock, CreateItem and Delete may answer with a prompt: the desktop's
 //! dialog (the keyring's password, a confirmation). The AddMatch for
 //! `Prompt.Completed` goes out before the first `Prompt.Prompt`, and a
 //! `Completed` counts only on that prompt's path from the service that
-//! opened the op's session (anyone may send us a signal). Replies are
-//! matched by serial; the bus lets only the callee answer a call.
+//! opened the op's session (anyone may send us a signal). That service
+//! leaving the bus while its prompt shows (the bus's `NameOwnerChanged`,
+//! watched from then on) ends the op `NoKeyring`: its `Completed` won't
+//! come. Replies are matched by serial; the bus lets only the callee
+//! answer a call.
 //!
 //! Each op's answer slot is reserved when it is queued, so ending one
 //! never allocates; out of memory while reading a reply ends that op
@@ -51,6 +56,11 @@
 // ponytail: no deadline: a keyring that never answers, or a prompt left
 // open, keeps its op (and those after it) waiting; the frame loop never
 // waits. A deadline on the frame clock and a cancel if apps need them.
+// ponytail: a store replaces only in the default collection, and a look
+// up reads the first item any collection holds with the key: an older
+// one in another collection (KeePassXC with several databases, an alias
+// moved) can be what's read. Prefer items under the default alias, or
+// delete the others on store, if that bites.
 // ponytail: the prompt's window id is "": not modal to the app's window
 // (as Desktop's `parent_window`; xdg-foreign fixes both).
 
@@ -100,8 +110,16 @@ const Job = struct {
     /// The items found (look up: the one read; delete: those deleted).
     items: []const []const u8 = &.{},
     next_item: usize = 0,
+    /// Searches again after a full one (delete).
+    passes: u8 = 0,
 };
 
+/// Most searches again a delete makes: `max_items` × 9 items at most.
+const max_delete_passes = 8;
+
+/// The bus's word that a name's owner changed: the keyring leaving
+/// while its prompt shows ends the op.
+const owner_match = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" ++ secrets.service_name ++ "'";
 const completed_match = "type='signal',sender='" ++ secrets.service_name ++ "',interface='" ++ secrets.prompt_iface ++ "',member='Completed'";
 
 /// Wipes and frees everything.
@@ -164,6 +182,15 @@ pub fn take(s: *SecretService, conn: *Connection, m: wire.Message) Connection.Er
             j.serial = 0;
             if (h.kind == .@"error") {
                 const name = f.error_name orelse "";
+                // Gone between SearchItems and Delete (another client
+                // deleted it): deleted all the same.
+                if (j.step == .delete and std.mem.eql(u8, name, "org.freedesktop.Secret.Error.NoSuchObject")) {
+                    s.deleted(conn) catch |e| switch (e) {
+                        error.OutOfMemory => try s.finish(conn, error.OutOfMemory),
+                        else => |ce| return ce,
+                    };
+                    return true;
+                }
                 log.info("keyring: op {d}: {t} refused ({s})", .{ j.id, j.step, name });
                 try s.finish(conn, secrets.errorOf(name));
                 return true;
@@ -180,6 +207,21 @@ pub fn take(s: *SecretService, conn: *Connection, m: wire.Message) Connection.Er
             return true;
         },
         .signal => {
+            if (j.step == .prompt and std.mem.eql(u8, f.member orelse "", "NameOwnerChanged")) {
+                if (!std.mem.eql(u8, f.interface orelse "", "org.freedesktop.DBus") or
+                    !std.mem.eql(u8, f.sender orelse "org.freedesktop.DBus", "org.freedesktop.DBus") or
+                    !std.mem.eql(u8, f.signature, "sss")) return false;
+                var r = m.reader();
+                const name = r.string() catch return false;
+                const old = r.string() catch return false;
+                const new = r.string() catch return false;
+                if (!std.mem.eql(u8, name, secrets.service_name) or !std.mem.eql(u8, old, j.sender) or new.len != 0) return false;
+                // Its `Completed` will never come.
+                log.info("keyring: op {d}: the keyring left while its prompt showed", .{j.id});
+                j.serial = 0;
+                try s.finish(conn, error.NoKeyring);
+                return true;
+            }
             if (j.step != .prompt or
                 !std.mem.eql(u8, f.member orelse "", "Completed") or
                 !std.mem.eql(u8, f.interface orelse "", secrets.prompt_iface) or
@@ -223,11 +265,7 @@ fn reply(s: *SecretService, conn: *Connection, m: wire.Message) ReplyError!void 
                 try written(w.string("default"));
                 return s.send(conn, .alias, service(secrets.service_path, secrets.service_iface, "ReadAlias"), .{ .signature = "s", .bytes = body.items });
             }
-            var body: std.ArrayList(u8) = .empty;
-            defer body.deinit(s.gpa);
-            var w: wire.Writer = .init(s.gpa, &body);
-            try written(secrets.writeAttributes(&w, j.key));
-            return s.send(conn, .search, service(secrets.service_path, secrets.service_iface, "SearchItems"), .{ .signature = "a{ss}", .bytes = body.items });
+            return s.sendSearch(conn);
         },
         .alias => {
             if (!std.mem.eql(u8, sig, "o")) return error.Malformed;
@@ -291,6 +329,16 @@ fn reply(s: *SecretService, conn: *Connection, m: wire.Message) ReplyError!void 
     }
 }
 
+/// SearchItems for the running op's key.
+fn sendSearch(s: *SecretService, conn: *Connection) Connection.Error!void {
+    const j = s.queue.items[0];
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(s.gpa);
+    var w: wire.Writer = .init(s.gpa, &body);
+    try written(secrets.writeAttributes(&w, j.key));
+    return s.send(conn, .search, service(secrets.service_path, secrets.service_iface, "SearchItems"), .{ .signature = "a{ss}", .bytes = body.items });
+}
+
 /// Unlock(`paths`).
 fn sendUnlock(s: *SecretService, conn: *Connection, paths: []const []const u8) Connection.Error!void {
     var body: std.ArrayList(u8) = .empty;
@@ -308,7 +356,10 @@ fn afterUnlock(s: *SecretService, conn: *Connection) Connection.Error!void {
             var body: std.ArrayList(u8) = .empty;
             // The body carries the secret: zeroed, as the copy the
             // connection queues is once sent.
-            defer secrets_wipeList(s.gpa, &body);
+            defer wipeList(s.gpa, &body);
+            // Room for all of it first: a buffer grown while the secret
+            // is written would leave part of it in the block let go.
+            try body.ensureTotalCapacityPrecise(s.gpa, 256 + j.label.len + j.key.app_id.len + j.key.account.len + j.session.len + j.secret.len);
             var w: wire.Writer = .init(s.gpa, &body);
             try written(secrets.writeCreateItem(&w, j.key, j.label, j.session, j.secret));
             return s.send(conn, .create, service(j.collection, secrets.collection_iface, "CreateItem"), .{ .signature = "a{sv}(oayays)b", .bytes = body.items });
@@ -327,7 +378,18 @@ fn afterUnlock(s: *SecretService, conn: *Connection) Connection.Error!void {
 /// Deletes the next item found, or answers when none is left.
 fn deleteNext(s: *SecretService, conn: *Connection) Connection.Error!void {
     const j = s.queue.items[0];
-    if (j.next_item == j.items.len) return s.finish(conn, null);
+    if (j.next_item == j.items.len) {
+        // A search keeps `max_items`: one that kept that many may have
+        // left some, so search again until one finds fewer.
+        if (j.items.len < secrets.max_items) return s.finish(conn, null);
+        if (j.passes == max_delete_passes) {
+            log.info("keyring: op {d}: still more items after {d} searches", .{ j.id, j.passes });
+            return s.finish(conn, error.Failed);
+        }
+        j.passes += 1;
+        j.next_item = 0;
+        return s.sendSearch(conn);
+    }
     return s.send(conn, .delete, service(j.items[j.next_item], secrets.item_iface, "Delete"), .{});
 }
 
@@ -345,9 +407,12 @@ fn showPrompt(s: *SecretService, conn: *Connection, al: std.mem.Allocator, path:
     if (!s.watching) {
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(s.gpa);
-        var w: wire.Writer = .init(s.gpa, &body);
-        try written(w.string(completed_match));
-        _ = try conn.call(.{ .destination = "org.freedesktop.DBus", .path = "/org/freedesktop/DBus", .interface = "org.freedesktop.DBus", .member = "AddMatch" }, .{ .signature = "s", .bytes = body.items });
+        for ([_][]const u8{ completed_match, owner_match }) |rule| {
+            body.clearRetainingCapacity();
+            var w: wire.Writer = .init(s.gpa, &body);
+            try written(w.string(rule));
+            _ = try conn.call(.{ .destination = "org.freedesktop.DBus", .path = "/org/freedesktop/DBus", .interface = "org.freedesktop.DBus", .member = "AddMatch" }, .{ .signature = "s", .bytes = body.items });
+        }
         s.watching = true;
     }
     var body: std.ArrayList(u8) = .empty;
@@ -409,7 +474,8 @@ fn written(r: wire.Writer.Error!void) Connection.Error!void {
     };
 }
 
-fn secrets_wipeList(gpa: std.mem.Allocator, list: *std.ArrayList(u8)) void {
+/// Zeroes `list`'s whole buffer, then frees it.
+fn wipeList(gpa: std.mem.Allocator, list: *std.ArrayList(u8)) void {
     std.crypto.secureZero(u8, list.allocatedSlice());
     list.deinit(gpa);
 }
@@ -576,6 +642,24 @@ const Pair = struct {
         var r = add.message.reader();
         try testing.expectEqualStrings(completed_match, try r.string());
         try p.bus.reply(add.message, .{});
+        var owner = try waitFor(&p.bus);
+        defer owner.deinit(testing.allocator);
+        try testing.expectEqualStrings("AddMatch", owner.message.header.fields.member.?);
+        var ro = owner.message.reader();
+        try testing.expectEqualStrings(owner_match, try ro.string());
+        try p.bus.reply(owner.message, .{});
+    }
+
+    /// The bus's `NameOwnerChanged(name, old, new)`, sent as from `from`.
+    fn ownerChanged(p: *Pair, name: []const u8, old: []const u8, new: []const u8, from: []const u8) !void {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &body);
+        try w.string(name);
+        try w.string(old);
+        try w.string(new);
+        try p.sendFrom(.{ .kind = .signal, .serial = 0, .fields = .{ .path = "/org/freedesktop/DBus", .interface = "org.freedesktop.DBus", .member = "NameOwnerChanged", .sender = from, .signature = "sss" } }, body.items);
+        try p.pump();
     }
 
     /// OpenSession("plain", "") answered with `session_path`.
@@ -878,6 +962,93 @@ test "delete: the locked ones unlocked, each deleted, a prompt waited for" {
     try p.expectAnswers(&.{.{ .id = 3, .op = .delete, .result = null }});
 }
 
+test "the keyring leaving while its prompt shows: NoKeyring, the next op runs; another name's leaving, or a lookalike not from the bus, changes nothing" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    try p.s.start(&p.conn, 1, .look_up, test_key, "", "");
+    try p.s.start(&p.conn, 2, .delete, test_key, "", "");
+    try p.openSession();
+    try p.search(&.{}, &.{item_a});
+    try p.unlock(&.{item_a}, prompt_path);
+    try p.takeMatch();
+    var m = try p.takeCall(prompt_path, secrets.prompt_iface, "Prompt");
+    defer m.deinit(testing.allocator);
+    try p.answer(m.message, "", "");
+    try p.pump();
+    try p.ownerChanged("org.example.Other", keyring_name, "", "org.freedesktop.DBus");
+    try p.ownerChanged(secrets.service_name, keyring_name, "", ":1.66");
+    try p.ownerChanged(secrets.service_name, ":1.8", "", "org.freedesktop.DBus");
+    try p.expectAnswers(&.{});
+    try p.ownerChanged(secrets.service_name, keyring_name, "", "org.freedesktop.DBus");
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 1, .op = .look_up, .result = error.NoKeyring }});
+    try p.openSession();
+    try p.search(&.{}, &.{});
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 2, .op = .delete, .result = null }});
+}
+
+test "delete: an item gone before its Delete (NoSuchObject) counts as deleted" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    try p.s.start(&p.conn, 3, .delete, test_key, "", "");
+    try p.openSession();
+    try p.search(&.{ item_a, item_b }, &.{});
+    var da = try p.takeCall(item_a, secrets.item_iface, "Delete");
+    defer da.deinit(testing.allocator);
+    try p.refuse(da.message, "org.freedesktop.Secret.Error.NoSuchObject");
+    try p.pump();
+    var db = try p.takeCall(item_b, secrets.item_iface, "Delete");
+    defer db.deinit(testing.allocator);
+    try p.answerPath(db.message, "/");
+    try p.pump();
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 3, .op = .delete, .result = null }});
+}
+
+test "delete: more matches than one search keeps are all deleted, searching again until none is left" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    var names: [secrets.max_items + 1][64]u8 = undefined;
+    var paths: [secrets.max_items + 1][]const u8 = undefined;
+    for (&names, &paths, 0..) |*n, *path, k| path.* = try std.fmt.bufPrint(n, "/org/freedesktop/secrets/collection/login/{d}", .{k + 10});
+    try p.s.start(&p.conn, 3, .delete, test_key, "", "");
+    try p.openSession();
+    try p.search(&paths, &.{});
+    for (paths[0..secrets.max_items]) |path| {
+        var d = try p.takeCall(path, secrets.item_iface, "Delete");
+        defer d.deinit(testing.allocator);
+        try p.answerPath(d.message, "/");
+        try p.pump();
+    }
+    try p.expectAnswers(&.{});
+    try p.search(paths[secrets.max_items..], &.{});
+    var d = try p.takeCall(paths[secrets.max_items], secrets.item_iface, "Delete");
+    defer d.deinit(testing.allocator);
+    try p.answerPath(d.message, "/");
+    try p.pump();
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 3, .op = .delete, .result = null }});
+}
+
+test "a Completed that comes before Prompt's own reply counts; the late reply is ignored" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    try p.s.start(&p.conn, 1, .look_up, test_key, "", "");
+    try p.openSession();
+    try p.search(&.{}, &.{item_a});
+    try p.unlock(&.{item_a}, prompt_path);
+    try p.takeMatch();
+    var m = try p.takeCall(prompt_path, secrets.prompt_iface, "Prompt");
+    defer m.deinit(testing.allocator);
+    try p.completed(prompt_path, false, keyring_name);
+    try p.answer(m.message, "", "");
+    try p.pump();
+    try p.getSecret(item_a, "x");
+    try p.close();
+    try p.expectAnswers(&.{.{ .id = 1, .op = .look_up, .result = "x" }});
+}
+
 test "delete with nothing stored is answered, nothing deleted" {
     var p: Pair = try .init(testing.allocator);
     defer p.deinit();
@@ -981,16 +1152,39 @@ const Watch = struct {
     }
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
         const w: *Watch = @ptrCast(@alignCast(ctx));
+        // Growing moves (alloc, copy, free): the old block is let go
+        // holding what it held.
+        if (new_len > memory.len) {
+            w.check(memory);
+            return false;
+        }
         return w.child.rawResize(memory, alignment, new_len, ra);
     }
-    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
-        return null; // every move goes through alloc and free, so it's seen
+    fn remap(ctx: *anyopaque, memory: []u8, _: std.mem.Alignment, new_len: usize, _: usize) ?[*]u8 {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        // Every move goes through alloc, copy and free: a block grown
+        // past is let go holding what it held.
+        if (new_len > memory.len) w.check(memory);
+        return null;
     }
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const w: *Watch = @ptrCast(@alignCast(ctx));
         w.freed += 1;
-        if (std.mem.indexOf(u8, memory, w.text) != null) w.leaked += 1;
+        w.check(memory);
         w.child.rawFree(memory, alignment, ra);
+    }
+    /// Counts `memory` as leaked when it holds any 16 bytes of the text
+    /// (all of it when shorter). A debug build's `Allocator.free` fills
+    /// a block with undefined bytes before `free` sees it, so a block
+    /// left behind by growth is checked where it is let go: `remap`
+    /// and `resize`, which come first with its bytes still there.
+    fn check(w: *Watch, memory: []const u8) void {
+        const n = @min(16, w.text.len);
+        var i: usize = 0;
+        while (i + n <= w.text.len) : (i += 8) if (std.mem.indexOf(u8, memory, w.text[i..][0..n]) != null) {
+            w.leaked += 1;
+            return;
+        };
     }
 };
 
@@ -1024,6 +1218,23 @@ test "no block freed holds the secret: what was stored, what was looked up, once
     try testing.expectEqual(0, watch.leaked);
 }
 
+test "no block freed holds any part of a long secret stored: the body carrying it never grows past a copy" {
+    var long: [4096]u8 = undefined;
+    for (0..long.len / 8) |k| _ = std.fmt.bufPrint(long[k * 8 ..][0..8], "s{d:0>6}-", .{k}) catch unreachable;
+    var watch: Watch = .{ .child = testing.allocator, .text = &long };
+    {
+        var p: Pair = try .init(watch.allocator());
+        defer p.deinit();
+        try p.s.start(&p.conn, 1, .store, test_key, "A label long enough to matter, more or less", &long);
+        var create = try storeUpToCreate(&p);
+        try p.answerPaths(create.message, item_a, "/");
+        create.deinit(testing.allocator);
+        try p.pump();
+        try p.close();
+    }
+    try testing.expectEqual(0, watch.leaked);
+}
+
 /// Plays a keyring that finds `item_a` holding "s3cret" and answers
 /// every call, until op `id` is answered.
 fn serveUntilAnswered(p: *Pair) !void {
@@ -1040,9 +1251,28 @@ fn serveUntilAnswered(p: *Pair) !void {
             try w.objectPath(session_path);
             try p.answer(m.message, "vo", body.items);
         } else if (std.mem.eql(u8, member, "SearchItems")) {
-            try secrets.writePaths(&w, &.{item_a});
+            // Locked: an Unlock and its prompt every time.
             try secrets.writePaths(&w, &.{});
+            try secrets.writePaths(&w, &.{item_a});
             try p.answer(m.message, "aoao", body.items);
+        } else if (std.mem.eql(u8, member, "ReadAlias")) {
+            try w.objectPath(login);
+            try p.answer(m.message, "o", body.items);
+        } else if (std.mem.eql(u8, member, "Unlock")) {
+            try secrets.writePaths(&w, &.{});
+            try w.objectPath(prompt_path);
+            try p.answer(m.message, "aoo", body.items);
+        } else if (std.mem.eql(u8, member, "Prompt")) {
+            try p.answer(m.message, "", "");
+            try p.pump();
+            try p.completed(prompt_path, false, keyring_name);
+        } else if (std.mem.eql(u8, member, "CreateItem")) {
+            try w.objectPath(item_a);
+            try w.objectPath("/");
+            try p.answer(m.message, "oo", body.items);
+        } else if (std.mem.eql(u8, member, "Delete")) {
+            try w.objectPath("/");
+            try p.answer(m.message, "o", body.items);
         } else if (std.mem.eql(u8, member, "GetSecret")) {
             try w.structure();
             try w.objectPath(session_path);
@@ -1057,20 +1287,24 @@ fn serveUntilAnswered(p: *Pair) !void {
     }
 }
 
-test "out of memory while an op runs: it still ends (found, or OutOfMemory), nothing leaks" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
-        fn run(gpa: std.mem.Allocator) !void {
-            var p: Pair = try .init(gpa);
-            defer p.deinit();
-            try p.s.start(&p.conn, 1, .look_up, test_key, "", "");
-            try serveUntilAnswered(&p);
-            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer arena.deinit();
-            const got = try p.s.takeAnswers(arena.allocator());
-            try testing.expectEqual(1, got.len);
-            if (got[0].result) |v| try testing.expectEqualStrings("s3cret", v.?) else |e| try testing.expectEqual(error.OutOfMemory, e);
-        }
-    }.run, .{});
+test "out of memory while an op runs (store, look up, delete, each through a prompt): it still ends (done, or OutOfMemory), nothing leaks" {
+    inline for (.{ secrets.Op.store, secrets.Op.look_up, secrets.Op.delete }) |op| {
+        try testing.checkAllAllocationFailures(testing.allocator, struct {
+            fn run(gpa: std.mem.Allocator) !void {
+                var p: Pair = try .init(gpa);
+                defer p.deinit();
+                try p.s.start(&p.conn, 1, op, test_key, "l", if (op == .store) "s3cret" else "");
+                try serveUntilAnswered(&p);
+                var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer arena.deinit();
+                const got = try p.s.takeAnswers(arena.allocator());
+                try testing.expectEqual(1, got.len);
+                if (got[0].result) |v| {
+                    if (op == .look_up) try testing.expectEqualStrings("s3cret", v.?) else try testing.expectEqual(null, v);
+                } else |e| try testing.expectEqual(error.OutOfMemory, e);
+            }
+        }.run, .{});
+    }
 }
 
 /// Runs op `id` on a real keyring, polling up to 60 s (a prompt waits for
