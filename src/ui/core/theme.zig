@@ -116,8 +116,8 @@ pub const Theme = struct {
         /// What is wrong: the outline of a field holding text it can't
         /// take, an error's message. At 4.5:1 on the background and
         /// surface in the presets; the default is the light preset's (Latte
-        /// red darkened to 4.5:1 on its surface), and a dark theme of its
-        /// own picks one to match.
+        /// red darkened to 5.5:1 on its surface), so a dark theme of its
+        /// own names one: on Mocha's background it is 2.5:1.
         invalid: Color = .hex(0xb80d32),
         /// What needs care but isn't wrong: a warning's icon and edge
         /// (an info bar). At 3:1 on the background and surface in the
@@ -258,7 +258,7 @@ pub const Theme = struct {
             .on_accent = .hex(0xffffff),
             .scrollbar = .hexa(0x7c7f93f6), // was 0x60 alpha: raised to 3:1
             .scrollbar_hot = .hexa(0x5c5f77ff), // was 0xa0: opaque, to stay darker than at rest
-            .invalid = .hex(0xb80d32), // Latte red 0xd20f39, darkened to 4.5:1 on surface
+            .invalid = .hex(0xb80d32), // Latte red 0xd20f39, darkened past 4.5:1 (5.5:1 on surface)
             .warning = .hex(0x8a5a0b), // Latte yellow 0xdf8e1d, darkened past 3:1 (4.6:1 on surface)
         },
         // Latte's hues, darkened where needed to 4.5:1 on the background.
