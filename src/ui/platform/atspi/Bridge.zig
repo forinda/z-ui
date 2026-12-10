@@ -14,8 +14,9 @@
 //! (`Component`), and its properties (`Properties`); by its role, what it
 //! does (`Action`: a button's click), its text (`Text`: a field's or a
 //! label's) and its value in a range (`Value`: a slider's; its `Text`
-//! the value in words, aria-valuetext, also the `valuetext` attribute
-//! as GTK 4 gives it, there for a progress bar of unknown length too).
+//! the value in words, aria-valuetext; a progress bar's also as the
+//! `valuetext` attribute, as GTK 4 gives it, there for one of unknown
+//! length, with no range, too).
 //! Objects are named by a bus name and an object path, `(so)`.
 //!
 //! What a screen reader asks the app to do (`DoAction`, `GrabFocus`, a
@@ -485,7 +486,7 @@ fn emit(b: *Bridge, e: events.Event) Connection.Error!void {
         },
         .number => |x| {
             try w.variant("d");
-            try w.double(x);
+            try w.double(finite(x)); // as CurrentValue reads it
         },
     }
     try w.endArray(try w.beginArray('{'));
@@ -930,7 +931,10 @@ const Call = struct {
             // A value in words (aria-valuetext), as GTK gives it: Orca
             // reads this before Value's Text, so a bar with no range (of
             // unknown length) is read too.
-            if (c.asNode()) |n| if (n.value.len > 0 and (n.range != null or n.role == .progressbar)) {
+            // Only a progress bar's (`ProgressOptions.value_text`, else
+            // its percent): a slider's or a number field's value is its
+            // number or its typed text, not words for it.
+            if (c.asNode()) |n| if (n.value.len > 0 and n.role == .progressbar) {
                 try c.w.structure();
                 try c.w.string("valuetext");
                 try c.text(n.value);
@@ -2998,6 +3002,26 @@ test "events: a label's text, a field's value and a description changing" {
         \\000000000000000f Object.PropertyChange accessible-value 0 d50
         \\
     );
+    // A value that isn't a number goes as 0, as CurrentValue reads it.
+    bar[0].range.?.value = std.math.nan(f64);
+    try h.expectFrame(.{ .nodes = &bar },
+        \\000000000000000f Object.PropertyChange accessible-value 0 d0
+        \\
+    );
+    // Of unknown length, no range: its words are the value, sent as
+    // text when they change, and only then.
+    bar[0].range = null;
+    bar[0].value = "3 MB received";
+    try h.expectFrame(.{ .nodes = &bar },
+        \\000000000000000f Object.PropertyChange accessible-value 0 "3 MB received"
+        \\
+    );
+    try h.expectFrame(.{ .nodes = &bar }, "");
+    bar[0].value = "4 MB received";
+    try h.expectFrame(.{ .nodes = &bar },
+        \\000000000000000f Object.PropertyChange accessible-value 0 "4 MB received"
+        \\
+    );
 }
 
 test "events: nodes appearing and disappearing, a subtree once at its top" {
@@ -3609,6 +3633,8 @@ test "value text: a progress bar's is Value's Text and the valuetext attribute, 
     try widgets.progress(&f, .{ .x = 0, .y = 10, .w = 200, .h = 10 }, null, .{ .label = "Downloading", .value_text = "3.2 MB received" });
     try widgets.progress(&f, .{ .x = 0, .y = 20, .w = 200, .h = 10 }, null, .{ .label = "Searching" });
     try widgets.label(&f, .{ .x = 0, .y = 30, .w = 200, .h = 10 }, "3.2 MB", .{});
+    var volume: f32 = 3;
+    _ = try widgets.slider(&f, @src(), .{ .x = 0, .y = 40, .w = 200, .h = 20 }, "Volume", &volume, 0, 10, .{ .step = 1 });
     try f.end();
     const view: View = .{ .nodes = f.semantics.nodes.items, .width = 200, .height = 60 };
     var buf: [256]u8 = undefined;
@@ -3626,6 +3652,10 @@ test "value text: a progress bar's is Value's Text and the valuetext attribute, 
     // None, or a node whose value isn't one in a range: no attribute.
     try testing.expectEqualStrings("toolkit=zui;", try attributesOf(&h, view, path_prefix ++ "x_2", &buf));
     try testing.expectEqualStrings("toolkit=zui;", try attributesOf(&h, view, path_prefix ++ "x_3", &buf));
+    // A slider's value is its number, not words the app gave (GTK sets
+    // valuetext only from VALUE_TEXT): none.
+    var p: [max_path]u8 = undefined;
+    try testing.expectEqualStrings("toolkit=zui;", try attributesOf(&h, view, idPath(f.semantics.nodes.items[4].id, &p), &buf));
 }
 
 test "Value: a slider's range read, and its value set through the app" {

@@ -469,7 +469,7 @@ fn valueHash(n: semantics.Node) u64 {
     if (n.range) |r| {
         const span = r.max - r.min;
         const at = if (span > 0) @round(100 * std.math.clamp((r.value - r.min) / span, 0, 1)) else 0;
-        // NaN and infinities compare false: as 0.
+        // NaN, from infinities or a NaN value: one place, never a panic.
         const percent: u8 = if (at >= 0 and at <= 100) @intFromFloat(at) else 0;
         h.update(&.{percent});
     }

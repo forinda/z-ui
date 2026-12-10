@@ -37,12 +37,15 @@ pub const ProgressOptions = struct {
     /// holding it, or one before it. `.none` for none.
     busy: Id = .none,
     /// The value in words, for a screen reader ("3.2 MB of 10 MB",
-    /// "3.2 MB received"): aria-valuetext, AT-SPI's value text. Read in
-    /// place of the percent; a bar of unknown length (null), which has no
-    /// range, has it as its value. Never put it in `label`: the label
-    /// names what is in progress, this says how far it has got. Round it
-    /// so it changes rarely: each change is announced. Kept, as `label`,
-    /// until the frame ends. Empty for none.
+    /// "3.2 MB received"): aria-valuetext, AT-SPI's value text, read in
+    /// place of the percent when the bar is read; a bar of unknown length
+    /// (null), which has no range, has it as its value. Not drawn: an
+    /// amount shown on screen is a label the app lays out beside the bar
+    /// (the same text is fine). Never put it in `label`: the label names
+    /// what is in progress, this says how far it has got. Each change
+    /// sends a value event, so round it to change rarely (Orca speaks a
+    /// moving bar's percent, and the words when the bar is read). Kept,
+    /// as `label`, until the frame ends. Empty for none.
     value_text: []const u8 = "",
 };
 
