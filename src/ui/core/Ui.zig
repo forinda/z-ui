@@ -3681,6 +3681,7 @@ test "Escape cancels a drag out, and the platform is told; no end is heard" {
 }
 
 test "a drag out the platform can't take (out of memory) stays in the app, tried once, and still drops there" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var w: DragOutApp.Headless = try .open(testing.allocator, 8, 4, 1);
     defer w.close();
     var ui = Ui.init(testing.allocator);
@@ -4862,6 +4863,7 @@ test "#416: a scoped theme takes the desktop's accent while following it; a styl
 }
 
 test "#416: a style under its contrast minimum is warned of once, not every frame; the enclosing theme's own failures aren't" {
+    testing.log_level = .err; // its warnings are expected (#606)
     if (builtin.mode != .debug) return error.SkipZigTest; // warned only in Debug builds (`enterTheme`)
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -4960,6 +4962,7 @@ test "high contrast, the app's choice: true or false beats the desktop's, null f
 }
 
 test "the contrast audit checks the theme frames draw with: a high-contrast form under 7:1 is warned of" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     ui.high_contrast = true;
@@ -4974,6 +4977,7 @@ test "the contrast audit checks the theme frames draw with: a high-contrast form
 }
 
 test "a theme that fails the contrast audit is warned about once, not every frame" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     try testing.expectEqual(0, ui.auditTheme()); // dark reads well
@@ -5066,6 +5070,7 @@ test "a frame copies to the window's clipboard and pastes from it" {
 }
 
 test "a frame copies HTML with its plain text, and a paste takes the best format it asks for" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 4, 4, 1);
     defer w.close();
@@ -5126,6 +5131,7 @@ fn clipboardImage() [6]u32 {
 }
 
 test "an image copies as a PNG and pastes back pixel for pixel" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 4, 4, 1);
     defer w.close();
@@ -5257,6 +5263,7 @@ test "a frame's text area goes to the window, only when it changes" {
 }
 
 test "copy says whether the text was published, kept in the window, or refused" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const Refusing = struct {
         pub fn setClipboard(_: *@This(), _: []const u8) error{BrokenPipe}!bool {
             return error.BrokenPipe;
@@ -5285,6 +5292,7 @@ test "copy says whether the text was published, kept in the window, or refused" 
 }
 
 test "a backend without a primary selection has none; one that fails is logged, not returned" {
+    testing.log_level = .err; // its warnings are expected (#606)
     const ClipboardOnly = struct {
         pub fn setClipboard(_: *@This(), _: []const u8) error{}!bool {
             return true;

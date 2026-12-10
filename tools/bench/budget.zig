@@ -224,6 +224,7 @@ test "results are read back as they were written" {
 }
 
 test "budgets are read from ZON; anything else is malformed" {
+    testing.log_level = .err; // its warnings are expected (#606)
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const got = try readBudgets(arena.allocator(),
