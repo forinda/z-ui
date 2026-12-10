@@ -4775,6 +4775,7 @@ test "a request to a server that never answers times out on the headless clock" 
     defer server.stop();
     const App = struct {
         server: *TestServer,
+        net: *@import("../net/Net.zig"),
         conn: ?*TestServer.Conn = null,
         frames: usize = 0,
         heard_at: ?i64 = null,
@@ -4790,6 +4791,9 @@ test "a request to a server that never answers times out on the headless clock" 
             _ = try f.fetch(.{ .url = app.server.url(&buf, "/"), .timeouts = .{ .idle_ms = 1000 } });
             app.conn = try app.server.accept();
             _ = try app.conn.?.readRequest();
+            // The worker counts what it sent in real time; seen late by a
+            // poll of the stepped clock, it would move the idle deadline.
+            try @import("../net/Net.zig").waitQuiet(app.net);
         }
     };
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -4798,7 +4802,7 @@ test "a request to a server that never answers times out on the headless clock" 
     // time, so the answer must be handed over on the clock's turn, not
     // whenever the worker gets to it.
     win.advance(1100);
-    var app: App = .{ .server = &server };
+    var app: App = .{ .server = &server, .net = &ui.net };
     defer if (app.conn) |c| TestServer.done(c);
     try ui.run(testing.io, &win, &app, App.build);
     try testing.expect(app.timed_out);

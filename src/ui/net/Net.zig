@@ -1924,7 +1924,9 @@ test "nothing listening is a network error" {
 
 /// Waits (real time) until request `i`'s progress stays put for 20 ms:
 /// the work is blocked, waiting for the server.
-fn waitQuiet(net: *Net) !void {
+/// Test-only: waits in real time until the first job's progress has
+/// stood still a while, so a poll on a stepped clock sees it as final.
+pub fn waitQuiet(net: *Net) !void {
     var last: u64 = std.math.maxInt(u64);
     var still: usize = 0;
     for (0..5000) |_| {
