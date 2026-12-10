@@ -74,7 +74,7 @@ pub const Activation = struct {
     /// For `open`: local files as absolute paths (a `file:` URI,
     /// decoded), other links (`http`, `https`, `mailto`) and those with
     /// one of the app's schemes (`Ui.url_schemes`) as their URI, as they
-    /// came. A path starts with `/`, a URI never does. Links with other
+    /// came but for the scheme, lowercased (`com.example.app:/cb`). A path starts with `/`, a URI never does. Links with other
     /// schemes are left out.
     files: []const []const u8 = &.{},
     /// For `action`: its name.
@@ -132,14 +132,26 @@ pub fn objectPath(id: []const u8, buf: *[max_path]u8) []const u8 {
 /// `/` percent-encoded. A path stays a path even with `:` or `://` in it
 /// (`/tmp/a://b`, `notes:draft.txt`).
 pub fn appendUri(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cwd: []const u8, arg: []const u8) error{OutOfMemory}!void {
-    return appendUriFor(gpa, out, cwd, arg, &.{});
+    return appendUriFor(gpa, out, cwd, arg, &.{}) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotAppUri => unreachable, // no schemes: never
+    };
 }
 
 /// `appendUri`, also passing an argument with one of the app's
 /// `schemes` (`isAppUri`) through as it is: what a second launch
-/// started for a URL (`Exec=app %U`) hands on.
-pub fn appendUriFor(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cwd: []const u8, arg: []const u8, schemes: []const []const u8) error{OutOfMemory}!void {
-    if (isAppUri(arg, schemes)) return out.appendSlice(gpa, arg);
+/// started for a URL (`Exec=app %U`) hands on, its scheme lowercased
+/// (RFC 3986 §3.1's canonical form). `NotAppUri`: it has one of
+/// `schemes` but isn't one `isAppUri` takes (a space, a control
+/// character, too long): refused, never made a file path.
+pub fn appendUriFor(gpa: std.mem.Allocator, out: *std.ArrayList(u8), cwd: []const u8, arg: []const u8, schemes: []const []const u8) error{ OutOfMemory, NotAppUri }!void {
+    if (declared(arg, schemes)) |colon| {
+        if (!isAppUri(arg, schemes)) return error.NotAppUri;
+        const from = out.items.len;
+        try out.appendSlice(gpa, arg);
+        _ = std.ascii.lowerString(out.items[from..][0..colon], out.items[from..][0..colon]);
+        return;
+    }
     if (arg.len > 0 and arg[0] != '/') if (open_uri.check(arg)) |_| return out.appendSlice(gpa, arg) else |_| {};
     try out.appendSlice(gpa, "file://");
     if (arg.len == 0 or arg[0] != '/') {
@@ -191,10 +203,16 @@ pub fn validScheme(scheme: []const u8) bool {
 // arrives is untrusted; the app checks it (a sign-in's `state`).
 pub fn isAppUri(uri: []const u8, schemes: []const []const u8) bool {
     if (uri.len > max_uri or !open_uri.cleanText(uri)) return false;
-    const colon = std.mem.indexOfScalar(u8, uri, ':') orelse return false;
-    if (colon + 1 == uri.len) return false;
-    for (schemes) |s| if (validScheme(s) and std.ascii.eqlIgnoreCase(uri[0..colon], s)) return true;
-    return false;
+    const colon = declared(uri, schemes) orelse return false;
+    return colon + 1 < uri.len;
+}
+
+/// Where the colon after `uri`'s scheme is when that scheme is one of
+/// `schemes` (valid ones, case ignored); null otherwise.
+fn declared(uri: []const u8, schemes: []const []const u8) ?usize {
+    const colon = std.mem.indexOfScalar(u8, uri, ':') orelse return null;
+    for (schemes) |s| if (validScheme(s) and std.ascii.eqlIgnoreCase(uri[0..colon], s)) return colon;
+    return null;
 }
 
 /// Writes `Open`'s body (as uris, a{sv} platform-data).
@@ -235,7 +253,8 @@ pub fn read(arena: std.mem.Allocator, m: wire.Message) Error!Activation {
 }
 
 /// `read`, also keeping `Open`'s URIs with one of the app's `schemes`
-/// (`isAppUri`) as they came; other schemes are still left out.
+/// (`isAppUri`) as they came, the scheme lowercased (RFC 3986 §3.1);
+/// other schemes are still left out.
 pub fn readFor(arena: std.mem.Allocator, m: wire.Message, schemes: []const []const u8) Error!Activation {
     const member = m.header.fields.member orelse return error.UnknownMethod;
     const sig = m.header.fields.signature;
@@ -275,7 +294,12 @@ fn readFiles(arena: std.mem.Allocator, r: *wire.Reader, schemes: []const []const
         if (n >= max_files or uri.len > max_uri) return error.Invalid;
         var buf: [max_uri]u8 = undefined;
         const kind = open_uri.check(uri) catch {
-            if (isAppUri(uri, schemes)) try files.append(arena, try arena.dupe(u8, uri));
+            if (isAppUri(uri, schemes)) {
+                const copy = try arena.dupe(u8, uri);
+                const colon = declared(copy, schemes).?;
+                _ = std.ascii.lowerString(copy[0..colon], copy[0..colon]);
+                try files.append(arena, copy);
+            }
             continue;
         };
         const file = switch (kind) {
@@ -486,7 +510,7 @@ test "Open keeps URIs of the app's schemes as they came and drops the rest" {
     const uris: []const []const u8 = &.{ "com.example.App:/callback?code=x", "org.other.App:/x", "javascript:alert(1)", "com.example.App:/a b", "file:///tmp/a" };
     const a = try readFor(arena.allocator(), try openBody(&body, uris, ""), &.{"com.example.App"});
     try testing.expectEqual(2, a.files.len);
-    try testing.expectEqualStrings("com.example.App:/callback?code=x", a.files[0]);
+    try testing.expectEqualStrings("com.example.app:/callback?code=x", a.files[0]);
     try testing.expectEqualStrings("/tmp/a", a.files[1]);
     // None declared: as before.
     const b = try read(arena.allocator(), try openBody(&body, uris, ""));
@@ -498,11 +522,34 @@ test "a second launch passes an argument of the app's scheme on as it is; undecl
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     try appendUriFor(testing.allocator, &out, "/home/me", "com.example.App:/cb?state=s", &.{"com.example.App"});
-    try testing.expectEqualStrings("com.example.App:/cb?state=s", out.items);
+    try testing.expectEqualStrings("com.example.app:/cb?state=s", out.items);
     out.clearRetainingCapacity();
     try appendUri(testing.allocator, &out, "/home/me", "com.example.App:/cb");
     try testing.expectEqualStrings("file:///home/me/com.example.App%3A/cb", out.items);
     out.clearRetainingCapacity();
     try appendUriFor(testing.allocator, &out, "/home/me", "notes:draft.txt", &.{"com.example.App"});
     try testing.expectEqualStrings("file:///home/me/notes%3Adraft.txt", out.items);
+}
+
+test "review: an argument of the app's scheme that isn't clean is refused, never made a path" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for ([_][]const u8{ "com.example.App:/cb?code=abc def", "COM.example.app:/a\x01", "com.example.App:" }) |bad| {
+        try testing.expectError(error.NotAppUri, appendUriFor(testing.allocator, &out, "/home/me", bad, &.{"com.example.App"}));
+        try testing.expectEqual(0, out.items.len);
+    }
+}
+
+test "review: the scheme reaches the app lowercased, the rest as it came" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    const a = try readFor(arena.allocator(), try openBody(&body, &.{"COM.Example.APP:/CB?code=X"}, ""), &.{"com.example.App"});
+    try testing.expectEqualStrings("com.example.app:/CB?code=X", a.files[0]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try out.appendSlice(testing.allocator, "x ");
+    try appendUriFor(testing.allocator, &out, "/", "Com.Example.App:/Q", &.{"com.example.App"});
+    try testing.expectEqualStrings("x com.example.app:/Q", out.items);
 }

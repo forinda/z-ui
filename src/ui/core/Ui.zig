@@ -262,8 +262,8 @@ desktop: ?Desktop = null,
 /// 8252 §7.1: `com.example.App`), as its `.desktop` file declares them
 /// (`MimeType=x-scheme-handler/com.example.app;`, `Exec=app %U`). Set
 /// before `singleInstance`, which then hands a later launch's URIs with
-/// these schemes to the running app as they came (`Frame.activations`'
-/// `files`); a first launch reads its own argv
+/// these schemes to the running app as they came, the scheme lowercased
+/// (`Frame.activations`' `files`); a first launch reads its own argv
 /// (`zui.portal.application.isAppUri`). Borrowed: they must outlive the
 /// Ui. One that isn't valid (`application.validScheme`) is ignored,
 /// logged at warn. Any app can claim a scheme (RFC 8252 §8.6): what
@@ -1985,12 +1985,12 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
 // those backends (#467, #468).
 pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []const u8, args: []const []const u8) error{OutOfMemory}!Instance {
     if (builtin.os.tag != .linux) return .first;
+    for (ui.url_schemes) |s| if (!application.validScheme(s)) log.warn("{s} isn't a URL scheme an app may declare (reverse DNS, RFC 8252 §7.1): ignored", .{s});
     try ui.connectDesktop(env);
     const d = if (ui.desktop) |*d| d else {
         log.info("no session bus: {s} runs as an instance of its own", .{app_id});
         return .first;
     };
-    for (ui.url_schemes) |s| if (!application.validScheme(s)) log.warn("{s} isn't a URL scheme an app may declare (reverse DNS, RFC 8252 §7.1): ignored", .{s});
     d.url_schemes = ui.url_schemes;
     const linux = std.os.linux;
     var cwd_buf: [linux.PATH_MAX]u8 = undefined;
@@ -5705,7 +5705,7 @@ test "single instance: the first launch owns the name; a second's files and URIs
     try testing.expectEqual(1, app.heard[1]);
     for (app.heard[2..@min(app.frames, app.heard.len)]) |n| try testing.expectEqual(0, n); // once
     try testing.expectEqualStrings("/tmp/notes.txt", app.file[0..14]);
-    try testing.expectEqualStrings("com.example.App:/cb?state=s", app.uri[0..27]);
+    try testing.expectEqualStrings("com.example.app:/cb?state=s", app.uri[0..27]);
     try testing.expectEqualStrings("tok", win.activationToken().?);
     var reply = try test_bus.waitMessage(&bus);
     defer reply.deinit(testing.allocator);

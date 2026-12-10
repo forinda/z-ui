@@ -1038,10 +1038,18 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
         text.clearRetainingCapacity();
         while (i < args.len and n < application.max_files) : (i += 1) {
             const from = text.items.len;
-            try application.appendUriFor(d.gpa, &text, cwd, args[i], d.url_schemes);
+            application.appendUriFor(d.gpa, &text, cwd, args[i], d.url_schemes) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NotAppUri => {
+                    // Not printed: a callback's URI carries codes.
+                    log.info("argument {d} isn't handed on: a URI of the app's scheme with characters a URI can't have", .{i});
+                    continue;
+                },
+            };
             const uri = text.items[from..];
             if (uri.len > application.max_uri or !wire.validString(uri)) {
-                log.info("{s} isn't handed on: not a file or a URI the app takes", .{args[i]});
+                // Not printed: it may carry a code.
+                log.info("argument {d} isn't handed on: not a file or a URI the app takes", .{i});
                 text.shrinkRetainingCapacity(from);
                 continue;
             }
@@ -2099,7 +2107,7 @@ test "a second launch hands a URI of the app's scheme to the first as it is" {
     const got = t.first.desktop.activations.items;
     try testing.expectEqual(1, got.len);
     try testing.expectEqual(2, got[0].files.len);
-    try testing.expectEqualStrings("com.example.App:/callback?state=s", got[0].files[0]);
+    try testing.expectEqualStrings("com.example.app:/callback?state=s", got[0].files[0]);
     try testing.expectEqualStrings("/home/me/notes.txt", got[0].files[1]);
 }
 
@@ -2122,7 +2130,7 @@ test "the first instance drops schemes it didn't declare and URIs that aren't cl
     try testing.expectEqual(2, got.len);
     try testing.expectEqual(0, got[0].files.len);
     try testing.expectEqual(1, got[1].files.len);
-    try testing.expectEqualStrings("com.example.App:/ok", got[1].files[0]);
+    try testing.expectEqualStrings("com.example.app:/ok", got[1].files[0]);
     // Past max_uri: refused whole.
     const long: [application.max_uri]u8 = @splat('a');
     var r2 = try callApp(&p, "/org/example/App", application.interface, "Open", try openArgs(&body, &.{"com.example.App:/" ++ long}, ""));
