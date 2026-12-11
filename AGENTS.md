@@ -27,6 +27,8 @@ zig build docs                        # API reference (autodoc) in zig-out/docs;
 ```
 
 Run `zig fmt --check src tools examples test build.zig` and `zig build test` before calling work done.
+On real Windows: CONTRIBUTING.md's "Testing on Windows" (a Windows VM over SSH, the branch fetched with git; else the
+Windows cross-build and CI).
 
 ## Layout
 

@@ -40,6 +40,23 @@ zig fmt src tools examples test build.zig
 
 [AGENTS.md](AGENTS.md) has the full layout and the rules the code follows. They apply to people as much as to AI tools.
 
+### Testing on Windows
+
+Without Windows, `zig build test -Dtarget=x86_64-windows` compiles the tests for it (errors other than "unable to
+spawn" are real), and CI's `windows-latest` job runs them on every pull request.
+
+With a Windows VM you can reach over SSH, run them there yourself. A [dockur/windows](https://github.com/dockur/windows)
+container works well on Linux: real Windows under KVM, its SSH on `localhost:2222`. Install Zig 0.17 and Git in it,
+and put your public key in `C:\ProgramData\ssh\administrators_authorized_keys` (only Administrators and SYSTEM may
+access it, or Windows' OpenSSH ignores it). Windows has no rsync, so push your branch and have the VM fetch it:
+
+```sh
+ssh -p 2222 dev@localhost 'if (!(Test-Path C:\src\z-ui)) { git clone -q https://github.com/forinda/z-ui.git C:\src\z-ui }; cd C:\src\z-ui; git fetch -q origin <branch>; git checkout -q -B <branch> FETCH_HEAD; zig build test; "rc=$LASTEXITCODE"'
+```
+
+The shell there is PowerShell; `rc=0` and nothing else is a pass. Pass the command to `ssh` as one string, not
+through a shell variable holding `ssh ...` (zsh doesn't split it).
+
 ## Making a change
 
 1. Pick a **story** issue (a sub-issue of an **epic**, assigned to a **milestone**) and comment that you're taking it.
