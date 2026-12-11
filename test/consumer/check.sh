@@ -52,4 +52,31 @@ test "the app's own icon and a bundled one" {
 }
 ZIG
 zig build icons --summary all
+# A golden screenshot test (`zui.testing.golden`): hello's window drawn
+# headless, written by the first run as a reviewer would accept it, then
+# matched exactly by the second.
+if grep -q 'b.step("golden"' build.zig; then
+    cat >golden_test.zig <<'ZIG'
+const std = @import("std");
+const zui = @import("zui");
+const App = @import("src/main.zig").App;
+test "hello's window, as reviewed" {
+    const gpa = std.testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{};
+    var w: zui.headless.Window = try .open(gpa, 320, 160, 1);
+    defer w.close();
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try zui.testing.golden.expectMatchesFile(w.bitmap(), "goldens/hello.png");
+}
+ZIG
+    ZUI_UPDATE_GOLDENS=1 zig build golden --summary all
+    test -s goldens/hello.png || { echo "missing: goldens/hello.png" >&2; exit 1; }
+    zig build golden --summary all
+    test ! -e goldens/hello.actual.png || { echo "goldens/hello.png didn't match itself" >&2; exit 1; }
+fi
 echo "package ok"

@@ -4,4 +4,5 @@ zig-out/
 docs/superpowers/
 .superpowers/
 *.actual.png
+*.diff.png
 .claude/settings.local.json

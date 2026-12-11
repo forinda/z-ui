@@ -43,4 +43,19 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "zui", .module = zui }, .{ .name = "icons", .module = own } },
     }) });
     b.step("icons", "Test the app's own icons").dependOn(&b.addRunArtifact(icons_test).step);
+
+    // A golden screenshot test, as the testing guide gives it
+    // (`zui.testing.golden`; check.sh writes golden_test.zig): run in the
+    // project's folder, where its goldens are, and every time (the
+    // environment, `ZUI_UPDATE_GOLDENS`, decides what it does).
+    const golden_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("golden_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    }) });
+    const run_golden = b.addRunArtifact(golden_test);
+    run_golden.setCwd(b.path("."));
+    run_golden.has_side_effects = true;
+    b.step("golden", "Compare the app's window with its golden").dependOn(&run_golden.step);
 }
