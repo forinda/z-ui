@@ -40,6 +40,30 @@ zig fmt src tools examples test build.zig
 
 [AGENTS.md](AGENTS.md) has the full layout and the rules the code follows. They apply to people as much as to AI tools.
 
+### Testing on Windows
+
+Without Windows, `zig build test -Dtarget=x86_64-windows` compiles the tests for it (errors other than "unable to
+spawn" are real), and CI's `windows-latest` job runs them on every pull request.
+
+With a Windows VM you can reach over SSH, run them there yourself. A [dockur/windows](https://github.com/dockur/windows)
+container works well on Linux: real Windows under KVM, its SSH on `localhost:2222`. Once, in the VM:
+
+- Install Zig 0.17 and Git.
+- Put your public key in `C:\ProgramData\ssh\administrators_authorized_keys` (only Administrators and SYSTEM may
+  access it, or Windows' OpenSSH ignores it).
+- Make PowerShell the SSH shell (Windows' OpenSSH starts `cmd.exe` by default), in an administrator PowerShell:
+  `New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -Value C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -PropertyType String -Force`
+
+Windows has no rsync, so push your branch and have the VM fetch it, from your fork or from `forinda/z-ui`:
+
+```sh
+ssh -p 2222 dev@localhost 'if (!(Test-Path C:\src\z-ui)) { git clone -q https://github.com/forinda/z-ui.git C:\src\z-ui }; cd C:\src\z-ui; git fetch -q https://github.com/<you>/z-ui.git <branch>; git checkout -q -B <branch> FETCH_HEAD; git clean -fdq; zig build test; "rc=$LASTEXITCODE"'
+```
+
+`git clean` removes files a failed run left (a golden image written by its first run), so each run tests the commit
+fetched, as CI's fresh clone does; ignored caches stay. `rc=0` and nothing else is a pass. Pass the command to `ssh`
+as one string, not through a shell variable holding `ssh ...` (zsh doesn't split it).
+
 ## Making a change
 
 1. Pick a **story** issue (a sub-issue of an **epic**, assigned to a **milestone**) and comment that you're taking it.
