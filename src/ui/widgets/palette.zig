@@ -139,7 +139,8 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     const pad_x = @round(f.theme.spacing.md * s);
     while (try l.next()) |row| {
         const item = items[matches[row.index]];
-        const r: Rect = .{ .x = row.rect.x + pad_x, .y = row.rect.y, .w = @max(0, row.rect.w - 2 * pad_x), .h = row.rect.h };
+        const in_row = row.inner(); // clear of the scrollbar
+        const r: Rect = .{ .x = in_row.x + pad_x, .y = in_row.y, .w = @max(0, in_row.w - 2 * pad_x), .h = in_row.h };
         const lit = try common.matched(f, query.items, item.label);
         if (item.detail.len > 0) {
             const dw = @min(r.w / 2, @ceil(measure.width(f.faces, item.detail, f.theme.text.small * s)));
@@ -442,4 +443,30 @@ test "actions in the palette: label and shortcut shown, disabled ones left out, 
     try testing.expect(!x.open);
     try x.frame();
     try testing.expectEqual(0, x.ran.items.len);
+}
+
+test "with more items than fit, the shortcuts stay clear of the scrollbar" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var many: [40]Item = undefined;
+    for (&many) |*it| it.* = .{ .label = "a command", .detail = "Ctrl+Alt+Down" };
+    var open = true;
+    var query: std.ArrayList(u8) = .empty;
+    defer query.deinit(testing.allocator);
+    for (0..2) |_| {
+        var f = try t.frame(800, 600, 1);
+        _ = try palette(&f, @src(), &open, testing.allocator, &query, &many, .{});
+        var bar: ?Rect = null;
+        for (f.semantics.nodes.items) |n| if (n.role == .scrollbar) {
+            bar = n.bounds;
+        };
+        var details: usize = 0;
+        for (f.semantics.nodes.items) |n| if (n.role == .label and std.mem.eql(u8, n.label, "Ctrl+Alt+Down")) {
+            details += 1;
+            if (bar) |b| try testing.expect(n.bounds.x + n.bounds.w <= b.x);
+        };
+        try f.end();
+        try testing.expect(details > 0);
+    }
 }
