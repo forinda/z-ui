@@ -105,6 +105,17 @@ pub const Hsv = @import("render/color.zig").Hsv;
 /// CPU pixel buffer, premultiplied ARGB8888 (`pack` turns a `Color` into
 /// a pixel); what a headless window's frames are drawn into.
 pub const Bitmap = @import("render/Bitmap.zig");
+/// PNG files written from a `Bitmap` (`png.encode`: 8-bit RGBA, stored
+/// DEFLATE) and read back (`png.decode`); `media.png` is the full decoder.
+pub const png = @import("render/png.zig");
+/// For apps' tests: `testing.golden.expectMatchesFile(bitmap, path)`
+/// compares a headless window's frame with a reviewed PNG in the app's
+/// tree (written when missing; `ZUI_UPDATE_GOLDENS=1` updates it; on a
+/// mismatch the actual image and a diff are written beside it).
+pub const testing = struct {
+    /// Golden-image checks (render/golden.zig).
+    pub const golden = @import("render/golden.zig");
+};
 /// Contrast and gamma for glyph coverage (`Ui.glyphs.contrast`): text as heavy dark on light as light on dark.
 pub const TextContrast = @import("render/TextContrast.zig");
 /// An OpenType/TrueType font parsed from its bytes (`Font.parse`).
