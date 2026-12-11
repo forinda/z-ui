@@ -114,6 +114,15 @@ pub const Row = struct {
     /// The row's semantic node (its index in `Frame.semantics.nodes`).
     node: usize,
 
+    /// The row less the part the vertical scrollbar lies over while the
+    /// rows don't all fit: where right-aligned content (a shortcut) goes.
+    pub fn inner(r: Row) Rect {
+        const l = r.list;
+        const bar: f32 = if (l.bounds.content_h > l.rect.h) l.bounds.bar else 0;
+        const right = @min(r.rect.x + r.rect.w, l.rect.x + l.rect.w - bar);
+        return .{ .x = r.rect.x, .y = r.rect.y, .w = @max(0, right - r.rect.x), .h = r.rect.h };
+    }
+
     /// Whether a tree row has children, and if they show.
     pub const Node = enum { leaf, closed, open };
 
