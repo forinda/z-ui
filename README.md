@@ -60,39 +60,93 @@ everything from the window to the glyph in one codebase you can read.
 
 ## A first app
 
-A widget is a function. A frame is built from your state, laid out, and drawn; zui keeps what widgets need between
-frames by stable ids. Adapted from [`examples/hello.zig`](examples/hello.zig):
-
-```zig
-pub fn build(app: *App, f: *zui.Ui.Frame) !void {
-    const text = if (app.clicks == 0) "Hello from zui." else "Clicked.";
-    var l: zui.layout.Layout = .init(f.arena);
-    const column = try l.node(.none, .{ .dir = .column, .padding = .all(24), .gap = 24 });
-    const label = try l.node(column, .{ .content = try zui.widgets.labelContent(f, text, .{}) });
-    const button = try l.node(column, .{ .content = try zui.widgets.buttonContent(f, "Click me") });
-    l.solve(f.content);
-
-    try zui.widgets.label(f, l.rect(label), text, .{});
-    if (try zui.widgets.button(f, @src(), l.rect(button), "Click me", .{ .kind = .primary })) app.clicks += 1;
-}
-```
-
-## Use it
-
-zui is a Zig package. In your project:
+zui is a Zig package (Zig 0.17, nothing else). From an empty folder, a window with a line of text and a button
+counting its clicks:
 
 ```sh
+zig init --minimal
 zig fetch --save git+https://github.com/forinda/z-ui#v0.5.0
 ```
 
-then import its `zui` module into your executable in `build.zig`:
+`build.zig`: an executable importing zui's `zui` module.
 
 ```zig
-const zui = b.dependency("z_ui", .{ .target = target, .optimize = optimize }).module("zui");
-exe.root_module.addImport("zui", zui);
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const zui = b.dependency("z_ui", .{ .target = target, .optimize = optimize }).module("zui");
+
+    const exe = b.addExecutable(.{
+        .name = "hello",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zui", .module = zui }},
+        }),
+    });
+    b.installArtifact(exe);
+    const run = b.addRunArtifact(exe);
+    b.step("run", "Run the app").dependOn(&run.step);
+}
 ```
 
-[Getting started](https://forinda.github.io/z-ui-website/guide/getting-started) walks through a first app. What changed in each release:
+`src/main.zig`: a widget is a function, and a frame is built from your state each time something changes; zui keeps
+what widgets need between frames by stable ids (`@src()`).
+
+```zig
+const std = @import("std");
+const zui = @import("zui");
+
+/// The app's state. zui is immediate mode: `build` draws the window from
+/// it every frame, and widgets say what happened to them.
+const App = struct {
+    clicks: u32 = 0,
+
+    fn build(app: *App, f: *zui.Ui.Frame) !void {
+        const w = zui.widgets;
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+
+        var buf: [64]u8 = undefined;
+        const text = if (app.clicks == 0) "Hello from zui." else try std.fmt.bufPrint(&buf, "Clicked {d} times.", .{app.clicks});
+
+        // A column: the text, then the button, each as big as its content.
+        const pad = f.theme.spacing.xl * f.scale;
+        var l: zui.layout.Layout = .init(f.arena);
+        const column = try l.node(.none, .{ .dir = .column, .padding = .all(pad), .gap = pad });
+        const label = try l.node(column, .{ .content = try w.labelContent(f, text, .{}) });
+        const button = try l.node(column, .{ .content = try w.buttonContent(f, "Click me") });
+        l.solve(f.content);
+
+        try w.label(f, l.rect(label), text, .{});
+        if (try w.button(f, @src(), l.rect(button), "Click me", .{ .kind = .primary })) app.clicks += 1;
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    var ui = zui.Ui.init(init.gpa);
+    defer ui.deinit();
+    // Widgets draw text in zui's bundled sans (Inter).
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+
+    var window = try zui.Window.openFromEnv(init.gpa, init.environ_map, "hello", null);
+    defer window.close();
+
+    var app: App = .{};
+    try ui.run(init.io, &window, &app, App.build);
+}
+```
+
+```sh
+zig build run
+```
+
+[Getting started](https://forinda.github.io/z-ui-website/guide/getting-started) walks through it line by line;
+[`examples/hello.zig`](examples/hello.zig) is the same app with its test. What changed in each release:
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Try it
