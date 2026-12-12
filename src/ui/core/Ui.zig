@@ -35,6 +35,7 @@ const ImageCache = @import("../render/ImageCache.zig");
 const TextContrast = @import("../render/TextContrast.zig");
 const text_run = @import("../text/run.zig");
 const icons = @import("../icons/icons.zig");
+const fuzzy = @import("../text/fuzzy.zig");
 const bidi = @import("../text/bidi.zig");
 const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
@@ -200,6 +201,9 @@ images: ImageCache,
 runs: text_run.Cache,
 /// Vector icons' outlines kept across frames (`Frame.iconPath`).
 icon_paths: icons.Cache,
+/// Fuzzy rankings kept across frames (`Frame.rank`): a palette's or a
+/// combobox's, made again only when its query or items change.
+ranks: fuzzy.Ranks,
 /// The tray icon's pixmaps (`Frame.tray`), drawn when it changes.
 tray_icon: tray_.IconCache = .{},
 /// Scratch canvas for shapes, created on first render.
@@ -888,6 +892,9 @@ pub const Frame = struct {
     /// Where icons' outlines are kept; null in frames built by hand,
     /// where `iconPath` decodes into the arena.
     icon_paths: ?*icons.Cache = null,
+    /// Where fuzzy rankings are kept; null in frames built by hand, where
+    /// `rank` ranks into the arena.
+    ranks: ?*fuzzy.Ranks = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
     /// the topmost scroll region under the pointer; for a left press,
     /// the widget pressed (so an app can take presses in order with keys
@@ -1682,6 +1689,16 @@ pub const Frame = struct {
         return icons.segments(f.arena, d);
     }
 
+    /// `fuzzy.rank` of `count` candidates (`ctx.label(k)`, null to leave
+    /// one out) by `query`, for the widget `owner`: kept across frames and
+    /// made again only when the query or a label changes, so a palette of
+    /// thousands of items costs nothing while it sits open. Valid until
+    /// the next frame.
+    pub fn rank(f: *Frame, owner: Id, query: []const u8, count: usize, ctx: anytype) error{OutOfMemory}![]const usize {
+        if (f.ranks) |r| return r.get(@backingInt(owner), query, count, ctx);
+        return fuzzy.rank(f.arena, query, count, ctx);
+    }
+
     /// `shaped` (from `textRun`) cut into lines no wider than `width`, kept
     /// with the run: wrapped again only when the width changes. Valid
     /// until the frame ends or the same text is wrapped at another width
@@ -1887,7 +1904,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -2253,6 +2270,7 @@ pub fn deinit(ui: *Ui) void {
     ui.images.deinit();
     ui.runs.deinit();
     ui.icon_paths.deinit();
+    ui.ranks.deinit();
     ui.tray_icon.deinit(ui.gpa);
     ui.store.deinit();
     ui.input.deinit();
@@ -3277,6 +3295,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     if (is_main) {
         ui.runs.beginFrame();
         ui.icon_paths.beginFrame();
+        ui.ranks.beginFrame();
     }
     _ = ui.auditTheme();
     ui.frames_begun += 1;
@@ -3329,6 +3348,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .escape_taken = escape_taken,
         .runs = &ui.runs,
         .icon_paths = &ui.icon_paths,
+        .ranks = &ui.ranks,
         .targets = targets,
         .faces = ui.faces,
         .window_id = ui.building,

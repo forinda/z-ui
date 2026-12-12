@@ -66,8 +66,9 @@ pub fn socketPath(buf: []u8, runtime_dir: ?[]const u8, display: ?[]const u8) err
 
 /// Connects to the compositor socket at `path`. `ConnectionRefused`
 /// when nothing is there, or nothing listening (refused or reset): no
-/// compositor at that name.
-pub fn connect(path: []const u8) (Error || error{ NameTooLong, ConnectionRefused })!Connection {
+/// compositor at that name. `AccessDenied` for a socket the app may
+/// not open (EACCES, EPERM), not logged.
+pub fn connect(path: []const u8) (Error || error{ NameTooLong, ConnectionRefused, AccessDenied })!Connection {
     var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
     if (path.len >= addr.path.len) return error.NameTooLong;
     @memcpy(addr.path[0..path.len], path);
@@ -77,6 +78,9 @@ pub fn connect(path: []const u8) (Error || error{ NameTooLong, ConnectionRefused
     const rc = linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un));
     switch (linux.errno(rc)) {
         .NOENT, .CONNREFUSED, .CONNRESET => return error.ConnectionRefused,
+        // Another user's socket, or a directory on the way we may not
+        // search: the app's to explain, not a fault of ours.
+        .ACCES, .PERM => return error.AccessDenied,
         else => _ = try check(rc),
     }
     return fromFd(fd);

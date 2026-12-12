@@ -72,6 +72,34 @@ fn Decoded(comptime max: usize) type {
     };
 }
 
+/// Whether `query`'s code points are a subsequence of `candidate`'s, case
+/// aside (simple lowercase mapping, as `score` compares them): bytes below
+/// 0x80 lowered as ASCII in place, only the rest decoded.
+pub fn hasMatch(query: []const u8, candidate: []const u8) bool {
+    var qi: usize = 0;
+    var ci: usize = 0;
+    while (qi < query.len) {
+        const want = lowerAt(query, &qi);
+        while (true) {
+            if (ci >= candidate.len) return false;
+            if (lowerAt(candidate, &ci) == want) break;
+        }
+    }
+    return true;
+}
+
+/// The code point at `i.*` in `text`, lowered; `i.*` moved past it.
+fn lowerAt(text: []const u8, i: *usize) u21 {
+    const b = text[i.*];
+    if (b < 0x80) {
+        i.* += 1;
+        return std.ascii.toLower(b);
+    }
+    const u = utf8.decode(text[i.*..]);
+    i.* += u.len;
+    return case.lower(u.cp);
+}
+
 /// The bonus for a match at `cp`, after `prev`.
 fn bonusAfter(prev: u21, cp: u21) f32 {
     return switch (prev) {
@@ -95,6 +123,9 @@ fn count(text: []const u8) usize {
 /// An empty query matches everything with 0.
 pub fn score(query: []const u8, candidate: []const u8) ?f32 {
     if (query.len == 0) return 0;
+    // Most candidates fail this for a query past a few letters: no
+    // decoding, bonuses or program for them (fzy's has_match).
+    if (!hasMatch(query, candidate)) return null;
     var q: Decoded(max_query) = .{};
     q.init(query);
     var c: Decoded(max_candidate) = .{};
@@ -144,6 +175,7 @@ fn row(q: anytype, c: anytype, i: usize, d_up: []const f32, m_up: []const f32, d
 /// it doesn't match.
 pub fn positions(gpa: std.mem.Allocator, query: []const u8, candidate: []const u8) error{OutOfMemory}!?[]usize {
     if (query.len == 0) return try gpa.alloc(usize, 0);
+    if (!hasMatch(query, candidate)) return null;
     const q = try gpa.create(Decoded(max_query));
     defer gpa.destroy(q);
     q.init(query);
@@ -213,6 +245,110 @@ pub fn rank(gpa: std.mem.Allocator, query: []const u8, count_: usize, ctx: anyty
     for (scored.items, out) |sc, *o| o.* = sc.index;
     return out;
 }
+
+/// Rankings kept across frames, one per owner (a widget's id): `get`
+/// ranks again only when the query or the candidates' labels changed
+/// (a hash of them all, which is far cheaper than scoring), so an open
+/// palette's idle frames rank nothing. `Ui.ranks`, `Frame.rank`.
+// ponytail: the labels are told apart by a 64-bit hash of them all; a
+// collision would keep a stale ranking until the next change. Compare
+// the labels themselves if that ever matters.
+pub const Ranks = struct {
+    gpa: std.mem.Allocator,
+    map: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
+    /// Rankings replaced this frame, freed by the next `beginFrame`.
+    retired: std.ArrayList([]usize) = .empty,
+    /// Found kept, and ranked: for tests.
+    hits: u64 = 0,
+    misses: u64 = 0,
+    /// Dropped since the table was last rebuilt (`hash_map.compact`).
+    removed: usize = 0,
+
+    const Entry = struct { key: u64, indices: []usize, used: bool };
+
+    /// An empty cache.
+    pub fn init(gpa: std.mem.Allocator) Ranks {
+        return .{ .gpa = gpa };
+    }
+
+    /// Frees what it keeps.
+    pub fn deinit(r: *Ranks) void {
+        var it = r.map.valueIterator();
+        while (it.next()) |e| r.gpa.free(e.indices);
+        r.map.deinit(r.gpa);
+        r.freeRetired();
+        r.retired.deinit(r.gpa);
+    }
+
+    fn freeRetired(r: *Ranks) void {
+        for (r.retired.items) |old| r.gpa.free(old);
+        r.retired.clearRetainingCapacity();
+    }
+
+    /// How many owners have a ranking kept.
+    pub fn count(r: *const Ranks) usize {
+        return r.map.count();
+    }
+
+    /// `rank(query, count_, ctx)` for `owner`, kept: the last one when
+    /// neither the query nor any label changed. Valid until the next
+    /// `beginFrame`.
+    pub fn get(r: *Ranks, owner: u64, query: []const u8, count_: usize, ctx: anytype) error{OutOfMemory}![]const usize {
+        const key = keyOf(query, count_, ctx);
+        const slot = r.map.getPtr(owner);
+        if (slot) |e| {
+            e.used = true;
+            if (e.key == key) {
+                r.hits += 1;
+                return e.indices;
+            }
+        }
+        try r.retired.ensureUnusedCapacity(r.gpa, 1);
+        const fresh = try rank(r.gpa, query, count_, ctx);
+        if (slot) |e| {
+            r.retired.appendAssumeCapacity(e.indices);
+            e.* = .{ .key = key, .indices = fresh, .used = true };
+        } else {
+            errdefer r.gpa.free(fresh);
+            try r.map.put(r.gpa, owner, .{ .key = key, .indices = fresh, .used = true });
+        }
+        r.misses += 1;
+        return fresh;
+    }
+
+    /// Starts a frame: drops the rankings the last frame didn't use, and
+    /// those replaced in it.
+    pub fn beginFrame(r: *Ranks) void {
+        r.freeRetired();
+        var it = r.map.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.used) {
+                kv.value_ptr.used = false;
+                continue;
+            }
+            r.gpa.free(kv.value_ptr.indices);
+            r.map.removeByPtr(kv.key_ptr);
+            r.removed += 1;
+        }
+        @import("../hash_map.zig").compact(&r.map, r.gpa, &r.removed);
+    }
+
+    /// A hash of what a ranking is made from: the query, the count and
+    /// every label (left out ones told apart from empty ones).
+    fn keyOf(query: []const u8, count_: usize, ctx: anytype) u64 {
+        var h: std.hash.Wyhash = .init(0);
+        h.update(std.mem.asBytes(&query.len));
+        h.update(query);
+        h.update(std.mem.asBytes(&count_));
+        for (0..count_) |k| {
+            const text = ctx.label(k);
+            const len: u64 = if (text) |t| t.len else std.math.maxInt(u64);
+            h.update(std.mem.asBytes(&len));
+            if (text) |t| h.update(t);
+        }
+        return h.final();
+    }
+};
 
 /// Matches each query code point at its first place after the last; the
 /// score adds the same bonuses and gaps. Fills `out` (bytes) when given.
@@ -324,4 +460,71 @@ test "#427: rank lists the matches best first, ties in their order, leaving out 
     defer testing.allocator.free(all);
     try testing.expectEqualSlices(usize, &.{ 0, 1, 3, 4 }, all);
     try testing.expectError(error.OutOfMemory, rank(testing.failing_allocator, "of", ctx.labels.len, ctx));
+}
+
+test "#649: hasMatch is the subsequence test score makes, any case, ASCII or not" {
+    const cases = [_]struct { q: []const u8, c: []const u8, want: bool }{
+        .{ .q = "sf", .c = "save_file", .want = true },
+        .{ .q = "SF", .c = "save_file", .want = true },
+        .{ .q = "sf", .c = "SAVE_FILE", .want = true },
+        .{ .q = "fs", .c = "save_file", .want = false },
+        .{ .q = "comp", .c = "src/app/component.ts", .want = true },
+        .{ .q = "compz", .c = "src/app/component.ts", .want = false },
+        .{ .q = "éa", .c = "ÉCOLE/Anna", .want = true }, // É lowered to é
+        .{ .q = "éa", .c = "ÉCOLE/Ännchen", .want = false }, // Ä lowers to ä, not a
+        .{ .q = "ÉÄ", .c = "école/ännchen", .want = true },
+        .{ .q = "äé", .c = "école/ännchen", .want = false },
+        .{ .q = "k", .c = "\u{212A}elvin", .want = true }, // the Kelvin sign lowers to k
+        .{ .q = "\u{212A}", .c = "kelvin", .want = true },
+        .{ .q = "σς", .c = "ΣΣ", .want = false }, // simple mappings only: Σ lowers to σ, never ς
+        .{ .q = "a\xffb", .c = "xa\xff\xffb", .want = true },
+        .{ .q = "abc", .c = "ab", .want = false },
+        .{ .q = "x", .c = "", .want = false },
+    };
+    for (cases) |k| {
+        try testing.expectEqual(k.want, hasMatch(k.q, k.c));
+        // score agrees: null exactly when there's no subsequence.
+        try testing.expectEqual(k.want, score(k.q, k.c) != null);
+    }
+}
+
+test "#649: Ranks ranks again only when the query or the labels change, and drops what a frame didn't use" {
+    const Labels = struct {
+        labels: []const ?[]const u8,
+        pub fn label(c: @This(), k: usize) ?[]const u8 {
+            return c.labels[k];
+        }
+    };
+    var r: Ranks = .init(testing.allocator);
+    defer r.deinit();
+    var labels = [_]?[]const u8{ "proof", "open_file", "of" };
+    const ctx: Labels = .{ .labels = &labels };
+    const a = try r.get(1, "of", labels.len, ctx);
+    try testing.expectEqualSlices(usize, &.{ 2, 1, 0 }, a);
+    try testing.expectEqual(1, r.misses);
+    // The same query and labels: the same ranking, not made again.
+    const b = try r.get(1, "of", labels.len, ctx);
+    try testing.expectEqual(a.ptr, b.ptr);
+    try testing.expectEqual(1, r.hits);
+    // Another owner ranks for itself.
+    _ = try r.get(2, "of", labels.len, ctx);
+    try testing.expectEqual(2, r.misses);
+    // A query typed, a label changed or left out: ranked again. The
+    // earlier ranking stays readable until the next frame begins.
+    const c = try r.get(1, "o", labels.len, ctx);
+    try testing.expectEqualSlices(usize, &.{ 2, 1, 0 }, c); // "of" whole first
+    try testing.expectEqualSlices(usize, &.{ 2, 1, 0 }, a);
+    labels[2] = null;
+    try testing.expectEqualSlices(usize, &.{ 1, 0 }, try r.get(1, "o", labels.len, ctx));
+    try testing.expectEqual(4, r.misses);
+    // A frame that doesn't use owner 2 drops it.
+    r.beginFrame();
+    _ = try r.get(1, "o", labels.len, ctx);
+    r.beginFrame();
+    try testing.expectEqual(1, r.count());
+    try testing.expectEqual(2, r.hits);
+    // Out of memory: an error, nothing kept or leaked.
+    var tiny: Ranks = .init(testing.failing_allocator);
+    defer tiny.deinit();
+    try testing.expectError(error.OutOfMemory, tiny.get(1, "o", labels.len, ctx));
 }

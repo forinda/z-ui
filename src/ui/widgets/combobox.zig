@@ -367,7 +367,7 @@ const Builder = struct {
     field_pressed: bool = false,
     changed: bool = false,
     /// The options the text matches, best first.
-    matches: []usize = &.{},
+    matches: []const usize = &.{},
     out: std.ArrayList(Ordered) = .empty,
     /// A chip's x clicked, not yet removed: by the event at `at`.
     chip_click: ?struct { at: usize, text: []const u8 } = null,
@@ -401,7 +401,7 @@ const Builder = struct {
     }
 
     fn rank(b: *Builder) error{OutOfMemory}!void {
-        b.matches = try fuzzy.rank(b.f.arena, b.text.items, b.options.len, Labels{ .options = b.options });
+        b.matches = try b.f.rank(b.field, b.text.items, b.options.len, Labels{ .options = b.options });
         if (b.st.active) |a| if (a >= b.matches.len) {
             b.st.active = null;
         };
@@ -768,6 +768,19 @@ test "#427: Alt+Down opens with none active; Down and Up move the active option,
     try testing.expect(!x.node(.combobox).?.state.expanded);
     try testing.expect(x.node(.combobox).?.state.focused);
     try testing.expect(x.node(.list) == null);
+}
+
+test "#649: an open combobox ranks its options again only when the text changes" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.focusField();
+    t_ui.typeText(&x.t.ui, "ken");
+    try x.frame();
+    const misses = x.t.ui.ranks.misses;
+    for (0..5) |_| try x.frame();
+    try testing.expectEqual(misses, x.t.ui.ranks.misses);
+    try testing.expect(x.row("Kenya") != null);
 }
 
 test "#427: Down on a closed combobox opens it on the first option" {
