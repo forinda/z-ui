@@ -213,7 +213,9 @@ pub const Group = struct {
         const changed = !opts.disabled and common.activated(f, id, p.i);
         if (changed) on.* = !on.*;
         try g.rowNode(id, p, .{ .id = id, .role = .@"switch", .label = title, .bounds = p.rect, .disabled = opts.disabled, .checked = on.* }, opts);
-        try check.switchFace(f, id, p.end, on.*, p.i.hovered, opts.disabled);
+        // A row too narrow for the switch (its end gave way, `row`)
+        // draws none: the row is still the switch, read and pressed.
+        if (p.end.w >= size[0]) try check.switchFace(f, id, p.end, on.*, p.i.hovered, opts.disabled);
         return changed;
     }
 
@@ -1098,6 +1100,27 @@ test "review of #658 on main: a narrow action row with a value and a suffix stay
     };
     try testing.expectEqual(2, seen);
     try f.end();
+}
+
+test "review of #664: a switch row too narrow for its switch draws none, rather than a knob outside its track" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]f32{ 380, 44 }) |w| {
+        var f = try t.frame(400, 300, 1);
+        var g = try beginPreferencesGroup(&f, @src(), .{ .x = 0, .y = 0, .w = w, .h = 0 }, "", "", .{});
+        var on = false;
+        _ = try g.switchRow(@src(), "Wrap", &on, .{});
+        _ = try g.end();
+        const size = check.switchSize(&f);
+        var tracks: usize = 0;
+        for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.control)) {
+            try testing.expect(c.rect.rect.w >= size[0]);
+            tracks += 1;
+        };
+        try testing.expectEqual(@as(usize, if (w == 380) 1 else 0), tracks);
+        try f.end();
+    }
 }
 
 test "golden: a preferences group with a row of each kind, dark, light and high contrast" {
