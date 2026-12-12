@@ -414,6 +414,9 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
                 go = true;
             }
         },
+        // Every match selected needs carets the code area's caller can't
+        // set yet: one selection is all it takes.
+        .select_all => {},
         .replace_all => |t| {
             hits = try findAll(f.arena, app.code.items, t.query, fb);
             var k = hits.len;
