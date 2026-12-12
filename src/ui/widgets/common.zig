@@ -255,3 +255,86 @@ pub fn onScreen(f: *const Ui.Frame, rect: Rect) bool {
     if (nodes.len > 0 and nodes[nodes.len - 1].state.clipped) return false;
     return visible(f, rect) != null;
 }
+
+/// How long a caret blinks after the last input (ms) before it holds
+/// still, as GTK's `gtk-cursor-blink-timeout` (10 s): an idle window
+/// asks for no frames.
+// ponytail: GTK's default, not the desktop's `cursor-blink-timeout`;
+// read it with the other settings if someone changes theirs.
+pub const blink_timeout_ms = 10_000;
+/// One blink, on and off (ms), when the desktop doesn't say: GTK's
+/// `gtk-cursor-blink-time`.
+pub const blink_ms = 1200;
+
+/// A caret's blink, kept by its widget across frames (in its state):
+/// zui's text fields and text areas use it, and so can an app drawing
+/// its own caret (`caretBlink`).
+pub const CaretBlink = struct {
+    /// When the blink started (`Frame.time_ms`): focus or the last
+    /// input. Null while unfocused.
+    from: ?i64 = null,
+
+    /// Each frame: whether the caret is there (`focused`) and whether
+    /// the frame took input for it (the blink starts over, on).
+    pub fn track(b: *CaretBlink, f: *const Ui.Frame, focused: bool, input: bool) void {
+        if (!focused) {
+            b.from = null;
+        } else if (input or b.from == null) b.from = f.time_ms;
+    }
+
+    /// Whether the caret shows now, focused: it blinks (`Frame.system`'s
+    /// caret blink and time; GTK's defaults when the desktop doesn't
+    /// say) for `blink_timeout_ms` after `from`, the window focused and
+    /// nothing `selected`; else it holds still. Asks for a frame at the
+    /// next change. GTK 4 blinks under reduced motion too (gtktext.c
+    /// reads only `gtk-cursor-blink`), and so does this: turning blinking
+    /// off is its own setting.
+    pub fn shown(b: CaretBlink, f: *Ui.Frame, selected: bool) bool {
+        const from = b.from orelse f.time_ms;
+        const period: i64 = f.system.caret_blink_ms orelse blink_ms;
+        const half = @divTrunc(period, 2);
+        if (!(f.system.caret_blink orelse true) or !f.focused or selected or half <= 0) return true;
+        const elapsed = @max(0, f.time_ms - from);
+        if (elapsed >= blink_timeout_ms) return true;
+        const next: u32 = @intCast(@min(half - @mod(elapsed, half), blink_timeout_ms - elapsed));
+        f.redraw_in = @min(f.redraw_in orelse next, next);
+        return @mod(@divTrunc(elapsed, half), 2) == 0;
+    }
+};
+
+/// `b.track` then, when `focused`, `b.shown`: whether to draw the caret
+/// this frame, blinking as zui's text fields do. Call it once a frame
+/// for a caret an app draws itself; `input` when the frame took typing,
+/// a key or a click for it, `selected` while text is selected.
+pub fn caretBlink(f: *Ui.Frame, b: *CaretBlink, focused: bool, input: bool, selected: bool) bool {
+    b.track(f, focused, input);
+    return focused and b.shown(f, selected);
+}
+
+test "#642: an app's own caret blinks as a text field's: on at input, half a period each way, still after 10 s or unfocused" {
+    const testing = std.testing;
+    const t_ui = @import("test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.system.caret_blink_ms = 1000;
+    var b: CaretBlink = .{};
+    const at = struct {
+        fn frame(tt: *t_ui.TestUi, bl: *CaretBlink, ms: i64, focused: bool, input: bool, selected: bool) !struct { bool, ?u32 } {
+            tt.ui.clock_ms = ms;
+            var f = try tt.frame(100, 100, 1);
+            defer f.end() catch {};
+            const on = caretBlink(&f, bl, focused, input, selected);
+            return .{ on, f.redraw_in };
+        }
+    }.frame;
+    try testing.expectEqual(.{ true, 500 }, try at(&t, &b, 10_000, true, true, false));
+    try testing.expectEqual(.{ false, 500 }, try at(&t, &b, 10_500, true, false, false));
+    try testing.expectEqual(.{ false, 300 }, try at(&t, &b, 10_700, true, false, false));
+    try testing.expectEqual(.{ true, 500 }, try at(&t, &b, 10_800, true, true, false)); // input: on again
+    try testing.expectEqual(.{ true, null }, try at(&t, &b, 20_800, true, false, false)); // 10 s idle: still
+    try testing.expectEqual(.{ true, null }, try at(&t, &b, 20_900, true, true, true)); // a selection: still
+    try testing.expectEqual(.{ false, null }, try at(&t, &b, 21_000, false, false, false)); // unfocused: none
+    try testing.expectEqual(null, b.from);
+    try testing.expectEqual(.{ true, 500 }, try at(&t, &b, 30_000, true, false, false)); // focused again: from now
+}

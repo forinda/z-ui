@@ -25,7 +25,8 @@
 //!   middle click pastes it where it lands (not read-only).
 //!
 //! Input methods get the caret's rect (`Frame.text_area`); the preedit
-//! shows underlined at the caret.
+//! shows underlined at the caret. The carets blink together as a text
+//! field's caret does (`common.CaretBlink`).
 //!
 //! Several carets, as in VS Code: Alt+click adds one, Ctrl+Alt+Up/Down
 //! one on the row above the first (below the last) at the column it
@@ -459,6 +460,8 @@ const State = struct {
     /// The other carets, in no order.
     more: [max_carets - 1]Cursor = @splat(.{}),
     more_n: usize = 0,
+    /// The carets' blink (one for all, as VS Code's).
+    blink: common.CaretBlink = .{},
 };
 
 /// One laid out line: `text[start..end]` (without its newline), `y` from
@@ -875,6 +878,7 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         st.paste_pending = false;
         st.primary_pending = false;
     }
+    st.blink.track(f, i.focused or took_focus, tookInput(f, id, i));
 
     try f.describe(.{
         .id = if (opts.disabled) .none else id,
@@ -1425,6 +1429,18 @@ const Mark = struct {
 /// What an edit replaces at one caret: bytes `lo..hi`.
 const Spot = struct { lo: usize, hi: usize, mark: Mark };
 
+/// Whether the frame took input for the area `id`: a key, text, preedit
+/// or paste sent to it, or a press on it. Its carets' blink starts over.
+fn tookInput(f: *const Ui.Frame, id: Id, i: Interaction) bool {
+    if (i.pressed) return true;
+    if (f.targets.len != f.events.len) return false;
+    for (f.events, f.targets) |e, t| switch (e) {
+        .key, .text, .preedit, .paste => if (t == id) return true,
+        else => {},
+    };
+    return false;
+}
+
 /// Scrolling, drawing and the caret for input methods.
 fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Editor) error{OutOfMemory}!void {
     const st = ed.st;
@@ -1536,7 +1552,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         const y = oy + cy32 + l.baseline + @round(2 * f.scale) + edge / 2;
         try f.add(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
     }
-    if (i.focused) {
+    if (i.focused and st.blink.shown(f, ed.anySelected())) {
         try f.add(.{ .rect = .{ .rect = caret, .color = c.caret } });
         for (ms) |mk| if (!mk.main) {
             const at = l.caretOf(shown, .{ .at = mk.cur.caret, .up = mk.cur.upstream });
@@ -1674,6 +1690,27 @@ test "#625: an app draws the text area's underlines: a straight line under the b
         for (segs[1..]) |sg| try testing.expectEqual(mid, sg.quad.to.y);
         try f.end();
     }
+}
+
+test "#642: a text area's carets blink as a text field's, shown at once on a key" {
+    var a: Area = undefined;
+    try a.init("one two");
+    defer a.deinit();
+    a.t.ui.system.caret_blink_ms = 1000;
+    a.t.ui.clock_ms = 10_000;
+    try a.typed("x");
+    const caret_color = a.f.theme.colors.caret;
+    try testing.expectEqual(1, countColored(&a.f, .rect, caret_color));
+    try testing.expectEqual(500, a.f.redraw_in.?);
+    a.t.ui.clock_ms = 10_500;
+    try a.frame();
+    try testing.expectEqual(0, countColored(&a.f, .rect, caret_color));
+    try a.key(.left);
+    try testing.expectEqual(1, countColored(&a.f, .rect, caret_color));
+    a.t.ui.clock_ms = 21_000; // 10 s idle: still, shown
+    try a.frame();
+    try testing.expectEqual(1, countColored(&a.f, .rect, caret_color));
+    try testing.expectEqual(null, a.f.redraw_in);
 }
 
 /// A text area over `box` in a test Ui, with a clipboard and a history.
