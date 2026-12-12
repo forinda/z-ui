@@ -1430,12 +1430,14 @@ const Mark = struct {
 const Spot = struct { lo: usize, hi: usize, mark: Mark };
 
 /// Whether the frame took input for the area `id`: a key, text, preedit
-/// or paste sent to it, or a press on it. Its carets' blink starts over.
+/// or paste sent to it (`common.sentTo`: by focus in a frame built by
+/// hand), a press on it, a middle-click paste. Its carets' blink starts
+/// over.
 fn tookInput(f: *const Ui.Frame, id: Id, i: Interaction) bool {
     if (i.pressed) return true;
-    if (f.targets.len != f.events.len) return false;
-    for (f.events, f.targets) |e, t| switch (e) {
-        .key, .text, .preedit, .paste => if (t == id) return true,
+    for (f.events, 0..) |e, n| switch (e) {
+        .key, .text, .preedit, .paste => if (common.sentTo(f, n, id, i)) return true,
+        .pointer_button => if (common.middlePressed(f, n, id, i)) return true,
         else => {},
     };
     return false;
@@ -1711,6 +1713,39 @@ test "#642: a text area's carets blink as a text field's, shown at once on a key
     try a.frame();
     try testing.expectEqual(1, countColored(&a.f, .rect, caret_color));
     try testing.expectEqual(null, a.f.redraw_in);
+}
+
+test "review of #658: a key in a frame built by hand (no targets) starts the blink over, as it moves the caret" {
+    var a: Area = undefined;
+    try a.init("one two");
+    defer a.deinit();
+    a.t.ui.system.caret_blink_ms = 1000;
+    a.t.ui.clock_ms = 10_000;
+    try a.typed("x");
+    a.t.ui.clock_ms = 10_500; // the hidden half
+    t_ui.key(&a.t.ui, .left);
+    a.f = try a.t.frame(300, 200, 1);
+    a.f.targets = &.{}; // routed by focus, as a hand-built frame is
+    var o = a.opts;
+    o.history = &a.history;
+    a.last = try textArea(&a.f, here, box, testing.allocator, &a.text, o);
+    try testing.expectEqual(@as(?i64, 10_500), a.st().blink.from);
+    try a.f.end();
+}
+
+test "review of #658: a middle-click paste on a focused area starts the blink over" {
+    var a: Area = undefined;
+    try a.init("one two");
+    defer a.deinit();
+    a.t.ui.system.caret_blink_ms = 1000;
+    a.t.ui.clock_ms = 10_000;
+    try a.typed("x");
+    a.t.ui.clock_ms = 10_500;
+    a.t.ui.addEvent(.{ .pointer_motion = .{ .x = box.x + 30, .y = box.y + 5 } });
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = box.x + 30, .y = box.y + 5 } });
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = false, .x = box.x + 30, .y = box.y + 5 } });
+    try a.frame();
+    try testing.expectEqual(1, countColored(&a.f, .rect, a.f.theme.colors.caret));
 }
 
 /// A text area over `box` in a test Ui, with a clipboard and a history.

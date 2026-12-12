@@ -85,6 +85,9 @@ pub const Interaction = struct {
 };
 
 /// Routing state, kept across frames.
+/// Presses setting the focus kept per frame (`Input.focusPressAfter`).
+const max_focus_presses = 16;
+
 pub const Input = struct {
     gpa: std.mem.Allocator,
     /// Regions from the last frame: this frame's events are routed to them.
@@ -110,6 +113,12 @@ pub const Input = struct {
     /// The focus came with the keyboard (Tab, Shift+Tab), not a press
     /// or the app: a focused widget's tooltip shows (WAI-ARIA tooltip).
     focus_by_key: bool = false,
+    /// This frame's presses that set the focus (to the widget it was on
+    /// too), by event index, in order: `focusPressAfter`.
+    focus_presses: [max_focus_presses]u32 = undefined,
+    focus_presses_n: usize = 0,
+    /// More such presses came than `focus_presses` holds.
+    focus_presses_more: bool = false,
     /// The events came before a frame was built were split over several
     /// frames (`Ui.begin`: one click a frame, #534) and some are still
     /// to come: those frames route against the regions the first of
@@ -149,6 +158,8 @@ pub const Input = struct {
         in.next_base = std.math.maxInt(usize);
         in.pressed = .none;
         in.clicked = .none;
+        in.focus_presses_n = 0;
+        in.focus_presses_more = false;
         // A widget that wasn't built can't be held or take keys. Held:
         // the frames before built what the app focused since, which
         // the regions kept don't have.
@@ -160,7 +171,7 @@ pub const Input = struct {
 
         var pointer = pointer_before;
         var pointer_scale = scale_before;
-        for (events, targets) |e, *target| {
+        for (events, targets, 0..) |e, *target, n| {
             Ui.trackPointer(&pointer, &pointer_scale, e);
             target.* = .none;
             const at = in.inRegions(pointer, pointer_scale);
@@ -176,6 +187,7 @@ pub const Input = struct {
                         if (target.* != .none and in.topmost(at, .paste) == target.*) {
                             in.focused = target.*;
                             in.focus_by_key = false;
+                            in.focusPressed(n);
                         }
                     }
                 } else if (b.button == .left) {
@@ -194,6 +206,7 @@ pub const Input = struct {
                         if (focus != .none or in.topmost(at, null) == .none) {
                             in.focused = focus;
                             in.focus_by_key = false;
+                            in.focusPressed(n);
                         }
                     } else {
                         if (in.active != .none and in.topmost(at, .click) == in.active) in.clicked = in.active;
@@ -221,6 +234,25 @@ pub const Input = struct {
         }
         in.hovered = in.topmost(in.inRegions(pointer, pointer_scale), null);
         if (in.active != .none and in.hovered != in.active) in.hovered = .none;
+    }
+
+    /// Notes that the press at event `n` set the focus.
+    fn focusPressed(in: *Input, n: usize) void {
+        if (in.focus_presses_n == max_focus_presses) {
+            in.focus_presses_more = true;
+            return;
+        }
+        in.focus_presses[in.focus_presses_n] = @intCast(n);
+        in.focus_presses_n += 1;
+    }
+
+    /// The first event after `k` that was a press setting the focus (on
+    /// whatever widget, the one focused already too); null when none
+    /// did. Past what it holds, the last held stands for the rest.
+    pub fn focusPressAfter(in: *const Input, k: usize) ?usize {
+        for (in.focus_presses[0..in.focus_presses_n]) |n| if (n > k) return n;
+        if (in.focus_presses_more) return @max(k + 1, if (in.focus_presses_n > 0) in.focus_presses[in.focus_presses_n - 1] else 0);
+        return null;
     }
 
     /// Index of the first region focus may go to: above the topmost

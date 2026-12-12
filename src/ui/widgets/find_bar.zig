@@ -276,7 +276,9 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // The chevron flips the replace row before the bar's height is known
     // (last frame's routing: it's where it was).
     const chev = partId(id, .chevron);
-    if (chevronUsed(f, id, find, opts)) find.replacing = !find.replacing;
+    const was_replacing = find.replacing;
+    const flip = chevronAt(f, id, find, opts);
+    if (flip != null) find.replacing = !find.replacing;
     const replacing = opts.replace and find.replacing;
 
     const count_text = try countText(f.arena, find.query.items.len == 0, opts);
@@ -382,7 +384,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const query_at: usize = if (fr.changed) firstEdit(f, ids.field) else std.math.maxInt(usize);
     var changes: std.ArrayList(Change) = .empty;
     if (find.revealed) {
-        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at, .queries = fr.texts, .replacements = replacements, .replacing = replacing, .select_all = opts.select_all };
+        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at, .queries = fr.texts, .replacements = replacements, .replace = opts.replace, .replacing_was = was_replacing, .flip = flip, .select_all = opts.select_all };
         try in_frame.run(&ins);
     }
     if (changes.items.len > 0 and changes.items[changes.items.len - 1] == .closed) {
@@ -525,8 +527,19 @@ pub fn owns(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts: 
 /// and `opts` have it now: Alt+Enter only with `Options.select_all`,
 /// Ctrl+Alt+Enter only while the replace row shows. What it takes, an
 /// app's own shortcut on the same key leaves alone.
-pub fn takes(k: Event.Key, place: Place, find: *const Find, opts: Options) bool {
-    return actOn(k, place, .{ .replacing = opts.replace and find.replacing, .select_all = opts.select_all }) != null;
+pub fn takes(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options, find: *const Find, n: usize) bool {
+    if (n >= f.events.len or f.events[n] != .key) return false;
+    const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |in| in.focused else Id.none;
+    const place = owns(f, src, opts, to) orelse return false;
+    const id = f.id(src, opts.key);
+    const flip = chevronAt(f, id, find, opts);
+    var offers = offersOf(find, opts);
+    offers.replacing = opts.replace and (find.replacing != (flip != null and n >= flip.?));
+    return actOn(f.events[n].key, place, offers) != null;
+}
+
+fn offersOf(find: *const Find, opts: Options) Offers {
+    return .{ .replacing = opts.replace and find.replacing, .select_all = opts.select_all };
 }
 
 /// What the bar offers this frame, for `actOn`.
@@ -583,6 +596,19 @@ const Ids = struct {
 
 /// Whether bar `id`'s chevron was clicked, or Space or Enter pressed on
 /// it, this frame: the replace row flips.
+/// The event at which the chevron flips the replace row this frame: its
+/// click's release, or the Space or Enter sent to it; null when it
+/// doesn't. Before it the row is as it was, from it on the other way:
+/// the bar's keys and an app's routing (`takes`) agree on each.
+fn chevronAt(f: *const Ui.Frame, id: Id, find: *const Find, opts: Options) ?usize {
+    if (!chevronUsed(f, id, find, opts)) return null;
+    const chev = partId(id, .chevron);
+    const i = f.interaction(chev);
+    if (i.clicked) return releaseAt(f);
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and (e.key.key == .space or e.key.key == .enter) and common.sentTo(f, n, chev, i)) return n;
+    return 0;
+}
+
 fn chevronUsed(f: *const Ui.Frame, id: Id, find: *const Find, opts: Options) bool {
     const chev = partId(id, .chevron);
     return opts.replace and find.revealed and common.activated(f, chev, f.interaction(chev));
@@ -609,11 +635,21 @@ const Events = struct {
     /// one for a field not built).
     queries: []const []const u8,
     replacements: []const []const u8,
-    /// The replace row is there: replaces are asked only then.
-    replacing: bool,
+    /// `Options.replace`, `Find.replacing` as the frame began, and the
+    /// event the chevron flipped it at (`chevronAt`): `replacingAt`.
+    replace: bool,
+    replacing_was: bool,
+    flip: ?usize,
     /// `Options.select_all`.
     select_all: bool,
     closed: bool = false,
+
+    /// Whether the replace row shows at event `n`: replaces are asked
+    /// only then.
+    fn replacingAt(fr: *const Events, n: usize) bool {
+        const flipped = fr.flip != null and n >= fr.flip.?;
+        return fr.replace and fr.replacing_was != flipped;
+    }
 
     /// The texts as they were at event `n`.
     fn textsAt(fr: *const Events, n: usize) Texts {
@@ -640,7 +676,7 @@ const Events = struct {
             const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |in| in.focused else Id.none;
             if (!fr.ids.has(to)) continue;
             const place: Place = if (to == fr.ids.field) .field else if (to == fr.ids.replace) .replace else .control;
-            switch (actOn(e.key, place, .{ .replacing = fr.replacing, .select_all = fr.select_all }) orelse continue) {
+            switch (actOn(e.key, place, .{ .replacing = fr.replacingAt(n), .select_all = fr.select_all }) orelse continue) {
                 .press => try fr.press(to, n),
                 .part => |p| if (p != .close) try fr.apply(p, n) else if (!f.escape_taken) {
                     f.escape_taken = true;
@@ -666,7 +702,7 @@ const Events = struct {
                 try fr.add(.options);
             },
             .previous, .next, .replace, .replace_all, .select_all => {
-                if ((p == .replace or p == .replace_all) and !fr.replacing) return;
+                if ((p == .replace or p == .replace_all) and !fr.replacingAt(n)) return;
                 // Something to go to: matches for the query the count is
                 // for, or a query changed before this (searched first).
                 const texts = fr.textsAt(n);
@@ -1085,8 +1121,7 @@ test "#629: an app's own F3 and Alt+C, routed before the bar is built, skip the 
             var ran: usize = 0;
             for (f.events, 0..) |e, n| {
                 if (e != .key or !e.key.pressed) continue;
-                const to = if (f.targets.len == f.events.len) f.targets[n] else Id.none;
-                if (owns(f, src, opts, to)) |place| if (takes(e.key, place, find, opts)) continue;
+                if (takes(f, src, opts, find, n)) continue;
                 if (e.key.key == .f3 or (e.key.key == .c and e.key.mods.alt)) ran += 1;
             }
             return ran;
@@ -1131,11 +1166,11 @@ test "#629: the field's id is known before the bar's first frame, and is the one
             return .{ .key = key, .code = 0, .mods = mods, .pressed = true };
         }
     }.of;
-    try testing.expect(takes(k(.enter, .{}), .field, &s.find, s.opts) and takes(k(.enter, .{ .shift = true }), .field, &s.find, s.opts));
-    try testing.expect(takes(k(.enter, .{ .ctrl = true, .alt = true }), .replace, &s.find, s.opts));
-    try testing.expect(takes(k(.g, .{ .ctrl = true }), .control, &s.find, s.opts) and takes(k(.f3, .{ .shift = true }), .replace, &s.find, s.opts));
-    try testing.expect(takes(k(.r, .{ .alt = true }), .field, &s.find, s.opts) and takes(k(.escape, .{}), .control, &s.find, s.opts));
-    try testing.expect(!takes(k(.a, .{}), .field, &s.find, s.opts) and !takes(k(.c, .{ .ctrl = true }), .field, &s.find, s.opts) and !takes(k(.enter, .{ .ctrl = true }), .field, &s.find, s.opts));
+    try testing.expect((actOn(k(.enter, .{}), .field, offersOf(&s.find, s.opts)) != null) and (actOn(k(.enter, .{ .shift = true }), .field, offersOf(&s.find, s.opts)) != null));
+    try testing.expect((actOn(k(.enter, .{ .ctrl = true, .alt = true }), .replace, offersOf(&s.find, s.opts)) != null));
+    try testing.expect((actOn(k(.g, .{ .ctrl = true }), .control, offersOf(&s.find, s.opts)) != null) and (actOn(k(.f3, .{ .shift = true }), .replace, offersOf(&s.find, s.opts)) != null));
+    try testing.expect((actOn(k(.r, .{ .alt = true }), .field, offersOf(&s.find, s.opts)) != null) and (actOn(k(.escape, .{}), .control, offersOf(&s.find, s.opts)) != null));
+    try testing.expect(!(actOn(k(.a, .{}), .field, offersOf(&s.find, s.opts)) != null) and !(actOn(k(.c, .{ .ctrl = true }), .field, offersOf(&s.find, s.opts)) != null) and !(actOn(k(.enter, .{ .ctrl = true }), .field, offersOf(&s.find, s.opts)) != null));
 }
 
 test "#627: a focused control the bar narrows out of room hands the focus to the find field; Escape still closes" {
@@ -1409,6 +1444,22 @@ test "#455: in the replace field Enter replaces one and Ctrl+Alt+Enter all; the 
     try s.expectChanges(&.{.replace_all});
 }
 
+test "review of #658: Ctrl+Alt+Enter in the find field, then a click opening the replace row, in one frame: the key is the app's, the bar replaces nothing" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "a");
+    try s.open(false);
+    t_ui.keyWith(&s.t.ui, .enter, .{ .ctrl = true, .alt = true });
+    s.press(.button, "Toggle Replace");
+    s.f = try s.t.frame(480, 200, 1);
+    try testing.expect(!takes(&s.f, bar_src, s.opts, &s.find, 0));
+    s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    try testing.expect(s.find.replacing); // the click opened it
+    try s.expectChanges(&.{});
+}
+
 test "review of #650: without Options.select_all, Alt+Enter is the app's and the field doesn't offer it" {
     var s: Scene = undefined;
     try scene(&s);
@@ -1420,9 +1471,9 @@ test "review of #650: without Options.select_all, Alt+Enter is the app's and the
     try s.expectChanges(&.{});
     try testing.expect(std.mem.indexOf(u8, s.node(.text_input, "Find").?.description, "Alt+Enter") == null);
     const alt_enter: Event.Key = .{ .key = .enter, .code = 0, .mods = .{ .alt = true }, .pressed = true };
-    try testing.expect(!takes(alt_enter, .field, &s.find, s.opts));
+    try testing.expect(!(actOn(alt_enter, .field, offersOf(&s.find, s.opts)) != null));
     s.opts.select_all = true;
-    try testing.expect(takes(alt_enter, .field, &s.find, s.opts));
+    try testing.expect((actOn(alt_enter, .field, offersOf(&s.find, s.opts)) != null));
 }
 
 test "review of #650: Ctrl+Alt+Enter in the find field is the bar's only while the replace row shows; the bar's own background takes nothing" {
@@ -1430,11 +1481,11 @@ test "review of #650: Ctrl+Alt+Enter in the find field is the bar's only while t
     try scene(&s);
     defer s.deinit();
     const all: Event.Key = .{ .key = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true };
-    try testing.expect(!takes(all, .field, &s.find, s.opts));
+    try testing.expect(!(actOn(all, .field, offersOf(&s.find, s.opts)) != null));
     s.find.replacing = true;
-    try testing.expect(takes(all, .field, &s.find, s.opts));
+    try testing.expect((actOn(all, .field, offersOf(&s.find, s.opts)) != null));
     s.opts.replace = false;
-    try testing.expect(!takes(all, .field, &s.find, s.opts));
+    try testing.expect(!(actOn(all, .field, offersOf(&s.find, s.opts)) != null));
     s.f = try s.t.frame(480, 200, 1);
     try testing.expectEqual(null, owns(&s.f, bar_src, s.opts, s.f.id(bar_src, s.opts.key)));
     s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);

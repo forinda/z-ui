@@ -450,7 +450,7 @@ pub const Group = struct {
 
     /// Describes a row that is its own control (`d`), labelled by its
     /// title and described by its subtitle, its suffix button inside it.
-    fn rowNode(g: *Group, id: Id, p: Parts, d: @import("../core/semantics.zig").Description, opts: RowOptions) !void {
+    fn rowNode(g: *Group, id: Id, p: Parts, d: @import("../core/semantics.zig").Description, opts: RowOptions) error{OutOfMemory}!void {
         const f = g.f;
         var with = d;
         with.labelled_by = p.title_id;
@@ -466,14 +466,18 @@ pub const Group = struct {
 
     /// The row `id`'s suffix button (`opts.suffix`), built after its
     /// control: the next Tab stop. Sets `suffix_pressed`.
-    fn suffixButton(g: *Group, id: Id, p: Parts, opts: RowOptions) !void {
+    fn suffixButton(g: *Group, id: Id, p: Parts, opts: RowOptions) error{OutOfMemory}!void {
         const sfx = opts.suffix orelse return;
         const rect = p.suffix orelse return;
         const f = g.f;
         try f.pushId(id);
         defer f.popId();
         g.suffix_pressed = try button.iconButton(f, @src(), rect, sfx.icon, sfx.label, .{ .disabled = opts.disabled });
-        if (!opts.disabled) try tooltip.tooltip(f, @src(), rect, if (sfx.tooltip.len > 0) sfx.tooltip else sfx.label, .{});
+        // Its state is its own id's: never another type's.
+        if (!opts.disabled) tooltip.tooltip(f, @src(), rect, if (sfx.tooltip.len > 0) sfx.tooltip else sfx.label, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StateTypeMismatch => unreachable,
+        };
     }
 
     /// Ties the control a row built (from node `node` and input region
@@ -1030,6 +1034,27 @@ test "#638: a suffix is its own Tab stop after the row's control; Space and Ente
     var nodes: [5]Node = undefined;
     _ = s.suffixes(&nodes);
     try testing.expectEqualStrings("Reset to the default", nodes[4].description);
+}
+
+test "review of #658: rows keep their error set: a builder returning only OutOfMemory builds them" {
+    const Build = struct {
+        fn rows(g: *Group, on: *bool, open: *bool) error{OutOfMemory}!void {
+            _ = try g.actionRow(@src(), "Fonts", .{ .suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset" } });
+            _ = try g.switchRow(@src(), "Dark mode", on, .{ .suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset" } });
+            _ = try g.beginExpanderRow(@src(), "Advanced", open, 0, .{});
+            try g.endExpanderRow();
+        }
+    };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    var g = try beginPreferencesGroup(&f, @src(), .{ .x = 0, .y = 0, .w = 380, .h = 0 }, "", "", .{});
+    var on = false;
+    var open = false;
+    try Build.rows(&g, &on, &open);
+    _ = try g.end();
+    try f.end();
 }
 
 test "golden: a preferences group with a row of each kind, dark, light and high contrast" {

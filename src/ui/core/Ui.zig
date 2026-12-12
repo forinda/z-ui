@@ -1656,7 +1656,12 @@ pub const Frame = struct {
         const was = if (isTyping(f.events[k])) f.targets[k] else f.input.?.focused;
         // The frame's own copy (in its arena): routed again, not shared.
         const targets: []Id = @constCast(f.targets);
-        for (f.events[k + 1 ..], targets[k + 1 ..]) |e, *t| switch (e) {
+        // A press after `k` that set the focus (on `was` too) ends it:
+        // what came from then on stays where it went, and so does the
+        // focus.
+        const press = f.input.?.focusPressAfter(k);
+        const stop = press orelse f.events.len;
+        for (f.events[k + 1 .. stop], targets[k + 1 .. stop]) |e, *t| switch (e) {
             .key, .text, .preedit, .paste => {
                 // The focus moved later in the frame: from here on it's
                 // where that put it, and stays there.
@@ -1667,8 +1672,7 @@ pub const Frame = struct {
             },
             else => {},
         };
-        // A click after `k` moved it: it stays there.
-        if (isTyping(f.events[k]) and f.input.?.focused != was) return;
+        if (press != null) return;
         f.focus(widget);
     }
 
@@ -3721,6 +3725,47 @@ test "review of #650: focusAfter leaves the focus where a later click put it" {
     try testing.expectEqual(b, f.input.?.focused);
     _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
     _ = try f.interact(b, rb, .{ .focus = true });
+}
+
+test "review of #658: a click on the focused widget after the shortcut keeps the focus and the text after it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const ra: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), ra, .{ .click = true, .focus = true });
+    f.focus(widgetId(&f, 0));
+    try f.end();
+    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 20, .y = 20 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 20, .y = 20 } });
+    ui.addEvent(.{ .text = .init("x") });
+    f = try ui.begin(100, 100, 1);
+    const a = widgetId(&f, 0);
+    const field = widgetId(&f, 2);
+    f.focusAfter(field, 0);
+    try testing.expectEqual(a, f.input.?.focused);
+    try testing.expectEqual(a, f.targets[4]);
+    _ = try f.interact(a, ra, .{ .click = true, .focus = true });
+}
+
+test "review of #658: focus a handler gave before focusAfter doesn't stop it: the field gets the focus and the text" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const ra: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
+    f.focus(widgetId(&f, 0));
+    try f.end();
+    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .text = .init("c") });
+    f = try ui.begin(100, 100, 1);
+    const field = widgetId(&f, 2);
+    f.focus(widgetId(&f, 1)); // an earlier handler's
+    f.focusAfter(field, 0);
+    try testing.expectEqual(field, f.input.?.focused);
+    try testing.expectEqual(field, f.targets[1]);
+    _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
 }
 
 test "every frame run builds is ended: its layers are in its list" {
