@@ -25,7 +25,10 @@
 //! word and regular expression (Lucide's icons; toggle buttons, pressed
 //! while on), the count ("3 of 12"), previous and next, close. A replace
 //! row under it while `Find.replacing`: a field, Replace and Replace
-//! All. The caller keeps the texts and the options in a `Find`.
+//! All. The caller keeps the texts and the options in a `Find`. In a
+//! narrow bar what doesn't fit is left out, its keys still working: the
+//! count first (as GNOME Text Editor's), then the toggles, previous and
+//! next, the chevron, close; Replace All, then Replace. The fields stay.
 //!
 //! Keys, to anything in the bar:
 //! - in the field Enter is next, Shift+Enter previous;
@@ -283,58 +286,69 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     try f.beginNode(.{ .id = id, .role = .group, .label = "Find", .bounds = visible });
 
     // The find row, from the left: chevron, field (toggles at its end);
-    // from the right: close, next, previous, count.
-    const row0 = bar.y + g.pad;
-    var x = bar.x + g.pad;
-    var right = bar.x + bar.w - g.pad;
-    const chev_rect: Rect = .{ .x = x, .y = row0, .w = g.chevron, .h = g.ctl };
-    if (opts.replace) x += g.chevron + g.gap;
-    right -= g.ctl;
-    const close_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
-    right -= g.gap + g.ctl;
-    const next_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
-    right -= g.ctl;
-    const prev_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
-    right -= g.gap + g.count;
-    const count_rect: Rect = .{ .x = right, .y = row0, .w = g.count, .h = g.ctl };
-    right -= g.gap;
-    const field: Rect = .{ .x = x, .y = row0, .w = @max(0, right - x), .h = g.ctl };
+    // from the right: close, next, previous, count. What doesn't fit is
+    // left out (`Fit`); its keys still work.
     const edge = @max(1, @round(s));
     const tsz = g.ctl - 2 * edge;
+    const fit = g.fit(bar.w, opts.replace, replacing, tsz);
+    const pad = @min(g.pad, @floor(bar.w / 2));
+    const row0 = bar.y + g.pad;
+    var x = bar.x + pad;
+    var right = bar.x + bar.w - pad;
+    const chev_rect: Rect = .{ .x = x, .y = row0, .w = g.chevron, .h = g.ctl };
+    if (fit.chevron) x += g.chevron + g.gap;
+    if (fit.close) right -= g.ctl;
+    const close_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
+    if (fit.close) right -= g.gap;
+    if (fit.steps) right -= g.ctl;
+    const next_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
+    if (fit.steps) right -= g.ctl + g.gap;
+    const prev_rect: Rect = .{ .x = right + g.gap, .y = row0, .w = g.ctl, .h = g.ctl };
+    if (fit.count) right -= fit.count_w;
+    const count_rect: Rect = .{ .x = right, .y = row0, .w = fit.count_w, .h = g.ctl };
+    if (fit.count) right -= g.gap;
+    const field: Rect = .{ .x = x, .y = row0, .w = @max(0, right - x), .h = g.ctl };
     var toggle_rects: [toggles.len]Rect = undefined;
     for (&toggle_rects, 0..) |*r, k| r.* = .{ .x = field.x + field.w - edge - tsz * @as(f32, @floatFromInt(toggles.len - k)), .y = row0 + edge, .w = tsz, .h = tsz };
     // The replace row: its field under the find field, its buttons at the end.
     const row1 = row0 + g.ctl + g.gap;
-    const all_rect: Rect = .{ .x = bar.x + bar.w - g.pad - g.buttons[1], .y = row1, .w = g.buttons[1], .h = g.ctl };
-    const one_rect: Rect = .{ .x = all_rect.x - g.gap - g.buttons[0], .y = row1, .w = g.buttons[0], .h = g.ctl };
-    const replace_field: Rect = .{ .x = field.x, .y = row1, .w = @max(0, one_rect.x - g.gap - field.x), .h = g.ctl };
+    var end = bar.x + bar.w - pad;
+    if (fit.replace_all) end -= g.buttons[1];
+    const all_rect: Rect = .{ .x = end, .y = row1, .w = g.buttons[1], .h = g.ctl };
+    if (fit.replace_all) end -= g.gap;
+    if (fit.replace_one) end -= g.buttons[0];
+    const one_rect: Rect = .{ .x = end, .y = row1, .w = g.buttons[0], .h = g.ctl };
+    if (fit.replace_one) end -= g.gap;
+    const replace_field: Rect = .{ .x = field.x, .y = row1, .w = @max(0, end - field.x), .h = g.ctl };
 
     // Matches to go to (else previous, next and the replaces are off).
     const can_go = opts.problem.len == 0 and opts.count.total > 0;
     // Built in the order Tab goes: left to right, row by row.
     var ins: [std.enums.values(Part).len]Interaction = @splat(.{});
-    if (opts.replace) {
+    if (fit.chevron) {
         ins[@backingInt(Part.chevron)] = try f.interact(chev, chev_rect, .{ .click = true, .focus = true });
         try f.describe(.{ .id = chev, .role = .button, .label = "Toggle Replace", .bounds = chev_rect, .expandable = true, .expanded = replacing, .controls = if (replacing) ids.replace else .none });
         try iconFace(f, chev, chev_rect, ins[@backingInt(Part.chevron)], null, false);
         const turn = try common.transition(f, .of(chev, @src(), 0), replacing);
         try common.chevron(f, chev_rect.x + chev_rect.w / 2, chev_rect.y + chev_rect.h / 2, turn, c.text);
     }
-    const trailing = (field.x + field.w - toggle_rects[0].x) / s;
+    const trailing = if (fit.toggles) (field.x + field.w - toggle_rects[0].x) / s else 0;
     // The fields say their texts at each event (`texts`): a replace
     // carries them as they were at its key or click.
     const fr = try text_input.textInput(f, field_src, field, gpa, &find.query, .{ .label = "Find", .placeholder = "Find", .trailing = trailing, .texts = true });
-    for (toggles) |tg| ins[@backingInt(tg.part)] = try f.interact(partId(id, tg.part), toggle_rects[@backingInt(tg.part) - 1], .{ .click = true, .focus = true });
+    if (fit.toggles) for (toggles) |tg| {
+        ins[@backingInt(tg.part)] = try f.interact(partId(id, tg.part), toggle_rects[@backingInt(tg.part) - 1], .{ .click = true, .focus = true });
+    };
     inline for (.{ Part.previous, Part.next }, .{ prev_rect, next_rect }) |p, r| {
-        if (can_go) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
+        if (can_go and fit.steps) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
     }
-    ins[@backingInt(Part.close)] = try f.interact(partId(id, .close), close_rect, .{ .click = true, .focus = true });
+    if (fit.close) ins[@backingInt(Part.close)] = try f.interact(partId(id, .close), close_rect, .{ .click = true, .focus = true });
     // Without the row, the replacement as it is all frame.
     var replacements: []const []const u8 = try f.arena.dupe([]const u8, &.{try f.arena.dupe(u8, find.replacement.items)});
     if (replacing) {
         replacements = (try text_input.textInput(f, replace_src, replace_field, gpa, &find.replacement, .{ .label = "Replace", .placeholder = "Replace", .texts = true })).texts;
-        inline for (.{ Part.replace, Part.replace_all }, .{ one_rect, all_rect }) |p, r| {
-            if (can_go) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
+        inline for (.{ Part.replace, Part.replace_all }, .{ one_rect, all_rect }, .{ fit.replace_one, fit.replace_all }) |p, r, shown_| {
+            if (can_go and shown_) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
         }
     }
 
@@ -352,23 +366,29 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     }
     try giveBack(f, st, ids, find.revealed);
 
-    for (toggles, toggle_rects) |tg, r| {
+    if (fit.toggles) for (toggles, toggle_rects) |tg, r| {
         const tid = partId(id, tg.part);
         const on = flag(find, tg.part).*;
         try f.describe(.{ .id = tid, .role = .toggle_button, .label = tg.name, .bounds = r, .pressed = on, .shortcut = tg.keys });
         try segmented.face(f, tid, r, "", on, ins[@backingInt(tg.part)], false, false);
         const ink = try common.transition(f, .of(tid, @src(), 0), on);
         try icon.icon(f, r, tg.what, .{ .size = icon_size, .weight = toggle_weight, .color = c.text.mix(c.on_accent, ink) });
+    };
+    if (fit.count) {
+        try f.describe(.{ .role = .status, .label = count_text, .bounds = count_rect });
+        try label.draw(f, count_rect, count_text, .{ .@"align" = .center, .color = if (opts.problem.len > 0) c.invalid else c.text_muted });
     }
-    try f.describe(.{ .role = .status, .label = count_text, .bounds = count_rect });
-    try label.draw(f, count_rect, count_text, .{ .@"align" = .center, .color = if (opts.problem.len > 0) c.invalid else c.text_muted });
-    try f.describe(.{ .id = if (can_go) partId(id, .previous) else .none, .role = .button, .label = "Previous Match", .bounds = prev_rect, .disabled = !can_go, .shortcut = "Shift+Enter" });
-    try iconFace(f, partId(id, .previous), prev_rect, ins[@backingInt(Part.previous)], lucide.arrow_up, !can_go);
-    try f.describe(.{ .id = if (can_go) partId(id, .next) else .none, .role = .button, .label = "Next Match", .bounds = next_rect, .disabled = !can_go, .shortcut = "Enter" });
-    try iconFace(f, partId(id, .next), next_rect, ins[@backingInt(Part.next)], lucide.arrow_down, !can_go);
-    try f.describe(.{ .id = partId(id, .close), .role = .button, .label = "Close", .bounds = close_rect, .shortcut = "Escape" });
-    try iconFace(f, partId(id, .close), close_rect, ins[@backingInt(Part.close)], lucide.x, false);
-    if (replacing) inline for (.{ Part.replace, Part.replace_all }, .{ one_rect, all_rect }, .{ "Replace", "Replace All" }, .{ "Enter", "Ctrl+Alt+Enter" }) |p, r, name, keys| {
+    if (fit.steps) {
+        try f.describe(.{ .id = if (can_go) partId(id, .previous) else .none, .role = .button, .label = "Previous Match", .bounds = prev_rect, .disabled = !can_go, .shortcut = "Shift+Enter" });
+        try iconFace(f, partId(id, .previous), prev_rect, ins[@backingInt(Part.previous)], lucide.arrow_up, !can_go);
+        try f.describe(.{ .id = if (can_go) partId(id, .next) else .none, .role = .button, .label = "Next Match", .bounds = next_rect, .disabled = !can_go, .shortcut = "Enter" });
+        try iconFace(f, partId(id, .next), next_rect, ins[@backingInt(Part.next)], lucide.arrow_down, !can_go);
+    }
+    if (fit.close) {
+        try f.describe(.{ .id = partId(id, .close), .role = .button, .label = "Close", .bounds = close_rect, .shortcut = "Escape" });
+        try iconFace(f, partId(id, .close), close_rect, ins[@backingInt(Part.close)], lucide.x, false);
+    }
+    if (replacing) inline for (.{ Part.replace, Part.replace_all }, .{ one_rect, all_rect }, .{ "Replace", "Replace All" }, .{ "Enter", "Ctrl+Alt+Enter" }, .{ fit.replace_one, fit.replace_all }) |p, r, name, keys, shown_| if (shown_) {
         const pid = partId(id, p);
         try f.describe(.{ .id = if (can_go) pid else .none, .role = .button, .label = name, .bounds = r, .disabled = !can_go, .shortcut = keys });
         try segmented.face(f, pid, r, name, false, ins[@backingInt(p)], !can_go, true);
@@ -379,11 +399,13 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         markInvalid(f, ids.field);
         try f.add(.{ .border = .{ .rect = field, .color = c.invalid, .width = edge, .radius = .all(radius) } });
     }
-    if (opts.replace) try tooltip.tooltip(f, @src(), chev_rect, "Toggle Replace", .{});
-    for (toggles, toggle_rects, 0..) |tg, r, k| try tooltip.tooltip(f, @src(), r, tg.tip, .{ .key = k });
-    try tooltip.tooltip(f, @src(), prev_rect, "Previous Match (Shift+Enter)", .{});
-    try tooltip.tooltip(f, @src(), next_rect, "Next Match (Enter)", .{});
-    try tooltip.tooltip(f, @src(), close_rect, "Close (Escape)", .{});
+    if (fit.chevron) try tooltip.tooltip(f, @src(), chev_rect, "Toggle Replace", .{});
+    if (fit.toggles) for (toggles, toggle_rects, 0..) |tg, r, k| try tooltip.tooltip(f, @src(), r, tg.tip, .{ .key = k });
+    if (fit.steps) {
+        try tooltip.tooltip(f, @src(), prev_rect, "Previous Match (Shift+Enter)", .{});
+        try tooltip.tooltip(f, @src(), next_rect, "Next Match (Enter)", .{});
+    }
+    if (fit.close) try tooltip.tooltip(f, @src(), close_rect, "Close (Escape)", .{});
     f.endNode();
     if (sliding) {
         try f.add(.pop_clip);
@@ -630,6 +652,9 @@ const Geometry = struct {
     ctl: f32,
     chevron: f32,
     count: f32,
+    /// The count's width for most counts: a longer text (an error) is
+    /// cut to it before the count is left out.
+    count_min: f32,
     /// Replace's and Replace All's widths.
     buttons: [2]f32,
     /// The find row's width less the field's.
@@ -638,6 +663,48 @@ const Geometry = struct {
     fn fullHeight(g: Geometry, replacing: bool) f32 {
         return 2 * g.pad + g.ctl + if (replacing) g.gap + g.ctl else 0;
     }
+
+    /// The parts a bar `width` wide has room for. Left out, one at a
+    /// time, until each field keeps room for some text (`min_text`): the
+    /// count first (a long one, an error, cut to most counts' width
+    /// before), as GNOME Text Editor's bar, then the option
+    /// toggles, previous and next, the chevron, close; in the replace
+    /// row Replace All, then Replace. The field is always there, and
+    /// what's left out still answers its keys.
+    fn fit(g: Geometry, width: f32, replace: bool, replacing: bool, toggle: f32) Fit {
+        const min_text = 2 * g.ctl;
+        var k: Fit = .{ .chevron = replace, .count_w = g.count, .replace_one = replacing, .replace_all = replacing };
+        const avail = width - 2 * g.pad;
+        while (true) {
+            const used = (if (k.chevron) g.chevron + g.gap else 0) + (if (k.close) g.ctl + g.gap else 0) +
+                (if (k.steps) 2 * g.ctl + g.gap else 0) + (if (k.count) k.count_w + g.gap else 0);
+            const need = min_text + if (k.toggles) toggles.len * toggle else 0;
+            if (avail - used >= need) break;
+            if (k.count and k.count_w > g.count_min) {
+                k.count_w = @max(g.count_min, k.count_w - (need - (avail - used)));
+            } else if (k.count) k.count = false else if (k.toggles) k.toggles = false else if (k.steps) k.steps = false else if (k.chevron) k.chevron = false else if (k.close) k.close = false else break;
+        }
+        while (k.replace_one or k.replace_all) {
+            const field_x = if (k.chevron) g.chevron + g.gap else 0;
+            const used = field_x + (if (k.replace_all) g.buttons[1] + g.gap else 0) + (if (k.replace_one) g.buttons[0] + g.gap else 0);
+            if (avail - used >= min_text) break;
+            if (k.replace_all) k.replace_all = false else k.replace_one = false;
+        }
+        return k;
+    }
+};
+
+/// What a find bar has room for (`Geometry.fit`).
+const Fit = struct {
+    chevron: bool,
+    toggles: bool = true,
+    count: bool = true,
+    /// The count's width while it's there.
+    count_w: f32,
+    steps: bool = true,
+    close: bool = true,
+    replace_one: bool,
+    replace_all: bool,
 };
 
 fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry {
@@ -654,7 +721,8 @@ fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry 
     }.of;
     // Wide enough for most counts, so it doesn't jump as it changes; an
     // error gets its own width, up to a limit (then an ellipsis).
-    const count = @min(@max(widthOf(f, "000 of 000", size), widthOf(f, count_text, size)), @round(240 * s));
+    const count_min = widthOf(f, "000 of 000", size);
+    const count = @min(@max(count_min, widthOf(f, count_text, size)), @round(240 * s));
     const chevron = if (opts.replace) @round(ctl * 0.75) else 0;
     const fixed = 2 * pad + (if (opts.replace) chevron + gap else 0) + count + gap + 3 * ctl + 2 * gap;
     return .{
@@ -663,6 +731,7 @@ fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry 
         .ctl = ctl,
         .chevron = chevron,
         .count = count,
+        .count_min = @min(count_min, count),
         .buttons = .{ widthOf(f, "Replace", size) + 2 * inner, widthOf(f, "Replace All", size) + 2 * inner },
         .fixed = fixed,
     };
@@ -785,6 +854,45 @@ test "#455: the bar is a group: the field, toggles with their keys, the count as
     s.opts.replace = false;
     try s.frame();
     try testing.expect(s.node(.button, "Toggle Replace") == null and s.node(.text_input, "Replace") == null);
+}
+
+test "#627: at any width every control the bar builds lies inside its rect, the field always there" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "w");
+    try s.open(false);
+    for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |mode| {
+        s.opts.replace = mode[0];
+        s.find.replacing = mode[1];
+        var w: f32 = 2;
+        while (w <= 600) : (w += 1) {
+            const r: Rect = .{ .x = 10, .y = 10, .w = w, .h = 0 };
+            s.f = try s.t.frame(640, 200, 1);
+            const regions_from = s.f.input.?.next.items.len;
+            const nodes_from = s.f.semantics.nodes.items.len;
+            s.last = try findBar(&s.f, @src(), r, testing.allocator, &s.find, s.opts);
+            const inside = struct {
+                fn of(b: Rect, in: Rect) bool {
+                    return b.x >= in.x - 0.01 and b.x + b.w <= in.x + in.w + 0.01 and b.w >= 0;
+                }
+            }.of;
+            for (s.f.semantics.nodes.items[nodes_from..]) |n| if (!inside(n.bounds, r)) {
+                std.debug.print("width {d} (replace {}, replacing {}): node {t} \"{s}\" at x {d} w {d}\n", .{ w, mode[0], mode[1], n.role, n.label, n.bounds.x, n.bounds.w });
+                return error.OutsideTheBar;
+            };
+            for (s.f.input.?.next.items[regions_from..]) |reg| if (!inside(reg.rect, r)) {
+                std.debug.print("width {d} (replace {}, replacing {}): region at x {d} w {d}\n", .{ w, mode[0], mode[1], reg.rect.x, reg.rect.w });
+                return error.OutsideTheBar;
+            };
+            var field = false;
+            for (s.f.semantics.nodes.items[nodes_from..]) |n| field = field or (n.role == .text_input and std.mem.eql(u8, n.label, "Find"));
+            try testing.expect(field);
+            try s.f.end();
+        }
+    }
+    // Wide enough, nothing is left out.
+    try testing.expect(s.node(.status, "") != null and s.node(.button, "Replace All") != null and s.node(.toggle_button, "Match Case") != null);
 }
 
 test "#455: show focuses the field, its text selected; Escape closes and gives the focus back to where it came from" {
