@@ -28,7 +28,8 @@
 //! All. The caller keeps the texts and the options in a `Find`. In a
 //! narrow bar what doesn't fit is left out, its keys still working: the
 //! count first (as GNOME Text Editor's), then the toggles, previous and
-//! next, the chevron, close; Replace All, then Replace. The fields stay.
+//! next, the chevron, close; Replace All, then Replace. The fields stay,
+//! and a focused control left out hands the focus to the find field.
 //!
 //! Keys, to anything in the bar:
 //! - in the field Enter is next, Shift+Enter previous, Alt+Enter
@@ -44,7 +45,9 @@
 //! its own shortcuts before the bar is built asks `owns` whether a
 //! key's target is the bar's (and where) and `takes` whether the bar
 //! acts on the key there: the same table the bar reads. `fieldOf` gives
-//! the find field's id before the bar's first frame.
+//! the find field's id before the bar's first frame; `showAt` opens the
+//! bar at a shortcut's event, keeping the widget focused then for the
+//! focus to go back to and sending what's typed after it to the field.
 //!
 //! `Result.changes` lists what happened, in the order of the events that
 //! made it: typing then Enter is `query` then `next`, so the caller
@@ -304,6 +307,9 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const edge = @max(1, @round(s));
     const tsz = g.ctl - 2 * edge;
     const fit = g.fit(bar.w, opts.replace, replacing, tsz);
+    // A focused control left out hands the focus to the find field, so
+    // the bar's keys (Escape) still reach it.
+    if (f.input) |in| if (ids.part(in.focused)) |p| if (!fit.keeps(p)) f.focus(ids.field);
     const pad = @min(g.pad, @floor(bar.w / 2));
     const row0 = bar.y + g.pad;
     var x = bar.x + pad;
@@ -471,6 +477,23 @@ pub const Place = enum {
 /// (`Frame.focusAfter`).
 pub fn fieldOf(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options) Id {
     return idsOf(f.id(src, opts.key)).field;
+}
+
+/// Opens the bar `findBar(f, src, ...)` builds with `opts` at a
+/// shortcut's event `k` (Ctrl+F; with `replace`, Ctrl+H), before the
+/// bar is built this frame, even before its first: `Find.show`, the
+/// widget focused now kept for the focus to go back to on close, and
+/// the frame's keys and typing after `k` sent to the find field
+/// (`Frame.focusAfter`), so what's typed right after the shortcut
+/// lands in the query.
+pub fn showAt(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options, find: *Find, replace: bool, k: usize) error{ OutOfMemory, StateTypeMismatch }!void {
+    const id = f.id(src, opts.key);
+    const ids = idsOf(id);
+    if (f.input) |in| if (in.focused != .none and !ids.has(in.focused)) {
+        (try f.state(State, id)).outside = in.focused;
+    };
+    find.show(replace);
+    f.focusAfter(ids.field, k);
 }
 
 /// Whether widget `which` is part of the bar `findBar(f, src, ...)`
@@ -812,6 +835,19 @@ const Fit = struct {
     close: bool = true,
     replace_one: bool,
     replace_all: bool,
+
+    /// Whether control `p` has room.
+    fn keeps(k: Fit, p: Part) bool {
+        return switch (p) {
+            .chevron => k.chevron,
+            .match_case, .whole_word, .regex => k.toggles,
+            .previous, .next => k.steps,
+            .close => k.close,
+            .replace => k.replace_one,
+            .replace_all => k.replace_all,
+            .select_all => false,
+        };
+    }
 };
 
 fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry {
@@ -851,6 +887,12 @@ const Role = @import("../core/semantics.zig").Role;
 const Theme = @import("../core/theme.zig").Theme;
 
 const at: Rect = .{ .x = 10, .y = 10, .w = 460, .h = 0 };
+/// Where the scene's "Elsewhere" button is built: one id in every frame.
+const elsewhere_src = struct {
+    fn site() std.builtin.SourceLocation {
+        return @src();
+    }
+}.site();
 /// Where the scene's bar is built: its id, for tests asking before.
 const bar_src = struct {
     fn site() std.builtin.SourceLocation {
@@ -868,15 +910,17 @@ const Scene = struct {
     last: Result = .{},
     /// `content`'s height at the bar's width, asked before the bar.
     measured: f32 = 0,
+    /// Where the bar goes.
+    rect: Rect = at,
 
     fn frame(s: *Scene) !void {
         s.f = try s.t.frame(480, 200, 1);
-        _ = try @import("button.zig").button(&s.f, @src(), .{ .x = 10, .y = 160, .w = 80, .h = 24 }, "Elsewhere", .{});
+        _ = try @import("button.zig").button(&s.f, elsewhere_src, .{ .x = 10, .y = 160, .w = 80, .h = 24 }, "Elsewhere", .{});
         const here = bar_src;
         const c = try content(&s.f, here, &s.find, s.opts);
-        s.measured = c.height(c.ctx, at.w);
+        s.measured = c.height(c.ctx, s.rect.w);
         try testing.expect(c.min_width > 0 and c.max_width >= c.min_width);
-        s.last = try findBar(&s.f, here, at, testing.allocator, &s.find, s.opts);
+        s.last = try findBar(&s.f, here, s.rect, testing.allocator, &s.find, s.opts);
         try s.f.end();
     }
 
@@ -1070,6 +1114,30 @@ test "#629: the field's id is known before the bar's first frame, and is the one
     try testing.expect(takes(k(.g, .{ .ctrl = true }), .control) and takes(k(.f3, .{ .shift = true }), .replace));
     try testing.expect(takes(k(.r, .{ .alt = true }), .field) and takes(k(.escape, .{}), .control));
     try testing.expect(!takes(k(.a, .{}), .field) and !takes(k(.c, .{ .ctrl = true }), .field) and !takes(k(.enter, .{ .ctrl = true }), .field));
+}
+
+test "#627: a focused control the bar narrows out of room hands the focus to the find field; Escape still closes" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "x");
+    try s.open(true);
+    for ([_][]const u8{ "Match Case", "Next Match", "Replace All" }, [_]f32{ 150, 110, 150 }) |name, w| {
+        s.rect = at;
+        try s.frame();
+        s.press(if (std.mem.eql(u8, name, "Match Case")) .toggle_button else .button, name);
+        try s.frame();
+        if (std.mem.eql(u8, name, "Match Case")) s.find.match_case = false; // the click flipped it
+        try testing.expectEqualStrings(name, s.focusedLabel());
+        s.rect.w = w;
+        try s.frame();
+        try testing.expect(s.node(.toggle_button, name) == null and s.node(.button, name) == null);
+        try s.frame();
+        try testing.expectEqualStrings("Find", s.focusedLabel());
+    }
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    try s.expectChanges(&.{.closed});
 }
 
 test "#455: show focuses the field, its text selected; Escape closes and gives the focus back to where it came from" {
@@ -1491,6 +1559,42 @@ test "#631: with motion on, the shortcut and a letter in one frame and another i
     try s.frame();
     try testing.expectEqualStrings("ca", s.find.query.items);
     try testing.expectEqualStrings("Find", s.focusedLabel());
+}
+
+test "#631: showAt opens the bar at the shortcut's event before its first frame; Escape gives the focus back to where it came from" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    s.t.ui.reduced_motion = false;
+    // The app's text alone, focused; no bar built yet.
+    const text = struct {
+        fn frame(sc: *Scene) !void {
+            sc.f = try sc.t.frame(480, 200, 1);
+            _ = try @import("button.zig").button(&sc.f, elsewhere_src, .{ .x = 10, .y = 160, .w = 80, .h = 24 }, "Elsewhere", .{});
+        }
+    }.frame;
+    try text(&s);
+    try s.f.end();
+    t_ui.click(&s.t.ui, 50, 172);
+    try text(&s);
+    try s.f.end();
+    try testing.expectEqualStrings("Elsewhere", s.focusedLabel());
+    t_ui.keyWith(&s.t.ui, .f, .{ .ctrl = true });
+    t_ui.typeText(&s.t.ui, "c");
+    try text(&s);
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+        try showAt(&s.f, bar_src, s.opts, &s.find, false, k);
+    };
+    s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    s.t.ui.clock_ms += 1000;
+    try s.frame();
+    try testing.expectEqualStrings("c", s.find.query.items);
+    try testing.expectEqualStrings("Find", s.focusedLabel());
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("Elsewhere", s.focusedLabel());
 }
 
 test "#455: it slides in; typing after show lands in the field, but no click or Tab while it slides; closing slides out, taking nothing" {

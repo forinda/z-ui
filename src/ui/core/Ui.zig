@@ -1690,12 +1690,15 @@ pub const Frame = struct {
     }
 
     /// `fuzzy.rank` of `count` candidates (`ctx.label(k)`, null to leave
-    /// one out) by `query`, for the widget `owner`: kept across frames and
-    /// made again only when the query or a label changes, so a palette of
-    /// thousands of items costs nothing while it sits open. Valid until
-    /// the next frame.
+    /// one out) by `query`, for the widget `owner` in the frame's window:
+    /// kept across frames and made again only when the query or a label
+    /// changes, so a palette of thousands of items doesn't rank again
+    /// while it sits open (its labels are still hashed). Valid until the
+    /// next frame.
     pub fn rank(f: *Frame, owner: Id, query: []const u8, count: usize, ctx: anytype) error{OutOfMemory}![]const usize {
-        if (f.ranks) |r| return r.get(@backingInt(owner), query, count, ctx);
+        // Per window: the same call site makes the same id in each.
+        const key = std.hash.Wyhash.hash(@backingInt(f.window_id), std.mem.asBytes(&owner));
+        if (f.ranks) |r| return r.get(key, query, count, ctx);
         return fuzzy.rank(f.arena, query, count, ctx);
     }
 
@@ -3389,6 +3392,29 @@ test "#530: each frame begun has a serial of its own, one past the last's: what 
     const b = try ui.begin(100, 100, 1);
     try testing.expect(a.serial != 0);
     try testing.expectEqual(a.serial + 1, b.serial);
+}
+
+test "#649: a ranking is kept per window: the same widget in two windows doesn't rank again each frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const Labels = struct {
+        labels: []const []const u8,
+        pub fn label(c: @This(), k: usize) ?[]const u8 {
+            return c.labels[k];
+        }
+    };
+    const ctx: Labels = .{ .labels = &.{ "open", "save", "close" } };
+    const other: WindowId = @fromBackingInt(@intCast(1));
+    // A turn of `run`: each window's frame, the shared cache swept once.
+    for (0..4) |_| {
+        var f = try ui.begin(100, 100, 1);
+        for ([_]WindowId{ .main, other }, [_][]const u8{ "o", "s" }) |w, q| {
+            f.window_id = w;
+            // The same call site, so the same id, in both windows.
+            _ = try f.rank(f.id(@src(), 0), q, ctx.labels.len, ctx);
+        }
+    }
+    try testing.expectEqual(2, ui.ranks.misses);
 }
 
 test "the pointer is rescaled when the scale changes" {

@@ -152,6 +152,7 @@ pub const GutterPart = gutter_mod.Part;
 pub const findBar = find_bar_mod.findBar;
 pub const findBarContent = find_bar_mod.content;
 pub const findBarField = find_bar_mod.fieldOf;
+pub const findBarShow = find_bar_mod.showAt;
 pub const findBarOwns = find_bar_mod.owns;
 pub const findBarTakes = find_bar_mod.takes;
 pub const FindBarPlace = find_bar_mod.Place;
