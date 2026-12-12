@@ -730,6 +730,21 @@ const Field = struct {
     }
 };
 
+test "#648: a label and a field in a Ui with no faces take typing and clicks without a panic" {
+    var fd: Field = .{};
+    try fd.t.init();
+    defer fd.deinit();
+    fd.t.ui.faces = &.{};
+    try fd.frame();
+    try @import("label.zig").label(&fd.f, .{ .x = 10, .y = 50, .w = 200, .h = 20 }, "Name", .{});
+    t_ui.click(&fd.t.ui, box.x + 2, box.y + 2);
+    try fd.frame();
+    try fd.typed("héllo");
+    try fd.key(.left);
+    try fd.key(.home);
+    try testing.expectEqualStrings("héllo", fd.text.items);
+}
+
 test "typing inserts box the caret of a focused field, and says it changed" {
     var fd: Field = undefined;
     try fd.init("");

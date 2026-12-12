@@ -87,6 +87,7 @@ pub const Bench = struct {
         inline for (examples) |e| try b.example(e[0], e[1].App, false);
         try b.example("widgets", @import("widgets").App, true);
         try b.text();
+        try b.rankPaths();
         try b.layoutRows();
         try b.images();
     }
@@ -213,6 +214,27 @@ pub const Bench = struct {
             var wrap_op: WrapOp = .{ .gpa = gpa, .shaped = &run, .text = para };
             defer wrap_op.lines.deinit(gpa);
             try b.measure(.text, "wrap_latin", &counting, &wrap_op);
+        }
+    }
+
+    /// A file finder's palette over a project's paths (#649): ranking
+    /// them for one keystroke of "component" (each run the next
+    /// prefix), and an idle frame's look-up of the kept ranking.
+    fn rankPaths(b: *Bench) !void {
+        if (!b.wants(.text, "rank_paths") and !b.wants(.text, "rank_paths_kept")) return;
+        var counting: Counting = .{ .child = b.gpa };
+        const gpa = counting.allocator();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const paths = try makePaths(arena.allocator(), if (b.tiny) 200 else 12_000);
+        var op: RankOp = .{ .gpa = gpa, .paths = paths };
+        try b.measure(.text, "rank_paths", &counting, &op);
+        if (b.wants(.text, "rank_paths_kept")) {
+            var ranks: zui.text.fuzzy.Ranks = .init(gpa);
+            defer ranks.deinit();
+            var kept: KeptOp = .{ .ranks = &ranks, .paths = paths };
+            try kept.run();
+            try b.measure(.text, "rank_paths_kept", &counting, &kept);
         }
     }
 
@@ -381,6 +403,38 @@ const ShapeOp = struct {
     }
 };
 
+/// `paths` as fuzzy candidates.
+const PathLabels = struct {
+    paths: []const []const u8,
+    pub fn label(l: PathLabels, k: usize) ?[]const u8 {
+        return l.paths[k];
+    }
+};
+
+/// The prefixes of "component", one a run, as typed.
+const keystrokes = [_][]const u8{ "c", "co", "com", "comp", "compo", "compon", "compone", "componen", "component" };
+
+const RankOp = struct {
+    gpa: std.mem.Allocator,
+    paths: []const []const u8,
+    next: usize = 0,
+    fn run(o: *RankOp) !void {
+        const q = keystrokes[o.next % keystrokes.len];
+        o.next += 1;
+        const got = try zui.text.fuzzy.rank(o.gpa, q, o.paths.len, PathLabels{ .paths = o.paths });
+        o.gpa.free(got);
+    }
+};
+
+const KeptOp = struct {
+    ranks: *zui.text.fuzzy.Ranks,
+    paths: []const []const u8,
+    fn run(o: *const KeptOp) !void {
+        o.ranks.beginFrame(0);
+        _ = try o.ranks.get(0, 1, "comp", o.paths.len, PathLabels{ .paths = o.paths });
+    }
+};
+
 const WrapOp = struct {
     gpa: std.mem.Allocator,
     shaped: *const zui.text.run.Run,
@@ -458,6 +512,30 @@ fn repeat(gpa: std.mem.Allocator, unit: []const u8, n: usize) ![]u8 {
 
 /// An SVG of `n` shapes on a grid: paths with curves and arcs, rounded
 /// rects, circles, gradients, dashed strokes, groups at an opacity.
+/// `n` paths shaped like a web project's (packages, folders, kebab-case
+/// names, a few extensions), the same every run.
+fn makePaths(arena: std.mem.Allocator, n: usize) ![]const []const u8 {
+    const packages = [_][]const u8{ "core", "common", "forms", "router", "animations", "platform-browser", "compiler", "elements", "service-worker", "localize" };
+    const dirs = [_][]const u8{ "src", "test", "src/render3", "src/util", "testing/src", "src/di", "src/view", "schematics/migrations" };
+    const words = [_][]const u8{ "view", "node", "query", "injector", "change", "detection", "render", "template", "binding", "pipe", "zone", "style", "event", "listener", "factory", "resolver", "context", "element", "token", "provider", "component" };
+    const exts = [_][]const u8{ ".ts", ".spec.ts", ".d.ts", ".js", ".json", ".md" };
+    const out = try arena.alloc([]const u8, n);
+    var seed: u64 = 0x9e3779b97f4a7c15;
+    for (out, 0..) |*p, i| {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const r = seed >> 16;
+        p.* = try std.fmt.allocPrint(arena, "packages/{s}/{s}/{s}-{s}{d}{s}", .{
+            packages[r % packages.len],
+            dirs[(r >> 8) % dirs.len],
+            words[(r >> 16) % words.len],
+            words[(r >> 24) % words.len],
+            i % 97,
+            exts[(r >> 32) % exts.len],
+        });
+    }
+    return out;
+}
+
 fn makeSvg(gpa: std.mem.Allocator, n: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();

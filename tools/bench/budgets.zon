@@ -29,6 +29,8 @@
     .{ .name = "shape_latin", .ms = 420, .kb = 1664 },
     .{ .name = "shape_code", .ms = 610, .kb = 1664 },
     .{ .name = "wrap_latin", .ms = 6.2, .kb = 704 },
+    .{ .name = "rank_paths", .ms = 36, .kb = 2048 },
+    .{ .name = "rank_paths_kept", .ms = 2.2, .kb = 1792 },
     .{ .name = "layout_rows", .ms = 3, .kb = 3392 },
     .{ .name = "decode_png", .ms = 180, .kb = 4608 },
     .{ .name = "decode_jpeg", .ms = 110, .kb = 5056 },

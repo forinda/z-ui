@@ -89,7 +89,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     // Sized for the matches before this frame's typing (the field reads
     // it inside the popup); filtered again after, the list scrolls if
     // more match, and the popup fits them the next frame.
-    var matches = try filter(f.arena, query.items, items);
+    var matches = try filter(f, id, query.items, items);
     const shown_rows = @max(1, @min(opts.rows, matches.len));
     const w = @min(opts.width * s, @max(0, f.width - 4 * gap));
     const h = 2 * pad + field_h + gap + @as(f32, @floatFromInt(shown_rows)) * row_h;
@@ -120,7 +120,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     _ = try text_input.textInput(f, field_src, .{ .x = in.x, .y = in.y, .w = in.w, .h = field_h }, gpa, query, .{ .placeholder = opts.placeholder, .label = opts.label });
     if (query.items.len != before or std.hash.Wyhash.hash(0, query.items) != before_hash) {
         st.selected = 0;
-        matches = try filter(f.arena, query.items, items);
+        matches = try filter(f, id, query.items, items);
     }
     if (matches.len > 0) {
         const last: isize = @intCast(matches.len - 1);
@@ -223,9 +223,10 @@ fn resolve(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]c
 }
 
 /// The indices of the items `query` matches (actions disabled left
-/// out), best first (ties in the items' order); in `arena`.
-fn filter(arena: std.mem.Allocator, query: []const u8, items: []const Item) error{OutOfMemory}![]usize {
-    return fuzzy.rank(arena, query, items.len, Enabled{ .items = items });
+/// out), best first (ties in the items' order); kept for palette `id`
+/// while neither the query nor an item changes (`Frame.rank`).
+fn filter(f: *Ui.Frame, id: Id, query: []const u8, items: []const Item) error{OutOfMemory}![]const usize {
+    return f.rank(id, query, items.len, Enabled{ .items = items });
 }
 
 /// The items' labels for `fuzzy.rank`, disabled actions' left out.
@@ -290,6 +291,24 @@ const Fixture = struct {
         try f.end();
     }
 };
+
+test "#649: an open palette with nothing typed ranks its items once, not every frame" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    const misses = x.t.ui.ranks.misses;
+    try testing.expect(misses > 0);
+    for (0..5) |_| try x.frame(); // idle frames: a caret blink
+    try testing.expectEqual(misses, x.t.ui.ranks.misses);
+    try testing.expectEqual(commands.len, x.shown.items.len);
+    // Typing ranks again, once.
+    t_ui.typeText(&x.t.ui, "of");
+    try x.frame();
+    try testing.expectEqual(misses + 1, x.t.ui.ranks.misses);
+    try x.frame();
+    try testing.expectEqual(misses + 1, x.t.ui.ranks.misses);
+}
 
 test "opened, it lists every item; typing filters and sorts them best first" {
     var x: Fixture = undefined;

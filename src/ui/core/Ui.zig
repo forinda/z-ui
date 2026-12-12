@@ -35,6 +35,7 @@ const ImageCache = @import("../render/ImageCache.zig");
 const TextContrast = @import("../render/TextContrast.zig");
 const text_run = @import("../text/run.zig");
 const icons = @import("../icons/icons.zig");
+const fuzzy = @import("../text/fuzzy.zig");
 const bidi = @import("../text/bidi.zig");
 const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
@@ -200,6 +201,9 @@ images: ImageCache,
 runs: text_run.Cache,
 /// Vector icons' outlines kept across frames (`Frame.iconPath`).
 icon_paths: icons.Cache,
+/// Fuzzy rankings kept across frames (`Frame.rank`): a palette's or a
+/// combobox's, made again only when its query or items change.
+ranks: fuzzy.Ranks,
 /// The tray icon's pixmaps (`Frame.tray`), drawn when it changes.
 tray_icon: tray_.IconCache = .{},
 /// Scratch canvas for shapes, created on first render.
@@ -888,6 +892,9 @@ pub const Frame = struct {
     /// Where icons' outlines are kept; null in frames built by hand,
     /// where `iconPath` decodes into the arena.
     icon_paths: ?*icons.Cache = null,
+    /// Where fuzzy rankings are kept; null in frames built by hand, where
+    /// `rank` ranks into the arena.
+    ranks: ?*fuzzy.Ranks = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
     /// the topmost scroll region under the pointer; for a left press,
     /// the widget pressed (so an app can take presses in order with keys
@@ -1637,19 +1644,36 @@ pub const Frame = struct {
     }
 
     /// `focus`, from event `k` on: keys, text and pastes after it that
-    /// went to the widget focused before now go to `widget` (typing
-    /// right after the shortcut that opened a field lands in it).
+    /// went where event `k` did now go to `widget` (typing right after
+    /// the shortcut that opened a field lands in it). A Tab or click later
+    /// in the frame that moved the focus elsewhere is kept: what came
+    /// from then on stays where it went, and so does the focus.
     pub fn focusAfter(f: *Frame, widget: Id, k: usize) void {
-        const was = f.input.?.focused;
-        f.focus(widget);
-        if (f.targets.len != f.events.len or k >= f.events.len) return;
+        if (f.targets.len != f.events.len or k >= f.events.len) return f.focus(widget);
+        // From the widget a key or text at `k` went to (a Tab later in
+        // the frame may have moved the focus on since); for a click, the
+        // focus as it is.
+        const was = if (isTyping(f.events[k])) f.targets[k] else f.input.?.focused;
         // The frame's own copy (in its arena): routed again, not shared.
         const targets: []Id = @constCast(f.targets);
         for (f.events[k + 1 ..], targets[k + 1 ..]) |e, *t| switch (e) {
-            .key, .text, .preedit, .paste => if (t.* == was) {
+            .key, .text, .preedit, .paste => {
+                // The focus moved later in the frame: from here on it's
+                // where that put it, and stays there.
+                if (t.* != was) return;
+                // A Tab that moved it (a text area keeps its Tabs).
+                if (e == .key and e.key.key == .tab and e.key.pressed and f.input.?.focused != was) return;
                 t.* = widget;
             },
             else => {},
+        };
+        f.focus(widget);
+    }
+
+    fn isTyping(e: Event) bool {
+        return switch (e) {
+            .key, .text, .preedit, .paste => true,
+            else => false,
         };
     }
 
@@ -1680,6 +1704,17 @@ pub const Frame = struct {
     pub fn iconPath(f: *Frame, d: []const u8) icons.Error![]const @import("../render/path.zig").Segment {
         if (f.icon_paths) |c| return c.get(d);
         return icons.segments(f.arena, d);
+    }
+
+    /// `fuzzy.rank` of `count` candidates (`ctx.label(k)`, null to leave
+    /// one out) by `query`, for the widget `owner` in the frame's window:
+    /// kept across frames and made again only when the query or a label
+    /// changes, so a palette of thousands of items doesn't rank again
+    /// while it sits open (its labels are still hashed). Valid until the
+    /// next frame.
+    pub fn rank(f: *Frame, owner: Id, query: []const u8, count: usize, ctx: anytype) error{OutOfMemory}![]const usize {
+        if (f.ranks) |r| return r.get(@backingInt(f.window_id), @backingInt(owner), query, count, ctx);
+        return fuzzy.rank(f.arena, query, count, ctx);
     }
 
     /// `shaped` (from `textRun`) cut into lines no wider than `width`, kept
@@ -1887,7 +1922,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -2253,6 +2288,7 @@ pub fn deinit(ui: *Ui) void {
     ui.images.deinit();
     ui.runs.deinit();
     ui.icon_paths.deinit();
+    ui.ranks.deinit();
     ui.tray_icon.deinit(ui.gpa);
     ui.store.deinit();
     ui.input.deinit();
@@ -3278,6 +3314,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         ui.runs.beginFrame();
         ui.icon_paths.beginFrame();
     }
+    // Rankings are each window's own: its frames sweep them.
+    ui.ranks.beginFrame(@backingInt(ui.building));
     _ = ui.auditTheme();
     ui.frames_begun += 1;
     return .{
@@ -3329,6 +3367,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .escape_taken = escape_taken,
         .runs = &ui.runs,
         .icon_paths = &ui.icon_paths,
+        .ranks = &ui.ranks,
         .targets = targets,
         .faces = ui.faces,
         .window_id = ui.building,
@@ -3369,6 +3408,31 @@ test "#530: each frame begun has a serial of its own, one past the last's: what 
     const b = try ui.begin(100, 100, 1);
     try testing.expect(a.serial != 0);
     try testing.expectEqual(a.serial + 1, b.serial);
+}
+
+test "#649: a ranking is kept per window: the same widget in two windows doesn't rank again each frame" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const Labels = struct {
+        labels: []const []const u8,
+        pub fn label(c: @This(), k: usize) ?[]const u8 {
+            return c.labels[k];
+        }
+    };
+    const ctx: Labels = .{ .labels = &.{ "open", "save", "close" } };
+    const other: WindowId = @fromBackingInt(@intCast(1));
+    // Turns of `run`: each window's frame; then two of the main window's
+    // alone (the other one minimized: its ranking kept), then the other's.
+    for (0..5) |round| for ([_]WindowId{ .main, other }, [_][]const u8{ "o", "s" }) |w, q| {
+        if ((round == 2 or round == 3) and w == other) continue;
+        if (round == 4 and w == .main) continue;
+        ui.building = w;
+        var f = try ui.begin(100, 100, 1);
+        // The same call site, so the same id, in both windows.
+        _ = try f.rank(f.id(@src(), 0), q, ctx.labels.len, ctx);
+    };
+    ui.building = .main;
+    try testing.expectEqual(2, ui.ranks.misses);
 }
 
 test "the pointer is rescaled when the scale changes" {
@@ -3601,6 +3665,35 @@ test "focusAfter: keys after a shortcut go where it moved the focus; those befor
     f.focusAfter(b, 1); // the key at 1 moved it
     try testing.expectEqualSlices(Id, &.{ a, a, .none, b }, f.targets);
     _ = try f.interact(a, rect, .{ .focus = true });
+}
+
+test "#650: focusAfter retargets from the shortcut's own target, and keeps a later Tab's move" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const ra: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    const rb: DrawList.Rect = .{ .x = 40, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
+    _ = try f.interact(widgetId(&f, 1), rb, .{ .focus = true });
+    f.focus(widgetId(&f, 0));
+    try f.end();
+    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .text = .init("c") });
+    ui.addEvent(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    ui.addEvent(.{ .text = .init("x") });
+    f = try ui.begin(100, 100, 1);
+    const a = widgetId(&f, 0);
+    const b = widgetId(&f, 1);
+    const field = widgetId(&f, 2);
+    try testing.expectEqualSlices(Id, &.{ a, a, a, b }, f.targets);
+    try testing.expectEqual(b, f.input.?.focused);
+    f.focusAfter(field, 0);
+    // "c" was typed for the shortcut's widget: the field's now. The Tab
+    // moved the focus on: it stays where the Tab put it.
+    try testing.expectEqualSlices(Id, &.{ a, field, a, b }, f.targets);
+    try testing.expectEqual(b, f.input.?.focused);
+    _ = try f.interact(a, ra, .{ .focus = true });
+    _ = try f.interact(b, rb, .{ .focus = true });
 }
 
 test "every frame run builds is ended: its layers are in its list" {

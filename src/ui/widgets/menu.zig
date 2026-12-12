@@ -1214,6 +1214,19 @@ test "a menu bar: titles left to right; a click opens its menu below; a choice s
     try testing.expectEqual(null, node(&f, .menu, "File"));
 }
 
+test "#648: a menu bar and its menu in a Ui with no faces don't panic" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.faces = &.{};
+    var f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    clickOn(&t, node(&f, .menuitem, "Edit").?);
+    f = try t.frame(400, 300, 1);
+    _ = try fileBar(&f);
+    try testing.expect(node(&f, .menu, "Edit") != null);
+}
+
 test "a menu bar asks for a frame when Left or Right switches menus" {
     var t: t_ui.TestUi = undefined;
     try t.init();
