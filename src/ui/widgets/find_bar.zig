@@ -31,7 +31,9 @@
 //! next, the chevron, close; Replace All, then Replace. The fields stay.
 //!
 //! Keys, to anything in the bar:
-//! - in the field Enter is next, Shift+Enter previous;
+//! - in the field Enter is next, Shift+Enter previous, Alt+Enter
+//!   selects every match (VS Code's; the field's description says so),
+//!   Ctrl+Alt+Enter replaces all while the replace row shows;
 //! - F3 and Ctrl+G next, with Shift previous;
 //! - Alt+C, Alt+W, Alt+R flip the options (VS Code's; the toggles'
 //!   tooltips and nodes say so);
@@ -67,7 +69,9 @@
 //! Showing and hiding: it slides in and out as the info bar does
 //! (`info_bar.reveal`, GtkRevealer's slide-down), `Result.height` the
 //! part shown; while it slides nothing in it takes a click or Tab (a
-//! field focused by `Find.show` still takes typing). `content` sizes it
+//! field focused by `Find.show` still takes typing: while revealed at
+//! least a pixel shows, so the field is built from the frame `show`
+//! opens it in, and typing sent to it at once lands there). `content` sizes it
 //! for a layout. Where it goes, above or over the text, is the caller's,
 //! and so is showing the matches (a text area's spans and `select`).
 //!
@@ -89,6 +93,7 @@ const Id = @import("../core/id.zig").Id;
 const Interaction = @import("../core/input.zig").Interaction;
 const Key = @import("../platform/key.zig").Key;
 const Event = @import("../platform/event.zig").Event;
+const Node = @import("../core/semantics.zig").Node;
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
 const icons = @import("../icons/icons.zig");
@@ -186,6 +191,9 @@ pub const Change = union(enum) {
     replace: Texts,
     /// Replace every match of `query` with `replacement`.
     replace_all: Texts,
+    /// Select every match of `query` (Alt+Enter in the find field, VS
+    /// Code's): many carets, say.
+    select_all: Texts,
     /// The bar closed: `Find.revealed` is false now.
     closed,
 };
@@ -207,7 +215,7 @@ pub const Result = struct {
 };
 
 /// The bar's controls, each an id under the bar's.
-const Part = enum(u8) { chevron, match_case, whole_word, regex, previous, next, close, replace, replace_all };
+const Part = enum(u8) { chevron, match_case, whole_word, regex, previous, next, close, replace, replace_all, select_all };
 
 fn partId(bar: Id, p: Part) Id {
     return .of(bar, @src(), @backingInt(p));
@@ -267,9 +275,8 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const count_text = try countText(f.arena, find.query.items.len == 0, opts);
     const g = geometry(f, opts, count_text);
     const full = g.fullHeight(replacing);
-    const shown = @round(full * try info_bar.reveal(f, id, find.revealed));
-    // Not showing a pixel: nothing drawn, no nodes; a focus asked for
-    // waits until the field is built.
+    const shown = shownOf(full, find.revealed, try info_bar.reveal(f, id, find.revealed));
+    // Gone: nothing drawn, no nodes.
     if (shown <= 0) return .{ .id = id, .field = ids.field };
     if (find.focus_field and find.revealed) {
         find.focus_field = false;
@@ -342,6 +349,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // The fields say their texts at each event (`texts`): a replace
     // carries them as they were at its key or click.
     const fr = try text_input.textInput(f, field_src, field, gpa, &find.query, .{ .label = "Find", .placeholder = "Find", .trailing = trailing, .texts = true });
+    if (nodeOf(f, ids.field)) |n| n.description = "Alt+Enter selects every match";
     if (fit.toggles) for (toggles) |tg| {
         ins[@backingInt(tg.part)] = try f.interact(partId(id, tg.part), toggle_rects[@backingInt(tg.part) - 1], .{ .click = true, .focus = true });
     };
@@ -362,7 +370,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const query_at: usize = if (fr.changed) firstEdit(f, ids.field) else std.math.maxInt(usize);
     var changes: std.ArrayList(Change) = .empty;
     if (find.revealed) {
-        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at, .queries = fr.texts, .replacements = replacements };
+        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at, .queries = fr.texts, .replacements = replacements, .replacing = replacing };
         try in_frame.run(&ins);
     }
     if (changes.items.len > 0 and changes.items[changes.items.len - 1] == .closed) {
@@ -412,6 +420,8 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         try tooltip.tooltip(f, @src(), next_rect, "Next Match (Enter)", .{});
     }
     if (fit.close) try tooltip.tooltip(f, @src(), close_rect, "Close (Escape)", .{});
+    if (replacing and fit.replace_one) try tooltip.tooltip(f, @src(), one_rect, "Replace (Enter)", .{});
+    if (replacing and fit.replace_all) try tooltip.tooltip(f, @src(), all_rect, "Replace All (Ctrl+Alt+Enter)", .{});
     f.endNode();
     if (sliding) {
         try f.add(.pop_clip);
@@ -504,7 +514,7 @@ fn actOn(k: Event.Key, place: Place) ?Act {
             if (tg.key == k.key) break .{ .part = tg.part };
         } else null else null,
         .enter => switch (place) {
-            .field => if (plain) step else null,
+            .field => if (plain) step else if (m.alt and !m.ctrl and !m.super and !m.shift) .{ .part = .select_all } else if (m.ctrl and m.alt and !m.super) .{ .part = .replace_all } else null,
             .replace => if (m.ctrl and m.alt and !m.super) .{ .part = .replace_all } else if (plain and !m.shift) .{ .part = .replace } else null,
             .control => if (plain and !k.repeat) .press else null,
         },
@@ -556,6 +566,8 @@ const Events = struct {
     /// one for a field not built).
     queries: []const []const u8,
     replacements: []const []const u8,
+    /// The replace row is there: replaces are asked only then.
+    replacing: bool,
     closed: bool = false,
 
     /// The texts as they were at event `n`.
@@ -608,7 +620,8 @@ const Events = struct {
                 v.* = !v.*;
                 try fr.add(.options);
             },
-            .previous, .next, .replace, .replace_all => {
+            .previous, .next, .replace, .replace_all, .select_all => {
+                if ((p == .replace or p == .replace_all) and !fr.replacing) return;
                 // Something to go to: matches for the query the count is
                 // for, or a query changed before this (searched first).
                 const texts = fr.textsAt(n);
@@ -617,6 +630,7 @@ const Events = struct {
                     .previous => .previous,
                     .next => .next,
                     .replace => .{ .replace = texts },
+                    .select_all => .{ .select_all = texts },
                     else => .{ .replace_all = texts },
                 });
             },
@@ -665,15 +679,18 @@ fn firstEdit(f: *const Ui.Frame, field: Id) usize {
 
 /// Marks field `field`'s node (described this frame) invalid.
 fn markInvalid(f: *Ui.Frame, field: Id) void {
+    if (nodeOf(f, field)) |n| n.state.invalid = true;
+}
+
+/// The node of widget `which` described this frame, the latest.
+fn nodeOf(f: *Ui.Frame, which: Id) ?*Node {
     var k = f.semantics.nodes.items.len;
     while (k > 0) {
         k -= 1;
         const n = &f.semantics.nodes.items[k];
-        if (n.id == field) {
-            n.state.invalid = true;
-            return;
-        }
+        if (n.id == which) return n;
     }
+    return null;
 }
 
 /// A square control showing `what` (null for nothing: the chevron draws
@@ -714,7 +731,16 @@ pub fn content(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, find: *co
     const full = g.fullHeight(opts.replace and (find.replacing != chevronUsed(f, id, find, opts)));
     const t = try info_bar.reveal(f, id, find.revealed);
     const min = g.fixed + @round(120 * f.scale);
-    return common.fixedContent(f, min, @round(full * t));
+    return common.fixedContent(f, min, shownOf(full, find.revealed, t));
+}
+
+/// The pixels of a bar `full` high shown at reveal progress `t`. While
+/// revealed at least one, so the field is built from the frame `show`
+/// opens it in: typing sent to it right after the shortcut
+/// (`Frame.focusAfter`) lands there, though the slide starts at 0.
+fn shownOf(full: f32, revealed: bool, t: f32) f32 {
+    const px = @round(full * t);
+    return if (revealed) @max(@min(1, full), px) else px;
 }
 
 /// The icons' size, logical pixels, and their strokes' weight, as the
@@ -821,7 +847,6 @@ fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
 const golden = @import("../render/golden.zig");
-const Node = @import("../core/semantics.zig").Node;
 const Role = @import("../core/semantics.zig").Role;
 const Theme = @import("../core/theme.zig").Theme;
 
@@ -1294,6 +1319,50 @@ test "#455: in the replace field Enter replaces one and Ctrl+Alt+Enter all; the 
     try s.expectChanges(&.{.replace_all});
 }
 
+test "#630: Alt+Enter in the find field selects every match, with the query as it was at the key; only with matches" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "a");
+    try s.open(false);
+    t_ui.keyWith(&s.t.ui, .enter, .{ .alt = true });
+    t_ui.typeText(&s.t.ui, "b");
+    try s.frame();
+    try s.expectChanges(&.{ .select_all, .query });
+    try testing.expectEqualStrings("a", s.last.changes[0].select_all.query);
+    try testing.expectEqualStrings("b", s.find.query.items); // show selected "a": typing replaced it
+    // Nothing to go to: nothing.
+    s.opts.count = .{ .total = 0 };
+    try s.frame();
+    t_ui.keyWith(&s.t.ui, .enter, .{ .alt = true });
+    try s.frame();
+    try s.expectChanges(&.{});
+    // The field names the key to screen readers.
+    try testing.expect(std.mem.indexOf(u8, s.node(.text_input, "Find").?.description, "Alt+Enter") != null);
+}
+
+test "#630: Ctrl+Alt+Enter in the find field replaces all while replacing, else nothing" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "a");
+    try s.find.replacement.appendSlice(testing.allocator, "b");
+    try s.open(true);
+    t_ui.keyWith(&s.t.ui, .enter, .{ .ctrl = true, .alt = true });
+    t_ui.typeText(&s.t.ui, "c");
+    try s.frame();
+    try s.expectChanges(&.{ .replace_all, .query });
+    try testing.expectEqualStrings("a", s.last.changes[0].replace_all.query);
+    try testing.expectEqualStrings("b", s.last.changes[0].replace_all.replacement);
+    // Its tooltip and node say so.
+    try testing.expectEqualStrings("Ctrl+Alt+Enter", s.node(.button, "Replace All").?.shortcut);
+    s.find.replacing = false;
+    try s.frame();
+    t_ui.keyWith(&s.t.ui, .enter, .{ .ctrl = true, .alt = true });
+    try s.frame();
+    try s.expectChanges(&.{});
+}
+
 test "#455: a replace carries the texts it was asked with: typing after Enter in either field, in the same frame, doesn't change them" {
     var s: Scene = undefined;
     try scene(&s);
@@ -1398,6 +1467,32 @@ test "#455: the chevron shows and hides the replace row; content's height follow
     try testing.expectEqual(short, s.last.height);
 }
 
+test "#631: with motion on, the shortcut and a letter in one frame and another in the next land in the query" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    s.t.ui.reduced_motion = false;
+    try s.frame();
+    s.press(.button, "Elsewhere");
+    try s.frame();
+    // Ctrl+F then "c" in one frame: the app opens the bar at the key and
+    // sends what follows to its field, before the bar is built.
+    t_ui.keyWith(&s.t.ui, .f, .{ .ctrl = true });
+    t_ui.typeText(&s.t.ui, "c");
+    s.f = try s.t.frame(480, 200, 1);
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+        s.find.show(false);
+        s.f.focusAfter(fieldOf(&s.f, bar_src, s.opts), k);
+    };
+    s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    s.t.ui.clock_ms += 16;
+    t_ui.typeText(&s.t.ui, "a");
+    try s.frame();
+    try testing.expectEqualStrings("ca", s.find.query.items);
+    try testing.expectEqualStrings("Find", s.focusedLabel());
+}
+
 test "#455: it slides in; typing after show lands in the field, but no click or Tab while it slides; closing slides out, taking nothing" {
     var s: Scene = undefined;
     try scene(&s);
@@ -1407,8 +1502,8 @@ test "#455: it slides in; typing after show lands in the field, but no click or 
     s.press(.button, "Elsewhere");
     try s.frame();
     s.find.show(false);
-    try s.frame(); // starts at 0: nothing shows yet
-    try testing.expectEqual(0, s.last.height);
+    try s.frame(); // starts at 0: one pixel shows, its field built (#631)
+    try testing.expectEqual(1, s.last.height);
     try testing.expect(s.f.redraw);
     s.t.ui.clock_ms += 16;
     try s.frame(); // a sliver: the field built, and focused
