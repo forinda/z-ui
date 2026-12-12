@@ -25,7 +25,8 @@
 //!   middle click pastes it where it lands (not read-only).
 //!
 //! Input methods get the caret's rect (`Frame.text_area`); the preedit
-//! shows underlined at the caret.
+//! shows underlined at the caret. The carets blink together as a text
+//! field's caret does (`common.CaretBlink`).
 //!
 //! Several carets, as in VS Code: Alt+click adds one, Ctrl+Alt+Up/Down
 //! one on the row above the first (below the last) at the column it
@@ -459,6 +460,8 @@ const State = struct {
     /// The other carets, in no order.
     more: [max_carets - 1]Cursor = @splat(.{}),
     more_n: usize = 0,
+    /// The carets' blink (one for all, as VS Code's).
+    blink: common.CaretBlink = .{},
 };
 
 /// One laid out line: `text[start..end]` (without its newline), `y` from
@@ -875,6 +878,7 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         st.paste_pending = false;
         st.primary_pending = false;
     }
+    st.blink.track(f, i.focused or took_focus, tookInput(f, id, i));
 
     try f.describe(.{
         .id = if (opts.disabled) .none else id,
@@ -1425,6 +1429,20 @@ const Mark = struct {
 /// What an edit replaces at one caret: bytes `lo..hi`.
 const Spot = struct { lo: usize, hi: usize, mark: Mark };
 
+/// Whether the frame took input for the area `id`: a key, text, preedit
+/// or paste sent to it (`common.sentTo`: by focus in a frame built by
+/// hand), a press on it, a middle-click paste. Its carets' blink starts
+/// over.
+fn tookInput(f: *const Ui.Frame, id: Id, i: Interaction) bool {
+    if (i.pressed) return true;
+    for (f.events, 0..) |e, n| switch (e) {
+        .key, .text, .preedit, .paste => if (common.sentTo(f, n, id, i)) return true,
+        .pointer_button => if (common.middlePressed(f, n, id, i)) return true,
+        else => {},
+    };
+    return false;
+}
+
 /// Scrolling, drawing and the caret for input methods.
 fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Editor) error{OutOfMemory}!void {
     const st = ed.st;
@@ -1536,7 +1554,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         const y = oy + cy32 + l.baseline + @round(2 * f.scale) + edge / 2;
         try f.add(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
     }
-    if (i.focused) {
+    if (i.focused and st.blink.shown(f, ed.anySelected())) {
         try f.add(.{ .rect = .{ .rect = caret, .color = c.caret } });
         for (ms) |mk| if (!mk.main) {
             const at = l.caretOf(shown, .{ .at = mk.cur.caret, .up = mk.cur.upstream });
@@ -1592,7 +1610,15 @@ fn piecesOf(arena: std.mem.Allocator, ln: Line, line_text: []const u8, fl: Flat)
 
 /// The primary face's underline at the body size, in whole pixels.
 fn underlineAt(f: *const Ui.Frame) measure.Underline {
-    const u = measure.underline(f.faces[0].font, f.theme.text.body * f.scale);
+    return underlineMetrics(f, f.theme.text.body);
+}
+
+/// The underline for the frame's faces at text size `size` (logical
+/// pixels), in whole pixels at the frame's scale, at least one thick: what
+/// a text area draws its span underlines with. For `drawUnderline` in an
+/// app that draws its own text.
+pub fn underlineMetrics(f: *const Ui.Frame, size: f32) measure.Underline {
+    const u = measure.underlineFor(f.faces, size * f.scale);
     return .{ .top = @round(u.top), .thickness = @max(1, @round(u.thickness)) };
 }
 
@@ -1600,7 +1626,9 @@ fn underlineAt(f: *const Ui.Frame) measure.Underline {
 /// line, or a wave of quadratic curves (`u.thickness` up and down, a
 /// crest every 3 thicknesses) around where the line would be, lifted to
 /// stay above `bottom` (the line box's): it never reaches the next line.
-fn drawUnderline(f: *Ui.Frame, kind: Underline.Kind, x0: f32, x1: f32, baseline: f32, bottom: f32, u: measure.Underline, color: Color) error{OutOfMemory}!void {
+/// In pixels, `u` from `underlineMetrics`: the text area's own, for an
+/// app drawing its own text (an editor over a rope, a terminal).
+pub fn drawUnderline(f: *Ui.Frame, kind: Underline.Kind, x0: f32, x1: f32, baseline: f32, bottom: f32, u: measure.Underline, color: Color) error{OutOfMemory}!void {
     const t = u.thickness;
     switch (kind) {
         .none => {},
@@ -1637,6 +1665,88 @@ const here = struct {
         return @src();
     }
 }.src(); // the area's call site, for its ID
+
+test "#625: an app draws the text area's underlines: a straight line under the baseline, a wave kept inside its line" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]f32{ 1, 2 }) |scale| {
+        var f = try t.frame(300, 200, scale);
+        const u = underlineMetrics(&f, 14);
+        try testing.expectEqual(u, underlineAt(&f)); // the text area's at the body size
+        try testing.expect(u.thickness >= 1 and u.top == @round(u.top));
+        try drawUnderline(&f, .straight, 10, 50, 30, 36, u, red);
+        try drawUnderline(&f, .wavy, 10, 50, 30, 36, u, red);
+        const cmds = f.list.commands.items;
+        const line = cmds[cmds.len - 2].line;
+        try testing.expectEqual(30 + u.top + u.thickness / 2, line.from.y);
+        try testing.expectEqual(@as(f32, 10), line.from.x);
+        try testing.expectEqual(@as(f32, 50), line.to.x);
+        // A wave around its middle, from x0 to x1; its crests (a
+        // thickness either side, a half stroke more) inside the line.
+        const segs = cmds[cmds.len - 1].path.segments;
+        const mid = segs[0].move.y;
+        try testing.expectEqual(@as(f32, 10), segs[0].move.x);
+        try testing.expectEqual(@as(f32, 50), segs[segs.len - 1].quad.to.x);
+        try testing.expect(mid + 1.5 * u.thickness <= 36);
+        for (segs[1..]) |sg| try testing.expectEqual(mid, sg.quad.to.y);
+        try f.end();
+    }
+}
+
+test "#642: a text area's carets blink as a text field's, shown at once on a key" {
+    var a: Area = undefined;
+    try a.init("one two");
+    defer a.deinit();
+    a.t.ui.system.caret_blink_ms = 1000;
+    a.t.ui.clock_ms = 10_000;
+    try a.typed("x");
+    const caret_color = a.f.theme.colors.caret;
+    try testing.expectEqual(1, countColored(&a.f, .rect, caret_color));
+    try testing.expectEqual(500, a.f.redraw_in.?);
+    a.t.ui.clock_ms = 10_500;
+    try a.frame();
+    try testing.expectEqual(0, countColored(&a.f, .rect, caret_color));
+    try a.key(.left);
+    try testing.expectEqual(1, countColored(&a.f, .rect, caret_color));
+    a.t.ui.clock_ms = 21_000; // 10 s idle: still, shown
+    try a.frame();
+    try testing.expectEqual(1, countColored(&a.f, .rect, caret_color));
+    try testing.expectEqual(null, a.f.redraw_in);
+}
+
+test "review of #658: a key in a frame built by hand (no targets) starts the blink over, as it moves the caret" {
+    var a: Area = undefined;
+    try a.init("one two");
+    defer a.deinit();
+    a.t.ui.system.caret_blink_ms = 1000;
+    a.t.ui.clock_ms = 10_000;
+    try a.typed("x");
+    a.t.ui.clock_ms = 10_500; // the hidden half
+    t_ui.key(&a.t.ui, .left);
+    a.f = try a.t.frame(300, 200, 1);
+    a.f.targets = &.{}; // routed by focus, as a hand-built frame is
+    var o = a.opts;
+    o.history = &a.history;
+    a.last = try textArea(&a.f, here, box, testing.allocator, &a.text, o);
+    try testing.expectEqual(@as(?i64, 10_500), a.st().blink.from);
+    try a.f.end();
+}
+
+test "review of #658: a middle-click paste on a focused area starts the blink over" {
+    var a: Area = undefined;
+    try a.init("one two");
+    defer a.deinit();
+    a.t.ui.system.caret_blink_ms = 1000;
+    a.t.ui.clock_ms = 10_000;
+    try a.typed("x");
+    a.t.ui.clock_ms = 10_500;
+    a.t.ui.addEvent(.{ .pointer_motion = .{ .x = box.x + 30, .y = box.y + 5 } });
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = box.x + 30, .y = box.y + 5 } });
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = false, .x = box.x + 30, .y = box.y + 5 } });
+    try a.frame();
+    try testing.expectEqual(1, countColored(&a.f, .rect, a.f.theme.colors.caret));
+}
 
 /// A text area over `box` in a test Ui, with a clipboard and a history.
 const Area = struct {

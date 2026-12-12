@@ -55,6 +55,14 @@ pub fn underline(font: *const Font, size: f32) Underline {
     return .{ .top = -@as(f32, @floatFromInt(u.position)) * s, .thickness = @as(f32, @floatFromInt(u.thickness)) * s };
 }
 
+/// The underline for text set with `faces`: the primary font's
+/// (`underline`), or with no faces one made up from the size as for a
+/// font without one.
+pub fn underlineFor(faces: []const Face, size: f32) Underline {
+    if (faces.len == 0) return .{ .top = size / 10, .thickness = size / 14 };
+    return underline(faces[0].font, size);
+}
+
 /// Line metrics for `text` set with `faces`: the tallest ascent and
 /// deepest descent of the primary face and every fallback face the text
 /// draws a code point from (as shaping picks it: a color emoji's face

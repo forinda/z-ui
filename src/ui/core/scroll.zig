@@ -179,7 +179,8 @@ pub const Scroll = struct {
         _ = try f.interact(id, b.hit, .{ .scroll = true });
         s.clamp(b);
         const seen = s.barRects(b); // the bars as last drawn, for presses
-        for (f.events, f.targets) |e, target| {
+        // A frame built by hand has no routing: its scrolls go nowhere.
+        if (f.targets.len == f.events.len) for (f.events, f.targets) |e, target| {
             if (target != id or e != .scroll) continue;
             const d = e.scroll;
             // Wheels report notches; use them so a notch is the same
@@ -187,7 +188,7 @@ pub const Scroll = struct {
             s.x += if (d.steps_x != 0) d.steps_x * b.step else d.x;
             s.y += if (d.steps_y != 0) d.steps_y * b.step else d.y;
             s.clamp(b); // each scroll from where the last one left off
-        }
+        };
         // Held scrollbar thumbs (bars registered last frame by `bars`)
         // follow the pointer, over any wheel scrolling in this frame.
         const r = s.barRects(b);

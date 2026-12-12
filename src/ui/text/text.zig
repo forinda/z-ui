@@ -37,6 +37,14 @@ pub const presentation = measure.presentation;
 pub const pickPresented = measure.pickPresented;
 /// Ascent, descent and line height of a font at a size.
 pub const LineMetrics = measure.LineMetrics;
+/// Where an underline goes under the baseline, and how thick, in pixels.
+pub const Underline = measure.Underline;
+/// The underline a font asks for at a size (its `post` table's), else
+/// one made up from the size.
+pub const underline = measure.underline;
+/// The underline for text set with a list of faces: the primary font's,
+/// made up with none.
+pub const underlineFor = measure.underlineFor;
 /// `font`'s line metrics at `size` pixels.
 pub const lineMetrics = measure.lineMetrics;
 /// The line metrics of `text` drawn with `faces`: the tallest of the
@@ -80,3 +88,29 @@ pub const script = @import("script.zig");
 pub const joining = @import("joining.zig");
 /// Fuzzy matching: subsequence scores and match positions.
 pub const fuzzy = @import("fuzzy.zig");
+/// Letter case (Unicode 17, every script): `upper`, `lower`, `isSmall`,
+/// `isCapital`. Simple mappings, one code point to one: no special
+/// casing (ß stays ß in upper case, not SS) and no locale rules (the
+/// Turkish dotless i).
+pub const case = @import("case.zig");
+
+test "#635: an app reaches the case mappings as zui.text.case" {
+    const std = @import("std");
+    const text = @This();
+    try std.testing.expectEqual('Ä', text.case.upper('ä'));
+    try std.testing.expectEqual('σ', text.case.lower('Σ'));
+    try std.testing.expectEqual('ß', text.case.upper('ß')); // simple: no SS
+    try std.testing.expect(text.case.isCapital('Ж') and text.case.isSmall('ж'));
+}
+
+test "#625: an app reads the underline for its faces: the primary font's, made up with none" {
+    const std = @import("std");
+    const text = @This();
+    const Font = @import("../font/Font.zig");
+    const font = try Font.parse(@import("../font/bundled.zig").mono);
+    const faces = [_]text.Face{.{ .font = &font, .id = 0 }};
+    const u: text.Underline = text.underlineFor(&faces, 20);
+    try std.testing.expectEqual(measure.underline(&font, 20), u);
+    try std.testing.expect(u.top > 0 and u.thickness > 0);
+    try std.testing.expectEqual(text.Underline{ .top = 2, .thickness = 20.0 / 14.0 }, text.underlineFor(&.{}, 20));
+}

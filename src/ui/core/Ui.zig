@@ -1656,7 +1656,12 @@ pub const Frame = struct {
         const was = if (isTyping(f.events[k])) f.targets[k] else f.input.?.focused;
         // The frame's own copy (in its arena): routed again, not shared.
         const targets: []Id = @constCast(f.targets);
-        for (f.events[k + 1 ..], targets[k + 1 ..]) |e, *t| switch (e) {
+        // A press after `k` that set the focus (on `was` too) ends it:
+        // what came from then on stays where it went, and so does the
+        // focus.
+        const press = f.input.?.focusPressAfter(k);
+        const stop = press orelse f.events.len;
+        for (f.events[k + 1 .. stop], targets[k + 1 .. stop]) |e, *t| switch (e) {
             .key, .text, .preedit, .paste => {
                 // The focus moved later in the frame: from here on it's
                 // where that put it, and stays there.
@@ -1667,6 +1672,7 @@ pub const Frame = struct {
             },
             else => {},
         };
+        if (press != null) return;
         f.focus(widget);
     }
 
@@ -2480,6 +2486,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         while (i < ui.windows.open.items.len) {
             const x = ui.windows.open.items[i];
             if (x.close_now) {
+                ui.ranks.dropWindow(@backingInt(x.id));
                 ui.windows.closeAt(i);
                 try ui.syncAwake(); // what it asked goes with it
                 continue;
@@ -2490,6 +2497,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             ui.swapWindow(&x.state);
             ui.building = .main;
             if (try closed) {
+                ui.ranks.dropWindow(@backingInt(x.id));
                 ui.windows.closeAt(i);
                 try ui.syncAwake();
                 continue;
@@ -3694,6 +3702,70 @@ test "#650: focusAfter retargets from the shortcut's own target, and keeps a lat
     try testing.expectEqual(b, f.input.?.focused);
     _ = try f.interact(a, ra, .{ .focus = true });
     _ = try f.interact(b, rb, .{ .focus = true });
+}
+
+test "review of #650: focusAfter leaves the focus where a later click put it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const ra: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    const rb: DrawList.Rect = .{ .x = 40, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
+    _ = try f.interact(widgetId(&f, 1), rb, .{ .focus = true });
+    f.focus(widgetId(&f, 0));
+    try f.end();
+    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 20 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 20 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 20 } });
+    f = try ui.begin(100, 100, 1);
+    const b = widgetId(&f, 1);
+    try testing.expectEqual(b, f.input.?.focused);
+    f.focusAfter(widgetId(&f, 2), 0);
+    try testing.expectEqual(b, f.input.?.focused);
+    _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
+    _ = try f.interact(b, rb, .{ .focus = true });
+}
+
+test "review of #658: a click on the focused widget after the shortcut keeps the focus and the text after it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const ra: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), ra, .{ .click = true, .focus = true });
+    f.focus(widgetId(&f, 0));
+    try f.end();
+    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 20, .y = 20 } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 20, .y = 20 } });
+    ui.addEvent(.{ .text = .init("x") });
+    f = try ui.begin(100, 100, 1);
+    const a = widgetId(&f, 0);
+    const field = widgetId(&f, 2);
+    f.focusAfter(field, 0);
+    try testing.expectEqual(a, f.input.?.focused);
+    try testing.expectEqual(a, f.targets[4]);
+    _ = try f.interact(a, ra, .{ .click = true, .focus = true });
+}
+
+test "review of #658: focus a handler gave before focusAfter doesn't stop it: the field gets the focus and the text" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const ra: DrawList.Rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    var f = try ui.begin(100, 100, 1);
+    _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
+    f.focus(widgetId(&f, 0));
+    try f.end();
+    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .text = .init("c") });
+    f = try ui.begin(100, 100, 1);
+    const field = widgetId(&f, 2);
+    f.focus(widgetId(&f, 1)); // an earlier handler's
+    f.focusAfter(field, 0);
+    try testing.expectEqual(field, f.input.?.focused);
+    try testing.expectEqual(field, f.targets[1]);
+    _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
 }
 
 test "every frame run builds is ended: its layers are in its list" {
@@ -6821,6 +6893,34 @@ test "#230: closing the other window closes it alone; the main one runs on" {
     try testing.expect(!ui.windows.isOpen(other));
     try testing.expectEqual(null, ui.platformWindow(Headless, other));
     try testing.expectEqual(0, w.others.items.len); // the platform window too
+}
+
+test "review of #650: a closed window's rankings go with it" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        const Labels = struct {
+            pub fn label(_: @This(), k: usize) ?[]const u8 {
+                return (&[_][]const u8{ "open", "save" })[k];
+            }
+        };
+        fn build(_: *@This(), f: *Frame) !void {
+            if (f.window_id != .main) _ = try f.rank(f.id(@src(), 0), "o", 2, Labels{});
+        }
+    };
+    var app: App = .{};
+    const other = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, ui.ranks.count());
+    ui.platformWindow(Headless, other).?.inject(.close);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(!ui.windows.isOpen(other));
+    try testing.expectEqual(0, ui.ranks.count());
 }
 
 test "#230: confirm_close asks each window's frame; the other closes at its answer" {

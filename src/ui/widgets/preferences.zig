@@ -24,6 +24,11 @@
 //! at the end. A group's height is its header and its rows
 //! (`preferencesGroupContent`, for a layout).
 //!
+//! A row may hold an icon button before its control (`RowOptions.suffix`,
+//! libadwaita's suffix widgets: a Reset): its own Tab stop after the
+//! control, a `button` node (inside the row's node where the row is its
+//! control), its press `Group.suffixPressed` and never the row's.
+//!
 //! What takes the click and the focus follows libadwaita:
 //! - action, switch, combo, expander and button rows are activatable:
 //!   the whole row takes a click, Space or Enter, and the focus; it
@@ -75,6 +80,8 @@ const menu = @import("menu.zig");
 const text_input = @import("text_input.zig");
 const number = @import("number.zig");
 const expander = @import("expander.zig");
+const button = @import("button.zig");
+const tooltip = @import("tooltip.zig");
 
 /// A row's height, logical pixels: libadwaita's `min-height` for rows.
 pub const row_height = 50;
@@ -107,6 +114,20 @@ pub const RowOptions = struct {
     /// Button rows: the title in the accent (libadwaita's
     /// `suggested-action`).
     suggested: bool = false,
+    /// An icon button at the row's end, before its control (libadwaita's
+    /// suffix widgets: a Reset next to a setting). Action, switch, combo,
+    /// entry and spin rows. Pressed: `Group.suffixPressed` after the row.
+    suffix: ?Suffix = null,
+};
+
+/// A row's suffix button (`RowOptions.suffix`).
+pub const Suffix = struct {
+    /// What it shows (`lucide.rotate_ccw` for a Reset).
+    icon: Icon,
+    /// What it does, for screen readers and its tooltip ("Reset").
+    label: []const u8,
+    /// Its tooltip, when it should say more than `label` ("Reset to 4").
+    tooltip: []const u8 = "",
 };
 
 /// What a spin row takes: as a number field's.
@@ -141,10 +162,19 @@ pub const Group = struct {
     last_fill: ?usize = null,
     /// Between `beginExpanderRow` and `endExpanderRow`.
     in_expander: bool = false,
+    /// The last row's suffix button was pressed this frame.
+    suffix_pressed: bool = false,
     /// The open expander row's sub-rows, being revealed.
     sub: ?Sub = null,
 
     const Sub = struct { reveal: expander.Reveal, content: Rect, shown: f32 };
+
+    /// Whether the suffix button (`RowOptions.suffix`) of the row built
+    /// last was pressed this frame: a click, or Space or Enter on it. A
+    /// press on it doesn't act on the row.
+    pub fn suffixPressed(g: *const Group) bool {
+        return g.suffix_pressed;
+    }
 
     /// A row of `title` (and `opts.subtitle`, `opts.icon`); with
     /// `opts.activatable` (the default) the whole row is a button,
@@ -167,7 +197,9 @@ pub const Group = struct {
             try label.draw(f, vr, opts.value, .{ .color = c.text_muted, .@"align" = .end });
         }
         if (opts.end_icon) |ic| try icon_mod.icon(f, .{ .x = p.end.x + p.end.w - arrow, .y = p.end.y, .w = arrow, .h = p.end.h }, ic, .{ .size = icon_size, .color = c.text_muted });
-        if (opts.activatable) try rowNode(f, p, .{ .id = id, .role = .button, .label = title, .bounds = p.rect, .disabled = opts.disabled }, opts.subtitle);
+        if (opts.activatable) {
+            try g.rowNode(id, p, .{ .id = id, .role = .button, .label = title, .bounds = p.rect, .disabled = opts.disabled }, opts);
+        } else try g.suffixButton(id, p, opts);
         return takes and common.activated(f, id, p.i);
     }
 
@@ -180,7 +212,7 @@ pub const Group = struct {
         const p = try g.row(id, title, opts, true, size[0], size[1]);
         const changed = !opts.disabled and common.activated(f, id, p.i);
         if (changed) on.* = !on.*;
-        try rowNode(f, p, .{ .id = id, .role = .@"switch", .label = title, .bounds = p.rect, .disabled = opts.disabled, .checked = on.* }, opts.subtitle);
+        try g.rowNode(id, p, .{ .id = id, .role = .@"switch", .label = title, .bounds = p.rect, .disabled = opts.disabled, .checked = on.* }, opts);
         try check.switchFace(f, id, p.end, on.*, p.i.hovered, opts.disabled);
         return changed;
     }
@@ -209,7 +241,7 @@ pub const Group = struct {
             st.open = !st.open or !p.i.clicked;
         }
         const node = f.semantics.nodes.items.len;
-        try rowNode(f, p, .{ .id = id, .role = .combobox, .label = title, .bounds = p.rect, .disabled = opts.disabled, .has_popup = true }, opts.subtitle);
+        try g.rowNode(id, p, .{ .id = id, .role = .combobox, .label = title, .bounds = p.rect, .disabled = opts.disabled, .has_popup = true }, opts);
         var changed = false;
         // Under the row, as wide: a press anywhere on the row is the
         // menu's anchor's, not outside it.
@@ -243,6 +275,7 @@ pub const Group = struct {
         f.popId();
         const res = try r;
         try g.ownControl(p, node, regions, opts);
+        try g.suffixButton(id, p, opts);
         return res;
     }
 
@@ -260,6 +293,7 @@ pub const Group = struct {
         f.popId();
         const changed = try r;
         try g.ownControl(p, node, regions, opts);
+        try g.suffixButton(id, p, opts);
         return changed;
     }
 
@@ -298,7 +332,9 @@ pub const Group = struct {
         const p = try g.row(id, title, opts, true, arrow, arrow);
         if (!opts.disabled and common.activated(f, id, p.i)) open.* = !open.*;
         const region = Id.of(id, @src(), 0);
-        try rowNode(f, p, .{ .id = id, .role = .button, .label = title, .bounds = p.rect, .disabled = opts.disabled, .expandable = true, .expanded = open.*, .controls = if (open.*) region else .none }, opts.subtitle);
+        var no_suffix = opts;
+        no_suffix.suffix = null;
+        try g.rowNode(id, p, .{ .id = id, .role = .button, .label = title, .bounds = p.rect, .disabled = opts.disabled, .expandable = true, .expanded = open.*, .controls = if (open.*) region else .none }, no_suffix);
         // How far open: the sub-rows' reveal and the chevron's turn.
         const t = try common.glide(f, .of(id, @src(), 1), if (open.*) 1 else 0);
         try common.chevron(f, p.end.x + p.end.w / 2, p.end.y + p.end.h / 2, t, f.theme.colors.text_muted);
@@ -360,6 +396,7 @@ pub const Group = struct {
         g.y += rect.h;
         g.rows += 1;
         g.last_fill = null;
+        g.suffix_pressed = false;
         const takes = activatable and !opts.disabled;
         const i: Interaction = if (takes) try f.interact(id, rect, .{ .click = true, .focus = true }) else .{};
         if (takes) {
@@ -384,6 +421,8 @@ pub const Group = struct {
         const labels = try l.node(root, .{ .dir = .column, .width = .{ .kind = .grow, .min = 0 } });
         const title_n = try l.node(labels, .{ .width = .grow, .height = .fixed(lineHeight(f, f.theme.text.body)) });
         const sub_n: layout.Node = if (opts.subtitle.len > 0) try l.node(labels, .{ .width = .grow, .height = .fixed(lineHeight(f, f.theme.text.small)) }) else .none;
+        const ctl = common.controlHeight(f);
+        const suffix_n: layout.Node = if (opts.suffix != null) try l.node(root, .{ .width = .fixed(ctl), .height = .fixed(ctl) }) else .none;
         const end_n: layout.Node = if (end_w > 0) try l.node(root, .{ .width = .fixed(end_w), .height = .fixed(end_h) }) else .none;
         l.solve(rect);
 
@@ -392,7 +431,8 @@ pub const Group = struct {
             .rect = rect,
             .i = i,
             .end = if (end_n != .none) l.rect(end_n) else .{ .x = rect.x + rect.w, .y = rect.y, .w = 0, .h = rect.h },
-            .labels = .{ .x = rect.x, .y = rect.y, .w = if (end_n != .none) l.rect(end_n).x - rect.x else rect.w, .h = rect.h },
+            .labels = .{ .x = rect.x, .y = rect.y, .w = if (suffix_n != .none) l.rect(suffix_n).x - rect.x else if (end_n != .none) l.rect(end_n).x - rect.x else rect.w, .h = rect.h },
+            .suffix = if (suffix_n != .none) l.rect(suffix_n) else null,
             .title_id = if (title.len > 0) .of(id, @src(), 1) else .none,
             .subtitle_id = if (opts.subtitle.len > 0) .of(id, @src(), 2) else .none,
         };
@@ -406,6 +446,38 @@ pub const Group = struct {
             try label.draw(f, l.rect(sub_n), opts.subtitle, .{ .size = f.theme.text.small, .color = c.text_muted });
         }
         return p;
+    }
+
+    /// Describes a row that is its own control (`d`), labelled by its
+    /// title and described by its subtitle, its suffix button inside it.
+    fn rowNode(g: *Group, id: Id, p: Parts, d: @import("../core/semantics.zig").Description, opts: RowOptions) error{OutOfMemory}!void {
+        const f = g.f;
+        var with = d;
+        with.labelled_by = p.title_id;
+        with.described_by = p.subtitle_id;
+        if (opts.suffix == null) {
+            try f.describe(with);
+        } else try f.beginNode(with);
+        if (opts.subtitle.len > 0) try f.describeBy(d.id, opts.subtitle);
+        if (opts.suffix == null) return;
+        defer f.endNode();
+        try g.suffixButton(id, p, opts);
+    }
+
+    /// The row `id`'s suffix button (`opts.suffix`), built after its
+    /// control: the next Tab stop. Sets `suffix_pressed`.
+    fn suffixButton(g: *Group, id: Id, p: Parts, opts: RowOptions) error{OutOfMemory}!void {
+        const sfx = opts.suffix orelse return;
+        const rect = p.suffix orelse return;
+        const f = g.f;
+        try f.pushId(id);
+        defer f.popId();
+        g.suffix_pressed = try button.iconButton(f, @src(), rect, sfx.icon, sfx.label, .{ .disabled = opts.disabled });
+        // Its state is its own id's: never another type's.
+        if (!opts.disabled) tooltip.tooltip(f, @src(), rect, if (sfx.tooltip.len > 0) sfx.tooltip else sfx.label, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StateTypeMismatch => unreachable,
+        };
     }
 
     /// Ties the control a row built (from node `node` and input region
@@ -440,6 +512,8 @@ const Parts = struct {
     labels: Rect,
     title_id: Id,
     subtitle_id: Id,
+    /// Where the suffix button goes, if the row has one.
+    suffix: ?Rect = null,
 };
 
 /// Kept per combo row.
@@ -449,16 +523,6 @@ const ComboState = struct { open: bool = false };
 const icon_size = 16;
 /// A spin row's field, logical pixels.
 const spin_width = 120;
-
-/// Describes a row that is its own control (`d`), labelled by its title
-/// and described by `subtitle`.
-fn rowNode(f: *Ui.Frame, p: Parts, d: @import("../core/semantics.zig").Description, subtitle: []const u8) error{OutOfMemory}!void {
-    var with = d;
-    with.labelled_by = p.title_id;
-    with.described_by = p.subtitle_id;
-    try f.describe(with);
-    if (subtitle.len > 0) try f.describeBy(d.id, subtitle);
-}
 
 /// An entry row's field: the row's end half, less its padding (pixels).
 fn fieldWidth(g: *const Group) f32 {
@@ -850,6 +914,147 @@ test "#429: out of memory building a group as its expander row opens comes back 
             }
         }
     }.run, .{});
+}
+
+/// Rows of each kind with a Reset suffix (#638).
+const Suffixed = struct {
+    t: t_ui.TestUi = undefined,
+    f: Ui.Frame = undefined,
+    on: bool = false,
+    num: f64 = 4,
+    choice: usize = 0,
+    text: std.ArrayList(u8) = .empty,
+    /// Row (0 action, 1 switch, 2 combo, 3 entry, 4 spin): its control
+    /// acted, its suffix pressed.
+    acted: [5]bool = @splat(false),
+    reset: [5]bool = @splat(false),
+    top: f32 = 0,
+
+    const reset_button: Suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset", .tooltip = "Reset to the default" };
+
+    fn deinit(s: *Suffixed) void {
+        s.text.deinit(testing.allocator);
+        s.t.deinit();
+    }
+
+    fn frame(s: *Suffixed) !void {
+        s.f = try s.t.frame(400, 600, 1);
+        var g = try beginPreferencesGroup(&s.f, @src(), .{ .x = 10, .y = 10, .w = 380, .h = 0 }, "", "", .{});
+        s.top = g.top;
+        s.acted[0] = try g.actionRow(@src(), "Fonts", .{ .suffix = reset_button, .value = "Inter" });
+        s.reset[0] = g.suffixPressed();
+        s.acted[1] = try g.switchRow(@src(), "Dark mode", &s.on, .{ .suffix = reset_button });
+        s.reset[1] = g.suffixPressed();
+        s.acted[2] = try g.comboRow(@src(), "Size", &.{ "Small", "Large" }, &s.choice, .{ .suffix = reset_button });
+        s.reset[2] = g.suffixPressed();
+        s.acted[3] = (try g.entryRow(@src(), "Name", testing.allocator, &s.text, .{ .suffix = reset_button })).changed;
+        s.reset[3] = g.suffixPressed();
+        s.acted[4] = try g.spinRow(@src(), "Tab width", &s.num, .{ .min = 1, .max = 16 }, .{ .suffix = reset_button });
+        s.reset[4] = g.suffixPressed();
+        _ = try g.end();
+        try s.f.end();
+    }
+
+    fn rowY(s: *const Suffixed, k: usize) f32 {
+        return s.top + (@as(f32, @floatFromInt(k)) + 0.5) * row_height;
+    }
+
+    /// The suffix buttons' nodes, in order.
+    fn suffixes(s: *const Suffixed, out: *[5]Node) usize {
+        var n: usize = 0;
+        for (s.f.semantics.nodes.items) |nd| if (nd.role == .button and std.mem.eql(u8, nd.label, "Reset")) {
+            if (n < out.len) out[n] = nd;
+            n += 1;
+        };
+        return n;
+    }
+
+    fn focusedLabel(s: *const Suffixed) []const u8 {
+        for (s.f.semantics.nodes.items) |n| if (n.state.focused) return n.label;
+        return "";
+    }
+};
+
+test "#638: every row kind with an end takes a suffix: a button node named by its label, before the control, its own press" {
+    var s: Suffixed = .{};
+    try s.t.init();
+    defer s.deinit();
+    try s.frame();
+    var nodes: [5]Node = undefined;
+    try testing.expectEqual(5, s.suffixes(&nodes));
+    // Inside the switch row's node (a row that is its control).
+    const sw = s.f.semantics.nodes.items[nodes[1].parent.?];
+    try testing.expectEqual(.@"switch", sw.role);
+    try testing.expectEqualStrings("Dark mode", sw.label);
+    // At the end, before the control: the switch's right of it.
+    for (s.f.list.commands.items) |c| if (c == .rect and c.rect.rect.y > s.rowY(1) - row_height / 2 and c.rect.rect.y < s.rowY(1) and c.rect.radius.top_left > 4) {
+        try testing.expect(c.rect.rect.x > nodes[1].bounds.x + nodes[1].bounds.w);
+    };
+    try testing.expect(nodes[1].bounds.x + nodes[1].bounds.w <= 10 + 380);
+    // A click on it presses it; the row doesn't act.
+    t_ui.click(&s.t.ui, nodes[1].bounds.x + 2, nodes[1].bounds.y + 2);
+    try s.frame();
+    try testing.expect(s.reset[1] and !s.acted[1] and !s.on);
+    try testing.expect(!s.reset[0] and !s.reset[2]);
+    // The rest of the row still flips the switch.
+    t_ui.click(&s.t.ui, 40, s.rowY(1));
+    try s.frame();
+    try testing.expect(s.on and !s.reset[1]);
+    // Each kind: a click on its suffix presses that one alone.
+    for ([_]usize{ 0, 2, 3, 4 }) |k| {
+        t_ui.click(&s.t.ui, nodes[k].bounds.x + 2, nodes[k].bounds.y + 2);
+        try s.frame();
+        for (0..5) |j| try testing.expectEqual(j == k, s.reset[j]);
+        try testing.expect(!s.acted[k]);
+        t_ui.key(&s.t.ui, .escape); // a combo's menu stays shut anyway
+        try s.frame();
+    }
+}
+
+test "#638: a suffix is its own Tab stop after the row's control; Space and Enter press it" {
+    var s: Suffixed = .{};
+    try s.t.init();
+    defer s.deinit();
+    try s.frame();
+    const want = [_][]const u8{ "Fonts", "Reset", "Dark mode", "Reset", "Size", "Reset", "Name", "Reset", "Tab width", "Reset" };
+    for (want) |w| {
+        t_ui.key(&s.t.ui, .tab);
+        try s.frame();
+        try testing.expectEqualStrings(w, s.focusedLabel());
+    }
+    try testing.expect(!s.reset[4]);
+    t_ui.key(&s.t.ui, .space);
+    try s.frame();
+    try testing.expect(s.reset[4] and !s.acted[4]);
+    try testing.expectEqual(4, s.num);
+    t_ui.key(&s.t.ui, .enter);
+    try s.frame();
+    try testing.expect(s.reset[4]);
+    // Its tooltip says more than its name.
+    var nodes: [5]Node = undefined;
+    _ = s.suffixes(&nodes);
+    try testing.expectEqualStrings("Reset to the default", nodes[4].description);
+}
+
+test "review of #658: rows keep their error set: a builder returning only OutOfMemory builds them" {
+    const Build = struct {
+        fn rows(g: *Group, on: *bool, open: *bool) error{OutOfMemory}!void {
+            _ = try g.actionRow(@src(), "Fonts", .{ .suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset" } });
+            _ = try g.switchRow(@src(), "Dark mode", on, .{ .suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset" } });
+            _ = try g.beginExpanderRow(@src(), "Advanced", open, 0, .{});
+            try g.endExpanderRow();
+        }
+    };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    var g = try beginPreferencesGroup(&f, @src(), .{ .x = 0, .y = 0, .w = 380, .h = 0 }, "", "", .{});
+    var on = false;
+    var open = false;
+    try Build.rows(&g, &on, &open);
+    _ = try g.end();
+    try f.end();
 }
 
 test "golden: a preferences group with a row of each kind, dark, light and high contrast" {

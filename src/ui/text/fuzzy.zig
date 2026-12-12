@@ -259,8 +259,10 @@ pub const Ranks = struct {
     map: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
     /// Rankings replaced, freed by their window's next `beginFrame`.
     retired: std.ArrayList(Retired) = .empty,
-    /// Found kept, and ranked: for tests.
+    /// Rankings found kept: for tests.
     hits: u64 = 0,
+    /// Rankings made (none kept, or the query or a label changed): for
+    /// tests.
     misses: u64 = 0,
     /// Dropped since the table was last rebuilt (`hash_map.compact`).
     removed: usize = 0,
@@ -333,6 +335,27 @@ pub const Ranks = struct {
                 kv.value_ptr.used = false;
                 continue;
             }
+            r.gpa.free(kv.value_ptr.indices);
+            r.map.removeByPtr(kv.key_ptr);
+            r.removed += 1;
+        }
+        @import("../hash_map.zig").compact(&r.map, r.gpa, &r.removed);
+    }
+
+    /// Drops everything `window` keeps: it closed, so its `beginFrame`
+    /// never comes again (ids aren't reused).
+    pub fn dropWindow(r: *Ranks, window: u32) void {
+        var k: usize = 0;
+        while (k < r.retired.items.len) {
+            if (r.retired.items[k].window != window) {
+                k += 1;
+                continue;
+            }
+            r.gpa.free(r.retired.swapRemove(k).indices);
+        }
+        var it = r.map.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.window != window) continue;
             r.gpa.free(kv.value_ptr.indices);
             r.map.removeByPtr(kv.key_ptr);
             r.removed += 1;
