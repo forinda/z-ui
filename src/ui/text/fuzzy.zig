@@ -246,7 +246,8 @@ pub fn rank(gpa: std.mem.Allocator, query: []const u8, count_: usize, ctx: anyty
     return out;
 }
 
-/// Rankings kept across frames, one per owner (a widget's id): `get`
+/// Rankings kept across frames, one per owner (a widget's id in a
+/// window; each window's frames sweep only its own): `get`
 /// ranks again only when the query or the candidates' labels changed
 /// (a hash of them all, which is far cheaper than scoring), so an open
 /// palette's idle frames rank nothing. `Ui.ranks`, `Frame.rank`.
@@ -256,15 +257,16 @@ pub fn rank(gpa: std.mem.Allocator, query: []const u8, count_: usize, ctx: anyty
 pub const Ranks = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
-    /// Rankings replaced this frame, freed by the next `beginFrame`.
-    retired: std.ArrayList([]usize) = .empty,
+    /// Rankings replaced, freed by their window's next `beginFrame`.
+    retired: std.ArrayList(Retired) = .empty,
     /// Found kept, and ranked: for tests.
     hits: u64 = 0,
     misses: u64 = 0,
     /// Dropped since the table was last rebuilt (`hash_map.compact`).
     removed: usize = 0,
 
-    const Entry = struct { key: u64, indices: []usize, used: bool };
+    const Entry = struct { key: u64, indices: []usize, used: bool, window: u32 };
+    const Retired = struct { window: u32, indices: []usize };
 
     /// An empty cache.
     pub fn init(gpa: std.mem.Allocator) Ranks {
@@ -276,13 +278,8 @@ pub const Ranks = struct {
         var it = r.map.valueIterator();
         while (it.next()) |e| r.gpa.free(e.indices);
         r.map.deinit(r.gpa);
-        r.freeRetired();
+        for (r.retired.items) |old| r.gpa.free(old.indices);
         r.retired.deinit(r.gpa);
-    }
-
-    fn freeRetired(r: *Ranks) void {
-        for (r.retired.items) |old| r.gpa.free(old);
-        r.retired.clearRetainingCapacity();
     }
 
     /// How many owners have a ranking kept.
@@ -290,10 +287,11 @@ pub const Ranks = struct {
         return r.map.count();
     }
 
-    /// `rank(query, count_, ctx)` for `owner`, kept: the last one when
-    /// neither the query nor any label changed. Valid until the next
-    /// `beginFrame`.
-    pub fn get(r: *Ranks, owner: u64, query: []const u8, count_: usize, ctx: anytype) error{OutOfMemory}![]const usize {
+    /// `rank(query, count_, ctx)` for `widget` in `window`, kept: the
+    /// last one when neither the query nor any label changed. Valid until
+    /// `window`'s next `beginFrame`.
+    pub fn get(r: *Ranks, window: u32, widget: u64, query: []const u8, count_: usize, ctx: anytype) error{OutOfMemory}![]const usize {
+        const owner = std.hash.Wyhash.hash(window, std.mem.asBytes(&widget));
         const key = keyOf(query, count_, ctx);
         const slot = r.map.getPtr(owner);
         if (slot) |e| {
@@ -306,22 +304,31 @@ pub const Ranks = struct {
         try r.retired.ensureUnusedCapacity(r.gpa, 1);
         const fresh = try rank(r.gpa, query, count_, ctx);
         if (slot) |e| {
-            r.retired.appendAssumeCapacity(e.indices);
-            e.* = .{ .key = key, .indices = fresh, .used = true };
+            r.retired.appendAssumeCapacity(.{ .window = e.window, .indices = e.indices });
+            e.* = .{ .key = key, .indices = fresh, .used = true, .window = window };
         } else {
             errdefer r.gpa.free(fresh);
-            try r.map.put(r.gpa, owner, .{ .key = key, .indices = fresh, .used = true });
+            try r.map.put(r.gpa, owner, .{ .key = key, .indices = fresh, .used = true, .window = window });
         }
         r.misses += 1;
         return fresh;
     }
 
-    /// Starts a frame: drops the rankings the last frame didn't use, and
-    /// those replaced in it.
-    pub fn beginFrame(r: *Ranks) void {
-        r.freeRetired();
+    /// Starts a frame of `window`: drops that window's rankings its last
+    /// frame didn't use, and those replaced in it. Other windows' stay,
+    /// however long theirs wait (a window minimized).
+    pub fn beginFrame(r: *Ranks, window: u32) void {
+        var k: usize = 0;
+        while (k < r.retired.items.len) {
+            if (r.retired.items[k].window != window) {
+                k += 1;
+                continue;
+            }
+            r.gpa.free(r.retired.swapRemove(k).indices);
+        }
         var it = r.map.iterator();
         while (it.next()) |kv| {
+            if (kv.value_ptr.window != window) continue;
             if (kv.value_ptr.used) {
                 kv.value_ptr.used = false;
                 continue;
@@ -499,32 +506,62 @@ test "#649: Ranks ranks again only when the query or the labels change, and drop
     defer r.deinit();
     var labels = [_]?[]const u8{ "proof", "open_file", "of" };
     const ctx: Labels = .{ .labels = &labels };
-    const a = try r.get(1, "of", labels.len, ctx);
+    const a = try r.get(0, 1, "of", labels.len, ctx);
     try testing.expectEqualSlices(usize, &.{ 2, 1, 0 }, a);
     try testing.expectEqual(1, r.misses);
     // The same query and labels: the same ranking, not made again.
-    const b = try r.get(1, "of", labels.len, ctx);
+    const b = try r.get(0, 1, "of", labels.len, ctx);
     try testing.expectEqual(a.ptr, b.ptr);
     try testing.expectEqual(1, r.hits);
     // Another owner ranks for itself.
-    _ = try r.get(2, "of", labels.len, ctx);
+    _ = try r.get(0, 2, "of", labels.len, ctx);
     try testing.expectEqual(2, r.misses);
     // A query typed, a label changed or left out: ranked again. The
     // earlier ranking stays readable until the next frame begins.
-    const c = try r.get(1, "o", labels.len, ctx);
+    const c = try r.get(0, 1, "o", labels.len, ctx);
     try testing.expectEqualSlices(usize, &.{ 2, 1, 0 }, c); // "of" whole first
     try testing.expectEqualSlices(usize, &.{ 2, 1, 0 }, a);
     labels[2] = null;
-    try testing.expectEqualSlices(usize, &.{ 1, 0 }, try r.get(1, "o", labels.len, ctx));
+    try testing.expectEqualSlices(usize, &.{ 1, 0 }, try r.get(0, 1, "o", labels.len, ctx));
     try testing.expectEqual(4, r.misses);
     // A frame that doesn't use owner 2 drops it.
-    r.beginFrame();
-    _ = try r.get(1, "o", labels.len, ctx);
-    r.beginFrame();
+    r.beginFrame(0);
+    _ = try r.get(0, 1, "o", labels.len, ctx);
+    r.beginFrame(0);
     try testing.expectEqual(1, r.count());
     try testing.expectEqual(2, r.hits);
     // Out of memory: an error, nothing kept or leaked.
     var tiny: Ranks = .init(testing.failing_allocator);
     defer tiny.deinit();
-    try testing.expectError(error.OutOfMemory, tiny.get(1, "o", labels.len, ctx));
+    try testing.expectError(error.OutOfMemory, tiny.get(0, 1, "o", labels.len, ctx));
+}
+
+test "#650: a window's frames sweep only its own rankings, and free only its replaced ones" {
+    const Labels = struct {
+        labels: []const ?[]const u8,
+        pub fn label(c: @This(), k: usize) ?[]const u8 {
+            return c.labels[k];
+        }
+    };
+    var r: Ranks = .init(testing.allocator);
+    defer r.deinit();
+    const labels = [_]?[]const u8{ "open", "save" };
+    const ctx: Labels = .{ .labels = &labels };
+    // The same widget in windows 0 and 1.
+    _ = try r.get(0, 7, "o", labels.len, ctx);
+    _ = try r.get(1, 7, "s", labels.len, ctx);
+    try testing.expectEqual(2, r.count());
+    // Window 0's frames alone: window 1's ranking stays.
+    r.beginFrame(0);
+    r.beginFrame(0);
+    try testing.expectEqual(1, r.count());
+    _ = try r.get(1, 7, "s", labels.len, ctx);
+    try testing.expectEqual(1, r.hits);
+    // Window 1 typing while window 0 builds nothing: what it replaces
+    // is freed by its own next frame.
+    for (0..10) |k| {
+        r.beginFrame(1);
+        _ = try r.get(1, 7, if (k % 2 == 0) "" else "s", labels.len, ctx);
+        try testing.expect(r.retired.items.len <= 1);
+    }
 }

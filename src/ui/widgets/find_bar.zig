@@ -489,11 +489,15 @@ pub fn fieldOf(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opt
 pub fn showAt(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options, find: *Find, replace: bool, k: usize) error{ OutOfMemory, StateTypeMismatch }!void {
     const id = f.id(src, opts.key);
     const ids = idsOf(id);
-    if (f.input) |in| if (in.focused != .none and !ids.has(in.focused)) {
-        (try f.state(State, id)).outside = in.focused;
-    };
+    // The widget focused at the shortcut, not after the frame's events.
+    const before = if (f.targets.len == f.events.len and k < f.events.len and f.events[k] == .key) f.targets[k] else if (f.input) |in| in.focused else Id.none;
+    if (before != .none and !ids.has(before)) (try f.state(State, id)).outside = before;
     find.show(replace);
     f.focusAfter(ids.field, k);
+    // The focus moved on later in the frame (a Tab): it stays there.
+    if (f.input) |in| if (in.focused != ids.field) {
+        find.focus_field = false;
+    };
 }
 
 /// Whether widget `which` is part of the bar `findBar(f, src, ...)`
@@ -1595,6 +1599,36 @@ test "#631: showAt opens the bar at the shortcut's event before its first frame;
     try s.frame();
     try s.frame();
     try testing.expectEqualStrings("Elsewhere", s.focusedLabel());
+}
+
+test "#650: showAt with a Tab after the shortcut in the same frame: the typing before it is the query's, the Tab's move kept" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    const two = struct {
+        fn frame(sc: *Scene) !void {
+            sc.f = try sc.t.frame(480, 200, 1);
+            _ = try @import("button.zig").button(&sc.f, elsewhere_src, .{ .x = 10, .y = 160, .w = 80, .h = 24 }, "Elsewhere", .{});
+            _ = try @import("button.zig").button(&sc.f, @src(), .{ .x = 100, .y = 160, .w = 80, .h = 24 }, "Other", .{});
+        }
+    }.frame;
+    try two(&s);
+    try s.f.end();
+    t_ui.click(&s.t.ui, 50, 172);
+    try two(&s);
+    try s.f.end();
+    t_ui.keyWith(&s.t.ui, .f, .{ .ctrl = true });
+    t_ui.typeText(&s.t.ui, "c");
+    t_ui.key(&s.t.ui, .tab);
+    try two(&s);
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+        try showAt(&s.f, bar_src, s.opts, &s.find, false, k);
+    };
+    s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    try testing.expectEqualStrings("c", s.find.query.items);
+    try testing.expectEqualStrings("Other", s.focusedLabel());
+    try testing.expect(s.find.revealed);
 }
 
 test "#455: it slides in; typing after show lands in the field, but no click or Tab while it slides; closing slides out, taking nothing" {

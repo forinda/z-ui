@@ -430,8 +430,8 @@ const KeptOp = struct {
     ranks: *zui.text.fuzzy.Ranks,
     paths: []const []const u8,
     fn run(o: *const KeptOp) !void {
-        o.ranks.beginFrame();
-        _ = try o.ranks.get(1, "comp", o.paths.len, PathLabels{ .paths = o.paths });
+        o.ranks.beginFrame(0);
+        _ = try o.ranks.get(0, 1, "comp", o.paths.len, PathLabels{ .paths = o.paths });
     }
 };
 
