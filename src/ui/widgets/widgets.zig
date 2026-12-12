@@ -64,6 +64,11 @@ pub const controlHeight = @import("common.zig").controlHeight;
 /// A fixed size for layout (`layout.Content`): a control `w` × `h`
 /// pixels, as `fieldContent` takes it.
 pub const fixedContent = @import("common.zig").fixedContent;
+/// A caret's blink, kept across frames: zui's text fields' and text
+/// areas', for a caret an app draws itself.
+pub const CaretBlink = @import("common.zig").CaretBlink;
+/// Whether to draw an app's own caret this frame, blinking as zui's do.
+pub const caretBlink = @import("common.zig").caretBlink;
 
 pub const label = label_mod.label;
 pub const labelContent = label_mod.content;
@@ -132,6 +137,10 @@ pub const TextAreaOptions = text_area_mod.Options;
 pub const TextAreaResult = text_area_mod.Result;
 pub const TextAreaSpan = text_area_mod.Span;
 pub const TextAreaUnderline = text_area_mod.Underline;
+/// A text area's underline (straight or wavy) for an app's own text.
+pub const drawUnderline = text_area_mod.drawUnderline;
+/// The underline metrics a text area draws with, in whole pixels.
+pub const underlineMetrics = text_area_mod.underlineMetrics;
 pub const TextAreaSelection = text_area_mod.Selection;
 pub const TextAreaVisible = text_area_mod.Visible;
 pub const TextAreaFold = text_area_mod.Fold;
@@ -251,6 +260,7 @@ pub const preferencesGroupContent = preferences_mod.preferencesGroupContent;
 pub const PreferencesGroup = preferences_mod.Group;
 pub const PreferencesGroupOptions = preferences_mod.GroupOptions;
 pub const PreferenceRowOptions = preferences_mod.RowOptions;
+pub const PreferenceRowSuffix = preferences_mod.Suffix;
 pub const SpinRange = preferences_mod.Spin;
 /// An app's about dialog: name, version, credits, licenses (zui's own
 /// notices included), release notes.
