@@ -63,8 +63,10 @@ pub fn underline(font: *const Font, size: f32) Underline {
 ///
 /// A view with one line height for every line (a code editor) uses the
 /// primary's `lineMetrics` instead and lets such glyphs reach into the
-/// next line: one height keeps line positions simple arithmetic.
+/// next line: one height keeps line positions simple arithmetic. With no
+/// faces, `noFaceMetrics`.
 pub fn lineMetricsFor(faces: []const Face, text: []const u8, size: f32) LineMetrics {
+    if (faces.len == 0) return noFaceMetrics(size);
     var m = lineMetrics(faces[0].font, size);
     var gap = m.height - m.ascent - m.descent;
     var at: usize = 0;
@@ -87,6 +89,13 @@ pub fn lineMetricsFor(faces: []const Face, text: []const u8, size: f32) LineMetr
     }
     m.height = m.ascent + m.descent + gap;
     return m;
+}
+
+/// Line metrics with no face to ask (a `Ui` without `faces`): a line
+/// 1.25 times the size, as `common.controlHeight` takes it, a fifth of it
+/// below the baseline.
+pub fn noFaceMetrics(size: f32) LineMetrics {
+    return .{ .ascent = size, .descent = size / 4, .height = size * 1.25 };
 }
 
 /// A font and the id it was registered under in the GlyphCache. Text
@@ -203,10 +212,12 @@ pub fn pickPresented(faces: []const Face, cp: u21, style: Style, want: Presentat
 
 /// Width in pixels of `text` (UTF-8, any bytes) set in one line, each
 /// code point from the first face in `faces` that has it, pairs kerned.
+/// With no faces, 0.
 // ponytail: one glyph per code point: no ligatures or other substitutions
 // (run.shape applies them), no complex scripts, no emoji presentation
 // (VS16 doesn't pick a color face here; run.shape's `pickPresented` does).
 pub fn width(faces: []const Face, text: []const u8, size: f32) f32 {
+    if (faces.len == 0) return 0;
     var pen: f32 = 0;
     var prev: ?struct { Face, u16 } = null;
     var it: utf8.Iterator = .{ .bytes = text };
@@ -221,8 +232,10 @@ pub fn width(faces: []const Face, text: []const u8, size: f32) f32 {
 
 /// Appends one glyph command per code point of `text`, pen starting at x
 /// on baseline y, each code point from the first face that has it.
-/// Returns the pen position after the last glyph.
+/// Returns the pen position after the last glyph. With no faces, nothing:
+/// x.
 pub fn draw(list: *DrawList, gpa: std.mem.Allocator, faces: []const Face, text: []const u8, x: f32, y: f32, size: f32, color: Color) error{OutOfMemory}!f32 {
+    if (faces.len == 0) return x;
     var pen = x;
     var prev: ?struct { Face, u16 } = null;
     var it: utf8.Iterator = .{ .bytes = text };
@@ -280,6 +293,17 @@ const TestFont = @import("../font/test_font.zig").TestFont;
 // add beside it, is the same font with only U+1F600..1F601 mapped
 // (glyphs 3-4, advancing 600); the line height test makes it taller
 // through TestFont's metric fields.
+
+test "#648: with no faces, text measures 0 wide, draws nothing and has line metrics from its size" {
+    try testing.expectEqual(0, width(&.{}, "File", 14));
+    const m = lineMetricsFor(&.{}, "File", 16);
+    try testing.expectEqual(16 * 1.25, m.height);
+    try testing.expectEqual(m.height, m.ascent + m.descent);
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try testing.expectEqual(3, try draw(&list, testing.allocator, &.{}, "File", 3, 20, 14, .{ .r = 0, .g = 0, .b = 0 }));
+    try testing.expectEqual(0, list.commands.items.len);
+}
 
 test "line metrics scale with size" {
     var t: TestFont = .{};

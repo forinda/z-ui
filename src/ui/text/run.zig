@@ -126,6 +126,8 @@ pub fn shape(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size:
 // Add size/24 to such glyphs' advances if that shows outside code.
 pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, base: ?bidi.Direction, spans: []const Colored) error{OutOfMemory}!Run {
     const text = all[0..@min(all.len, std.math.maxInt(u32))];
+    // No face to draw from (a `Ui` without `faces`): nothing drawn.
+    if (faces.len == 0) return .{ .glyphs = &.{}, .width = 0, .size = size, .len = @intCast(text.len) };
     var glyphs: std.ArrayList(Glyph) = .empty;
     errdefer glyphs.deinit(gpa);
     var stretch: std.ArrayList(gsub.Item) = .empty;
@@ -652,6 +654,13 @@ const TestFont = @import("../font/test_font.zig").TestFont;
 
 // Test font: units per em 1000; 'A' 'B' 'C' are glyphs 1-3 advancing 600,
 // anything else is .notdef advancing 500.
+
+test "#648: shaping with no faces gives an empty run, not a panic" {
+    const r = try shape(testing.allocator, &.{}, "File \u{0627}\u{0644}", 14, null);
+    defer testing.allocator.free(r.glyphs);
+    try testing.expectEqual(0, r.glyphs.len);
+    try testing.expectEqual(0, r.width);
+}
 
 test "a run places each code point's glyph and remembers its byte" {
     var t: TestFont = .{};
