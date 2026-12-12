@@ -80,3 +80,17 @@ pub const script = @import("script.zig");
 pub const joining = @import("joining.zig");
 /// Fuzzy matching: subsequence scores and match positions.
 pub const fuzzy = @import("fuzzy.zig");
+/// Letter case (Unicode 17, every script): `upper`, `lower`, `isSmall`,
+/// `isCapital`. Simple mappings, one code point to one: no special
+/// casing (ß stays ß in upper case, not SS) and no locale rules (the
+/// Turkish dotless i).
+pub const case = @import("case.zig");
+
+test "#635: an app reaches the case mappings as zui.text.case" {
+    const std = @import("std");
+    const text = @This();
+    try std.testing.expectEqual('Ä', text.case.upper('ä'));
+    try std.testing.expectEqual('σ', text.case.lower('Σ'));
+    try std.testing.expectEqual('ß', text.case.upper('ß')); // simple: no SS
+    try std.testing.expect(text.case.isCapital('Ж') and text.case.isSmall('ж'));
+}
