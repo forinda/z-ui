@@ -38,8 +38,11 @@
 //! - in the replace field Enter replaces one, Ctrl+Alt+Enter all;
 //! - Escape closes the bar.
 //! F3 and Ctrl+G elsewhere are the app's to route (`Result.focused`
-//! says whether the bar took them: a `zui.Action` shortcut would see
-//! them too).
+//! says whether the bar took them). An app routing the frame's keys to
+//! its own shortcuts before the bar is built asks `owns` whether a
+//! key's target is the bar's (and where) and `takes` whether the bar
+//! acts on the key there: the same table the bar reads. `fieldOf` gives
+//! the find field's id before the bar's first frame.
 //!
 //! `Result.changes` lists what happened, in the order of the events that
 //! made it: typing then Enter is `query` then `next`, so the caller
@@ -85,6 +88,7 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
 const Interaction = @import("../core/input.zig").Interaction;
 const Key = @import("../platform/key.zig").Key;
+const Event = @import("../platform/event.zig").Event;
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
 const icons = @import("../icons/icons.zig");
@@ -247,9 +251,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const st = try f.state(State, id);
     try f.pushId(id);
     defer f.popId();
-    const field_src = @src();
-    const replace_src = @src();
-    const ids: Ids = .{ .bar = id, .field = f.id(field_src, 0), .replace = f.id(replace_src, 0) };
+    const ids = idsOf(id);
     // Where the focus goes back to: the last widget outside the bar.
     if (f.input) |in| if (in.focused != .none and !ids.has(in.focused)) {
         st.outside = in.focused;
@@ -425,6 +427,92 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
 }
 
 /// The ids of a bar's parts.
+/// Where the bar's fields are made: their ids, known before the bar is
+/// built (`fieldOf`, `owns`).
+const sites = struct {
+    fn field() std.builtin.SourceLocation {
+        return @src();
+    }
+    fn replace() std.builtin.SourceLocation {
+        return @src();
+    }
+};
+const field_src = sites.field();
+const replace_src = sites.replace();
+
+fn idsOf(bar: Id) Ids {
+    return .{ .bar = bar, .field = .of(bar, field_src, 0), .replace = .of(bar, replace_src, 0) };
+}
+
+/// Where in a find bar a widget is (`owns`), for the keys it takes
+/// there (`takes`).
+pub const Place = enum {
+    /// The find field.
+    field,
+    /// The replace field.
+    replace,
+    /// The bar itself or one of its buttons and toggles.
+    control,
+};
+
+/// The find field's id of the bar `findBar(f, src, ...)` builds with
+/// `opts` (the same `src` and `opts.key`, at the same place in the id
+/// scopes): known before the bar is built, even before its first frame
+/// (`Frame.focusAfter`).
+pub fn fieldOf(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options) Id {
+    return idsOf(f.id(src, opts.key)).field;
+}
+
+/// Whether widget `which` is part of the bar `findBar(f, src, ...)`
+/// builds with `opts`, and where: for an app routing the frame's keys
+/// to its own shortcuts before the bar is built (with `takes`). Null:
+/// not the bar's.
+pub fn owns(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options, which: Id) ?Place {
+    if (which == .none) return null;
+    const ids = idsOf(f.id(src, opts.key));
+    if (which == ids.field) return .field;
+    if (which == ids.replace) return .replace;
+    if (which == ids.bar or ids.part(which) != null) return .control;
+    return null;
+}
+
+/// Whether a find bar acts on key `k` sent to it at `place`: the table
+/// `findBar` itself reads (Enter, Shift+Enter, F3, Ctrl+G, Alt+C/W/R,
+/// Ctrl+Alt+Enter, Escape, Space and Enter on its buttons). What it
+/// takes, an app's own shortcut on the same key leaves alone.
+pub fn takes(k: Event.Key, place: Place) bool {
+    return actOn(k, place) != null;
+}
+
+/// What key `k` at `place` does in the bar.
+const Act = union(enum) {
+    part: Part,
+    /// Space or Enter on the control it's sent to.
+    press,
+};
+
+fn actOn(k: Event.Key, place: Place) ?Act {
+    if (!k.pressed) return null;
+    const m = k.mods;
+    const plain = !m.ctrl and !m.alt and !m.super;
+    const step: Act = .{ .part = if (m.shift) .previous else .next };
+    return switch (k.key) {
+        .escape => if (plain and !k.repeat) .{ .part = .close } else null,
+        .f3 => if (plain) step else null,
+        .g => if (m.ctrl and !m.alt and !m.super) step else null,
+        .c, .w, .r => if (m.alt and !m.ctrl and !m.super and !k.repeat) for (toggles) |tg| {
+            if (tg.key == k.key) break .{ .part = tg.part };
+        } else null else null,
+        .enter => switch (place) {
+            .field => if (plain) step else null,
+            .replace => if (m.ctrl and m.alt and !m.super) .{ .part = .replace_all } else if (plain and !m.shift) .{ .part = .replace } else null,
+            .control => if (plain and !k.repeat) .press else null,
+        },
+        .space => if (place == .control and plain and !k.repeat) .press else null,
+        else => null,
+    };
+}
+
 const Ids = struct {
     bar: Id,
     field: Id,
@@ -491,29 +579,16 @@ const Events = struct {
             if (fr.closed) break;
             if (n == fr.query_at) try fr.add(.query);
             if (n == release) if (clicked) |p| try fr.apply(p, n);
-            if (e != .key or !e.key.pressed) continue;
+            if (e != .key) continue;
             const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |in| in.focused else Id.none;
             if (!fr.ids.has(to)) continue;
-            const k = e.key;
-            const m = k.mods;
-            const plain = !m.ctrl and !m.alt and !m.super;
-            switch (k.key) {
-                .escape => if (plain and !k.repeat and !f.escape_taken) {
+            const place: Place = if (to == fr.ids.field) .field else if (to == fr.ids.replace) .replace else .control;
+            switch (actOn(e.key, place) orelse continue) {
+                .press => try fr.press(to, n),
+                .part => |p| if (p != .close) try fr.apply(p, n) else if (!f.escape_taken) {
                     f.escape_taken = true;
                     try fr.apply(.close, n);
                 },
-                .f3 => if (plain) try fr.apply(if (m.shift) .previous else .next, n),
-                .g => if (m.ctrl and !m.alt and !m.super) try fr.apply(if (m.shift) .previous else .next, n),
-                .c, .w, .r => if (m.alt and !m.ctrl and !m.super and !k.repeat) {
-                    for (toggles) |tg| if (tg.key == k.key) try fr.apply(tg.part, n);
-                },
-                .enter => if (to == fr.ids.field) {
-                    if (plain) try fr.apply(if (m.shift) .previous else .next, n);
-                } else if (to == fr.ids.replace) {
-                    if (m.ctrl and m.alt and !m.super) try fr.apply(.replace_all, n) else if (plain and !m.shift) try fr.apply(.replace, n);
-                } else if (plain and !k.repeat) try fr.press(to, n),
-                .space => if (plain and !k.repeat) try fr.press(to, n),
-                else => {},
             }
         }
     }
@@ -751,6 +826,12 @@ const Role = @import("../core/semantics.zig").Role;
 const Theme = @import("../core/theme.zig").Theme;
 
 const at: Rect = .{ .x = 10, .y = 10, .w = 460, .h = 0 };
+/// Where the scene's bar is built: its id, for tests asking before.
+const bar_src = struct {
+    fn site() std.builtin.SourceLocation {
+        return @src();
+    }
+}.site();
 
 /// A find bar in a test Ui, under a button standing for the text it
 /// searches (where the focus comes from and goes back to).
@@ -766,7 +847,7 @@ const Scene = struct {
     fn frame(s: *Scene) !void {
         s.f = try s.t.frame(480, 200, 1);
         _ = try @import("button.zig").button(&s.f, @src(), .{ .x = 10, .y = 160, .w = 80, .h = 24 }, "Elsewhere", .{});
-        const here = @src();
+        const here = bar_src;
         const c = try content(&s.f, here, &s.find, s.opts);
         s.measured = c.height(c.ctx, at.w);
         try testing.expect(c.min_width > 0 and c.max_width >= c.min_width);
@@ -899,6 +980,71 @@ test "#627: at any width every control the bar builds lies inside its rect, the 
     }
     // Wide enough, nothing is left out.
     try testing.expect(s.node(.status, "") != null and s.node(.button, "Replace All") != null and s.node(.toggle_button, "Match Case") != null);
+}
+
+test "#629: an app's own F3 and Alt+C, routed before the bar is built, skip the keys the bar takes and run elsewhere" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "x");
+    try s.open(false);
+    const App = struct {
+        /// Runs the app's bindings for the frame's keys the bar won't take.
+        fn route(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options) usize {
+            var ran: usize = 0;
+            for (f.events, 0..) |e, n| {
+                if (e != .key or !e.key.pressed) continue;
+                const to = if (f.targets.len == f.events.len) f.targets[n] else Id.none;
+                if (owns(f, src, opts, to)) |place| if (takes(e.key, place)) continue;
+                if (e.key.key == .f3 or (e.key.key == .c and e.key.mods.alt)) ran += 1;
+            }
+            return ran;
+        }
+    };
+    // To the bar's field: the bar's, not the app's.
+    t_ui.key(&s.t.ui, .f3);
+    t_ui.keyWith(&s.t.ui, .c, .{ .alt = true });
+    s.f = try s.t.frame(480, 200, 1);
+    const here = bar_src;
+    try testing.expectEqual(0, App.route(&s.f, here, s.opts));
+    try testing.expectEqual(Place.field, owns(&s.f, here, s.opts, s.last.field).?);
+    s.last = try findBar(&s.f, here, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    try testing.expect(s.find.match_case); // the bar took Alt+C
+    // Elsewhere: the app's.
+    try s.frame();
+    s.press(.button, "Elsewhere");
+    try s.frame();
+    t_ui.key(&s.t.ui, .f3);
+    t_ui.keyWith(&s.t.ui, .c, .{ .alt = true });
+    s.f = try s.t.frame(480, 200, 1);
+    try testing.expectEqual(2, App.route(&s.f, here, s.opts));
+    try s.f.end();
+}
+
+test "#629: the field's id is known before the bar's first frame, and is the one it builds" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    s.f = try s.t.frame(480, 200, 1);
+    const here = bar_src;
+    const field = fieldOf(&s.f, here, s.opts);
+    try testing.expectEqual(Place.field, owns(&s.f, here, s.opts, field).?);
+    try testing.expectEqual(null, owns(&s.f, here, s.opts, s.f.id(@src(), 0)));
+    s.last = try findBar(&s.f, here, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    try testing.expectEqual(field, s.last.field);
+    // Every key the bar acts on is in the table, nothing else.
+    const k = struct {
+        fn of(key: Key, mods: @import("../platform/key.zig").Mods) Event.Key {
+            return .{ .key = key, .code = 0, .mods = mods, .pressed = true };
+        }
+    }.of;
+    try testing.expect(takes(k(.enter, .{}), .field) and takes(k(.enter, .{ .shift = true }), .field));
+    try testing.expect(takes(k(.enter, .{ .ctrl = true, .alt = true }), .replace));
+    try testing.expect(takes(k(.g, .{ .ctrl = true }), .control) and takes(k(.f3, .{ .shift = true }), .replace));
+    try testing.expect(takes(k(.r, .{ .alt = true }), .field) and takes(k(.escape, .{}), .control));
+    try testing.expect(!takes(k(.a, .{}), .field) and !takes(k(.c, .{ .ctrl = true }), .field) and !takes(k(.enter, .{ .ctrl = true }), .field));
 }
 
 test "#455: show focuses the field, its text selected; Escape closes and gives the focus back to where it came from" {
