@@ -139,6 +139,10 @@ pub const Count = struct {
     /// results"). One past the total counts as none.
     current: ?usize = null,
     total: usize = 0,
+    /// The search is still running (in the background): `total` is what
+    /// it found so far. Read "Searching" while none, "3 of at least 120"
+    /// once some; never a field marked invalid for no match yet.
+    searching: bool = false,
 };
 
 /// How a find bar is built.
@@ -394,7 +398,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         try segmented.face(f, pid, r, name, false, ins[@backingInt(p)], !can_go, true);
     };
     // No match for a query, or the caller's error: the field is invalid.
-    const invalid = find.query.items.len > 0 and (opts.problem.len > 0 or opts.count.total == 0);
+    const invalid = find.query.items.len > 0 and (opts.problem.len > 0 or (opts.count.total == 0 and !opts.count.searching));
     if (invalid) {
         markInvalid(f, ids.field);
         try f.add(.{ .border = .{ .rect = field, .color = c.invalid, .width = edge, .radius = .all(radius) } });
@@ -614,10 +618,12 @@ fn countText(arena: std.mem.Allocator, empty_query: bool, opts: Options) error{O
     if (opts.problem.len > 0) return opts.problem;
     if (empty_query) return "";
     const n = opts.count;
-    if (n.total == 0) return "No results";
-    if (n.current) |cur| if (cur < n.total) return std.fmt.allocPrint(arena, "{d} of {d}", .{ cur + 1, n.total });
-    if (n.total == 1) return "1 result";
-    return std.fmt.allocPrint(arena, "{d} results", .{n.total});
+    if (n.total == 0) return if (n.searching) "Searching" else "No results";
+    const least = if (n.searching) "at least " else "";
+    if (n.current) |cur| if (cur < n.total) return std.fmt.allocPrint(arena, "{d} of {s}{d}", .{ cur + 1, least, n.total });
+    const plural = if (n.total == 1) "" else "s";
+    if (n.searching) return std.fmt.allocPrint(arena, "At least {d} result{s}", .{ n.total, plural });
+    return std.fmt.allocPrint(arena, "{d} result{s}", .{ n.total, plural });
 }
 
 /// A find bar's size for layout (`layout.Content`): as wide as it likes,
@@ -1001,6 +1007,30 @@ test "#455: the count reads as the caller gives it: 3 of 12, 12 results, 1 resul
         s.opts.count = c[0];
         try s.frame();
         try testing.expectEqualStrings(c[1], s.node(.status, "").?.label);
+    }
+}
+
+test "#628: a search still running: Searching with nothing found, the field not invalid; at least the total found so far" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "x");
+    try s.open(false);
+    const cases = [_]struct { Count, []const u8, bool }{
+        .{ .{ .total = 0, .searching = true }, "Searching", false },
+        .{ .{ .current = 2, .total = 120, .searching = true }, "3 of at least 120", true },
+        .{ .{ .total = 120, .searching = true }, "At least 120 results", true },
+        .{ .{ .total = 1, .searching = true }, "At least 1 result", true },
+        // Done: the counts as before.
+        .{ .{ .total = 0 }, "No results", false },
+    };
+    for (cases) |c| {
+        s.opts.count = c[0];
+        try s.frame();
+        try testing.expectEqualStrings(c[1], s.node(.status, "").?.label);
+        const field = s.node(.text_input, "Find").?;
+        try testing.expectEqual(!c[0].searching and c[0].total == 0, field.state.invalid);
+        try testing.expectEqual(c[2], !s.node(.button, "Next Match").?.state.disabled);
     }
 }
 
