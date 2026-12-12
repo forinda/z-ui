@@ -117,6 +117,7 @@ pub const RowOptions = struct {
     /// An icon button at the row's end, before its control (libadwaita's
     /// suffix widgets: a Reset next to a setting). Action, switch, combo,
     /// entry and spin rows. Pressed: `Group.suffixPressed` after the row.
+    /// Left out of a row too narrow for it and its control.
     suffix: ?Suffix = null,
 };
 
@@ -273,7 +274,8 @@ pub const Group = struct {
         const node = f.semantics.nodes.items.len;
         const regions = if (f.input) |in| in.next.items.len else 0;
         try f.pushId(id);
-        const r = text_input.textInput(f, @src(), p.end, gpa, text, .{ .label = title, .disabled = opts.disabled });
+        // Too narrow to show a line of text: shown, not typed into.
+        const r = text_input.textInput(f, @src(), p.end, gpa, text, .{ .label = title, .disabled = opts.disabled or p.end.w < common.controlHeight(f) });
         f.popId();
         const res = try r;
         try g.ownControl(p, node, regions, opts);
@@ -291,7 +293,7 @@ pub const Group = struct {
         const node = f.semantics.nodes.items.len;
         const regions = if (f.input) |in| in.next.items.len else 0;
         try f.pushId(id);
-        const r = number.numberField(f, @src(), p.end, value, .{ .label = title, .disabled = opts.disabled, .min = spin.min, .max = spin.max, .step = spin.step, .decimals = spin.decimals });
+        const r = number.numberField(f, @src(), p.end, value, .{ .label = title, .disabled = opts.disabled or p.end.w < common.controlHeight(f), .min = spin.min, .max = spin.max, .step = spin.step, .decimals = spin.decimals });
         f.popId();
         const changed = try r;
         try g.ownControl(p, node, regions, opts);
@@ -425,11 +427,13 @@ pub const Group = struct {
         const title_n = try l.node(labels, .{ .width = .grow, .height = .fixed(lineHeight(f, f.theme.text.body)) });
         const sub_n: layout.Node = if (opts.subtitle.len > 0) try l.node(labels, .{ .width = .grow, .height = .fixed(lineHeight(f, f.theme.text.small)) }) else .none;
         const ctl = common.controlHeight(f);
-        const suffix_n: layout.Node = if (opts.suffix != null) try l.node(root, .{ .width = .fixed(ctl), .height = .fixed(ctl) }) else .none;
-        // The end gives way, down to nothing, so the row's parts never
-        // pass its right edge: the labels go first (to 0), then the end.
-        const taken = 2 * pad + (if (prefix != .none) icon_px + pad else 0) + (if (suffix_n != .none) ctl + pad else 0) + pad;
-        const end_fit = @max(0, @min(end_w, rect.w - taken));
+        // The row's parts never pass its right edge: the labels give way
+        // first (to 0), then the suffix (left out), then the end (down
+        // to nothing).
+        const taken = 2 * pad + (if (prefix != .none) icon_px + pad else 0) + pad;
+        const suffix_fits = opts.suffix != null and rect.w - taken - (ctl + pad) >= end_w;
+        const suffix_n: layout.Node = if (suffix_fits) try l.node(root, .{ .width = .fixed(ctl), .height = .fixed(ctl) }) else .none;
+        const end_fit = @max(0, @min(end_w, rect.w - taken - (if (suffix_fits) ctl + pad else 0)));
         const end_n: layout.Node = if (end_w > 0) try l.node(root, .{ .width = .fixed(end_fit), .height = .fixed(end_h) }) else .none;
         l.solve(rect);
 
@@ -1098,7 +1102,8 @@ test "review of #658 on main: a narrow action row with a value and a suffix stay
         try testing.expect(n.bounds.x >= 0 and n.bounds.x + n.bounds.w <= 100);
         seen += 1;
     };
-    try testing.expectEqual(2, seen);
+    // The value is there; the suffix, left out (#664), or inside too.
+    try testing.expect(seen >= 1);
     try f.end();
 }
 
@@ -1119,6 +1124,35 @@ test "review of #664: a switch row too narrow for its switch draws none, rather 
             tracks += 1;
         };
         try testing.expectEqual(@as(usize, if (w == 380) 1 else 0), tracks);
+        try f.end();
+    }
+}
+
+test "review of #664: on a narrow row the suffix gives way before the field; a field too narrow to show its text takes no typing" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    const sfx: Suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset" };
+    for ([_]f32{ 400, 120, 60 }) |w| {
+        var f = try t.frame(400, 300, 1);
+        var g = try beginPreferencesGroup(&f, @src(), .{ .x = 0, .y = 0, .w = w, .h = 0 }, "", "", .{});
+        _ = try g.entryRow(@src(), "Name", testing.allocator, &text, .{ .suffix = sfx });
+        _ = try g.end();
+        var reset = false;
+        var field: ?@import("../core/semantics.zig").Node = null;
+        for (f.semantics.nodes.items) |n| {
+            if (std.mem.eql(u8, n.label, "Reset")) reset = true;
+            if (n.role == .text_input) field = n;
+        }
+        const fld = field.?;
+        // The field keeps the width it asks for (the row's end half)
+        // while the row has it; the suffix goes first.
+        try testing.expectEqual(w == 400, reset);
+        if (w == 120) try testing.expectEqual(fieldWidth(&g), fld.bounds.w);
+        // Squeezed below a line of text: shown, read, but not typed into.
+        try testing.expectEqual(w == 60, fld.state.disabled);
         try f.end();
     }
 }
