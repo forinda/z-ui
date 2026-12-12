@@ -302,7 +302,10 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     var g = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "Appearance", "How this window looks", .{});
     _ = try g.switchRow(@src(), "Light theme", &app.light, .{ .subtitle = "Dark when off" });
     var size: usize = @backingInt(app.size);
-    if (try g.comboRow(@src(), "Text size", &.{ "Small", "Medium", "Large" }, &size, .{})) app.size = @fromBackingInt(@intCast(size));
+    // A Reset at the row's end, before its control (a suffix).
+    const reset: w.PreferenceRowSuffix = .{ .icon = zui.icons.lucide.rotate_ccw, .label = "Reset", .tooltip = "Reset to Medium" };
+    if (try g.comboRow(@src(), "Text size", &.{ "Small", "Medium", "Large" }, &size, .{ .suffix = reset })) app.size = @fromBackingInt(@intCast(size));
+    if (g.suffixPressed()) app.size = .medium;
     if (try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{ .subtitle = "Rarely changed" })) {
         if (try g.switchRow(@src(), "Show hidden files", &app.hidden, .{})) app.restart = true;
     }
@@ -1251,6 +1254,26 @@ test "widgets: the Code tab folds blocks: the second function starts folded; its
     const at = std.mem.indexOf(u8, code_text, "(w + h)").?;
     try testing.expectEqual(at, find(&ui, .text_input, "Code").?.caret.?.anchor);
     try testing.expect(find(&ui, .button, "Fold line 7") != null);
+}
+
+test "widgets: the text size row has a Reset at its end, back to Medium" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{ .tab = 5, .size = .large };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const reset = find(&ui, .button, "Reset").?;
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, reset.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(.medium, app.size);
 }
 
 test "widgets: the Settings tab is preference rows: a switch row, a combo row, an expander row opening, a row opening About" {
