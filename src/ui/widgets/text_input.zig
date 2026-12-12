@@ -167,20 +167,13 @@ const State = struct {
     clicks: u8 = 0,
     click_time: u32 = 0,
     click_at: [2]f32 = .{ 0, 0 },
-    /// When the caret's blink started (`Frame.time_ms`): focus or the
-    /// last input. Null while unfocused.
-    blink_from: ?i64 = null,
+    /// The caret's blink.
+    blink: common.CaretBlink = .{},
 };
 
 /// How long the caret blinks after the last input (ms) before it holds
-/// still, as GTK's `gtk-cursor-blink-timeout` (10 s): an idle window
-/// asks for no frames.
-// ponytail: GTK's default, not the desktop's `cursor-blink-timeout`;
-// read it with the other settings if someone changes theirs.
-pub const blink_timeout_ms = 10_000;
-/// One blink, on and off (ms), when the desktop doesn't say: GTK's
-/// `gtk-cursor-blink-time`.
-const blink_ms = 1200;
+/// still (`common.blink_timeout_ms`).
+pub const blink_timeout_ms = common.blink_timeout_ms;
 /// How far (logical pixels) a second press may land from the first and
 /// still count as a double click.
 const click_slop = 3;
@@ -382,8 +375,8 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         st.preedit = .{};
         st.paste_pending = false;
         st.primary_pending = false;
-        st.blink_from = null;
-    } else if (input or st.blink_from == null) st.blink_from = f.time_ms;
+    }
+    st.blink.track(f, i.focused or took_focus, input);
 
     const shown = try shownText(f.arena, text.items, opts.password);
     try f.describe(.{
@@ -404,24 +397,6 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 /// Where the text starts across `rect`, before scrolling.
 fn textX(f: *const Ui.Frame, rect: Rect) f32 {
     return rect.x + @round(f.theme.spacing.md * f.scale);
-}
-
-/// Whether the caret shows now, focused: it blinks (`Frame.system`'s
-/// caret blink and time; GTK's defaults when the desktop doesn't say)
-/// for `blink_timeout_ms` after `from`, the window focused and nothing
-/// selected; else it holds still. Asks for a frame at the next change.
-/// GTK 4 blinks under reduced motion too (gtktext.c reads only
-/// `gtk-cursor-blink`), and so does this: turning blinking off is its
-/// own setting.
-fn caretOn(f: *Ui.Frame, from: i64, selected: bool) bool {
-    const period: i64 = f.system.caret_blink_ms orelse blink_ms;
-    const half = @divTrunc(period, 2);
-    if (!(f.system.caret_blink orelse true) or !f.focused or selected or half <= 0) return true;
-    const elapsed = @max(0, f.time_ms - from);
-    if (elapsed >= blink_timeout_ms) return true;
-    const next: u32 = @intCast(@min(half - @mod(elapsed, half), blink_timeout_ms - elapsed));
-    f.redraw_in = @min(f.redraw_in orelse next, next);
-    return @mod(@divTrunc(elapsed, half), 2) == 0;
 }
 
 /// Pointer, scrolling and drawing; `shown` is the text as drawn (bullets
@@ -479,7 +454,7 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
         try f.add(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
     }
     const caret: Rect = .{ .x = @round(ox + cx), .y = top, .w = caret_w, .h = glyphs_h };
-    if (i.focused and caretOn(f, st.blink_from orelse f.time_ms, caret_in != anchor_in)) try f.add(.{ .rect = .{ .rect = caret, .color = c.caret } });
+    if (i.focused and st.blink.shown(f, caret_in != anchor_in)) try f.add(.{ .rect = .{ .rect = caret, .color = c.caret } });
     try f.add(.pop_clip);
     if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
 }
