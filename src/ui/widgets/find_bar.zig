@@ -25,18 +25,26 @@
 //! word and regular expression (Lucide's icons; toggle buttons, pressed
 //! while on), the count ("3 of 12"), previous and next, close. A replace
 //! row under it while `Find.replacing`: a field, Replace and Replace
-//! All. The caller keeps the texts and the options in a `Find`.
+//! All. The caller keeps the texts and the options in a `Find`. In a
+//! narrow bar what doesn't fit is left out, its keys still working: the
+//! count first (as GNOME Text Editor's), then the toggles, previous and
+//! next, the chevron, close; Replace All, then Replace. The fields stay.
 //!
 //! Keys, to anything in the bar:
-//! - in the field Enter is next, Shift+Enter previous;
+//! - in the field Enter is next, Shift+Enter previous, Alt+Enter
+//!   selects every match (VS Code's; the field's description says so),
+//!   Ctrl+Alt+Enter replaces all while the replace row shows;
 //! - F3 and Ctrl+G next, with Shift previous;
 //! - Alt+C, Alt+W, Alt+R flip the options (VS Code's; the toggles'
 //!   tooltips and nodes say so);
 //! - in the replace field Enter replaces one, Ctrl+Alt+Enter all;
 //! - Escape closes the bar.
 //! F3 and Ctrl+G elsewhere are the app's to route (`Result.focused`
-//! says whether the bar took them: a `zui.Action` shortcut would see
-//! them too).
+//! says whether the bar took them). An app routing the frame's keys to
+//! its own shortcuts before the bar is built asks `owns` whether a
+//! key's target is the bar's (and where) and `takes` whether the bar
+//! acts on the key there: the same table the bar reads. `fieldOf` gives
+//! the find field's id before the bar's first frame.
 //!
 //! `Result.changes` lists what happened, in the order of the events that
 //! made it: typing then Enter is `query` then `next`, so the caller
@@ -61,7 +69,9 @@
 //! Showing and hiding: it slides in and out as the info bar does
 //! (`info_bar.reveal`, GtkRevealer's slide-down), `Result.height` the
 //! part shown; while it slides nothing in it takes a click or Tab (a
-//! field focused by `Find.show` still takes typing). `content` sizes it
+//! field focused by `Find.show` still takes typing: while revealed at
+//! least a pixel shows, so the field is built from the frame `show`
+//! opens it in, and typing sent to it at once lands there). `content` sizes it
 //! for a layout. Where it goes, above or over the text, is the caller's,
 //! and so is showing the matches (a text area's spans and `select`).
 //!
@@ -82,6 +92,8 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
 const Interaction = @import("../core/input.zig").Interaction;
 const Key = @import("../platform/key.zig").Key;
+const Event = @import("../platform/event.zig").Event;
+const Node = @import("../core/semantics.zig").Node;
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
 const icons = @import("../icons/icons.zig");
@@ -136,6 +148,10 @@ pub const Count = struct {
     /// results"). One past the total counts as none.
     current: ?usize = null,
     total: usize = 0,
+    /// The search is still running (in the background): `total` is what
+    /// it found so far. Read "Searching" while none, "3 of at least 120"
+    /// once some; never a field marked invalid for no match yet.
+    searching: bool = false,
 };
 
 /// How a find bar is built.
@@ -175,6 +191,9 @@ pub const Change = union(enum) {
     replace: Texts,
     /// Replace every match of `query` with `replacement`.
     replace_all: Texts,
+    /// Select every match of `query` (Alt+Enter in the find field, VS
+    /// Code's): many carets, say.
+    select_all: Texts,
     /// The bar closed: `Find.revealed` is false now.
     closed,
 };
@@ -196,7 +215,7 @@ pub const Result = struct {
 };
 
 /// The bar's controls, each an id under the bar's.
-const Part = enum(u8) { chevron, match_case, whole_word, regex, previous, next, close, replace, replace_all };
+const Part = enum(u8) { chevron, match_case, whole_word, regex, previous, next, close, replace, replace_all, select_all };
 
 fn partId(bar: Id, p: Part) Id {
     return .of(bar, @src(), @backingInt(p));
@@ -240,9 +259,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const st = try f.state(State, id);
     try f.pushId(id);
     defer f.popId();
-    const field_src = @src();
-    const replace_src = @src();
-    const ids: Ids = .{ .bar = id, .field = f.id(field_src, 0), .replace = f.id(replace_src, 0) };
+    const ids = idsOf(id);
     // Where the focus goes back to: the last widget outside the bar.
     if (f.input) |in| if (in.focused != .none and !ids.has(in.focused)) {
         st.outside = in.focused;
@@ -258,9 +275,8 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const count_text = try countText(f.arena, find.query.items.len == 0, opts);
     const g = geometry(f, opts, count_text);
     const full = g.fullHeight(replacing);
-    const shown = @round(full * try info_bar.reveal(f, id, find.revealed));
-    // Not showing a pixel: nothing drawn, no nodes; a focus asked for
-    // waits until the field is built.
+    const shown = shownOf(full, find.revealed, try info_bar.reveal(f, id, find.revealed));
+    // Gone: nothing drawn, no nodes.
     if (shown <= 0) return .{ .id = id, .field = ids.field };
     if (find.focus_field and find.revealed) {
         find.focus_field = false;
@@ -283,58 +299,70 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     try f.beginNode(.{ .id = id, .role = .group, .label = "Find", .bounds = visible });
 
     // The find row, from the left: chevron, field (toggles at its end);
-    // from the right: close, next, previous, count.
-    const row0 = bar.y + g.pad;
-    var x = bar.x + g.pad;
-    var right = bar.x + bar.w - g.pad;
-    const chev_rect: Rect = .{ .x = x, .y = row0, .w = g.chevron, .h = g.ctl };
-    if (opts.replace) x += g.chevron + g.gap;
-    right -= g.ctl;
-    const close_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
-    right -= g.gap + g.ctl;
-    const next_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
-    right -= g.ctl;
-    const prev_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
-    right -= g.gap + g.count;
-    const count_rect: Rect = .{ .x = right, .y = row0, .w = g.count, .h = g.ctl };
-    right -= g.gap;
-    const field: Rect = .{ .x = x, .y = row0, .w = @max(0, right - x), .h = g.ctl };
+    // from the right: close, next, previous, count. What doesn't fit is
+    // left out (`Fit`); its keys still work.
     const edge = @max(1, @round(s));
     const tsz = g.ctl - 2 * edge;
+    const fit = g.fit(bar.w, opts.replace, replacing, tsz);
+    const pad = @min(g.pad, @floor(bar.w / 2));
+    const row0 = bar.y + g.pad;
+    var x = bar.x + pad;
+    var right = bar.x + bar.w - pad;
+    const chev_rect: Rect = .{ .x = x, .y = row0, .w = g.chevron, .h = g.ctl };
+    if (fit.chevron) x += g.chevron + g.gap;
+    if (fit.close) right -= g.ctl;
+    const close_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
+    if (fit.close) right -= g.gap;
+    if (fit.steps) right -= g.ctl;
+    const next_rect: Rect = .{ .x = right, .y = row0, .w = g.ctl, .h = g.ctl };
+    if (fit.steps) right -= g.ctl + g.gap;
+    const prev_rect: Rect = .{ .x = right + g.gap, .y = row0, .w = g.ctl, .h = g.ctl };
+    if (fit.count) right -= fit.count_w;
+    const count_rect: Rect = .{ .x = right, .y = row0, .w = fit.count_w, .h = g.ctl };
+    if (fit.count) right -= g.gap;
+    const field: Rect = .{ .x = x, .y = row0, .w = @max(0, right - x), .h = g.ctl };
     var toggle_rects: [toggles.len]Rect = undefined;
     for (&toggle_rects, 0..) |*r, k| r.* = .{ .x = field.x + field.w - edge - tsz * @as(f32, @floatFromInt(toggles.len - k)), .y = row0 + edge, .w = tsz, .h = tsz };
     // The replace row: its field under the find field, its buttons at the end.
     const row1 = row0 + g.ctl + g.gap;
-    const all_rect: Rect = .{ .x = bar.x + bar.w - g.pad - g.buttons[1], .y = row1, .w = g.buttons[1], .h = g.ctl };
-    const one_rect: Rect = .{ .x = all_rect.x - g.gap - g.buttons[0], .y = row1, .w = g.buttons[0], .h = g.ctl };
-    const replace_field: Rect = .{ .x = field.x, .y = row1, .w = @max(0, one_rect.x - g.gap - field.x), .h = g.ctl };
+    var end = bar.x + bar.w - pad;
+    if (fit.replace_all) end -= g.buttons[1];
+    const all_rect: Rect = .{ .x = end, .y = row1, .w = g.buttons[1], .h = g.ctl };
+    if (fit.replace_all) end -= g.gap;
+    if (fit.replace_one) end -= g.buttons[0];
+    const one_rect: Rect = .{ .x = end, .y = row1, .w = g.buttons[0], .h = g.ctl };
+    if (fit.replace_one) end -= g.gap;
+    const replace_field: Rect = .{ .x = field.x, .y = row1, .w = @max(0, end - field.x), .h = g.ctl };
 
     // Matches to go to (else previous, next and the replaces are off).
     const can_go = opts.problem.len == 0 and opts.count.total > 0;
     // Built in the order Tab goes: left to right, row by row.
     var ins: [std.enums.values(Part).len]Interaction = @splat(.{});
-    if (opts.replace) {
+    if (fit.chevron) {
         ins[@backingInt(Part.chevron)] = try f.interact(chev, chev_rect, .{ .click = true, .focus = true });
         try f.describe(.{ .id = chev, .role = .button, .label = "Toggle Replace", .bounds = chev_rect, .expandable = true, .expanded = replacing, .controls = if (replacing) ids.replace else .none });
         try iconFace(f, chev, chev_rect, ins[@backingInt(Part.chevron)], null, false);
         const turn = try common.transition(f, .of(chev, @src(), 0), replacing);
         try common.chevron(f, chev_rect.x + chev_rect.w / 2, chev_rect.y + chev_rect.h / 2, turn, c.text);
     }
-    const trailing = (field.x + field.w - toggle_rects[0].x) / s;
+    const trailing = if (fit.toggles) (field.x + field.w - toggle_rects[0].x) / s else 0;
     // The fields say their texts at each event (`texts`): a replace
     // carries them as they were at its key or click.
     const fr = try text_input.textInput(f, field_src, field, gpa, &find.query, .{ .label = "Find", .placeholder = "Find", .trailing = trailing, .texts = true });
-    for (toggles) |tg| ins[@backingInt(tg.part)] = try f.interact(partId(id, tg.part), toggle_rects[@backingInt(tg.part) - 1], .{ .click = true, .focus = true });
+    if (nodeOf(f, ids.field)) |n| n.description = "Alt+Enter selects every match";
+    if (fit.toggles) for (toggles) |tg| {
+        ins[@backingInt(tg.part)] = try f.interact(partId(id, tg.part), toggle_rects[@backingInt(tg.part) - 1], .{ .click = true, .focus = true });
+    };
     inline for (.{ Part.previous, Part.next }, .{ prev_rect, next_rect }) |p, r| {
-        if (can_go) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
+        if (can_go and fit.steps) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
     }
-    ins[@backingInt(Part.close)] = try f.interact(partId(id, .close), close_rect, .{ .click = true, .focus = true });
+    if (fit.close) ins[@backingInt(Part.close)] = try f.interact(partId(id, .close), close_rect, .{ .click = true, .focus = true });
     // Without the row, the replacement as it is all frame.
     var replacements: []const []const u8 = try f.arena.dupe([]const u8, &.{try f.arena.dupe(u8, find.replacement.items)});
     if (replacing) {
         replacements = (try text_input.textInput(f, replace_src, replace_field, gpa, &find.replacement, .{ .label = "Replace", .placeholder = "Replace", .texts = true })).texts;
-        inline for (.{ Part.replace, Part.replace_all }, .{ one_rect, all_rect }) |p, r| {
-            if (can_go) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
+        inline for (.{ Part.replace, Part.replace_all }, .{ one_rect, all_rect }, .{ fit.replace_one, fit.replace_all }) |p, r, shown_| {
+            if (can_go and shown_) ins[@backingInt(p)] = try f.interact(partId(id, p), r, .{ .click = true, .focus = true });
         }
     }
 
@@ -342,7 +370,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const query_at: usize = if (fr.changed) firstEdit(f, ids.field) else std.math.maxInt(usize);
     var changes: std.ArrayList(Change) = .empty;
     if (find.revealed) {
-        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at, .queries = fr.texts, .replacements = replacements };
+        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at, .queries = fr.texts, .replacements = replacements, .replacing = replacing };
         try in_frame.run(&ins);
     }
     if (changes.items.len > 0 and changes.items[changes.items.len - 1] == .closed) {
@@ -352,38 +380,48 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     }
     try giveBack(f, st, ids, find.revealed);
 
-    for (toggles, toggle_rects) |tg, r| {
+    if (fit.toggles) for (toggles, toggle_rects) |tg, r| {
         const tid = partId(id, tg.part);
         const on = flag(find, tg.part).*;
         try f.describe(.{ .id = tid, .role = .toggle_button, .label = tg.name, .bounds = r, .pressed = on, .shortcut = tg.keys });
         try segmented.face(f, tid, r, "", on, ins[@backingInt(tg.part)], false, false);
         const ink = try common.transition(f, .of(tid, @src(), 0), on);
         try icon.icon(f, r, tg.what, .{ .size = icon_size, .weight = toggle_weight, .color = c.text.mix(c.on_accent, ink) });
+    };
+    if (fit.count) {
+        try f.describe(.{ .role = .status, .label = count_text, .bounds = count_rect });
+        try label.draw(f, count_rect, count_text, .{ .@"align" = .center, .color = if (opts.problem.len > 0) c.invalid else c.text_muted });
     }
-    try f.describe(.{ .role = .status, .label = count_text, .bounds = count_rect });
-    try label.draw(f, count_rect, count_text, .{ .@"align" = .center, .color = if (opts.problem.len > 0) c.invalid else c.text_muted });
-    try f.describe(.{ .id = if (can_go) partId(id, .previous) else .none, .role = .button, .label = "Previous Match", .bounds = prev_rect, .disabled = !can_go, .shortcut = "Shift+Enter" });
-    try iconFace(f, partId(id, .previous), prev_rect, ins[@backingInt(Part.previous)], lucide.arrow_up, !can_go);
-    try f.describe(.{ .id = if (can_go) partId(id, .next) else .none, .role = .button, .label = "Next Match", .bounds = next_rect, .disabled = !can_go, .shortcut = "Enter" });
-    try iconFace(f, partId(id, .next), next_rect, ins[@backingInt(Part.next)], lucide.arrow_down, !can_go);
-    try f.describe(.{ .id = partId(id, .close), .role = .button, .label = "Close", .bounds = close_rect, .shortcut = "Escape" });
-    try iconFace(f, partId(id, .close), close_rect, ins[@backingInt(Part.close)], lucide.x, false);
-    if (replacing) inline for (.{ Part.replace, Part.replace_all }, .{ one_rect, all_rect }, .{ "Replace", "Replace All" }, .{ "Enter", "Ctrl+Alt+Enter" }) |p, r, name, keys| {
+    if (fit.steps) {
+        try f.describe(.{ .id = if (can_go) partId(id, .previous) else .none, .role = .button, .label = "Previous Match", .bounds = prev_rect, .disabled = !can_go, .shortcut = "Shift+Enter" });
+        try iconFace(f, partId(id, .previous), prev_rect, ins[@backingInt(Part.previous)], lucide.arrow_up, !can_go);
+        try f.describe(.{ .id = if (can_go) partId(id, .next) else .none, .role = .button, .label = "Next Match", .bounds = next_rect, .disabled = !can_go, .shortcut = "Enter" });
+        try iconFace(f, partId(id, .next), next_rect, ins[@backingInt(Part.next)], lucide.arrow_down, !can_go);
+    }
+    if (fit.close) {
+        try f.describe(.{ .id = partId(id, .close), .role = .button, .label = "Close", .bounds = close_rect, .shortcut = "Escape" });
+        try iconFace(f, partId(id, .close), close_rect, ins[@backingInt(Part.close)], lucide.x, false);
+    }
+    if (replacing) inline for (.{ Part.replace, Part.replace_all }, .{ one_rect, all_rect }, .{ "Replace", "Replace All" }, .{ "Enter", "Ctrl+Alt+Enter" }, .{ fit.replace_one, fit.replace_all }) |p, r, name, keys, shown_| if (shown_) {
         const pid = partId(id, p);
         try f.describe(.{ .id = if (can_go) pid else .none, .role = .button, .label = name, .bounds = r, .disabled = !can_go, .shortcut = keys });
         try segmented.face(f, pid, r, name, false, ins[@backingInt(p)], !can_go, true);
     };
     // No match for a query, or the caller's error: the field is invalid.
-    const invalid = find.query.items.len > 0 and (opts.problem.len > 0 or opts.count.total == 0);
+    const invalid = find.query.items.len > 0 and (opts.problem.len > 0 or (opts.count.total == 0 and !opts.count.searching));
     if (invalid) {
         markInvalid(f, ids.field);
         try f.add(.{ .border = .{ .rect = field, .color = c.invalid, .width = edge, .radius = .all(radius) } });
     }
-    if (opts.replace) try tooltip.tooltip(f, @src(), chev_rect, "Toggle Replace", .{});
-    for (toggles, toggle_rects, 0..) |tg, r, k| try tooltip.tooltip(f, @src(), r, tg.tip, .{ .key = k });
-    try tooltip.tooltip(f, @src(), prev_rect, "Previous Match (Shift+Enter)", .{});
-    try tooltip.tooltip(f, @src(), next_rect, "Next Match (Enter)", .{});
-    try tooltip.tooltip(f, @src(), close_rect, "Close (Escape)", .{});
+    if (fit.chevron) try tooltip.tooltip(f, @src(), chev_rect, "Toggle Replace", .{});
+    if (fit.toggles) for (toggles, toggle_rects, 0..) |tg, r, k| try tooltip.tooltip(f, @src(), r, tg.tip, .{ .key = k });
+    if (fit.steps) {
+        try tooltip.tooltip(f, @src(), prev_rect, "Previous Match (Shift+Enter)", .{});
+        try tooltip.tooltip(f, @src(), next_rect, "Next Match (Enter)", .{});
+    }
+    if (fit.close) try tooltip.tooltip(f, @src(), close_rect, "Close (Escape)", .{});
+    if (replacing and fit.replace_one) try tooltip.tooltip(f, @src(), one_rect, "Replace (Enter)", .{});
+    if (replacing and fit.replace_all) try tooltip.tooltip(f, @src(), all_rect, "Replace All (Ctrl+Alt+Enter)", .{});
     f.endNode();
     if (sliding) {
         try f.add(.pop_clip);
@@ -399,6 +437,92 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
 }
 
 /// The ids of a bar's parts.
+/// Where the bar's fields are made: their ids, known before the bar is
+/// built (`fieldOf`, `owns`).
+const sites = struct {
+    fn field() std.builtin.SourceLocation {
+        return @src();
+    }
+    fn replace() std.builtin.SourceLocation {
+        return @src();
+    }
+};
+const field_src = sites.field();
+const replace_src = sites.replace();
+
+fn idsOf(bar: Id) Ids {
+    return .{ .bar = bar, .field = .of(bar, field_src, 0), .replace = .of(bar, replace_src, 0) };
+}
+
+/// Where in a find bar a widget is (`owns`), for the keys it takes
+/// there (`takes`).
+pub const Place = enum {
+    /// The find field.
+    field,
+    /// The replace field.
+    replace,
+    /// The bar itself or one of its buttons and toggles.
+    control,
+};
+
+/// The find field's id of the bar `findBar(f, src, ...)` builds with
+/// `opts` (the same `src` and `opts.key`, at the same place in the id
+/// scopes): known before the bar is built, even before its first frame
+/// (`Frame.focusAfter`).
+pub fn fieldOf(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options) Id {
+    return idsOf(f.id(src, opts.key)).field;
+}
+
+/// Whether widget `which` is part of the bar `findBar(f, src, ...)`
+/// builds with `opts`, and where: for an app routing the frame's keys
+/// to its own shortcuts before the bar is built (with `takes`). Null:
+/// not the bar's.
+pub fn owns(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options, which: Id) ?Place {
+    if (which == .none) return null;
+    const ids = idsOf(f.id(src, opts.key));
+    if (which == ids.field) return .field;
+    if (which == ids.replace) return .replace;
+    if (which == ids.bar or ids.part(which) != null) return .control;
+    return null;
+}
+
+/// Whether a find bar acts on key `k` sent to it at `place`: the table
+/// `findBar` itself reads (Enter, Shift+Enter, F3, Ctrl+G, Alt+C/W/R,
+/// Ctrl+Alt+Enter, Escape, Space and Enter on its buttons). What it
+/// takes, an app's own shortcut on the same key leaves alone.
+pub fn takes(k: Event.Key, place: Place) bool {
+    return actOn(k, place) != null;
+}
+
+/// What key `k` at `place` does in the bar.
+const Act = union(enum) {
+    part: Part,
+    /// Space or Enter on the control it's sent to.
+    press,
+};
+
+fn actOn(k: Event.Key, place: Place) ?Act {
+    if (!k.pressed) return null;
+    const m = k.mods;
+    const plain = !m.ctrl and !m.alt and !m.super;
+    const step: Act = .{ .part = if (m.shift) .previous else .next };
+    return switch (k.key) {
+        .escape => if (plain and !k.repeat) .{ .part = .close } else null,
+        .f3 => if (plain) step else null,
+        .g => if (m.ctrl and !m.alt and !m.super) step else null,
+        .c, .w, .r => if (m.alt and !m.ctrl and !m.super and !k.repeat) for (toggles) |tg| {
+            if (tg.key == k.key) break .{ .part = tg.part };
+        } else null else null,
+        .enter => switch (place) {
+            .field => if (plain) step else if (m.alt and !m.ctrl and !m.super and !m.shift) .{ .part = .select_all } else if (m.ctrl and m.alt and !m.super) .{ .part = .replace_all } else null,
+            .replace => if (m.ctrl and m.alt and !m.super) .{ .part = .replace_all } else if (plain and !m.shift) .{ .part = .replace } else null,
+            .control => if (plain and !k.repeat) .press else null,
+        },
+        .space => if (place == .control and plain and !k.repeat) .press else null,
+        else => null,
+    };
+}
+
 const Ids = struct {
     bar: Id,
     field: Id,
@@ -442,6 +566,8 @@ const Events = struct {
     /// one for a field not built).
     queries: []const []const u8,
     replacements: []const []const u8,
+    /// The replace row is there: replaces are asked only then.
+    replacing: bool,
     closed: bool = false,
 
     /// The texts as they were at event `n`.
@@ -465,29 +591,16 @@ const Events = struct {
             if (fr.closed) break;
             if (n == fr.query_at) try fr.add(.query);
             if (n == release) if (clicked) |p| try fr.apply(p, n);
-            if (e != .key or !e.key.pressed) continue;
+            if (e != .key) continue;
             const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |in| in.focused else Id.none;
             if (!fr.ids.has(to)) continue;
-            const k = e.key;
-            const m = k.mods;
-            const plain = !m.ctrl and !m.alt and !m.super;
-            switch (k.key) {
-                .escape => if (plain and !k.repeat and !f.escape_taken) {
+            const place: Place = if (to == fr.ids.field) .field else if (to == fr.ids.replace) .replace else .control;
+            switch (actOn(e.key, place) orelse continue) {
+                .press => try fr.press(to, n),
+                .part => |p| if (p != .close) try fr.apply(p, n) else if (!f.escape_taken) {
                     f.escape_taken = true;
                     try fr.apply(.close, n);
                 },
-                .f3 => if (plain) try fr.apply(if (m.shift) .previous else .next, n),
-                .g => if (m.ctrl and !m.alt and !m.super) try fr.apply(if (m.shift) .previous else .next, n),
-                .c, .w, .r => if (m.alt and !m.ctrl and !m.super and !k.repeat) {
-                    for (toggles) |tg| if (tg.key == k.key) try fr.apply(tg.part, n);
-                },
-                .enter => if (to == fr.ids.field) {
-                    if (plain) try fr.apply(if (m.shift) .previous else .next, n);
-                } else if (to == fr.ids.replace) {
-                    if (m.ctrl and m.alt and !m.super) try fr.apply(.replace_all, n) else if (plain and !m.shift) try fr.apply(.replace, n);
-                } else if (plain and !k.repeat) try fr.press(to, n),
-                .space => if (plain and !k.repeat) try fr.press(to, n),
-                else => {},
             }
         }
     }
@@ -507,7 +620,8 @@ const Events = struct {
                 v.* = !v.*;
                 try fr.add(.options);
             },
-            .previous, .next, .replace, .replace_all => {
+            .previous, .next, .replace, .replace_all, .select_all => {
+                if ((p == .replace or p == .replace_all) and !fr.replacing) return;
                 // Something to go to: matches for the query the count is
                 // for, or a query changed before this (searched first).
                 const texts = fr.textsAt(n);
@@ -516,6 +630,7 @@ const Events = struct {
                     .previous => .previous,
                     .next => .next,
                     .replace => .{ .replace = texts },
+                    .select_all => .{ .select_all = texts },
                     else => .{ .replace_all = texts },
                 });
             },
@@ -564,15 +679,18 @@ fn firstEdit(f: *const Ui.Frame, field: Id) usize {
 
 /// Marks field `field`'s node (described this frame) invalid.
 fn markInvalid(f: *Ui.Frame, field: Id) void {
+    if (nodeOf(f, field)) |n| n.state.invalid = true;
+}
+
+/// The node of widget `which` described this frame, the latest.
+fn nodeOf(f: *Ui.Frame, which: Id) ?*Node {
     var k = f.semantics.nodes.items.len;
     while (k > 0) {
         k -= 1;
         const n = &f.semantics.nodes.items[k];
-        if (n.id == field) {
-            n.state.invalid = true;
-            return;
-        }
+        if (n.id == which) return n;
     }
+    return null;
 }
 
 /// A square control showing `what` (null for nothing: the chevron draws
@@ -592,10 +710,12 @@ fn countText(arena: std.mem.Allocator, empty_query: bool, opts: Options) error{O
     if (opts.problem.len > 0) return opts.problem;
     if (empty_query) return "";
     const n = opts.count;
-    if (n.total == 0) return "No results";
-    if (n.current) |cur| if (cur < n.total) return std.fmt.allocPrint(arena, "{d} of {d}", .{ cur + 1, n.total });
-    if (n.total == 1) return "1 result";
-    return std.fmt.allocPrint(arena, "{d} results", .{n.total});
+    if (n.total == 0) return if (n.searching) "Searching" else "No results";
+    const least = if (n.searching) "at least " else "";
+    if (n.current) |cur| if (cur < n.total) return std.fmt.allocPrint(arena, "{d} of {s}{d}", .{ cur + 1, least, n.total });
+    const plural = if (n.total == 1) "" else "s";
+    if (n.searching) return std.fmt.allocPrint(arena, "At least {d} result{s}", .{ n.total, plural });
+    return std.fmt.allocPrint(arena, "{d} result{s}", .{ n.total, plural });
 }
 
 /// A find bar's size for layout (`layout.Content`): as wide as it likes,
@@ -611,7 +731,16 @@ pub fn content(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, find: *co
     const full = g.fullHeight(opts.replace and (find.replacing != chevronUsed(f, id, find, opts)));
     const t = try info_bar.reveal(f, id, find.revealed);
     const min = g.fixed + @round(120 * f.scale);
-    return common.fixedContent(f, min, @round(full * t));
+    return common.fixedContent(f, min, shownOf(full, find.revealed, t));
+}
+
+/// The pixels of a bar `full` high shown at reveal progress `t`. While
+/// revealed at least one, so the field is built from the frame `show`
+/// opens it in: typing sent to it right after the shortcut
+/// (`Frame.focusAfter`) lands there, though the slide starts at 0.
+fn shownOf(full: f32, revealed: bool, t: f32) f32 {
+    const px = @round(full * t);
+    return if (revealed) @max(@min(1, full), px) else px;
 }
 
 /// The icons' size, logical pixels, and their strokes' weight, as the
@@ -630,6 +759,9 @@ const Geometry = struct {
     ctl: f32,
     chevron: f32,
     count: f32,
+    /// The count's width for most counts: a longer text (an error) is
+    /// cut to it before the count is left out.
+    count_min: f32,
     /// Replace's and Replace All's widths.
     buttons: [2]f32,
     /// The find row's width less the field's.
@@ -638,6 +770,48 @@ const Geometry = struct {
     fn fullHeight(g: Geometry, replacing: bool) f32 {
         return 2 * g.pad + g.ctl + if (replacing) g.gap + g.ctl else 0;
     }
+
+    /// The parts a bar `width` wide has room for. Left out, one at a
+    /// time, until each field keeps room for some text (`min_text`): the
+    /// count first (a long one, an error, cut to most counts' width
+    /// before), as GNOME Text Editor's bar, then the option
+    /// toggles, previous and next, the chevron, close; in the replace
+    /// row Replace All, then Replace. The field is always there, and
+    /// what's left out still answers its keys.
+    fn fit(g: Geometry, width: f32, replace: bool, replacing: bool, toggle: f32) Fit {
+        const min_text = 2 * g.ctl;
+        var k: Fit = .{ .chevron = replace, .count_w = g.count, .replace_one = replacing, .replace_all = replacing };
+        const avail = width - 2 * g.pad;
+        while (true) {
+            const used = (if (k.chevron) g.chevron + g.gap else 0) + (if (k.close) g.ctl + g.gap else 0) +
+                (if (k.steps) 2 * g.ctl + g.gap else 0) + (if (k.count) k.count_w + g.gap else 0);
+            const need = min_text + if (k.toggles) toggles.len * toggle else 0;
+            if (avail - used >= need) break;
+            if (k.count and k.count_w > g.count_min) {
+                k.count_w = @max(g.count_min, k.count_w - (need - (avail - used)));
+            } else if (k.count) k.count = false else if (k.toggles) k.toggles = false else if (k.steps) k.steps = false else if (k.chevron) k.chevron = false else if (k.close) k.close = false else break;
+        }
+        while (k.replace_one or k.replace_all) {
+            const field_x = if (k.chevron) g.chevron + g.gap else 0;
+            const used = field_x + (if (k.replace_all) g.buttons[1] + g.gap else 0) + (if (k.replace_one) g.buttons[0] + g.gap else 0);
+            if (avail - used >= min_text) break;
+            if (k.replace_all) k.replace_all = false else k.replace_one = false;
+        }
+        return k;
+    }
+};
+
+/// What a find bar has room for (`Geometry.fit`).
+const Fit = struct {
+    chevron: bool,
+    toggles: bool = true,
+    count: bool = true,
+    /// The count's width while it's there.
+    count_w: f32,
+    steps: bool = true,
+    close: bool = true,
+    replace_one: bool,
+    replace_all: bool,
 };
 
 fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry {
@@ -654,7 +828,8 @@ fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry 
     }.of;
     // Wide enough for most counts, so it doesn't jump as it changes; an
     // error gets its own width, up to a limit (then an ellipsis).
-    const count = @min(@max(widthOf(f, "000 of 000", size), widthOf(f, count_text, size)), @round(240 * s));
+    const count_min = widthOf(f, "000 of 000", size);
+    const count = @min(@max(count_min, widthOf(f, count_text, size)), @round(240 * s));
     const chevron = if (opts.replace) @round(ctl * 0.75) else 0;
     const fixed = 2 * pad + (if (opts.replace) chevron + gap else 0) + count + gap + 3 * ctl + 2 * gap;
     return .{
@@ -663,6 +838,7 @@ fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry 
         .ctl = ctl,
         .chevron = chevron,
         .count = count,
+        .count_min = @min(count_min, count),
         .buttons = .{ widthOf(f, "Replace", size) + 2 * inner, widthOf(f, "Replace All", size) + 2 * inner },
         .fixed = fixed,
     };
@@ -671,11 +847,16 @@ fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
 const golden = @import("../render/golden.zig");
-const Node = @import("../core/semantics.zig").Node;
 const Role = @import("../core/semantics.zig").Role;
 const Theme = @import("../core/theme.zig").Theme;
 
 const at: Rect = .{ .x = 10, .y = 10, .w = 460, .h = 0 };
+/// Where the scene's bar is built: its id, for tests asking before.
+const bar_src = struct {
+    fn site() std.builtin.SourceLocation {
+        return @src();
+    }
+}.site();
 
 /// A find bar in a test Ui, under a button standing for the text it
 /// searches (where the focus comes from and goes back to).
@@ -691,7 +872,7 @@ const Scene = struct {
     fn frame(s: *Scene) !void {
         s.f = try s.t.frame(480, 200, 1);
         _ = try @import("button.zig").button(&s.f, @src(), .{ .x = 10, .y = 160, .w = 80, .h = 24 }, "Elsewhere", .{});
-        const here = @src();
+        const here = bar_src;
         const c = try content(&s.f, here, &s.find, s.opts);
         s.measured = c.height(c.ctx, at.w);
         try testing.expect(c.min_width > 0 and c.max_width >= c.min_width);
@@ -785,6 +966,110 @@ test "#455: the bar is a group: the field, toggles with their keys, the count as
     s.opts.replace = false;
     try s.frame();
     try testing.expect(s.node(.button, "Toggle Replace") == null and s.node(.text_input, "Replace") == null);
+}
+
+test "#627: at any width every control the bar builds lies inside its rect, the field always there" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "w");
+    try s.open(false);
+    for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |mode| {
+        s.opts.replace = mode[0];
+        s.find.replacing = mode[1];
+        var w: f32 = 2;
+        while (w <= 600) : (w += 1) {
+            const r: Rect = .{ .x = 10, .y = 10, .w = w, .h = 0 };
+            s.f = try s.t.frame(640, 200, 1);
+            const regions_from = s.f.input.?.next.items.len;
+            const nodes_from = s.f.semantics.nodes.items.len;
+            s.last = try findBar(&s.f, @src(), r, testing.allocator, &s.find, s.opts);
+            const inside = struct {
+                fn of(b: Rect, in: Rect) bool {
+                    return b.x >= in.x - 0.01 and b.x + b.w <= in.x + in.w + 0.01 and b.w >= 0;
+                }
+            }.of;
+            for (s.f.semantics.nodes.items[nodes_from..]) |n| if (!inside(n.bounds, r)) {
+                std.debug.print("width {d} (replace {}, replacing {}): node {t} \"{s}\" at x {d} w {d}\n", .{ w, mode[0], mode[1], n.role, n.label, n.bounds.x, n.bounds.w });
+                return error.OutsideTheBar;
+            };
+            for (s.f.input.?.next.items[regions_from..]) |reg| if (!inside(reg.rect, r)) {
+                std.debug.print("width {d} (replace {}, replacing {}): region at x {d} w {d}\n", .{ w, mode[0], mode[1], reg.rect.x, reg.rect.w });
+                return error.OutsideTheBar;
+            };
+            var field = false;
+            for (s.f.semantics.nodes.items[nodes_from..]) |n| field = field or (n.role == .text_input and std.mem.eql(u8, n.label, "Find"));
+            try testing.expect(field);
+            try s.f.end();
+        }
+    }
+    // Wide enough, nothing is left out.
+    try testing.expect(s.node(.status, "") != null and s.node(.button, "Replace All") != null and s.node(.toggle_button, "Match Case") != null);
+}
+
+test "#629: an app's own F3 and Alt+C, routed before the bar is built, skip the keys the bar takes and run elsewhere" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "x");
+    try s.open(false);
+    const App = struct {
+        /// Runs the app's bindings for the frame's keys the bar won't take.
+        fn route(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options) usize {
+            var ran: usize = 0;
+            for (f.events, 0..) |e, n| {
+                if (e != .key or !e.key.pressed) continue;
+                const to = if (f.targets.len == f.events.len) f.targets[n] else Id.none;
+                if (owns(f, src, opts, to)) |place| if (takes(e.key, place)) continue;
+                if (e.key.key == .f3 or (e.key.key == .c and e.key.mods.alt)) ran += 1;
+            }
+            return ran;
+        }
+    };
+    // To the bar's field: the bar's, not the app's.
+    t_ui.key(&s.t.ui, .f3);
+    t_ui.keyWith(&s.t.ui, .c, .{ .alt = true });
+    s.f = try s.t.frame(480, 200, 1);
+    const here = bar_src;
+    try testing.expectEqual(0, App.route(&s.f, here, s.opts));
+    try testing.expectEqual(Place.field, owns(&s.f, here, s.opts, s.last.field).?);
+    s.last = try findBar(&s.f, here, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    try testing.expect(s.find.match_case); // the bar took Alt+C
+    // Elsewhere: the app's.
+    try s.frame();
+    s.press(.button, "Elsewhere");
+    try s.frame();
+    t_ui.key(&s.t.ui, .f3);
+    t_ui.keyWith(&s.t.ui, .c, .{ .alt = true });
+    s.f = try s.t.frame(480, 200, 1);
+    try testing.expectEqual(2, App.route(&s.f, here, s.opts));
+    try s.f.end();
+}
+
+test "#629: the field's id is known before the bar's first frame, and is the one it builds" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    s.f = try s.t.frame(480, 200, 1);
+    const here = bar_src;
+    const field = fieldOf(&s.f, here, s.opts);
+    try testing.expectEqual(Place.field, owns(&s.f, here, s.opts, field).?);
+    try testing.expectEqual(null, owns(&s.f, here, s.opts, s.f.id(@src(), 0)));
+    s.last = try findBar(&s.f, here, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    try testing.expectEqual(field, s.last.field);
+    // Every key the bar acts on is in the table, nothing else.
+    const k = struct {
+        fn of(key: Key, mods: @import("../platform/key.zig").Mods) Event.Key {
+            return .{ .key = key, .code = 0, .mods = mods, .pressed = true };
+        }
+    }.of;
+    try testing.expect(takes(k(.enter, .{}), .field) and takes(k(.enter, .{ .shift = true }), .field));
+    try testing.expect(takes(k(.enter, .{ .ctrl = true, .alt = true }), .replace));
+    try testing.expect(takes(k(.g, .{ .ctrl = true }), .control) and takes(k(.f3, .{ .shift = true }), .replace));
+    try testing.expect(takes(k(.r, .{ .alt = true }), .field) and takes(k(.escape, .{}), .control));
+    try testing.expect(!takes(k(.a, .{}), .field) and !takes(k(.c, .{ .ctrl = true }), .field) and !takes(k(.enter, .{ .ctrl = true }), .field));
 }
 
 test "#455: show focuses the field, its text selected; Escape closes and gives the focus back to where it came from" {
@@ -893,6 +1178,30 @@ test "#455: the count reads as the caller gives it: 3 of 12, 12 results, 1 resul
         s.opts.count = c[0];
         try s.frame();
         try testing.expectEqualStrings(c[1], s.node(.status, "").?.label);
+    }
+}
+
+test "#628: a search still running: Searching with nothing found, the field not invalid; at least the total found so far" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "x");
+    try s.open(false);
+    const cases = [_]struct { Count, []const u8, bool }{
+        .{ .{ .total = 0, .searching = true }, "Searching", false },
+        .{ .{ .current = 2, .total = 120, .searching = true }, "3 of at least 120", true },
+        .{ .{ .total = 120, .searching = true }, "At least 120 results", true },
+        .{ .{ .total = 1, .searching = true }, "At least 1 result", true },
+        // Done: the counts as before.
+        .{ .{ .total = 0 }, "No results", false },
+    };
+    for (cases) |c| {
+        s.opts.count = c[0];
+        try s.frame();
+        try testing.expectEqualStrings(c[1], s.node(.status, "").?.label);
+        const field = s.node(.text_input, "Find").?;
+        try testing.expectEqual(!c[0].searching and c[0].total == 0, field.state.invalid);
+        try testing.expectEqual(c[2], !s.node(.button, "Next Match").?.state.disabled);
     }
 }
 
@@ -1010,6 +1319,50 @@ test "#455: in the replace field Enter replaces one and Ctrl+Alt+Enter all; the 
     try s.expectChanges(&.{.replace_all});
 }
 
+test "#630: Alt+Enter in the find field selects every match, with the query as it was at the key; only with matches" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "a");
+    try s.open(false);
+    t_ui.keyWith(&s.t.ui, .enter, .{ .alt = true });
+    t_ui.typeText(&s.t.ui, "b");
+    try s.frame();
+    try s.expectChanges(&.{ .select_all, .query });
+    try testing.expectEqualStrings("a", s.last.changes[0].select_all.query);
+    try testing.expectEqualStrings("b", s.find.query.items); // show selected "a": typing replaced it
+    // Nothing to go to: nothing.
+    s.opts.count = .{ .total = 0 };
+    try s.frame();
+    t_ui.keyWith(&s.t.ui, .enter, .{ .alt = true });
+    try s.frame();
+    try s.expectChanges(&.{});
+    // The field names the key to screen readers.
+    try testing.expect(std.mem.indexOf(u8, s.node(.text_input, "Find").?.description, "Alt+Enter") != null);
+}
+
+test "#630: Ctrl+Alt+Enter in the find field replaces all while replacing, else nothing" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "a");
+    try s.find.replacement.appendSlice(testing.allocator, "b");
+    try s.open(true);
+    t_ui.keyWith(&s.t.ui, .enter, .{ .ctrl = true, .alt = true });
+    t_ui.typeText(&s.t.ui, "c");
+    try s.frame();
+    try s.expectChanges(&.{ .replace_all, .query });
+    try testing.expectEqualStrings("a", s.last.changes[0].replace_all.query);
+    try testing.expectEqualStrings("b", s.last.changes[0].replace_all.replacement);
+    // Its tooltip and node say so.
+    try testing.expectEqualStrings("Ctrl+Alt+Enter", s.node(.button, "Replace All").?.shortcut);
+    s.find.replacing = false;
+    try s.frame();
+    t_ui.keyWith(&s.t.ui, .enter, .{ .ctrl = true, .alt = true });
+    try s.frame();
+    try s.expectChanges(&.{});
+}
+
 test "#455: a replace carries the texts it was asked with: typing after Enter in either field, in the same frame, doesn't change them" {
     var s: Scene = undefined;
     try scene(&s);
@@ -1114,6 +1467,32 @@ test "#455: the chevron shows and hides the replace row; content's height follow
     try testing.expectEqual(short, s.last.height);
 }
 
+test "#631: with motion on, the shortcut and a letter in one frame and another in the next land in the query" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    s.t.ui.reduced_motion = false;
+    try s.frame();
+    s.press(.button, "Elsewhere");
+    try s.frame();
+    // Ctrl+F then "c" in one frame: the app opens the bar at the key and
+    // sends what follows to its field, before the bar is built.
+    t_ui.keyWith(&s.t.ui, .f, .{ .ctrl = true });
+    t_ui.typeText(&s.t.ui, "c");
+    s.f = try s.t.frame(480, 200, 1);
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+        s.find.show(false);
+        s.f.focusAfter(fieldOf(&s.f, bar_src, s.opts), k);
+    };
+    s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    s.t.ui.clock_ms += 16;
+    t_ui.typeText(&s.t.ui, "a");
+    try s.frame();
+    try testing.expectEqualStrings("ca", s.find.query.items);
+    try testing.expectEqualStrings("Find", s.focusedLabel());
+}
+
 test "#455: it slides in; typing after show lands in the field, but no click or Tab while it slides; closing slides out, taking nothing" {
     var s: Scene = undefined;
     try scene(&s);
@@ -1123,8 +1502,8 @@ test "#455: it slides in; typing after show lands in the field, but no click or 
     s.press(.button, "Elsewhere");
     try s.frame();
     s.find.show(false);
-    try s.frame(); // starts at 0: nothing shows yet
-    try testing.expectEqual(0, s.last.height);
+    try s.frame(); // starts at 0: one pixel shows, its field built (#631)
+    try testing.expectEqual(1, s.last.height);
     try testing.expect(s.f.redraw);
     s.t.ui.clock_ms += 16;
     try s.frame(); // a sliver: the field built, and focused

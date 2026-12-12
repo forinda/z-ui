@@ -493,12 +493,14 @@ pub const Diagnostics = struct {
 ///   tries then: not in a Wayland session (an X11 one, a TTY, SSH);
 /// - `ConnectionRefused`: no socket at that path, or nothing listening
 ///   on it (refused or reset): the compositor isn't running there;
+/// - `AccessDenied`: a socket the app may not open (another user's
+///   session, an app run with sudo or su); not logged;
 /// - `NameTooLong`: a path too long for a socket;
 /// - `MissingGlobal`: the compositor lacks a global zui needs
 ///   (`wl_compositor`, `wl_shm`, `xdg_wm_base`), named in
 ///   `diag.missing_global` and logged;
 /// - else as `open`.
-pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) (Error || error{ NoDisplay, NameTooLong, ConnectionRefused })!Window {
+pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) (Error || error{ NoDisplay, NameTooLong, ConnectionRefused, AccessDenied })!Window {
     var buf: [108]u8 = undefined;
     const display = env.get("WAYLAND_DISPLAY");
     const path = try Connection.socketPath(&buf, env.get("XDG_RUNTIME_DIR"), display);
@@ -2665,6 +2667,26 @@ test "openFromEnv finds the compositor's socket in the environment, or says why 
     const long: [200]u8 = @splat('w');
     try env.put("WAYLAND_DISPLAY", &long);
     try testing.expectError(error.NameTooLong, openFromEnv(testing.allocator, &env, "t", null));
+}
+
+test "#632: openFromEnv on a socket the app may not open says AccessDenied, logging no error" {
+    if (linux.geteuid() == 0) return error.SkipZigTest; // root opens it anyway
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/zui-wayland-test-{d}-denied", .{linux.getpid()}, 0);
+    _ = linux.unlink(path);
+    defer _ = linux.unlink(path);
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[0..path.len], path);
+    const listener: linux.fd_t = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    defer _ = linux.close(listener);
+    try testing.expectEqual(0, linux.bind(listener, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)));
+    try testing.expectEqual(0, linux.listen(listener, 1));
+    // Another user's session: a socket it may not write to.
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.chmod(path, 0)));
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("WAYLAND_DISPLAY", path);
+    try testing.expectError(error.AccessDenied, openFromEnv(testing.allocator, &env, "t", null));
 }
 
 test "open binds globals, assigns roles and acks the first configure" {
