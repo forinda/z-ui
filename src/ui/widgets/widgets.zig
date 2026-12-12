@@ -132,6 +132,10 @@ pub const TextAreaOptions = text_area_mod.Options;
 pub const TextAreaResult = text_area_mod.Result;
 pub const TextAreaSpan = text_area_mod.Span;
 pub const TextAreaUnderline = text_area_mod.Underline;
+/// A text area's underline (straight or wavy) for an app's own text.
+pub const drawUnderline = text_area_mod.drawUnderline;
+/// The underline metrics a text area draws with, in whole pixels.
+pub const underlineMetrics = text_area_mod.underlineMetrics;
 pub const TextAreaSelection = text_area_mod.Selection;
 pub const TextAreaVisible = text_area_mod.Visible;
 pub const TextAreaFold = text_area_mod.Fold;

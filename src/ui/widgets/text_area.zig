@@ -1592,7 +1592,15 @@ fn piecesOf(arena: std.mem.Allocator, ln: Line, line_text: []const u8, fl: Flat)
 
 /// The primary face's underline at the body size, in whole pixels.
 fn underlineAt(f: *const Ui.Frame) measure.Underline {
-    const u = measure.underline(f.faces[0].font, f.theme.text.body * f.scale);
+    return underlineMetrics(f, f.theme.text.body);
+}
+
+/// The underline for the frame's faces at text size `size` (logical
+/// pixels), in whole pixels at the frame's scale, at least one thick: what
+/// a text area draws its span underlines with. For `drawUnderline` in an
+/// app that draws its own text.
+pub fn underlineMetrics(f: *const Ui.Frame, size: f32) measure.Underline {
+    const u = measure.underlineFor(f.faces, size * f.scale);
     return .{ .top = @round(u.top), .thickness = @max(1, @round(u.thickness)) };
 }
 
@@ -1600,7 +1608,9 @@ fn underlineAt(f: *const Ui.Frame) measure.Underline {
 /// line, or a wave of quadratic curves (`u.thickness` up and down, a
 /// crest every 3 thicknesses) around where the line would be, lifted to
 /// stay above `bottom` (the line box's): it never reaches the next line.
-fn drawUnderline(f: *Ui.Frame, kind: Underline.Kind, x0: f32, x1: f32, baseline: f32, bottom: f32, u: measure.Underline, color: Color) error{OutOfMemory}!void {
+/// In pixels, `u` from `underlineMetrics`: the text area's own, for an
+/// app drawing its own text (an editor over a rope, a terminal).
+pub fn drawUnderline(f: *Ui.Frame, kind: Underline.Kind, x0: f32, x1: f32, baseline: f32, bottom: f32, u: measure.Underline, color: Color) error{OutOfMemory}!void {
     const t = u.thickness;
     switch (kind) {
         .none => {},
@@ -1637,6 +1647,34 @@ const here = struct {
         return @src();
     }
 }.src(); // the area's call site, for its ID
+
+test "#625: an app draws the text area's underlines: a straight line under the baseline, a wave kept inside its line" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]f32{ 1, 2 }) |scale| {
+        var f = try t.frame(300, 200, scale);
+        const u = underlineMetrics(&f, 14);
+        try testing.expectEqual(u, underlineAt(&f)); // the text area's at the body size
+        try testing.expect(u.thickness >= 1 and u.top == @round(u.top));
+        try drawUnderline(&f, .straight, 10, 50, 30, 36, u, red);
+        try drawUnderline(&f, .wavy, 10, 50, 30, 36, u, red);
+        const cmds = f.list.commands.items;
+        const line = cmds[cmds.len - 2].line;
+        try testing.expectEqual(30 + u.top + u.thickness / 2, line.from.y);
+        try testing.expectEqual(@as(f32, 10), line.from.x);
+        try testing.expectEqual(@as(f32, 50), line.to.x);
+        // A wave around its middle, from x0 to x1; its crests (a
+        // thickness either side, a half stroke more) inside the line.
+        const segs = cmds[cmds.len - 1].path.segments;
+        const mid = segs[0].move.y;
+        try testing.expectEqual(@as(f32, 10), segs[0].move.x);
+        try testing.expectEqual(@as(f32, 50), segs[segs.len - 1].quad.to.x);
+        try testing.expect(mid + 1.5 * u.thickness <= 36);
+        for (segs[1..]) |sg| try testing.expectEqual(mid, sg.quad.to.y);
+        try f.end();
+    }
+}
 
 /// A text area over `box` in a test Ui, with a clipboard and a history.
 const Area = struct {
