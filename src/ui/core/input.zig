@@ -84,10 +84,13 @@ pub const Interaction = struct {
     focused: bool = false,
 };
 
-/// Routing state, kept across frames.
 /// Presses setting the focus kept per frame (`Input.focusPressAfter`).
+/// ponytail: a fixed 16 (one left click a frame, #534; the rest middle
+/// pastes); past it a press is taken to come right after any event
+/// asked about. A list in the frame's arena if that ever matters.
 const max_focus_presses = 16;
 
+/// Routing state, kept across frames.
 pub const Input = struct {
     gpa: std.mem.Allocator,
     /// Regions from the last frame: this frame's events are routed to them.
@@ -248,10 +251,11 @@ pub const Input = struct {
 
     /// The first event after `k` that was a press setting the focus (on
     /// whatever widget, the one focused already too); null when none
-    /// did. Past what it holds, the last held stands for the rest.
+    /// did. Past what it holds (`max_focus_presses`), where the others
+    /// came isn't known: one is taken to come at `k + 1`.
     pub fn focusPressAfter(in: *const Input, k: usize) ?usize {
         for (in.focus_presses[0..in.focus_presses_n]) |n| if (n > k) return n;
-        if (in.focus_presses_more) return @max(k + 1, if (in.focus_presses_n > 0) in.focus_presses[in.focus_presses_n - 1] else 0);
+        if (in.focus_presses_more) return k + 1;
         return null;
     }
 
