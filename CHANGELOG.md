@@ -10,6 +10,32 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
+### Added
+
+- **text:** zui.text.case, simple case mappings for apps ([#660](https://github.com/forinda/z-ui/pull/660))
+- **widgets:** underline metrics and the text area's underline for apps drawing their own text ([#661](https://github.com/forinda/z-ui/pull/661))
+- **widgets:** a public caret blink; text areas' carets blink too ([#662](https://github.com/forinda/z-ui/pull/662))
+- **widgets:** preference rows with a button at their end (a suffix) ([#663](https://github.com/forinda/z-ui/pull/663))
+- **widgets:** a find bar's count for a search still running ([#654](https://github.com/forinda/z-ui/pull/654))
+- **widgets:** say which controls and keys are a find bar's before it's built ([#655](https://github.com/forinda/z-ui/pull/655))
+- **render:** golden screenshot tests for apps: zui.testing.golden and zui.png ([#645](https://github.com/forinda/z-ui/pull/645))
+
+### Changed
+
+- **Breaking:** **Find bar:** with `Options.select_all`, Alt+Enter in the find field selects every match: `FindChange` has a new `select_all` (its `Texts` as they were at the key, only when there are matches), so a `switch` over a find bar's changes needs a `.select_all` prong (`.select_all => {}` to ignore it). Ctrl+Alt+Enter in the find field now replaces all too while the replace row shows. ([#656](https://github.com/forinda/z-ui/pull/656))
+- **widgets:** palette and combobox rank only when the query or items change ([#651](https://github.com/forinda/z-ui/pull/651))
+
+### Fixed
+
+- review of the find bar and palette stack ([#658](https://github.com/forinda/z-ui/pull/658))
+- **text:** text with no faces measures 0 wide instead of panicking ([#650](https://github.com/forinda/z-ui/pull/650))
+- **wayland:** openFromEnv says AccessDenied for a socket the app may not open ([#652](https://github.com/forinda/z-ui/pull/652))
+- **widgets:** a narrow find bar leaves out what doesn't fit ([#653](https://github.com/forinda/z-ui/pull/653))
+- **widgets:** typing right after a find bar's show isn't lost while it slides in ([#657](https://github.com/forinda/z-ui/pull/657))
+- **widgets:** palette shortcuts clear of the scrollbar ([#646](https://github.com/forinda/z-ui/pull/646))
+
 ## [0.5.0] - 2026-12-10
 
 ### Added
@@ -226,7 +252,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/forinda/z-ui/releases/tag/v0.6.0
 [0.5.0]: https://github.com/forinda/z-ui/releases/tag/v0.5.0
 [0.4.0]: https://github.com/forinda/z-ui/releases/tag/v0.4.0
 [0.3.0]: https://github.com/forinda/z-ui/releases/tag/v0.3.0
