@@ -305,6 +305,7 @@ pub const Group = struct {
         var bare = opts;
         bare.icon = null;
         bare.subtitle = "";
+        bare.suffix = null; // not a row with one
         const p = try g.row(id, "", bare, true, 0, 0);
         try f.describe(.{ .id = id, .role = .button, .label = title, .bounds = p.rect, .disabled = opts.disabled });
         const c = f.theme.colors;
@@ -329,11 +330,11 @@ pub const Group = struct {
         const f = g.f;
         const id = f.id(src, opts.key);
         const arrow = @round(icon_size * f.scale);
-        const p = try g.row(id, title, opts, true, arrow, arrow);
+        var no_suffix = opts; // not a row with one
+        no_suffix.suffix = null;
+        const p = try g.row(id, title, no_suffix, true, arrow, arrow);
         if (!opts.disabled and common.activated(f, id, p.i)) open.* = !open.*;
         const region = Id.of(id, @src(), 0);
-        var no_suffix = opts;
-        no_suffix.suffix = null;
         try g.rowNode(id, p, .{ .id = id, .role = .button, .label = title, .bounds = p.rect, .disabled = opts.disabled, .expandable = true, .expanded = open.*, .controls = if (open.*) region else .none }, no_suffix);
         // How far open: the sub-rows' reveal and the chevron's turn.
         const t = try common.glide(f, .of(id, @src(), 1), if (open.*) 1 else 0);
@@ -423,7 +424,11 @@ pub const Group = struct {
         const sub_n: layout.Node = if (opts.subtitle.len > 0) try l.node(labels, .{ .width = .grow, .height = .fixed(lineHeight(f, f.theme.text.small)) }) else .none;
         const ctl = common.controlHeight(f);
         const suffix_n: layout.Node = if (opts.suffix != null) try l.node(root, .{ .width = .fixed(ctl), .height = .fixed(ctl) }) else .none;
-        const end_n: layout.Node = if (end_w > 0) try l.node(root, .{ .width = .fixed(end_w), .height = .fixed(end_h) }) else .none;
+        // The end gives way, down to nothing, so the row's parts never
+        // pass its right edge: the labels go first (to 0), then the end.
+        const taken = 2 * pad + (if (prefix != .none) icon_px + pad else 0) + (if (suffix_n != .none) ctl + pad else 0) + pad;
+        const end_fit = @max(0, @min(end_w, rect.w - taken));
+        const end_n: layout.Node = if (end_w > 0) try l.node(root, .{ .width = .fixed(end_fit), .height = .fixed(end_h) }) else .none;
         l.solve(rect);
 
         const muted = opts.disabled;
@@ -1054,6 +1059,44 @@ test "review of #658: rows keep their error set: a builder returning only OutOfM
     var open = false;
     try Build.rows(&g, &on, &open);
     _ = try g.end();
+    try f.end();
+}
+
+test "review of #658 on main: an expander or button row given a suffix keeps no room for it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const sfx: Suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset" };
+    var widths: [2]f32 = undefined;
+    for ([_]?Suffix{ null, sfx }, 0..) |with, k| {
+        var f = try t.frame(400, 300, 1);
+        var g = try beginPreferencesGroup(&f, @src(), .{ .x = 0, .y = 0, .w = 380, .h = 0 }, "", "", .{});
+        var open = false;
+        _ = try g.beginExpanderRow(@src(), "A long title for an expander row here", &open, 0, .{ .suffix = with });
+        try g.endExpanderRow();
+        _ = try g.end();
+        for (f.semantics.nodes.items) |n| if (n.role == .label and std.mem.startsWith(u8, n.label, "A long")) {
+            widths[k] = n.bounds.w;
+        };
+        try f.end();
+    }
+    try testing.expectEqual(widths[0], widths[1]);
+}
+
+test "review of #658 on main: a narrow action row with a value and a suffix stays inside the row" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    var g = try beginPreferencesGroup(&f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 0 }, "", "", .{});
+    _ = try g.actionRow(@src(), "Font", .{ .value = "A very long value indeed", .activatable = false, .suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset" } });
+    _ = try g.end();
+    var seen: usize = 0;
+    for (f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, "Reset") or std.mem.eql(u8, n.label, "A very long value indeed")) {
+        try testing.expect(n.bounds.x >= 0 and n.bounds.x + n.bounds.w <= 100);
+        seen += 1;
+    };
+    try testing.expectEqual(2, seen);
     try f.end();
 }
 

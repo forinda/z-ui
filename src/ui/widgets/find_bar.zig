@@ -129,6 +129,10 @@ pub const Find = struct {
     /// The field takes the focus, its text selected, the next time the
     /// bar is built (`show`).
     focus_field: bool = false,
+    /// The bar's own: the frame it was last built in (`Frame.serial`),
+    /// `replacing` as that frame began and the event its chevron flipped
+    /// it at, so `takes` after the bar answers as before it.
+    built: struct { serial: ?u64 = null, replacing: bool = false, flip: ?usize = null } = .{},
 
     /// Frees the texts; `gpa` is the one given to `findBar`.
     pub fn deinit(s: *Find, gpa: std.mem.Allocator) void {
@@ -279,6 +283,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const was_replacing = find.replacing;
     const flip = chevronAt(f, id, find, opts);
     if (flip != null) find.replacing = !find.replacing;
+    find.built = .{ .serial = f.serial, .replacing = was_replacing, .flip = flip };
     const replacing = opts.replace and find.replacing;
 
     const count_text = try countText(f.arena, find.query.items.len == 0, opts);
@@ -521,20 +526,24 @@ pub fn owns(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts: 
     return null;
 }
 
-/// Whether a find bar acts on key `k` sent to it at `place`: the table
-/// `findBar` itself reads (Enter, Shift+Enter, F3, Ctrl+G, Alt+C/W/R,
-/// Ctrl+Alt+Enter, Escape, Space and Enter on its buttons), as `find`
-/// and `opts` have it now: Alt+Enter only with `Options.select_all`,
-/// Ctrl+Alt+Enter only while the replace row shows. What it takes, an
-/// app's own shortcut on the same key leaves alone.
+/// Whether the find bar at `src` acts on the frame's event `n`: a key
+/// sent to one of its parts (`owns`) that the table `findBar` itself
+/// reads takes there (Enter, Shift+Enter, F3, Ctrl+G, Alt+C/W/R,
+/// Ctrl+Alt+Enter, Escape, Space and Enter on its buttons): Alt+Enter
+/// only with `Options.select_all`, Ctrl+Alt+Enter only while the replace
+/// row shows at `n` (before or after the frame's chevron, as the bar
+/// has it). The same answer before or after `findBar` in the frame.
+/// What it takes, an app's own shortcut on the same key leaves alone.
 pub fn takes(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts: Options, find: *const Find, n: usize) bool {
     if (n >= f.events.len or f.events[n] != .key) return false;
     const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |in| in.focused else Id.none;
     const place = owns(f, src, opts, to) orelse return false;
-    const id = f.id(src, opts.key);
-    const flip = chevronAt(f, id, find, opts);
+    // Built this frame already: as the frame began, with its flip.
+    const built = find.built.serial == f.serial;
+    const flip = if (built) find.built.flip else chevronAt(f, f.id(src, opts.key), find, opts);
+    const was = if (built) find.built.replacing else find.replacing;
     var offers = offersOf(find, opts);
-    offers.replacing = opts.replace and (find.replacing != (flip != null and n >= flip.?));
+    offers.replacing = opts.replace and (was != (flip != null and n >= flip.?));
     return actOn(f.events[n].key, place, offers) != null;
 }
 
@@ -605,8 +614,12 @@ fn chevronAt(f: *const Ui.Frame, id: Id, find: *const Find, opts: Options) ?usiz
     const chev = partId(id, .chevron);
     const i = f.interaction(chev);
     if (i.clicked) return releaseAt(f);
-    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and (e.key.key == .space or e.key.key == .enter) and common.sentTo(f, n, chev, i)) return n;
-    return 0;
+    // As `common.keyPressed` has it: no repeats, no Ctrl, Alt or Super.
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and (e.key.key == .space or e.key.key == .enter) and common.sentTo(f, n, chev, i)) {
+        const m = e.key.mods;
+        if (!(m.ctrl or m.alt or m.super)) return n;
+    };
+    unreachable; // `chevronUsed` found one
 }
 
 fn chevronUsed(f: *const Ui.Frame, id: Id, find: *const Find, opts: Options) bool {
@@ -1458,6 +1471,39 @@ test "review of #658: Ctrl+Alt+Enter in the find field, then a click opening the
     try s.f.end();
     try testing.expect(s.find.replacing); // the click opened it
     try s.expectChanges(&.{});
+}
+
+test "review of #658 on main: takes after the bar is built answers as before it: the chevron's flip isn't counted twice" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.find.query.appendSlice(testing.allocator, "a");
+    try s.open(false);
+    t_ui.keyWith(&s.t.ui, .enter, .{ .ctrl = true, .alt = true });
+    s.press(.button, "Toggle Replace");
+    s.f = try s.t.frame(480, 200, 1);
+    const before = takes(&s.f, bar_src, s.opts, &s.find, 0);
+    s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
+    try testing.expect(s.find.replacing);
+    try testing.expectEqual(before, takes(&s.f, bar_src, s.opts, &s.find, 0));
+    try testing.expect(!takes(&s.f, bar_src, s.opts, &s.find, 0));
+    try s.f.end();
+}
+
+test "review of #658 on main: the chevron flips at the Enter that presses it, not at a Ctrl+Enter before" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    try s.open(false);
+    s.press(.button, "Toggle Replace"); // focus on the chevron, the row open
+    try s.frame();
+    try testing.expect(s.find.replacing);
+    t_ui.keyWith(&s.t.ui, .enter, .{ .ctrl = true });
+    t_ui.key(&s.t.ui, .enter);
+    s.f = try s.t.frame(480, 200, 1);
+    try testing.expectEqual(@as(?usize, 1), chevronAt(&s.f, s.f.id(bar_src, s.opts.key), &s.find, s.opts));
+    s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
 }
 
 test "review of #650: without Options.select_all, Alt+Enter is the app's and the field doesn't offer it" {
