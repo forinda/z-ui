@@ -69,7 +69,9 @@
 //! Showing and hiding: it slides in and out as the info bar does
 //! (`info_bar.reveal`, GtkRevealer's slide-down), `Result.height` the
 //! part shown; while it slides nothing in it takes a click or Tab (a
-//! field focused by `Find.show` still takes typing). `content` sizes it
+//! field focused by `Find.show` still takes typing: while revealed at
+//! least a pixel shows, so the field is built from the frame `show`
+//! opens it in, and typing sent to it at once lands there). `content` sizes it
 //! for a layout. Where it goes, above or over the text, is the caller's,
 //! and so is showing the matches (a text area's spans and `select`).
 //!
@@ -273,9 +275,8 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const count_text = try countText(f.arena, find.query.items.len == 0, opts);
     const g = geometry(f, opts, count_text);
     const full = g.fullHeight(replacing);
-    const shown = @round(full * try info_bar.reveal(f, id, find.revealed));
-    // Not showing a pixel: nothing drawn, no nodes; a focus asked for
-    // waits until the field is built.
+    const shown = shownOf(full, find.revealed, try info_bar.reveal(f, id, find.revealed));
+    // Gone: nothing drawn, no nodes.
     if (shown <= 0) return .{ .id = id, .field = ids.field };
     if (find.focus_field and find.revealed) {
         find.focus_field = false;
@@ -730,7 +731,16 @@ pub fn content(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, find: *co
     const full = g.fullHeight(opts.replace and (find.replacing != chevronUsed(f, id, find, opts)));
     const t = try info_bar.reveal(f, id, find.revealed);
     const min = g.fixed + @round(120 * f.scale);
-    return common.fixedContent(f, min, @round(full * t));
+    return common.fixedContent(f, min, shownOf(full, find.revealed, t));
+}
+
+/// The pixels of a bar `full` high shown at reveal progress `t`. While
+/// revealed at least one, so the field is built from the frame `show`
+/// opens it in: typing sent to it right after the shortcut
+/// (`Frame.focusAfter`) lands there, though the slide starts at 0.
+fn shownOf(full: f32, revealed: bool, t: f32) f32 {
+    const px = @round(full * t);
+    return if (revealed) @max(@min(1, full), px) else px;
 }
 
 /// The icons' size, logical pixels, and their strokes' weight, as the
@@ -1457,6 +1467,32 @@ test "#455: the chevron shows and hides the replace row; content's height follow
     try testing.expectEqual(short, s.last.height);
 }
 
+test "#631: with motion on, the shortcut and a letter in one frame and another in the next land in the query" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    s.t.ui.reduced_motion = false;
+    try s.frame();
+    s.press(.button, "Elsewhere");
+    try s.frame();
+    // Ctrl+F then "c" in one frame: the app opens the bar at the key and
+    // sends what follows to its field, before the bar is built.
+    t_ui.keyWith(&s.t.ui, .f, .{ .ctrl = true });
+    t_ui.typeText(&s.t.ui, "c");
+    s.f = try s.t.frame(480, 200, 1);
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+        s.find.show(false);
+        s.f.focusAfter(fieldOf(&s.f, bar_src, s.opts), k);
+    };
+    s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    s.t.ui.clock_ms += 16;
+    t_ui.typeText(&s.t.ui, "a");
+    try s.frame();
+    try testing.expectEqualStrings("ca", s.find.query.items);
+    try testing.expectEqualStrings("Find", s.focusedLabel());
+}
+
 test "#455: it slides in; typing after show lands in the field, but no click or Tab while it slides; closing slides out, taking nothing" {
     var s: Scene = undefined;
     try scene(&s);
@@ -1466,8 +1502,8 @@ test "#455: it slides in; typing after show lands in the field, but no click or 
     s.press(.button, "Elsewhere");
     try s.frame();
     s.find.show(false);
-    try s.frame(); // starts at 0: nothing shows yet
-    try testing.expectEqual(0, s.last.height);
+    try s.frame(); // starts at 0: one pixel shows, its field built (#631)
+    try testing.expectEqual(1, s.last.height);
     try testing.expect(s.f.redraw);
     s.t.ui.clock_ms += 16;
     try s.frame(); // a sliver: the field built, and focused
