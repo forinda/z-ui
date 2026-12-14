@@ -2214,15 +2214,37 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
     const rc = linux.getcwd(&cwd_buf, cwd_buf.len);
     // The length with its nul; none (a removed directory): files resolve from /.
     const cwd = if (linux.errno(rc) == .SUCCESS and rc > 0) cwd_buf[0 .. rc - 1] else "/";
-    // #666: the environment goes with the files, `KEY=value` each.
     var arena: std.heap.ArenaAllocator = .init(ui.gpa);
     defer arena.deinit();
-    var environ: std.ArrayList([]const u8) = .empty;
-    var it = env.iterator();
-    while (it.next()) |e| try environ.append(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }));
-    d.hand_off_environ = environ.items;
+    d.hand_off_environ = try handOffEnviron(ui, arena.allocator(), env);
     defer d.hand_off_environ = &.{};
     return d.claim(app_id, args, cwd, env.get("XDG_ACTIVATION_TOKEN") orelse "");
+}
+
+/// #666: the environment a second launch hands on, `KEY=value` each:
+/// none unless the app asked (`send_environment`), as GApplication's
+/// `SEND_ENVIRONMENT`: it may hold secrets, and goes to whoever owns
+/// the app's name on the bus.
+fn handOffEnviron(ui: *const Ui, arena: std.mem.Allocator, env: *const std.process.Environ.Map) error{OutOfMemory}![]const []const u8 {
+    if (!ui.send_environment) return &.{};
+    var environ: std.ArrayList([]const u8) = .empty;
+    var it = env.iterator();
+    while (it.next()) |e| try environ.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }));
+    return environ.items;
+}
+
+test "#666: a second launch hands on its environment only when the app asked" {
+    var ui: Ui = undefined;
+    ui.send_environment = false;
+    var map: std.process.Environ.Map = .init(testing.allocator);
+    defer map.deinit();
+    try map.put("AWS_SECRET_ACCESS_KEY", "s3cr3t");
+    try map.put("PATH", "/usr/bin");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(0, (try handOffEnviron(&ui, arena.allocator(), &map)).len);
+    ui.send_environment = true;
+    try testing.expectEqual(2, (try handOffEnviron(&ui, arena.allocator(), &map)).len);
 }
 
 /// Puts the desktop's color scheme and accent into `theme`, unless the
