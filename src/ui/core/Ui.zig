@@ -2214,6 +2214,14 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
     const rc = linux.getcwd(&cwd_buf, cwd_buf.len);
     // The length with its nul; none (a removed directory): files resolve from /.
     const cwd = if (linux.errno(rc) == .SUCCESS and rc > 0) cwd_buf[0 .. rc - 1] else "/";
+    // #666: the environment goes with the files, `KEY=value` each.
+    var arena: std.heap.ArenaAllocator = .init(ui.gpa);
+    defer arena.deinit();
+    var environ: std.ArrayList([]const u8) = .empty;
+    var it = env.iterator();
+    while (it.next()) |e| try environ.append(arena.allocator(), try std.fmt.allocPrint(arena.allocator(), "{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }));
+    d.hand_off_environ = environ.items;
+    defer d.hand_off_environ = &.{};
     return d.claim(app_id, args, cwd, env.get("XDG_ACTIVATION_TOKEN") orelse "");
 }
 

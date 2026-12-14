@@ -162,6 +162,10 @@ activation_arena: std.heap.ArenaAllocator.State = .init,
 /// are taken in `Open` as they came, and a second launch hands them on
 /// as they are (`application.isAppUri`).
 url_schemes: []const []const u8 = &.{},
+/// #666: the launch's environment (`KEY=value`), handed to the running
+/// instance with the working folder by `claim` (`Ui.singleInstance`
+/// sets it); borrowed.
+hand_off_environ: []const []const u8 = &.{},
 /// The tray icon (`setTray`, `Frame.tray`): its item, whether a tray
 /// shows it, what the user did with it (`tray.events`).
 tray: TrayItem,
@@ -1187,7 +1191,7 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
     defer text.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
     if (args.len == 0) {
-        try application.writePlatformData(&w, token);
+        try application.writePlatformDataWith(&w, .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ });
         var r = try d.conn.callWait(.{ .destination = method.destination, .path = method.path, .interface = method.interface, .member = "Activate" }, .{ .signature = "a{sv}", .bytes = body.items }, claim_timeout_ms);
         r.deinit(d.gpa);
         return;
@@ -1221,7 +1225,7 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
         for (0..n) |k| uris[k] = text.items[if (k == 0) 0 else ends[k - 1]..ends[k]];
         body.clearRetainingCapacity();
         w = .init(d.gpa, &body);
-        try application.writeOpen(&w, uris[0..n], token);
+        try application.writeOpenWith(&w, uris[0..n], .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ });
         var r = try d.conn.callWait(method, .{ .signature = "asa{sv}", .bytes = body.items }, claim_timeout_ms);
         r.deinit(d.gpa);
         taken.* = i;
@@ -2348,6 +2352,7 @@ test "a second instance hands its files to the first, which hears them in its ne
     t.first.desktop.exportApp("org.example.App");
     // The second: the name is taken; its Open goes to the owner.
     t.args = &.{ "notes.txt", "/tmp/x y" };
+    t.second.hand_off_environ = &.{ "PATH=/opt/sdk/bin:/usr/bin", "DIRENV_DIR=-/home/me" };
     {
         const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
         defer thread.join(); // before `t` goes, whatever fails here
@@ -2369,6 +2374,11 @@ test "a second instance hands its files to the first, which hears them in its ne
     try testing.expectEqualSlices(u8, "/home/me/notes.txt", got[0].files[0]);
     try testing.expectEqualSlices(u8, "/tmp/x y", got[0].files[1]);
     try testing.expectEqualStrings("tok-2", got[0].token);
+    // #666: where it was launched from, and with what environment.
+    try testing.expectEqualStrings("/home/me", got[0].cwd);
+    try testing.expectEqual(2, got[0].environ.len);
+    try testing.expectEqualStrings("PATH=/opt/sdk/bin:/usr/bin", got[0].environ[0]);
+    try testing.expectEqualStrings("DIRENV_DIR=-/home/me", got[0].environ[1]);
 }
 
 test "a second launch with no files activates the first" {
