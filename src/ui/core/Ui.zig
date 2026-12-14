@@ -311,6 +311,13 @@ desktop: ?Desktop = null,
 /// logged at warn. Any app can claim a scheme (RFC 8252 §8.6): what
 /// comes with one is untrusted.
 url_schemes: []const []const u8 = &.{},
+/// #666: a second launch hands its whole environment to the running
+/// instance with its files (`Activation.environ`), for an app that
+/// starts tools as the user launched it (an editor's per-project
+/// tools). Off by default, as GApplication's `SEND_ENVIRONMENT`: the
+/// environment may hold secrets and goes to whoever owns the app's
+/// name on the session bus. The working folder goes either way.
+send_environment: bool = false,
 /// What this window's last frame asked to hold off (`Frame.keepAwake`)
 /// and its reason (in this window's arena, kept until its next frame);
 /// per window (`PerWindow`): the desktop holds what any window asks.
