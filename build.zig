@@ -60,8 +60,10 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_step = b.step("test", "Run tests");
+    // -Dtest-filter=<text>: only the tests whose names hold it (several allowed).
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this") orelse &.{};
     for ([_]*std.Build.Module{zui} ++ examples) |m| {
-        const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));
+        const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = test_filters }));
         // Golden images are read and written relative to the repo root.
         run_tests.setCwd(b.path("."));
         test_step.dependOn(&run_tests.step);
