@@ -65,6 +65,11 @@ pub const Options = struct {
     /// The drag holds the tab by its index: keep the tabs as they are
     /// while it is on (`Frame.dragged`).
     reorder: bool = false,
+    /// Which tabs hold unsaved changes, by index (shorter than the tabs:
+    /// the rest don't): a dot where the close button goes, the close
+    /// button again while the tab is hovered (VS Code, Zed); described
+    /// "Modified".
+    modified: []const bool = &.{},
 };
 
 /// A tab moved: `from` its index now, `to` its index once moved (the
@@ -108,6 +113,10 @@ pub fn afterClose(selected: usize, closed: usize, count: usize) usize {
 /// changed. `tabBar` for tabs that close and move.
 pub fn tabs(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!bool {
     return (try tabBar(f, src, rect, labels, selected, opts)).changed;
+}
+
+fn isModified(opts: Options, k: usize) bool {
+    return k < opts.modified.len and opts.modified[k];
 }
 
 /// The drag kind of a strip's tabs: only strips take it, each its own.
@@ -156,7 +165,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     xs[0] = 0;
     for (labels, 0..) |text, k| {
         const tw = if (f.faces.len > 0) measure.width(f.faces, text, size) else 0;
-        xs[k + 1] = xs[k] + @ceil(tw + 2 * pad + if (opts.closable) bsize + bgap else 0);
+        xs[k + 1] = xs[k] + @ceil(tw + 2 * pad + if (opts.closable or isModified(opts, k)) bsize + bgap else 0);
     }
     const closed = try f.arena.alloc(usize, f.events.len);
     var n_closed: usize = 0;
@@ -291,14 +300,20 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         const cid = closeId(f, k);
         const cvis = clipX(cr, rect);
         const ci = if (!opts.closable) Interaction{} else if (cvis.w > 0) try f.interact(cid, cvis, .{ .click = true }) else f.interaction(cid);
+        const mod = isModified(opts, k);
         try f.beginNode(.{ .id = tid, .role = .tab, .label = text, .bounds = r, .selected = chosen, .controls = if (chosen) opts.panel else .none });
+        if (mod) f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = "Modified";
         if (opts.closable) try f.describe(.{ .id = cid, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Close {s}", .{text}), .bounds = cr });
         f.endNode();
         const hovered = ti.hovered or ci.hovered;
         if (hovered and !chosen) try f.add(.{ .rect = .{ .rect = r, .color = c.control } });
-        const text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable) r.w - bsize - bgap else r.w, .h = r.h };
+        const text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable or mod) r.w - bsize - bgap else r.w, .h = r.h };
         try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
-        if (opts.closable and (chosen or hovered)) {
+        if (mod and !hovered) {
+            // The dot in the close button's place, in the label's color.
+            const d = @round(8 * s);
+            try f.add(.{ .rect = .{ .rect = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
+        } else if (opts.closable and (chosen or hovered)) {
             if (ci.hovered or ci.active) try f.add(.{ .rect = .{ .rect = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
             try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) c.text else c.text_muted });
         }
@@ -582,6 +597,8 @@ const Strip = struct {
     accents: std.ArrayList(Rect) = .empty,
     /// Vector paths drawn (close buttons' x).
     paths: usize = 0,
+    /// Round dots drawn (modified tabs).
+    dots: usize = 0,
 
     fn init(x: *Strip) !void {
         x.* = .{};
@@ -605,8 +622,12 @@ const Strip = struct {
         try x.nodes.appendSlice(testing.allocator, f.semantics.nodes.items);
         x.accents.clearRetainingCapacity();
         x.paths = 0;
+        x.dots = 0;
         for (f.list.commands.items) |c| switch (c) {
-            .rect => |r| if (std.meta.eql(r.color, f.theme.colors.accent)) try x.accents.append(testing.allocator, r.rect),
+            .rect => |r| {
+                if (std.meta.eql(r.color, f.theme.colors.accent)) try x.accents.append(testing.allocator, r.rect);
+                if (r.rect.w == r.rect.h and r.rect.w < 12 and r.radius.top_left == r.rect.w / 2) x.dots += 1;
+            },
             .path => x.paths += 1,
             else => {},
         };
@@ -709,6 +730,43 @@ test "#432: a click on a tab half in view chooses it and scrolls it in; the scro
     try x.frame();
     try testing.expect(x.shows(cut));
     try testing.expectEqual(x.tab(cut).bounds.x, x.accents.items[0].x);
+}
+
+test "#668: a modified tab shows a dot in its close button's place, the close button when hovered" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.opts.modified = &.{ false, true };
+    try x.frame();
+    try testing.expectEqual(1, x.dots); // tab 1's
+    try testing.expectEqual(1, x.paths); // the chosen tab's close only
+    try testing.expectEqualStrings("Modified", x.tab(1).description);
+    try testing.expectEqualStrings("", x.tab(0).description);
+    const p = x.at(1);
+    try x.hover(p[0], p[1]);
+    try testing.expectEqual(0, x.dots);
+    try testing.expectEqual(2, x.paths);
+    // Still closes.
+    const b = x.closeOf(1).?.bounds;
+    t_ui.click(&x.t.ui, b.x + b.w / 2, b.y + b.h / 2);
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{1}, x.r.closed);
+}
+
+test "#668: the chosen tab, modified, shows its dot until hovered; a strip that doesn't close shows dots too" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.opts.modified = &.{true};
+    try x.frame();
+    try testing.expectEqual(1, x.dots);
+    try testing.expectEqual(0, x.paths);
+    x.opts.closable = false;
+    try x.frame();
+    try testing.expectEqual(1, x.dots);
+    try testing.expectEqualStrings("Modified", x.tab(0).description);
 }
 
 test "#432: closable: each tab has a close button node in it; drawn on the chosen tab and the one hovered" {
