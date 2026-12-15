@@ -49,6 +49,7 @@ const date_picker_mod = @import("date_picker.zig");
 const time_label_mod = @import("time_label.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
+const view_stack_mod = @import("view_stack.zig");
 const field_mod = @import("field.zig");
 const form_mod = @import("form.zig");
 const step_indicator_mod = @import("step_indicator.zig");
@@ -252,6 +253,17 @@ pub const StepIndicatorOptions = step_indicator_mod.Options;
 pub const beginAccordion = expander_mod.beginAccordion;
 pub const Accordion = expander_mod.Accordion;
 pub const AccordionOptions = expander_mod.AccordionOptions;
+/// Pages that take turns in one place, with a transition, and a switcher
+/// for them (`view_stack.zig`, #677).
+pub const beginViewStack = view_stack_mod.beginViewStack;
+pub const endViewStack = view_stack_mod.endViewStack;
+pub const ViewStack = view_stack_mod.ViewStack;
+pub const ViewStackOptions = view_stack_mod.Options;
+pub const ViewStackPage = view_stack_mod.Page;
+pub const ViewStackTransition = view_stack_mod.Transition;
+pub const viewStackPageId = view_stack_mod.pageId;
+pub const viewSwitcher = view_stack_mod.viewSwitcher;
+pub const ViewSwitcherOptions = view_stack_mod.SwitcherOptions;
 
 /// A settings page's group of rows (switch, combo, entry, spin,
 /// expander, action and button rows), as libadwaita's.
