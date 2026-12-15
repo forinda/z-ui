@@ -158,8 +158,8 @@ fn fieldKeeps(f: *const Ui.Frame, n: usize, e: Event.Key) bool {
     };
 }
 
-/// A key's name in shortcut text.
-fn keyName(k: Key) []const u8 {
+/// A key as menus name it: "S", "F3", "Page Down", "Num +".
+pub fn keyName(k: Key) []const u8 {
     return switch (k) {
         .unknown => "?",
         .escape => "Esc",

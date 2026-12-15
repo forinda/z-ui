@@ -53,6 +53,7 @@ const view_stack_mod = @import("view_stack.zig");
 const navigation_mod = @import("navigation.zig");
 const menu_button_mod = @import("menu_button.zig");
 const search_field_mod = @import("search_field.zig");
+const shortcut_label_mod = @import("shortcut_label.zig");
 const field_mod = @import("field.zig");
 const form_mod = @import("form.zig");
 const step_indicator_mod = @import("step_indicator.zig");
@@ -282,6 +283,10 @@ pub const SplitButtonResult = menu_button_mod.SplitResult;
 pub const searchField = search_field_mod.searchField;
 pub const SearchFieldOptions = search_field_mod.Options;
 pub const SearchFieldResult = search_field_mod.Result;
+/// Keys drawn as key caps (`shortcut_label.zig`, #681).
+pub const shortcutLabel = shortcut_label_mod.shortcutLabel;
+pub const shortcutLabelContent = shortcut_label_mod.content;
+pub const ShortcutLabelOptions = shortcut_label_mod.Options;
 
 /// A settings page's group of rows (switch, combo, entry, spin,
 /// expander, action and button rows), as libadwaita's.
