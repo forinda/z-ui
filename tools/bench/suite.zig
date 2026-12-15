@@ -302,20 +302,18 @@ fn Screen(comptime App: type) type {
     return struct {
         const S = @This();
         ui: zui.Ui,
-        sans: zui.Font,
-        faces: [1]zui.text.Face,
+        sans: zui.fonts.Sans,
         app: App,
         bitmap: zui.Bitmap,
         scale: f32,
         frame: zui.Ui.Frame = undefined,
 
-        /// In place: the Ui points at `faces`, which point at `sans`.
+        /// In place: the Ui points at `sans`'s faces.
         /// `width` × `height` logical, the bitmap that times `scale`.
         fn init(s: *S, gpa: std.mem.Allocator, io: std.Io, width: i32, height: i32, scale: f32, app: App) !void {
-            s.* = .{ .ui = .init(gpa), .sans = try .parse(zui.fonts.sans), .faces = undefined, .app = app, .bitmap = undefined, .scale = scale };
+            s.* = .{ .ui = .init(gpa), .sans = undefined, .app = app, .bitmap = undefined, .scale = scale };
             errdefer s.ui.deinit();
-            s.faces = .{.{ .font = &s.sans, .id = try s.ui.glyphs.addFont(s.sans) }};
-            s.ui.faces = &s.faces;
+            try s.sans.init(&s.ui);
             // Renders split across threads, as `Ui.run` does with its Io.
             s.ui.render_threads.io = io;
             const k: i32 = @intFromFloat(scale);
