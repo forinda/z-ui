@@ -14,7 +14,10 @@
 //! system below the widget and free to pass the window's edge. Text
 //! wider than `Options.max_width` (360 logical px) wraps onto more
 //! lines, newlines always start one, and the box grows down (above the
-//! widget when there's no room below).
+//! widget when there's no room below). Text found only once the
+//! pointer rests (a language server's hover) is built empty with
+//! `Options.due`: it's set the frame the delay is over, and the text
+//! given later shows at once.
 //! WAI-ARIA tooltip pattern:
 //! https://www.w3.org/WAI/ARIA/apg/patterns/tooltip/
 //! https://www.w3.org/WAI/WCAG22/Understanding/content-on-hover-or-focus
@@ -44,6 +47,12 @@ pub const Options = struct {
     /// The widest it grows, logical pixels: longer text wraps onto more
     /// lines. Null: one line, however long. Newlines always start a line.
     max_width: ?f32 = 360,
+    /// For text looked up once the pointer rests (a language server's
+    /// hover): with `text` empty nothing shows, and this is set true the
+    /// one frame the delay is over with the pointer still on the widget
+    /// and nothing over it. Given its text in a later frame while the
+    /// pointer stays, it shows at once.
+    due: ?*bool = null,
 };
 
 /// What a tooltip shows for: the pointer over its widget, the keyboard
@@ -67,6 +76,8 @@ const State = struct {
     box: ?Rect = null,
     /// The scale `box` is in: at another, it's forgotten.
     box_scale: f32 = 1,
+    /// `Options.due` set for this rest (#634).
+    told: bool = false,
 };
 
 /// Shows `text` below `rect` (a widget's) once the pointer has been over
@@ -111,7 +122,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const st = try f.state(State, tip_id);
     const in = f.input.?;
     const widget = opts.widget orelse widgetAt(in, rect);
-    if (widget != .none) try f.describeBy(widget, text);
+    if (widget != .none and text.len > 0) try f.describeBy(widget, text);
     const region = widget != .none and hasRegion(in, widget);
     const on_widget = if (region) in.hovered == widget else if (f.pointer) |p| pointerOn(f, in, rect, p) else false;
     // On the tooltip last frame showed (its box, or the gap to it).
@@ -175,6 +186,14 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     if (waited < opts.delay_ms) {
         const left: u32 = @intCast(opts.delay_ms - waited);
         f.redraw_in = @min(f.redraw_in orelse left, left);
+        return;
+    }
+    // No text yet: the app is told, once, to look it up.
+    if (text.len == 0) {
+        if (!st.told) if (opts.due) |d| {
+            d.* = true;
+        };
+        st.told = true;
         return;
     }
 
@@ -1401,4 +1420,85 @@ test "#626: a wrapped tooltip in dark, light and high contrast (goldens)" {
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);
     }
+}
+
+/// A tooltip whose text isn't there yet: the app looks it up once `due`.
+const TextLater = struct {
+    var text: []const u8 = "";
+    var due = false;
+    var cover = false;
+
+    fn build(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+        t.ui.clock_ms = now;
+        var f = try t.frame(400, 300, 1);
+        const id = f.id(@src(), 0);
+        _ = try f.interact(id, target, .{ .click = true });
+        due = false;
+        try tooltip(&f, @src(), target, text, .{ .due = &due });
+        if (cover) {
+            try f.pushLayer(.popup);
+            _ = try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 400, .h = 300 }, .{ .block = true });
+            try f.popLayer();
+        }
+        try f.end();
+        return f;
+    }
+};
+
+test "#634: a tooltip with no text yet says once when the pointer has rested the delay; its text given later shows at once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    TextLater.text = "";
+    defer TextLater.text = "";
+    _ = try TextLater.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    var f = try TextLater.build(&t, 100);
+    try testing.expect(!TextLater.due);
+    try testing.expectEqual(500, f.redraw_in.?);
+    f = try TextLater.build(&t, 600);
+    try testing.expect(TextLater.due);
+    try testing.expectEqual(null, shown(&f));
+    f = try TextLater.build(&t, 700);
+    try testing.expect(!TextLater.due); // once
+    TextLater.text = "fn main() void";
+    f = try TextLater.build(&t, 800);
+    try testing.expect(shown(&f) != null);
+    try testing.expect(!TextLater.due);
+}
+
+test "#634: leaving or pressing starts the wait over; a popup over the widget keeps it from coming due" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    TextLater.text = "";
+    _ = try TextLater.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 100);
+    _ = try TextLater.build(&t, 600);
+    try testing.expect(TextLater.due);
+    // Off and back: due again only after another delay.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 300, .y = 250 } });
+    _ = try TextLater.build(&t, 700);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 800);
+    try testing.expect(!TextLater.due);
+    _ = try TextLater.build(&t, 1300);
+    try testing.expect(TextLater.due);
+    // A press: over until the pointer leaves.
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 1400);
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 1500);
+    _ = try TextLater.build(&t, 3000);
+    try testing.expect(!TextLater.due);
+    // Covered by a popup: never due.
+    TextLater.cover = true;
+    defer TextLater.cover = false;
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 300, .y = 250 } });
+    _ = try TextLater.build(&t, 3100);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 3200);
+    _ = try TextLater.build(&t, 4000);
+    try testing.expect(!TextLater.due);
 }
