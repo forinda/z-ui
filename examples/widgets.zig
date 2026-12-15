@@ -193,7 +193,7 @@ pub const App = struct {
         const dark = f.theme.scheme == .dark;
         const tone: zui.Color = if (dark) .hex(0x11111b) else .hex(0xfafafc);
         const side = try w.beginPanel(f, pl.rect(side_panel), .{ .title = "Controls", .style = .{ .colors = .{ .surface = tone } } });
-        // In it, one control a row; the two buttons share theirs.
+        // In it, one control a row; the three buttons share theirs.
         var cl: L.Layout = .init(f.arena);
         const controls = try cl.node(.none, .{ .dir = .column, .width = .grow, .gap = gap });
         const control: L.Style = .{ .width = .grow, .height = .fixed(h) };
@@ -201,6 +201,7 @@ pub const App = struct {
         const pair = try cl.node(controls, .{ .width = .grow, .gap = gap });
         const press = try cl.node(pair, control);
         const clear = try cl.node(pair, control);
+        const help = try cl.node(pair, control);
         const wrap_box = try cl.node(controls, control);
         const light_switch = try cl.node(controls, control);
         var radios: [3]L.Node = undefined;
@@ -238,14 +239,17 @@ pub const App = struct {
         };
         if (try w.button(f, @src(), cl.rect(press), "Press me", .{})) app.clicks += 1;
         try w.tooltip(f, @src(), cl.rect(press), "Counts the presses", .{});
-        // A destructive button: a primary one in red (a style), disabled
-        // while there's nothing to clear.
+        // A destructive button: a primary one in red (a style), drawn as
+        // an outline, disabled while there's nothing to clear.
         const red: zui.Color = if (dark) .hex(0xf38ba8) else .hex(0xa00c2c);
         if (try w.button(f, @src(), cl.rect(clear), "Clear", .{
             .kind = .primary,
+            .variant = .outline,
             .disabled = app.clicks == 0,
             .style = .{ .colors = .{ .accent = red } },
         })) app.clicks = 0;
+        // A flat button: no fill until hovered.
+        if (try w.button(f, @src(), cl.rect(help), "Help", .{ .variant = .flat })) app.about_open = true;
         _ = try w.checkbox(f, @src(), cl.rect(wrap_box), "Wrap text", &app.wrap, .{});
         _ = try w.toggle(f, @src(), cl.rect(light_switch), "Light theme", &app.light, .{});
         // One Tab stop; the arrows choose.
@@ -1531,7 +1535,7 @@ test "widgets: groups hold their widgets; the tab shown controls its panel" {
     try testing.expectEqual(@as(?u32, @intCast(panel)), text.parent);
 }
 
-test "widgets: Clear, a destructive button, is red and disabled until there are presses, then zeroes them; the sidebar has a tone of its own" {
+test "widgets: Clear, a destructive outline button, is red and disabled until there are presses, then zeroes them; the sidebar has a tone of its own" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
@@ -1544,9 +1548,9 @@ test "widgets: Clear, a destructive button, is red and disabled until there are 
     try ui.run(testing.io, &w, &app, App.build);
     const clear = find(&ui, .button, "Clear") orelse return error.NoClear;
     try testing.expect(!clear.state.disabled);
-    // Its middle is red (more red than green or blue, as no other
-    // control is).
-    const px = w.bitmap().pixels[@as(usize, @intFromFloat(clear.bounds.y + 3)) * 720 + @as(usize, @intFromFloat(clear.bounds.x + 6))];
+    // Its edge is red (more red than green or blue, as no other
+    // control is): an outline.
+    const px = w.bitmap().pixels[@as(usize, @intFromFloat(clear.bounds.y)) * 720 + @as(usize, @intFromFloat(clear.bounds.x + clear.bounds.w / 2))];
     const r: u8 = @truncate(px >> 16);
     const g: u8 = @truncate(px >> 8);
     try testing.expect(r > g + 60);
