@@ -8,8 +8,10 @@
 //!
 //! `Ui.run` draws zui's title bar and borders itself when the window is
 //! the app's to decorate; an app with its own title bar (`Ui.title_bar
-//! = .app`) builds one from `dragArea` and `windowControls`, or calls
-//! `titleBar` where it wants it.
+//! = .app`) builds one from `dragArea`, `windowControlsStart` at its
+//! start and `windowControls` at its end (the desktop's layout puts each
+//! control on one side or the other), or calls `titleBar` where it
+//! wants it.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -443,6 +445,24 @@ test "the title stays centered and clear of controls on one side only" {
     try notes(&f);
     const g = t_ui.first(&f, .glyph).?;
     try testing.expect(g.x > 150 and g.x < 200);
+}
+
+test "golden: controls on the left (GNOME's close,minimize,maximize:), the title centered; dark and light" {
+    const golden = @import("../render/golden.zig");
+    const Theme = @import("../core/theme.zig").Theme;
+    const names = .{ "title_bar_start_dark", "title_bar_start_light" };
+    inline for (names, 0..) |name, k| {
+        var t: t_ui.TestUi = undefined;
+        try t.init();
+        defer t.deinit();
+        t.ui.theme = if (k == 0) Theme.dark else Theme.light;
+        t.ui.system.button_layout = .{ .start = .{ .close, .minimize, .maximize } };
+        var f = try clientFrame(&t, 400, 60);
+        try notes(&f);
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
 }
 
 test "the title is drawn in the bar, centered" {
