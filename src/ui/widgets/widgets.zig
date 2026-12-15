@@ -54,6 +54,7 @@ const navigation_mod = @import("navigation.zig");
 const menu_button_mod = @import("menu_button.zig");
 const search_field_mod = @import("search_field.zig");
 const shortcut_label_mod = @import("shortcut_label.zig");
+const shortcuts_dialog_mod = @import("shortcuts_dialog.zig");
 const field_mod = @import("field.zig");
 const form_mod = @import("form.zig");
 const step_indicator_mod = @import("step_indicator.zig");
@@ -287,6 +288,10 @@ pub const SearchFieldResult = search_field_mod.Result;
 pub const shortcutLabel = shortcut_label_mod.shortcutLabel;
 pub const shortcutLabelContent = shortcut_label_mod.content;
 pub const ShortcutLabelOptions = shortcut_label_mod.Options;
+/// The app's keys in a dialog, from its actions (`shortcuts_dialog.zig`, #682).
+pub const shortcutsDialog = shortcuts_dialog_mod.shortcutsDialog;
+pub const ShortcutsSection = shortcuts_dialog_mod.Section;
+pub const ShortcutsDialogOptions = shortcuts_dialog_mod.Options;
 
 /// A settings page's group of rows (switch, combo, entry, spin,
 /// expander, action and button rows), as libadwaita's.
