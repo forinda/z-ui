@@ -335,6 +335,9 @@ test "form: labels fit their column, fields take the rest, the buttons span both
         var w: zui.headless.Window = try .open(gpa, width, 360, 1);
         defer w.close();
         try ui.run(testing.io, &w, &app, App.build);
+        var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
+        defer audit.deinit();
+        try audit.expectAccessible(.{});
         const name_label = try find(&ui, .label, "Name");
         const email_label = try find(&ui, .label, "Email");
         const name = try find(&ui, .text_input, "Name");

@@ -116,6 +116,9 @@ pub const Options = struct {
     /// its edits and the field's go in the order the keys came. The
     /// caret and anchor are kept within what it leaves.
     on_key: ?KeyHook = null,
+    /// A search box (`search_input`, WAI-ARIA's searchbox) rather than a
+    /// text field: `search_field.zig`'s.
+    search: bool = false,
 };
 
 /// A caller's key handler, run by the field in event order (`Options.on_key`).
@@ -381,7 +384,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const shown = try shownText(f.arena, text.items, opts.password);
     try f.describe(.{
         .id = if (opts.disabled) .none else id,
-        .role = if (opts.password) .password_input else .text_input,
+        .role = if (opts.password) .password_input else if (opts.search) .search_input else .text_input,
         .label = if (opts.label.len > 0) opts.label else opts.placeholder,
         .value = shown,
         .bounds = rect,

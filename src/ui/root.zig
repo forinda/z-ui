@@ -115,6 +115,25 @@ pub const png = @import("render/png.zig");
 pub const testing = struct {
     /// Golden-image checks (render/golden.zig).
     pub const golden = @import("render/golden.zig");
+    const finder = @import("core/finder.zig");
+    /// Nodes found in the semantic tree by role, label, state (`core/finder.zig`, #683).
+    pub const Finder = finder.Finder;
+    pub const Query = finder.Query;
+    pub const click = finder.click;
+    pub const rightClick = finder.rightClick;
+    pub const doubleClick = finder.doubleClick;
+    pub const hover = finder.hover;
+    pub const press = finder.press;
+    pub const typeText = finder.typeText;
+    pub const focus = finder.focus;
+    const auditor = @import("core/audit.zig");
+    /// A frame's accessibility audit: names, target sizes, contrast as
+    /// drawn, focus order (`core/audit.zig`, #684).
+    pub const audit = auditor.audit;
+    pub const AuditInput = auditor.Input;
+    pub const AuditFindings = auditor.Findings;
+    pub const AuditFinding = auditor.Finding;
+    pub const AuditRule = auditor.Rule;
 };
 /// Contrast and gamma for glyph coverage (`Ui.glyphs.contrast`): text as heavy dark on light as light on dark.
 pub const TextContrast = @import("render/TextContrast.zig");
@@ -426,6 +445,14 @@ test {
     _ = @import("widgets/time_label.zig");
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
+    _ = @import("widgets/view_stack.zig");
+    _ = @import("widgets/navigation.zig");
+    _ = @import("widgets/menu_button.zig");
+    _ = @import("widgets/search_field.zig");
+    _ = @import("widgets/shortcut_label.zig");
+    _ = @import("widgets/shortcuts_dialog.zig");
+    _ = @import("core/finder.zig");
+    _ = @import("core/audit.zig");
     _ = @import("widgets/preferences.zig");
     _ = @import("widgets/about.zig");
     _ = @import("widgets/field.zig");

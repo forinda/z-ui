@@ -143,6 +143,9 @@ test "todo: type, add with Enter and the button, check one off" {
     var w: zui.headless.Window = try .open(gpa, 480, 320, 1);
     defer w.close();
     try ui.run(testing.io, &w, &app, App.build);
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
     const field = (find(&ui, .text_input, "") orelse return error.NoField).bounds;
 
     // Click the field, type, press Enter.
