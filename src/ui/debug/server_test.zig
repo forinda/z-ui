@@ -380,6 +380,94 @@ test "input past what the app's queue holds waits on a hidden window too" {
     try testing.expectEqual(0, s.ui.pending.dropped);
 }
 
+/// An app of two windows, each with a button counting its clicks.
+const TwoApp = struct {
+    clicks: [2]u32 = .{ 0, 0 },
+
+    fn build(app: *TwoApp, f: *Ui.Frame) !void {
+        const k: usize = if (f.window_id == .main) 0 else 1;
+        f.title = if (k == 0) "Main" else "Second";
+        const id = f.id(@src(), 0);
+        try f.describe(.{ .id = id, .role = .button, .label = if (k == 0) "One" else "Two", .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 4 } });
+        if ((try f.interact(id, .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .click = true })).clicked) app.clicks[k] += 1;
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0x112233) } });
+    }
+};
+
+test "#562: windows lists the open windows; each method takes a window, the main one by default" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: TwoApp = .{};
+    const other = try s.ui.openWindow(.{ .width = 6, .height = 5 });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"windows\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1,\"window\":" ++ "1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tree\",\"params\":{\"window\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tree\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"screenshot\",\"params\":{\"window\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1,\"window\":9}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"key\",\"params\":{\"key\":\"a\",\"window\":\"one\"}}");
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    try testing.expectEqual(@as(u32, @backingInt(other)), 1);
+
+    const list = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqual(0, list[0].object.get("id").?.integer);
+    try testing.expectEqualStrings("Main", list[0].object.get("title").?.string);
+    try testing.expectEqual(4, list[0].object.get("width").?.integer);
+    try testing.expectEqual(1, list[1].object.get("id").?.integer);
+    try testing.expectEqualStrings("Second", list[1].object.get("title").?.string);
+    try testing.expectEqual(6, list[1].object.get("width").?.integer);
+    try testing.expectEqual(5, list[1].object.get("height").?.integer);
+    try testing.expect(list[0].object.get("focused").? == .bool);
+
+    try testing.expect((try s.reply(arena)).object.get("result") != null);
+    const tree1 = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqualStrings("Two", tree1[0].object.get("label").?.string);
+    const tree0 = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqualStrings("One", tree0[0].object.get("label").?.string);
+    const shot = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expectEqual(6, shot.get("width").?.integer);
+    try testing.expectEqual(5, shot.get("height").?.integer);
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer); // no window 9
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer); // not an id
+    try testing.expectEqual([2]u32{ 0, 1 }, app.clicks);
+}
+
+test "review of #719: a screenshot or audit waiting on a window that closes is answered with an error; later requests go on" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: TwoApp = .{};
+    const other = try s.ui.openWindow(.{ .width = 6, .height = 5 });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+
+    // Taken while it is open; it closes before its next frame.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\",\"params\":{\"window\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"audit\",\"params\":{\"window\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"windows\"}");
+    s.ui.platformWindow(Headless, other).?.inject(.close);
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(1, (try s.reply(arena)).object.get("result").?.array.items.len);
+}
+
 fn msNow() i64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);

@@ -26,6 +26,12 @@
 //! - `stats` → performance numbers (`Ui.Stats`): frames shown and the
 //!   percentiles of the last ones' times (µs), the caches' sizes and
 //!   hits, and what the app adds under `app`.
+//! - `windows` → the app's open windows (#562): `[{id, title, width,
+//!   height, focused}]`, the main one's id 0.
+//!
+//! `screenshot`, `tree`, `click`, `type`, `key`, `scroll` and `audit`
+//! take `window`, an id `windows` gives: the main one, 0, when left out.
+//! One that isn't open is `invalid params`.
 //!
 //! Input goes into the window's event queue, as real input does: the app
 //! can't tell them apart (the Design page, "Input as data"). A request
@@ -108,10 +114,31 @@ const Client = struct {
 
 const Waiting = struct {
     client: usize,
+    /// The window it waits on (`Target.id`).
+    window: u32 = 0,
     /// The request's id, as JSON text.
     id: []u8,
     what: enum { screenshot, idle, audit },
 };
+
+/// One of the app's windows as the server sees it (#562): requests that
+/// name its `id` go to it.
+pub fn Target(comptime W: type) type {
+    return struct {
+        /// `Ui.WindowId`'s number: the main window is 0.
+        id: u32 = 0,
+        window: *W,
+        /// Its last frame's semantic tree.
+        nodes: []const semantics.Node,
+        /// Events the app holds for it, not yet in a frame.
+        queued: usize = 0,
+        title: []const u8 = "",
+        /// Its size in pixels.
+        width: i32 = 0,
+        height: i32 = 0,
+        focused: bool = false,
+    };
+}
 
 /// Why `listen` failed.
 pub const ListenError = error{ NameTooLong, SystemResources, AddressInUse, AccessDenied, OutOfMemory, Unexpected };
@@ -177,7 +204,30 @@ pub fn deinit(s: *Server) void {
 /// (input injected, a screenshot wanted). `stats` answers `stats`:
 /// anything `std.json` writes (`Ui.Stats`).
 pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: anytype, queued: usize) error{OutOfMemory}!bool {
+    const one = [_]Target(@TypeOf(window.*)){.{ .window = window, .nodes = nodes, .queued = queued }};
+    return s.pollWindows(&one, stats);
+}
+
+/// `poll` for an app of several windows (#562): `targets` (`[]const
+/// Target(W)`) are those open; a request goes to the one it names.
+/// Input waits while any of them lacks room for it.
+pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemory}!bool {
     s.accept();
+    // A screenshot or audit waiting on a window closed since: answered
+    // with an error, so the client's later requests go on.
+    var k: usize = 0;
+    while (k < s.waiting.items.len) {
+        const w = s.waiting.items[k];
+        var open = w.what == .idle;
+        for (targets) |t| open = open or t.id == w.window;
+        if (open) {
+            k += 1;
+            continue;
+        }
+        _ = s.waiting.orderedRemove(k);
+        defer s.gpa.free(w.id);
+        if (s.clients[w.client] != null) try s.replyError(w.client, w.id, -32602, "window closed");
+    }
     var redraw = false;
     clients: for (&s.clients, 0..) |*slot, i| {
         if (slot.* == null) continue;
@@ -192,13 +242,13 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
         // Every complete line is a request; one waiting holds the rest
         // back, as does a queue without room for another's input.
         var done: usize = 0;
-        while (!s.isWaiting(i) and roomFor(window, queued)) {
+        while (!s.isWaiting(i) and roomForAll(targets)) {
             const c = &slot.*.?;
             const end = std.mem.indexOfScalarPos(u8, c.buf.items, done, '\n') orelse break;
             const line = std.mem.trim(u8, c.buf.items[done..end], " \t\r");
             done = end + 1;
             if (line.len == 0) continue;
-            if (try s.handle(i, window, nodes, stats, line)) redraw = true;
+            if (try s.handle(i, targets, stats, line)) redraw = true;
             if (slot.* == null) continue :clients; // dropped while replying
         }
         const c = &slot.*.?;
@@ -221,12 +271,18 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
 /// lines held back while the queues were full or a request waited, or a
 /// closed client to let go. `poll` again before blocking.
 pub fn pending(s: *const Server, window: anytype, queued: usize) bool {
+    const one = [_]Target(@TypeOf(window.*)){.{ .window = window, .nodes = &.{}, .queued = queued }};
+    return s.pendingWindows(&one);
+}
+
+/// `pending` for several windows (`pollWindows`).
+pub fn pendingWindows(s: *const Server, targets: anytype) bool {
     for (s.clients, 0..) |slot, i| if (slot) |c| {
         if (s.isWaiting(i)) continue;
         // Closed and all answered: to let go of. Replies still waiting
         // for room wait for epoll (EPOLLOUT), not a busy loop.
         if (c.eof and c.unsent() == 0) return true;
-        if (std.mem.indexOfScalar(u8, c.buf.items, '\n') != null and roomFor(window, queued)) return true;
+        if (std.mem.indexOfScalar(u8, c.buf.items, '\n') != null and roomForAll(targets)) return true;
     };
     return false;
 }
@@ -247,6 +303,13 @@ pub fn wantsFrame(s: *const Server) bool {
     return s.waiting.items.len > 0;
 }
 
+/// Whether a `screenshot` or `audit` waits on window `id`, or a
+/// `wait_idle` on the app.
+pub fn wantsFrameOf(s: *const Server, id: u32) bool {
+    for (s.waiting.items) |w| if (w.what == .idle or w.window == id) return true;
+    return false;
+}
+
 fn isWaiting(s: *const Server, client: usize) bool {
     for (s.waiting.items) |w| if (w.client == client) return true;
     return false;
@@ -259,6 +322,12 @@ fn roomFor(window: anytype, queued: usize) bool {
     return Queue.capacity -| (window.events.len + queued) >= max_events;
 }
 
+/// `roomFor` in every window: a request's isn't known before it is read.
+fn roomForAll(targets: anytype) bool {
+    for (targets) |t| if (!roomFor(t.window, t.queued)) return false;
+    return true;
+}
+
 /// Whether the other end closed the connection altogether.
 fn hungUp(fd: linux.fd_t) bool {
     var pfd = [_]linux.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
@@ -269,12 +338,17 @@ fn hungUp(fd: linux.fd_t) bool {
 /// Answers the `screenshot`s waiting: `draw` renders the frame just built
 /// into the bitmap it is given.
 pub fn frame(s: *Server, width: i32, height: i32, ctx: anytype, comptime draw: fn (@TypeOf(ctx), *Bitmap) anyerror!void, in: audit.Input) error{OutOfMemory}!void {
+    return s.frameOf(0, width, height, ctx, draw, in);
+}
+
+/// `frame` for window `id`: answers the requests waiting on it.
+pub fn frameOf(s: *Server, id: u32, width: i32, height: i32, ctx: anytype, comptime draw: fn (@TypeOf(ctx), *Bitmap) anyerror!void, in: audit.Input) error{OutOfMemory}!void {
     var shot = false;
     var audits_wanted = false;
-    for (s.waiting.items) |w| {
+    for (s.waiting.items) |w| if (w.window == id) {
         shot = shot or w.what == .screenshot;
         audits_wanted = audits_wanted or w.what == .audit;
-    }
+    };
     if (!shot and !audits_wanted) return;
     const pixels = try s.gpa.alloc(u32, @intCast(@as(i64, width) * height));
     defer s.gpa.free(pixels);
@@ -289,7 +363,7 @@ pub fn frame(s: *Server, width: i32, height: i32, ctx: anytype, comptime draw: f
         with.bitmap = if (drawn) b else null;
         var found = try audit.audit(s.gpa, with);
         defer found.deinit();
-        var audits = try s.take(.audit);
+        var audits = try s.take(.audit, id);
         defer audits.deinit(s.gpa);
         for (audits.items) |w| {
             defer s.gpa.free(w.id);
@@ -299,7 +373,7 @@ pub fn frame(s: *Server, width: i32, height: i32, ctx: anytype, comptime draw: f
     if (!shot) return;
     const result: ?[]u8 = if (drawn) png.encode(s.gpa, b) catch null else null;
     defer if (result) |p| s.gpa.free(p);
-    var shots = try s.take(.screenshot);
+    var shots = try s.take(.screenshot, id);
     defer shots.deinit(s.gpa);
     for (shots.items) |w| {
         defer s.gpa.free(w.id);
@@ -342,7 +416,7 @@ const Shot = struct { png: []const u8, width: i32, height: i32 };
 
 /// Answers the `wait_idle`s waiting: the app has nothing left to do.
 pub fn idle(s: *Server) error{OutOfMemory}!void {
-    var idles = try s.take(.idle);
+    var idles = try s.take(.idle, null);
     defer idles.deinit(s.gpa);
     for (idles.items) |w| {
         defer s.gpa.free(w.id);
@@ -352,12 +426,13 @@ pub fn idle(s: *Server) error{OutOfMemory}!void {
 
 /// Takes the waiting requests of one kind out of `waiting` (replying may
 /// drop a client, which changes `waiting`).
-fn take(s: *Server, what: @FieldType(Waiting, "what")) error{OutOfMemory}!std.ArrayList(Waiting) {
+fn take(s: *Server, what: @FieldType(Waiting, "what"), window: ?u32) error{OutOfMemory}!std.ArrayList(Waiting) {
     var out: std.ArrayList(Waiting) = .empty;
     errdefer out.deinit(s.gpa);
     var i: usize = 0;
     while (i < s.waiting.items.len) {
-        if (s.waiting.items[i].what == what) {
+        const w = s.waiting.items[i];
+        if (w.what == what and (window == null or w.window == window.?)) {
             try out.append(s.gpa, s.waiting.items[i]);
             _ = s.waiting.orderedRemove(i);
         } else i += 1;
@@ -456,7 +531,7 @@ fn drop(s: *Server, slot: *?Client) void {
 }
 
 /// Handles one request line; true when it injected input.
-fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.Node, stats: anytype, line: []const u8) error{OutOfMemory}!bool {
+fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []const u8) error{OutOfMemory}!bool {
     var arena_state = std.heap.ArenaAllocator.init(s.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -485,25 +560,42 @@ fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.N
     const params: ?std.json.ObjectMap = if (req.object.get("params")) |p| (if (p == .object) p.object else null) else null;
     const m = method.string;
 
-    if (std.mem.eql(u8, m, "tree")) {
-        try s.replyResult(client, id, Tree{ .nodes = nodes });
-        return false;
-    }
     if (std.mem.eql(u8, m, "stats")) {
         try s.replyResult(client, id, stats);
         return false;
     }
-    if (std.mem.eql(u8, m, "screenshot") or std.mem.eql(u8, m, "wait_idle") or std.mem.eql(u8, m, "audit")) {
+    if (std.mem.eql(u8, m, "windows")) {
+        try s.replyResult(client, id, Windows(@TypeOf(targets)){ .targets = targets });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "wait_idle")) {
         const notified = id orelse return false; // nobody to answer
         const owned = try s.gpa.dupe(u8, notified);
         errdefer s.gpa.free(owned);
-        const what: @FieldType(Waiting, "what") = switch (m[0]) {
-            's' => .screenshot,
-            'a' => .audit,
-            else => .idle,
-        };
-        try s.waiting.append(s.gpa, .{ .client = client, .id = owned, .what = what });
-        return what != .idle;
+        try s.waiting.append(s.gpa, .{ .client = client, .id = owned, .what = .idle });
+        return false;
+    }
+    // The rest act on one window: the one named, else the main one.
+    const want: i64 = if (params) |p| if (p.get("window")) |v| switch (v) {
+        .integer => |n| n,
+        else => return s.invalid(client, id),
+    } else 0 else 0;
+    const target = for (targets) |*t| {
+        if (t.id == want) break t;
+    } else return s.invalid(client, id);
+    const window = target.window;
+
+    if (std.mem.eql(u8, m, "tree")) {
+        try s.replyResult(client, id, Tree{ .nodes = target.nodes });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "screenshot") or std.mem.eql(u8, m, "audit")) {
+        const notified = id orelse return false; // nobody to answer
+        const owned = try s.gpa.dupe(u8, notified);
+        errdefer s.gpa.free(owned);
+        const what: @FieldType(Waiting, "what") = if (m[0] == 's') .screenshot else .audit;
+        try s.waiting.append(s.gpa, .{ .client = client, .id = owned, .what = what, .window = target.id });
+        return true;
     }
     if (std.mem.eql(u8, m, "click")) {
         const x = number(params, "x") orelse return s.invalid(client, id);
@@ -573,6 +665,32 @@ fn has(params: ?std.json.ObjectMap, name: []const u8) bool {
 fn string(params: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
     const v = (params orelse return null).get(name) orelse return null;
     return if (v == .string) v.string else null;
+}
+
+/// The open windows as JSON.
+fn Windows(comptime Targets: type) type {
+    return struct {
+        targets: Targets,
+
+        pub fn jsonStringify(x: @This(), w: *std.json.Stringify) std.json.Stringify.Error!void {
+            try w.beginArray();
+            for (x.targets) |t| {
+                try w.beginObject();
+                try w.objectField("id");
+                try w.write(t.id);
+                try w.objectField("title");
+                try w.write(t.title);
+                try w.objectField("width");
+                try w.write(t.width);
+                try w.objectField("height");
+                try w.write(t.height);
+                try w.objectField("focused");
+                try w.write(t.focused);
+                try w.endObject();
+            }
+            try w.endArray();
+        }
+    };
 }
 
 /// The semantic tree as JSON.

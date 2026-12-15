@@ -42,6 +42,8 @@ pub const Theme = @import("core/theme.zig").Theme;
 /// (`Options.style`) or a region (`Frame.pushStyle`): colors, radius,
 /// padding, text size.
 pub const Style = @import("core/theme.zig").Style;
+/// The contrast audit's pairs as JSON, for tools outside Zig.
+pub const theme_pairs = @import("core/theme_pairs.zig");
 /// A widget ID (`Ui.Frame.id`).
 pub const Id = @import("core/id.zig").Id;
 /// What an interactive region responds to (`Ui.Frame.interact`).
@@ -403,6 +405,7 @@ test {
     _ = @import("core/drag.zig");
     _ = @import("core/action.zig");
     _ = @import("core/theme.zig");
+    _ = @import("core/theme_pairs.zig");
     _ = @import("core/scroll.zig");
     _ = @import("core/id.zig");
     _ = @import("core/store.zig");

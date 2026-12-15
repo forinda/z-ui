@@ -14,12 +14,21 @@
 //! ready but not yet heard isn't polled again, so a window waiting for
 //! its frame callback doesn't spin on it.
 //!
+//! Child processes (`spawn`): pipes to their stdin, stdout and stderr,
+//! nonblocking, stdout and stderr watched like the app's fds; the end
+//! of each found through a pidfd that wakes the loop and reaped with
+//! wait4(2) and WNOHANG, so the frame thread never waits; heard once in
+//! `Frame.exits`. `write` to a child never raises SIGPIPE; `kill` (and
+//! `deinit`) kill and reap what still runs and close its pipes.
+//!
 //! Posts are fixed-size (`Post`: a kind and a 64-bit value: a count,
 //! an index, a pointer to the worker's own result) in a fixed queue, so
 //! a worker thread never allocates; `Ui.post` adds one and wakes the
 //! loop (core/wake.zig).
 //!
-//! Spec: https://man7.org/linux/man-pages/man2/poll.2.html
+//! Spec: https://man7.org/linux/man-pages/man2/poll.2.html,
+//! https://man7.org/linux/man-pages/man2/pidfd_open.2.html,
+//! https://man7.org/linux/man-pages/man2/wait4.2.html
 // ponytail: fds are Linux only (poll(2) as a syscall); `watchFd` is
 // `Unsupported` elsewhere until the Win32 and Cocoa backends wait on
 // their own handles (M6).
@@ -35,6 +44,10 @@ timers: std.ArrayList(Entry) = .empty,
 /// The id the next timer gets.
 next_id: u32 = 1,
 watches: std.ArrayList(Watch) = .empty,
+/// Child processes (`spawn`), until `kill`ed.
+procs: std.ArrayList(Proc) = .empty,
+/// The id the next process gets.
+next_process: u32 = 1,
 /// The frame clock as of the last `tick` (`Ui.clock_ms`): timers are
 /// due from here.
 now_ms: i64 = 0,
@@ -52,6 +65,64 @@ pub const max_timers = 64;
 pub const max_fds = 16;
 /// At most this many posts waiting for a frame (`QueueFull`).
 pub const max_posts = 64;
+/// At most this many child processes at once (`TooManyProcesses`).
+pub const max_processes = 16;
+/// The most fds `armed` gives: the app's watches, and each process's
+/// exit (a pidfd) and its three pipes.
+pub const max_polled = max_fds + 4 * max_processes;
+
+/// A child process (`spawn`), as `Frame.exits` names it.
+pub const Process = enum(u32) { _ };
+
+/// What a child's standard stream is: a pipe to the app, the app's own
+/// (inherited), or nothing (/dev/null).
+pub const Stdio = enum { pipe, inherit, ignore };
+
+/// How `spawn` starts a child.
+pub const SpawnOptions = struct {
+    stdin: Stdio = .pipe,
+    stdout: Stdio = .pipe,
+    stderr: Stdio = .inherit,
+};
+
+/// A child's pipes, the app's ends (nonblocking; -1 where not a pipe).
+/// stdout and stderr are watched readable, heard in `Frame.fds` without
+/// counting against `max_fds`; they're closed by `kill`.
+pub const Pipes = struct { stdin: i32 = -1, stdout: i32 = -1, stderr: i32 = -1 };
+
+/// How a child ended.
+pub const Status = union(enum) {
+    /// It exited with this code.
+    exited: u8,
+    /// A signal ended it (its number).
+    signal: u32,
+};
+
+/// A child that ended, as a frame hears it (`Frame.exits`), once.
+pub const Exit = struct { process: Process, status: Status };
+
+/// Why `spawn` failed.
+pub const SpawnError = error{
+    OutOfMemory,
+    /// `max_processes` are running or not yet `kill`ed.
+    TooManyProcesses,
+    /// The program couldn't be started (not found, not executable...).
+    SpawnFailed,
+    /// No child processes on this platform yet (Linux only).
+    Unsupported,
+};
+
+/// Why `write` failed.
+pub const WriteError = error{
+    /// The child closed its stdin or ended.
+    BrokenPipe,
+    /// The pipe is full: watch its fd writable, write again then.
+    WouldBlock,
+    /// Not a running process with a stdin pipe.
+    NoPipe,
+    /// Another failure of write(2).
+    WriteFailed,
+};
 
 /// A timer (`addTimer`), as `Frame.timers` names it when it fires.
 pub const Timer = enum(u32) { _ };
@@ -105,6 +176,7 @@ pub const Error = error{
 
 /// What a frame hears (`take`), in the frame's arena.
 pub const Heard = struct {
+    exits: []const Exit = &.{},
     timers: []const Timer = &.{},
     fds: []const Fd = &.{},
     posts: []const Post = &.{},
@@ -121,7 +193,24 @@ const Entry = struct {
     fired: bool = false,
 };
 
+/// A child process.
+const Proc = struct {
+    id: Process,
+    pid: i32,
+    /// Readable once it ends: wakes the loop (pidfd_open(2)).
+    pidfd: i32,
+    pipes: Pipes,
+    /// Set once reaped.
+    status: ?Status = null,
+    /// Its exit handed to a frame.
+    heard: bool = false,
+    /// `kill`ed: gone for the app, kept only until reaped.
+    killed: bool = false,
+};
+
 const Watch = struct {
+    /// A process's pipe: not counted against `max_fds`.
+    owned: bool = false,
     fd: i32,
     want: Ready,
     /// Ready and not yet heard: not polled until it is.
@@ -135,6 +224,15 @@ pub fn init(gpa: std.mem.Allocator) Sources {
 
 /// Frees the lists; leaves the fds open (they're the app's).
 pub fn deinit(s: *Sources) void {
+    if (builtin.os.tag == .linux) {
+        // Killed, then waited for: the app is ending.
+        for (s.procs.items) |x| if (!x.killed) s.kill(x.id);
+        _ = s.reap(true);
+        for (s.procs.items) |x| if (x.pidfd >= 0) {
+            _ = linux.close(x.pidfd);
+        };
+    }
+    s.procs.deinit(s.gpa);
     s.timers.deinit(s.gpa);
     s.watches.deinit(s.gpa);
 }
@@ -175,12 +273,16 @@ pub fn removeTimer(s: *Sources, timer: Timer) void {
 pub fn watchFd(s: *Sources, fd: i32, want: Ready) Error!void {
     if (builtin.os.tag != .linux) return error.Unsupported;
     if (fd < 0) return error.InvalidFd;
+    // A child's pipe (`pipes`) is the process's, outside `max_fds`.
+    const owned = s.isPipe(fd);
     for (s.watches.items) |*w| if (w.fd == fd) {
-        w.* = .{ .fd = fd, .want = want };
+        w.* = .{ .fd = fd, .want = want, .owned = owned };
         return;
     };
-    if (s.watches.items.len >= max_fds) return error.TooManyFds;
-    try s.watches.append(s.gpa, .{ .fd = fd, .want = want });
+    var own: usize = 0;
+    for (s.watches.items) |w| own += @intFromBool(!w.owned);
+    if (!owned and own >= max_fds) return error.TooManyFds;
+    try s.watches.append(s.gpa, .{ .fd = fd, .want = want, .owned = owned });
 }
 
 /// Stops watching `fd`; a readiness not yet heard is dropped.
@@ -189,6 +291,174 @@ pub fn unwatchFd(s: *Sources, fd: i32) void {
         _ = s.watches.orderedRemove(i);
         return;
     };
+}
+
+/// Starts `argv` (its first item the program, found on `PATH`) as a
+/// child process, its streams as `opts` says: pipes are the app's
+/// (`pipes`), nonblocking; stdout and stderr watched readable and heard
+/// in `Frame.fds`. Its end is heard once in `Frame.exits`, the child
+/// reaped by then; nothing waits on the frame thread. `kill` it once
+/// done with it (after its exit too), which closes its pipes. Linux only.
+pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptions) SpawnError!Process {
+    if (builtin.os.tag != .linux) return error.Unsupported;
+    if (s.procs.items.len >= max_processes) return error.TooManyProcesses;
+    if (argv.len == 0) return error.SpawnFailed;
+    // ponytail: std's spawn leaves the forked child unreaped when its
+    // exec fails (it returns the error, not the pid): a zombie until
+    // the app exits. A path is checked here first, so only a bare name
+    // not on PATH (or a file that won't run) leaves one; our own
+    // fork/exec would reap it.
+    if (std.mem.indexOfScalar(u8, argv[0], '/') != null) {
+        var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+        if (argv[0].len >= buf.len) return error.SpawnFailed;
+        @memcpy(buf[0..argv[0].len], argv[0]);
+        buf[argv[0].len] = 0;
+        if (linux.errno(linux.access(&buf, linux.X_OK)) != .SUCCESS) return error.SpawnFailed;
+    }
+    try s.procs.ensureUnusedCapacity(s.gpa, 1);
+    try s.watches.ensureUnusedCapacity(s.gpa, 2);
+    const child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = stdio(opts.stdin),
+        .stdout = stdio(opts.stdout),
+        .stderr = stdio(opts.stderr),
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.SpawnFailed;
+    const pid: i32 = child.id.?;
+    var ps: Pipes = .{};
+    if (child.stdin) |f| ps.stdin = f.handle;
+    if (child.stdout) |f| ps.stdout = f.handle;
+    if (child.stderr) |f| ps.stderr = f.handle;
+    for ([_]i32{ ps.stdin, ps.stdout, ps.stderr }) |fd| if (fd >= 0) {
+        const fl = linux.fcntl(fd, linux.F.GETFL, 0);
+        _ = linux.fcntl(fd, linux.F.SETFL, fl | @as(usize, @as(u32, @bitCast(linux.O{ .NONBLOCK = true }))));
+    };
+    const rc = linux.pidfd_open(pid, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        // No way to hear it end without waiting: not started after all.
+        // ponytail: pidfd_open needs Linux 5.3; older kernels could poll
+        // wait4 on a timer instead.
+        _ = linux.kill(pid, .KILL);
+        var st: i32 = 0;
+        while (linux.errno(linux.wait4(pid, &st, 0, null)) == .INTR) {}
+        for ([_]i32{ ps.stdin, ps.stdout, ps.stderr }) |fd| if (fd >= 0) {
+            _ = linux.close(fd);
+        };
+        return error.SpawnFailed;
+    }
+    const pidfd: i32 = @intCast(rc);
+    const id: Process = @fromBackingInt(@intCast(s.next_process));
+    s.next_process +%= 1;
+    s.procs.appendAssumeCapacity(.{ .id = id, .pid = pid, .pidfd = pidfd, .pipes = ps });
+    if (ps.stdout >= 0) s.watches.appendAssumeCapacity(.{ .owned = true, .fd = ps.stdout, .want = .{ .readable = true } });
+    if (ps.stderr >= 0) s.watches.appendAssumeCapacity(.{ .owned = true, .fd = ps.stderr, .want = .{ .readable = true } });
+    return id;
+}
+
+fn stdio(x: Stdio) std.process.SpawnOptions.StdIo {
+    return switch (x) {
+        .pipe => .pipe,
+        .inherit => .inherit,
+        .ignore => .ignore,
+    };
+}
+
+fn procOf(s: *const Sources, p: Process) ?usize {
+    for (s.procs.items, 0..) |x, i| if (x.id == p and !x.killed) return i;
+    return null;
+}
+
+fn isPipe(s: *const Sources, fd: i32) bool {
+    for (s.procs.items) |x| if (!x.killed and (x.pipes.stdin == fd or x.pipes.stdout == fd or x.pipes.stderr == fd)) return true;
+    return false;
+}
+
+/// The app's ends of `p`'s pipes (until `kill`); null for no such
+/// process.
+pub fn pipes(s: *const Sources, p: Process) ?Pipes {
+    return s.procs.items[s.procOf(p) orelse return null].pipes;
+}
+
+/// Writes to `p`'s stdin without blocking; returns how much went.
+/// SIGPIPE never comes: the child gone or its stdin closed is
+/// `BrokenPipe`, whatever the app does with the signal.
+pub fn write(s: *Sources, p: Process, bytes: []const u8) WriteError!usize {
+    if (builtin.os.tag != .linux) return error.NoPipe;
+    const fd = (s.pipes(p) orelse return error.NoPipe).stdin;
+    if (fd < 0) return error.NoPipe;
+    const n = @import("../platform/wayland/clipboard.zig").Clipboard.writeNoSignal(fd, bytes);
+    return switch (linux.errno(n)) {
+        .SUCCESS => n,
+        .PIPE => error.BrokenPipe,
+        .AGAIN => error.WouldBlock,
+        else => error.WriteFailed,
+    };
+}
+
+/// Closes `p`'s stdin: the child reads to its end.
+pub fn closeStdin(s: *Sources, p: Process) void {
+    if (builtin.os.tag != .linux) return;
+    const i = s.procOf(p) orelse return;
+    const fd = &s.procs.items[i].pipes.stdin;
+    if (fd.* >= 0) {
+        s.unwatchFd(fd.*);
+        _ = linux.close(fd.*);
+    }
+    fd.* = -1;
+}
+
+/// Kills `p` (SIGKILL) if it still runs, closes its pipes and forgets
+/// it, its exit unheard; it's reaped on a later turn without waiting.
+/// Call it once done with a process, after its exit too. A process
+/// that isn't is ignored.
+pub fn kill(s: *Sources, p: Process) void {
+    if (builtin.os.tag != .linux) return;
+    const i = s.procOf(p) orelse return;
+    const x = &s.procs.items[i];
+    for ([_]i32{ x.pipes.stdin, x.pipes.stdout, x.pipes.stderr }) |fd| if (fd >= 0) {
+        s.unwatchFd(fd);
+        _ = linux.close(fd);
+    };
+    x.pipes = .{};
+    if (x.status == null) {
+        _ = linux.kill(x.pid, .KILL);
+        x.killed = true; // its pidfd wakes the loop to reap it
+        return;
+    }
+    if (x.pidfd >= 0) _ = linux.close(x.pidfd);
+    _ = s.procs.orderedRemove(i);
+}
+
+/// Reaps the processes that ended, without waiting (`block`: waiting,
+/// for `deinit`); those killed are forgotten once reaped.
+fn reap(s: *Sources, block: bool) bool {
+    var any = false;
+    var i: usize = 0;
+    while (i < s.procs.items.len) {
+        const x = &s.procs.items[i];
+        if (x.status == null) {
+            var raw: i32 = 0;
+            const rc = while (true) {
+                const r = linux.wait4(x.pid, &raw, if (block) 0 else linux.W.NOHANG, null);
+                if (linux.errno(r) != .INTR) break r;
+            };
+            const st: u32 = @bitCast(raw);
+            if (linux.errno(rc) == .SUCCESS and rc == @as(usize, @intCast(x.pid))) {
+                x.status = if (st & 0x7f == 0) .{ .exited = @intCast((st >> 8) & 0xff) } else .{ .signal = st & 0x7f };
+                if (x.pidfd >= 0) _ = linux.close(x.pidfd);
+                x.pidfd = -1;
+            } else if (linux.errno(rc) == .CHILD) {
+                x.status = .{ .signal = 0 }; // reaped elsewhere: gone
+            }
+        }
+        if (x.killed and x.status != null) {
+            if (x.pidfd >= 0) _ = linux.close(x.pidfd);
+            _ = s.procs.orderedRemove(i);
+            continue;
+        }
+        any = any or (x.status != null and !x.heard);
+        i += 1;
+    }
+    return any;
 }
 
 /// Queues `p` for the next frame (`Frame.posts`). Safe from any
@@ -228,7 +498,11 @@ pub fn tick(s: *Sources, now_ms: i64) bool {
         }
         any = any or t.fired;
     }
-    if (builtin.os.tag == .linux) any = s.pollReady() or any;
+    if (builtin.os.tag == .linux) {
+        const ready = s.pollReady();
+        const ended = s.reap(false);
+        any = any or ready or ended;
+    }
     s.acquire();
     defer s.release();
     return any or s.posted_len > 0;
@@ -237,7 +511,7 @@ pub fn tick(s: *Sources, now_ms: i64) bool {
 /// Polls the armed fds without blocking; marks those ready. Returns
 /// whether any watch is ready and unheard.
 fn pollReady(s: *Sources) bool {
-    var buf: [max_fds]linux.pollfd = undefined;
+    var buf: [max_polled]linux.pollfd = undefined;
     const fds = s.armed(&buf);
     if (fds.len > 0) {
         const rc = linux.poll(fds.ptr, fds.len, 0);
@@ -269,13 +543,17 @@ pub fn nextDue(s: *const Sources) ?i64 {
 
 /// The fds to wait on (those not ready-and-unheard), as poll(2) takes
 /// them, in `buf`. Linux only.
-pub fn armed(s: *const Sources, buf: *[max_fds]linux.pollfd) []linux.pollfd {
+pub fn armed(s: *const Sources, buf: *[max_polled]linux.pollfd) []linux.pollfd {
     var n: usize = 0;
     for (s.watches.items) |w| if (w.ready.none()) {
         var events: i16 = 0;
         if (w.want.readable) events |= linux.POLL.IN;
         if (w.want.writable) events |= linux.POLL.OUT;
         buf[n] = .{ .fd = w.fd, .events = events, .revents = 0 };
+        n += 1;
+    };
+    for (s.procs.items) |x| if (x.status == null and x.pidfd >= 0) {
+        buf[n] = .{ .fd = x.pidfd, .events = linux.POLL.IN, .revents = 0 };
         n += 1;
     };
     return buf[0..n];
@@ -297,6 +575,10 @@ pub fn take(s: *Sources, arena: std.mem.Allocator) error{OutOfMemory}!Heard {
         defer s.release();
         break :blk s.posted_len;
     };
+    var ended: usize = 0;
+    for (s.procs.items) |x| ended += @intFromBool(x.status != null and !x.heard);
+    const exits = try arena.alloc(Exit, ended);
+    errdefer arena.free(exits);
     const timers = try arena.alloc(Timer, fired);
     errdefer arena.free(timers);
     const fds = try arena.alloc(Fd, ready);
@@ -304,6 +586,12 @@ pub fn take(s: *Sources, arena: std.mem.Allocator) error{OutOfMemory}!Heard {
     const posts = try arena.alloc(Post, posted);
 
     var n: usize = 0;
+    for (s.procs.items) |*x| if (x.status != null and !x.heard) {
+        exits[n] = .{ .process = x.id, .status = x.status.? };
+        x.heard = true;
+        n += 1;
+    };
+    n = 0;
     var i: usize = 0;
     while (i < s.timers.items.len) {
         const t = &s.timers.items[i];
@@ -339,7 +627,7 @@ pub fn take(s: *Sources, arena: std.mem.Allocator) error{OutOfMemory}!Heard {
     @memcpy(posts, s.posted[0..posted]);
     std.mem.copyForwards(Post, s.posted[0 .. s.posted_len - posted], s.posted[posted..s.posted_len]);
     s.posted_len -= posted;
-    return .{ .timers = timers, .fds = fds, .posts = posts };
+    return .{ .exits = exits, .timers = timers, .fds = fds, .posts = posts };
 }
 
 // ponytail: a spin lock around the post queue: held for a few stores,
@@ -485,7 +773,7 @@ test "a watched pipe is heard readable once, then again only after it was heard"
     defer closeFd(p[0]);
     defer closeFd(p[1]);
     try s.watchFd(p[0], .{ .readable = true });
-    var buf: [max_fds]linux.pollfd = undefined;
+    var buf: [max_polled]linux.pollfd = undefined;
     try testing.expectEqual(1, s.armed(&buf).len);
     try testing.expect(!s.tick(0));
     _ = linux.write(p[1], "x", 1);
@@ -602,4 +890,154 @@ fn everything(gpa: std.mem.Allocator) !void {
 
 test "out of memory anywhere leaks nothing and loses nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, everything, .{});
+}
+
+/// Turns until `done` or a second has passed, sleeping between ticks.
+fn turnUntil(s: *Sources, comptime done: fn (*Sources, Heard) bool) !void {
+    return s.turnUntilFor(done, 200);
+}
+
+fn turnUntilFor(s: *Sources, comptime done: fn (*Sources, Heard) bool, turns: usize) !void {
+    var k: usize = 0;
+    while (k < turns) : (k += 1) {
+        _ = s.tick(0);
+        const h = try s.take(testing.allocator);
+        defer {
+            testing.allocator.free(h.exits);
+            testing.allocator.free(h.timers);
+            testing.allocator.free(h.fds);
+            testing.allocator.free(h.posts);
+        }
+        if (done(s, h)) return;
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    return error.TimedOut;
+}
+
+var seen_exit: ?Exit = null;
+var exits_heard: usize = 0;
+
+fn heardExit(_: *Sources, h: Heard) bool {
+    exits_heard += h.exits.len;
+    if (h.exits.len > 0) seen_exit = h.exits[0];
+    return h.exits.len > 0;
+}
+
+var stdout_buf: [64]u8 = undefined;
+var stdout_len: usize = 0;
+
+fn heardOutput(s: *Sources, h: Heard) bool {
+    const fd = s.pipes(cat_process).?.stdout;
+    for (h.fds) |x| if (x.fd == fd and x.ready.readable) {
+        const n = linux.read(fd, stdout_buf[stdout_len..].ptr, stdout_buf.len - stdout_len);
+        if (linux.errno(n) == .SUCCESS) stdout_len += n;
+    };
+    return stdout_len >= 3;
+}
+
+var cat_process: Process = undefined;
+
+test "#633: a child with piped stdin and stdout: what's written comes back, heard as its stdout ready; its exit heard once, reaped" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    cat_process = try s.spawn(testing.io, &.{"cat"}, .{});
+    const p = s.pipes(cat_process).?;
+    try testing.expect(p.stdin >= 0 and p.stdout >= 0);
+    try testing.expectEqual(-1, p.stderr);
+    try testing.expectEqual(3, try s.write(cat_process, "hi\n"));
+    stdout_len = 0;
+    try s.turnUntil(heardOutput);
+    try testing.expectEqualStrings("hi\n", stdout_buf[0..stdout_len]);
+    s.closeStdin(cat_process);
+    exits_heard = 0;
+    try s.turnUntil(heardExit);
+    try testing.expectEqual(cat_process, seen_exit.?.process);
+    try testing.expectEqual(Status{ .exited = 0 }, seen_exit.?.status);
+    // Reaped: no zombie left to wait for.
+    var st: i32 = 0;
+    try testing.expectEqual(linux.E.CHILD, linux.errno(linux.wait4(-1, &st, linux.W.NOHANG, null)));
+    // Heard once.
+    _ = s.tick(0);
+    const h = try s.take(testing.allocator);
+    try testing.expectEqual(0, h.exits.len);
+    s.kill(cat_process);
+    try testing.expectEqual(null, s.pipes(cat_process));
+}
+
+test "#633: an exit code and a signal; a write to a child that's gone is BrokenPipe, no SIGPIPE" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    const a = try s.spawn(testing.io, &.{ "sh", "-c", "exec 0<&-; exit 3" }, .{});
+    try s.turnUntil(heardExit);
+    try testing.expectEqual(Status{ .exited = 3 }, seen_exit.?.status);
+    try testing.expectError(error.BrokenPipe, s.write(a, "x"));
+    var pending = linux.sigemptyset();
+    _ = linux.syscall2(.rt_sigpending, @intFromPtr(&pending), linux.NSIG / 8);
+    try testing.expect(!linux.sigismember(&pending, .PIPE));
+    s.kill(a);
+    const b = try s.spawn(testing.io, &.{ "sleep", "10" }, .{ .stdin = .ignore, .stdout = .ignore });
+    _ = linux.kill(@intCast(s.procs.items[0].pid), .TERM);
+    try s.turnUntil(heardExit);
+    try testing.expectEqual(b, seen_exit.?.process);
+    try testing.expectEqual(Status{ .signal = @backingInt(linux.SIG.TERM) }, seen_exit.?.status);
+    s.kill(b);
+}
+
+test "#633: kill and deinit kill and reap what runs; pipes don't count against max_fds; a program not found fails" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    for (0..max_fds) |i| try s.watchFd(@intCast(1000 + i), .{ .readable = true });
+    const a = try s.spawn(testing.io, &.{ "sleep", "10" }, .{});
+    _ = try s.spawn(testing.io, &.{ "sleep", "10" }, .{});
+    var buf: [max_polled]linux.pollfd = undefined;
+    try testing.expectEqual(max_fds + 2 * 2, s.armed(&buf).len); // each: its exit and its stdout
+    s.kill(a);
+    try testing.expectEqual(null, s.pipes(a));
+    try testing.expectError(error.SpawnFailed, s.spawn(testing.io, &.{"/nonexistent/zui-no-such-program"}, .{}));
+    s.deinit();
+    var st: i32 = 0;
+    try testing.expectEqual(linux.E.CHILD, linux.errno(linux.wait4(-1, &st, linux.W.NOHANG, null)));
+}
+
+test "review of #719: a child's pipes are outside max_fds whichever way they're watched; closing stdin ends its watch" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    for (0..max_fds) |i| try s.watchFd(@intCast(1000 + i), .{ .readable = true });
+    const p = try s.spawn(testing.io, &.{"cat"}, .{ .stderr = .pipe });
+    const ps = s.pipes(p).?;
+    try s.watchFd(ps.stdin, .{ .writable = true }); // after WouldBlock
+    try s.watchFd(ps.stdout, .{ .readable = true, .writable = false }); // updated
+    s.unwatchFd(ps.stderr);
+    try s.watchFd(ps.stderr, .{ .readable = true }); // and again
+    try testing.expectError(error.TooManyFds, s.watchFd(2000, .{ .readable = true }));
+    var buf: [max_polled]linux.pollfd = undefined;
+    try testing.expectEqual(max_fds + 4, s.armed(&buf).len);
+    s.closeStdin(p);
+    for (s.watches.items) |w| try testing.expect(w.fd != ps.stdin);
+}
+
+test "review of #719: kill doesn't wait: the child is reaped on a later tick, its exit never heard, the process gone at once" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    const p = try s.spawn(testing.io, &.{ "sleep", "10" }, .{});
+    // Stopped, SIGKILL still ends it; a child that couldn't end at once
+    // must not hold the frame thread: kill returns before it's reaped.
+    s.kill(p);
+    try testing.expectEqual(null, s.pipes(p));
+    try testing.expectError(error.NoPipe, s.write(p, "x"));
+    // Not reaped yet: kill didn't wait for it (peeked, not reaped).
+    var info: linux.siginfo_t = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.waitid(.ALL, 0, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null)));
+    try testing.expectEqual(1, s.procs.items.len);
+    exits_heard = 0;
+    try testing.expectError(error.TimedOut, s.turnUntilFor(heardExit, 20));
+    try testing.expectEqual(0, exits_heard);
+    try testing.expectEqual(0, s.procs.items.len); // reaped by the ticks
+    var st: i32 = 0;
+    try testing.expectEqual(linux.E.CHILD, linux.errno(linux.wait4(-1, &st, linux.W.NOHANG, null)));
 }

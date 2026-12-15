@@ -51,12 +51,33 @@ test "tools/list describes every debug method with an input schema" {
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
     const tools = r.object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqual(9, tools.len);
+    try testing.expectEqual(10, tools.len);
     try testing.expectEqualStrings("audit", tools[8].object.get("name").?.string);
+    try testing.expectEqualStrings("windows", tools[9].object.get("name").?.string);
     for (tools) |t| {
         try testing.expect(t.object.get("description").?.string.len > 0);
         try testing.expectEqualStrings("object", t.object.get("inputSchema").?.object.get("type").?.string);
     }
+}
+
+test "#562: every tool but windows and stats takes a window; it is forwarded as given" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+    for (r.object.get("result").?.object.get("tools").?.array.items) |t| {
+        const name = t.object.get("name").?.string;
+        const props = t.object.get("inputSchema").?.object.get("properties").?.object;
+        const takes = !std.mem.eql(u8, name, "windows") and !std.mem.eql(u8, name, "stats") and !std.mem.eql(u8, name, "wait_idle");
+        try testing.expectEqual(takes, props.get("window") != null);
+        if (takes) try testing.expectEqualStrings("integer", props.get("window").?.object.get("type").?.string);
+    }
+    _ = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"click\",\"arguments\":{\"x\":1,\"y\":2,\"window\":1}}}")).?;
+    try testing.expectEqualStrings("click", fake.method);
+    try testing.expect(std.mem.indexOf(u8, fake.params, "\"window\":1") != null);
+    _ = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"windows\"}}")).?;
+    try testing.expectEqualStrings("windows", fake.method);
 }
 
 test "tools/call forwards to the debug server; screenshots come back as images, failures as errors" {

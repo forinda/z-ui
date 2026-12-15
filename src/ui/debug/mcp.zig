@@ -36,18 +36,21 @@ pub const Forward = struct {
 const Tool = struct { name: []const u8, description: []const u8, schema: []const u8 };
 
 const point = "\"x\":{\"type\":\"number\",\"description\":\"pixels from the left\"},\"y\":{\"type\":\"number\",\"description\":\"pixels from the top\"}";
+/// The window a tool acts on (#562), as `windows` lists them.
+const window = "\"window\":{\"type\":\"integer\",\"description\":\"the window's id, from windows; 0, the main one, by default\"}";
 
 /// The debug server's methods, as MCP tools.
 const tools = [_]Tool{
-    .{ .name = "screenshot", .description = "A PNG of the app's window as it is drawn now.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
-    .{ .name = "tree", .description = "The app's semantic tree: every widget's role, label, value, state and bounds (pixels), with parent and depth.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
-    .{ .name = "click", .description = "Moves the pointer to (x, y) and clicks.", .schema = "{\"type\":\"object\",\"properties\":{" ++ point ++ ",\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]}},\"required\":[\"x\",\"y\"]}" },
-    .{ .name = "type", .description = "Types text, as the keyboard would.", .schema = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}" },
-    .{ .name = "key", .description = "Presses and releases a key (names like enter, escape, tab, left, page_down, a, f5) with modifiers. Types no text: use type for that.", .schema = "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"mods\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"ctrl\",\"shift\",\"alt\",\"super\"]}}},\"required\":[\"key\"]}" },
-    .{ .name = "scroll", .description = "Moves the pointer to (x, y) and scrolls by (dx, dy) pixels; positive dy scrolls down.", .schema = "{\"type\":\"object\",\"properties\":{" ++ point ++ ",\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}" },
+    .{ .name = "screenshot", .description = "A PNG of the app's window as it is drawn now.", .schema = "{\"type\":\"object\",\"properties\":{" ++ window ++ "}}" },
+    .{ .name = "tree", .description = "The app's semantic tree: every widget's role, label, value, state and bounds (pixels), with parent and depth.", .schema = "{\"type\":\"object\",\"properties\":{" ++ window ++ "}}" },
+    .{ .name = "click", .description = "Moves the pointer to (x, y) and clicks.", .schema = "{\"type\":\"object\",\"properties\":{" ++ point ++ ",\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]}," ++ window ++ "},\"required\":[\"x\",\"y\"]}" },
+    .{ .name = "type", .description = "Types text, as the keyboard would.", .schema = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}," ++ window ++ "},\"required\":[\"text\"]}" },
+    .{ .name = "key", .description = "Presses and releases a key (names like enter, escape, tab, left, page_down, a, f5) with modifiers. Types no text: use type for that.", .schema = "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"mods\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"ctrl\",\"shift\",\"alt\",\"super\"]}}," ++ window ++ "},\"required\":[\"key\"]}" },
+    .{ .name = "scroll", .description = "Moves the pointer to (x, y) and scrolls by (dx, dy) pixels; positive dy scrolls down.", .schema = "{\"type\":\"object\",\"properties\":{" ++ point ++ ",\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"}," ++ window ++ "},\"required\":[\"x\",\"y\"]}" },
     .{ .name = "stats", .description = "Performance numbers: frames shown and the p50/p95/p99/max of the last ones' build, render, present and total times in microseconds; glyph, shrunk image and text run caches (entries, hits, misses; bytes and budget for glyphs and images); what the app adds under app.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
     .{ .name = "wait_idle", .description = "Waits until the app has handled all input and drawn its last frame.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
-    .{ .name = "audit", .description = "An accessibility audit of the next frame: interactive widgets without a name, targets under 24x24 px, text under WCAG contrast against what is drawn behind it, Tab going back up a column, Tab stops clipped or covered, relations naming missing nodes. Each finding: rule, WCAG criterion, role, label, bounds (pixels), detail.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
+    .{ .name = "audit", .description = "An accessibility audit of the next frame: interactive widgets without a name, targets under 24x24 px, text under WCAG contrast against what is drawn behind it, Tab going back up a column, Tab stops clipped or covered, relations naming missing nodes. Each finding: rule, WCAG criterion, role, label, bounds (pixels), detail.", .schema = "{\"type\":\"object\",\"properties\":{" ++ window ++ "}}" },
+    .{ .name = "windows", .description = "The app's open windows: id (0 is the main one), title, width and height (pixels), and whether it has the keyboard focus. The other tools take a window id.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
 };
 
 /// Handles one message (a line of JSON); returns the reply line (no
@@ -74,7 +77,7 @@ pub fn handle(arena: std.mem.Allocator, line: []const u8, fwd: anytype) Forward.
                 version = k;
             };
         };
-        return try replyResult(arena, id, try std.fmt.allocPrint(arena, "{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"zui-mcp\",\"version\":\"0.1.0\"}},\"instructions\":\"Drives a running zui app (such as swala) through its debug server: look with screenshot and tree, act with click, type, key and scroll, then wait_idle before looking again. Positions are pixels.\"}}", .{version}));
+        return try replyResult(arena, id, try std.fmt.allocPrint(arena, "{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"zui-mcp\",\"version\":\"0.1.0\"}},\"instructions\":\"Drives a running zui app (such as swala) through its debug server: look with screenshot and tree, act with click, type, key and scroll, then wait_idle before looking again. Positions are pixels. An app with several windows: windows lists them; pass a window id to the others.\"}}", .{version}));
     }
     if (std.mem.eql(u8, method.string, "ping")) return try replyResult(arena, id, "{}");
     if (std.mem.eql(u8, method.string, "tools/list")) {

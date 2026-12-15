@@ -11,7 +11,13 @@
 //! for a frame when it's over (`Frame.redraw_in`), so an idle window
 //! stays idle. Where the window has popups of its own
 //! (`Frame.popup_native`) it goes on one, with no grab, placed by the
-//! system below the widget and free to pass the window's edge.
+//! system below the widget and free to pass the window's edge. Text
+//! wider than `Options.max_width` (360 logical px) wraps onto more
+//! lines, newlines always start one, and the box grows down (above the
+//! widget when there's no room below). Text found only once the
+//! pointer rests (a language server's hover) is built empty with
+//! `Options.due`: it's set the frame the delay is over, and the text
+//! given later shows at once.
 //! WAI-ARIA tooltip pattern:
 //! https://www.w3.org/WAI/ARIA/apg/patterns/tooltip/
 //! https://www.w3.org/WAI/WCAG22/Understanding/content-on-hover-or-focus
@@ -38,6 +44,15 @@ pub const Options = struct {
     /// shows it. `.none`: no widget (a picture), only the pointer over
     /// `rect`. Null: the widget built with `rect` most recently.
     widget: ?Id = null,
+    /// The widest it grows, logical pixels: longer text wraps onto more
+    /// lines. Null: one line, however long. Newlines always start a line.
+    max_width: ?f32 = 360,
+    /// For text looked up once the pointer rests (a language server's
+    /// hover): with `text` empty nothing shows, and this is set true the
+    /// one frame the delay is over with the pointer still on the widget
+    /// and nothing over it. Given its text in a later frame while the
+    /// pointer stays, it shows at once.
+    due: ?*bool = null,
 };
 
 /// What a tooltip shows for: the pointer over its widget, the keyboard
@@ -61,6 +76,8 @@ const State = struct {
     box: ?Rect = null,
     /// The scale `box` is in: at another, it's forgotten.
     box_scale: f32 = 1,
+    /// `Options.due` set for this rest (#634).
+    told: bool = false,
 };
 
 /// Shows `text` below `rect` (a widget's) once the pointer has been over
@@ -105,7 +122,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const st = try f.state(State, tip_id);
     const in = f.input.?;
     const widget = opts.widget orelse widgetAt(in, rect);
-    if (widget != .none) try f.describeBy(widget, text);
+    if (widget != .none and text.len > 0) try f.describeBy(widget, text);
     const region = widget != .none and hasRegion(in, widget);
     const on_widget = if (region) in.hovered == widget else if (f.pointer) |p| pointerOn(f, in, rect, p) else false;
     // On the tooltip last frame showed (its box, or the gap to it).
@@ -162,6 +179,17 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     st.shown = false;
     st.box = null;
     if (in.active != .none) return;
+    // No text yet (#634): the wait is the pointer's rest alone; the
+    // focus has nothing to show, and a key starts the wait over.
+    if (text.len == 0) {
+        var restart = !over;
+        for (f.events) |e| restart = restart or (e == .key and e.key.pressed);
+        if (restart) {
+            st.since = null;
+            st.told = false;
+        }
+        if (!over) return;
+    }
     // A clock that went back (a test's, a system clock set) starts over.
     const since = if (st.since) |at| if (at <= f.time_ms) at else f.time_ms else f.time_ms;
     st.since = since;
@@ -171,14 +199,31 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         f.redraw_in = @min(f.redraw_in orelse left, left);
         return;
     }
+    // No text yet: the app is told, once, to look it up.
+    if (text.len == 0) {
+        if (!st.told) if (opts.due) |d| {
+            d.* = true;
+        };
+        st.told = true;
+        return;
+    }
 
     const s = f.scale;
     const size = f.theme.text.small * s;
     const pad_x = @round(f.theme.spacing.md * s);
     const pad_y = @round(f.theme.spacing.xs * s);
+    // Wrapped at `max_width` (newlines always), the box as wide as its
+    // widest line and as tall as its lines.
+    const wraps = opts.max_width != null;
+    const lc = try label.content(f, text, .{ .size = f.theme.text.small, .wrap = wraps });
+    // Never wider than the window: placed, it would be cut to it.
+    const room = @max(0, f.width - 2 * pad_x);
+    const inner = @min(room, if (opts.max_width) |m| @min(lc.max_width, @round(m * s) - 2 * pad_x) else lc.max_width);
+    const lines_h = if (f.faces.len == 0) 0 else lc.height(lc.ctx, inner);
     const line = @ceil(measure.lineMetricsFor(f.faces, text, size).height);
-    const w = @ceil(measure.width(f.faces, text, size)) + 2 * pad_x;
-    const h = line + 2 * pad_y;
+    const one = lines_h <= line;
+    const w = (if (one and !wraps) @ceil(measure.width(f.faces, text, size)) else inner) + 2 * pad_x;
+    const h = @max(line, lines_h) + 2 * pad_y;
     const screen: Rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height };
     const gap = @round(f.theme.spacing.sm * s);
     // On a surface of its own (no grab: it takes no input) the system
@@ -194,7 +239,11 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // Text on the text color: the contrast of text, in either theme.
     const c = f.theme.colors;
     try f.add(.{ .rect = .{ .rect = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
-    try label.draw(f, box, text, .{ .size = f.theme.text.small, .color = c.background, .@"align" = .center });
+    if (one) {
+        try label.draw(f, box, text, .{ .size = f.theme.text.small, .color = c.background, .@"align" = .center });
+    } else {
+        try label.draw(f, .{ .x = box.x + pad_x, .y = box.y + pad_y, .w = @max(0, box.w - 2 * pad_x), .h = @max(0, box.h - 2 * pad_y) }, text, .{ .size = f.theme.text.small, .color = c.background, .wrap = wraps });
+    }
     try common.endFade(f, fading);
     try f.describe(.{ .id = tip_id, .role = .tooltip, .label = text, .bounds = box });
     f.relate(widget, .described_by, tip_id);
@@ -291,6 +340,8 @@ fn widgetAt(in: *const Input, rect: Rect) Id {
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
+const golden = @import("../render/golden.zig");
+const Theme = @import("../core/theme.zig").Theme;
 
 const target: Rect = .{ .x = 50, .y = 50, .w = 80, .h = 30 };
 
@@ -1289,4 +1340,225 @@ test "review of #607: a press or the wheel on a tooltip shown by hover and focus
         _ = try Keyed.build(&t, 3100);
         _ = try Keyed.build(&t, 3200);
     }
+}
+
+const long_tip = "Formats the whole file with the language's formatter, then saves it. Undo puts back what it changed.";
+
+/// A tooltip on `target` (or `at`) with `text`, the pointer resting on it
+/// since 0, built at `now`.
+fn wrapped(t: *t_ui.TestUi, now: i64, at: Rect, text: []const u8, opts: Options) !Ui.Frame {
+    var f = try unended(t, now, at, text, opts);
+    try f.end();
+    return f;
+}
+
+fn unended(t: *t_ui.TestUi, now: i64, at: Rect, text: []const u8, opts: Options) !Ui.Frame {
+    t.ui.clock_ms = now;
+    var f = try t.frame(400, 300, 1);
+    try tooltip(&f, @src(), at, text, opts);
+    return f;
+}
+
+fn restOn(t: *t_ui.TestUi, at: Rect, text: []const u8, opts: Options) !Ui.Frame {
+    _ = try wrapped(t, 0, at, text, opts);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = at.x + 10, .y = at.y + 10 } });
+    _ = try wrapped(t, 100, at, text, opts);
+    return wrapped(t, 700, at, text, opts);
+}
+
+test "#626: a long tooltip wraps at its maximum width and grows down; its node keeps the whole text" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const f = try restOn(&t, target, long_tip, .{ .max_width = 240 });
+    const box = shown(&f).?;
+    const pad = 2 * @round(f.theme.spacing.md);
+    try testing.expect(box.w <= 240 + pad);
+    const line = @ceil(measure.lineMetricsFor(f.faces, long_tip, f.theme.text.small).height);
+    try testing.expect(box.h >= 3 * line);
+    for (f.semantics.nodes.items) |n| if (n.role == .tooltip) try testing.expectEqualStrings(long_tip, n.label);
+    // Short text keeps its own width, one line.
+    var t2: t_ui.TestUi = undefined;
+    try t2.init();
+    defer t2.deinit();
+    const g = try restOn(&t2, target, "Save the file", .{ .max_width = 240 });
+    try testing.expect(shown(&g).?.h < 2 * line);
+}
+
+test "#626: newlines start new lines; with no maximum width a tooltip stays on one line" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const f = try restOn(&t, target, "Save\nCtrl+S", .{});
+    const line = @ceil(measure.lineMetricsFor(f.faces, "Save", f.theme.text.small).height);
+    try testing.expect(shown(&f).?.h >= 2 * line);
+    var t2: t_ui.TestUi = undefined;
+    try t2.init();
+    defer t2.deinit();
+    const g = try restOn(&t2, target, long_tip, .{ .max_width = null });
+    try testing.expect(shown(&g).?.h < 2 * line);
+    try testing.expect(shown(&g).?.w > 240);
+}
+
+test "#626: a tall tooltip near the window's bottom shows above its widget; the pointer can move onto it and it stays" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const low: Rect = .{ .x = 50, .y = 250, .w = 80, .h = 30 };
+    const f = try restOn(&t, low, long_tip, .{ .max_width = 160 });
+    const box = shown(&f).?;
+    try testing.expect(box.y + box.h <= low.y);
+    try testing.expect(box.h > 40);
+    // To its top, far from the widget: still shown.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = box.x + 4, .y = box.y + 4 } });
+    const g = try wrapped(&t, 800, low, long_tip, .{ .max_width = 160 });
+    try testing.expect(shown(&g) != null);
+}
+
+test "#626: a wrapped tooltip in dark, light and high contrast (goldens)" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const themes = [_]Theme{ Theme.dark, Theme.light, Theme.dark.highContrast() };
+    inline for (.{ "tooltip_wrapped_dark", "tooltip_wrapped_light", "tooltip_wrapped_high_contrast" }, 0..) |name, k| {
+        t.ui.theme = themes[k];
+        const at: i64 = k * 10_000;
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 0, .y = 0 } });
+        _ = try wrapped(&t, at, target, long_tip, .{ .max_width = 240 });
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+        _ = try wrapped(&t, at + 100, target, long_tip, .{ .max_width = 240 });
+        var f = try unended(&t, at + 2000, target, long_tip, .{ .max_width = 240 });
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
+}
+
+/// A tooltip whose text isn't there yet: the app looks it up once `due`.
+const TextLater = struct {
+    var text: []const u8 = "";
+    var due = false;
+    var cover = false;
+
+    fn build(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+        t.ui.clock_ms = now;
+        var f = try t.frame(400, 300, 1);
+        const id = f.id(@src(), 0);
+        _ = try f.interact(id, target, .{ .click = true });
+        due = false;
+        try tooltip(&f, @src(), target, text, .{ .due = &due });
+        if (cover) {
+            try f.pushLayer(.popup);
+            _ = try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 400, .h = 300 }, .{ .block = true });
+            try f.popLayer();
+        }
+        try f.end();
+        return f;
+    }
+};
+
+test "#634: a tooltip with no text yet says once when the pointer has rested the delay; its text given later shows at once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    TextLater.text = "";
+    defer TextLater.text = "";
+    _ = try TextLater.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    var f = try TextLater.build(&t, 100);
+    try testing.expect(!TextLater.due);
+    try testing.expectEqual(500, f.redraw_in.?);
+    f = try TextLater.build(&t, 600);
+    try testing.expect(TextLater.due);
+    try testing.expectEqual(null, shown(&f));
+    f = try TextLater.build(&t, 700);
+    try testing.expect(!TextLater.due); // once
+    TextLater.text = "fn main() void";
+    f = try TextLater.build(&t, 800);
+    try testing.expect(shown(&f) != null);
+    try testing.expect(!TextLater.due);
+}
+
+test "#634: leaving or pressing starts the wait over; a popup over the widget keeps it from coming due" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    TextLater.text = "";
+    _ = try TextLater.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 100);
+    _ = try TextLater.build(&t, 600);
+    try testing.expect(TextLater.due);
+    // Off and back: due again only after another delay.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 300, .y = 250 } });
+    _ = try TextLater.build(&t, 700);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 800);
+    try testing.expect(!TextLater.due);
+    _ = try TextLater.build(&t, 1300);
+    try testing.expect(TextLater.due);
+    // A press: over until the pointer leaves.
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 1400);
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 1500);
+    _ = try TextLater.build(&t, 3000);
+    try testing.expect(!TextLater.due);
+    // Covered by a popup: never due.
+    TextLater.cover = true;
+    defer TextLater.cover = false;
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 300, .y = 250 } });
+    _ = try TextLater.build(&t, 3100);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 3200);
+    _ = try TextLater.build(&t, 4000);
+    try testing.expect(!TextLater.due);
+}
+
+test "review of #719: a key starts a tooltip's wait for its text over; the focus alone never makes it due" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    TextLater.text = "";
+    _ = try TextLater.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 100);
+    t_ui.key(&t.ui, .a);
+    _ = try TextLater.build(&t, 400);
+    _ = try TextLater.build(&t, 700); // 600 since the pointer came, 300 since the key
+    try testing.expect(!TextLater.due);
+    _ = try TextLater.build(&t, 900);
+    try testing.expect(TextLater.due);
+    // Focused by Tab, the pointer elsewhere: nothing to look up.
+    var u: t_ui.TestUi = undefined;
+    try u.init();
+    defer u.deinit();
+    _ = try TextLater.build(&u, 0);
+    t_ui.key(&u.ui, .tab);
+    _ = try TextLater.build(&u, 100);
+    _ = try TextLater.build(&u, 200);
+    _ = try TextLater.build(&u, 2000);
+    try testing.expect(!TextLater.due);
+}
+
+test "review of #719: in a window narrower than its maximum width a tooltip wraps at the window's width, every line shown" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const small: Rect = .{ .x = 10, .y = 10, .w = 40, .h = 20 };
+    var f: Ui.Frame = undefined;
+    for ([_]i64{ 0, 100, 700 }, 0..) |now, k| {
+        if (k == 1) t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+        t.ui.clock_ms = now;
+        f = try t.frame(160, 400, 1);
+        try tooltip(&f, @src(), small, long_tip, .{});
+        try f.end();
+    }
+    const box = shown(&f).?;
+    try testing.expect(box.w <= 160);
+    const pad_x = @round(f.theme.spacing.md);
+    const pad_y = @round(f.theme.spacing.xs);
+    const lc = try label.content(&f, long_tip, .{ .size = f.theme.text.small, .wrap = true });
+    try testing.expect(box.h >= lc.height(lc.ctx, box.w - 2 * pad_x) + 2 * pad_y);
 }
