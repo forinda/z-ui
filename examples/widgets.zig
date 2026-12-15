@@ -849,9 +849,8 @@ pub fn main(init: std.process.Init) !void {
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
 
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "widgets", null);
     defer window.close();
@@ -884,9 +883,8 @@ test "widgets: every kind is there, and they drive each other" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{};
 
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -968,9 +966,8 @@ test "widgets: Working shows a spinner and an indeterminate bar, the panel busy;
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{};
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
@@ -993,9 +990,8 @@ test "widgets: File › About opens a dialog; Close closes it" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{};
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
@@ -1026,9 +1022,8 @@ test "widgets: the Notes tab is a text area; typing and Ctrl+Z" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .tab = 3, .gpa = gpa };
     defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -1055,9 +1050,8 @@ test "widgets: the Code tab is a read-only text area with colored spans and a wa
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .tab = 6, .gpa = gpa };
     defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -1092,10 +1086,9 @@ test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selec
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     ui.reduced_motion = true; // the bar shows at once
-    ui.faces = &faces;
     var app: App = .{ .tab = 6, .gpa = gpa };
     defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -1156,10 +1149,9 @@ test "widgets: a Replace pressed before the find or replace field changes in the
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     ui.reduced_motion = true;
-    ui.faces = &faces;
     var app: App = .{ .tab = 6, .gpa = gpa };
     defer app.deinit();
     const frames = [_][]const zui.Event{
@@ -1202,10 +1194,9 @@ test "widgets: two Replaces, then the query changed, in one frame: both replace 
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     ui.reduced_motion = true;
-    ui.faces = &faces;
     var app: App = .{ .tab = 6, .gpa = gpa };
     defer app.deinit();
     const frames = [_][]const zui.Event{
@@ -1242,10 +1233,9 @@ test "widgets: the Code tab folds blocks: the second function starts folded; its
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     ui.reduced_motion = true;
-    ui.faces = &faces;
     var app: App = .{ .tab = 6, .gpa = gpa };
     defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -1289,9 +1279,8 @@ test "widgets: the text size row has a Reset at its end, back to Medium" {
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
     ui.reduced_motion = true;
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .tab = 5, .size = .large };
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
@@ -1309,9 +1298,8 @@ test "widgets: the Settings tab is preference rows: a switch row, a combo row, a
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
     ui.reduced_motion = true;
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .tab = 5 };
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
@@ -1365,9 +1353,8 @@ test "widgets: changing a setting shows an info bar asking to restart; Restart t
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
     ui.reduced_motion = true;
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .tab = 5, .advanced = true };
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
@@ -1399,9 +1386,8 @@ test "widgets: the popup's items fit inside it, at any scale" {
     for ([_]f32{ 1, 2 }) |scale| {
         var ui = zui.Ui.init(gpa);
         defer ui.deinit();
-        var sans = try zui.Font.parse(zui.fonts.sans);
-        var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-        ui.faces = &faces;
+        var sans: zui.fonts.Sans = undefined;
+        try sans.init(&ui);
         var app: App = .{ .menu_open = true };
         var w: zui.headless.Window = try .open(gpa, 720, 480, scale);
         defer w.close();
@@ -1420,9 +1406,8 @@ test "widgets: the Files tab is a tree; clicks and keys open and close folders" 
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .tab = 2 };
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
@@ -1475,9 +1460,8 @@ test "widgets: the Table tab: a grid; a click on Size sorts the rows by it" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .tab = 4, .gpa = gpa };
     defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -1498,9 +1482,8 @@ test "widgets: groups hold their widgets; the tab shown controls its panel" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{};
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
@@ -1539,9 +1522,8 @@ test "widgets: Clear, a destructive outline button, is red and disabled until th
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .clicks = 2 };
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
@@ -1574,9 +1556,8 @@ test "widgets: laid out at any scale: menu bar on top, status bar at the bottom,
     for ([_]f32{ 1, 2 }) |scale| {
         var ui = zui.Ui.init(gpa);
         defer ui.deinit();
-        var sans = try zui.Font.parse(zui.fonts.sans);
-        var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-        ui.faces = &faces;
+        var sans: zui.fonts.Sans = undefined;
+        try sans.init(&ui);
         var app: App = .{ .working = true };
         const width = 720 * scale;
         const height = 480 * scale;
@@ -1619,9 +1600,8 @@ test "widgets: laid out at any scale: menu bar on top, status bar at the bottom,
     // Too small for anything: nothing is less than empty.
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .working = true, .menu_open = true, .about_open = true };
     var w: zui.headless.Window = try .open(gpa, 60, 40, 1);
     defer w.close();
@@ -1636,9 +1616,8 @@ test "widgets: the window's own theme, not the desktop's, under the sidebar's an
         var ui = zui.Ui.init(gpa);
         defer ui.deinit();
         ui.theme = if (light) zui.Theme.dark else zui.Theme.light; // the desktop's
-        var sans = try zui.Font.parse(zui.fonts.sans);
-        var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-        ui.faces = &faces;
+        var sans: zui.fonts.Sans = undefined;
+        try sans.init(&ui);
         var app: App = .{ .clicks = 2, .light = light };
         var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
         defer w.close();
@@ -1652,9 +1631,8 @@ test "widgets: the Preview's document tabs close by their x and a middle click, 
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{};
     app.doc = 1; // main.zig
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -1685,9 +1663,8 @@ test "widgets: \"Opened\" is when the window first drew, even with Settings show
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
     ui.reduced_motion = true;
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{};
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
@@ -1711,9 +1688,8 @@ test "widgets (#639): Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window's content
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{};
     defer app.deinit();
     const ctrl: zui.Mods = .{ .ctrl = true };

@@ -1,0 +1,21 @@
+Reference text renders for render/text_reference.zig: Inter Regular 4.1
+(src/ui/font/bundled/Inter-Regular.ttf, SIL OFL 1.1) drawn by FreeType
+2.14.2 through Pillow 12.1.1 (its default hinting, basic layout) as
+grayscale coverage, blended in sRGB code values as cairo does on Linux.
+
+Made with this script (python3 -I ref.py Inter-Regular.ttf <out dir>):
+
+    import sys
+    from PIL import Image, ImageDraw, ImageFont
+    font_path, out_dir = sys.argv[1], sys.argv[2]
+    text = "Hamburgefonstiv quick brown fox 0123"
+    schemes = {"light": ((0x4c,0x4f,0x69),(0xef,0xf1,0xf5)), "dark": ((0xcd,0xd6,0xf4),(0x1e,0x1e,0x2e))}
+    for px in (11, 13, 16):
+        f = ImageFont.truetype(font_path, px, layout_engine=ImageFont.Layout.BASIC)
+        w, h = 320, px * 2
+        for name, (fg, bg) in schemes.items():
+            mask = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(mask).text((4, round(px * 1.5)), text, font=f, fill=255, anchor="ls")
+            img = Image.new("RGB", (w, h), bg)
+            img.paste(Image.new("RGB", (w, h), fg), (0, 0), mask)
+            img.save(f"{out_dir}/inter_{px}_{name}.png")

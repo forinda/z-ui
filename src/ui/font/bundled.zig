@@ -7,9 +7,13 @@
 //! - `mono_bold`, `mono_italic`: its Bold and Italic, from the same
 //!   release (277,828 and 276,840 bytes): code's bold and italic tokens
 //!   (`Theme.TokenStyle`). Bold italic is the italic made bold, and
-//!   Inter's bold and italic are made up too (`text.styled`): each face
-//!   would add about 280 KB (Inter's 410 KB) to every app that uses it.
+//!   Inter's italic is made up too (`text.styled`): it would add about
+//!   410 KB to every app that uses it.
 //! - `sans`: Inter Regular 4.1, https://github.com/rsms/inter
+//! - `sans_semibold`, `sans_bold`: its SemiBold and Bold, from the same
+//!   release's `extras/ttf` (419,744 and 420,428 bytes): headings and
+//!   titles (`Theme.TextRole`), bold text (`text.Styles`). An app that
+//!   never names them doesn't carry them.
 //!
 //! Both families are under the SIL Open Font License 1.1 (not MIT); the
 //! license texts (one per family, all its styles) sit beside the font
@@ -34,12 +38,18 @@ pub const mono_italic: []const u8 = @embedFile("bundled/JetBrainsMono-Italic.ttf
 /// Inter Regular (.ttf): UI text.
 pub const sans: []const u8 = @embedFile("bundled/Inter-Regular.ttf");
 
+/// Inter SemiBold (.ttf): headings (`text.Styles.semibold`).
+pub const sans_semibold: []const u8 = @embedFile("bundled/Inter-SemiBold.ttf");
+
+/// Inter Bold (.ttf): titles and bold text (`text.Styles.bold`).
+pub const sans_bold: []const u8 = @embedFile("bundled/Inter-Bold.ttf");
+
 const testing = std.testing;
 const raster = @import("rasterize.zig");
 const Rasterizer = @import("../render/Rasterizer.zig");
 
 test "bundled fonts parse and map Latin letters" {
-    inline for (.{ mono, mono_bold, mono_italic, sans }) |data| {
+    inline for (.{ mono, mono_bold, mono_italic, sans, sans_semibold, sans_bold }) |data| {
         const f = try Font.parse(data);
         for ("AZaz09{}") |c| try testing.expect(f.glyphIndex(c) != 0);
     }

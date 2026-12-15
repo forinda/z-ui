@@ -42,14 +42,15 @@ pub const App = struct {
         const pad = f.theme.spacing.xl * f.scale;
         var l: zui.layout.Layout = .init(f.arena);
         const column = try l.node(.none, .{ .dir = .column, .padding = .all(pad), .gap = pad });
-        const label = try l.node(column, .{ .content = try w.labelContent(f, text, .{}) });
+        // The text is a title in the theme's type scale (bold, larger).
+        const label = try l.node(column, .{ .content = try w.labelContent(f, text, .{ .role = .title }) });
         const button = try l.node(column, .{ .content = try w.buttonContent(f, "Click me") });
         l.solve(f.content);
 
         // Then each widget is drawn at its node's rect. `@src()` gives
         // the button a stable identity across frames, so zui can tell
         // it's the one pressed (and keep its hover, focus).
-        try w.label(f, l.rect(label), text, .{});
+        try w.label(f, l.rect(label), text, .{ .role = .title });
         if (try w.button(f, @src(), l.rect(button), "Click me", .{ .kind = .primary })) app.clicks += 1;
     }
 };
@@ -59,10 +60,10 @@ pub fn main(init: std.process.Init) !void {
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    // Widgets draw text with `ui.faces`: here zui's bundled sans (Inter).
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    // Widgets draw text with `ui.faces`: here zui's bundled sans (Inter),
+    // with its SemiBold and Bold for headings and titles.
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
 
     // The system's window (Wayland on Linux), on the display the
     // environment names.
@@ -80,9 +81,8 @@ test "hello: clicking the button counts" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{};
 
     // A first run, with no input, to see where the button is.
@@ -108,9 +108,8 @@ test "hello: the text over the button, padded from the window's edges, on the th
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{};
     for ([_]f32{ 1, 2 }) |scale| {
         var w: zui.headless.Window = try .open(gpa, @intFromFloat(400 * scale), @intFromFloat(200 * scale), scale);

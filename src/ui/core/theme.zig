@@ -40,6 +40,7 @@ const std = @import("std");
 const color = @import("../render/color.zig");
 const Color = color.Color;
 const Scroll = @import("scroll.zig").Scroll;
+const Weight = @import("../text/measure.zig").Weight;
 const log = std.log.scoped(.core);
 
 /// The tokens a frame draws with: colors by role, spacing, radii, text
@@ -136,8 +137,36 @@ pub const Theme = struct {
     /// rounds a short side completely (pills, round buttons).
     pub const Radii = struct { sm: f32 = 2, md: f32 = 4, lg: f32 = 8, full: f32 = 9999 };
 
-    /// Text sizes: captions, body text, code, headings.
-    pub const TextSizes = struct { small: f32 = 12, body: f32 = 14, code: f32 = 14, title: f32 = 20 };
+    /// Text sizes: captions, body text, code, section headings, titles.
+    pub const TextSizes = struct { small: f32 = 12, body: f32 = 14, code: f32 = 14, heading: f32 = 15, title: f32 = 20 };
+
+    /// The type scale: what a piece of text is, for its size, weight and
+    /// color (`textStyle`; `widgets.label`'s `role`).
+    pub const TextRole = enum {
+        /// A page's or dialog's title.
+        title,
+        /// A section's heading: a group of settings, a sidebar's part.
+        heading,
+        body,
+        /// Secondary text under or beside something: a hint, a subtitle.
+        caption,
+    };
+
+    /// A role's text: size in logical pixels, weight and color.
+    pub const TextStyle = struct { size: f32, weight: Weight, color: Color };
+
+    /// `role`'s style in this theme: a title bold at `text.title`, a
+    /// heading semibold at `text.heading`, body text regular, a caption
+    /// at `text.small` in `text_muted` (libadwaita's `.title-2`,
+    /// `.heading`, `.caption`).
+    pub fn textStyle(t: Theme, role: TextRole) TextStyle {
+        return switch (role) {
+            .title => .{ .size = t.text.title, .weight = .bold, .color = t.colors.text },
+            .heading => .{ .size = t.text.heading, .weight = .semibold, .color = t.colors.text },
+            .body => .{ .size = t.text.body, .weight = .regular, .color = t.colors.text },
+            .caption => .{ .size = t.text.small, .weight = .regular, .color = t.colors.text_muted },
+        };
+    }
 
     /// What a token of code is, for any code view to color it: a
     /// keyword, a string... and in prose markup, a heading or a link.
@@ -199,7 +228,7 @@ pub const Theme = struct {
             .text_muted = .hex(0x959bb3), // Overlay 2 0x9399b2, raised to 4.5:1 on control
             .accent = .hex(0x89b4fa),
             .caret = .hex(0xf5e0dc),
-            .selection = .hex(0x45475a),
+            .selection = .hex(0x434c68), // surface0 0x313244 a fifth of the way to the accent (5.9:1 for text)
             .selection_unfocused = .hex(0x313244),
             .border = .hex(0x7f849c),
             .control = .hex(0x313244),
@@ -248,7 +277,7 @@ pub const Theme = struct {
             .text_muted = .hex(0x53546b), // Subtext 1 0x5c5f77, darkened past 4.5:1 on control (4.78:1, a margin for other checkers' rounding)
             .accent = .hex(0x164fba), // Latte blue 0x1e66f5, darkened past 4.5:1 on control (4.75:1; matched letters)
             .caret = .hex(0x4c4f69),
-            .selection = .hex(0xccd0da),
+            .selection = .hex(0xbecae1), // mantle 0xdce0e8 15% of the way to the accent (4.8:1 for text)
             .selection_unfocused = .hex(0xdce0e8),
             .border = .hex(0x7c7f93),
             .control = .hex(0xccd0da),
@@ -601,7 +630,7 @@ pub const Theme = struct {
             };
         if (s.radius) |r| scaleTo(&out.radii, "md", r, &.{ "sm", "md", "lg" });
         if (s.padding) |p| scaleTo(&out.spacing, "md", p, &.{ "xs", "sm", "md", "lg", "xl", "xxl" });
-        if (s.text_size) |z| scaleTo(&out.text, "body", z, &.{ "small", "body", "code", "title" });
+        if (s.text_size) |z| scaleTo(&out.text, "body", z, &.{ "small", "body", "code", "heading", "title" });
         return out;
     }
 
@@ -805,6 +834,25 @@ fn luminance(c: Color) f32 {
 }
 
 const testing = std.testing;
+
+test "#697: a selected row is tinted toward the accent, still readable" {
+    for ([_]Theme{ .dark, .light }) |t| {
+        const sel = t.colors.selection;
+        const off = t.colors.selection_unfocused;
+        // Nearer the accent's blue than the unfocused selection is.
+        try testing.expect(@as(i32, sel.b) - sel.r > @as(i32, off.b) - off.r + 8);
+        try testing.expect(Theme.contrast(t.colors.text, sel) >= 4.5);
+    }
+}
+
+test "#697: the type scale: titles bold, headings semibold, captions small and muted, scaled with the text size" {
+    const t = Theme.dark;
+    try testing.expectEqual(Theme.TextStyle{ .size = 20, .weight = .bold, .color = t.colors.text }, t.textStyle(.title));
+    try testing.expectEqual(Theme.TextStyle{ .size = 15, .weight = .semibold, .color = t.colors.text }, t.textStyle(.heading));
+    try testing.expectEqual(Theme.TextStyle{ .size = 14, .weight = .regular, .color = t.colors.text }, t.textStyle(.body));
+    try testing.expectEqual(Theme.TextStyle{ .size = 12, .weight = .regular, .color = t.colors.text_muted }, t.textStyle(.caption));
+    try testing.expectEqual(30, t.styled(.{ .text_size = 21 }).textStyle(.title).size);
+}
 
 test "contrast: black on white is 21, a color on itself 1" {
     try testing.expectApproxEqAbs(21, Theme.contrast(.hex(0x000000), .hex(0xffffff)), 0.05);
@@ -1130,7 +1178,7 @@ test "a style's radius, padding and text size set the medium token and scale the
     const t = Theme.dark.styled(.{ .radius = 8, .padding = 4, .text_size = 21 });
     try testing.expectEqual(Theme.Radii{ .sm = 4, .md = 8, .lg = 16, .full = 9999 }, t.radii);
     try testing.expectEqual(Theme.Spacing{ .xs = 1, .sm = 2, .md = 4, .lg = 6, .xl = 8, .xxl = 12 }, t.spacing);
-    try testing.expectEqual(Theme.TextSizes{ .small = 18, .body = 21, .code = 21, .title = 30 }, t.text);
+    try testing.expectEqual(Theme.TextSizes{ .small = 18, .body = 21, .code = 21, .heading = 22.5, .title = 30 }, t.text);
     // A theme whose medium token is 0 takes the value for every step;
     // a negative one is 0.
     var flat = Theme.dark;

@@ -232,7 +232,7 @@ fn mainPage(f: *Ui.Frame, st: *State, at: Rect, about: About, opts: AboutOptions
         y += side + gap;
     }
     const title_h = lineHeight(f, f.theme.text.title);
-    try label.label(f, .{ .x = at.x, .y = y, .w = at.w, .h = title_h }, about.name, .{ .size = f.theme.text.title, .@"align" = .center });
+    try label.label(f, .{ .x = at.x, .y = y, .w = at.w, .h = title_h }, about.name, .{ .role = .title, .@"align" = .center });
     y += title_h;
     const body_h = lineHeight(f, f.theme.text.body);
     if (about.developer.len > 0) {

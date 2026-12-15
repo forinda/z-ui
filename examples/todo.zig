@@ -53,8 +53,9 @@ pub const App = struct {
         // zui draws only what's built: the window's background first.
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
-        // The window: a padded column over the status bar. In it, the
-        // field and the Add button on a row, then a row per item. The
+        // The window: a padded column over the status bar. In it, a
+        // title, the field and the Add button on a row, then a row per
+        // item. The
         // column and the list may shrink past their items (`min = 0`):
         // the status bar stays in the window, and items that don't fit
         // are cut below.
@@ -62,6 +63,7 @@ pub const App = struct {
         var l: L.Layout = .init(f.arena);
         const window = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow });
         const body = try l.node(window, .{ .dir = .column, .width = .grow, .height = shrinks, .padding = .all(pad), .gap = pad });
+        const heading = try l.node(body, .{ .content = try w.labelContent(f, "Tasks", .{ .role = .title }) });
         const top = try l.node(body, .{ .width = .grow, .gap = gap });
         const field = try l.node(top, .{ .width = .grow, .height = .fixed(h) });
         const add_button = try l.node(top, .{ .width = .fixed(@round(80 * s)), .height = .fixed(h) });
@@ -71,6 +73,8 @@ pub const App = struct {
         const status = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text.small * s * 2)) });
         // In the window less its title bar, when zui draws one.
         l.solve(f.content);
+
+        try w.label(f, l.rect(heading), "Tasks", .{ .role = .title });
 
         // Enter in the field adds too.
         const typed = try w.textInput(f, @src(), l.rect(field), app.gpa, &app.draft, .{ .placeholder = "What needs doing?", .max_len = 200 });
@@ -99,9 +103,8 @@ pub fn main(init: std.process.Init) !void {
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
 
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "todo", null);
     defer window.close();
@@ -134,9 +137,8 @@ test "todo: type, add with Enter and the button, check one off" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .gpa = gpa };
     defer app.deinit();
 
@@ -178,13 +180,12 @@ test "todo: type, add with Enter and the button, check one off" {
     try testing.expectEqualStrings("1 of 2 done", (find(&ui, .status, "") orelse return error.NoStatus).label);
 }
 
-test "todo: the field takes the row less Add, the items go down it until the status bar, at any size" {
+test "todo: the title, then the field taking the row less Add, the items going down it until the status bar, at any size" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
     var app: App = .{ .gpa = gpa };
     defer app.deinit();
     for (0..12) |_| {
@@ -200,11 +201,14 @@ test "todo: the field takes the row less Add, the items go down it until the sta
         const height: f32 = @floatFromInt(size.h);
         const pad = zui.Theme.dark.spacing.lg * size.scale;
         const gap = zui.Theme.dark.spacing.sm * size.scale;
+        const title = find(&ui, .label, "Tasks").?.bounds;
+        try testing.expectEqual(pad, title.y);
+        const top = title.y + title.h + pad;
         const field = find(&ui, .text_input, "").?.bounds;
         const add = find(&ui, .button, "Add").?.bounds;
         const status = find(&ui, .status, "").?.bounds;
-        try testing.expectEqual(zui.DrawList.Rect{ .x = pad, .y = pad, .w = width - 2 * pad - gap - add.w, .h = field.h }, field);
-        try testing.expectEqual(zui.DrawList.Rect{ .x = width - pad - add.w, .y = pad, .w = 80 * size.scale, .h = field.h }, add);
+        try testing.expectEqual(zui.DrawList.Rect{ .x = pad, .y = top, .w = width - 2 * pad - gap - add.w, .h = field.h }, field);
+        try testing.expectEqual(zui.DrawList.Rect{ .x = width - pad - add.w, .y = top, .w = 80 * size.scale, .h = field.h }, add);
         try testing.expectEqual(zui.DrawList.Rect{ .x = 0, .y = height - status.h, .w = width, .h = @round(zui.Theme.dark.text.small * size.scale * 2) }, status);
         // The items: one under the other, the first a padding below the
         // field, the last above the status bar (the rest cut).
