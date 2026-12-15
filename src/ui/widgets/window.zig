@@ -158,7 +158,7 @@ const platform_frame = WindowFrame;
 /// of `rect`; returns the width they take, so an app can lay out its own
 /// title bar around them. `windowControlsStart` places the rest.
 pub fn windowControls(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, opts: Options) error{OutOfMemory}!f32 {
-    return controls(f, f.id(src, opts.key), rect, layoutOf(f).end, .end);
+    return controls(f, f.id(src, opts.key), rect, .end);
 }
 
 /// The window controls the desktop puts at the start (left) of a title
@@ -166,7 +166,7 @@ pub fn windowControls(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, re
 /// start of `rect`; returns the width they take (0 without such a
 /// layout). An app drawing its own title bar calls both.
 pub fn windowControlsStart(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, opts: Options) error{OutOfMemory}!f32 {
-    return controls(f, f.id(src, opts.key), rect, layoutOf(f).start, .start);
+    return controls(f, f.id(src, opts.key), rect, .start);
 }
 
 const System = @import("../platform/portal/settings.zig").System;
@@ -176,27 +176,25 @@ fn layoutOf(f: *const Ui.Frame) Layout {
     return f.system.button_layout orelse .default;
 }
 
-/// One side's controls, in `buttons`' order, those the window supports.
-fn controls(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, buttons: [3]?System.Button, at: enum { start, end }) error{OutOfMemory}!f32 {
+/// One side's controls (`at`), in the layout's order, those the window supports.
+fn controls(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, at: enum { start, end }) error{OutOfMemory}!f32 {
     try f.pushId(id);
     defer f.popId();
-    const w = f.window;
-    var shown: [3]Control = undefined;
-    var n: usize = 0;
-    for (buttons) |maybe| {
-        const b = maybe orelse break;
-        shown[n] = switch (b) {
-            .minimize => if (w.capabilities.minimize) .minimize else continue,
-            .maximize => if (!w.capabilities.maximize) continue else if (w.state.maximized) .restore else .maximize,
-            .close => .close,
-        };
-        n += 1;
-    }
-    if (n == 0) return 0;
     const pad = @round(f.theme.spacing.sm * f.scale);
     const side = @max(0, rect.h - 2 * pad);
-    const k: f32 = @floatFromInt(n);
-    const width = pad + side * k + pad * (k - 1);
+    // Both sides worked out alike by either call: in a bar too narrow
+    // for both, minimize goes, then maximize; close always stays.
+    const l = layoutOf(f);
+    var sides = [2]Shown{ shownOf(f, l.start), shownOf(f, l.end) };
+    for ([_]Control{ .minimize, .maximize, .restore }) |drop| {
+        if (sides[0].width(pad, side) + sides[1].width(pad, side) <= rect.w) break;
+        for (&sides) |*sd| sd.remove(drop);
+    }
+    const mine = sides[@intFromBool(at == .end)];
+    const n = mine.n;
+    const shown = mine.items;
+    if (n == 0) return 0;
+    const width = mine.width(pad, side);
     var x = switch (at) {
         .start => rect.x + pad,
         .end => rect.x + rect.w - width,
@@ -207,6 +205,42 @@ fn controls(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, buttons:
         x += side + pad;
     }
     return width;
+}
+
+/// The controls on one side, those the window supports, in order.
+const Shown = struct {
+    items: [3]Control = undefined,
+    n: usize = 0,
+
+    fn width(sd: Shown, pad: f32, side: f32) f32 {
+        if (sd.n == 0) return 0;
+        const k: f32 = @floatFromInt(sd.n);
+        return pad + side * k + pad * (k - 1);
+    }
+
+    fn remove(sd: *Shown, c: Control) void {
+        var j: usize = 0;
+        for (sd.items[0..sd.n]) |x| if (x != c) {
+            sd.items[j] = x;
+            j += 1;
+        };
+        sd.n = j;
+    }
+};
+
+fn shownOf(f: *const Ui.Frame, buttons: [3]?System.Button) Shown {
+    const w = f.window;
+    var sd: Shown = .{};
+    for (buttons) |maybe| {
+        const b = maybe orelse break;
+        sd.items[sd.n] = switch (b) {
+            .minimize => if (w.capabilities.minimize) .minimize else continue,
+            .maximize => if (!w.capabilities.maximize) continue else if (w.state.maximized) .restore else .maximize,
+            .close => .close,
+        };
+        sd.n += 1;
+    }
+    return sd;
 }
 
 /// One window control: a round hover backdrop and its symbol, drawn
@@ -434,6 +468,31 @@ test "windowControlsStart says how wide the start side is; windowControls the en
     t.ui.system.button_layout = null;
     f = try clientFrame(&t, 400, 100);
     try testing.expectEqual(0, try windowControlsStart(&f, @src(), bar, .{}));
+}
+
+test "a bar too narrow for both sides drops minimize, then maximize; close stays clickable, nothing overlaps" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.system.button_layout = .{ .start = .{ .close, null, null }, .end = .{ .minimize, .maximize, null } };
+    const Narrow = struct {
+        fn build(f: *Ui.Frame) !void {
+            const r: Rect = .{ .x = 0, .y = 0, .w = 76, .h = 40 };
+            _ = try windowControlsStart(f, @src(), r, .{});
+            _ = try windowControls(f, @src(), r, .{});
+        }
+    };
+    var f = try clientFrame(&t, 76, 100);
+    try Narrow.build(&f);
+    try testing.expectEqual(null, node(&f, "Minimize"));
+    const close = node(&f, "Close").?;
+    const max = node(&f, "Maximize").?;
+    try testing.expect(close.x + close.w <= max.x);
+    const c = center(close);
+    t_ui.click(&t.ui, c[0], c[1]);
+    f = try clientFrame(&t, 76, 100);
+    try Narrow.build(&f);
+    try testing.expectEqual(WindowFrame.Request.close, f.window_request.?);
 }
 
 test "the title stays centered and clear of controls on one side only" {
