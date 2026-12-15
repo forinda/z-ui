@@ -252,6 +252,9 @@ debug: ?*DebugServer = null,
 /// (`Bridge.takeRequests`: clicks, focus, values) through the app's
 /// input. Linux only.
 accessibility: ?*Bridge = null,
+/// Another window's frame was shown, or one closed: screen readers hear
+/// it once the turn of every window is done.
+a11y_others: bool = false,
 /// A value a screen reader set for a widget, for the next frame built
 /// with events (`Frame.requestedValue`).
 value_request: ?ValueRequest = null,
@@ -2624,10 +2627,19 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Screen readers ask about the frame shown, whose tree this is.
         a11y_busy = false; // the app may have taken the bridge away
         if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
-            a11y_busy = try a.poll(accessibleView(ui, main.focused));
+            var views: [Bridge.max_windows]Bridge.View = undefined;
+            a11y_busy = try a.poll(ui.accessibleViews(main.focused, &views));
             for (a.takeRequests()) |r| {
-                ui.applyRequest(r);
-                main.touch();
+                if (r.window == 0) {
+                    ui.applyRequest(r);
+                    main.touch();
+                } else for (ui.windows.open.items) |x| if (@backingInt(x.id) == r.window) {
+                    // Done in that window: its input and pending events.
+                    ui.swapWindow(&x.state);
+                    ui.applyRequest(r);
+                    ui.swapWindow(&x.state);
+                    x.loop.touch();
+                };
             }
         };
         // Which window has the keyboard focus, for every frame.
@@ -2649,6 +2661,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (x.close_now) {
                 ui.ranks.dropWindow(@backingInt(x.id));
                 ui.windows.closeAt(i);
+                ui.a11y_others = true;
                 try ui.syncAwake(); // what it asked goes with it
                 continue;
             }
@@ -2660,6 +2673,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (try closed) {
                 ui.ranks.dropWindow(@backingInt(x.id));
                 ui.windows.closeAt(i);
+                ui.a11y_others = true;
                 try ui.syncAwake();
                 continue;
             }
@@ -2670,6 +2684,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             i += 1;
         }
+        // Screen readers hear what the other windows' frames changed,
+        // and which opened or closed, with every window's state in place.
+        if (ui.a11y_others) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+            ui.a11y_others = false;
+            var views: [Bridge.max_windows]Bridge.View = undefined;
+            if (try a.frame(ui.accessibleViews(main.focused, &views))) a11y_busy = true;
+        };
         if (ui.windows.close_main) return;
         // Blocks until the compositor has something: input, a resize, a
         // close, or the frame callback that makes canDraw true again.
@@ -3042,12 +3063,14 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             try window.present(px, shown[0..region.len]);
         } else if (f.redraw) try window.requestFrame();
         if (@hasDecl(W, "syncPopups")) try ui.showPopups(window, &f);
-        // Screen readers hear what this frame changed.
-        // ponytail: the main window's tree only; another window's
-        // goes to screen readers once the bridge exports a frame per
-        // window.
-        if (is_main) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
-            if (try a.frame(accessibleView(ui, loop.focused))) a11y_busy.* = true;
+        // Screen readers hear what this frame changed: the main window's
+        // now, with the others' trees as sent; another's once every
+        // window's state is back in place (`run`).
+        if (!is_main) {
+            ui.a11y_others = true;
+        } else if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+            var views: [Bridge.max_windows]Bridge.View = undefined;
+            if (try a.frame(ui.accessibleViews(loop.focused, &views))) a11y_busy.* = true;
         };
         const t3: std.Io.Timestamp = .now(io, .awake);
         if (area != null) { // shown: a frame that changed nothing wasn't
@@ -3099,8 +3122,8 @@ pub const ValueRequest = struct { id: Id, value: f64 };
 /// Does what a screen reader asked (`Bridge.Request`) through the app's
 /// input, as a user would: a click as pointer events, focus as
 /// `Frame.focus` does it, a value for the next frame's widget.
-fn applyRequest(ui: *Ui, r: Bridge.Request) void {
-    switch (r) {
+fn applyRequest(ui: *Ui, asked: Bridge.Asked) void {
+    switch (asked.request) {
         .click => |p| {
             ui.addEvent(.{ .pointer_motion = .{ .x = p.x, .y = p.y } });
             ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = p.x, .y = p.y } });
@@ -3312,10 +3335,29 @@ fn windowFrameOf(window: anytype) WindowFrame {
 /// What the accessibility bridge answers from: the last frame's tree and
 /// the window it is in, at the size and scale the tree was built at.
 fn accessibleView(ui: *const Ui, focused: bool) Bridge.View {
-    const size = ui.semantics_size;
+    return viewOf(ui.semantics, ui.semantics_size, ui.title.items, focused);
+}
+
+/// The view of every window for screen readers (`Bridge.View.others`):
+/// the main one's, its state in `ui` (not while another's frame is
+/// built), and the others' in `others`.
+fn accessibleViews(ui: *const Ui, focused: bool, others: *[Bridge.max_windows]Bridge.View) Bridge.View {
+    var v = accessibleView(ui, focused);
+    var n: usize = 0;
+    for (ui.windows.open.items) |x| {
+        if (n == others.len) break;
+        others[n] = viewOf(x.state.semantics, x.state.semantics_size, x.state.title.items, x.loop.focused);
+        others[n].window = @backingInt(x.id);
+        n += 1;
+    }
+    v.others = others[0..n];
+    return v;
+}
+
+fn viewOf(nodes: []const Semantics.Node, size: Event.Size, title: []const u8, focused: bool) Bridge.View {
     return .{
-        .nodes = ui.semantics,
-        .title = ui.title.items,
+        .nodes = nodes,
+        .title = title,
         .width = size.width,
         .height = size.height,
         .scale = if (size.scale > 0) size.scale else 1,
