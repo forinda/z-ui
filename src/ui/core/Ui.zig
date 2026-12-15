@@ -2705,7 +2705,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // ponytail: the debug server sees the main window only (its
         // `screenshot`, `tree`, input); a `window` argument once tools
         // need the others.
-        if (ui.debug) |d| if (try d.poll(window, ui.semantics, ui.stats(), ui.pending.len)) main.touch();
+        if (ui.debug) |d| {
+            var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
+            if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
+                main.touch();
+                ui.markOthers(null);
+            }
+        }
         // The desktop's settings changed (the theme follows), or a portal
         // answered an open (the next frame hears it).
         if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
@@ -2830,8 +2836,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (!events) {
             var busy = false;
             if (ui.debug) |d| {
-                if (!main.dirty or main.built_hidden) try d.idle();
-                busy = d.pending(window, ui.pending.len); // requests held back: handle them first
+                var quiet = ui.windows.main_gone or !main.dirty or main.built_hidden;
+                for (ui.windows.open.items) |x| quiet = quiet and (!x.loop.dirty or x.loop.built_hidden);
+                if (quiet) try d.idle();
+                var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
+                busy = d.pendingWindows(ui.debugTargets(window, &targets)); // requests held back: handle them first
             }
             const now = clockMs(io, window);
             var timeout: ?i32 = null;
@@ -3082,6 +3091,23 @@ fn raiseAsked(ui: *Ui, window: anytype) !void {
     };
 }
 
+/// The app's open windows for the debug server (#562): the main one
+/// (id 0, its state in `ui`) and the others (theirs in `Other.state`).
+fn debugTargets(ui: *const Ui, window: anytype, buf: *[Windows.max + 1]DebugServer.Target(@TypeOf(window.*))) []const DebugServer.Target(@TypeOf(window.*)) {
+    const W = @TypeOf(window.*);
+    var n: usize = 0;
+    if (!ui.windows.main_gone) {
+        buf[0] = .{ .window = window, .nodes = ui.semantics, .queued = ui.pending.len, .title = ui.title.items, .width = ui.semantics_size.width, .height = ui.semantics_size.height, .focused = ui.windows.focused == .main };
+        n = 1;
+    }
+    for (ui.windows.open.items) |x| {
+        if (n == buf.len) break;
+        buf[n] = .{ .id = @backingInt(x.id), .window = @as(*W, @ptrCast(@alignCast(x.window))), .nodes = x.state.semantics, .queued = x.state.pending.len, .title = x.state.title.items, .width = x.state.semantics_size.width, .height = x.state.semantics_size.height, .focused = ui.windows.focused == x.id };
+        n += 1;
+    }
+    return buf[0..n];
+}
+
 /// The loop of the window hearing what is no window's own
 /// (`Windows.hearer`): the main one's, `main`, or another's.
 fn hearLoop(ui: *Ui, main: *Loop) *Loop {
@@ -3243,7 +3269,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             ui.text_area = f.text_area;
             loop.resend_text_area = false;
         }
-        if (is_main) if (ui.debug) |d| try d.frame(px.width, px.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
+        if (ui.debug) |d| try d.frameOf(@backingInt(ui.building), px.width, px.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
         const t1: std.Io.Timestamp = .now(io, .awake);
         // Only what changed is drawn and shown; a frame that changed
         // nothing just waits for the next one.
@@ -3299,7 +3325,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         if (ui.zoomNow() != f.zoom) loop.deadline = ui.clock_ms;
         if (f.redraw_at) |at| loop.wall_deadline = @min(loop.wall_deadline orelse std.math.maxInt(i96), at.ns);
         loop.zone_changed = false;
-    } else if (loop.dirty and is_main) if (ui.debug) |d| if ((d.wantsFrame() and !loop.built_hidden) or d.starved(window, ui.pending.len)) {
+    } else if (loop.dirty) if (ui.debug) |d| if ((d.wantsFrameOf(@backingInt(ui.building)) and !loop.built_hidden) or d.starved(window, ui.pending.len)) {
         // Compositors send no frame callbacks to hidden windows
         // (minimized, another workspace): a screenshot or wait_idle,
         // or input waiting for the app to take its events, would wait
@@ -3315,7 +3341,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // It took the frame's input: a close or maximize clicked in it
         // is asked for here, or never.
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
-        try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
+        try d.frameOf(@backingInt(ui.building), size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
         // ponytail: events held back for the next frame (a second
         // drop) wait here for the next event or request; build again
         // at once if a hidden window ever needs it.
