@@ -329,7 +329,7 @@ const pref_pages = [_]zui.widgets.PreferencesPage{
         .{ .title = "Advanced", .subtitle = "Rarely changed" },
         .{ .title = "Show hidden files" },
         .{ .title = "Network" },
-        .{ .title = "Use a proxy" },
+        .{ .title = "Use a proxy", .sub = .{ .name = "network", .title = "Network" } },
     } },
 };
 
@@ -340,6 +340,10 @@ fn preferences(app: *App, f: *zui.Ui.Frame) !void {
     const w = zui.widgets;
     var d = (try w.beginPreferencesDialog(f, @src(), &app.prefs_open, app.gpa, &app.prefs, &pref_pages, .{})) orelse return;
     const gap = @round(f.theme.spacing.xl * f.scale);
+    // A row a search picked, in the closed expander: open it.
+    if (d.seeking()) |row| if (std.mem.eql(u8, row.title, "Show hidden files")) {
+        app.advanced = true;
+    };
     while (try d.next()) |p| {
         const body = p.rect;
         var y = body.y;
@@ -1454,6 +1458,33 @@ test "widgets (#698): Ctrl+, opens the Preferences dialog: pages in a sidebar, a
     w8.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w8, &app, App.build);
     try testing.expect(find(&ui, .combobox, "Text size").?.state.focused);
+}
+
+test "widgets: a search finds rows that are hidden: one in a closed expander opens it, one on a sub-page pushes it; each focused" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
+    var app: App = .{ .prefs_open = true, .gpa = gpa };
+    defer app.deinit();
+    for ([_][]const u8{ "hidden files", "proxy" }, [_][]const u8{ "Show hidden files", "Use a proxy" }) |query, row| {
+        var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer w1.close();
+        try ui.run(testing.io, &w1, &app, App.build);
+        var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer w2.close();
+        click(&w2, find(&ui, .search_input, "Search Preferences").?.bounds);
+        w2.inject(.{ .text = .init(query) });
+        try ui.run(testing.io, &w2, &app, App.build);
+        var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer w3.close();
+        w3.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+        w3.advance(500);
+        try ui.run(testing.io, &w3, &app, App.build);
+        try testing.expect(find(&ui, .@"switch", row).?.state.focused);
+    }
 }
 
 test "widgets: changing a setting shows an info bar asking to restart; Restart takes it away" {

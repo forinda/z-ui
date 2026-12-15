@@ -145,7 +145,7 @@ pub const Findings = struct {
 };
 
 /// The roles a user acts on: each needs a name and room to hit.
-fn interactive(r: Role) bool {
+pub fn interactive(r: Role) bool {
     return switch (r) {
         .button, .checkbox, .text_input, .radio, .slider, .tab, .menuitem, .combobox, .spinbutton, .link, .toggle_button, .password_input, .search_input => true,
         else => false,
