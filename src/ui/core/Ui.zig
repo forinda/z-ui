@@ -8242,7 +8242,7 @@ const EditApp = struct {
         _ = try @import("../widgets/text_input.zig").textInput(f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, app.gpa, &app.text, .{ .history = &app.history });
     }
     fn can(app: *const EditApp, op: EditOp) bool {
-        return app.caps[@intFromEnum(op)];
+        return app.caps[@backingInt(op)];
     }
 };
 
