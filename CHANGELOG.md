@@ -10,6 +10,37 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+### Added
+
+- **Any window can close first.** Closing the main window while others are open now closes it alone, and `run` returns when the last window closes. Timers, posts, fds, portal answers, requests, sign-ins and the tray move to the first window still open; `Frame.hears` says which frame gets them. To quit the whole app when the main window closes, as before, call `f.closeWindowOf(id)` for each other window in the main window's frame that hears `.close`. ([#717](https://github.com/forinda/z-ui/pull/717))
+- **widgets:** zui v0.7.0 batch 2: button variants, real font weights and a type scale, a preferences dialog ([#710](https://github.com/forinda/z-ui/pull/710))
+- **widgets:** a preferences dialog: pages in a sidebar, search across every row, sub-pages, a narrow layout ([#708](https://github.com/forinda/z-ui/pull/708))
+- **core:** an app's Edit menu acts on the focused text field (Frame.edit, Frame.canEdit) ([#688](https://github.com/forinda/z-ui/pull/688))
+- **Screen readers see every window**: each of an app's windows is its own frame under the application, its nodes at
+  paths of their own, its events and activation its own. `Bridge.takeRequests` now returns `[]const Bridge.Asked`
+  (`window`, `request`) in place of `[]const Bridge.Request`: an app driving the bridge itself reads `.request`, and does
+  it in the window `.window` names (0 is the main one). Apps using `Ui.run` change nothing. ([#702](https://github.com/forinda/z-ui/pull/702))
+- **portal:** a second launch hands its working folder and environment to the running instance ([#671](https://github.com/forinda/z-ui/pull/671))
+
+### Changed
+
+- **Breaking:** **widgets:** window controls by the desktop's layout, a modified dot on tabs; a second launch's folder and environment ([#673](https://github.com/forinda/z-ui/pull/673))
+
+### Fixed
+
+- **widgets:** a non-closable modified tab keeps its dot on hover; window controls don't overlap on a narrow bar ([#675](https://github.com/forinda/z-ui/pull/675))
+- **Window controls follow the desktop's button layout**: with GNOME's `close,minimize,maximize:` (controls on the
+  left), `windowControls` draws only those the layout puts at the end (none there), and the rest are
+  `windowControlsStart`'s. An app with its own title bar (`Ui.title_bar = .app`) calls both, at the start and at the
+  end of its bar, and keeps room for the wider of the two on each side so a centered title stays centered. ([#674](https://github.com/forinda/z-ui/pull/674))
+
+### Other
+
+- zui v0.7.0 batch 3: windows close in any order, raise, debug windows, theme pairs JSON, wrapping and late tooltips, child processes ([#719](https://github.com/forinda/z-ui/pull/719))
+- zui v0.7.0 batch: zoom, edit menu, every window for screen readers, navigation widgets, test finders, a11y audit, portal and dialog parents ([#705](https://github.com/forinda/z-ui/pull/705))
+
 ## [0.6.0] - 2026-12-12
 
 ### Added
@@ -253,7 +284,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/forinda/z-ui/releases/tag/v0.7.0
 [0.6.0]: https://github.com/forinda/z-ui/releases/tag/v0.6.0
 [0.5.0]: https://github.com/forinda/z-ui/releases/tag/v0.5.0
 [0.4.0]: https://github.com/forinda/z-ui/releases/tag/v0.4.0
