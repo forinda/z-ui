@@ -20,8 +20,9 @@
 //! routes each event by object: a surface's to its window, the pointer's
 //! to the window it entered (`wl_pointer.enter` names the surface), keys
 //! to the one with the keyboard focus (`wl_keyboard.enter`), a drag from
-//! another app to the one it entered (`wl_data_device.enter`).
-//!
+//! another app to the one it entered (`wl_data_device.enter`). The
+//! first window may close first (`retire`, #563): its toplevel goes, the
+//! connection and seat stay for the others until its `close`.
 //!
 //! Popups (`syncPopups`): menus, dropdowns and tooltips on surfaces of
 //! their own with the xdg_popup role, each a `Window` in the first
@@ -366,6 +367,8 @@ parent: ?*Window = null,
 others: std.ArrayList(*Window) = .empty,
 /// Its first window closed before it: `close` frees it alone.
 orphaned: bool = false,
+/// The first window's own toplevel closed while others stay (`retire`).
+retired: bool = false,
 /// Of the first window: the window the pointer is over, the one with
 /// the keyboard focus, and the one a drag from another app last entered
 /// (this one or another); null for none.
@@ -745,6 +748,21 @@ pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Err
     try o.createToplevel(title, null);
     while (!o.configured) try w.dispatch();
     return o;
+}
+
+/// Closes the first window's own toplevel while windows opened from it
+/// stay (#563): its popups, role, surface and buffers go; the
+/// connection, the seat and the clipboard stay for the others, so any
+/// window can close first. It draws and hears nothing after; `close`
+/// still ends it all, once the others closed or as the app quits.
+pub fn retire(w: *Window) void {
+    if (w.parent != null or w.retired) return; // the first window's alone
+    w.closePopups();
+    w.destroyToplevel();
+    w.retired = true;
+    w.frame_callback = 0;
+    w.configured = false;
+    w.events = .{};
 }
 
 /// The first window: the one with the connection and the seat.
@@ -1367,6 +1385,10 @@ pub fn inject(w: *Window, e: Event) void {
 
 /// Takes the oldest event that hasn't been handled yet.
 pub fn nextEvent(w: *Window) ?Event {
+    if (w.retired) {
+        w.events = .{}; // routed to it with no surface of its own: nobody's
+        return null;
+    }
     return w.events.pop();
 }
 
@@ -1755,7 +1777,7 @@ pub fn needsCommit(w: *const Window) bool {
 /// animating app is still paced by the display. `canDraw` is false until
 /// the callback fires.
 pub fn requestFrame(w: *Window) Error!void {
-    if (w.frame_callback != 0) return;
+    if (w.frame_callback != 0 or w.retired) return;
     try w.askFrame();
     try w.link().request(w.surface, op.surface_commit, .{});
 }
@@ -5355,6 +5377,42 @@ test "#230: a second toplevel on one connection: its own configure and close; in
     // Its own objects went; the first window's toplevel stayed until its close.
     const gone = f.find(0, toplevel, op.toplevel_destroy).?;
     try testing.expect(f.find(0, f.toplevel, op.toplevel_destroy).? > gone);
+}
+
+test "#563: the first window retired: its toplevel goes, the second keeps the connection, its events and its frames" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    const o = try w.openWindow("second", 30, 20);
+    const main_toplevel = w.toplevel;
+    const main_surface = w.surface;
+    w.retire();
+    try testing.expect(w.retired);
+    try testing.expectEqual(0, w.surface);
+    try testing.expect(w.canDraw()); // nothing of its own to wait for
+    // The second still hears the compositor through the first's
+    // connection: a close for it alone.
+    while (o.nextEvent()) |_| {} // its first resize
+    try f.server.request(o.toplevel, 1, .{});
+    var tries: u32 = 0;
+    while (o.events.len == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try expectEvents(o, &.{.close});
+    // And draws.
+    try o.present(try o.frame(), null);
+    try testing.expect(!o.canDraw());
+    try f.server.request(o.frame_callback, 0, .{@as(u32, 0)}); // done
+    tries = 0;
+    while (!o.canDraw() and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(o.canDraw());
+    const toplevel = o.toplevel;
+    o.close();
+    w.close();
+    f.join();
+    // The first's toplevel and surface went at its retire, before the second's.
+    const gone = f.find(0, main_toplevel, op.toplevel_destroy).?;
+    try testing.expect(gone < f.find(0, toplevel, op.toplevel_destroy).?);
+    try testing.expect(f.find(0, main_surface, op.surface_destroy).? < f.find(0, toplevel, op.toplevel_destroy).?);
 }
 
 test "#230: the first window's close destroys the others' toplevels; each frees itself after" {

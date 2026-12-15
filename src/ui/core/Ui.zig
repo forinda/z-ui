@@ -396,9 +396,10 @@ zone_checked_ms: ?i64 = null,
 title_bar: TitleBar = .auto,
 /// Whether the app answers a close ("save changes?"): the frame hears
 /// `Frame.close_requested` and the window stays open until the app calls
-/// `Frame.closeWindow`, now or in a later frame. Off, a close ends `run`
-/// after one last frame (built, not shown), so an app that doesn't look
-/// can't keep its window open by mistake.
+/// `Frame.closeWindow`, now or in a later frame. Off, a close closes the
+/// window after one last frame (built, not shown), so an app that
+/// doesn't look can't keep its window open by mistake; `run` returns
+/// once no window is open.
 confirm_close: bool = false,
 /// The events taken this turn of `run` hold a close the user asked for
 /// (`Frame.close_requested`).
@@ -542,10 +543,11 @@ pub const WindowOptions = struct {
 
 /// The app's windows besides the main one (`Ui.windows`): those asked
 /// for (`openWindow`), opened by `run` on its next turn, and those open.
-/// Closing one closes it alone; closing the main one ends `run`.
-// ponytail: the main window owns the Wayland connection, so its close
-// ends the app with every window; a second editor window outliving the
-// first needs the connection (and the seat) apart from any window.
+/// Closing one closes it alone, the main one too (#563): its platform
+/// window keeps the connection for the others (`retire`); `run` returns
+/// once no window is open.
+// ponytail: the app always ends with its last window; a tray app that
+// keeps running with none (#390) needs a way to say so.
 // ponytail: no raising another of the app's windows from code; that's
 // xdg-activation's get_activation_token with the last input's serial,
 // then `activate` on the window.
@@ -562,6 +564,10 @@ pub const Windows = struct {
     focused: ?WindowId = .main,
     /// A frame of another window closed the main one (`closeWindowOf`).
     close_main: bool = false,
+    /// The main window closed while others stayed open (#563): its
+    /// platform window keeps the connection (`retire`), nothing of its
+    /// own is built; `run` goes on until the last one closes.
+    main_gone: bool = false,
 
     /// Most windows open or asked for at once, besides the main one.
     pub const max = 16;
@@ -592,8 +598,17 @@ pub const Windows = struct {
         return false;
     }
 
+    /// The window whose frames hear what isn't any window's own: timers,
+    /// posts, fds, portal answers, requests, sign-ins, the tray. The main
+    /// one, or once it closed (#563) the first still open.
+    pub fn hearer(ws: *const Windows) WindowId {
+        if (!ws.main_gone) return .main;
+        for (ws.open.items) |x| if (!x.close_now) return x.id;
+        return .main;
+    }
+
     pub fn isOpen(ws: *const Windows, id: WindowId) bool {
-        if (id == .main) return true;
+        if (id == .main) return !ws.main_gone;
         for (ws.queued.items) |q| if (q.id == id) return true;
         for (ws.open.items) |x| if (x.id == id and !x.close_now) return true;
         return false;
@@ -601,8 +616,9 @@ pub const Windows = struct {
 
     /// Closes `id` on `run`'s next turn, with no last frame (its own
     /// frame's `Frame.closeWindow` gives one); one asked for and not
-    /// open yet never opens. The main window: `run` returns. Nothing for
-    /// one closed already.
+    /// open yet never opens. The main window closes as another does
+    /// (#563): `run` returns once no window is open. Nothing for one
+    /// closed already.
     pub fn close(ws: *Windows, id: WindowId) void {
         if (id == .main) {
             ws.close_main = true;
@@ -916,7 +932,7 @@ pub const Frame = struct {
     /// this is the last frame. A close asked again (while a "save
     /// changes?" dialog shows) comes again the same way.
     close_requested: bool = false,
-    /// Set by `closeWindow`: `run` returns once this frame is built.
+    /// Set by `closeWindow`: the window closes once this frame is built.
     close_window: bool = false,
     /// What happened since the last frame, oldest first.
     events: []const Event = &.{},
@@ -1069,8 +1085,17 @@ pub const Frame = struct {
         return ws.isOpen(which);
     }
 
+    /// Whether this frame's window hears what is no window's own (timers,
+    /// posts, portal answers): the main one, or once it closed the first
+    /// still open (`Windows.hearer`).
+    pub fn hears(f: *const Frame) bool {
+        const ws = f.windows orelse return f.window_id == .main;
+        return f.window_id == ws.hearer();
+    }
+
     /// Closes window `id`: this frame's own as `closeWindow`; another on
-    /// the next turn, with no last frame; the main one ends `run`.
+    /// the next turn, with no last frame; the main one as the others
+    /// (#563).
     pub fn closeWindowOf(f: *Frame, which: WindowId) void {
         if (which == f.window_id) return f.closeWindow();
         if (f.windows) |ws| ws.close(which);
@@ -1409,7 +1434,7 @@ pub const Frame = struct {
     // portal answers are; routing them to the window that asked would
     // let other windows pick too.
     pub fn canPickColor(f: *Frame) error{OutOfMemory}!bool {
-        if (builtin.os.tag != .linux or f.window_id != .main) return false;
+        if (builtin.os.tag != .linux or !f.hears()) return false;
         const d = f.desktop orelse return false;
         return d.canPickColor();
     }
@@ -1421,7 +1446,7 @@ pub const Frame = struct {
     /// `NoPortal` without `Ui.connectDesktop`, off Linux or in a window
     /// but the main one (`canPickColor`).
     pub fn pickColor(f: *Frame) error{ OutOfMemory, NoPortal }!u32 {
-        if (builtin.os.tag != .linux or f.window_id != .main) return error.NoPortal;
+        if (builtin.os.tag != .linux or !f.hears()) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.pickColor();
     }
@@ -1463,9 +1488,11 @@ pub const Frame = struct {
     // Inhibit (wlroots' doesn't) won't hold idle off. Wayland's
     // idle-inhibit-unstable-v1 on the window's surface would, while the
     // window shows.
-    /// Closes the window: `run` returns after this frame, which isn't
-    /// shown. The answer to `close_requested`, or a Quit of the app's own.
-    /// (The window itself is torn down by its owner, `Window.close`.)
+    /// Closes the window after this frame, which isn't shown: the answer
+    /// to `close_requested`. The last window closed, `run` returns (an
+    /// app's Quit closes each, `closeWindowOf`). The main window keeps
+    /// its connection for the others (#563); its owner tears it down,
+    /// `Window.close`, once `run` returned.
     pub fn closeWindow(f: *Frame) void {
         f.close_window = true;
     }
@@ -2159,7 +2186,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     ui.awake_reason = f.awake_reason;
     try ui.syncAwake();
     // The tray shows what the main window's frames ask (`Frame.tray`).
-    if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == .main) try ui.syncTray(d, &f);
+    if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) try ui.syncTray(d, &f);
     // The window's frame goes over the app's, taking presses first.
     f.scale = scale;
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
@@ -2566,8 +2593,11 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// which. The main window goes first each turn, so the global answers
 /// (timers, posts, portals' answers) it alone hears are in before the
 /// others are built; a frame that took input has every other window
-/// built again. Windows still open when `run` returns stay for the next
-/// `run` (on the same type of window) or `deinit`, which closes them.
+/// built again. Any window may close first (#563): once the main one
+/// did, the first other still open hears those answers, and `run`
+/// returns when the last closes. Windows still open when `run` returns
+/// stay for the next `run` (on the same type of window) or `deinit`,
+/// which closes them.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const W = @TypeOf(window.*);
     var main: Loop = .{ .focused = isFocused(window) };
@@ -2626,7 +2656,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // in what the frames see.
         if (@hasDecl(W, "takeWallTimer")) if (window.takeWallTimer() == .clock_changed) ui.timeChanged(&main);
         ui.wall = wallOf(io, window);
-        if (ui.windows.close_main) return;
+        if (ui.windows.close_main) {
+            ui.windows.close_main = false;
+            if (!ui.retireMain(window)) return;
+        }
         try ui.openQueued(window);
         if (ui.waker.take()) ui.markAll(&main); // another thread asked for a frame
         // The app's timers came due, its fds are ready or a worker
@@ -2635,7 +2668,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // (minimized) gets no frame callback: they wait until it shows.
         // Build off screen for them, as for the debug server, if an app
         // needs to hear them while hidden.
-        if (ui.sources.tick(ui.clock_ms)) main.touch();
+        if (ui.sources.tick(ui.clock_ms)) ui.hearLoop(&main).touch();
         // Requests past a timeout end; answers are heard in the main
         // window's next frame.
         _ = ui.net.poll(ui.clock_ms);
@@ -2644,7 +2677,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (!@hasField(W, "wake_fd")) ui.net.settle();
         // Sign-ins: deadlines, device polls (their answers just taken).
         _ = try ui.sign_in.poll(&ui.net, ui.clock_ms);
-        if (ui.net.answered() or ui.sign_in.answered() or ui.sign_in.changed()) main.touch();
+        if (ui.net.answered() or ui.sign_in.answered() or ui.sign_in.changed()) ui.hearLoop(&main).touch();
         if (ui.net.progressed(ui.clock_ms)) {
             // Any window may show it.
             main.touch();
@@ -2676,9 +2709,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // The eyedropper came or went: a frame shows it.
             if (d.pick_color_news) {
                 d.pick_color_news = false;
-                main.touch();
+                ui.hearLoop(&main).touch();
             }
-            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.keyring.answers.items.len > 0) main.touch();
+            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.keyring.answers.items.len > 0) ui.hearLoop(&main).touch();
         };
         // The zone changed (the system's followed, or the app read it
         // again): every window is built in it, and hears so.
@@ -2711,7 +2744,16 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             ui.windows.focused = x.id;
         };
         ui.building = .main;
-        if (try ui.turn(io, window, &main, &a11y_busy, ctx, build)) return;
+        if (ui.windows.main_gone) {
+            while (window.nextEvent()) |_| {} // no surface of its own: nobody's
+            // Its time ran out (headless): no more input will come.
+            if (@hasField(W, "ended") and window.ended) return;
+        } else if (try ui.turn(io, window, &main, &a11y_busy, ctx, build)) {
+            // Its time running out ends `run`; a close leaves the others
+            // open, if any.
+            if (@hasField(W, "ended") and window.ended) return;
+            if (!ui.retireMain(window)) return;
+        }
         if (main.acted) ui.markOthers(null);
         // The app's other windows, each with its own state in `ui`
         // while its turn goes.
@@ -2741,12 +2783,16 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 continue;
             }
             if (x.loop.acted) {
-                main.touch();
-                redo_main = true;
+                if (!ui.windows.main_gone) {
+                    main.touch();
+                    redo_main = true;
+                }
                 ui.markOthers(x.id);
             }
             i += 1;
         }
+        // The main window closed, then the last other: nothing left.
+        if (ui.windows.main_gone and ui.windows.open.items.len == 0) return;
         // Screen readers hear what the other windows' frames changed,
         // and which opened or closed, with every window's state in place.
         if (ui.a11y_others) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
@@ -2990,6 +3036,36 @@ fn markAll(ui: *Ui, main: *Loop) void {
 
 /// The other windows but `except` need a new frame: what one window's
 /// input changed may show in all of them.
+/// The loop of the window hearing what is no window's own
+/// (`Windows.hearer`): the main one's, `main`, or another's.
+fn hearLoop(ui: *Ui, main: *Loop) *Loop {
+    const id = ui.windows.hearer();
+    if (id == .main) return main;
+    return &ui.windows.find(id).?.loop;
+}
+
+/// The main window closed (#563): with others open its platform window
+/// gives up its surface and keeps the connection for them (`retire`),
+/// and true; false when `run` should return (no other window open, or
+/// a platform window that can't).
+fn retireMain(ui: *Ui, window: anytype) bool {
+    const W = @TypeOf(window.*);
+    if (!@hasDecl(W, "retire")) return false;
+    var open = false;
+    for (ui.windows.open.items) |x| open = open or !x.close_now;
+    if (!open) return false;
+    window.retire();
+    ui.windows.main_gone = true;
+    ui.ranks.dropWindow(@backingInt(WindowId.main));
+    // What it held awake goes with it.
+    ui.keep_awake = .{};
+    ui.syncAwake() catch {};
+    // ponytail: screen readers still see the main window's last tree
+    // (an AT-SPI frame with its nodes) until `run` ends; the bridge has
+    // no main window to take away yet.
+    return true;
+}
+
 fn markOthers(ui: *Ui, except: ?WindowId) void {
     for (ui.windows.open.items) |x| if (x.id != except) x.loop.touch();
 }
@@ -3140,7 +3216,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // the main window's frames: one only another window draws is
         // averaged again after each of the main's. Sweep once per turn,
         // over every window's frame, if apps draw big pictures there.
-        if (is_main) ui.images.sweep(f.list.commands.items);
+        if (ui.building == ui.windows.hearer()) ui.images.sweep(f.list.commands.items);
         const t2: std.Io.Timestamp = .now(io, .awake);
         if (area) |region| {
             const WindowArea = W.Area;
@@ -3514,8 +3590,9 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var activations: []const Activation = &.{};
     var tray_events: []const TrayEvent = &.{};
     var secret_answers: []const secrets.Answer = &.{};
-    // They go to the main window's frames (`run` builds it first).
-    const is_main = ui.building == .main;
+    // They go to the main window's frames (`run` builds it first), or
+    // once it closed to the first window still open (#563).
+    const is_main = ui.building == ui.windows.hearer();
     if (ui.desktop) |*d| if (!ui.hold_events and is_main) {
         // A sign-in's browser open is zui's, not the app's.
         var opens: std.ArrayList(Opened) = .empty;
@@ -7281,6 +7358,62 @@ test "#230: closing the other window closes it alone; the main one runs on" {
     try testing.expect(!ui.windows.isOpen(other));
     try testing.expectEqual(null, ui.platformWindow(Headless, other));
     try testing.expectEqual(0, w.others.items.len); // the platform window too
+}
+
+test "#563: the main window closed while another is open: run goes on with the other; its close ends run" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    const other = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.inject(.close); // the user closes the main window
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expectEqual(1, app.closes[0]);
+    try testing.expect(ui.windows.isOpen(other));
+    try testing.expect(w.retired); // its surface gone, the connection kept
+    try testing.expect(app.frames[1] > 0);
+    // The other still takes input; the main one isn't built again.
+    const main_frames = app.frames[0];
+    const o = ui.platformWindow(Headless, other).?;
+    clickAt(o, 1, 1);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expectEqual(1, app.clicks[1]);
+    try testing.expectEqual(main_frames, app.frames[0]);
+    // The last window closed: run ends at once, its time not run out.
+    o.inject(.close);
+    w.advance(1000);
+    const before = w.clock;
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expect(!ui.windows.isOpen(other));
+    try testing.expect(w.clock < before + 1000);
+}
+
+test "#563: once the main window closed, posts are heard by a window still open" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        heard: [2]u32 = .{ 0, 0 },
+        fn build(app: *@This(), f: *Frame) !void {
+            const k: usize = if (f.window_id == .main) 0 else 1;
+            app.heard[k] += @intCast(f.posts.len);
+        }
+    };
+    var app: App = .{};
+    _ = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.inject(.close);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try ui.post(.{ .kind = 1, .value = 7 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual([2]u32{ 0, 1 }, app.heard);
 }
 
 test "review of #650: a closed window's rankings go with it" {

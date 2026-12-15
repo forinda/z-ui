@@ -136,6 +136,9 @@ until: i64 = 0,
 /// the end of the run, not one an app asked to confirm can refuse
 /// (`Ui.confirm_close`). `advance` gives more time.
 ended: bool = false,
+/// The first window closed while others are open (`retire`): nothing
+/// drawn, its events dropped; its clock and the others' callbacks go on.
+retired: bool = false,
 /// Frame pacing: after a present, the next frame may be drawn this much
 /// later (a 60 Hz display).
 frame_ms: i64 = 16,
@@ -297,6 +300,7 @@ pub fn resize(w: *Window, width: i32, height: i32, scale: f32) Error!void {
 
 /// Queues `e` as if the user had done it.
 pub fn inject(w: *Window, e: Event) void {
+    if (w.retired) return;
     w.events.push(e);
 }
 
@@ -346,6 +350,14 @@ pub fn releaseKey(w: *Window) void {
 /// False while the last present's frame callback is pending.
 pub fn canDraw(w: *const Window) bool {
     return w.frame_due == null;
+}
+
+/// Closes the first window's own window while others stay open (#563):
+/// it draws no more and hears nothing; `close` still ends it all, after.
+pub fn retire(w: *Window) void {
+    w.retired = true;
+    w.frame_due = null;
+    w.events = .{};
 }
 
 /// The buffer to draw into, holding the last frame.
@@ -709,6 +721,7 @@ pub fn needsCommit(w: *const Window) bool {
 
 /// Waits for the next frame without showing anything new.
 pub fn requestFrame(w: *Window) Error!void {
+    if (w.retired) return;
     w.askFrame();
 }
 
@@ -770,7 +783,7 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     w.frame_due = null;
     for (w.others.items) |o| o.frame_due = null;
     w.ended = true;
-    w.events.push(.close);
+    if (!w.retired) w.events.push(.close);
     return true;
 }
 
@@ -850,6 +863,25 @@ test "the first window's wait fires every window's frame callback, and wakes for
     try testing.expectEqual(Event.close, w.nextEvent().?);
     try testing.expectEqual(null, o.nextEvent());
     try testing.expectEqual(100, o.clock);
+}
+
+test "#563: the first window retired: no more frames of its own, its events dropped, the others' clock and callbacks go on" {
+    var w: Window = try .open(testing.allocator, 8, 4, 1);
+    const o = try w.openWindow("second", 4, 4);
+    w.retire();
+    try testing.expect(w.retired);
+    try w.requestFrame();
+    try testing.expect(w.canDraw()); // asks nothing: no callback to wait for
+    w.inject(.pointer_leave);
+    try testing.expectEqual(null, w.nextEvent());
+    while (o.nextEvent()) |_| {} // its first resize
+    try o.requestFrame();
+    try testing.expect(!o.canDraw());
+    w.advance(100);
+    try testing.expect(try w.wait(null));
+    try testing.expect(o.canDraw());
+    o.close();
+    w.close();
 }
 
 test "windows close in any order: the first one's closing leaves the others to free themselves" {
