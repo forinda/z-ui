@@ -529,6 +529,13 @@ pub const WindowOptions = struct {
     limits: platform_frame.Limits = .{},
     /// Its zoom (`Ui.zoom`); null follows the main window's.
     zoom: ?f32 = null,
+    /// The window it is a dialog of (`.main` or another open one), kept
+    /// above it by the compositor; null: a window of its own. A parent
+    /// not open when it opens: none.
+    parent: ?WindowId = null,
+    /// Modal to `parent` (xdg-dialog-v1: GNOME attaches it and dims the
+    /// parent); nothing without a parent or the protocol.
+    modal: bool = false,
 };
 
 /// The app's windows besides the main one (`Ui.windows`): those asked
@@ -2845,6 +2852,11 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
             continue;
         };
         x.loop.window_frame = windowFrameOf(w);
+        // A dialog of another window: the main one (`window`) or one open.
+        if (@hasDecl(W, "setDialog")) if (o.parent) |pid| {
+            const parent: ?*W = if (pid == .main) window else if (ws.find(pid)) |px| (if (px.kind == kindOf(W)) @as(*W, @ptrCast(@alignCast(px.window))) else null) else null;
+            if (parent) |pw| w.setDialog(pw, o.modal) catch |err| log.info("a window's parent not set: {t}", .{err});
+        };
         ws.open.appendAssumeCapacity(x);
     }
 }
@@ -7128,6 +7140,30 @@ test "#230: a second window: its own frames, buffer, title and input; a click th
     try testing.expectEqual(0xff000000, w.bitmap().get(1, 0));
     // Each window drew into its own buffer.
     try testing.expect(o.presented > 0 and w.presented > 0);
+}
+
+test "#686: a window opened with a parent is its dialog, modal when asked" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    const prefs = try ui.openWindow(.{ .title = "Preferences", .width = 6, .height = 3, .parent = .main, .modal = true });
+    const free = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    const p = ui.platformWindow(Headless, prefs).?;
+    try testing.expectEqual(&w, p.dialog_of.?);
+    try testing.expect(p.modal);
+    try testing.expectEqual(null, ui.platformWindow(Headless, free).?.dialog_of);
+    // Another window's dialog.
+    const sub = try ui.openWindow(.{ .width = 4, .height = 4, .parent = prefs });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    const s = ui.platformWindow(Headless, sub).?;
+    try testing.expectEqual(p, s.dialog_of.?);
+    try testing.expect(!s.modal);
 }
 
 test "#230: closing the other window closes it alone; the main one runs on" {

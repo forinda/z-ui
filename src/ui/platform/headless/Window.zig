@@ -119,6 +119,9 @@ zone_env: ?*const std.process.Environ.Map = null,
 /// What `exportHandle` gives: a test's stand-in for a Wayland window's
 /// xdg-foreign handle.
 export_handle: ?[]const u8 = null,
+/// The window it is a dialog of (`setDialog`), and whether modal to it.
+dialog_of: ?*Window = null,
+modal: bool = false,
 /// The wall-clock timer (`setWallTimer`), in ns since 1970; null when
 /// disarmed.
 wall_timer: ?i96 = null,
@@ -389,6 +392,13 @@ pub fn setAppId(w: *Window, id: []const u8) error{InvalidAppId}!void {
 pub fn activate(w: *Window, token: []const u8) Error!void {
     w.token_len = @min(token.len, w.token_buf.len);
     @memcpy(w.token_buf[0..w.token_len], token[0..w.token_len]);
+}
+
+/// Keeps what a Wayland window would tell the compositor: a dialog of
+/// `parent` (`dialog_of`), `modal` to it.
+pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
+    w.dialog_of = parent;
+    w.modal = modal;
 }
 
 /// The handle other clients would know the window by (a Wayland
