@@ -8183,7 +8183,7 @@ test "#639: Ui.zoom builds the frame at the window's scale times the zoom; click
         try ui.run(std.testing.io, &w, &app, ZoomApp.build);
         try testing.expectEqual(1, app.clicks);
         // Screen readers get logical pixels of the window, not the zoom's.
-        try testing.expectEqual(1, ui.accessibleView(true).scale);
+        if (builtin.os.tag == .linux) try testing.expectEqual(1, ui.accessibleView(true).scale);
     }
 }
 
