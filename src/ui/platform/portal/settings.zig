@@ -18,7 +18,8 @@
 //! (`org.freedesktop.appearance`: color-scheme, accent-color, contrast,
 //! reduced-motion); GNOME's schemas for the rest:
 //! https://gitlab.gnome.org/GNOME/gsettings-desktop-schemas
-//! (`org.gnome.desktop.interface`, `org.gnome.desktop.peripherals.mouse`).
+//! (`org.gnome.desktop.interface`, `org.gnome.desktop.peripherals.mouse`,
+//! `org.gnome.desktop.wm.preferences` `button-layout`).
 
 const std = @import("std");
 const wire = @import("../dbus/wire.zig");
@@ -46,11 +47,57 @@ pub const System = struct {
     caret_blink_ms: ?u32 = null,
     /// Two clicks closer than this (ms) are a double click.
     double_click_ms: ?u32 = null,
+    /// Where the window's buttons go and in what order
+    /// (`org.gnome.desktop.wm.preferences` `button-layout`, what GTK
+    /// calls `gtk-decoration-layout`).
+    button_layout: ?ButtonLayout = null,
 
     /// The color schemes the portal names.
     pub const ColorScheme = enum { no_preference, dark, light };
     /// The contrast levels the portal names.
     pub const Contrast = enum { normal, high };
+
+    /// A window button a title bar can show.
+    pub const Button = enum { minimize, maximize, close };
+
+    /// The window buttons at each end of a title bar, in order, from the
+    /// start (left) and the end (right); null past the last.
+    pub const ButtonLayout = struct {
+        start: [3]?Button = .{ null, null, null },
+        end: [3]?Button = .{ null, null, null },
+
+        /// The layout without a desktop's: all three at the end.
+        pub const default: ButtonLayout = .{ .end = .{ .minimize, .maximize, .close } };
+
+        /// Longest `button-layout` text read; longer is no layout.
+        pub const max_text = 256;
+
+        /// Reads GNOME's `button-layout`: names before the colon go at
+        /// the start, after it at the end (no colon: all at the start, as
+        /// GTK reads it), separated by commas. Names other than
+        /// minimize, maximize and close (`appmenu`, `icon`, `spacer`) are
+        /// skipped, a button named twice is kept where it came first.
+        /// Null past `max_text` bytes.
+        pub fn parse(text: []const u8) ?ButtonLayout {
+            if (text.len > max_text) return null;
+            var l: ButtonLayout = .{};
+            var seen: [3]bool = .{ false, false, false };
+            const colon = std.mem.indexOfScalar(u8, text, ':');
+            const sides = [2][]const u8{ text[0 .. colon orelse text.len], if (colon) |c| text[c + 1 ..] else "" };
+            for (sides, [2]*[3]?Button{ &l.start, &l.end }) |side, out| {
+                var n: usize = 0;
+                var it = std.mem.splitScalar(u8, side, ',');
+                while (it.next()) |raw| {
+                    const b = std.meta.stringToEnum(Button, std.mem.trim(u8, raw, " ")) orelse continue;
+                    if (seen[@backingInt(b)]) continue;
+                    seen[@backingInt(b)] = true;
+                    out[n] = b;
+                    n += 1;
+                }
+            }
+            return l;
+        }
+    };
 
     /// Whether motion should be cut down: the desktop asked to reduce
     /// it, or turned animations off. False when it said neither.
@@ -64,6 +111,7 @@ pub const namespaces = [_][]const u8{
     "org.freedesktop.appearance",
     "org.gnome.desktop.interface",
     "org.gnome.desktop.peripherals.mouse",
+    "org.gnome.desktop.wm.preferences",
 };
 
 /// Keys `readAll` looks at, at most, over every namespace: a reply
@@ -140,6 +188,12 @@ pub fn apply(s: *System, namespace: []const u8, key: []const u8, value: *wire.Re
     } else if (eql(u8, namespace, "org.gnome.desktop.peripherals.mouse")) {
         if (eql(u8, key, "double-click")) {
             if (msOf(value)) |v| s.double_click_ms = v;
+        }
+    } else if (eql(u8, namespace, "org.gnome.desktop.wm.preferences")) {
+        if (eql(u8, key, "button-layout")) {
+            if (value.string()) |v| {
+                if (System.ButtonLayout.parse(v)) |l| s.button_layout = l;
+            } else |_| {}
         }
     }
     return !std.meta.eql(before, s.*);
@@ -342,4 +396,56 @@ test "an accent out of range unsets it; another type, even (dddd), leaves it" {
     r = try changeOf(&body, .{ .ns = "org.freedesktop.appearance", .key = "accent-color", .sig = "(ddd)", .value = .{ .ddd = .{ -1, -1, -1 } } });
     try testing.expect(try readChange(&s, &r));
     try testing.expectEqual(null, s.accent);
+}
+
+test "a button layout puts each button on the side and in the order it names" {
+    const B = System.Button;
+    const L = System.ButtonLayout;
+    try testing.expectEqual(L{ .start = .{ .close, .minimize, .maximize } }, L.parse("close,minimize,maximize:").?);
+    try testing.expectEqual(L{ .end = .{ .minimize, .maximize, .close } }, L.parse("appmenu:minimize,maximize,close").?);
+    try testing.expectEqual(L{ .end = .{ .close, null, null } }, L.parse(":close").?);
+    try testing.expectEqual(L{ .start = .{ .close, null, null }, .end = .{ .maximize, null, null } }, L.parse("close:maximize").?);
+    // No colon: everything on the start side, as GTK reads it.
+    try testing.expectEqual(L{ .start = .{ .minimize, .close, null } }, L.parse("minimize,close").?);
+    // Names it doesn't know are skipped, a button named twice kept where it first came.
+    try testing.expectEqual(L{ .end = .{ .close, null, null } }, L.parse("icon,spacer:spacer,close,close").?);
+    try testing.expectEqual(L{ .start = .{ .close, null, null } }, L.parse("close:close").?);
+    try testing.expectEqual(L{}, L.parse("").?);
+    // Split at the first colon only, as GTK does: ":close" names nothing.
+    try testing.expectEqual(L{}, L.parse("a,,b::close").?);
+    try testing.expectEqual(B.close, L.default.end[2].?);
+}
+
+test "a button layout too long to be real is no layout" {
+    var buf: [System.ButtonLayout.max_text + 1]u8 = undefined;
+    @memset(&buf, ',');
+    @memcpy(buf[0..6], "close:");
+    try testing.expectEqual(null, System.ButtonLayout.parse(&buf));
+}
+
+test "the desktop's button layout comes through the portal; another type leaves it" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try replyOf(&body, &.{
+        .{ .ns = "org.gnome.desktop.wm.preferences", .key = "button-layout", .sig = "s", .value = .{ .s = "close,maximize:" } },
+    });
+    var s: System = .{};
+    var r: wire.Reader = .init(body.items, "a{sa{sv}}", .little);
+    try readAll(&s, &r);
+    try testing.expectEqual(System.ButtonLayout{ .start = .{ .close, .maximize, null } }, s.button_layout.?);
+    body.clearRetainingCapacity();
+    try replyOf(&body, &.{
+        .{ .ns = "org.gnome.desktop.wm.preferences", .key = "button-layout", .sig = "u", .value = .{ .u = 3 } },
+    });
+    r = .init(body.items, "a{sa{sv}}", .little);
+    try readAll(&s, &r);
+    try testing.expectEqual(System.ButtonLayout{ .start = .{ .close, .maximize, null } }, s.button_layout.?);
+}
+
+test "ReadAll asks for every namespace apply reads" {
+    for ([_][]const u8{ "org.freedesktop.appearance", "org.gnome.desktop.interface", "org.gnome.desktop.peripherals.mouse", "org.gnome.desktop.wm.preferences" }) |want| {
+        for (namespaces) |n| {
+            if (std.mem.eql(u8, n, want)) break;
+        } else return error.TestExpectedEqual;
+    }
 }

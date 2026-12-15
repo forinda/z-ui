@@ -740,6 +740,7 @@ pub const titleBar = window_mod.titleBar;
 pub const titleBarHeight = window_mod.titleBarHeight;
 pub const dragArea = window_mod.dragArea;
 pub const windowControls = window_mod.windowControls;
+pub const windowControlsStart = window_mod.windowControlsStart;
 pub const resizeBorders = window_mod.resizeBorders;
 pub const WindowOptions = window_mod.Options;
 

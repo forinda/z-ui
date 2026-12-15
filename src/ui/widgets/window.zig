@@ -41,8 +41,9 @@ pub fn titleBarHeight(f: *const Ui.Frame) f32 {
     return common.controlHeight(f) + 2 * @round(f.theme.spacing.sm * f.scale);
 }
 
-/// A title bar across `rect`: `title` in the middle, `windowControls` at
-/// the right end, the rest a `dragArea`.
+/// A title bar across `rect`: `title` in the middle, the window controls
+/// at the ends the desktop puts them (`windowControlsStart`,
+/// `windowControls`), the rest a `dragArea`.
 pub fn titleBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, title: []const u8, opts: Options) error{OutOfMemory}!void {
     const c = f.theme.colors;
     const id = f.id(src, opts.key);
@@ -53,7 +54,7 @@ pub fn titleBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const y = rect.y + rect.h - lw / 2;
     try f.add(.{ .line = .{ .from = .{ .x = rect.x, .y = y }, .to = .{ .x = rect.x + rect.w, .y = y }, .width = lw, .color = c.border } });
     try dragArea(f, @src(), rect, .{});
-    const used = try windowControls(f, @src(), rect, .{});
+    const used = @max(try windowControlsStart(f, @src(), rect, .{}), try windowControls(f, @src(), rect, .{}));
     // Centered in the bar, kept clear of the controls on both sides.
     const room: Rect = .{ .x = rect.x + used, .y = rect.y, .w = rect.w - 2 * used, .h = rect.h };
     if (room.w > 0) try label.draw(f, room, title, .{ .@"align" = .center, .color = if (f.focused) c.text else c.text_muted });
@@ -149,36 +150,61 @@ const Control = enum {
 };
 const platform_frame = WindowFrame;
 
-/// Minimize, maximize (restore when maximized) and close buttons at the
-/// right end of `rect`, those the system supports; returns the width
-/// they take, so an app can lay out its own title bar around them.
+/// The window controls the desktop puts at the end (right) of a title
+/// bar, in its order (`System.button_layout`; without one minimize,
+/// maximize or restore, close), those the system supports, at the end
+/// of `rect`; returns the width they take, so an app can lay out its own
+/// title bar around them. `windowControlsStart` places the rest.
 pub fn windowControls(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, opts: Options) error{OutOfMemory}!f32 {
-    const id = f.id(src, opts.key);
+    return controls(f, f.id(src, opts.key), rect, layoutOf(f).end, .end);
+}
+
+/// The window controls the desktop puts at the start (left) of a title
+/// bar (GNOME's `button-layout`, `close,minimize,maximize:`), at the
+/// start of `rect`; returns the width they take (0 without such a
+/// layout). An app drawing its own title bar calls both.
+pub fn windowControlsStart(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, opts: Options) error{OutOfMemory}!f32 {
+    return controls(f, f.id(src, opts.key), rect, layoutOf(f).start, .start);
+}
+
+const System = @import("../platform/portal/settings.zig").System;
+const Layout = System.ButtonLayout;
+
+fn layoutOf(f: *const Ui.Frame) Layout {
+    return f.system.button_layout orelse .default;
+}
+
+/// One side's controls, in `buttons`' order, those the window supports.
+fn controls(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, buttons: [3]?System.Button, at: enum { start, end }) error{OutOfMemory}!f32 {
     try f.pushId(id);
     defer f.popId();
     const w = f.window;
     var shown: [3]Control = undefined;
     var n: usize = 0;
-    if (w.capabilities.minimize) {
-        shown[n] = .minimize;
+    for (buttons) |maybe| {
+        const b = maybe orelse break;
+        shown[n] = switch (b) {
+            .minimize => if (w.capabilities.minimize) .minimize else continue,
+            .maximize => if (!w.capabilities.maximize) continue else if (w.state.maximized) .restore else .maximize,
+            .close => .close,
+        };
         n += 1;
     }
-    if (w.capabilities.maximize) {
-        shown[n] = if (w.state.maximized) .restore else .maximize;
-        n += 1;
-    }
-    shown[n] = .close;
-    n += 1;
+    if (n == 0) return 0;
     const pad = @round(f.theme.spacing.sm * f.scale);
     const side = @max(0, rect.h - 2 * pad);
-    var x = rect.x + rect.w - pad - side * @as(f32, @floatFromInt(n)) - pad * @as(f32, @floatFromInt(n - 1));
-    const left = x;
+    const k: f32 = @floatFromInt(n);
+    const width = pad + side * k + pad * (k - 1);
+    var x = switch (at) {
+        .start => rect.x + pad,
+        .end => rect.x + rect.w - width,
+    };
     for (shown[0..n]) |c| {
         const box: Rect = .{ .x = x, .y = rect.y + pad, .w = side, .h = side };
         if (try control(f, f.id(@src(), @backingInt(c)), box, c)) f.window_request = c.request();
         x += side + pad;
     }
-    return rect.x + rect.w - left;
+    return width;
 }
 
 /// One window control: a round hover backdrop and its symbol, drawn
@@ -355,6 +381,68 @@ test "windowControls says how wide they are, for an app placing its own title ba
     const w = try windowControls(&f, @src(), bar, .{});
     try testing.expect(w > 0 and w < bar.w);
     try testing.expectApproxEqAbs(bar.w - w, node(&f, "Minimize").?.x, 8);
+}
+
+test "the desktop's button layout puts the controls at the start, in its order" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.system.button_layout = .{ .start = .{ .close, .maximize, .minimize } };
+    var f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    const min = node(&f, "Minimize").?;
+    const max = node(&f, "Maximize").?;
+    const close = node(&f, "Close").?;
+    try testing.expect(close.x < max.x and max.x < min.x);
+    try testing.expect(close.x >= 0 and close.x < 16);
+    // Still clickable.
+    const c = center(close);
+    t_ui.click(&t.ui, c[0], c[1]);
+    f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    try testing.expectEqual(WindowFrame.Request.close, f.window_request.?);
+}
+
+test "a layout naming close alone shows close alone, at the end" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.system.button_layout = .{ .end = .{ .close, null, null } };
+    var f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    try testing.expectEqual(null, node(&f, "Minimize"));
+    try testing.expectEqual(null, node(&f, "Maximize"));
+    const close = node(&f, "Close").?;
+    try testing.expect(close.x + close.w > bar.w - 16);
+}
+
+test "windowControlsStart says how wide the start side is; windowControls the end side" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.system.button_layout = .{ .start = .{ .close, null, null }, .end = .{ .minimize, .maximize, null } };
+    var f = try clientFrame(&t, 400, 100);
+    const ws = try windowControlsStart(&f, @src(), bar, .{});
+    const we = try windowControls(&f, @src(), bar, .{});
+    try testing.expect(ws > 0 and we > ws);
+    const close = node(&f, "Close").?;
+    try testing.expectApproxEqAbs(ws, close.x + close.w, 8);
+    try testing.expectApproxEqAbs(bar.w - we, node(&f, "Minimize").?.x, 8);
+    // Without a layout the start side is empty.
+    t.ui.system.button_layout = null;
+    f = try clientFrame(&t, 400, 100);
+    try testing.expectEqual(0, try windowControlsStart(&f, @src(), bar, .{}));
+}
+
+test "the title stays centered and clear of controls on one side only" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.system.button_layout = .{ .start = .{ .close, .minimize, .maximize } };
+    var f = try clientFrame(&t, 400, 100);
+    try notes(&f);
+    const g = t_ui.first(&f, .glyph).?;
+    try testing.expect(g.x > 150 and g.x < 200);
 }
 
 test "the title is drawn in the bar, centered" {
