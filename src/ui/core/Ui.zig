@@ -328,6 +328,11 @@ url_schemes: []const []const u8 = &.{},
 /// environment may hold secrets and goes to whoever owns the app's
 /// name on the session bus. The working folder goes either way.
 send_environment: bool = false,
+/// The window another launch's activation token brings to the front
+/// (`singleInstance`, #564): null for the one hearing what no window
+/// owns (`Windows.hearer`: the main one, or once it closed the first
+/// still open); a window no longer open, the same.
+activation_window: ?WindowId = null,
 /// What this window's last frame asked to hold off (`Frame.keepAwake`)
 /// and its reason (in this window's arena, kept until its next frame);
 /// per window (`PerWindow`): the desktop holds what any window asks.
@@ -548,9 +553,6 @@ pub const WindowOptions = struct {
 /// once no window is open.
 // ponytail: the app always ends with its last window; a tray app that
 // keeps running with none (#390) needs a way to say so.
-// ponytail: no raising another of the app's windows from code; that's
-// xdg-activation's get_activation_token with the last input's serial,
-// then `activate` on the window.
 pub const Windows = struct {
     gpa: std.mem.Allocator,
     /// The next id handed out.
@@ -568,6 +570,8 @@ pub const Windows = struct {
     /// platform window keeps the connection (`retire`), nothing of its
     /// own is built; `run` goes on until the last one closes.
     main_gone: bool = false,
+    /// `Frame.raiseWindow(.main)` asked: raised after this turn's frames.
+    raise_main: bool = false,
 
     /// Most windows open or asked for at once, besides the main one.
     pub const max = 16;
@@ -671,6 +675,8 @@ const Other = struct {
     loop: Loop,
     /// `Windows.close` asked: closed on the next turn.
     close_now: bool = false,
+    /// `Frame.raiseWindow` asked: raised after this turn's frames.
+    raise_now: bool = false,
     /// The window it is a dialog of, set (`WindowOptions.parent`), and
     /// whether modal to it: while open, the parent takes no input.
     parent: ?WindowId = null,
@@ -1083,6 +1089,19 @@ pub const Frame = struct {
     pub fn windowOpen(f: *const Frame, which: WindowId) bool {
         const ws = f.windows orelse return which == .main;
         return ws.isOpen(which);
+    }
+
+    /// Asks the system to bring window `which` to the front and focus it
+    /// (#564; Wayland: xdg-activation with the latest input's serial),
+    /// after this frame. Without a recent input the compositor may only
+    /// mark it as wanting attention: it decides. Nothing for a window not
+    /// open.
+    pub fn raiseWindow(f: *Frame, which: WindowId) void {
+        const ws = f.windows orelse return;
+        if (!ws.isOpen(which)) return;
+        if (which == .main) ws.raise_main = true else if (ws.find(which)) |x| {
+            x.raise_now = true;
+        }
     }
 
     /// Whether this frame's window hears what is no window's own (timers,
@@ -2697,7 +2716,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // with the launcher's token now, drawn or not (a minimized
             // one gets no frame callback); the app hears it in a frame.
             if (@hasDecl(W, "activate")) {
-                for (d.activations.items[d.activated..]) |a| if (a.token.len > 0) try window.activate(a.token);
+                const to = ui.activationTarget(window);
+                for (d.activations.items[d.activated..]) |a| if (a.token.len > 0) try to.activate(a.token);
                 d.activated = d.activations.items.len;
             }
             // A theme change shows in every window; answers are heard
@@ -2749,6 +2769,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // Its time ran out (headless): no more input will come.
             if (@hasField(W, "ended") and window.ended) return;
         } else if (try ui.turn(io, window, &main, &a11y_busy, ctx, build)) {
+            try ui.raiseAsked(window); // its last frame's asks
             // Its time running out ends `run`; a close leaves the others
             // open, if any.
             if (@hasField(W, "ended") and window.ended) return;
@@ -2791,6 +2812,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             i += 1;
         }
+        try ui.raiseAsked(window);
         // The main window closed, then the last other: nothing left.
         if (ui.windows.main_gone and ui.windows.open.items.len == 0) return;
         // Screen readers hear what the other windows' frames changed,
@@ -3036,6 +3058,30 @@ fn markAll(ui: *Ui, main: *Loop) void {
 
 /// The other windows but `except` need a new frame: what one window's
 /// input changed may show in all of them.
+/// The platform window another launch's token activates
+/// (`activation_window`, else `Windows.hearer`).
+fn activationTarget(ui: *Ui, window: anytype) @TypeOf(window) {
+    const W = @TypeOf(window.*);
+    const id = if (ui.activation_window) |a| (if (ui.windows.isOpen(a)) a else ui.windows.hearer()) else ui.windows.hearer();
+    if (id == .main) return window;
+    const x = ui.windows.find(id) orelse return window;
+    return @as(*W, @ptrCast(@alignCast(x.window)));
+}
+
+/// Raises the windows frames asked to (`Frame.raiseWindow`), each once.
+fn raiseAsked(ui: *Ui, window: anytype) !void {
+    const W = @TypeOf(window.*);
+    if (!@hasDecl(W, "raise")) return;
+    if (ui.windows.raise_main) {
+        ui.windows.raise_main = false;
+        if (!ui.windows.main_gone) try window.raise();
+    }
+    for (ui.windows.open.items) |x| if (x.raise_now) {
+        x.raise_now = false;
+        if (!x.close_now) try @as(*W, @ptrCast(@alignCast(x.window))).raise();
+    };
+}
+
 /// The loop of the window hearing what is no window's own
 /// (`Windows.hearer`): the main one's, `main`, or another's.
 fn hearLoop(ui: *Ui, main: *Loop) *Loop {
@@ -6878,6 +6924,35 @@ test "review of #487: a hidden window comes to the front with another launch's t
     try testing.expectEqualStrings("tok", win.activationToken() orelse "");
 }
 
+test "#564: another launch's token activates the window the app names, else the first still open" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    ui.desktop.?.app_path_len = @intCast(application.objectPath("org.example.App", &ui.desktop.?.app_path_buf).len);
+    const App = struct {
+        t: *TestDesktop,
+        frames: usize = 0,
+        token: []const u8 = "tok",
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.window_id != .main) return;
+            app.frames += 1;
+            if (app.frames == 1) try app.t.open(app.token);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    const other = try ui.openWindow(.{ .width = 4, .height = 4 });
+    ui.activation_window = other;
+    win.advance(500);
+    var app: App = .{ .t = &t };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqualStrings("tok", ui.platformWindow(Headless, other).?.activationToken() orelse "");
+    try testing.expectEqual(null, win.activationToken());
+}
+
 test "review of #487: a token that comes with input reaches the window" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const Headless = @import("../platform/headless/Window.zig");
@@ -7414,6 +7489,34 @@ test "#563: once the main window closed, posts are heard by a window still open"
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual([2]u32{ 0, 1 }, app.heard);
+}
+
+test "#564: Frame.raiseWindow raises the window named, the main one or another" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        other: WindowId = .main,
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.window_id != .main) return;
+            app.frames += 1;
+            if (app.frames == 1) {
+                f.raiseWindow(app.other);
+                f.raiseWindow(app.other); // twice in a frame: once
+            }
+            if (app.frames == 2) f.raiseWindow(.main);
+        }
+    };
+    const other = try ui.openWindow(.{ .width = 4, .height = 4 });
+    var app: App = .{ .other = other };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(app.frames >= 2);
+    try testing.expectEqual(1, ui.platformWindow(Headless, other).?.raises);
+    try testing.expectEqual(1, w.raises);
 }
 
 test "review of #650: a closed window's rankings go with it" {

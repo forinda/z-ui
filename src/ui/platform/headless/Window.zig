@@ -139,6 +139,9 @@ ended: bool = false,
 /// The first window closed while others are open (`retire`): nothing
 /// drawn, its events dropped; its clock and the others' callbacks go on.
 retired: bool = false,
+/// Times `raise` was called (#564): what a Wayland window would ask of
+/// the compositor.
+raises: u32 = 0,
 /// Frame pacing: after a present, the next frame may be drawn this much
 /// later (a 60 Hz display).
 frame_ms: i64 = 16,
@@ -469,6 +472,12 @@ pub fn takeWallTimer(self: *Window) WallWake {
 /// The environment the local zone is read from (`Ui.run`): `zone_env`.
 pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return w.zone_env;
+}
+
+/// Records a raise (`raises`), as a Wayland window would ask the
+/// compositor to bring it to the front.
+pub fn raise(w: *Window) Error!void {
+    w.raises += 1;
 }
 
 /// The token last given to `activate`, if any.
