@@ -179,6 +179,17 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     st.shown = false;
     st.box = null;
     if (in.active != .none) return;
+    // No text yet (#634): the wait is the pointer's rest alone; the
+    // focus has nothing to show, and a key starts the wait over.
+    if (text.len == 0) {
+        var restart = !over;
+        for (f.events) |e| restart = restart or (e == .key and e.key.pressed);
+        if (restart) {
+            st.since = null;
+            st.told = false;
+        }
+        if (!over) return;
+    }
     // A clock that went back (a test's, a system clock set) starts over.
     const since = if (st.since) |at| if (at <= f.time_ms) at else f.time_ms else f.time_ms;
     st.since = since;
@@ -205,7 +216,9 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // widest line and as tall as its lines.
     const wraps = opts.max_width != null;
     const lc = try label.content(f, text, .{ .size = f.theme.text.small, .wrap = wraps });
-    const inner = if (opts.max_width) |m| @min(lc.max_width, @round(m * s) - 2 * pad_x) else lc.max_width;
+    // Never wider than the window: placed, it would be cut to it.
+    const room = @max(0, f.width - 2 * pad_x);
+    const inner = @min(room, if (opts.max_width) |m| @min(lc.max_width, @round(m * s) - 2 * pad_x) else lc.max_width);
     const lines_h = if (f.faces.len == 0) 0 else lc.height(lc.ctx, inner);
     const line = @ceil(measure.lineMetricsFor(f.faces, text, size).height);
     const one = lines_h <= line;
@@ -1501,4 +1514,51 @@ test "#634: leaving or pressing starts the wait over; a popup over the widget ke
     _ = try TextLater.build(&t, 3200);
     _ = try TextLater.build(&t, 4000);
     try testing.expect(!TextLater.due);
+}
+
+test "review of #719: a key starts a tooltip's wait for its text over; the focus alone never makes it due" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    TextLater.text = "";
+    _ = try TextLater.build(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try TextLater.build(&t, 100);
+    t_ui.key(&t.ui, .a);
+    _ = try TextLater.build(&t, 400);
+    _ = try TextLater.build(&t, 700); // 600 since the pointer came, 300 since the key
+    try testing.expect(!TextLater.due);
+    _ = try TextLater.build(&t, 900);
+    try testing.expect(TextLater.due);
+    // Focused by Tab, the pointer elsewhere: nothing to look up.
+    var u: t_ui.TestUi = undefined;
+    try u.init();
+    defer u.deinit();
+    _ = try TextLater.build(&u, 0);
+    t_ui.key(&u.ui, .tab);
+    _ = try TextLater.build(&u, 100);
+    _ = try TextLater.build(&u, 200);
+    _ = try TextLater.build(&u, 2000);
+    try testing.expect(!TextLater.due);
+}
+
+test "review of #719: in a window narrower than its maximum width a tooltip wraps at the window's width, every line shown" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const small: Rect = .{ .x = 10, .y = 10, .w = 40, .h = 20 };
+    var f: Ui.Frame = undefined;
+    for ([_]i64{ 0, 100, 700 }, 0..) |now, k| {
+        if (k == 1) t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+        t.ui.clock_ms = now;
+        f = try t.frame(160, 400, 1);
+        try tooltip(&f, @src(), small, long_tip, .{});
+        try f.end();
+    }
+    const box = shown(&f).?;
+    try testing.expect(box.w <= 160);
+    const pad_x = @round(f.theme.spacing.md);
+    const pad_y = @round(f.theme.spacing.xs);
+    const lc = try label.content(&f, long_tip, .{ .size = f.theme.text.small, .wrap = true });
+    try testing.expect(box.h >= lc.height(lc.ctx, box.w - 2 * pad_x) + 2 * pad_y);
 }

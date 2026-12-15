@@ -1754,7 +1754,7 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
 /// How many fds `watch_fds` holds.
 pub const max_watched = 4;
 /// How many of the app's fds `app_fds` holds (`Sources.max_polled`).
-pub const max_app_fds = 64;
+pub const max_app_fds = 80;
 
 /// Part of a buffer, in pixels.
 pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };

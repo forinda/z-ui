@@ -662,7 +662,7 @@ pub const Windows = struct {
 };
 
 /// A window asked for (`Windows.openWindow`).
-const Queued = struct { id: WindowId, options: WindowOptions };
+const Queued = struct { id: WindowId, options: WindowOptions, raise: bool = false };
 
 /// One of the app's other windows, open: its platform window (of the
 /// type `run` drives, `kind`), its state and its turn of the loop.
@@ -1105,7 +1105,9 @@ pub const Frame = struct {
         if (!ws.isOpen(which)) return;
         if (which == .main) ws.raise_main = true else if (ws.find(which)) |x| {
             x.raise_now = true;
-        }
+        } else for (ws.queued.items) |*q| if (q.id == which) {
+            q.raise = true; // raised once it opens
+        };
     }
 
     /// Whether this frame's window hears what is no window's own (timers,
@@ -2823,8 +2825,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             i += 1;
         }
         try ui.raiseAsked(window);
-        // The main window closed, then the last other: nothing left.
-        if (ui.windows.main_gone and ui.windows.open.items.len == 0) return;
+        // The main window closed, then the last other: nothing left,
+        // unless one it asked for is still to open.
+        if (ui.windows.main_gone and ui.windows.open.items.len == 0 and ui.windows.queued.items.len == 0) return;
         // Screen readers hear what the other windows' frames changed,
         // and which opened or closed, with every window's state in place.
         if (ui.a11y_others) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
@@ -2851,7 +2854,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // The soonest frame a window asked for (`Frame.redraw_in`);
             // at once for one that can draw and wasn't drawn (another's
             // input changed it, or it just opened).
-            if (main.deadline) |d| timeout = @intCast(std.math.clamp(d - now, 0, std.math.maxInt(i32)));
+            // A closed main window's are nobody's (#563).
+            if (!ui.windows.main_gone) if (main.deadline) |d| {
+                timeout = @intCast(std.math.clamp(d - now, 0, std.math.maxInt(i32)));
+            };
             for (ui.windows.open.items) |x| {
                 const left: i32 = if (x.loop.deadline) |d| @intCast(std.math.clamp(d - now, 0, std.math.maxInt(i32))) else continue;
                 timeout = @min(timeout orelse left, left);
@@ -2864,7 +2870,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The soonest frame a window asked for on the wall clock.
             if (@hasDecl(W, "setWallTimer")) {
-                var at = main.wall_deadline;
+                var at = if (ui.windows.main_gone) null else main.wall_deadline;
                 for (ui.windows.open.items) |x| if (x.loop.wall_deadline) |d| {
                     at = @min(at orelse d, d);
                 };
@@ -2964,7 +2970,7 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
                 pw.close();
             }
         };
-        x.* = .{ .id = q.id, .window = w, .kind = kindOf(W), .close_fn = S.close, .state = .init(ws.gpa), .loop = .{ .focused = isFocused(w) } };
+        x.* = .{ .id = q.id, .window = w, .kind = kindOf(W), .close_fn = S.close, .state = .init(ws.gpa), .loop = .{ .focused = isFocused(w) }, .raise_now = q.raise };
         x.state.window_zoom = o.zoom;
         errdefer x.state.deinit(ws.gpa);
         try x.state.title.appendSlice(ws.gpa, o.title);
@@ -3127,7 +3133,7 @@ fn hearLoop(ui: *Ui, main: *Loop) *Loop {
 fn retireMain(ui: *Ui, window: anytype) bool {
     const W = @TypeOf(window.*);
     if (!@hasDecl(W, "retire")) return false;
-    var open = false;
+    var open = ui.windows.queued.items.len > 0; // to open next turn
     for (ui.windows.open.items) |x| open = open or !x.close_now;
     if (!open) return false;
     window.retire();
@@ -7525,6 +7531,59 @@ test "#563: the main window closed while another is open: run goes on with the o
     try testing.expect(w.clock < before + 1000);
 }
 
+test "review of #719: a window opened by the last one as it closes opens; run goes on with it" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        second: ?WindowId = null,
+        third: ?WindowId = null,
+        third_frames: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.window_id == .main) {
+                // The only window: a replacement, then closed.
+                if (app.second == null) app.second = try f.openWindow(.{ .width = 4, .height = 4 });
+                f.closeWindow();
+            } else if (f.window_id == app.second.?) {
+                // The last open: the same again.
+                if (app.third == null) app.third = try f.openWindow(.{ .width = 4, .height = 4 });
+                f.closeWindow();
+            } else app.third_frames += 1;
+        }
+    };
+    var app: App = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(w.retired);
+    try testing.expect(!ui.windows.isOpen(app.second.?));
+    try testing.expect(ui.windows.isOpen(app.third.?));
+    try testing.expect(app.third_frames > 0);
+}
+
+test "review of #719: a frame the main window asked for before it closed doesn't keep run turning" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            if (f.window_id != .main) return;
+            f.redraw_in = 500; // a frame asked for, still to come
+            if (f.timers.len > 0) f.closeWindow(); // closed before it
+        }
+    };
+    var app: App = .{};
+    _ = try ui.sources.addTimer(100, false);
+    _ = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build); // returns: its time ran out
+    try testing.expect(w.retired);
+    try testing.expect(w.clock >= 1000);
+}
+
 test "#563: once the main window closed, posts are heard by a window still open" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -7575,6 +7634,27 @@ test "#564: Frame.raiseWindow raises the window named, the main one or another" 
     try testing.expect(app.frames >= 2);
     try testing.expectEqual(1, ui.platformWindow(Headless, other).?.raises);
     try testing.expectEqual(1, w.raises);
+}
+
+test "review of #719: a window raised in the frame that opens it is raised once it opens" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        other: ?WindowId = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.window_id != .main or app.other != null) return;
+            app.other = try f.openWindow(.{ .width = 4, .height = 4 });
+            f.raiseWindow(app.other.?);
+            f.raiseWindow(app.other.?); // once
+        }
+    };
+    var app: App = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, ui.platformWindow(Headless, app.other.?).?.raises);
 }
 
 test "review of #650: a closed window's rankings go with it" {

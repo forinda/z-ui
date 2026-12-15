@@ -441,6 +441,33 @@ test "#562: windows lists the open windows; each method takes a window, the main
     try testing.expectEqual([2]u32{ 0, 1 }, app.clicks);
 }
 
+test "review of #719: a screenshot or audit waiting on a window that closes is answered with an error; later requests go on" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: TwoApp = .{};
+    const other = try s.ui.openWindow(.{ .width = 6, .height = 5 });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+
+    // Taken while it is open; it closes before its next frame.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\",\"params\":{\"window\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"audit\",\"params\":{\"window\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"windows\"}");
+    s.ui.platformWindow(Headless, other).?.inject(.close);
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(1, (try s.reply(arena)).object.get("result").?.array.items.len);
+}
+
 fn msNow() i64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);

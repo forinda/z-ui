@@ -98,6 +98,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "zui", .module = zui }},
     }), .filters = test_filters }));
     pairs_tests.setCwd(b.path("."));
+    // It reads the committed file: a change to that alone runs it again.
+    pairs_tests.addFileInput(b.path("docs/theme-pairs.json"));
     test_step.dependOn(&pairs_tests.step);
     // Icons: `zig build icons` regenerates the bundled Lucide set from
     // the vendored Iconify JSON; the size check builds an app naming one

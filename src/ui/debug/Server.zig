@@ -213,6 +213,21 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
 /// Input waits while any of them lacks room for it.
 pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemory}!bool {
     s.accept();
+    // A screenshot or audit waiting on a window closed since: answered
+    // with an error, so the client's later requests go on.
+    var k: usize = 0;
+    while (k < s.waiting.items.len) {
+        const w = s.waiting.items[k];
+        var open = w.what == .idle;
+        for (targets) |t| open = open or t.id == w.window;
+        if (open) {
+            k += 1;
+            continue;
+        }
+        _ = s.waiting.orderedRemove(k);
+        defer s.gpa.free(w.id);
+        if (s.clients[w.client] != null) try s.replyError(w.client, w.id, -32602, "window closed");
+    }
     var redraw = false;
     clients: for (&s.clients, 0..) |*slot, i| {
         if (slot.* == null) continue;
