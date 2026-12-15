@@ -83,6 +83,22 @@ pub fn build(b: *std.Build) void {
     // Tools that run in CI are tested with everything else.
     const changelog = b.createModule(.{ .root_source_file = b.path("tools/changelog.zig"), .target = target, .optimize = optimize });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = changelog, .filters = test_filters })).step);
+    // Theme pairs: `zig build theme-pairs` writes docs/theme-pairs.json
+    // (the contrast audit's rules for tools outside Zig); `test` checks
+    // the committed file is what it writes.
+    const pairs_module = b.createModule(.{ .root_source_file = b.path("tools/theme_pairs.zig"), .target = b.graph.host, .imports = &.{.{ .name = "zui", .module = zuiModule(b, b.graph.host, .Debug) }} });
+    const pairs_run = b.addRunArtifact(b.addExecutable(.{ .name = "theme-pairs", .root_module = pairs_module }));
+    const pairs_update = b.addUpdateSourceFiles();
+    pairs_update.addCopyFileToSource(pairs_run.addOutputFileArg("theme-pairs.json"), "docs/theme-pairs.json");
+    b.step("theme-pairs", "Write docs/theme-pairs.json from Theme.pairs").dependOn(&pairs_update.step);
+    const pairs_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/theme_pairs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    }), .filters = test_filters }));
+    pairs_tests.setCwd(b.path("."));
+    test_step.dependOn(&pairs_tests.step);
     // Icons: `zig build icons` regenerates the bundled Lucide set from
     // the vendored Iconify JSON; the size check builds an app naming one
     // icon of the whole set, one of a set of only that icon, and two.

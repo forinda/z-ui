@@ -324,6 +324,10 @@ pub const Theme = struct {
         return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
     }
 
+    /// The contrast of `fg` over the opaque `bg`, a translucent `fg`
+    /// mixed over it first in linear light, as `audit` judges each pair.
+    pub const contrastOver = mixedContrast;
+
     /// A color role: a field of `Colors`.
     pub const Role = std.meta.FieldEnum(Colors);
 
@@ -407,7 +411,7 @@ pub const Theme = struct {
             if (n == buf.len) break;
             if (t.exempts(pair)) continue;
             const p = t.atLevel(pair);
-            const ratio = contrastOver(t.inkColor(p.fg), t.roleColor(p.bg));
+            const ratio = mixedContrast(t.inkColor(p.fg), t.roleColor(p.bg));
             if (ratio < p.min) {
                 buf[n] = .{ .pair = p, .ratio = ratio };
                 n += 1;
@@ -475,7 +479,8 @@ pub const Theme = struct {
         };
     }
 
-    fn inkColor(t: *const Theme, ink: Ink) Color {
+    /// The color of `ink` in this theme (a role's, or a syntax kind's).
+    pub fn inkColor(t: *const Theme, ink: Ink) Color {
         return switch (ink) {
             .color => |r| t.roleColor(r),
             .syntax => |k| t.syntax.get(k).color,
@@ -509,7 +514,7 @@ pub const Theme = struct {
             const has = pair.bg == .accent or std.meta.eql(pair.fg, Ink{ .color = .accent });
             if (!has or t.exempts(pair)) continue;
             const p = t.atLevel(pair);
-            if (contrastOver(t.inkColor(p.fg), t.roleColor(p.bg)) < p.min) return false;
+            if (mixedContrast(t.inkColor(p.fg), t.roleColor(p.bg)) < p.min) return false;
         }
         return true;
     }
@@ -612,7 +617,7 @@ pub const Theme = struct {
         while (k < 64) : (k += 1) {
             const m = mix(c, to, k);
             for (bgs) |b| {
-                if (contrastOver(m, b) < min) break;
+                if (mixedContrast(m, b) < min) break;
             } else return m;
         }
         return mix(c, to, 64);
@@ -816,7 +821,7 @@ const pair_table = blk: {
 /// `Theme.contrast` of `fg` as it shows over an opaque `bg`: mixed by
 /// its alpha in linear light, as the renderer blends, so the mix's
 /// luminance is the luminances mixed.
-fn contrastOver(fg: Color, bg: Color) f32 {
+fn mixedContrast(fg: Color, bg: Color) f32 {
     const a = @as(f32, @floatFromInt(fg.a)) / 255;
     const lb = luminance(bg);
     const lf = a * luminance(fg) + (1 - a) * lb;
@@ -1015,7 +1020,7 @@ test "audit at aaa holds text to 7:1 (WCAG 1.4.6) and edges to 4.5:1" {
 /// for text and 4.5:1 for the rest.
 fn expectAaa(t: *const Theme) !void {
     for (Theme.pairs) |p| {
-        const ratio = contrastOver(t.inkColor(p.fg), t.roleColor(p.bg));
+        const ratio = mixedContrast(t.inkColor(p.fg), t.roleColor(p.bg));
         const min: f32 = if (p.criterion == .text) 7 else 4.5;
         if (ratio < min) {
             std.debug.print("{s} on {t}: {d:.2}\n", .{ p.fg.name(), p.bg, ratio });
