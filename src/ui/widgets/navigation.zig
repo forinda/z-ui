@@ -82,6 +82,9 @@ pub const Navigation = struct {
     /// A pop's focus, given back by the view once it built the page
     /// under.
     refocus: Id = .none,
+    /// Counts pushes and pops: a change while the view is built asks
+    /// for a frame to show it (`endNavigationView`).
+    changes: u32 = 0,
 
     /// A stack holding the page `page` titled `heading`. Panics on a
     /// name or title past `max_name`/`max_title` (comptime-known, as a
@@ -101,6 +104,7 @@ pub const Navigation = struct {
         n.back = false;
         n.popped = null;
         n.refocus = .none;
+        n.changes +%= 1;
     }
 
     /// Pops the page shown, back to the one under it; the root stays.
@@ -110,6 +114,7 @@ pub const Navigation = struct {
         n.popped = n.entries[n.len];
         n.back = true;
         n.refocus = n.entries[n.len].from;
+        n.changes +%= 1;
     }
 
     /// The page shown, or null for an empty stack.
@@ -133,6 +138,8 @@ pub const NavigationView = struct {
     /// The focus was in the view as the frame began: Escape and Alt+Left
     /// are its.
     focused_in: bool,
+    /// `Navigation.changes` once the header was built.
+    changes: u32,
     /// A pop's focus, given back once this frame built its page (a
     /// widget not built last frame can't be focused before).
     refocus: Id,
@@ -196,7 +203,7 @@ pub fn beginNavigationView(f: *Ui.Frame, comptime src: std.builtin.SourceLocatio
     const refocus = nav.refocus;
     nav.refocus = .none;
     const how: view_stack.Transition = if (!opts.animate) .none else if (nav.back) .slide_right else .slide_left;
-    return .{ .stack = try view_stack.beginViewStack(f, id, body, pages[0..n], shown, .{ .transition = how }), .nav = nav, .rect = rect, .focused_in = focused_in, .refocus = refocus, .back = back };
+    return .{ .stack = try view_stack.beginViewStack(f, id, body, pages[0..n], shown, .{ .transition = how }), .nav = nav, .rect = rect, .focused_in = focused_in, .refocus = refocus, .back = back, .changes = nav.changes };
 }
 
 /// Ends the view `beginNavigationView` started. Escape pops, when the
@@ -204,6 +211,9 @@ pub fn beginNavigationView(f: *Ui.Frame, comptime src: std.builtin.SourceLocatio
 pub fn endNavigationView(f: *Ui.Frame, v: *NavigationView) error{OutOfMemory}!void {
     try view_stack.endViewStack(f, &v.stack);
     const nav = v.nav;
+    // Pushed or popped by a page as it was built: the page shown is the
+    // old one, so another frame shows the new.
+    if (nav.changes != v.changes) f.redraw = true;
     if (v.focused_in and !f.escape_taken and nav.len > 1) for (f.events) |e| {
         if (e == .key and e.key.pressed and e.key.key == .escape and !e.key.repeat) {
             nav.pop();
@@ -317,6 +327,31 @@ test "#678: a push shows the new page under a header with its title and a back b
     try testing.expectEqualStrings("details", s.built[0]);
     try testing.expect(s.node(.label, "Details") != null);
     try testing.expect(s.node(.button, "Back") != null);
+}
+
+test "review of #705: a push while the view is built asks for a frame, under reduced motion too; a rejected one doesn't" {
+    var s: Scene = .{};
+    try s.t.init();
+    defer s.t.deinit();
+    s.t.ui.reduced_motion = true;
+    try s.frame();
+    try testing.expect(!s.f.redraw);
+    s.clickOn(.button, "Open");
+    try s.frame();
+    try testing.expectEqualStrings("details", s.top());
+    try testing.expect(s.f.redraw); // else the list stays shown until some input
+    try s.frame();
+    try testing.expectEqualStrings("details", s.built[0]);
+    try testing.expect(!s.f.redraw);
+    // A push refused (the stack full) changes nothing: no frame.
+    while (s.nav.len < max_depth) try s.nav.push(&s.f, "more", "More");
+    for (0..3) |_| try s.frame();
+    s.f = try s.t.frame(300, 200, 1);
+    var nv = try beginNavigationView(&s.f, @src(), view, &s.nav, .{});
+    while (try nv.next()) |_| {}
+    try testing.expectError(error.TooDeep, s.nav.push(&s.f, "x", "X"));
+    try endNavigationView(&s.f, &nv);
+    try testing.expect(!s.f.redraw);
 }
 
 test "#678: Back pops: the button, Alt+Left, the mouse's back button and Escape" {

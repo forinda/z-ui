@@ -245,6 +245,8 @@ semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
 /// their own aside): what `zui.testing.audit` checks text against.
 /// Valid until the next `begin`.
 drawn: []const DrawList.Command = &.{},
+/// The popups on surfaces of their own of that frame (`Frame.native_layers`).
+drawn_popups: []const NativeLayer = &.{},
 /// The title last sent to the window (`Frame.title`).
 title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
@@ -583,6 +585,13 @@ pub const Windows = struct {
 
     /// Whether `id` is open, or asked for and not closed: the main
     /// window always is (while `run` runs).
+    /// Whether a modal dialog window of `id` is open: `id` then takes
+    /// no input.
+    pub fn modalOver(ws: *const Windows, id: WindowId) bool {
+        for (ws.open.items) |x| if (x.modal and x.parent == id and !x.close_now) return true;
+        return false;
+    }
+
     pub fn isOpen(ws: *const Windows, id: WindowId) bool {
         if (id == .main) return true;
         for (ws.queued.items) |q| if (q.id == id) return true;
@@ -646,6 +655,10 @@ const Other = struct {
     loop: Loop,
     /// `Windows.close` asked: closed on the next turn.
     close_now: bool = false,
+    /// The window it is a dialog of, set (`WindowOptions.parent`), and
+    /// whether modal to it: while open, the parent takes no input.
+    parent: ?WindowId = null,
+    modal: bool = false,
 };
 
 /// What each window has of its own: the fields of `Ui` by these names,
@@ -663,6 +676,7 @@ const PerWindow = struct {
     semantics: []const Semantics.Node = &.{},
     semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
     drawn: []const DrawList.Command = &.{},
+    drawn_popups: []const NativeLayer = &.{},
     title: std.ArrayList(u8) = .empty,
     drags: drag.Drags,
     text_area: ?Event.Area = null,
@@ -801,6 +815,10 @@ pub const Frame = struct {
     /// An Escape pressed this frame closed something already (a popup,
     /// a dialog): the topmost takes it, the rest leave it.
     escape_taken: bool = false,
+    /// Widgets built now take no input (`beginInert`): drawn, their
+    /// regions kept, but no hover, press, click, focus or key reaches
+    /// them, this frame's events included.
+    inert: bool = false,
     /// Size in pixels, and pixels per logical unit: the window's scale
     /// times the zoom.
     width: f32,
@@ -1765,8 +1783,32 @@ pub const Frame = struct {
     pub fn interact(f: *Frame, widget: Id, rect: DrawList.Rect, sense: routing.Sense) error{OutOfMemory}!routing.Interaction {
         const in = f.input.?;
         try in.add(.{ .id = widget, .rect = rect, .sense = sense });
-        return in.interaction(widget);
+        return if (f.inert) .{} else in.interaction(widget);
     }
+
+    /// From here until `endInert`, widgets take no input: their
+    /// interactions are empty and no event's target is theirs (a page
+    /// going away, drawn under the new one). Returns what `endInert`
+    /// puts back.
+    pub fn beginInert(f: *Frame) error{OutOfMemory}!Inert {
+        const was: Inert = .{ .targets = f.targets, .inert = f.inert };
+        if (f.targets.len > 0) {
+            const none = try f.arena.alloc(Id, f.targets.len);
+            @memset(none, .none);
+            f.targets = none;
+        }
+        f.inert = true;
+        return was;
+    }
+
+    /// Ends what `beginInert` began.
+    pub fn endInert(f: *Frame, was: Inert) void {
+        f.targets = was.targets;
+        f.inert = was.inert;
+    }
+
+    /// What `beginInert` saved.
+    pub const Inert = struct { targets: []const Id, inert: bool };
 
     /// Moves keyboard focus to `widget` (a find bar's field opened by a
     /// shortcut). Events already routed this frame keep their target;
@@ -1819,6 +1861,7 @@ pub const Frame = struct {
     /// How `widget` is being interacted with this frame, without
     /// registering it (`interact` does both).
     pub fn interaction(f: *const Frame, widget: Id) routing.Interaction {
+        if (f.inert) return .{};
         return f.input.?.interaction(widget);
     }
 
@@ -2131,6 +2174,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
     ui.drawn = f.list.commands.items;
+    ui.drawn_popups = f.native_layers.items;
     ui.edit_caps = editCaps(ui.semantics, f.input.?.focused, ui.edit_caps);
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
@@ -2855,7 +2899,11 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
         // A dialog of another window: the main one (`window`) or one open.
         if (@hasDecl(W, "setDialog")) if (o.parent) |pid| {
             const parent: ?*W = if (pid == .main) window else if (ws.find(pid)) |px| (if (px.kind == kindOf(W)) @as(*W, @ptrCast(@alignCast(px.window))) else null) else null;
-            if (parent) |pw| w.setDialog(pw, o.modal) catch |err| log.info("a window's parent not set: {t}", .{err});
+            if (parent) |pw| {
+                w.setDialog(pw, o.modal) catch |err| log.info("a window's parent not set: {t}", .{err});
+                x.parent = pid;
+                x.modal = o.modal;
+            }
         };
         ws.open.appendAssumeCapacity(x);
     }
@@ -2950,6 +2998,16 @@ fn markOthers(ui: *Ui, except: ?WindowId) void {
 /// with its state swapped into `ui`): takes its events, builds, draws
 /// and shows a frame when it needs one and can draw. True when the
 /// window is done: closed, or (the main one) `run` should return.
+/// Input a modal dialog keeps from its parent: pointer, wheel, keys,
+/// text and drags in. Focus changes, a resize, a close and answers
+/// (a paste) still come.
+fn isInput(e: Event) bool {
+    return switch (e) {
+        .pointer_motion, .pointer_button, .scroll, .key, .text, .preedit, .drag_enter, .drag_motion, .drop => true,
+        else => false,
+    };
+}
+
 fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx: anytype, comptime build: anytype) !bool {
     const W = @TypeOf(window.*);
     const is_main = ui.building == .main;
@@ -2965,8 +3023,12 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     // Every event gets a frame for now (resize included); widgets
     // will say whether an event changed anything once they exist.
     var closing = false;
+    // A modal dialog of this window is open: its input goes nowhere (the
+    // compositor may send it: xdg-dialog-v1 leaves that to clients).
+    const blocked = ui.windows.modalOver(ui.building);
     while (window.nextEvent()) |e| {
         log.debug("event {f}", .{e});
+        if (blocked and isInput(e)) continue;
         ui.addEvent(e);
         loop.touch();
         if (e == .close) closing = true;
@@ -3433,6 +3495,7 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Frame {
     ui.semantics = &.{}; // in the arena, about to be reset
     ui.drawn = &.{};
+    ui.drawn_popups = &.{};
     _ = ui.arena.reset(.retain_capacity);
     const arena = ui.arena.allocator();
     // The frame gets the pending events, up to a drop or a release
@@ -7164,6 +7227,39 @@ test "#686: a window opened with a parent is its dialog, modal when asked" {
     const s = ui.platformWindow(Headless, sub).?;
     try testing.expectEqual(p, s.dialog_of.?);
     try testing.expect(!s.modal);
+}
+
+test "review of #705: a modal dialog window keeps input from its parent until it closes; a non-modal one doesn't" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]bool{ true, false }) |modal| {
+        var w: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var app: TwoWindows = .{};
+        const dlg = try ui.openWindow(.{ .width = 4, .height = 4, .parent = .main, .modal = modal });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        // A click and a key on the parent while the dialog is open.
+        clickAt(&w, 1, 1);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expectEqual(@as(u32, if (modal) 0 else 1), app.clicks[0]);
+        // The dialog itself still takes its own.
+        clickAt(ui.platformWindow(Headless, dlg).?, 1, 1);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expectEqual(1, app.clicks[1]);
+        // Closed: the parent takes clicks again.
+        ui.platformWindow(Headless, dlg).?.inject(.close);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expect(!ui.windows.isOpen(dlg));
+        clickAt(&w, 1, 1);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expectEqual(@as(u32, if (modal) 1 else 2), app.clicks[0]);
+    }
 }
 
 test "#230: closing the other window closes it alone; the main one runs on" {

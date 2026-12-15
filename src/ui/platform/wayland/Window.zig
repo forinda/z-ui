@@ -657,6 +657,10 @@ fn createToplevel(w: *Window, title: []const u8, decoration_global: ?Global) Err
     try c.request(w.toplevel, op.toplevel_set_title, .{title});
     const first = w.root();
     if (first.app_id_len > 0) try c.request(w.toplevel, op.toplevel_set_app_id, .{first.app_id_buf[0..first.app_id_len]});
+    // Exported as it is made (xdg-foreign): the handle comes back with
+    // the first configure, so portal dialogs the first frame asks for
+    // name their parent.
+    _ = try w.exportHandle();
     // Server-side decorations when the compositor offers them, asked
     // before the first commit; it says what it picked in a configure.
     if (decoration_global) |g| w.decoration_manager = try w.bind(g, "zxdg_decoration_manager_v1", 1);
@@ -1176,9 +1180,9 @@ pub const max_handle = 255;
 
 /// The window's handle for other clients (xdg-foreign-unstable-v2): what a
 /// portal dialog takes as its parent (`wayland:<handle>`), so it opens
-/// over this window, modal to it. Asked for on the first call (the
-/// toplevel exported once), it comes in a later event: null until then,
-/// and always without zxdg_exporter_v2.
+/// over this window, modal to it. The toplevel is exported once, as it
+/// is made, so the handle is in by its first configure; null until it
+/// comes, and always without zxdg_exporter_v2.
 pub fn exportHandle(w: *Window) Error!?[]const u8 {
     if (w.handle_len > 0) return w.handle_buf[0..w.handle_len];
     const exporter = w.root().exporter;
@@ -3982,23 +3986,26 @@ test "#686: without xdg-dialog, setDialog still sets the parent; modal sends not
     try testing.expectEqual(0, f.wm_dialog_id);
 }
 
-test "#685: exportHandle exports the toplevel once; its handle comes in an event" {
+test "#685: the toplevel is exported once, as it is made: its handle is in by the first configure, before any frame" {
     var f: Fake = .{ .server = undefined, .client = undefined, .exporter = true };
     try f.init();
     var w = try Window.open(testing.allocator, f.client, "t", null);
-    try testing.expectEqual(null, try w.exportHandle());
-    try testing.expectEqual(null, try w.exportHandle()); // asked once
-    // The handle event, after a round trip (no handle at all: the
-    // export was never sent).
-    var tries: usize = 0;
-    while (w.handle_len == 0 and tries < 5 and w.exported != 0) : (tries += 1) try w.dispatch();
+    // Review of #705: in already, so a portal dialog the first frame
+    // asks for has its parent.
     try testing.expectEqualStrings("fake-handle-1", (try w.exportHandle()).?);
+    try testing.expectEqualStrings("fake-handle-1", (try w.exportHandle()).?); // asked once
+    const o = try w.openWindow("second", 30, 20);
+    try testing.expectEqualStrings("fake-handle-2", (try o.exportHandle()).?);
+    const surface = w.surface;
+    o.close();
     w.close();
     f.join();
     var r = try f.logged(f.find(0, f.exporter_id, op.exporter_export_toplevel).?, f.exporter_id, op.exporter_export_toplevel);
     const exported = try r.uint();
-    try testing.expectEqual(f.surface, try r.uint());
-    try testing.expectEqual(null, f.find(f.find(0, f.exporter_id, op.exporter_export_toplevel).? + 1, f.exporter_id, op.exporter_export_toplevel));
+    try testing.expectEqual(surface, try r.uint());
+    // Once per window: the second window's, then no more.
+    const second = f.find(f.find(0, f.exporter_id, op.exporter_export_toplevel).? + 1, f.exporter_id, op.exporter_export_toplevel).?;
+    try testing.expectEqual(null, f.find(second + 1, f.exporter_id, op.exporter_export_toplevel));
     try testing.expect(f.find(0, exported, op.exported_destroy) != null);
     try testing.expect(f.find(0, f.exporter_id, op.exporter_destroy) != null);
 }
@@ -4008,8 +4015,6 @@ test "#685: a handle that isn't printable ASCII is refused" {
         var f: Fake = .{ .server = undefined, .client = undefined, .exporter = true, .handle_text = bad };
         try f.init();
         var w = try Window.open(testing.allocator, f.client, "t", null);
-        _ = try w.exportHandle();
-        try w.dispatch(); // the handle event
         try testing.expectEqual(null, try w.exportHandle());
         w.close();
         f.join();
