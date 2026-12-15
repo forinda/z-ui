@@ -89,24 +89,16 @@ test "hello: clicking the button counts" {
     var w1: zui.headless.Window = try .open(gpa, 400, 200, 1);
     defer w1.close();
     try ui.run(testing.io, &w1, &app, App.build);
-    const button = for (ui.semantics) |n| {
-        if (n.role == .button) break n.bounds;
-    } else return error.NoButton;
+    const find: zui.testing.Finder = .of(&ui);
+    const button = try find.one(.{ .role = .button, .label = "Click me" });
 
     // Then a click on it.
     var w2: zui.headless.Window = try .open(gpa, 400, 200, 1);
     defer w2.close();
-    const x = button.x + button.w / 2;
-    const y = button.y + button.h / 2;
-    w2.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
-    w2.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
-    w2.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
+    zui.testing.click(&w2, button);
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqual(1, app.clicks);
-    for (ui.semantics) |n| {
-        if (n.role == .label) return testing.expectEqualStrings("Clicked once.", n.label);
-    }
-    return error.NoLabel;
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .label, .label = "Clicked once." });
 }
 
 test "hello: the text over the button, padded from the window's edges, on the theme's background" {
