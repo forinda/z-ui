@@ -245,6 +245,8 @@ semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
 /// their own aside): what `zui.testing.audit` checks text against.
 /// Valid until the next `begin`.
 drawn: []const DrawList.Command = &.{},
+/// The popups on surfaces of their own of that frame (`Frame.native_layers`).
+drawn_popups: []const NativeLayer = &.{},
 /// The title last sent to the window (`Frame.title`).
 title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
@@ -674,6 +676,7 @@ const PerWindow = struct {
     semantics: []const Semantics.Node = &.{},
     semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
     drawn: []const DrawList.Command = &.{},
+    drawn_popups: []const NativeLayer = &.{},
     title: std.ArrayList(u8) = .empty,
     drags: drag.Drags,
     text_area: ?Event.Area = null,
@@ -2171,6 +2174,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
     ui.drawn = f.list.commands.items;
+    ui.drawn_popups = f.native_layers.items;
     ui.edit_caps = editCaps(ui.semantics, f.input.?.focused, ui.edit_caps);
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
@@ -3491,6 +3495,7 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Frame {
     ui.semantics = &.{}; // in the arena, about to be reset
     ui.drawn = &.{};
+    ui.drawn_popups = &.{};
     _ = ui.arena.reset(.retain_capacity);
     const arena = ui.arena.allocator();
     // The frame gets the pending events, up to a drop or a release

@@ -81,6 +81,9 @@ pub const Input = struct {
     nodes: []const Node,
     regions: []const Region,
     commands: []const DrawList.Command,
+    /// Popups on surfaces of their own (`Frame.native_layers`): drawn
+    /// over the window where they are, each with clips of its own.
+    popups: []const Ui.NativeLayer = &.{},
     /// Pixels per logical pixel (the frame's scale).
     scale: f32,
     /// What the frame was drawn into; null skips `contrast`.
@@ -89,12 +92,12 @@ pub const Input = struct {
     /// The last frame `ui.run` built, drawn into `bitmap` (a headless
     /// window's `bitmap()`).
     pub fn fromUi(ui: *const Ui, bitmap: ?Bitmap) Input {
-        return .{ .nodes = ui.semantics, .regions = ui.input.next.items, .commands = ui.drawn, .scale = ui.semantics_size.scale, .bitmap = bitmap };
+        return .{ .nodes = ui.semantics, .regions = ui.input.next.items, .commands = ui.drawn, .popups = ui.drawn_popups, .scale = ui.semantics_size.scale, .bitmap = bitmap };
     }
 
     /// A frame after `Frame.end`, drawn into `bitmap`.
     pub fn fromFrame(f: *const Ui.Frame, bitmap: ?Bitmap) Input {
-        return .{ .nodes = f.semantics.nodes.items, .regions = if (f.input) |i| i.next.items else &.{}, .commands = f.list.commands.items, .scale = f.scale, .bitmap = bitmap };
+        return .{ .nodes = f.semantics.nodes.items, .regions = if (f.input) |i| i.next.items else &.{}, .commands = f.list.commands.items, .popups = f.native_layers.items, .scale = f.scale, .bitmap = bitmap };
     }
 };
 
@@ -232,9 +235,15 @@ fn cut(a: Rect, b: Rect) Rect {
 /// baseline), not its outline; text over a picture is judged by its
 /// lightest or darkest pixel.
 fn contrastRule(a: std.mem.Allocator, in: Input, b: Bitmap, out: *std.ArrayList(Finding)) error{OutOfMemory}!void {
+    try contrastIn(a, in, in.commands, b, out);
+    for (in.popups) |l| try contrastIn(a, in, l.list.commands.items, b, out);
+}
+
+/// `contrastRule` over one draw list, its clips its own.
+fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Command, b: Bitmap, out: *std.ArrayList(Finding)) error{OutOfMemory}!void {
     var clips: std.ArrayList(Rect) = .empty;
     const whole: Rect = .{ .x = 0, .y = 0, .w = @floatFromInt(b.width), .h = @floatFromInt(b.height) };
-    for (in.commands) |c| switch (c) {
+    for (commands) |c| switch (c) {
         .push_clip => |r| try clips.append(a, cut(if (clips.items.len > 0) clips.items[clips.items.len - 1] else whole, r)),
         .pop_clip => _ = clips.pop(),
         .glyph => |g| {
@@ -387,6 +396,28 @@ test "#684: contrast: text too close to what's behind it is found; readable text
     var fs2 = try audit(testing.allocator, .fromFrame(&f, null));
     defer fs2.deinit();
     try testing.expectEqual(0, count(fs2, .contrast));
+}
+
+test "review of #705: contrast: text on a popup's own surface (a native menu) is checked too" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 100, 1);
+    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+    // The popup's layer: faint text, kept out of the list as `end`
+    // keeps a native popup's.
+    const k = f.list.commands.items.len;
+    try widgets.label(&f, .{ .x = 10, .y = 10, .w = 120, .h = 20 }, "Faint", .{ .color = .hex(0xcccccc) });
+    var layer: @import("../render/DrawList.zig") = .{};
+    try layer.commands.appendSlice(f.arena, f.list.commands.items[k..]);
+    f.list.commands.items.len = k;
+    try f.end();
+    try f.native_layers.append(f.arena, .{ .key = 1, .list = layer });
+    const b = try t.render(&f);
+    defer testing.allocator.free(b.pixels);
+    var fs = try audit(testing.allocator, .fromFrame(&f, b));
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
 }
 
 test "#684: contrast: text clipped out of view isn't checked" {
