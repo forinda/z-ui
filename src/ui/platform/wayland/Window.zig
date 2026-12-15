@@ -20,8 +20,9 @@
 //! routes each event by object: a surface's to its window, the pointer's
 //! to the window it entered (`wl_pointer.enter` names the surface), keys
 //! to the one with the keyboard focus (`wl_keyboard.enter`), a drag from
-//! another app to the one it entered (`wl_data_device.enter`).
-//!
+//! another app to the one it entered (`wl_data_device.enter`). The
+//! first window may close first (`retire`, #563): its toplevel goes, the
+//! connection and seat stay for the others until its `close`.
 //!
 //! Popups (`syncPopups`): menus, dropdowns and tooltips on surfaces of
 //! their own with the xdg_popup role, each a `Window` in the first
@@ -185,7 +186,13 @@ const op = struct {
     const capability_fullscreen = 3;
     const capability_minimize = 4;
     const activation_destroy = 0;
+    const activation_get_token = 1;
     const activation_activate = 2;
+    const token_set_serial = 0;
+    const token_set_surface = 2;
+    const token_commit = 3;
+    const token_destroy = 4;
+    const token_done = 0; // event
     // zxdg_exporter_v2 / zxdg_exported_v2 (xdg-foreign-unstable-v2)
     const exporter_destroy = 0;
     const exporter_export_toplevel = 1;
@@ -366,6 +373,10 @@ parent: ?*Window = null,
 others: std.ArrayList(*Window) = .empty,
 /// Its first window closed before it: `close` frees it alone.
 orphaned: bool = false,
+/// The first window's own toplevel closed while others stay (`retire`).
+retired: bool = false,
+/// The xdg_activation_token_v1 `raise` waits on, 0 for none.
+raise_token: u32 = 0,
 /// Of the first window: the window the pointer is over, the one with
 /// the keyboard focus, and the one a drag from another app last entered
 /// (this one or another); null for none.
@@ -688,6 +699,8 @@ fn destroyToplevel(w: *Window) void {
     if (w.fractional != 0) c.request(w.fractional, op.fractional_destroy, .{}) catch {};
     if (w.decoration != 0) c.request(w.decoration, op.decoration_destroy, .{}) catch {};
     if (w.exported != 0) c.request(w.exported, op.exported_destroy, .{}) catch {};
+    if (w.raise_token != 0) c.request(w.raise_token, op.token_destroy, .{}) catch {};
+    w.raise_token = 0;
     if (w.dialog != 0) c.request(w.dialog, op.dialog_destroy, .{}) catch {};
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_popup != 0) c.request(w.xdg_popup, op.popup_destroy, .{}) catch {};
@@ -747,6 +760,21 @@ pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Err
     return o;
 }
 
+/// Closes the first window's own toplevel while windows opened from it
+/// stay (#563): its popups, role, surface and buffers go; the
+/// connection, the seat and the clipboard stay for the others, so any
+/// window can close first. It draws and hears nothing after; `close`
+/// still ends it all, once the others closed or as the app quits.
+pub fn retire(w: *Window) void {
+    if (w.parent != null or w.retired) return; // the first window's alone
+    w.closePopups();
+    w.destroyToplevel();
+    w.retired = true;
+    w.frame_callback = 0;
+    w.configured = false;
+    w.events = .{};
+}
+
 /// The first window: the one with the connection and the seat.
 fn root(w: *const Window) *Window {
     return w.parent orelse @constCast(w);
@@ -767,7 +795,7 @@ fn windowOf(w: *Window, obj: u32) ?*Window {
 }
 
 fn owns(w: *const Window, obj: u32) bool {
-    for ([_]u32{ w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id, w.exported }) |id| {
+    for ([_]u32{ w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id, w.exported, w.raise_token }) |id| {
         if (id == obj) return true;
     }
     return false;
@@ -1153,6 +1181,25 @@ pub fn activate(w: *Window, token: []const u8) Error!void {
     try w.link().request(w.activation, op.activation_activate, .{ token, w.surface });
 }
 
+/// Asks the compositor to bring this window to the front (#564): a
+/// token of our own (xdg_activation_v1.get_activation_token, with the
+/// latest input's serial and the surface that had it), then, when it
+/// comes, `activate` with it on this window. Without a recent input
+/// the compositor may only mark the window as wanting attention; it
+/// decides. Without xdg-activation nothing is sent.
+pub fn raise(w: *Window) Error!void {
+    if (w.activation == 0 or w.surface == 0 or w.raise_token != 0) return;
+    const first = w.root();
+    const c = w.link();
+    const t = try c.newObject(.xdg_activation_token_v1);
+    try c.request(w.activation, op.activation_get_token, .{t});
+    w.raise_token = t;
+    if (first.input_serial != 0 and first.seat != 0) try c.request(t, op.token_set_serial, .{ first.input_serial, first.seat });
+    const had = first.focusWindow();
+    if (had.surface != 0) try c.request(t, op.token_set_surface, .{had.surface});
+    try c.request(t, op.token_commit, .{});
+}
+
 /// Longest title sent.
 pub const max_title = 1024;
 
@@ -1367,6 +1414,10 @@ pub fn inject(w: *Window, e: Event) void {
 
 /// Takes the oldest event that hasn't been handled yet.
 pub fn nextEvent(w: *Window) ?Event {
+    if (w.retired) {
+        w.events = .{}; // routed to it with no surface of its own: nobody's
+        return null;
+    }
     return w.events.pop();
 }
 
@@ -1702,8 +1753,8 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
 
 /// How many fds `watch_fds` holds.
 pub const max_watched = 4;
-/// How many of the app's fds `app_fds` holds (`Sources.max_fds`).
-pub const max_app_fds = 16;
+/// How many of the app's fds `app_fds` holds (`Sources.max_polled`).
+pub const max_app_fds = 64;
 
 /// Part of a buffer, in pixels.
 pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
@@ -1755,7 +1806,7 @@ pub fn needsCommit(w: *const Window) bool {
 /// animating app is still paced by the display. `canDraw` is false until
 /// the callback fires.
 pub fn requestFrame(w: *Window) Error!void {
-    if (w.frame_callback != 0) return;
+    if (w.frame_callback != 0 or w.retired) return;
     try w.askFrame();
     try w.link().request(w.surface, op.surface_commit, .{});
 }
@@ -1956,7 +2007,13 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
 /// buffer (`windowOf`): every window's come through the first's
 /// connection.
 fn handleSurface(w: *Window, obj: u32, opcode: u16, r: *wire.Reader) Error!void {
-    if (obj == w.exported and opcode == op.exported_handle) {
+    if (obj == w.raise_token and opcode == op.token_done) {
+        const token = (try r.string()) orelse "";
+        const c = w.link();
+        try c.request(obj, op.token_destroy, .{});
+        w.raise_token = 0;
+        if (token.len > 0) try w.activate(token);
+    } else if (obj == w.exported and opcode == op.exported_handle) {
         const h = (try r.string()) orelse "";
         // Into a D-Bus string and a portal's parent: printable ASCII only.
         const printable = for (h) |ch| {
@@ -2403,6 +2460,10 @@ const Fake = struct {
     /// Advertise xdg_activation_v1.
     activation: bool = false,
     activation_id: u32 = 0,
+    /// The last xdg_activation_token_v1 made; its commit is answered
+    /// with "fake-token-N".
+    token_id: u32 = 0,
+    tokens: u32 = 0,
     /// Advertise zxdg_exporter_v2; each export answered with a handle.
     exporter: bool = false,
     exporter_id: u32 = 0,
@@ -2605,6 +2666,12 @@ const Fake = struct {
             } else if (obj == f.compositor and opcode == 0) { // create_surface
                 f.surface = try r.uint();
                 if (f.buffer_scale != 0) try f.server.request(f.surface, 2, .{f.buffer_scale}); // preferred_buffer_scale
+            } else if (obj == f.activation_id and obj != 0 and opcode == 1) { // get_activation_token(id)
+                f.token_id = try r.uint();
+            } else if (obj == f.token_id and obj != 0 and opcode == 3) { // commit
+                f.tokens += 1;
+                var buf: [32]u8 = undefined;
+                try f.server.request(obj, 0, .{try std.fmt.bufPrint(&buf, "fake-token-{d}", .{f.tokens})}); // done
             } else if (obj == f.exporter_id and obj != 0 and opcode == 1) { // export_toplevel(id, surface)
                 f.exports += 1;
                 var buf: [32]u8 = undefined;
@@ -4031,6 +4098,47 @@ test "#685: without xdg-foreign, exportHandle is null and sends nothing" {
     try testing.expectEqual(0, f.exporter_id);
 }
 
+test "#564: raise asks a token with the latest input's serial and surface, then activates the window with it" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .activation = true, .seat_caps = 1 };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    const o = try w.openWindow("second", 30, 20);
+    w.input_serial = 42;
+    const main_surface = w.surface;
+    try o.raise();
+    var tries: u32 = 0;
+    while (f.tokens == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    tries = 0;
+    while (o.raise_token != 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    const surface = o.surface;
+    o.close();
+    w.close();
+    f.join();
+    const token = f.token_id;
+    var g = try f.logged(f.find(0, f.activation_id, op.activation_get_token).?, f.activation_id, op.activation_get_token);
+    try testing.expectEqual(token, try g.uint());
+    var s = try f.logged(f.find(0, token, op.token_set_serial).?, token, op.token_set_serial);
+    try testing.expectEqual(42, try s.uint());
+    try testing.expectEqual(f.seat, try s.uint());
+    var t = try f.logged(f.find(0, token, op.token_set_surface).?, token, op.token_set_surface);
+    try testing.expectEqual(main_surface, try t.uint()); // the first window's: it had the input
+    try testing.expect(f.find(0, token, op.token_commit) != null);
+    var a = try f.logged(f.find(0, f.activation_id, op.activation_activate).?, f.activation_id, op.activation_activate);
+    try testing.expectEqualStrings("fake-token-1", (try a.string()).?);
+    try testing.expectEqual(surface, try a.uint());
+    try testing.expect(f.find(0, token, op.token_destroy) != null);
+}
+
+test "#564: without xdg-activation, raise sends nothing" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.raise();
+    try testing.expectEqual(0, w.raise_token);
+    w.close();
+    f.join();
+}
+
 test "without xdg-activation, activate sends nothing" {
     var f: Fake = .{ .server = undefined, .client = undefined };
     try f.init();
@@ -5355,6 +5463,42 @@ test "#230: a second toplevel on one connection: its own configure and close; in
     // Its own objects went; the first window's toplevel stayed until its close.
     const gone = f.find(0, toplevel, op.toplevel_destroy).?;
     try testing.expect(f.find(0, f.toplevel, op.toplevel_destroy).? > gone);
+}
+
+test "#563: the first window retired: its toplevel goes, the second keeps the connection, its events and its frames" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    const o = try w.openWindow("second", 30, 20);
+    const main_toplevel = w.toplevel;
+    const main_surface = w.surface;
+    w.retire();
+    try testing.expect(w.retired);
+    try testing.expectEqual(0, w.surface);
+    try testing.expect(w.canDraw()); // nothing of its own to wait for
+    // The second still hears the compositor through the first's
+    // connection: a close for it alone.
+    while (o.nextEvent()) |_| {} // its first resize
+    try f.server.request(o.toplevel, 1, .{});
+    var tries: u32 = 0;
+    while (o.events.len == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try expectEvents(o, &.{.close});
+    // And draws.
+    try o.present(try o.frame(), null);
+    try testing.expect(!o.canDraw());
+    try f.server.request(o.frame_callback, 0, .{@as(u32, 0)}); // done
+    tries = 0;
+    while (!o.canDraw() and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(o.canDraw());
+    const toplevel = o.toplevel;
+    o.close();
+    w.close();
+    f.join();
+    // The first's toplevel and surface went at its retire, before the second's.
+    const gone = f.find(0, main_toplevel, op.toplevel_destroy).?;
+    try testing.expect(gone < f.find(0, toplevel, op.toplevel_destroy).?);
+    try testing.expect(f.find(0, main_surface, op.surface_destroy).? < f.find(0, toplevel, op.toplevel_destroy).?);
 }
 
 test "#230: the first window's close destroys the others' toplevels; each frees itself after" {
