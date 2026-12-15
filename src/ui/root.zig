@@ -427,6 +427,7 @@ test {
     _ = @import("widgets/toolbar.zig");
     _ = @import("widgets/expander.zig");
     _ = @import("widgets/view_stack.zig");
+    _ = @import("widgets/navigation.zig");
     _ = @import("widgets/preferences.zig");
     _ = @import("widgets/about.zig");
     _ = @import("widgets/field.zig");

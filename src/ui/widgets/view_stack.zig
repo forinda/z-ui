@@ -87,6 +87,8 @@ pub const ViewStack = struct {
     t: f32 = 1,
     /// The focus was on the page going away: the new page takes it.
     hand_focus: bool = false,
+    /// The new page had a focusable widget to take it.
+    handed: bool = false,
     step: u8 = 0,
     /// The page built last, closed by the next `next` or the end.
     open: ?Open = null,
@@ -160,6 +162,7 @@ pub const ViewStack = struct {
         if (s.hand_focus) if (f.input) |in| for (in.next.items[@min(o.regions_from, in.next.items.len)..]) |reg| {
             if (reg.sense.focus and reg.tab_stop) {
                 f.focus(reg.id);
+                s.handed = true;
                 break;
             }
         };
@@ -206,7 +209,8 @@ pub fn beginViewStack(f: *Ui.Frame, id: Id, rect: Rect, pages: []const Page, sho
     if (st.seen and now != st.shown) {
         // The page that had the focus goes: the new one takes it.
         if (f.input) |in| if (in.focused != .none) for (in.regions.items) |reg| {
-            if (reg.id == in.focused and reg.rect.x >= rect.x and reg.rect.y >= rect.y and reg.rect.x + reg.rect.w <= rect.x + rect.w and reg.rect.y + reg.rect.h <= rect.y + rect.h) {
+            // Overlapping it: a page sliding is partly out.
+            if (reg.id == in.focused and reg.rect.x < rect.x + rect.w and rect.x < reg.rect.x + reg.rect.w and reg.rect.y < rect.y + rect.h and rect.y < reg.rect.y + reg.rect.h) {
                 s.hand_focus = true;
                 break;
             }

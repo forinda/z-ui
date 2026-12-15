@@ -50,6 +50,7 @@ const time_label_mod = @import("time_label.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
 const view_stack_mod = @import("view_stack.zig");
+const navigation_mod = @import("navigation.zig");
 const field_mod = @import("field.zig");
 const form_mod = @import("form.zig");
 const step_indicator_mod = @import("step_indicator.zig");
@@ -264,6 +265,12 @@ pub const ViewStackTransition = view_stack_mod.Transition;
 pub const viewStackPageId = view_stack_mod.pageId;
 pub const viewSwitcher = view_stack_mod.viewSwitcher;
 pub const ViewSwitcherOptions = view_stack_mod.SwitcherOptions;
+/// Pages pushed and popped with a back button (`navigation.zig`, #678).
+pub const Navigation = navigation_mod.Navigation;
+pub const NavigationView = navigation_mod.NavigationView;
+pub const NavigationOptions = navigation_mod.Options;
+pub const beginNavigationView = navigation_mod.beginNavigationView;
+pub const endNavigationView = navigation_mod.endNavigationView;
 
 /// A settings page's group of rows (switch, combo, entry, spin,
 /// expander, action and button rows), as libadwaita's.
