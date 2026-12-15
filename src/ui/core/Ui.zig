@@ -311,6 +311,13 @@ desktop: ?Desktop = null,
 /// logged at warn. Any app can claim a scheme (RFC 8252 §8.6): what
 /// comes with one is untrusted.
 url_schemes: []const []const u8 = &.{},
+/// #666: a second launch hands its whole environment to the running
+/// instance with its files (`Activation.environ`), for an app that
+/// starts tools as the user launched it (an editor's per-project
+/// tools). Off by default, as GApplication's `SEND_ENVIRONMENT`: the
+/// environment may hold secrets and goes to whoever owns the app's
+/// name on the session bus. The working folder goes either way.
+send_environment: bool = false,
 /// What this window's last frame asked to hold off (`Frame.keepAwake`)
 /// and its reason (in this window's arena, kept until its next frame);
 /// per window (`PerWindow`): the desktop holds what any window asks.
@@ -405,8 +412,9 @@ pub const TitleBar = enum {
     /// a title bar above `Frame.content`, and resize borders.
     auto,
     /// The app's: it builds its own title bar (widgets/window.zig:
-    /// `titleBar`, or `dragArea` and `windowControls` around its tabs or
-    /// menus) anywhere in the window, which is all content. zui keeps
+    /// `titleBar`, or `dragArea` with `windowControlsStart` and
+    /// `windowControls` at its two ends, around its tabs or menus)
+    /// anywhere in the window, which is all content. zui keeps
     /// the resize borders. zui asks for client-side decorations, but a
     /// compositor may draw its own anyway: skip the app's title bar when
     /// `Frame.window.decorations` is `.server`.
@@ -2214,7 +2222,37 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
     const rc = linux.getcwd(&cwd_buf, cwd_buf.len);
     // The length with its nul; none (a removed directory): files resolve from /.
     const cwd = if (linux.errno(rc) == .SUCCESS and rc > 0) cwd_buf[0 .. rc - 1] else "/";
+    var arena: std.heap.ArenaAllocator = .init(ui.gpa);
+    defer arena.deinit();
+    d.hand_off_environ = try handOffEnviron(ui, arena.allocator(), env);
+    defer d.hand_off_environ = &.{};
     return d.claim(app_id, args, cwd, env.get("XDG_ACTIVATION_TOKEN") orelse "");
+}
+
+/// #666: the environment a second launch hands on, `KEY=value` each:
+/// none unless the app asked (`send_environment`), as GApplication's
+/// `SEND_ENVIRONMENT`: it may hold secrets, and goes to whoever owns
+/// the app's name on the bus.
+fn handOffEnviron(ui: *const Ui, arena: std.mem.Allocator, env: *const std.process.Environ.Map) error{OutOfMemory}![]const []const u8 {
+    if (!ui.send_environment) return &.{};
+    var environ: std.ArrayList([]const u8) = .empty;
+    var it = env.iterator();
+    while (it.next()) |e| try environ.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }));
+    return environ.items;
+}
+
+test "#666: a second launch hands on its environment only when the app asked" {
+    var ui: Ui = undefined;
+    ui.send_environment = false;
+    var map: std.process.Environ.Map = .init(testing.allocator);
+    defer map.deinit();
+    try map.put("AWS_SECRET_ACCESS_KEY", "s3cr3t");
+    try map.put("PATH", "/usr/bin");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(0, (try handOffEnviron(&ui, arena.allocator(), &map)).len);
+    ui.send_environment = true;
+    try testing.expectEqual(2, (try handOffEnviron(&ui, arena.allocator(), &map)).len);
 }
 
 /// Puts the desktop's color scheme and accent into `theme`, unless the

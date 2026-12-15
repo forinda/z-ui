@@ -46,6 +46,11 @@ pub const max_action = 64;
 pub const max_token = 256;
 /// The longest string parameter of an action.
 pub const max_parameter = 4096;
+/// Most environment entries a hand-off carries; past it none are kept.
+pub const max_environ = 1024;
+/// Most bytes of environment entries a hand-off carries, all together;
+/// past it none are kept.
+pub const max_environ_bytes = 256 * 1024;
 /// The longest object path: an app id and its leading slash.
 pub const max_path = app_id.max_len + 1;
 
@@ -85,6 +90,15 @@ pub const Activation = struct {
     /// The launcher's xdg-activation token: what lets the window take
     /// focus (`Ui.run` hands it to the window). Empty for none.
     token: []const u8 = "",
+    /// #666: the folder the launch ran in (absolute), empty when not
+    /// said: what a second launch's relative paths and a per-project
+    /// tool meant.
+    cwd: []const u8 = "",
+    /// #666: the launch's environment, `KEY=value` entries in the order
+    /// sent (an app starting tools for it uses these, as GApplication's
+    /// command line carries `environ`). Empty when not sent or past
+    /// `max_environ`/`max_environ_bytes`.
+    environ: []const []const u8 = &.{},
 
     /// A deep copy in `gpa`.
     /// On `OutOfMemory` nothing is left allocated.
@@ -101,12 +115,26 @@ pub const Activation = struct {
         errdefer gpa.free(action);
         const parameter = if (a.parameter) |p| try gpa.dupe(u8, p) else null;
         errdefer if (parameter) |p| gpa.free(p);
+        const token = try gpa.dupe(u8, a.token);
+        errdefer gpa.free(token);
+        const cwd = try gpa.dupe(u8, a.cwd);
+        errdefer gpa.free(cwd);
+        const environ = try gpa.alloc([]const u8, a.environ.len);
+        errdefer gpa.free(environ);
+        var m: usize = 0;
+        errdefer for (environ[0..m]) |e| gpa.free(e);
+        for (environ, a.environ) |*to, from| {
+            to.* = try gpa.dupe(u8, from);
+            m += 1;
+        }
         return .{
             .kind = a.kind,
             .files = files,
             .action = action,
             .parameter = parameter,
-            .token = try gpa.dupe(u8, a.token),
+            .token = token,
+            .cwd = cwd,
+            .environ = environ,
         };
     }
 };
@@ -215,23 +243,67 @@ fn declared(uri: []const u8, schemes: []const []const u8) ?usize {
 
 /// Writes `Open`'s body (as uris, a{sv} platform-data).
 pub fn writeOpen(w: *wire.Writer, uris: []const []const u8, token: []const u8) wire.Writer.Error!void {
+    return writeOpenWith(w, uris, .{ .token = token });
+}
+
+/// `writeOpen` with all of a launch's platform data.
+pub fn writeOpenWith(w: *wire.Writer, uris: []const []const u8, data: PlatformData) wire.Writer.Error!void {
     const a = try w.beginArray('s');
     for (uris) |u| try w.string(u);
     try w.endArray(a);
-    try writePlatformData(w, token);
+    try writePlatformDataWith(w, data);
 }
+
+/// What a launch tells the instance it hands off to, beside its files.
+pub const PlatformData = struct {
+    /// The launcher's xdg-activation token; empty for none.
+    token: []const u8 = "",
+    /// The folder the launch ran in (absolute); empty for none.
+    cwd: []const u8 = "",
+    /// The launch's environment, `KEY=value` entries.
+    environ: []const []const u8 = &.{},
+};
 
 /// Writes the platform data (a{sv}): `activation-token` when there is
 /// one. All `Activate` sends.
 pub fn writePlatformData(w: *wire.Writer, token: []const u8) wire.Writer.Error!void {
+    return writePlatformDataWith(w, .{ .token = token });
+}
+
+/// Writes the platform data (a{sv}): `activation-token`, and as
+/// GApplication's command line names them, `cwd` (ay) and `environ`
+/// (aay), each byte string ending in a NUL as GLib's do; each only when
+/// there is one.
+pub fn writePlatformDataWith(w: *wire.Writer, data: PlatformData) wire.Writer.Error!void {
     const a = try w.beginArray('{');
-    if (token.len > 0) {
+    if (data.token.len > 0) {
         try w.structure();
         try w.string("activation-token");
         try w.variant("s");
-        try w.string(token);
+        try w.string(data.token);
+    }
+    if (data.cwd.len > 0) {
+        try w.structure();
+        try w.string("cwd");
+        try w.variant("ay");
+        try byteString(w, data.cwd);
+    }
+    if (data.environ.len > 0) {
+        try w.structure();
+        try w.string("environ");
+        try w.variant("aay");
+        const e = try w.beginArray('a');
+        for (data.environ) |entry| try byteString(w, entry);
+        try w.endArray(e);
     }
     try w.endArray(a);
+}
+
+fn byteString(w: *wire.Writer, text: []const u8) wire.Writer.Error!void {
+    const b = try w.beginArray('y');
+    for (text) |c| try w.byte(c);
+    try w.byte(0);
+    try w.endArray(b);
 }
 
 /// What `read` refuses a call with: a method the interface hasn't
@@ -279,7 +351,7 @@ pub fn readFor(arena: std.mem.Allocator, m: wire.Message, schemes: []const []con
             }
         }
     } else return error.UnknownMethod;
-    a.token = try readToken(arena, &r);
+    try readPlatformData(arena, &r, &a);
     return a;
 }
 
@@ -309,22 +381,55 @@ fn readFiles(arena: std.mem.Allocator, r: *wire.Reader, schemes: []const []const
     return files.items;
 }
 
-/// The `activation-token` in the platform data that ends every call;
-/// empty when there's none or it isn't a token we'd pass on.
-fn readToken(arena: std.mem.Allocator, r: *wire.Reader) Error![]const u8 {
+/// The platform data that ends every call: the `activation-token`
+/// (empty when there's none or it isn't a token we'd pass on), `cwd`
+/// (absolute, no NUL inside, at most `max_uri` bytes; else none) and
+/// `environ` (`KEY=value` entries; malformed ones left out, all of them
+/// past `max_environ` or `max_environ_bytes`). Untrusted.
+fn readPlatformData(arena: std.mem.Allocator, r: *wire.Reader, a: *Activation) Error!void {
     var data = r.array() catch return error.Invalid;
     while (data.peek() != null) {
         var entry = data.structure() catch return error.Invalid;
         const key = entry.string() catch return error.Invalid;
-        if (!std.mem.eql(u8, key, "activation-token")) continue;
         var v = entry.variant() catch return error.Invalid;
-        if (v.peek() != 's') continue;
-        const t = v.string() catch return error.Invalid;
-        if (t.len == 0 or t.len > max_token) continue;
-        for (t) |c| if (c <= ' ' or c >= 0x7f) return "";
-        return arena.dupe(u8, t);
+        if (std.mem.eql(u8, key, "activation-token")) {
+            if (v.peek() != 's') continue;
+            const t = v.string() catch return error.Invalid;
+            if (t.len == 0 or t.len > max_token) continue;
+            const printable = for (t) |c| {
+                if (c <= ' ' or c >= 0x7f) break false;
+            } else true;
+            if (printable) a.token = try arena.dupe(u8, t);
+        } else if (std.mem.eql(u8, key, "cwd")) {
+            if (!std.mem.eql(u8, v.sig, "ay")) continue;
+            const c = unterminated(v.bytes() catch return error.Invalid);
+            if (c.len == 0 or c.len > max_uri or c[0] != '/' or std.mem.indexOfScalar(u8, c, 0) != null) continue;
+            a.cwd = try arena.dupe(u8, c);
+        } else if (std.mem.eql(u8, key, "environ")) {
+            if (!std.mem.eql(u8, v.sig, "aay")) continue;
+            var list = v.array() catch return error.Invalid;
+            var kept: std.ArrayList([]const u8) = .empty;
+            var count: usize = 0;
+            var total: usize = 0;
+            var over = false;
+            while (list.peek() != null) {
+                const e = unterminated(list.bytes() catch return error.Invalid);
+                count += 1;
+                total += e.len;
+                if (count > max_environ or total > max_environ_bytes) over = true;
+                if (over) continue;
+                const eq = std.mem.indexOfScalar(u8, e, '=') orelse continue;
+                if (eq == 0 or std.mem.indexOfScalar(u8, e, 0) != null) continue;
+                try kept.append(arena, try arena.dupe(u8, e));
+            }
+            a.environ = if (over) &.{} else kept.items;
+        }
     }
-    return "";
+}
+
+/// A byte string without the NUL GLib ends it with.
+fn unterminated(b: []const u8) []const u8 {
+    return if (b.len > 0 and b[b.len - 1] == 0) b[0 .. b.len - 1] else b;
 }
 
 /// Whether `name` may be an action's: 1 to `max_action` of
@@ -404,6 +509,36 @@ test "Activate and ActivateAction: the token, the action and a string parameter"
     try testing.expectEqualStrings("new-window", a.action);
     try testing.expectEqualStrings("/tmp", a.parameter.?);
     try testing.expectEqualStrings("t", a.token);
+}
+
+test "#666: the launcher's working folder and environment come with the call; malformed entries are left out" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try writePlatformDataWith(&w, .{ .token = "t", .cwd = "/home/me/app", .environ = &.{ "PATH=/usr/bin", "noequals", "=leading", "NUL=a\x00b", "EMPTY=" } });
+    const a = try read(arena.allocator(), .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "Activate", .signature = "a{sv}" } }, .body = body.items });
+    try testing.expectEqualStrings("t", a.token);
+    try testing.expectEqualStrings("/home/me/app", a.cwd);
+    try testing.expectEqual(2, a.environ.len);
+    try testing.expectEqualStrings("PATH=/usr/bin", a.environ[0]);
+    try testing.expectEqualStrings("EMPTY=", a.environ[1]);
+}
+
+test "#666: a relative folder is no folder; an environment past its limits is none, the call still taken" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var many: [max_environ + 1][]const u8 = undefined;
+    for (&many) |*e| e.* = "A=1";
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try writeOpenWith(&w, &.{"file:///tmp/a"}, .{ .cwd = "relative/dir", .environ = &many });
+    const a = try read(arena.allocator(), .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "Open", .signature = "asa{sv}" } }, .body = body.items });
+    try testing.expectEqual(1, a.files.len);
+    try testing.expectEqualStrings("", a.cwd);
+    try testing.expectEqual(0, a.environ.len);
 }
 
 test "anyone may call: wrong signatures, too many files, long URIs, bad action names are refused" {
