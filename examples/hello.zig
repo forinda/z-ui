@@ -89,6 +89,9 @@ test "hello: clicking the button counts" {
     var w1: zui.headless.Window = try .open(gpa, 400, 200, 1);
     defer w1.close();
     try ui.run(testing.io, &w1, &app, App.build);
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w1.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
     const find: zui.testing.Finder = .of(&ui);
     const button = try find.one(.{ .role = .button, .label = "Click me" });
 

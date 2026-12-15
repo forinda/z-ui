@@ -241,6 +241,10 @@ semantics: []const Semantics.Node = &.{},
 /// The size (pixels) and scale `semantics` was built at: what its
 /// bounds are in, until the next frame's tree replaces it.
 semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
+/// The draw list of the last frame `run` built (popups on surfaces of
+/// their own aside): what `zui.testing.audit` checks text against.
+/// Valid until the next `begin`.
+drawn: []const DrawList.Command = &.{},
 /// The title last sent to the window (`Frame.title`).
 title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
@@ -651,6 +655,7 @@ const PerWindow = struct {
     drawn_glyphs: ?DrawnGlyphs = null,
     semantics: []const Semantics.Node = &.{},
     semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
+    drawn: []const DrawList.Command = &.{},
     title: std.ArrayList(u8) = .empty,
     drags: drag.Drags,
     text_area: ?Event.Area = null,
@@ -2112,6 +2117,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
+    ui.drawn = f.list.commands.items;
     ui.edit_caps = editCaps(ui.semantics, f.input.?.focused, ui.edit_caps);
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
@@ -3035,7 +3041,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             ui.text_area = f.text_area;
             loop.resend_text_area = false;
         }
-        if (is_main) if (ui.debug) |d| try d.frame(px.width, px.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
+        if (is_main) if (ui.debug) |d| try d.frame(px.width, px.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
         const t1: std.Io.Timestamp = .now(io, .awake);
         // Only what changed is drawn and shown; a frame that changed
         // nothing just waits for the next one.
@@ -3107,7 +3113,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // It took the frame's input: a close or maximize clicked in it
         // is asked for here, or never.
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
-        try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
+        try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
         // ponytail: events held back for the next frame (a second
         // drop) wait here for the next event or request; build again
         // at once if a hidden window ever needs it.
@@ -3408,6 +3414,7 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 /// previous frame's memory but keeping its capacity.
 pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Frame {
     ui.semantics = &.{}; // in the arena, about to be reset
+    ui.drawn = &.{};
     _ = ui.arena.reset(.retain_capacity);
     const arena = ui.arena.allocator();
     // The frame gets the pending events, up to a drop or a release

@@ -18,6 +18,9 @@
 //!   `mods` of "ctrl", "shift", "alt", "super"). No text comes with it.
 //! - `scroll {x, y, dx?, dy?}`: pointer moves there, then a scroll by
 //!   (dx, dy) pixels.
+//! - `audit` → the next frame's accessibility findings
+//!   (`zui.testing.audit`, #684): `[{rule, criterion, role, label,
+//!   bounds, detail}]`, an empty array when it found nothing.
 //! - `wait_idle`: answers once the app has handled everything (no events
 //!   left, no frame to draw).
 //! - `stats` → performance numbers (`Ui.Stats`): frames shown and the
@@ -53,6 +56,7 @@ const keys = @import("../platform/key.zig");
 const Bitmap = @import("../render/Bitmap.zig");
 const png = @import("../render/png.zig");
 const semantics = @import("../core/semantics.zig");
+const audit = @import("../core/audit.zig");
 
 const log = std.log.scoped(.core);
 
@@ -106,7 +110,7 @@ const Waiting = struct {
     client: usize,
     /// The request's id, as JSON text.
     id: []u8,
-    what: enum { screenshot, idle },
+    what: enum { screenshot, idle, audit },
 };
 
 /// Why `listen` failed.
@@ -207,7 +211,7 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
             s.drop(slot); // all answered
         }
     }
-    for (s.waiting.items) |w| if (w.what == .screenshot) {
+    for (s.waiting.items) |w| if (w.what != .idle) {
         redraw = true;
     };
     return redraw;
@@ -264,18 +268,36 @@ fn hungUp(fd: linux.fd_t) bool {
 
 /// Answers the `screenshot`s waiting: `draw` renders the frame just built
 /// into the bitmap it is given.
-pub fn frame(s: *Server, width: i32, height: i32, ctx: anytype, comptime draw: fn (@TypeOf(ctx), *Bitmap) anyerror!void) error{OutOfMemory}!void {
-    var any = false;
-    for (s.waiting.items) |w| any = any or w.what == .screenshot;
-    if (!any) return;
+pub fn frame(s: *Server, width: i32, height: i32, ctx: anytype, comptime draw: fn (@TypeOf(ctx), *Bitmap) anyerror!void, in: audit.Input) error{OutOfMemory}!void {
+    var shot = false;
+    var audits_wanted = false;
+    for (s.waiting.items) |w| {
+        shot = shot or w.what == .screenshot;
+        audits_wanted = audits_wanted or w.what == .audit;
+    }
+    if (!shot and !audits_wanted) return;
     const pixels = try s.gpa.alloc(u32, @intCast(@as(i64, width) * height));
     defer s.gpa.free(pixels);
     var b: Bitmap = .{ .pixels = pixels, .width = width, .height = height, .stride = @intCast(width) };
     b.clear(.hex(0x000000));
-    const result: ?[]u8 = if (draw(ctx, &b)) png.encode(s.gpa, b) catch null else |err| blk: {
-        log.warn("debug server: screenshot not drawn ({t})", .{err});
-        break :blk null;
+    const drawn = if (draw(ctx, &b)) true else |err| blk: {
+        log.warn("debug server: frame not drawn ({t})", .{err});
+        break :blk false;
     };
+    if (audits_wanted) {
+        var with = in;
+        with.bitmap = if (drawn) b else null;
+        var found = try audit.audit(s.gpa, with);
+        defer found.deinit();
+        var audits = try s.take(.audit);
+        defer audits.deinit(s.gpa);
+        for (audits.items) |w| {
+            defer s.gpa.free(w.id);
+            try s.replyResult(w.client, w.id, Found{ .items = found.items });
+        }
+    }
+    if (!shot) return;
+    const result: ?[]u8 = if (drawn) png.encode(s.gpa, b) catch null else null;
     defer if (result) |p| s.gpa.free(p);
     var shots = try s.take(.screenshot);
     defer shots.deinit(s.gpa);
@@ -289,6 +311,32 @@ pub fn frame(s: *Server, width: i32, height: i32, ctx: anytype, comptime draw: f
         } else try s.replyError(w.client, w.id, -32603, "screenshot failed");
     }
 }
+
+/// An audit's findings as JSON.
+const Found = struct {
+    items: []const audit.Finding,
+
+    pub fn jsonStringify(x: Found, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginArray();
+        for (x.items) |f| {
+            try w.beginObject();
+            try w.objectField("rule");
+            try w.write(@tagName(f.rule));
+            try w.objectField("criterion");
+            try w.write(f.rule.criterion());
+            try w.objectField("role");
+            try w.write(if (f.node) |n| @tagName(n.role) else null);
+            try w.objectField("label");
+            try w.write(if (f.node) |n| n.label else "");
+            try w.objectField("bounds");
+            try w.write(f.bounds);
+            try w.objectField("detail");
+            try w.write(f.detail);
+            try w.endObject();
+        }
+        try w.endArray();
+    }
+};
 
 const Shot = struct { png: []const u8, width: i32, height: i32 };
 
@@ -445,12 +493,17 @@ fn handle(s: *Server, client: usize, window: anytype, nodes: []const semantics.N
         try s.replyResult(client, id, stats);
         return false;
     }
-    if (std.mem.eql(u8, m, "screenshot") or std.mem.eql(u8, m, "wait_idle")) {
+    if (std.mem.eql(u8, m, "screenshot") or std.mem.eql(u8, m, "wait_idle") or std.mem.eql(u8, m, "audit")) {
         const notified = id orelse return false; // nobody to answer
         const owned = try s.gpa.dupe(u8, notified);
         errdefer s.gpa.free(owned);
-        try s.waiting.append(s.gpa, .{ .client = client, .id = owned, .what = if (m[0] == 's') .screenshot else .idle });
-        return m[0] == 's';
+        const what: @FieldType(Waiting, "what") = switch (m[0]) {
+            's' => .screenshot,
+            'a' => .audit,
+            else => .idle,
+        };
+        try s.waiting.append(s.gpa, .{ .client = client, .id = owned, .what = what });
+        return what != .idle;
     }
     if (std.mem.eql(u8, m, "click")) {
         const x = number(params, "x") orelse return s.invalid(client, id);

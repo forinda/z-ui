@@ -888,6 +888,9 @@ test "widgets: every kind is there, and they drive each other" {
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
     try ui.run(testing.io, &w, &app, App.build);
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
     for ([_]zui.semantics.Role{ .button, .checkbox, .@"switch", .radio, .radio_group, .toolbar, .toggle_button, .slider, .progressbar, .tab_list, .tab, .status, .group }) |role|
         if (find(&ui, role, "") == null) {
             std.debug.print("no {t}\n", .{role});

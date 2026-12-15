@@ -126,6 +126,14 @@ pub const testing = struct {
     pub const press = finder.press;
     pub const typeText = finder.typeText;
     pub const focus = finder.focus;
+    const auditor = @import("core/audit.zig");
+    /// A frame's accessibility audit: names, target sizes, contrast as
+    /// drawn, focus order (`core/audit.zig`, #684).
+    pub const audit = auditor.audit;
+    pub const AuditInput = auditor.Input;
+    pub const AuditFindings = auditor.Findings;
+    pub const AuditFinding = auditor.Finding;
+    pub const AuditRule = auditor.Rule;
 };
 /// Contrast and gamma for glyph coverage (`Ui.glyphs.contrast`): text as heavy dark on light as light on dark.
 pub const TextContrast = @import("render/TextContrast.zig");
@@ -444,6 +452,7 @@ test {
     _ = @import("widgets/shortcut_label.zig");
     _ = @import("widgets/shortcuts_dialog.zig");
     _ = @import("core/finder.zig");
+    _ = @import("core/audit.zig");
     _ = @import("widgets/preferences.zig");
     _ = @import("widgets/about.zig");
     _ = @import("widgets/field.zig");
