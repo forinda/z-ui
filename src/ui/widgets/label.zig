@@ -74,7 +74,7 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
     const color = opts.color orelse style.color;
     const sh = try shaping(f, opts.weight orelse style.weight);
     const lines = try splitLines(f, sh, text, size, if (opts.wrap) rect.w else std.math.inf(f32));
-    const m = measure.lineMetricsFor(sh.faces, text, size);
+    const m = measure.lineMetricsFor(sh.metrics, text, size);
     const line_h = @ceil(m.height);
     const total = line_h * @as(f32, @floatFromInt(lines.len));
     const clip = total > rect.h;
@@ -123,7 +123,7 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
 pub fn content(f: *Ui.Frame, text: []const u8, opts: Options) error{OutOfMemory}!layout.Content {
     const c = try f.arena.create(Measured);
     const style = f.theme.textStyle(opts.role);
-    c.* = .{ .f = f, .text = text, .size = (opts.size orelse style.size) * f.scale, .wrap = opts.wrap, .sh = .{ .faces = f.faces, .bold = false } };
+    c.* = .{ .f = f, .text = text, .size = (opts.size orelse style.size) * f.scale, .wrap = opts.wrap, .sh = .{ .faces = f.faces, .bold = false, .metrics = f.faces } };
     if (f.faces.len == 0) return .{ .ctx = c, .max_width = 0, .min_width = 0, .height = Measured.height };
     c.sh = try shaping(f, opts.weight orelse style.weight);
     const lines = try splitLines(f, c.sh, text, c.size, std.math.inf(f32));
@@ -146,7 +146,7 @@ const Measured = struct {
     fn height(ctx: *const anyopaque, width: f32) f32 {
         const c: *const Measured = @ptrCast(@alignCast(ctx));
         if (c.f.faces.len == 0) return 0;
-        const line_h = @ceil(measure.lineMetricsFor(c.sh.faces, c.text, c.size).height);
+        const line_h = @ceil(measure.lineMetricsFor(c.sh.metrics, c.text, c.size).height);
         // ponytail: out of memory measures as one line; layout callbacks
         // can't fail. Frames are arena-backed, so it means the arena is.
         const lines = splitLines(c.f, c.sh, c.text, c.size, if (c.wrap) width else std.math.inf(f32)) catch return line_h;
@@ -160,6 +160,9 @@ const Measured = struct {
 const Shaping = struct {
     faces: []const measure.Face,
     bold: bool,
+    /// The faces whose line metrics the text takes: `faces`, or for
+    /// semibold, each family's semibold before its regular face.
+    metrics: []const measure.Face,
 
     fn run(sh: Shaping, f: *Ui.Frame, text: []const u8, size: f32, dir: ?bidi.Direction) error{OutOfMemory}!*const text_run.Run {
         if (!sh.bold) return f.textRun(sh.faces, text, size, dir);
@@ -168,19 +171,27 @@ const Shaping = struct {
     }
 };
 
-// ponytail: a character the semibold faces lack draws from its regular
-// face, not made bold; per-face made-up bold needs runs styled per face.
+/// How a label in `weight` is shaped. Semibold, when the first family
+/// has a semibold face: a bold run over faces whose "bold" is each
+/// family's semibold, else its bold, so every family is drawn in its
+/// heaviest face up to semibold, and a character that face lacks is
+/// its regular glyph made bold (`measure.pickStyled`).
 fn shaping(f: *Ui.Frame, weight: measure.Weight) error{OutOfMemory}!Shaping {
     const semi = if (weight == .semibold) if (f.faces[0].styles) |s| s.semibold else null else null;
-    if (semi == null) return .{ .faces = f.faces, .bold = weight != .regular };
-    // Each family's semibold before its regular face, which keeps what
-    // a semibold subset lacks.
-    var faces: std.ArrayList(measure.Face) = .empty;
-    for (f.faces) |face| {
-        if (face.styles) |s| if (s.semibold) |sb| try faces.append(f.arena, sb);
-        try faces.append(f.arena, face);
+    if (semi == null) return .{ .faces = f.faces, .bold = weight != .regular, .metrics = f.faces };
+    const faces = try f.arena.dupe(measure.Face, f.faces);
+    var metrics: std.ArrayList(measure.Face) = .empty;
+    for (faces) |*face| {
+        if (face.styles) |s| {
+            const own = try f.arena.create(measure.Styles);
+            own.* = s.*;
+            own.bold = s.semibold orelse s.bold;
+            face.styles = own;
+            if (s.semibold) |sb| try metrics.append(f.arena, sb);
+        }
+        try metrics.append(f.arena, face.*);
     }
-    return .{ .faces = faces.items, .bold = false };
+    return .{ .faces = faces, .bold = true, .metrics = metrics.items };
 }
 
 /// `text` cut into lines no wider than `max_width` (newlines always cut).
@@ -308,6 +319,25 @@ test "review of #710: a semibold face lacking a character leaves it to the regul
     try testing.expectEqual(semi_id, glyphs.items[0].font);
     try testing.expectEqual(regular, glyphs.items[1].font); // not the semibold's missing glyph
     try testing.expect(glyphs.items[1].glyph != 0);
+    try testing.expect(glyphs.items[1].synthetic.bold); // made semibold-ish: bold made up
+    try testing.expect(!glyphs.items[0].synthetic.bold);
+    // A fallback family with a bold face but no semibold draws in its bold.
+    const bold_id = try t.ui.glyphs.addFont(t.sans); // the sans again, standing for its bold
+    const fb_styles: measure.Styles = .{ .bold = .{ .font = &t.sans, .id = bold_id } };
+    var faces2 = [_]measure.Face{ .{ .font = &semi, .id = semi_id, .styles = &styles }, .{ .font = &t.sans, .id = regular, .styles = &fb_styles } };
+    try f.end();
+    t.ui.faces = &faces2;
+    var g = try t.frame(200, 200, 1);
+    try label(&g, .{ .x = 0, .y = 0, .w = 200, .h = 200 }, "Ax", .{ .weight = .semibold });
+    var last: ?@FieldType(DrawList.Command, "glyph") = null;
+    for (g.list.commands.items) |c| if (c == .glyph) {
+        last = c.glyph;
+    };
+    try testing.expectEqual(bold_id, last.?.font);
+    try testing.expect(!last.?.synthetic.bold);
+    try g.end();
+    t.ui.faces = &faces;
+    f = try t.frame(200, 200, 1);
     const c_semi = try content(&f, "Ax", .{ .weight = .semibold });
     const c_reg = try content(&f, "Ax", .{});
     try testing.expect(c_semi.height(c_semi.ctx, 200) > c_reg.height(c_reg.ctx, 200) + 10);

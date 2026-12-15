@@ -600,7 +600,10 @@ test "review of #710: a stack as deep as it goes keeps its sub-pages through nar
         };
     }
     try testing.expectEqual(navigation.max_depth - 1, s.prefs.nav.len); // room kept for the pages list
-    const top = s.prefs.nav.entries[s.prefs.nav.len - 1].name();
+    var top_buf: [navigation.max_name]u8 = undefined;
+    const top_name = s.prefs.nav.entries[s.prefs.nav.len - 1].name();
+    const top = top_buf[0..top_name.len];
+    @memcpy(top, top_name); // the stack's own storage moves as it folds
     s.w = 420;
     try s.settle();
     s.w = 800;
