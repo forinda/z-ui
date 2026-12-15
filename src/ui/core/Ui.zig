@@ -996,6 +996,10 @@ pub const Frame = struct {
     /// The app's timers that fired since the last frame, each heard
     /// once (`Ui.sources`).
     timers: []const Sources.Timer = &.{},
+    /// The app's child processes that ended since the last frame
+    /// (`Sources.spawn`), each heard once, reaped: `kill` them once
+    /// their output is read.
+    exits: []const Sources.Exit = &.{},
     /// The app's watched fds that became ready since the last frame,
     /// each heard once (`Sources.watchFd`): read or write them now.
     fds: []const Sources.Fd = &.{},
@@ -2308,7 +2312,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
     return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.secrets.len > 0 or
-        f.fetched.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0;
+        f.fetched.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
 /// Whether `events` hold input widgets act on (presses, keys, text,
@@ -3805,6 +3809,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .signing_in = signing_in,
         .sign_in = &ui.sign_in,
         .url_schemes = ui.url_schemes,
+        .exits = heard.exits,
         .timers = heard.timers,
         .fds = heard.fds,
         .posts = heard.posts,
@@ -5115,6 +5120,33 @@ test "a post and a pipe written before run are heard in the first frame, once ea
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqual(1, app.posts);
     try testing.expectEqual(1, app.reads);
+}
+
+test "#633: a child process's exit is heard once in a frame" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const child = try ui.sources.spawn(testing.io, &.{ "sh", "-c", "exit 5" }, .{ .stdin = .ignore, .stdout = .ignore });
+    const ts: linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null); // it has ended by the first frame
+    const App = struct {
+        exits: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            for (f.exits) |e| {
+                try testing.expectEqual(Sources.Status{ .exited = 5 }, e.status);
+                app.exits += 1;
+            }
+        }
+    };
+    var app: App = .{};
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, app.exits);
+    ui.sources.kill(child);
 }
 
 test "a post from a frame is heard in the next frame" {
