@@ -20,13 +20,18 @@ const widgets = @import("../widgets/widgets.zig");
 
 const testing = std.testing;
 
+/// The text the references were drawn with: round, straight and
+/// diagonal strokes, ascenders, descenders and digits.
 pub const text = "Hamburgefonstiv quick brown fox 0123";
 
 const Scheme = struct { name: []const u8, fg: Color, bg: Color };
+/// The colors compared: dark text on light and light text on dark
+/// (Catppuccin Latte's and Mocha's text on their base).
 pub const schemes = [_]Scheme{
     .{ .name = "light", .fg = .hex(0x4c4f69), .bg = .hex(0xeff1f5) },
     .{ .name = "dark", .fg = .hex(0xcdd6f4), .bg = .hex(0x1e1e2e) },
 };
+/// The text sizes the references hold, in pixels.
 pub const sizes = [_]u32{ 11, 13, 16 };
 
 const refs = [sizes.len][2][]const u8{
