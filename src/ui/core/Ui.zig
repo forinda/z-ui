@@ -2067,6 +2067,12 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.clipboard = .of(window);
     f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
+    // Portal dialogs this frame asks for open over its window
+    // (xdg-foreign); none where the window can't say.
+    if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
+        const handle = if (@hasDecl(@TypeOf(window.*), "exportHandle")) window.exportHandle() catch null else null;
+        d.setParent(handle);
+    };
     // Popups on surfaces of their own, where the window has them.
     if (@hasDecl(@TypeOf(window.*), "syncPopups")) if (window.canPopup()) {
         f.popup_native = true;
@@ -4922,6 +4928,35 @@ test "frames built by hand have no sources; begin hands over what came" {
     const f = try ui.begin(1, 1, 1);
     try testing.expectEqual(&ui.sources, f.sources.?);
     try testing.expectEqualSlices(Sources.Timer, &.{t}, f.timers);
+}
+
+test "#685: portal dialogs from a window's frames name that window as their parent" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    const App = struct {
+        fn build(_: *@This(), _: *Frame) !void {}
+    };
+    var app: App = .{};
+    var w: Headless = try .open(testing.allocator, 100, 50, 1);
+    defer w.close();
+    w.export_handle = "h1";
+    try ui.run(testing.io, &w, &app, App.build);
+    const d = &ui.desktop.?;
+    try testing.expectEqualStrings("wayland:h1", d.parent_buf[0..d.parent_len]);
+    // A window with no handle: none.
+    var w2: Headless = try .open(testing.allocator, 100, 50, 1);
+    defer w2.close();
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(0, d.parent_len);
 }
 
 test "the theme follows the desktop: a SettingChanged on the bus, and the next frame is dark" {

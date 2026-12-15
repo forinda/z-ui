@@ -116,6 +116,9 @@ wall_ns: i96 = 0,
 /// when the app hasn't (`Ui.loadLocalZone`); null by default: frames in
 /// UTC, whatever the machine running the tests. Borrowed.
 zone_env: ?*const std.process.Environ.Map = null,
+/// What `exportHandle` gives: a test's stand-in for a Wayland window's
+/// xdg-foreign handle.
+export_handle: ?[]const u8 = null,
 /// The wall-clock timer (`setWallTimer`), in ns since 1970; null when
 /// disarmed.
 wall_timer: ?i96 = null,
@@ -386,6 +389,13 @@ pub fn setAppId(w: *Window, id: []const u8) error{InvalidAppId}!void {
 pub fn activate(w: *Window, token: []const u8) Error!void {
     w.token_len = @min(token.len, w.token_buf.len);
     @memcpy(w.token_buf[0..w.token_len], token[0..w.token_len]);
+}
+
+/// The handle other clients would know the window by (a Wayland
+/// window's xdg-foreign export, `exportHandle`): `export_handle`, none by
+/// default.
+pub fn exportHandle(w: *Window) Error!?[]const u8 {
+    return w.export_handle;
 }
 
 /// The wall clock now, in ns since 1970: `wall_ns` moved by `clock`.
