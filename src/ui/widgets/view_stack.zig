@@ -95,6 +95,8 @@ pub const ViewStack = struct {
 
     const Open = struct {
         leaving: bool,
+        /// The leaving page's input, off while it is built.
+        inert: ?Ui.Frame.Inert = null,
         faded: bool,
         nodes_from: usize,
         regions_from: usize,
@@ -129,6 +131,7 @@ pub const ViewStack = struct {
             }
             s.open = .{
                 .leaving = leaving,
+                .inert = if (leaving) try f.beginInert() else null,
                 .faded = faded,
                 .nodes_from = f.semantics.nodes.items.len,
                 .regions_from = if (f.input) |in| in.next.items.len else 0,
@@ -147,6 +150,7 @@ pub const ViewStack = struct {
         const o = s.open orelse return;
         s.open = null;
         const f = s.f;
+        if (o.inert) |was| f.endInert(was);
         if (o.faded) try f.add(.pop_group);
         if (o.leaving) {
             // Drawn, and nothing more: no nodes, no Tab, and a block
@@ -451,6 +455,28 @@ test "#677: the page going away takes no click, no Tab, and has no nodes" {
     try s.frame();
     try testing.expectEqual(2, s.count);
     try testing.expectEqual(null, s.pressed);
+}
+
+test "review of #705: the page going away takes the frame's input neither, in the frame that changes page (a frame built again after a click)" {
+    for ([_]bool{ false, true }) |by_key| {
+        var s: Scene = .{};
+        try s.t.init();
+        defer s.t.deinit();
+        try s.frame();
+        if (by_key) {
+            s.t.ui.input.focused = s.node(.button, 0).?.id; // the general page's button
+            try s.frame();
+            t_ui.key(&s.t.ui, .enter);
+        } else t_ui.click(&s.t.ui, 40, 70);
+        // The click or Enter went to the general page's button; the page
+        // changes in this same frame, as a frame built again after the
+        // click that switched it would.
+        s.shown = "fonts";
+        try s.frame();
+        try testing.expectEqual(2, s.count);
+        try testing.expect(s.built[0].leaving);
+        try testing.expectEqual(null, s.pressed);
+    }
 }
 
 fn countRole(f: *Ui.Frame, role: @import("../core/semantics.zig").Role) usize {

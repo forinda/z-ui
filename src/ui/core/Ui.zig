@@ -801,6 +801,10 @@ pub const Frame = struct {
     /// An Escape pressed this frame closed something already (a popup,
     /// a dialog): the topmost takes it, the rest leave it.
     escape_taken: bool = false,
+    /// Widgets built now take no input (`beginInert`): drawn, their
+    /// regions kept, but no hover, press, click, focus or key reaches
+    /// them, this frame's events included.
+    inert: bool = false,
     /// Size in pixels, and pixels per logical unit: the window's scale
     /// times the zoom.
     width: f32,
@@ -1765,8 +1769,32 @@ pub const Frame = struct {
     pub fn interact(f: *Frame, widget: Id, rect: DrawList.Rect, sense: routing.Sense) error{OutOfMemory}!routing.Interaction {
         const in = f.input.?;
         try in.add(.{ .id = widget, .rect = rect, .sense = sense });
-        return in.interaction(widget);
+        return if (f.inert) .{} else in.interaction(widget);
     }
+
+    /// From here until `endInert`, widgets take no input: their
+    /// interactions are empty and no event's target is theirs (a page
+    /// going away, drawn under the new one). Returns what `endInert`
+    /// puts back.
+    pub fn beginInert(f: *Frame) error{OutOfMemory}!Inert {
+        const was: Inert = .{ .targets = f.targets, .inert = f.inert };
+        if (f.targets.len > 0) {
+            const none = try f.arena.alloc(Id, f.targets.len);
+            @memset(none, .none);
+            f.targets = none;
+        }
+        f.inert = true;
+        return was;
+    }
+
+    /// Ends what `beginInert` began.
+    pub fn endInert(f: *Frame, was: Inert) void {
+        f.targets = was.targets;
+        f.inert = was.inert;
+    }
+
+    /// What `beginInert` saved.
+    pub const Inert = struct { targets: []const Id, inert: bool };
 
     /// Moves keyboard focus to `widget` (a find bar's field opened by a
     /// shortcut). Events already routed this frame keep their target;
@@ -1819,6 +1847,7 @@ pub const Frame = struct {
     /// How `widget` is being interacted with this frame, without
     /// registering it (`interact` does both).
     pub fn interaction(f: *const Frame, widget: Id) routing.Interaction {
+        if (f.inert) return .{};
         return f.input.?.interaction(widget);
     }
 
