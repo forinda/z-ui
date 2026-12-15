@@ -52,6 +52,7 @@ const expander_mod = @import("expander.zig");
 const view_stack_mod = @import("view_stack.zig");
 const navigation_mod = @import("navigation.zig");
 const menu_button_mod = @import("menu_button.zig");
+const search_field_mod = @import("search_field.zig");
 const field_mod = @import("field.zig");
 const form_mod = @import("form.zig");
 const step_indicator_mod = @import("step_indicator.zig");
@@ -277,6 +278,10 @@ pub const menuButton = menu_button_mod.menuButton;
 pub const splitButton = menu_button_mod.splitButton;
 pub const MenuButtonOptions = menu_button_mod.Options;
 pub const SplitButtonResult = menu_button_mod.SplitResult;
+/// A search field: icon, clear button, its change after a short delay (`search_field.zig`, #680).
+pub const searchField = search_field_mod.searchField;
+pub const SearchFieldOptions = search_field_mod.Options;
+pub const SearchFieldResult = search_field_mod.Result;
 
 /// A settings page's group of rows (switch, combo, entry, spin,
 /// expander, action and button rows), as libadwaita's.

@@ -27,7 +27,7 @@ pub const Granularity = enum(u32) { char, word, sentence, line, paragraph };
 /// by characters, words and lines.
 pub fn hasText(role: semantics.Role) bool {
     return switch (role) {
-        .label, .text_input, .password_input, .document, .status, .alert, .tooltip => true,
+        .label, .text_input, .password_input, .search_input, .document, .status, .alert, .tooltip => true,
         else => false,
     };
 }
@@ -35,7 +35,7 @@ pub fn hasText(role: semantics.Role) bool {
 /// Whether the text of a node of `role` is its value (a field's), not
 /// its label.
 pub fn isField(role: semantics.Role) bool {
-    return role == .text_input or role == .password_input or role == .document;
+    return role == .text_input or role == .password_input or role == .search_input or role == .document;
 }
 
 /// Whether node `n`'s text is its value: a field's (`isField`), or an
@@ -259,4 +259,5 @@ test "#465: an alert's text is read as a status's is" {
 
 test "a password field has text, its value: the bullets it shows" {
     try testing.expect(hasText(.password_input) and isField(.password_input));
+    try testing.expect(hasText(.search_input) and isField(.search_input));
 }

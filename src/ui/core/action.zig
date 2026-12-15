@@ -140,7 +140,7 @@ fn fieldKeeps(f: *const Ui.Frame, n: usize, e: Event.Key) bool {
         if (node.id == to) break node;
     } else return false;
     switch (node.role) {
-        .text_input, .password_input, .document, .spinbutton => {},
+        .text_input, .password_input, .search_input, .document, .spinbutton => {},
         else => return false,
     }
     const m = e.mods;

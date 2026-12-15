@@ -483,7 +483,7 @@ fn editCaps(nodes: []const Semantics.Node, focused: Id, before: EditCaps) EditCa
     } else return before;
     switch (n.role) {
         .menubar, .menu, .menuitem => return before,
-        .text_input, .password_input, .document, .spinbutton => {},
+        .text_input, .password_input, .search_input, .document, .spinbutton => {},
         .combobox => if (n.caret == null) return .empty,
         else => return .empty,
     }

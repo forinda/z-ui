@@ -429,6 +429,7 @@ test {
     _ = @import("widgets/view_stack.zig");
     _ = @import("widgets/navigation.zig");
     _ = @import("widgets/menu_button.zig");
+    _ = @import("widgets/search_field.zig");
     _ = @import("widgets/preferences.zig");
     _ = @import("widgets/about.zig");
     _ = @import("widgets/field.zig");
