@@ -313,8 +313,9 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (hovered and !chosen) try f.add(.{ .rect = .{ .rect = r, .color = c.control } });
         const text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable or mod) r.w - bsize - bgap else r.w, .h = r.h };
         try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
-        // The chosen tab with the keyboard keeps its close button.
-        if (mod and !hovered and !(opts.closable and chosen and i.focused)) {
+        // Hovered, or the chosen tab with the keyboard: its close button,
+        // when it has one.
+        if (mod and !(opts.closable and (hovered or (chosen and i.focused)))) {
             // The dot in the close button's place, in the label's color.
             const d = @round(8 * s);
             try f.add(.{ .rect = .{ .rect = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
@@ -773,6 +774,10 @@ test "#668: the chosen tab, modified, shows its dot until hovered; a strip that 
     try x.frame();
     try testing.expectEqual(1, x.dots);
     try testing.expectEqualStrings("Modified", x.tab(0).description);
+    // Hovered, with no close button to show, the dot stays (#673).
+    const p = x.at(0);
+    try x.hover(p[0], p[1]);
+    try testing.expectEqual(1, x.dots);
 }
 
 test "#673: the chosen tab, modified, shows its close button while the strip has the keyboard focus" {
