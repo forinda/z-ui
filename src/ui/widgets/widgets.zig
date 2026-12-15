@@ -51,6 +51,7 @@ const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
 const view_stack_mod = @import("view_stack.zig");
 const navigation_mod = @import("navigation.zig");
+const menu_button_mod = @import("menu_button.zig");
 const field_mod = @import("field.zig");
 const form_mod = @import("form.zig");
 const step_indicator_mod = @import("step_indicator.zig");
@@ -271,6 +272,11 @@ pub const NavigationView = navigation_mod.NavigationView;
 pub const NavigationOptions = navigation_mod.Options;
 pub const beginNavigationView = navigation_mod.beginNavigationView;
 pub const endNavigationView = navigation_mod.endNavigationView;
+/// A button opening a menu, and a split button (`menu_button.zig`, #679).
+pub const menuButton = menu_button_mod.menuButton;
+pub const splitButton = menu_button_mod.splitButton;
+pub const MenuButtonOptions = menu_button_mod.Options;
+pub const SplitButtonResult = menu_button_mod.SplitResult;
 
 /// A settings page's group of rows (switch, combo, entry, spin,
 /// expander, action and button rows), as libadwaita's.
