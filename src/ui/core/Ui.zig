@@ -412,8 +412,9 @@ pub const TitleBar = enum {
     /// a title bar above `Frame.content`, and resize borders.
     auto,
     /// The app's: it builds its own title bar (widgets/window.zig:
-    /// `titleBar`, or `dragArea` and `windowControls` around its tabs or
-    /// menus) anywhere in the window, which is all content. zui keeps
+    /// `titleBar`, or `dragArea` with `windowControlsStart` and
+    /// `windowControls` at its two ends, around its tabs or menus)
+    /// anywhere in the window, which is all content. zui keeps
     /// the resize borders. zui asks for client-side decorations, but a
     /// compositor may draw its own anyway: skip the app's title bar when
     /// `Frame.window.decorations` is `.server`.
