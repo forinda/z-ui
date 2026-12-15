@@ -583,6 +583,13 @@ pub const Windows = struct {
 
     /// Whether `id` is open, or asked for and not closed: the main
     /// window always is (while `run` runs).
+    /// Whether a modal dialog window of `id` is open: `id` then takes
+    /// no input.
+    pub fn modalOver(ws: *const Windows, id: WindowId) bool {
+        for (ws.open.items) |x| if (x.modal and x.parent == id and !x.close_now) return true;
+        return false;
+    }
+
     pub fn isOpen(ws: *const Windows, id: WindowId) bool {
         if (id == .main) return true;
         for (ws.queued.items) |q| if (q.id == id) return true;
@@ -646,6 +653,10 @@ const Other = struct {
     loop: Loop,
     /// `Windows.close` asked: closed on the next turn.
     close_now: bool = false,
+    /// The window it is a dialog of, set (`WindowOptions.parent`), and
+    /// whether modal to it: while open, the parent takes no input.
+    parent: ?WindowId = null,
+    modal: bool = false,
 };
 
 /// What each window has of its own: the fields of `Ui` by these names,
@@ -2884,7 +2895,11 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
         // A dialog of another window: the main one (`window`) or one open.
         if (@hasDecl(W, "setDialog")) if (o.parent) |pid| {
             const parent: ?*W = if (pid == .main) window else if (ws.find(pid)) |px| (if (px.kind == kindOf(W)) @as(*W, @ptrCast(@alignCast(px.window))) else null) else null;
-            if (parent) |pw| w.setDialog(pw, o.modal) catch |err| log.info("a window's parent not set: {t}", .{err});
+            if (parent) |pw| {
+                w.setDialog(pw, o.modal) catch |err| log.info("a window's parent not set: {t}", .{err});
+                x.parent = pid;
+                x.modal = o.modal;
+            }
         };
         ws.open.appendAssumeCapacity(x);
     }
@@ -2979,6 +2994,16 @@ fn markOthers(ui: *Ui, except: ?WindowId) void {
 /// with its state swapped into `ui`): takes its events, builds, draws
 /// and shows a frame when it needs one and can draw. True when the
 /// window is done: closed, or (the main one) `run` should return.
+/// Input a modal dialog keeps from its parent: pointer, wheel, keys,
+/// text and drags in. Focus changes, a resize, a close and answers
+/// (a paste) still come.
+fn isInput(e: Event) bool {
+    return switch (e) {
+        .pointer_motion, .pointer_button, .scroll, .key, .text, .preedit, .drag_enter, .drag_motion, .drop => true,
+        else => false,
+    };
+}
+
 fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx: anytype, comptime build: anytype) !bool {
     const W = @TypeOf(window.*);
     const is_main = ui.building == .main;
@@ -2994,8 +3019,12 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     // Every event gets a frame for now (resize included); widgets
     // will say whether an event changed anything once they exist.
     var closing = false;
+    // A modal dialog of this window is open: its input goes nowhere (the
+    // compositor may send it: xdg-dialog-v1 leaves that to clients).
+    const blocked = ui.windows.modalOver(ui.building);
     while (window.nextEvent()) |e| {
         log.debug("event {f}", .{e});
+        if (blocked and isInput(e)) continue;
         ui.addEvent(e);
         loop.touch();
         if (e == .close) closing = true;
@@ -7193,6 +7222,39 @@ test "#686: a window opened with a parent is its dialog, modal when asked" {
     const s = ui.platformWindow(Headless, sub).?;
     try testing.expectEqual(p, s.dialog_of.?);
     try testing.expect(!s.modal);
+}
+
+test "review of #705: a modal dialog window keeps input from its parent until it closes; a non-modal one doesn't" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]bool{ true, false }) |modal| {
+        var w: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var app: TwoWindows = .{};
+        const dlg = try ui.openWindow(.{ .width = 4, .height = 4, .parent = .main, .modal = modal });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        // A click and a key on the parent while the dialog is open.
+        clickAt(&w, 1, 1);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expectEqual(@as(u32, if (modal) 0 else 1), app.clicks[0]);
+        // The dialog itself still takes its own.
+        clickAt(ui.platformWindow(Headless, dlg).?, 1, 1);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expectEqual(1, app.clicks[1]);
+        // Closed: the parent takes clicks again.
+        ui.platformWindow(Headless, dlg).?.inject(.close);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expect(!ui.windows.isOpen(dlg));
+        clickAt(&w, 1, 1);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expectEqual(@as(u32, if (modal) 1 else 2), app.clicks[0]);
+    }
 }
 
 test "#230: closing the other window closes it alone; the main one runs on" {
