@@ -303,11 +303,18 @@ pub const PreferencesGroupOptions = preferences_mod.GroupOptions;
 /// An app's settings by page in a dialog, with a sidebar and a search
 /// over every row (`preferences_dialog.zig`, #698).
 pub const beginPreferencesDialog = preferences_dialog_mod.beginPreferencesDialog;
+/// Ends the dialog `beginPreferencesDialog` began.
 pub const endPreferencesDialog = preferences_dialog_mod.endPreferencesDialog;
+/// A preferences dialog being built: `next` gives the page to build.
 pub const PreferencesDialog = preferences_dialog_mod.PreferencesDialog;
+/// The dialog's state, kept by the app: the page shown, its sub-pages,
+/// the search.
 pub const Preferences = preferences_dialog_mod.Preferences;
+/// A page: name, title, icon and the rows its search finds.
 pub const PreferencesPage = preferences_dialog_mod.Page;
+/// A row the search finds: title and subtitle.
 pub const PreferencesSearchRow = preferences_dialog_mod.SearchRow;
+/// How a preferences dialog is built: key and title.
 pub const PreferencesDialogOptions = preferences_dialog_mod.Options;
 pub const PreferenceRowOptions = preferences_mod.RowOptions;
 pub const PreferenceRowSuffix = preferences_mod.Suffix;

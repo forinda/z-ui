@@ -49,6 +49,9 @@ pub const Options = struct {
     /// Filled, an outline or flat (#699), as `button.Options.variant`:
     /// both parts of a split button.
     variant: button.Variant = .filled,
+    /// Normal or primary (the accent), as `button.Options.kind`: both
+    /// parts of a split button.
+    kind: button.Kind = .normal,
 };
 
 /// Kept per opener: whether its menu shows.
@@ -65,7 +68,7 @@ const State = struct {
 pub fn menuButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, items: []const Item, opts: Options) !?Pick {
     const id = f.id(src, opts.key);
     const name = if (text.len > 0) text else opts.label;
-    const fg = try opener(f, id, rect, name, .all(f.theme.radii.md * f.scale), opts.variant, opts.disabled);
+    const fg = try opener(f, id, rect, name, .all(f.theme.radii.md * f.scale), .{ opts.kind, opts.variant }, opts.disabled);
     const s = f.scale;
     const pad = @round(f.theme.spacing.md * s);
     const arrow = @round(4 * s);
@@ -97,7 +100,7 @@ pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // The main part: a button; Alt+Down there opens the menu too.
     const i = if (opts.disabled) Interaction{} else try f.interact(id, main, .{ .click = true, .focus = true });
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = if (text.len > 0) text else opts.label, .bounds = main, .disabled = opts.disabled });
-    const fg = try fill(f, id, i, main, .{ .top_left = r, .bottom_left = r }, opts.variant, opts.disabled);
+    const fg = try fill(f, id, i, main, .{ .top_left = r, .bottom_left = r }, .{ opts.kind, opts.variant }, opts.disabled);
     try face(f, main, text, opts.icon, fg);
     res.pressed = common.activated(f, id, i);
     const st = try f.state(State, arrow_id);
@@ -107,7 +110,7 @@ pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     }
 
     // The arrow: a menu button; a line parts it from the main part.
-    const afg = try opener(f, arrow_id, end, opts.arrow_label, .{ .top_right = r, .bottom_right = r }, opts.variant, opts.disabled);
+    const afg = try opener(f, arrow_id, end, opts.arrow_label, .{ .top_right = r, .bottom_right = r }, .{ opts.kind, opts.variant }, opts.disabled);
     const line = @max(1, @round(f.scale));
     try f.add(.{ .rect = .{ .rect = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
     try common.chevron(f, end.x + end.w / 2, end.y + end.h / 2, 1, afg);
@@ -122,7 +125,7 @@ const Radii = @import("../render/DrawList.zig").Radii;
 
 /// A menu opener's routing, background, focus ring and node; toggles its
 /// menu on a click, Space, Enter or Down. Returns the color to draw on it.
-fn opener(f: *Ui.Frame, id: Id, rect: Rect, name: []const u8, radii: Radii, variant: button.Variant, disabled: bool) !@import("../render/color.zig").Color {
+fn opener(f: *Ui.Frame, id: Id, rect: Rect, name: []const u8, radii: Radii, look: Look, disabled: bool) !@import("../render/color.zig").Color {
     const st = try f.state(State, id);
     const i = if (disabled) Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
     // A click toggles it (the open menu leaves its opener's clicks alone).
@@ -132,12 +135,15 @@ fn opener(f: *Ui.Frame, id: Id, rect: Rect, name: []const u8, radii: Radii, vari
     }
     if (disabled) st.open = false;
     try f.describe(.{ .id = if (disabled) .none else id, .role = .button, .label = name, .bounds = rect, .disabled = disabled, .has_popup = true, .expanded = st.open });
-    return fill(f, id, i, rect, radii, variant, disabled);
+    return fill(f, id, i, rect, radii, look, disabled);
 }
 
 /// A part's background and focus ring; the color for what it shows.
-fn fill(f: *Ui.Frame, id: Id, i: Interaction, rect: Rect, radii: Radii, variant: button.Variant, disabled: bool) !@import("../render/color.zig").Color {
-    return button.paint(f, id, i, rect, radii, .normal, variant, disabled);
+/// A part's kind and variant.
+const Look = struct { button.Kind, button.Variant };
+
+fn fill(f: *Ui.Frame, id: Id, i: Interaction, rect: Rect, radii: Radii, look: Look, disabled: bool) !@import("../render/color.zig").Color {
+    return button.paint(f, id, i, rect, radii, look[0], look[1], disabled);
 }
 
 /// The icon and text, together centered in `rect`.
@@ -234,6 +240,26 @@ test "#699: menu and split buttons take the variant: an outline draws no fill, a
                 edges += 1;
             },
             .glyph => |g| try testing.expectEqual(c.text, g.color),
+            else => {},
+        };
+        try testing.expectEqual(@as(usize, if (split) 2 else 1), edges);
+    }
+}
+
+test "review of #710: menu and split buttons take the kind: a primary outline's edges and text in the accent" {
+    for ([_]bool{ false, true }) |split| {
+        var s: Scene = .{ .split = split, .opts = .{ .variant = .outline, .kind = .primary } };
+        try s.t.init();
+        defer s.t.deinit();
+        try s.frame();
+        const c = s.f.theme.colors;
+        var edges: usize = 0;
+        for (s.f.list.commands.items) |cmd| switch (cmd) {
+            .border => |b| {
+                try testing.expectEqual(c.accent, b.color);
+                edges += 1;
+            },
+            .glyph => |g| try testing.expectEqual(c.accent, g.color),
             else => {},
         };
         try testing.expectEqual(@as(usize, if (split) 2 else 1), edges);
