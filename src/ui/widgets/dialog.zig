@@ -86,6 +86,13 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     return .{ .x = panel.x + pad, .y = top, .w = @max(0, panel.w - 2 * pad), .h = @max(0, panel.y + panel.h - pad - top) };
 }
 
+/// Whether the innermost dialog being built is on top: its backdrop
+/// the topmost trap, so Escape and the keys are its.
+pub fn onTop(f: *Ui.Frame) bool {
+    const st: *State = @ptrCast(@alignCast(f.dialogs.items[f.dialogs.items.len - 1]));
+    return f.input.?.topTrap() == st.id;
+}
+
 /// Ends the dialog `beginDialog` started. Escape closes it here, after
 /// its content: a popup or a dialog in it takes the Escape first.
 pub fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
