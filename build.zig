@@ -77,12 +77,12 @@ pub fn build(b: *std.Build) void {
     run_bench.setCwd(b.path("."));
     run_bench.addPassthruArgs();
     b.step("bench", "Run zui's benchmarks (release build): JSON lines on stdout, a table on stderr").dependOn(&run_bench.step);
-    const bench_tests = b.addRunArtifact(b.addTest(.{ .root_module = benchModule(b, zui, target, optimize) }));
+    const bench_tests = b.addRunArtifact(b.addTest(.{ .root_module = benchModule(b, zui, target, optimize), .filters = test_filters }));
     bench_tests.setCwd(b.path("."));
     test_step.dependOn(&bench_tests.step);
     // Tools that run in CI are tested with everything else.
     const changelog = b.createModule(.{ .root_source_file = b.path("tools/changelog.zig"), .target = target, .optimize = optimize });
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = changelog })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = changelog, .filters = test_filters })).step);
     // Icons: `zig build icons` regenerates the bundled Lucide set from
     // the vendored Iconify JSON; the size check builds an app naming one
     // icon of the whole set, one of a set of only that icon, and two.
@@ -112,14 +112,15 @@ pub fn build(b: *std.Build) void {
         }) });
         check_size.addArtifactArg(exe);
     }
-    test_step.dependOn(&check_size.step);
+    // A filtered run is about some tests; the size check isn't one.
+    if (test_filters.len == 0) test_step.dependOn(&check_size.step);
 
     const gen_icons_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/gen_icons.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "zui", .module = zui }},
-    }) }));
+    }), .filters = test_filters }));
     gen_icons_tests.setCwd(b.path("."));
     test_step.dependOn(&gen_icons_tests.step);
 }
