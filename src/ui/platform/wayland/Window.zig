@@ -155,6 +155,7 @@ const op = struct {
     const xdg_surface_ack_configure = 4;
     const xdg_surface_configure = 0; // event
     const toplevel_destroy = 0;
+    const toplevel_set_parent = 1;
     const toplevel_set_title = 2;
     const toplevel_set_app_id = 3;
     const toplevel_show_window_menu = 4;
@@ -185,6 +186,17 @@ const op = struct {
     const capability_minimize = 4;
     const activation_destroy = 0;
     const activation_activate = 2;
+    // zxdg_exporter_v2 / zxdg_exported_v2 (xdg-foreign-unstable-v2)
+    const exporter_destroy = 0;
+    const exporter_export_toplevel = 1;
+    const exported_destroy = 0;
+    const exported_handle = 0; // event
+    // xdg_wm_dialog_v1 / xdg_dialog_v1 (xdg-dialog-v1, staging)
+    const wm_dialog_destroy = 0;
+    const wm_dialog_get_xdg_dialog = 1;
+    const dialog_destroy = 0;
+    const dialog_set_modal = 1;
+    const dialog_unset_modal = 2;
     const decoration_manager_destroy = 0;
     const decoration_manager_get_toplevel_decoration = 1;
     const decoration_destroy = 0;
@@ -243,6 +255,18 @@ decoration_manager: u32 = 0,
 decoration: u32 = 0,
 /// xdg_activation_v1, when the compositor has it (`activate`).
 activation: u32 = 0,
+/// zxdg_exporter_v2, when the compositor has it (`exportHandle`; the
+/// first window's, shared).
+exporter: u32 = 0,
+/// This window's zxdg_exported_v2 once asked for; its handle when it came.
+exported: u32 = 0,
+handle_buf: [max_handle]u8 = undefined,
+handle_len: usize = 0,
+/// xdg_wm_dialog_v1, when the compositor has it (`setDialog`; the first
+/// window's, shared).
+wm_dialog: u32 = 0,
+/// This window's xdg_dialog_v1 once it was made a dialog.
+dialog: u32 = 0,
 
 /// Preferred scale in 120ths (120 = 1.0, 180 = 1.5), from
 /// wp_fractional_scale_v1 or 120 × wl_surface.preferred_buffer_scale.
@@ -599,6 +623,8 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
     };
 
     if (globals.activation) |g| w.activation = try w.bind(g, "xdg_activation_v1", 1);
+    if (globals.exporter) |g| w.exporter = try w.bind(g, "zxdg_exporter_v2", 1);
+    if (globals.wm_dialog) |g| w.wm_dialog = try w.bind(g, "xdg_wm_dialog_v1", 1);
 
     if (w.fractional_manager == 0 and w.compositor_bound < 6) {
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
@@ -657,6 +683,8 @@ fn destroyToplevel(w: *Window) void {
     if (w.viewport != 0) c.request(w.viewport, op.viewport_destroy, .{}) catch {};
     if (w.fractional != 0) c.request(w.fractional, op.fractional_destroy, .{}) catch {};
     if (w.decoration != 0) c.request(w.decoration, op.decoration_destroy, .{}) catch {};
+    if (w.exported != 0) c.request(w.exported, op.exported_destroy, .{}) catch {};
+    if (w.dialog != 0) c.request(w.dialog, op.dialog_destroy, .{}) catch {};
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_popup != 0) c.request(w.xdg_popup, op.popup_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
@@ -665,6 +693,9 @@ fn destroyToplevel(w: *Window) void {
     w.viewport = 0;
     w.fractional = 0;
     w.decoration = 0;
+    w.exported = 0;
+    w.handle_len = 0;
+    w.dialog = 0;
     w.toplevel = 0;
     w.xdg_surface = 0;
     w.surface = 0;
@@ -732,7 +763,7 @@ fn windowOf(w: *Window, obj: u32) ?*Window {
 }
 
 fn owns(w: *const Window, obj: u32) bool {
-    for ([_]u32{ w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id }) |id| {
+    for ([_]u32{ w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id, w.exported }) |id| {
         if (id == obj) return true;
     }
     return false;
@@ -814,6 +845,10 @@ pub fn close(w: *Window) void {
     if (w.decoration != 0) c.request(w.decoration, op.decoration_destroy, .{}) catch {};
     if (w.decoration_manager != 0) c.request(w.decoration_manager, op.decoration_manager_destroy, .{}) catch {};
     if (w.activation != 0) c.request(w.activation, op.activation_destroy, .{}) catch {};
+    if (w.exported != 0) c.request(w.exported, op.exported_destroy, .{}) catch {};
+    if (w.exporter != 0) c.request(w.exporter, op.exporter_destroy, .{}) catch {};
+    if (w.dialog != 0) c.request(w.dialog, op.dialog_destroy, .{}) catch {};
+    if (w.wm_dialog != 0) c.request(w.wm_dialog, op.wm_dialog_destroy, .{}) catch {};
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
     if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
@@ -1116,6 +1151,43 @@ pub fn activate(w: *Window, token: []const u8) Error!void {
 
 /// Longest title sent.
 pub const max_title = 1024;
+
+/// Makes the window a dialog of `parent` (another of the app's windows;
+/// null: none): `xdg_toplevel.set_parent`, so the compositor keeps it
+/// above its parent; `modal` marks it modal to it (xdg-dialog-v1:
+/// GNOME attaches it and dims the parent). Without xdg-dialog the
+/// parent is still set and `modal` does nothing.
+pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
+    if (w.toplevel == 0) return;
+    const c = w.link();
+    try c.request(w.toplevel, op.toplevel_set_parent, .{if (parent) |p| p.toplevel else 0});
+    const manager = w.root().wm_dialog;
+    if (manager == 0) return;
+    if (w.dialog == 0) {
+        if (!modal) return; // nothing to unset
+        w.dialog = try c.newObject(.xdg_dialog_v1);
+        try c.request(manager, op.wm_dialog_get_xdg_dialog, .{ w.dialog, w.toplevel });
+    }
+    try c.request(w.dialog, if (modal) op.dialog_set_modal else op.dialog_unset_modal, .{});
+}
+
+/// Longest export handle kept; a longer one is refused (logged).
+pub const max_handle = 255;
+
+/// The window's handle for other clients (xdg-foreign-unstable-v2): what a
+/// portal dialog takes as its parent (`wayland:<handle>`), so it opens
+/// over this window, modal to it. Asked for on the first call (the
+/// toplevel exported once), it comes in a later event: null until then,
+/// and always without zxdg_exporter_v2.
+pub fn exportHandle(w: *Window) Error!?[]const u8 {
+    if (w.handle_len > 0) return w.handle_buf[0..w.handle_len];
+    const exporter = w.root().exporter;
+    if (exporter == 0 or w.exported != 0 or w.toplevel == 0) return null;
+    const c = w.link();
+    w.exported = try c.newObject(.zxdg_exported_v2);
+    try c.request(exporter, op.exporter_export_toplevel, .{ w.exported, w.surface });
+    return null;
+}
 
 /// Says which app the window belongs to (xdg_toplevel.set_app_id):
 /// desktops show the name and icon of the `.desktop` file named
@@ -1765,6 +1837,8 @@ const Globals = struct {
     text_input_manager: ?Global = null,
     decoration_manager: ?Global = null,
     activation: ?Global = null,
+    exporter: ?Global = null,
+    wm_dialog: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -1821,6 +1895,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) globals.text_input_manager = g;
         if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) globals.decoration_manager = g;
         if (std.mem.eql(u8, interface, "xdg_activation_v1")) globals.activation = g;
+        if (std.mem.eql(u8, interface, "zxdg_exporter_v2")) globals.exporter = g;
+        if (std.mem.eql(u8, interface, "xdg_wm_dialog_v1")) globals.wm_dialog = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
@@ -1876,7 +1952,19 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
 /// buffer (`windowOf`): every window's come through the first's
 /// connection.
 fn handleSurface(w: *Window, obj: u32, opcode: u16, r: *wire.Reader) Error!void {
-    if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
+    if (obj == w.exported and opcode == op.exported_handle) {
+        const h = (try r.string()) orelse "";
+        // Into a D-Bus string and a portal's parent: printable ASCII only.
+        const printable = for (h) |ch| {
+            if (ch < 0x21 or ch > 0x7e) break false;
+        } else true;
+        if (h.len == 0 or h.len > max_handle or !printable) {
+            log.info("xdg-foreign: a handle of {d} bytes refused", .{h.len});
+            return;
+        }
+        @memcpy(w.handle_buf[0..h.len], h);
+        w.handle_len = h.len;
+    } else if (obj == w.fractional and opcode == op.fractional_preferred_scale) {
         w.scale120 = clampScale(try r.uint());
         w.noteSize();
         try w.root().applyCursor(); // a themed cursor at the new size
@@ -2311,6 +2399,15 @@ const Fake = struct {
     /// Advertise xdg_activation_v1.
     activation: bool = false,
     activation_id: u32 = 0,
+    /// Advertise zxdg_exporter_v2; each export answered with a handle.
+    exporter: bool = false,
+    exporter_id: u32 = 0,
+    exports: u32 = 0,
+    /// The handle sent instead of "fake-handle-N".
+    handle_text: ?[]const u8 = null,
+    /// Advertise xdg_wm_dialog_v1.
+    wm_dialog: bool = false,
+    wm_dialog_id: u32 = 0,
     /// Advertise zwp_text_input_manager_v3.
     text_input: bool = false,
     text_input_manager: u32 = 0,
@@ -2469,6 +2566,8 @@ const Fake = struct {
                 if (f.text_input) try f.server.request(registry, 0, .{ @as(u32, 10), "zwp_text_input_manager_v3", 1 });
                 if (f.decoration) try f.server.request(registry, 0, .{ @as(u32, 11), "zxdg_decoration_manager_v1", 1 });
                 if (f.activation) try f.server.request(registry, 0, .{ @as(u32, 12), "xdg_activation_v1", 1 });
+                if (f.exporter) try f.server.request(registry, 0, .{ @as(u32, 14), "zxdg_exporter_v2", 1 });
+                if (f.wm_dialog) try f.server.request(registry, 0, .{ @as(u32, 15), "xdg_wm_dialog_v1", 1 });
                 if (f.primary) try f.server.request(registry, 0, .{ @as(u32, 13), "zwp_primary_selection_device_manager_v1", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", f.wm_base_version });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
@@ -2492,6 +2591,8 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) f.text_input_manager = id;
                 if (std.mem.eql(u8, interface, "zxdg_decoration_manager_v1")) f.decoration_manager = id;
                 if (std.mem.eql(u8, interface, "xdg_activation_v1")) f.activation_id = id;
+                if (std.mem.eql(u8, interface, "zxdg_exporter_v2")) f.exporter_id = id;
+                if (std.mem.eql(u8, interface, "xdg_wm_dialog_v1")) f.wm_dialog_id = id;
                 if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) f.primary_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
@@ -2500,6 +2601,10 @@ const Fake = struct {
             } else if (obj == f.compositor and opcode == 0) { // create_surface
                 f.surface = try r.uint();
                 if (f.buffer_scale != 0) try f.server.request(f.surface, 2, .{f.buffer_scale}); // preferred_buffer_scale
+            } else if (obj == f.exporter_id and obj != 0 and opcode == 1) { // export_toplevel(id, surface)
+                f.exports += 1;
+                var buf: [32]u8 = undefined;
+                try f.server.request(try r.uint(), 0, .{f.handle_text orelse try std.fmt.bufPrint(&buf, "fake-handle-{d}", .{f.exports})}); // handle
             } else if (obj == f.fractional_manager and opcode == 1) { // get_fractional_scale(id, surface)
                 try f.server.request(try r.uint(), 0, .{f.fractional_scale}); // preferred_scale
             } else if (obj == f.viewporter and opcode == 1) { // get_viewport(id, surface)
@@ -3838,6 +3943,87 @@ test "activate passes the token with the surface to xdg_activation_v1" {
     try testing.expectEqualStrings("launcher-token", (try r.string()).?);
     try testing.expectEqual(f.surface, try r.uint());
     try testing.expect(f.find(0, f.activation_id, op.activation_destroy) != null);
+}
+
+test "#686: setDialog sets the parent and, with xdg-dialog, marks the window modal" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .wm_dialog = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    const o = try w.openWindow("prefs", 30, 20);
+    try o.setDialog(&w, true);
+    try o.setDialog(&w, false);
+    const top = o.toplevel;
+    o.close();
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(0, top, op.toplevel_set_parent).?, top, op.toplevel_set_parent);
+    try testing.expectEqual(w.toplevel, try r.uint());
+    var g = try f.logged(f.find(0, f.wm_dialog_id, op.wm_dialog_get_xdg_dialog).?, f.wm_dialog_id, op.wm_dialog_get_xdg_dialog);
+    const dialog = try g.uint();
+    try testing.expectEqual(top, try g.uint());
+    try testing.expectEqual(null, f.find(f.find(0, f.wm_dialog_id, op.wm_dialog_get_xdg_dialog).? + 1, f.wm_dialog_id, op.wm_dialog_get_xdg_dialog)); // one dialog object
+    const set = f.find(0, dialog, op.dialog_set_modal).?;
+    try testing.expect(f.find(set, dialog, op.dialog_unset_modal) != null);
+    try testing.expect(f.find(0, dialog, op.dialog_destroy) != null);
+    try testing.expect(f.find(0, f.wm_dialog_id, op.wm_dialog_destroy) != null);
+}
+
+test "#686: without xdg-dialog, setDialog still sets the parent; modal sends nothing" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    const o = try w.openWindow("prefs", 30, 20);
+    try o.setDialog(&w, true);
+    const top = o.toplevel;
+    o.close();
+    w.close();
+    f.join();
+    try testing.expect(f.find(0, top, op.toplevel_set_parent) != null);
+    try testing.expectEqual(0, f.wm_dialog_id);
+}
+
+test "#685: exportHandle exports the toplevel once; its handle comes in an event" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .exporter = true };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expectEqual(null, try w.exportHandle());
+    try testing.expectEqual(null, try w.exportHandle()); // asked once
+    // The handle event, after a round trip (no handle at all: the
+    // export was never sent).
+    var tries: usize = 0;
+    while (w.handle_len == 0 and tries < 5 and w.exported != 0) : (tries += 1) try w.dispatch();
+    try testing.expectEqualStrings("fake-handle-1", (try w.exportHandle()).?);
+    w.close();
+    f.join();
+    var r = try f.logged(f.find(0, f.exporter_id, op.exporter_export_toplevel).?, f.exporter_id, op.exporter_export_toplevel);
+    const exported = try r.uint();
+    try testing.expectEqual(f.surface, try r.uint());
+    try testing.expectEqual(null, f.find(f.find(0, f.exporter_id, op.exporter_export_toplevel).? + 1, f.exporter_id, op.exporter_export_toplevel));
+    try testing.expect(f.find(0, exported, op.exported_destroy) != null);
+    try testing.expect(f.find(0, f.exporter_id, op.exporter_destroy) != null);
+}
+
+test "#685: a handle that isn't printable ASCII is refused" {
+    for ([_][]const u8{ "has space", "tab\there", "caf\xc3\xa9" }) |bad| {
+        var f: Fake = .{ .server = undefined, .client = undefined, .exporter = true, .handle_text = bad };
+        try f.init();
+        var w = try Window.open(testing.allocator, f.client, "t", null);
+        _ = try w.exportHandle();
+        try w.dispatch(); // the handle event
+        try testing.expectEqual(null, try w.exportHandle());
+        w.close();
+        f.join();
+    }
+}
+
+test "#685: without xdg-foreign, exportHandle is null and sends nothing" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expectEqual(null, try w.exportHandle());
+    w.close();
+    f.join();
+    try testing.expectEqual(0, f.exporter_id);
 }
 
 test "without xdg-activation, activate sends nothing" {

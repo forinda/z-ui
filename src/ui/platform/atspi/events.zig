@@ -111,6 +111,11 @@ pub const Event = struct {
 
 /// The last frame's tree, kept to compare the next with.
 pub const Tracker = struct {
+    /// Its window (`Bridge.View.window`): where its paths start.
+    window: u32 = 0,
+    /// That window's path and its nodes' prefix, made from `window`.
+    window_buf: [Bridge.path_prefix.len + 18]u8 = undefined,
+    prefix_buf: [Bridge.path_prefix.len + 11]u8 = undefined,
     prev: Snapshot = .{},
     next: Snapshot = .{},
     /// Per node of the frame being diffed.
@@ -134,14 +139,16 @@ pub const Tracker = struct {
     /// are `pending`. Their strings point into the tracker and `nodes`:
     /// valid until the next `diff`, while `nodes` are.
     pub fn diff(t: *Tracker, gpa: std.mem.Allocator, nodes: []const semantics.Node, active: bool, out: *std.ArrayList(Event)) error{OutOfMemory}!void {
-        try t.next.build(gpa, nodes, &t.info);
+        const prefix: []const u8 = if (t.window == 0) Bridge.path_prefix else std.fmt.bufPrint(&t.prefix_buf, Bridge.path_prefix ++ "{d}/", .{t.window}) catch unreachable; // fits
+        const window_path: []const u8 = if (t.window == 0) Bridge.window_path else std.fmt.bufPrint(&t.window_buf, Bridge.path_prefix ++ "{d}/window", .{t.window}) catch unreachable;
+        try t.next.build(gpa, nodes, &t.info, prefix, window_path);
         t.next.active = active;
         defer std.mem.swap(Snapshot, &t.prev, &t.next);
         const old = &t.prev;
         const new = &t.next;
         if (active != (t.started and old.active)) {
-            try out.append(gpa, .{ .kind = .state, .path = Bridge.window_path, .detail = "active", .detail1 = @intFromBool(active) });
-            try out.append(gpa, .{ .kind = if (active) .activate else .deactivate, .path = Bridge.window_path });
+            try out.append(gpa, .{ .kind = .state, .path = window_path, .detail = "active", .detail1 = @intFromBool(active) });
+            try out.append(gpa, .{ .kind = if (active) .activate else .deactivate, .path = window_path });
         }
         t.pending = false;
         if (!t.started) {
@@ -173,7 +180,7 @@ pub const Tracker = struct {
             if (o.parent != none and parent_new == none) continue;
             try c.children(parent_new, .{
                 .kind = .children,
-                .path = if (o.parent == none) Bridge.window_path else old.path(o.parent),
+                .path = if (o.parent == none) window_path else old.path(o.parent),
                 .detail = "remove",
                 .detail1 = @intCast(@min(o.index, std.math.maxInt(i32))),
                 .data = .{ .child = old.path(@intCast(i)) },
@@ -328,6 +335,9 @@ const Snapshot = struct {
     /// `Entry.last_kept`, for the window's children.
     window_last_kept: u32 = none,
     active: bool = false,
+    /// Its window's path, and what its nodes' paths start with.
+    window_path: []const u8 = Bridge.window_path,
+    prefix: []const u8 = Bridge.path_prefix,
 
     fn deinit(s: *Snapshot, gpa: std.mem.Allocator) void {
         s.entries.deinit(gpa);
@@ -356,7 +366,7 @@ const Snapshot = struct {
     }
 
     fn parentPath(s: *const Snapshot, e: u32) []const u8 {
-        return if (e == none) Bridge.window_path else s.path(e);
+        return if (e == none) s.window_path else s.path(e);
     }
 
     /// The entry at `p` (whose hash is `key`).
@@ -368,12 +378,12 @@ const Snapshot = struct {
     /// Makes this a copy of `nodes`: their paths named as `Bridge` names
     /// them, in one pass (a node's index among its parent's children is
     /// counted as they come).
-    fn build(s: *Snapshot, gpa: std.mem.Allocator, nodes: []const semantics.Node, info_list: *std.ArrayList(Info)) error{OutOfMemory}!void {
+    fn build(s: *Snapshot, gpa: std.mem.Allocator, nodes: []const semantics.Node, info_list: *std.ArrayList(Info), prefix: []const u8, window_path: []const u8) error{OutOfMemory}!void {
         s.entries.clearRetainingCapacity();
         s.paths.clearRetainingCapacity();
         s.texts.clearRetainingCapacity();
         s.index.clearRetainingCapacity();
-        s.* = .{ .entries = s.entries, .paths = s.paths, .texts = s.texts, .index = s.index };
+        s.* = .{ .entries = s.entries, .paths = s.paths, .texts = s.texts, .index = s.index, .prefix = prefix, .window_path = window_path };
         try info_list.resize(gpa, nodes.len);
         const info = info_list.items;
         var roots: u32 = 0;
@@ -384,17 +394,21 @@ const Snapshot = struct {
             info[i] = .{ .entry = none, .near = up, .steps = steps };
             if (steps > Bridge.max_steps) continue;
 
-            var buf: [Bridge.path_prefix.len + 16 + 11]u8 = undefined;
+            var buf: [16 + 11]u8 = undefined;
             const at = s.paths.items.len;
             if (n.id != .none) {
-                try s.paths.appendSlice(gpa, std.fmt.bufPrint(&buf, Bridge.path_prefix ++ "{x:0>16}", .{@backingInt(n.id)}) catch unreachable);
+                try s.paths.appendSlice(gpa, prefix);
+                try s.paths.appendSlice(gpa, std.fmt.bufPrint(&buf, "{x:0>16}", .{@backingInt(n.id)}) catch unreachable);
             } else {
                 if (n.parent) |p| {
                     // The parent has a path: it is fewer steps below an
                     // id. Room first: growing moves the parent's path.
                     try s.paths.ensureUnusedCapacity(gpa, s.entries.items[info[p].entry].path_len);
                     s.paths.appendSliceAssumeCapacity(s.path(info[p].entry));
-                } else try s.paths.appendSlice(gpa, Bridge.path_prefix ++ "x");
+                } else {
+                    try s.paths.appendSlice(gpa, prefix);
+                    try s.paths.append(gpa, 'x');
+                }
                 try s.paths.appendSlice(gpa, std.fmt.bufPrint(&buf, "_{d}", .{raw}) catch unreachable);
             }
             const e: u32 = @intCast(s.entries.items.len);

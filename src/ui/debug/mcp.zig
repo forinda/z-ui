@@ -47,6 +47,7 @@ const tools = [_]Tool{
     .{ .name = "scroll", .description = "Moves the pointer to (x, y) and scrolls by (dx, dy) pixels; positive dy scrolls down.", .schema = "{\"type\":\"object\",\"properties\":{" ++ point ++ ",\"dx\":{\"type\":\"number\"},\"dy\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}" },
     .{ .name = "stats", .description = "Performance numbers: frames shown and the p50/p95/p99/max of the last ones' build, render, present and total times in microseconds; glyph, shrunk image and text run caches (entries, hits, misses; bytes and budget for glyphs and images); what the app adds under app.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
     .{ .name = "wait_idle", .description = "Waits until the app has handled all input and drawn its last frame.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
+    .{ .name = "audit", .description = "An accessibility audit of the next frame: interactive widgets without a name, targets under 24x24 px, text under WCAG contrast against what is drawn behind it, Tab going back up a column, Tab stops clipped or covered, relations naming missing nodes. Each finding: rule, WCAG criterion, role, label, bounds (pixels), detail.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
 };
 
 /// Handles one message (a line of JSON); returns the reply line (no

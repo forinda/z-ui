@@ -160,7 +160,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const s = f.scale;
     const size = f.theme.text.body * s;
     const pad = f.theme.spacing.lg * s;
-    const bsize = @round(20 * s); // a close button's side
+    const bsize = @round(24 * s); // a close button's side: WCAG 2.5.8's least target
     const bgap = @round(pad / 2); // and the room after it
 
     // Where each tab starts in the unscrolled strip; xs[n] is its width.
@@ -1001,6 +1001,7 @@ test "#432: a tab dragged past others moves there, a line marking where; the cho
     try x.init();
     defer x.deinit();
     x.labels = &names;
+    x.rect.w = 400; // every tab in view
     x.sel = 1;
     try x.frame();
     const t2 = x.tab(2).bounds;

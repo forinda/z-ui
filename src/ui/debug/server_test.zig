@@ -169,6 +169,24 @@ test "screenshot is a PNG of the frame; wait_idle answers once nothing is left t
     try testing.expectEqual(2, (try s.reply(arena)).object.get("id").?.integer);
 }
 
+test "#684: audit answers the next frame's findings: the 10 px button is under the least target" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"audit\"}");
+    try s.run();
+    const found = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqual(1, found.len);
+    const x = found[0].object;
+    try testing.expectEqualStrings("target_size", x.get("rule").?.string);
+    try testing.expectEqualStrings("2.5.8", x.get("criterion").?.string);
+    try testing.expectEqualStrings("OK", x.get("label").?.string);
+    try testing.expectEqual(10, x.get("bounds").?.object.get("w").?.integer);
+}
+
 test "malformed requests get JSON-RPC errors; a line too long closes the connection" {
     var s: Setup = .{};
     try s.init();

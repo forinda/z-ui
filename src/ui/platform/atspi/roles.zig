@@ -56,6 +56,7 @@ pub const Role = enum(u32) {
     alert = 2,
     panel = 39,
     password_text = 40,
+    entry = 79,
     document_text = 94,
     grouping = 99,
     @"switch" = 130,
@@ -86,6 +87,7 @@ pub const Role = enum(u32) {
             .tool_bar => "tool bar",
             .toggle_button => "toggle button",
             .password_text => "password text",
+            .entry => "entry",
             .dialog, .frame, .image, .label, .list, .menu, .button, .separator, .slider, .table, .text, .application, .grouping, .@"switch", .tree, .link, .alert, .panel => @tagName(r),
         };
     }
@@ -136,6 +138,7 @@ pub fn of(role: semantics.Role) Role {
         .radio_group => .grouping,
         .toggle_button => .toggle_button,
         .password_input => .password_text, // as GTK's password entry
+        .search_input => .entry, // as GTK's search entry
     };
 }
 
@@ -255,7 +258,7 @@ pub fn statesOf(role: semantics.Role, state: semantics.State, w: f32, h: f32) St
             set.add(.checkable);
         },
         .tab, .menuitem, .link => set.add(.focusable),
-        .text_input, .document, .spinbutton, .password_input => {
+        .text_input, .document, .spinbutton, .password_input, .search_input => {
             set.add(.focusable);
             set.add(.selectable_text);
             if (state.read_only) set.add(.read_only) else set.add(.editable);
@@ -355,6 +358,7 @@ test "every zui role maps to the AT-SPI role GTK gives its ARIA role" {
         .{ .radio_group, 99, "grouping" },
         .{ .toggle_button, 62, "toggle button" },
         .{ .password_input, 40, "password text" },
+        .{ .search_input, 79, "entry" },
     };
     // A role added to zui must be added here too.
     try testing.expectEqual(@typeInfo(semantics.Role).@"enum".field_names.len, table.len);

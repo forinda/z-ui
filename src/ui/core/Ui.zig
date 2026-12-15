@@ -241,6 +241,10 @@ semantics: []const Semantics.Node = &.{},
 /// The size (pixels) and scale `semantics` was built at: what its
 /// bounds are in, until the next frame's tree replaces it.
 semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
+/// The draw list of the last frame `run` built (popups on surfaces of
+/// their own aside): what `zui.testing.audit` checks text against.
+/// Valid until the next `begin`.
+drawn: []const DrawList.Command = &.{},
 /// The title last sent to the window (`Frame.title`).
 title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
@@ -252,6 +256,9 @@ debug: ?*DebugServer = null,
 /// (`Bridge.takeRequests`: clicks, focus, values) through the app's
 /// input. Linux only.
 accessibility: ?*Bridge = null,
+/// Another window's frame was shown, or one closed: screen readers hear
+/// it once the turn of every window is done.
+a11y_others: bool = false,
 /// A value a screen reader set for a widget, for the next frame built
 /// with events (`Frame.requestedValue`).
 value_request: ?ValueRequest = null,
@@ -480,7 +487,7 @@ fn editCaps(nodes: []const Semantics.Node, focused: Id, before: EditCaps) EditCa
     } else return before;
     switch (n.role) {
         .menubar, .menu, .menuitem => return before,
-        .text_input, .password_input, .document, .spinbutton => {},
+        .text_input, .password_input, .search_input, .document, .spinbutton => {},
         .combobox => if (n.caret == null) return .empty,
         else => return .empty,
     }
@@ -522,6 +529,13 @@ pub const WindowOptions = struct {
     limits: platform_frame.Limits = .{},
     /// Its zoom (`Ui.zoom`); null follows the main window's.
     zoom: ?f32 = null,
+    /// The window it is a dialog of (`.main` or another open one), kept
+    /// above it by the compositor; null: a window of its own. A parent
+    /// not open when it opens: none.
+    parent: ?WindowId = null,
+    /// Modal to `parent` (xdg-dialog-v1: GNOME attaches it and dims the
+    /// parent); nothing without a parent or the protocol.
+    modal: bool = false,
 };
 
 /// The app's windows besides the main one (`Ui.windows`): those asked
@@ -648,6 +662,7 @@ const PerWindow = struct {
     drawn_glyphs: ?DrawnGlyphs = null,
     semantics: []const Semantics.Node = &.{},
     semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
+    drawn: []const DrawList.Command = &.{},
     title: std.ArrayList(u8) = .empty,
     drags: drag.Drags,
     text_area: ?Event.Area = null,
@@ -2059,6 +2074,12 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.clipboard = .of(window);
     f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
+    // Portal dialogs this frame asks for open over its window
+    // (xdg-foreign); none where the window can't say.
+    if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
+        const handle = if (@hasDecl(@TypeOf(window.*), "exportHandle")) window.exportHandle() catch null else null;
+        d.setParent(handle);
+    };
     // Popups on surfaces of their own, where the window has them.
     if (@hasDecl(@TypeOf(window.*), "syncPopups")) if (window.canPopup()) {
         f.popup_native = true;
@@ -2109,6 +2130,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
+    ui.drawn = f.list.commands.items;
     ui.edit_caps = editCaps(ui.semantics, f.input.?.focused, ui.edit_caps);
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
@@ -2624,10 +2646,19 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Screen readers ask about the frame shown, whose tree this is.
         a11y_busy = false; // the app may have taken the bridge away
         if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
-            a11y_busy = try a.poll(accessibleView(ui, main.focused));
+            var views: [Bridge.max_windows]Bridge.View = undefined;
+            a11y_busy = try a.poll(ui.accessibleViews(main.focused, &views));
             for (a.takeRequests()) |r| {
-                ui.applyRequest(r);
-                main.touch();
+                if (r.window == 0) {
+                    ui.applyRequest(r);
+                    main.touch();
+                } else for (ui.windows.open.items) |x| if (@backingInt(x.id) == r.window) {
+                    // Done in that window: its input and pending events.
+                    ui.swapWindow(&x.state);
+                    ui.applyRequest(r);
+                    ui.swapWindow(&x.state);
+                    x.loop.touch();
+                };
             }
         };
         // Which window has the keyboard focus, for every frame.
@@ -2649,6 +2680,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (x.close_now) {
                 ui.ranks.dropWindow(@backingInt(x.id));
                 ui.windows.closeAt(i);
+                ui.a11y_others = true;
                 try ui.syncAwake(); // what it asked goes with it
                 continue;
             }
@@ -2660,6 +2692,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (try closed) {
                 ui.ranks.dropWindow(@backingInt(x.id));
                 ui.windows.closeAt(i);
+                ui.a11y_others = true;
                 try ui.syncAwake();
                 continue;
             }
@@ -2670,6 +2703,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             i += 1;
         }
+        // Screen readers hear what the other windows' frames changed,
+        // and which opened or closed, with every window's state in place.
+        if (ui.a11y_others) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+            ui.a11y_others = false;
+            var views: [Bridge.max_windows]Bridge.View = undefined;
+            if (try a.frame(ui.accessibleViews(main.focused, &views))) a11y_busy = true;
+        };
         if (ui.windows.close_main) return;
         // Blocks until the compositor has something: input, a resize, a
         // close, or the frame callback that makes canDraw true again.
@@ -2812,6 +2852,11 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
             continue;
         };
         x.loop.window_frame = windowFrameOf(w);
+        // A dialog of another window: the main one (`window`) or one open.
+        if (@hasDecl(W, "setDialog")) if (o.parent) |pid| {
+            const parent: ?*W = if (pid == .main) window else if (ws.find(pid)) |px| (if (px.kind == kindOf(W)) @as(*W, @ptrCast(@alignCast(px.window))) else null) else null;
+            if (parent) |pw| w.setDialog(pw, o.modal) catch |err| log.info("a window's parent not set: {t}", .{err});
+        };
         ws.open.appendAssumeCapacity(x);
     }
 }
@@ -3014,7 +3059,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             ui.text_area = f.text_area;
             loop.resend_text_area = false;
         }
-        if (is_main) if (ui.debug) |d| try d.frame(px.width, px.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
+        if (is_main) if (ui.debug) |d| try d.frame(px.width, px.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
         const t1: std.Io.Timestamp = .now(io, .awake);
         // Only what changed is drawn and shown; a frame that changed
         // nothing just waits for the next one.
@@ -3042,12 +3087,14 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             try window.present(px, shown[0..region.len]);
         } else if (f.redraw) try window.requestFrame();
         if (@hasDecl(W, "syncPopups")) try ui.showPopups(window, &f);
-        // Screen readers hear what this frame changed.
-        // ponytail: the main window's tree only; another window's
-        // goes to screen readers once the bridge exports a frame per
-        // window.
-        if (is_main) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
-            if (try a.frame(accessibleView(ui, loop.focused))) a11y_busy.* = true;
+        // Screen readers hear what this frame changed: the main window's
+        // now, with the others' trees as sent; another's once every
+        // window's state is back in place (`run`).
+        if (!is_main) {
+            ui.a11y_others = true;
+        } else if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+            var views: [Bridge.max_windows]Bridge.View = undefined;
+            if (try a.frame(ui.accessibleViews(loop.focused, &views))) a11y_busy.* = true;
         };
         const t3: std.Io.Timestamp = .now(io, .awake);
         if (area != null) { // shown: a frame that changed nothing wasn't
@@ -3084,7 +3131,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // It took the frame's input: a close or maximize clicked in it
         // is asked for here, or never.
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
-        try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
+        try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
         // ponytail: events held back for the next frame (a second
         // drop) wait here for the next event or request; build again
         // at once if a hidden window ever needs it.
@@ -3099,8 +3146,8 @@ pub const ValueRequest = struct { id: Id, value: f64 };
 /// Does what a screen reader asked (`Bridge.Request`) through the app's
 /// input, as a user would: a click as pointer events, focus as
 /// `Frame.focus` does it, a value for the next frame's widget.
-fn applyRequest(ui: *Ui, r: Bridge.Request) void {
-    switch (r) {
+fn applyRequest(ui: *Ui, asked: Bridge.Asked) void {
+    switch (asked.request) {
         .click => |p| {
             ui.addEvent(.{ .pointer_motion = .{ .x = p.x, .y = p.y } });
             ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = p.x, .y = p.y } });
@@ -3312,10 +3359,29 @@ fn windowFrameOf(window: anytype) WindowFrame {
 /// What the accessibility bridge answers from: the last frame's tree and
 /// the window it is in, at the size and scale the tree was built at.
 fn accessibleView(ui: *const Ui, focused: bool) Bridge.View {
-    const size = ui.semantics_size;
+    return viewOf(ui.semantics, ui.semantics_size, ui.title.items, focused);
+}
+
+/// The view of every window for screen readers (`Bridge.View.others`):
+/// the main one's, its state in `ui` (not while another's frame is
+/// built), and the others' in `others`.
+fn accessibleViews(ui: *const Ui, focused: bool, others: *[Bridge.max_windows]Bridge.View) Bridge.View {
+    var v = accessibleView(ui, focused);
+    var n: usize = 0;
+    for (ui.windows.open.items) |x| {
+        if (n == others.len) break;
+        others[n] = viewOf(x.state.semantics, x.state.semantics_size, x.state.title.items, x.loop.focused);
+        others[n].window = @backingInt(x.id);
+        n += 1;
+    }
+    v.others = others[0..n];
+    return v;
+}
+
+fn viewOf(nodes: []const Semantics.Node, size: Event.Size, title: []const u8, focused: bool) Bridge.View {
     return .{
-        .nodes = ui.semantics,
-        .title = ui.title.items,
+        .nodes = nodes,
+        .title = title,
         .width = size.width,
         .height = size.height,
         .scale = if (size.scale > 0) size.scale else 1,
@@ -3366,6 +3432,7 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 /// previous frame's memory but keeping its capacity.
 pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Frame {
     ui.semantics = &.{}; // in the arena, about to be reset
+    ui.drawn = &.{};
     _ = ui.arena.reset(.retain_capacity);
     const arena = ui.arena.allocator();
     // The frame gets the pending events, up to a drop or a release
@@ -4873,6 +4940,35 @@ test "frames built by hand have no sources; begin hands over what came" {
     const f = try ui.begin(1, 1, 1);
     try testing.expectEqual(&ui.sources, f.sources.?);
     try testing.expectEqualSlices(Sources.Timer, &.{t}, f.timers);
+}
+
+test "#685: portal dialogs from a window's frames name that window as their parent" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    const App = struct {
+        fn build(_: *@This(), _: *Frame) !void {}
+    };
+    var app: App = .{};
+    var w: Headless = try .open(testing.allocator, 100, 50, 1);
+    defer w.close();
+    w.export_handle = "h1";
+    try ui.run(testing.io, &w, &app, App.build);
+    const d = &ui.desktop.?;
+    try testing.expectEqualStrings("wayland:h1", d.parent_buf[0..d.parent_len]);
+    // A window with no handle: none.
+    var w2: Headless = try .open(testing.allocator, 100, 50, 1);
+    defer w2.close();
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(0, d.parent_len);
 }
 
 test "the theme follows the desktop: a SettingChanged on the bus, and the next frame is dark" {
@@ -7046,6 +7142,30 @@ test "#230: a second window: its own frames, buffer, title and input; a click th
     try testing.expect(o.presented > 0 and w.presented > 0);
 }
 
+test "#686: a window opened with a parent is its dialog, modal when asked" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    const prefs = try ui.openWindow(.{ .title = "Preferences", .width = 6, .height = 3, .parent = .main, .modal = true });
+    const free = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    const p = ui.platformWindow(Headless, prefs).?;
+    try testing.expectEqual(&w, p.dialog_of.?);
+    try testing.expect(p.modal);
+    try testing.expectEqual(null, ui.platformWindow(Headless, free).?.dialog_of);
+    // Another window's dialog.
+    const sub = try ui.openWindow(.{ .width = 4, .height = 4, .parent = prefs });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    const s = ui.platformWindow(Headless, sub).?;
+    try testing.expectEqual(p, s.dialog_of.?);
+    try testing.expect(!s.modal);
+}
+
 test "#230: closing the other window closes it alone; the main one runs on" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -8063,7 +8183,7 @@ test "#639: Ui.zoom builds the frame at the window's scale times the zoom; click
         try ui.run(std.testing.io, &w, &app, ZoomApp.build);
         try testing.expectEqual(1, app.clicks);
         // Screen readers get logical pixels of the window, not the zoom's.
-        try testing.expectEqual(1, ui.accessibleView(true).scale);
+        if (builtin.os.tag == .linux) try testing.expectEqual(1, ui.accessibleView(true).scale);
     }
 }
 

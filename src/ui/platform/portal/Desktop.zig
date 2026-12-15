@@ -83,6 +83,10 @@ const log = std.log.scoped(.portal);
 const Desktop = @This();
 
 gpa: std.mem.Allocator,
+/// The parent window portal calls name (`setParent`): `wayland:<handle>`,
+/// or empty for none.
+parent_buf: [8 + 255]u8 = undefined,
+parent_len: usize = 0,
 conn: Connection,
 /// The serial of the `ReadAll` call; 0 once it was answered.
 settings_serial: u32 = 0,
@@ -429,7 +433,7 @@ pub fn openUri(d: *Desktop, uri: []const u8) OpenError!u32 {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
-    writeOpen(&w, uri) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory; // UTF-8 without NULs: check said so
+    writeOpen(&w, d.parentWindow(), uri) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory; // UTF-8 without NULs: check said so
     return d.request(open_uri_iface, "OpenURI", .{ .signature = "ssa{sv}", .bytes = body.items }, .open);
 }
 
@@ -449,6 +453,27 @@ pub fn openDirectory(d: *Desktop, path: []const u8) OpenError!u32 {
     return d.requestFd("OpenDirectory", path);
 }
 
+/// The window portal dialogs open over (their `parent_window`): an
+/// xdg-foreign handle (`Window.exportHandle`) as `wayland:<handle>`; null
+/// for none (an empty parent: the dialog a window of its own). `Ui.run`
+/// sets it to the handle of the window each frame is built for.
+pub fn setParent(d: *Desktop, handle: ?[]const u8) void {
+    const prefix = "wayland:";
+    const h = handle orelse "";
+    if (h.len == 0 or prefix.len + h.len > d.parent_buf.len) {
+        d.parent_len = 0;
+        return;
+    }
+    @memcpy(d.parent_buf[0..prefix.len], prefix);
+    @memcpy(d.parent_buf[prefix.len..][0..h.len], h);
+    d.parent_len = prefix.len + h.len;
+}
+
+/// What `setParent` set: the parent window portal calls send.
+fn parentWindow(d: *const Desktop) []const u8 {
+    return d.parent_buf[0..d.parent_len];
+}
+
 /// Shows the desktop's file dialog for `mode` (`FileChooser`). Returns at
 /// once with the dialog's id; what the user chose comes later in
 /// `chosen` (`Frame.chosen`). `InvalidOptions` when `options` can't be
@@ -457,7 +482,7 @@ pub fn chooseFile(d: *Desktop, mode: file_chooser.Mode, options: file_chooser.Op
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
-    file_chooser.write(&w, parent_window, mode, options) catch |e| return if (e == error.Invalid) error.InvalidOptions else error.OutOfMemory;
+    file_chooser.write(&w, d.parentWindow(), mode, options) catch |e| return if (e == error.Invalid) error.InvalidOptions else error.OutOfMemory;
     const max: usize = if (options.multiple and mode != .save) file_chooser.max_paths else 1;
     return d.request(file_chooser_iface, file_chooser.member(mode), .{ .signature = "ssa{sv}", .bytes = body.items }, .{ .chooser = max });
 }
@@ -470,7 +495,7 @@ pub fn pickColor(d: *Desktop) error{ OutOfMemory, NoPortal }!u32 {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
-    w.string(parent_window) catch return error.OutOfMemory; // "": a D-Bus string
+    w.string(d.parentWindow()) catch return error.OutOfMemory; // printable ASCII or "": a D-Bus string
     w.endArray(w.beginArray('{') catch return error.OutOfMemory) catch return error.OutOfMemory;
     return d.request(screenshot.interface, "PickColor", .{ .signature = "sa{sv}", .bytes = body.items }, .color);
 }
@@ -738,13 +763,8 @@ fn addAction(d: *Desktop, id: []const u8, name: []const u8) error{OutOfMemory}!v
 
 /// The window the portal's dialogs (an app chooser, a file dialog)
 /// belong to: none.
-// ponytail: the app chooser and file dialogs aren't tied to our window,
-// so they aren't modal to it and may open behind it or elsewhere;
-// export the surface with xdg-foreign
-// (`zxdg_exporter_v2`) and pass "wayland:<handle>" to fix that, and an
-// xdg-activation token (`activation_token`) so the opened app gets
-// focus.
-const parent_window = "";
+// ponytail: no xdg-activation token (`activation_token`) yet, so the app
+// an open starts may not get the focus.
 
 /// `member` with an fd for `path` (opened `O_PATH`: the portal reads
 /// where it points, never our access to it).
@@ -763,7 +783,7 @@ fn requestFd(d: *Desktop, member: []const u8, path: []const u8) OpenError!u32 {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
-    writeOpen(&w, null) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory;
+    writeOpen(&w, d.parentWindow(), null) catch |e| return if (e == error.Invalid) error.UnsafeUri else error.OutOfMemory;
     return d.request(open_uri_iface, member, .{ .signature = "sha{sv}", .bytes = body.items, .fds = &.{file} }, .open);
 }
 
@@ -834,11 +854,11 @@ fn hold(d: *Desktop, what: Inhibit, reason: []const u8) error{OutOfMemory}!void 
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
-    writeInhibit(&w, what, reason) catch |e| switch (e) {
+    writeInhibit(&w, d.parentWindow(), what, reason) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Invalid => {
             body.clearRetainingCapacity();
-            writeInhibit(&w, what, "") catch return error.OutOfMemory;
+            writeInhibit(&w, d.parentWindow(), what, "") catch return error.OutOfMemory;
         },
     };
     try d.inhibits.ensureUnusedCapacity(d.gpa, 1);
@@ -850,8 +870,8 @@ fn hold(d: *Desktop, what: Inhibit, reason: []const u8) error{OutOfMemory}!void 
 }
 
 /// Inhibit's body: the parent window, the flags, the reason.
-fn writeInhibit(w: *wire.Writer, what: Inhibit, reason: []const u8) wire.Writer.Error!void {
-    try w.string(parent_window);
+fn writeInhibit(w: *wire.Writer, parent: []const u8, what: Inhibit, reason: []const u8) wire.Writer.Error!void {
+    try w.string(parent);
     try w.uint32(what.bits());
     const options = try w.beginArray('{');
     try w.structure();
@@ -897,8 +917,8 @@ fn takeInhibitReply(d: *Desktop, m: wire.Message) Connection.Error!bool {
 }
 
 /// An open's body: the parent window, `uri` or else fd 0, no options.
-fn writeOpen(w: *wire.Writer, uri: ?[]const u8) wire.Writer.Error!void {
-    try w.string(parent_window);
+fn writeOpen(w: *wire.Writer, parent: []const u8, uri: ?[]const u8) wire.Writer.Error!void {
+    try w.string(parent);
     if (uri) |u| try w.string(u) else try w.unixFd(0);
     try w.endArray(try w.beginArray('{'));
 }
@@ -2480,7 +2500,7 @@ fn takeChooser(p: *Pair, member: []const u8, title: []const u8) !Connection.Rece
     try testing.expectEqualStrings(bus_name, m.message.header.fields.destination.?);
     try testing.expectEqualStrings("ssa{sv}", m.message.header.fields.signature);
     var r = m.message.reader();
-    try testing.expectEqualStrings("", try r.string()); // no parent window: no xdg-foreign yet
+    try testing.expectEqualStrings("", try r.string()); // no parent set
     try testing.expectEqualStrings(title, try r.string());
     return m;
 }
@@ -2695,6 +2715,44 @@ fn expectPicked(p: *Pair, want: []const screenshot.Picked) !void {
     _ = try p.desktop.poll(&s);
     try testing.expectEqualSlices(screenshot.Picked, want, p.desktop.picked.items);
     p.desktop.clearPicked();
+}
+
+test "#685: with a parent set, file dialogs, color picks and opens name it as wayland:<handle>; none, empty" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.setParent("abc123");
+    _ = try p.desktop.chooseFile(.open, .{ .title = "Open" });
+    try p.takeRequestMatch();
+    var m = try takeCall(&p, object_path, file_chooser_iface, "OpenFile");
+    defer m.deinit(testing.allocator);
+    var r = m.message.reader();
+    try testing.expectEqualStrings("wayland:abc123", try r.string());
+    _ = try p.desktop.pickColor();
+    var m2 = try takeCall(&p, object_path, screenshot.interface, "PickColor");
+    defer m2.deinit(testing.allocator);
+    r = m2.message.reader();
+    try testing.expectEqualStrings("wayland:abc123", try r.string());
+    _ = try p.desktop.openUri("https://example.org/");
+    var m3 = try takeCall(&p, object_path, open_uri_iface, "OpenURI");
+    defer m3.deinit(testing.allocator);
+    r = m3.message.reader();
+    try testing.expectEqualStrings("wayland:abc123", try r.string());
+    // A handle too long for a parent: none.
+    const long: [300]u8 = @splat('x');
+    p.desktop.setParent(&long);
+    _ = try p.desktop.pickColor();
+    var m4 = try takeCall(&p, object_path, screenshot.interface, "PickColor");
+    defer m4.deinit(testing.allocator);
+    r = m4.message.reader();
+    try testing.expectEqualStrings("", try r.string());
+    p.desktop.setParent(null);
+    _ = try p.desktop.pickColor();
+    var m5 = try takeCall(&p, object_path, screenshot.interface, "PickColor");
+    defer m5.deinit(testing.allocator);
+    r = m5.message.reader();
+    try testing.expectEqualStrings("", try r.string());
 }
 
 test "#569: PickColor on the Screenshot portal; the Response's color is what was picked" {
