@@ -74,7 +74,7 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
     const color = opts.color orelse style.color;
     const sh = try shaping(f, opts.weight orelse style.weight);
     const lines = try splitLines(f, sh, text, size, if (opts.wrap) rect.w else std.math.inf(f32));
-    const m = measure.lineMetricsFor(f.faces, text, size);
+    const m = measure.lineMetricsFor(sh.faces, text, size);
     const line_h = @ceil(m.height);
     const total = line_h * @as(f32, @floatFromInt(lines.len));
     const clip = total > rect.h;
@@ -146,7 +146,7 @@ const Measured = struct {
     fn height(ctx: *const anyopaque, width: f32) f32 {
         const c: *const Measured = @ptrCast(@alignCast(ctx));
         if (c.f.faces.len == 0) return 0;
-        const line_h = @ceil(measure.lineMetricsFor(c.f.faces, c.text, c.size).height);
+        const line_h = @ceil(measure.lineMetricsFor(c.sh.faces, c.text, c.size).height);
         // ponytail: out of memory measures as one line; layout callbacks
         // can't fail. Frames are arena-backed, so it means the arena is.
         const lines = splitLines(c.f, c.sh, c.text, c.size, if (c.wrap) width else std.math.inf(f32)) catch return line_h;
@@ -168,14 +168,19 @@ const Shaping = struct {
     }
 };
 
+// ponytail: a character the semibold faces lack draws from its regular
+// face, not made bold; per-face made-up bold needs runs styled per face.
 fn shaping(f: *Ui.Frame, weight: measure.Weight) error{OutOfMemory}!Shaping {
     const semi = if (weight == .semibold) if (f.faces[0].styles) |s| s.semibold else null else null;
-    if (semi) |face| {
-        const faces = try f.arena.dupe(measure.Face, f.faces);
-        faces[0] = face;
-        return .{ .faces = faces, .bold = false };
+    if (semi == null) return .{ .faces = f.faces, .bold = weight != .regular };
+    // Each family's semibold before its regular face, which keeps what
+    // a semibold subset lacks.
+    var faces: std.ArrayList(measure.Face) = .empty;
+    for (f.faces) |face| {
+        if (face.styles) |s| if (s.semibold) |sb| try faces.append(f.arena, sb);
+        try faces.append(f.arena, face);
     }
-    return .{ .faces = f.faces, .bold = weight != .regular };
+    return .{ .faces = faces.items, .bold = false };
 }
 
 /// `text` cut into lines no wider than `max_width` (newlines always cut).
@@ -279,6 +284,33 @@ test "#697: a label's weight draws from the family's face of that weight; semibo
     const made = try firstGlyph(&t, .{ .weight = .semibold });
     try testing.expectEqual(regular, made.font);
     try testing.expect(made.synthetic.bold);
+}
+
+test "review of #710: a semibold face lacking a character leaves it to the regular one; its line height is the semibold's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Font = @import("../font/Font.zig");
+    const TestFont = @import("../font/test_font.zig").TestFont;
+    var tf: TestFont = .{ .ascender = 3000, .descender = -1000 }; // maps A..C only, very tall
+    defer tf.deinit();
+    var semi = try Font.parse(try tf.build(false));
+    const semi_id = try t.ui.glyphs.addFont(semi);
+    const regular = t.faces[0].id;
+    const styles: measure.Styles = .{ .semibold = .{ .font = &semi, .id = semi_id } };
+    var faces = [_]measure.Face{.{ .font = &t.sans, .id = regular, .styles = &styles }};
+    t.ui.faces = &faces;
+    var f = try t.frame(200, 200, 1);
+    try label(&f, .{ .x = 0, .y = 0, .w = 200, .h = 200 }, "Ax", .{ .weight = .semibold });
+    var glyphs: std.ArrayList(@FieldType(DrawList.Command, "glyph")) = .empty;
+    for (f.list.commands.items) |c| if (c == .glyph) try glyphs.append(f.arena, c.glyph);
+    try testing.expectEqual(2, glyphs.items.len);
+    try testing.expectEqual(semi_id, glyphs.items[0].font);
+    try testing.expectEqual(regular, glyphs.items[1].font); // not the semibold's missing glyph
+    try testing.expect(glyphs.items[1].glyph != 0);
+    const c_semi = try content(&f, "Ax", .{ .weight = .semibold });
+    const c_reg = try content(&f, "Ax", .{});
+    try testing.expect(c_semi.height(c_semi.ctx, 200) > c_reg.height(c_reg.ctx, 200) + 10);
 }
 
 test "#697: a label's role sets its size, weight and color, each unless the options set it" {

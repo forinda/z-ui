@@ -25,10 +25,13 @@
 //! built, so the dialog can't find its rows itself). Its results, best
 //! first (`Frame.rank`), take the pages' place in the sidebar, each with
 //! its page ("General › Reset sub-tasks"); a click, Enter on the list,
-//! or Enter in the field (the first result) opens the row's page and
-//! focuses the row: the node named by its title. Nothing found: a
-//! `status` "No Results Found". Escape goes back from a sub-page, then
-//! clears the search, then closes the dialog.
+//! or Enter in the field (the first result) opens the row's page (and
+//! the sub-page it is on, `SearchRow.sub`) and focuses the row: the
+//! control named by its title. A row hidden on its page (in a closed
+//! expander) the page opens while `PreferencesDialog.seeking` names it.
+//! Nothing found: a `status` "No Results Found". Escape goes back from
+//! a sub-page, then clears the search, then closes the dialog, wherever
+//! the focus is in it.
 //!
 //! Narrower than `narrow_width`, sidebar and page fold into one
 //! navigation view: the search and the pages list first, a page pushed
@@ -46,6 +49,7 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const Icon = @import("../icons/icons.zig").Icon;
 const common = @import("common.zig");
 const dialog = @import("dialog.zig");
+const audit = @import("../core/audit.zig");
 const icon_mod = @import("icon.zig");
 const label = @import("label.zig");
 const list = @import("list.zig");
@@ -58,8 +62,15 @@ const lucide = @import("../icons/lucide.zig");
 
 /// A row the search finds: what its node is named, and its subtitle.
 pub const SearchRow = struct {
+    /// Its control's name, as the page builds it: what is focused.
     title: []const u8,
     subtitle: []const u8 = "",
+    /// The sub-page it is on, pushed over its page when the search picks
+    /// it; null: on the page itself.
+    sub: ?SubPage = null,
+
+    /// A sub-page: its name (`next`'s `Built.name`) and title.
+    pub const SubPage = struct { name: []const u8, title: []const u8 };
 };
 
 /// A page of preferences.
@@ -75,6 +86,7 @@ pub const Page = struct {
     rows: []const SearchRow = &.{},
 };
 
+/// How a preferences dialog is built.
 pub const Options = struct {
     /// Tells apart dialogs built by the same call (in a loop).
     key: u64 = 0,
@@ -104,12 +116,13 @@ pub const Preferences = struct {
     /// The search, edited by its field (`gpa`'s).
     query: std.ArrayList(u8) = .empty,
     /// A row picked in the search, focused once its page built it.
-    seek_buf: [navigation.max_title]u8 = undefined,
-    seek_len: u8 = 0,
+    seek: ?Hit = null,
     seek_tries: u8 = 0,
     /// The selected result while searching.
     result: usize = 0,
 
+    /// Frees the search text; `gpa` is the allocator given to
+    /// `beginPreferencesDialog`, which owns it.
     pub fn deinit(p: *Preferences, gpa: std.mem.Allocator) void {
         p.query.deinit(gpa);
     }
@@ -117,6 +130,8 @@ pub const Preferences = struct {
     /// Pushes the sub-page `name` titled `title` over the page shown (a
     /// row with a "›"); built by the app when `next` gives it.
     pub fn push(p: *Preferences, f: *const Ui.Frame, name: []const u8, title: []const u8) error{ TooDeep, TooLong }!void {
+        // Room kept for the pages list a narrow dialog puts under them.
+        if (!p.narrow and p.nav.len + 1 >= navigation.max_depth) return error.TooDeep;
         try p.nav.push(f, name, title);
     }
 
@@ -127,10 +142,6 @@ pub const Preferences = struct {
             p.nav = .root(pages_name, "");
             p.nav.push(f, pages[k].name, pages[k].title) catch {};
         } else p.nav = .root(pages[k].name, pages[k].title);
-    }
-
-    fn seek(p: *const Preferences) []const u8 {
-        return p.seek_buf[0..p.seek_len];
     }
 };
 
@@ -168,6 +179,14 @@ pub const PreferencesDialog = struct {
     page_nodes: ?usize = null,
     opts_open: *bool,
 
+    /// The row a search picked while it is sought: its page's builder
+    /// opens what hides it (an expander row) so it can be focused.
+    pub fn seeking(d: *const PreferencesDialog) ?SearchRow {
+        const h = d.prefs.seek orelse return null;
+        if (h.page >= d.pages.len or h.row >= d.pages[h.page].rows.len) return null;
+        return d.pages[h.page].rows[h.row];
+    }
+
     /// The next page for the app to build (`Built.name` a `Page.name` or
     /// a sub-page's), or null once every page is built.
     pub fn next(d: *PreferencesDialog) !?view_stack.Built {
@@ -193,7 +212,7 @@ pub fn beginPreferencesDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLoca
     const st = try f.state(State, id);
     if (open.* and !st.was_open) {
         prefs.query.clearRetainingCapacity();
-        prefs.seek_len = 0;
+        prefs.seek = null;
         prefs.result = 0;
     }
     st.was_open = open.*;
@@ -307,15 +326,18 @@ fn sidebar(d: *PreferencesDialog, rect: Rect) !void {
     const pick: ?usize = r.pressed orelse r.activated orelse if (sr.submitted) 0 else null;
     if (pick) |k| {
         const h = hits.items[ranked[k]];
-        const title = d.pages[h.page].rows[h.row].title;
-        const n = @min(title.len, prefs.seek_buf.len);
-        @memcpy(prefs.seek_buf[0..n], title[0..n]);
-        prefs.seek_len = @intCast(n);
+        prefs.seek = h;
         prefs.seek_tries = seek_frames;
         prefs.query.clearRetainingCapacity();
         prefs.result = 0;
         prefs.show(f, d.pages, h.page);
+        if (d.pages[h.page].rows[h.row].sub) |sub| prefs.push(f, sub.name, sub.title) catch {};
     }
+}
+
+/// A role a search's row may be: one the user acts on.
+fn isControl(r: Role) bool {
+    return audit.interactive(r) or r == .@"switch";
 }
 
 /// Ends the dialog `beginPreferencesDialog` started: its close button,
@@ -323,19 +345,34 @@ fn sidebar(d: *PreferencesDialog, rect: Rect) !void {
 pub fn endPreferencesDialog(f: *Ui.Frame, d: *PreferencesDialog) !void {
     try navigation.endNavigationView(f, &d.view);
     const prefs = d.prefs;
-    if (prefs.seek_len > 0) {
-        // The row's control: its node is named by the title (its label
-        // node is too).
+    if (d.seeking()) |row| {
+        // The row's control: named by the title, as its label and its
+        // group may be too.
         if (d.page_nodes) |from| for (f.semantics.nodes.items[from..]) |n| {
-            if (n.id != .none and n.role != .label and std.mem.eql(u8, n.label, prefs.seek())) {
+            if (n.id != .none and isControl(n.role) and std.mem.eql(u8, n.label, row.title)) {
                 f.focus(n.id);
-                prefs.seek_len = 0;
+                prefs.seek = null;
                 break;
             }
         };
         if (prefs.seek_tries > 0) prefs.seek_tries -= 1;
-        if (prefs.seek_tries == 0) prefs.seek_len = 0;
-    }
+        if (prefs.seek_tries == 0) prefs.seek = null;
+    } else prefs.seek = null;
+    // Escape not taken by what's in it (a popup, a field clearing its
+    // own text, a page going back with the focus in it): back from a
+    // sub-page, then the search cleared, wherever the focus is; else
+    // `endDialog` closes it.
+    if (!f.escape_taken and dialog.onTop(f)) for (f.events) |e| {
+        if (e != .key or !e.key.pressed or e.key.key != .escape or e.key.repeat) continue;
+        if (prefs.nav.len > 1) {
+            prefs.nav.pop();
+        } else if (prefs.query.items.len > 0) {
+            prefs.query.clearRetainingCapacity();
+            prefs.result = 0;
+        } else break;
+        f.escape_taken = true;
+        break;
+    };
     // Close, on the title's row.
     const in = d.inside;
     const th = common.controlHeight(f);
@@ -357,7 +394,7 @@ const demo = [_]Page{
     .{ .name = "general", .title = "General", .icon = lucide.settings, .rows = &.{
         .{ .title = "Reset sub-tasks", .subtitle = "When a task is done again" },
         .{ .title = "Advanced" },
-        .{ .title = "Keep logs" },
+        .{ .title = "Keep logs", .sub = .{ .name = "advanced", .title = "Advanced" } },
     } },
     .{ .name = "appearance", .title = "Appearance", .icon = lucide.palette, .rows = &.{
         .{ .title = "Dark theme" },
@@ -376,6 +413,10 @@ const Scene = struct {
     count: usize = 0,
     reset: bool = false,
     logs: bool = false,
+    /// The Look group's title.
+    look: []const u8 = "Look",
+    /// The row `seeking` gave while a frame was built, if any.
+    sought: ?[]const u8 = null,
     dark: bool = true,
     large: bool = false,
     /// A button outside the dialog: where the focus was before it opened.
@@ -396,6 +437,7 @@ const Scene = struct {
         s.count = 0;
         if (try beginPreferencesDialog(f, @src(), &s.open, testing.allocator, &s.prefs, &demo, .{})) |dialog_built| {
             var d = dialog_built;
+            if (d.seeking()) |row| s.sought = row.title;
             while (try d.next()) |p| {
                 s.built[s.count] = p.name;
                 s.count += 1;
@@ -410,7 +452,7 @@ const Scene = struct {
                     _ = try g.switchRow(@src(), "Keep logs", &s.logs, .{});
                     _ = try g.end();
                 } else if (std.mem.eql(u8, p.name, "appearance")) {
-                    var g = try preferences.beginPreferencesGroup(f, @src(), at, "Look", "", .{});
+                    var g = try preferences.beginPreferencesGroup(f, @src(), at, s.look, "", .{});
                     _ = try g.switchRow(@src(), "Dark theme", &s.dark, .{});
                     _ = try g.switchRow(@src(), "Large text", &s.large, .{ .subtitle = "Bigger fonts everywhere" });
                     _ = try g.end();
@@ -508,6 +550,91 @@ test "#698: the search finds a row on another page, listed with its page; Enter 
     // The search is cleared: the pages are back in the sidebar.
     try testing.expectEqual(0, s.prefs.query.items.len);
     try testing.expect(s.node(.list, "Pages") != null);
+}
+
+test "review of #710: a row on a sub-page opens it before the row is focused; the page builder can ask which row is sought" {
+    var s: Scene = .{};
+    try s.t.init();
+    defer s.deinit();
+    s.t.ui.reduced_motion = true;
+    try s.frame();
+    try s.frame();
+    s.typeText("keep logs");
+    try s.frame();
+    try s.frame();
+    t_ui.key(&s.t.ui, .enter);
+    try s.settle();
+    try testing.expect(s.shows("advanced"));
+    try testing.expectEqualStrings("Keep logs", s.sought orelse "");
+    try testing.expectEqual(s.node(.@"switch", "Keep logs").?.id, s.focused());
+}
+
+test "review of #710: a search focuses the row's control, not a group of the same name" {
+    var s: Scene = .{ .look = "Dark theme" };
+    try s.t.init();
+    defer s.deinit();
+    s.t.ui.reduced_motion = true;
+    try s.frame();
+    try s.frame();
+    s.typeText("dark theme");
+    try s.frame();
+    try s.frame();
+    t_ui.key(&s.t.ui, .enter);
+    try s.settle();
+    try testing.expectEqual(s.node(.@"switch", "Dark theme").?.id, s.focused());
+}
+
+test "review of #710: a stack as deep as it goes keeps its sub-pages through narrowing and widening again" {
+    var s: Scene = .{};
+    try s.t.init();
+    defer s.deinit();
+    s.t.ui.reduced_motion = true;
+    try s.frame();
+    var names: [navigation.max_depth][8]u8 = undefined;
+    var pushed: usize = 0;
+    while (true) : (pushed += 1) {
+        const name = try std.fmt.bufPrint(&names[pushed], "sub{d}", .{pushed});
+        s.prefs.push(&s.f, name, name) catch |err| {
+            try testing.expectEqual(error.TooDeep, err);
+            break;
+        };
+    }
+    try testing.expectEqual(navigation.max_depth - 1, s.prefs.nav.len); // room kept for the pages list
+    const top = s.prefs.nav.entries[s.prefs.nav.len - 1].name();
+    s.w = 420;
+    try s.settle();
+    s.w = 800;
+    try s.settle();
+    try testing.expectEqualStrings(top, s.prefs.nav.entries[s.prefs.nav.len - 1].name());
+}
+
+test "review of #710: Escape goes back from a sub-page wherever the focus is in the dialog, then clears the search from the results" {
+    var s: Scene = .{};
+    try s.t.init();
+    defer s.deinit();
+    s.t.ui.reduced_motion = true;
+    try s.frame();
+    try s.frame();
+    try s.clickOn(.button, "Advanced");
+    try s.settle();
+    try testing.expect(s.shows("advanced"));
+    s.t.ui.input.focused = s.node(.search_input, "Search Preferences").?.id; // empty, in the sidebar
+    try s.frame();
+    t_ui.key(&s.t.ui, .escape);
+    try s.settle();
+    try testing.expect(s.open);
+    try testing.expect(s.shows("general") and !s.shows("advanced"));
+    // The search's results focused: Escape clears the search.
+    s.t.ui.input.focused = s.node(.search_input, "Search Preferences").?.id;
+    s.typeText("dark");
+    try s.frame();
+    try s.frame();
+    s.t.ui.input.focused = s.node(.list, "Results").?.id;
+    try s.frame();
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    try testing.expect(s.open);
+    try testing.expectEqual(0, s.prefs.query.items.len);
 }
 
 test "#698: a search finding nothing says so in a status" {
