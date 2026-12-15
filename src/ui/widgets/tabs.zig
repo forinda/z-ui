@@ -132,6 +132,9 @@ const State = struct {
     seen: ?usize = null,
     /// The tab a press went down on: the one a drag holds.
     held: ?usize = null,
+    /// Where the chosen tab was last frame, unscrolled: tabs widened or
+    /// narrowed before it (a modified mark) bring it into view again.
+    seen_at: [2]f32 = .{ 0, 0 },
 };
 
 /// `tabs`, saying what was closed and moved too (`Options.closable`,
@@ -279,7 +282,8 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     // Scrolled by the wheel, then to show a new choice or a moved tab.
     const max_off = @max(0, xs[n] - rect.w);
     var target = std.math.clamp(st.offset + wheel, 0, max_off);
-    if (n > 0 and (st.seen != sel or moved != null)) {
+    const moved_place = n > 0 and wheel == 0 and (st.seen_at[0] != xs[sel] or st.seen_at[1] != xs[sel + 1]);
+    if (n > 0 and (st.seen != sel or moved != null or moved_place)) {
         if (xs[sel] < target) target = xs[sel];
         if (xs[sel + 1] > target + rect.w) target = @min(xs[sel], xs[sel + 1] - rect.w);
     }
@@ -309,7 +313,8 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (hovered and !chosen) try f.add(.{ .rect = .{ .rect = r, .color = c.control } });
         const text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable or mod) r.w - bsize - bgap else r.w, .h = r.h };
         try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
-        if (mod and !hovered) {
+        // The chosen tab with the keyboard keeps its close button.
+        if (mod and !hovered and !(opts.closable and chosen and i.focused)) {
             // The dot in the close button's place, in the label's color.
             const d = @round(8 * s);
             try f.add(.{ .rect = .{ .rect = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
@@ -339,6 +344,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     // The whole frame built: the choice and the scroll take.
     st.offset = target;
     st.seen = sel;
+    if (n > 0) st.seen_at = .{ xs[sel], xs[sel + 1] };
     selected.* = sel;
     return .{ .changed = changed, .closed = closed[0..n_closed], .moved = moved };
 }
@@ -767,6 +773,42 @@ test "#668: the chosen tab, modified, shows its dot until hovered; a strip that 
     try x.frame();
     try testing.expectEqual(1, x.dots);
     try testing.expectEqualStrings("Modified", x.tab(0).description);
+}
+
+test "#673: the chosen tab, modified, shows its close button while the strip has the keyboard focus" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.opts.modified = &.{ true, true };
+    try x.frame();
+    try testing.expectEqual(2, x.dots);
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    try testing.expectEqual(1, x.dots); // tab 1's, not chosen
+    try testing.expectEqual(1, x.paths); // the chosen tab's close
+}
+
+test "#673: the chosen tab is kept in view when a modified mark widens the tabs before it" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.opts.closable = false;
+    try x.frame();
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    t_ui.key(&x.t.ui, .end);
+    try x.frame();
+    try testing.expect(x.shows(5));
+    var mod: [6]bool = .{ true, true, true, true, true, false };
+    x.opts.modified = &mod;
+    try x.frame();
+    try testing.expect(x.shows(5));
+    // The wheel still moves it away.
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 100, .y = 10 } });
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 0, .steps_y = -100 } });
+    try x.frame();
+    try testing.expect(!x.shows(5));
 }
 
 test "#432: closable: each tab has a close button node in it; drawn on the chosen tab and the one hovered" {
