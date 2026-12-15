@@ -173,6 +173,7 @@ const theme_ = @import("theme.zig");
 /// `Options.style`).
 pub const Style = @import("theme.zig").Style;
 const Id = @import("id.zig").Id;
+const keys = @import("../platform/key.zig");
 const Store = @import("store.zig").Store;
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
@@ -411,6 +412,8 @@ zoom: f32 = 1,
 /// (`WindowOptions.zoom`), else null: the main window's. Set it for that
 /// window from its frames.
 window_zoom: ?f32 = null,
+/// What the focused widget took in the last frame (`Frame.canEdit`).
+edit_caps: EditCaps = .empty,
 
 pub const min_zoom: f32 = 0.5;
 pub const max_zoom: f32 = 3;
@@ -459,6 +462,55 @@ pub const WindowFrame = struct {
 pub const WindowId = enum(u32) { main = 0, _ };
 
 /// What a window `openWindow` opens starts with.
+/// What an app's Edit menu asks of the widget with the keys
+/// (`Frame.edit`, `Frame.canEdit`).
+pub const EditOp = enum { cut, copy, paste, select_all, undo, redo };
+const EditCaps = std.EnumSet(EditOp);
+
+/// What the focused widget takes (`Frame.canEdit`), from its node in
+/// `nodes`: a text field's. Focus in a menu (or on a region with no node
+/// of its id, as a menu's popup) keeps `before`: the keys go back where
+/// they were when it closes.
+// ponytail: a focusable region left undescribed keeps the field's too;
+// an `edit` then sends keys it ignores. Mark menus' focus if that bites.
+fn editCaps(nodes: []const Semantics.Node, focused: Id, before: EditCaps) EditCaps {
+    if (focused == .none) return .empty;
+    const n = for (nodes) |n| {
+        if (n.id == focused) break n;
+    } else return before;
+    switch (n.role) {
+        .menubar, .menu, .menuitem => return before,
+        .text_input, .password_input, .document, .spinbutton => {},
+        .combobox => if (n.caret == null) return .empty,
+        else => return .empty,
+    }
+    const editable = !n.state.read_only;
+    const selected = if (n.caret) |c| c.at != c.anchor else false;
+    const private = n.role == .password_input;
+    var caps: EditCaps = .empty;
+    caps.setPresent(.cut, editable and selected and !private);
+    caps.setPresent(.copy, selected and !private);
+    caps.setPresent(.paste, editable);
+    caps.setPresent(.select_all, n.value.len > 0);
+    caps.setPresent(.undo, editable and !private);
+    caps.setPresent(.redo, editable and !private);
+    return caps;
+}
+
+/// The key a text field takes for `op`, as `Frame.edit` sends it.
+fn editKey(op: EditOp) Event {
+    const ctrl: keys.Mods = .{ .ctrl = true };
+    const k: keys.Key, const mods: keys.Mods = switch (op) {
+        .cut => .{ .x, ctrl },
+        .copy => .{ .c, ctrl },
+        .paste => .{ .v, ctrl },
+        .select_all => .{ .a, ctrl },
+        .undo => .{ .z, ctrl },
+        .redo => .{ .z, .{ .ctrl = true, .shift = true } },
+    };
+    return .{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = true } };
+}
+
 pub const WindowOptions = struct {
     /// Its title, until a frame of it sets one (`Frame.title`).
     title: []const u8 = "",
@@ -605,6 +657,7 @@ const PerWindow = struct {
     keep_awake: Inhibit = .{},
     awake_reason: []const u8 = "",
     window_zoom: ?f32 = null,
+    edit_caps: EditCaps = .empty,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
@@ -742,6 +795,10 @@ pub const Frame = struct {
     zoom: f32 = 1,
     /// Set by `setZoom`.
     zoom_to: ?f32 = null,
+    /// What the widget with the keys took as of the last frame
+    /// (`canEdit`), and what `edit` sent it.
+    edit_caps: EditCaps = .empty,
+    edits: EditCaps = .empty,
     /// Set by the app to get another frame after this one (animation).
     /// The next frame is still paced by the window: it's built when the
     /// compositor's frame callback says one can be shown (vsync), not at
@@ -1380,6 +1437,22 @@ pub const Frame = struct {
         f.close_window = true;
     }
 
+    /// Sends `op` to the widget with the keys (an Edit menu's Cut acting
+    /// on the find field): it reaches it as its key would (Ctrl+X…), in
+    /// the next frame, after this frame's input. Nothing for a widget
+    /// that doesn't take it (`canEdit`).
+    pub fn edit(f: *Frame, op: EditOp) void {
+        if (f.canEdit(op)) f.edits.insert(op);
+    }
+
+    /// Whether the widget with the keys takes `op`, as of the last frame:
+    /// a text field (cut and copy with a selection, not a password's;
+    /// paste, undo and redo when editable; select all with any text).
+    /// For an app's Edit menu: enabled items, or its own document's.
+    pub fn canEdit(f: *const Frame, op: EditOp) bool {
+        return f.edit_caps.contains(op);
+    }
+
     /// Zooms the window the frame is for (Ctrl+Plus): the main window's
     /// sets `Ui.zoom`, which the others follow unless they have their
     /// own (`WindowOptions.zoom`), which another window's sets. The next
@@ -2014,6 +2087,9 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         if (ui.building == .main) ui.zoom = z else ui.window_zoom = z;
     }
     if (!ui.hold_events) ui.value_request = null;
+    // An Edit menu's requests reach the field as its keys, next frame.
+    var edits = f.edits.iterator();
+    while (edits.next()) |op| ui.addEvent(editKey(op));
     // Held while frames ask (`keepAwake`), let go when one doesn't.
     ui.keep_awake = f.keep_awake;
     ui.awake_reason = f.awake_reason;
@@ -2033,6 +2109,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
+    ui.edit_caps = editCaps(ui.semantics, f.input.?.focused, ui.edit_caps);
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
 }
@@ -3430,6 +3507,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .time_ms = ui.clock_ms,
         .wall = ui.wall,
         .zone_changed = ui.zone_news,
+        .edit_caps = ui.edit_caps,
         .local_zone = if (ui.local_zone) |*l| &l.zone else &time.Zone.utc,
         .events = events,
         .opened = opened,
@@ -8141,4 +8219,160 @@ test "#639: zui's own title bar keeps the window's scale: the zoom is the app's 
     }
     try testing.expect(tops[0] > 0);
     try testing.expectEqual(tops[0], tops[1]);
+}
+
+/// A text field under an Edit menu built before it: `op` sent by F5 (a
+/// menu item chosen), the menu's enabled items kept.
+const EditApp = struct {
+    gpa: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+    history: @import("../widgets/edit.zig").TextHistory,
+    op: ?EditOp = null,
+    caps: [6]bool = @splat(false),
+    /// The app's own Cut (Ctrl+X), fired.
+    cuts: u32 = 0,
+    fn build(app: *EditApp, f: *Frame) !void {
+        for (std.enums.values(EditOp), 0..) |op, k| app.caps[k] = f.canEdit(op);
+        for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .f5) f.edit(app.op.?);
+        const action = @import("action.zig");
+        const acts = [_]action.Action{.{ .name = "cut", .label = "Cut", .shortcut = .ctrl(.x) }};
+        defer for (action.dispatch(f, &acts) catch &.{}) |_| {
+            app.cuts += 1;
+        };
+        _ = try @import("../widgets/text_input.zig").textInput(f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, app.gpa, &app.text, .{ .history = &app.history });
+    }
+    fn can(app: *const EditApp, op: EditOp) bool {
+        return app.caps[@intFromEnum(op)];
+    }
+};
+
+test "#665: an Edit menu acts on the focused text field: select all, cut, paste, undo, as its keys do" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 300, 100, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: EditApp = .{ .gpa = testing.allocator, .history = .init(testing.allocator) };
+    defer app.text.deinit(testing.allocator);
+    defer app.history.deinit();
+    // Nothing focused: the menu's items are the app's.
+    try ui.run(std.testing.io, &w, &app, EditApp.build);
+    try testing.expect(!app.can(.paste));
+    clickAt(&w, 10, 10);
+    w.inject(.{ .text = .init("hello") });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, EditApp.build);
+    try testing.expectEqualStrings("hello", app.text.items);
+    try testing.expect(app.can(.paste) and app.can(.select_all) and app.can(.undo));
+    try testing.expect(!app.can(.cut) and !app.can(.copy)); // no selection
+    for ([_]struct { EditOp, []const u8 }{ .{ .select_all, "hello" }, .{ .cut, "" }, .{ .paste, "hello" }, .{ .paste, "hellohello" }, .{ .undo, "hello" }, .{ .redo, "hellohello" } }) |c| {
+        app.op = c[0];
+        w.inject(.{ .key = .{ .key = .f5, .code = 0, .pressed = true } });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, EditApp.build);
+        try testing.expectEqualStrings(c[1], app.text.items);
+        // What the next frame's `canEdit` says.
+        if (c[0] == .select_all) try testing.expect(ui.edit_caps.contains(.cut) and ui.edit_caps.contains(.copy));
+    }
+    try testing.expectEqualStrings("hello", w.clipboardAs("text/plain;charset=utf-8").?);
+}
+
+/// A menu bar's Edit menu over a text field (or a text area), its items
+/// enabled by `canEdit`.
+const EditMenuApp = struct {
+    gpa: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+    area: bool = false,
+    fn build(app: *EditMenuApp, f: *Frame) !void {
+        const menu = @import("../widgets/menu.zig");
+        const ops = [_]EditOp{ .cut, .copy, .paste, .select_all };
+        var items: [ops.len]menu.Item = undefined;
+        for (ops, &items) |op, *it| it.* = .{ .label = @tagName(op), .disabled = !f.canEdit(op) };
+        const menus = [_]menu.Menu{.{ .label = "Edit", .items = &items }};
+        if (try menu.menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 30 }, &menus, .{ .label = "Menu" })) |c| f.edit(ops[c.item]);
+        const r: DrawList.Rect = .{ .x = 0, .y = 40, .w = 300, .h = 30 };
+        if (app.area) {
+            _ = try @import("../widgets/text_area.zig").textArea(f, @src(), r, app.gpa, &app.text, .{});
+        } else {
+            _ = try @import("../widgets/text_input.zig").textInput(f, @src(), r, app.gpa, &app.text, .{});
+        }
+    }
+};
+
+fn nodeNamed(ui: *const Ui, label: []const u8) ?Semantics.Node {
+    for (ui.semantics) |n| if (std.mem.eql(u8, n.label, label)) return n;
+    return null;
+}
+
+fn clickNode(ui: *const Ui, w: anytype, label: []const u8) !void {
+    const b = (nodeNamed(ui, label) orelse return error.NoNode).bounds;
+    clickAt(w, b.x + b.w / 2, b.y + b.h / 2);
+}
+
+test "#665: the Edit menu of a menu bar cuts and pastes in the field the keys go back to, a text field's or a text area's" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]bool{ false, true }) |area| {
+        var w: Headless = try .open(testing.allocator, 300, 300, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        // A text area lays out text: it needs a font.
+        var sans = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").sans);
+        var faces = [_]Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+        ui.faces = &faces;
+        var app: EditMenuApp = .{ .gpa = testing.allocator, .area = area };
+        defer app.text.deinit(testing.allocator);
+        try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+        clickAt(&w, 10, 50);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+        w.inject(.{ .text = .init("hello") });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+        for ([_]struct { []const u8, []const u8 }{ .{ "select_all", "hello" }, .{ "cut", "" }, .{ "paste", "hello" }, .{ "paste", "hellohello" } }) |c| {
+            try clickNode(&ui, &w, "Edit");
+            w.advance(1000);
+            try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+            // The field's items enabled with the menu open.
+            const item = nodeNamed(&ui, c[0]) orelse return error.NoItem;
+            try testing.expect(!item.state.disabled);
+            try clickNode(&ui, &w, c[0]);
+            w.advance(1000);
+            try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+            try testing.expectEqualStrings(c[1], app.text.items);
+        }
+    }
+}
+
+test "#665: nothing is sent where the keys don't go to a field: a password's cut and copy, nothing focused" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 300, 100, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: EditApp = .{ .gpa = testing.allocator, .history = .init(testing.allocator) };
+    defer app.text.deinit(testing.allocator);
+    defer app.history.deinit();
+    // Nothing focused: the app's Cut asking the field sends nothing, so
+    // its own Ctrl+X doesn't fire again.
+    app.op = .cut;
+    try ui.run(std.testing.io, &w, &app, EditApp.build);
+    w.inject(.{ .key = .{ .key = .f5, .code = 0, .pressed = true } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, EditApp.build);
+    try testing.expectEqual(0, app.cuts);
+    try testing.expect(ui.edit_caps.eql(.empty));
+    // Focus on a menu or its bar keeps what the field took.
+    const field: EditCaps = .initMany(&.{ .paste, .undo });
+    for ([_]Semantics.Role{ .menubar, .menu, .menuitem }) |role| {
+        const m: Semantics.Node = .{ .label = "", .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .parent = null, .depth = 0, .id = @fromBackingInt(1), .role = role, .value = "", .state = .{} };
+        try testing.expect(editCaps(&.{m}, m.id, field).eql(field));
+    }
+    // A password field: no cut or copy, even selected.
+    const n: Semantics.Node = .{ .label = "", .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .parent = null, .depth = 0, .id = @fromBackingInt(1), .role = .password_input, .value = "••", .caret = .{ .at = 2, .anchor = 0 }, .state = .{} };
+    const caps = editCaps(&.{n}, n.id, .empty);
+    try testing.expect(!caps.contains(.cut) and !caps.contains(.copy) and caps.contains(.paste) and caps.contains(.select_all));
+    // A read-only text area: copy and select all only.
+    const ro: Semantics.Node = .{ .label = "", .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .parent = null, .depth = 0, .id = @fromBackingInt(1), .role = .document, .value = "ab", .caret = .{ .at = 2, .anchor = 0 }, .state = .{ .read_only = true } };
+    try testing.expect(editCaps(&.{ro}, ro.id, .empty).eql(.initMany(&.{ .copy, .select_all })));
 }
