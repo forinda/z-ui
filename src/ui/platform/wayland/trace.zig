@@ -59,6 +59,10 @@ pub const Interface = enum {
     zxdg_decoration_manager_v1,
     zxdg_toplevel_decoration_v1,
     xdg_activation_v1,
+    zxdg_exporter_v2,
+    zxdg_exported_v2,
+    xdg_wm_dialog_v1,
+    xdg_dialog_v1,
 };
 
 /// One request or event: its name and argument signature.
@@ -123,6 +127,10 @@ pub fn requests(i: Interface) []const Message {
         .zxdg_decoration_manager_v1 => comptime &.{ m("destroy", ""), m("get_toplevel_decoration", "no") },
         .zxdg_toplevel_decoration_v1 => comptime &.{ m("destroy", ""), m("set_mode", "u"), m("unset_mode", "") },
         .xdg_activation_v1 => comptime &.{ m("destroy", ""), m("get_activation_token", "n"), m("activate", "so") },
+        .zxdg_exporter_v2 => comptime &.{ m("destroy", ""), m("export_toplevel", "no") },
+        .zxdg_exported_v2 => comptime &.{m("destroy", "")},
+        .xdg_wm_dialog_v1 => comptime &.{ m("destroy", ""), m("get_xdg_dialog", "no") },
+        .xdg_dialog_v1 => comptime &.{ m("destroy", ""), m("set_modal", ""), m("unset_modal", "") },
         .zwp_text_input_v3 => comptime &.{
             m("destroy", ""),                  m("enable", ""),                 m("disable", ""),
             m("set_surrounding_text", "sii"),  m("set_text_change_cause", "u"), m("set_content_type", "uu"),
@@ -149,7 +157,8 @@ pub fn events(i: Interface) []const Message {
         .wp_viewporter, .wp_viewport, .wp_fractional_scale_manager_v1 => comptime &.{},
         .wp_fractional_scale_v1 => comptime &.{m("preferred_scale", "u")},
         .wl_seat => comptime &.{ m("capabilities", "u"), m("name", "s") },
-        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1, .wl_data_device_manager, .zwp_primary_selection_device_manager_v1, .zwp_text_input_manager_v3, .zxdg_decoration_manager_v1, .xdg_activation_v1 => &.{},
+        .wp_cursor_shape_manager_v1, .wp_cursor_shape_device_v1, .wl_data_device_manager, .zwp_primary_selection_device_manager_v1, .zwp_text_input_manager_v3, .zxdg_decoration_manager_v1, .xdg_activation_v1, .zxdg_exporter_v2, .xdg_wm_dialog_v1, .xdg_dialog_v1 => &.{},
+        .zxdg_exported_v2 => comptime &.{m("handle", "s")},
         .zxdg_toplevel_decoration_v1 => comptime &.{m("configure", "u")},
         .zwp_text_input_v3 => comptime &.{
             m("enter", "o"),         m("leave", "o"),                    m("preedit_string", "sii"),

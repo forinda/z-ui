@@ -173,6 +173,7 @@ const theme_ = @import("theme.zig");
 /// `Options.style`).
 pub const Style = @import("theme.zig").Style;
 const Id = @import("id.zig").Id;
+const keys = @import("../platform/key.zig");
 const Store = @import("store.zig").Store;
 const animation = @import("animate.zig");
 const routing = @import("input.zig");
@@ -240,6 +241,12 @@ semantics: []const Semantics.Node = &.{},
 /// The size (pixels) and scale `semantics` was built at: what its
 /// bounds are in, until the next frame's tree replaces it.
 semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
+/// The draw list of the last frame `run` built (popups on surfaces of
+/// their own aside): what `zui.testing.audit` checks text against.
+/// Valid until the next `begin`.
+drawn: []const DrawList.Command = &.{},
+/// The popups on surfaces of their own of that frame (`Frame.native_layers`).
+drawn_popups: []const NativeLayer = &.{},
 /// The title last sent to the window (`Frame.title`).
 title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
@@ -251,6 +258,9 @@ debug: ?*DebugServer = null,
 /// (`Bridge.takeRequests`: clicks, focus, values) through the app's
 /// input. Linux only.
 accessibility: ?*Bridge = null,
+/// Another window's frame was shown, or one closed: screen readers hear
+/// it once the turn of every window is done.
+a11y_others: bool = false,
 /// A value a screen reader set for a widget, for the next frame built
 /// with events (`Frame.requestedValue`).
 value_request: ?ValueRequest = null,
@@ -402,6 +412,27 @@ close_asked: bool = false,
 windows: Windows,
 /// The window the frame being built is for (`Frame.window_id`).
 building: WindowId = .main,
+/// The main window's zoom, apart from the system's scale (Ctrl+Plus in
+/// browsers and editors): frames are built at the window's scale times
+/// it (`Frame.scale`), so text and widgets stay sharp. Clamped to
+/// `min_zoom`–`max_zoom`; a change builds a frame.
+zoom: f32 = 1,
+/// The zoom of the window being built when it has its own
+/// (`WindowOptions.zoom`), else null: the main window's. Set it for that
+/// window from its frames.
+window_zoom: ?f32 = null,
+/// What the focused widget took in the last frame (`Frame.canEdit`).
+edit_caps: EditCaps = .empty,
+
+pub const min_zoom: f32 = 0.5;
+pub const max_zoom: f32 = 3;
+
+/// The zoom the window being built is drawn at: its own or the main
+/// window's, clamped; not a number is 1.
+pub fn zoomNow(ui: *const Ui) f32 {
+    const z = ui.window_zoom orelse ui.zoom;
+    return if (std.math.isNan(z)) 1 else std.math.clamp(z, min_zoom, max_zoom);
+}
 
 /// Who draws the title bar when the system leaves it to the app
 /// (`Ui.title_bar`). `run` asks the system for its own decorations
@@ -440,6 +471,55 @@ pub const WindowFrame = struct {
 pub const WindowId = enum(u32) { main = 0, _ };
 
 /// What a window `openWindow` opens starts with.
+/// What an app's Edit menu asks of the widget with the keys
+/// (`Frame.edit`, `Frame.canEdit`).
+pub const EditOp = enum { cut, copy, paste, select_all, undo, redo };
+const EditCaps = std.EnumSet(EditOp);
+
+/// What the focused widget takes (`Frame.canEdit`), from its node in
+/// `nodes`: a text field's. Focus in a menu (or on a region with no node
+/// of its id, as a menu's popup) keeps `before`: the keys go back where
+/// they were when it closes.
+// ponytail: a focusable region left undescribed keeps the field's too;
+// an `edit` then sends keys it ignores. Mark menus' focus if that bites.
+fn editCaps(nodes: []const Semantics.Node, focused: Id, before: EditCaps) EditCaps {
+    if (focused == .none) return .empty;
+    const n = for (nodes) |n| {
+        if (n.id == focused) break n;
+    } else return before;
+    switch (n.role) {
+        .menubar, .menu, .menuitem => return before,
+        .text_input, .password_input, .search_input, .document, .spinbutton => {},
+        .combobox => if (n.caret == null) return .empty,
+        else => return .empty,
+    }
+    const editable = !n.state.read_only;
+    const selected = if (n.caret) |c| c.at != c.anchor else false;
+    const private = n.role == .password_input;
+    var caps: EditCaps = .empty;
+    caps.setPresent(.cut, editable and selected and !private);
+    caps.setPresent(.copy, selected and !private);
+    caps.setPresent(.paste, editable);
+    caps.setPresent(.select_all, n.value.len > 0);
+    caps.setPresent(.undo, editable and !private);
+    caps.setPresent(.redo, editable and !private);
+    return caps;
+}
+
+/// The key a text field takes for `op`, as `Frame.edit` sends it.
+fn editKey(op: EditOp) Event {
+    const ctrl: keys.Mods = .{ .ctrl = true };
+    const k: keys.Key, const mods: keys.Mods = switch (op) {
+        .cut => .{ .x, ctrl },
+        .copy => .{ .c, ctrl },
+        .paste => .{ .v, ctrl },
+        .select_all => .{ .a, ctrl },
+        .undo => .{ .z, ctrl },
+        .redo => .{ .z, .{ .ctrl = true, .shift = true } },
+    };
+    return .{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = true } };
+}
+
 pub const WindowOptions = struct {
     /// Its title, until a frame of it sets one (`Frame.title`).
     title: []const u8 = "",
@@ -449,6 +529,15 @@ pub const WindowOptions = struct {
     height: i32 = 480,
     /// Its size limits (`setLimits`); none by default.
     limits: platform_frame.Limits = .{},
+    /// Its zoom (`Ui.zoom`); null follows the main window's.
+    zoom: ?f32 = null,
+    /// The window it is a dialog of (`.main` or another open one), kept
+    /// above it by the compositor; null: a window of its own. A parent
+    /// not open when it opens: none.
+    parent: ?WindowId = null,
+    /// Modal to `parent` (xdg-dialog-v1: GNOME attaches it and dims the
+    /// parent); nothing without a parent or the protocol.
+    modal: bool = false,
 };
 
 /// The app's windows besides the main one (`Ui.windows`): those asked
@@ -496,6 +585,13 @@ pub const Windows = struct {
 
     /// Whether `id` is open, or asked for and not closed: the main
     /// window always is (while `run` runs).
+    /// Whether a modal dialog window of `id` is open: `id` then takes
+    /// no input.
+    pub fn modalOver(ws: *const Windows, id: WindowId) bool {
+        for (ws.open.items) |x| if (x.modal and x.parent == id and !x.close_now) return true;
+        return false;
+    }
+
     pub fn isOpen(ws: *const Windows, id: WindowId) bool {
         if (id == .main) return true;
         for (ws.queued.items) |q| if (q.id == id) return true;
@@ -559,6 +655,10 @@ const Other = struct {
     loop: Loop,
     /// `Windows.close` asked: closed on the next turn.
     close_now: bool = false,
+    /// The window it is a dialog of, set (`WindowOptions.parent`), and
+    /// whether modal to it: while open, the parent takes no input.
+    parent: ?WindowId = null,
+    modal: bool = false,
 };
 
 /// What each window has of its own: the fields of `Ui` by these names,
@@ -575,6 +675,8 @@ const PerWindow = struct {
     drawn_glyphs: ?DrawnGlyphs = null,
     semantics: []const Semantics.Node = &.{},
     semantics_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
+    drawn: []const DrawList.Command = &.{},
+    drawn_popups: []const NativeLayer = &.{},
     title: std.ArrayList(u8) = .empty,
     drags: drag.Drags,
     text_area: ?Event.Area = null,
@@ -583,6 +685,8 @@ const PerWindow = struct {
     popup_damage: PopupDamage = .empty,
     keep_awake: Inhibit = .{},
     awake_reason: []const u8 = "",
+    window_zoom: ?f32 = null,
+    edit_caps: EditCaps = .empty,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
@@ -639,6 +743,8 @@ const Loop = struct {
     /// The last frame took input (or an answer): the app's state may
     /// have changed, so its other windows are built again too.
     acted: bool = false,
+    /// The zoom its last frame was built at: another builds a frame.
+    zoom: f32 = 0,
     /// The window got the focus back: its text area goes to the window
     /// again (input methods follow the focused window), changed or not.
     resend_text_area: bool = false,
@@ -709,10 +815,23 @@ pub const Frame = struct {
     /// An Escape pressed this frame closed something already (a popup,
     /// a dialog): the topmost takes it, the rest leave it.
     escape_taken: bool = false,
-    /// Size in pixels, and pixels per logical unit.
+    /// Widgets built now take no input (`beginInert`): drawn, their
+    /// regions kept, but no hover, press, click, focus or key reaches
+    /// them, this frame's events included.
+    inert: bool = false,
+    /// Size in pixels, and pixels per logical unit: the window's scale
+    /// times the zoom.
     width: f32,
     height: f32,
     scale: f32,
+    /// The zoom the frame is built at (`Ui.zoom`), in `scale` already.
+    zoom: f32 = 1,
+    /// Set by `setZoom`.
+    zoom_to: ?f32 = null,
+    /// What the widget with the keys took as of the last frame
+    /// (`canEdit`), and what `edit` sent it.
+    edit_caps: EditCaps = .empty,
+    edits: EditCaps = .empty,
     /// Set by the app to get another frame after this one (animation).
     /// The next frame is still paced by the window: it's built when the
     /// compositor's frame callback says one can be shown (vsync), not at
@@ -1351,6 +1470,30 @@ pub const Frame = struct {
         f.close_window = true;
     }
 
+    /// Sends `op` to the widget with the keys (an Edit menu's Cut acting
+    /// on the find field): it reaches it as its key would (Ctrl+X…), in
+    /// the next frame, after this frame's input. Nothing for a widget
+    /// that doesn't take it (`canEdit`).
+    pub fn edit(f: *Frame, op: EditOp) void {
+        if (f.canEdit(op)) f.edits.insert(op);
+    }
+
+    /// Whether the widget with the keys takes `op`, as of the last frame:
+    /// a text field (cut and copy with a selection, not a password's;
+    /// paste, undo and redo when editable; select all with any text).
+    /// For an app's Edit menu: enabled items, or its own document's.
+    pub fn canEdit(f: *const Frame, op: EditOp) bool {
+        return f.edit_caps.contains(op);
+    }
+
+    /// Zooms the window the frame is for (Ctrl+Plus): the main window's
+    /// sets `Ui.zoom`, which the others follow unless they have their
+    /// own (`WindowOptions.zoom`), which another window's sets. The next
+    /// frame is built at it; clamped to `min_zoom`–`max_zoom`.
+    pub fn setZoom(f: *Frame, zoom: f32) void {
+        f.zoom_to = zoom;
+    }
+
     pub fn keepAwake(f: *Frame, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
         if (f.awake_reason.len == 0) f.awake_reason = try f.arena.dupe(u8, reason);
         f.keep_awake = f.keep_awake.with(what);
@@ -1640,8 +1783,32 @@ pub const Frame = struct {
     pub fn interact(f: *Frame, widget: Id, rect: DrawList.Rect, sense: routing.Sense) error{OutOfMemory}!routing.Interaction {
         const in = f.input.?;
         try in.add(.{ .id = widget, .rect = rect, .sense = sense });
-        return in.interaction(widget);
+        return if (f.inert) .{} else in.interaction(widget);
     }
+
+    /// From here until `endInert`, widgets take no input: their
+    /// interactions are empty and no event's target is theirs (a page
+    /// going away, drawn under the new one). Returns what `endInert`
+    /// puts back.
+    pub fn beginInert(f: *Frame) error{OutOfMemory}!Inert {
+        const was: Inert = .{ .targets = f.targets, .inert = f.inert };
+        if (f.targets.len > 0) {
+            const none = try f.arena.alloc(Id, f.targets.len);
+            @memset(none, .none);
+            f.targets = none;
+        }
+        f.inert = true;
+        return was;
+    }
+
+    /// Ends what `beginInert` began.
+    pub fn endInert(f: *Frame, was: Inert) void {
+        f.targets = was.targets;
+        f.inert = was.inert;
+    }
+
+    /// What `beginInert` saved.
+    pub const Inert = struct { targets: []const Id, inert: bool };
 
     /// Moves keyboard focus to `widget` (a find bar's field opened by a
     /// shortcut). Events already routed this frame keep their target;
@@ -1694,6 +1861,7 @@ pub const Frame = struct {
     /// How `widget` is being interacted with this frame, without
     /// registering it (`interact` does both).
     pub fn interaction(f: *const Frame, widget: Id) routing.Interaction {
+        if (f.inert) return .{};
         return f.input.?.interaction(widget);
     }
 
@@ -1949,13 +2117,24 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.clipboard = .of(window);
     f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
+    // Portal dialogs this frame asks for open over its window
+    // (xdg-foreign); none where the window can't say.
+    if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
+        const handle = if (@hasDecl(@TypeOf(window.*), "exportHandle")) window.exportHandle() catch null else null;
+        d.setParent(handle);
+    };
     // Popups on surfaces of their own, where the window has them.
     if (@hasDecl(@TypeOf(window.*), "syncPopups")) if (window.canPopup()) {
         f.popup_native = true;
         f.popup_places = try window.popupPlaces(f.arena);
     };
     const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
+    // zui's own frame (title bar, borders) at the window's scale: the
+    // zoom is the app's content, as browsers and GNOME apps keep theirs.
+    const zoomed = f.scale;
+    f.scale = scale;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
+    f.scale = zoomed;
     f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
     // A drop from another app: its data, read by the window, is the
     // drag's payload.
@@ -1968,7 +2147,13 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.value_request = if (ui.hold_events) null else ui.value_request;
     f.close_requested = ui.close_asked and !ui.hold_events;
     try build(ctx, &f);
+    if (f.zoom_to) |z| {
+        if (ui.building == .main) ui.zoom = z else ui.window_zoom = z;
+    }
     if (!ui.hold_events) ui.value_request = null;
+    // An Edit menu's requests reach the field as its keys, next frame.
+    var edits = f.edits.iterator();
+    while (edits.next()) |op| ui.addEvent(editKey(op));
     // Held while frames ask (`keepAwake`), let go when one doesn't.
     ui.keep_awake = f.keep_awake;
     ui.awake_reason = f.awake_reason;
@@ -1976,6 +2161,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     // The tray shows what the main window's frames ask (`Frame.tray`).
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == .main) try ui.syncTray(d, &f);
     // The window's frame goes over the app's, taking presses first.
+    f.scale = scale;
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
     try window_widgets.resizeBorders(&f);
     try f.end();
@@ -1987,6 +2173,9 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
+    ui.drawn = f.list.commands.items;
+    ui.drawn_popups = f.native_layers.items;
+    ui.edit_caps = editCaps(ui.semantics, f.input.?.focused, ui.edit_caps);
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
     return f;
 }
@@ -2501,10 +2690,19 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Screen readers ask about the frame shown, whose tree this is.
         a11y_busy = false; // the app may have taken the bridge away
         if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
-            a11y_busy = try a.poll(accessibleView(ui, main.focused));
+            var views: [Bridge.max_windows]Bridge.View = undefined;
+            a11y_busy = try a.poll(ui.accessibleViews(main.focused, &views));
             for (a.takeRequests()) |r| {
-                ui.applyRequest(r);
-                main.touch();
+                if (r.window == 0) {
+                    ui.applyRequest(r);
+                    main.touch();
+                } else for (ui.windows.open.items) |x| if (@backingInt(x.id) == r.window) {
+                    // Done in that window: its input and pending events.
+                    ui.swapWindow(&x.state);
+                    ui.applyRequest(r);
+                    ui.swapWindow(&x.state);
+                    x.loop.touch();
+                };
             }
         };
         // Which window has the keyboard focus, for every frame.
@@ -2526,6 +2724,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (x.close_now) {
                 ui.ranks.dropWindow(@backingInt(x.id));
                 ui.windows.closeAt(i);
+                ui.a11y_others = true;
                 try ui.syncAwake(); // what it asked goes with it
                 continue;
             }
@@ -2537,6 +2736,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (try closed) {
                 ui.ranks.dropWindow(@backingInt(x.id));
                 ui.windows.closeAt(i);
+                ui.a11y_others = true;
                 try ui.syncAwake();
                 continue;
             }
@@ -2547,6 +2747,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             i += 1;
         }
+        // Screen readers hear what the other windows' frames changed,
+        // and which opened or closed, with every window's state in place.
+        if (ui.a11y_others) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+            ui.a11y_others = false;
+            var views: [Bridge.max_windows]Bridge.View = undefined;
+            if (try a.frame(ui.accessibleViews(main.focused, &views))) a11y_busy = true;
+        };
         if (ui.windows.close_main) return;
         // Blocks until the compositor has something: input, a resize, a
         // close, or the frame callback that makes canDraw true again.
@@ -2677,6 +2884,7 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
             }
         };
         x.* = .{ .id = q.id, .window = w, .kind = kindOf(W), .close_fn = S.close, .state = .init(ws.gpa), .loop = .{ .focused = isFocused(w) } };
+        x.state.window_zoom = o.zoom;
         errdefer x.state.deinit(ws.gpa);
         try x.state.title.appendSlice(ws.gpa, o.title);
         setUp(ui, w, o.limits) catch |err| {
@@ -2688,6 +2896,15 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
             continue;
         };
         x.loop.window_frame = windowFrameOf(w);
+        // A dialog of another window: the main one (`window`) or one open.
+        if (@hasDecl(W, "setDialog")) if (o.parent) |pid| {
+            const parent: ?*W = if (pid == .main) window else if (ws.find(pid)) |px| (if (px.kind == kindOf(W)) @as(*W, @ptrCast(@alignCast(px.window))) else null) else null;
+            if (parent) |pw| {
+                w.setDialog(pw, o.modal) catch |err| log.info("a window's parent not set: {t}", .{err});
+                x.parent = pid;
+                x.modal = o.modal;
+            }
+        };
         ws.open.appendAssumeCapacity(x);
     }
 }
@@ -2781,6 +2998,16 @@ fn markOthers(ui: *Ui, except: ?WindowId) void {
 /// with its state swapped into `ui`): takes its events, builds, draws
 /// and shows a frame when it needs one and can draw. True when the
 /// window is done: closed, or (the main one) `run` should return.
+/// Input a modal dialog keeps from its parent: pointer, wheel, keys,
+/// text and drags in. Focus changes, a resize, a close and answers
+/// (a paste) still come.
+fn isInput(e: Event) bool {
+    return switch (e) {
+        .pointer_motion, .pointer_button, .scroll, .key, .text, .preedit, .drag_enter, .drag_motion, .drop => true,
+        else => false,
+    };
+}
+
 fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx: anytype, comptime build: anytype) !bool {
     const W = @TypeOf(window.*);
     const is_main = ui.building == .main;
@@ -2796,8 +3023,12 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     // Every event gets a frame for now (resize included); widgets
     // will say whether an event changed anything once they exist.
     var closing = false;
+    // A modal dialog of this window is open: its input goes nowhere (the
+    // compositor may send it: xdg-dialog-v1 leaves that to clients).
+    const blocked = ui.windows.modalOver(ui.building);
     while (window.nextEvent()) |e| {
         log.debug("event {f}", .{e});
+        if (blocked and isInput(e)) continue;
         ui.addEvent(e);
         loop.touch();
         if (e == .close) closing = true;
@@ -2811,6 +3042,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     // So does a popup the system placed or closed.
     if (@hasField(W, "popup_changes") and window.popup_changes != loop.popup_changes) {
         loop.popup_changes = window.popup_changes;
+        loop.dirty = true;
+    }
+    // So does a new zoom (the app's, or the main window's it follows).
+    if (ui.zoomNow() != loop.zoom) {
+        loop.zoom = ui.zoomNow();
         loop.dirty = true;
     }
     // So does maximizing, tiling or who decorates the window.
@@ -2885,7 +3121,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             ui.text_area = f.text_area;
             loop.resend_text_area = false;
         }
-        if (is_main) if (ui.debug) |d| try d.frame(px.width, px.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
+        if (is_main) if (ui.debug) |d| try d.frame(px.width, px.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
         const t1: std.Io.Timestamp = .now(io, .awake);
         // Only what changed is drawn and shown; a frame that changed
         // nothing just waits for the next one.
@@ -2913,12 +3149,14 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             try window.present(px, shown[0..region.len]);
         } else if (f.redraw) try window.requestFrame();
         if (@hasDecl(W, "syncPopups")) try ui.showPopups(window, &f);
-        // Screen readers hear what this frame changed.
-        // ponytail: the main window's tree only; another window's
-        // goes to screen readers once the bridge exports a frame per
-        // window.
-        if (is_main) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
-            if (try a.frame(accessibleView(ui, loop.focused))) a11y_busy.* = true;
+        // Screen readers hear what this frame changed: the main window's
+        // now, with the others' trees as sent; another's once every
+        // window's state is back in place (`run`).
+        if (!is_main) {
+            ui.a11y_others = true;
+        } else if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
+            var views: [Bridge.max_windows]Bridge.View = undefined;
+            if (try a.frame(ui.accessibleViews(loop.focused, &views))) a11y_busy.* = true;
         };
         const t3: std.Io.Timestamp = .now(io, .awake);
         if (area != null) { // shown: a frame that changed nothing wasn't
@@ -2934,6 +3172,9 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         });
         loop.dirty = f.redraw or ui.pending.len > 0; // events held back: another frame
         if (f.redraw_in) |later| loop.deadline = @min(loop.deadline orelse std.math.maxInt(i64), ui.clock_ms +| later);
+        // A zoom the frame set: another frame, at once (as `redraw_in` 0:
+        // a frame that showed nothing new has no frame callback coming).
+        if (ui.zoomNow() != f.zoom) loop.deadline = ui.clock_ms;
         if (f.redraw_at) |at| loop.wall_deadline = @min(loop.wall_deadline orelse std.math.maxInt(i96), at.ns);
         loop.zone_changed = false;
     } else if (loop.dirty and is_main) if (ui.debug) |d| if ((d.wantsFrame() and !loop.built_hidden) or d.starved(window, ui.pending.len)) {
@@ -2952,7 +3193,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // It took the frame's input: a close or maximize clicked in it
         // is asked for here, or never.
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
-        try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw);
+        try d.frame(size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
         // ponytail: events held back for the next frame (a second
         // drop) wait here for the next event or request; build again
         // at once if a hidden window ever needs it.
@@ -2967,8 +3208,8 @@ pub const ValueRequest = struct { id: Id, value: f64 };
 /// Does what a screen reader asked (`Bridge.Request`) through the app's
 /// input, as a user would: a click as pointer events, focus as
 /// `Frame.focus` does it, a value for the next frame's widget.
-fn applyRequest(ui: *Ui, r: Bridge.Request) void {
-    switch (r) {
+fn applyRequest(ui: *Ui, asked: Bridge.Asked) void {
+    switch (asked.request) {
         .click => |p| {
             ui.addEvent(.{ .pointer_motion = .{ .x = p.x, .y = p.y } });
             ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = p.x, .y = p.y } });
@@ -3180,10 +3421,29 @@ fn windowFrameOf(window: anytype) WindowFrame {
 /// What the accessibility bridge answers from: the last frame's tree and
 /// the window it is in, at the size and scale the tree was built at.
 fn accessibleView(ui: *const Ui, focused: bool) Bridge.View {
-    const size = ui.semantics_size;
+    return viewOf(ui.semantics, ui.semantics_size, ui.title.items, focused);
+}
+
+/// The view of every window for screen readers (`Bridge.View.others`):
+/// the main one's, its state in `ui` (not while another's frame is
+/// built), and the others' in `others`.
+fn accessibleViews(ui: *const Ui, focused: bool, others: *[Bridge.max_windows]Bridge.View) Bridge.View {
+    var v = accessibleView(ui, focused);
+    var n: usize = 0;
+    for (ui.windows.open.items) |x| {
+        if (n == others.len) break;
+        others[n] = viewOf(x.state.semantics, x.state.semantics_size, x.state.title.items, x.loop.focused);
+        others[n].window = @backingInt(x.id);
+        n += 1;
+    }
+    v.others = others[0..n];
+    return v;
+}
+
+fn viewOf(nodes: []const Semantics.Node, size: Event.Size, title: []const u8, focused: bool) Bridge.View {
     return .{
-        .nodes = ui.semantics,
-        .title = ui.title.items,
+        .nodes = nodes,
+        .title = title,
         .width = size.width,
         .height = size.height,
         .scale = if (size.scale > 0) size.scale else 1,
@@ -3234,6 +3494,8 @@ fn ms(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
 /// previous frame's memory but keeping its capacity.
 pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Frame {
     ui.semantics = &.{}; // in the arena, about to be reset
+    ui.drawn = &.{};
+    ui.drawn_popups = &.{};
     _ = ui.arena.reset(.retain_capacity);
     const arena = ui.arena.allocator();
     // The frame gets the pending events, up to a drop or a release
@@ -3369,11 +3631,13 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .serial = ui.frames_begun,
         .width = width,
         .height = height,
-        .scale = scale,
+        .scale = scale * ui.zoomNow(),
+        .zoom = ui.zoomNow(),
         .content = .{ .x = 0, .y = 0, .w = width, .h = height },
         .time_ms = ui.clock_ms,
         .wall = ui.wall,
         .zone_changed = ui.zone_news,
+        .edit_caps = ui.edit_caps,
         .local_zone = if (ui.local_zone) |*l| &l.zone else &time.Zone.utc,
         .events = events,
         .opened = opened,
@@ -4739,6 +5003,35 @@ test "frames built by hand have no sources; begin hands over what came" {
     const f = try ui.begin(1, 1, 1);
     try testing.expectEqual(&ui.sources, f.sources.?);
     try testing.expectEqualSlices(Sources.Timer, &.{t}, f.timers);
+}
+
+test "#685: portal dialogs from a window's frames name that window as their parent" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    const App = struct {
+        fn build(_: *@This(), _: *Frame) !void {}
+    };
+    var app: App = .{};
+    var w: Headless = try .open(testing.allocator, 100, 50, 1);
+    defer w.close();
+    w.export_handle = "h1";
+    try ui.run(testing.io, &w, &app, App.build);
+    const d = &ui.desktop.?;
+    try testing.expectEqualStrings("wayland:h1", d.parent_buf[0..d.parent_len]);
+    // A window with no handle: none.
+    var w2: Headless = try .open(testing.allocator, 100, 50, 1);
+    defer w2.close();
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(0, d.parent_len);
 }
 
 test "the theme follows the desktop: a SettingChanged on the bus, and the next frame is dark" {
@@ -6912,6 +7205,63 @@ test "#230: a second window: its own frames, buffer, title and input; a click th
     try testing.expect(o.presented > 0 and w.presented > 0);
 }
 
+test "#686: a window opened with a parent is its dialog, modal when asked" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    const prefs = try ui.openWindow(.{ .title = "Preferences", .width = 6, .height = 3, .parent = .main, .modal = true });
+    const free = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    const p = ui.platformWindow(Headless, prefs).?;
+    try testing.expectEqual(&w, p.dialog_of.?);
+    try testing.expect(p.modal);
+    try testing.expectEqual(null, ui.platformWindow(Headless, free).?.dialog_of);
+    // Another window's dialog.
+    const sub = try ui.openWindow(.{ .width = 4, .height = 4, .parent = prefs });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    const s = ui.platformWindow(Headless, sub).?;
+    try testing.expectEqual(p, s.dialog_of.?);
+    try testing.expect(!s.modal);
+}
+
+test "review of #705: a modal dialog window keeps input from its parent until it closes; a non-modal one doesn't" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]bool{ true, false }) |modal| {
+        var w: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var app: TwoWindows = .{};
+        const dlg = try ui.openWindow(.{ .width = 4, .height = 4, .parent = .main, .modal = modal });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        // A click and a key on the parent while the dialog is open.
+        clickAt(&w, 1, 1);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expectEqual(@as(u32, if (modal) 0 else 1), app.clicks[0]);
+        // The dialog itself still takes its own.
+        clickAt(ui.platformWindow(Headless, dlg).?, 1, 1);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expectEqual(1, app.clicks[1]);
+        // Closed: the parent takes clicks again.
+        ui.platformWindow(Headless, dlg).?.inject(.close);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expect(!ui.windows.isOpen(dlg));
+        clickAt(&w, 1, 1);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+        try testing.expectEqual(@as(u32, if (modal) 1 else 2), app.clicks[0]);
+    }
+}
+
 test "#230: closing the other window closes it alone; the main one runs on" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -7882,4 +8232,363 @@ test "#519: a code flow without a portal to open the browser is refused at once"
     try testing.expectEqual(0, f.signing_in.len);
     try testing.expect(!ui.sign_in.busy());
     try f.end();
+}
+
+/// A widget 40 × 20 logical px at the corner; its clicks and the frames'
+/// scales kept (#639).
+const ZoomApp = struct {
+    ui: *Ui,
+    clicks: u32 = 0,
+    scales: [8]f32 = @splat(0),
+    zooms: [8]f32 = @splat(0),
+    n: usize = 0,
+    /// Asks frames until the third, which sets this zoom and asks none.
+    set_to: ?f32 = null,
+    fn build(app: *ZoomApp, f: *Frame) !void {
+        if (app.n < app.scales.len) {
+            app.scales[app.n] = f.scale;
+            app.zooms[app.n] = f.zoom;
+            app.n += 1;
+        }
+        if (app.set_to) |z| {
+            if (app.n < 3) f.redraw_in = 10;
+            if (app.n == 3) app.ui.zoom = z;
+        }
+        const r: DrawList.Rect = .{ .x = 0, .y = 0, .w = 40 * f.scale, .h = 20 * f.scale };
+        if ((try f.interact(f.id(@src(), 0), r, .{ .click = true })).clicked) app.clicks += 1;
+        try f.add(.{ .rect = .{ .rect = r, .color = Color.hex(0xffffff) } });
+    }
+};
+
+test "#639: Ui.zoom builds the frame at the window's scale times the zoom; clicks land where it drew" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]f32{ 1.25, 2 }) |zoom| {
+        var w: Headless = try .open(testing.allocator, 200, 100, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.zoom = zoom;
+        var app: ZoomApp = .{ .ui = &ui };
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomApp.build);
+        try testing.expectEqual(zoom, app.scales[0]);
+        try testing.expectEqual(zoom, app.zooms[0]);
+        // Past 40 × 20 window pixels: only the zoomed widget is there.
+        clickAt(&w, 45, 22);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomApp.build);
+        try testing.expectEqual(1, app.clicks);
+        // Screen readers get logical pixels of the window, not the zoom's.
+        if (builtin.os.tag == .linux) try testing.expectEqual(1, ui.accessibleView(true).scale);
+    }
+}
+
+test "#639: a zoom set in a frame builds the next one at it, with nothing else asking, clamped to 0.5–3" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_][2]f32{ .{ 1.5, 3 }, .{ 10, 6 }, .{ 0.1, 1 }, .{ std.math.nan(f32), 2 } }) |c| {
+        var w: Headless = try .open(testing.allocator, 200, 100, 2);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var app: ZoomApp = .{ .ui = &ui, .set_to = c[0] };
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomApp.build);
+        try testing.expectEqual(2, app.scales[0]);
+        // The frame the zoom asked for, then the last one, on close; not
+        // a number is 1, no change, so the last one only.
+        try testing.expectEqual(@as(usize, if (c[1] == 2) 4 else 5), app.n);
+        try testing.expectEqual(c[1], app.scales[3]);
+    }
+}
+
+/// Records the other window's frames' scales.
+const ZoomTwo = struct {
+    main_scale: f32 = 0,
+    other_scale: f32 = 0,
+    /// The main window's third frame sets the zoom to 2.
+    ui: ?*Ui = null,
+    main_frames: usize = 0,
+    fn build(app: *ZoomTwo, f: *Frame) !void {
+        if (f.window_id == .main) app.main_scale = f.scale else app.other_scale = f.scale;
+        if (f.window_id == .main) if (app.ui) |ui| {
+            app.main_frames += 1;
+            if (app.main_frames < 3) f.redraw_in = 10;
+            if (app.main_frames == 3) ui.zoom = 2;
+        };
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+    }
+};
+
+test "#639: another window follows the main one's zoom unless WindowOptions.zoom gives its own" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]?f32{ null, 1 }) |own| {
+        var w: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.zoom = 2;
+        var app: ZoomTwo = .{};
+        _ = try ui.openWindow(.{ .width = 4, .height = 4, .zoom = own });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomTwo.build);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomTwo.build);
+        try testing.expectEqual(2, app.main_scale);
+        try testing.expectEqual(own orelse 2, app.other_scale);
+    }
+}
+
+test "#639: a zoom the main window's frame sets builds the window following it again" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: ZoomTwo = .{ .ui = &ui };
+    _ = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, ZoomTwo.build);
+    try testing.expectEqual(2, app.other_scale);
+}
+
+test "#639 golden: a label, a button and a checkbox at zoom 1.5, drawn sharp at that size; text runs shaped anew" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var widths: [2]f32 = undefined;
+    for ([_]f32{ 1, 1.5 }, 0..) |zoom, k| {
+        t.ui.zoom = zoom;
+        var f = try t.frame(240 * zoom, 110 * zoom, 1);
+        try testing.expectEqual(zoom, f.scale);
+        const s = f.scale;
+        widths[k] = (try f.textRun(f.faces, "Open", f.theme.text.body * s, null)).width;
+        try widgets.label(&f, .{ .x = 8 * s, .y = 8 * s, .w = 224 * s, .h = 24 * s }, "Zoomed, not stretched", .{});
+        _ = try widgets.button(&f, @src(), .{ .x = 8 * s, .y = 40 * s, .w = 100 * s, .h = 32 * s }, "Open", .{});
+        var on = true;
+        _ = try widgets.checkbox(&f, @src(), .{ .x = 8 * s, .y = 78 * s, .w = 224 * s, .h = 24 * s }, "Wrap lines", &on, .{});
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        if (k == 1) try golden.expectMatches(b, "zoom_1_5");
+    }
+    try testing.expectApproxEqAbs(widths[0] * 1.5, widths[1], 1);
+}
+
+/// Each window's frames zoom by Ctrl+Plus through `Frame.setZoom`.
+const ZoomKeys = struct {
+    main_scale: f32 = 0,
+    other_scale: f32 = 0,
+    fn build(app: *ZoomKeys, f: *Frame) !void {
+        for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .equal) f.setZoom(f.zoom + 0.5);
+        if (f.window_id == .main) app.main_scale = f.scale else app.other_scale = f.scale;
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+    }
+};
+
+test "#639: Frame.setZoom zooms the window its frame is for: the main one's every window following it, another's that one alone" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]bool{ true, false }) |in_main| {
+        var w: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var app: ZoomKeys = .{};
+        const other = try ui.openWindow(.{ .width = 4, .height = 4 });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomKeys.build);
+        const target = if (in_main) &w else ui.platformWindow(Headless, other).?;
+        target.inject(.{ .key = .{ .key = .equal, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomKeys.build);
+        try testing.expectEqual(@as(f32, if (in_main) 1.5 else 1), app.main_scale);
+        try testing.expectEqual(1.5, app.other_scale);
+        try testing.expectEqual(@as(f32, if (in_main) 1.5 else 1), ui.zoom);
+    }
+}
+
+/// Keeps the frame's content top.
+const ZoomBar = struct {
+    top: f32 = -1,
+    fn build(app: *ZoomBar, f: *Frame) !void {
+        app.top = f.content.y;
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+    }
+};
+
+test "#639: zui's own title bar keeps the window's scale: the zoom is the app's content" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var tops: [2]f32 = undefined;
+    for ([_]f32{ 1, 2 }, 0..) |zoom, k| {
+        var w: Headless = try .open(testing.allocator, 400, 300, 1);
+        defer w.close();
+        w.offers_decorations = false;
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.zoom = zoom;
+        var app: ZoomBar = .{};
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomBar.build);
+        tops[k] = app.top;
+    }
+    try testing.expect(tops[0] > 0);
+    try testing.expectEqual(tops[0], tops[1]);
+}
+
+/// A text field under an Edit menu built before it: `op` sent by F5 (a
+/// menu item chosen), the menu's enabled items kept.
+const EditApp = struct {
+    gpa: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+    history: @import("../widgets/edit.zig").TextHistory,
+    op: ?EditOp = null,
+    caps: [6]bool = @splat(false),
+    /// The app's own Cut (Ctrl+X), fired.
+    cuts: u32 = 0,
+    fn build(app: *EditApp, f: *Frame) !void {
+        for (std.enums.values(EditOp), 0..) |op, k| app.caps[k] = f.canEdit(op);
+        for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .f5) f.edit(app.op.?);
+        const action = @import("action.zig");
+        const acts = [_]action.Action{.{ .name = "cut", .label = "Cut", .shortcut = .ctrl(.x) }};
+        defer for (action.dispatch(f, &acts) catch &.{}) |_| {
+            app.cuts += 1;
+        };
+        _ = try @import("../widgets/text_input.zig").textInput(f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, app.gpa, &app.text, .{ .history = &app.history });
+    }
+    fn can(app: *const EditApp, op: EditOp) bool {
+        return app.caps[@backingInt(op)];
+    }
+};
+
+test "#665: an Edit menu acts on the focused text field: select all, cut, paste, undo, as its keys do" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 300, 100, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: EditApp = .{ .gpa = testing.allocator, .history = .init(testing.allocator) };
+    defer app.text.deinit(testing.allocator);
+    defer app.history.deinit();
+    // Nothing focused: the menu's items are the app's.
+    try ui.run(std.testing.io, &w, &app, EditApp.build);
+    try testing.expect(!app.can(.paste));
+    clickAt(&w, 10, 10);
+    w.inject(.{ .text = .init("hello") });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, EditApp.build);
+    try testing.expectEqualStrings("hello", app.text.items);
+    try testing.expect(app.can(.paste) and app.can(.select_all) and app.can(.undo));
+    try testing.expect(!app.can(.cut) and !app.can(.copy)); // no selection
+    for ([_]struct { EditOp, []const u8 }{ .{ .select_all, "hello" }, .{ .cut, "" }, .{ .paste, "hello" }, .{ .paste, "hellohello" }, .{ .undo, "hello" }, .{ .redo, "hellohello" } }) |c| {
+        app.op = c[0];
+        w.inject(.{ .key = .{ .key = .f5, .code = 0, .pressed = true } });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, EditApp.build);
+        try testing.expectEqualStrings(c[1], app.text.items);
+        // What the next frame's `canEdit` says.
+        if (c[0] == .select_all) try testing.expect(ui.edit_caps.contains(.cut) and ui.edit_caps.contains(.copy));
+    }
+    try testing.expectEqualStrings("hello", w.clipboardAs("text/plain;charset=utf-8").?);
+}
+
+/// A menu bar's Edit menu over a text field (or a text area), its items
+/// enabled by `canEdit`.
+const EditMenuApp = struct {
+    gpa: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+    area: bool = false,
+    fn build(app: *EditMenuApp, f: *Frame) !void {
+        const menu = @import("../widgets/menu.zig");
+        const ops = [_]EditOp{ .cut, .copy, .paste, .select_all };
+        var items: [ops.len]menu.Item = undefined;
+        for (ops, &items) |op, *it| it.* = .{ .label = @tagName(op), .disabled = !f.canEdit(op) };
+        const menus = [_]menu.Menu{.{ .label = "Edit", .items = &items }};
+        if (try menu.menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 30 }, &menus, .{ .label = "Menu" })) |c| f.edit(ops[c.item]);
+        const r: DrawList.Rect = .{ .x = 0, .y = 40, .w = 300, .h = 30 };
+        if (app.area) {
+            _ = try @import("../widgets/text_area.zig").textArea(f, @src(), r, app.gpa, &app.text, .{});
+        } else {
+            _ = try @import("../widgets/text_input.zig").textInput(f, @src(), r, app.gpa, &app.text, .{});
+        }
+    }
+};
+
+fn nodeNamed(ui: *const Ui, label: []const u8) ?Semantics.Node {
+    for (ui.semantics) |n| if (std.mem.eql(u8, n.label, label)) return n;
+    return null;
+}
+
+fn clickNode(ui: *const Ui, w: anytype, label: []const u8) !void {
+    const b = (nodeNamed(ui, label) orelse return error.NoNode).bounds;
+    clickAt(w, b.x + b.w / 2, b.y + b.h / 2);
+}
+
+test "#665: the Edit menu of a menu bar cuts and pastes in the field the keys go back to, a text field's or a text area's" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]bool{ false, true }) |area| {
+        var w: Headless = try .open(testing.allocator, 300, 300, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        // A text area lays out text: it needs a font.
+        var sans = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").sans);
+        var faces = [_]Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+        ui.faces = &faces;
+        var app: EditMenuApp = .{ .gpa = testing.allocator, .area = area };
+        defer app.text.deinit(testing.allocator);
+        try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+        clickAt(&w, 10, 50);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+        w.inject(.{ .text = .init("hello") });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+        for ([_]struct { []const u8, []const u8 }{ .{ "select_all", "hello" }, .{ "cut", "" }, .{ "paste", "hello" }, .{ "paste", "hellohello" } }) |c| {
+            try clickNode(&ui, &w, "Edit");
+            w.advance(1000);
+            try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+            // The field's items enabled with the menu open.
+            const item = nodeNamed(&ui, c[0]) orelse return error.NoItem;
+            try testing.expect(!item.state.disabled);
+            try clickNode(&ui, &w, c[0]);
+            w.advance(1000);
+            try ui.run(std.testing.io, &w, &app, EditMenuApp.build);
+            try testing.expectEqualStrings(c[1], app.text.items);
+        }
+    }
+}
+
+test "#665: nothing is sent where the keys don't go to a field: a password's cut and copy, nothing focused" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 300, 100, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: EditApp = .{ .gpa = testing.allocator, .history = .init(testing.allocator) };
+    defer app.text.deinit(testing.allocator);
+    defer app.history.deinit();
+    // Nothing focused: the app's Cut asking the field sends nothing, so
+    // its own Ctrl+X doesn't fire again.
+    app.op = .cut;
+    try ui.run(std.testing.io, &w, &app, EditApp.build);
+    w.inject(.{ .key = .{ .key = .f5, .code = 0, .pressed = true } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, EditApp.build);
+    try testing.expectEqual(0, app.cuts);
+    try testing.expect(ui.edit_caps.eql(.empty));
+    // Focus on a menu or its bar keeps what the field took.
+    const field: EditCaps = .initMany(&.{ .paste, .undo });
+    for ([_]Semantics.Role{ .menubar, .menu, .menuitem }) |role| {
+        const m: Semantics.Node = .{ .label = "", .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .parent = null, .depth = 0, .id = @fromBackingInt(1), .role = role, .value = "", .state = .{} };
+        try testing.expect(editCaps(&.{m}, m.id, field).eql(field));
+    }
+    // A password field: no cut or copy, even selected.
+    const n: Semantics.Node = .{ .label = "", .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .parent = null, .depth = 0, .id = @fromBackingInt(1), .role = .password_input, .value = "••", .caret = .{ .at = 2, .anchor = 0 }, .state = .{} };
+    const caps = editCaps(&.{n}, n.id, .empty);
+    try testing.expect(!caps.contains(.cut) and !caps.contains(.copy) and caps.contains(.paste) and caps.contains(.select_all));
+    // A read-only text area: copy and select all only.
+    const ro: Semantics.Node = .{ .label = "", .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .parent = null, .depth = 0, .id = @fromBackingInt(1), .role = .document, .value = "ab", .caret = .{ .at = 2, .anchor = 0 }, .state = .{ .read_only = true } };
+    try testing.expect(editCaps(&.{ro}, ro.id, .empty).eql(.initMany(&.{ .copy, .select_all })));
 }

@@ -49,6 +49,12 @@ const date_picker_mod = @import("date_picker.zig");
 const time_label_mod = @import("time_label.zig");
 const toolbar_mod = @import("toolbar.zig");
 const expander_mod = @import("expander.zig");
+const view_stack_mod = @import("view_stack.zig");
+const navigation_mod = @import("navigation.zig");
+const menu_button_mod = @import("menu_button.zig");
+const search_field_mod = @import("search_field.zig");
+const shortcut_label_mod = @import("shortcut_label.zig");
+const shortcuts_dialog_mod = @import("shortcuts_dialog.zig");
 const field_mod = @import("field.zig");
 const form_mod = @import("form.zig");
 const step_indicator_mod = @import("step_indicator.zig");
@@ -252,6 +258,40 @@ pub const StepIndicatorOptions = step_indicator_mod.Options;
 pub const beginAccordion = expander_mod.beginAccordion;
 pub const Accordion = expander_mod.Accordion;
 pub const AccordionOptions = expander_mod.AccordionOptions;
+/// Pages that take turns in one place, with a transition, and a switcher
+/// for them (`view_stack.zig`, #677).
+pub const beginViewStack = view_stack_mod.beginViewStack;
+pub const endViewStack = view_stack_mod.endViewStack;
+pub const ViewStack = view_stack_mod.ViewStack;
+pub const ViewStackOptions = view_stack_mod.Options;
+pub const ViewStackPage = view_stack_mod.Page;
+pub const ViewStackTransition = view_stack_mod.Transition;
+pub const viewStackPageId = view_stack_mod.pageId;
+pub const viewSwitcher = view_stack_mod.viewSwitcher;
+pub const ViewSwitcherOptions = view_stack_mod.SwitcherOptions;
+/// Pages pushed and popped with a back button (`navigation.zig`, #678).
+pub const Navigation = navigation_mod.Navigation;
+pub const NavigationView = navigation_mod.NavigationView;
+pub const NavigationOptions = navigation_mod.Options;
+pub const beginNavigationView = navigation_mod.beginNavigationView;
+pub const endNavigationView = navigation_mod.endNavigationView;
+/// A button opening a menu, and a split button (`menu_button.zig`, #679).
+pub const menuButton = menu_button_mod.menuButton;
+pub const splitButton = menu_button_mod.splitButton;
+pub const MenuButtonOptions = menu_button_mod.Options;
+pub const SplitButtonResult = menu_button_mod.SplitResult;
+/// A search field: icon, clear button, its change after a short delay (`search_field.zig`, #680).
+pub const searchField = search_field_mod.searchField;
+pub const SearchFieldOptions = search_field_mod.Options;
+pub const SearchFieldResult = search_field_mod.Result;
+/// Keys drawn as key caps (`shortcut_label.zig`, #681).
+pub const shortcutLabel = shortcut_label_mod.shortcutLabel;
+pub const shortcutLabelContent = shortcut_label_mod.content;
+pub const ShortcutLabelOptions = shortcut_label_mod.Options;
+/// The app's keys in a dialog, from its actions (`shortcuts_dialog.zig`, #682).
+pub const shortcutsDialog = shortcuts_dialog_mod.shortcutsDialog;
+pub const ShortcutsSection = shortcuts_dialog_mod.Section;
+pub const ShortcutsDialogOptions = shortcuts_dialog_mod.Options;
 
 /// A settings page's group of rows (switch, combo, entry, spin,
 /// expander, action and button rows), as libadwaita's.

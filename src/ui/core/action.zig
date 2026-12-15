@@ -140,7 +140,7 @@ fn fieldKeeps(f: *const Ui.Frame, n: usize, e: Event.Key) bool {
         if (node.id == to) break node;
     } else return false;
     switch (node.role) {
-        .text_input, .password_input, .document, .spinbutton => {},
+        .text_input, .password_input, .search_input, .document, .spinbutton => {},
         else => return false,
     }
     const m = e.mods;
@@ -158,8 +158,8 @@ fn fieldKeeps(f: *const Ui.Frame, n: usize, e: Event.Key) bool {
     };
 }
 
-/// A key's name in shortcut text.
-fn keyName(k: Key) []const u8 {
+/// A key as menus name it: "S", "F3", "Page Down", "Num +".
+pub fn keyName(k: Key) []const u8 {
     return switch (k) {
         .unknown => "?",
         .escape => "Esc",

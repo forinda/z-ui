@@ -21,8 +21,11 @@
 //! group of rows (`preferences.zig`): the website (a link the app opens,
 //! as a rich label's followed links are: `AboutResult.website`), and
 //! What's New, Credits and Legal, each leading to a page, those with
-//! nothing to show left out. A page has a back button over its content;
-//! the focus goes to it, and back on the row the page came from.
+//! nothing to show left out. The pages are a navigation view's
+//! (`navigation.zig`, #678): a page slides in under a back button and its
+//! title, and the focus goes to the back button (the pages hold nothing
+//! focusable), then back on the row the page came from; Alt+Left, the
+//! mouse's back button and Escape go back too.
 //!
 //! Pages:
 //! - Credits: a group per kind (developers, designers, artists,
@@ -35,9 +38,6 @@
 //! - What's New: the release notes, as text.
 //! A page taller than the dialog scrolls (wheel, bar); a control the
 //! focus comes to (Tab, Shift+Tab) is scrolled into view.
-//!
-//! libadwaita slides sub-pages in on a navigation view; here a page
-//! replaces the main one at once, a stack of two levels.
 //!
 //! Spec: https://gnome.pages.gitlab.gnome.org/libadwaita/doc/main/class.AboutDialog.html
 // ponytail: credits are names, without links or e-mail addresses
@@ -58,6 +58,7 @@ const lucide = @import("../icons/lucide.zig");
 const measure = @import("../text/measure.zig");
 const Scroll = @import("../core/scroll.zig").Scroll;
 const label = @import("label.zig");
+const navigation = @import("navigation.zig");
 const icon_mod = @import("icon.zig");
 const button = @import("button.zig");
 const dialog = @import("dialog.zig");
@@ -129,16 +130,8 @@ const Page = enum { main, notes, credits, legal };
 
 /// Kept per about dialog.
 const State = struct {
-    page: Page = .main,
-    /// The page shown last frame: the scroll starts over on another.
-    shown: Page = .main,
-    /// The focus goes to the back button, or back on the row of `from`.
-    refocus: bool = false,
-    from: Page = .main,
-    /// The main page's rows' ids, by the page each leads to.
-    rows: [4]Id = @splat(.none),
-    /// The page's height last frame (pixels): how far it scrolls.
-    content_h: f32 = 0,
+    /// The pages: the main one, and the one a row led to.
+    nav: navigation.Navigation = .root("main", ""),
     /// Shown last frame.
     was_open: bool = false,
     /// The widget focused last frame: one newly focused is scrolled
@@ -163,39 +156,37 @@ pub fn aboutDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     const bar_h = common.controlHeight(f);
     const gap = @round(f.theme.spacing.md * s);
 
-    // The bar: back (on a page) and close buttons, the page's title.
-    const page = st.page;
+    // The close button, at the end of the navigation view's header.
     if (try button.iconButton(f, @src(), .{ .x = in.x + in.w - bar_h, .y = in.y, .w = bar_h, .h = bar_h }, lucide.x, "Close", .{})) open.* = false;
-    if (page != .main) {
-        const back_src = @src();
-        if (st.refocus) {
-            st.refocus = false;
-            f.focus(f.id(back_src, 0));
-        }
-        if (try button.iconButton(f, back_src, .{ .x = in.x, .y = in.y, .w = bar_h, .h = bar_h }, lucide.chevron_left, "Back", .{})) {
-            st.page = .main;
-            st.refocus = true;
-        }
-        try label.label(f, .{ .x = in.x + bar_h, .y = in.y, .w = @max(0, in.w - 2 * bar_h), .h = bar_h }, pageTitle(page), .{ .@"align" = .center });
+    var nv = try navigation.beginNavigationView(f, @src(), in, &st.nav, .{});
+    while (try nv.next()) |p| {
+        const page = std.meta.stringToEnum(Page, p.name) orelse continue;
+        const view: Rect = .{ .x = p.rect.x, .y = p.rect.y + gap, .w = p.rect.w, .h = @max(0, p.rect.h - gap) };
+        try scrolled(f, st, page, view, !p.leaving, about, opts, &res);
     }
+    try navigation.endNavigationView(f, &nv);
+    try dialog.endDialog(f);
+    st.was_open = open.*;
+    return res;
+}
 
-    // The page, scrolled in the room under the bar.
-    const view: Rect = .{ .x = in.x, .y = in.y + bar_h + gap, .w = in.w, .h = @max(0, in.h - bar_h - gap) };
+/// A page in `view`, scrolled: its own scroll, started over each time
+/// it's shown (state not built a frame is dropped). `top`: the page
+/// shown, whose focused control is scrolled into view.
+fn scrolled(f: *Ui.Frame, st: *State, page: Page, view: Rect, top: bool, about: About, opts: AboutOptions, res: *AboutResult) !void {
+    const s = f.scale;
     const bar = @round(8 * s);
-    const sid = f.id(@src(), 0);
+    const sid = f.id(@src(), @backingInt(page));
     const sc = try f.state(Scroll, sid);
-    if (st.shown != page) {
-        sc.* = .{};
-        st.content_h = 0;
-    }
-    st.shown = page;
-    const bounds: Scroll.Bounds = .{ .hit = view, .view = view, .content_w = view.w, .content_h = st.content_h, .step = 3 * lineHeight(f, f.theme.text.body), .bar = bar };
+    // The page's height last frame (pixels): how far it scrolls.
+    const content_h = try f.state(f32, .of(sid, @src(), 0));
+    const bounds: Scroll.Bounds = .{ .hit = view, .view = view, .content_w = view.w, .content_h = content_h.*, .step = 3 * lineHeight(f, f.theme.text.body), .bar = bar };
     try sc.update(f, sid, bounds);
     const regions = if (f.input) |inp| inp.next.items.len else 0;
     try sc.begin(f, view);
     const at: Rect = .{ .x = view.x, .y = view.y - @as(f32, @floatCast(sc.y)), .w = @max(0, view.w - bar), .h = 0 };
-    st.content_h = switch (page) {
-        .main => try mainPage(f, st, at, about, opts, &res),
+    content_h.* = switch (page) {
+        .main => try mainPage(f, st, at, about, opts, res),
         .credits => try creditsPage(f, at, about),
         .legal => try legalPage(f, at, about, opts),
         .notes => try textSection(f, at, if (about.version.len > 0) try std.fmt.allocPrint(f.arena, "Version {s}", .{about.version}) else "What's New", about.release_notes),
@@ -206,23 +197,20 @@ pub fn aboutDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     // (Tab, Shift+Tab, Back) is scrolled into view, from the next frame.
     if (f.input) |inp| {
         for (inp.next.items[@min(regions, inp.next.items.len)..]) |*r| {
-            if (r.id == inp.focused and r.id != st.focused) {
-                const top: f64 = r.rect.y - view.y;
+            if (top and r.id == inp.focused and r.id != st.focused) {
+                const up: f64 = r.rect.y - view.y;
                 const below: f64 = r.rect.y + r.rect.h - (view.y + view.h);
-                const y = if (top < 0) sc.y + top else if (below > 0) sc.y + @min(below, top) else sc.y;
+                const y = if (up < 0) sc.y + up else if (below > 0) sc.y + @min(below, up) else sc.y;
                 if (y != sc.y) {
-                    sc.y = std.math.clamp(y, 0, @max(0, st.content_h - view.h));
+                    sc.y = std.math.clamp(y, 0, @max(0, content_h.* - view.h));
                     f.redraw = true;
                 }
             }
             r.rect = cut(r.rect, view);
         }
-        st.focused = inp.focused;
+        if (top) st.focused = inp.focused;
     }
     try sc.bars(f, sid, bounds, f.theme.scrollbar());
-    try dialog.endDialog(f);
-    st.was_open = open.*;
-    return res;
 }
 
 /// The dialog's size, logical pixels (within the window).
@@ -231,27 +219,12 @@ const dialog_h = 540;
 /// The app's icon, logical pixels.
 const icon_size = 64;
 
-fn pageTitle(p: Page) []const u8 {
-    return switch (p) {
-        .main => "",
-        .notes => "What's New",
-        .credits => "Credits",
-        .legal => "Legal",
-    };
-}
-
 /// The main page at `at`'s top-left, as wide: icon, name, developer,
 /// version, then the rows. Returns its height (pixels).
 fn mainPage(f: *Ui.Frame, st: *State, at: Rect, about: About, opts: AboutOptions, res: *AboutResult) !f32 {
     const s = f.scale;
     const c = f.theme.colors;
     const gap = @round(f.theme.spacing.md * s);
-    // Back from a page: the focus on the row that led there, known from
-    // the last frame that built them.
-    if (st.refocus) {
-        st.refocus = false;
-        f.focus(st.rows[@backingInt(st.from)]);
-    }
     var y = at.y;
     if (about.icon) |ic| {
         const side = @round(icon_size * s);
@@ -289,12 +262,9 @@ fn mainPage(f: *Ui.Frame, st: *State, at: Rect, about: About, opts: AboutOptions
         .{ .legal, "Legal", legal },
     };
     for (leads) |lead| if (lead[2]) {
-        const go = try g.actionRow(@src(), lead[1], .{ .key = @backingInt(lead[0]), .end_icon = lucide.chevron_right });
-        st.rows[@backingInt(lead[0])] = g.last;
-        if (go) {
-            st.page = lead[0];
-            st.from = lead[0];
-            st.refocus = true;
+        if (try g.actionRow(@src(), lead[1], .{ .key = @backingInt(lead[0]), .end_icon = lucide.chevron_right })) {
+            // Fits: the stack's two deep, names and titles short.
+            st.nav.push(f, @tagName(lead[0]), lead[1]) catch unreachable;
         }
     };
     y += try g.end();
@@ -404,6 +374,8 @@ const Scene = struct {
     h: f32 = 600,
 
     fn frame(s: *Scene) !void {
+        // Pages change at once: the navigation view's own tests slide.
+        s.t.ui.reduced_motion = true;
         s.f = try s.t.frame(s.w, s.h, 1);
         s.r = try aboutDialog(&s.f, @src(), &s.open, s.about, .{});
         try s.f.end();
@@ -453,6 +425,7 @@ test "#429: Credits leads to a group per kind of credit; Back returns, the focus
     defer s.t.deinit();
     try s.frame();
     try s.clickOn(.button, "Credits");
+    try s.frame(); // pushed while built: shown from this frame
     try s.frame();
     try testing.expect(s.node(.group, "Developers") != null);
     try testing.expect(s.node(.group, "Translators") != null);
@@ -479,6 +452,7 @@ test "#429: the keyboard walks it: Tab to a row, Enter opens its page, Enter on 
         try s.frame();
     }
     t_ui.key(&s.t.ui, .enter);
+    try s.frame();
     try s.frame();
     try s.frame();
     try testing.expect(s.has("UNICODE LICENSE V3"));
@@ -555,6 +529,7 @@ test "#429: a page taller than the dialog scrolls with the wheel" {
     try s.frame();
     try s.clickOn(.button, "Legal");
     try s.frame();
+    try s.frame();
     const before = s.node(.group, "Lucide icons").?.bounds.y;
     s.t.ui.addEvent(.{ .pointer_motion = .{ .x = 250, .y = 300 } });
     s.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 0, .steps_y = 3, .source = .wheel } });
@@ -580,6 +555,18 @@ test "#429: Escape closes it; opened again, it is on its main page" {
     defer s.t.deinit();
     try s.frame();
     try s.clickOn(.button, "Credits");
+    try s.frame();
+    try s.frame();
+    // Escape goes back from a page, then closes.
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    try s.frame();
+    try testing.expect(s.open);
+    try testing.expect(s.node(.button, "Credits") != null);
+    try s.clickOn(.button, "Credits");
+    try s.frame();
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
     t_ui.key(&s.t.ui, .escape);
     try s.frame();
     try testing.expect(!s.open);
@@ -625,11 +612,12 @@ test "golden: the about dialog, dark, light and high contrast; its credits page"
     const themes = [_]Theme{ Theme.dark, Theme.light, Theme.dark.highContrast(), Theme.dark };
     inline for (.{ "about_dark", "about_light", "about_high_contrast", "about_credits_dark" }, 0..) |name, k| {
         t.ui.theme = themes[k];
+        t.ui.reduced_motion = true; // the credits page at once
         var open = true;
-        for (0..3) |frame| {
+        for (0..4) |frame| {
             var f = try t.frame(420, 560, 1);
             _ = try aboutDialog(&f, @src(), &open, demo, .{ .key = k });
-            if (frame < 2) {
+            if (frame < 3) {
                 try f.end();
                 if (k == 3 and frame == 0) for (f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, "Credits")) {
                     t_ui.click(&t.ui, n.bounds.x + 4, n.bounds.y + 4);

@@ -118,6 +118,9 @@ pub const Role = enum {
     /// A one-line field whose text is hidden (a password): its value is
     /// a bullet per character, never the text.
     password_input,
+    /// A one-line field for search terms (WAI-ARIA's searchbox): a text
+    /// field otherwise.
+    search_input,
 };
 
 /// How a widget is, this frame.

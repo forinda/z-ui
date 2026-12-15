@@ -39,10 +39,16 @@
 //! The bridge answers from the last frame's nodes (`View.nodes`); it keeps
 //! nothing of them between polls. `frame` sends what each frame shown
 //! changed as events (`events.zig`), while the registry says someone
-//! listens; what's past a turn's budget goes from the next polls. Under the application sits one frame,
-//! the window (`/org/a11y/atspi/accessible/window`, its name the title),
-//! and under it the tree's roots, as GTK puts its toplevels under its
-//! application. Paths:
+//! listens; what's past a turn's budget goes from the next polls. Under the application sits a frame per
+//! window: the main one (`/org/a11y/atspi/accessible/window`, its name
+//! the title), then the app's others (`View.others`, #561:
+//! `/org/a11y/atspi/accessible/<window>/window`, its nodes' paths under
+//! `/org/a11y/atspi/accessible/<window>/`, so two windows built by the
+//! same code don't clash), and under each its tree's roots, as GTK puts
+//! its toplevels under its application. Each window's events come from
+//! its own paths (an `events.Tracker` each), its activation follows the
+//! keyboard focus, and a window opened or closed is a `ChildrenChanged`
+//! on the application. Paths in a window:
 //!
 //! - a node with an id: its id in 16 hex digits
 //!   (`/org/a11y/atspi/accessible/00c0ffee00c0ffee`), the same every
@@ -121,6 +127,11 @@ body: std.ArrayList(u8) = .empty,
 scratch: std.ArrayList(u8) = .empty,
 /// The last frame's tree, to send what the next changes (`frame`).
 tracker: events.Tracker = .{},
+/// The other windows' trees as sent (`View.others`), in the order they
+/// were: the application's children after the main window. Kept in
+/// place: events point into them.
+others: [max_windows]events.Tracker = undefined,
+others_len: u8 = 0,
 /// A frame's events, reused.
 changes: std.ArrayList(events.Event) = .empty,
 /// Event listeners the registry has, from its answer to
@@ -134,7 +145,7 @@ registered_serial: u32 = 0,
 /// older than the signal, so the registry is asked again.
 ask_again: bool = false,
 /// What screen readers asked the app to do (`takeRequests`).
-requests: [max_requests]Request = undefined,
+requests: [max_requests]Asked = undefined,
 request_count: u8 = 0,
 
 /// The application's path: where the registry and clients find it.
@@ -168,12 +179,17 @@ pub const Request = union(enum) {
     value: struct { id: Id, to: f64 },
 };
 
+/// A request and the window whose node it names (`View.window`).
+pub const Asked = struct { window: u32 = 0, request: Request };
+
 /// What every object path but the application's starts with.
 pub const path_prefix = "/org/a11y/atspi/accessible/";
 const null_path = "/org/a11y/atspi/null";
 /// Where libatspi looks for a cache of the whole tree (Cache.xml).
 const cache_path = "/org/a11y/atspi/cache";
-const max_path = path_prefix.len + 16 + max_steps * 11;
+const max_path = path_prefix.len + window_part + 16 + max_steps * 11;
+/// Room for another window's part of a path: `<window>/`.
+const window_part = 11;
 const max_locale = 64;
 /// How long `open` waits for each step: connecting to a bus (handshake
 /// and Hello) or an answer from one.
@@ -204,7 +220,17 @@ pub const View = struct {
     scale: f32 = 1,
     /// The window has the keyboard focus.
     active: bool = false,
+    /// Which window (`Ui.WindowId`'s number): 0 the main one, whose
+    /// objects are at `window_path` and below `path_prefix`; another's
+    /// at `<prefix><window>/window` and below `<prefix><window>/`.
+    window: u32 = 0,
+    /// The app's other windows, the application's children after this
+    /// one (the main window's view only), at most `max_windows`.
+    others: []const View = &.{},
 };
+
+/// Windows exported besides the main one: past them, none.
+pub const max_windows = 16;
 
 /// Connects to the accessibility bus and embeds the application, named
 /// `app_name`, in the desktop. `env` gives the session bus
@@ -241,6 +267,7 @@ pub fn deinit(b: *Bridge) void {
     b.body.deinit(b.gpa);
     b.scratch.deinit(b.gpa);
     b.tracker.deinit(b.gpa);
+    for (b.others[0..b.others_len]) |*t| t.deinit(b.gpa);
     b.changes.deinit(b.gpa);
     b.* = undefined;
 }
@@ -295,17 +322,17 @@ pub fn poll(b: *Bridge, view: View) error{OutOfMemory}!bool {
     return handled == max_messages or b.conn.wantsWrite() or b.waiting();
 }
 
-/// The requests screen readers made since the last call, oldest first;
-/// valid until the next `poll`.
-pub fn takeRequests(b: *Bridge) []const Request {
+/// The requests screen readers made since the last call, oldest first,
+/// each with the window whose node it names; valid until the next `poll`.
+pub fn takeRequests(b: *Bridge) []const Asked {
     defer b.request_count = 0;
     return b.requests[0..b.request_count];
 }
 
 /// Queues `r` for the app; false when `max_requests` already wait.
-fn queue(b: *Bridge, r: Request) bool {
+fn queue(b: *Bridge, window: u32, r: Request) bool {
     if (b.request_count == max_requests) return false;
-    b.requests[b.request_count] = r;
+    b.requests[b.request_count] = .{ .window = window, .request = r };
     b.request_count += 1;
     return true;
 }
@@ -425,7 +452,10 @@ fn listening(b: *const Bridge) bool {
 /// Events wait for a turn of their own (`events.Tracker.pending`), and
 /// someone hears them.
 fn waiting(b: *const Bridge) bool {
-    return b.tracker.pending and b.listening();
+    if (!b.listening()) return false;
+    if (b.tracker.pending) return true;
+    for (b.others[0..b.others_len]) |t| if (t.pending) return true;
+    return false;
 }
 
 /// Sends what changed since the last frame (`events.zig`): call it with
@@ -441,8 +471,63 @@ pub fn frame(b: *Bridge, view: View) error{OutOfMemory}!bool {
 /// Diffs `view` with what was sent and sends the difference, at most
 /// `events.max_events` tree events. Returns as `frame` does.
 fn sendChanges(b: *Bridge, view: View) error{OutOfMemory}!bool {
+    const shown = view.others[0..@min(view.others.len, max_windows)];
+    // The first frame's windows are there from the start, as its tree.
+    const first = !b.tracker.started;
+    // Windows gone: removed from the application, at their index.
+    var k: usize = 0;
+    while (k < b.others_len) {
+        const t = &b.others[k];
+        if (for (shown) |v| {
+            if (v.window == t.window) break true;
+        } else false) {
+            k += 1;
+            continue;
+        }
+        var buf: [max_path]u8 = undefined;
+        const path = pathIn(t.window, .window, &.{}, &buf).?;
+        if (!try b.sendRoot("remove", k + 1, path)) return false;
+        t.deinit(b.gpa);
+        std.mem.copyForwards(events.Tracker, b.others[k .. b.others_len - 1], b.others[k + 1 .. b.others_len]);
+        b.others_len -= 1;
+    }
+    // Windows come, at their place in `others`, then every window's
+    // changes.
+    for (shown, 0..) |v, i| {
+        const at = for (b.others[0..b.others_len], 0..) |t, j| {
+            if (t.window == v.window) break j;
+        } else blk: {
+            std.mem.copyBackwards(events.Tracker, b.others[i + 1 .. b.others_len + 1], b.others[i..b.others_len]);
+            b.others[i] = .{ .window = v.window };
+            b.others_len += 1;
+            var buf: [max_path]u8 = undefined;
+            if (!first and !try b.sendRoot("add", i + 1, pathIn(v.window, .window, &.{}, &buf).?)) return false;
+            break :blk i;
+        };
+        // In the order of `others`: an index is the window's place.
+        if (at != i) std.mem.swap(events.Tracker, &b.others[at], &b.others[i]);
+    }
+    if (!try b.sendTree(&b.tracker, view)) return false;
+    for (shown, b.others[0..shown.len]) |v, *t| if (!try b.sendTree(t, v)) return false;
+    return b.conn.wantsWrite() or b.waiting();
+}
+
+/// The application's child `path` added or removed at `index`; false
+/// once the bus is gone.
+fn sendRoot(b: *Bridge, detail: []const u8, index: usize, path: []const u8) error{OutOfMemory}!bool {
+    if (!b.listening()) return true;
+    b.emit(.{ .kind = .children, .path = root_path, .detail = detail, .detail1 = @intCast(index), .data = .{ .child = path } }) catch |err| switch (err) {
+        error.OutOfMemory, error.Disconnected => return b.lose(err),
+        else => log.debug("an event dropped: {t}", .{err}),
+    };
+    return true;
+}
+
+/// Diffs one window's tree with what was sent and sends the events; false
+/// once the bus is gone.
+fn sendTree(b: *Bridge, t: *events.Tracker, view: View) error{OutOfMemory}!bool {
     b.changes.clearRetainingCapacity();
-    try b.tracker.diff(b.gpa, view.nodes, view.active, &b.changes);
+    try t.diff(b.gpa, view.nodes, view.active, &b.changes);
     if (b.listening()) for (b.changes.items) |e| {
         b.emit(e) catch |err| switch (err) {
             error.OutOfMemory, error.Disconnected => return b.lose(err),
@@ -454,10 +539,13 @@ fn sendChanges(b: *Bridge, view: View) error{OutOfMemory}!bool {
         };
     };
     if (b.conn.wantsWrite()) b.conn.flush() catch |e| switch (e) {
-        error.Disconnected => return b.lose(e),
+        error.Disconnected => {
+            _ = try b.lose(e);
+            return false;
+        },
         else => {},
     };
-    return b.conn.wantsWrite() or b.waiting();
+    return true;
 }
 
 /// Sends `e` as a `(siiva{sv})` signal: GTK's arguments, no properties.
@@ -526,16 +614,55 @@ fn lose(b: *Bridge, e: Connection.Error) error{OutOfMemory}!bool {
 const Object = union(enum) {
     /// The application.
     root,
-    /// The window, the application's one child.
+    /// The call's window: the main one, or the other one it is in.
     window,
+    /// Another window as the application's child, by its index in the
+    /// main window's `View.others`; only as a child or reference, a call
+    /// in it is `window` in its own view.
+    other: u32,
     /// A node of the tree, by index.
     node: u32,
 };
 
-/// The object at `path` in `nodes`, or null if there's none (any more).
-fn resolve(path: []const u8, nodes: []const semantics.Node) ?Object {
+/// Where the objects of window `win` start: `path_prefix`, then
+/// `<win>/` for a window other than the main one.
+fn prefixOf(win: u32, buf: *[path_prefix.len + window_part]u8) []const u8 {
+    if (win == 0) return path_prefix;
+    // Fits: a u32 has at most 10 digits.
+    return std.fmt.bufPrint(buf, path_prefix ++ "{d}/", .{win}) catch unreachable;
+}
+
+/// What a call's path names: the window it is in and the object there.
+const Found = struct { view: View, obj: Object };
+
+/// The object at `path` among the windows of `main` (its own and its
+/// `others`), or null.
+fn find(path: []const u8, main: View) ?Found {
     if (!std.mem.startsWith(u8, path, path_prefix)) return null;
     const rest = path[path_prefix.len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse
+        return .{ .view = main, .obj = resolve(path, main.nodes) orelse return null };
+    const win = std.fmt.parseInt(u32, rest[0..slash], 10) catch return null;
+    if (win == 0 or rest[0] == '0' or rest[0] == '+') return null; // one name per window
+    for (main.others) |v| if (v.window == win) {
+        var buf: [path_prefix.len + window_part]u8 = undefined;
+        const prefix = prefixOf(win, &buf);
+        const obj = resolveIn(path, prefix, win, v.nodes) orelse return null;
+        if (obj == .root) return null;
+        return .{ .view = v, .obj = obj };
+    };
+    return null;
+}
+
+/// The object at `path` in `nodes`, or null if there's none (any more).
+fn resolve(path: []const u8, nodes: []const semantics.Node) ?Object {
+    return resolveIn(path, path_prefix, 0, nodes);
+}
+
+/// `resolve` in window `win`, whose objects start with `prefix`.
+fn resolveIn(path: []const u8, prefix: []const u8, win: u32, nodes: []const semantics.Node) ?Object {
+    if (!std.mem.startsWith(u8, path, prefix)) return null;
+    const rest = path[prefix.len..];
     if (std.mem.eql(u8, rest, "root")) return .root;
     if (std.mem.eql(u8, rest, "window")) return .window;
     var parts = std.mem.splitScalar(u8, rest, '_');
@@ -556,16 +683,28 @@ fn resolve(path: []const u8, nodes: []const semantics.Node) ?Object {
     const node = at orelse return null; // a bare `x`
     // One path per node: a node with an id isn't reached by indices.
     var buf: [max_path]u8 = undefined;
-    const canonical = pathOf(.{ .node = node }, nodes, &buf) orelse return null;
+    const canonical = pathIn(win, .{ .node = node }, nodes, &buf) orelse return null;
     return if (std.mem.eql(u8, canonical, path)) .{ .node = node } else null;
 }
 
 /// The path of `obj`, in `buf`; null for an id-less node more than
 /// `max_steps` steps below its nearest id.
 fn pathOf(obj: Object, nodes: []const semantics.Node, buf: *[max_path]u8) ?[]const u8 {
+    return pathIn(0, obj, nodes, buf);
+}
+
+/// `pathOf` in window `win` (`View.window`); `.other` has none here
+/// (`Call.ref` writes it).
+fn pathIn(win: u32, obj: Object, nodes: []const semantics.Node, buf: *[max_path]u8) ?[]const u8 {
     const i = switch (obj) {
         .root => return root_path,
-        .window => return window_path,
+        .window => {
+            if (win == 0) return window_path;
+            var w: std.Io.Writer = .fixed(buf);
+            w.print(path_prefix ++ "{d}/window", .{win}) catch unreachable; // fits
+            return w.buffered();
+        },
+        .other => return null,
         .node => |n| n,
     };
     var steps: [max_steps]u32 = undefined;
@@ -579,7 +718,8 @@ fn pathOf(obj: Object, nodes: []const semantics.Node, buf: *[max_path]u8) ?[]con
     } else nodes[at].id;
     var w: std.Io.Writer = .fixed(buf);
     // Fits: `max_path` counts the prefix, 16 digits and the steps.
-    w.writeAll(path_prefix) catch unreachable;
+    var pre: [path_prefix.len + window_part]u8 = undefined;
+    w.writeAll(prefixOf(win, &pre)) catch unreachable;
     if (base) |id| w.print("{x:0>16}", .{@backingInt(id)}) catch unreachable else w.writeByte('x') catch unreachable;
     while (n > 0) {
         n -= 1;
@@ -635,8 +775,10 @@ const Kids = struct {
     parent: ?u32,
     at: usize,
     all: bool = false,
-    /// The application's: just the window.
+    /// The application's: the main window, then `others` more.
     window: bool = false,
+    others: u32 = 0,
+    other_at: u32 = 0,
     /// Children seen so far, all of them: the next one's index.
     raw: u32 = 0,
     /// The index among all the children of the last node given.
@@ -646,6 +788,7 @@ const Kids = struct {
         return switch (obj) {
             .root => .{ .nodes = &.{}, .parent = null, .at = 0, .window = true },
             .window => .{ .nodes = nodes, .parent = null, .at = 0 },
+            .other => .{ .nodes = &.{}, .parent = null, .at = 0 }, // its calls are `window`s
             .node => |i| .{ .nodes = nodes, .parent = i, .at = i + 1 },
         };
     }
@@ -654,6 +797,10 @@ const Kids = struct {
         if (k.window) {
             k.window = false;
             return .window;
+        }
+        if (k.other_at < k.others) {
+            k.other_at += 1;
+            return .{ .other = k.other_at - 1 };
         }
         return .{ .node = k.nextNode() orelse return null };
     }
@@ -698,7 +845,7 @@ fn adopted(nodes: []const semantics.Node, i: u32, parent: ?u32) bool {
 fn parentOf(obj: Object, nodes: []const semantics.Node) ?Object {
     var i = switch (obj) {
         .root => return null,
-        .window => return .root,
+        .window, .other => return .root,
         .node => |n| n,
     };
     while (true) {
@@ -782,13 +929,13 @@ fn answer(b: *Bridge, m: wire.Message, view: View) Connection.Error!void {
         try w.endArray(try w.beginArray('('));
         return b.conn.reply(m, .{ .signature = "a((so)(so)(so)iiassusau)", .bytes = b.body.items });
     }
-    const obj = resolve(path, view.nodes) orelse {
+    const found = find(path, view) orelse {
         var text: [max_path + 64]u8 = undefined;
         const message = std.fmt.bufPrint(&text, "Object does not exist at path “{s}”", .{path}) catch "Object does not exist";
         return b.conn.replyError(m, "org.freedesktop.DBus.Error.UnknownMethod", message);
     };
     b.body.clearRetainingCapacity();
-    var c: Call = .{ .b = b, .view = view, .obj = obj, .args = m.reader(), .sig = f.signature, .w = .init(b.gpa, &b.body) };
+    var c: Call = .{ .b = b, .view = found.view, .main = view, .obj = found.obj, .args = m.reader(), .sig = f.signature, .w = .init(b.gpa, &b.body) };
     const out = c.dispatch(iface, f.member.?) catch |e| switch (e) { // decode checks a call has a member
         error.Unhandled => return b.conn.replyDefault(m),
         error.OutOfMemory => return error.OutOfMemory,
@@ -801,7 +948,10 @@ fn answer(b: *Bridge, m: wire.Message, view: View) Connection.Error!void {
 /// One call being answered: its object, its arguments, the reply's body.
 const Call = struct {
     b: *Bridge,
+    /// The window the object is in.
     view: View,
+    /// The main window's, with the others: the application's children.
+    main: View,
     obj: Object,
     args: wire.Reader,
     sig: []const u8,
@@ -861,7 +1011,7 @@ const Call = struct {
         if (eql(member, "GetChildAtIndex")) {
             try c.expect("i");
             const index = try c.args.int32();
-            var kids: Kids = .of(c.obj, nodes);
+            var kids = c.childrenOf(c.obj);
             var k: i32 = 0;
             while (kids.next()) |kid| : (k += 1) {
                 if (k == index) {
@@ -878,12 +1028,13 @@ const Call = struct {
             // Each id-less child's path is ours and its index, counted
             // as the children go by: linear in them, not quadratic.
             var buf: [max_path]u8 = undefined;
+            var pre: [path_prefix.len + window_part]u8 = undefined;
             const base: []const u8 = switch (c.obj) {
-                .root => "",
-                .window => path_prefix ++ "x",
-                .node => pathOf(c.obj, nodes, &buf).?, // it resolved
+                .root, .other => "",
+                .window => std.fmt.bufPrint(&buf, "{s}x", .{prefixOf(c.view.window, &pre)}) catch unreachable, // fits
+                .node => pathIn(c.view.window, c.obj, nodes, &buf).?, // it resolved
             };
-            var kids: Kids = .of(c.obj, nodes);
+            var kids = c.childrenOf(c.obj);
             while (kids.next()) |kid| {
                 try c.refAt(kid, base, kids.last_raw);
                 if (c.w.out.items.len > max_reply) return c.tooBig(); // no use writing the rest
@@ -1005,8 +1156,9 @@ const Call = struct {
                             last = .{ .parent = m.parent, .base = undefined, .base_len = 0, .raw = rawIndex(nodes, j), .at = j };
                             const l = &last.?;
                             // A parent of an exported node is exported.
-                            const base: []const u8 = if (m.parent) |p| pathOf(.{ .node = p }, nodes, &l.base).? else path_prefix ++ "x";
-                            if (m.parent == null) @memcpy(l.base[0..base.len], base);
+                            var pre: [path_prefix.len + window_part]u8 = undefined;
+                            const base: []const u8 = if (m.parent) |p| pathIn(c.view.window, .{ .node = p }, nodes, &l.base).? else std.fmt.bufPrint(&l.base, "{s}x", .{prefixOf(c.view.window, &pre)}) catch unreachable;
+
                             l.base_len = base.len;
                         }
                         try c.refAt(.{ .node = j }, last.?.base[0..last.?.base_len], last.?.raw);
@@ -1091,7 +1243,7 @@ const Call = struct {
             // after all (a number field's frame, its field does) stays
             // unfocused without a word.
             const n = c.asNode();
-            const ok = n != null and n.?.id != .none and !n.?.state.disabled and c.states().has(.focusable) and c.b.queue(.{ .focus = n.?.id });
+            const ok = n != null and n.?.id != .none and !n.?.state.disabled and c.states().has(.focusable) and c.b.queue(c.view.window, .{ .focus = n.?.id });
             try c.w.boolean(ok);
             return "b";
         }
@@ -1277,7 +1429,7 @@ const Call = struct {
         top.obj = .window;
         var at = (top.atPoint(c.logical(x), c.logical(y)) orelse return false).node;
         while (at != i) at = nodes[at].parent orelse return false;
-        return c.b.queue(.{ .click = .{ .x = x, .y = y } });
+        return c.b.queue(c.view.window, .{ .click = .{ .x = x, .y = y } });
     }
 
     // Text: what `atspi_text.of` gives, offsets in characters.
@@ -1435,7 +1587,7 @@ const Call = struct {
             c.why = "The value is read-only";
             return error.PropertyReadOnly;
         }
-        if (!c.b.queue(.{ .value = .{ .id = n.id, .to = to } })) {
+        if (!c.b.queue(c.view.window, .{ .value = .{ .id = n.id, .to = to } })) {
             c.why = "Too many requests are waiting";
             return error.TooBig;
         }
@@ -1462,7 +1614,7 @@ const Call = struct {
             }
         } else if (eql(name, "ChildCount")) {
             try c.w.variant("i");
-            var kids: Kids = .of(c.obj, nodes);
+            var kids = c.childrenOf(c.obj);
             var count: i32 = 0;
             while (kids.next()) |_| count +|= 1;
             try c.w.int32(count);
@@ -1518,7 +1670,11 @@ const Call = struct {
         try c.w.string(c.b.conn.uniqueName());
         // Every object a reference is written for has a path: `Kids`
         // and `parentOf` give only those.
-        try c.w.objectPath(pathOf(obj, c.view.nodes, &buf).?);
+        const path = switch (obj) {
+            .other => |k| pathIn(c.main.others[k].window, .window, &.{}, &buf).?,
+            else => pathIn(c.view.window, obj, c.view.nodes, &buf).?,
+        };
+        try c.w.objectPath(path);
     }
 
     /// Writes the reference of `kid`, a child of the object whose path is
@@ -1549,14 +1705,14 @@ const Call = struct {
     fn role(c: *const Call) roles.Role {
         return switch (c.obj) {
             .root => .application,
-            .window => .frame,
+            .window, .other => .frame,
             .node => |i| roles.of(c.view.nodes[i].role),
         };
     }
 
     fn states(c: *const Call) roles.States {
         switch (c.obj) {
-            .root => return .{}, // as GTK: none
+            .root, .other => return .{}, // as GTK: none; `other` isn't a call's
             .window => {
                 var set: roles.States = .{};
                 for ([_]roles.State{ .enabled, .sensitive, .visible, .showing, .resizable }) |s| set.add(s);
@@ -1571,8 +1727,13 @@ const Call = struct {
     }
 
     fn indexInParent(c: *const Call) i32 {
+        // Another window: after the main one, in the order of `others`.
+        if (c.obj == .window and c.view.window != 0) {
+            for (c.main.others, 1..) |v, k| if (v.window == c.view.window) return @intCast(k);
+            return -1;
+        }
         const parent = parentOf(c.obj, c.view.nodes) orelse return -1;
-        var kids: Kids = .of(parent, c.view.nodes);
+        var kids = c.childrenOf(parent);
         var k: i32 = 0;
         while (kids.next()) |kid| : (k += 1) {
             if (std.meta.eql(kid, c.obj)) return k;
@@ -1583,7 +1744,7 @@ const Call = struct {
     /// `obj`'s extents in logical pixels, relative to the window.
     fn extents(c: *const Call, obj: Object) Box {
         return switch (obj) {
-            .root, .window => .{ .x = 0, .y = 0, .w = c.logical(@floatFromInt(c.view.width)), .h = c.logical(@floatFromInt(c.view.height)) },
+            .root, .window, .other => .{ .x = 0, .y = 0, .w = c.logical(@floatFromInt(c.view.width)), .h = c.logical(@floatFromInt(c.view.height)) },
             .node => |i| blk: {
                 const r = c.view.nodes[i].bounds;
                 break :blk .{ .x = c.logical(r.x), .y = c.logical(r.y), .w = c.logical(r.w), .h = c.logical(r.h) };
@@ -1625,6 +1786,13 @@ const Call = struct {
         return .{ x +| o[0], y +| o[1] };
     }
 
+    /// `obj`'s children: the application's are every window.
+    fn childrenOf(c: *const Call, obj: Object) Kids {
+        var k: Kids = .of(obj, c.view.nodes);
+        if (obj == .root) k.others = @intCast(@min(c.main.others.len, max_windows));
+        return k;
+    }
+
     /// The deepest, topmost node under `obj` at (x, y) in window
     /// coordinates: of the highest layer, then the last in build order,
     /// which draws over the ones before it in its layer.
@@ -1633,7 +1801,10 @@ const Call = struct {
         var start: usize = 0;
         var depth: ?u16 = null;
         switch (c.obj) {
+            // ponytail: the main window; Wayland tells no window's place
+            // on the screen, so a point there can't pick another.
             .root => return .window,
+            .other => return null,
             .window => {},
             .node => |i| {
                 start = i + 1;
@@ -2419,7 +2590,11 @@ test "roles, states, interfaces and attributes" {
 }
 
 fn expectExtents(h: *Harness, path: []const u8, coord_type: u32, want: [4]i32) !void {
-    var e = try h.ok(test_view, path, component_iface, "GetExtents", "u", .{coord_type});
+    return expectExtentsIn(h, test_view, path, coord_type, want);
+}
+
+fn expectExtentsIn(h: *Harness, view: View, path: []const u8, coord_type: u32, want: [4]i32) !void {
+    var e = try h.ok(view, path, component_iface, "GetExtents", "u", .{coord_type});
     defer e.deinit();
     var s = try e.reader.structure();
     for (want) |v| try testing.expectEqual(v, try s.int32());
@@ -3925,7 +4100,7 @@ test "DoAction says false for what a user couldn't click, and past max_requests"
     const asked = h.bridge.takeRequests();
     try testing.expectEqual(max_requests, asked.len);
     // The button's centre, in pixels.
-    try testing.expectEqual(Request{ .click = .{ .x = 30, .y = 20 } }, asked[0]);
+    try testing.expectEqual(Asked{ .request = .{ .click = .{ .x = 30, .y = 20 } } }, asked[0]);
     // Taken: room again.
     var again = try h.ok(test_view, p_b, action_iface, "DoAction", "i", .{@as(i32, 0)});
     defer again.deinit();
@@ -4166,4 +4341,211 @@ test "#427: a combobox's active option takes the focus event; hiding the list gi
     try testing.expect(std.mem.findScalar(u8, focus.items[1], '_') != null);
     try testing.expect(!std.mem.eql(u8, focus.items[0], focus.items[1]));
     try testing.expect(std.mem.findScalar(u8, focus.items[2], '_') == null);
+}
+
+/// A second window, as `Ui` opens one from the same build function: the
+/// same widgets, the same ids, its own title and size.
+const other_view: View = .{ .nodes = &test_nodes, .title = "Settings", .width = 200, .height = 160, .scale = 1, .window = 3 };
+const two_view: View = blk: {
+    var v = test_view;
+    v.others = &.{other_view};
+    break :blk v;
+};
+const w3 = path_prefix ++ "3/window";
+const w3_a = path_prefix ++ "3/000000000000000a";
+const w3_b = path_prefix ++ "3/000000000000000b";
+const w3_c = path_prefix ++ "3/000000000000000c";
+const w3_bad = path_prefix ++ "3/x_2";
+
+fn expectChildrenIn(h: *Harness, view: View, path: []const u8, want: []const []const u8) !void {
+    var a = try h.ok(view, path, accessible_iface, "GetChildren", "", .{});
+    defer a.deinit();
+    var list = try a.reader.array();
+    for (want) |p| try testing.expectEqualStrings(p, try refOf(&list));
+    try testing.expectEqual(null, list.peek());
+    var count = try h.ok(view, path, properties_iface, "Get", "ss", .{ accessible_iface, "ChildCount" });
+    defer count.deinit();
+    var v = try count.reader.variant();
+    try testing.expectEqual(@as(i32, @intCast(want.len)), try v.int32());
+}
+
+fn expectParentIn(h: *Harness, view: View, path: []const u8, want: []const u8, index: i32) !void {
+    var a = try h.ok(view, path, properties_iface, "Get", "ss", .{ accessible_iface, "Parent" });
+    defer a.deinit();
+    var v = try a.reader.variant();
+    try testing.expectEqualStrings(want, try refOf(&v));
+    var i = try h.ok(view, path, accessible_iface, "GetIndexInParent", "", .{});
+    defer i.deinit();
+    try testing.expectEqual(index, try i.reader.int32());
+}
+
+test "#561: every window is a frame of the application, its nodes at paths of its own" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try expectChildrenIn(&h, two_view, root_path, &.{ window_path, w3 });
+    try expectChildrenIn(&h, two_view, w3, &.{ w3_a, w3_c, w3_bad });
+    try expectChildrenIn(&h, two_view, w3_a, &.{ w3_b, w3_a ++ "_1" });
+    try expectParentIn(&h, two_view, w3, root_path, 1);
+    try expectParentIn(&h, two_view, w3_a, w3, 0);
+    try expectParentIn(&h, two_view, w3_a ++ "_1_0", w3_a ++ "_1", 0);
+    // The main window's are as they were.
+    try expectChildrenIn(&h, two_view, window_path, &.{ p_a, p_c, p_bad });
+    try expectParentIn(&h, two_view, window_path, root_path, 0);
+    // Its title, role and size.
+    var name = try h.ok(two_view, w3, properties_iface, "Get", "ss", .{ accessible_iface, "Name" });
+    defer name.deinit();
+    var v = try name.reader.variant();
+    try testing.expectEqualStrings("Settings", try v.string());
+    var role = try h.ok(two_view, w3, accessible_iface, "GetRole", "", .{});
+    defer role.deinit();
+    try testing.expectEqual(@backingInt(roles.Role.frame), try role.reader.uint32());
+    // Component in that window: scale 1 there, 2 in the main one.
+    try expectExtentsIn(&h, two_view, w3_b, 1, .{ 10, 10, 40, 20 });
+    try expectExtentsIn(&h, two_view, p_b, 1, .{ 5, 5, 20, 10 });
+    // A window not open, or past the others: no object.
+    try h.fails(two_view, path_prefix ++ "4/window", accessible_iface, "GetRole", "", .{}, "org.freedesktop.DBus.Error.UnknownMethod");
+    try h.fails(two_view, path_prefix ++ "0/window", accessible_iface, "GetRole", "", .{}, "org.freedesktop.DBus.Error.UnknownMethod");
+    try h.fails(two_view, path_prefix ++ "3/root", accessible_iface, "GetRole", "", .{}, "org.freedesktop.DBus.Error.UnknownMethod");
+    try h.fails(test_view, w3, accessible_iface, "GetRole", "", .{}, "org.freedesktop.DBus.Error.UnknownMethod");
+}
+
+test "#561: what a screen reader asks of another window's node names that window" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var a = try h.ok(two_view, w3_b, action_iface, "DoAction", "i", .{@as(i32, 0)});
+    defer a.deinit();
+    try testing.expect(try a.reader.boolean());
+    var g = try h.ok(two_view, w3_c, component_iface, "GrabFocus", "", .{});
+    defer g.deinit();
+    var m = try h.ok(two_view, p_b, action_iface, "DoAction", "i", .{@as(i32, 0)});
+    defer m.deinit();
+    const asked = h.bridge.takeRequests();
+    try testing.expectEqual(3, asked.len);
+    // The button's centre in that window's pixels (scale 1).
+    try testing.expectEqual(Asked{ .window = 3, .request = .{ .click = .{ .x = 30, .y = 20 } } }, asked[0]);
+    try testing.expectEqual(Asked{ .window = 3, .request = .{ .focus = @fromBackingInt(0xc) } }, asked[1]);
+    try testing.expectEqual(Asked{ .window = 0, .request = .{ .click = .{ .x = 30, .y = 20 } } }, asked[2]);
+}
+
+test "#561 events: each window's from its own paths, Activate following the focus; windows coming and going are the application's children" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const main = toolbar(1, "");
+    const settings = toolbar(0, "");
+    const focused = toolbar(2, "");
+    var others = [_]View{.{ .nodes = &settings, .window = 3 }};
+    // The first frame: nothing, for either window.
+    try h.expectFrame(.{ .nodes = &main, .others = &others }, "");
+    // The focus moves in the other window: its paths.
+    others[0].nodes = &focused;
+    try h.expectFrame(.{ .nodes = &main, .others = &others },
+        \\3/000000000000000c Object.StateChanged focused 1 "0"
+        \\3/000000000000000c Focus.Focus  0 "0"
+        \\
+    );
+    // The keyboard goes to it: the main one deactivated, it activated.
+    others[0].active = true;
+    try h.expectFrame(.{ .nodes = &main, .others = &others },
+        \\3/window Object.StateChanged active 1 "0"
+        \\3/window Window.Activate  0 "0"
+        \\
+    );
+    // It closes, another opens.
+    try h.expectFrame(.{ .nodes = &main },
+        \\root Object.ChildrenChanged remove 1 @3/window
+        \\
+    );
+    const about = [_]View{.{ .nodes = &settings, .window = 5 }};
+    try h.expectFrame(.{ .nodes = &main, .others = &about },
+        \\root Object.ChildrenChanged add 1 @5/window
+        \\
+    );
+    // Its tree is new: nothing for it until it changes.
+    try h.expectFrame(.{ .nodes = &main, .others = &about }, "");
+}
+
+test "#561: Ui.run exports every window; a click asked in another reaches that window's widget" {
+    const Ui = @import("../../core/Ui.zig");
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 40, 20, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.accessibility = &h.bridge;
+    const App = struct {
+        clicks: [2]u32 = .{ 0, 0 },
+        id: Id = .none,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            const r: Rect = .{ .x = 0, .y = 0, .w = 10, .h = 10 };
+            const id = f.id(@src(), 0);
+            const k: usize = if (f.window_id == .main) 0 else 1;
+            if ((try f.interact(id, r, .{ .click = true })).clicked) app.clicks[k] += 1;
+            try f.describe(.{ .id = id, .role = .button, .label = if (k == 0) "OK" else "Apply", .bounds = r });
+            app.id = id;
+        }
+    };
+    var app: App = .{};
+    const other = try ui.openWindow(.{ .title = "Settings", .width = 20, .height = 20 });
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, App.build);
+    var buf: [max_path]u8 = undefined;
+    const win_path = try std.fmt.bufPrint(&buf, path_prefix ++ "{d}/window", .{@backingInt(other)});
+    // Asked through the bus while the app waits; answered by its loop.
+    var args: std.ArrayList(u8) = .empty;
+    defer args.deinit(testing.allocator);
+    var wr: wire.Writer = .init(testing.allocator, &args);
+    try wr.int32(0);
+    var nbuf: [max_path]u8 = undefined;
+    const button = try std.fmt.bufPrint(&nbuf, path_prefix ++ "{d}/{x:0>16}", .{ @backingInt(other), @backingInt(app.id) });
+    const serial = try h.bus.call(.{ .path = button, .interface = action_iface, .member = "DoAction" }, .{ .signature = "i", .bytes = args.items });
+    const children = try h.bus.call(.{ .path = root_path, .interface = accessible_iface, .member = "GetChildren" }, .{});
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, App.build);
+    var r = try replyTo(&h.bus, serial);
+    defer r.deinit(testing.allocator);
+    var reader = r.message.reader();
+    try testing.expect(try reader.boolean());
+    try testing.expectEqual([2]u32{ 0, 1 }, app.clicks);
+    var c = try replyTo(&h.bus, children);
+    defer c.deinit(testing.allocator);
+    var cr = c.message.reader();
+    var list = try cr.array();
+    try testing.expectEqualStrings(window_path, try refOf(&list));
+    try testing.expectEqualStrings(win_path, try refOf(&list));
+    try testing.expectEqual(null, list.peek());
+}
+
+test "#561: Ui.run sends another window's changes from its paths" {
+    const Ui = @import("../../core/Ui.zig");
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 40, 20, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.accessibility = &h.bridge;
+    // The other window's label changes on its third frame.
+    const App = struct {
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            var label: []const u8 = "Main";
+            if (f.window_id != .main) {
+                app.frames += 1;
+                label = if (app.frames < 3) "Saved" else "Unsaved";
+                if (app.frames < 4) f.redraw_in = 10;
+            }
+            try f.describe(.{ .id = @fromBackingInt(0x5), .role = .label, .label = label, .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
+        }
+    };
+    var app: App = .{};
+    const other = try ui.openWindow(.{ .title = "Settings", .width = 20, .height = 20 });
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.frames >= 3);
+    var buf: [64]u8 = undefined;
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    const want = try std.fmt.bufPrint(&buf, "{d}/0000000000000005 Object.PropertyChange accessible-name", .{@backingInt(other)});
+    try testing.expect(std.mem.indexOf(u8, got, want) != null);
 }

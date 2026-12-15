@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: MIT
+
+//! Accessibility audit of a frame: what it shows, not just its theme.
+//!
+//!     var findings = try zui.testing.audit(gpa, .fromFrame(&f, bitmap));
+//!     defer findings.deinit();
+//!     try findings.expectAccessible(.{});
+//!
+//! `Theme.audit` checks a theme's color pairs; this checks a built frame
+//! (its semantic tree, input regions and draw list) and, for contrast,
+//! the pixels it was drawn into, as Flutter's `meetsGuideline`, XCUITest's
+//! `performAccessibilityAudit` and axe do. Each `Finding` names its node,
+//! its `Rule` and the WCAG 2.2 criterion:
+//! - `name` (4.1.2): an interactive node with no name (no label and no
+//!   `labelled_by`);
+//! - `target_size` (2.5.8): an enabled interactive node under 24 × 24
+//!   logical pixels (links, inline in text, are the criterion's
+//!   exception);
+//! - `contrast` (1.4.3): text whose color, against the pixel behind it
+//!   that differs from it most, is under 4.5:1 (3:1 at 24 px, or 18.66 px
+//!   bold); text of disabled nodes is the criterion's exception, text
+//!   outside the clip it's drawn in isn't seen;
+//! - `focus_order` (2.4.3): Tab going back up within a column (a Tab stop
+//!   wholly above the one before it, sharing some of its width);
+//! - `hidden_focus` (2.4.11): a Tab stop clipped out of view or under a
+//!   region that blocks it;
+//! - `relation` (4.1.2): `labelled_by`, `described_by` or `controls`
+//!   naming an id no node has.
+//! The Tab stops are the regions Tab can reach: inside the topmost
+//! modal's trap when one is open.
+//!
+//! Spec: https://www.w3.org/TR/WCAG22/
+
+const std = @import("std");
+const Ui = @import("Ui.zig");
+const semantics = @import("semantics.zig");
+const Node = semantics.Node;
+const Role = semantics.Role;
+const Region = @import("input.zig").Region;
+const Id = @import("id.zig").Id;
+const DrawList = @import("../render/DrawList.zig");
+const Rect = DrawList.Rect;
+const Bitmap = @import("../render/Bitmap.zig");
+const Color = @import("../render/color.zig").Color;
+const Theme = @import("theme.zig").Theme;
+
+/// What a finding is about.
+pub const Rule = enum {
+    name,
+    target_size,
+    contrast,
+    focus_order,
+    hidden_focus,
+    relation,
+
+    /// The WCAG 2.2 success criterion it checks.
+    pub fn criterion(r: Rule) []const u8 {
+        return switch (r) {
+            .name, .relation => "4.1.2",
+            .target_size => "2.5.8",
+            .contrast => "1.4.3",
+            .focus_order => "2.4.3",
+            .hidden_focus => "2.4.11",
+        };
+    }
+};
+
+/// One thing found.
+pub const Finding = struct {
+    rule: Rule,
+    /// The node it's about; null for text no node holds.
+    node: ?Node,
+    /// Where (pixels).
+    bounds: Rect,
+    /// What's wrong, in words: "24 × 16 px, under 24 × 24".
+    detail: []const u8,
+};
+
+/// What an audit looks at: a frame as built and drawn.
+pub const Input = struct {
+    nodes: []const Node,
+    regions: []const Region,
+    commands: []const DrawList.Command,
+    /// Popups on surfaces of their own (`Frame.native_layers`): drawn
+    /// over the window where they are, each with clips of its own.
+    popups: []const Ui.NativeLayer = &.{},
+    /// Pixels per logical pixel (the frame's scale).
+    scale: f32,
+    /// What the frame was drawn into; null skips `contrast`.
+    bitmap: ?Bitmap = null,
+
+    /// The last frame `ui.run` built, drawn into `bitmap` (a headless
+    /// window's `bitmap()`).
+    pub fn fromUi(ui: *const Ui, bitmap: ?Bitmap) Input {
+        return .{ .nodes = ui.semantics, .regions = ui.input.next.items, .commands = ui.drawn, .popups = ui.drawn_popups, .scale = ui.semantics_size.scale, .bitmap = bitmap };
+    }
+
+    /// A frame after `Frame.end`, drawn into `bitmap`.
+    pub fn fromFrame(f: *const Ui.Frame, bitmap: ?Bitmap) Input {
+        return .{ .nodes = f.semantics.nodes.items, .regions = if (f.input) |i| i.next.items else &.{}, .commands = f.list.commands.items, .popups = f.native_layers.items, .scale = f.scale, .bitmap = bitmap };
+    }
+};
+
+/// An audit's findings, in an arena of their own.
+pub const Findings = struct {
+    arena: std.heap.ArenaAllocator,
+    items: []const Finding = &.{},
+
+    pub fn deinit(fs: *Findings) void {
+        fs.arena.deinit();
+    }
+
+    /// A finding to let pass: every field given must match.
+    pub const Exempt = struct {
+        rule: ?Rule = null,
+        /// The node's label.
+        label: ?[]const u8 = null,
+    };
+
+    pub const ExpectOptions = struct { exempt: []const Exempt = &.{} };
+
+    /// Fails (`error.Inaccessible`) when any finding isn't exempt,
+    /// printing each on stderr.
+    pub fn expectAccessible(fs: Findings, opts: ExpectOptions) error{Inaccessible}!void {
+        var failed = false;
+        for (fs.items) |x| {
+            if (exempt(x, opts.exempt)) continue;
+            failed = true;
+            std.debug.print("zui.testing.audit: {t} ({s}) at {d}x{d}+{d}+{d} \"{s}\": {s}\n", .{
+                x.rule,                          x.rule.criterion(), x.bounds.w, x.bounds.h, x.bounds.x, x.bounds.y,
+                if (x.node) |n| n.label else "", x.detail,
+            });
+        }
+        if (failed) return error.Inaccessible;
+    }
+
+    fn exempt(x: Finding, list: []const Exempt) bool {
+        for (list) |e| {
+            if (e.rule) |r| if (r != x.rule) continue;
+            if (e.label) |l| if (!std.mem.eql(u8, if (x.node) |n| n.label else "", l)) continue;
+            return true;
+        }
+        return false;
+    }
+};
+
+/// The roles a user acts on: each needs a name and room to hit.
+fn interactive(r: Role) bool {
+    return switch (r) {
+        .button, .checkbox, .text_input, .radio, .slider, .tab, .menuitem, .combobox, .spinbutton, .link, .toggle_button, .password_input, .search_input => true,
+        else => false,
+    };
+}
+
+/// The least target, logical pixels (WCAG 2.2's 2.5.8).
+pub const min_target = 24;
+
+/// Audits `in` (`gpa` for the findings).
+pub fn audit(gpa: std.mem.Allocator, in: Input) error{OutOfMemory}!Findings {
+    var fs: Findings = .{ .arena = .init(gpa) };
+    errdefer fs.deinit();
+    const a = fs.arena.allocator();
+    var out: std.ArrayList(Finding) = .empty;
+    for (in.nodes) |n| {
+        if (interactive(n.role)) {
+            if (n.label.len == 0 and n.labelled_by == .none)
+                try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = "no name: give it a label" });
+            const w = n.bounds.w / in.scale;
+            const h = n.bounds.h / in.scale;
+            if (n.role != .link and !n.state.disabled and !n.state.clipped and (w < min_target or h < min_target))
+                try out.append(a, .{ .rule = .target_size, .node = n, .bounds = n.bounds, .detail = try std.fmt.allocPrint(a, "{d} × {d} px, under {d} × {d}", .{ w, h, min_target, min_target }) });
+        }
+        for ([_]Id{ n.labelled_by, n.described_by, n.controls }, [_][]const u8{ "labelled_by", "described_by", "controls" }) |id, what| {
+            if (id != .none and nodeOf(in.nodes, id) == null)
+                try out.append(a, .{ .rule = .relation, .node = n, .bounds = n.bounds, .detail = try std.fmt.allocPrint(a, "{s} names a node that isn't there", .{what}) });
+        }
+    }
+    try focusRules(a, in, &out);
+    if (in.bitmap) |b| try contrastRule(a, in, b, &out);
+    fs.items = out.items;
+    return fs;
+}
+
+fn nodeOf(nodes: []const Node, id: Id) ?Node {
+    if (id == .none) return null;
+    for (nodes) |n| if (n.id == id) return n;
+    return null;
+}
+
+/// Tab stops in Tab's order: `focus_order` and `hidden_focus`.
+fn focusRules(a: std.mem.Allocator, in: Input, out: *std.ArrayList(Finding)) error{OutOfMemory}!void {
+    // Tab stays above the topmost trap (a modal's backdrop).
+    var start: usize = in.regions.len;
+    while (start > 0 and !in.regions[start - 1].sense.trap) start -= 1;
+    var prev: ?Rect = null;
+    for (in.regions[start..], start..) |r, k| {
+        if (!r.sense.focus or !r.tab_stop) continue;
+        // A widget's first region stands for it.
+        const first = for (in.regions[start..k]) |q| {
+            if (q.id == r.id) break false;
+        } else true;
+        if (!first) continue;
+        const n = nodeOf(in.nodes, r.id);
+        if (n) |node| if (node.state.disabled) continue;
+        if (prev) |p| if (r.rect.y + r.rect.h <= p.y and r.rect.x < p.x + p.w and p.x < r.rect.x + r.rect.w)
+            try out.append(a, .{ .rule = .focus_order, .node = n, .bounds = r.rect, .detail = "Tab goes back up to it" });
+        prev = r.rect;
+        const hidden: ?[]const u8 = if (n != null and n.?.state.clipped) "clipped out of view" else for (in.regions[k + 1 ..]) |q| {
+            if (q.id != r.id and q.sense.block and inside(q.rect, centre(r.rect))) break "under a region that blocks it";
+        } else null;
+        if (hidden) |why| try out.append(a, .{ .rule = .hidden_focus, .node = n, .bounds = r.rect, .detail = why });
+    }
+}
+
+const Point = struct { x: f32, y: f32 };
+
+fn centre(r: Rect) Point {
+    return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+}
+
+fn inside(r: Rect, p: Point) bool {
+    return p.x >= r.x and p.x < r.x + r.w and p.y >= r.y and p.y < r.y + r.h;
+}
+
+fn cut(a: Rect, b: Rect) Rect {
+    const x0 = @max(a.x, b.x);
+    const y0 = @max(a.y, b.y);
+    return .{ .x = x0, .y = y0, .w = @max(0, @min(a.x + a.w, b.x + b.w) - x0), .h = @max(0, @min(a.y + a.h, b.y + b.h) - y0) };
+}
+
+/// Text against the pixels behind it: each glyph's box, its color against
+/// the pixel there that contrasts with it most (the background, where
+/// the glyph's own pixels are near its color). A node's text is found once.
+/// ponytail: a glyph's box is its em scaled (0.6 wide, 0.75 up from the
+/// baseline), not its outline; text over a picture is judged by its
+/// lightest or darkest pixel.
+fn contrastRule(a: std.mem.Allocator, in: Input, b: Bitmap, out: *std.ArrayList(Finding)) error{OutOfMemory}!void {
+    try contrastIn(a, in, in.commands, b, out);
+    for (in.popups) |l| try contrastIn(a, in, l.list.commands.items, b, out);
+}
+
+/// `contrastRule` over one draw list, its clips its own.
+fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Command, b: Bitmap, out: *std.ArrayList(Finding)) error{OutOfMemory}!void {
+    var clips: std.ArrayList(Rect) = .empty;
+    const whole: Rect = .{ .x = 0, .y = 0, .w = @floatFromInt(b.width), .h = @floatFromInt(b.height) };
+    for (commands) |c| switch (c) {
+        .push_clip => |r| try clips.append(a, cut(if (clips.items.len > 0) clips.items[clips.items.len - 1] else whole, r)),
+        .pop_clip => _ = clips.pop(),
+        .glyph => |g| {
+            const clip = if (clips.items.len > 0) clips.items[clips.items.len - 1] else whole;
+            const box = cut(clip, .{ .x = g.x, .y = g.y - g.size * 0.75, .w = g.size * 0.6, .h = g.size * 0.75 });
+            if (box.w < 1 or box.h < 1 or g.color.a == 0) continue;
+            // The node holding it: the innermost whose bounds hold its origin.
+            var owner: ?Node = null;
+            for (in.nodes) |n| if (inside(n.bounds, .{ .x = g.x + 0.5, .y = g.y - 0.5 })) {
+                owner = n;
+            };
+            if (owner) |n| {
+                if (n.state.disabled) continue;
+                const seen = for (out.items) |x| {
+                    if (x.rule == .contrast and x.node != null and x.node.?.id == n.id and std.meta.eql(x.node.?.bounds, n.bounds)) break true;
+                } else false;
+                if (seen) continue;
+            }
+            const ratio = glyphContrast(b, box, g.color);
+            const large = g.size / in.scale >= 24 or (g.synthetic.bold and g.size / in.scale >= 18.66);
+            const least: f32 = if (large) 3 else 4.5;
+            if (ratio < least) try out.append(a, .{
+                .rule = .contrast,
+                .node = owner,
+                .bounds = if (owner) |n| n.bounds else box,
+                .detail = try std.fmt.allocPrint(a, "{d:.2}:1, under {d}:1", .{ ratio, least }),
+            });
+        },
+        else => {},
+    };
+}
+
+/// The best contrast `color` has with a pixel in `box` of `b`.
+fn glyphContrast(b: Bitmap, box: Rect, color: Color) f32 {
+    var best: f32 = 1;
+    const x0: usize = @intFromFloat(@max(0, @floor(box.x)));
+    const y0: usize = @intFromFloat(@max(0, @floor(box.y)));
+    const x1: usize = @intFromFloat(@min(@as(f32, @floatFromInt(b.width)), @ceil(box.x + box.w)));
+    const y1: usize = @intFromFloat(@min(@as(f32, @floatFromInt(b.height)), @ceil(box.y + box.h)));
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            const p = b.pixels[y * b.stride + x];
+            const bg: Color = .{ .r = @truncate(p >> 16), .g = @truncate(p >> 8), .b = @truncate(p) };
+            // Translucent text as it is drawn over what's there.
+            const fg = bg.mix(.{ .r = color.r, .g = color.g, .b = color.b }, @as(f32, @floatFromInt(color.a)) / 255);
+            best = @max(best, Theme.contrast(fg, bg));
+        }
+    }
+    return best;
+}
+
+const testing = std.testing;
+const t_ui = @import("../widgets/test_ui.zig");
+const widgets = @import("../widgets/widgets.zig");
+
+/// Builds a frame with `build`, ends and draws it, audits it.
+fn auditOf(t: *t_ui.TestUi, w: f32, h: f32, build: anytype) !Findings {
+    var f = try t.frame(w, h, 1);
+    try @TypeOf(build).do(&f);
+    try f.end();
+    const b = try t.render(&f);
+    defer testing.allocator.free(b.pixels);
+    return audit(testing.allocator, .fromFrame(&f, b));
+}
+
+fn count(fs: Findings, rule: Rule) usize {
+    var n: usize = 0;
+    for (fs.items) |x| n += @intFromBool(x.rule == rule);
+    return n;
+}
+
+fn background(f: *Ui.Frame) !void {
+    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+}
+
+test "#684: name: an interactive node with no name is found; with a label, or labelled by another, it isn't" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 200, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            _ = try widgets.button(f, @src(), .{ .x = 10, .y = 10, .w = 60, .h = 30 }, "", .{});
+            _ = try widgets.button(f, @src(), .{ .x = 100, .y = 10, .w = 60, .h = 30 }, "OK", .{});
+            // Named by a label of its own.
+            const l = f.id(@src(), 0);
+            try f.describe(.{ .id = l, .role = .label, .label = "Size", .bounds = .{ .x = 10, .y = 50, .w = 60, .h = 30 } });
+            try f.describe(.{ .id = f.id(@src(), 1), .role = .slider, .label = "", .bounds = .{ .x = 80, .y = 50, .w = 100, .h = 30 }, .labelled_by = l });
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .name));
+    try testing.expectEqualStrings("4.1.2", fs.items[0].rule.criterion());
+    try testing.expectError(error.Inaccessible, fs.expectAccessible(.{}));
+    try fs.expectAccessible(.{ .exempt = &.{.{ .rule = .name }} });
+    try fs.expectAccessible(.{ .exempt = &.{.{ .label = "" }} });
+    try testing.expectError(error.Inaccessible, fs.expectAccessible(.{ .exempt = &.{.{ .rule = .contrast }} }));
+    try testing.expectError(error.Inaccessible, fs.expectAccessible(.{ .exempt = &.{.{ .label = "OK" }} }));
+}
+
+test "#684: target size: under 24 x 24 logical pixels is found, at the frame's scale; a link and a disabled control aren't" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            _ = try widgets.button(f, @src(), .{ .x = 10, .y = 10, .w = 40, .h = 16 }, "Small", .{});
+            _ = try widgets.button(f, @src(), .{ .x = 60, .y = 10, .w = 40, .h = 30 }, "Big", .{});
+            _ = try widgets.button(f, @src(), .{ .x = 110, .y = 10, .w = 40, .h = 16 }, "Off", .{ .disabled = true });
+            try f.describe(.{ .id = f.id(@src(), 0), .role = .link, .label = "here", .bounds = .{ .x = 160, .y = 10, .w = 30, .h = 14 } });
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .target_size));
+    try testing.expectEqualStrings("Small", fs.items[0].node.?.label);
+    // At twice the scale, 40 x 60 pixels is 20 x 30 logical: too narrow.
+    var f = try t.frame(300, 100, 2);
+    _ = try widgets.button(&f, @src(), .{ .x = 10, .y = 10, .w = 40, .h = 60 }, "Big", .{});
+    try f.end();
+    var fs2 = try audit(testing.allocator, .fromFrame(&f, null));
+    defer fs2.deinit();
+    try testing.expectEqual(1, count(fs2, .target_size));
+}
+
+test "#684: contrast: text too close to what's behind it is found; readable text, and a disabled control's, aren't" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+            try widgets.label(f, .{ .x = 10, .y = 10, .w = 120, .h = 20 }, "Faint", .{ .color = .hex(0xcccccc) });
+            try widgets.label(f, .{ .x = 10, .y = 40, .w = 120, .h = 20 }, "Dark", .{ .color = .hex(0x222222) });
+            try widgets.label(f, .{ .x = 150, .y = 10, .w = 120, .h = 20 }, "Large", .{ .color = .hex(0x888888), .size = 26 }); // 3.5:1, large
+            // A disabled control's text is the criterion's exception.
+            try widgets.label(f, .{ .x = 150, .y = 60, .w = 120, .h = 20 }, "Off", .{ .color = .hex(0xcccccc) });
+            try f.describe(.{ .id = f.id(@src(), 0), .role = .group, .label = "Off", .bounds = .{ .x = 150, .y = 60, .w = 120, .h = 20 }, .disabled = true });
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
+    try testing.expectEqualStrings("Faint", fs.items[0].node.?.label);
+    // Without pixels, no contrast check.
+    var f = try t.frame(300, 100, 1);
+    try widgets.label(&f, .{ .x = 10, .y = 10, .w = 120, .h = 20 }, "Faint", .{ .color = .hex(0xcccccc) });
+    try f.end();
+    var fs2 = try audit(testing.allocator, .fromFrame(&f, null));
+    defer fs2.deinit();
+    try testing.expectEqual(0, count(fs2, .contrast));
+}
+
+test "review of #705: contrast: text on a popup's own surface (a native menu) is checked too" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 100, 1);
+    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+    // The popup's layer: faint text, kept out of the list as `end`
+    // keeps a native popup's.
+    const k = f.list.commands.items.len;
+    try widgets.label(&f, .{ .x = 10, .y = 10, .w = 120, .h = 20 }, "Faint", .{ .color = .hex(0xcccccc) });
+    var layer: @import("../render/DrawList.zig") = .{};
+    try layer.commands.appendSlice(f.arena, f.list.commands.items[k..]);
+    f.list.commands.items.len = k;
+    try f.end();
+    try f.native_layers.append(f.arena, .{ .key = 1, .list = layer });
+    const b = try t.render(&f);
+    defer testing.allocator.free(b.pixels);
+    var fs = try audit(testing.allocator, .fromFrame(&f, b));
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
+}
+
+test "#684: contrast: text clipped out of view isn't checked" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+            try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 300, .h = 50 } });
+            try widgets.label(f, .{ .x = 10, .y = 60, .w = 120, .h = 20 }, "Gone", .{ .color = .hex(0xffffff) });
+            try f.add(.pop_clip);
+            // Out of the clip again: seen.
+            try widgets.label(f, .{ .x = 150, .y = 60, .w = 120, .h = 20 }, "Back", .{ .color = .hex(0xffffff) });
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
+    try testing.expectEqualStrings("Back", fs.items[0].node.?.label);
+}
+
+test "#684: focus order: Tab going back up a column is found; across columns, or down, it isn't" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 200, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            // A column built bottom first: Tab goes up.
+            _ = try widgets.button(f, @src(), .{ .x = 10, .y = 100, .w = 80, .h = 30 }, "Second", .{});
+            _ = try widgets.button(f, @src(), .{ .x = 10, .y = 10, .w = 80, .h = 30 }, "First", .{});
+            // A second column, top to bottom: fine, though it goes up from "First".
+            _ = try widgets.button(f, @src(), .{ .x = 150, .y = 10, .w = 80, .h = 30 }, "Third", .{});
+            _ = try widgets.button(f, @src(), .{ .x = 150, .y = 100, .w = 80, .h = 30 }, "Fourth", .{});
+            // Up, but to another column.
+            _ = try widgets.button(f, @src(), .{ .x = 240, .y = 10, .w = 50, .h = 30 }, "Fifth", .{});
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .focus_order));
+    for (fs.items) |x| if (x.rule == .focus_order) try testing.expectEqualStrings("First", x.node.?.label);
+}
+
+test "#684: hidden focus: a Tab stop clipped out, or under a blocking region, is found" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 200, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 300, .h = 60 } });
+            _ = try widgets.button(f, @src(), .{ .x = 10, .y = 100, .w = 80, .h = 30 }, "Scrolled", .{});
+            try f.add(.pop_clip);
+            _ = try widgets.button(f, @src(), .{ .x = 150, .y = 10, .w = 80, .h = 30 }, "Covered", .{});
+            _ = try f.interact(f.id(@src(), 0), .{ .x = 140, .y = 0, .w = 100, .h = 50 }, .{ .block = true });
+            _ = try widgets.button(f, @src(), .{ .x = 150, .y = 100, .w = 80, .h = 30 }, "Fine", .{});
+            // Over it, but taking only clicks: it doesn't hide it.
+            _ = try f.interact(f.id(@src(), 1), .{ .x = 140, .y = 90, .w = 100, .h = 50 }, .{ .click = true });
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(2, count(fs, .hidden_focus));
+}
+
+test "#684: relation: an id no node has is found" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            const there = f.id(@src(), 0);
+            try f.describe(.{ .id = there, .role = .label, .label = "Name", .bounds = .{ .x = 10, .y = 10, .w = 80, .h = 30 } });
+            try f.describe(.{ .id = f.id(@src(), 1), .role = .group, .label = "A", .bounds = .{ .x = 10, .y = 50, .w = 80, .h = 30 }, .labelled_by = there });
+            try f.describe(.{ .id = f.id(@src(), 2), .role = .group, .label = "B", .bounds = .{ .x = 100, .y = 50, .w = 80, .h = 30 }, .described_by = f.id(@src(), 3) });
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .relation));
+    try testing.expectEqualStrings("B", fs.items[0].node.?.label);
+}
+
+test "#684: fromUi audits the last frame ui.run built, the window's pixels for contrast" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const App = struct {
+        fn build(_: *@This(), f: *Ui.Frame) !void {
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+            try widgets.label(f, .{ .x = 10, .y = 40, .w = 120, .h = 20 }, "Faint", .{ .color = .hex(0xdddddd) });
+            _ = try widgets.button(f, @src(), .{ .x = 10, .y = 70, .w = 16, .h = 16 }, "x", .{});
+        }
+    };
+    var app: App = .{};
+    var w: @import("../platform/headless/Window.zig") = try .open(testing.allocator, 300, 120, 1);
+    defer w.close();
+    try t.ui.run(testing.io, &w, &app, App.build);
+    var fs = try audit(testing.allocator, .fromUi(&t.ui, w.bitmap()));
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
+    try testing.expectEqual(1, count(fs, .target_size));
+}

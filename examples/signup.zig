@@ -182,22 +182,9 @@ pub fn main(init: std.process.Init) !void {
 
 const testing = std.testing;
 
-/// The first node with `role` and `label` in the last frame's tree.
+/// The node with `role` and `label` in the last frame's tree.
 fn node(ui: *const zui.Ui, role: zui.semantics.Role, label: []const u8) !zui.semantics.Node {
-    for (ui.semantics) |n| if (n.role == role and std.mem.eql(u8, n.label, label)) return n;
-    return error.NotFound;
-}
-
-fn click(w: *zui.headless.Window, r: zui.DrawList.Rect) void {
-    const x = r.x + r.w / 2;
-    const y = r.y + r.h / 2;
-    w.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
-    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
-    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
-}
-
-fn enter(w: *zui.headless.Window) void {
-    w.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    return zui.testing.Finder.of(ui).one(.{ .role = role, .label = label });
 }
 
 /// Runs the app on a new headless window with `events` queued; a click
@@ -206,14 +193,14 @@ fn run(ui: *zui.Ui, app: *App, events: []const Ev) !void {
     var w: zui.headless.Window = try .open(testing.allocator, 560, 420, 1);
     defer w.close();
     for (events) |e| switch (e) {
-        .click => |r| click(&w, r),
-        .text => |t| w.inject(.{ .text = .init(t) }),
-        .enter => enter(&w),
+        .click => |n| zui.testing.click(&w, n),
+        .text => |t| zui.testing.typeText(&w, t),
+        .enter => zui.testing.press(&w, .enter, .{}),
     };
     try ui.run(testing.io, &w, app, App.build);
 }
 
-const Ev = union(enum) { click: zui.DrawList.Rect, text: []const u8, enter };
+const Ev = union(enum) { click: zui.semantics.Node, text: []const u8, enter };
 
 fn steps3(ui: *const zui.Ui) !usize {
     var n: usize = 0;
@@ -235,15 +222,18 @@ test "signup: Next checks the step shown, Enter means Next, Billing only for the
     try run(&ui, &app, &.{});
     try testing.expectEqual(2, try steps3(&ui)); // free: no Billing
     try testing.expect((try node(&ui, .list_item, "Account")).state.selected);
-    try run(&ui, &app, &.{.{ .click = (try node(&ui, .button, "Next")).bounds }});
+    try run(&ui, &app, &.{.{ .click = try node(&ui, .button, "Next") }});
     try testing.expectEqual(0, app.form.currentStep());
-    _ = try node(&ui, .alert, "This is required.");
+    // Both fields say what's wrong; Email, the first, has the focus.
+    const required = try zui.testing.Finder.of(&ui).all(gpa, .{ .role = .alert, .label = "This is required." });
+    defer gpa.free(required);
+    try testing.expectEqual(2, required.len);
     try testing.expect((try node(&ui, .text_input, "Email")).state.focused);
 
     // Typed, then Enter in the password field: Plan.
     try run(&ui, &app, &.{
         .{ .text = "ada@example.org" },
-        .{ .click = (try node(&ui, .password_input, "Password")).bounds },
+        .{ .click = try node(&ui, .password_input, "Password") },
     });
     try run(&ui, &app, &.{ .{ .text = "correct horse" }, .enter });
     try testing.expectEqual(1, app.form.currentStep());
@@ -253,27 +243,27 @@ test "signup: Next checks the step shown, Enter means Next, Billing only for the
     _ = try node(&ui, .button, "Create account");
 
     // Paid: Billing appears; Next to it, Next there refused (no card).
-    try run(&ui, &app, &.{.{ .click = (try node(&ui, .radio, "Paid")).bounds }});
+    try run(&ui, &app, &.{.{ .click = try node(&ui, .radio, "Paid") }});
     try testing.expectEqual(3, try steps3(&ui));
-    try run(&ui, &app, &.{.{ .click = (try node(&ui, .button, "Next")).bounds }});
+    try run(&ui, &app, &.{.{ .click = try node(&ui, .button, "Next") }});
     try testing.expectEqual(2, app.form.currentStep());
-    try run(&ui, &app, &.{.{ .click = (try node(&ui, .button, "Create account")).bounds }});
+    try run(&ui, &app, &.{.{ .click = try node(&ui, .button, "Create account") }});
     try testing.expectEqual(0, app.sent);
     try testing.expectEqual(2, app.form.currentStep());
     try testing.expect((try node(&ui, .text_input, "Card number")).state.focused);
 
     // Back to Account by the indicator; the email broken there; then
     // via Plan (free) Create account: goes to Account, Email focused.
-    try run(&ui, &app, &.{.{ .click = (try node(&ui, .list_item, "Account")).bounds }});
+    try run(&ui, &app, &.{.{ .click = try node(&ui, .list_item, "Account") }});
     try testing.expectEqual(0, app.form.currentStep());
-    try run(&ui, &app, &.{ .{ .click = (try node(&ui, .text_input, "Email")).bounds }, .{ .text = "@" } });
-    try run(&ui, &app, &.{.{ .click = (try node(&ui, .list_item, "Plan")).bounds }});
+    try run(&ui, &app, &.{ .{ .click = try node(&ui, .text_input, "Email") }, .{ .text = "@" } });
+    try run(&ui, &app, &.{.{ .click = try node(&ui, .list_item, "Plan") }});
     try testing.expectEqual(0, app.form.currentStep()); // later steps take no clicks
     // On Plan again (the app may set the step itself: it's a plain index).
     app.form.current = 1;
     try run(&ui, &app, &.{});
-    try run(&ui, &app, &.{.{ .click = (try node(&ui, .radio, "Free")).bounds }});
-    try run(&ui, &app, &.{.{ .click = (try node(&ui, .button, "Create account")).bounds }});
+    try run(&ui, &app, &.{.{ .click = try node(&ui, .radio, "Free") }});
+    try run(&ui, &app, &.{.{ .click = try node(&ui, .button, "Create account") }});
     try testing.expectEqual(0, app.sent);
     try testing.expectEqual(0, app.form.currentStep());
     try testing.expect((try node(&ui, .text_input, "Email")).state.focused);
@@ -284,7 +274,7 @@ test "signup: Next checks the step shown, Enter means Next, Billing only for the
     try app.form.values.email.appendSlice(app.form.gpa, "ada@example.org");
     try run(&ui, &app, &.{.enter});
     try testing.expectEqual(1, app.form.currentStep());
-    try run(&ui, &app, &.{.{ .click = (try node(&ui, .button, "Create account")).bounds }});
+    try run(&ui, &app, &.{.{ .click = try node(&ui, .button, "Create account") }});
     try testing.expectEqual(1, app.sent);
     try testing.expectEqual(0, app.form.values.card.items.len);
 }
