@@ -402,6 +402,25 @@ close_asked: bool = false,
 windows: Windows,
 /// The window the frame being built is for (`Frame.window_id`).
 building: WindowId = .main,
+/// The main window's zoom, apart from the system's scale (Ctrl+Plus in
+/// browsers and editors): frames are built at the window's scale times
+/// it (`Frame.scale`), so text and widgets stay sharp. Clamped to
+/// `min_zoom`–`max_zoom`; a change builds a frame.
+zoom: f32 = 1,
+/// The zoom of the window being built when it has its own
+/// (`WindowOptions.zoom`), else null: the main window's. Set it for that
+/// window from its frames.
+window_zoom: ?f32 = null,
+
+pub const min_zoom: f32 = 0.5;
+pub const max_zoom: f32 = 3;
+
+/// The zoom the window being built is drawn at: its own or the main
+/// window's, clamped; not a number is 1.
+pub fn zoomNow(ui: *const Ui) f32 {
+    const z = ui.window_zoom orelse ui.zoom;
+    return if (std.math.isNan(z)) 1 else std.math.clamp(z, min_zoom, max_zoom);
+}
 
 /// Who draws the title bar when the system leaves it to the app
 /// (`Ui.title_bar`). `run` asks the system for its own decorations
@@ -449,6 +468,8 @@ pub const WindowOptions = struct {
     height: i32 = 480,
     /// Its size limits (`setLimits`); none by default.
     limits: platform_frame.Limits = .{},
+    /// Its zoom (`Ui.zoom`); null follows the main window's.
+    zoom: ?f32 = null,
 };
 
 /// The app's windows besides the main one (`Ui.windows`): those asked
@@ -583,6 +604,7 @@ const PerWindow = struct {
     popup_damage: PopupDamage = .empty,
     keep_awake: Inhibit = .{},
     awake_reason: []const u8 = "",
+    window_zoom: ?f32 = null,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
@@ -639,6 +661,8 @@ const Loop = struct {
     /// The last frame took input (or an answer): the app's state may
     /// have changed, so its other windows are built again too.
     acted: bool = false,
+    /// The zoom its last frame was built at: another builds a frame.
+    zoom: f32 = 0,
     /// The window got the focus back: its text area goes to the window
     /// again (input methods follow the focused window), changed or not.
     resend_text_area: bool = false,
@@ -709,10 +733,15 @@ pub const Frame = struct {
     /// An Escape pressed this frame closed something already (a popup,
     /// a dialog): the topmost takes it, the rest leave it.
     escape_taken: bool = false,
-    /// Size in pixels, and pixels per logical unit.
+    /// Size in pixels, and pixels per logical unit: the window's scale
+    /// times the zoom.
     width: f32,
     height: f32,
     scale: f32,
+    /// The zoom the frame is built at (`Ui.zoom`), in `scale` already.
+    zoom: f32 = 1,
+    /// Set by `setZoom`.
+    zoom_to: ?f32 = null,
     /// Set by the app to get another frame after this one (animation).
     /// The next frame is still paced by the window: it's built when the
     /// compositor's frame callback says one can be shown (vsync), not at
@@ -1351,6 +1380,14 @@ pub const Frame = struct {
         f.close_window = true;
     }
 
+    /// Zooms the window the frame is for (Ctrl+Plus): the main window's
+    /// sets `Ui.zoom`, which the others follow unless they have their
+    /// own (`WindowOptions.zoom`), which another window's sets. The next
+    /// frame is built at it; clamped to `min_zoom`–`max_zoom`.
+    pub fn setZoom(f: *Frame, zoom: f32) void {
+        f.zoom_to = zoom;
+    }
+
     pub fn keepAwake(f: *Frame, what: Inhibit, reason: []const u8) error{OutOfMemory}!void {
         if (f.awake_reason.len == 0) f.awake_reason = try f.arena.dupe(u8, reason);
         f.keep_awake = f.keep_awake.with(what);
@@ -1955,7 +1992,12 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         f.popup_places = try window.popupPlaces(f.arena);
     };
     const own_bar = ui.title_bar == .auto and f.window.decorations == .client and !f.window.state.fullscreen;
+    // zui's own frame (title bar, borders) at the window's scale: the
+    // zoom is the app's content, as browsers and GNOME apps keep theirs.
+    const zoomed = f.scale;
+    f.scale = scale;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
+    f.scale = zoomed;
     f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
     // A drop from another app: its data, read by the window, is the
     // drag's payload.
@@ -1968,6 +2010,9 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.value_request = if (ui.hold_events) null else ui.value_request;
     f.close_requested = ui.close_asked and !ui.hold_events;
     try build(ctx, &f);
+    if (f.zoom_to) |z| {
+        if (ui.building == .main) ui.zoom = z else ui.window_zoom = z;
+    }
     if (!ui.hold_events) ui.value_request = null;
     // Held while frames ask (`keepAwake`), let go when one doesn't.
     ui.keep_awake = f.keep_awake;
@@ -1976,6 +2021,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     // The tray shows what the main window's frames ask (`Frame.tray`).
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == .main) try ui.syncTray(d, &f);
     // The window's frame goes over the app's, taking presses first.
+    f.scale = scale;
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
     try window_widgets.resizeBorders(&f);
     try f.end();
@@ -2677,6 +2723,7 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
             }
         };
         x.* = .{ .id = q.id, .window = w, .kind = kindOf(W), .close_fn = S.close, .state = .init(ws.gpa), .loop = .{ .focused = isFocused(w) } };
+        x.state.window_zoom = o.zoom;
         errdefer x.state.deinit(ws.gpa);
         try x.state.title.appendSlice(ws.gpa, o.title);
         setUp(ui, w, o.limits) catch |err| {
@@ -2813,6 +2860,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         loop.popup_changes = window.popup_changes;
         loop.dirty = true;
     }
+    // So does a new zoom (the app's, or the main window's it follows).
+    if (ui.zoomNow() != loop.zoom) {
+        loop.zoom = ui.zoomNow();
+        loop.dirty = true;
+    }
     // So does maximizing, tiling or who decorates the window.
     if (!std.meta.eql(windowFrameOf(window), loop.window_frame)) {
         loop.window_frame = windowFrameOf(window);
@@ -2934,6 +2986,9 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         });
         loop.dirty = f.redraw or ui.pending.len > 0; // events held back: another frame
         if (f.redraw_in) |later| loop.deadline = @min(loop.deadline orelse std.math.maxInt(i64), ui.clock_ms +| later);
+        // A zoom the frame set: another frame, at once (as `redraw_in` 0:
+        // a frame that showed nothing new has no frame callback coming).
+        if (ui.zoomNow() != f.zoom) loop.deadline = ui.clock_ms;
         if (f.redraw_at) |at| loop.wall_deadline = @min(loop.wall_deadline orelse std.math.maxInt(i96), at.ns);
         loop.zone_changed = false;
     } else if (loop.dirty and is_main) if (ui.debug) |d| if ((d.wantsFrame() and !loop.built_hidden) or d.starved(window, ui.pending.len)) {
@@ -3369,7 +3424,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .serial = ui.frames_begun,
         .width = width,
         .height = height,
-        .scale = scale,
+        .scale = scale * ui.zoomNow(),
+        .zoom = ui.zoomNow(),
         .content = .{ .x = 0, .y = 0, .w = width, .h = height },
         .time_ms = ui.clock_ms,
         .wall = ui.wall,
@@ -7882,4 +7938,207 @@ test "#519: a code flow without a portal to open the browser is refused at once"
     try testing.expectEqual(0, f.signing_in.len);
     try testing.expect(!ui.sign_in.busy());
     try f.end();
+}
+
+/// A widget 40 × 20 logical px at the corner; its clicks and the frames'
+/// scales kept (#639).
+const ZoomApp = struct {
+    ui: *Ui,
+    clicks: u32 = 0,
+    scales: [8]f32 = @splat(0),
+    zooms: [8]f32 = @splat(0),
+    n: usize = 0,
+    /// Asks frames until the third, which sets this zoom and asks none.
+    set_to: ?f32 = null,
+    fn build(app: *ZoomApp, f: *Frame) !void {
+        if (app.n < app.scales.len) {
+            app.scales[app.n] = f.scale;
+            app.zooms[app.n] = f.zoom;
+            app.n += 1;
+        }
+        if (app.set_to) |z| {
+            if (app.n < 3) f.redraw_in = 10;
+            if (app.n == 3) app.ui.zoom = z;
+        }
+        const r: DrawList.Rect = .{ .x = 0, .y = 0, .w = 40 * f.scale, .h = 20 * f.scale };
+        if ((try f.interact(f.id(@src(), 0), r, .{ .click = true })).clicked) app.clicks += 1;
+        try f.add(.{ .rect = .{ .rect = r, .color = Color.hex(0xffffff) } });
+    }
+};
+
+test "#639: Ui.zoom builds the frame at the window's scale times the zoom; clicks land where it drew" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]f32{ 1.25, 2 }) |zoom| {
+        var w: Headless = try .open(testing.allocator, 200, 100, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.zoom = zoom;
+        var app: ZoomApp = .{ .ui = &ui };
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomApp.build);
+        try testing.expectEqual(zoom, app.scales[0]);
+        try testing.expectEqual(zoom, app.zooms[0]);
+        // Past 40 × 20 window pixels: only the zoomed widget is there.
+        clickAt(&w, 45, 22);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomApp.build);
+        try testing.expectEqual(1, app.clicks);
+        // Screen readers get logical pixels of the window, not the zoom's.
+        try testing.expectEqual(1, ui.accessibleView(true).scale);
+    }
+}
+
+test "#639: a zoom set in a frame builds the next one at it, with nothing else asking, clamped to 0.5–3" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_][2]f32{ .{ 1.5, 3 }, .{ 10, 6 }, .{ 0.1, 1 }, .{ std.math.nan(f32), 2 } }) |c| {
+        var w: Headless = try .open(testing.allocator, 200, 100, 2);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var app: ZoomApp = .{ .ui = &ui, .set_to = c[0] };
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomApp.build);
+        try testing.expectEqual(2, app.scales[0]);
+        // The frame the zoom asked for, then the last one, on close; not
+        // a number is 1, no change, so the last one only.
+        try testing.expectEqual(@as(usize, if (c[1] == 2) 4 else 5), app.n);
+        try testing.expectEqual(c[1], app.scales[3]);
+    }
+}
+
+/// Records the other window's frames' scales.
+const ZoomTwo = struct {
+    main_scale: f32 = 0,
+    other_scale: f32 = 0,
+    /// The main window's third frame sets the zoom to 2.
+    ui: ?*Ui = null,
+    main_frames: usize = 0,
+    fn build(app: *ZoomTwo, f: *Frame) !void {
+        if (f.window_id == .main) app.main_scale = f.scale else app.other_scale = f.scale;
+        if (f.window_id == .main) if (app.ui) |ui| {
+            app.main_frames += 1;
+            if (app.main_frames < 3) f.redraw_in = 10;
+            if (app.main_frames == 3) ui.zoom = 2;
+        };
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+    }
+};
+
+test "#639: another window follows the main one's zoom unless WindowOptions.zoom gives its own" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]?f32{ null, 1 }) |own| {
+        var w: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.zoom = 2;
+        var app: ZoomTwo = .{};
+        _ = try ui.openWindow(.{ .width = 4, .height = 4, .zoom = own });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomTwo.build);
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomTwo.build);
+        try testing.expectEqual(2, app.main_scale);
+        try testing.expectEqual(own orelse 2, app.other_scale);
+    }
+}
+
+test "#639: a zoom the main window's frame sets builds the window following it again" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: ZoomTwo = .{ .ui = &ui };
+    _ = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, ZoomTwo.build);
+    try testing.expectEqual(2, app.other_scale);
+}
+
+test "#639 golden: a label, a button and a checkbox at zoom 1.5, drawn sharp at that size; text runs shaped anew" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    const golden = @import("../render/golden.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var widths: [2]f32 = undefined;
+    for ([_]f32{ 1, 1.5 }, 0..) |zoom, k| {
+        t.ui.zoom = zoom;
+        var f = try t.frame(240 * zoom, 110 * zoom, 1);
+        try testing.expectEqual(zoom, f.scale);
+        const s = f.scale;
+        widths[k] = (try f.textRun(f.faces, "Open", f.theme.text.body * s, null)).width;
+        try widgets.label(&f, .{ .x = 8 * s, .y = 8 * s, .w = 224 * s, .h = 24 * s }, "Zoomed, not stretched", .{});
+        _ = try widgets.button(&f, @src(), .{ .x = 8 * s, .y = 40 * s, .w = 100 * s, .h = 32 * s }, "Open", .{});
+        var on = true;
+        _ = try widgets.checkbox(&f, @src(), .{ .x = 8 * s, .y = 78 * s, .w = 224 * s, .h = 24 * s }, "Wrap lines", &on, .{});
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        if (k == 1) try golden.expectMatches(b, "zoom_1_5");
+    }
+    try testing.expectApproxEqAbs(widths[0] * 1.5, widths[1], 1);
+}
+
+/// Each window's frames zoom by Ctrl+Plus through `Frame.setZoom`.
+const ZoomKeys = struct {
+    main_scale: f32 = 0,
+    other_scale: f32 = 0,
+    fn build(app: *ZoomKeys, f: *Frame) !void {
+        for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .equal) f.setZoom(f.zoom + 0.5);
+        if (f.window_id == .main) app.main_scale = f.scale else app.other_scale = f.scale;
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+    }
+};
+
+test "#639: Frame.setZoom zooms the window its frame is for: the main one's every window following it, another's that one alone" {
+    const Headless = @import("../platform/headless/Window.zig");
+    for ([_]bool{ true, false }) |in_main| {
+        var w: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var app: ZoomKeys = .{};
+        const other = try ui.openWindow(.{ .width = 4, .height = 4 });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomKeys.build);
+        const target = if (in_main) &w else ui.platformWindow(Headless, other).?;
+        target.inject(.{ .key = .{ .key = .equal, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomKeys.build);
+        try testing.expectEqual(@as(f32, if (in_main) 1.5 else 1), app.main_scale);
+        try testing.expectEqual(1.5, app.other_scale);
+        try testing.expectEqual(@as(f32, if (in_main) 1.5 else 1), ui.zoom);
+    }
+}
+
+/// Keeps the frame's content top.
+const ZoomBar = struct {
+    top: f32 = -1,
+    fn build(app: *ZoomBar, f: *Frame) !void {
+        app.top = f.content.y;
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+    }
+};
+
+test "#639: zui's own title bar keeps the window's scale: the zoom is the app's content" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var tops: [2]f32 = undefined;
+    for ([_]f32{ 1, 2 }, 0..) |zoom, k| {
+        var w: Headless = try .open(testing.allocator, 400, 300, 1);
+        defer w.close();
+        w.offers_decorations = false;
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.zoom = zoom;
+        var app: ZoomBar = .{};
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, ZoomBar.build);
+        tops[k] = app.top;
+    }
+    try testing.expect(tops[0] > 0);
+    try testing.expectEqual(tops[0], tops[1]);
 }

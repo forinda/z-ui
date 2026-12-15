@@ -129,17 +129,35 @@ pub const App = struct {
         l.solve(f.content);
 
         // A menu bar along the top: each title opens its menu.
-        const view = [_]w.MenuItem{ .{ .label = "Light theme", .checked = app.light }, .{ .label = "Wrap text", .checked = app.wrap } };
+        // Zoom (Ctrl+Plus, Ctrl+Minus, Ctrl+0): the window's content
+        // built at a bigger scale, sharp; the keypad's and Ctrl+Shift+=
+        // (a plus on most layouts) too.
+        const zoom = [_]zui.Action{
+            .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .ctrl(.equal), .enabled = f.zoom < zui.Ui.max_zoom },
+            .{ .name = "zoom_out", .label = "Zoom Out", .shortcut = .ctrl(.minus), .enabled = f.zoom > zui.Ui.min_zoom },
+            .{ .name = "zoom_reset", .label = "Reset Zoom", .shortcut = .ctrl(.@"0"), .enabled = f.zoom != 1 },
+            .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .ctrl(.kp_add) },
+            .{ .name = "zoom_out", .label = "Zoom Out", .shortcut = .ctrl(.kp_subtract) },
+            .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .{ .key = .equal, .mods = .{ .ctrl = true, .shift = true } } },
+        };
+        const view = [_]w.MenuItem{
+            .{ .label = "Light theme", .checked = app.light },
+            .{ .label = "Wrap text", .checked = app.wrap },
+            .{ .separator = true },
+            .{ .action = &zoom[0] },
+            .{ .action = &zoom[1] },
+            .{ .action = &zoom[2] },
+        };
         const menus = [_]w.Menu{
             .{ .label = "File", .items = &.{.{ .label = "About…" }} },
             .{ .label = "View", .items = &view },
         };
         if (try w.menuBar(f, @src(), l.rect(bar), &menus, .{ .label = "Menu" })) |choice| switch (choice.menu) {
             0 => app.about_open = true,
-            else => if (choice.item == 0) {
-                app.light = !app.light;
-            } else {
-                app.wrap = !app.wrap;
+            else => switch (choice.item) {
+                0 => app.light = !app.light,
+                1 => app.wrap = !app.wrap,
+                else => {}, // zoom: its actions fired, dispatched with the toolbar's
             },
         };
         // The about dialog (a modal dialog: the rest of the window waits
@@ -206,14 +224,17 @@ pub const App = struct {
             .{ .name = "light", .label = "Light", .checked = app.light },
             .{ .name = "about", .label = "About…" },
             .{ .name = "reset", .label = "Reset", .enabled = app.clicks > 0 },
-        };
+        } ++ zoom;
         try w.toolbar(f, @src(), cl.rect(tools), &.{ .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] }, .separator, .{ .action = &acts[3] }, .{ .action = &acts[4] } }, .{ .label = "Tools" });
         for (try zui.action.dispatch(f, &acts)) |i| switch (i) {
             0 => app.clicks += 1,
             1 => app.wrap = !app.wrap,
             2 => app.light = !app.light,
             3 => app.about_open = true,
-            else => app.clicks = 0,
+            4 => app.clicks = 0,
+            5, 8, 10 => f.setZoom(@round(f.zoom * 10 + 1) / 10),
+            6, 9 => f.setZoom(@round(f.zoom * 10 - 1) / 10),
+            else => f.setZoom(1),
         };
         if (try w.button(f, @src(), cl.rect(press), "Press me", .{})) app.clicks += 1;
         try w.tooltip(f, @src(), cl.rect(press), "Counts the presses", .{});
@@ -1677,4 +1698,30 @@ test "widgets: \"Opened\" is when the window first drew, even with Settings show
     const when = find(&ui, .label, "10 minutes ago").?;
     try testing.expect(opened.id != .none);
     try testing.expectEqual(opened.id, when.labelled_by);
+}
+
+test "widgets (#639): Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window's content; the View menu says so" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans = try zui.Font.parse(zui.fonts.sans);
+    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+    ui.faces = &faces;
+    var app: App = .{};
+    defer app.deinit();
+    const ctrl: zui.Mods = .{ .ctrl = true };
+    const cases = [_]struct { key: zui.Key, mods: zui.Mods, zoom: f32 }{
+        .{ .key = .equal, .mods = ctrl, .zoom = 1.1 },
+        .{ .key = .equal, .mods = .{ .ctrl = true, .shift = true }, .zoom = 1.2 },
+        .{ .key = .kp_add, .mods = ctrl, .zoom = 1.3 },
+        .{ .key = .minus, .mods = ctrl, .zoom = 1.2 },
+        .{ .key = .@"0", .mods = ctrl, .zoom = 1 },
+    };
+    for (cases) |c| {
+        var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+        defer w.close();
+        w.inject(.{ .key = .{ .key = c.key, .code = 0, .mods = c.mods, .pressed = true } });
+        try ui.run(testing.io, &w, &app, App.build);
+        try testing.expectApproxEqAbs(c.zoom, ui.zoom, 0.001);
+    }
 }
